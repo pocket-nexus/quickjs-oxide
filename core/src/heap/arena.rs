@@ -209,7 +209,7 @@ impl<T: Record> Arena<T> {
         &mut self.records[index as usize]
     }
 
-    /// Frees one record: poisons it, clears its live bit and returns it.
+    /// Returns the record and leaves its slot vacant and unmarked for reuse.
     #[track_caller]
     pub fn free(&mut self, index: u32) -> T {
         assert!(self.is_live(index), "double free of index {index}");
@@ -218,6 +218,7 @@ impl<T: Record> Arena<T> {
         self.live_count -= 1;
         let (word, mask) = bit(index);
         self.live[word] &= !mask;
+        self.marks[word] &= !mask;
         self.free_count += 1;
         self.cursor = self.cursor.min(word);
         record

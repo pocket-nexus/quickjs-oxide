@@ -132,13 +132,14 @@ proof obligations are checked and give no evidence of unsafe execution.
 | Function pointers (10) | [agent](../../core/src/builtins/agent.rs) lines 34, 196, 202 · [atomics](../../core/src/builtins/atomics.rs#L195) · [native dispatch](../../core/src/builtins/mod.rs#L99) · [host clock](../../core/src/host.rs) lines 31, 42 · [runtime compiler](../../core/src/runtime.rs#L738) · [module host](../../core/src/vm/module.rs#L205) · [VM services](../../core/src/vm/mod.rs#L284) |
 | Dynamic callbacks (9) | [string captures](../../core/src/builtins/string.rs#L790) · [disassembler](../../core/src/bytecode/disasm.rs) lines 43, 94 · [bytecode validator](../../core/src/bytecode/validate.rs#L75) · [embedder](../../core/src/embed.rs) lines 116, 351 · [VM compiler](../../core/src/vm/compile.rs#L110) · [host body](../../core/src/vm/native.rs#L94) · [waiter](../../core/src/vm/waiter.rs#L43) |
 
-## Open findings
+## Arena slot reuse and open goals
 
-An explicit free leaves the old record's mark in its arena slot. A new record
-allocated there survives an immediate sweep. The full collector clears marks
-before it visits roots. The [module report](independent.zh-CN.md) records the
-reproduction, the two acceptance cases for a fix, and the remaining behavioral
-goals in nine of the eleven independent projects. Two bounded Kani checks
+Explicitly freeing a marked arena record clears its mark before the slot is
+reused. The [Kani harness](arena_machine.rs) checks the replacement's first
+mark, the sweep callback for an unmarked replacement, and the survival of a
+marked neighbor in the same bitmap word. The [module report](independent.zh-CN.md)
+records the original behavior and the open goals for nine independent modules.
+Two bounded Kani checks
 timed out, one for a Base64 quantum and one for the date scanner's input
 window. Both outcomes remain open. The [core inventory](core-modules.zh-CN.md)
 also records the four Wasm modules whose checks require a target build of vstd.

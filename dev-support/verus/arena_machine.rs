@@ -1,5 +1,4 @@
-// Observe a single slot through two allocations, an explicit free, and sweep.
-// The bit is attached to the slot until clear_marks starts the next epoch.
+// Reuse a marked record's slot while a marked neighbor stays live.
 #[kani::proof]
 #[kani::unwind(8)]
 fn reused_slot_mark_epoch() {
@@ -12,19 +11,26 @@ fn reused_slot_mark_epoch() {
     let mut room = Room::unbounded();
     let old: u32 = kani::any();
     let new: u32 = kani::any();
-    let clear: bool = kani::any();
+    let mark_replacement: bool = kani::any();
     let i = arena.alloc(Entry(old), &mut room);
+    let neighbor = arena.alloc(Entry(0), &mut room);
     assert!(arena.mark(i));
+    assert!(arena.mark(neighbor));
     assert_eq!(arena.free(i).0, old);
+    assert!(!arena.is_marked(i));
     assert_eq!(arena.alloc(Entry(new), &mut room), i);
-    if clear { arena.clear_marks(); }
-    assert_eq!(arena.is_marked(i), !clear);
+    assert!(!arena.is_marked(i));
+    if mark_replacement {
+        assert!(arena.mark(i));
+        assert!(!arena.mark(i));
+    }
     let mut called = false;
     let freed = arena.sweep(|id, entry| {
         assert!(!called && id == i && entry.0 == new);
         called = true;
     });
-    assert_eq!(called, clear);
-    assert_eq!(freed, usize::from(clear));
-    assert_eq!(arena.is_live(i), !clear);
+    assert_eq!(called, !mark_replacement);
+    assert_eq!(freed, usize::from(!mark_replacement));
+    assert_eq!(arena.is_live(i), mark_replacement);
+    assert!(arena.is_live(neighbor));
 }
