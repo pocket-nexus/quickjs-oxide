@@ -163,6 +163,9 @@ impl<'source> Parser<'source> {
                 self.advance()?;
             }
             ArrowHead::Parenthesized => {
+                if self.typescript && self.is_punctuator(Punctuator::Less) {
+                    self.parse_ts_type_parameters()?;
+                }
                 let parameter_scan = self.parenthesized_parameter_scan();
                 if parameter_scan.is_some_and(|scan| scan.has_assignment) {
                     self.activate_parameter_environment_from_scan(
@@ -196,6 +199,9 @@ impl<'source> Parser<'source> {
                                 break;
                             }
                             let argument = self.append_pattern_parameter(span)?;
+                            self.functions[child]
+                                .ts_param_hints
+                                .push(crate::engine::code::function::metadata::TsTypeHint::Unknown);
                             let has_initializer = if array_pattern {
                                 self.parse_array_parameter_binding_pattern(argument)?
                             } else {
@@ -224,6 +230,11 @@ impl<'source> Parser<'source> {
                         let parameter = self.intern_identifier(&identifier);
                         parameter_tokens.push((identifier, token.span));
                         self.advance()?;
+                        if self.typescript && !is_rest {
+                            let _ = self.consume_punctuator(Punctuator::Question)?;
+                        }
+                        let param_hint = self.maybe_parse_ts_type_annotation()?;
+                        self.functions[child].ts_param_hints.push(param_hint);
                         if is_rest {
                             self.register_rest_identifier_parameter(parameter, token.span)?;
                             if !self.is_punctuator(Punctuator::RightParen) {
@@ -246,6 +257,8 @@ impl<'source> Parser<'source> {
                         }
                     }
                 }
+                let return_hint = self.maybe_parse_ts_type_annotation()?;
+                self.functions[child].ts_return_hint = return_hint;
             }
         }
 
@@ -350,7 +363,7 @@ impl<'source> Parser<'source> {
     /// parenthesis. The decline is recorded so [`Self::declined_arrow_error`]
     /// can still report the arrow's diagnostic when the program turns out to
     /// be invalid.
-    fn parenthesized_arrow_ahead(&self, opening: Span) -> bool {
+    pub(in crate::engine::compiler) fn parenthesized_arrow_ahead(&self, opening: Span) -> bool {
         if let Some(arrow) = self.cached_parenthesized_arrow(opening.start.byte_offset) {
             return arrow;
         }
@@ -501,8 +514,18 @@ impl<'source> Parser<'source> {
                         let Ok(arrow) = self.probe_token(&mut lexer, LexicalGoal::Div) else {
                             return false;
                         };
-                        let result = !arrow.line_terminator_before
-                            && matches!(arrow.kind, TokenKind::Punctuator(Punctuator::Arrow));
+                        let result = if !arrow.line_terminator_before
+                            && matches!(arrow.kind, TokenKind::Punctuator(Punctuator::Arrow))
+                        {
+                            true
+                        } else if self.typescript
+                            && !arrow.line_terminator_before
+                            && matches!(arrow.kind, TokenKind::Punctuator(Punctuator::Colon))
+                        {
+                            self.probe_ts_return_type_then_arrow(&mut lexer)
+                        } else {
+                            false
+                        };
                         if cache {
                             self.cache_parenthesized_arrow(start, result);
                         }
@@ -569,6 +592,9 @@ impl<'source> Parser<'source> {
             {
                 Some(ArrowHead::Parenthesized)
             }
+            TokenKind::Punctuator(Punctuator::Less) if self.ts_generic_arrow_ahead() => {
+                Some(ArrowHead::Parenthesized)
+            }
             _ => None,
         }
     }
@@ -616,6 +642,16 @@ impl<'source> Parser<'source> {
             TokenKind::Punctuator(Punctuator::LeftParen) => self
                 .parenthesized_arrow_ahead(parameter.span)
                 .then_some(ArrowHead::Parenthesized),
+            TokenKind::Punctuator(Punctuator::Less) if self.typescript => {
+                let mut probe = lexer.clone();
+                probe.seek(parameter.span.start);
+                let paren = self.probe_ts_angle_brackets_next_token(&mut probe)?;
+                if !matches!(paren.kind, TokenKind::Punctuator(Punctuator::LeftParen)) {
+                    return None;
+                }
+                self.parenthesized_arrow_ahead(paren.span)
+                    .then_some(ArrowHead::Parenthesized)
+            }
             _ => None,
         }
     }

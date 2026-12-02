@@ -294,6 +294,10 @@ pub(in crate::engine::compiler) struct Parser<'source> {
     /// Shared logical and physical recursion guard for this parse.
     pub(in crate::engine::compiler) stack_guard:
         crate::engine::compiler::stack_guard::ParserStackGuard,
+    /// Whether single-pass TypeScript type stripping & specialization is active.
+    pub(in crate::engine::compiler) typescript: bool,
+    /// Extracted TypeScript `interface` shapes, type aliases, and `const enum` members.
+    pub(in crate::engine::compiler) ts_env: crate::engine::compiler::typescript::TsTypeEnv,
 }
 
 pub(in crate::engine::compiler) enum RootCompileContext {

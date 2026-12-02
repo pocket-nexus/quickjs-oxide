@@ -73,7 +73,9 @@ impl Insn {
     #[inline]
     pub const fn site(self) -> Option<u32> {
         match self.op {
-            Opcode::GetField | Opcode::SetField | Opcode::NewObjectLit => Some(self.c as u32),
+            Opcode::GetField | Opcode::SetField | Opcode::NewObjectLit | Opcode::ReuseObjectLit => {
+                Some(self.c as u32)
+            }
             Opcode::GetGlobal | Opcode::GetGlobalOrUndefined | Opcode::SetGlobal => {
                 Some(self.b as u32 | (self.c as u32) << 8)
             }
@@ -171,6 +173,10 @@ pub mod flags {
     /// The root of `eval` code: `import()` in it resolves against the code
     /// that called `eval`.
     pub const EVAL: u16 = 1 << 13;
+    /// Verified Perceus ownership unit: parameters may enter with `rc == 1`
+    /// (`MaybeUnique`) when invoked via `CallPerceus`, and `Return` may return
+    /// a `MaybeUnique` value to a `CallPerceus` caller.
+    pub const PERCEUS_UNIQUE: u16 = 1 << 14;
 }
 
 /// Where a closure created by `MakeClosure` gets one captured cell, read in

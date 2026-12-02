@@ -10,7 +10,7 @@ use oxide_core::{Intrinsic, NativeCx, RootMark};
 
 use super::RuntimeError;
 use super::buffer::{TypedArrayKind, TypedArrayView};
-use super::compile::{ScriptCompileError, compile_script, syntax_location};
+use super::compile::{ScriptCompileError, syntax_location};
 use super::context::{Context, EvalOptions, FunctionBytecodeRef, ModuleBytecodeRef, QjsHelpers};
 use super::function::{FunctionOptions, HostFunction, Raw, Scope, host_body};
 use super::promise::PromiseCapability;
@@ -336,7 +336,13 @@ impl View<'_> {
         source: &[u8],
         options: &EvalOptions,
     ) -> JsResult<Value> {
-        let script = self.compile_script_bytes(source, &options.filename, options.transient)?;
+        let script = self.compile_script_bytes(
+            source,
+            &options.filename,
+            options.transient,
+            options.typescript
+                || crate::engine::compiler::is_typescript_filename(&options.filename),
+        )?;
         self.execute(&script)
     }
 
@@ -378,7 +384,13 @@ impl View<'_> {
         source: &[u8],
         options: &CompileOptions,
     ) -> JsResult<FunctionBytecodeRef> {
-        self.compile_script_bytes(source, &options.filename, options.transient)
+        self.compile_script_bytes(
+            source,
+            &options.filename,
+            options.transient,
+            options.typescript
+                || crate::engine::compiler::is_typescript_filename(&options.filename),
+        )
     }
 
     pub(crate) fn compile_bytes_with_filename(
@@ -386,7 +398,12 @@ impl View<'_> {
         source: &[u8],
         filename: &str,
     ) -> JsResult<FunctionBytecodeRef> {
-        self.compile_script_bytes(source, filename, false)
+        self.compile_script_bytes(
+            source,
+            filename,
+            false,
+            crate::engine::compiler::is_typescript_filename(filename),
+        )
     }
 
     /// Compiles `source` as a script named `filename`; `transient` code goes
@@ -397,11 +414,18 @@ impl View<'_> {
         source: &[u8],
         filename: &str,
         transient: bool,
+        typescript: bool,
     ) -> JsResult<FunctionBytecodeRef> {
         let debug_info = self.shared.debug_info.get();
         let lowered = {
             let mut compiler = self.core.compiler(transient);
-            compile_script(&mut compiler, source, filename, debug_info)
+            super::compile::compile_script_with_ts(
+                &mut compiler,
+                source,
+                filename,
+                debug_info,
+                typescript,
+            )
         };
         match lowered {
             Ok(lowered) => Ok(FunctionBytecodeRef::new(
@@ -412,6 +436,8 @@ impl View<'_> {
                 filename,
                 #[cfg(test)]
                 debug_info,
+                #[cfg(test)]
+                typescript,
             )),
             Err(ScriptCompileError::Front(error)) => {
                 Err(self.throw_compile_error(&error, source, filename))
@@ -491,7 +517,13 @@ impl View<'_> {
         source: &[u8],
         options: &CompileOptions,
     ) -> JsResult<ModuleBytecodeRef> {
-        self.compile_module_bytes_with_filename(source, &options.filename)
+        self.compile_module_bytes_with_import_meta_and_ts(
+            source,
+            &options.filename,
+            Vec::new(),
+            options.typescript
+                || crate::engine::compiler::is_typescript_filename(&options.filename),
+        )
     }
 
     pub(crate) fn compile_module_bytes_with_filename(
@@ -508,11 +540,32 @@ impl View<'_> {
         filename: &str,
         import_meta: Vec<(String, Value)>,
     ) -> JsResult<ModuleBytecodeRef> {
+        self.compile_module_bytes_with_import_meta_and_ts(
+            source,
+            filename,
+            import_meta,
+            crate::engine::compiler::is_typescript_filename(filename),
+        )
+    }
+
+    pub(crate) fn compile_module_bytes_with_import_meta_and_ts(
+        &mut self,
+        source: &[u8],
+        filename: &str,
+        import_meta: Vec<(String, Value)>,
+        typescript: bool,
+    ) -> JsResult<ModuleBytecodeRef> {
         self.modules_supported()?;
         let debug_info = self.shared.debug_info.get();
         let compiled = {
             let mut compiler = self.core.compiler(false);
-            super::compile::compile_module(&mut compiler, filename, source, debug_info)
+            super::compile::compile_module_with_ts(
+                &mut compiler,
+                filename,
+                source,
+                debug_info,
+                typescript,
+            )
         };
         match compiled {
             Ok((

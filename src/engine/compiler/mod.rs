@@ -14,9 +14,12 @@
 
 pub mod lexer;
 mod options;
-pub use options::{CompileOptions, DEFAULT_EVAL_FILENAME, EvalCompileContext};
+pub use options::{
+    CompileOptions, DEFAULT_EVAL_FILENAME, EvalCompileContext, is_typescript_filename,
+};
 mod model;
 mod names;
+mod typescript;
 use model::ir::function::FunctionTree;
 #[cfg(test)]
 use model::ir::function::{FunctionIrOptions, FunctionSourceInfo, SuperCapabilities};
@@ -150,14 +153,38 @@ pub fn validate_source_length(source_len: usize) -> Result<(), Error> {
 
 /// Compile one explicitly sized Script buffer after applying QuickJS's signed
 /// source-length guard, before allocating its byte-exact carrier.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn compile_unlinked_script_bytes_with_filename(
     source: &[u8],
     filename: &str,
     debug_info: DebugInfoMode,
 ) -> Result<UnlinkedFunction, Error> {
+    compile_unlinked_script_bytes_with_ts(
+        source,
+        filename,
+        debug_info,
+        is_typescript_filename(filename),
+    )
+}
+
+pub fn compile_unlinked_script_bytes_with_ts(
+    source: &[u8],
+    filename: &str,
+    debug_info: DebugInfoMode,
+    typescript: bool,
+) -> Result<UnlinkedFunction, Error> {
     validate_source_length(source.len())?;
     let source = SourceText::try_from_raw_bytes(source)?;
-    compile_unlinked_script_source_with_filename(&source, filename, debug_info)
+    let mut tree = Parser::parse_script_source_with_ts(
+        &source,
+        JsString::try_from_utf8(filename)?,
+        typescript,
+    )?;
+    resolve_identifiers(&mut tree)?;
+    if let Some(error) = tree.pending_unsupported.take() {
+        return Err(error);
+    }
+    lower_unlinked_tree(tree, debug_info)
 }
 
 /// Compile one byte-exact Script carrier for the public byte-oriented
@@ -198,14 +225,25 @@ pub fn compile_unlinked_module_with_name(
 
 /// Compile one explicitly sized Module buffer after applying QuickJS's signed
 /// source-length guard, before allocating its byte-exact carrier.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn compile_unlinked_module_bytes_with_name(
     source: &[u8],
     name: JsString,
     debug_info: DebugInfoMode,
 ) -> Result<UnlinkedModule, Error> {
+    let typescript = is_typescript_filename(&name.to_utf8_lossy());
+    compile_unlinked_module_bytes_with_ts(source, name, debug_info, typescript)
+}
+
+pub fn compile_unlinked_module_bytes_with_ts(
+    source: &[u8],
+    name: JsString,
+    debug_info: DebugInfoMode,
+    typescript: bool,
+) -> Result<UnlinkedModule, Error> {
     validate_source_length(source.len())?;
     let source = SourceText::try_from_raw_bytes(source)?;
-    let tree = Parser::parse_module_source(&source, name)?;
+    let tree = Parser::parse_module_source_with_ts(&source, name, typescript)?;
     finish_unlinked_module_tree(tree, debug_info)
 }
 

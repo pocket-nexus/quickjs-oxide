@@ -430,6 +430,50 @@ impl ValueHeap {
         }
     }
 
+    /// Slides sorted, disjoint non-empty live ranges leftward in-place so that
+    /// `[0..used_slots)` is completely contiguous (`fragmentation() == 0.0`),
+    /// updating each `Range::start` in `ranges` and returning trailing capacity
+    /// above one growth step to the allocator.
+    ///
+    /// Preconditions: `ranges` is sorted strictly ascending by `range.start`
+    /// and pairwise non-overlapping (`r_i.start + r_i.len <= r_{i+1}.start`).
+    /// By induction, `write_pos <= range.start` holds at every step, so
+    /// `copy_within` never overwrites unread live slots.
+    pub fn slide_compact<M>(&mut self, ranges: &mut [(Range, M)]) {
+        let mut write_pos: u32 = 0;
+        for (range, _) in ranges.iter_mut() {
+            if range.len == 0 {
+                range.start = 0;
+                continue;
+            }
+            debug_assert!(
+                write_pos <= range.start,
+                "unsorted or overlapping live value range at {}",
+                range.start
+            );
+            if write_pos != range.start {
+                let from = range.start as usize;
+                let end = from + range.len as usize;
+                self.values.copy_within(from..end, write_pos as usize);
+                range.start = write_pos;
+            }
+            write_pos += range.len;
+        }
+        let used = write_pos as usize;
+        for list in &mut self.free {
+            list.clear();
+            if list.capacity() > 16 {
+                list.shrink_to(16);
+            }
+        }
+        self.listed = 0;
+        self.runs.clear();
+        self.current = (0, 0);
+        self.free_slots = 0;
+        self.values.truncate(used);
+        self.values.shrink_to(used + step_bytes(used * 8, 8) / 8);
+    }
+
     /// Coalesces the free lists outside a collection.
     #[cfg(test)]
     fn coalesce(&mut self) {
@@ -495,6 +539,11 @@ impl ValueHeap {
     /// Slots handed out, free or in use.
     pub fn total_slots(&self) -> usize {
         self.values.len()
+    }
+
+    /// Underlying vector capacity in slots.
+    pub fn capacity_slots(&self) -> usize {
+        self.values.capacity()
     }
 
     /// Slots sitting in free lists.
@@ -753,5 +802,48 @@ mod tests {
             assert_eq!(decoded.len, len);
             assert!(len == 0 || decoded == range);
         }
+    }
+
+    #[test]
+    fn slide_compact_packs_live_ranges_and_zeroes_fragmentation() {
+        let room = &mut Room::unbounded();
+        let mut heap = ValueHeap::new();
+        let mut ranges: Vec<Range> = (0..16).map(|i| heap.alloc((i % 4) + 1, room)).collect();
+        for (i, &r) in ranges.iter().enumerate() {
+            for off in 0..r.len {
+                heap.set(r, off, Value::int32((i as i32) * 100 + off as i32));
+            }
+        }
+        // Free every odd range to create alternating external fragmentation holes.
+        for i in (1..16).step_by(2) {
+            heap.free(ranges[i]);
+            ranges[i] = Range::EMPTY;
+        }
+        assert!(heap.free_slots() > 0);
+        assert!(heap.fragmentation() > 0.0);
+
+        let mut live: Vec<(Range, usize)> = ranges
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, r)| r.len > 0)
+            .map(|(idx, r)| (r, idx))
+            .collect();
+        heap.slide_compact(&mut live);
+        assert_eq!(heap.free_slots(), 0);
+        assert_eq!(heap.fragmentation(), 0.0);
+
+        let mut expected_start = 0u32;
+        for (relocated, idx) in live {
+            assert_eq!(relocated.start, expected_start);
+            expected_start += relocated.len;
+            for off in 0..relocated.len {
+                assert_eq!(
+                    heap.get(relocated, off),
+                    Value::int32((idx as i32) * 100 + off as i32)
+                );
+            }
+        }
+        assert_eq!(heap.total_slots(), expected_start as usize);
     }
 }

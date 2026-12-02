@@ -164,6 +164,14 @@ impl<'source> Parser<'source> {
             return Err(self.syntax_here("invalid field name"));
         }
 
+        if self.typescript {
+            let _ = self.consume_punctuator(Punctuator::Question)?;
+            if !self.current().line_terminator_before && self.is_punctuator(Punctuator::Not) {
+                self.advance()?;
+            }
+            let _ = self.maybe_parse_ts_type_annotation()?;
+        }
+
         let child = self.ensure_class_initializer(elements, is_static, span)?;
         let computed_binding = match &key {
             ClassPropertyKey::Fixed { .. } => None,

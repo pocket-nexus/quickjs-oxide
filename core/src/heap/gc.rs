@@ -368,6 +368,10 @@ impl Heap {
             }
             self.collect();
             self.roots.stack.truncate(mark);
+            if capped && over(self) && self.values.free_slots() > 0 {
+                self.compact_values();
+                self.set_budget(self.used_bytes());
+            }
             if capped && over(self) {
                 return Err(HeapError::OutOfMemory);
             }
@@ -400,6 +404,15 @@ impl Heap {
         self.process_weak();
         self.prune_caches();
         let freed = self.sweep();
+        // Under `gc-stress`, continuously exercise `ValueHeap` sliding
+        // compaction; in release builds, `safepoint_slow` compacts whenever a
+        // memory-capped heap (`HeapLimits::max_bytes`) needs room so bounded
+        // embedded pools achieve zero external fragmentation without thrashing
+        // unconstrained nursery allocations.
+        #[cfg(feature = "gc-stress")]
+        if self.values.free_slots() > 0 {
+            self.compact_values();
+        }
         let live = self.used_bytes();
         self.set_budget(live);
         let gc = &mut self.gc;
@@ -932,6 +945,10 @@ impl Heap {
                 arena.free_count_matches(),
                 "gc verify: {name}'s free count or cursor disagrees with its bitmap"
             );
+            assert!(
+                arena.rc_invariants_match(),
+                "gc verify: {name}'s Perceus side-RC table disagrees with liveness"
+            );
         }
         check("object", &self.objects);
         check("shape", &self.shapes);
@@ -1002,6 +1019,94 @@ impl Heap {
         }
         self.verify_edges();
         self.clear_marks();
+    }
+
+    /// Slides all live `ValueHeap` ranges into a contiguous prefix `[0..used_slots)`
+    /// without changing any `ObjectId` or `BytecodeId`.
+    pub fn compact_values(&mut self) {
+        #[derive(Clone, Copy)]
+        enum Owner {
+            ObjSlots(u32),
+            ObjElements(u32),
+            BytecodeConsts(u32),
+            BytecodeChildren(u32),
+        }
+
+        let mut live =
+            Vec::with_capacity(self.objects.live_count() + self.payloads.bytecode.live_count());
+        for index in self.objects.live_indices() {
+            let header = self.objects.get(index);
+            let slots = header.slots();
+            if slots.len > 0 {
+                live.push((slots, Owner::ObjSlots(index)));
+            }
+            let elements = header.elements();
+            if elements.len > 0 {
+                live.push((elements, Owner::ObjElements(index)));
+            }
+        }
+        for index in self.payloads.bytecode.live_indices() {
+            let record = self.payloads.bytecode.get(index);
+            if record.constants.len > 0 {
+                live.push((record.constants, Owner::BytecodeConsts(index)));
+            }
+            if record.children.len > 0 {
+                live.push((record.children, Owner::BytecodeChildren(index)));
+            }
+        }
+
+        live.sort_unstable_by_key(|&(range, _)| range.start);
+        self.values.slide_compact(&mut live);
+
+        for (range, owner) in live {
+            match owner {
+                Owner::ObjSlots(id) => self.objects.get_mut(id).set_slots(range),
+                Owner::ObjElements(id) => self.objects.get_mut(id).set_elements(range),
+                Owner::BytecodeConsts(id) => self.payloads.bytecode.get_mut(id).constants = range,
+                Owner::BytecodeChildren(id) => self.payloads.bytecode.get_mut(id).children = range,
+            }
+        }
+    }
+
+    /// Marks a heap object's Perceus side counter as [`super::arena::RC_SATURATED`]
+    /// (`255`, shared/escaped). Single-check no-op when `unique_count == 0` or non-object.
+    #[inline(always)]
+    pub fn saturate_value_rc(&mut self, value: Value) {
+        if self.objects.has_unique()
+            && let Some(id) = value.as_object()
+        {
+            self.objects.saturate_rc(id.0);
+        }
+    }
+
+    /// Perceus eager drop (`DropReg`): decrements the side reference count of a
+    /// Perceus-tracked object, immediately reclaiming its `ObjectHeader` and
+    /// `ValueHeap` slot/element ranges when `rc` reaches `0` (`1 -> 0`) on a
+    /// plain non-prototype ordinary object.
+    pub fn drop_perceus_value(&mut self, value: Value) {
+        if let Some(id) = value.as_object() {
+            let idx = id.0;
+            if !self.objects.is_live(idx) {
+                return;
+            }
+            let current = self.objects.rc(idx);
+            if current == 1 {
+                let header = *self.objects.get(idx);
+                if header.kind == super::object::ObjectKind::Ordinary
+                    && header.flags == super::object::flags::EXTENSIBLE
+                {
+                    let slots = header.slots();
+                    let elements = header.elements();
+                    self.values.free(slots);
+                    self.values.free(elements);
+                    self.objects.free(idx);
+                } else {
+                    self.objects.saturate_rc(idx);
+                }
+            } else if current > 1 {
+                let _ = self.objects.dec_rc(idx);
+            }
+        }
     }
 }
 

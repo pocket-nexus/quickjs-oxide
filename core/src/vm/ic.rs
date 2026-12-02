@@ -53,7 +53,7 @@ impl IcKind {
                 Some(IcKind::Global)
             }
             Opcode::New => Some(IcKind::Construct),
-            Opcode::NewObjectLit => Some(IcKind::Literal),
+            Opcode::NewObjectLit | Opcode::ReuseObjectLit => Some(IcKind::Literal),
             _ => None,
         }
     }

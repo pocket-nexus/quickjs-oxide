@@ -86,6 +86,10 @@ impl<'source> Parser<'source> {
             return Ok(());
         }
 
+        if self.try_parse_ts_statement(position)? {
+            return Ok(());
+        }
+
         if self.lexical_declaration_ahead(position.allows_other_declaration())? {
             return match position {
                 StatementPosition::FunctionBody => self.parse_lexical_statement(),
@@ -644,6 +648,7 @@ impl<'source> Parser<'source> {
                         .binding_id_in_scope(catch_scope, name)
                         .ok_or_else(|| Error::internal("catch binding was not registered"))?;
                     self.current_ir_mut().bindings[catch_binding.0].is_catch_parameter = true;
+                    let _ = self.maybe_parse_ts_type_annotation()?;
                     self.emit_identifier(name, token.span, IdentifierAccess::Initialize)?;
                 }
                 self.expect_punctuator(Punctuator::RightParen)?;
@@ -892,6 +897,13 @@ impl<'source> Parser<'source> {
                     is_const,
                     false,
                 )?;
+                if self.typescript
+                    && !self.current().line_terminator_before
+                    && self.is_punctuator(Punctuator::Not)
+                {
+                    self.advance()?;
+                }
+                let _ = self.maybe_parse_ts_type_annotation()?;
 
                 let initializer_span = self.current().span;
                 let initializer_site = if self.consume_punctuator(Punctuator::Equal)? {
@@ -972,6 +984,13 @@ impl<'source> Parser<'source> {
                     ));
                 }
                 self.register_var_binding(name, token.span, self.current().span)?;
+                if self.typescript
+                    && !self.current().line_terminator_before
+                    && self.is_punctuator(Punctuator::Not)
+                {
+                    self.advance()?;
+                }
+                let _ = self.maybe_parse_ts_type_annotation()?;
 
                 let initializer_span = self.current().span;
                 if self.consume_punctuator(Punctuator::Equal)? {

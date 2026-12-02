@@ -354,7 +354,7 @@ fn census(script: &crate::engine::code::function::UnlinkedFunction) -> Census {
             .and_then(|analysis| super::Layout::of(function, &analysis).ok());
         for constant in function.constants() {
             if let Some(child) = constant.as_child() {
-                walk(child, layout, out);
+                walk(child, layout.clone(), out);
             }
         }
     }
@@ -406,7 +406,7 @@ fn census(script: &crate::engine::code::function::UnlinkedFunction) -> Census {
                     function,
                     analysis,
                     layout,
-                    *parent,
+                    parent.as_ref(),
                     children,
                     None,
                     Default::default(),

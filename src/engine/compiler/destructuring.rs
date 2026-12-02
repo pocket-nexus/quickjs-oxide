@@ -501,6 +501,7 @@ impl<'source> Parser<'source> {
         let initializer_target = self.current_ir().ops.len();
         self.patch_jump(initializer_jump, initializer_target)?;
         self.current_ir_mut().context.stack_depth = entry_depth;
+        let _ = self.maybe_parse_ts_type_annotation()?;
         if !self.consume_punctuator(Punctuator::Equal)? {
             if let TokenKind::Punctuator(punctuator) = self.current().kind {
                 return Err(self.syntax_here(format!(
@@ -538,7 +539,11 @@ impl<'source> Parser<'source> {
             BindingPatternKind::Array => self.array_binding_following_token(),
             BindingPatternKind::Object => self.object_binding_following_token(),
         }
-        .is_some_and(|token| matches!(token.kind, TokenKind::Punctuator(Punctuator::Equal)))
+        .is_some_and(|token| {
+            matches!(token.kind, TokenKind::Punctuator(Punctuator::Equal))
+                || (self.typescript
+                    && matches!(token.kind, TokenKind::Punctuator(Punctuator::Colon)))
+        })
     }
 
     pub(super) fn array_assignment_pattern_ahead(&self) -> bool {
@@ -637,10 +642,14 @@ impl<'source> Parser<'source> {
             // an earlier `=` must create the argument scope even when the suffix is
             // too deep for the lookahead scanner to finish.
             .or_else(|| assignment_seen.then_some(true))?;
-        let bound_name_count = has_assignment
-            .then(|| self.parenthesized_parameter_tokens())
-            .flatten()
-            .and_then(|tokens| FormalParameterBoundNameCounter::new(tokens).count());
+        let bound_name_count = if self.typescript {
+            None
+        } else {
+            has_assignment
+                .then(|| self.parenthesized_parameter_tokens())
+                .flatten()
+                .and_then(|tokens| FormalParameterBoundNameCounter::new(tokens).count())
+        };
         Some(ParenthesizedParameterScan {
             has_assignment,
             bound_name_count,
@@ -1062,9 +1071,21 @@ impl<'source> Parser<'source> {
             BindingPatternKind::Array => Punctuator::LeftBracket,
             BindingPatternKind::Object => Punctuator::LeftBrace,
         };
-        let has_initializer = self
-            .binding_pattern_following_token(opening)
-            .is_some_and(|token| matches!(token.kind, TokenKind::Punctuator(Punctuator::Equal)));
+        let has_initializer = match self.binding_pattern_following_token(opening) {
+            Some(token) if matches!(token.kind, TokenKind::Punctuator(Punctuator::Equal)) => true,
+            Some(token)
+                if self.typescript
+                    && matches!(
+                        token.kind,
+                        TokenKind::Punctuator(Punctuator::Colon | Punctuator::Question)
+                    ) =>
+            {
+                let mut lexer = self.lexer.clone();
+                lexer.seek(token.span.start);
+                self.probe_ts_type_followed_by_equal(&mut lexer)
+            }
+            _ => false,
+        };
         if !has_initializer {
             self.parse_binding_pattern(
                 pattern,
@@ -1072,6 +1093,10 @@ impl<'source> Parser<'source> {
                 false,
                 BindingSite::Parameter,
             )?;
+            if self.typescript {
+                let _ = self.consume_punctuator(Punctuator::Question)?;
+                let _ = self.maybe_parse_ts_type_annotation()?;
+            }
             return Ok(false);
         }
 
@@ -1089,6 +1114,10 @@ impl<'source> Parser<'source> {
             BindingSite::Parameter,
         )?;
         self.require_stack_depth(value_depth - 1, "parameter BindingPattern assignment")?;
+        if self.typescript {
+            let _ = self.consume_punctuator(Punctuator::Question)?;
+            let _ = self.maybe_parse_ts_type_annotation()?;
+        }
         self.expect_punctuator(Punctuator::Equal)?;
 
         let done_jump = self.emit_instruction(Instruction::Goto(u32::MAX))?;

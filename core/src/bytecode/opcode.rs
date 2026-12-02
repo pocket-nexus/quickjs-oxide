@@ -514,6 +514,24 @@ opcodes! {
     InitField: ABKey,
     /// Publishes the completed shape at the NewObjectLit instruction `imm`.
     FinishObjectLit: AInt,
+
+    // ---- Perceus ownership and in-place reuse ----
+    /// Affine ownership transfer `a = b; b = undefined` (no-op clear if `a == b`).
+    MoveUnique: AB,
+    /// Drops a Perceus-tracked register `a`, immediately freeing an unescaped
+    /// `rc == 1` record and setting `a = undefined`.
+    DropReg: A,
+    /// Transitions `a` from Perceus-tracked (`rc < 255`) to heap-escaped (`rc = 255`).
+    EscapeReg: A,
+    /// Perceus `DropReuse` literal: consumes candidate `b` (`b = undefined`) and
+    /// writes `count = imm >> 24` field values at `a .. a + count` using the
+    /// key atoms at constant pool `imm & 0x00ff_ffff`, reusing `b`'s object and
+    /// slot range in-place when `rc == 1` and unescaped.
+    ReuseObjectLit: ABInt,
+    /// Ownership-preserving call `a = b(b + 1, ..., b + c)`: passes `rc == 1`
+    /// arguments directly to `flags::PERCEUS_UNIQUE` bytecode functions and
+    /// saturates them to `rc = 255` for any other callee.
+    CallPerceus: Call,
 }
 
 /// The flags of `CheckGlobalVar`, `DeclareGlobal` and `DefineGlobal`, in

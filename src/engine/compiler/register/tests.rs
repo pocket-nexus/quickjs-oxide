@@ -313,16 +313,16 @@ fn alternating_catch_and_iterator_regions_split_into_runs() {
     assert_eq!(
         handlers,
         [
-            "handler @17..@21 -> @24, t7",
-            "handler @26..@29 -> @32, t7",
-            "handler @12..@14 -> @63, t7",
-            "handler @16..@40 -> @63, t7",
-            "handler @10..@40 -> @43, t3",
-            "handler @45..@48 -> @51, t3",
-            "handler @63..@65 -> @43, t3",
-            "handler @6..@8 -> @61, t3",
-            "handler @9..@59 -> @61, t3",
-            "handler @63..@65 -> @61, t3",
+            "handler @15..@19 -> @22, t7",
+            "handler @24..@27 -> @30, t7",
+            "handler @10..@12 -> @61, t7",
+            "handler @14..@38 -> @61, t7",
+            "handler @8..@38 -> @41, t3",
+            "handler @43..@46 -> @49, t3",
+            "handler @61..@63 -> @41, t3",
+            "handler @4..@6 -> @59, t3",
+            "handler @7..@57 -> @59, t3",
+            "handler @61..@63 -> @59, t3",
         ]
     );
 }
@@ -515,4 +515,82 @@ fn scratch_dump_stack_code() {
         }
     }
     dump(&script, 0);
+}
+
+#[test]
+fn perceus_coalesces_disjoint_locals_and_clears_suspended_dead_slots() {
+    let source = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("core/tests/corpus/wide.js"),
+    )
+    .unwrap();
+    let (runtime, lowered) = lower(&source).unwrap();
+    let units = runtime.code().tree(lowered);
+    let wide_unit = units
+        .iter()
+        .map(|&id| runtime.code().get(id))
+        .find(|u| u.debug.name.as_ref() == "wide")
+        .expect("wide function unit");
+    // 250 authored sequential locals (`v0..v149`, `l0..l99`) coalesce to < 25 physical locals.
+    assert!(
+        wide_unit.local_count < 25,
+        "expected coalesced local_count < 25, got {}",
+        wide_unit.local_count
+    );
+
+    // Dead written local `deadObj` is cleared to `Undefined` right before `yield`.
+    let gen_disasm = function(
+        "function* g() { let deadObj = { a: 1, b: 2 }; let x = deadObj.a; return yield x; }",
+        "g",
+    );
+    let joined = gen_disasm.join("\n");
+    let yield_pos = joined.find("Yield ").expect("Yield in generator");
+    let before_yield = &joined[..yield_pos];
+    assert!(
+        before_yield.contains("LoadUndefined"),
+        "expected dead local cleared before Yield:\n{joined}"
+    );
+}
+
+#[test]
+fn perceus_reuse_eliminates_loop_allocations_and_preserves_alias_safety() {
+    use oxide_core::{HeapLimits, Runtime};
+    let source = "
+        var alias = null;
+        function step(s, limit, snap) {
+            if (s.count === snap) { alias = s; }
+            if (s.count < limit) {
+                return { count: s.count + 1, sum: s.sum + s.count };
+            }
+            return s;
+        }
+        function bench(n, snap) {
+            let s = { count: 0, sum: 0 };
+            for (let i = 0; i < n; i = i + 1) {
+                s = step(s, n, snap);
+            }
+            return s.sum;
+        }
+        let r1 = bench(2000, -1);
+        let r2 = bench(20, 5);
+        if (r1 !== 1999000) throw new Error('bad r1: ' + r1);
+        if (r2 !== 190) throw new Error('bad r2: ' + r2);
+        if (alias.count !== 5 || alias.sum !== 10) throw new Error('alias corrupted');
+    ";
+    let script = crate::engine::compiler::compile_unlinked_script(source).unwrap();
+    let mut runtime = Runtime::new(HeapLimits::default()).unwrap();
+    let lowered = super::lower_script(&mut runtime, &script).unwrap();
+    let before = runtime.memory_report();
+    runtime.run_script(lowered.function).unwrap();
+    let after = runtime.memory_report();
+    // Without running GC (outside `gc-stress`), 2,000 iterations of `step` reuse the single
+    // `s` object in-place instead of leaving 2,000 uncollected objects in `Arena<ObjectHeader>`.
+    if !cfg!(feature = "gc-stress") {
+        assert_eq!(after.gc.collections, before.gc.collections);
+        assert!(
+            after.objects.live < before.objects.live + 20,
+            "expected in-place object reuse (< +20 live objects across 2,020 steps), got {} -> {}",
+            before.objects.live,
+            after.objects.live
+        );
+    }
 }
