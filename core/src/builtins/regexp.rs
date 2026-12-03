@@ -111,7 +111,7 @@ fn atom(cx: &mut Cx<'_>, value: Value) -> Result<StringId, Throw> {
 }
 
 fn units(cx: &Cx<'_>, string: StringId) -> Vec<u16> {
-    cx.heap.string(string).repr().units().collect()
+    cx.heap.string(string).repr().to_units_vec()
 }
 
 fn flags_of(cx: &Cx<'_>, object: ObjectId) -> RegExpFlags {

@@ -141,7 +141,7 @@ fn root(cx: &mut Cx<'_>, value: Value) {
 }
 
 fn units(cx: &Cx<'_>, string: StringId) -> Vec<u16> {
-    cx.heap.string(string).repr().units().collect()
+    cx.heap.string(string).repr().to_units_vec()
 }
 
 fn length(cx: &Cx<'_>, string: StringId) -> usize {
@@ -1087,7 +1087,7 @@ fn html(
         out.push(u16::from(b'"'));
     }
     out.push(u16::from(b'>'));
-    out.extend(cx.heap.string(string).repr().units());
+    cx.heap.string(string).repr().extend_units(&mut out);
     out.extend(format!("</{tag}>").encode_utf16());
     string_units(cx, &out)
 }

@@ -53,6 +53,53 @@ impl PartialEq for StringRepr {
 
 impl Eq for StringRepr {}
 
+/// Slice-backed UTF-16 code-unit iterator over a [`StringRepr`].
+/// Matches the 4-variant representation once up front so the inner loop
+/// iterates directly over `&[u8]` or `&[u16]`.
+pub enum StringUnits<'a> {
+    OneByte(core::slice::Iter<'a, u8>),
+    TwoByte(core::slice::Iter<'a, u16>),
+}
+
+impl Iterator for StringUnits<'_> {
+    type Item = u16;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<u16> {
+        match self {
+            StringUnits::OneByte(iter) => iter.next().map(|&b| u16::from(b)),
+            StringUnits::TwoByte(iter) => iter.next().copied(),
+        }
+    }
+
+    #[inline(always)]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+
+    #[inline]
+    fn fold<B, F>(self, init: B, mut f: F) -> B
+    where
+        F: FnMut(B, u16) -> B,
+    {
+        match self {
+            StringUnits::OneByte(iter) => iter.fold(init, |acc, &b| f(acc, u16::from(b))),
+            StringUnits::TwoByte(iter) => iter.fold(init, |acc, &u| f(acc, u)),
+        }
+    }
+}
+
+impl ExactSizeIterator for StringUnits<'_> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        match self {
+            StringUnits::OneByte(iter) => iter.len(),
+            StringUnits::TwoByte(iter) => iter.len(),
+        }
+    }
+}
+
 impl StringRepr {
     #[inline]
     pub const fn empty() -> StringRepr {
@@ -195,7 +242,7 @@ impl StringRepr {
         self.len() == 0
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn unit(&self, index: usize) -> u16 {
         match self {
             StringRepr::InlineOneByte { len, bytes } => {
@@ -207,8 +254,31 @@ impl StringRepr {
         }
     }
 
-    pub fn units(&self) -> impl Iterator<Item = u16> + '_ {
-        (0..self.len()).map(|index| self.unit(index))
+    #[inline(always)]
+    pub fn units(&self) -> StringUnits<'_> {
+        match self.as_slice() {
+            StringSlice::OneByte(bytes) => StringUnits::OneByte(bytes.iter()),
+            StringSlice::TwoByte(units) => StringUnits::TwoByte(units.iter()),
+        }
+    }
+
+    /// Appends this string's UTF-16 code units into `out`, using a direct slice
+    /// copy for two-byte strings and a tight loop for one-byte strings.
+    #[inline]
+    pub fn extend_units(&self, out: &mut Vec<u16>) {
+        match self.as_slice() {
+            StringSlice::OneByte(bytes) => out.extend(bytes.iter().map(|&b| u16::from(b))),
+            StringSlice::TwoByte(units) => out.extend_from_slice(units),
+        }
+    }
+
+    /// Copies this string's UTF-16 code units into a freshly allocated `Vec<u16>`.
+    #[inline]
+    pub fn to_units_vec(&self) -> Vec<u16> {
+        match self.as_slice() {
+            StringSlice::OneByte(bytes) => bytes.iter().map(|&b| u16::from(b)).collect(),
+            StringSlice::TwoByte(units) => units.to_vec(),
+        }
     }
 
     /// Logical byte width of the canonical units (whether inline or heap-boxed).
