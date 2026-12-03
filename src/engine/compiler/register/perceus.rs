@@ -222,7 +222,6 @@ pub(super) fn plan_function(
 
     // Bail out on eval, generator/async, derived constructor, mega-units, or `arguments`/`rest`.
     if liveness.is_empty()
-        || code.len() > 8_192
         || metadata.eval_kind != EvalKind::None
         || metadata.function_kind != FunctionKind::Normal
         || metadata.constructor_kind == ConstructorKind::Derived
