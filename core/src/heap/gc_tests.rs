@@ -171,3 +171,73 @@ fn edge_check_reports_a_frame_running_another_functions_bytecode() {
     heap.vm.frames[0] = frame(functions[0], other, 1);
     heap.verify_edges();
 }
+
+#[test]
+fn sweep_compacts_sparse_pinned_spike_without_moving_object_id() {
+    let mut heap = Heap::default();
+    heap.gc_mut().min_heap = 64 << 10;
+    heap.set_gc_manual(true);
+    #[cfg(feature = "gc-stress")]
+    {
+        heap.gc.stress = false;
+    }
+    let key = heap.property_key("v").unwrap();
+    let flags = crate::shape::PropertyFlags::DEFAULT;
+    for _ in 0..4_000 {
+        let obj = heap.alloc_object(ObjectKind::Ordinary, None, 16).unwrap();
+        heap.add_property(obj, key, flags, Value::int32(1)).unwrap();
+    }
+    let survivor = heap.alloc_object(ObjectKind::Ordinary, None, 4).unwrap();
+    heap.add_property(survivor, key, flags, Value::int32(42))
+        .unwrap();
+    let handle = heap.handles().create(Value::object(survivor));
+    let peak_bytes = heap.values.bytes();
+
+    heap.collect();
+    heap.verify();
+
+    assert_eq!(heap.values.free_slots(), 0);
+    assert_eq!(heap.objects.get(survivor.0).slots().start, 0);
+    assert_eq!(heap.get_property(survivor, key), Some(Value::int32(42)));
+    assert!(heap.values.bytes() < peak_bytes / 4);
+    heap.handles().release(handle);
+}
+
+#[test]
+fn sweep_compacts_stranded_cross_class_buckets() {
+    let mut heap = Heap::default();
+    heap.set_gc_manual(true);
+    let key = heap.property_key("k").unwrap();
+    let flags = crate::shape::PropertyFlags::DEFAULT;
+
+    // Phase 1: allocate and drop 4-slot objects so `free[class_4]` holds >= 16,384 slots.
+    for _ in 0..5_000 {
+        let _ = heap.alloc_object(ObjectKind::Ordinary, None, 4).unwrap();
+    }
+    let anchor = heap.alloc_object(ObjectKind::Ordinary, None, 4).unwrap();
+    heap.add_property(anchor, key, flags, Value::int32(7))
+        .unwrap();
+    let anchor_handle = heap.handles().create(Value::object(anchor));
+    heap.collect();
+    heap.verify();
+
+    // Phase 2: allocate 16-slot objects (leaving `free[class_4]` >= 50% stranded across the cycle).
+    let mut live_handles = Vec::new();
+    for i in 0..600 {
+        let obj = heap.alloc_object(ObjectKind::Ordinary, None, 16).unwrap();
+        heap.add_property(obj, key, flags, Value::int32(100 + i))
+            .unwrap();
+        live_handles.push((obj, i, heap.handles().create(Value::object(obj))));
+    }
+
+    heap.collect();
+    heap.verify();
+
+    assert_eq!(heap.values.free_slots(), 0);
+    assert_eq!(heap.get_property(anchor, key), Some(Value::int32(7)));
+    for (obj, i, handle) in live_handles {
+        assert_eq!(heap.get_property(obj, key), Some(Value::int32(100 + i)));
+        heap.handles().release(handle);
+    }
+    heap.handles().release(anchor_handle);
+}
