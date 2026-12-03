@@ -3472,7 +3472,14 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         }
         let packed = (pool_start & 0x00ff_ffff) | ((count as u32) << 24);
         self.pc = sp.last_pc;
-        self.emit(|b| b.ab_int(Opcode::ReuseSpreadLit, vals_base_reg, cand_reg, packed as i32));
+        self.emit(|b| {
+            b.ab_int(
+                Opcode::ReuseSpreadLit,
+                vals_base_reg,
+                cand_reg,
+                packed as i32,
+            )
+        });
         if count >= 2 {
             self.emit(|b| b.ab(Opcode::MoveUnique, out_reg, vals_base_reg));
         }

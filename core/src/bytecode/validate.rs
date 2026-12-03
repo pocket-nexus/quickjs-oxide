@@ -748,10 +748,7 @@ fn step_ownership(
                 } else if k < 8 && (borrow_mask & (1 << k)) != 0 {
                     if !matches!(
                         state[r],
-                        STATE_PRIMITIVE
-                            | STATE_SAFE
-                            | STATE_BORROWED_PARAM
-                            | STATE_BORROWED_LOCAL
+                        STATE_PRIMITIVE | STATE_SAFE | STATE_BORROWED_PARAM | STATE_BORROWED_LOCAL
                     ) {
                         return fail(at, E::UnescapedUnique(r as u32));
                     }

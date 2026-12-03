@@ -970,8 +970,10 @@ fn perceus_p0_p1_borrows_dynamic_calls_fields_spread_and_destructuring() {
 
 #[test]
 fn perceus_cross_module_import_call_perceus_and_borrowed_params() {
-    use crate::engine::api::core::{ModuleImportAttributes, ModuleLoader, ModuleScope, ModuleSource};
     use crate::engine::api::core::Runtime as ApiRuntime;
+    use crate::engine::api::core::{
+        ModuleImportAttributes, ModuleLoader, ModuleScope, ModuleSource,
+    };
 
     #[derive(Debug)]
     struct MemLoader;

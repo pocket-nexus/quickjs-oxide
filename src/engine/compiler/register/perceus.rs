@@ -247,10 +247,11 @@ fn scan_spread_reuse_literal(
     }
     let matches_cand = match (candidate, &code[pc + 1]) {
         (ReuseCandidate::Param0, Instruction::GetArg(0)) => true,
-        (
-            ReuseCandidate::Local(l),
-            Instruction::GetLocal(x) | Instruction::GetLocalCheck(x),
-        ) if *x == l => true,
+        (ReuseCandidate::Local(l), Instruction::GetLocal(x) | Instruction::GetLocalCheck(x))
+            if *x == l =>
+        {
+            true
+        }
         _ => false,
     };
     if !matches_cand || !matches!(code[pc + 2], Instruction::CopyDataProperties) {
@@ -599,7 +600,12 @@ enum NonEscapeUse {
 
 /// Checks whether `target_pc` has exactly one jump/fallthrough predecessor
 /// (the `Goto` at `goto_pc`).
-fn is_sole_jump_target(code: &[Instruction], analysis: &Analysis, goto_pc: usize, target_pc: usize) -> bool {
+fn is_sole_jump_target(
+    code: &[Instruction],
+    analysis: &Analysis,
+    goto_pc: usize,
+    target_pc: usize,
+) -> bool {
     if target_pc > 0
         && analysis.depth[target_pc - 1].is_some()
         && !matches!(
@@ -683,10 +689,7 @@ fn classify_non_escaping_use(
     // `Dup` on an `Entry::Reg` duplicates only the symbolic stack entry (zero
     // emitted `Mov`!) when both copies are consumed straight-line by read-only
     // ops without intervening `materialize_all()` or writes to `source`.
-    if allow_dup_get_field
-        && fusible(get_pc + 1)
-        && matches!(code[get_pc + 1], Instruction::Dup)
-    {
+    if allow_dup_get_field && fusible(get_pc + 1) && matches!(code[get_pc + 1], Instruction::Dup) {
         let dup_base = analysis.depth[get_pc]?;
         // Walk from `get_pc + 2` verifying every consumer of slots `dup_base` and
         // `dup_base + 1` is read-only (`GetField`, `Drop`, `IsUndefinedOrNull`,
@@ -860,12 +863,7 @@ fn can_merge_borrow_call(
     true
 }
 
-fn merge_borrow_call(
-    plan: &mut PerceusPlan,
-    call_pc: usize,
-    arg_idx: u8,
-    source: PerceusSource,
-) {
+fn merge_borrow_call(plan: &mut PerceusPlan, call_pc: usize, arg_idx: u8, source: PerceusSource) {
     let site = plan.perceus_calls.entry(call_pc).or_default();
     site.borrowed_args.push((arg_idx, source));
 }
@@ -1514,18 +1512,15 @@ fn try_plan_perceus_unique_param0(
                 continue;
             }
             let in_reuse_lit = lit_ranges.iter().any(|r| r.contains(&pc));
-            if let Some(use_kind) = classify_non_escaping_use(
-                code,
-                analysis,
-                pc,
-                PerceusSource::Param(0),
-                false,
-                true,
-            ) {
+            if let Some(use_kind) =
+                classify_non_escaping_use(code, analysis, pc, PerceusSource::Param(0), false, true)
+            {
                 match use_kind {
                     NonEscapeUse::Read { use_pc, .. } => {
-                        if matches!(code[use_pc], Instruction::GetField(_) | Instruction::GetArrayEl)
-                        {
+                        if matches!(
+                            code[use_pc],
+                            Instruction::GetField(_) | Instruction::GetArrayEl
+                        ) {
                             saw_object_read = true;
                         }
                         continue;
@@ -1580,9 +1575,7 @@ fn try_plan_perceus_unique_param0(
             let from_reuse = reuse_lits
                 .iter()
                 .any(|(_, rp)| rp.field_pcs.last().is_some_and(|&f| f + 1 == pc));
-            let from_spread = reuse_spreads
-                .iter()
-                .any(|(_, sp)| sp.last_pc + 1 == pc);
+            let from_spread = reuse_spreads.iter().any(|(_, sp)| sp.last_pc + 1 == pc);
             if !from_get_arg0 && !from_reuse && !from_spread {
                 drop_returns.insert(pc);
             }
@@ -1596,7 +1589,8 @@ fn try_plan_perceus_unique_param0(
         plan.clear_temp_at_drop.insert(d_pc);
     }
     for g_pc in borrow_gotos {
-        plan.borrow_temp_at_goto.insert(g_pc, PerceusSource::Param(0));
+        plan.borrow_temp_at_goto
+            .insert(g_pc, PerceusSource::Param(0));
     }
     for (call_pc, arg_idx) in borrow_calls {
         merge_borrow_call(plan, call_pc, arg_idx, PerceusSource::Param(0));
@@ -1709,7 +1703,10 @@ fn try_plan_borrowed_params(
                         }
                         pending_drops.push(drop_pc);
                     }
-                    NonEscapeUse::BorrowCall { call_pc, arg_idx: call_arg } => {
+                    NonEscapeUse::BorrowCall {
+                        call_pc,
+                        arg_idx: call_arg,
+                    } => {
                         if in_spread || !no_spilled_temps {
                             ok = false;
                             break;

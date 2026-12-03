@@ -3575,8 +3575,7 @@ fn reuse_object_literal(
             let header = *cx.heap.objects.get(idx);
             let needed_cap = (count as u32).next_power_of_two();
             let cap_ok = header.shape == target_shape
-                || (header.slots().len >= count as u32
-                    && header.slots().len <= needed_cap.max(4));
+                || (header.slots().len >= count as u32 && header.slots().len <= needed_cap.max(4));
             if header.kind == ObjectKind::Ordinary
                 && header.flags == crate::heap::object::flags::EXTENSIBLE
                 && header.elements().len == 0
