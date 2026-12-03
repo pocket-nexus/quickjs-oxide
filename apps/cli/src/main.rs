@@ -8,7 +8,7 @@ use quickjs_oxide::engine::api::core::{
     QjsHelpers, Runtime, RuntimeError, RuntimeOptions, SnapshotOptions, Value,
     declare_thread_stack, number_to_string, quickjs_detect_module_bytes,
 };
-use quickjs_oxide::engine::api::image::compile_script_image_with_ts;
+use quickjs_oxide::engine::api::image::{compile_script_image_with_ts, is_script_image};
 use quickjs_oxide_host::SystemHost;
 use std::io::Write as _;
 use std::process::ExitCode;
@@ -345,7 +345,7 @@ fn parse_and_run(args: &[String]) -> Result<ExitCode, String> {
                 return Ok(ExitCode::from(1));
             }
         };
-        let is_image = source.starts_with(b"OXBC") || file.ends_with(".oxc");
+        let is_image = is_script_image(&source);
         let source_goal = if is_image {
             SourceGoal::Script
         } else {
@@ -483,15 +483,11 @@ fn is_module_file(filename: &str, source: &[u8]) -> bool {
 fn evaluate(request: &EvaluationRequest) -> ExitCode {
     let options = &request.options;
     if let Some(out_path) = &options.compile_out {
-        let typescript = options.typescript
-            || request.filename.ends_with(".ts")
-            || request.filename.ends_with(".mts")
-            || request.filename.ends_with(".cts");
         let bytes = match compile_script_image_with_ts(
             &request.source,
             &request.filename,
             options.debug_info,
-            typescript,
+            options.typescript,
         ) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -576,7 +572,7 @@ fn evaluate(request: &EvaluationRequest) -> ExitCode {
             }
         };
     }
-    let is_image = request.source.starts_with(b"OXBC");
+    let is_image = is_script_image(&request.source);
     let has_input = !request.filename.is_empty();
     let evaluation = if !has_input {
         Ok(Value::Undefined)

@@ -2,6 +2,12 @@
 
 pub use crate::engine::code::debug::DebugInfoMode;
 
+/// Whether `bytes` begins with the Oxide code image magic header.
+#[inline]
+pub fn is_script_image(bytes: &[u8]) -> bool {
+    oxide_core::bytecode::image::has_magic(bytes)
+}
+
 /// Compile a classic script to an Oxide code image. The input is the exact
 /// script bytes, without a package's trailing NUL terminator. Compilation
 /// does not execute the script or install any application host bindings.
@@ -28,6 +34,7 @@ pub fn compile_script_image_with_ts(
 ) -> Result<Vec<u8>, String> {
     let mut runtime = oxide_core::Runtime::new(oxide_core::RuntimeOptions::default())
         .map_err(|e| e.to_string())?;
+    let typescript = typescript || crate::engine::compiler::is_typescript_filename(filename);
     let script = publish_script(&mut runtime, source, filename, debug, typescript)?;
     oxide_core::bytecode::image::encode_script(&runtime, script).map_err(|e| e.to_string())
 }

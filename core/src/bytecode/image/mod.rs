@@ -24,6 +24,12 @@ const VERSION: u16 = 3;
 const HEADER_SIZE: u16 = 24;
 const NONE: u32 = u32::MAX;
 
+/// Whether `bytes` begins with the Oxide code image header magic (`OXBC`).
+#[inline]
+pub fn has_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(MAGIC)
+}
+
 /// Architecture-independent fingerprint of the interpreter and image schema.
 pub const ENGINE_FINGERPRINT: &str = env!("OXIDE_IMAGE_FINGERPRINT");
 
