@@ -175,7 +175,7 @@ pub(crate) fn alloc_buffer(
 
 /// An `%ArrayBuffer%` of `len` zero bytes, rooted.
 pub(crate) fn new_array_buffer(cx: &mut Cx<'_>, len: usize) -> Result<ObjectId, Throw> {
-    let prototype = cx.realm.intrinsic(Intrinsic::ArrayBufferPrototype);
+    let prototype = cx.ensure_intrinsic_throw(Intrinsic::ArrayBufferPrototype)?;
     alloc_buffer(cx, prototype, len, None, false)
 }
 
@@ -393,7 +393,7 @@ fn transfer_buffer(cx: &mut Cx<'_>, site: CallSite, preserve: bool) -> Result<Va
     if len > MAX_BUFFER_LENGTH as u64 {
         return Err(error::range_error(cx, "invalid array buffer length"));
     }
-    let prototype = cx.realm.intrinsic(Intrinsic::ArrayBufferPrototype);
+    let prototype = cx.ensure_intrinsic_throw(Intrinsic::ArrayBufferPrototype)?;
     let result = alloc_buffer(cx, prototype, 0, max, false)?;
     let source = typed::buffer_mut(cx.heap, object);
     let mut bytes = match core::mem::replace(&mut source.store, Store::Owned(Vec::new())) {

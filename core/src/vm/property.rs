@@ -258,8 +258,20 @@ pub(crate) fn get(cx: &mut Cx<'_>, receiver: Value, key: PropertyKey) -> Result<
         }
         Kind::Number | Kind::Int32 => cx.realm.intrinsic(Intrinsic::NumberPrototype),
         Kind::Bool => cx.realm.intrinsic(Intrinsic::BooleanPrototype),
-        Kind::Symbol => cx.realm.intrinsic(Intrinsic::SymbolPrototype),
-        Kind::BigInt => cx.realm.intrinsic(Intrinsic::BigIntPrototype),
+        Kind::Symbol => {
+            let mark = cx.heap.roots().mark();
+            cx.heap.roots().push(receiver);
+            let proto = cx.ensure_intrinsic_throw(Intrinsic::SymbolPrototype);
+            cx.heap.roots().truncate(mark);
+            proto?
+        }
+        Kind::BigInt => {
+            let mark = cx.heap.roots().mark();
+            cx.heap.roots().push(receiver);
+            let proto = cx.ensure_intrinsic_throw(Intrinsic::BigIntPrototype);
+            cx.heap.roots().truncate(mark);
+            proto?
+        }
         Kind::Undefined | Kind::Null => {
             let message = format!(
                 "cannot read property '{}' of {}",
@@ -397,12 +409,11 @@ pub(crate) fn get_cached(
         }
     };
     if pending {
-        // A pending closure's first read of one of its properties reads the
-        // materialized slot; the entry fills on a later read of a function
-        // already materialized.
+        // A pending closure's or lazy global's first read materializes the
+        // property; the entry fills on a later read once materialized.
         cx.heap.ics.count_miss(site, false);
-        super::object::materialize(cx, holder)?;
-        let (slot, _) = cx.heap.lookup_own(holder, key).expect("a closure property");
+        super::object::materialize_for(cx, holder, key)?;
+        let (slot, _) = cx.heap.lookup_own(holder, key).expect("a pending property");
         return Ok(cx.heap.get_slot(holder, slot));
     }
     let slot = match walked {
@@ -636,8 +647,22 @@ pub(crate) fn set(
                 }
                 Kind::Number | Kind::Int32 => cx.realm.intrinsic(Intrinsic::NumberPrototype),
                 Kind::Bool => cx.realm.intrinsic(Intrinsic::BooleanPrototype),
-                Kind::Symbol => cx.realm.intrinsic(Intrinsic::SymbolPrototype),
-                Kind::BigInt => cx.realm.intrinsic(Intrinsic::BigIntPrototype),
+                Kind::Symbol => {
+                    let mark = cx.heap.roots().mark();
+                    cx.heap.roots().push(receiver);
+                    cx.heap.roots().push(value);
+                    let proto = cx.ensure_intrinsic_throw(Intrinsic::SymbolPrototype);
+                    cx.heap.roots().truncate(mark);
+                    proto?
+                }
+                Kind::BigInt => {
+                    let mark = cx.heap.roots().mark();
+                    cx.heap.roots().push(receiver);
+                    cx.heap.roots().push(value);
+                    let proto = cx.ensure_intrinsic_throw(Intrinsic::BigIntPrototype);
+                    cx.heap.roots().truncate(mark);
+                    proto?
+                }
                 _ => cx.realm.intrinsic(Intrinsic::ObjectPrototype),
             };
             match lookup(cx.heap, &cx.realm.names, prototype, key) {
@@ -791,6 +816,25 @@ fn set_pending(
     value: Value,
     strict: bool,
 ) -> Result<(), Throw> {
+    if object == cx.realm.global() {
+        // Overwriting an unmaterialized lazy global replaces it directly
+        // without allocating the shadowed builtin.
+        if let Some((slot, property)) = cx.heap.lookup_own(object, key) {
+            if !property.has(PropertyFlags::WRITABLE) {
+                return read_only(cx, key, strict);
+            }
+            cx.heap.set_slot(object, slot, value);
+            let cleared = PropertyFlags::data(
+                property.has(PropertyFlags::WRITABLE),
+                property.has(PropertyFlags::ENUMERABLE),
+                property.has(PropertyFlags::CONFIGURABLE),
+            );
+            cx.heap
+                .set_property_flags(object, key, cleared)
+                .map_err(|_| error::oom(cx.realm))?;
+            return Ok(());
+        }
+    }
     if key == Names::key(cx.realm.names.prototype)
         && cx
             .heap

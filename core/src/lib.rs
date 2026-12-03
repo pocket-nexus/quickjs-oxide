@@ -20,6 +20,7 @@ pub mod heap;
 pub mod host;
 pub mod runtime;
 pub mod shape;
+pub mod snapshot;
 pub mod value;
 pub mod vm;
 
@@ -34,6 +35,7 @@ pub use heap::report::MemoryReport;
 pub use heap::{AtomMode, BytecodeTemplate, Heap, HeapError};
 pub use runtime::{Intrinsic, Realm, Runtime, RuntimeOptions, ThrownSummary};
 pub use shape::PropertyFlags;
+pub use snapshot::{SnapshotError, SnapshotOptions};
 pub use value::{
     BigIntId, BytecodeId, Kind, ObjectId, ScopeId, ShapeId, StringId, SymbolId, ValidityCellId,
     Value,

@@ -5,7 +5,6 @@
 //! method first. `localeCompare` is QuickJS's code-unit comparison; the locale
 //! case mappings are the plain ones.
 
-use alloc::boxed::Box;
 use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -159,9 +158,11 @@ pub(crate) fn substring_value(
     if start == 0 && end == length(cx, string) {
         return Ok(Value::string(string));
     }
-    let repr = match &cx.heap.string(string).repr() {
-        StringRepr::OneByte(bytes) => StringRepr::OneByte(bytes[start..end].into()),
-        StringRepr::TwoByte(units) => StringRepr::from_units(&units[start..end]),
+    let repr = match cx.heap.string(string).repr().as_slice() {
+        crate::heap::string::StringSlice::OneByte(bytes) => {
+            StringRepr::from_one_byte(&bytes[start..end])
+        }
+        crate::heap::string::StringSlice::TwoByte(units) => StringRepr::from_units(&units[start..end]),
     };
     string_repr(cx, repr)
 }
@@ -524,10 +525,13 @@ pub(super) fn repeat(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     if text.len() as f64 * count > MAX_STRING as f64 {
         return Err(error::range_error(cx, "invalid string length"));
     }
-    let repr = &cx.heap.string(string).repr();
-    let repr = match repr {
-        StringRepr::OneByte(bytes) => StringRepr::OneByte(bytes.repeat(count as usize).into()),
-        StringRepr::TwoByte(units) => StringRepr::from_units(&units.repeat(count as usize)),
+    let repr = match cx.heap.string(string).repr().as_slice() {
+        crate::heap::string::StringSlice::OneByte(bytes) => {
+            StringRepr::from_one_byte_vec(bytes.repeat(count as usize))
+        }
+        crate::heap::string::StringSlice::TwoByte(units) => {
+            StringRepr::from_units(&units.repeat(count as usize))
+        }
     };
     string_repr(cx, repr)
 }
@@ -706,7 +710,7 @@ pub(super) fn normalize(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw>
     let text = units(cx, string);
     match oxide_regexp::unicode::normalize::normalize(&text[..], form) {
         Ok(oxide_regexp::unicode::CodeUnitBuf::Latin1(bytes)) => {
-            string_repr(cx, StringRepr::OneByte(bytes.into()))
+            string_repr(cx, StringRepr::from_one_byte_vec(bytes))
         }
         Ok(oxide_regexp::unicode::CodeUnitBuf::Utf16(units)) => string_units(cx, &units),
         Err(_) => Err(error::range_error(cx, "invalid string length")),
@@ -974,8 +978,7 @@ pub(super) fn search(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
 /// Case mapping: an ASCII pass, and the full Unicode mapping for the rest.
 fn map_case(cx: &mut Cx<'_>, site: CallSite, upper: bool) -> Result<Value, Throw> {
     let string = this_string(cx, &site)?;
-    let repr = &cx.heap.string(string).repr();
-    if let StringRepr::OneByte(bytes) = repr
+    if let Some(bytes) = cx.heap.string(string).repr().as_one_byte()
         && bytes.is_ascii()
     {
         let changes = bytes.iter().any(|byte| {
@@ -988,17 +991,33 @@ fn map_case(cx: &mut Cx<'_>, site: CallSite, upper: bool) -> Result<Value, Throw
         if !changes {
             return Ok(Value::string(string));
         }
-        let mapped: Box<[u8]> = bytes
-            .iter()
-            .map(|byte| {
-                if upper {
+        let repr = if bytes.len() <= crate::heap::string::INLINE_ONE_BYTE_MAX {
+            let mut buf = [0u8; crate::heap::string::INLINE_ONE_BYTE_MAX];
+            for (dst, &byte) in buf.iter_mut().zip(bytes.iter()) {
+                *dst = if upper {
                     byte.to_ascii_uppercase()
                 } else {
                     byte.to_ascii_lowercase()
-                }
-            })
-            .collect();
-        return string_repr(cx, StringRepr::OneByte(mapped));
+                };
+            }
+            StringRepr::InlineOneByte {
+                len: bytes.len() as u8,
+                bytes: buf,
+            }
+        } else {
+            let mapped: alloc::boxed::Box<[u8]> = bytes
+                .iter()
+                .map(|byte| {
+                    if upper {
+                        byte.to_ascii_uppercase()
+                    } else {
+                        byte.to_ascii_lowercase()
+                    }
+                })
+                .collect();
+            StringRepr::OneByte(mapped)
+        };
+        return string_repr(cx, repr);
     }
     let text = units(cx, string);
     let mapped = if upper {

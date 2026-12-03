@@ -37,11 +37,11 @@ fn the_report_matches_the_heap_and_a_known_graph() {
 #[test]
 fn the_reserved_total_counts_regexp_programs() {
     let mut runtime = Runtime::new(RuntimeOptions::default()).unwrap();
-    let key = runtime.heap_mut().property_key("RegExp").unwrap();
-    let constructor = runtime
-        .heap()
-        .get_property(runtime.global_object(), key)
-        .unwrap();
+    let constructor = Value::object(
+        runtime
+            .ensure_intrinsic(oxide_core::Intrinsic::RegExp)
+            .unwrap(),
+    );
     let pattern = runtime.heap_mut().alloc_string("a+(b|c)*").unwrap();
     let regexp = runtime
         .call(constructor, Value::UNDEFINED, &[Value::string(pattern)])

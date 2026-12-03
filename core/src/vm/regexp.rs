@@ -107,6 +107,66 @@ impl RegExpStore {
         &self.entry(index).1
     }
 
+    pub(crate) fn slot_count(&self) -> usize {
+        self.programs.len()
+    }
+
+    pub(crate) fn slot_record(&self, index: usize) -> Option<RegExpRecord> {
+        self.programs.get(index)?.as_ref().map(|(rec, _)| *rec)
+    }
+
+    pub(crate) fn from_snapshot(
+        strings: &crate::heap::arena::Arena<crate::heap::string::StringRecord>,
+        records: Vec<Option<RegExpRecord>>,
+    ) -> Result<Self, String> {
+        let mut programs = Vec::with_capacity(records.len());
+        let mut index = FxHashMap::default();
+        let mut free = Vec::new();
+        let mut live = 0usize;
+        let mut bytes = 0usize;
+        for (slot, record) in records.into_iter().enumerate() {
+            match record {
+                Some(record) => {
+                    let units = |id: StringId| -> Vec<u16> {
+                        strings
+                            .get(id.index())
+                            .flat()
+                            .expect("an atom is flat")
+                            .units()
+                            .collect()
+                    };
+                    let compiled = oxide_regexp::compile(&units(record.source), &units(record.flags))
+                        .map_err(|error| {
+                            oxide_regexp::javascript_compile_error_message(&error).to_owned()
+                        })?;
+                    bytes += program_bytes(&compiled);
+                    live += 1;
+                    index.insert((record.source, record.flags), slot as u32);
+                    programs.push(Some((record, compiled)));
+                }
+                None => {
+                    programs.push(None);
+                }
+            }
+        }
+        for slot in (0..programs.len()).rev() {
+            if programs[slot].is_none() {
+                free.push(slot as u32);
+            }
+        }
+        let words = programs.len().div_ceil(64);
+        Ok(RegExpStore {
+            programs,
+            index,
+            free,
+            #[cfg(feature = "gc-stress")]
+            quarantine: Vec::new(),
+            marks: alloc::vec![0; words],
+            live,
+            bytes,
+        })
+    }
+
     pub(crate) fn is_live(&self, index: u32) -> bool {
         self.programs
             .get(index as usize)
@@ -226,7 +286,14 @@ pub(crate) fn regexp_object(
     source: StringId,
     flags: StringId,
 ) -> Result<Value, Throw> {
-    let prototype = cx.realm.intrinsic(Intrinsic::RegExpPrototype);
+    let prototype = {
+        let mark = cx.heap.roots().mark();
+        cx.heap.roots().push(Value::string(source));
+        cx.heap.roots().push(Value::string(flags));
+        let res = cx.ensure_intrinsic_throw(Intrinsic::RegExpPrototype);
+        cx.heap.roots().truncate(mark);
+        res?
+    };
     regexp_object_with(cx, source, flags, prototype)
 }
 
@@ -273,7 +340,7 @@ pub(crate) fn regexp_object_with(
         Value::int32(0),
     )
     .map_err(|error| error::heap_error(cx, error))?;
-    if prototype == cx.realm.intrinsic(Intrinsic::RegExpPrototype)
+    if cx.realm.intrinsic_opt(Intrinsic::RegExpPrototype) == Some(prototype)
         && cx.realm.regexp_instance_shape.get().is_none()
     {
         let (slot, _) = cx

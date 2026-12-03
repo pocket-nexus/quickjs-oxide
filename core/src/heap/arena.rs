@@ -599,6 +599,46 @@ impl<T: Record> Arena<T> {
         }
     }
 
+    /// Live bitmap words, for heap snapshot serialization.
+    pub(crate) fn live_words(&self) -> &[u64] {
+        &self.live
+    }
+
+    /// Rebuilds an arena from a validated snapshot's slot count, live bitmap,
+    /// and live records (in ascending index order).
+    pub(crate) fn from_snapshot(
+        slot_count: usize,
+        live: Vec<u64>,
+        live_records: Vec<(u32, T)>,
+    ) -> Self {
+        let words = slot_count.div_ceil(64);
+        let mut records = Vec::with_capacity(slot_count);
+        for _ in 0..slot_count {
+            records.push(T::vacant());
+        }
+        let mut extra = 0usize;
+        let live_count = live_records.len();
+        for (index, record) in live_records {
+            extra += record.extra_bytes();
+            records[index as usize] = record;
+        }
+        let free_count = slot_count.saturating_sub(live_count);
+        Arena {
+            records,
+            rc: Vec::new(),
+            rc_active: false,
+            unique_count: 0,
+            live,
+            marks: alloc::vec![0; words],
+            free_count,
+            cursor: 0,
+            #[cfg(feature = "gc-stress")]
+            quarantine: alloc::vec![0; words],
+            live_count,
+            extra,
+        }
+    }
+
     /// Debug check: every live slot has `rc > 0`, every free slot has `rc == 0`,
     /// and `unique_count` equals the exact count of `1..254` slots.
     pub fn rc_invariants_match(&self) -> bool {

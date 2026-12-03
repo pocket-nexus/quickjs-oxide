@@ -216,13 +216,14 @@ pub(super) fn generator_prototype(
 ) -> Result<ObjectId, Throw> {
     let key = Names::key(cx.realm.names.prototype);
     let prototype = super::property::get_value(cx, function, key)?;
-    Ok(prototype.as_object().unwrap_or_else(|| {
-        cx.realm.intrinsic(if asynchronous {
+    match prototype.as_object() {
+        Some(object) => Ok(object),
+        None => cx.ensure_intrinsic_throw(if asynchronous {
             Intrinsic::AsyncGeneratorPrototype
         } else {
             Intrinsic::GeneratorPrototype
-        })
-    }))
+        }),
+    }
 }
 
 // ---- async functions ----
@@ -278,7 +279,13 @@ pub(super) fn await_value(cx: &mut Cx<'_>, value: Value) -> Result<(), Throw> {
         .active
         .last()
         .expect("an active async activation");
-    let constructor = Value::object(cx.realm.intrinsic(Intrinsic::Promise));
+    let constructor = {
+        let mark = cx.heap.roots().mark();
+        cx.heap.roots().push(value);
+        let res = cx.ensure_intrinsic_throw(Intrinsic::Promise);
+        cx.heap.roots().truncate(mark);
+        Value::object(res?)
+    };
     let mark = cx.heap.roots().mark();
     let result = (|| {
         let promise = jobs::promise_resolve(cx, constructor, value)?;

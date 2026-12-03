@@ -284,6 +284,45 @@ impl Runtime {
         }
     }
 
+    /// Restores a runtime from a `.oxs` heap snapshot over `host`.
+    pub fn from_snapshot_with_host(
+        bytes: &[u8],
+        host: impl Host + 'static,
+        options: RuntimeOptions,
+    ) -> Result<Self, RuntimeError> {
+        let mut core = oxide_core::Runtime::from_snapshot(bytes, Some(Box::new(Hosted(host))), options)
+            .map_err(|error| RuntimeError::Internal(error.to_string()))?;
+        core.set_waiter(super::waiter::ProcessWaiter::shared());
+        core.set_compiler(super::compile::compile_for_core);
+        core.set_module_host(oxide_core::vm::module::ModuleHost {
+            normalize: super::module::normalize_shim,
+            load: super::module::load_shim,
+        });
+        let interrupt = core.native_cx().interrupt_flag();
+        Ok(Runtime {
+            shared: Rc::new(Shared {
+                interrupt,
+                inner: RefCell::new(Inner { core }),
+                released: RefCell::new(Vec::new()),
+                poisoned: Cell::new(false),
+                loader: RefCell::new(None),
+                modules: RefCell::new(HashMap::new()),
+                debug_info: Cell::new(DebugInfoMode::Full),
+                turns: Cell::new(0),
+            }),
+        })
+    }
+
+    /// Serializes this quiescent runtime to a `.oxs` heap snapshot.
+    pub fn snapshot(&self, options: oxide_core::SnapshotOptions) -> Result<Vec<u8>, RuntimeError> {
+        let mut entry = self.enter()?;
+        entry
+            .inner
+            .core
+            .snapshot(options)
+            .map_err(|error| RuntimeError::Internal(error.to_string()))
+    }
+
     /// [`Runtime::with_host`] with the default options (the current API's
     /// name).
     pub fn new_with_host_services(host: impl Host + 'static) -> Self {

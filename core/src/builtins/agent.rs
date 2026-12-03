@@ -258,8 +258,8 @@ impl Runtime {
         max: Option<usize>,
         value: f64,
     ) -> Result<(), Throw> {
-        let cx = self.cx();
-        let prototype = cx.realm.intrinsic(Intrinsic::SharedArrayBufferPrototype);
+        let mut cx = self.cx();
+        let prototype = cx.ensure_intrinsic_throw(Intrinsic::SharedArrayBufferPrototype)?;
         let buffer = Buffer {
             store: Store::Shared(bytes),
             detached: false,

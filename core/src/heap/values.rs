@@ -171,6 +171,23 @@ impl ValueHeap {
         }
     }
 
+    /// Packed slice `[0..top)` of the value heap (all live after compaction).
+    pub(crate) fn snapshot_values(&self) -> &[Value] {
+        &self.values[..self.top as usize]
+    }
+
+    /// Rebuilds a compacted `ValueHeap` from a snapshot's packed values.
+    pub(crate) fn from_snapshot(values: Vec<Value>) -> Self {
+        let top = values.len() as u32;
+        ValueHeap {
+            values,
+            top,
+            free: core::array::from_fn(|_| Vec::new()),
+            listed: 0,
+            free_slots: 0,
+        }
+    }
+
     /// Allocates a range of at least `len` slots, filled with `Value::EMPTY`.
     /// The returned length is rounded up to the class size. A growth step is
     /// charged to `room`.

@@ -159,7 +159,14 @@ fn drain(cx: &mut Cx<'_>, generator: ObjectId) -> Result<(), Throw> {
 /// `AsyncGeneratorAwaitReturn`: awaits the value of the first (a `return`)
 /// request before completing it.
 fn await_return(cx: &mut Cx<'_>, generator: ObjectId, value: Value) -> Result<(), Throw> {
-    let constructor = Value::object(cx.realm.intrinsic(Intrinsic::Promise));
+    let constructor = {
+        let mark = cx.heap.roots().mark();
+        cx.heap.roots().push(Value::object(generator));
+        cx.heap.roots().push(value);
+        let res = cx.ensure_intrinsic_throw(Intrinsic::Promise);
+        cx.heap.roots().truncate(mark);
+        Value::object(res?)
+    };
     match jobs::promise_resolve(cx, constructor, value) {
         Ok(promise) => {
             root(cx, promise);
@@ -203,7 +210,7 @@ pub(crate) fn resume_await(
 /// `AsyncGenerator.prototype.next`, `return` and `throw`: enqueue the
 /// request and resume a suspended generator.
 fn request(cx: &mut Cx<'_>, site: CallSite, kind: i32) -> Result<Value, Throw> {
-    let constructor = Value::object(cx.realm.intrinsic(Intrinsic::Promise));
+    let constructor = Value::object(cx.ensure_intrinsic_throw(Intrinsic::Promise)?);
     let capability = jobs::new_capability(cx, constructor)?;
     let this = site.this(cx);
     let value = site.arg(cx, 0);

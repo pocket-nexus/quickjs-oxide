@@ -100,6 +100,12 @@ pub fn validate<'a>(
     {
         return fail(None, E::Flags);
     }
+    if unit.has(flags::PERCEUS_CTOR)
+        && (unit.has(flags::ASYNC | flags::GENERATOR | flags::DERIVED | flags::PERCEUS_UNIQUE)
+            || !unit.has(flags::CONSTRUCTOR))
+    {
+        return fail(None, E::Flags);
+    }
     let positions = &unit.debug.positions;
     if positions.windows(2).any(|pair| pair[0].pc >= pair[1].pc)
         || positions
@@ -298,31 +304,80 @@ pub fn validate<'a>(
     verify_ownership(unit)
 }
 
-/// Abstract register state in the Perceus ownership & primitive-type lattice:
-/// `Primitive (0) < Safe (1) < MaybeUnique (2)`.
+/// Abstract register state in the Perceus ownership & borrowing diamond lattice:
+///
+/// ```text
+///            Poison (5)
+///           /          \
+///   UniqueParent (3)  Borrowed (4)
+///           \          /
+///          MaybeUnique (2)
+///                |
+///             Safe (1)
+///                |
+///          Primitive (0)
+/// ```
 ///
 /// - `Primitive`: guaranteed non-heap primitive (`Int32`, `Number`, `Bool`,
 ///   `Undefined`, `Null`, `Empty`). Never needs `EscapeReg` or `DropReg`.
 /// - `Safe`: primitive, or a heap reference whose saturating counter is
 ///   `RC_SATURATED (255)`. Safe to copy, store in the heap, or pass anywhere.
-/// - `MaybeUnique`: may hold a uniquely-owned (`rc == 1`) Perceus allocation.
-///   Must be linearly moved (`MoveUnique`), reused (`ReuseObjectLit`), dropped
-///   (`DropReg`), passed via `CallPerceus`, or escaped (`EscapeReg`) before
-///   reaching any aliasing or heap-storing instruction.
+/// - `MaybeUnique`: may hold a uniquely-owned (`rc == 1`) Perceus allocation
+///   whose fields/elements are all `Safe`.
+/// - `UniqueParent`: may hold a uniquely-owned (`rc == 1`) Perceus container
+///   that owns `rc == 1` leaf child values in its slots/elements. Reading a
+///   property/element yields `Borrowed`, and `DropReg`/`EscapeReg` require no
+///   live `Borrowed` register.
+/// - `Borrowed`: temporary reference loaded from a `UniqueParent` (or alias
+///   pending clear after `InitField`). Cannot escape, move, or drop; reading a
+///   field on a `Borrowed` leaf yields `Safe`.
+/// - `Poison`: join of incompatible `UniqueParent` and `Borrowed`; unreadable.
 const STATE_PRIMITIVE: u8 = 0;
 const STATE_SAFE: u8 = 1;
 const STATE_MAYBE_UNIQUE: u8 = 2;
+const STATE_UNIQUE_PARENT: u8 = 3;
+const STATE_BORROWED: u8 = 4;
+const STATE_POISON: u8 = 5;
+
+#[inline]
+fn join_state(a: u8, b: u8) -> u8 {
+    if a == b {
+        return a;
+    }
+    if a <= STATE_SAFE && b <= STATE_SAFE {
+        return a.max(b);
+    }
+    if a <= STATE_SAFE {
+        return b;
+    }
+    if b <= STATE_SAFE {
+        return a;
+    }
+    match (a, b) {
+        (STATE_MAYBE_UNIQUE, STATE_UNIQUE_PARENT) | (STATE_UNIQUE_PARENT, STATE_MAYBE_UNIQUE) => {
+            STATE_UNIQUE_PARENT
+        }
+        (STATE_MAYBE_UNIQUE, STATE_BORROWED) | (STATE_BORROWED, STATE_MAYBE_UNIQUE) => {
+            STATE_BORROWED
+        }
+        _ => STATE_POISON,
+    }
+}
 
 fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
-    let introduces_unique = unit.has(flags::PERCEUS_UNIQUE)
+    let introduces_unique = unit.has(flags::PERCEUS_UNIQUE | flags::PERCEUS_CTOR)
         || unit.code.iter().any(|insn| {
             (insn.op == Opcode::NewObjectLit && insn.b != 0)
-                || matches!(insn.op, Opcode::ReuseObjectLit | Opcode::CallPerceus)
+                || (matches!(insn.op, Opcode::NewArray | Opcode::ConcatN) && insn.c != 0)
+                || matches!(
+                    insn.op,
+                    Opcode::ReuseObjectLit | Opcode::CallPerceus | Opcode::NewPerceus
+                )
         });
     if !introduces_unique {
         // Monotonicity: entry states are `<= STATE_SAFE` and no instruction in
-        // `unit` can elevate a state above `STATE_SAFE`, so `STATE_MAYBE_UNIQUE`
-        // is unreachable at every PC.
+        // `unit` can elevate a state above `STATE_SAFE`, so non-safe states
+        // are unreachable at every PC.
         return Ok(());
     }
 
@@ -333,16 +388,20 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
     let mut current = vec![STATE_PRIMITIVE; regs];
 
     // Entry state at PC 0: `this` and formal parameters are `MaybeUnique` when
-    // the unit opts into `PERCEUS_UNIQUE`, else `Safe`; locals/temps start
-    // `UNDEFINED` (`Primitive`).
+    // `PERCEUS_UNIQUE`; `this` alone is `MaybeUnique` when `PERCEUS_CTOR`; else
+    // `Safe`. Locals/temps start `UNDEFINED` (`Primitive`).
     visited[0] = true;
-    let entry_param_state = if unit.has(flags::PERCEUS_UNIQUE) {
-        STATE_MAYBE_UNIQUE
-    } else {
-        STATE_SAFE
-    };
     let bound = (1 + unit.parameter_count as usize).min(regs);
-    states[..bound].fill(entry_param_state);
+    if unit.has(flags::PERCEUS_UNIQUE) {
+        states[..bound].fill(STATE_MAYBE_UNIQUE);
+    } else if unit.has(flags::PERCEUS_CTOR) {
+        if bound > 0 {
+            states[0] = STATE_MAYBE_UNIQUE;
+            states[1..bound].fill(STATE_SAFE);
+        }
+    } else {
+        states[..bound].fill(STATE_SAFE);
+    }
 
     // Pre-collect Gosub return PCs so `Ret` propagates abstract states soundly.
     let gosub_returns: Vec<usize> = unit
@@ -377,8 +436,9 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
                         } else {
                             current[r]
                         };
-                        if incoming > states[tbase + r] {
-                            states[tbase + r] = incoming;
+                        let joined = join_state(states[tbase + r], incoming);
+                        if joined != states[tbase + r] {
+                            states[tbase + r] = joined;
                             h_changed = true;
                         }
                     }
@@ -398,8 +458,9 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
                 let mut t_changed = !visited[target];
                 visited[target] = true;
                 for r in 0..regs {
-                    if state[r] > states[tbase + r] {
-                        states[tbase + r] = state[r];
+                    let joined = join_state(states[tbase + r], state[r]);
+                    if joined != states[tbase + r] {
+                        states[tbase + r] = joined;
                         t_changed = true;
                     }
                 }
@@ -462,11 +523,26 @@ fn step_ownership(
     use ValidateErrorKind as E;
     let at = Some(pc as u32);
     let check_safe = |state: &[u8], r: usize| -> Result<(), ValidateError> {
-        if state[r] == STATE_MAYBE_UNIQUE {
+        if state[r] > STATE_SAFE {
             fail(at, E::UnescapedUnique(r as u32))
         } else {
             Ok(())
         }
+    };
+    let check_not_poison = |state: &[u8], r: usize| -> Result<(), ValidateError> {
+        if state[r] == STATE_POISON {
+            fail(at, E::UnescapedUnique(r as u32))
+        } else {
+            Ok(())
+        }
+    };
+    let check_no_borrowed_other = |state: &[u8], skip: usize| -> Result<(), ValidateError> {
+        for (r, &s) in state.iter().enumerate() {
+            if r != skip && s >= STATE_BORROWED {
+                return fail(at, E::UnescapedUnique(r as u32));
+            }
+        }
+        Ok(())
     };
     let set = |state: &mut [u8], r: u8, s: u8| {
         if (r as usize) < state.len() {
@@ -478,22 +554,42 @@ fn step_ownership(
         // ---- Perceus ownership primitives ----
         O::MoveUnique => {
             let src = state[insn.b as usize];
+            if src >= STATE_BORROWED {
+                return fail(at, E::UnescapedUnique(insn.b as u32));
+            }
             if insn.a != insn.b {
                 state[insn.b as usize] = STATE_PRIMITIVE;
             }
             state[insn.a as usize] = src;
         }
         O::DropReg => {
+            let s = state[insn.a as usize];
+            if s >= STATE_BORROWED {
+                return fail(at, E::UnescapedUnique(insn.a as u32));
+            }
+            if s == STATE_UNIQUE_PARENT {
+                check_no_borrowed_other(state, insn.a as usize)?;
+            }
             state[insn.a as usize] = STATE_PRIMITIVE;
         }
         O::EscapeReg => {
-            if state[insn.a as usize] == STATE_MAYBE_UNIQUE {
+            let s = state[insn.a as usize];
+            if s >= STATE_BORROWED {
+                return fail(at, E::UnescapedUnique(insn.a as u32));
+            }
+            if s == STATE_UNIQUE_PARENT {
+                check_no_borrowed_other(state, insn.a as usize)?;
+            }
+            if s >= STATE_MAYBE_UNIQUE {
                 state[insn.a as usize] = STATE_SAFE;
             }
         }
         O::ReuseObjectLit => {
             let count = (insn.imm >> 24) as usize;
             let dst = insn.a as usize;
+            if state[insn.b as usize] > STATE_MAYBE_UNIQUE {
+                return fail(at, E::UnescapedUnique(insn.b as u32));
+            }
             for r in dst..dst + count {
                 check_safe(state, r)?;
             }
@@ -504,14 +600,25 @@ fn step_ownership(
             let callee = insn.b as usize;
             check_safe(state, callee)?;
             let argc = insn.c as usize;
+            if argc >= 1 && state[callee + 1] > STATE_MAYBE_UNIQUE {
+                return fail(at, E::UnescapedUnique((callee + 1) as u32));
+            }
             for r in (callee + 2)..(callee + 1 + argc) {
                 check_safe(state, r)?;
             }
             state[(callee + 1)..(callee + 1 + argc)].fill(STATE_PRIMITIVE);
             state[insn.a as usize] = STATE_MAYBE_UNIQUE;
         }
+        O::NewPerceus => {
+            let callee = insn.b as usize;
+            let argc = insn.c as usize;
+            for r in callee..(callee + 2 + argc) {
+                check_safe(state, r)?;
+            }
+            state[insn.a as usize] = STATE_MAYBE_UNIQUE;
+        }
 
-        // ---- Object literal construction ----
+        // ---- Object literal, array, and tracked string construction ----
         O::NewObjectLit => {
             let tracked = insn.b != 0;
             set(
@@ -525,12 +632,37 @@ fn step_ownership(
             );
         }
         O::InitField => {
-            // `a` is the literal under construction (`MaybeUnique` or `Safe`);
-            // `b` is the stored field value, which must already be `Safe`.
-            check_safe(state, insn.b as usize)?;
+            let a = insn.a as usize;
+            let b = insn.b as usize;
+            if state[b] == STATE_MAYBE_UNIQUE {
+                if a == b || !matches!(state[a], STATE_MAYBE_UNIQUE | STATE_UNIQUE_PARENT) {
+                    return fail(at, E::UnescapedUnique(insn.b as u32));
+                }
+                state[a] = STATE_UNIQUE_PARENT;
+                state[b] = STATE_BORROWED;
+            } else {
+                if state[a] >= STATE_BORROWED {
+                    return fail(at, E::UnescapedUnique(insn.a as u32));
+                }
+                check_safe(state, b)?;
+            }
         }
         O::FinishObjectLit => {
             // Records only `ShapeId` in `IcStore`, preserving `a`'s ownership state.
+        }
+        O::NewArray | O::ConcatN => {
+            for offset in 0..(insn.imm as usize) {
+                check_safe(state, insn.b as usize + offset)?;
+            }
+            set(
+                state,
+                insn.a,
+                if insn.c != 0 {
+                    STATE_MAYBE_UNIQUE
+                } else {
+                    STATE_SAFE
+                },
+            );
         }
 
         // ---- Moves and constants ----
@@ -563,16 +695,46 @@ fn step_ownership(
 
         // ---- Pure receiver / type / strict-equality inspections (borrow-safe) ----
         O::GetField => {
-            // Receiver `b` may be `MaybeUnique` (slow-path getters/Proxies saturate `rc`).
-            // Loaded property value is from the heap, hence `Safe`.
-            set(state, insn.a, STATE_SAFE);
+            // Receiver `b` may be `MaybeUnique`, `UniqueParent`, or `Borrowed`
+            // (slow-path getters/Proxies saturate `rc`). Loading from a
+            // `UniqueParent` yields `Borrowed`; loading from a `Borrowed` leaf
+            // or plain `MaybeUnique` yields `Safe`.
+            check_not_poison(state, insn.b as usize)?;
+            let out = if state[insn.b as usize] == STATE_UNIQUE_PARENT {
+                STATE_BORROWED
+            } else {
+                STATE_SAFE
+            };
+            set(state, insn.a, out);
         }
         O::GetElem => {
-            // Receiver `b` may be `MaybeUnique`; key `c` must be `Safe` (ToPropertyKey).
+            check_not_poison(state, insn.b as usize)?;
             check_safe(state, insn.c as usize)?;
-            set(state, insn.a, STATE_SAFE);
+            let out = if state[insn.b as usize] == STATE_UNIQUE_PARENT {
+                STATE_BORROWED
+            } else {
+                STATE_SAFE
+            };
+            set(state, insn.a, out);
+        }
+        O::SetField => {
+            // Receiver `a` may be `MaybeUnique` (slow-path setters/Proxies
+            // saturate `rc`); stored value `b` must be `Safe`.
+            if state[insn.a as usize] > STATE_MAYBE_UNIQUE {
+                return fail(at, E::UnescapedUnique(insn.a as u32));
+            }
+            check_safe(state, insn.b as usize)?;
+        }
+        O::SetElem => {
+            // Receiver `a` may be `MaybeUnique`; key `b` and value `c` must be `Safe`.
+            if state[insn.a as usize] > STATE_MAYBE_UNIQUE {
+                return fail(at, E::UnescapedUnique(insn.a as u32));
+            }
+            check_safe(state, insn.b as usize)?;
+            check_safe(state, insn.c as usize)?;
         }
         O::TypeOf => {
+            check_not_poison(state, insn.b as usize)?;
             set(state, insn.a, STATE_SAFE);
         }
         O::Not
@@ -581,26 +743,38 @@ fn step_ownership(
         | O::IsNull
         | O::TypeOfIsUndefined
         | O::TypeOfIsFunction => {
+            check_not_poison(state, insn.b as usize)?;
             set(state, insn.a, STATE_PRIMITIVE);
         }
         O::StrictEq | O::StrictNeq => {
+            check_not_poison(state, insn.b as usize)?;
+            check_not_poison(state, insn.c as usize)?;
             set(state, insn.a, STATE_PRIMITIVE);
         }
-        O::JTrue
-        | O::JFalse
-        | O::JUndefinedOrNull
-        | O::JStrictEq
-        | O::JStrictNeq
-        | O::JEqI
-        | O::JNeqI
-        | O::JStrictEqI
+        O::JTrue | O::JFalse | O::JUndefinedOrNull | O::JEqI | O::JNeqI | O::JStrictEqI
         | O::JStrictNeqI => {
-            // Pure boolean / strict-eq branch tests never escape operands.
+            check_not_poison(state, insn.a as usize)?;
+        }
+        O::JStrictEq | O::JStrictNeq => {
+            check_not_poison(state, insn.a as usize)?;
+            check_not_poison(state, insn.b as usize)?;
         }
 
         // ---- Returns ----
         O::Return => {
-            if !unit.has(flags::PERCEUS_UNIQUE) {
+            if unit.has(flags::PERCEUS_UNIQUE) {
+                if state[insn.a as usize] > STATE_MAYBE_UNIQUE {
+                    return fail(at, E::UnescapedUnique(insn.a as u32));
+                }
+            } else if unit.has(flags::PERCEUS_CTOR) {
+                if insn.a == 0 {
+                    if state[0] > STATE_MAYBE_UNIQUE {
+                        return fail(at, E::UnescapedUnique(0));
+                    }
+                } else {
+                    check_safe(state, insn.a as usize)?;
+                }
+            } else {
                 check_safe(state, insn.a as usize)?;
             }
         }

@@ -396,6 +396,12 @@ impl Heap {
         self.cells.live_count()
     }
 
+    /// True while any Perceus-tracked object or string holds `rc < RC_SATURATED`.
+    #[inline(always)]
+    pub fn has_unique(&self) -> bool {
+        self.objects.has_unique() || self.strings.has_unique()
+    }
+
     pub fn is_live(&self, value: Value) -> bool {
         if let Some(id) = value.as_object() {
             self.objects.is_live(id.0)
@@ -1114,7 +1120,7 @@ impl Heap {
     fn alloc_string_record(&mut self, record: StringRecord) -> Result<StringId, HeapError> {
         let need = Need {
             strings: 1,
-            extra: record.flat().map_or(0, StringRepr::content_bytes),
+            extra: record.flat().map_or(0, StringRepr::heap_bytes),
             ..Need::default()
         };
         self.safepoint(&need, &[])?;
@@ -1179,9 +1185,9 @@ impl Heap {
             let mut bytes = Vec::with_capacity(record.len());
             while let Some(id) = stack.pop() {
                 let part = self.strings.get(id.0);
-                match (part.flat(), halves(id)) {
-                    (Some(StringRepr::OneByte(flat)), _) => bytes.extend_from_slice(flat),
-                    (Some(StringRepr::TwoByte(_)), _) => unreachable!("a one-byte rope"),
+                match (part.flat().map(StringRepr::as_slice), halves(id)) {
+                    (Some(string::StringSlice::OneByte(flat)), _) => bytes.extend_from_slice(flat),
+                    (Some(string::StringSlice::TwoByte(_)), _) => unreachable!("a one-byte rope"),
                     (None, Some((left, right))) => {
                         stack.push(right);
                         stack.push(left);
@@ -1189,7 +1195,7 @@ impl Heap {
                     (None, None) => unreachable!("a string with neither units nor halves"),
                 }
             }
-            StringRepr::OneByte(bytes.into())
+            StringRepr::from_one_byte_vec(bytes)
         } else {
             let mut units = Vec::with_capacity(record.len());
             while let Some(id) = stack.pop() {
@@ -1203,15 +1209,19 @@ impl Heap {
                     (None, None) => unreachable!("a string with neither units nor halves"),
                 }
             }
-            StringRepr::TwoByte(units.into())
+            StringRepr::from_two_byte(&units)
         };
         self.rope_bytes
-            .set(self.rope_bytes.get() + repr.content_bytes());
+            .set(self.rope_bytes.get() + repr.heap_bytes());
         record.set_flat(repr);
     }
 
     /// The concatenation of `left` and `right` as a rope (`len` units).
     pub fn alloc_rope(&mut self, left: StringId, right: StringId) -> Result<StringId, HeapError> {
+        if self.strings.has_unique() {
+            self.strings.saturate_rc(left.0);
+            self.strings.saturate_rc(right.0);
+        }
         let len = self.string_len(left) + self.string_len(right);
         let one_byte = self.string_is_one_byte(left) && self.string_is_one_byte(right);
         let need = Need {
@@ -1344,7 +1354,7 @@ impl Heap {
             self.retain_atom(id);
             return Ok(id);
         }
-        self.insert_atom(StringRepr::OneByte(bytes.into()), hash)
+        self.insert_atom(StringRepr::from_one_byte(bytes), hash)
     }
 
     /// The atom with the content of `string` (itself, if it is one).

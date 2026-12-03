@@ -141,8 +141,9 @@ pub(crate) fn materialize(cx: &mut Cx<'_>, object: ObjectId) -> Result<(), Throw
     Ok(())
 }
 
-/// Materializes `object` if `key` is one of its pending closure properties:
-/// before an operation that reads `key`'s value.
+/// Materializes `object` if `key` is a pending closure property or a lazy
+/// global builtin placeholder: before an operation that reads or reconfigures
+/// `key`'s value.
 #[inline(always)]
 pub(crate) fn materialize_for(
     cx: &mut Cx<'_>,
@@ -152,6 +153,12 @@ pub(crate) fn materialize_for(
     // A pending shape holds only pending properties.
     if cx.heap.is_pending_closure(object) && cx.heap.lookup_own(object, key).is_some() {
         return super::interp::materialize_closure(cx, object, None);
+    }
+    if object == cx.realm.global()
+        && let Some((_, flags)) = cx.heap.lookup_own(object, key)
+        && flags.has(PropertyFlags::AUTOINIT)
+    {
+        return crate::builtins::materialize_global(cx, key).map_err(|error| heap_error(cx, error));
     }
     Ok(())
 }
@@ -397,6 +404,7 @@ pub(crate) fn ordinary_define(
     descriptor: &Descriptor,
 ) -> Result<bool, Throw> {
     materialize(cx, object)?;
+    materialize_for(cx, object, key)?;
     let current = ordinary_get_own(cx, object, key);
     let extensible = cx.heap.header(object).has(flags::EXTENSIBLE);
     if !compatible(cx, extensible, descriptor, current.as_ref()) {
@@ -1434,8 +1442,11 @@ pub(crate) fn to_object(cx: &mut Cx<'_>, value: Value) -> Result<ObjectId, Throw
         Kind::BigInt => (ObjectKind::BigIntWrapper, Intrinsic::BigIntPrototype),
         Kind::Object => unreachable!(),
     };
-    let prototype = cx.realm.intrinsic(prototype);
-    wrap(cx, kind, value, prototype)
+    let mark = cx.heap.roots().mark();
+    cx.heap.roots().push(value);
+    let prototype = cx.ensure_intrinsic_throw(prototype);
+    cx.heap.roots().truncate(mark);
+    wrap(cx, kind, value, prototype?)
 }
 
 /// A primitive wrapper of `kind` holding `value`, with `prototype`.
@@ -1567,7 +1578,7 @@ pub(crate) fn prototype_from_constructor(
         }
         function_realm(cx, constructor)?;
     }
-    Ok(cx.realm.intrinsic(default))
+    cx.ensure_intrinsic_throw(default)
 }
 
 /// `GetFunctionRealm`: one realm, so only its revoked-proxy `TypeError`

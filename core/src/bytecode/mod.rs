@@ -12,6 +12,7 @@
 pub mod builder;
 pub(crate) mod call_plan;
 pub mod disasm;
+pub mod image;
 pub mod opcode;
 pub mod validate;
 
@@ -79,7 +80,7 @@ impl Insn {
             Opcode::GetGlobal | Opcode::GetGlobalOrUndefined | Opcode::SetGlobal => {
                 Some(self.b as u32 | (self.c as u32) << 8)
             }
-            Opcode::New => Some(self.imm),
+            Opcode::New | Opcode::NewPerceus => Some(self.imm),
             _ => None,
         }
     }
@@ -177,6 +178,10 @@ pub mod flags {
     /// (`MaybeUnique`) when invoked via `CallPerceus`, and `Return` may return
     /// a `MaybeUnique` value to a `CallPerceus` caller.
     pub const PERCEUS_UNIQUE: u16 = 1 << 14;
+    /// Verified Perceus constructor: `this` (`r0`) may enter with `rc == 1`
+    /// (`MaybeUnique`) when invoked via `NewPerceus`, never escapes during the
+    /// constructor body, and is returned uniquely to the caller.
+    pub const PERCEUS_CTOR: u16 = 1 << 15;
 }
 
 /// Where a closure created by `MakeClosure` gets one captured cell, read in

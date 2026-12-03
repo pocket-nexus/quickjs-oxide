@@ -1046,6 +1046,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             &captured_locals,
             &captured_arguments,
             layout.window_locals,
+            layout.temp_registers == u32::MAX,
             &layout.coalesced.slot_of,
             perceus_children,
             &tree.perceus_fn_names,
@@ -1924,12 +1925,14 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             let dst = self.result_register()?;
             let at = self.emit(|b| b.ab(op, dst, value));
             self.push_result(at)?;
+            self.emit_drop_after_use(pc)?;
             return Ok(1);
         }
         if matches!(instruction, I::Add) {
             let extra = self.concat_chain(pc);
-            if extra > 0 {
-                return self.concat(pc, extra);
+            let tracked = self.perceus.tracked_concat_pcs.contains(&pc);
+            if extra > 0 || tracked {
+                return self.concat(pc, extra, tracked);
             }
         }
         if let Some((op, immediate)) = binary(instruction) {
@@ -2001,7 +2004,11 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                     .len()
                     .checked_sub(count)
                     .ok_or_else(|| LowerError::Internal("symbolic stack underflow".into()))?;
-                if count >= 2
+                let tracked = self.perceus.tracked_array_pcs.contains(&pc)
+                    && !self.spilled(base)
+                    && (count == 0 || !self.spilled(base + count - 1));
+                if !tracked
+                    && count >= 2
                     && self.stack[base..]
                         .iter()
                         .all(|entry| self.constant_value(*entry).is_some())
@@ -2024,11 +2031,27 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 }
                 for depth in base..self.stack.len() {
                     self.materialize(depth)?;
+                    let t = self.temp(depth);
+                    if self.unique_temps.remove(&t) {
+                        let tr = Self::r8(t)?;
+                        self.emit(|b| b.a(Opcode::EscapeReg, tr));
+                    }
                 }
                 self.stack.truncate(base);
                 let dst = self.result_register()?;
-                let at = self.emit(|b| b.ab_range(Opcode::NewArray, dst, dst, count as u32));
+                let at = self.emit(|b| {
+                    b.raw(oxide_core::Insn::new(
+                        Opcode::NewArray,
+                        dst,
+                        dst,
+                        u8::from(tracked),
+                        count as u32,
+                    ))
+                });
                 self.push_result(at)?;
+                if tracked {
+                    self.unique_temps.insert(self.temp(base));
+                }
             }
 
             // ---- locals and parameters ----
@@ -2116,11 +2139,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 let dst = self.result_register()?;
                 let at = self.emit(|b| b.ab_key(Opcode::GetField, dst, object, key));
                 self.push_result(at)?;
-                if let Some(&drop_local) = self.perceus.drop_after_get_field.get(&pc) {
-                    let reg = Self::r8(self.local_register(drop_local))?;
-                    self.emit(|b| b.a(Opcode::DropReg, reg));
-                    self.last_dest = None;
-                }
+                self.emit_drop_after_use(pc)?;
             }
             I::GetField2(name) => {
                 let key = self.name_key(name)?;
@@ -2137,6 +2156,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                     self.builder.hint_increment_element();
                 }
                 self.push_result(at)?;
+                self.emit_drop_after_use(pc)?;
             }
             I::GetArrayEl2 => {
                 let (_, [key]) = self.pop_operands::<1>()?;
@@ -2162,10 +2182,12 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                     self.this_keys.insert(key.raw());
                 }
                 self.emit(|b| b.ab_key(Opcode::SetField, object, value, key));
+                self.emit_drop_after_use(pc)?;
             }
             I::PutArrayEl => {
                 let (_, [object, key, value]) = self.pop_operands::<3>()?;
                 self.emit(|b| b.abc(Opcode::SetElem, object, key, value));
+                self.emit_drop_after_use(pc)?;
             }
             I::DefineField(name) => {
                 if let Some(&(obj_pc, field_idx)) = self.perceus.reuse_prefix_fields.get(&pc) {
@@ -2265,7 +2287,11 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 }
                 let key = self.name_key(name)?;
                 let (val_depth, [value]) = self.pop_operands::<1>()?;
-                if self.unique_temps.remove(&self.temp(val_depth)) {
+                let is_unique_val = self.unique_temps.remove(&self.temp(val_depth));
+                let transfer_child = is_unique_val
+                    && self.perceus.owned_child_init_pcs.contains(&pc)
+                    && self.literal_field_slots.contains_key(&pc);
+                if is_unique_val && !transfer_child {
                     self.emit(|b| b.a(Opcode::EscapeReg, value));
                 }
                 let object = self.operand(self.stack.len() - 1)?;
@@ -2279,6 +2305,9 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                             key.raw(),
                         ))
                     });
+                    if transfer_child {
+                        self.emit(|b| b.a(Opcode::LoadUndefined, value));
+                    }
                     if let Some(&creator) = self.literal_finishes.get(&pc) {
                         self.emit(|b| b.a_int(Opcode::FinishObjectLit, object, creator as i32));
                     }
@@ -3035,7 +3064,24 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 self.call(Opcode::CallMethod, argc, 2)?;
             }
             I::Construct(argc) => {
-                self.call(Opcode::New, argc, 2)?;
+                let count = 2 + usize::from(argc);
+                let tracked = self.perceus.tracked_new_pcs.contains(&pc)
+                    && self.stack.len() >= count
+                    && !self.spilled(self.stack.len() - 1);
+                if tracked {
+                    let base = self.stack.len() - count;
+                    for depth in base..self.stack.len() {
+                        let t = self.temp(depth);
+                        if self.unique_temps.remove(&t) {
+                            let tr = Self::r8(t)?;
+                            self.emit(|b| b.a(Opcode::EscapeReg, tr));
+                        }
+                    }
+                    self.call(Opcode::NewPerceus, argc, 2)?;
+                    self.unique_temps.insert(self.temp(base));
+                } else {
+                    self.call(Opcode::New, argc, 2)?;
+                }
             }
 
             _ => return Err(unsupported_instruction(instruction)),
@@ -3043,8 +3089,17 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         Ok(1)
     }
 
+    fn emit_drop_after_use(&mut self, pc: usize) -> Result<(), LowerError> {
+        if let Some(&drop_local) = self.perceus.drop_after_use.get(&pc) {
+            let reg = Self::r8(self.local_register(drop_local))?;
+            self.emit(|b| b.a(Opcode::DropReg, reg));
+            self.last_dest = None;
+        }
+        Ok(())
+    }
+
     fn compare(&mut self, compare: Compare, pc: usize) -> Result<usize, LowerError> {
-        let branch = if self.fusible(pc + 1) {
+        let branch = if self.fusible(pc + 1) && !self.perceus.drop_after_use.contains_key(&pc) {
             match self.code[pc + 1] {
                 Instruction::IfTrue(target) => Some((true, target as usize)),
                 Instruction::IfFalse(target) => Some((false, target as usize)),
@@ -3058,6 +3113,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             let dst = self.result_register()?;
             let at = self.emit(|b| b.abc(compare.value(), dst, left, right));
             self.push_result(at)?;
+            self.emit_drop_after_use(pc)?;
             return Ok(1);
         };
         let top = self.stack.len();
@@ -3136,7 +3192,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
 
     /// Lowers the `Add` at `pc` and the `extra` pushes and `Add`s after it
     /// as one `ConcatN`.
-    fn concat(&mut self, pc: usize, extra: usize) -> Result<usize, LowerError> {
+    fn concat(&mut self, pc: usize, extra: usize, tracked: bool) -> Result<usize, LowerError> {
         for index in 0..extra {
             self.pc = pc + 1 + 2 * index;
             self.instruction(self.pc)?;
@@ -3146,12 +3202,28 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         let base = self.stack.len() - count;
         for depth in base..self.stack.len() {
             self.materialize(depth)?;
+            let t = self.temp(depth);
+            if self.unique_temps.remove(&t) {
+                let tr = Self::r8(t)?;
+                self.emit(|b| b.a(Opcode::EscapeReg, tr));
+            }
         }
         let first = Self::r8(self.temp(base))?;
         self.stack.truncate(base);
         let dst = self.result_register()?;
-        let at = self.emit(|b| b.ab_range(Opcode::ConcatN, dst, first, count as u32));
+        let at = self.emit(|b| {
+            b.raw(oxide_core::Insn::new(
+                Opcode::ConcatN,
+                dst,
+                first,
+                u8::from(tracked),
+                count as u32,
+            ))
+        });
         self.push_result(at)?;
+        if tracked {
+            self.unique_temps.insert(self.temp(base));
+        }
         Ok(1 + 2 * extra)
     }
 
@@ -3542,6 +3614,14 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 self.check_init(register, name)?;
             }
         }
+        if self.perceus.drop_before_put.contains(&self.pc)
+            && !captured
+            && !Self::is_wide(register)
+            && !self.stack.contains(&Entry::Reg(register))
+        {
+            let reg = Self::r8(register)?;
+            self.emit(|b| b.a(Opcode::DropReg, reg));
+        }
         self.store(register, captured, keep)?;
         if !captured {
             // A plain register holding a value read before this point stays
@@ -3930,6 +4010,9 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         }
         if self.perceus.unit_perceus_unique {
             unit_flags |= flags::PERCEUS_UNIQUE;
+        }
+        if self.perceus.unit_perceus_ctor {
+            unit_flags |= flags::PERCEUS_CTOR;
         }
         let this_slots = if metadata.constructor_kind == ConstructorKind::Base {
             self.this_keys.len() as u16

@@ -152,10 +152,14 @@ pub(crate) const MAX_STRING_LEN: usize = (1 << 30) - 1;
 pub(crate) fn concat(cx: &mut Cx<'_>, a: StringId, b: StringId) -> Result<Value, Throw> {
     let (left_len, right_len) = (cx.heap.string_len(a), cx.heap.string_len(b));
     if right_len == 0 {
-        return Ok(Value::string(a));
+        let v = Value::string(a);
+        cx.heap.saturate_value_rc(v);
+        return Ok(v);
     }
     if left_len == 0 {
-        return Ok(Value::string(b));
+        let v = Value::string(b);
+        cx.heap.saturate_value_rc(v);
+        return Ok(v);
     }
     if left_len + right_len >= ROPE_MIN {
         if left_len + right_len > MAX_STRING_LEN {
@@ -169,13 +173,25 @@ pub(crate) fn concat(cx: &mut Cx<'_>, a: StringId, b: StringId) -> Result<Value,
     }
     let (left, right) = (cx.heap.string(a).repr(), cx.heap.string(b).repr());
     // Two one-byte strings join as bytes; the result is canonical as is.
-    if let (StringRepr::OneByte(left), StringRepr::OneByte(right)) = (left, right) {
-        let mut joined = Vec::with_capacity(left.len() + right.len());
-        joined.extend_from_slice(left);
-        joined.extend_from_slice(right);
+    if let (Some(left), Some(right)) = (left.as_one_byte(), right.as_one_byte()) {
+        let total = left.len() + right.len();
+        let repr = if total <= crate::heap::string::INLINE_ONE_BYTE_MAX {
+            let mut buf = [0u8; crate::heap::string::INLINE_ONE_BYTE_MAX];
+            buf[..left.len()].copy_from_slice(left);
+            buf[left.len()..total].copy_from_slice(right);
+            StringRepr::InlineOneByte {
+                len: total as u8,
+                bytes: buf,
+            }
+        } else {
+            let mut joined = Vec::with_capacity(total);
+            joined.extend_from_slice(left);
+            joined.extend_from_slice(right);
+            StringRepr::OneByte(joined.into())
+        };
         return cx
             .heap
-            .alloc_string_repr(StringRepr::OneByte(joined.into()))
+            .alloc_string_repr(repr)
             .map(Value::string)
             .map_err(|error| heap_error(cx, error));
     }
@@ -274,12 +290,27 @@ pub(crate) fn join_short_strings(
             return None;
         }
     }
+    if len <= crate::heap::string::INLINE_ONE_BYTE_MAX {
+        let mut buf = [0u8; crate::heap::string::INLINE_ONE_BYTE_MAX];
+        let mut offset = 0;
+        for register in registers {
+            let id = heap.vm.registers[register].as_string()?;
+            let part = heap.string(id).flat()?.as_one_byte()?;
+            buf[offset..offset + part.len()].copy_from_slice(part);
+            offset += part.len();
+        }
+        return Some(
+            heap.alloc_string_repr(StringRepr::InlineOneByte {
+                len: len as u8,
+                bytes: buf,
+            })
+            .map(Value::string),
+        );
+    }
     let mut bytes = Vec::with_capacity(len);
     for register in registers {
         let id = heap.vm.registers[register].as_string()?;
-        let Some(StringRepr::OneByte(part)) = heap.string(id).flat() else {
-            return None;
-        };
+        let part = heap.string(id).flat()?.as_one_byte()?;
         bytes.extend_from_slice(part);
     }
     Some(
@@ -302,9 +333,9 @@ fn join(cx: &mut Cx<'_>, first: Option<StringId>, pieces: &[Piece]) -> Result<Va
     let first = first.map(Piece::String);
     for piece in first.iter().chain(pieces) {
         match piece {
-            Piece::String(id) => match heap.string(*id).repr() {
-                StringRepr::OneByte(part) if one_byte => bytes.extend_from_slice(part),
-                repr => units.extend(repr.units()),
+            Piece::String(id) => match heap.string(*id).repr().as_one_byte() {
+                Some(part) if one_byte => bytes.extend_from_slice(part),
+                _ => units.extend(heap.string(*id).repr().units()),
             },
             Piece::Digits(digits) if one_byte => bytes.extend_from_slice(digits.as_bytes()),
             Piece::Digits(digits) => units.extend(digits.bytes().map(u16::from)),
@@ -312,7 +343,7 @@ fn join(cx: &mut Cx<'_>, first: Option<StringId>, pieces: &[Piece]) -> Result<Va
     }
     if one_byte {
         cx.heap
-            .alloc_string_repr(StringRepr::OneByte(bytes.into()))
+            .alloc_string_repr(StringRepr::from_one_byte_vec(bytes))
             .map(Value::string)
             .map_err(|error| heap_error(cx, error))
     } else {

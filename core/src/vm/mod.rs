@@ -131,6 +131,8 @@ pub struct VmStack {
     /// become roots again (see `interp::raise_top`).
     pub(crate) stale_from: u32,
     pub(crate) limit: u32,
+    /// Target register reservation kept when the call stack returns to empty.
+    pub(crate) initial_registers: u32,
     /// Rust-level re-entries in progress: a slow path calling back into
     /// JavaScript, or a conversion recursing through an array.
     pub(crate) nesting: u32,
@@ -190,6 +192,7 @@ impl Default for VmStack {
             top: 0,
             stale_from: u32::MAX,
             limit: DEFAULT_STACK_LIMIT,
+            initial_registers: (4 * SPAN) as u32,
             nesting: 0,
             native_base: 0,
             native_budget: NATIVE_STACK_BUDGET,
@@ -224,10 +227,29 @@ impl VmStack {
         if end > self.limit as usize {
             return false;
         }
-        let target = (end + SPAN).max(self.registers.len() * 2).max(4 * SPAN);
+        let initial = (self.initial_registers as usize).max(SPAN);
+        let target = (end + SPAN).max(self.registers.len() * 2).max(initial);
         let target = target.min(self.limit as usize + SPAN);
         self.registers.resize(target, Value::UNDEFINED);
         true
+    }
+
+    /// Shrinks the register file back to its initial reservation once the call
+    /// stack is empty and the file grew past four times that size.
+    #[inline]
+    pub(crate) fn maybe_shrink(&mut self) {
+        let initial = (self.initial_registers as usize).max(SPAN) + SPAN;
+        if self.frames.is_empty() && self.top == 0 && self.registers.len() > initial * 4 {
+            self.shrink_to(initial);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn shrink_to(&mut self, target: usize) {
+        self.registers.truncate(target);
+        self.registers.shrink_to_fit();
+        self.stale_from = self.stale_from.min(target as u32);
     }
 
     /// Counts one Rust-level re-entry, or fails when the native stack used
@@ -394,6 +416,31 @@ impl<'a> Cx<'a> {
         let code: &'a CodeStore = self.static_code;
         UnitRef::Static(code.get(id))
     }
+
+    /// Materializes `intrinsic`'s lazy builtin group if needed and returns it.
+    #[inline]
+    pub(crate) fn ensure_intrinsic(
+        &mut self,
+        intrinsic: crate::runtime::Intrinsic,
+    ) -> Result<ObjectId, crate::heap::HeapError> {
+        if let Some(group) = intrinsic.lazy_group()
+            && !self.realm.is_lazy_installed(group)
+        {
+            crate::builtins::ensure_lazy_group(self, group)?;
+        }
+        Ok(self.realm.intrinsic(intrinsic))
+    }
+
+    /// [`Cx::ensure_intrinsic`] mapping [`HeapError`](crate::HeapError) into a
+    /// JS [`Throw`].
+    #[inline]
+    pub(crate) fn ensure_intrinsic_throw(
+        &mut self,
+        intrinsic: crate::runtime::Intrinsic,
+    ) -> Result<ObjectId, Throw> {
+        self.ensure_intrinsic(intrinsic)
+            .map_err(|error| error::heap_error(self, error))
+    }
 }
 
 #[cold]
@@ -429,7 +476,7 @@ pub(crate) fn call(
     this: Value,
     args: &[Value],
 ) -> Result<Value, Throw> {
-    if cx.heap.objects.has_unique() {
+    if cx.heap.has_unique() {
         cx.heap.saturate_value_rc(function);
         cx.heap.saturate_value_rc(this);
         for &arg in args {
@@ -450,6 +497,7 @@ pub(crate) fn call(
     cx.heap.vm.top = end as u32;
     let result = interp::call_from_rust(cx, function, base, args.len());
     cx.heap.vm.top = saved_top;
+    cx.heap.vm.maybe_shrink();
     result
 }
 
@@ -471,7 +519,7 @@ pub(crate) fn construct(
     args: &[Value],
     new_target: Value,
 ) -> Result<Value, Throw> {
-    if cx.heap.objects.has_unique() {
+    if cx.heap.has_unique() {
         cx.heap.saturate_value_rc(function);
         cx.heap.saturate_value_rc(new_target);
         for &arg in args {
@@ -491,5 +539,6 @@ pub(crate) fn construct(
     // `new_target` is held by the caller, like `function`.
     let result = interp::construct_from_rust(cx, function, base, args.len(), new_target);
     cx.heap.vm.top = saved_top;
+    cx.heap.vm.maybe_shrink();
     result
 }

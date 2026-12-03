@@ -302,7 +302,7 @@ fn async_from_sync_parts(
     cx: &mut Cx<'_>,
     site: &CallSite,
 ) -> Result<(Value, Value, [Value; 3]), Throw> {
-    let constructor = Value::object(cx.realm.intrinsic(Intrinsic::Promise));
+    let constructor = Value::object(cx.ensure_intrinsic_throw(Intrinsic::Promise)?);
     let capability = crate::vm::jobs::new_capability(cx, constructor)?;
     let this = site
         .this(cx)
@@ -353,7 +353,7 @@ fn continuation(
         Err(throw) => return reject_with(cx, capability, throw),
     };
     root(cx, value);
-    let constructor = Value::object(cx.realm.intrinsic(Intrinsic::Promise));
+    let constructor = Value::object(cx.ensure_intrinsic_throw(Intrinsic::Promise)?);
     let wrapper = match crate::vm::jobs::promise_resolve(cx, constructor, value) {
         Ok(wrapper) => wrapper,
         Err(throw) => {

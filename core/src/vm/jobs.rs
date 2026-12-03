@@ -327,7 +327,13 @@ pub(crate) fn perform_then(
 /// `NewPromiseCapability(C)`: `[promise, resolve, reject]`, rooted. The
 /// intrinsic constructor is built directly.
 pub(crate) fn new_capability(cx: &mut Cx<'_>, constructor: Value) -> Result<[Value; 3], Throw> {
-    let intrinsic = cx.realm.intrinsic(Intrinsic::Promise);
+    let intrinsic = {
+        let mark = cx.heap.roots().mark();
+        cx.heap.roots().push(constructor);
+        let res = cx.ensure_intrinsic_throw(Intrinsic::Promise);
+        cx.heap.roots().truncate(mark);
+        res?
+    };
     if constructor == Value::object(intrinsic) {
         let prototype = cx.realm.intrinsic(Intrinsic::PromisePrototype);
         let promise = new_promise(cx, prototype)?;

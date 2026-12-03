@@ -209,9 +209,21 @@ impl Room {
 }
 
 /// The growth step the budget keeps room for above reserved memory: a
-/// quarter of the heap, at least 64 KiB and at most 2 MiB.
+/// quarter of the heap, at least 64 KiB and at most 2 MiB under default
+/// settings, scaling down proportionally when configured for a low-memory
+/// heap (`min_heap < 256 KiB` or `growth_factor <= 1.0`).
 pub fn budget_step(reserved: usize) -> usize {
     (reserved / 4).clamp(64 << 10, 2 << 20)
+}
+
+fn budget_step_for(reserved: usize, min_heap: usize, growth_factor: f64) -> usize {
+    let min_step = (min_heap / 4).clamp(16 << 10, 64 << 10);
+    let max_step = if growth_factor <= 1.0 {
+        512 << 10
+    } else {
+        2 << 20
+    };
+    (reserved / 4).clamp(min_step, max_step)
 }
 
 pub struct GcState {
@@ -224,6 +236,10 @@ pub struct GcState {
     pub(crate) budget: usize,
     pub min_heap: usize,
     pub growth_factor: f64,
+    /// When non-zero (`1..=100`), triggers sliding `ValueHeap` compaction after
+    /// sweep whenever free slots exceed this percentage of total value slots
+    /// (with at least 1,024 free slots / 8 KiB).
+    pub compact_fragmentation_pct: u8,
     pub limits: HeapLimits,
     /// No growth trigger: collections only at the cap and when the embedder
     /// asks (`GcPolicy::Manual` of the API).
@@ -264,6 +280,7 @@ impl GcState {
             budget: DEFAULT_MIN_HEAP,
             min_heap: DEFAULT_MIN_HEAP,
             growth_factor: 2.0,
+            compact_fragmentation_pct: 0,
             limits,
             manual: false,
             stats: GcStats::default(),
@@ -430,12 +447,19 @@ impl Heap {
                 .min(self.gc.limits.max_bytes);
             let total = self.values.total_slots();
             let used = self.values.used_slots();
+            let free_after = self.values.free_slots();
+            let frag_pct = usize::from(self.gc.compact_fragmentation_pct);
+            let frag_triggered =
+                frag_pct != 0 && free_after >= 1_024 && free_after * 100 >= total * frag_pct;
             let stranded = pre_sweep_free >= 16_384 && pre_sweep_free * 4 >= pre_sweep_total;
             let collapsed_spike = self.values.bytes() > next_budget && used * 8 < total;
-            if stranded || collapsed_spike {
+            if frag_triggered {
+                self.compact_values_keep(0);
+            } else if stranded || collapsed_spike {
                 self.compact_values_keep(next_budget / 8);
             }
         }
+        self.vm.maybe_shrink();
         let live = self.used_bytes();
         self.set_budget(live);
         let gc = &mut self.gc;
@@ -472,7 +496,7 @@ impl Heap {
         let reserved = self.bytes();
         let gc = &mut self.gc;
         gc.allocated = 0;
-        let step = budget_step(reserved);
+        let step = budget_step_for(reserved, gc.min_heap, gc.growth_factor);
         let mut budget = gc
             .min_heap
             .max((live as f64 * (1.0 + gc.growth_factor)) as usize);
@@ -923,11 +947,12 @@ impl Heap {
 
     fn sweep(&mut self) -> usize {
         let high_water = self.gc.value_high_water;
-        let min_keep_slots = if self.gc.limits.max_bytes != usize::MAX {
-            0
-        } else {
-            self.gc.min_heap / 8
-        };
+        let min_keep_slots =
+            if self.gc.limits.max_bytes != usize::MAX || self.gc.compact_fragmentation_pct != 0 {
+                0
+            } else {
+                self.gc.min_heap / 8
+            };
         let values = &mut self.values;
         let mut freed = self.objects.sweep(|_, header| {
             values.release_below(header.slots(), high_water);
@@ -1113,23 +1138,88 @@ impl Heap {
         }
     }
 
-    /// Marks a heap object's Perceus side counter as [`super::arena::RC_SATURATED`]
-    /// (`255`, shared/escaped). Single-check no-op when `unique_count == 0` or non-object.
+    /// Marks a heap record's Perceus side counter as [`super::arena::RC_SATURATED`]
+    /// (`255`, shared/escaped), cascading to any uniquely-owned children in its
+    /// slots or elements. Single-check no-op when no unique records are live.
     #[inline(always)]
     pub fn saturate_value_rc(&mut self, value: Value) {
-        if self.objects.has_unique()
-            && let Some(id) = value.as_object()
+        if self.has_unique() && value.is_heap() {
+            self.saturate_value_rc_slow(value);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn saturate_value_rc_slow(&mut self, root: Value) {
+        if let Some(id) = root.as_string() {
+            if self.strings.is_live(id.0) {
+                self.strings.saturate_rc(id.0);
+            }
+            return;
+        }
+        let Some(root_id) = root.as_object() else {
+            return;
+        };
+        let root_idx = root_id.0;
+        if !self.objects.is_live(root_idx)
+            || self.objects.rc(root_idx) == super::arena::RC_SATURATED
         {
-            self.objects.saturate_rc(id.0);
+            return;
+        }
+        self.objects.saturate_rc(root_idx);
+        if !self.has_unique() {
+            return;
+        }
+        let header = *self.objects.get(root_idx);
+        let slots = header.slots();
+        let elements = header.elements();
+        if slots.len == 0 && elements.len == 0 {
+            return;
+        }
+        let mut stack = Vec::new();
+        if slots.len > 0 {
+            push_heap_values(&mut stack, self.values.slice(slots));
+        }
+        if elements.len > 0 {
+            push_heap_values(&mut stack, self.values.slice(elements));
+        }
+        while let Some(value) = stack.pop() {
+            if let Some(id) = value.as_object() {
+                let idx = id.0;
+                if !self.objects.is_live(idx) || self.objects.rc(idx) == super::arena::RC_SATURATED
+                {
+                    continue;
+                }
+                self.objects.saturate_rc(idx);
+                if self.has_unique() {
+                    let header = *self.objects.get(idx);
+                    let slots = header.slots();
+                    if slots.len > 0 {
+                        push_heap_values(&mut stack, self.values.slice(slots));
+                    }
+                    let elements = header.elements();
+                    if elements.len > 0 {
+                        push_heap_values(&mut stack, self.values.slice(elements));
+                    }
+                }
+            } else if let Some(id) = value.as_string() {
+                let idx = id.0;
+                if self.strings.is_live(idx) {
+                    self.strings.saturate_rc(idx);
+                }
+            }
         }
     }
 
     /// Perceus eager drop (`DropReg`): decrements the side reference count of a
-    /// Perceus-tracked object, immediately reclaiming its `ObjectHeader` and
-    /// `ValueHeap` slot/element ranges when `rc` reaches `0` (`1 -> 0`) on a
-    /// plain non-prototype ordinary object.
-    pub fn drop_perceus_value(&mut self, value: Value) {
-        if let Some(id) = value.as_object() {
+    /// Perceus-tracked object or non-atom string, immediately reclaiming its
+    /// record and `ValueHeap` slot/element ranges (and cascading to any
+    /// uniquely-owned `rc == 1` child values) when `rc` reaches `0` (`1 -> 0`).
+    pub fn drop_perceus_value(&mut self, root: Value) {
+        if !self.has_unique() || !root.is_heap() {
+            return;
+        }
+        if let Some(id) = root.as_object() {
             let idx = id.0;
             if !self.objects.is_live(idx) {
                 return;
@@ -1137,20 +1227,138 @@ impl Heap {
             let current = self.objects.rc(idx);
             if current == 1 {
                 let header = *self.objects.get(idx);
-                if header.kind == super::object::ObjectKind::Ordinary
-                    && header.flags == super::object::flags::EXTENSIBLE
-                {
+                let reclaimable = matches!(
+                    header.kind,
+                    super::object::ObjectKind::Ordinary | super::object::ObjectKind::Array
+                ) && header.flags == super::object::flags::EXTENSIBLE;
+                if reclaimable {
                     let slots = header.slots();
                     let elements = header.elements();
+                    if header.kind == super::object::ObjectKind::Array && !self.holey.is_empty() {
+                        self.holey.remove(&idx);
+                    }
+                    self.objects.free(idx);
+                    if self.has_unique() && (slots.len > 0 || elements.len > 0) {
+                        self.drop_perceus_children(slots, elements);
+                    }
                     self.values.free(slots);
                     self.values.free(elements);
-                    self.objects.free(idx);
                 } else {
-                    self.objects.saturate_rc(idx);
+                    self.saturate_value_rc_slow(root);
                 }
-            } else if current > 1 {
+            } else if current > 1 && current < super::arena::RC_SATURATED {
                 let _ = self.objects.dec_rc(idx);
             }
+        } else if let Some(id) = root.as_string() {
+            self.drop_perceus_string(id.0);
+        }
+    }
+
+    #[inline]
+    fn drop_perceus_string(&mut self, idx: u32) {
+        if !self.strings.is_live(idx) {
+            return;
+        }
+        let current = self.strings.rc(idx);
+        if current == 1 {
+            if !self.strings.get(idx).is_atom {
+                if !self.ropes.is_empty() {
+                    self.ropes.remove(&idx);
+                }
+                let record = self.strings.free(idx);
+                let rb = record.flattened_rope_bytes();
+                if rb != 0 {
+                    self.rope_bytes.set(self.rope_bytes.get() - rb);
+                }
+            } else {
+                self.strings.saturate_rc(idx);
+            }
+        } else if current > 1 && current < super::arena::RC_SATURATED {
+            let _ = self.strings.dec_rc(idx);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drop_perceus_children(
+        &mut self,
+        slots: super::values::Range,
+        elements: super::values::Range,
+    ) {
+        let mut work = Vec::new();
+        if slots.len > 0 {
+            for &v in self.values.slice(slots) {
+                if self.is_unique_value(v) {
+                    work.push(v);
+                }
+            }
+        }
+        if elements.len > 0 {
+            for &v in self.values.slice(elements) {
+                if self.is_unique_value(v) {
+                    work.push(v);
+                }
+            }
+        }
+        while let Some(value) = work.pop() {
+            if let Some(id) = value.as_object() {
+                let idx = id.0;
+                if !self.objects.is_live(idx) {
+                    continue;
+                }
+                let current = self.objects.rc(idx);
+                if current == 1 {
+                    let header = *self.objects.get(idx);
+                    let reclaimable = matches!(
+                        header.kind,
+                        super::object::ObjectKind::Ordinary | super::object::ObjectKind::Array
+                    ) && header.flags == super::object::flags::EXTENSIBLE;
+                    if reclaimable {
+                        let s = header.slots();
+                        let e = header.elements();
+                        if header.kind == super::object::ObjectKind::Array && !self.holey.is_empty()
+                        {
+                            self.holey.remove(&idx);
+                        }
+                        self.objects.free(idx);
+                        if self.has_unique() {
+                            if s.len > 0 {
+                                for &v in self.values.slice(s) {
+                                    if self.is_unique_value(v) {
+                                        work.push(v);
+                                    }
+                                }
+                            }
+                            if e.len > 0 {
+                                for &v in self.values.slice(e) {
+                                    if self.is_unique_value(v) {
+                                        work.push(v);
+                                    }
+                                }
+                            }
+                        }
+                        self.values.free(s);
+                        self.values.free(e);
+                    } else {
+                        self.saturate_value_rc_slow(value);
+                    }
+                } else if current > 1 && current < super::arena::RC_SATURATED {
+                    let _ = self.objects.dec_rc(idx);
+                }
+            } else if let Some(id) = value.as_string() {
+                self.drop_perceus_string(id.0);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn is_unique_value(&self, value: Value) -> bool {
+        if let Some(id) = value.as_object() {
+            self.objects.is_live(id.0) && self.objects.rc(id.0) < super::arena::RC_SATURATED
+        } else if let Some(id) = value.as_string() {
+            self.strings.is_live(id.0) && self.strings.rc(id.0) < super::arena::RC_SATURATED
+        } else {
+            false
         }
     }
 }

@@ -107,6 +107,41 @@ impl DynamicUnits {
         self.live == 0
     }
 
+    /// Total slot count (including vacant slots), for heap snapshots.
+    pub(crate) fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub(crate) fn slot_unit(&self, index: usize) -> Option<&CodeUnit> {
+        self.slots.get(index)?.as_deref()
+    }
+
+    pub(crate) fn from_snapshot(slots: Vec<Option<Rc<CodeUnit>>>) -> Self {
+        let mut free = Vec::new();
+        let mut live = 0usize;
+        let mut live_bytes = 0usize;
+        for (index, slot) in slots.iter().enumerate().rev() {
+            match slot {
+                Some(unit) => {
+                    live += 1;
+                    live_bytes += unit.bytes();
+                }
+                None => free.push(index as u32),
+            }
+        }
+        let words = slots.len().div_ceil(64);
+        DynamicUnits {
+            slots,
+            free,
+            #[cfg(feature = "gc-stress")]
+            quarantine: Vec::new(),
+            pinned: Vec::new(),
+            marks: alloc::vec![0; words],
+            live,
+            live_bytes,
+        }
+    }
+
     /// Bytes the live units hold.
     pub fn live_bytes(&self) -> usize {
         self.live_bytes

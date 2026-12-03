@@ -328,6 +328,16 @@ impl NativeCx<'_> {
         self.realm.intrinsic(intrinsic)
     }
 
+    /// Materializes `intrinsic`'s lazy builtin group if needed and returns its
+    /// object id.
+    pub fn ensure_intrinsic(&mut self, intrinsic: crate::Intrinsic) -> Result<ObjectId, HeapError> {
+        let mut cx = self.cx();
+        if intrinsic == crate::Intrinsic::IteratorPrototype {
+            crate::builtins::ensure_lazy_group(&mut cx, crate::runtime::LazyGroup::IteratorHelpers)?;
+        }
+        cx.ensure_intrinsic(intrinsic)
+    }
+
     /// An ordinary object inheriting from `%Object.prototype%`.
     pub fn new_object(&mut self) -> Result<ObjectId, HeapError> {
         let prototype = self.intrinsic(crate::Intrinsic::ObjectPrototype);
@@ -603,7 +613,7 @@ impl NativeCx<'_> {
     /// functions, unrooted.
     pub fn new_promise_capability(&mut self) -> Result<(ObjectId, ObjectId, ObjectId), Throw> {
         let mut cx = self.cx();
-        let prototype = cx.realm.intrinsic(crate::Intrinsic::PromisePrototype);
+        let prototype = cx.ensure_intrinsic_throw(crate::Intrinsic::PromisePrototype)?;
         let promise = crate::vm::jobs::new_promise(&mut cx, prototype)?;
         let mark = cx.heap.roots().mark();
         cx.heap.roots().push(Value::object(promise));
@@ -615,8 +625,9 @@ impl NativeCx<'_> {
 
     /// A pending promise of `%Promise.prototype%`.
     pub fn new_promise(&mut self) -> Result<ObjectId, Throw> {
-        let prototype = self.realm.intrinsic(crate::Intrinsic::PromisePrototype);
-        crate::vm::jobs::new_promise(&mut self.cx(), prototype)
+        let mut cx = self.cx();
+        let prototype = cx.ensure_intrinsic_throw(crate::Intrinsic::PromisePrototype)?;
+        crate::vm::jobs::new_promise(&mut cx, prototype)
     }
 
     // ---- buffers ----

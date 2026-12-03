@@ -532,6 +532,10 @@ opcodes! {
     /// arguments directly to `flags::PERCEUS_UNIQUE` bytecode functions and
     /// saturates them to `rc = 255` for any other callee.
     CallPerceus: Call,
+    /// Ownership-tracking construction `a = new b(b + 2, ...)`: like `New`,
+    /// but marks the fresh receiver `rc = 1` when the callee is a verified
+    /// `flags::PERCEUS_CTOR` non-derived constructor without field initializers.
+    NewPerceus: Call,
 }
 
 /// The flags of `CheckGlobalVar`, `DeclareGlobal` and `DefineGlobal`, in
