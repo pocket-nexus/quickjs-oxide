@@ -52,7 +52,7 @@ impl IcKind {
             Opcode::GetGlobal | Opcode::GetGlobalOrUndefined | Opcode::SetGlobal => {
                 Some(IcKind::Global)
             }
-            Opcode::New => Some(IcKind::Construct),
+            Opcode::New | Opcode::NewPerceus => Some(IcKind::Construct),
             Opcode::NewObjectLit | Opcode::ReuseObjectLit => Some(IcKind::Literal),
             _ => None,
         }

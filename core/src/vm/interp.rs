@@ -92,8 +92,9 @@ fn entry_failed(
     }
     let mark = cx.heap.roots().mark();
     cx.heap.roots().push(throw.0);
-    let prototype = cx.realm.intrinsic(Intrinsic::PromisePrototype);
-    let promise = super::jobs::new_promise(cx, prototype);
+    let promise = cx
+        .ensure_intrinsic_throw(Intrinsic::PromisePrototype)
+        .and_then(|prototype| super::jobs::new_promise(cx, prototype));
     cx.heap.roots().truncate(mark);
     let promise = promise?;
     super::jobs::reject_promise(cx, promise, throw.0);
@@ -474,13 +475,22 @@ fn rare_op(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: Insn) -> Resul
         }
         Opcode::ConcatN => {
             let operands = base + insn.b as usize..base + (insn.b as u32 + insn.imm) as usize;
-            let value = match ops::join_short_strings(cx.heap, operands.clone()) {
-                Some(result) => result.map_err(|error| error::heap_error(cx, error))?,
+            let (value, fresh) = match ops::join_short_strings(cx.heap, operands.clone()) {
+                Some(result) => (result.map_err(|error| error::heap_error(cx, error))?, true),
                 None => {
                     let operands = cx.heap.vm.registers[operands].to_vec();
-                    ops::concat_n(cx, &operands)?
+                    let value = ops::concat_n(cx, &operands)?;
+                    let fresh = !operands.contains(&value);
+                    (value, fresh)
                 }
             };
+            if insn.c != 0
+                && fresh
+                && let Some(sid) = value.as_string()
+                && !cx.heap.strings.get(sid.0).is_atom
+            {
+                cx.heap.strings.set_unique_rc(sid.0);
+            }
             (insn.a, value)
         }
         Opcode::LoadHomeObject => {
@@ -1278,7 +1288,17 @@ fn closure_function(
     scope: Option<ScopeId>,
 ) -> Result<ObjectId, Throw> {
     let (prototype, cache) = closure_kind(child_unit);
-    let function_prototype = cx.realm.intrinsic(prototype);
+    let function_prototype = if prototype.lazy_group().is_some() {
+        let mark = cx.heap.roots().mark();
+        if let Some(scope) = scope {
+            cx.heap.roots().push(Value::object(ObjectId(scope.0)));
+        }
+        let res = cx.ensure_intrinsic_throw(prototype);
+        cx.heap.roots().truncate(mark);
+        res?
+    } else {
+        cx.realm.intrinsic(prototype)
+    };
     let function = cx
         .heap
         .alloc_closure(Some(function_prototype), scope, child)
@@ -1359,11 +1379,11 @@ fn closure_properties(
         _ if !unit.has(flags::PROTOTYPE) => None,
         Some(prototype) => Some(prototype),
         None => {
-            let object_prototype = cx.realm.intrinsic(match (generator, asynchronous) {
+            let object_prototype = cx.ensure_intrinsic_throw(match (generator, asynchronous) {
                 (true, false) => Intrinsic::GeneratorPrototype,
                 (true, true) => Intrinsic::AsyncGeneratorPrototype,
                 _ => Intrinsic::ObjectPrototype,
-            });
+            })?;
             let heap = &mut *cx.heap;
             let instance = heap
                 .alloc_object(ObjectKind::Ordinary, Some(object_prototype), 1)
@@ -1586,7 +1606,7 @@ fn learn_receiver_size(cx: &mut Cx<'_>, done: &Frame) {
     let caller = cx.heap.vm.frames.last().expect("a caller");
     let unit = cx.unit(caller.unit);
     let insn = unit.code[done.return_pc as usize - 1];
-    if insn.op != Opcode::New {
+    if insn.op != Opcode::New && insn.op != Opcode::NewPerceus {
         return;
     }
     let site = unit.ic_base as usize + insn.imm as usize;
@@ -1610,26 +1630,40 @@ fn get_global(cx: &mut Cx<'_>, insn: Insn, site: usize) -> Result<Value, Throw> 
     let key = insn.key();
     let global = cx.realm.global();
     let lexical = cx.realm.intrinsic(Intrinsic::GlobalLexical);
-    let heap = &*cx.heap;
     for holder in [lexical, global] {
-        if let Some((slot, property)) = heap.lookup_own(holder, key)
-            && !property.has(PropertyFlags::ACCESSOR)
-        {
-            let value = heap.get_slot(holder, slot);
-            if value.is_empty() {
-                cx.heap.ics.count_miss(site, false);
-                return Err(key_error(
-                    cx,
-                    ErrorKind::Reference,
-                    insn,
-                    "",
-                    " is not initialized",
-                ));
+        if let Some((slot, property)) = cx.heap.lookup_own(holder, key) {
+            if holder == global && property.has(PropertyFlags::AUTOINIT) {
+                crate::builtins::materialize_global(cx, key)
+                    .map_err(|error| error::heap_error(cx, error))?;
+                if let Some((slot, property)) = cx.heap.lookup_own(global, key)
+                    && !property.has(PropertyFlags::ACCESSOR | PropertyFlags::AUTOINIT)
+                {
+                    let value = cx.heap.get_slot(global, slot);
+                    let entry = global_entry(cx.heap, global, slot, property);
+                    let filled =
+                        insn.site() != Some(GLOBAL_NO_SITE) && cx.heap.ics.record(site, entry);
+                    cx.heap.ics.count_miss(site, filled);
+                    return Ok(value);
+                }
+                break;
             }
-            let entry = global_entry(heap, holder, slot, property);
-            let filled = insn.site() != Some(GLOBAL_NO_SITE) && cx.heap.ics.record(site, entry);
-            cx.heap.ics.count_miss(site, filled);
-            return Ok(value);
+            if !property.has(PropertyFlags::ACCESSOR) {
+                let value = cx.heap.get_slot(holder, slot);
+                if value.is_empty() {
+                    cx.heap.ics.count_miss(site, false);
+                    return Err(key_error(
+                        cx,
+                        ErrorKind::Reference,
+                        insn,
+                        "",
+                        " is not initialized",
+                    ));
+                }
+                let entry = global_entry(cx.heap, holder, slot, property);
+                let filled = insn.site() != Some(GLOBAL_NO_SITE) && cx.heap.ics.record(site, entry);
+                cx.heap.ics.count_miss(site, filled);
+                return Ok(value);
+            }
         }
     }
     cx.heap.ics.count_miss(site, false);
@@ -2176,6 +2210,40 @@ fn special_call<'a>(
                 }
             } else if argc > 0 {
                 cx.heap.vm.registers[base + b + 1] = Value::UNDEFINED;
+            }
+            called
+        }
+        Opcode::NewPerceus => {
+            let function = cx.heap.vm.registers[base + b];
+            let target = callee(cx.heap, function);
+            let site = Some(unit.ic_base as usize + insn.imm as usize);
+            let perceus_ctor = match target {
+                Callee::Bytecode(obj, bytecode) => {
+                    let u = cx.unit(cx.heap.bytecode_unit(bytecode));
+                    u.has(flags::PERCEUS_CTOR)
+                        && !u.has(flags::DERIVED)
+                        && cx.heap.function_record(obj).fields == NONE
+                }
+                _ => false,
+            };
+            let called = invoke::<true, false>(
+                cx,
+                frame,
+                unit,
+                function,
+                target,
+                b + 1,
+                Value::UNDEFINED,
+                insn.c as usize,
+                pc,
+                insn.a,
+                site,
+            );
+            if perceus_ctor
+                && matches!(called, Called::Entered(_))
+                && let Some(this_id) = cx.heap.vm.registers[frame.base as usize].as_object()
+            {
+                cx.heap.objects.set_unique_rc(this_id.index());
             }
             called
         }
@@ -3095,7 +3163,8 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     | Opcode::New
                     | Opcode::CallSpread
                     | Opcode::NewSpread
-                    | Opcode::CallPerceus => {
+                    | Opcode::CallPerceus
+                    | Opcode::NewPerceus => {
                         let mut next_frame;
                         let result = if matches!(insn.op, Opcode::Call | Opcode::CallMethod) {
                             let b = insn.b as usize;
@@ -3296,6 +3365,16 @@ fn unwind_catchable(cx: &mut Cx<'_>, thrown: Value, mut at: usize) -> Result<Res
                 }
             }
         }
+        if done.flags & frame_flags::CONSTRUCT != 0 && cx.heap.objects.has_unique() {
+            let slot = done.base as usize;
+            if slot < cx.heap.vm.registers.len() {
+                let this = cx.heap.vm.registers[slot];
+                cx.heap.vm.registers[slot] = Value::UNDEFINED;
+                if this != thrown {
+                    cx.heap.drop_perceus_value(this);
+                }
+            }
+        }
         if done.flags & frame_flags::ENTRY != 0 {
             return Err(Throw(thrown));
         }
@@ -3313,6 +3392,16 @@ fn unwind_catchable(cx: &mut Cx<'_>, thrown: Value, mut at: usize) -> Result<Res
 #[inline(never)]
 fn unwind_uncatchable(cx: &mut Cx<'_>, thrown: Value) -> Throw {
     while let Some(done) = cx.heap.vm.frames.pop() {
+        if done.flags & frame_flags::CONSTRUCT != 0 && cx.heap.objects.has_unique() {
+            let slot = done.base as usize;
+            if slot < cx.heap.vm.registers.len() {
+                let this = cx.heap.vm.registers[slot];
+                cx.heap.vm.registers[slot] = Value::UNDEFINED;
+                if this != thrown {
+                    cx.heap.drop_perceus_value(this);
+                }
+            }
+        }
         if done.flags & frame_flags::ENTRY != 0 {
             break;
         }
@@ -3336,6 +3425,9 @@ fn new_array(cx: &mut Cx<'_>, base: usize, insn: Insn) -> Result<Value, Throw> {
         heap.values.set(elements, index, value);
     }
     heap.set_array_length(array, insn.imm);
+    if insn.c != 0 {
+        heap.objects.set_unique_rc(array.0);
+    }
     Ok(Value::object(array))
 }
 
@@ -3808,7 +3900,7 @@ fn suspend_op(
             Ok(finish_return(cx, Value::object(record)))
         }
         Opcode::AsyncStart => {
-            let prototype = cx.realm.intrinsic(Intrinsic::PromisePrototype);
+            let prototype = cx.ensure_intrinsic_throw(Intrinsic::PromisePrototype)?;
             let promise = super::jobs::new_promise(cx, prototype)?;
             cx.heap.roots().push(Value::object(promise));
             let object_prototype = cx.realm.intrinsic(Intrinsic::ObjectPrototype);
@@ -3897,6 +3989,11 @@ fn finish_popped_return(cx: &mut Cx<'_>, mut done: Frame, mut value: Value) -> R
             learn_receiver_size(cx, &done);
             if value.as_object().is_none() {
                 value = cx.heap.vm.registers[done.base as usize];
+            } else if cx.heap.objects.has_unique() {
+                let this = cx.heap.vm.registers[done.base as usize];
+                if this != value {
+                    cx.heap.drop_perceus_value(this);
+                }
             }
         }
         if done.flags & frame_flags::ENTRY != 0 {

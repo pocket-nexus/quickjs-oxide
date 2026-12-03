@@ -208,6 +208,31 @@ impl Context {
         Ok(())
     }
 
+    /// Loads and runs a precompiled `.oxc` classic-script code image without
+    /// invoking the source parser or compiler.
+    pub fn eval_image_bytes(&self, bytes: &[u8]) -> Result<Value, RuntimeError> {
+        let mut entry = self.runtime.enter()?;
+        let script = entry
+            .inner
+            .core
+            .load_image(bytes)
+            .map_err(|error| match error {
+                oxide_core::bytecode::image::LoadError::Heap(
+                    oxide_core::HeapError::OutOfMemory,
+                ) => RuntimeError::OutOfMemory,
+                other => RuntimeError::Internal(other.to_string()),
+            })?;
+        let handle = entry.inner.core.hold(oxide_core::Value::object(script));
+        let outcome = entry.inner.core.run_script(script);
+        entry.inner.core.release(handle);
+        let mut view = entry.view();
+        let value = match outcome {
+            Ok(value) => value,
+            Err(throw) => return Err(view.thrown(throw)),
+        };
+        view.lift(value)
+    }
+
     /// Defines the Test262 host object `$262`; returns it.
     #[cfg(feature = "test262-host")]
     pub fn install_test262_host(&mut self) -> Result<ObjectRef, RuntimeError> {

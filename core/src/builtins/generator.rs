@@ -261,9 +261,14 @@ pub(crate) fn async_from_sync_iterator(
     iterator: Value,
     next: Value,
 ) -> Result<Value, Throw> {
-    let prototype = cx
-        .realm
-        .intrinsic(Intrinsic::AsyncFromSyncIteratorPrototype);
+    let prototype = {
+        let mark = cx.heap.roots().mark();
+        cx.heap.roots().push(iterator);
+        cx.heap.roots().push(next);
+        let res = cx.ensure_intrinsic_throw(Intrinsic::AsyncFromSyncIteratorPrototype);
+        cx.heap.roots().truncate(mark);
+        res?
+    };
     cx.heap
         .alloc_internal(
             crate::heap::object::ObjectKind::Builtin,
@@ -302,7 +307,7 @@ fn async_from_sync_parts(
     cx: &mut Cx<'_>,
     site: &CallSite,
 ) -> Result<(Value, Value, [Value; 3]), Throw> {
-    let constructor = Value::object(cx.realm.intrinsic(Intrinsic::Promise));
+    let constructor = Value::object(cx.ensure_intrinsic_throw(Intrinsic::Promise)?);
     let capability = crate::vm::jobs::new_capability(cx, constructor)?;
     let this = site
         .this(cx)
@@ -353,7 +358,7 @@ fn continuation(
         Err(throw) => return reject_with(cx, capability, throw),
     };
     root(cx, value);
-    let constructor = Value::object(cx.realm.intrinsic(Intrinsic::Promise));
+    let constructor = Value::object(cx.ensure_intrinsic_throw(Intrinsic::Promise)?);
     let wrapper = match crate::vm::jobs::promise_resolve(cx, constructor, value) {
         Ok(wrapper) => wrapper,
         Err(throw) => {

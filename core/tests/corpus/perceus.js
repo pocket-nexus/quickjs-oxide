@@ -38,6 +38,25 @@ function runReuse() {
   ];
 }
 
+class PerceusVec2 {
+  constructor(x, y) {
+    this.x = x;
+    this.y = y;
+  }
+}
+
+function runExpanded() {
+  let sum = 0;
+  for (let i = 0; i < 6; i = i + 1) {
+    let v = new PerceusVec2(i, i + 1);
+    let arr = [i, i + 2];
+    let str = "k_" + i;
+    let nested = { a: { x: i, y: i + 1 }, b: { z: i + 2, w: i + 3 } };
+    sum = sum + v.x + v.y + arr[0] + arr[1] + str.length + nested.a.x + nested.b.w;
+  }
+  return sum;
+}
+
 // 260 simultaneously-live uncaptured locals + deep expression temporaries so
 // `NewSpill`, `LoadSlot`, and `StoreSlot` stay exercised even with liveness
 // register coalescing enabled.
@@ -127,5 +146,6 @@ function liveSpill(seed) {
 
 var res = runReuse();
 print(res[0], res[1], res[2], res[3], res[4], res[5], res[6]);
+print(runExpanded());
 var sp = liveSpill(10);
 print(sp.length, sp[0], sp[258], sp[259]);

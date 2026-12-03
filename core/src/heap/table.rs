@@ -56,6 +56,25 @@ impl Table {
         self.width
     }
 
+    pub(crate) fn snapshot_parts(&self) -> (usize, &[u32], &[u32], usize) {
+        (self.width, &self.index, &self.hashes, self.live)
+    }
+
+    pub(crate) fn from_snapshot(
+        width: usize,
+        index: Vec<u32>,
+        hashes: Vec<u32>,
+        live: usize,
+    ) -> Self {
+        Table {
+            width,
+            index,
+            hashes,
+            live,
+            cursors: Vec::new(),
+        }
+    }
+
     /// Whether deleted entry `entry` is a QuickJS zombie: the record a live
     /// iterator last returned, which QuickJS keeps linked (and its printer
     /// shows as an empty item) until the iterator moves on.

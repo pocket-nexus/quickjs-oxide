@@ -202,7 +202,7 @@ fn every_opcode_round_trips_through_the_disassembler() {
         lines.next(),
         Some(
             "every: params 2, locals 2, registers 400, constants 3, children 1, this slots 0, \
-             cache sites 8"
+             cache sites 9"
         )
     );
     for (pc, (op, operands)) in expected.iter().enumerate() {
@@ -775,5 +775,115 @@ fn perceus_ownership_verifier_accepts_linear_and_rejects_aliases() {
     assert_eq!(
         validate(&bad_reuse_unit),
         Err(ValidateErrorKind::ReuseRange)
+    );
+
+    // Valid `UniqueParent` ownership transfer (`InitField` + `LoadUndefined` + 2-step `GetField` + `DropReg`).
+    let key0 = PropertyKey::index(0).unwrap();
+    let key1 = PropertyKey::index(1).unwrap();
+    let mut nested = CodeBuilder::new();
+    nested.raw(Insn::new(Opcode::NewObjectLit, 1, 1, 0, 2)); // r1 = MaybeUnique (parent)
+    nested.raw(Insn::new(Opcode::NewObjectLit, 2, 1, 0, 2)); // r2 = MaybeUnique (child)
+    nested.raw(Insn::new(Opcode::InitField, 1, 2, 0, key0.raw())); // r1 = UniqueParent, r2 = Borrowed
+    nested.a(Opcode::LoadUndefined, 2); // r2 = Primitive
+    nested.ab_key(Opcode::GetField, 3, 1, key0); // r3 = Borrowed
+    nested.ab_key(Opcode::GetField, 3, 3, key1); // r3 = Safe
+    nested.a(Opcode::DropReg, 1); // no Borrowed reg -> ok!
+    nested.a(Opcode::Return, 3);
+    let nested_unit = nested.finish(UnitLayout {
+        register_count: 5,
+        local_count: 1,
+        ..UnitLayout::default()
+    });
+    assert_eq!(validate(&nested_unit), Ok(()));
+
+    // Rejects `DropReg` on a `UniqueParent` while another register still holds a `Borrowed` child.
+    let mut bad_drop_borrowed = CodeBuilder::new();
+    bad_drop_borrowed.raw(Insn::new(Opcode::NewObjectLit, 1, 1, 0, 2));
+    bad_drop_borrowed.raw(Insn::new(Opcode::NewObjectLit, 2, 1, 0, 2));
+    bad_drop_borrowed.raw(Insn::new(Opcode::InitField, 1, 2, 0, key0.raw()));
+    bad_drop_borrowed.a(Opcode::LoadUndefined, 2);
+    bad_drop_borrowed.ab_key(Opcode::GetField, 3, 1, key0); // r3 = Borrowed
+    bad_drop_borrowed.a(Opcode::DropReg, 1); // UAF hazard: r3 still borrows child!
+    bad_drop_borrowed.op(Opcode::ReturnUndefined);
+    let bad_drop_unit = bad_drop_borrowed.finish(UnitLayout {
+        register_count: 5,
+        local_count: 1,
+        ..UnitLayout::default()
+    });
+    assert_eq!(
+        validate(&bad_drop_unit),
+        Err(ValidateErrorKind::UnescapedUnique(3))
+    );
+
+    // Rejects escaping a `Borrowed` register via `Mov` or `Return`.
+    let mut bad_ret_borrowed = CodeBuilder::new();
+    bad_ret_borrowed.raw(Insn::new(Opcode::NewObjectLit, 1, 1, 0, 2));
+    bad_ret_borrowed.raw(Insn::new(Opcode::NewObjectLit, 2, 1, 0, 2));
+    bad_ret_borrowed.raw(Insn::new(Opcode::InitField, 1, 2, 0, key0.raw()));
+    bad_ret_borrowed.a(Opcode::LoadUndefined, 2);
+    bad_ret_borrowed.ab_key(Opcode::GetField, 3, 1, key0); // r3 = Borrowed
+    bad_ret_borrowed.a(Opcode::Return, 3);
+    let bad_ret_borrowed_unit = bad_ret_borrowed.finish(UnitLayout {
+        register_count: 5,
+        local_count: 1,
+        ..UnitLayout::default()
+    });
+    assert_eq!(
+        validate(&bad_ret_borrowed_unit),
+        Err(ValidateErrorKind::UnescapedUnique(3))
+    );
+
+    // Valid `PERCEUS_CTOR`: `this` (`r0`) written via `SetField` and returned implicitly.
+    let mut good_ctor = CodeBuilder::new();
+    good_ctor.ab_key(Opcode::SetField, 0, 1, key0);
+    good_ctor.op(Opcode::ReturnUndefined);
+    let good_ctor_unit = good_ctor.finish(UnitLayout {
+        register_count: 3,
+        parameter_count: 1,
+        flags: flags::CONSTRUCTOR | flags::PERCEUS_CTOR,
+        ..UnitLayout::default()
+    });
+    assert_eq!(validate(&good_ctor_unit), Ok(()));
+
+    // Rejects `PERCEUS_CTOR` that escapes `this` (`r0`) via `Mov`.
+    let mut bad_ctor = CodeBuilder::new();
+    bad_ctor.ab(Opcode::Mov, 2, 0);
+    bad_ctor.op(Opcode::ReturnUndefined);
+    let bad_ctor_unit = bad_ctor.finish(UnitLayout {
+        register_count: 3,
+        parameter_count: 1,
+        flags: flags::CONSTRUCTOR | flags::PERCEUS_CTOR,
+        ..UnitLayout::default()
+    });
+    assert_eq!(
+        validate(&bad_ctor_unit),
+        Err(ValidateErrorKind::UnescapedUnique(0))
+    );
+
+    // Rejects untracked escape of `NewArray(c=1)` and `ConcatN(c=1)`.
+    let mut bad_arr = CodeBuilder::new();
+    bad_arr.raw(Insn::new(Opcode::NewArray, 1, 1, 1, 0));
+    bad_arr.a(Opcode::Return, 1);
+    let bad_arr_unit = bad_arr.finish(UnitLayout {
+        register_count: 3,
+        ..UnitLayout::default()
+    });
+    assert_eq!(
+        validate(&bad_arr_unit),
+        Err(ValidateErrorKind::UnescapedUnique(1))
+    );
+
+    let mut bad_str = CodeBuilder::new();
+    bad_str.a_int(Opcode::LoadInt, 1, 1);
+    bad_str.a_int(Opcode::LoadInt, 2, 2);
+    bad_str.raw(Insn::new(Opcode::ConcatN, 1, 1, 1, 2));
+    bad_str.a(Opcode::Return, 1);
+    let bad_str_unit = bad_str.finish(UnitLayout {
+        register_count: 4,
+        ..UnitLayout::default()
+    });
+    assert_eq!(
+        validate(&bad_str_unit),
+        Err(ValidateErrorKind::UnescapedUnique(1))
     );
 }

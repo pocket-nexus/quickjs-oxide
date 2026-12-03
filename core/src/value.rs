@@ -98,6 +98,11 @@ impl Value {
     /// slots. Never a JavaScript value.
     pub const EMPTY: Value = Value(boxed(TAG_SPECIAL, SPECIAL_EMPTY as u32));
 
+    #[inline]
+    pub(crate) const fn from_raw(bits: u64) -> Value {
+        Value(bits)
+    }
+
     /// A double; no attempt is made to produce an Int32. A NaN keeps its
     /// bits, as QuickJS's unboxed doubles do (x86's `0.0 / 0.0` is
     /// `0xFFF8_0000_0000_0000`, which a `Float64Array` shows), unless they

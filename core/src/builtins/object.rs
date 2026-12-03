@@ -699,10 +699,11 @@ pub(crate) fn group(
     let mut iterator = iter::get_iterator(cx, items)?;
     // The groups in order of their first member; `index` maps a key to its
     // group, by SameValue of the canonical property key or SameValueZero.
+    let map_prototype = cx.ensure_intrinsic_throw(Intrinsic::MapPrototype)?;
     let index = super::collection::new_collection(
         cx,
         crate::heap::object::InternalTag::Map,
-        cx.realm.intrinsic(Intrinsic::MapPrototype),
+        map_prototype,
     )?;
     root(cx, Value::object(index));
     let mut groups: Vec<(Value, Vec<Value>)> = Vec::new();

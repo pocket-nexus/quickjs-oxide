@@ -594,3 +594,140 @@ fn perceus_reuse_eliminates_loop_allocations_and_preserves_alias_safety() {
         );
     }
 }
+
+#[test]
+fn perceus_expanded_ownership_reclaims_ctors_arrays_strings_and_nested_literals() {
+    let source = r#"
+        class Vec2 {
+            constructor(x, y) {
+                this.x = x;
+                this.y = y;
+            }
+        }
+        function Point(x, y) {
+            this.x = x;
+            this.y = y;
+        }
+        function EscapingCtor(x) {
+            this.x = x;
+            escaped = this;
+        }
+        function ReturningCtor(x) {
+            this.x = x;
+            return { x: x + 100 };
+        }
+        let escaped = null;
+
+        function benchCtor(n) {
+            let sum = 0;
+            for (let i = 0; i < n; i++) {
+                const v = new Vec2(i, i + 1);
+                const p = new Point(i, i + 2);
+                v.x = v.x + 1;
+                sum += v.x + v.y + p.x + p.y;
+            }
+            return sum;
+        }
+
+        function benchArrays(n) {
+            let sum = 0;
+            for (let i = 0; i < n; i++) {
+                const a = [i, i + 1, i + 2];
+                a[0] = a[1] + a[2];
+                sum += a[0] + a.length;
+            }
+            return sum;
+        }
+
+        function benchStrings(n) {
+            let count = 0;
+            for (let i = 0; i < n; i++) {
+                const s1 = "item_" + i;
+                const s2 = "long_prefix_exceeding_sso_limit_" + i + "_tail";
+                if (s1.length > 5 && s1 !== "item_0") count++;
+                if (s2.length > 35 && s2 !== "never") count++;
+            }
+            return count;
+        }
+
+        function benchNested(n) {
+            let sum = 0;
+            for (let i = 0; i < n; i++) {
+                const pair = {
+                    a: { x: i, y: i + 1 },
+                    b: { z: i + 2, w: i + 3 }
+                };
+                sum += pair.a.x + pair.a.y + pair.b.z + pair.b.w;
+            }
+            return sum;
+        }
+
+        function benchConditional(n) {
+            let sum = 0;
+            for (let i = 0; i < n; i++) {
+                const v = new Vec2(i, i + 1);
+                if ((i & 1) === 0) {
+                    sum += v.x;
+                }
+            }
+            return sum;
+        }
+
+        function benchEdgeCases() {
+            const e = new EscapingCtor(7);
+            const r = new ReturningCtor(5);
+            if (e !== escaped || e.x !== 7) throw new Error("escaping ctor broken");
+            if (r.x !== 105) throw new Error("returning ctor broken");
+
+            // Setter on prototype must saturate receiver safely.
+            let setterSaw = null;
+            function WithProtoSetter(v) { this.p = v; }
+            Object.defineProperty(WithProtoSetter.prototype, "p", {
+                set(val) { setterSaw = this; this._p = val; }
+            });
+            const w = new WithProtoSetter(42);
+            if (setterSaw !== w || w._p !== 42) throw new Error("setter ctor broken");
+            return 1;
+        }
+
+        const N = 2000;
+        const r1 = benchCtor(N);
+        const r2 = benchArrays(N);
+        const r3 = benchStrings(N);
+        const r4 = benchNested(N);
+        const r5 = benchConditional(N);
+        const r6 = benchEdgeCases();
+        if (r1 !== 8004000) throw new Error("r1=" + r1);
+        if (r2 !== 4010000) throw new Error("r2=" + r2);
+        if (r3 !== 3999) throw new Error("r3=" + r3);
+        if (r4 !== 8008000) throw new Error("r4=" + r4);
+        if (r5 !== 999000) throw new Error("r5=" + r5);
+        if (r6 !== 1) throw new Error("r6=" + r6);
+    "#;
+
+    let script = compile_unlinked_script(source).unwrap();
+    let mut runtime = Runtime::new(HeapLimits::default()).unwrap();
+    let lowered = super::lower_script(&mut runtime, &script).unwrap();
+    let before = runtime.memory_report();
+    runtime.run_script(lowered.function).unwrap();
+    let after = runtime.memory_report();
+
+    if !cfg!(feature = "gc-stress") {
+        assert_eq!(
+            after.gc.collections, before.gc.collections,
+            "expected 0 GC collections across 14,000+ Perceus-reclaimed allocations"
+        );
+        assert!(
+            after.objects.live < before.objects.live + 40,
+            "expected reclaimed objects (< +40 live), got {} -> {}",
+            before.objects.live,
+            after.objects.live
+        );
+        assert!(
+            after.strings.live < before.strings.live + 40,
+            "expected reclaimed strings (< +40 live), got {} -> {}",
+            before.strings.live,
+            after.strings.live
+        );
+    }
+}

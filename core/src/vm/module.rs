@@ -958,7 +958,7 @@ fn evaluate(cx: &mut Cx<'_>, module: ObjectId) -> Result<ObjectId, Throw> {
     if let Some(promise) = slot(cx, module, CAPABILITY).as_object() {
         return Ok(promise);
     }
-    let prototype = cx.realm.intrinsic(Intrinsic::PromisePrototype);
+    let prototype = cx.ensure_intrinsic_throw(Intrinsic::PromisePrototype)?;
     let promise = super::jobs::new_promise(cx, prototype)?;
     set_slot(cx, module, CAPABILITY, Value::object(promise));
     let mut stack = Vec::new();
@@ -1096,7 +1096,7 @@ fn execute_async(cx: &mut Cx<'_>, module: ObjectId) -> Result<(), Throw> {
             Some(promise) if super::jobs::is_promise(cx, Value::object(promise)) => promise,
             _ => {
                 // A module the host compiled synchronously: settled now.
-                let prototype = cx.realm.intrinsic(Intrinsic::PromisePrototype);
+                let prototype = cx.ensure_intrinsic_throw(Intrinsic::PromisePrototype)?;
                 let settled = super::jobs::new_promise(cx, prototype)?;
                 super::jobs::fulfill_promise(cx, settled, Value::UNDEFINED);
                 settled
@@ -1262,7 +1262,7 @@ pub(crate) fn import(
     specifier: Value,
     options: Value,
 ) -> Result<Value, Throw> {
-    let prototype = cx.realm.intrinsic(Intrinsic::PromisePrototype);
+    let prototype = cx.ensure_intrinsic_throw(Intrinsic::PromisePrototype)?;
     let promise = super::jobs::new_promise(cx, prototype)?;
     let mark = cx.heap.roots().mark();
     cx.heap.roots().push(Value::object(promise));

@@ -63,11 +63,17 @@ impl View<'_> {
             Kind::Bool => Value::Bool(value.as_bool().unwrap_or(false)),
             Kind::Int32 => Value::Int(value.as_int32().unwrap_or(0)),
             Kind::Number => Value::Float(value.as_f64().unwrap_or(f64::NAN)),
-            Kind::String => Value::String(match self.core.string_repr(value) {
-                Some(StringRepr::OneByte(units)) => JsString::try_from_latin1(units)?,
-                Some(StringRepr::TwoByte(units)) => JsString::try_from_utf16_slice(units)?,
-                None => JsString::from_static(""),
-            }),
+            Kind::String => Value::String(
+                match self.core.string_repr(value).map(StringRepr::as_slice) {
+                    Some(oxide_core::heap::string::StringSlice::OneByte(units)) => {
+                        JsString::try_from_latin1(units)?
+                    }
+                    Some(oxide_core::heap::string::StringSlice::TwoByte(units)) => {
+                        JsString::try_from_utf16_slice(units)?
+                    }
+                    None => JsString::from_static(""),
+                },
+            ),
             Kind::BigInt => {
                 let decimal = self.core.bigint_decimal(value).unwrap_or_default();
                 Value::BigInt(
@@ -102,9 +108,7 @@ impl View<'_> {
             Value::Float(value) => oxide_core::Value::number(*value),
             Value::String(text) => {
                 let value = match (text.flat_latin1(), text.flat_utf16()) {
-                    (Some(units), _) => {
-                        self.core.new_string_repr(StringRepr::OneByte(units.into()))
-                    }
+                    (Some(units), _) => self.core.new_string_repr(StringRepr::from_one_byte(units)),
                     (_, Some(units)) => self.core.new_string_units(units),
                     _ => self
                         .core
@@ -1045,7 +1049,7 @@ impl View<'_> {
     // ---- intrinsics ----
 
     fn intrinsic(&mut self, intrinsic: Intrinsic) -> JsResult<ObjectRef> {
-        let object = self.core.intrinsic(intrinsic);
+        let object = self.core.ensure_intrinsic(intrinsic)?;
         Ok(self.lift_object(object))
     }
 

@@ -279,7 +279,10 @@ fn number_sites(code: &mut [Insn]) -> u32 {
     if first_global + globals > GLOBAL_NO_SITE {
         next = GLOBAL_NO_SITE + 1;
     }
-    for insn in code.iter_mut().filter(|insn| insn.op == Opcode::New) {
+    for insn in code
+        .iter_mut()
+        .filter(|insn| matches!(insn.op, Opcode::New | Opcode::NewPerceus))
+    {
         insn.imm = next;
         next += 1;
     }

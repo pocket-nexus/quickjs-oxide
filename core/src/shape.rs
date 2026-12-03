@@ -71,6 +71,10 @@ impl PropertyFlags {
         self.0
     }
 
+    pub const fn from_raw(bits: u8) -> Self {
+        PropertyFlags(bits)
+    }
+
     pub const fn has(self, flag: u8) -> bool {
         self.0 & flag != 0
     }
@@ -126,7 +130,7 @@ impl Transitions {
         }
     }
 
-    fn insert(&mut self, key: PropertyKey, flags: PropertyFlags, child: ShapeId) {
+    pub(crate) fn insert(&mut self, key: PropertyKey, flags: PropertyFlags, child: ShapeId) {
         match self {
             Transitions::None => *self = Transitions::Small(vec![(key, flags, child)]),
             Transitions::Small(entries) if entries.len() < SMALL_TRANSITIONS => {
@@ -281,6 +285,30 @@ impl Dictionary {
     /// Live entries in insertion order.
     pub fn entries(&self) -> impl Iterator<Item = &DictEntry> {
         self.entries.iter().filter(|entry| entry.slot != NONE)
+    }
+
+    pub(crate) fn snapshot_parts(&self) -> (u32, &[u32]) {
+        (self.next_slot, &self.free_slots)
+    }
+
+    pub(crate) fn from_snapshot(
+        entries: Vec<DictEntry>,
+        next_slot: u32,
+        free_slots: Vec<u32>,
+    ) -> Dictionary {
+        let mut map = FxHashMap::default();
+        map.reserve(entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            if entry.slot != NONE {
+                map.insert(entry.key, index as u32);
+            }
+        }
+        Dictionary {
+            entries,
+            map,
+            next_slot,
+            free_slots,
+        }
     }
 
     pub fn len(&self) -> usize {
