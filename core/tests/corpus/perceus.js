@@ -144,8 +144,29 @@ function liveSpill(seed) {
   ];
 }
 
+function readBorrowed(acc, m) {
+  return acc + m.count + m.sum;
+}
+
+function stepSpread(s, delta) {
+  const { count, sum } = s;
+  return { ...s, count: count + delta, sum: sum + count };
+}
+
+function runSpreadAndBorrow() {
+  let s = { count: 0, sum: 0, tag: 7 };
+  let total = 0;
+  for (let i = 0; i < 6; i = i + 1) {
+    s = stepSpread(s, 1);
+    total = readBorrowed(total, s);
+  }
+  return [s.count, s.sum, s.tag, total];
+}
+
 var res = runReuse();
 print(res[0], res[1], res[2], res[3], res[4], res[5], res[6]);
 print(runExpanded());
 var sp = liveSpill(10);
 print(sp.length, sp[0], sp[258], sp[259]);
+var sb = runSpreadAndBorrow();
+print(sb[0], sb[1], sb[2], sb[3]);

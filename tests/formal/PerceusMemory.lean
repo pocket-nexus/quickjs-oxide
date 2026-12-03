@@ -554,4 +554,249 @@ theorem slideCompact_preserves_all_values {bound : Nat} {rs : List LiveRange}
       exact tail_ge htail (Nat.le_refl _) (copyLeftStep mem writePos r) mem
         (fun idx hidx => copyLeftStep_preserves_suffix hle hidx)
 
+/-! ## Part 5: Borrowed Parameters (`UniqueFrozen`, `BorrowedParam`, `BorrowedLocal`)
+    & In-Place Spread Delta Reuse (`ReuseSpreadLit`) -/
+
+inductive BorrowState where
+  | primitive
+  | safe
+  | maybeUnique
+  | uniqueFrozen
+  | borrowedParam
+  | borrowedLocal
+  | poison
+  deriving DecidableEq, Repr
+
+abbrev BorrowAbsState := Reg → BorrowState
+
+def updateBorrowAbs (st : BorrowAbsState) (r : Reg) (s : BorrowState) : BorrowAbsState :=
+  fun r' => if r' = r then s else st r'
+
+/-- Semantic meaning of each ownership/borrowing state on register `r`.
+    Crucially:
+    - `maybeUnique`: if `rc id = 1`, `r` is the SOLE register holding `id` (zero aliases
+      in any other register or heap slot).
+    - `uniqueFrozen`: if `rc id = 1`, zero heap slots hold `id`, and any aliasing register
+      `r' ≠ r` MUST have state `borrowedLocal` (never another `maybeUnique` or `uniqueFrozen`).
+    - `borrowedParam`: read-only external borrow from the caller; if `rc id = 1`, zero heap
+      slots hold `id` and no local `maybeUnique` / `uniqueFrozen` register holds `id`.
+    - `borrowedLocal`: read-only local borrow of a `uniqueFrozen` register; if `rc id = 1`,
+      zero heap slots hold `id` and no `maybeUnique` register holds `id`. -/
+def ValidBorrowReg (rc : RcTable) (regs : RegFile) (heap : HeapSlots) (st : BorrowAbsState)
+    (r : Reg) : BorrowState → Prop
+  | .primitive => ∀ id, regs r ≠ Val.obj id
+  | .safe => ∀ id, regs r = Val.obj id → rc id = rcSaturated
+  | .maybeUnique =>
+      ∀ id, regs r = Val.obj id →
+        rc id = rcSaturated ∨
+          (rc id = 1 ∧ (∀ r', r' ≠ r → regs r' ≠ Val.obj id) ∧ (∀ o, Val.obj id ∉ heap o))
+  | .uniqueFrozen =>
+      ∀ id, regs r = Val.obj id →
+        rc id = rcSaturated ∨
+          (rc id = 1 ∧
+            (∀ r', r' ≠ r → regs r' = Val.obj id → st r' = .borrowedLocal) ∧
+            (∀ o, Val.obj id ∉ heap o))
+  | .borrowedParam =>
+      ∀ id, regs r = Val.obj id →
+        rc id = rcSaturated ∨
+          (rc id = 1 ∧
+            (∀ r', st r' = .maybeUnique ∨ st r' = .uniqueFrozen → regs r' ≠ Val.obj id) ∧
+            (∀ o, Val.obj id ∉ heap o))
+  | .borrowedLocal =>
+      ∀ id, regs r = Val.obj id →
+        rc id = rcSaturated ∨
+          (rc id = 1 ∧
+            (∀ r', st r' = .maybeUnique → regs r' ≠ Val.obj id) ∧
+            (∀ o, Val.obj id ∉ heap o))
+  | .poison => True
+
+def ValidBorrowState (rc : RcTable) (regs : RegFile) (heap : HeapSlots)
+    (st : BorrowAbsState) : Prop :=
+  HeapSaturated rc heap ∧ ∀ r, ValidBorrowReg rc regs heap st r (st r)
+
+/-- Uniqueness still holds for every `maybeUnique` register in the extended borrowing lattice:
+    neither `borrowedParam` nor `borrowedLocal` nor `uniqueFrozen` can alias it. -/
+theorem borrow_maybeUnique_uniqueness {rc : RcTable} {regs : RegFile} {heap : HeapSlots}
+    {st : BorrowAbsState} (hv : ValidBorrowState rc regs heap st) {r : Reg} {id : ObjId}
+    (hst : st r = .maybeUnique) (hr : regs r = Val.obj id) (hrc : rc id = 1) :
+    (∀ r', r' ≠ r → regs r' ≠ Val.obj id) ∧ (∀ o, Val.obj id ∉ heap o) := by
+  have hreg := hv.2 r
+  rw [hst] at hreg
+  rcases hreg id hr with hsat | ⟨_, huniqReg, huniqHeap⟩
+  · simp [rcSaturated] at hsat; omega
+  · exact ⟨huniqReg, huniqHeap⟩
+
+/-- Unfreezing theorem: once every `borrowedLocal` register has been cleared (e.g. after
+    `CallPerceus` clears the call window or `LoadUndefined` ends `ToObject` destructuring),
+    transitioning every `uniqueFrozen` register back to `maybeUnique` preserves
+    `ValidBorrowState` and restores full zero-alias uniqueness! -/
+def unfreezeAbs (st : BorrowAbsState) : BorrowAbsState :=
+  fun r => if st r = .uniqueFrozen then .maybeUnique else st r
+
+theorem unfreeze_sound {rc : RcTable} {regs : RegFile} {heap : HeapSlots}
+    {st : BorrowAbsState} (hv : ValidBorrowState rc regs heap st)
+    (hno_bl : ∀ r, st r ≠ .borrowedLocal) :
+    ValidBorrowState rc regs heap (unfreezeAbs st) := by
+  rcases hv with ⟨hheap, hregs⟩
+  refine ⟨hheap, fun r => ?_⟩
+  have hr := hregs r
+  unfold unfreezeAbs
+  cases hsr : st r <;> simp only [hsr, ↓reduceIte, ValidBorrowReg] at hr ⊢
+  · exact hr
+  · exact hr
+  · exact hr
+  · intro id hid
+    rcases hr id hid with hsat | ⟨h1, honly_bl, hnoHeap⟩
+    · exact Or.inl hsat
+    · refine Or.inr ⟨h1, ?_, hnoHeap⟩
+      intro r' hne hobj
+      exact hno_bl r' (honly_bl r' hne hobj)
+  · intro id hid
+    rcases hr id hid with hsat | ⟨h1, hnoOwn, hnoHeap⟩
+    · exact Or.inl hsat
+    · refine Or.inr ⟨h1, ?_, hnoHeap⟩
+      intro r' hown
+      apply hnoOwn r'
+      cases hsr' : st r' <;> simp [hsr'] at hown
+      · exact Or.inl rfl
+      · exact Or.inr rfl
+  · exfalso; exact hno_bl r hsr
+  · trivial
+
+/-- Soundness of `Opcode::BorrowReg dst src` from a `maybeUnique` source (`dst ≠ src`):
+    freezes `src` to `uniqueFrozen` and marks `dst` as `borrowedLocal`, preserving
+    `ValidBorrowState` and statically preventing `step(s, s)` self-aliasing because
+    `st' src = .uniqueFrozen ≠ .maybeUnique`. -/
+theorem borrow_reg_from_unique_sound {rc : RcTable} {regs : RegFile} {heap : HeapSlots}
+    {st : BorrowAbsState} (hv : ValidBorrowState rc regs heap st)
+    {dst src : Reg} (hne : dst ≠ src)
+    (hsrc_mu : st src = .maybeUnique)
+    (hdst_safe : st dst = .primitive ∨ st dst = .safe) :
+    let regs' := updateReg regs dst (regs src)
+    let st' := updateBorrowAbs (updateBorrowAbs st src .uniqueFrozen) dst .borrowedLocal
+    ValidBorrowState rc regs' heap st' ∧ st' src = .uniqueFrozen := by
+  intro regs' st'
+  have hst_src : st' src = .uniqueFrozen := by
+    simp [st', updateBorrowAbs, Ne.symm hne]
+  refine ⟨⟨hv.1, fun r => ?_⟩, hst_src⟩
+  by_cases hrd : r = dst
+  · subst hrd
+    simp only [st', regs', updateBorrowAbs, updateReg, ↓reduceIte, ValidBorrowReg]
+    intro id hid
+    have hsrc := hv.2 src
+    rw [hsrc_mu] at hsrc
+    rcases hsrc id hid with hsat | ⟨h1, hnoReg, hnoHeap⟩
+    · exact Or.inl hsat
+    · refine Or.inr ⟨h1, ?_, hnoHeap⟩
+      intro r' hmu
+      have hr'_ne_dst : r' ≠ dst := by
+        intro heq; subst heq; simp [updateBorrowAbs] at hmu
+      have hr'_ne_src : r' ≠ src := by
+        intro heq; subst heq; simp [updateBorrowAbs, Ne.symm hne] at hmu
+      simp only [updateReg, hr'_ne_dst, ↓reduceIte]
+      exact hnoReg r' hr'_ne_src
+  · by_cases hrs : r = src
+    · subst hrs
+      simp only [st', regs', updateBorrowAbs, updateReg, hrd, ↓reduceIte, ValidBorrowReg]
+      intro id hid
+      have hsrc := hv.2 src
+      rw [hsrc_mu] at hsrc
+      rcases hsrc id hid with hsat | ⟨h1, hnoReg, hnoHeap⟩
+      · exact Or.inl hsat
+      · refine Or.inr ⟨h1, ?_, hnoHeap⟩
+        intro r' hr'_ne_src hobj
+        by_cases hr'd : r' = dst
+        · subst hr'd; simp [updateBorrowAbs]
+        · simp only [updateReg, hr'd, ↓reduceIte] at hobj
+          exfalso; exact hnoReg r' hr'_ne_src hobj
+    · have hr_val : regs' r = regs r := by simp [regs', updateReg, hrd]
+      have hr_st : st' r = st r := by simp [st', updateBorrowAbs, hrd, hrs]
+      have hr := hv.2 r
+      rw [hr_st]
+      cases hsr : st r <;> simp only [hsr, ValidBorrowReg, hr_val] at hr ⊢
+      · exact hr
+      · exact hr
+      · intro id hid
+        rcases hr id hid with hsat | ⟨h1, hnoReg, hnoHeap⟩
+        · exact Or.inl hsat
+        · refine Or.inr ⟨h1, ?_, hnoHeap⟩
+          intro r' hr'
+          by_cases hr'd : r' = dst
+          · subst hr'd
+            simp only [regs', updateReg, ↓reduceIte]
+            exact hnoReg src (Ne.symm hrs)
+          · simp only [regs', updateReg, hr'd, ↓reduceIte]
+            exact hnoReg r' hr'
+      · intro id hid
+        rcases hr id hid with hsat | ⟨h1, honly_bl, hnoHeap⟩
+        · exact Or.inl hsat
+        · refine Or.inr ⟨h1, ?_, hnoHeap⟩
+          intro r' hr' hobj
+          by_cases hr'd : r' = dst
+          · subst hr'd; simp [st', updateBorrowAbs]
+          · simp only [regs', updateReg, hr'd, ↓reduceIte] at hobj
+            have hbl := honly_bl r' hr' hobj
+            have hr'_ne_src : r' ≠ src := by
+              intro heq; subst heq; rw [hsrc_mu] at hbl; cases hbl
+            simp [st', updateBorrowAbs, hr'd, hr'_ne_src, hbl]
+      · intro id hid
+        rcases hr id hid with hsat | ⟨h1, hnoOwn, hnoHeap⟩
+        · exact Or.inl hsat
+        · refine Or.inr ⟨h1, ?_, hnoHeap⟩
+          intro r' hown
+          have hr'd : r' ≠ dst := by
+            intro heq; subst heq; simp [st', updateBorrowAbs] at hown
+          simp only [regs', updateReg, hr'd, ↓reduceIte]
+          apply hnoOwn r'
+          by_cases hr's : r' = src
+          · subst hr's; exact Or.inl hsrc_mu
+          · simp only [st', updateBorrowAbs, hr'd, hr's, ↓reduceIte] at hown
+            exact hown
+      · intro id hid
+        rcases hr id hid with hsat | ⟨h1, hnoMu, hnoHeap⟩
+        · exact Or.inl hsat
+        · refine Or.inr ⟨h1, ?_, hnoHeap⟩
+          intro r' hmu
+          have hr'd : r' ≠ dst := by
+            intro heq; subst heq; simp [st', updateBorrowAbs] at hmu
+          have hr's : r' ≠ src := by
+            intro heq; subst heq; simp [st', updateBorrowAbs, Ne.symm hne] at hmu
+          simp only [st', updateBorrowAbs, hr'd, hr's, ↓reduceIte] at hmu
+          simp only [regs', updateReg, hr'd, ↓reduceIte]
+          exact hnoMu r' hmu
+      · trivial
+
+/-- Theorem 5 (`ReuseSpreadLit` observational equivalence):
+    When `donor` uniquely owns a plain data object `id` (`rc(id) == 1`, zero other
+    register or heap-slot aliases) and `overrides` are evaluated before mutation (so
+    none reference `id` or `id_new`), applying the delta overrides in-place on `id`
+    is observationally isomorphic (under `swapId id id_new`) to shallow-copying `id`
+    into a fresh `id_new`, applying the same overrides, and dropping `id`. -/
+theorem spread_delta_reuse_observational_equivalence
+    (regs : RegFile) (store : ObjStore)
+    (dst donor : Reg) (id id_new : ObjId)
+    (oldRec : ObjRecord) (updatedSlots : List Val) (newShape : Nat)
+    (hdst_ne_donor : dst ≠ donor)
+    (hfresh : store id_new = none)
+    (hno_reg_id : ∀ r, r ≠ donor → regs r ≠ Val.obj id)
+    (hno_reg_new : ∀ r, regs r ≠ Val.obj id_new)
+    (hno_updated_id : Val.obj id ∉ updatedSlots ∧ Val.obj id_new ∉ updatedSlots)
+    (hno_slot_alias : ∀ o rec, o ≠ id → store o = some rec →
+      Val.obj id ∉ rec.slots ∧ Val.obj id_new ∉ rec.slots) :
+    let finalRec : ObjRecord := {
+      oldRec with
+      shape := newShape,
+      slots := updatedSlots,
+      isPrototype := false,
+      isWeakTarget := false
+    }
+    let regsReuse := updateReg (updateReg regs donor (Val.prim 0)) dst (Val.obj id)
+    let storeReuse : ObjStore := fun o => if o = id then some finalRec else store o
+    let regsCopy := updateReg (updateReg regs donor (Val.prim 0)) dst (Val.obj id_new)
+    let storeCopy : ObjStore := fun o =>
+      if o = id_new then some finalRec else if o = id then none else store o
+    HeapIsomorphic (swapId id id_new) regsReuse regsCopy storeReuse storeCopy :=
+  drop_reuse_observational_equivalence regs store dst donor id id_new newShape updatedSlots
+    hdst_ne_donor hfresh hno_reg_id hno_reg_new hno_updated_id hno_slot_alias
+
 end QuickJsOxide.Formal

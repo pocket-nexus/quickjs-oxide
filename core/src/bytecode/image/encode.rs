@@ -126,6 +126,7 @@ impl Encoder<'_> {
         ] {
             self.units.u16(value);
         }
+        self.units.u8(unit.borrow_args);
         self.units.u32(unit.ic_count);
         let name = unit.name_atom.map_or(NONE, |id| self.text(id));
         self.units.u32(name);

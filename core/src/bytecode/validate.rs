@@ -6,7 +6,7 @@
 use alloc::{vec, vec::Vec};
 use core::fmt;
 
-use super::{Capture, CodeUnit, Format, Insn, NO_SPILL, Opcode, flags};
+use super::{Capture, CodeUnit, Format, Insn, NO_SPILL, Opcode, flags, perceus_call};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValidateErrorKind {
@@ -105,6 +105,22 @@ pub fn validate<'a>(
             || !unit.has(flags::CONSTRUCTOR))
     {
         return fail(None, E::Flags);
+    }
+    if unit.borrow_args != 0 {
+        if unit.has(flags::ASYNC | flags::GENERATOR | flags::DERIVED | flags::ARGUMENTS) {
+            return fail(None, E::Flags);
+        }
+        if unit.has(flags::PERCEUS_UNIQUE) && (unit.borrow_args & 1) != 0 {
+            return fail(None, E::Flags);
+        }
+        let valid_mask = if unit.parameter_count >= 8 {
+            0xffu8
+        } else {
+            (1u8 << unit.parameter_count) - 1
+        };
+        if unit.borrow_args & !valid_mask != 0 {
+            return fail(None, E::Flags);
+        }
     }
     let positions = &unit.debug.positions;
     if positions.windows(2).any(|pair| pair[0].pc >= pair[1].pc)
@@ -272,6 +288,34 @@ pub fn validate<'a>(
                 return fail(at, E::ReuseRange);
             }
         }
+        if insn.op == Opcode::ReuseSpreadLit {
+            let count = insn.imm >> 24;
+            let pool_start = insn.imm & 0x00ff_ffff;
+            let dst = u32::from(insn.a);
+            let candidate = u32::from(insn.b);
+            let span = count.max(1);
+            if count > 16
+                || dst + span > registers
+                || (candidate >= dst && candidate < dst + span)
+                || u64::from(pool_start) + u64::from(count) > u64::from(unit.constant_count)
+            {
+                return fail(at, E::ReuseRange);
+            }
+        }
+        if insn.op == Opcode::CallPerceus {
+            if insn.imm & !(perceus_call::BORROW_MASK | perceus_call::BORROW_ONLY) != 0 {
+                return fail(at, E::Flags);
+            }
+            let borrow_mask = (insn.imm & perceus_call::BORROW_MASK) as u8;
+            let valid_mask = if insn.c >= 8 {
+                0xffu8
+            } else {
+                (1u8 << insn.c) - 1
+            };
+            if borrow_mask & !valid_mask != 0 {
+                return fail(at, E::CallWindow);
+            }
+        }
         if let Some(site) = insn.site()
             && site >= unit.ic_count
         {
@@ -304,18 +348,20 @@ pub fn validate<'a>(
     verify_ownership(unit)
 }
 
-/// Abstract register state in the Perceus ownership & borrowing diamond lattice:
+/// Abstract register state in the Perceus ownership & borrowing lattice:
 ///
 /// ```text
-///            Poison (5)
-///           /          \
-///   UniqueParent (3)  Borrowed (4)
-///           \          /
-///          MaybeUnique (2)
-///                |
-///             Safe (1)
-///                |
-///          Primitive (0)
+///                        Poison (7)
+///              /             |             \
+///      UniqueFrozen (3) UniqueParent (4) BorrowedLocal (6)
+///              \             |             /     |
+///               \            |      BorrowedParam (5)
+///                \           |           /
+///                     MaybeUnique (2)
+///                            |
+///                         Safe (1)
+///                            |
+///                      Primitive (0)
 /// ```
 ///
 /// - `Primitive`: guaranteed non-heap primitive (`Int32`, `Number`, `Bool`,
@@ -323,21 +369,31 @@ pub fn validate<'a>(
 /// - `Safe`: primitive, or a heap reference whose saturating counter is
 ///   `RC_SATURATED (255)`. Safe to copy, store in the heap, or pass anywhere.
 /// - `MaybeUnique`: may hold a uniquely-owned (`rc == 1`) Perceus allocation
-///   whose fields/elements are all `Safe`.
+///   whose fields/elements are all `Safe`, with zero active local borrows.
+/// - `UniqueFrozen`: a `MaybeUnique` register currently lent out to one or more
+///   `BorrowedLocal` registers (via `BorrowReg` or `ToObject`). Cannot be
+///   moved, dropped, reused, mutated, or escaped while frozen; automatically
+///   unfreezes back to `MaybeUnique` once zero `BorrowedLocal` registers remain.
 /// - `UniqueParent`: may hold a uniquely-owned (`rc == 1`) Perceus container
 ///   that owns `rc == 1` leaf child values in its slots/elements. Reading a
-///   property/element yields `Borrowed`, and `DropReg`/`EscapeReg` require no
-///   live `Borrowed` register.
-/// - `Borrowed`: temporary reference loaded from a `UniqueParent` (or alias
-///   pending clear after `InitField`). Cannot escape, move, or drop; reading a
-///   field on a `Borrowed` leaf yields `Safe`.
-/// - `Poison`: join of incompatible `UniqueParent` and `Borrowed`; unreadable.
+///   property/element yields `BorrowedLocal`, and `DropReg`/`EscapeReg` require
+///   no live `BorrowedLocal` register.
+/// - `BorrowedParam`: read-only borrowed formal parameter (`CodeUnit::borrow_args`)
+///   owned by the caller. Cannot alias any local `MaybeUnique` / `UniqueParent`,
+///   and cannot be moved, dropped, reused, returned, mutated, or escaped; may
+///   be read or forwarded as a borrowed argument to `CallPerceus`.
+/// - `BorrowedLocal`: temporary read-only alias of a local `UniqueFrozen` or
+///   `UniqueParent` child. Cannot escape, move, drop, reuse, or return; reading
+///   a field on it yields `Safe`.
+/// - `Poison`: join of incompatible ownership/borrow states; unreadable.
 const STATE_PRIMITIVE: u8 = 0;
 const STATE_SAFE: u8 = 1;
 const STATE_MAYBE_UNIQUE: u8 = 2;
-const STATE_UNIQUE_PARENT: u8 = 3;
-const STATE_BORROWED: u8 = 4;
-const STATE_POISON: u8 = 5;
+const STATE_UNIQUE_FROZEN: u8 = 3;
+const STATE_UNIQUE_PARENT: u8 = 4;
+const STATE_BORROWED_PARAM: u8 = 5;
+const STATE_BORROWED_LOCAL: u8 = 6;
+const STATE_POISON: u8 = 7;
 
 #[inline]
 fn join_state(a: u8, b: u8) -> u8 {
@@ -354,24 +410,36 @@ fn join_state(a: u8, b: u8) -> u8 {
         return a;
     }
     match (a, b) {
+        (STATE_MAYBE_UNIQUE, STATE_UNIQUE_FROZEN) | (STATE_UNIQUE_FROZEN, STATE_MAYBE_UNIQUE) => {
+            STATE_UNIQUE_FROZEN
+        }
         (STATE_MAYBE_UNIQUE, STATE_UNIQUE_PARENT) | (STATE_UNIQUE_PARENT, STATE_MAYBE_UNIQUE) => {
             STATE_UNIQUE_PARENT
         }
-        (STATE_MAYBE_UNIQUE, STATE_BORROWED) | (STATE_BORROWED, STATE_MAYBE_UNIQUE) => {
-            STATE_BORROWED
+        (STATE_MAYBE_UNIQUE, STATE_BORROWED_PARAM) | (STATE_BORROWED_PARAM, STATE_MAYBE_UNIQUE) => {
+            STATE_BORROWED_PARAM
         }
+        (STATE_MAYBE_UNIQUE, STATE_BORROWED_LOCAL)
+        | (STATE_BORROWED_LOCAL, STATE_MAYBE_UNIQUE)
+        | (STATE_BORROWED_PARAM, STATE_BORROWED_LOCAL)
+        | (STATE_BORROWED_LOCAL, STATE_BORROWED_PARAM) => STATE_BORROWED_LOCAL,
         _ => STATE_POISON,
     }
 }
 
 fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
     let introduces_unique = unit.has(flags::PERCEUS_UNIQUE | flags::PERCEUS_CTOR)
+        || unit.borrow_args != 0
         || unit.code.iter().any(|insn| {
             (insn.op == Opcode::NewObjectLit && insn.b != 0)
                 || (matches!(insn.op, Opcode::NewArray | Opcode::ConcatN) && insn.c != 0)
                 || matches!(
                     insn.op,
-                    Opcode::ReuseObjectLit | Opcode::CallPerceus | Opcode::NewPerceus
+                    Opcode::ReuseObjectLit
+                        | Opcode::ReuseSpreadLit
+                        | Opcode::CallPerceus
+                        | Opcode::NewPerceus
+                        | Opcode::BorrowReg
                 )
         });
     if !introduces_unique {
@@ -387,20 +455,27 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
     let mut states = vec![STATE_PRIMITIVE; len * regs];
     let mut current = vec![STATE_PRIMITIVE; regs];
 
-    // Entry state at PC 0: `this` and formal parameters are `MaybeUnique` when
-    // `PERCEUS_UNIQUE`; `this` alone is `MaybeUnique` when `PERCEUS_CTOR`; else
-    // `Safe`. Locals/temps start `UNDEFINED` (`Primitive`).
+    // Entry state at PC 0: `this` and formal parameters start `Safe`, refined by:
+    // - `PERCEUS_UNIQUE`: parameter 0 (`r1`) starts `MaybeUnique`.
+    // - `PERCEUS_CTOR`: `this` (`r0`) starts `MaybeUnique`.
+    // - `borrow_args`: each set bit `k` marks parameter `k` (`r_{1+k}`) `BorrowedParam`.
+    // Locals/temps start `UNDEFINED` (`Primitive`).
     visited[0] = true;
     let bound = (1 + unit.parameter_count as usize).min(regs);
+    states[..bound].fill(STATE_SAFE);
     if unit.has(flags::PERCEUS_UNIQUE) {
-        states[..bound].fill(STATE_MAYBE_UNIQUE);
-    } else if unit.has(flags::PERCEUS_CTOR) {
-        if bound > 0 {
-            states[0] = STATE_MAYBE_UNIQUE;
-            states[1..bound].fill(STATE_SAFE);
+        if bound > 1 {
+            states[1] = STATE_MAYBE_UNIQUE;
         }
-    } else {
-        states[..bound].fill(STATE_SAFE);
+    } else if unit.has(flags::PERCEUS_CTOR) && bound > 0 {
+        states[0] = STATE_MAYBE_UNIQUE;
+    }
+    if unit.borrow_args != 0 {
+        for k in 0..8usize {
+            if (unit.borrow_args & (1 << k)) != 0 && 1 + k < bound {
+                states[1 + k] = STATE_BORROWED_PARAM;
+            }
+        }
     }
 
     // Pre-collect Gosub return PCs so `Ret` propagates abstract states soundly.
@@ -536,17 +611,30 @@ fn step_ownership(
             Ok(())
         }
     };
-    let check_no_borrowed_other = |state: &[u8], skip: usize| -> Result<(), ValidateError> {
+    let check_no_borrowed_local = |state: &[u8], skip: usize| -> Result<(), ValidateError> {
         for (r, &s) in state.iter().enumerate() {
-            if r != skip && s >= STATE_BORROWED {
+            if r != skip && s >= STATE_BORROWED_LOCAL {
                 return fail(at, E::UnescapedUnique(r as u32));
             }
         }
         Ok(())
     };
+    let maybe_unfreeze = |state: &mut [u8]| {
+        if !state.contains(&STATE_BORROWED_LOCAL) {
+            for s in state.iter_mut() {
+                if *s == STATE_UNIQUE_FROZEN {
+                    *s = STATE_MAYBE_UNIQUE;
+                }
+            }
+        }
+    };
     let set = |state: &mut [u8], r: u8, s: u8| {
         if (r as usize) < state.len() {
+            let was_borrowed_local = state[r as usize] == STATE_BORROWED_LOCAL;
             state[r as usize] = s;
+            if was_borrowed_local && s != STATE_BORROWED_LOCAL {
+                maybe_unfreeze(state);
+            }
         }
     };
 
@@ -554,37 +642,85 @@ fn step_ownership(
         // ---- Perceus ownership primitives ----
         O::MoveUnique => {
             let src = state[insn.b as usize];
-            if src >= STATE_BORROWED {
+            if src == STATE_UNIQUE_FROZEN || src >= STATE_BORROWED_PARAM {
                 return fail(at, E::UnescapedUnique(insn.b as u32));
             }
-            if insn.a != insn.b {
-                state[insn.b as usize] = STATE_PRIMITIVE;
+            if src == STATE_UNIQUE_PARENT {
+                check_no_borrowed_local(state, insn.b as usize)?;
             }
-            state[insn.a as usize] = src;
+            if insn.a != insn.b {
+                set(state, insn.b, STATE_PRIMITIVE);
+            }
+            set(state, insn.a, src);
+        }
+        O::BorrowReg => {
+            let src = state[insn.b as usize];
+            match src {
+                STATE_PRIMITIVE | STATE_SAFE => {
+                    set(state, insn.a, src);
+                }
+                STATE_BORROWED_PARAM => {
+                    set(state, insn.a, STATE_BORROWED_PARAM);
+                }
+                STATE_MAYBE_UNIQUE | STATE_UNIQUE_FROZEN => {
+                    if insn.a == insn.b {
+                        return fail(at, E::UnescapedUnique(insn.b as u32));
+                    }
+                    state[insn.b as usize] = STATE_UNIQUE_FROZEN;
+                    set(state, insn.a, STATE_BORROWED_LOCAL);
+                }
+                _ => return fail(at, E::UnescapedUnique(insn.b as u32)),
+            }
+        }
+        O::ToObject => {
+            let src = state[insn.b as usize];
+            match src {
+                STATE_PRIMITIVE | STATE_SAFE => {
+                    set(state, insn.a, STATE_SAFE);
+                }
+                STATE_BORROWED_PARAM => {
+                    set(state, insn.a, STATE_BORROWED_PARAM);
+                }
+                STATE_BORROWED_LOCAL if insn.a == insn.b => {
+                    set(state, insn.a, STATE_BORROWED_LOCAL);
+                }
+                STATE_MAYBE_UNIQUE | STATE_UNIQUE_FROZEN => {
+                    if insn.a == insn.b {
+                        return fail(at, E::UnescapedUnique(insn.b as u32));
+                    }
+                    state[insn.b as usize] = STATE_UNIQUE_FROZEN;
+                    set(state, insn.a, STATE_BORROWED_LOCAL);
+                }
+                _ => return fail(at, E::UnescapedUnique(insn.b as u32)),
+            }
+        }
+        O::IsUniqueSpread => {
+            check_not_poison(state, insn.b as usize)?;
+            set(state, insn.a, STATE_PRIMITIVE);
         }
         O::DropReg => {
             let s = state[insn.a as usize];
-            if s >= STATE_BORROWED {
+            if s == STATE_UNIQUE_FROZEN || s >= STATE_BORROWED_PARAM {
                 return fail(at, E::UnescapedUnique(insn.a as u32));
             }
             if s == STATE_UNIQUE_PARENT {
-                check_no_borrowed_other(state, insn.a as usize)?;
+                check_no_borrowed_local(state, insn.a as usize)?;
             }
-            state[insn.a as usize] = STATE_PRIMITIVE;
+            set(state, insn.a, STATE_PRIMITIVE);
         }
         O::EscapeReg => {
             let s = state[insn.a as usize];
-            if s >= STATE_BORROWED {
+            if s == STATE_UNIQUE_FROZEN || s >= STATE_BORROWED_PARAM {
                 return fail(at, E::UnescapedUnique(insn.a as u32));
             }
             if s == STATE_UNIQUE_PARENT {
-                check_no_borrowed_other(state, insn.a as usize)?;
+                check_no_borrowed_local(state, insn.a as usize)?;
             }
             if s >= STATE_MAYBE_UNIQUE {
-                state[insn.a as usize] = STATE_SAFE;
+                set(state, insn.a, STATE_SAFE);
             }
         }
-        O::ReuseObjectLit => {
+        O::ReuseObjectLit | O::ReuseSpreadLit => {
             let count = (insn.imm >> 24) as usize;
             let dst = insn.a as usize;
             if state[insn.b as usize] > STATE_MAYBE_UNIQUE {
@@ -593,21 +729,47 @@ fn step_ownership(
             for r in dst..dst + count {
                 check_safe(state, r)?;
             }
-            state[insn.b as usize] = STATE_PRIMITIVE;
-            state[dst] = STATE_MAYBE_UNIQUE;
+            set(state, insn.b, STATE_PRIMITIVE);
+            set(state, insn.a, STATE_MAYBE_UNIQUE);
         }
         O::CallPerceus => {
             let callee = insn.b as usize;
             check_safe(state, callee)?;
             let argc = insn.c as usize;
-            if argc >= 1 && state[callee + 1] > STATE_MAYBE_UNIQUE {
-                return fail(at, E::UnescapedUnique((callee + 1) as u32));
-            }
-            for r in (callee + 2)..(callee + 1 + argc) {
-                check_safe(state, r)?;
+            let borrow_mask = (insn.imm & perceus_call::BORROW_MASK) as u8;
+            let borrow_only = (insn.imm & perceus_call::BORROW_ONLY) != 0;
+            let linear_arg0 = !borrow_only && argc >= 1 && (borrow_mask & 1) == 0;
+            for k in 0..argc {
+                let r = callee + 1 + k;
+                if k == 0 && linear_arg0 {
+                    if state[r] > STATE_MAYBE_UNIQUE {
+                        return fail(at, E::UnescapedUnique(r as u32));
+                    }
+                } else if k < 8 && (borrow_mask & (1 << k)) != 0 {
+                    if !matches!(
+                        state[r],
+                        STATE_PRIMITIVE
+                            | STATE_SAFE
+                            | STATE_BORROWED_PARAM
+                            | STATE_BORROWED_LOCAL
+                    ) {
+                        return fail(at, E::UnescapedUnique(r as u32));
+                    }
+                } else {
+                    check_safe(state, r)?;
+                }
             }
             state[(callee + 1)..(callee + 1 + argc)].fill(STATE_PRIMITIVE);
-            state[insn.a as usize] = STATE_MAYBE_UNIQUE;
+            maybe_unfreeze(state);
+            set(
+                state,
+                insn.a,
+                if borrow_only {
+                    STATE_SAFE
+                } else {
+                    STATE_MAYBE_UNIQUE
+                },
+            );
         }
         O::NewPerceus => {
             let callee = insn.b as usize;
@@ -615,7 +777,7 @@ fn step_ownership(
             for r in callee..(callee + 2 + argc) {
                 check_safe(state, r)?;
             }
-            state[insn.a as usize] = STATE_MAYBE_UNIQUE;
+            set(state, insn.a, STATE_MAYBE_UNIQUE);
         }
 
         // ---- Object literal, array, and tracked string construction ----
@@ -639,9 +801,9 @@ fn step_ownership(
                     return fail(at, E::UnescapedUnique(insn.b as u32));
                 }
                 state[a] = STATE_UNIQUE_PARENT;
-                state[b] = STATE_BORROWED;
+                state[b] = STATE_BORROWED_LOCAL;
             } else {
-                if state[a] >= STATE_BORROWED {
+                if state[a] == STATE_UNIQUE_FROZEN || state[a] >= STATE_BORROWED_PARAM {
                     return fail(at, E::UnescapedUnique(insn.a as u32));
                 }
                 check_safe(state, b)?;
@@ -668,7 +830,8 @@ fn step_ownership(
         // ---- Moves and constants ----
         O::Mov => {
             check_safe(state, insn.b as usize)?;
-            state[insn.a as usize] = state[insn.b as usize];
+            let src = state[insn.b as usize];
+            set(state, insn.a, src);
         }
         O::Swap => {
             check_safe(state, insn.a as usize)?;
@@ -677,11 +840,18 @@ fn step_ownership(
         }
         O::LoadWide => {
             check_safe(state, insn.imm as usize)?;
-            state[insn.a as usize] = state[insn.imm as usize];
+            let src = state[insn.imm as usize];
+            set(state, insn.a, src);
         }
         O::StoreWide => {
             check_safe(state, insn.a as usize)?;
-            state[insn.imm as usize] = state[insn.a as usize];
+            let src = state[insn.a as usize];
+            let dst = insn.imm as usize;
+            let was_borrowed_local = state[dst] == STATE_BORROWED_LOCAL;
+            state[dst] = src;
+            if was_borrowed_local {
+                maybe_unfreeze(state);
+            }
         }
         O::LoadInt | O::LoadUndefined | O::LoadNull | O::LoadTrue | O::LoadFalse | O::LoadEmpty => {
             set(state, insn.a, STATE_PRIMITIVE);
@@ -695,13 +865,13 @@ fn step_ownership(
 
         // ---- Pure receiver / type / strict-equality inspections (borrow-safe) ----
         O::GetField => {
-            // Receiver `b` may be `MaybeUnique`, `UniqueParent`, or `Borrowed`
-            // (slow-path getters/Proxies saturate `rc`). Loading from a
-            // `UniqueParent` yields `Borrowed`; loading from a `Borrowed` leaf
-            // or plain `MaybeUnique` yields `Safe`.
+            // Receiver `b` may be `MaybeUnique`, `UniqueFrozen`, `UniqueParent`,
+            // `BorrowedParam`, or `BorrowedLocal` (slow-path getters/Proxies
+            // saturate `rc`). Loading from a `UniqueParent` yields `BorrowedLocal`;
+            // loading from any other non-poison state yields `Safe`.
             check_not_poison(state, insn.b as usize)?;
             let out = if state[insn.b as usize] == STATE_UNIQUE_PARENT {
-                STATE_BORROWED
+                STATE_BORROWED_LOCAL
             } else {
                 STATE_SAFE
             };
@@ -711,7 +881,7 @@ fn step_ownership(
             check_not_poison(state, insn.b as usize)?;
             check_safe(state, insn.c as usize)?;
             let out = if state[insn.b as usize] == STATE_UNIQUE_PARENT {
-                STATE_BORROWED
+                STATE_BORROWED_LOCAL
             } else {
                 STATE_SAFE
             };
@@ -904,6 +1074,12 @@ fn step_ownership(
                     }
                 }
                 Format::Call => {
+                    if matches!(insn.op, O::TailCall | O::TailCallMethod)
+                        && (unit.borrow_args != 0
+                            || state.iter().any(|&s| s >= STATE_BORROWED_PARAM))
+                    {
+                        return fail(at, E::UnescapedUnique(insn.b as u32));
+                    }
                     let operands = match insn.op {
                         O::Call | O::TailCall => 1,
                         O::CallSpread | O::NewSpread => 3,

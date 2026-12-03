@@ -207,6 +207,7 @@ fn read_unit(
     let spill_register = reader.u16()?;
     let spill_slots = reader.u16()?;
     let length = reader.u16()?;
+    let borrow_args = reader.u8()?;
     let ic_count = reader.u32()?;
     let name_atom = match reader.u32()? {
         NONE => None,
@@ -287,6 +288,7 @@ fn read_unit(
         parameter_count,
         local_count,
         flags,
+        borrow_args,
         this_slots,
         constant_count: constants.len() as u32,
         spill_register,
