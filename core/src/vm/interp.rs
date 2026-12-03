@@ -351,7 +351,26 @@ fn rare_op(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: Insn) -> Resul
         }
         Opcode::NewRegExp => (insn.a, regexp::new_regexp(cx, frame.bytecode, insn.imm)?),
         Opcode::NewArrayK => (insn.a, new_array_constants(cx, frame.bytecode, insn)?),
-        Opcode::NewObjectLit => (insn.a, new_object_literal(cx, unit, insn)?),
+        Opcode::NewObjectLit => (insn.a, new_object_literal(cx, frame, unit, insn)?),
+        Opcode::ReuseObjectLit => (insn.a, reuse_object_literal(cx, frame, unit, insn)?),
+        Opcode::MoveUnique => {
+            let value = reg(cx, insn.b);
+            if insn.a != insn.b {
+                cx.heap.vm.registers[base + insn.b as usize] = Value::UNDEFINED;
+            }
+            (insn.a, value)
+        }
+        Opcode::DropReg => {
+            let value = reg(cx, insn.a);
+            cx.heap.vm.registers[base + insn.a as usize] = Value::UNDEFINED;
+            cx.heap.drop_perceus_value(value);
+            return Ok(());
+        }
+        Opcode::EscapeReg => {
+            let value = reg(cx, insn.a);
+            cx.heap.saturate_value_rc(value);
+            return Ok(());
+        }
         Opcode::InitField => {
             let object = reg(cx, insn.a);
             let value = reg(cx, insn.b);
@@ -2121,6 +2140,45 @@ fn special_call<'a>(
                 None,
             )
         }
+        Opcode::CallPerceus => {
+            let function = cx.heap.vm.registers[base + b];
+            let target = callee(cx.heap, function);
+            let argc = insn.c as usize;
+            let perceus_ok = match target {
+                Callee::Bytecode(_, bytecode) => cx
+                    .unit(cx.heap.bytecode_unit(bytecode))
+                    .has(flags::PERCEUS_UNIQUE),
+                _ => false,
+            };
+            if !perceus_ok {
+                for r in (base + b + 1)..(base + b + 1 + argc) {
+                    let arg = cx.heap.vm.registers[r];
+                    cx.heap.saturate_value_rc(arg);
+                }
+            }
+            let called = invoke::<false, false>(
+                cx,
+                frame,
+                unit,
+                function,
+                target,
+                b,
+                Value::UNDEFINED,
+                argc,
+                pc,
+                insn.a,
+                None,
+            );
+            if perceus_ok && matches!(called, Called::Entered(_)) {
+                frame.flags |= frame_flags::PERCEUS_CALL;
+                if let Some(top) = cx.heap.vm.frames.last_mut() {
+                    top.flags |= frame_flags::PERCEUS_CALL;
+                }
+            } else if argc > 0 {
+                cx.heap.vm.registers[base + b + 1] = Value::UNDEFINED;
+            }
+            called
+        }
         _ => unreachable!("a special call"),
     }
 }
@@ -2945,7 +3003,11 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     | Opcode::ThrowType
                     | Opcode::ThrowReference
                     | Opcode::ImportCall
-                    | Opcode::ConcatN => {
+                    | Opcode::ConcatN
+                    | Opcode::MoveUnique
+                    | Opcode::DropReg
+                    | Opcode::EscapeReg
+                    | Opcode::ReuseObjectLit => {
                         let frame = current_frame!();
                         rare_op(cx, &frame, unit, *insn)
                     }
@@ -3032,7 +3094,8 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     | Opcode::TailCallMethod
                     | Opcode::New
                     | Opcode::CallSpread
-                    | Opcode::NewSpread => {
+                    | Opcode::NewSpread
+                    | Opcode::CallPerceus => {
                         let mut next_frame;
                         let result = if matches!(insn.op, Opcode::Call | Opcode::CallMethod) {
                             let b = insn.b as usize;
@@ -3149,7 +3212,10 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         // a tail call) returns to the frame below, loaded once;
                         // the backtrace's `VIA_*` marks do not matter here.
                         if frame.flags
-                            & (frame_flags::ENTRY | frame_flags::CONSTRUCT | frame_flags::TAIL)
+                            & (frame_flags::ENTRY
+                                | frame_flags::CONSTRUCT
+                                | frame_flags::TAIL
+                                | frame_flags::PERCEUS_CALL)
                             == 0
                         {
                             break 'restore Resume {
@@ -3220,6 +3286,16 @@ fn unwind_catchable(cx: &mut Cx<'_>, thrown: Value, mut at: usize) -> Result<Res
             });
         }
         let done = cx.heap.vm.frames.pop().expect("an unwinding frame");
+        if done.flags & frame_flags::PERCEUS_CALL != 0 {
+            let slot = done.base as usize + 1;
+            if slot < cx.heap.vm.registers.len() {
+                let leftover = cx.heap.vm.registers[slot];
+                cx.heap.vm.registers[slot] = Value::UNDEFINED;
+                if leftover != thrown {
+                    cx.heap.drop_perceus_value(leftover);
+                }
+            }
+        }
         if done.flags & frame_flags::ENTRY != 0 {
             return Err(Throw(thrown));
         }
@@ -3280,7 +3356,12 @@ fn new_array_constants(cx: &mut Cx<'_>, bytecode: BytecodeId, insn: Insn) -> Res
     Ok(Value::object(array))
 }
 
-fn new_object_literal(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn) -> Result<Value, Throw> {
+fn new_object_literal(
+    cx: &mut Cx<'_>,
+    frame: &Frame,
+    unit: &CodeUnit,
+    insn: Insn,
+) -> Result<Value, Throw> {
     let count = insn.imm;
     let prototype = cx.realm.intrinsic(Intrinsic::ObjectPrototype);
     let object = cx
@@ -3293,6 +3374,135 @@ fn new_object_literal(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn) -> Result<Va
     if insn.c != FIELD_NO_SITE && entry.is_filled() {
         cx.heap.objects.get_mut(object.0).shape = ShapeId(entry.w0);
         cx.heap.ics.count_hit(IcKind::Literal);
+    }
+    if insn.b != 0
+        && (!unit.has(flags::PERCEUS_UNIQUE) || frame.flags & frame_flags::PERCEUS_CALL != 0)
+    {
+        cx.heap.objects.set_unique_rc(object.0);
+    }
+    Ok(Value::object(object))
+}
+
+/// Perceus `DropReuse` literal (`Opcode::ReuseObjectLit`): reuses the dying
+/// candidate object in `b` in-place when `rc == 1` and ordinary/extensible,
+/// otherwise drops `b` and allocates a fresh literal initialized from the
+/// `count` values at `a .. a + count`.
+#[inline(never)]
+fn reuse_object_literal(
+    cx: &mut Cx<'_>,
+    frame: &Frame,
+    unit: &CodeUnit,
+    insn: Insn,
+) -> Result<Value, Throw> {
+    let count = (insn.imm >> 24) as usize;
+    let pool_start = insn.imm & 0x00ff_ffff;
+    let base = frame.base as usize;
+    let dst = base + insn.a as usize;
+    let cand_reg = base + insn.b as usize;
+    let candidate = cx.heap.vm.registers[cand_reg];
+    cx.heap.vm.registers[cand_reg] = Value::UNDEFINED;
+
+    // Ensure every stored field value is marked escaped (`RC_SATURATED`).
+    for i in 0..count {
+        let val = cx.heap.vm.registers[dst + i];
+        cx.heap.saturate_value_rc(val);
+    }
+
+    let keep_unique =
+        !unit.has(flags::PERCEUS_UNIQUE) || frame.flags & frame_flags::PERCEUS_CALL != 0;
+    let site = unit.ic_base as usize + insn.c as usize;
+    let cached_shape = if insn.c != FIELD_NO_SITE {
+        let entry = cx.heap.ics.entry(site);
+        entry.is_filled().then_some(ShapeId(entry.w0))
+    } else {
+        None
+    };
+
+    if let Some(id) = candidate.as_object()
+        && let Some(target_shape) = cached_shape
+    {
+        let idx = id.index();
+        if cx.heap.objects.rc(idx) == 1 {
+            let header = *cx.heap.objects.get(idx);
+            let needed_cap = (count as u32).next_power_of_two();
+            if header.kind == ObjectKind::Ordinary
+                && header.flags == crate::heap::object::flags::EXTENSIBLE
+                && header.elements().len == 0
+                && cx.heap.shape(target_shape).width == count as u32
+                && (header.shape == target_shape || header.slots().len == needed_cap)
+            {
+                let slots = header.slots();
+                if header.shape != target_shape {
+                    cx.heap.objects.get_mut(idx).shape = target_shape;
+                    cx.heap.values.slice_mut(slots)[count..].fill(Value::EMPTY);
+                }
+                for i in 0..count {
+                    let val = cx.heap.vm.registers[dst + i];
+                    cx.heap.values.set(slots, i as u32, val);
+                }
+                if !keep_unique {
+                    cx.heap.objects.saturate_rc(idx);
+                }
+                cx.heap.ics.count_hit(IcKind::Literal);
+                return Ok(Value::object(id));
+            }
+        }
+    }
+
+    // Miss path: drop `candidate` eagerly (if `rc == 1`, its header and slots
+    // enter the free list before `alloc_object` runs!) and construct fresh.
+    cx.heap.drop_perceus_value(candidate);
+
+    let prototype = cx.realm.intrinsic(Intrinsic::ObjectPrototype);
+    let object = cx
+        .heap
+        .alloc_object(ObjectKind::Ordinary, Some(prototype), count as u32)
+        .map_err(|error| error::heap_error(cx, error))?;
+    let entry = cx.heap.ics.entry(site);
+    if insn.c != FIELD_NO_SITE
+        && entry.is_filled()
+        && cx.heap.shape(ShapeId(entry.w0)).width == count as u32
+    {
+        cx.heap.objects.get_mut(object.0).shape = ShapeId(entry.w0);
+        let slots = cx.heap.objects.get(object.0).slots();
+        for i in 0..count {
+            let val = cx.heap.vm.registers[dst + i];
+            cx.heap.values.set(slots, i as u32, val);
+        }
+        cx.heap.ics.count_hit(IcKind::Literal);
+    } else {
+        let mark = cx.heap.roots().mark();
+        cx.heap.roots().push(Value::object(object));
+        let define_res = (|| -> Result<(), Throw> {
+            for i in 0..count {
+                let key_val = cx
+                    .heap
+                    .bytecode_constant(frame.bytecode, pool_start + i as u32);
+                let atom = key_val.as_string().expect("a literal key atom");
+                let val = cx.heap.vm.registers[dst + i];
+                property::define(cx, object, PropertyKey::atom(atom), val)?;
+            }
+            Ok(())
+        })();
+        cx.heap.roots().truncate(mark);
+        define_res?;
+
+        let final_shape = cx.heap.shape_of(object).index();
+        let filled = insn.c != FIELD_NO_SITE
+            && cx.heap.ics.record(
+                site,
+                IcEntry {
+                    w0: final_shape,
+                    w1: NONE,
+                    w2: NONE,
+                    w3: NONE,
+                },
+            );
+        cx.heap.ics.count_miss(site, filled);
+    }
+
+    if keep_unique {
+        cx.heap.objects.set_unique_rc(object.0);
     }
     Ok(Value::object(object))
 }
@@ -3673,6 +3883,16 @@ fn finish_return(cx: &mut Cx<'_>, value: Value) -> Returned {
 #[inline(never)]
 fn finish_popped_return(cx: &mut Cx<'_>, mut done: Frame, mut value: Value) -> Returned {
     loop {
+        if done.flags & frame_flags::PERCEUS_CALL != 0 {
+            let slot = done.base as usize + 1;
+            if slot < cx.heap.vm.registers.len() {
+                let leftover = cx.heap.vm.registers[slot];
+                cx.heap.vm.registers[slot] = Value::UNDEFINED;
+                if leftover != value {
+                    cx.heap.drop_perceus_value(leftover);
+                }
+            }
+        }
         if done.flags & frame_flags::CONSTRUCT != 0 {
             learn_receiver_size(cx, &done);
             if value.as_object().is_none() {

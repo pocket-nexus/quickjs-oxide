@@ -103,6 +103,11 @@ fn every_opcode_round_trips_through_the_disassembler() {
                 builder.a_int(op, 3, -5);
                 "l0, -5".into()
             }
+            Format::ABInt if op == Opcode::ReuseObjectLit => {
+                let imm = 2 << 24;
+                builder.ab_int(op, 8, 1, imm);
+                format!("t3, p0, {imm}")
+            }
             Format::ABInt => {
                 builder.ab_int(op, 3, 3, 1);
                 "l0, l0, 1".into()
@@ -197,7 +202,7 @@ fn every_opcode_round_trips_through_the_disassembler() {
         lines.next(),
         Some(
             "every: params 2, locals 2, registers 400, constants 3, children 1, this slots 0, \
-             cache sites 7"
+             cache sites 8"
         )
     );
     for (pc, (op, operands)) in expected.iter().enumerate() {
@@ -694,4 +699,81 @@ fn spill_scope_accesses_validate() {
     ] {
         assert_eq!(validate(&bad), Err(ValidateErrorKind::Spill));
     }
+}
+
+#[test]
+fn perceus_ownership_verifier_accepts_linear_and_rejects_aliases() {
+    use oxide_core::bytecode::builder::UnitLayout;
+
+    // Valid `PERCEUS_UNIQUE` unit: borrows `r1` via `GetField`, reuses `r1` via `ReuseObjectLit`, and returns `t0`.
+    let mut good = CodeBuilder::new();
+    good.ab_int(Opcode::ReuseObjectLit, 2, 1, 2 << 24);
+    good.a(Opcode::Return, 2);
+    let good_unit = good.finish(UnitLayout {
+        register_count: 5,
+        parameter_count: 1,
+        constant_count: 2,
+        flags: flags::PERCEUS_UNIQUE,
+        ..UnitLayout::default()
+    });
+    assert_eq!(validate(&good_unit), Ok(()));
+
+    // Valid tracked `NewObjectLit` -> `MoveUnique` -> `EscapeReg` -> `Mov` -> `DropReg`.
+    let mut moved = CodeBuilder::new();
+    moved.raw(Insn::new(Opcode::NewObjectLit, 2, 1, 0, 2));
+    moved.ab(Opcode::MoveUnique, 1, 2);
+    moved.a(Opcode::EscapeReg, 1);
+    moved.ab(Opcode::Mov, 3, 1);
+    moved.a(Opcode::DropReg, 1);
+    moved.op(Opcode::ReturnUndefined);
+    let moved_unit = moved.finish(UnitLayout {
+        register_count: 5,
+        local_count: 1,
+        ..UnitLayout::default()
+    });
+    assert_eq!(validate(&moved_unit), Ok(()));
+
+    // Rejects untracked `Mov` of a `MaybeUnique` register (`UnescapedUnique(2)`).
+    let mut bad_mov = CodeBuilder::new();
+    bad_mov.raw(Insn::new(Opcode::NewObjectLit, 2, 1, 0, 2));
+    bad_mov.ab(Opcode::Mov, 1, 2);
+    bad_mov.op(Opcode::ReturnUndefined);
+    let bad_mov_unit = bad_mov.finish(UnitLayout {
+        register_count: 5,
+        local_count: 1,
+        ..UnitLayout::default()
+    });
+    assert_eq!(
+        validate(&bad_mov_unit),
+        Err(ValidateErrorKind::UnescapedUnique(2))
+    );
+
+    // Rejects returning a `MaybeUnique` register from a non-`PERCEUS_UNIQUE` unit.
+    let mut bad_ret = CodeBuilder::new();
+    bad_ret.raw(Insn::new(Opcode::NewObjectLit, 2, 1, 0, 2));
+    bad_ret.a(Opcode::Return, 2);
+    let bad_ret_unit = bad_ret.finish(UnitLayout {
+        register_count: 5,
+        ..UnitLayout::default()
+    });
+    assert_eq!(
+        validate(&bad_ret_unit),
+        Err(ValidateErrorKind::UnescapedUnique(2))
+    );
+
+    // Rejects `ReuseObjectLit` whose `donor` (`b`) overlaps `[dst..dst+count)`.
+    let mut bad_reuse = CodeBuilder::new();
+    bad_reuse.ab_int(Opcode::ReuseObjectLit, 1, 2, 2 << 24);
+    bad_reuse.op(Opcode::ReturnUndefined);
+    let bad_reuse_unit = bad_reuse.finish(UnitLayout {
+        register_count: 5,
+        parameter_count: 2,
+        constant_count: 2,
+        flags: flags::PERCEUS_UNIQUE,
+        ..UnitLayout::default()
+    });
+    assert_eq!(
+        validate(&bad_reuse_unit),
+        Err(ValidateErrorKind::ReuseRange)
+    );
 }

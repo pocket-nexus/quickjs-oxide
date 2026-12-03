@@ -15,13 +15,19 @@ pub struct EvalOptions {
     /// The code is freed once nothing names it (a REPL's line), instead of
     /// living as long as the runtime.
     pub transient: bool,
+    /// Strip TypeScript type syntax directly during single-pass parsing and
+    /// specialize lowering using explicit type/interface hints.
+    pub typescript: bool,
 }
 
 impl EvalOptions {
     pub fn new(filename: impl Into<String>) -> Self {
+        let filename = filename.into();
+        let typescript = crate::engine::compiler::is_typescript_filename(&filename);
         EvalOptions {
-            filename: filename.into(),
+            filename,
             transient: false,
+            typescript,
         }
     }
 
@@ -29,6 +35,13 @@ impl EvalOptions {
     #[must_use]
     pub fn transient(mut self) -> Self {
         self.transient = true;
+        self
+    }
+
+    /// These options with [`EvalOptions::typescript`] set.
+    #[must_use]
+    pub fn typescript(mut self) -> Self {
+        self.typescript = true;
         self
     }
 }
@@ -118,14 +131,15 @@ impl FunctionBytecodeRef {
         #[cfg(test)] source: &[u8],
         #[cfg(test)] filename: &str,
         #[cfg(test)] debug_info: crate::engine::code::debug::DebugInfoMode,
+        #[cfg(test)] typescript: bool,
     ) -> Self {
         FunctionBytecodeRef {
             function,
             #[cfg(test)]
             stack: StackCode {
                 root: std::rc::Rc::new(
-                    crate::engine::compiler::compile_unlinked_script_bytes_with_filename(
-                        source, filename, debug_info,
+                    crate::engine::compiler::compile_unlinked_script_bytes_with_ts(
+                        source, filename, debug_info, typescript,
                     )
                     .expect("the script compiled once"),
                 ),

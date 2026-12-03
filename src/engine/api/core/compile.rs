@@ -10,7 +10,8 @@ use crate::engine::code::debug::DebugInfoMode;
 use crate::engine::compiler::register::{LowerError, LoweredScript, lower_owned_script_into};
 use crate::engine::compiler::{
     EvalCompileContext, compile_unlinked_eval_source_with_filename,
-    compile_unlinked_script_bytes_with_filename, compile_unlinked_script_source_with_filename,
+    compile_unlinked_module_bytes_with_ts, compile_unlinked_script_bytes_with_ts,
+    compile_unlinked_script_source_with_filename, is_typescript_filename,
 };
 use crate::source::SourceText;
 
@@ -66,13 +67,14 @@ pub(crate) enum ScriptCompileError {
 }
 
 /// Compiles and lowers the script `source` into `compiler`.
-pub(crate) fn compile_script(
+pub(crate) fn compile_script_with_ts(
     compiler: &mut Compiler<'_>,
     source: &[u8],
     filename: &str,
     debug_info: DebugInfoMode,
+    typescript: bool,
 ) -> Result<LoweredScript, ScriptCompileError> {
-    let script = compile_unlinked_script_bytes_with_filename(source, filename, debug_info)
+    let script = compile_unlinked_script_bytes_with_ts(source, filename, debug_info, typescript)
         .map_err(ScriptCompileError::Front)?;
     lower_owned_script_into(compiler, script).map_err(ScriptCompileError::Lower)
 }
@@ -160,17 +162,29 @@ pub(crate) fn compile_module(
     source: &[u8],
     debug_info: DebugInfoMode,
 ) -> Result<(ModuleSource, oxide_core::CodeUnitId), ModuleCompileError> {
+    compile_module_with_ts(
+        compiler,
+        name,
+        source,
+        debug_info,
+        is_typescript_filename(name),
+    )
+}
+
+pub(crate) fn compile_module_with_ts(
+    compiler: &mut Compiler<'_>,
+    name: &str,
+    source: &[u8],
+    debug_info: DebugInfoMode,
+    typescript: bool,
+) -> Result<(ModuleSource, oxide_core::CodeUnitId), ModuleCompileError> {
     let failure = |kind: oxide_core::ErrorKind, message: String| {
         ModuleCompileError::Core(CompileError::new(kind, message))
     };
     let module_name = crate::engine::value::JsString::try_from_utf8(name)
         .map_err(|error| failure(oxide_core::ErrorKind::Internal, error.to_string()))?;
-    let module = crate::engine::compiler::compile_unlinked_module_bytes_with_name(
-        source,
-        module_name,
-        debug_info,
-    )
-    .map_err(ModuleCompileError::Front)?;
+    let module = compile_unlinked_module_bytes_with_ts(source, module_name, debug_info, typescript)
+        .map_err(ModuleCompileError::Front)?;
     crate::engine::compiler::register::lower_module_tree_into(compiler, &module)
         .map_err(|error| ModuleCompileError::Core(lower_compile_error(error)))
 }
@@ -181,11 +195,12 @@ pub(crate) fn run_agent_script(
     runtime: &mut oxide_core::Runtime,
     source: &str,
 ) -> Result<(), String> {
-    let lowered = compile_script(
+    let lowered = compile_script_with_ts(
         &mut runtime.compiler(),
         source.as_bytes(),
         "<agent>",
         DebugInfoMode::Full,
+        false,
     )
     .map_err(|error| match error {
         ScriptCompileError::Front(error) => error.to_string(),

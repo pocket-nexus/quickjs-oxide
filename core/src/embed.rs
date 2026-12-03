@@ -308,6 +308,7 @@ impl NativeCx<'_> {
 
     /// Holds `value` for the embedder until [`NativeCx::release`].
     pub fn hold(&mut self, value: Value) -> crate::Handle {
+        self.heap.saturate_value_rc(value);
         self.heap.handles().create(value)
     }
 

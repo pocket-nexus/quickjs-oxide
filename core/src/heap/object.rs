@@ -211,6 +211,8 @@ impl ObjectHeader {
 }
 
 impl Record for ObjectHeader {
+    const TRACK_RC: bool = true;
+
     fn vacant() -> Self {
         ObjectHeader::new(
             ObjectKind::Free,

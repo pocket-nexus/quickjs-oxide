@@ -1,0 +1,925 @@
+//! Perceus ownership planning over stack bytecode (`DropReg`, `EscapeReg`,
+//! `MoveUnique`, `ReuseObjectLit`, and `CallPerceus`).
+//!
+//! Identifies three safe, high-frequency patterns that the core's publication
+//! validator (`oxide_core::bytecode::validate`) independently verifies:
+//!
+//! 1. **Eager local drop (`DropReg`):** An uncaptured local object literal
+//!    whose reads are exclusively `GetField` receiver inspections is allocated
+//!    with `rc = 1` (`NewObjectLit` with `b = 1`) and freed immediately at its
+//!    last `GetField` (`!live_out`).
+//! 2. **Perceus reuse function (`flags::PERCEUS_UNIQUE` + `ReuseObjectLit`):**
+//!    A synchronous function whose first parameter `s` (`r1`) is inspected via
+//!    `GetField` / returned directly, and that returns a 2-field plain object
+//!    literal `{ k0: e0, k1: e1 }` at `s`'s last use, reuses `s` in-place when
+//!    `rc(s) == 1`.
+//! 3. **Caller / loop linear ownership transfer (`MoveUnique` + `CallPerceus` /
+//!    intra-procedural `ReuseObjectLit`):** An uncaptured local `s` initialized
+//!    from a tracked 2-field literal and updated in a loop via `ReuseObjectLit`
+//!    or a known `PERCEUS_UNIQUE` callee transfers `rc == 1` linearly without
+//!    intermediate heap allocation.
+
+use oxide_core::{FxHashMap, FxHashSet};
+
+use super::analysis::Analysis;
+use super::liveness::Liveness;
+use crate::engine::code::bytecode::Instruction;
+use crate::engine::code::function::UnlinkedFunction;
+use crate::engine::code::function::metadata::{
+    ClosureVariableName, ConstructorKind, EvalKind, FunctionKind, TsTypeHint,
+};
+use crate::engine::value::PrimitiveValue;
+
+/// A plain object literal `{ k0: e0, ..., k_{N-1}: e_{N-1} }` (`2..=8` fields)
+/// lowered into `ReuseObjectLit`.
+#[derive(Clone, Debug)]
+pub(super) struct ReuseLitPlan {
+    /// Stack PCs of `Instruction::DefineField(k_i)` in literal order.
+    pub(super) field_pcs: Vec<usize>,
+    /// Constant indices of the string property names `[k0, ..., k_{N-1}]`.
+    pub(super) keys: Vec<u32>,
+    /// Source candidate to consume at `field_pcs.last()`.
+    pub(super) candidate: ReuseCandidate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReuseCandidate {
+    /// Parameter 0 (`r1` in the register window).
+    Param0,
+    /// Authored local `local`.
+    Local(u16),
+}
+
+/// Call site `pc` (`Instruction::Call(argc)`) lowered as `MoveUnique` + `CallPerceus`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PerceusCallSite {
+    /// Authored local passed linearly as argument 0.
+    pub(super) arg0_local: u16,
+}
+
+#[derive(Default)]
+pub(super) struct PerceusPlan {
+    /// Whether this unit sets `oxide_core::bytecode::flags::PERCEUS_UNIQUE`.
+    pub(super) unit_perceus_unique: bool,
+    /// Stack PCs of `Instruction::Object` that allocate with `b = 1` (`MaybeUnique`).
+    pub(super) tracked_object_pcs: FxHashSet<usize>,
+    /// Map from `Instruction::GetField` stack PC to an authored local to `DropReg` after it.
+    pub(super) drop_after_get_field: FxHashMap<usize, u16>,
+    /// Map from `Instruction::Object` stack PC to its `ReuseLitPlan`.
+    pub(super) reuse_literals: FxHashMap<usize, ReuseLitPlan>,
+    /// Lookup from non-final `DefineField` PC to `(object_pc, field_index)`.
+    pub(super) reuse_prefix_fields: FxHashMap<usize, (usize, usize)>,
+    /// Lookup from final `DefineField` PC to `object_pc` of an active `ReuseLitPlan`.
+    pub(super) reuse_final_fields: FxHashMap<usize, usize>,
+    /// Stack PCs of `Instruction::Return` before which parameter 0 (`r1`) must be `DropReg`ped.
+    pub(super) drop_param0_before_return: FxHashSet<usize>,
+    /// Stack PCs of `Instruction::GetArg(0)` whose result escapes and needs `EscapeReg r1`.
+    pub(super) escape_param0_at_get_arg: FxHashSet<usize>,
+    /// Stack PCs of `Instruction::GetLocal(l)` where tracked local `l` escapes (`EscapeReg`).
+    pub(super) escape_local_at_get: FxHashSet<usize>,
+    /// Map from `Instruction::Call` stack PC to `PerceusCallSite`.
+    pub(super) perceus_calls: FxHashMap<usize, PerceusCallSite>,
+    /// Locals whose `GetLocal` pushes a `MaybeUnique` register until escaped or moved.
+    pub(super) tracked_locals: FxHashSet<u16>,
+}
+
+/// Scans `pc` for an `N`-field plain data literal (`2 <= N <= max_fields`) with no
+/// labels, spreads, computed keys, prototypes, or methods inside it.
+fn scan_plain_reuse_literal(
+    function: &UnlinkedFunction,
+    analysis: &Analysis,
+    pc: usize,
+    max_fields: usize,
+) -> Option<(Vec<usize>, Vec<u32>)> {
+    let base = analysis.depth[pc]?;
+    let code = function.code();
+    let constants = function.constants();
+    let mut field_pcs = Vec::with_capacity(max_fields);
+    let mut keys = Vec::with_capacity(max_fields);
+
+    for (next, insn) in code.iter().enumerate().skip(pc + 1) {
+        let depth = analysis.depth[next]?;
+        if depth <= base {
+            break;
+        }
+        if analysis.label[next] {
+            return None;
+        }
+        if depth == base + 2
+            && let Instruction::DefineField(name) = *insn
+        {
+            if keys.contains(&name) || keys.len() >= max_fields {
+                return None;
+            }
+            let Some(PrimitiveValue::String(s)) = constants.get(name as usize)?.as_primitive()
+            else {
+                return None;
+            };
+            if super::is_tagged_int_atom(s) {
+                return None;
+            }
+            field_pcs.push(next);
+            keys.push(name);
+            continue;
+        }
+        let (popped, _) = insn.stack_effect();
+        if popped as u32 >= depth - base {
+            if matches!(
+                insn,
+                Instruction::DefineFieldComputed
+                    | Instruction::DefineMethod { .. }
+                    | Instruction::DefineMethodComputed { .. }
+                    | Instruction::SetProto
+                    | Instruction::CopyDataProperties
+                    | Instruction::CopyDataPropertiesExcluded { .. }
+            ) {
+                return None;
+            }
+            break;
+        }
+    }
+
+    if field_pcs.len() < 2 || field_pcs.len() > max_fields {
+        return None;
+    }
+    Some((field_pcs, keys))
+}
+
+/// Scan any plain literal (`>= 2` distinct named fields) ending at `last_pc`, matching `Lowerer::plain_literal`.
+fn scan_any_plain_literal_end(
+    function: &UnlinkedFunction,
+    analysis: &Analysis,
+    pc: usize,
+) -> Option<usize> {
+    let base = analysis.depth[pc]?;
+    let code = function.code();
+    let constants = function.constants();
+    let mut fields = Vec::new();
+    for (next, insn) in code.iter().enumerate().skip(pc + 1) {
+        let depth = analysis.depth[next]?;
+        if depth <= base {
+            break;
+        }
+        if analysis.label[next] {
+            return None;
+        }
+        if depth == base + 2
+            && let Instruction::DefineField(name) = *insn
+        {
+            fields.push((next, name));
+            if fields.len() > 16 {
+                return None;
+            }
+            continue;
+        }
+        let (popped, _) = insn.stack_effect();
+        if popped as u32 >= depth - base {
+            if matches!(
+                insn,
+                Instruction::DefineFieldComputed
+                    | Instruction::DefineMethod { .. }
+                    | Instruction::DefineMethodComputed { .. }
+                    | Instruction::SetProto
+                    | Instruction::CopyDataProperties
+                    | Instruction::CopyDataPropertiesExcluded { .. }
+            ) {
+                return None;
+            }
+            break;
+        }
+    }
+    if fields.len() < 2 {
+        return None;
+    }
+    let mut seen = Vec::with_capacity(fields.len());
+    for &(_, name) in &fields {
+        let Some(PrimitiveValue::String(s)) = constants.get(name as usize)?.as_primitive() else {
+            return None;
+        };
+        if super::is_tagged_int_atom(s) || seen.contains(&name) {
+            return None;
+        }
+        seen.push(name);
+    }
+    Some(fields.last()?.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_function(
+    function: &UnlinkedFunction,
+    analysis: &Analysis,
+    liveness: &Liveness,
+    captured_locals: &[bool],
+    captured_arguments: &[bool],
+    window_locals: u32,
+    coalesced_slot_of: &[u16],
+    perceus_children: &[bool],
+    known_perceus_names: &FxHashSet<crate::engine::value::JsString>,
+) -> PerceusPlan {
+    let mut plan = PerceusPlan::default();
+    let metadata = function.metadata();
+    let code = function.code();
+
+    // Bail out on eval, generator/async, derived constructor, mega-units, or `arguments`/`rest`.
+    if liveness.is_empty()
+        || metadata.eval_kind != EvalKind::None
+        || metadata.function_kind != FunctionKind::Normal
+        || metadata.constructor_kind == ConstructorKind::Derived
+        || code
+            .iter()
+            .any(|i| matches!(i, Instruction::Arguments(_) | Instruction::Rest(_)))
+    {
+        return plan;
+    }
+
+    let fusible =
+        |pc: usize| pc < code.len() && analysis.depth[pc].is_some() && !analysis.label[pc];
+
+    // ---- 1. Check if this function qualifies as `PERCEUS_UNIQUE` reusing Param 0 ----
+    let is_script_or_module =
+        metadata.is_module || function.func_name().is_none() && metadata.argument_count == 0;
+    if !is_script_or_module
+        && metadata.argument_count >= 1
+        && !captured_arguments.first().copied().unwrap_or(true)
+    {
+        try_plan_perceus_unique_param0(function, analysis, liveness, &mut plan);
+    }
+
+    // Identify locals/closure-vars in this function bound to a `PERCEUS_UNIQUE` child closure
+    // (e.g. `function step(s, n) { ... }` or `const step = (s, n) => ...`).
+    let mut perceus_callee_locals: FxHashSet<u16> = FxHashSet::default();
+    let mut perceus_callee_closures: FxHashSet<u16> = FxHashSet::default();
+    let mut child_idx = 0usize;
+    let mut child_is_perceus = vec![false; function.constants().len()];
+    for (c_idx, constant) in function.constants().iter().enumerate() {
+        if constant.as_child().is_some() {
+            if perceus_children.get(child_idx).copied().unwrap_or(false) {
+                child_is_perceus[c_idx] = true;
+            }
+            child_idx += 1;
+        }
+    }
+    // Allow direct self-recursion when `plan.unit_perceus_unique` is true!
+    if plan.unit_perceus_unique
+        && let Some(fn_name) = function.func_name()
+    {
+        for (cv_idx, cv) in function.closure_variables().iter().enumerate() {
+            if let ClosureVariableName::Constant(c) = cv.name
+                && matches!(
+                    function.constants().get(c as usize).and_then(|v| v.as_primitive()),
+                    Some(PrimitiveValue::String(s)) if s == fn_name
+                )
+            {
+                perceus_callee_closures.insert(cv_idx as u16);
+            }
+        }
+    }
+    if plan.unit_perceus_unique
+        && let Some(fn_local) = metadata.function_name_local
+    {
+        perceus_callee_locals.insert(fn_local);
+    }
+    // Also recognize sibling / enclosing `PERCEUS_UNIQUE` functions lowered earlier in this tree.
+    if !known_perceus_names.is_empty() {
+        for (cv_idx, cv) in function.closure_variables().iter().enumerate() {
+            if let ClosureVariableName::Constant(c) = cv.name
+                && let Some(PrimitiveValue::String(s)) = function
+                    .constants()
+                    .get(c as usize)
+                    .and_then(|v| v.as_primitive())
+                && known_perceus_names.contains(s)
+            {
+                perceus_callee_closures.insert(cv_idx as u16);
+            }
+        }
+    }
+
+    let local_count = usize::from(metadata.local_count);
+    let mut local_writes = vec![0u32; local_count];
+    let mut var_writes = vec![0u32; usize::from(metadata.closure_count)];
+    for insn in code {
+        match *insn {
+            Instruction::PutLocal(x)
+            | Instruction::InitializeLocal(x)
+            | Instruction::SetLocal(x)
+            | Instruction::PutLocalCheck(x)
+            | Instruction::SetLocalCheck(x) => {
+                if let Some(c) = local_writes.get_mut(usize::from(x)) {
+                    *c += 1;
+                }
+            }
+            Instruction::PutVar(x)
+            | Instruction::PutVarInit(x)
+            | Instruction::PutVarRef(x)
+            | Instruction::InitializeVarRef(x)
+            | Instruction::SetVarRef(x)
+            | Instruction::PutVarRefCheck(x)
+            | Instruction::InitializeModuleImportCollision(x)
+            | Instruction::InitializeDerivedVarRef(x)
+            | Instruction::DeleteVar(x)
+            | Instruction::GlobalReference(x) => {
+                if let Some(c) = var_writes.get_mut(usize::from(x)) {
+                    *c += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (pc, insn) in code.iter().enumerate() {
+        if analysis.depth[pc].is_none() {
+            continue;
+        }
+        if let Instruction::FClosure(c_idx) = *insn
+            && child_is_perceus
+                .get(c_idx as usize)
+                .copied()
+                .unwrap_or(false)
+        {
+            // Skip optional `SetName` right after `FClosure`.
+            let next = if fusible(pc + 1) && matches!(code[pc + 1], Instruction::SetName(_)) {
+                pc + 2
+            } else {
+                pc + 1
+            };
+            if fusible(next) {
+                match code[next] {
+                    Instruction::PutLocal(l) | Instruction::InitializeLocal(l) => {
+                        if local_writes.get(usize::from(l)).copied() == Some(1) {
+                            perceus_callee_locals.insert(l);
+                        }
+                    }
+                    Instruction::PutVar(cv)
+                    | Instruction::PutVarInit(cv)
+                    | Instruction::PutVarRef(cv)
+                    | Instruction::InitializeVarRef(cv) => {
+                        if var_writes.get(usize::from(cv)).copied() == Some(1) {
+                            perceus_callee_closures.insert(cv);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // ---- 2. Plan uncaptured window locals: Candidate A (DropReg) & Candidate C (Loop/Call Reuse) ----
+    // Precompute plain object literal store sites (`last_pc + 1 -> obj_pc`) ONCE per function,
+    // and collect only locals that actually receive a plain object literal!
+    let mut obj_for_put: FxHashMap<usize, usize> = FxHashMap::default();
+    let mut candidate_locals: Vec<u16> = Vec::new();
+    let mut seen_cand: FxHashSet<u16> = FxHashSet::default();
+    for (pc, insn) in code.iter().enumerate() {
+        if analysis.depth[pc].is_none() {
+            continue;
+        }
+        if matches!(insn, Instruction::Object)
+            && !plan.reuse_literals.contains_key(&pc)
+            && let Some(last_pc) = scan_any_plain_literal_end(function, analysis, pc)
+            && fusible(last_pc + 1)
+        {
+            let store_pc = last_pc + 1;
+            obj_for_put.insert(store_pc, pc);
+            let target_local = match code[store_pc] {
+                Instruction::PutLocal(l)
+                | Instruction::InitializeLocal(l)
+                | Instruction::PutLocalCheck(l) => Some(l),
+                Instruction::SetLocal(l) | Instruction::SetLocalCheck(l)
+                    if fusible(store_pc + 1) && matches!(code[store_pc + 1], Instruction::Drop) =>
+                {
+                    Some(l)
+                }
+                _ => None,
+            };
+            if let Some(l) = target_local
+                && usize::from(l) < local_count
+                && seen_cand.insert(l)
+            {
+                candidate_locals.push(l);
+            }
+        }
+    }
+
+    if candidate_locals.is_empty() {
+        return plan;
+    }
+
+    // Count how many authored locals map to each physical slot: only track locals
+    // that own an unshared physical slot so `DropReg` / `MoveUnique` cannot collide
+    // with another local sharing the slot on a join path.
+    let mut slot_share_count = vec![0u16; local_count + 1];
+    for &s in coalesced_slot_of {
+        if (s as usize) < slot_share_count.len() {
+            slot_share_count[s as usize] += 1;
+        }
+    }
+
+    for local in candidate_locals {
+        let local_idx = usize::from(local);
+        if captured_locals.get(local_idx).copied().unwrap_or(true) {
+            continue;
+        }
+        let Some(&phys_slot) = coalesced_slot_of.get(local_idx) else {
+            continue;
+        };
+        if u32::from(phys_slot) >= window_locals || slot_share_count[phys_slot as usize] != 1 {
+            continue;
+        }
+        // Never track a local that is live across any enclosing `catch` handler.
+        let any_catch_live = (0..code.len())
+            .any(|pc| analysis.depth[pc].is_some() && liveness.is_local_catch_live(pc, local));
+        if any_catch_live {
+            continue;
+        }
+
+        // First try Candidate A: write(s) are plain literals, all reads are `GetField` receivers.
+        if try_plan_eager_drop_local(function, analysis, liveness, local, &obj_for_put, &mut plan) {
+            continue;
+        }
+
+        // Next try Candidate C: state local initialized by 2-field plain literal and
+        // updated by 2-field `ReuseObjectLit` and/or `CallPerceus` to a known `PERCEUS_UNIQUE` fn!
+        try_plan_state_reuse_local(
+            function,
+            analysis,
+            liveness,
+            local,
+            &obj_for_put,
+            &perceus_callee_locals,
+            &perceus_callee_closures,
+            &mut plan,
+        );
+    }
+
+    plan
+}
+
+fn try_plan_perceus_unique_param0(
+    function: &UnlinkedFunction,
+    analysis: &Analysis,
+    liveness: &Liveness,
+    plan: &mut PerceusPlan,
+) -> bool {
+    let code = function.code();
+    let len = code.len();
+    let fusible = |pc: usize| pc < len && analysis.depth[pc].is_some() && !analysis.label[pc];
+
+    // Parameter 0 must never be reassigned (`PutArg(0)`/`SetArg(0)`) or catch-live.
+    for (pc, insn) in code.iter().enumerate() {
+        if analysis.depth[pc].is_none() {
+            continue;
+        }
+        if liveness.is_arg_catch_live(pc, 0) {
+            return false;
+        }
+        if matches!(insn, Instruction::PutArg(0) | Instruction::SetArg(0)) {
+            return false;
+        }
+    }
+
+    // Find all 2-field plain literals immediately followed by `Return` where param 0 is dead after!
+    let metadata = function.metadata();
+    // TypeScript `interface` annotations (`s: Particle` / `: Particle`) unlock
+    // multi-field `ReuseObjectLit` (`2..=8` fields); untyped JS stays at 2 fields.
+    let ts_max_fields = metadata
+        .ts_param_hints
+        .first()
+        .copied()
+        .into_iter()
+        .chain([metadata.ts_return_hint])
+        .filter_map(|hint| match hint {
+            TsTypeHint::Interface { field_count } => Some(usize::from(field_count)),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(2)
+        .clamp(2, 8);
+
+    let mut reuse_lits = Vec::new();
+    let mut lit_ranges = Vec::new();
+    for (pc, insn) in code.iter().enumerate() {
+        if analysis.depth[pc].is_none() {
+            continue;
+        }
+        if matches!(insn, Instruction::Object)
+            && let Some((field_pcs, keys)) =
+                scan_plain_reuse_literal(function, analysis, pc, ts_max_fields)
+            && let Some(&last_f) = field_pcs.last()
+            && fusible(last_f + 1)
+            && matches!(code[last_f + 1], Instruction::Return)
+            && !liveness.is_arg_live_out(last_f, 0)
+            && liveness.is_arg_live_out(pc, 0)
+        {
+            // If `field_pcs.len() == ts_max_fields` matches an explicit TS interface, require exact match when > 2.
+            reuse_lits.push((
+                pc,
+                ReuseLitPlan {
+                    field_pcs,
+                    keys,
+                    candidate: ReuseCandidate::Param0,
+                },
+            ));
+            lit_ranges.push(pc..=last_f);
+        }
+    }
+
+    if reuse_lits.is_empty() {
+        return false;
+    }
+
+    // Verify every `GetArg(0)` in `code` is either:
+    //  (a) immediately followed (`fusible`) by `GetField(_)` (in-place borrow!),
+    //  (b) immediately followed (`fusible`) by `Return` (`return s;`), or
+    //  (c) not inside a `lit_ranges` expression and dead-after (`!live_out`), where
+    //      we can safely emit `EscapeReg r1` at `GetArg(0)` before it escapes!
+    let mut escape_gets = FxHashSet::default();
+    for (pc, insn) in code.iter().enumerate() {
+        if analysis.depth[pc].is_none() {
+            continue;
+        }
+        if matches!(insn, Instruction::GetArg(0)) {
+            let next_ok = fusible(pc + 1)
+                && matches!(code[pc + 1], Instruction::GetField(_) | Instruction::Return);
+            if !next_ok {
+                let in_reuse_lit = lit_ranges.iter().any(|r| r.contains(&pc));
+                if in_reuse_lit {
+                    return false;
+                }
+                escape_gets.insert(pc);
+            }
+        }
+        // Reject if param 0 is mutated or any Gosub/Yield/Await/NewTarget exists.
+        if matches!(
+            insn,
+            Instruction::PutArg(0)
+                | Instruction::SetArg(0)
+                | Instruction::PushNewTarget
+                | Instruction::Gosub(_)
+                | Instruction::InitialYield
+                | Instruction::Yield
+                | Instruction::YieldStar
+                | Instruction::AsyncYieldStar
+                | Instruction::Await
+        ) {
+            return false;
+        }
+    }
+
+    // For any `Return` / `Undefined; Return` NOT preceded by `GetArg(0)` or `ReuseObjectLit`,
+    // emit `DropReg r1` before `Return` so an unreturned unique `s` is reclaimed immediately!
+    let mut drop_returns = FxHashSet::default();
+    for (pc, insn) in code.iter().enumerate() {
+        if analysis.depth[pc].is_none() {
+            continue;
+        }
+        if matches!(insn, Instruction::Return) {
+            let from_get_arg0 =
+                pc > 0 && fusible(pc) && matches!(code[pc - 1], Instruction::GetArg(0));
+            let from_reuse = reuse_lits
+                .iter()
+                .any(|(_, rp)| rp.field_pcs.last().is_some_and(|&f| f + 1 == pc));
+            if !from_get_arg0 && !from_reuse {
+                drop_returns.insert(pc);
+            }
+        }
+    }
+
+    plan.unit_perceus_unique = true;
+    plan.escape_param0_at_get_arg = escape_gets;
+    plan.drop_param0_before_return = drop_returns;
+    for (obj_pc, rp) in reuse_lits {
+        let last_idx = rp.field_pcs.len() - 1;
+        for (i, &f_pc) in rp.field_pcs[..last_idx].iter().enumerate() {
+            plan.reuse_prefix_fields.insert(f_pc, (obj_pc, i));
+        }
+        plan.reuse_final_fields
+            .insert(rp.field_pcs[last_idx], obj_pc);
+        plan.reuse_literals.insert(obj_pc, rp);
+    }
+    true
+}
+
+fn try_plan_eager_drop_local(
+    function: &UnlinkedFunction,
+    analysis: &Analysis,
+    liveness: &Liveness,
+    local: u16,
+    obj_for_put: &FxHashMap<usize, usize>,
+    plan: &mut PerceusPlan,
+) -> bool {
+    let code = function.code();
+    let len = code.len();
+    let fusible = |pc: usize| pc < len && analysis.depth[pc].is_some() && !analysis.label[pc];
+
+    let mut write_obj_pcs = Vec::new();
+    let mut read_get_field_pcs = Vec::new();
+
+    for (pc, insn) in code.iter().enumerate() {
+        if analysis.depth[pc].is_none() {
+            continue;
+        }
+        use Instruction as I;
+        match *insn {
+            I::PutLocal(l) | I::InitializeLocal(l) | I::PutLocalCheck(l) if l == local => {
+                let Some(&obj_pc) = obj_for_put.get(&pc) else {
+                    return false;
+                };
+                // `local` must not be read on any catch path during literal evaluation.
+                if (obj_pc..=pc).any(|k| liveness.is_local_catch_live(k, local))
+                    || ((obj_pc + 1)..pc).any(|k| insn_touches_local(&code[k], local))
+                {
+                    return false;
+                }
+                write_obj_pcs.push(obj_pc);
+            }
+            I::SetLocal(l) | I::SetLocalCheck(l)
+                if l == local && fusible(pc + 1) && matches!(code[pc + 1], I::Drop) =>
+            {
+                let Some(&obj_pc) = obj_for_put.get(&pc) else {
+                    return false;
+                };
+                if (obj_pc..=pc + 1).any(|k| liveness.is_local_catch_live(k, local))
+                    || ((obj_pc + 1)..pc).any(|k| insn_touches_local(&code[k], local))
+                {
+                    return false;
+                }
+                write_obj_pcs.push(obj_pc);
+            }
+            I::SetLocal(l)
+            | I::SetLocalCheck(l)
+            | I::CloseLocal(l)
+            | I::InitializeDerivedLocal(l)
+            | I::InitializePrivateName(l)
+            | I::InitializePrivateMethod(l)
+            | I::InitializePrivateAccessor(l)
+            | I::ReturnDerived(l)
+                if l == local =>
+            {
+                return false;
+            }
+            I::GetLocal(l) | I::GetLocalCheck(l) if l == local => {
+                if !fusible(pc + 1) || !matches!(code[pc + 1], I::GetField(_)) {
+                    return false;
+                }
+                read_get_field_pcs.push(pc + 1);
+            }
+            I::DefineMethod { .. } => {}
+            _ => {}
+        }
+    }
+
+    if write_obj_pcs.is_empty() || read_get_field_pcs.is_empty() {
+        return false;
+    }
+
+    let mut drops = Vec::new();
+    for &gf_pc in &read_get_field_pcs {
+        if !liveness.is_local_live_out(gf_pc, local) {
+            if plan.drop_after_get_field.contains_key(&gf_pc) {
+                return false;
+            }
+            drops.push(gf_pc);
+        }
+    }
+    if drops.is_empty() {
+        return false;
+    }
+
+    for obj_pc in write_obj_pcs {
+        plan.tracked_object_pcs.insert(obj_pc);
+    }
+    for gf_pc in drops {
+        plan.drop_after_get_field.insert(gf_pc, local);
+    }
+    plan.tracked_locals.insert(local);
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_plan_state_reuse_local(
+    function: &UnlinkedFunction,
+    analysis: &Analysis,
+    liveness: &Liveness,
+    local: u16,
+    obj_for_put: &FxHashMap<usize, usize>,
+    perceus_callee_locals: &FxHashSet<u16>,
+    perceus_callee_closures: &FxHashSet<u16>,
+    plan: &mut PerceusPlan,
+) -> bool {
+    let code = function.code();
+    let len = code.len();
+    let fusible = |pc: usize| pc < len && analysis.depth[pc].is_some() && !analysis.label[pc];
+
+    let mut init_obj_pcs = Vec::new();
+    let mut self_reuse_lits = Vec::new();
+    let mut perceus_calls = Vec::new();
+    let mut consumed_get_pcs = FxHashSet::default();
+
+    for (pc, insn) in code.iter().enumerate() {
+        if analysis.depth[pc].is_none() {
+            continue;
+        }
+        let is_consuming_write = matches!(
+            *insn,
+            Instruction::PutLocal(l)
+                | Instruction::InitializeLocal(l)
+                | Instruction::PutLocalCheck(l)
+                if l == local
+        ) || matches!(
+            *insn,
+            Instruction::SetLocal(l) | Instruction::SetLocalCheck(l)
+                if l == local && fusible(pc + 1) && matches!(code[pc + 1], Instruction::Drop)
+        );
+        if is_consuming_write {
+            // Case 1: Preceded by a plain literal `{ ... }` ending at `pc - 1` (`fusible(pc)`).
+            let mut matched = false;
+            if pc > 0
+                && fusible(pc)
+                && let Some(&cand_obj) = obj_for_put.get(&pc)
+                && !plan.reuse_literals.contains_key(&cand_obj)
+            {
+                let catch_safe = !(cand_obj..=pc).any(|k| liveness.is_local_catch_live(k, local));
+                let reads_local = ((cand_obj + 1)..pc).any(|k| {
+                    matches!(
+                        code[k],
+                        Instruction::GetLocal(l) | Instruction::GetLocalCheck(l) if l == local
+                    )
+                });
+                if let Some((field_pcs, keys)) =
+                    scan_plain_reuse_literal(function, analysis, cand_obj, 2)
+                    && field_pcs.last() == Some(&(pc - 1))
+                    && catch_safe
+                {
+                    if reads_local {
+                        self_reuse_lits.push((
+                            cand_obj,
+                            ReuseLitPlan {
+                                field_pcs,
+                                keys,
+                                candidate: ReuseCandidate::Local(local),
+                            },
+                        ));
+                        matched = true;
+                    } else if !liveness.is_local_live_in(cand_obj, local) {
+                        init_obj_pcs.push(cand_obj);
+                        matched = true;
+                    }
+                } else if catch_safe && !reads_local && !liveness.is_local_live_in(cand_obj, local)
+                {
+                    init_obj_pcs.push(cand_obj);
+                    matched = true;
+                }
+            }
+
+            // Case 2: Preceded by `Call(argc)` (`argc >= 1`) to a known `PERCEUS_UNIQUE` callee.
+            if !matched
+                && pc >= 3
+                && fusible(pc)
+                && let Instruction::Call(argc) = code[pc - 1]
+                && (1..=4).contains(&argc)
+            {
+                let call_pc = pc - 1;
+                if let Some(get_s_pc) = find_perceus_call_arg0(
+                    code,
+                    analysis,
+                    call_pc,
+                    argc,
+                    local,
+                    perceus_callee_locals,
+                    perceus_callee_closures,
+                ) && !(get_s_pc..=pc).any(|k| liveness.is_local_catch_live(k, local))
+                    && !((get_s_pc + 1)..pc).any(|k| insn_touches_local(&code[k], local))
+                {
+                    consumed_get_pcs.insert(get_s_pc);
+                    perceus_calls.push((call_pc, PerceusCallSite { arg0_local: local }));
+                    matched = true;
+                }
+            }
+
+            if !matched {
+                return false;
+            }
+        } else if matches!(
+            *insn,
+            Instruction::SetLocal(l)
+                | Instruction::SetLocalCheck(l)
+                | Instruction::CloseLocal(l)
+                | Instruction::InitializeDerivedLocal(l)
+                | Instruction::InitializePrivateName(l)
+                | Instruction::InitializePrivateMethod(l)
+                | Instruction::InitializePrivateAccessor(l)
+                | Instruction::ReturnDerived(l)
+                if l == local
+        ) {
+            return false;
+        }
+    }
+
+    if init_obj_pcs.is_empty() || (self_reuse_lits.is_empty() && perceus_calls.is_empty()) {
+        return false;
+    }
+
+    let mut escape_gets = Vec::new();
+    for (pc, insn) in code.iter().enumerate() {
+        if analysis.depth[pc].is_none() {
+            continue;
+        }
+        if matches!(*insn, Instruction::GetLocal(l) | Instruction::GetLocalCheck(l) if l == local) {
+            if consumed_get_pcs.contains(&pc) {
+                continue;
+            }
+            if fusible(pc + 1) && matches!(code[pc + 1], Instruction::GetField(_)) {
+                continue;
+            }
+            if !liveness.is_local_live_out(pc, local) {
+                escape_gets.push(pc);
+            } else {
+                return false;
+            }
+        }
+    }
+
+    for obj_pc in init_obj_pcs {
+        plan.tracked_object_pcs.insert(obj_pc);
+    }
+    for (obj_pc, rp) in self_reuse_lits {
+        let last_idx = rp.field_pcs.len() - 1;
+        for (i, &f_pc) in rp.field_pcs[..last_idx].iter().enumerate() {
+            plan.reuse_prefix_fields.insert(f_pc, (obj_pc, i));
+        }
+        plan.reuse_final_fields
+            .insert(rp.field_pcs[last_idx], obj_pc);
+        plan.reuse_literals.insert(obj_pc, rp);
+    }
+    for (call_pc, site) in perceus_calls {
+        plan.perceus_calls.insert(call_pc, site);
+    }
+    for esc_pc in escape_gets {
+        plan.escape_local_at_get.insert(esc_pc);
+    }
+    plan.tracked_locals.insert(local);
+    true
+}
+
+/// Matches `<load callee>; GetLocal(local); <argc-1 simple args>; Call(argc)` at `call_pc`.
+fn find_perceus_call_arg0(
+    code: &[Instruction],
+    analysis: &Analysis,
+    call_pc: usize,
+    argc: u16,
+    local: u16,
+    perceus_callee_locals: &FxHashSet<u16>,
+    perceus_callee_closures: &FxHashSet<u16>,
+) -> Option<usize> {
+    let call_depth = analysis.depth[call_pc]?;
+    let arg0_depth = call_depth.checked_sub(u32::from(argc))?;
+    let callee_depth = arg0_depth.checked_sub(1)?;
+
+    let mut arg0_pc = None;
+    for pc in (0..call_pc).rev() {
+        if analysis.label[pc + 1] {
+            return None;
+        }
+        let d = analysis.depth[pc]?;
+        if d == arg0_depth && arg0_pc.is_none() {
+            match code[pc] {
+                Instruction::GetLocal(l) | Instruction::GetLocalCheck(l) if l == local => {
+                    arg0_pc = Some(pc);
+                }
+                _ => return None,
+            }
+        }
+        if d == callee_depth {
+            let known_callee = match code[pc] {
+                Instruction::GetLocal(l) | Instruction::GetLocalCheck(l) => {
+                    perceus_callee_locals.contains(&l)
+                }
+                Instruction::GetVar(cv)
+                | Instruction::GetVarUndef(cv)
+                | Instruction::GetVarRef(cv)
+                | Instruction::GetVarRefCheck(cv) => perceus_callee_closures.contains(&cv),
+                _ => false,
+            };
+            return known_callee.then_some(arg0_pc?);
+        }
+    }
+    None
+}
+
+fn insn_touches_local(insn: &Instruction, local: u16) -> bool {
+    matches!(
+        *insn,
+        Instruction::GetLocal(l)
+            | Instruction::GetLocalCheck(l)
+            | Instruction::PutLocal(l)
+            | Instruction::InitializeLocal(l)
+            | Instruction::PutLocalCheck(l)
+            | Instruction::SetLocal(l)
+            | Instruction::SetLocalCheck(l)
+            | Instruction::SetLocalUninitialized(l)
+            | Instruction::CloseLocal(l)
+            | Instruction::InitializeDerivedLocal(l)
+            | Instruction::ReturnDerived(l)
+            if l == local
+    )
+}

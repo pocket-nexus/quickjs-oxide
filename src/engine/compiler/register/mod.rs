@@ -25,6 +25,8 @@
 mod analysis;
 #[cfg(test)]
 mod ic_tests;
+mod liveness;
+mod perceus;
 #[cfg(test)]
 pub(crate) mod run_tests;
 #[cfg(test)]
@@ -43,6 +45,10 @@ use oxide_core::vm::compile::Compiler;
 use oxide_core::{HeapError, ObjectId, PropertyKey, Runtime, StringId, Value as CoreValue};
 
 use self::analysis::{Analysis, analyze_into};
+use self::liveness::{
+    CoalescedLocals, Liveness, LivenessScratch, compute_into as compute_liveness,
+};
+use self::perceus::{PerceusPlan, ReuseCandidate, plan_function};
 use crate::engine::code::bytecode::{
     ApplyKind, ArgumentsKind, DefineMethodKind, Instruction, IteratorCallKind, PrivateNameSource,
 };
@@ -328,13 +334,20 @@ fn lower_tree(
     runtime: &mut Compiler<'_>,
     tree: &mut TreeCache,
     function: &UnlinkedFunction,
-    parent: Option<Layout>,
+    parent: Option<&Layout>,
     inferred: Option<&JsString>,
     constants: &mut FxHashMap<CodeUnitId, Vec<CoreValue>>,
 ) -> Result<CodeUnitId, LowerError> {
     let mut analysis = tree.analyses.pop().unwrap_or_default();
     analyze_into(function.code(), &mut analysis, &mut tree.analysis_scratch)?;
-    let layout = Layout::of(function, &analysis)?;
+    let mut liveness = tree.livenesses.pop().unwrap_or_default();
+    compute_liveness(
+        function,
+        &analysis,
+        &mut liveness,
+        &mut tree.liveness_scratch,
+    );
+    let layout = Layout::of_with_liveness(function, &analysis, &liveness)?;
     let names = inferred_names(function, &analysis);
     let mut children = Vec::new();
     for (index, constant) in function.constants().iter().enumerate() {
@@ -344,17 +357,24 @@ fn lower_tree(
                 runtime,
                 tree,
                 child,
-                Some(layout),
+                Some(&layout),
                 name,
                 constants,
             )?);
         }
     }
     let named = names.iter().map(Option::is_some).collect();
-    let (unit, pool) = lower_function(
-        runtime, tree, function, analysis, layout, parent, children, inferred, named,
+    let (unit, pool) = lower_function_with_liveness(
+        runtime, tree, function, analysis, liveness, layout, parent, children, inferred, named,
     )?;
+    let is_perceus_unique = unit.has(flags::PERCEUS_UNIQUE);
     let id = runtime.publish(unit)?;
+    if is_perceus_unique
+        && let Some(fn_name) = function.func_name().or(inferred)
+        && !fn_name.is_empty()
+    {
+        tree.perceus_fn_names.insert(fn_name.clone());
+    }
     constants.insert(id, pool);
     Ok(id)
 }
@@ -417,6 +437,7 @@ fn inferred_names<'f>(
 /// Lowers one function whose children are already published, given its
 /// analysis and the layout that analysis gives it. `inferred` is the name its
 /// parent gives it, `named` the children it gives one ([`inferred_names`]).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn lower_function(
     runtime: &mut Compiler<'_>,
@@ -424,14 +445,57 @@ fn lower_function(
     function: &UnlinkedFunction,
     analysis: Analysis,
     layout: Layout,
-    parent: Option<Layout>,
+    parent: Option<&Layout>,
+    children: Vec<CodeUnitId>,
+    inferred: Option<&JsString>,
+    named: Vec<bool>,
+) -> Result<(CodeUnit, Vec<CoreValue>), LowerError> {
+    let mut liveness = Liveness::default();
+    compute_liveness(
+        function,
+        &analysis,
+        &mut liveness,
+        &mut tree.liveness_scratch,
+    );
+    lower_function_with_liveness(
+        runtime, tree, function, analysis, liveness, layout, parent, children, inferred, named,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_function_with_liveness(
+    runtime: &mut Compiler<'_>,
+    tree: &mut TreeCache,
+    function: &UnlinkedFunction,
+    analysis: Analysis,
+    liveness: Liveness,
+    layout: Layout,
+    parent: Option<&Layout>,
     children: Vec<CodeUnitId>,
     inferred: Option<&JsString>,
     named: Vec<bool>,
 ) -> Result<(CodeUnit, Vec<CoreValue>), LowerError> {
     check_surface(function)?;
     let is_script = parent.is_none() && !function.metadata().is_module;
-    let mut lowerer = Lowerer::new(runtime, tree, function, analysis, layout, is_script)?;
+    let perceus_children: Vec<bool> = children
+        .iter()
+        .map(|&cid| {
+            runtime
+                .units()
+                .lookup(cid)
+                .is_some_and(|u| u.has(flags::PERCEUS_UNIQUE))
+        })
+        .collect();
+    let mut lowerer = Lowerer::new(
+        runtime,
+        tree,
+        function,
+        analysis,
+        liveness,
+        layout,
+        is_script,
+        &perceus_children,
+    )?;
     lowerer.inferred_name = inferred.cloned();
     lowerer.named_children = named;
     lowerer.prologue()?;
@@ -453,7 +517,10 @@ struct TreeCache {
     /// function lowers at a time.
     analyses: Vec<Analysis>,
     analysis_scratch: analysis::Scratch,
+    livenesses: Vec<Liveness>,
+    liveness_scratch: LivenessScratch,
     lowering: LowerScratch,
+    perceus_fn_names: oxide_core::FxHashSet<JsString>,
     /// Each function's source text moved out of an owned tree, in the order
     /// the functions lower (children first); `None` copies it from the tree.
     sources: Option<std::vec::IntoIter<Option<Box<[u8]>>>>,
@@ -481,7 +548,7 @@ struct LowerScratch {
 /// `temp_registers` depths in registers and the deeper ones in the spill
 /// scope's slots after the spilled locals, reached through [`SCRATCH`]
 /// registers above the temporaries.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Layout {
     first_local: u32,
     window_locals: u32,
@@ -494,6 +561,7 @@ struct Layout {
     first_temp_slot: u32,
     /// The register a construction writes `new.target` into: a hidden local right after the parameters.
     new_target: Option<u32>,
+    coalesced: CoalescedLocals,
 }
 
 /// Whether a function reads `new.target`: the prologue's pseudo binding, a
@@ -518,12 +586,59 @@ const SPILLED: u32 = 1 << 20;
 /// the instruction being built, taken in turn.
 const SCRATCH: u32 = 8;
 
+fn captured_bindings(function: &UnlinkedFunction) -> Result<(Vec<bool>, Vec<bool>), LowerError> {
+    let metadata = function.metadata();
+    let mut captured_arguments = vec![false; usize::from(metadata.argument_count)];
+    let mut captured_locals = vec![false; usize::from(metadata.local_count)];
+    for constant in function.constants() {
+        let Some(child) = constant.as_child() else {
+            continue;
+        };
+        for variable in child.closure_variables() {
+            let slot = match variable.source {
+                ClosureSource::ParentLocal(local) => captured_locals.get_mut(local as usize),
+                ClosureSource::ParentArgument(argument) => {
+                    captured_arguments.get_mut(argument as usize)
+                }
+                _ => continue,
+            };
+            *slot.ok_or_else(|| LowerError::Internal("capture out of range".into()))? = true;
+        }
+    }
+    if function
+        .code()
+        .iter()
+        .any(|instruction| matches!(instruction, Instruction::Arguments(ArgumentsKind::Mapped)))
+    {
+        captured_arguments.fill(true);
+    }
+    Ok((captured_arguments, captured_locals))
+}
+
 impl Layout {
+    #[cfg(test)]
     fn of(function: &UnlinkedFunction, analysis: &Analysis) -> Result<Layout, LowerError> {
+        let mut liveness = Liveness::default();
+        compute_liveness(
+            function,
+            analysis,
+            &mut liveness,
+            &mut LivenessScratch::default(),
+        );
+        Self::of_with_liveness(function, analysis, &liveness)
+    }
+
+    fn of_with_liveness(
+        function: &UnlinkedFunction,
+        analysis: &Analysis,
+        liveness: &Liveness,
+    ) -> Result<Layout, LowerError> {
+        let (_, captured_locals) = captured_bindings(function)?;
+        let coalesced = liveness.coalesce_locals(function, &captured_locals);
         let metadata = function.metadata();
         let new_target = uses_new_target(function).then(|| 1 + u32::from(metadata.argument_count));
         let first_local = 1 + u32::from(metadata.argument_count) + u32::from(new_target.is_some());
-        let locals = u32::from(metadata.local_count);
+        let locals = u32::from(coalesced.physical_count);
         // One temporary above the deepest stack for scratch values.
         let temps = analysis.max_depth + 1;
         let window = oxide_core::bytecode::WINDOW;
@@ -537,6 +652,7 @@ impl Layout {
                 temp_registers: u32::MAX,
                 first_temp_slot: 0,
                 new_target,
+                coalesced,
             });
         }
         if let Some(window_locals) = window
@@ -552,6 +668,7 @@ impl Layout {
                 temp_registers: u32::MAX,
                 first_temp_slot: 0,
                 new_target,
+                coalesced,
             });
         }
         // The operand stack passes the window: a quarter of it at most for
@@ -575,16 +692,22 @@ impl Layout {
             temp_registers,
             first_temp_slot: spilled_locals,
             new_target,
+            coalesced,
         })
     }
 
-    fn local(&self, local: u16) -> u32 {
-        let local = u32::from(local);
-        if local < self.window_locals {
-            self.first_local + local
+    fn physical_local(&self, slot: u16) -> u32 {
+        let slot = u32::from(slot);
+        if slot < self.window_locals {
+            self.first_local + slot
         } else {
-            SPILLED + local - self.window_locals
+            SPILLED + slot - self.window_locals
         }
+    }
+
+    fn local(&self, local: u16) -> u32 {
+        let slot = self.coalesced.slot_of[usize::from(local)];
+        self.physical_local(slot)
     }
 }
 
@@ -876,40 +999,33 @@ struct Lowerer<'a, 'c> {
     /// The children whose units carry the name the `SetName` after their
     /// `FClosure` gives: that `SetName` emits nothing.
     named_children: Vec<bool>,
+    liveness: Liveness,
+    perceus: PerceusPlan,
+    /// Temporary registers currently holding a `MaybeUnique` (`rc == 1`) value.
+    unique_temps: FxHashSet<u32>,
 }
 
 impl<'a, 'c> Lowerer<'a, 'c> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         runtime: &'a mut Compiler<'c>,
         tree: &'a mut TreeCache,
         function: &'a UnlinkedFunction,
         analysis: Analysis,
+        liveness: Liveness,
         layout: Layout,
         is_script: bool,
+        perceus_children: &[bool],
     ) -> Result<Self, LowerError> {
-        let metadata = function.metadata();
-        let arguments = u32::from(metadata.argument_count);
-        let locals = u32::from(metadata.local_count);
-        let mut captured_arguments = vec![false; arguments as usize];
-        let mut captured_locals = vec![false; locals as usize];
+        let (captured_arguments, captured_locals) = captured_bindings(function)?;
         let mut child_ordinal = vec![NO_SLOT; function.constants().len()];
         let mut children = 0;
         for (index, constant) in function.constants().iter().enumerate() {
-            let Some(child) = constant.as_child() else {
+            let Some(_child) = constant.as_child() else {
                 continue;
             };
             child_ordinal[index] = children;
             children += 1;
-            for variable in child.closure_variables() {
-                let slot = match variable.source {
-                    ClosureSource::ParentLocal(local) => captured_locals.get_mut(local as usize),
-                    ClosureSource::ParentArgument(argument) => {
-                        captured_arguments.get_mut(argument as usize)
-                    }
-                    _ => continue,
-                };
-                *slot.ok_or_else(|| LowerError::Internal("capture out of range".into()))? = true;
-            }
         }
         let code = function.code();
         let scratch = &mut tree.lowering;
@@ -923,14 +1039,17 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         let origins = std::mem::take(&mut scratch.origins);
         let stack = std::mem::take(&mut scratch.stack);
         debug_assert!(fixups.is_empty() && origins.is_empty() && stack.is_empty());
-        // A mapped `arguments` object aliases the parameters
-        // through cells, so every parameter of such a function is one.
-        if code
-            .iter()
-            .any(|instruction| matches!(instruction, Instruction::Arguments(ArgumentsKind::Mapped)))
-        {
-            captured_arguments.fill(true);
-        }
+        let perceus = plan_function(
+            function,
+            &analysis,
+            &liveness,
+            &captured_locals,
+            &captured_arguments,
+            layout.window_locals,
+            &layout.coalesced.slot_of,
+            perceus_children,
+            &tree.perceus_fn_names,
+        );
         Ok(Lowerer {
             runtime,
             tree,
@@ -965,6 +1084,9 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             child_ordinal,
             this_keys: FxHashSet::default(),
             analysis,
+            liveness,
+            perceus,
+            unique_temps: FxHashSet::default(),
         })
     }
 
@@ -1419,10 +1541,15 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         match entry {
             Entry::Canon => {
                 let temp = self.temp(depth);
+                let is_unique = self.unique_temps.remove(&temp);
                 match producer {
                     Some((pc, written)) if written == temp && !spilled => {
                         self.builder.retarget(pc, Self::r8(register)?);
                         self.last_dest = None;
+                    }
+                    _ if is_unique && !Self::is_wide(register) && !Self::is_wide(temp) => {
+                        let (dst, src) = (Self::r8(register)?, Self::r8(temp)?);
+                        self.emit(|b| b.ab(Opcode::MoveUnique, dst, src));
                     }
                     _ => self.mov(register, temp)?,
                 }
@@ -1688,16 +1815,25 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             let register = self.local_register(local);
             self.on_local(register, false, true, |b, a| b.a(Opcode::LoadFunction, a))?;
         }
+        if self.perceus.unit_perceus_unique {
+            if self.code.iter().any(|i| matches!(i, Instruction::PushThis)) {
+                self.emit(|b| b.a(Opcode::EscapeReg, 0));
+            }
+            for argument in 1..metadata.argument_count {
+                let register = Self::r8(self.argument_register(argument))?;
+                self.emit(|b| b.a(Opcode::EscapeReg, register));
+            }
+        }
         for argument in 0..self.captured_arguments.len() {
             if self.captured_arguments[argument] {
                 let register = Self::r8(self.argument_register(argument as u16))?;
                 self.emit(|b| b.ab(Opcode::NewCell, register, register));
             }
         }
-        for local in 0..self.captured_locals.len() {
-            let register = self.local_register(local as u16);
-            let lexical = self.function.local_definitions()[local].is_lexical;
-            match (self.captured_locals[local], lexical) {
+        for slot in 0..self.layout.coalesced.physical_count {
+            let register = self.layout.physical_local(slot);
+            let (captured, lexical, _) = self.layout.coalesced.slots[slot as usize];
+            match (captured, lexical) {
                 (true, true) => {
                     self.on_local(register, false, true, |b, a| b.a(Opcode::NewCellEmpty, a))?
                 }
@@ -1826,12 +1962,24 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 self.push_result(at)?;
             }
             I::Object => {
+                if self.perceus.reuse_literals.contains_key(&pc) {
+                    // Placeholder for the 2-field `ReuseObjectLit` lowered at `second_field_pc`.
+                    self.stack.push(Entry::Undefined);
+                    return Ok(1);
+                }
                 let literal = self.plain_literal(pc)?;
                 let dst = self.result_register()?;
+                let tracked = u8::from(self.perceus.tracked_object_pcs.contains(&pc));
                 let at = match literal {
-                    Some((count, _)) => {
-                        self.emit(|b| b.a_count(Opcode::NewObjectLit, dst, u32::from(count)))
-                    }
+                    Some((count, _)) => self.emit(|b| {
+                        b.raw(oxide_core::Insn::new(
+                            Opcode::NewObjectLit,
+                            dst,
+                            tracked,
+                            0,
+                            u32::from(count),
+                        ))
+                    }),
                     None => {
                         let slots = self.literal_slots(pc);
                         self.emit(|b| b.a_count(Opcode::NewObject, dst, slots))
@@ -1841,6 +1989,10 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                     self.literal_finishes.insert(last, at);
                 }
                 self.push_result(at)?;
+                if tracked != 0 {
+                    let temp = self.temp(self.stack.len() - 1);
+                    self.unique_temps.insert(temp);
+                }
             }
             I::ArrayFrom(count) => {
                 let count = usize::from(count);
@@ -1880,8 +2032,14 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             }
 
             // ---- locals and parameters ----
-            I::GetLocal(local) => self.get_local(local, false)?,
-            I::GetLocalCheck(local) => self.get_local(local, true)?,
+            I::GetLocal(local) | I::GetLocalCheck(local) => {
+                let check = matches!(instruction, I::GetLocalCheck(_));
+                self.get_local(local, check)?;
+                if self.perceus.escape_local_at_get.contains(&pc) {
+                    let r = Self::r8(self.local_register(local))?;
+                    self.emit(|b| b.a(Opcode::EscapeReg, r));
+                }
+            }
             I::PutLocal(local) | I::InitializeLocal(local) => {
                 self.put_local(local, false, false)?
             }
@@ -1912,6 +2070,9 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 if self.captured_arguments[argument as usize] {
                     self.load_cell(register)?;
                 } else {
+                    if argument == 0 && self.perceus.escape_param0_at_get_arg.contains(&pc) {
+                        self.emit(|b| b.a(Opcode::EscapeReg, 1));
+                    }
                     self.stack.push(Entry::Reg(register));
                 }
             }
@@ -1955,6 +2116,11 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 let dst = self.result_register()?;
                 let at = self.emit(|b| b.ab_key(Opcode::GetField, dst, object, key));
                 self.push_result(at)?;
+                if let Some(&drop_local) = self.perceus.drop_after_get_field.get(&pc) {
+                    let reg = Self::r8(self.local_register(drop_local))?;
+                    self.emit(|b| b.a(Opcode::DropReg, reg));
+                    self.last_dest = None;
+                }
             }
             I::GetField2(name) => {
                 let key = self.name_key(name)?;
@@ -2002,8 +2168,106 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 self.emit(|b| b.abc(Opcode::SetElem, object, key, value));
             }
             I::DefineField(name) => {
+                if let Some(&(obj_pc, field_idx)) = self.perceus.reuse_prefix_fields.get(&pc) {
+                    let count = self.perceus.reuse_literals[&obj_pc].keys.len();
+                    let (val_depth, entry) = self.pop()?;
+                    let base = self.stack.len() - 1;
+                    let dst_temp = if count == 2 {
+                        self.temp(base)
+                    } else {
+                        self.temp_base + self.analysis.max_depth + field_idx as u32
+                    };
+                    if entry == Entry::Canon {
+                        let src_temp = self.temp(val_depth);
+                        if self.unique_temps.remove(&src_temp) {
+                            let sr = Self::r8(src_temp)?;
+                            self.emit(|b| b.a(Opcode::EscapeReg, sr));
+                        }
+                        self.mov(dst_temp, src_temp)?;
+                    } else {
+                        self.load(dst_temp, entry)?;
+                    }
+                    if count == 2 {
+                        self.stack[base] = Entry::Canon;
+                    }
+                    self.last_dest = None;
+                    return Ok(1);
+                }
+                if let Some(&obj_pc) = self.perceus.reuse_final_fields.get(&pc) {
+                    let rp = self.perceus.reuse_literals[&obj_pc].clone();
+                    let count = rp.keys.len();
+                    let val_depth = self.stack.len() - 1;
+                    let base = val_depth - 1;
+                    let vals_base_reg = if count == 2 {
+                        self.materialize(val_depth)?;
+                        for d in [base, val_depth] {
+                            let t = self.temp(d);
+                            if self.unique_temps.remove(&t) {
+                                let tr = Self::r8(t)?;
+                                self.emit(|b| b.a(Opcode::EscapeReg, tr));
+                            }
+                        }
+                        self.stack.pop();
+                        Self::r8(self.temp(base))?
+                    } else {
+                        let (_, entry) = self.pop()?;
+                        let park_base = self.temp_base + self.analysis.max_depth;
+                        let last_dst = park_base + (count as u32 - 1);
+                        if entry == Entry::Canon {
+                            let src_temp = self.temp(val_depth);
+                            if self.unique_temps.remove(&src_temp) {
+                                let sr = Self::r8(src_temp)?;
+                                self.emit(|b| b.a(Opcode::EscapeReg, sr));
+                            }
+                            self.mov(last_dst, src_temp)?;
+                        } else {
+                            self.load(last_dst, entry)?;
+                        }
+                        self.max_scratch =
+                            self.max_scratch.max(self.analysis.max_depth + count as u32);
+                        Self::r8(park_base)?
+                    };
+                    let pool_start = self.pool.len() as u32;
+                    for key_const in rp.keys {
+                        let PrimitiveValue::String(s) = self.function.constants()
+                            [key_const as usize]
+                            .as_primitive()
+                            .ok_or_else(|| {
+                                LowerError::Internal("reuse key not primitive".into())
+                            })?
+                        else {
+                            return Err(LowerError::Internal("reuse key not string".into()));
+                        };
+                        let atom_val = self.atom_value(s)?;
+                        self.pool.push(atom_val);
+                    }
+                    let cand_reg = match rp.candidate {
+                        ReuseCandidate::Param0 => 1u8,
+                        ReuseCandidate::Local(l) => Self::r8(self.local_register(l))?,
+                    };
+                    let packed = (pool_start & 0x00ff_ffff) | ((count as u32) << 24);
+                    self.emit(|b| {
+                        b.ab_int(
+                            Opcode::ReuseObjectLit,
+                            vals_base_reg,
+                            cand_reg,
+                            packed as i32,
+                        )
+                    });
+                    if count > 2 {
+                        let out_reg = Self::r8(self.temp(base))?;
+                        self.emit(|b| b.ab(Opcode::MoveUnique, out_reg, vals_base_reg));
+                    }
+                    self.stack[base] = Entry::Canon;
+                    self.unique_temps.insert(self.temp(base));
+                    self.last_dest = None;
+                    return Ok(1);
+                }
                 let key = self.name_key(name)?;
-                let (_, [value]) = self.pop_operands::<1>()?;
+                let (val_depth, [value]) = self.pop_operands::<1>()?;
+                if self.unique_temps.remove(&self.temp(val_depth)) {
+                    self.emit(|b| b.a(Opcode::EscapeReg, value));
+                }
                 let object = self.operand(self.stack.len() - 1)?;
                 if let Some(&slot) = self.literal_field_slots.get(&pc) {
                     self.emit(|b| {
@@ -2216,7 +2480,11 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 self.pop()?;
             }
             I::Return => {
-                let (_, [value]) = self.pop_operands::<1>()?;
+                let (val_depth, [value]) = self.pop_operands::<1>()?;
+                self.unique_temps.remove(&self.temp(val_depth));
+                if self.perceus.drop_param0_before_return.contains(&pc) && value != 1 {
+                    self.emit(|b| b.a(Opcode::DropReg, 1));
+                }
                 self.emit(|b| b.a(Opcode::Return, value));
             }
             I::Throw => {
@@ -2492,6 +2760,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 // A resumption writes the value and its kind.
                 let value = self.temps_window(top - 1, 2, 1)?;
                 self.materialize_all()?;
+                self.clear_dead_slots_before_suspend(pc)?;
                 self.emit(|b| b.a(op, value));
                 self.temps_written(value, top - 1, 0..2)?;
                 self.push_canon(1);
@@ -2500,6 +2769,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 let top = self.stack.len();
                 let value = self.canonical(top - 1)?;
                 self.materialize_all()?;
+                self.clear_dead_slots_before_suspend(pc)?;
                 self.emit(|b| b.a(Opcode::Await, value));
                 self.written(top - 1, value)?;
                 self.stack[top - 1] = Entry::Canon;
@@ -2755,7 +3025,11 @@ impl<'a, 'c> Lowerer<'a, 'c> {
 
             // ---- calls ----
             I::Call(argc) => {
-                self.call(Opcode::Call, argc, 1)?;
+                if let Some(&site) = self.perceus.perceus_calls.get(&pc) {
+                    self.call_perceus(argc, site.arg0_local)?;
+                } else {
+                    self.call(Opcode::Call, argc, 1)?;
+                }
             }
             I::CallMethod(argc) => {
                 self.call(Opcode::CallMethod, argc, 2)?;
@@ -2922,6 +3196,54 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         let at = self.emit(|b| b.call(op, callee, callee, argc));
         self.push_result(at)?;
         Ok(at)
+    }
+
+    fn call_perceus(&mut self, argc: u16, arg0_local: u16) -> Result<u32, LowerError> {
+        let count = 1 + usize::from(argc);
+        let base = self
+            .stack
+            .len()
+            .checked_sub(count)
+            .ok_or_else(|| LowerError::Internal("symbolic stack underflow".into()))?;
+        if self.spilled(base + count - 1) {
+            let r = Self::r8(self.local_register(arg0_local))?;
+            self.emit(|b| b.a(Opcode::EscapeReg, r));
+            return self.call_from_slots(Opcode::Call, argc, 1, base);
+        }
+        let argc_u8 = u8::try_from(argc)
+            .map_err(|_| LowerError::unsupported("calls with more than 255 arguments"))?;
+        self.materialize(base)?;
+        let arg0_src = Self::r8(self.local_register(arg0_local))?;
+        let arg0_dst = Self::r8(self.temp(base + 1))?;
+        self.max_scratch = self.max_scratch.max((base + 2) as u32);
+        self.emit(|b| b.ab(Opcode::MoveUnique, arg0_dst, arg0_src));
+        self.stack[base + 1] = Entry::Canon;
+        for depth in (base + 2)..self.stack.len() {
+            self.materialize(depth)?;
+            let t = self.temp(depth);
+            if self.unique_temps.remove(&t) {
+                let tr = Self::r8(t)?;
+                self.emit(|b| b.a(Opcode::EscapeReg, tr));
+            }
+        }
+        self.stack.truncate(base);
+        let callee = Self::r8(self.temp(base))?;
+        let at = self.emit(|b| b.call(Opcode::CallPerceus, callee, callee, argc_u8));
+        self.push_result(at)?;
+        self.unique_temps.insert(self.temp(base));
+        Ok(at)
+    }
+
+    fn clear_dead_slots_before_suspend(&mut self, pc: usize) -> Result<(), LowerError> {
+        let dead_slots: Vec<u16> = self
+            .liveness
+            .dead_physical_slots_at(pc, &self.layout.coalesced)
+            .collect();
+        for slot in dead_slots {
+            let register = self.layout.physical_local(slot);
+            self.on_local(register, false, true, |b, a| b.a(Opcode::LoadUndefined, a))?;
+        }
+        Ok(())
     }
 
     /// A call whose window reaches the spill scope: on a run of scratch registers when it
@@ -3467,7 +3789,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
 
     fn finish(
         mut self,
-        parent: Option<Layout>,
+        parent: Option<&Layout>,
         children: Vec<CodeUnitId>,
     ) -> Result<(CodeUnit, Vec<CoreValue>), LowerError> {
         for &(at, target) in &self.fixups {
@@ -3606,6 +3928,9 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         if metadata.class_private_brand {
             unit_flags |= flags::BRAND;
         }
+        if self.perceus.unit_perceus_unique {
+            unit_flags |= flags::PERCEUS_UNIQUE;
+        }
         let this_slots = if metadata.constructor_kind == ConstructorKind::Base {
             self.this_keys.len() as u16
         } else {
@@ -3659,7 +3984,8 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         let mut unit = self.builder.finish(UnitLayout {
             register_count,
             parameter_count: metadata.argument_count,
-            local_count: metadata.local_count + u16::from(self.layout.new_target.is_some()),
+            local_count: self.layout.coalesced.physical_count
+                + u16::from(self.layout.new_target.is_some()),
             flags: unit_flags,
             this_slots,
             constant_count: self.pool.len() as u32,
@@ -3687,6 +4013,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         unit.direct_eval_sites = self.direct_eval_sites.into();
         let tree = &mut *self.tree;
         tree.analyses.push(self.analysis);
+        tree.livenesses.push(self.liveness);
         let scratch = &mut tree.lowering;
         self.labels.clear();
         scratch.labels = self.labels;
@@ -3751,7 +4078,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         positions.into()
     }
 
-    fn captures(&self, parent: Option<Layout>) -> Result<Vec<Capture>, LowerError> {
+    fn captures(&self, parent: Option<&Layout>) -> Result<Vec<Capture>, LowerError> {
         self.function
             .closure_variables()
             .iter()

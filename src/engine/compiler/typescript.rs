@@ -1,0 +1,1360 @@
+//! Single-pass TypeScript type stripping, `const enum` / `enum` lowering, and
+//! `interface` / primitive type extraction for Perceus & register lowering.
+//!
+//! Active exclusively when `parser.typescript` is `true` (selected by `.ts` /
+//! `.mts` / `.cts` filenames, `CompileOptions::typescript`, or `--typescript`).
+//! Pure ECMAScript compilation never enters these rules.
+
+use oxide_core::FxHashMap;
+
+use crate::engine::api::error::Error;
+use crate::engine::code::bytecode::Instruction;
+use crate::engine::code::function::metadata::TsTypeHint;
+use crate::engine::compiler::lexer::{
+    Keyword, Lexer, LexicalGoal, Position, Punctuator, TemplatePartKind, TokenKind,
+};
+use crate::engine::compiler::model::ir::{IdentifierAccess, IrConstant, IrOp};
+use crate::engine::compiler::names::NameId;
+use crate::engine::compiler::parser::context::{ForHeadDelimiter, Parser, StatementPosition};
+use crate::engine::compiler::parser::diagnostics::IdentifierContext;
+use crate::engine::compiler::parser::literals::parse_number;
+use crate::engine::value::{JsString, PrimitiveValue as Value};
+
+/// Compile-time value of a `const enum` member inlined at member-access sites.
+#[derive(Clone, Debug)]
+pub(in crate::engine::compiler) enum TsConstEnumMember {
+    Int(i32),
+    Float(f64),
+    String(JsString),
+}
+
+/// Compact parser-lifetime table of TypeScript types & `const enum` constants.
+#[derive(Debug, Default)]
+pub(in crate::engine::compiler) struct TsTypeEnv {
+    /// `interface Name { ... }` -> count of own data fields (`2..=16`).
+    pub(in crate::engine::compiler) interfaces: FxHashMap<NameId, u8>,
+    /// `type Alias = ...` -> extracted `TsTypeHint`.
+    pub(in crate::engine::compiler) aliases: FxHashMap<NameId, TsTypeHint>,
+    /// `const enum Name { Member = ... }` -> compile-time constant table.
+    pub(in crate::engine::compiler) const_enums:
+        FxHashMap<NameId, FxHashMap<String, TsConstEnumMember>>,
+}
+
+impl<'source> Parser<'source> {
+    /// True when the current token is an unescaped identifier or strict contextual keyword spelling `word`.
+    pub(in crate::engine::compiler) fn is_ts_contextual(&self, word: &str) -> bool {
+        match &self.current().kind {
+            TokenKind::Identifier(id) => !id.has_escape && id.raw == word,
+            TokenKind::Keyword(kw) => kw.as_str() == word,
+            _ => false,
+        }
+    }
+
+    /// Probe the token immediately following `self.current()` without mutating parser state.
+    pub(in crate::engine::compiler) fn peek_next_div_token(
+        &self,
+    ) -> Option<crate::engine::compiler::lexer::Token<'source>> {
+        let mut lexer = self.lexer.clone();
+        lexer.seek(self.current().span.end);
+        self.probe_token(&mut lexer, LexicalGoal::Div).ok()
+    }
+
+    /// Whether the current token begins a TypeScript-only statement or declaration
+    /// (`interface`, `type Alias = ...`, `const enum`, `enum`, or `declare ...`).
+    pub(in crate::engine::compiler) fn try_parse_ts_statement(
+        &mut self,
+        position: StatementPosition,
+    ) -> Result<bool, Error> {
+        if !self.typescript || !position.allows_other_declaration() {
+            return Ok(false);
+        }
+
+        // 1. `declare ...` ambient declaration (produces zero runtime bytecode).
+        if self.is_ts_contextual("declare")
+            && let Some(next) = self.peek_next_div_token()
+            && !next.line_terminator_before
+            && self.can_follow_ts_declare(&next.kind)
+        {
+            self.advance()?;
+            self.skip_ts_ambient_declaration()?;
+            return Ok(true);
+        }
+
+        // 2. `interface Name<T> extends Base { ... }`
+        if self.is_ts_contextual("interface")
+            && let Some(next) = self.peek_next_div_token()
+            && !next.line_terminator_before
+            && matches!(next.kind, TokenKind::Identifier(_))
+        {
+            self.parse_ts_interface_declaration()?;
+            return Ok(true);
+        }
+
+        // 3. `type Alias<T> = Type;`
+        if self.is_ts_contextual("type")
+            && let Some(next) = self.peek_next_div_token()
+            && !next.line_terminator_before
+            && matches!(next.kind, TokenKind::Identifier(_))
+            && self.ts_type_alias_ahead()
+        {
+            self.parse_ts_type_alias_declaration()?;
+            return Ok(true);
+        }
+
+        // 4. `const enum Name { ... }` (compile-time constant table, 0 heap objects!)
+        if matches!(self.current().kind, TokenKind::Keyword(Keyword::Const))
+            && let Some(next) = self.peek_next_div_token()
+            && !next.line_terminator_before
+            && matches!(next.kind, TokenKind::Keyword(Keyword::Enum))
+        {
+            self.advance()?; // `const`
+            self.parse_ts_enum_declaration(true)?;
+            return Ok(true);
+        }
+
+        // 5. `enum Name { ... }`
+        if matches!(self.current().kind, TokenKind::Keyword(Keyword::Enum)) {
+            self.parse_ts_enum_declaration(false)?;
+            return Ok(true);
+        }
+
+        // 6. `abstract class Name ...` -> `class Name ...`
+        if self.is_ts_contextual("abstract")
+            && let Some(next) = self.peek_next_div_token()
+            && !next.line_terminator_before
+            && matches!(next.kind, TokenKind::Keyword(Keyword::Class))
+        {
+            self.advance()?; // consume `abstract`
+            self.parse_class_declaration()?;
+            return Ok(true);
+        }
+
+        Ok(false)
+    }
+
+    fn can_follow_ts_declare(&self, kind: &TokenKind<'source>) -> bool {
+        match kind {
+            TokenKind::Keyword(
+                Keyword::Var
+                | Keyword::Let
+                | Keyword::Const
+                | Keyword::Function
+                | Keyword::Class
+                | Keyword::Enum,
+            ) => true,
+            TokenKind::Identifier(id) if !id.has_escape => matches!(
+                id.raw,
+                "type" | "interface" | "namespace" | "module" | "global" | "async" | "abstract"
+            ),
+            _ => false,
+        }
+    }
+
+    fn ts_type_alias_ahead(&self) -> bool {
+        let mut lexer = self.lexer.clone();
+        lexer.seek(self.current().span.end);
+        let Ok(name_tok) = self.probe_token(&mut lexer, LexicalGoal::Div) else {
+            return false;
+        };
+        if name_tok.line_terminator_before || !matches!(name_tok.kind, TokenKind::Identifier(_)) {
+            return false;
+        }
+        let Ok(after_name) = self.probe_token(&mut lexer, LexicalGoal::Div) else {
+            return false;
+        };
+        matches!(
+            after_name.kind,
+            TokenKind::Punctuator(Punctuator::Equal | Punctuator::Less)
+        )
+    }
+
+    /// Parses `interface Name<T> extends Foo { a: number; b: number; ... }` and
+    /// records fixed data-property count in `self.ts_env.interfaces`.
+    pub(in crate::engine::compiler) fn parse_ts_interface_declaration(
+        &mut self,
+    ) -> Result<(), Error> {
+        self.advance()?; // `interface`
+        let TokenKind::Identifier(id) = self.current().kind else {
+            return Err(self.syntax_here("interface name expected"));
+        };
+        let iface_name = self.intern_identifier(&id);
+        self.advance()?;
+        if self.is_punctuator(Punctuator::Less) {
+            self.parse_ts_type_parameters()?;
+        }
+        // Optional `extends Base1, Base2<T>`
+        let mut inherited_fields: Option<u8> = Some(0);
+        if matches!(self.current().kind, TokenKind::Keyword(Keyword::Extends)) {
+            self.advance()?;
+            loop {
+                let base_hint = self.parse_ts_type_reference_or_primary()?;
+                match (inherited_fields, base_hint) {
+                    (Some(acc), TsTypeHint::Interface { field_count }) => {
+                        inherited_fields = acc.checked_add(field_count);
+                    }
+                    _ => inherited_fields = None,
+                }
+                if !self.consume_punctuator(Punctuator::Comma)? {
+                    break;
+                }
+            }
+        }
+        let body_hint = self.parse_ts_object_type_body()?;
+        if let (Some(base_count), TsTypeHint::Interface { field_count }) =
+            (inherited_fields, body_hint)
+        {
+            let total = base_count.saturating_add(field_count);
+            if (2..=16).contains(&total) {
+                self.ts_env.interfaces.insert(iface_name, total);
+            }
+        }
+        Ok(())
+    }
+
+    /// Parses `type Alias<T> = Type;` and records `TsTypeHint` in `self.ts_env.aliases`.
+    pub(in crate::engine::compiler) fn parse_ts_type_alias_declaration(
+        &mut self,
+    ) -> Result<(), Error> {
+        self.advance()?; // `type`
+        let TokenKind::Identifier(id) = self.current().kind else {
+            return Err(self.syntax_here("type alias name expected"));
+        };
+        let alias_name = self.intern_identifier(&id);
+        let has_generics = {
+            self.advance()?;
+            if self.is_punctuator(Punctuator::Less) {
+                self.parse_ts_type_parameters()?;
+                true
+            } else {
+                false
+            }
+        };
+        self.expect_punctuator(Punctuator::Equal)?;
+        let hint = self.parse_ts_type()?;
+        if !has_generics && hint != TsTypeHint::Unknown {
+            self.ts_env.aliases.insert(alias_name, hint);
+        }
+        self.consume_statement_terminator()
+    }
+
+    /// Parses `const enum Name { ... }` (zero-allocation compile-time constant table)
+    /// or runtime `enum Name { ... }` (compact IIFE-free object initialization).
+    pub(in crate::engine::compiler) fn parse_ts_enum_declaration(
+        &mut self,
+        is_const_enum: bool,
+    ) -> Result<(), Error> {
+        let enum_span = self.current().span;
+        self.advance()?; // `enum`
+        let token = *self.current();
+        let TokenKind::Identifier(identifier) = token.kind else {
+            return Err(self.syntax_here("enum name expected"));
+        };
+        self.validate_identifier_reservation(
+            &identifier,
+            token.span,
+            self.current_ir().strict,
+            IdentifierContext::Variable,
+        )?;
+        let enum_name = self.intern_identifier(&identifier);
+        self.advance()?;
+        self.expect_punctuator(Punctuator::LeftBrace)?;
+
+        if is_const_enum {
+            let mut table = FxHashMap::default();
+            let mut next_int: Option<i32> = Some(0);
+            while !self.is_punctuator(Punctuator::RightBrace) {
+                let member_name = self.parse_ts_enum_member_name()?;
+                let val = if self.consume_punctuator(Punctuator::Equal)? {
+                    let v = self.parse_ts_const_enum_value(&table)?;
+                    next_int = match &v {
+                        TsConstEnumMember::Int(n) => n.checked_add(1),
+                        _ => None,
+                    };
+                    v
+                } else if let Some(n) = next_int {
+                    next_int = n.checked_add(1);
+                    TsConstEnumMember::Int(n)
+                } else {
+                    return Err(self.syntax_here("const enum member requires an initializer"));
+                };
+                table.insert(member_name, val);
+                if !self.consume_punctuator(Punctuator::Comma)? {
+                    break;
+                }
+            }
+            self.expect_punctuator(Punctuator::RightBrace)?;
+            self.ts_env.const_enums.insert(enum_name, table);
+            return Ok(());
+        }
+
+        // Runtime `enum Name { ... }`: bind `let Name = {};` and populate own properties.
+        self.register_lexical_binding(enum_name, token.span, enum_span, false, false)?;
+        self.emit_instruction(Instruction::Object)?;
+        let mut next_int: Option<i32> = Some(0);
+        while !self.is_punctuator(Punctuator::RightBrace) {
+            let member_name = self.parse_ts_enum_member_name()?;
+            let key_const = self.add_constant(IrConstant::Primitive(Value::String(
+                JsString::try_from_utf8(&member_name)?,
+            )))?;
+            self.emit_instruction(Instruction::Dup)?;
+            if self.consume_punctuator(Punctuator::Equal)? {
+                // Track auto-increment when literal integer is written; otherwise general expr.
+                if let TokenKind::Number(num) = self.current().kind {
+                    let num_span = self.current().span;
+                    let parsed = parse_number(&num).map_err(|msg| Error::syntax(msg, num_span))?;
+                    self.advance()?;
+                    match parsed {
+                        Value::Int(i) => {
+                            next_int = i.checked_add(1);
+                            self.emit_instruction(Instruction::PushI32(i))?;
+                        }
+                        Value::Float(f) => {
+                            next_int = None;
+                            let c = self.add_constant(IrConstant::Primitive(Value::Float(f)))?;
+                            self.emit(IrOp::PushConstant(c))?;
+                        }
+                        _ => unreachable!(),
+                    }
+                } else {
+                    next_int = None;
+                    self.parse_assignment()?;
+                }
+            } else if let Some(n) = next_int {
+                next_int = n.checked_add(1);
+                self.emit_instruction(Instruction::PushI32(n))?;
+            } else {
+                return Err(self.syntax_here("enum member must have initializer"));
+            }
+            self.emit_instruction(Instruction::DefineField(key_const))?;
+            if !self.consume_punctuator(Punctuator::Comma)? {
+                break;
+            }
+        }
+        self.expect_punctuator(Punctuator::RightBrace)?;
+        self.emit_identifier(enum_name, token.span, IdentifierAccess::Initialize)?;
+        Ok(())
+    }
+
+    fn parse_ts_enum_member_name(&mut self) -> Result<String, Error> {
+        match self.current().kind {
+            TokenKind::Identifier(id) => {
+                let text = self.identifier_text(&id).into_owned();
+                self.advance()?;
+                Ok(text)
+            }
+            TokenKind::String(_) => {
+                let s = self.decode_string_literal(self.current().span)?;
+                self.advance()?;
+                Ok(s.to_utf8_lossy())
+            }
+            TokenKind::Keyword(kw) => {
+                let text = kw.as_str().to_owned();
+                self.advance()?;
+                Ok(text)
+            }
+            _ => Err(self.syntax_here("enum member name expected")),
+        }
+    }
+
+    fn parse_ts_const_enum_value(
+        &mut self,
+        table: &FxHashMap<String, TsConstEnumMember>,
+    ) -> Result<TsConstEnumMember, Error> {
+        let neg = self.consume_punctuator(Punctuator::Minus)?;
+        if !neg && self.consume_punctuator(Punctuator::Plus)? {
+            // unary `+`
+        }
+        match self.current().kind {
+            TokenKind::Number(num) => {
+                let span = self.current().span;
+                let parsed = parse_number(&num).map_err(|msg| Error::syntax(msg, span))?;
+                self.advance()?;
+                Ok(match parsed {
+                    Value::Int(i) => {
+                        if neg {
+                            i.checked_neg().map_or_else(
+                                || TsConstEnumMember::Float(-(i as f64)),
+                                TsConstEnumMember::Int,
+                            )
+                        } else {
+                            TsConstEnumMember::Int(i)
+                        }
+                    }
+                    Value::Float(f) => TsConstEnumMember::Float(if neg { -f } else { f }),
+                    _ => unreachable!(),
+                })
+            }
+            TokenKind::String(_) if !neg => {
+                let s = self.decode_string_literal(self.current().span)?;
+                self.advance()?;
+                Ok(TsConstEnumMember::String(s))
+            }
+            TokenKind::Identifier(id) => {
+                let name = self.identifier_text(&id).into_owned();
+                self.advance()?;
+                if let Some(existing) = table.get(&name) {
+                    match (neg, existing) {
+                        (false, v) => Ok(v.clone()),
+                        (true, TsConstEnumMember::Int(i)) => Ok(TsConstEnumMember::Int(-i)),
+                        (true, TsConstEnumMember::Float(f)) => Ok(TsConstEnumMember::Float(-f)),
+                        _ => Err(self.syntax_here("invalid unary '-' on string const enum member")),
+                    }
+                } else {
+                    Err(self.syntax_here("unsupported const enum initializer"))
+                }
+            }
+            _ => Err(self.syntax_here("constant expression expected in const enum")),
+        }
+    }
+
+    /// Skips an ambient `declare ...` statement without emitting any bytecode.
+    fn skip_ts_ambient_declaration(&mut self) -> Result<(), Error> {
+        // Consume balanced braces/parens until statement terminator or closing `}` of block/class/interface.
+        if self.is_ts_contextual("interface") {
+            return self.parse_ts_interface_declaration();
+        }
+        if self.is_ts_contextual("type") {
+            return self.parse_ts_type_alias_declaration();
+        }
+        let mut depth = 0u32;
+        let mut ended_with_block = false;
+        while !self.at_eof() {
+            match self.current().kind {
+                TokenKind::Punctuator(
+                    Punctuator::LeftBrace | Punctuator::LeftParen | Punctuator::LeftBracket,
+                ) => {
+                    depth += 1;
+                    self.advance()?;
+                }
+                TokenKind::Punctuator(Punctuator::RightBrace) => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                    self.advance()?;
+                    if depth == 0 {
+                        ended_with_block = true;
+                        break;
+                    }
+                }
+                TokenKind::Punctuator(Punctuator::RightParen | Punctuator::RightBracket) => {
+                    depth = depth.saturating_sub(1);
+                    self.advance()?;
+                }
+                TokenKind::Punctuator(Punctuator::Semicolon) if depth == 0 => {
+                    self.advance()?;
+                    return Ok(());
+                }
+                _ => {
+                    self.advance()?;
+                    if depth == 0 && self.current().line_terminator_before {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        if !ended_with_block {
+            let _ = self.consume_punctuator(Punctuator::Semicolon)?;
+        }
+        Ok(())
+    }
+
+    /// Consumes a single `>` from `<...>`, splitting `>>`, `>>>`, or `>=` via `lexer.seek`
+    /// when nested generic brackets close together (`Array<Box<number>>`).
+    pub(in crate::engine::compiler) fn expect_ts_greater(&mut self) -> Result<(), Error> {
+        let span = self.current().span;
+        match self.current().kind {
+            TokenKind::Punctuator(Punctuator::Greater) => {
+                self.advance()?;
+                Ok(())
+            }
+            TokenKind::Punctuator(
+                Punctuator::ShiftRight
+                | Punctuator::UnsignedShiftRight
+                | Punctuator::GreaterEqual
+                | Punctuator::ShiftRightAssign
+                | Punctuator::UnsignedShiftRightAssign,
+            ) => {
+                let next_pos = Position {
+                    byte_offset: span.start.byte_offset + 1,
+                    line: span.start.line,
+                    column: span.start.column + 1,
+                };
+                self.lexer.seek(next_pos);
+                self.previous_end = Some(next_pos.byte_offset);
+                let tok = self
+                    .lexer
+                    .next_token()
+                    .map_err(crate::engine::compiler::parser::diagnostics::lex_error)?;
+                self.token = tok;
+                self.token_context = (self.lexer.context(), LexicalGoal::Div);
+                Ok(())
+            }
+            _ => Err(self.syntax_here("expecting '>' in TypeScript type")),
+        }
+    }
+
+    pub(in crate::engine::compiler) fn at_ts_greater(&self) -> bool {
+        matches!(
+            self.current().kind,
+            TokenKind::Punctuator(
+                Punctuator::Greater
+                    | Punctuator::ShiftRight
+                    | Punctuator::UnsignedShiftRight
+                    | Punctuator::GreaterEqual
+            )
+        )
+    }
+
+    /// Parses `<T, const U extends Foo = Default, ...>`.
+    pub(in crate::engine::compiler) fn parse_ts_type_parameters(&mut self) -> Result<(), Error> {
+        self.expect_punctuator(Punctuator::Less)?;
+        while !self.at_ts_greater() {
+            if matches!(
+                self.current().kind,
+                TokenKind::Keyword(Keyword::In | Keyword::Const)
+            ) || self.is_ts_contextual("out")
+            {
+                self.advance()?;
+            }
+            if matches!(self.current().kind, TokenKind::Keyword(Keyword::Const)) {
+                self.advance()?;
+            }
+            match self.current().kind {
+                TokenKind::Identifier(_) => {
+                    self.advance()?;
+                }
+                _ => return Err(self.syntax_here("type parameter name expected")),
+            }
+            if matches!(self.current().kind, TokenKind::Keyword(Keyword::Extends)) {
+                self.advance()?;
+                self.parse_ts_type()?;
+            }
+            if self.consume_punctuator(Punctuator::Equal)? {
+                self.parse_ts_type()?;
+            }
+            if !self.consume_punctuator(Punctuator::Comma)? {
+                break;
+            }
+        }
+        self.expect_ts_greater()
+    }
+
+    /// Parses `<Type1, Type2, ...>`.
+    pub(in crate::engine::compiler) fn parse_ts_type_arguments(&mut self) -> Result<(), Error> {
+        self.expect_punctuator(Punctuator::Less)?;
+        while !self.at_ts_greater() {
+            self.parse_ts_type()?;
+            if !self.consume_punctuator(Punctuator::Comma)? {
+                break;
+            }
+        }
+        self.expect_ts_greater()
+    }
+
+    /// Parses any TypeScript type expression and returns its `TsTypeHint`.
+    pub(in crate::engine::compiler) fn parse_ts_type(&mut self) -> Result<TsTypeHint, Error> {
+        // Leading `asserts x is T` or `x is T` type predicates in return positions:
+        if self.is_ts_contextual("asserts")
+            && let Some(next) = self.peek_next_div_token()
+            && !next.line_terminator_before
+            && matches!(
+                next.kind,
+                TokenKind::Identifier(_) | TokenKind::Keyword(Keyword::This)
+            )
+        {
+            self.advance()?; // `asserts`
+            self.advance()?; // `x` or `this`
+            if self.is_ts_contextual("is") {
+                self.advance()?;
+                let _ = self.parse_ts_type()?;
+            }
+            return Ok(TsTypeHint::Primitive);
+        }
+
+        let hint = self.parse_ts_union_or_intersection_type()?;
+
+        // Type predicate `param is Foo` -> returns boolean (`Primitive`)!
+        if self.is_ts_contextual("is") && !self.current().line_terminator_before {
+            self.advance()?;
+            let _ = self.parse_ts_type()?;
+            return Ok(TsTypeHint::Primitive);
+        }
+
+        // Conditional type `T extends U ? X : Y`
+        if matches!(self.current().kind, TokenKind::Keyword(Keyword::Extends)) {
+            self.advance()?;
+            let _ = self.parse_ts_union_or_intersection_type()?;
+            self.expect_punctuator(Punctuator::Question)?;
+            let t_true = self.parse_ts_type()?;
+            self.expect_punctuator(Punctuator::Colon)?;
+            let t_false = self.parse_ts_type()?;
+            return Ok(Self::merge_ts_hints(t_true, t_false));
+        }
+
+        Ok(hint)
+    }
+
+    fn merge_ts_hints(a: TsTypeHint, b: TsTypeHint) -> TsTypeHint {
+        if a == b { a } else { TsTypeHint::Unknown }
+    }
+
+    fn parse_ts_union_or_intersection_type(&mut self) -> Result<TsTypeHint, Error> {
+        let _ = self.consume_punctuator(Punctuator::BitOr)?;
+        let _ = self.consume_punctuator(Punctuator::BitAnd)?;
+        let mut hint = self.parse_ts_postfix_type()?;
+        while matches!(
+            self.current().kind,
+            TokenKind::Punctuator(Punctuator::BitOr | Punctuator::BitAnd)
+        ) {
+            let is_union = self.is_punctuator(Punctuator::BitOr);
+            self.advance()?;
+            let rhs = self.parse_ts_postfix_type()?;
+            hint = if is_union {
+                Self::merge_ts_hints(hint, rhs)
+            } else {
+                match (hint, rhs) {
+                    (
+                        TsTypeHint::Interface { field_count: a },
+                        TsTypeHint::Interface { field_count: b },
+                    ) if a.saturating_add(b) <= 16 => TsTypeHint::Interface { field_count: a + b },
+                    _ => TsTypeHint::Unknown,
+                }
+            };
+        }
+        Ok(hint)
+    }
+
+    fn parse_ts_postfix_type(&mut self) -> Result<TsTypeHint, Error> {
+        // Prefix type operators: `readonly`, `keyof`, `unique`, `infer`
+        while self.is_ts_contextual("readonly")
+            || self.is_ts_contextual("keyof")
+            || self.is_ts_contextual("unique")
+            || self.is_ts_contextual("infer")
+        {
+            let is_keyof = self.is_ts_contextual("keyof");
+            let is_unique = self.is_ts_contextual("unique");
+            self.advance()?;
+            if is_keyof || is_unique {
+                let _ = self.parse_ts_postfix_type()?;
+                return Ok(TsTypeHint::Primitive);
+            }
+        }
+
+        let mut hint = self.parse_ts_type_reference_or_primary()?;
+
+        // Array `T[]` or indexed access `T[K]` suffixes (when `[` is on the same line or type suffix).
+        while self.is_punctuator(Punctuator::LeftBracket) && !self.current().line_terminator_before
+        {
+            self.advance()?;
+            if self.consume_punctuator(Punctuator::RightBracket)? {
+                // `T[]` is an Array heap object, not a plain literal or primitive.
+                hint = TsTypeHint::Unknown;
+            } else {
+                let _ = self.parse_ts_type()?;
+                self.expect_punctuator(Punctuator::RightBracket)?;
+                hint = TsTypeHint::Unknown;
+            }
+        }
+
+        Ok(hint)
+    }
+
+    fn parse_ts_type_reference_or_primary(&mut self) -> Result<TsTypeHint, Error> {
+        match &self.current().kind {
+            // Parenthesized type `(A | B)` or function type `(x: number, y: string) => number`
+            TokenKind::Punctuator(Punctuator::LeftParen) => {
+                self.advance()?;
+                // Scan balanced parens for either `(Type)` or `(params) => ReturnType`.
+                if self.consume_punctuator(Punctuator::RightParen)? {
+                    if self.consume_punctuator(Punctuator::Arrow)? {
+                        let _ = self.parse_ts_type()?;
+                    }
+                    return Ok(TsTypeHint::Unknown);
+                }
+                let inner = self.parse_ts_paren_or_fn_params()?;
+                if self.consume_punctuator(Punctuator::Arrow)? {
+                    let _ = self.parse_ts_type()?;
+                    return Ok(TsTypeHint::Unknown);
+                }
+                Ok(inner)
+            }
+            // Generic function type `<T>(x: T) => T`
+            TokenKind::Punctuator(Punctuator::Less) => {
+                self.parse_ts_type_parameters()?;
+                self.expect_punctuator(Punctuator::LeftParen)?;
+                if !self.consume_punctuator(Punctuator::RightParen)? {
+                    let _ = self.parse_ts_paren_or_fn_params()?;
+                }
+                self.expect_punctuator(Punctuator::Arrow)?;
+                let _ = self.parse_ts_type()?;
+                Ok(TsTypeHint::Unknown)
+            }
+            // Constructor type `new <T>(...) => Instance`
+            TokenKind::Keyword(Keyword::New) => {
+                self.advance()?;
+                if self.is_punctuator(Punctuator::Less) {
+                    self.parse_ts_type_parameters()?;
+                }
+                self.expect_punctuator(Punctuator::LeftParen)?;
+                if !self.consume_punctuator(Punctuator::RightParen)? {
+                    let _ = self.parse_ts_paren_or_fn_params()?;
+                }
+                self.expect_punctuator(Punctuator::Arrow)?;
+                let _ = self.parse_ts_type()?;
+                Ok(TsTypeHint::Unknown)
+            }
+            // Object type literal `{ a: number; b: number }`
+            TokenKind::Punctuator(Punctuator::LeftBrace) => self.parse_ts_object_type_body(),
+            // Tuple type `[number, string, ...boolean[]]`
+            TokenKind::Punctuator(Punctuator::LeftBracket) => {
+                self.advance()?;
+                while !self.is_punctuator(Punctuator::RightBracket) {
+                    let _ = self.consume_punctuator(Punctuator::Ellipsis)?;
+                    // Optional tuple label `x?: Type` or `x: Type`
+                    if matches!(self.current().kind, TokenKind::Identifier(_))
+                        && let Some(next) = self.peek_next_div_token()
+                        && matches!(
+                            next.kind,
+                            TokenKind::Punctuator(Punctuator::Colon | Punctuator::Question)
+                        )
+                    {
+                        self.advance()?;
+                        let _ = self.consume_punctuator(Punctuator::Question)?;
+                        self.expect_punctuator(Punctuator::Colon)?;
+                    }
+                    let _ = self.parse_ts_type()?;
+                    let _ = self.consume_punctuator(Punctuator::Question)?;
+                    if !self.consume_punctuator(Punctuator::Comma)? {
+                        break;
+                    }
+                }
+                self.expect_punctuator(Punctuator::RightBracket)?;
+                Ok(TsTypeHint::Unknown)
+            }
+            // `typeof foo.bar`
+            TokenKind::Keyword(Keyword::Typeof) => {
+                self.advance()?;
+                if matches!(
+                    self.current().kind,
+                    TokenKind::Identifier(_) | TokenKind::Keyword(Keyword::This)
+                ) {
+                    self.advance()?;
+                    while self.consume_punctuator(Punctuator::Dot)? {
+                        match self.current().kind {
+                            TokenKind::Identifier(_) | TokenKind::Keyword(_) => self.advance()?,
+                            _ => return Err(self.syntax_here("identifier expected after '.'")),
+                        }
+                    }
+                    if self.is_punctuator(Punctuator::Less) {
+                        self.parse_ts_type_arguments()?;
+                    }
+                }
+                Ok(TsTypeHint::Unknown)
+            }
+            // Keyword primitive/literal types: `void`, `null`, `true`, `false`, `this`, `const`
+            TokenKind::Keyword(Keyword::Void | Keyword::Null | Keyword::True | Keyword::False) => {
+                self.advance()?;
+                Ok(TsTypeHint::Primitive)
+            }
+            TokenKind::Keyword(Keyword::This | Keyword::Const) => {
+                self.advance()?;
+                Ok(TsTypeHint::Unknown)
+            }
+            // Numeric / negative numeric / string / template literal types -> `Primitive`!
+            TokenKind::Number(_) | TokenKind::String(_) => {
+                self.advance()?;
+                Ok(TsTypeHint::Primitive)
+            }
+            TokenKind::Punctuator(Punctuator::Minus | Punctuator::Plus) => {
+                self.advance()?;
+                if matches!(self.current().kind, TokenKind::Number(_)) {
+                    self.advance()?;
+                    Ok(TsTypeHint::Primitive)
+                } else {
+                    Err(self.syntax_here("number expected in literal type"))
+                }
+            }
+            TokenKind::Template(part) => {
+                let kind = part.kind;
+                self.advance()?;
+                if kind == TemplatePartKind::Head {
+                    loop {
+                        let _ = self.parse_ts_type()?;
+                        if !self.is_punctuator(Punctuator::RightBrace) {
+                            return Err(self.syntax_here("expecting '}' in template type"));
+                        }
+                        let cont = self
+                            .lexer
+                            .next_token_with_goal(LexicalGoal::TemplateContinuation)
+                            .map_err(crate::engine::compiler::parser::diagnostics::lex_error)?;
+                        self.token = cont;
+                        self.token_context =
+                            (self.lexer.context(), LexicalGoal::TemplateContinuation);
+                        match self.current().kind {
+                            TokenKind::Template(tp) if tp.kind == TemplatePartKind::Middle => {
+                                self.advance()?;
+                            }
+                            TokenKind::Template(tp) if tp.kind == TemplatePartKind::Tail => {
+                                self.advance()?;
+                                break;
+                            }
+                            _ => return Err(self.syntax_here("malformed template literal type")),
+                        }
+                    }
+                }
+                Ok(TsTypeHint::Primitive)
+            }
+            // Identifier type name: primitives (`number`, `boolean`, `string`, `bigint`,
+            // `symbol`, `undefined`, `never`) or named `interface` / `type` alias / qualified `NS.Type<T>`!
+            TokenKind::Identifier(id) => {
+                let raw = id.raw;
+                let has_escape = id.has_escape;
+                let ident_copy = *id;
+                self.advance()?;
+
+                let mut qualified = false;
+                while self.consume_punctuator(Punctuator::Dot)? {
+                    qualified = true;
+                    match self.current().kind {
+                        TokenKind::Identifier(_) | TokenKind::Keyword(_) => self.advance()?,
+                        _ => return Err(self.syntax_here("type member name expected")),
+                    }
+                }
+                let mut has_type_args = false;
+                if self.is_punctuator(Punctuator::Less) {
+                    has_type_args = true;
+                    self.parse_ts_type_arguments()?;
+                }
+
+                if !qualified && !has_escape && !has_type_args {
+                    match raw {
+                        "number" | "boolean" | "string" | "bigint" | "symbol" | "undefined"
+                        | "never" => return Ok(TsTypeHint::Primitive),
+                        _ => {
+                            let name_id = self.intern_identifier(&ident_copy);
+                            if let Some(&field_count) = self.ts_env.interfaces.get(&name_id) {
+                                return Ok(TsTypeHint::Interface { field_count });
+                            }
+                            if let Some(&hint) = self.ts_env.aliases.get(&name_id) {
+                                return Ok(hint);
+                            }
+                            if self.ts_env.const_enums.contains_key(&name_id) {
+                                return Ok(TsTypeHint::Primitive);
+                            }
+                        }
+                    }
+                } else if !qualified && !has_escape && matches!(raw, "Readonly" | "Required") {
+                    // Preserve interface field count through `Readonly<State>` if trivial later.
+                }
+                Ok(TsTypeHint::Unknown)
+            }
+            _ => Err(self.syntax_here("TypeScript type expected")),
+        }
+    }
+
+    /// Parses inside `(` ... `)` of either a parenthesized type `(A | B)` or
+    /// function-type parameter list `(a: number, b?: string)`.
+    fn parse_ts_paren_or_fn_params(&mut self) -> Result<TsTypeHint, Error> {
+        let is_param_list = matches!(
+            self.current().kind,
+            TokenKind::Punctuator(Punctuator::Ellipsis)
+        ) || (matches!(
+            self.current().kind,
+            TokenKind::Identifier(_) | TokenKind::Keyword(Keyword::This)
+        ) && self.peek_next_div_token().is_some_and(|n| {
+            matches!(
+                n.kind,
+                TokenKind::Punctuator(Punctuator::Colon | Punctuator::Question)
+            )
+        }));
+        if !is_param_list {
+            let inner = self.parse_ts_type()?;
+            if self.consume_punctuator(Punctuator::Comma)? {
+                while !self.is_punctuator(Punctuator::RightParen) {
+                    self.parse_ts_fn_type_param()?;
+                    if !self.consume_punctuator(Punctuator::Comma)? {
+                        break;
+                    }
+                }
+                self.expect_punctuator(Punctuator::RightParen)?;
+                return Ok(TsTypeHint::Unknown);
+            }
+            self.expect_punctuator(Punctuator::RightParen)?;
+            return Ok(inner);
+        }
+        while !self.is_punctuator(Punctuator::RightParen) {
+            self.parse_ts_fn_type_param()?;
+            if !self.consume_punctuator(Punctuator::Comma)? {
+                break;
+            }
+        }
+        self.expect_punctuator(Punctuator::RightParen)?;
+        Ok(TsTypeHint::Unknown)
+    }
+
+    fn parse_ts_fn_type_param(&mut self) -> Result<(), Error> {
+        let _ = self.consume_punctuator(Punctuator::Ellipsis)?;
+        match self.current().kind {
+            TokenKind::Punctuator(Punctuator::LeftBrace | Punctuator::LeftBracket) => {
+                self.skip_ts_balanced_brackets()?;
+            }
+            TokenKind::Identifier(_) | TokenKind::Keyword(_) => {
+                self.advance()?;
+            }
+            _ => {}
+        }
+        let _ = self.consume_punctuator(Punctuator::Question)?;
+        if self.consume_punctuator(Punctuator::Colon)? {
+            let _ = self.parse_ts_type()?;
+        }
+        Ok(())
+    }
+
+    fn skip_ts_balanced_brackets(&mut self) -> Result<(), Error> {
+        let mut depth = 0u32;
+        loop {
+            match self.current().kind {
+                TokenKind::Punctuator(
+                    Punctuator::LeftBrace | Punctuator::LeftBracket | Punctuator::LeftParen,
+                ) => {
+                    depth += 1;
+                    self.advance()?;
+                }
+                TokenKind::Punctuator(
+                    Punctuator::RightBrace | Punctuator::RightBracket | Punctuator::RightParen,
+                ) => {
+                    depth = depth.saturating_sub(1);
+                    self.advance()?;
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                }
+                TokenKind::Eof => return Err(self.syntax_here("unterminated TypeScript pattern")),
+                _ => self.advance()?,
+            }
+        }
+    }
+
+    /// Parses `{ readonly a: number; b?: string; m(x: number): void; [k: string]: any }`.
+    /// Returns `TsTypeHint::Interface { field_count }` when all members are plain
+    /// non-optional named data fields (`2..=16`), or `Unknown` otherwise.
+    fn parse_ts_object_type_body(&mut self) -> Result<TsTypeHint, Error> {
+        self.expect_punctuator(Punctuator::LeftBrace)?;
+        let mut exact_fields: Option<u8> = Some(0);
+        while !self.is_punctuator(Punctuator::RightBrace) {
+            if self.at_eof() {
+                return Err(self.syntax_here("unterminated TypeScript object type"));
+            }
+            if self.consume_punctuator(Punctuator::Semicolon)?
+                || self.consume_punctuator(Punctuator::Comma)?
+            {
+                continue;
+            }
+            // Mapped / index / call / construct signatures disable exact fixed-slot hint.
+            if self.is_punctuator(Punctuator::LeftParen)
+                || self.is_punctuator(Punctuator::Less)
+                || matches!(self.current().kind, TokenKind::Keyword(Keyword::New))
+            {
+                exact_fields = None;
+                if matches!(self.current().kind, TokenKind::Keyword(Keyword::New)) {
+                    self.advance()?;
+                }
+                if self.is_punctuator(Punctuator::Less) {
+                    self.parse_ts_type_parameters()?;
+                }
+                if self.is_punctuator(Punctuator::LeftParen) {
+                    self.advance()?;
+                    if !self.consume_punctuator(Punctuator::RightParen)? {
+                        let _ = self.parse_ts_paren_or_fn_params()?;
+                    }
+                }
+                if self.consume_punctuator(Punctuator::Colon)? {
+                    let _ = self.parse_ts_type()?;
+                }
+                let _ = self.consume_punctuator(Punctuator::Semicolon)?;
+                let _ = self.consume_punctuator(Punctuator::Comma)?;
+                continue;
+            }
+
+            if self.is_punctuator(Punctuator::Plus) || self.is_punctuator(Punctuator::Minus) {
+                exact_fields = None;
+                self.advance()?;
+            }
+            if self.is_ts_contextual("readonly") {
+                self.advance()?;
+            }
+            if matches!(&self.current().kind, TokenKind::Identifier(id) if matches!(id.raw, "get" | "set"))
+                && self.peek_next_div_token().is_some_and(|n| {
+                    !matches!(
+                        n.kind,
+                        TokenKind::Punctuator(
+                            Punctuator::Colon | Punctuator::Question | Punctuator::LeftParen
+                        )
+                    )
+                })
+            {
+                exact_fields = None;
+                self.advance()?;
+            }
+
+            if self.is_punctuator(Punctuator::LeftBracket) {
+                // Index signature `[k: string]: T` or mapped type `[K in keyof T]: U`
+                exact_fields = None;
+                self.skip_ts_balanced_brackets()?;
+                let _ = self.consume_punctuator(Punctuator::Plus)?;
+                let _ = self.consume_punctuator(Punctuator::Minus)?;
+                let _ = self.consume_punctuator(Punctuator::Question)?;
+                if self.consume_punctuator(Punctuator::Colon)? {
+                    let _ = self.parse_ts_type()?;
+                }
+                let _ = self.consume_punctuator(Punctuator::Semicolon)?;
+                let _ = self.consume_punctuator(Punctuator::Comma)?;
+                continue;
+            }
+
+            // Member name
+            match self.current().kind {
+                TokenKind::Identifier(_)
+                | TokenKind::Keyword(_)
+                | TokenKind::String(_)
+                | TokenKind::Number(_) => {
+                    self.advance()?;
+                }
+                _ => return Err(self.syntax_here("property name expected in TypeScript type")),
+            }
+
+            let optional = self.consume_punctuator(Punctuator::Question)?;
+            if optional {
+                exact_fields = None;
+            }
+
+            if self.is_punctuator(Punctuator::Less) || self.is_punctuator(Punctuator::LeftParen) {
+                // Method signature `m<T>(x: T): R`
+                exact_fields = None;
+                if self.is_punctuator(Punctuator::Less) {
+                    self.parse_ts_type_parameters()?;
+                }
+                self.expect_punctuator(Punctuator::LeftParen)?;
+                if !self.consume_punctuator(Punctuator::RightParen)? {
+                    let _ = self.parse_ts_paren_or_fn_params()?;
+                }
+                if self.consume_punctuator(Punctuator::Colon)? {
+                    let _ = self.parse_ts_type()?;
+                }
+            } else {
+                if self.consume_punctuator(Punctuator::Colon)? {
+                    let _ = self.parse_ts_type()?;
+                }
+                if let Some(c) = exact_fields {
+                    exact_fields = c.checked_add(1);
+                }
+            }
+            let _ = self.consume_punctuator(Punctuator::Semicolon)?;
+            let _ = self.consume_punctuator(Punctuator::Comma)?;
+        }
+        self.expect_punctuator(Punctuator::RightBrace)?;
+        Ok(match exact_fields {
+            Some(field_count) if (2..=16).contains(&field_count) => {
+                TsTypeHint::Interface { field_count }
+            }
+            _ => TsTypeHint::Unknown,
+        })
+    }
+
+    /// Consumes an optional `: Type` annotation if in TypeScript mode.
+    pub(in crate::engine::compiler) fn maybe_parse_ts_type_annotation(
+        &mut self,
+    ) -> Result<TsTypeHint, Error> {
+        if self.typescript && self.consume_punctuator(Punctuator::Colon)? {
+            self.parse_ts_type()
+        } else {
+            Ok(TsTypeHint::Unknown)
+        }
+    }
+
+    /// Non-committing probe: if `< ... >` at `self.current()` is immediately followed
+    /// by `(` or a template literal (i.e. a TypeScript generic call `foo<number>(x)`
+    /// or `new Box<State>(s)`), consumes `< ... >` and returns `true`; otherwise
+    /// leaves parser state completely untouched and returns `false`!
+    pub(in crate::engine::compiler) fn try_consume_ts_call_type_arguments(
+        &mut self,
+    ) -> Result<bool, Error> {
+        if !self.typescript || !self.is_punctuator(Punctuator::Less) {
+            return Ok(false);
+        }
+        let mut lexer = self.lexer.clone();
+        lexer.seek(self.current().span.start);
+        if !self.probe_ts_angle_brackets_before_call(&mut lexer) {
+            return Ok(false);
+        }
+        self.parse_ts_type_arguments()?;
+        Ok(true)
+    }
+
+    pub(in crate::engine::compiler) fn probe_ts_angle_brackets_before_call(
+        &self,
+        lexer: &mut Lexer<'source>,
+    ) -> bool {
+        self.probe_ts_angle_brackets_next_token(lexer).is_some()
+    }
+
+    pub(in crate::engine::compiler) fn probe_ts_angle_brackets_next_token(
+        &self,
+        lexer: &mut Lexer<'source>,
+    ) -> Option<crate::engine::compiler::lexer::Token<'source>> {
+        let first = self.probe_token(lexer, LexicalGoal::Div).ok()?;
+        if !matches!(first.kind, TokenKind::Punctuator(Punctuator::Less)) {
+            return None;
+        }
+        let mut angle_depth = 1i32;
+        let mut paren_depth = 0i32;
+        let mut steps = 0usize;
+        while angle_depth > 0 {
+            steps += 1;
+            if steps > 256 {
+                return None;
+            }
+            let tok = self.probe_token(lexer, LexicalGoal::Div).ok()?;
+            match tok.kind {
+                TokenKind::Punctuator(Punctuator::Less) if paren_depth == 0 => angle_depth += 1,
+                TokenKind::Punctuator(Punctuator::Greater) if paren_depth == 0 => {
+                    angle_depth -= 1;
+                }
+                TokenKind::Punctuator(Punctuator::ShiftRight) if paren_depth == 0 => {
+                    if angle_depth >= 2 {
+                        angle_depth -= 2;
+                    } else {
+                        return None;
+                    }
+                }
+                TokenKind::Punctuator(Punctuator::UnsignedShiftRight) if paren_depth == 0 => {
+                    if angle_depth >= 3 {
+                        angle_depth -= 3;
+                    } else {
+                        return None;
+                    }
+                }
+                TokenKind::Punctuator(
+                    Punctuator::LeftParen | Punctuator::LeftBracket | Punctuator::LeftBrace,
+                ) => paren_depth += 1,
+                TokenKind::Punctuator(
+                    Punctuator::RightParen | Punctuator::RightBracket | Punctuator::RightBrace,
+                ) => {
+                    if paren_depth == 0 {
+                        return None;
+                    }
+                    paren_depth -= 1;
+                }
+                // Tokens that cannot appear at top-level of `<TypeArgs>` (e.g. `a < b && c > (d)`):
+                TokenKind::Punctuator(
+                    Punctuator::LogicalAnd
+                    | Punctuator::LogicalOr
+                    | Punctuator::Semicolon
+                    | Punctuator::Plus
+                    | Punctuator::Minus
+                    | Punctuator::EqualEqual
+                    | Punctuator::StrictEqual
+                    | Punctuator::NotEqual
+                    | Punctuator::StrictNotEqual,
+                ) if paren_depth == 0 => return None,
+                TokenKind::Eof => return None,
+                _ => {}
+            }
+        }
+        let after = self.probe_token(lexer, LexicalGoal::Div).ok()?;
+        matches!(
+            after.kind,
+            TokenKind::Punctuator(Punctuator::LeftParen) | TokenKind::Template(_)
+        )
+        .then_some(after)
+    }
+
+    /// Used by `scan_parenthesized_arrow` when `):` is encountered in TypeScript mode:
+    /// skips the return type annotation on `lexer` and returns whether `=>` follows
+    /// on the same line!
+    pub(in crate::engine::compiler) fn probe_ts_return_type_then_arrow(
+        &self,
+        lexer: &mut Lexer<'source>,
+    ) -> bool {
+        let mut delimiters: Vec<ForHeadDelimiter> = Vec::new();
+        let mut angle_depth = 0i32;
+        let mut saw_type_token = false;
+        let mut steps = 0usize;
+        loop {
+            steps += 1;
+            if steps > 256 {
+                return false;
+            }
+            let Ok(tok) = self.probe_token(lexer, LexicalGoal::Div) else {
+                return false;
+            };
+            if delimiters.is_empty() && angle_depth == 0 {
+                if matches!(tok.kind, TokenKind::Punctuator(Punctuator::Arrow)) {
+                    return saw_type_token && !tok.line_terminator_before;
+                }
+                // Note: in `cond ? (a): b => c : d`, `b => c` has `=>` after `b`, wait:
+                // `(a)` had no `:` inside `(a)`, whereas `(a: number): number => ...` has
+                // valid TS type tokens followed by `=>`! Disallow `;` or `=` at depth 0.
+                if matches!(
+                    tok.kind,
+                    TokenKind::Punctuator(
+                        Punctuator::Semicolon | Punctuator::Equal | Punctuator::Comma
+                    ) | TokenKind::Eof
+                ) {
+                    return false;
+                }
+            }
+            saw_type_token = true;
+            match tok.kind {
+                TokenKind::Punctuator(Punctuator::LeftParen) => {
+                    delimiters.push(ForHeadDelimiter::Parenthesis);
+                }
+                TokenKind::Punctuator(Punctuator::LeftBracket) => {
+                    delimiters.push(ForHeadDelimiter::Bracket);
+                }
+                TokenKind::Punctuator(Punctuator::LeftBrace) => {
+                    delimiters.push(ForHeadDelimiter::Brace);
+                }
+                TokenKind::Punctuator(Punctuator::RightParen) => {
+                    if delimiters.pop() != Some(ForHeadDelimiter::Parenthesis) {
+                        return false;
+                    }
+                }
+                TokenKind::Punctuator(Punctuator::RightBracket) => {
+                    if delimiters.pop() != Some(ForHeadDelimiter::Bracket) {
+                        return false;
+                    }
+                }
+                TokenKind::Punctuator(Punctuator::RightBrace) => {
+                    if delimiters.pop() != Some(ForHeadDelimiter::Brace) {
+                        return false;
+                    }
+                }
+                TokenKind::Punctuator(Punctuator::Less) if delimiters.is_empty() => {
+                    angle_depth += 1;
+                }
+                TokenKind::Punctuator(Punctuator::Greater)
+                    if delimiters.is_empty() && angle_depth > 0 =>
+                {
+                    angle_depth -= 1;
+                }
+                TokenKind::Punctuator(Punctuator::ShiftRight)
+                    if delimiters.is_empty() && angle_depth >= 2 =>
+                {
+                    angle_depth -= 2;
+                }
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+        }
+    }
+
+    /// Probes from `?` or `:` after a parameter destructuring pattern and returns
+    /// whether `=` follows the optional type annotation at depth 0.
+    pub(in crate::engine::compiler) fn probe_ts_type_followed_by_equal(
+        &self,
+        lexer: &mut Lexer<'source>,
+    ) -> bool {
+        let Ok(first) = self.probe_token(lexer, LexicalGoal::Div) else {
+            return false;
+        };
+        let next = if matches!(first.kind, TokenKind::Punctuator(Punctuator::Question)) {
+            let Ok(tok) = self.probe_token(lexer, LexicalGoal::Div) else {
+                return false;
+            };
+            tok
+        } else {
+            first
+        };
+        if matches!(next.kind, TokenKind::Punctuator(Punctuator::Equal)) {
+            return true;
+        }
+        if !matches!(next.kind, TokenKind::Punctuator(Punctuator::Colon)) {
+            return false;
+        }
+        let mut delimiters: Vec<ForHeadDelimiter> = Vec::new();
+        let mut angle_depth = 0i32;
+        let mut steps = 0usize;
+        loop {
+            steps += 1;
+            if steps > 256 {
+                return false;
+            }
+            let Ok(tok) = self.probe_token(lexer, LexicalGoal::Div) else {
+                return false;
+            };
+            if delimiters.is_empty() && angle_depth == 0 {
+                if matches!(tok.kind, TokenKind::Punctuator(Punctuator::Equal)) {
+                    return true;
+                }
+                if matches!(
+                    tok.kind,
+                    TokenKind::Punctuator(
+                        Punctuator::Comma | Punctuator::RightParen | Punctuator::Semicolon
+                    ) | TokenKind::Eof
+                ) {
+                    return false;
+                }
+            }
+            match tok.kind {
+                TokenKind::Punctuator(Punctuator::LeftParen) => {
+                    delimiters.push(ForHeadDelimiter::Parenthesis);
+                }
+                TokenKind::Punctuator(Punctuator::LeftBracket) => {
+                    delimiters.push(ForHeadDelimiter::Bracket);
+                }
+                TokenKind::Punctuator(Punctuator::LeftBrace) => {
+                    delimiters.push(ForHeadDelimiter::Brace);
+                }
+                TokenKind::Punctuator(Punctuator::RightParen) => {
+                    if delimiters.pop() != Some(ForHeadDelimiter::Parenthesis) {
+                        return false;
+                    }
+                }
+                TokenKind::Punctuator(Punctuator::RightBracket) => {
+                    if delimiters.pop() != Some(ForHeadDelimiter::Bracket) {
+                        return false;
+                    }
+                }
+                TokenKind::Punctuator(Punctuator::RightBrace) => {
+                    if delimiters.pop() != Some(ForHeadDelimiter::Brace) {
+                        return false;
+                    }
+                }
+                TokenKind::Punctuator(Punctuator::Less) if delimiters.is_empty() => {
+                    angle_depth += 1;
+                }
+                TokenKind::Punctuator(Punctuator::Greater)
+                    if delimiters.is_empty() && angle_depth > 0 =>
+                {
+                    angle_depth -= 1;
+                }
+                TokenKind::Punctuator(Punctuator::ShiftRight)
+                    if delimiters.is_empty() && angle_depth >= 2 =>
+                {
+                    angle_depth -= 2;
+                }
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+        }
+    }
+
+    /// Non-committing probe for a generic arrow function `<T, U = any>(x: T) => ...`
+    /// in expression position.
+    pub(in crate::engine::compiler) fn ts_generic_arrow_ahead(&self) -> bool {
+        if !self.typescript || !self.is_punctuator(Punctuator::Less) {
+            return false;
+        }
+        let mut lexer = self.lexer.clone();
+        lexer.seek(self.current().span.start);
+        let Some(paren_tok) = self.probe_ts_angle_brackets_next_token(&mut lexer) else {
+            return false;
+        };
+        if !matches!(paren_tok.kind, TokenKind::Punctuator(Punctuator::LeftParen)) {
+            return false;
+        }
+        self.parenthesized_arrow_ahead(paren_tok.span)
+    }
+}

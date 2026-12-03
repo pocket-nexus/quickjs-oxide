@@ -242,6 +242,9 @@ pub struct GcState {
     /// marking the key pushes them (the ephemeron fixpoint in one pass).
     ephemerons: FxHashMap<Value, Vec<Value>>,
     bytecode_stack: Vec<u32>,
+    /// Highest `start + len` among marked `ValueHeap` ranges in the current
+    /// mark pass; every slot at or above this offset is dead at sweep time.
+    value_high_water: u32,
     #[cfg(feature = "gc-stress")]
     pub stress: bool,
     /// Collect before every N-th allocating operation.
@@ -272,6 +275,7 @@ impl GcState {
             ephemerons: FxHashMap::default(),
             shape_stack: Vec::new(),
             bytecode_stack: Vec::new(),
+            value_high_water: 0,
             #[cfg(feature = "gc-stress")]
             stress: true,
             #[cfg(feature = "gc-stress")]
@@ -368,6 +372,10 @@ impl Heap {
             }
             self.collect();
             self.roots.stack.truncate(mark);
+            if capped && over(self) && self.values.free_slots() > 0 {
+                self.compact_values();
+                self.set_budget(self.used_bytes());
+            }
             if capped && over(self) {
                 return Err(HeapError::OutOfMemory);
             }
@@ -396,10 +404,38 @@ impl Heap {
     pub fn collect(&mut self) {
         let start = crate::clock::Stopwatch::start(self.gc.clock);
         let before = self.used_bytes();
+        #[cfg(not(feature = "gc-stress"))]
+        let (pre_sweep_free, pre_sweep_total) =
+            (self.values.free_slots(), self.values.total_slots());
         self.mark_from_roots();
         self.process_weak();
         self.prune_caches();
         let freed = self.sweep();
+        // Under `gc-stress`, continuously exercise `ValueHeap` sliding
+        // compaction; in release builds, slide-compact when un-splittable small
+        // free buckets strand at least half of the value heap across a cycle,
+        // when a post-spike value heap sits above the next GC budget at `< 12.5%`
+        // live density, or when `safepoint_slow` hits `HeapLimits::max_bytes`.
+        #[cfg(feature = "gc-stress")]
+        if self.values.free_slots() > 0 {
+            self.compact_values();
+        }
+        #[cfg(not(feature = "gc-stress"))]
+        if self.values.free_slots() > 0 {
+            let live_after = self.used_bytes();
+            let next_budget = self
+                .gc
+                .min_heap
+                .max((live_after as f64 * (1.0 + self.gc.growth_factor)) as usize)
+                .min(self.gc.limits.max_bytes);
+            let total = self.values.total_slots();
+            let used = self.values.used_slots();
+            let stranded = pre_sweep_free >= 16_384 && pre_sweep_free * 4 >= pre_sweep_total;
+            let collapsed_spike = self.values.bytes() > next_budget && used * 8 < total;
+            if stranded || collapsed_spike {
+                self.compact_values_keep(next_budget / 8);
+            }
+        }
         let live = self.used_bytes();
         self.set_budget(live);
         let gc = &mut self.gc;
@@ -475,6 +511,7 @@ impl Heap {
     /// record panics here in debug and `gc-stress` builds.
     fn mark_from_roots(&mut self) {
         self.clear_marks();
+        self.gc.value_high_water = 0;
         // verify() also marks, without consuming the weak work list. Only
         // weak objects reached by this traversal may contribute ephemerons.
         self.gc.weak.clear();
@@ -585,8 +622,15 @@ impl Heap {
                         shapes.push(header.shape);
                         self.mark_shapes(&mut shapes, stack);
                     }
-                    push_heap_values(stack, self.values.slice(header.slots()));
-                    push_heap_values(stack, self.values.slice(header.elements()));
+                    let slots = header.slots();
+                    let elements = header.elements();
+                    self.gc.value_high_water = self
+                        .gc
+                        .value_high_water
+                        .max(slots.start + slots.len)
+                        .max(elements.start + elements.len);
+                    push_heap_values(stack, self.values.slice(slots));
+                    push_heap_values(stack, self.values.slice(elements));
                     match header.kind {
                         ObjectKind::Scope | ObjectKind::Arguments if header.payload != NONE => {
                             stack.push(Value::object(crate::ObjectId(header.payload)));
@@ -693,6 +737,11 @@ impl Heap {
             {
                 stack.extend(unit.atoms.iter().map(|&atom| Value::string(atom)));
             }
+            self.gc.value_high_water = self
+                .gc
+                .value_high_water
+                .max(record.constants.start + record.constants.len)
+                .max(record.children.start + record.children.len);
             push_heap_values(stack, self.values.slice(record.constants));
             let children = &self.values.slice(record.children)[..record.child_count as usize];
             pending.extend(
@@ -873,17 +922,22 @@ impl Heap {
     }
 
     fn sweep(&mut self) -> usize {
+        let high_water = self.gc.value_high_water;
+        let min_keep_slots = if self.gc.limits.max_bytes != usize::MAX {
+            0
+        } else {
+            self.gc.min_heap / 8
+        };
         let values = &mut self.values;
-        values.begin_sweep();
         let mut freed = self.objects.sweep(|_, header| {
-            values.release(header.slots());
-            values.release(header.elements());
+            values.release_below(header.slots(), high_water);
+            values.release_below(header.elements(), high_water);
         });
         freed += self.payloads.bytecode.sweep(|_, bytecode| {
-            values.release(bytecode.constants);
-            values.release(bytecode.children);
+            values.release_below(bytecode.constants, high_water);
+            values.release_below(bytecode.children, high_water);
         });
-        values.finish_sweep();
+        values.trim_to(high_water, min_keep_slots);
         freed += self.payloads.functions.sweep(|_, _| {});
         freed += self.payloads.internals.sweep(|_, _| {});
         freed += self.shapes.sweep(|_, _| {});
@@ -931,6 +985,10 @@ impl Heap {
             assert!(
                 arena.free_count_matches(),
                 "gc verify: {name}'s free count or cursor disagrees with its bitmap"
+            );
+            assert!(
+                arena.rc_invariants_match(),
+                "gc verify: {name}'s Perceus side-RC table disagrees with liveness"
             );
         }
         check("object", &self.objects);
@@ -1002,6 +1060,98 @@ impl Heap {
         }
         self.verify_edges();
         self.clear_marks();
+    }
+
+    /// Slides all live `ValueHeap` ranges into a contiguous prefix `[0..used_slots)`
+    /// without changing any `ObjectId` or `BytecodeId`.
+    pub fn compact_values(&mut self) {
+        self.compact_values_keep(0);
+    }
+
+    fn compact_values_keep(&mut self, min_keep_slots: usize) {
+        #[derive(Clone, Copy)]
+        enum Owner {
+            ObjSlots(u32),
+            ObjElements(u32),
+            BytecodeConsts(u32),
+            BytecodeChildren(u32),
+        }
+
+        let mut live =
+            Vec::with_capacity(self.objects.live_count() + self.payloads.bytecode.live_count());
+        for index in self.objects.live_indices() {
+            let header = self.objects.get(index);
+            let slots = header.slots();
+            if slots.len > 0 {
+                live.push((slots, Owner::ObjSlots(index)));
+            }
+            let elements = header.elements();
+            if elements.len > 0 {
+                live.push((elements, Owner::ObjElements(index)));
+            }
+        }
+        for index in self.payloads.bytecode.live_indices() {
+            let record = self.payloads.bytecode.get(index);
+            if record.constants.len > 0 {
+                live.push((record.constants, Owner::BytecodeConsts(index)));
+            }
+            if record.children.len > 0 {
+                live.push((record.children, Owner::BytecodeChildren(index)));
+            }
+        }
+
+        live.sort_unstable_by_key(|&(range, _)| range.start);
+        self.values.slide_compact_keep(&mut live, min_keep_slots);
+
+        for (range, owner) in live {
+            match owner {
+                Owner::ObjSlots(id) => self.objects.get_mut(id).set_slots(range),
+                Owner::ObjElements(id) => self.objects.get_mut(id).set_elements(range),
+                Owner::BytecodeConsts(id) => self.payloads.bytecode.get_mut(id).constants = range,
+                Owner::BytecodeChildren(id) => self.payloads.bytecode.get_mut(id).children = range,
+            }
+        }
+    }
+
+    /// Marks a heap object's Perceus side counter as [`super::arena::RC_SATURATED`]
+    /// (`255`, shared/escaped). Single-check no-op when `unique_count == 0` or non-object.
+    #[inline(always)]
+    pub fn saturate_value_rc(&mut self, value: Value) {
+        if self.objects.has_unique()
+            && let Some(id) = value.as_object()
+        {
+            self.objects.saturate_rc(id.0);
+        }
+    }
+
+    /// Perceus eager drop (`DropReg`): decrements the side reference count of a
+    /// Perceus-tracked object, immediately reclaiming its `ObjectHeader` and
+    /// `ValueHeap` slot/element ranges when `rc` reaches `0` (`1 -> 0`) on a
+    /// plain non-prototype ordinary object.
+    pub fn drop_perceus_value(&mut self, value: Value) {
+        if let Some(id) = value.as_object() {
+            let idx = id.0;
+            if !self.objects.is_live(idx) {
+                return;
+            }
+            let current = self.objects.rc(idx);
+            if current == 1 {
+                let header = *self.objects.get(idx);
+                if header.kind == super::object::ObjectKind::Ordinary
+                    && header.flags == super::object::flags::EXTENSIBLE
+                {
+                    let slots = header.slots();
+                    let elements = header.elements();
+                    self.values.free(slots);
+                    self.values.free(elements);
+                    self.objects.free(idx);
+                } else {
+                    self.objects.saturate_rc(idx);
+                }
+            } else if current > 1 {
+                let _ = self.objects.dec_rc(idx);
+            }
+        }
     }
 }
 

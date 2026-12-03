@@ -70,6 +70,9 @@ pub mod frame_flags {
     pub const VIA_APPLY: u8 = 1 << 4;
     /// Called through a chain of them: `ViaCalls::frames` lists it.
     pub const VIA_CHAIN: u8 = 1 << 5;
+    /// Entered via `Opcode::CallPerceus`: permits returning a `MaybeUnique`
+    /// (`rc == 1`) allocation across `Return`.
+    pub const PERCEUS_CALL: u8 = 1 << 6;
 }
 
 /// One activation. `return_pc` and `return_dst` belong to the caller: where
@@ -426,6 +429,13 @@ pub(crate) fn call(
     this: Value,
     args: &[Value],
 ) -> Result<Value, Throw> {
+    if cx.heap.objects.has_unique() {
+        cx.heap.saturate_value_rc(function);
+        cx.heap.saturate_value_rc(this);
+        for &arg in args {
+            cx.heap.saturate_value_rc(arg);
+        }
+    }
     let base = cx.heap.vm.top as usize;
     let end = base + 1 + args.len();
     if !cx.heap.vm.reserve(end) {
@@ -461,6 +471,13 @@ pub(crate) fn construct(
     args: &[Value],
     new_target: Value,
 ) -> Result<Value, Throw> {
+    if cx.heap.objects.has_unique() {
+        cx.heap.saturate_value_rc(function);
+        cx.heap.saturate_value_rc(new_target);
+        for &arg in args {
+            cx.heap.saturate_value_rc(arg);
+        }
+    }
     let base = cx.heap.vm.top as usize;
     let end = base + 1 + args.len();
     if !cx.heap.vm.reserve(end) {

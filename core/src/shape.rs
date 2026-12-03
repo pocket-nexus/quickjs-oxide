@@ -748,14 +748,15 @@ impl Heap {
             };
             self.safepoint(&need, &keep)?;
         }
-        // The object was rooted, so its shape and ranges are unchanged. A
-        // known child is reused only if no collection ran: it is reachable
-        // only through the weak transition and may have died.
+        // The object was rooted, so its shape is unchanged; reload `slots` in
+        // case `safepoint` compacted `ValueHeap`. A known child is reused only
+        // if no collection ran: it is reachable only through the weak
+        // transition and may have died.
         let next = match known {
             Some(child) if self.gc.stats.collections == collections => child,
             _ => self.transition(header.shape, key, flags),
         };
-        let mut slots = slots;
+        let mut slots = self.objects.get(object.0).slots();
         if grow {
             slots = self.values.grow_slots(slots, new_len, &mut self.gc.room);
         }
@@ -801,7 +802,8 @@ impl Heap {
             };
             let keep = [Value::object(object), key.to_value(), values[0], values[1]];
             self.safepoint(&need, &keep)?;
-            slots = self.values.grow_slots(slots, new_len, &mut self.gc.room);
+            let current = self.objects.get(object.0).slots();
+            slots = self.values.grow_slots(current, new_len, &mut self.gc.room);
             self.objects.get_mut(object.0).set_slots(slots);
         }
         let dictionary = self
@@ -992,7 +994,8 @@ impl Heap {
                         },
                         &[Value::object(object)],
                     )?;
-                    let slots = self.values.grow_slots(slots, new_len, &mut self.gc.room);
+                    let current = self.objects.get(object.0).slots();
+                    let slots = self.values.grow_slots(current, new_len, &mut self.gc.room);
                     self.objects.get_mut(object.0).set_slots(slots);
                 }
                 self.dictionary_changed(object);

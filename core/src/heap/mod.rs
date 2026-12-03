@@ -712,7 +712,8 @@ impl Heap {
                 },
                 &[Value::object(object), value],
             )?;
-            elements = self.values.grow(elements, new_len, &mut self.gc.room);
+            let current = self.objects.get(object.0).elements();
+            elements = self.values.grow(current, new_len, &mut self.gc.room);
             self.objects.get_mut(object.0).set_elements(elements);
         }
         // An array that gets a hole stays a "slow" array for the value

@@ -98,6 +98,10 @@ pub(super) fn save_frame(
 ) {
     let base = frame.base as usize;
     let end = interp::frame_end(frame, unit) as usize;
+    for r in base..end {
+        let val = cx.heap.vm.registers[r];
+        cx.heap.saturate_value_rc(val);
+    }
     let heap = &mut *cx.heap;
     let registers = &heap.vm.registers[base..end];
     let internal = heap

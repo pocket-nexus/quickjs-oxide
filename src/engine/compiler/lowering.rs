@@ -618,6 +618,14 @@ pub(super) fn lower_unlinked_tree(
             },
             class_initializer_kind: function.class_initializer_kind,
             class_private_brand: function.class_private_brand,
+            ts_param_hints: {
+                let mut hints = [crate::engine::code::function::metadata::TsTypeHint::Unknown; 4];
+                for (dst, &src) in hints.iter_mut().zip(&function.ts_param_hints) {
+                    *dst = src;
+                }
+                hints
+            },
+            ts_return_hint: function.ts_return_hint,
         };
         let func_name = function
             .function_name
