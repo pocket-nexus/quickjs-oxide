@@ -162,7 +162,9 @@ pub(crate) fn substring_value(
         crate::heap::string::StringSlice::OneByte(bytes) => {
             StringRepr::from_one_byte(&bytes[start..end])
         }
-        crate::heap::string::StringSlice::TwoByte(units) => StringRepr::from_units(&units[start..end]),
+        crate::heap::string::StringSlice::TwoByte(units) => {
+            StringRepr::from_units(&units[start..end])
+        }
     };
     string_repr(cx, repr)
 }

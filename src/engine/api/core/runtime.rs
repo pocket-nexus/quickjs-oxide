@@ -290,8 +290,9 @@ impl Runtime {
         host: impl Host + 'static,
         options: RuntimeOptions,
     ) -> Result<Self, RuntimeError> {
-        let mut core = oxide_core::Runtime::from_snapshot(bytes, Some(Box::new(Hosted(host))), options)
-            .map_err(|error| RuntimeError::Internal(error.to_string()))?;
+        let mut core =
+            oxide_core::Runtime::from_snapshot(bytes, Some(Box::new(Hosted(host))), options)
+                .map_err(|error| RuntimeError::Internal(error.to_string()))?;
         core.set_waiter(super::waiter::ProcessWaiter::shared());
         core.set_compiler(super::compile::compile_for_core);
         core.set_module_host(oxide_core::vm::module::ModuleHost {

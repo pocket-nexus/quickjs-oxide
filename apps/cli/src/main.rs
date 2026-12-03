@@ -209,7 +209,9 @@ fn parse_and_run(args: &[String]) -> Result<ExitCode, String> {
                 index += 1;
             }
             "--snapshot" => {
-                let out = args.get(index).ok_or("--snapshot requires an output path")?;
+                let out = args
+                    .get(index)
+                    .ok_or("--snapshot requires an output path")?;
                 options.snapshot_out = Some(out.clone());
                 index += 1;
             }
@@ -513,7 +515,11 @@ fn evaluate(request: &EvaluationRequest) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        match Runtime::from_snapshot_with_host(&bytes, SystemHost::default(), options.runtime_options()) {
+        match Runtime::from_snapshot_with_host(
+            &bytes,
+            SystemHost::default(),
+            options.runtime_options(),
+        ) {
             Ok(runtime) => runtime,
             Err(error) => {
                 eprintln!("qjs: {error}");

@@ -135,10 +135,11 @@ impl RegExpStore {
                             .units()
                             .collect()
                     };
-                    let compiled = oxide_regexp::compile(&units(record.source), &units(record.flags))
-                        .map_err(|error| {
-                            oxide_regexp::javascript_compile_error_message(&error).to_owned()
-                        })?;
+                    let compiled =
+                        oxide_regexp::compile(&units(record.source), &units(record.flags))
+                            .map_err(|error| {
+                                oxide_regexp::javascript_compile_error_message(&error).to_owned()
+                            })?;
                     bytes += program_bytes(&compiled);
                     live += 1;
                     index.insert((record.source, record.flags), slot as u32);

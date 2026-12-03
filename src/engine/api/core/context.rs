@@ -217,9 +217,9 @@ impl Context {
             .core
             .load_image(bytes)
             .map_err(|error| match error {
-                oxide_core::bytecode::image::LoadError::Heap(oxide_core::HeapError::OutOfMemory) => {
-                    RuntimeError::OutOfMemory
-                }
+                oxide_core::bytecode::image::LoadError::Heap(
+                    oxide_core::HeapError::OutOfMemory,
+                ) => RuntimeError::OutOfMemory,
                 other => RuntimeError::Internal(other.to_string()),
             })?;
         let handle = entry.inner.core.hold(oxide_core::Value::object(script));

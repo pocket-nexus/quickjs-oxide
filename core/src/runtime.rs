@@ -149,7 +149,7 @@ macro_rules! names {
                 })
             }
 
-            pub(crate) fn to_vec(&self) -> Vec<StringId> {
+            pub(crate) fn to_vec(self) -> Vec<StringId> {
                 vec![$(self.$field,)*]
             }
 
@@ -260,7 +260,7 @@ macro_rules! well_known {
                 vec![$((&$text["Symbol.".len()..], self.$field),)*]
             }
 
-            pub(crate) fn to_vec(&self) -> Vec<SymbolId> {
+            pub(crate) fn to_vec(self) -> Vec<SymbolId> {
                 vec![$(self.$field,)*]
             }
 

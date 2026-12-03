@@ -261,9 +261,14 @@ pub(crate) fn async_from_sync_iterator(
     iterator: Value,
     next: Value,
 ) -> Result<Value, Throw> {
-    let prototype = cx
-        .realm
-        .intrinsic(Intrinsic::AsyncFromSyncIteratorPrototype);
+    let prototype = {
+        let mark = cx.heap.roots().mark();
+        cx.heap.roots().push(iterator);
+        cx.heap.roots().push(next);
+        let res = cx.ensure_intrinsic_throw(Intrinsic::AsyncFromSyncIteratorPrototype);
+        cx.heap.roots().truncate(mark);
+        res?
+    };
     cx.heap
         .alloc_internal(
             crate::heap::object::ObjectKind::Builtin,

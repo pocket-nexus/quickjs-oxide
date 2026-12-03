@@ -1046,6 +1046,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             &captured_locals,
             &captured_arguments,
             layout.window_locals,
+            layout.temp_base,
             layout.temp_registers == u32::MAX,
             &layout.coalesced.slot_of,
             perceus_children,
@@ -1929,8 +1930,8 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             return Ok(1);
         }
         if matches!(instruction, I::Add) {
-            let extra = self.concat_chain(pc);
             let tracked = self.perceus.tracked_concat_pcs.contains(&pc);
+            let extra = self.concat_chain(pc, tracked);
             if extra > 0 || tracked {
                 return self.concat(pc, extra, tracked);
             }
@@ -2079,6 +2080,10 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 if self.captured_locals[local as usize] {
                     self.on_local(register, true, false, |b, a| b.a(Opcode::ClearCell, a))?;
                 } else {
+                    if self.perceus.tracked_locals.contains(&local) && !Self::is_wide(register) {
+                        let reg = Self::r8(register)?;
+                        self.emit(|b| b.a(Opcode::DropReg, reg));
+                    }
                     self.on_local(register, false, true, |b, a| b.a(Opcode::LoadEmpty, a))?;
                 }
             }
@@ -3151,7 +3156,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
     /// and is reported at its position, as it is without the chain. Zero
     /// unless one of the first two operands is a string constant, so that
     /// every `+` of the chain concatenates.
-    fn concat_chain(&self, pc: usize) -> usize {
+    fn concat_chain(&self, pc: usize, tracked: bool) -> usize {
         let top = self.stack.len();
         // The operands sit in their own temporaries, which the deepest
         // stack of the function already has; past the window the chain is
@@ -3159,7 +3164,11 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         if self.layout.temp_registers != u32::MAX {
             return 0;
         }
-        let room = (self.analysis.max_depth as usize).saturating_sub(top);
+        let room = if tracked {
+            (255usize.saturating_sub(self.temp_base as usize)).saturating_sub(top)
+        } else {
+            (self.analysis.max_depth as usize).saturating_sub(top)
+        };
         let string = |entry: Entry| match entry {
             Entry::Const(slot) => self.pool[slot as usize].as_string().is_some(),
             _ => false,

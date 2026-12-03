@@ -153,7 +153,7 @@ pub fn validate_source_length(source_len: usize) -> Result<(), Error> {
 
 /// Compile one explicitly sized Script buffer after applying QuickJS's signed
 /// source-length guard, before allocating its byte-exact carrier.
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 pub fn compile_unlinked_script_bytes_with_filename(
     source: &[u8],
     filename: &str,

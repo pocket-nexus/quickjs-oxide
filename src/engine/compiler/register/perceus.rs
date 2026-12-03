@@ -239,11 +239,7 @@ fn scan_any_plain_literal_end(
 /// Finds the start PC of an expression whose result sits at `target_depth`
 /// after `end_pc` (walking backwards while `depth > target_depth` and crossing
 /// no labels).
-fn find_expr_start(
-    analysis: &Analysis,
-    end_pc: usize,
-    target_depth: u32,
-) -> Option<usize> {
+fn find_expr_start(analysis: &Analysis, end_pc: usize, target_depth: u32) -> Option<usize> {
     for pc in (0..=end_pc).rev() {
         let d = analysis.depth[pc]?;
         if d == target_depth {
@@ -324,6 +320,7 @@ pub(super) fn plan_function(
     captured_locals: &[bool],
     captured_arguments: &[bool],
     window_locals: u32,
+    temp_base: u32,
     no_spilled_temps: bool,
     coalesced_slot_of: &[u16],
     perceus_children: &[bool],
@@ -571,7 +568,8 @@ pub(super) fn plan_function(
                     && is_simple_push(&code[pc - 1])
                     && matches!(code[pc - 2], Instruction::PushConst(c) if is_string_const(function, c));
                 if right_is_str || left_is_str {
-                    let room = (analysis.max_depth as usize).saturating_sub(depth as usize);
+                    let room = (255usize.saturating_sub(temp_base as usize))
+                        .saturating_sub(depth as usize);
                     let mut extra = 0usize;
                     let mut at = pc + 1;
                     while extra < room.min(MAX_CONCAT_OPERANDS - 2)
@@ -693,8 +691,7 @@ fn try_plan_perceus_ctor(
             | Instruction::YieldStar
             | Instruction::AsyncYieldStar
             | Instruction::Await
-            | Instruction::InitDerivedConstructor
-            | Instruction::CallClassInstanceInitializer => return false,
+            | Instruction::InitDerivedConstructor => return false,
             Instruction::PushThis => {
                 let Some((use_pc, rel)) = find_stack_consumer(code, analysis, pc) else {
                     return false;
@@ -704,6 +701,7 @@ fn try_plan_perceus_ctor(
                     (Instruction::GetField(_), 1)
                     | (Instruction::GetArrayEl, 2)
                     | (Instruction::PutArrayEl, 3)
+                    | (Instruction::CallClassInstanceInitializer, 2)
                     | (Instruction::Return, 1) => {}
                     _ => return false,
                 }

@@ -725,6 +725,14 @@ fn step_ownership(
             }
             check_safe(state, insn.b as usize)?;
         }
+        O::InitFields => {
+            // Class constructor field initializer: no-op when `fields == NONE`;
+            // otherwise `vm::call` saturates `receiver` (`a`) before invoking.
+            if state[insn.a as usize] > STATE_MAYBE_UNIQUE {
+                return fail(at, E::UnescapedUnique(insn.a as u32));
+            }
+            check_safe(state, insn.b as usize)?;
+        }
         O::SetElem => {
             // Receiver `a` may be `MaybeUnique`; key `b` and value `c` must be `Safe`.
             if state[insn.a as usize] > STATE_MAYBE_UNIQUE {
@@ -751,7 +759,12 @@ fn step_ownership(
             check_not_poison(state, insn.c as usize)?;
             set(state, insn.a, STATE_PRIMITIVE);
         }
-        O::JTrue | O::JFalse | O::JUndefinedOrNull | O::JEqI | O::JNeqI | O::JStrictEqI
+        O::JTrue
+        | O::JFalse
+        | O::JUndefinedOrNull
+        | O::JEqI
+        | O::JNeqI
+        | O::JStrictEqI
         | O::JStrictNeqI => {
             check_not_poison(state, insn.a as usize)?;
         }

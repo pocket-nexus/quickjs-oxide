@@ -333,7 +333,10 @@ impl NativeCx<'_> {
     pub fn ensure_intrinsic(&mut self, intrinsic: crate::Intrinsic) -> Result<ObjectId, HeapError> {
         let mut cx = self.cx();
         if intrinsic == crate::Intrinsic::IteratorPrototype {
-            crate::builtins::ensure_lazy_group(&mut cx, crate::runtime::LazyGroup::IteratorHelpers)?;
+            crate::builtins::ensure_lazy_group(
+                &mut cx,
+                crate::runtime::LazyGroup::IteratorHelpers,
+            )?;
         }
         cx.ensure_intrinsic(intrinsic)
     }

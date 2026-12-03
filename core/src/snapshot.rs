@@ -39,7 +39,9 @@ use crate::heap::values::{Range, ValueHeap};
 use crate::heap::{AtomMode, CLOSURE_SHAPES, Heap};
 use crate::host::Host;
 use crate::runtime::{Intrinsic, Names, Realm, Runtime, RuntimeOptions, WellKnown};
-use crate::shape::{DictEntry, Dictionary, PropertyFlags, PrototypeInfo, Shape, Transitions, ValidityCell};
+use crate::shape::{
+    DictEntry, Dictionary, PropertyFlags, PrototypeInfo, Shape, Transitions, ValidityCell,
+};
 use crate::value::{ObjectId, ShapeId, StringId, SymbolId, ValidityCellId, Value};
 use crate::vm::ic::IcStore;
 use crate::vm::regexp::{RegExpRecord, RegExpStore};
@@ -76,8 +78,12 @@ impl fmt::Display for SnapshotError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Format => f.write_str("invalid Oxide heap snapshot header"),
-            Self::Version(version) => write!(f, "unsupported Oxide heap snapshot version {version}"),
-            Self::Fingerprint => f.write_str("Oxide heap snapshot engine fingerprint does not match"),
+            Self::Version(version) => {
+                write!(f, "unsupported Oxide heap snapshot version {version}")
+            }
+            Self::Fingerprint => {
+                f.write_str("Oxide heap snapshot engine fingerprint does not match")
+            }
             Self::Checksum => f.write_str("Oxide heap snapshot checksum does not match"),
             Self::Malformed => f.write_str("malformed Oxide heap snapshot"),
             Self::NotQuiescent(reason) => write!(f, "runtime is not quiescent: {reason}"),
@@ -378,7 +384,11 @@ fn read_arena<T: Record>(
     Ok(Arena::from_snapshot(slot_count, live, records))
 }
 
-fn write_code_unit(w: &mut Writer, unit: &CodeUnit, strip_source: bool) -> Result<(), SnapshotError> {
+fn write_code_unit(
+    w: &mut Writer,
+    unit: &CodeUnit,
+    strip_source: bool,
+) -> Result<(), SnapshotError> {
     for value in [
         unit.register_count,
         unit.parameter_count,
@@ -1118,9 +1128,7 @@ impl Runtime {
                         free_slots.push(r.u32()?);
                     }
                     Some(Box::new(Dictionary::from_snapshot(
-                        entries,
-                        next_slot,
-                        free_slots,
+                        entries, next_slot, free_slots,
                     )))
                 }
                 _ => return Err(SnapshotError::Malformed),
@@ -1147,7 +1155,14 @@ impl Runtime {
         for index in shape_indices {
             let (parent, is_dict, proto, kind, key, flags) = {
                 let s = shapes.get(index);
-                (s.parent, s.is_dictionary(), s.prototype, s.kind, s.key, s.flags)
+                (
+                    s.parent,
+                    s.is_dictionary(),
+                    s.prototype,
+                    s.kind,
+                    s.key,
+                    s.flags,
+                )
             };
             if let Some(parent_id) = parent {
                 if !shapes.is_live(parent_id.0) {
@@ -1171,8 +1186,9 @@ impl Runtime {
                     let len = r.count(2)?;
                     let bytes = r.take(len * 2)?;
                     let mut units = Vec::with_capacity(len);
-                    for chunk in bytes.chunks_exact(2) {
-                        units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+                    let (chunks, _) = bytes.as_chunks::<2>();
+                    for &chunk in chunks {
+                        units.push(u16::from_le_bytes(chunk));
                     }
                     StringRepr::from_two_byte(&units)
                 }
@@ -1302,8 +1318,8 @@ impl Runtime {
                 _ => return Err(SnapshotError::Malformed),
             }
         }
-        let regexps =
-            RegExpStore::from_snapshot(&strings, re_records).map_err(|_| SnapshotError::Malformed)?;
+        let regexps = RegExpStore::from_snapshot(&strings, re_records)
+            .map_err(|_| SnapshotError::Malformed)?;
 
         // 9. Prototypes.
         let proto_count = r.count(5)?;
@@ -1469,11 +1485,13 @@ impl Runtime {
         gc.stats.live_bytes = live_bytes;
         gc.compact_fragmentation_pct = options.compact_fragmentation_pct;
 
-        let mut vm = VmStack::default();
-        vm.limit = options.stack_limit;
-        vm.initial_registers = options.initial_registers;
-        vm.native_budget = options.native_stack_budget;
-        vm.native_depth = options.native_depth_limit;
+        let vm = VmStack {
+            limit: options.stack_limit,
+            initial_registers: options.initial_registers,
+            native_budget: options.native_stack_budget,
+            native_depth: options.native_depth_limit,
+            ..Default::default()
+        };
 
         let mut heap = Heap {
             objects,
@@ -1555,10 +1573,12 @@ mod tests {
         let snap1 = r1.snapshot(SnapshotOptions::default()).unwrap();
         let mut r2 = Runtime::new(RuntimeOptions::default()).unwrap();
         let snap2 = r2.snapshot(SnapshotOptions::default()).unwrap();
-        assert_eq!(snap1, snap2, "two fresh realm snapshots must be byte-identical");
+        assert_eq!(
+            snap1, snap2,
+            "two fresh realm snapshots must be byte-identical"
+        );
 
-        let mut loaded =
-            Runtime::from_snapshot(&snap1, None, RuntimeOptions::default()).unwrap();
+        let mut loaded = Runtime::from_snapshot(&snap1, None, RuntimeOptions::default()).unwrap();
         loaded.run_gc();
         let report_orig = r1.memory_report();
         let report_loaded = loaded.memory_report();

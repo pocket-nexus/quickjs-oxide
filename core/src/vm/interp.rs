@@ -1660,8 +1660,7 @@ fn get_global(cx: &mut Cx<'_>, insn: Insn, site: usize) -> Result<Value, Throw> 
                     ));
                 }
                 let entry = global_entry(cx.heap, holder, slot, property);
-                let filled =
-                    insn.site() != Some(GLOBAL_NO_SITE) && cx.heap.ics.record(site, entry);
+                let filled = insn.site() != Some(GLOBAL_NO_SITE) && cx.heap.ics.record(site, entry);
                 cx.heap.ics.count_miss(site, filled);
                 return Ok(value);
             }
