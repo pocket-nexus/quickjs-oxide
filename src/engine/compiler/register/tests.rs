@@ -382,7 +382,9 @@ fn functions(function: &UnlinkedFunction) -> Vec<&UnlinkedFunction> {
 /// Lowers every JavaScript file of the repository's oracle cases and probes.
 /// Each either lowers to units that pass the validator and whose register
 /// count is `1 + params + locals + max depth` (plus one scratch temporary for
-/// a capture's TDZ check), or is reported unsupported; nothing else.
+/// a capture's TDZ check, or up to 8 parked field temporaries when the unit
+/// emits a multi-field Perceus `ReuseObjectLit` / `ReuseSpreadLit`), or is
+/// reported unsupported; nothing else.
 #[test]
 fn corpus_lowers_or_is_reported_unsupported() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -412,9 +414,17 @@ fn corpus_lowers_or_is_reported_unsupported() {
                     let unit = runtime.code().get(*unit);
                     let depth = u32::from(unit.register_count) - unit.temp_base();
                     let stack = max_stack(function);
+                    let has_parked_reuse = unit.code.iter().any(|insn| {
+                        matches!(
+                            insn.op,
+                            oxide_core::bytecode::Opcode::ReuseObjectLit
+                                | oxide_core::bytecode::Opcode::ReuseSpreadLit
+                        )
+                    });
+                    let max_extra = if has_parked_reuse { 8 } else { 1 };
                     assert!(
-                        depth == stack || depth == stack + 1,
-                        "{}: depth {depth}, stack {stack}",
+                        depth >= stack && depth <= stack + max_extra,
+                        "{}: depth {depth}, stack {stack} (max_extra {max_extra})",
                         path.display()
                     );
                 }
@@ -728,6 +738,314 @@ fn perceus_expanded_ownership_reclaims_ctors_arrays_strings_and_nested_literals(
             "expected reclaimed strings (< +40 live), got {} -> {}",
             before.strings.live,
             after.strings.live
+        );
+    }
+}
+
+#[test]
+fn perceus_p0_p1_borrows_dynamic_calls_fields_spread_and_destructuring() {
+    let source = r#"
+        // #1 Borrowed params + #5 Destructuring + #4 Spread delta update + #3 1..=8 fields
+        function updateModel(m, delta) {
+            if (m === null || m === undefined) {
+                return { a: 0, b: 0, c: 0, d: 0, count: 0, tag: 1 };
+            }
+            const { count } = m;
+            return { ...m, count: count + delta };
+        }
+
+        // Pure reader with borrowed param + destructuring
+        function scoreModel(m) {
+            const { a, count } = m;
+            return a + count;
+        }
+
+        // Borrowed forwarding chain
+        function scoreWrapper(m) {
+            return scoreModel(m) + 1;
+        }
+
+        // Linear arg0 (`c`) + borrowed arg1 (`m`)!
+        function viewCanvas(c, m) {
+            const { count, tag } = m;
+            return { rendered: c.rendered + count, dirty: tag };
+        }
+
+        // #3 Single-field wrapper `{ value }`
+        function incBox(b) {
+            return { value: b.value + 1 };
+        }
+
+        // #2 Dynamic dispatch table with mix of PERCEUS_UNIQUE and non-Perceus functions
+        function nonPerceusUpdate(m, delta) {
+            globalThis.__lastSeen = m.count;
+            return { ...m, count: m.count + delta };
+        }
+
+        function runUiLoop(n) {
+            let m = { a: 1, b: 2, c: 3, d: 4, count: 0, tag: 7 };
+            let c = { rendered: 0, dirty: 0 };
+            let acc = 0;
+            const updaters = [updateModel];
+            for (let i = 0; i < n; i++) {
+                const fn = updaters[0];
+                m = fn(m, 1);
+                c = viewCanvas(c, m);
+                acc += scoreWrapper(m);
+            }
+            return c.rendered + acc + m.count + m.d;
+        }
+
+        function runLocalMultiAndSingleField(n) {
+            // 1-field loop reuse
+            let box = { value: 0 };
+            for (let i = 0; i < n; i++) {
+                box = { value: box.value + 1 };
+            }
+            let box2 = { value: 0 };
+            for (let i = 0; i < n; i++) {
+                box2 = incBox(box2);
+            }
+            // 6-field plain literal loop reuse + destructuring
+            let p = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6 };
+            for (let i = 0; i < n; i++) {
+                const { a, b, c, d, e, f } = p;
+                p = { a: a + 1, b, c, d, e, f: f + 1 };
+            }
+            // Spread delta local loop reuse
+            let sp = { x: 0, y: 10, z: 20, w: 30 };
+            for (let i = 0; i < n; i++) {
+                sp = { ...sp, x: sp.x + 1, y: sp.x + 2 };
+            }
+            return box.value + box2.value + p.a + p.f + sp.x + sp.y + sp.w;
+        }
+
+        function runSpreadSpecEdgeCases() {
+            // Trap A: RHS reads old `s.a` after `a` override
+            function swapAB(s) {
+                return { ...s, a: s.b, b: s.a };
+            }
+            const swapped = swapAB({ a: 10, b: 20, c: 30 });
+            if (swapped.a !== 20 || swapped.b !== 10 || swapped.c !== 30) {
+                throw new Error("Trap A failed: " + JSON.stringify(swapped));
+            }
+            if (Object.keys(swapped).join(",") !== "a,b,c") {
+                throw new Error("Trap C key order failed: " + Object.keys(swapped).join(","));
+            }
+
+            // Trap B: Proxy + getter evaluation order MUST run CopyDataProperties before RHS!
+            const log = [];
+            const proxy = new Proxy({ a: 1, b: 2 }, {
+                ownKeys(t) { log.push("ownKeys"); return Reflect.ownKeys(t); },
+                getOwnPropertyDescriptor(t, k) { log.push("gopd:" + k); return Reflect.getOwnPropertyDescriptor(t, k); },
+                get(t, k, r) { log.push("get:" + k); return Reflect.get(t, k, r); }
+            });
+            function spreadWithLog(s) {
+                return { ...s, a: (log.push("rhs"), 99) };
+            }
+            const res = spreadWithLog(proxy);
+            if (res.a !== 99 || res.b !== 2) throw new Error("Proxy result wrong");
+            const ownKeysIdx = log.indexOf("ownKeys");
+            const rhsIdx = log.indexOf("rhs");
+            if (ownKeysIdx < 0 || rhsIdx < 0 || ownKeysIdx > rhsIdx) {
+                throw new Error("Trap B eval order broken: " + log.join(","));
+            }
+
+            // Trap B2: Getter on object
+            const glog = [];
+            const getterObj = {
+                get a() { glog.push("getter_a"); return 5; },
+                b: 6
+            };
+            function spreadGetter(s) {
+                return { ...s, a: (glog.push("rhs"), 42) };
+            }
+            const gres = spreadGetter(getterObj);
+            if (gres.a !== 42 || gres.b !== 6 || glog.join(",") !== "getter_a,rhs") {
+                throw new Error("Getter spread broken: " + glog.join(","));
+            }
+
+            // Trap B3: null / undefined spread source
+            const fromNull = updateModel(null, 5);
+            if (fromNull.count !== 0 || fromNull.tag !== 1) throw new Error("null spread broken");
+            function pureSpread(s) { return { ...s, k: 1 }; }
+            const pNull = pureSpread(null);
+            if (pNull.k !== 1 || Object.keys(pNull).length !== 1) throw new Error("pureSpread(null) broken");
+
+            // Trap C2: New key added by spread preserves key order
+            function addKey(s) { return { ...s, extra: s.x + 1 }; }
+            let baseObj = { x: 1, y: 2 };
+            const added = addKey(baseObj);
+            if (added.x !== 1 || added.y !== 2 || added.extra !== 2 || Object.keys(added).join(",") !== "x,y,extra") {
+                throw new Error("addKey spread broken");
+            }
+
+            // Dynamic non-Perceus fallback via CallPerceus preserves argument 0!
+            let dyn = { count: 10, k: 1 };
+            const fns = [nonPerceusUpdate];
+            const f = fns[0];
+            dyn = f(dyn, 5);
+            if (dyn.count !== 15 || globalThis.__lastSeen !== 10) {
+                throw new Error("non-Perceus CallPerceus fallback broken: " + dyn.count);
+            }
+
+            // Borrowed param fallback when callee does NOT borrow (escapes argument safely)
+            let leaked = null;
+            function sneaky(m) { leaked = m; return m.count; }
+            let tracked = { count: 0, z: 1 };
+            for (let i = 0; i < 5; i++) {
+                tracked = updateModel(tracked, 1);
+                if (i === 2) {
+                    const cb = sneaky;
+                    cb(tracked);
+                }
+            }
+            if (leaked.count !== 3 || tracked.count !== 5) {
+                throw new Error("sneaky borrow fallback corrupted alias: leaked=" + leaked.count + " tracked=" + tracked.count);
+            }
+            return 1;
+        }
+
+        const N = 2000;
+        const uiRes = runUiLoop(N);
+        const expectedUi = (N * (N + 1) / 2) + (N * (N + 1) / 2 + 2 * N) + N + 4;
+        if (uiRes !== expectedUi) throw new Error("uiRes=" + uiRes + " expected=" + expectedUi);
+
+        const localRes = runLocalMultiAndSingleField(N);
+        // box=N, box2=N, p.a=1+N, p.f=6+N, sp.x=N, sp.y=(N-1)+2=N+1, sp.w=30
+        const expectedLocal = N + N + (1 + N) + (6 + N) + N + (N + 1) + 30;
+        if (localRes !== expectedLocal) throw new Error("localRes=" + localRes + " expected=" + expectedLocal);
+
+        if (runSpreadSpecEdgeCases() !== 1) throw new Error("edge cases failed");
+    "#;
+
+    let script = compile_unlinked_script(source).unwrap();
+    let mut runtime = Runtime::new(HeapLimits::default()).unwrap();
+    let lowered = super::lower_script(&mut runtime, &script).unwrap();
+
+    // Verify expected Perceus bytecode features were actually emitted across the function tree!
+    let disasm: String = runtime
+        .code()
+        .tree(lowered.root)
+        .into_iter()
+        .map(|id| runtime.disassemble(id))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        disasm.contains("ReuseSpreadLit"),
+        "expected ReuseSpreadLit in disassembly:\n{disasm}"
+    );
+    assert!(
+        disasm.contains("IsUniqueSpread"),
+        "expected IsUniqueSpread in disassembly:\n{disasm}"
+    );
+    assert!(
+        disasm.contains("BorrowReg"),
+        "expected BorrowReg in disassembly:\n{disasm}"
+    );
+    assert!(
+        disasm.contains("CallPerceus"),
+        "expected CallPerceus in disassembly:\n{disasm}"
+    );
+
+    let before = runtime.memory_report();
+    runtime.run_script(lowered.function).unwrap();
+    let after = runtime.memory_report();
+
+    if !cfg!(feature = "gc-stress") {
+        assert_eq!(
+            after.gc.collections, before.gc.collections,
+            "expected 0 GC collections across 12,000+ reused UI/spread/single-field/multi-field updates"
+        );
+        // Includes one-time closures + lazy Reflect/Proxy/JSON intrinsics (~84 objects total),
+        // proving ~0 per-iteration heap growth across 12,000+ loop updates!
+        assert!(
+            after.objects.live < before.objects.live + 120,
+            "expected in-place reuse (< +120 live objects across 12,000+ updates), got {} -> {}",
+            before.objects.live,
+            after.objects.live
+        );
+    }
+}
+
+#[test]
+fn perceus_cross_module_import_call_perceus_and_borrowed_params() {
+    use crate::engine::api::core::Runtime as ApiRuntime;
+    use crate::engine::api::core::{
+        ModuleImportAttributes, ModuleLoader, ModuleScope, ModuleSource,
+    };
+
+    #[derive(Debug)]
+    struct MemLoader;
+    impl ModuleLoader for MemLoader {
+        fn load(
+            &mut self,
+            _scope: &mut ModuleScope<'_>,
+            name: &str,
+            _attrs: &ModuleImportAttributes,
+        ) -> Result<ModuleSource, crate::engine::api::core::Value> {
+            match name {
+                "./ui.js" | "ui.js" => Ok(ModuleSource::Source {
+                    text: br#"
+                        export function update(m, delta) {
+                            return { ...m, count: m.count + delta };
+                        }
+                        export function view(c, m) {
+                            const { count, label } = m;
+                            return { rendered: c.rendered + count, label };
+                        }
+                        export function inspect(m) {
+                            return m.count + m.step;
+                        }
+                    "#
+                    .to_vec(),
+                    import_meta: Vec::new(),
+                }),
+                _ => Err(crate::engine::api::core::Value::Undefined),
+            }
+        }
+    }
+
+    let rt = ApiRuntime::new();
+    rt.set_module_loader(MemLoader).unwrap();
+    let ctx = rt.context();
+    let main_src = r#"
+        import { update, view, inspect } from "./ui.js";
+        function run(n) {
+            let m = { count: 0, step: 2, label: "ok", extra: 9 };
+            let c = { rendered: 0, label: "" };
+            let acc = 0;
+            for (let i = 0; i < n; i++) {
+                m = update(m, m.step);
+                c = view(c, m);
+                acc += inspect(m);
+            }
+            return c.rendered + acc + m.count + m.extra;
+        }
+        globalThis.__crossModRes = run(2000);
+    "#;
+    let before = rt.memory_report().unwrap();
+    let module = ctx
+        .compile_module_bytes_with_import_meta(main_src.as_bytes(), "main.js", Vec::new())
+        .unwrap();
+    ctx.execute_module(&module).unwrap();
+    while rt.run_pending_job().unwrap().executed() {}
+    let after = rt.memory_report().unwrap();
+    let res = ctx.eval("globalThis.__crossModRes").unwrap();
+    // After iteration i (1..=2000): m.count = 2*i.
+    // sum(2*i) = 2 * 2000 * 2001 / 2 = 4002000.
+    // c.rendered = 4002000, acc = 4002000 + 2*2000 = 4006000, m.count = 4000, m.extra = 9.
+    assert_eq!(res, crate::engine::api::core::Value::number(8012009.0));
+    if !cfg!(feature = "gc-stress") {
+        assert_eq!(
+            after.gc.collections, before.gc.collections,
+            "expected 0 GC collections across 4,000 cross-module UI updates"
+        );
+        assert!(
+            after.objects.live < before.objects.live + 120,
+            "expected zero per-iteration cross-module allocations (< +120 live), got {} -> {}",
+            before.objects.live,
+            after.objects.live
         );
     }
 }

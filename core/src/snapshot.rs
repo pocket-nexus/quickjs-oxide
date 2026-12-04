@@ -401,6 +401,7 @@ fn write_code_unit(
     ] {
         w.u16(value);
     }
+    w.u8(unit.borrow_args);
     w.u32(unit.constant_count);
     w.u32(unit.ic_count);
     w.opt_u32(unit.name_atom.map(|id| id.0));
@@ -470,6 +471,7 @@ fn read_code_unit(r: &mut Reader<'_>) -> Result<CodeUnit, SnapshotError> {
     let spill_register = r.u16()?;
     let spill_slots = r.u16()?;
     let length = r.u16()?;
+    let borrow_args = r.u8()?;
     let constant_count = r.u32()?;
     let ic_count = r.u32()?;
     let name_atom = r.opt_u32()?.map(StringId);
@@ -547,6 +549,7 @@ fn read_code_unit(r: &mut Reader<'_>) -> Result<CodeUnit, SnapshotError> {
         parameter_count,
         local_count,
         flags,
+        borrow_args,
         this_slots,
         constant_count,
         spill_register,

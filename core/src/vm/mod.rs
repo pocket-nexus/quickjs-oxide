@@ -73,6 +73,10 @@ pub mod frame_flags {
     /// Entered via `Opcode::CallPerceus`: permits returning a `MaybeUnique`
     /// (`rc == 1`) allocation across `Return`.
     pub const PERCEUS_CALL: u8 = 1 << 6;
+    /// Entered via `Opcode::CallPerceus` with one or more live borrowed
+    /// arguments (`CodeUnit::borrow_args`): clears borrowed parameter slots on
+    /// return/unwind without dropping them so no stale `rc == 1` alias lingers.
+    pub const PERCEUS_BORROW: u8 = 1 << 7;
 }
 
 /// One activation. `return_pc` and `return_dst` belong to the caller: where

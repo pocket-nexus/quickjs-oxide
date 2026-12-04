@@ -103,7 +103,7 @@ fn every_opcode_round_trips_through_the_disassembler() {
                 builder.a_int(op, 3, -5);
                 "l0, -5".into()
             }
-            Format::ABInt if op == Opcode::ReuseObjectLit => {
+            Format::ABInt if matches!(op, Opcode::ReuseObjectLit | Opcode::ReuseSpreadLit) => {
                 let imm = 2 << 24;
                 builder.ab_int(op, 8, 1, imm);
                 format!("t3, p0, {imm}")
@@ -886,4 +886,145 @@ fn perceus_ownership_verifier_accepts_linear_and_rejects_aliases() {
         validate(&bad_str_unit),
         Err(ValidateErrorKind::UnescapedUnique(1))
     );
+
+    // Valid borrowed parameter (`borrow_args = 0b10` on `PERCEUS_UNIQUE`):
+    // `r1` is linear owned (`MaybeUnique`), `r2` is `BorrowedParam`, read via `GetField`.
+    let mut good_borrow_param = CodeBuilder::new();
+    good_borrow_param.ab_key(Opcode::GetField, 3, 2, key0);
+    good_borrow_param.ab_key(Opcode::GetField, 4, 1, key1);
+    good_borrow_param.ab_int(Opcode::ReuseObjectLit, 3, 1, 2 << 24);
+    good_borrow_param.a(Opcode::Return, 3);
+    let good_borrow_unit = good_borrow_param.finish(UnitLayout {
+        register_count: 6,
+        parameter_count: 2,
+        constant_count: 2,
+        flags: flags::PERCEUS_UNIQUE,
+        borrow_args: 0b10,
+        ..UnitLayout::default()
+    });
+    assert_eq!(validate(&good_borrow_unit), Ok(()));
+
+    // Rejects `DropReg` or `Return` on a `BorrowedParam` (`r1` when `borrow_args = 0b01`).
+    let mut bad_drop_borrowed_param = CodeBuilder::new();
+    bad_drop_borrowed_param.a(Opcode::DropReg, 1);
+    bad_drop_borrowed_param.op(Opcode::ReturnUndefined);
+    let bad_drop_bp_unit = bad_drop_borrowed_param.finish(UnitLayout {
+        register_count: 3,
+        parameter_count: 1,
+        borrow_args: 0b01,
+        ..UnitLayout::default()
+    });
+    assert_eq!(
+        validate(&bad_drop_bp_unit),
+        Err(ValidateErrorKind::UnescapedUnique(1))
+    );
+
+    let mut bad_ret_borrowed_param = CodeBuilder::new();
+    bad_ret_borrowed_param.a(Opcode::Return, 1);
+    let bad_ret_bp_unit = bad_ret_borrowed_param.finish(UnitLayout {
+        register_count: 3,
+        parameter_count: 1,
+        borrow_args: 0b01,
+        ..UnitLayout::default()
+    });
+    assert_eq!(
+        validate(&bad_ret_bp_unit),
+        Err(ValidateErrorKind::UnescapedUnique(1))
+    );
+
+    // Rejects self-aliasing `step(s, s)` where `s` is moved to arg0 AND borrowed to arg1!
+    let mut bad_self_alias = CodeBuilder::new();
+    bad_self_alias.raw(Insn::new(Opcode::NewObjectLit, 1, 1, 0, 2)); // r1 = MaybeUnique
+    bad_self_alias.a(Opcode::LoadUndefined, 2); // r2 = callee (Safe/Primitive)
+    bad_self_alias.ab(Opcode::MoveUnique, 3, 1); // r3 = MaybeUnique (arg0)
+    bad_self_alias.ab(Opcode::BorrowReg, 4, 3); // freezes r3 -> UniqueFrozen, r4 = BorrowedLocal!
+    bad_self_alias.raw(Insn::new(Opcode::CallPerceus, 2, 2, 2, 0b10)); // linear arg0 is UniqueFrozen -> REJECT!
+    bad_self_alias.a(Opcode::DropReg, 2);
+    bad_self_alias.op(Opcode::ReturnUndefined);
+    let bad_self_alias_unit = bad_self_alias.finish(UnitLayout {
+        register_count: 6,
+        local_count: 1,
+        ..UnitLayout::default()
+    });
+    assert_eq!(
+        validate(&bad_self_alias_unit),
+        Err(ValidateErrorKind::UnescapedUnique(3))
+    );
+
+    // Valid `view(c, m)`: `c` (r1) linear moved to arg0, `m` (r2) borrowed to arg1;
+    // after `CallPerceus`, `m` (r2) unfreezes back to `MaybeUnique` and can be dropped!
+    let mut good_borrow_call = CodeBuilder::new();
+    good_borrow_call.raw(Insn::new(Opcode::NewObjectLit, 1, 1, 0, 2)); // c
+    good_borrow_call.raw(Insn::new(Opcode::NewObjectLit, 2, 1, 0, 2)); // m
+    good_borrow_call.a(Opcode::LoadUndefined, 3); // callee
+    good_borrow_call.ab(Opcode::MoveUnique, 4, 1); // arg0 = move c
+    good_borrow_call.ab(Opcode::BorrowReg, 5, 2); // arg1 = borrow m (r2 frozen)
+    good_borrow_call.raw(Insn::new(Opcode::CallPerceus, 3, 3, 2, 0b10)); // unfreezes r2!
+    good_borrow_call.a(Opcode::DropReg, 3);
+    good_borrow_call.a(Opcode::DropReg, 2); // r2 is MaybeUnique again -> ok!
+    good_borrow_call.op(Opcode::ReturnUndefined);
+    let good_borrow_call_unit = good_borrow_call.finish(UnitLayout {
+        register_count: 7,
+        local_count: 2,
+        ..UnitLayout::default()
+    });
+    assert_eq!(validate(&good_borrow_call_unit), Ok(()));
+
+    // Valid `ToObject` destructuring + `LoadUndefined` unfreeze + `DropReg`.
+    let mut good_destructure = CodeBuilder::new();
+    good_destructure.raw(Insn::new(Opcode::NewObjectLit, 1, 1, 0, 2)); // r1 = MaybeUnique
+    good_destructure.ab(Opcode::ToObject, 2, 1); // r1 = UniqueFrozen, r2 = BorrowedLocal
+    good_destructure.ab_key(Opcode::GetField, 3, 2, key0); // r3 = Safe
+    good_destructure.a(Opcode::LoadUndefined, 2); // clears BorrowedLocal -> unfreezes r1!
+    good_destructure.a(Opcode::DropReg, 1); // r1 is MaybeUnique again -> ok!
+    good_destructure.a(Opcode::Return, 3);
+    let good_destr_unit = good_destructure.finish(UnitLayout {
+        register_count: 5,
+        local_count: 1,
+        ..UnitLayout::default()
+    });
+    assert_eq!(validate(&good_destr_unit), Ok(()));
+
+    // Rejects `DropReg` while `ToObject` borrow (`r2`) is still live (`r1` is `UniqueFrozen`).
+    let mut bad_destructure = CodeBuilder::new();
+    bad_destructure.raw(Insn::new(Opcode::NewObjectLit, 1, 1, 0, 2));
+    bad_destructure.ab(Opcode::ToObject, 2, 1);
+    bad_destructure.a(Opcode::DropReg, 1); // UAF hazard: r2 still aliases r1!
+    bad_destructure.op(Opcode::ReturnUndefined);
+    let bad_destr_unit = bad_destructure.finish(UnitLayout {
+        register_count: 4,
+        local_count: 1,
+        ..UnitLayout::default()
+    });
+    assert_eq!(
+        validate(&bad_destr_unit),
+        Err(ValidateErrorKind::UnescapedUnique(1))
+    );
+
+    // Valid `IsUniqueSpread` + `ReuseSpreadLit` (0 overrides and 1 override).
+    let mut good_spread = CodeBuilder::new();
+    good_spread.ab(Opcode::IsUniqueSpread, 2, 1);
+    good_spread.a_int(Opcode::LoadInt, 2, 42);
+    good_spread.ab_int(Opcode::ReuseSpreadLit, 2, 1, 1 << 24);
+    good_spread.a(Opcode::Return, 2);
+    let good_spread_unit = good_spread.finish(UnitLayout {
+        register_count: 4,
+        parameter_count: 1,
+        constant_count: 1,
+        flags: flags::PERCEUS_UNIQUE,
+        ..UnitLayout::default()
+    });
+    assert_eq!(validate(&good_spread_unit), Ok(()));
+
+    // Rejects invalid `borrow_args` bit past `parameter_count` or bit 0 on `PERCEUS_UNIQUE`.
+    let mut bad_flags = CodeBuilder::new();
+    bad_flags.op(Opcode::ReturnUndefined);
+    let bad_flags_unit = bad_flags.finish(UnitLayout {
+        register_count: 2,
+        parameter_count: 1,
+        flags: flags::PERCEUS_UNIQUE,
+        borrow_args: 0b01,
+        ..UnitLayout::default()
+    });
+    assert_eq!(validate(&bad_flags_unit), Err(ValidateErrorKind::Flags));
 }

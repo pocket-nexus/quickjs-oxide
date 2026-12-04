@@ -536,6 +536,19 @@ opcodes! {
     /// but marks the fresh receiver `rc = 1` when the callee is a verified
     /// `flags::PERCEUS_CTOR` non-derived constructor without field initializers.
     NewPerceus: Call,
+    /// Read-only borrow `a = b`: copies a `MaybeUnique` or `BorrowedParam`
+    /// register into `a` without saturating `rc`, freezing `b` (when local)
+    /// until all local borrows are cleared.
+    BorrowReg: AB,
+    /// Sets `a` to `true` when `b` is a uniquely-owned (`rc == 1`), extensible,
+    /// ordinary `%Object.prototype%` data object with no elements or accessors
+    /// (eligible for in-place `ReuseSpreadLit` delta updates).
+    IsUniqueSpread: AB,
+    /// Perceus spread delta update `{ ...b, k0: a, ..., k_{N-1}: a + N - 1 }`:
+    /// consumes candidate `b` (`b = undefined`) and applies `count = imm >> 24`
+    /// override fields (keys at constant pool `imm & 0x00ff_ffff`) in-place
+    /// when `b` is a unique plain data object, else falls back to copy+define.
+    ReuseSpreadLit: ABInt,
 }
 
 /// The flags of `CheckGlobalVar`, `DeclareGlobal` and `DefineGlobal`, in

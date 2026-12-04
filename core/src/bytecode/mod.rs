@@ -184,6 +184,15 @@ pub mod flags {
     pub const PERCEUS_CTOR: u16 = 1 << 15;
 }
 
+pub mod perceus_call {
+    /// Low 8 bits of `CallPerceus::imm`: bit `k` is set when argument `k` is
+    /// passed as a read-only borrow (`BorrowedParam` / `BorrowedLocal`).
+    pub const BORROW_MASK: u32 = 0x00ff;
+    /// Bit 8 of `CallPerceus::imm`: borrow-only call (no linear argument 0
+    /// transfer and return value is `Safe`, not `MaybeUnique`).
+    pub const BORROW_ONLY: u32 = 1 << 8;
+}
+
 /// Where a closure created by `MakeClosure` gets one captured cell, read in
 /// the frame that runs the `MakeClosure`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,6 +257,11 @@ pub struct CodeUnit {
     pub parameter_count: u16,
     pub local_count: u16,
     pub flags: u16,
+    /// 8-bit mask of formal parameters (`0..min(parameter_count, 8)`) verified
+    /// as read-only borrowed (`STATE_BORROWED_PARAM`) by the publication
+    /// validator: `CallPerceus` may pass `rc == 1` values into these slots
+    /// without saturating `rc` to `255`.
+    pub borrow_args: u8,
     /// Distinct `this.x =` names in a constructor body: the slots `New`
     /// reserves on the receiver.
     pub this_slots: u16,

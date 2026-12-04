@@ -152,23 +152,6 @@ pub struct FunctionMetadata {
     /// hidden brand lifecycle for private methods on that class side.
     /// Static blocks and ordinary authored functions may never carry it.
     pub class_private_brand: bool,
-    /// Optional TypeScript formal-parameter type hints (first 4 parameters; `Unknown` in JS mode).
-    pub ts_param_hints: [TsTypeHint; 4],
-    /// Optional TypeScript return type hint (`Unknown` in ECMAScript mode).
-    pub ts_return_hint: TsTypeHint,
-}
-
-/// Compile-time TypeScript type summary carried into Perceus & register lowering.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum TsTypeHint {
-    #[default]
-    Unknown,
-    /// Statically annotated primitive (`number`, `boolean`, `string`, `bigint`,
-    /// `symbol`, `void`, `undefined`, `null`, or union thereof).
-    Primitive,
-    /// Statically annotated object `interface` or inline object type with
-    /// `field_count` own named properties (`2..=16`).
-    Interface { field_count: u8 },
 }
 
 /// QuickJS eval type carried by one synthetic eval bytecode root.
