@@ -199,6 +199,12 @@ impl Value {
         self.0 >> TAG_SHIFT == TAG_INT32
     }
 
+    /// `true`, `false`, `null`, or `undefined`.
+    #[inline]
+    pub const fn is_special(self) -> bool {
+        self.0 >> TAG_SHIFT == TAG_SPECIAL
+    }
+
     #[inline]
     pub const fn is_empty(self) -> bool {
         self.0 == Value::EMPTY.0
@@ -230,6 +236,17 @@ impl Value {
     pub const fn as_int32(self) -> Option<i32> {
         if self.is_int32() {
             Some(self.0 as u32 as i32)
+        } else {
+            None
+        }
+    }
+
+    /// Unboxes a pair of `Int32` values with a single tag check and branch.
+    #[inline(always)]
+    pub const fn both_int32(x: Value, y: Value) -> Option<(i32, i32)> {
+        const INT32_TAG: u64 = TAG_INT32 << TAG_SHIFT;
+        if (((x.0 ^ INT32_TAG) | (y.0 ^ INT32_TAG)) >> 32) == 0 {
+            Some((x.0 as u32 as i32, y.0 as u32 as i32))
         } else {
             None
         }

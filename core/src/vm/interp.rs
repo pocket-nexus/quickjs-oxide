@@ -244,7 +244,7 @@ fn enter_frame(cx: &mut Cx<'_>, unit: &CodeUnit, frame: &Frame, this: Value) -> 
         this,
         frame.function,
     )?;
-    cx.heap.vm.frames.push(*frame);
+    cx.heap.vm.push_frame(*frame);
     cx.heap.vm.top = end;
     Ok(())
 }
@@ -2002,7 +2002,7 @@ pub(super) fn run_throwing(cx: &mut Cx<'_>, pc: usize, thrown: Value) -> Result<
         cx.heap.vm.registers[frame.base as usize + handler.register as usize] = thrown;
         return run_at(cx, handler.target as usize);
     }
-    cx.heap.vm.frames.pop();
+    cx.heap.vm.pop_frame();
     Err(Throw(thrown))
 }
 
@@ -2359,13 +2359,13 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
     }
     set_unit!(entry.unit);
     let mut code: &[Insn] = &unit.code;
-    let mut base = entry.base as usize;
+    cx.heap.vm.frame_base = entry.base;
     let mut ic_base = unit.ic_base as usize;
     let mut pc = start;
 
     macro_rules! window {
         () => {
-            window(&mut cx.heap.vm.registers, base)
+            window(&mut cx.heap.vm.registers, cx.heap.vm.frame_base as usize)
         };
     }
     let mut regs: &mut Window = window!();
@@ -2386,9 +2386,10 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
             let caller = current_frame!();
             set_unit!(caller.unit);
             code = &unit.code;
-            base = caller.base as usize;
+            cx.heap.vm.frame_base = caller.base;
             ic_base = unit.ic_base as usize;
             raise_top(cx, frame_end(&caller, unit));
+            caller.base as usize
         }};
     }
     // Writes a value computed from the heap, then continues.
@@ -2463,7 +2464,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         UnitRef::Dynamic(next) => hold_dynamic_unit(&mut held, next),
                     };
                     code = &unit.code;
-                    base = $next_frame.base as usize;
+                    let _ = $next_frame.base;
 
                     ic_base = unit.ic_base as usize;
                     pc = 0;
@@ -2498,11 +2499,13 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         continue 'dispatch;
                     }
                     Opcode::LoadWide => {
+                        let base = cx.heap.vm.frame_base as usize;
                         let value = cx.heap.vm.registers[base + insn.imm as usize];
                         set!('dispatch, insn.a, value)
                     }
                     Opcode::StoreWide => {
                         let value = reg!(insn.a);
+                        let base = cx.heap.vm.frame_base as usize;
                         cx.heap.vm.registers[base + insn.imm as usize] = value;
                         regs = window!();
                         continue 'dispatch;
@@ -2672,7 +2675,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         } else {
                             Value::int32(insn.int())
                         };
-                        if let (Some(i), Some(j)) = (x.as_int32(), y.as_int32())
+                        if let Some((i, j)) = Value::both_int32(x, y)
                             && let Some(sum) = i.checked_add(j)
                         {
                             reg!(insn.a) = Value::int32(sum);
@@ -2691,7 +2694,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         } else {
                             Value::int32(insn.int())
                         };
-                        if let (Some(i), Some(j)) = (x.as_int32(), y.as_int32())
+                        if let Some((i, j)) = Value::both_int32(x, y)
                             && let Some(difference) = i.checked_sub(j)
                         {
                             reg!(insn.a) = Value::int32(difference);
@@ -2738,8 +2741,17 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     | Opcode::StrictEq
                     | Opcode::StrictNeq => {
                         let (x, y) = (reg!(insn.b), reg!(insn.c));
+                        let mask = JUMP_MASKS[insn.op as usize];
                         if let Some(order) = order(x, y) {
-                            reg!(insn.a) = Value::bool(JUMP_MASKS[insn.op as usize] & order != 0);
+                            reg!(insn.a) = Value::bool(mask & order != 0);
+                            continue 'dispatch;
+                        }
+                        if mask & STRICT_EQ != 0 && (x.is_special() || y.is_special()) {
+                            reg!(insn.a) = Value::bool((x == y) == (mask & EQUAL != 0));
+                            continue 'dispatch;
+                        }
+                        if mask & EQ_OP != 0 && x == y && !x.is_double() {
+                            reg!(insn.a) = Value::bool(mask & EQUAL != 0);
                             continue 'dispatch;
                         }
                         let (test, when) = test_of(insn.op);
@@ -2838,17 +2850,20 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         } else {
                             reg!(insn.b)
                         };
-                        let taken = match order(x, y) {
-                            Some(order) => mask & order != 0,
-                            None => {
-                                let (test, when) = jump_of(insn.op);
-                                match test.slow(cx, x, y) {
-                                    Ok(holds) => {
-                                        regs = window!();
-                                        holds == when
-                                    }
-                                    Err(throw) => break 'op Err(throw),
+                        let taken = if let Some(order) = order(x, y) {
+                            mask & order != 0
+                        } else if mask & STRICT_EQ != 0 && (x.is_special() || y.is_special()) {
+                            (x == y) == (mask & EQUAL != 0)
+                        } else if mask & EQ_OP != 0 && x == y && !x.is_double() {
+                            mask & EQUAL != 0
+                        } else {
+                            let (test, when) = jump_of(insn.op);
+                            match test.slow(cx, x, y) {
+                                Ok(holds) => {
+                                    regs = window!();
+                                    holds == when
                                 }
+                                Err(throw) => break 'op Err(throw),
                             }
                         };
                         if taken {
@@ -3223,7 +3238,10 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                                 .alloc_object(ObjectKind::Ordinary, Some(prototype), slots);
                         write!('dispatch, insn.a, object.map(Value::object).map_err(|error| error::heap_error(cx, error)))
                     }
-                    Opcode::NewArray => write!('dispatch, insn.a, new_array(cx, base, *insn)),
+                    Opcode::NewArray => {
+                        let base = cx.heap.vm.frame_base as usize;
+                        write!('dispatch, insn.a, new_array(cx, base, *insn))
+                    }
                     Opcode::MakeClosure => {
                         let frame = current_frame!();
                         write!('dispatch, insn.a, make_closure(cx, &frame, unit, insn.imm))
@@ -3255,6 +3273,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                                     let id = cx.heap.bytecode_unit(bytecode);
                                     if !id.is_dynamic() {
                                         let (next, plan) = cx.static_code.call_entry(id);
+                                        let base = cx.heap.vm.frame_base as usize;
                                         let next_base = base + at;
                                         if !matches!(
                                             plan,
@@ -3292,18 +3311,17 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                                                     argc: u32::from(insn.c),
                                                     flags: 0,
                                                 };
-                                                cx.heap.vm.frames.push(next_frame);
+                                                cx.heap.vm.push_frame(next_frame);
                                                 cx.heap.vm.top = end;
                                                 if held.is_some() {
                                                     clear_dynamic_unit(&mut held);
                                                 }
                                                 unit = next;
                                                 code = &unit.code;
-                                                base = next_frame.base as usize;
 
                                                 ic_base = unit.ic_base as usize;
                                                 pc = 0;
-                                                regs = window!();
+                                                regs = window(&mut cx.heap.vm.registers, next_base);
                                                 continue 'dispatch;
                                             }
                                             Err(throw) => {
@@ -3403,10 +3421,10 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
             }
             break 'restore unwind_catchable(cx, thrown, pc - 1)?;
         };
-        load_frame!();
+        let caller_base = load_frame!();
         cx.heap.vm.registers[resume.dst as usize] = resume.value;
         pc = resume.pc as usize;
-        regs = window!();
+        regs = window(&mut cx.heap.vm.registers, caller_base);
     }
 }
 
@@ -3429,7 +3447,7 @@ fn unwind_catchable(cx: &mut Cx<'_>, thrown: Value, mut at: usize) -> Result<Res
                 value: thrown,
             });
         }
-        let done = cx.heap.vm.frames.pop().expect("an unwinding frame");
+        let done = cx.heap.vm.pop_frame().expect("an unwinding frame");
         if done.flags & frame_flags::PERCEUS_CALL != 0 {
             let slot = done.base as usize + 1;
             if slot < cx.heap.vm.registers.len() {
@@ -3469,7 +3487,7 @@ fn unwind_catchable(cx: &mut Cx<'_>, thrown: Value, mut at: usize) -> Result<Res
 #[cold]
 #[inline(never)]
 fn unwind_uncatchable(cx: &mut Cx<'_>, thrown: Value) -> Throw {
-    while let Some(done) = cx.heap.vm.frames.pop() {
+    while let Some(done) = cx.heap.vm.pop_frame() {
         if done.flags & frame_flags::PERCEUS_CALL != 0 {
             let slot = done.base as usize + 1;
             if slot < cx.heap.vm.registers.len() {
@@ -3990,7 +4008,7 @@ fn reuse_spread_literal(
 /// and [`UNORDERED`] bits; `None` unless both are numbers.
 #[inline(always)]
 fn order(x: Value, y: Value) -> Option<u8> {
-    if let (Some(i), Some(j)) = (x.as_int32(), y.as_int32()) {
+    if let Some((i, j)) = Value::both_int32(x, y) {
         return Some(match i.cmp(&j) {
             Ordering::Less => LESS,
             Ordering::Equal => EQUAL,
@@ -4012,6 +4030,10 @@ const GREATER: u8 = 1 << 2;
 const UNORDERED: u8 = 1 << 3;
 /// A compare-jump's right operand is the `i16` literal.
 const IMMEDIATE: u8 = 1 << 4;
+/// `===` or `!==` (bit-exact when either operand is `TAG_SPECIAL`).
+const STRICT_EQ: u8 = 1 << 5;
+/// `==`, `!=`, `===`, or `!==` (`x == y` is true for any non-double).
+const EQ_OP: u8 = 1 << 6;
 
 /// Per opcode, the orders of two numbers for which a compare-jump is taken or
 /// a comparison is true (`==` and `===` agree on numbers), and
@@ -4031,18 +4053,14 @@ static JUMP_MASKS: [u8; 256] = {
             Opcode::JNlte | Opcode::JNlteI => unordered_not & !(LESS | EQUAL),
             Opcode::JNgt | Opcode::JNgtI => unordered_not & !GREATER,
             Opcode::JNgte | Opcode::JNgteI => unordered_not & !(GREATER | EQUAL),
-            Opcode::JEq
-            | Opcode::JEqI
-            | Opcode::JStrictEq
-            | Opcode::JStrictEqI
-            | Opcode::Eq
-            | Opcode::StrictEq => EQUAL,
-            Opcode::JNeq
-            | Opcode::JNeqI
-            | Opcode::JStrictNeq
-            | Opcode::JStrictNeqI
-            | Opcode::Neq
-            | Opcode::StrictNeq => unordered_not & !EQUAL,
+            Opcode::JEq | Opcode::JEqI | Opcode::Eq => EQUAL | EQ_OP,
+            Opcode::JStrictEq | Opcode::JStrictEqI | Opcode::StrictEq => {
+                EQUAL | EQ_OP | STRICT_EQ
+            }
+            Opcode::JNeq | Opcode::JNeqI | Opcode::Neq => (unordered_not & !EQUAL) | EQ_OP,
+            Opcode::JStrictNeq | Opcode::JStrictNeqI | Opcode::StrictNeq => {
+                (unordered_not & !EQUAL) | EQ_OP | STRICT_EQ
+            }
             _ => 0,
         };
         let immediate = match op.format() {
@@ -4166,7 +4184,7 @@ fn jump_of(op: Opcode) -> (Test, bool) {
 /// `x op y` for two numbers; `None` sends the operation to the slow path.
 #[inline]
 fn arith_fast(op: Arith, x: Value, y: Value) -> Option<Value> {
-    if let (Some(i), Some(j)) = (x.as_int32(), y.as_int32()) {
+    if let Some((i, j)) = Value::both_int32(x, y) {
         let shift = j as u32 & 31;
         let value = match op {
             Arith::Mul => mul_int(i, j),
@@ -4301,7 +4319,7 @@ fn suspend_op(
             cx.heap.roots().pop_one();
             let record = record?;
             suspend::save_frame(cx, frame, unit, pc as u32, record, suspend::START);
-            let done = cx.heap.vm.frames.pop().expect("the async frame");
+            let done = cx.heap.vm.pop_frame().expect("the async frame");
             cx.heap.vm.top = done.base;
             // The body runs on a frame entered from here: the backtrace
             // places the caller at its call.
@@ -4353,7 +4371,7 @@ fn suspend_op(
 /// to the dispatch loop, which restores the root range before writing it.
 #[inline]
 fn finish_return(cx: &mut Cx<'_>, value: Value) -> Returned {
-    let done = cx.heap.vm.frames.pop().expect("a frame");
+    let done = cx.heap.vm.pop_frame().expect("a frame");
     finish_popped_return(cx, done, value)
 }
 
@@ -4387,10 +4405,11 @@ fn finish_popped_return(cx: &mut Cx<'_>, mut done: Frame, mut value: Value) -> R
             }
         }
         if done.flags & frame_flags::ENTRY != 0 {
+            cx.heap.vm.frame_base = cx.heap.vm.frames.last().map_or(0, |f| f.base);
             return Returned::Exit(value);
         }
         if done.flags & frame_flags::TAIL != 0 {
-            done = cx.heap.vm.frames.pop().expect("a tail caller");
+            done = cx.heap.vm.pop_frame().expect("a tail caller");
             continue;
         }
         return Returned::Resume(Resume {
