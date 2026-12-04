@@ -54,6 +54,22 @@ def exact_git_root(repo):
     return result.returncode == 0 and Path(result.stdout.strip()).resolve() == repo
 
 
+def engine_dependency_spec(repo):
+    """Build the Cargo dependency spec for `quickjs-oxide` at `repo`.
+
+    Older checkouts compile the front end unconditionally with `default = []`;
+    newer checkouts gate the front end behind the `compiler` (and `typescript`)
+    features. Keep `default-features=false` so test/stress features stay off
+    while enabling the compiler front end when gated.
+    """
+    features = tomllib.loads((repo / "Cargo.toml").read_text()).get("features", {})
+    enabled = [name for name in ("compiler", "typescript") if name in features]
+    parts = [f"path={json.dumps(str(repo))}", "default-features=false"]
+    if enabled:
+        parts.append(f"features={json.dumps(enabled)}")
+    return "quickjs-oxide={" + ",".join(parts) + "}"
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="bench.py compile probe", description=__doc__)
     parser.add_argument("--repo", type=Path, required=True)
@@ -86,7 +102,7 @@ def main(argv=None):
     manifest = '\n'.join([
         '[package]', f'name={json.dumps(args.name)}', 'version="0.0.0"', 'edition="2024"',
         '[workspace]', '[dependencies]',
-        f'quickjs-oxide={{path={json.dumps(str(repo))},default-features=false}}',
+        engine_dependency_spec(repo),
         f'quickjs-oxide-host={{path={json.dumps(str(repo / "adapters/native"))}}}', '',
     ])
     (output / "Cargo.toml").write_text(manifest)
