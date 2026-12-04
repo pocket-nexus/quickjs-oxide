@@ -14,12 +14,9 @@
 
 pub mod lexer;
 mod options;
-pub use options::{
-    CompileOptions, DEFAULT_EVAL_FILENAME, EvalCompileContext, is_typescript_filename,
-};
+pub use options::{CompileOptions, DEFAULT_EVAL_FILENAME, EvalCompileContext};
 mod model;
 mod names;
-mod typescript;
 use model::ir::function::FunctionTree;
 #[cfg(test)]
 use model::ir::function::{FunctionIrOptions, FunctionSourceInfo, SuperCapabilities};
@@ -159,27 +156,9 @@ pub fn compile_unlinked_script_bytes_with_filename(
     filename: &str,
     debug_info: DebugInfoMode,
 ) -> Result<UnlinkedFunction, Error> {
-    compile_unlinked_script_bytes_with_ts(
-        source,
-        filename,
-        debug_info,
-        is_typescript_filename(filename),
-    )
-}
-
-pub fn compile_unlinked_script_bytes_with_ts(
-    source: &[u8],
-    filename: &str,
-    debug_info: DebugInfoMode,
-    typescript: bool,
-) -> Result<UnlinkedFunction, Error> {
     validate_source_length(source.len())?;
     let source = SourceText::try_from_raw_bytes(source)?;
-    let mut tree = Parser::parse_script_source_with_ts(
-        &source,
-        JsString::try_from_utf8(filename)?,
-        typescript,
-    )?;
+    let mut tree = Parser::parse_script_source(&source, JsString::try_from_utf8(filename)?)?;
     resolve_identifiers(&mut tree)?;
     if let Some(error) = tree.pending_unsupported.take() {
         return Err(error);
@@ -231,19 +210,9 @@ pub fn compile_unlinked_module_bytes_with_name(
     name: JsString,
     debug_info: DebugInfoMode,
 ) -> Result<UnlinkedModule, Error> {
-    let typescript = is_typescript_filename(&name.to_utf8_lossy());
-    compile_unlinked_module_bytes_with_ts(source, name, debug_info, typescript)
-}
-
-pub fn compile_unlinked_module_bytes_with_ts(
-    source: &[u8],
-    name: JsString,
-    debug_info: DebugInfoMode,
-    typescript: bool,
-) -> Result<UnlinkedModule, Error> {
     validate_source_length(source.len())?;
     let source = SourceText::try_from_raw_bytes(source)?;
-    let tree = Parser::parse_module_source_with_ts(&source, name, typescript)?;
+    let tree = Parser::parse_module_source(&source, name)?;
     finish_unlinked_module_tree(tree, debug_info)
 }
 

@@ -165,7 +165,6 @@ impl<'source> Parser<'source> {
             break;
         }
         self.emit_instruction(Instruction::Dup)?;
-        let _ = self.try_consume_ts_call_type_arguments()?;
         let no_arguments_span = self.current().span;
         let (arguments, construct_span) = if self.is_punctuator(Punctuator::LeftParen) {
             let call_span = self.current().span;

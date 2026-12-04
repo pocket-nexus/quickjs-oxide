@@ -562,23 +562,7 @@ impl<'source> Parser<'source> {
         if minimum > 5 || !self.parse_private_in_head()? {
             self.parse_unary()?;
         }
-        loop {
-            if self.typescript
-                && minimum <= 5
-                && !self.current().line_terminator_before
-                && (self.is_ts_contextual("as") || self.is_ts_contextual("satisfies"))
-            {
-                self.advance()?;
-                let _ = self.parse_ts_type()?;
-                self.anonymous_function_definition = None;
-                self.current_ir_mut().context.last_member_reference = None;
-                self.current_ir_mut().context.last_identifier_reference = None;
-                self.current_ir_mut().context.last_optional_chain = None;
-                continue;
-            }
-            let Some((precedence, operation)) = self.binary_operator() else {
-                break;
-            };
+        while let Some((precedence, operation)) = self.binary_operator() {
             if precedence < minimum {
                 break;
             }
@@ -875,19 +859,6 @@ impl<'source> Parser<'source> {
                 continue;
             }
 
-            // TypeScript non-null assertion `expr!` (no line terminator before `!`,
-            // and `!=` / `!==` are distinct tokens).
-            if self.typescript
-                && !self.current().line_terminator_before
-                && self.is_punctuator(Punctuator::Not)
-            {
-                self.advance()?;
-                self.anonymous_function_definition = None;
-                continue;
-            }
-
-            let _ = self.try_consume_ts_call_type_arguments()?;
-
             if optional_call || self.is_punctuator(Punctuator::LeftParen) {
                 let call_span = self.current().span;
                 let member_method = self.promote_last_member_get_for_call()?;
@@ -1075,42 +1046,6 @@ impl<'source> Parser<'source> {
                 _ => return Err(self.syntax_here("expecting field name")),
             };
             self.advance()?;
-            // TypeScript `const enum` compile-time constant member inlining (`Enum.Member` -> literal)!
-            if self.typescript
-                && let Some(base_idx) = self.current_ir().context.last_identifier_reference
-                && base_idx + 1 == self.current_ir().ops.len()
-                && let IrOp::Identifier {
-                    name: base_name,
-                    access: IdentifierAccess::Get,
-                    ..
-                } = self.current_ir().ops[base_idx].op
-                && let Some(member) = self
-                    .ts_env
-                    .const_enums
-                    .get(&base_name)
-                    .and_then(|m| m.get(self.names.name(name)))
-                    .cloned()
-            {
-                let replacement = match member {
-                    crate::engine::compiler::typescript::TsConstEnumMember::Int(n) => {
-                        IrOp::Bytecode(Instruction::PushI32(n))
-                    }
-                    crate::engine::compiler::typescript::TsConstEnumMember::Float(f) => {
-                        let c = self.add_constant(IrConstant::Primitive(Value::Float(f)))?;
-                        IrOp::PushConstant(c)
-                    }
-                    crate::engine::compiler::typescript::TsConstEnumMember::String(s) => {
-                        let c = self.add_constant(IrConstant::Primitive(Value::String(s)))?;
-                        IrOp::PushConstant(c)
-                    }
-                };
-                let ir = self.current_ir_mut();
-                ir.ops[base_idx].op = replacement;
-                ir.context.last_identifier_reference = None;
-                ir.context.last_member_reference = None;
-                self.anonymous_function_definition = None;
-                return Ok(true);
-            }
             let value = self.names.js_string(name)?;
             let key = self.add_constant(IrConstant::Primitive(Value::String(value)))?;
             let operation =

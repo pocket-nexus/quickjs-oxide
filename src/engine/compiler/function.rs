@@ -305,9 +305,6 @@ impl<'source> Parser<'source> {
         &mut self,
         function_span: Span,
     ) -> Result<FunctionId, Error> {
-        if self.typescript && self.is_punctuator(Punctuator::Less) {
-            self.parse_ts_type_parameters()?;
-        }
         if !self.is_punctuator(Punctuator::LeftParen) {
             return Err(self.syntax_here("invalid property name"));
         }
@@ -333,9 +330,6 @@ impl<'source> Parser<'source> {
         &mut self,
         function_span: Span,
     ) -> Result<FunctionId, Error> {
-        if self.typescript && self.is_punctuator(Punctuator::Less) {
-            self.parse_ts_type_parameters()?;
-        }
         if !self.is_punctuator(Punctuator::LeftParen) {
             return Err(self.syntax_here("invalid property name"));
         }
@@ -361,9 +355,6 @@ impl<'source> Parser<'source> {
         &mut self,
         function_span: Span,
     ) -> Result<FunctionId, Error> {
-        if self.typescript && self.is_punctuator(Punctuator::Less) {
-            self.parse_ts_type_parameters()?;
-        }
         if !self.is_punctuator(Punctuator::LeftParen) {
             return Err(self.syntax_here("invalid property name"));
         }
@@ -480,9 +471,6 @@ impl<'source> Parser<'source> {
             BytecodeFunctionKind::Async | BytecodeFunctionKind::AsyncGenerator
         );
         self.relex_current_with_context(child_context)?;
-        if self.typescript && self.is_punctuator(Punctuator::Less) {
-            self.parse_ts_type_parameters()?;
-        }
         let parameter_scan = self.parenthesized_parameter_scan();
         if parameter_scan.is_some_and(|scan| scan.has_assignment) {
             self.activate_parameter_environment_from_scan(
@@ -497,38 +485,6 @@ impl<'source> Parser<'source> {
             self.advance()?;
         } else {
             loop {
-                // TypeScript `this: ReceiverType` fake leading parameter is erased at runtime.
-                if self.typescript
-                    && self.functions[child].parameters.is_empty()
-                    && matches!(
-                        self.current().kind,
-                        TokenKind::Keyword(crate::engine::compiler::lexer::Keyword::This)
-                    )
-                {
-                    self.advance()?;
-                    let _ = self.maybe_parse_ts_type_annotation()?;
-                    if self.consume_punctuator(Punctuator::Comma)? {
-                        if self.is_punctuator(Punctuator::RightParen) {
-                            parameter_list_end_span = self.current().span;
-                            self.advance()?;
-                            break;
-                        }
-                        continue;
-                    }
-                    parameter_list_end_span = self.current().span;
-                    self.expect_punctuator(Punctuator::RightParen)?;
-                    break;
-                }
-                if self.typescript && options.class_constructor {
-                    while self.is_ts_contextual("public")
-                        || self.is_ts_contextual("private")
-                        || self.is_ts_contextual("protected")
-                        || self.is_ts_contextual("readonly")
-                        || self.is_ts_contextual("override")
-                    {
-                        self.advance()?;
-                    }
-                }
                 let is_rest = self.consume_punctuator(Punctuator::Ellipsis)?;
                 if let Some(method_kind) = options.object_method_kind
                     && is_rest
@@ -563,9 +519,6 @@ impl<'source> Parser<'source> {
                         break;
                     }
                     let argument = self.append_pattern_parameter(span)?;
-                    self.functions[child]
-                        .ts_param_hints
-                        .push(crate::engine::code::function::metadata::TsTypeHint::Unknown);
                     let has_initializer = if array_pattern {
                         self.parse_array_parameter_binding_pattern(argument)?
                     } else {
@@ -606,11 +559,6 @@ impl<'source> Parser<'source> {
                 parameter_tokens.push((identifier, token.span));
                 let parameter = self.intern_identifier(&identifier);
                 self.advance()?;
-                if self.typescript && !is_rest {
-                    let _ = self.consume_punctuator(Punctuator::Question)?;
-                }
-                let param_hint = self.maybe_parse_ts_type_annotation()?;
-                self.functions[child].ts_param_hints.push(param_hint);
                 if is_rest {
                     self.register_rest_identifier_parameter(parameter, token.span)?;
                     if !self.is_punctuator(Punctuator::RightParen) {
@@ -654,8 +602,6 @@ impl<'source> Parser<'source> {
                 parameter_list_end_span,
             ));
         }
-        let return_hint = self.maybe_parse_ts_type_annotation()?;
-        self.functions[child].ts_return_hint = return_hint;
         self.expect_punctuator(Punctuator::LeftBrace)?;
 
         let has_use_strict = self.directive_prologue_has_use_strict(parent_strict)?;
