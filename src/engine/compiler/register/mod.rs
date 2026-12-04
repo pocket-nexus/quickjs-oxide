@@ -1424,6 +1424,13 @@ impl<'a, 'c> Lowerer<'a, 'c> {
     fn materialize_all(&mut self) -> Result<(), LowerError> {
         for depth in 0..self.stack.len() {
             self.materialize(depth)?;
+            if !self.spilled(depth) {
+                let t = self.temp(depth);
+                if self.unique_temps.remove(&t) {
+                    let tr = Self::r8(t)?;
+                    self.emit(|b| b.a(Opcode::EscapeReg, tr));
+                }
+            }
         }
         Ok(())
     }

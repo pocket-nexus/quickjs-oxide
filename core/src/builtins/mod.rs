@@ -95,32 +95,32 @@ macro_rules! natives {
             /// Every native, in index order.
             pub const ALL: &'static [Native] = &[$(Native::$name,)*];
 
+            const FUNCTIONS: &'static [NativeFn] = &[$($function,)*];
+            const CONSTRUCTORS: &'static [bool] = &[$(natives!(@constructor $($constructor)?),)*];
+            const JS_NAMES: &'static [&'static str] = &[$($js,)*];
+            const LENGTHS: &'static [u8] = &[$($length,)*];
+
             #[inline]
             pub(crate) fn function(self) -> NativeFn {
-                match self {
-                    $(Native::$name => $function,)*
-                }
+                Self::FUNCTIONS[self as usize]
             }
 
             /// Whether `new` may call it.
+            #[inline]
             pub const fn is_constructor(self) -> bool {
-                match self {
-                    $(Native::$name => natives!(@constructor $($constructor)?),)*
-                }
+                Self::CONSTRUCTORS[self as usize]
             }
 
             /// Its `name` property (a getter's without the `get `).
+            #[inline]
             pub const fn js_name(self) -> &'static str {
-                match self {
-                    $(Native::$name => $js,)*
-                }
+                Self::JS_NAMES[self as usize]
             }
 
             /// Its `length` property.
+            #[inline]
             pub const fn length(self) -> u32 {
-                match self {
-                    $(Native::$name => $length,)*
-                }
+                Self::LENGTHS[self as usize] as u32
             }
         }
     };

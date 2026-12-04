@@ -3378,6 +3378,261 @@ mod typescript_direct {
             .expect("run zero_local_packed.ts");
         assert_eq!(zl_res, Value::Float(87.0));
     }
+
+    #[test]
+    fn perceus_packed_struct_ic_and_branching_field_literals() {
+        let runtime = Runtime::new();
+        let branch_ts = br#"
+            interface SignalState {
+                value: any;
+                observers: any;
+                observerSlots: any;
+                comparator: any;
+            }
+            interface WindowView {
+                visible: boolean;
+                open: boolean;
+                left: number;
+                top: number;
+                width: number;
+                height: number;
+                opacity: number;
+            }
+            function createSignal(val: any, options?: any): SignalState {
+                return {
+                    value: val,
+                    observers: null,
+                    observerSlots: null,
+                    comparator: options ? options.equals || false : false,
+                };
+            }
+            function makeWindowView(state: number, x: number, y: number): WindowView {
+                return {
+                    visible: state !== 0,
+                    open: state === 1 || state === 2,
+                    left: x >= 0 ? x : 0,
+                    top: y >= 0 ? y : 0,
+                    width: state === 2 ? 320 : 160,
+                    height: (state && 240) || 120,
+                    opacity: state ? 1.0 : 0.0,
+                };
+            }
+        "#;
+        let disasm = runtime
+            .disassemble(branch_ts, "branch_packed.ts")
+            .expect("disassemble branch_packed.ts");
+        let packed_count = disasm.matches("NewPackedStruct").count();
+        assert!(
+            packed_count >= 2,
+            "expected NewPackedStruct in both createSignal and makeWindowView, got {packed_count}:\n{disasm}"
+        );
+
+        let diff_ts = r#"
+            interface SignalState {
+                value: any;
+                observers: any;
+                observerSlots: any;
+                comparator: any;
+            }
+            interface ComputationNode {
+                fn: any;
+                state: number;
+                sources: any;
+                value: any;
+                owner: any;
+                context: any;
+                pure: boolean;
+            }
+            interface WindowView {
+                visible: boolean;
+                open: boolean;
+                left: number;
+                top: number;
+                width: number;
+                height: number;
+                opacity: number;
+            }
+            interface Pair2 {
+                x: number;
+                y: number;
+            }
+            interface OuterPair {
+                tag: number;
+                pair: Pair2;
+            }
+
+            function createSignal(value: any, options?: any): SignalState {
+                const s: SignalState = {
+                    value,
+                    observers: null,
+                    observerSlots: null,
+                    comparator: options ? options.equals || undefined : undefined,
+                };
+                return s;
+            }
+
+            function createComp(fn: any, init: any, owner: any, pure: boolean): ComputationNode {
+                return {
+                    fn,
+                    state: pure ? 1 : 2,
+                    sources: null,
+                    value: init ?? 0,
+                    owner,
+                    context: owner ? owner.context : null,
+                    pure: !!pure,
+                };
+            }
+
+            function makeView(st: number, x: number, y: number): WindowView {
+                return {
+                    visible: st !== 0,
+                    open: st === 1 || st === 2,
+                    left: x > 0 ? x : 0,
+                    top: y > 0 ? y : 0,
+                    width: st === 2 ? 640 : 320,
+                    height: st === 2 ? 360 : 180,
+                    opacity: st === 0 ? 0 : 0.875,
+                };
+            }
+
+            function makeOuter(flag: boolean, a: number): OuterPair {
+                return {
+                    tag: flag ? 1 : 2,
+                    pair: flag ? { x: a, y: a + 1 } : { x: a * 2, y: a * 3 },
+                };
+            }
+
+            // Unannotated JS helpers exercise GetField / SetField ICs (mono, poly, mega)
+            // and short captured/argument CallPlan closures on PackedStruct receivers.
+            function readSignalUnannotated(s) {
+                return s.value;
+            }
+            function writeSignalUnannotated(s, next) {
+                s.value = next;
+            }
+            function readViewSumUnannotated(v) {
+                return (v.visible ? 1000 : 0) + (v.open ? 100 : 0) + v.left + v.top + v.width + v.height + v.opacity * 8;
+            }
+            function toggleViewUnannotated(v, flag, nx) {
+                v.open = flag;
+                v.left = nx;
+            }
+            const typedLeft = (v: WindowView) => v.left;
+
+            const wm = new WeakMap();
+            const sigA = createSignal(10);
+            const sigB = createSignal(20, { equals: (a, b) => a === b });
+            wm.set(sigA, "alpha");
+            wm.set(sigB, "beta");
+
+            // Captured CallPlan thunks (`() => captured` and `() => captured.field` and `() => typedPacked.field`)
+            const readA = () => sigA.value;
+            const getSigRef = () => sigA;
+            const view0 = makeView(2, 15, 25);
+            const readViewLeftThunk = () => view0.left;
+
+            let total = 0;
+            for (let i = 0; i < 40; i++) {
+                writeSignalUnannotated(sigA, readSignalUnannotated(sigA) + 1);
+                writeSignalUnannotated(sigB, readSignalUnannotated(sigB) + (i & 1));
+                total += readA() + readSignalUnannotated(getSigRef());
+            }
+
+            // Cold-inflate `viewInflated` via extra property & type-changing write while
+            // keeping `viewClean` uninflated in the same `WindowView` slab!
+            const viewInflated = makeView(1, 5, 6);
+            const viewClean = makeView(2, 30, 40);
+            const refBefore = viewInflated;
+            toggleViewUnannotated(viewClean, false, 33);
+            toggleViewUnannotated(viewInflated, true, 77);
+            (viewInflated as any).extraTag = 999;
+            (viewInflated as any).left = "not-a-number";
+            const idPreserved = refBefore === viewInflated;
+
+            // Polymorphic GetField/SetField mixing PackedStruct + inflated PackedStruct + plain Object
+            const plainView = { visible: true, open: true, left: 12, top: 8, width: 100, height: 50, opacity: 0.5 };
+            let polyAcc = "";
+            for (const item of [viewClean, plainView, viewInflated, view0]) {
+                polyAcc += String(item.left) + ":" + String(item.open) + ",";
+            }
+
+            // Inherited prototype property IC on PackedStruct + invalidation via getter
+            (Object.prototype as any).__packedProtoVal = 7;
+            const readProto = (o) => o.__packedProtoVal;
+            const p1 = readProto(viewClean) + readProto(viewClean);
+            Object.defineProperty(Object.prototype, "__packedProtoVal", {
+                get() { return this === viewClean ? 42 : 9; },
+                configurable: true,
+            });
+            const p2 = readProto(viewClean) + readProto(plainView);
+            delete (Object.prototype as any).__packedProtoVal;
+
+            // Megamorphic GetField (>5 distinct shapes/schemas + PackedStruct)
+            const megaRead = (o) => o.value;
+            const megaItems = [
+                sigA,
+                createComp(() => 1, 55, { context: "ctx" }, true),
+                { a: 1, value: 3 },
+                { a: 1, b: 2, value: 4 },
+                { a: 1, b: 2, c: 3, value: 5 },
+                { a: 1, b: 2, c: 3, d: 4, value: 6 },
+                { x: 9, value: 7 },
+            ];
+            let megaSum = 0;
+            for (let r = 0; r < 4; r++) {
+                for (const m of megaItems) {
+                    megaSum += megaRead(m);
+                }
+            }
+
+            // Exception inside conditional field initializer inside try/catch
+            let caughtMsg = "";
+            function boom(): number { throw new Error("field-boom"); }
+            try {
+                const bad = makeOuter(true, 3);
+                const worse: OuterPair = {
+                    tag: bad.tag + 1,
+                    pair: bad.tag > 0 ? { x: boom(), y: 1 } : { x: 2, y: 3 },
+                };
+                total += worse.tag;
+            } catch (e: any) {
+                caughtMsg = e.message;
+            }
+
+            // Proxy wrapping a PackedStruct
+            const prox = new Proxy(sigA, {
+                get(t, k, r) { return Reflect.get(t, k, r); },
+            });
+
+            const out1 = makeOuter(true, 10);
+            const out2 = makeOuter(false, 10);
+
+            JSON.stringify({
+                total,
+                sigA: sigA.value,
+                sigB: sigB.value,
+                hasComp: typeof sigB.comparator === "function",
+                wm: wm.get(sigA) + ":" + wm.get(sigB),
+                view0Left: typedLeft(view0) + readViewLeftThunk(),
+                cleanSum: readViewSumUnannotated(viewClean),
+                idPreserved,
+                polyAcc,
+                proto: [p1, p2],
+                megaSum,
+                caughtMsg,
+                proxVal: prox.value,
+                outers: [out1.tag, out1.pair.x, out1.pair.y, out2.tag, out2.pair.x, out2.pair.y],
+            })
+        "#;
+        let out = assert_perceus_on_off_equal("packed_ic_branch.ts", diff_ts);
+        assert!(out.contains("\\\"idPreserved\\\":true"), "{out}");
+        assert!(
+            out.contains("\\\"caughtMsg\\\":\\\"field-boom\\\""),
+            "{out}"
+        );
+        assert!(out.contains("\\\"proto\\\":[14,51]"), "{out}");
+        assert!(out.contains("\\\"outers\\\":[1,10,11,2,20,30]"), "{out}");
+    }
 }
 
 #[test]

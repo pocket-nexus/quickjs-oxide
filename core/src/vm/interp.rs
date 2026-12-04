@@ -1238,7 +1238,7 @@ fn captured_cell(
     let function = objects.get(function.index());
     debug_assert_eq!(function.kind, ObjectKind::Function);
     let captures = functions.get(function.payload).scope;
-    assert_ne!(captures, NONE, "a closure with captures");
+    debug_assert_ne!(captures, NONE, "a closure with captures");
     let captures = objects.get(captures).slots();
     cell(values.get(captures, index))
 }
@@ -3268,8 +3268,8 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             let b = insn.b as usize;
                             let method = insn.op == Opcode::CallMethod;
                             let at = b + usize::from(method);
-                            let function = reg!(at);
-                            let this = if method { reg!(b) } else { Value::UNDEFINED };
+                            let function = regs[at];
+                            let this = if method { regs[b] } else { Value::UNDEFINED };
                             let target = if let Some(object) = function.as_object()
                                 && cx.heap.object_kind(object) == ObjectKind::Function
                             {
@@ -3292,7 +3292,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                                                 next_base,
                                                 insn.c as usize,
                                                 this,
-                                                bytecode,
+                                                object,
                                             );
                                             if !value.is_empty() {
                                                 set!('dispatch, insn.a, value)

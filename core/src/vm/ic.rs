@@ -21,10 +21,11 @@ use alloc::vec::Vec;
 use crate::bytecode::{CodeUnit, Opcode};
 use crate::heap::arena::Arena;
 use crate::heap::object::{NONE, ObjectHeader, ObjectKind, flags};
+use crate::heap::packed::PackedStore;
 use crate::heap::string::StringRecord;
 use crate::heap::values::ValueHeap;
 use crate::shape::{STATIC_CELL, ValidityCell};
-use crate::value::{ShapeId, ValidityCellId, Value};
+use crate::value::{ShapeId, StructId, ValidityCellId, Value};
 
 /// What a cache site caches; decides how [`IcStore::prune`] reads an entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -105,6 +106,9 @@ pub const MEGA_TAG: u32 = NONE - 3;
 /// `w0` of a `GetField` entry for `length` read on an array or a string: the
 /// array's length or the string's unit count, with no shape to compare.
 pub const LENGTH_TAG: u32 = NONE - 4;
+/// Base `w0` tag for `PackedStruct` schemas (`PACKED_SCHEMA_BASE + schema_id`
+/// occupies `PACKED_SCHEMA_BASE..LENGTH_TAG`).
+pub const PACKED_SCHEMA_BASE: u32 = LENGTH_TAG - (StructId::MAX_SCHEMAS as u32);
 /// Entries a polymorphic site probes, in order, on the out-of-line path.
 pub const POLY: usize = 4;
 /// Entries of the table megamorphic `GetField` sites share: a direct-mapped
@@ -125,17 +129,126 @@ impl IcEntry {
         self.w0 == EMPTY_TAG
     }
 
-    /// Whether the inline entry holds a shape rather than an empty or
+    /// Whether the inline entry holds a shape or schema rather than an empty or
     /// megamorphic mark.
     #[inline]
     pub fn is_filled(&self) -> bool {
-        self.w0 < LENGTH_TAG || self.w0 == STRING_RECEIVER_TAG || self.w0 == LENGTH_TAG
+        self.w0 <= LENGTH_TAG || self.w0 == STRING_RECEIVER_TAG
     }
 
     /// The validity cell of a filled `GetField` or `SetField` entry.
     pub fn cell(&self) -> ValidityCellId {
         ValidityCellId(self.w3)
     }
+}
+
+/// `PackedStruct` read hit, evaluated at the entry of `property::get_cached`
+/// and `call_plan` so `Kind::Object` in `run_at` keeps its original register
+/// pressure and code size.
+#[inline]
+pub(crate) fn get_hit_struct(
+    packed: &PackedStore,
+    cells: &Arena<ValidityCell>,
+    objects: &Arena<ObjectHeader>,
+    values: &ValueHeap,
+    entry: IcEntry,
+    sid: StructId,
+) -> Option<Value> {
+    if entry.w0 != PACKED_SCHEMA_BASE + u32::from(sid.schema()) {
+        return None;
+    }
+    let slab = packed.slab(sid.schema());
+    if slab.is_inflated(sid.slot()) {
+        return None;
+    }
+    if entry.w1 == NONE {
+        return Some(slab.get_encoded(sid.slot(), entry.w2));
+    }
+    if !cells.get(entry.w3).valid {
+        return None;
+    }
+    Some(values.get_at(objects.get(entry.w1).slots_start + entry.w2))
+}
+
+#[inline]
+pub(crate) fn set_hit_struct(
+    packed: &mut PackedStore,
+    entry: IcEntry,
+    sid: StructId,
+    value: Value,
+) -> bool {
+    if entry.w0 != PACKED_SCHEMA_BASE + u32::from(sid.schema()) {
+        return false;
+    }
+    packed
+        .slab_mut(sid.schema())
+        .set_encoded(sid.slot(), entry.w2, value)
+}
+
+#[cold]
+#[inline(never)]
+fn get_hit_struct_cold(
+    packed: &PackedStore,
+    cells: &Arena<ValidityCell>,
+    objects: &Arena<ObjectHeader>,
+    values: &ValueHeap,
+    entry: IcEntry,
+    sid: StructId,
+) -> Option<Value> {
+    get_hit_struct(packed, cells, objects, values, entry, sid)
+}
+
+#[cold]
+#[inline(never)]
+fn set_hit_struct_cold(
+    packed: &mut PackedStore,
+    entry: IcEntry,
+    sid: StructId,
+    value: Value,
+) -> bool {
+    set_hit_struct(packed, entry, sid, value)
+}
+
+/// Out-of-line `GetField` hit supporting `Object`, `PackedStruct`, and `String`
+/// receivers (used by polymorphic/megamorphic probes and `call_plan`).
+#[inline(always)]
+pub(crate) fn get_hit_any(
+    objects: &Arena<ObjectHeader>,
+    cells: &Arena<ValidityCell>,
+    values: &ValueHeap,
+    strings: &Arena<StringRecord>,
+    packed: &PackedStore,
+    entry: IcEntry,
+    receiver: Value,
+) -> Option<Value> {
+    if let Some(value) = get_hit(objects, cells, values, strings, entry, receiver) {
+        return Some(value);
+    }
+    if let Some(sid) = receiver.as_struct() {
+        return get_hit_struct_cold(packed, cells, objects, values, entry, sid);
+    }
+    None
+}
+
+/// Out-of-line `SetField` hit supporting both `Object` and `PackedStruct`
+/// receivers (used by polymorphic probes and `call_plan`).
+#[inline(always)]
+pub(crate) fn set_hit_any(
+    objects: &mut Arena<ObjectHeader>,
+    cells: &Arena<ValidityCell>,
+    values: &mut ValueHeap,
+    packed: &mut PackedStore,
+    entry: IcEntry,
+    receiver: Value,
+    value: Value,
+) -> bool {
+    if set_hit(objects, cells, values, entry, receiver, value) {
+        return true;
+    }
+    if let Some(sid) = receiver.as_struct() {
+        return set_hit_struct_cold(packed, entry, sid, value);
+    }
+    false
 }
 
 /// A `GetField` hit: an own hit is one shape compare and a load; a prototype or
@@ -687,7 +800,7 @@ fn records(kind: IcKind, entry: IcEntry) -> impl Iterator<Item = Record> {
     match kind {
         IcKind::Get if entry.w0 == LENGTH_TAG => {}
         IcKind::Get => {
-            if entry.w0 != STRING_RECEIVER_TAG {
+            if entry.w0 < PACKED_SCHEMA_BASE {
                 found[0] = Some(Record::Shape(entry.w0));
             }
             if entry.w1 != NONE {
@@ -698,8 +811,12 @@ fn records(kind: IcKind, entry: IcEntry) -> impl Iterator<Item = Record> {
             }
         }
         IcKind::Set => {
-            found[0] = Some(Record::Shape(entry.w0));
-            found[1] = Some(Record::Shape(entry.w1));
+            if entry.w0 < PACKED_SCHEMA_BASE {
+                found[0] = Some(Record::Shape(entry.w0));
+            }
+            if entry.w1 < PACKED_SCHEMA_BASE {
+                found[1] = Some(Record::Shape(entry.w1));
+            }
             if entry.w3 != NONE && entry.w3 != STATIC_CELL.index() {
                 found[2] = Some(Record::Cell(entry.w3));
             }

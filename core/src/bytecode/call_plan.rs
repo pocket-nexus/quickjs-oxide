@@ -98,6 +98,23 @@ pub(crate) enum CallPlan {
         right_site: u8,
         op: Opcode,
     },
+    PackedField {
+        base: u8,
+        slot: u8,
+        key: u32,
+    },
+    Captured {
+        index: u32,
+    },
+    CapturedField {
+        site: u8,
+        index: u32,
+    },
+    CapturedPackedField {
+        slot: u8,
+        index: u16,
+        key: u32,
+    },
 }
 
 const _: () = assert!(size_of::<CallPlan>() == 8);
@@ -362,8 +379,44 @@ impl CallPlan {
                     base: load.b,
                     site: load.c,
                 },
+                GetPackedSlot if input(load.b) => Self::PackedField {
+                    base: load.b,
+                    slot: load.c,
+                    key: load.imm,
+                },
+                LoadCaptured if !input(load.a) => Self::Captured { index: load.imm },
                 _ => Self::None,
             },
+            [load, get, ret]
+                if load.op == LoadCaptured
+                    && !input(load.a)
+                    && get.op == GetField
+                    && get.b == load.a
+                    && !input(get.a)
+                    && ret.op == Return
+                    && ret.a == get.a =>
+            {
+                Self::CapturedField {
+                    site: get.c,
+                    index: load.imm,
+                }
+            }
+            [load, get, ret]
+                if load.op == LoadCaptured
+                    && load.imm <= u16::MAX as u32
+                    && !input(load.a)
+                    && get.op == GetPackedSlot
+                    && get.b == load.a
+                    && !input(get.a)
+                    && ret.op == Return
+                    && ret.a == get.a =>
+            {
+                Self::CapturedPackedField {
+                    slot: get.c,
+                    index: load.imm as u16,
+                    key: get.imm,
+                }
+            }
             [first, second, ret]
                 if first.op == SetField
                     && input(first.a)
@@ -631,5 +684,39 @@ mod tests {
         alias[6].b = 1;
         alias[7].b = 1;
         assert_eq!(plan(&alias, 0), CallPlan::None);
+    }
+
+    #[test]
+    fn captured_and_packed_field_short_closures_are_planned() {
+        let cap = Insn::new(Opcode::LoadCaptured, 1, 0, 0, 3);
+        let ret = Insn::new(Opcode::Return, 1, 0, 0, 0);
+        assert_eq!(plan(&[cap, ret], 0), CallPlan::Captured { index: 3 });
+
+        let get = Insn::new(Opcode::GetField, 1, 1, 2, 7);
+        assert_eq!(
+            plan(&[cap, get, ret], 0),
+            CallPlan::CapturedField { site: 0, index: 3 }
+        );
+
+        let pget = Insn::new(Opcode::GetPackedSlot, 2, 1, 0x81, 42);
+        let pret = Insn::new(Opcode::Return, 2, 0, 0, 0);
+        assert_eq!(
+            plan(&[pget, pret], 1),
+            CallPlan::PackedField {
+                base: 1,
+                slot: 0x81,
+                key: 42,
+            }
+        );
+
+        let cpget = Insn::new(Opcode::GetPackedSlot, 1, 1, 0x80, 99);
+        assert_eq!(
+            plan(&[cap, cpget, ret], 0),
+            CallPlan::CapturedPackedField {
+                slot: 0x80,
+                index: 3,
+                key: 99,
+            }
+        );
     }
 }

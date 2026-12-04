@@ -327,6 +327,57 @@ impl PackedSlab {
     }
 
     #[inline(always)]
+    pub(crate) fn encoded_ic_field(&self, field: usize) -> u32 {
+        (u32::from(self.field_offsets[field]) << 2) | (self.types[field] as u32)
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_encoded(&self, slot: u32, encoded: u32) -> Value {
+        self.check(slot);
+        let base = (slot as usize) * self.stride + (encoded >> 2) as usize;
+        if (encoded & 3) == PackedFieldType::Bool as u32 {
+            Value::bool(self.data[base] != 0)
+        } else {
+            let bytes: [u8; 8] = self.data[base..base + 8].try_into().unwrap();
+            Value::from_raw(u64::from_le_bytes(bytes))
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_encoded(&mut self, slot: u32, encoded: u32, value: Value) -> bool {
+        self.check(slot);
+        if self.is_inflated(slot)
+            || (self.rc_active && has_unique_children_rc(self.rc[slot as usize]))
+        {
+            return false;
+        }
+        let base = (slot as usize) * self.stride + (encoded >> 2) as usize;
+        match encoded & 3 {
+            0 => {
+                if !value.is_number() {
+                    return false;
+                }
+                self.data[base..base + 8].copy_from_slice(&value.bits().to_le_bytes());
+                true
+            }
+            1 => {
+                let Some(b) = value.as_bool() else {
+                    return false;
+                };
+                self.data[base] = u8::from(b);
+                true
+            }
+            _ => {
+                if value.is_empty() {
+                    return false;
+                }
+                self.data[base..base + 8].copy_from_slice(&value.bits().to_le_bytes());
+                true
+            }
+        }
+    }
+
+    #[inline(always)]
     pub fn get_field(&self, slot: u32, field: usize) -> Value {
         self.check(slot);
         let base = (slot as usize) * self.stride + self.field_offsets[field] as usize;
@@ -754,6 +805,61 @@ impl PackedStore {
     #[inline(always)]
     pub fn slab_mut(&mut self, schema: u16) -> &mut PackedSlab {
         &mut self.slabs[schema as usize]
+    }
+
+    /// Non-allocating fast path for `GetPackedSlot` when `object` is an
+    /// uninflated `PackedStruct` matching `slot = c & 0x7f` and `key`.
+    #[inline(never)]
+    pub(crate) fn fast_get_slot(
+        &self,
+        object: Value,
+        c: u8,
+        key: crate::PropertyKey,
+    ) -> Option<Value> {
+        let sid = object.as_struct()?;
+        let slab = self.slab(sid.schema());
+        let slot = (c & 0x7f) as usize;
+        if slab.is_inflated(sid.slot())
+            || slot >= slab.field_count()
+            || !matches!(key.kind(), crate::heap::atom::KeyKind::String(atom) if slab.key(slot) == atom)
+            || ((c & 0x80) != 0 && slab.field_type(slot) == PackedFieldType::Any)
+        {
+            return None;
+        }
+        Some(slab.get_field(sid.slot(), slot))
+    }
+
+    /// Non-allocating fast path for `SetPackedSlot` when `object` is an
+    /// uninflated `PackedStruct` matching `slot = c & 0x7f`, `key`, and `value`
+    /// (with `value` statically `<= STATE_SAFE` per `validate.rs`).
+    #[inline(never)]
+    pub(crate) fn fast_set_slot(
+        &mut self,
+        object: Value,
+        value: Value,
+        c: u8,
+        key: crate::PropertyKey,
+    ) -> bool {
+        let Some(sid) = object.as_struct() else {
+            return false;
+        };
+        let slab = self.slab_mut(sid.schema());
+        let slot = (c & 0x7f) as usize;
+        if slab.is_inflated(sid.slot())
+            || slot >= slab.field_count()
+            || !matches!(key.kind(), crate::heap::atom::KeyKind::String(atom) if slab.key(slot) == atom)
+            || !slab.field_type(slot).matches(value)
+        {
+            return false;
+        }
+        if slab.rc_active
+            && has_unique_children_rc(slab.rc[sid.slot() as usize])
+            && slab.field_type(slot) == PackedFieldType::Any
+        {
+            return false;
+        }
+        slab.set_field(sid.slot(), slot, value);
+        true
     }
 
     /// Registers or finds a schema for `(prototype, keys, types)`.
