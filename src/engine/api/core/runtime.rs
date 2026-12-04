@@ -641,6 +641,7 @@ impl Runtime {
                 &options.filename,
                 debug_info,
                 options.typescript,
+                options.perceus,
             )
         };
         let lowered = match lowered {

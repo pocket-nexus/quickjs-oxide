@@ -299,6 +299,42 @@ impl<T: Record> Arena<T> {
         record
     }
 
+    /// Frees one Perceus-tracked record eagerly (`DropReg`). Under `gc-stress`,
+    /// the slot is quarantined until the next sweep so any Perceus UAF hits the
+    /// liveness assertion instead of silently observing a recycled record.
+    #[track_caller]
+    pub fn free_perceus(&mut self, index: u32) -> T {
+        assert!(self.is_live(index), "double free of index {index}");
+        let record = mem::replace(&mut self.records[index as usize], T::vacant());
+        if T::TRACK_RC && self.rc_active {
+            let old = self.rc[index as usize];
+            if old > 0 && old < RC_SATURATED {
+                self.unique_count -= 1;
+            }
+            self.rc[index as usize] = 0;
+        }
+        self.extra -= record.extra_bytes();
+        self.live_count -= 1;
+        let (word, mask) = bit(index);
+        self.live[word] &= !mask;
+        #[cfg(feature = "gc-stress")]
+        {
+            self.quarantine[word] |= mask;
+        }
+        #[cfg(not(feature = "gc-stress"))]
+        {
+            self.free_count += 1;
+            self.cursor = self.cursor.min(word);
+        }
+        record
+    }
+
+    /// Number of live slots currently holding a non-saturated Perceus RC.
+    #[inline(always)]
+    pub fn unique_count(&self) -> u32 {
+        self.unique_count
+    }
+
     /// Records whose extra bytes change in place report it here.
     pub fn adjust_extra(&mut self, old: usize, new: usize) {
         self.extra = self.extra - old + new;

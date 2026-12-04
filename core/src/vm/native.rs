@@ -79,7 +79,7 @@ impl CallSite {
 /// the root stack freely: the stack is cut back when it returns.
 #[inline(never)]
 pub(crate) fn call(cx: &mut Cx<'_>, native: Native, site: CallSite) -> Result<Value, Throw> {
-    if cx.heap.objects.has_unique() {
+    if cx.heap.has_unique() {
         let this = site.this(cx);
         cx.heap.saturate_value_rc(this);
         cx.heap.saturate_value_rc(site.function);

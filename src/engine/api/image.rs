@@ -63,6 +63,7 @@ fn publish_script(
         filename,
         debug,
         typescript,
+        true,
     )
     .map(|script| script.function)
     .map_err(|error| match error {

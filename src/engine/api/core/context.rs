@@ -18,6 +18,9 @@ pub struct EvalOptions {
     /// Strip TypeScript type syntax directly during single-pass parsing and
     /// specialize lowering using explicit type/interface hints.
     pub typescript: bool,
+    /// Enable Perceus ownership reuse, SROA, and `PackedStruct` lowering.
+    /// Defaults to `true`; set to `false` for pure-GC differential testing.
+    pub perceus: bool,
 }
 
 impl EvalOptions {
@@ -28,6 +31,7 @@ impl EvalOptions {
             filename,
             transient: false,
             typescript,
+            perceus: true,
         }
     }
 
@@ -42,6 +46,13 @@ impl EvalOptions {
     #[must_use]
     pub fn typescript(mut self) -> Self {
         self.typescript = true;
+        self
+    }
+
+    /// Explicitly set [`EvalOptions::perceus`].
+    #[must_use]
+    pub fn with_perceus(mut self, perceus: bool) -> Self {
+        self.perceus = perceus;
         self
     }
 }

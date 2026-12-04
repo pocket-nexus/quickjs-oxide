@@ -488,7 +488,9 @@ impl NativeCx<'_> {
 
     /// `object.[[GetPrototypeOf]]()`.
     pub fn get_prototype_of(&mut self, object: ObjectId) -> Result<Option<ObjectId>, Throw> {
-        Ok(crate::vm::object::get_prototype_of(&mut self.cx(), object)?.as_object())
+        let mut cx = self.cx();
+        let proto = crate::vm::object::get_prototype_of(&mut cx, object)?;
+        crate::vm::object::as_object_or_inflate(&mut cx, proto)
     }
 
     /// `object.[[SetPrototypeOf]](prototype)`.

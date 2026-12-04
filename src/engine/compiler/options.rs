@@ -29,6 +29,9 @@ pub struct CompileOptions {
     /// Strip TypeScript type syntax directly during single-pass parsing and
     /// record explicit type/interface hints for Perceus & register lowering.
     pub typescript: bool,
+    /// Enable Perceus ownership reuse, SROA, and `PackedStruct` lowering.
+    /// Defaults to `true`; set to `false` for pure-GC differential testing.
+    pub perceus: bool,
 }
 
 impl CompileOptions {
@@ -40,6 +43,7 @@ impl CompileOptions {
             filename,
             transient: false,
             typescript,
+            perceus: true,
         }
     }
 
@@ -61,6 +65,13 @@ impl CompileOptions {
     #[must_use]
     pub fn with_typescript(mut self, typescript: bool) -> Self {
         self.typescript = typescript;
+        self
+    }
+
+    /// Explicitly set [`CompileOptions::perceus`].
+    #[must_use]
+    pub fn with_perceus(mut self, perceus: bool) -> Self {
+        self.perceus = perceus;
         self
     }
 }

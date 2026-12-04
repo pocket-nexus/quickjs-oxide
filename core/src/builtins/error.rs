@@ -77,7 +77,7 @@ fn construct(
             .add_property(object, Names::key(names.message), hidden, message)
             .map_err(|error| vm_error::heap_error(cx, error))?;
     }
-    if let Some(options) = options.as_object()
+    if let Some(options) = internal::as_object_or_inflate(cx, options)?
         && internal::has_property(cx, options, Names::key(names.cause))?
     {
         let cause = internal::get_property(cx, options, Names::key(names.cause))?;

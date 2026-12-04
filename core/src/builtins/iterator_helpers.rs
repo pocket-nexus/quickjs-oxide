@@ -160,7 +160,7 @@ fn setter_ignoring_prototype(
     key: crate::PropertyKey,
     value: Value,
 ) -> Result<Value, Throw> {
-    let Some(object) = this.as_object() else {
+    let Some(object) = internal::as_object_or_inflate(cx, this)? else {
         return Err(error::type_error(cx, "not an object"));
     };
     if object == cx.realm.intrinsic(Intrinsic::IteratorPrototype) {
@@ -195,16 +195,16 @@ fn step_value_direct(
 }
 
 fn step_result(cx: &mut Cx<'_>, result: Value) -> Result<Option<Value>, Throw> {
-    let Some(result) = result.as_object() else {
+    if !result.is_any_object() {
         return Err(error::type_error(cx, "iterator must return an object"));
-    };
-    root(cx, Value::object(result));
+    }
+    root(cx, result);
     let names = cx.realm.names;
-    let done = internal::get_property(cx, result, Names::key(names.done))?;
+    let done = property::get(cx, result, Names::key(names.done))?;
     if ops::to_boolean(cx.heap, done) {
         return Ok(None);
     }
-    let value = internal::get_property(cx, result, Names::key(names.value))?;
+    let value = property::get(cx, result, Names::key(names.value))?;
     root(cx, value);
     Ok(Some(value))
 }
@@ -212,18 +212,18 @@ fn step_result(cx: &mut Cx<'_>, result: Value) -> Result<Option<Value>, Throw> {
 /// `IteratorStep`: whether the iterator produced a value (it is not read).
 fn step_only(cx: &mut Cx<'_>, iterator: Value, next: Value) -> Result<bool, Throw> {
     let result = crate::vm::call(cx, next, iterator, &[])?;
-    let Some(result) = result.as_object() else {
+    if !result.is_any_object() {
         return Err(error::type_error(cx, "iterator must return an object"));
-    };
-    root(cx, Value::object(result));
-    let done = internal::get_property(cx, result, Names::key(cx.realm.names.done))?;
+    }
+    root(cx, result);
+    let done = property::get(cx, result, Names::key(cx.realm.names.done))?;
     Ok(!ops::to_boolean(cx.heap, done))
 }
 
 /// `GetIteratorFlattenable(value, primitives)` (7.4.x): the iterator and its
 /// `next`. A string primitive is iterated when `strings` allows it.
 fn flattenable(cx: &mut Cx<'_>, value: Value, strings: bool) -> Result<(Value, Value), Throw> {
-    if value.as_object().is_none() && !(strings && value.as_string().is_some()) {
+    if !value.is_any_object() && !(strings && value.as_string().is_some()) {
         return Err(error::type_error(cx, "not an object"));
     }
     let key = WellKnown::key(cx.realm.symbols.iterator);
@@ -234,7 +234,7 @@ fn flattenable(cx: &mut Cx<'_>, value: Value, strings: bool) -> Result<(Value, V
             crate::vm::call(cx, method, value, &[])?
         }
     };
-    if iterator.as_object().is_none() {
+    if !iterator.is_any_object() {
         return Err(error::type_error(cx, "not an object"));
     }
     root(cx, iterator);
@@ -335,7 +335,7 @@ const CONCAT_ITEMS: usize = 10;
 /// The receiver of an `Iterator.prototype` method: an object.
 fn this_iterator(cx: &mut Cx<'_>, site: &CallSite) -> Result<Value, Throw> {
     let this = site.this(cx);
-    if this.as_object().is_none() {
+    if !this.is_any_object() {
         return Err(error::type_error(cx, "not an object"));
     }
     Ok(this)
@@ -527,7 +527,7 @@ fn helper_step(cx: &mut Cx<'_>, helper: ObjectId) -> Result<Option<Value>, Failu
                 let (method, iterable) = (slot(cx, helper, at), slot(cx, helper, at + 1));
                 let iterator =
                     crate::vm::call(cx, method, iterable, &[]).map_err(Failure::NoClose)?;
-                if iterator.as_object().is_none() {
+                if !iterator.is_any_object() {
                     return Err(Failure::NoClose(error::type_error(cx, "not an object")));
                 }
                 root(cx, iterator);
@@ -799,7 +799,7 @@ pub(super) fn concat(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let key = WellKnown::key(cx.realm.symbols.iterator);
     for index in 0..site.argc {
         let item = site.arg(cx, index);
-        if item.as_object().is_none() {
+        if !item.is_any_object() {
             return Err(error::type_error(cx, "not an object"));
         }
         let Some(method) = internal::get_method_or(cx, item, key, "not a function")? else {

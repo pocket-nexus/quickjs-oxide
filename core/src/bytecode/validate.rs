@@ -436,10 +436,34 @@ const STATE_PRIMITIVE: u8 = 0;
 const STATE_SAFE: u8 = 1;
 const STATE_MAYBE_UNIQUE: u8 = 2;
 const STATE_UNIQUE_FROZEN: u8 = 3;
+/// Depth-1 uniquely-owned parent: its fields/elements hold only `<= MaybeUnique`
+/// leaf values, so reading one level yields a leaf `STATE_BORROWED_LOCAL`.
 const STATE_UNIQUE_PARENT: u8 = 4;
-const STATE_BORROWED_PARAM: u8 = 5;
-const STATE_BORROWED_LOCAL: u8 = 6;
-const STATE_POISON: u8 = 7;
+/// Arbitrary-depth uniquely-owned tree container (`TREE_PARAM0` or nested
+/// parent children): reading any non-primitive field yields `STATE_BORROWED_TREE`.
+const STATE_UNIQUE_TREE: u8 = 5;
+const STATE_BORROWED_PARAM: u8 = 6;
+/// Borrow of a leaf (`MaybeUnique`/`UniqueFrozen`, or depth-1 child of
+/// `STATE_UNIQUE_PARENT`): its own fields are guaranteed `Safe`.
+const STATE_BORROWED_LOCAL: u8 = 7;
+/// Borrow of a possibly-nested unique container (`UniqueParent`/`UniqueTree`,
+/// or a field loaded from `UniqueTree`/`BorrowedTree`/`TREE_BORROW` param):
+/// reading any non-primitive field stays `STATE_BORROWED_TREE`.
+const STATE_BORROWED_TREE: u8 = 8;
+/// Register overwritten by a callee's overlapping register window: unreadable
+/// until re-written, and guaranteed not to borrow any caller `UniqueParent`.
+const STATE_CLOBBERED: u8 = 9;
+const STATE_POISON: u8 = 10;
+
+#[inline]
+const fn is_parent_or_tree(s: u8) -> bool {
+    s == STATE_UNIQUE_PARENT || s == STATE_UNIQUE_TREE
+}
+
+#[inline]
+const fn is_local_borrow(s: u8) -> bool {
+    s == STATE_BORROWED_LOCAL || s == STATE_BORROWED_TREE
+}
 
 #[inline]
 fn join_state(a: u8, b: u8) -> u8 {
@@ -455,20 +479,28 @@ fn join_state(a: u8, b: u8) -> u8 {
     if b <= STATE_SAFE {
         return a;
     }
+    if a == STATE_POISON || b == STATE_POISON {
+        return STATE_POISON;
+    }
+    if a == STATE_CLOBBERED || b == STATE_CLOBBERED {
+        return STATE_POISON;
+    }
+    if a == STATE_MAYBE_UNIQUE {
+        return b;
+    }
+    if b == STATE_MAYBE_UNIQUE {
+        return a;
+    }
     match (a, b) {
-        (STATE_MAYBE_UNIQUE, STATE_UNIQUE_FROZEN) | (STATE_UNIQUE_FROZEN, STATE_MAYBE_UNIQUE) => {
-            STATE_UNIQUE_FROZEN
+        (STATE_UNIQUE_PARENT, STATE_UNIQUE_TREE) | (STATE_UNIQUE_TREE, STATE_UNIQUE_PARENT) => {
+            STATE_UNIQUE_TREE
         }
-        (STATE_MAYBE_UNIQUE, STATE_UNIQUE_PARENT) | (STATE_UNIQUE_PARENT, STATE_MAYBE_UNIQUE) => {
-            STATE_UNIQUE_PARENT
-        }
-        (STATE_MAYBE_UNIQUE, STATE_BORROWED_PARAM) | (STATE_BORROWED_PARAM, STATE_MAYBE_UNIQUE) => {
-            STATE_BORROWED_PARAM
-        }
-        (STATE_MAYBE_UNIQUE, STATE_BORROWED_LOCAL)
-        | (STATE_BORROWED_LOCAL, STATE_MAYBE_UNIQUE)
-        | (STATE_BORROWED_PARAM, STATE_BORROWED_LOCAL)
+        (STATE_BORROWED_PARAM, STATE_BORROWED_LOCAL)
         | (STATE_BORROWED_LOCAL, STATE_BORROWED_PARAM) => STATE_BORROWED_LOCAL,
+        (STATE_BORROWED_PARAM, STATE_BORROWED_TREE)
+        | (STATE_BORROWED_TREE, STATE_BORROWED_PARAM)
+        | (STATE_BORROWED_LOCAL, STATE_BORROWED_TREE)
+        | (STATE_BORROWED_TREE, STATE_BORROWED_LOCAL) => STATE_BORROWED_TREE,
         _ => STATE_POISON,
     }
 }
@@ -516,7 +548,7 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
     if unit.has(flags::PERCEUS_UNIQUE) {
         if bound > 1 {
             states[1] = if unit.perceus_flags & perceus_flags::TREE_PARAM0 != 0 {
-                STATE_UNIQUE_PARENT
+                STATE_UNIQUE_TREE
             } else {
                 STATE_MAYBE_UNIQUE
             };
@@ -609,6 +641,27 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
                         merge(ret_pc, &current);
                     }
                 }
+                Opcode::ForInNext => {
+                    // Exhausted enumeration falls through without writing `insn.a`.
+                    if pc + 1 < len {
+                        merge(pc + 1, &current);
+                    }
+                    // Non-exhausted enumeration writes the string key to `insn.a` and jumps to `imm`.
+                    let mut taken = current.clone();
+                    let dst = insn.a as usize;
+                    if dst < taken.len() {
+                        let was_bl = is_local_borrow(taken[dst]);
+                        taken[dst] = STATE_SAFE;
+                        if was_bl && !taken.iter().any(|&s| is_local_borrow(s)) {
+                            for s in &mut taken {
+                                if *s == STATE_UNIQUE_FROZEN {
+                                    *s = STATE_MAYBE_UNIQUE;
+                                }
+                            }
+                        }
+                    }
+                    merge(insn.imm as usize, &taken);
+                }
                 Opcode::Return
                 | Opcode::ReturnUndefined
                 | Opcode::TailCall
@@ -659,7 +712,7 @@ fn step_ownership(
         }
     };
     let check_not_poison = |state: &[u8], r: usize| -> Result<(), ValidateError> {
-        if state[r] == STATE_POISON {
+        if state[r] >= STATE_CLOBBERED {
             fail(at, E::UnescapedUnique(r as u32))
         } else {
             Ok(())
@@ -667,14 +720,14 @@ fn step_ownership(
     };
     let check_no_borrowed_local = |state: &[u8], skip: usize| -> Result<(), ValidateError> {
         for (r, &s) in state.iter().enumerate() {
-            if r != skip && s >= STATE_BORROWED_LOCAL {
+            if r != skip && (is_local_borrow(s) || s == STATE_POISON) {
                 return fail(at, E::UnescapedUnique(r as u32));
             }
         }
         Ok(())
     };
     let maybe_unfreeze = |state: &mut [u8]| {
-        if !state.contains(&STATE_BORROWED_LOCAL) {
+        if !state.iter().any(|&s| is_local_borrow(s)) {
             for s in state.iter_mut() {
                 if *s == STATE_UNIQUE_FROZEN {
                     *s = STATE_MAYBE_UNIQUE;
@@ -684,9 +737,9 @@ fn step_ownership(
     };
     let set = |state: &mut [u8], r: u8, s: u8| {
         if (r as usize) < state.len() {
-            let was_borrowed_local = state[r as usize] == STATE_BORROWED_LOCAL;
+            let was_borrowed_local = is_local_borrow(state[r as usize]);
             state[r as usize] = s;
-            if was_borrowed_local && s != STATE_BORROWED_LOCAL {
+            if was_borrowed_local && !is_local_borrow(s) {
                 maybe_unfreeze(state);
             }
         }
@@ -699,7 +752,7 @@ fn step_ownership(
             if src == STATE_UNIQUE_FROZEN || src >= STATE_BORROWED_PARAM {
                 return fail(at, E::UnescapedUnique(insn.b as u32));
             }
-            if src == STATE_UNIQUE_PARENT {
+            if is_parent_or_tree(src) {
                 check_no_borrowed_local(state, insn.b as usize)?;
             }
             if insn.a != insn.b {
@@ -714,20 +767,23 @@ fn step_ownership(
                     set(state, insn.a, src);
                 }
                 STATE_BORROWED_PARAM => {
+                    if insn.a == 1 && unit.has(flags::PERCEUS_UNIQUE) {
+                        return fail(at, E::UnescapedUnique(insn.a as u32));
+                    }
                     set(state, insn.a, STATE_BORROWED_PARAM);
                 }
                 STATE_MAYBE_UNIQUE | STATE_UNIQUE_FROZEN => {
-                    if insn.a == insn.b {
+                    if insn.a == insn.b || (insn.a == 1 && unit.has(flags::PERCEUS_UNIQUE)) {
                         return fail(at, E::UnescapedUnique(insn.b as u32));
                     }
                     state[insn.b as usize] = STATE_UNIQUE_FROZEN;
                     set(state, insn.a, STATE_BORROWED_LOCAL);
                 }
-                STATE_UNIQUE_PARENT => {
-                    if insn.a == insn.b {
+                STATE_UNIQUE_PARENT | STATE_UNIQUE_TREE => {
+                    if insn.a == insn.b || (insn.a == 1 && unit.has(flags::PERCEUS_UNIQUE)) {
                         return fail(at, E::UnescapedUnique(insn.b as u32));
                     }
-                    set(state, insn.a, STATE_BORROWED_LOCAL);
+                    set(state, insn.a, STATE_BORROWED_TREE);
                 }
                 _ => return fail(at, E::UnescapedUnique(insn.b as u32)),
             }
@@ -739,28 +795,31 @@ fn step_ownership(
                     set(state, insn.a, STATE_SAFE);
                 }
                 STATE_BORROWED_PARAM => {
+                    if insn.a == 1 && unit.has(flags::PERCEUS_UNIQUE) {
+                        return fail(at, E::UnescapedUnique(insn.a as u32));
+                    }
                     set(state, insn.a, STATE_BORROWED_PARAM);
                 }
-                STATE_BORROWED_LOCAL if insn.a == insn.b => {
-                    set(state, insn.a, STATE_BORROWED_LOCAL);
+                STATE_BORROWED_LOCAL | STATE_BORROWED_TREE if insn.a == insn.b => {
+                    set(state, insn.a, src);
                 }
                 STATE_MAYBE_UNIQUE | STATE_UNIQUE_FROZEN => {
-                    if insn.a == insn.b {
+                    if insn.a == insn.b || (insn.a == 1 && unit.has(flags::PERCEUS_UNIQUE)) {
                         return fail(at, E::UnescapedUnique(insn.b as u32));
                     }
                     state[insn.b as usize] = STATE_UNIQUE_FROZEN;
                     set(state, insn.a, STATE_BORROWED_LOCAL);
                 }
-                STATE_UNIQUE_PARENT => {
-                    if insn.a == insn.b {
+                STATE_UNIQUE_PARENT | STATE_UNIQUE_TREE => {
+                    if insn.a == insn.b || (insn.a == 1 && unit.has(flags::PERCEUS_UNIQUE)) {
                         return fail(at, E::UnescapedUnique(insn.b as u32));
                     }
-                    set(state, insn.a, STATE_BORROWED_LOCAL);
+                    set(state, insn.a, STATE_BORROWED_TREE);
                 }
                 _ => return fail(at, E::UnescapedUnique(insn.b as u32)),
             }
         }
-        O::IsUniqueSpread => {
+        O::IsUniqueSpread | O::IsUniqueFieldSpread => {
             check_not_poison(state, insn.b as usize)?;
             set(state, insn.a, STATE_PRIMITIVE);
         }
@@ -769,7 +828,7 @@ fn step_ownership(
             if s == STATE_UNIQUE_FROZEN || s >= STATE_BORROWED_PARAM {
                 return fail(at, E::UnescapedUnique(insn.a as u32));
             }
-            if s == STATE_UNIQUE_PARENT {
+            if is_parent_or_tree(s) {
                 check_no_borrowed_local(state, insn.a as usize)?;
             }
             set(state, insn.a, STATE_PRIMITIVE);
@@ -779,7 +838,7 @@ fn step_ownership(
             if s == STATE_UNIQUE_FROZEN || s >= STATE_BORROWED_PARAM {
                 return fail(at, E::UnescapedUnique(insn.a as u32));
             }
-            if s == STATE_UNIQUE_PARENT {
+            if is_parent_or_tree(s) {
                 check_no_borrowed_local(state, insn.a as usize)?;
             }
             if s >= STATE_MAYBE_UNIQUE {
@@ -791,26 +850,36 @@ fn step_ownership(
             let tree = (insn.imm & REUSE_TREE_FLAG) != 0;
             let dst = insn.a as usize;
             let cand_state = state[insn.b as usize];
+            let mut out_tree = insn.op == O::ReuseSpreadLit && cand_state == STATE_UNIQUE_TREE;
             if tree {
                 if !matches!(
                     cand_state,
-                    STATE_PRIMITIVE | STATE_SAFE | STATE_MAYBE_UNIQUE | STATE_UNIQUE_PARENT
+                    STATE_PRIMITIVE
+                        | STATE_SAFE
+                        | STATE_MAYBE_UNIQUE
+                        | STATE_UNIQUE_PARENT
+                        | STATE_UNIQUE_TREE
                 ) {
                     return fail(at, E::UnescapedUnique(insn.b as u32));
                 }
-                if cand_state == STATE_UNIQUE_PARENT {
+                if is_parent_or_tree(cand_state) {
                     check_no_borrowed_local(state, insn.b as usize)?;
                 }
                 for r in dst..dst + count {
                     let s = state[r];
                     if !matches!(
                         s,
-                        STATE_PRIMITIVE | STATE_SAFE | STATE_MAYBE_UNIQUE | STATE_UNIQUE_PARENT
+                        STATE_PRIMITIVE
+                            | STATE_SAFE
+                            | STATE_MAYBE_UNIQUE
+                            | STATE_UNIQUE_PARENT
+                            | STATE_UNIQUE_TREE
                     ) {
                         return fail(at, E::UnescapedUnique(r as u32));
                     }
-                    if s == STATE_UNIQUE_PARENT {
+                    if is_parent_or_tree(s) {
                         check_no_borrowed_local(state, r)?;
+                        out_tree = true;
                     }
                 }
                 for slot in &mut state[dst..dst + count] {
@@ -830,10 +899,12 @@ fn step_ownership(
             set(
                 state,
                 insn.a,
-                if tree {
-                    STATE_UNIQUE_PARENT
-                } else {
+                if !tree {
                     STATE_MAYBE_UNIQUE
+                } else if out_tree {
+                    STATE_UNIQUE_TREE
+                } else {
+                    STATE_UNIQUE_PARENT
                 },
             );
         }
@@ -841,16 +912,22 @@ fn step_ownership(
             let count = unit.packed_schemas[insn.imm as usize].keys.len();
             let first = insn.b as usize;
             if insn.c == 2 {
+                let mut out_tree = false;
                 for r in first..first + count {
                     let s = state[r];
                     if !matches!(
                         s,
-                        STATE_PRIMITIVE | STATE_SAFE | STATE_MAYBE_UNIQUE | STATE_UNIQUE_PARENT
+                        STATE_PRIMITIVE
+                            | STATE_SAFE
+                            | STATE_MAYBE_UNIQUE
+                            | STATE_UNIQUE_PARENT
+                            | STATE_UNIQUE_TREE
                     ) {
                         return fail(at, E::UnescapedUnique(r as u32));
                     }
-                    if s == STATE_UNIQUE_PARENT {
+                    if is_parent_or_tree(s) {
                         check_no_borrowed_local(state, r)?;
+                        out_tree = true;
                     }
                 }
                 for slot in &mut state[first..first + count] {
@@ -858,7 +935,15 @@ fn step_ownership(
                         *slot = STATE_PRIMITIVE;
                     }
                 }
-                set(state, insn.a, STATE_UNIQUE_PARENT);
+                set(
+                    state,
+                    insn.a,
+                    if out_tree {
+                        STATE_UNIQUE_TREE
+                    } else {
+                        STATE_UNIQUE_PARENT
+                    },
+                );
             } else {
                 for r in first..first + count {
                     check_safe(state, r)?;
@@ -879,26 +964,36 @@ fn step_ownership(
             let dst = insn.a as usize;
             let tree = insn.c != 0;
             let cand_state = state[insn.b as usize];
+            let mut out_tree = false;
             if tree {
                 if !matches!(
                     cand_state,
-                    STATE_PRIMITIVE | STATE_SAFE | STATE_MAYBE_UNIQUE | STATE_UNIQUE_PARENT
+                    STATE_PRIMITIVE
+                        | STATE_SAFE
+                        | STATE_MAYBE_UNIQUE
+                        | STATE_UNIQUE_PARENT
+                        | STATE_UNIQUE_TREE
                 ) {
                     return fail(at, E::UnescapedUnique(insn.b as u32));
                 }
-                if cand_state == STATE_UNIQUE_PARENT {
+                if is_parent_or_tree(cand_state) {
                     check_no_borrowed_local(state, insn.b as usize)?;
                 }
                 for r in dst..dst + count {
                     let s = state[r];
                     if !matches!(
                         s,
-                        STATE_PRIMITIVE | STATE_SAFE | STATE_MAYBE_UNIQUE | STATE_UNIQUE_PARENT
+                        STATE_PRIMITIVE
+                            | STATE_SAFE
+                            | STATE_MAYBE_UNIQUE
+                            | STATE_UNIQUE_PARENT
+                            | STATE_UNIQUE_TREE
                     ) {
                         return fail(at, E::UnescapedUnique(r as u32));
                     }
-                    if s == STATE_UNIQUE_PARENT {
+                    if is_parent_or_tree(s) {
                         check_no_borrowed_local(state, r)?;
+                        out_tree = true;
                     }
                 }
                 for slot in &mut state[dst..dst + count] {
@@ -918,10 +1013,12 @@ fn step_ownership(
             set(
                 state,
                 insn.a,
-                if tree {
-                    STATE_UNIQUE_PARENT
-                } else {
+                if !tree {
                     STATE_MAYBE_UNIQUE
+                } else if out_tree {
+                    STATE_UNIQUE_TREE
+                } else {
+                    STATE_UNIQUE_PARENT
                 },
             );
         }
@@ -933,16 +1030,20 @@ fn step_ownership(
             let parent = state[insn.b as usize];
             if !matches!(
                 parent,
-                STATE_PRIMITIVE | STATE_SAFE | STATE_MAYBE_UNIQUE | STATE_UNIQUE_PARENT
+                STATE_PRIMITIVE
+                    | STATE_SAFE
+                    | STATE_MAYBE_UNIQUE
+                    | STATE_UNIQUE_PARENT
+                    | STATE_UNIQUE_TREE
             ) {
                 return fail(at, E::UnescapedUnique(insn.b as u32));
             }
-            if parent == STATE_UNIQUE_PARENT {
+            if is_parent_or_tree(parent) {
                 check_no_borrowed_local(state, insn.b as usize)?;
             }
-            let out = if parent == STATE_UNIQUE_PARENT {
-                STATE_UNIQUE_PARENT
-            } else if parent == STATE_MAYBE_UNIQUE {
+            let out = if parent == STATE_UNIQUE_TREE {
+                STATE_UNIQUE_TREE
+            } else if parent == STATE_UNIQUE_PARENT || parent == STATE_MAYBE_UNIQUE {
                 STATE_MAYBE_UNIQUE
             } else {
                 STATE_SAFE
@@ -962,17 +1063,25 @@ fn step_ownership(
                 if k == 0 && linear_arg0 {
                     if !matches!(
                         state[r],
-                        STATE_PRIMITIVE | STATE_SAFE | STATE_MAYBE_UNIQUE | STATE_UNIQUE_PARENT
+                        STATE_PRIMITIVE
+                            | STATE_SAFE
+                            | STATE_MAYBE_UNIQUE
+                            | STATE_UNIQUE_PARENT
+                            | STATE_UNIQUE_TREE
                     ) {
                         return fail(at, E::UnescapedUnique(r as u32));
                     }
-                    if state[r] == STATE_UNIQUE_PARENT {
+                    if is_parent_or_tree(state[r]) {
                         check_no_borrowed_local(state, r)?;
                     }
                 } else if k < 8 && (borrow_mask & (1 << k)) != 0 {
                     if !matches!(
                         state[r],
-                        STATE_PRIMITIVE | STATE_SAFE | STATE_BORROWED_PARAM | STATE_BORROWED_LOCAL
+                        STATE_PRIMITIVE
+                            | STATE_SAFE
+                            | STATE_BORROWED_PARAM
+                            | STATE_BORROWED_LOCAL
+                            | STATE_BORROWED_TREE
                     ) {
                         return fail(at, E::UnescapedUnique(r as u32));
                     }
@@ -980,7 +1089,7 @@ fn step_ownership(
                     check_safe(state, r)?;
                 }
             }
-            state[(callee + 1)..(callee + 1 + argc)].fill(STATE_PRIMITIVE);
+            state[callee..].fill(STATE_CLOBBERED);
             maybe_unfreeze(state);
             set(
                 state,
@@ -988,7 +1097,7 @@ fn step_ownership(
                 if borrow_only {
                     STATE_SAFE
                 } else if tree_return {
-                    STATE_UNIQUE_PARENT
+                    STATE_UNIQUE_TREE
                 } else {
                     STATE_MAYBE_UNIQUE
                 },
@@ -1000,6 +1109,8 @@ fn step_ownership(
             for r in callee..(callee + 2 + argc) {
                 check_safe(state, r)?;
             }
+            state[callee..].fill(STATE_CLOBBERED);
+            maybe_unfreeze(state);
             set(state, insn.a, STATE_MAYBE_UNIQUE);
         }
 
@@ -1020,10 +1131,17 @@ fn step_ownership(
             let a = insn.a as usize;
             let b = insn.b as usize;
             if state[b] == STATE_MAYBE_UNIQUE {
-                if a == b || !matches!(state[a], STATE_MAYBE_UNIQUE | STATE_UNIQUE_PARENT) {
+                if a == b
+                    || !matches!(
+                        state[a],
+                        STATE_MAYBE_UNIQUE | STATE_UNIQUE_PARENT | STATE_UNIQUE_TREE
+                    )
+                {
                     return fail(at, E::UnescapedUnique(insn.b as u32));
                 }
-                state[a] = STATE_UNIQUE_PARENT;
+                if state[a] == STATE_MAYBE_UNIQUE {
+                    state[a] = STATE_UNIQUE_PARENT;
+                }
                 state[b] = STATE_BORROWED_LOCAL;
             } else {
                 if state[a] == STATE_UNIQUE_FROZEN || state[a] >= STATE_BORROWED_PARAM {
@@ -1070,7 +1188,7 @@ fn step_ownership(
             check_safe(state, insn.a as usize)?;
             let src = state[insn.a as usize];
             let dst = insn.imm as usize;
-            let was_borrowed_local = state[dst] == STATE_BORROWED_LOCAL;
+            let was_borrowed_local = is_local_borrow(state[dst]);
             state[dst] = src;
             if was_borrowed_local {
                 maybe_unfreeze(state);
@@ -1093,11 +1211,13 @@ fn step_ownership(
             let recv = state[insn.b as usize];
             let out = if is_prim {
                 STATE_SAFE
-            } else if recv == STATE_UNIQUE_PARENT
-                || recv == STATE_BORROWED_LOCAL
+            } else if recv == STATE_UNIQUE_TREE
+                || recv == STATE_BORROWED_TREE
                 || (recv == STATE_BORROWED_PARAM
                     && (unit.perceus_flags & perceus_flags::TREE_BORROW != 0))
             {
+                STATE_BORROWED_TREE
+            } else if recv == STATE_UNIQUE_PARENT {
                 STATE_BORROWED_LOCAL
             } else {
                 STATE_SAFE
@@ -1108,27 +1228,33 @@ fn step_ownership(
             let recv = state[insn.a as usize];
             if !matches!(
                 recv,
-                STATE_PRIMITIVE | STATE_SAFE | STATE_MAYBE_UNIQUE | STATE_UNIQUE_PARENT
+                STATE_PRIMITIVE
+                    | STATE_SAFE
+                    | STATE_MAYBE_UNIQUE
+                    | STATE_UNIQUE_PARENT
+                    | STATE_UNIQUE_TREE
             ) {
                 return fail(at, E::UnescapedUnique(insn.a as u32));
+            }
+            if is_parent_or_tree(recv) {
+                check_no_borrowed_local(state, insn.a as usize)?;
             }
             check_safe(state, insn.b as usize)?;
         }
         O::GetField => {
-            // Receiver `b` may be `MaybeUnique`, `UniqueFrozen`, `UniqueParent`,
-            // `BorrowedParam`, or `BorrowedLocal` (slow-path getters/Proxies
-            // saturate `rc`). Loading from a `UniqueParent` yields `BorrowedLocal`;
-            // loading from any other non-poison state yields `Safe`.
+            // Receiver `b` may be any non-poison state (slow-path getters/Proxies
+            // saturate `rc`). Loading from a depth-1 `UniqueParent` yields a leaf
+            // `BorrowedLocal`; loading from `UniqueTree`, `BorrowedTree`, or a
+            // `TREE_BORROW` `BorrowedParam` yields `BorrowedTree`.
             check_not_poison(state, insn.b as usize)?;
             let recv = state[insn.b as usize];
-            let out = if recv == STATE_UNIQUE_PARENT
-                || (recv == STATE_BORROWED_LOCAL
-                    && (unit.perceus_flags
-                        & (perceus_flags::TREE_PARAM0 | perceus_flags::TREE_BORROW)
-                        != 0))
+            let out = if recv == STATE_UNIQUE_TREE
+                || recv == STATE_BORROWED_TREE
                 || (recv == STATE_BORROWED_PARAM
                     && (unit.perceus_flags & perceus_flags::TREE_BORROW != 0))
             {
+                STATE_BORROWED_TREE
+            } else if recv == STATE_UNIQUE_PARENT {
                 STATE_BORROWED_LOCAL
             } else {
                 STATE_SAFE
@@ -1138,7 +1264,14 @@ fn step_ownership(
         O::GetElem => {
             check_not_poison(state, insn.b as usize)?;
             check_safe(state, insn.c as usize)?;
-            let out = if state[insn.b as usize] == STATE_UNIQUE_PARENT {
+            let recv = state[insn.b as usize];
+            let out = if recv == STATE_UNIQUE_TREE
+                || recv == STATE_BORROWED_TREE
+                || (recv == STATE_BORROWED_PARAM
+                    && (unit.perceus_flags & perceus_flags::TREE_BORROW != 0))
+            {
+                STATE_BORROWED_TREE
+            } else if recv == STATE_UNIQUE_PARENT {
                 STATE_BORROWED_LOCAL
             } else {
                 STATE_SAFE
@@ -1208,11 +1341,15 @@ fn step_ownership(
                 if unit.perceus_flags & perceus_flags::TREE_PARAM0 != 0 {
                     if !matches!(
                         s,
-                        STATE_PRIMITIVE | STATE_SAFE | STATE_MAYBE_UNIQUE | STATE_UNIQUE_PARENT
+                        STATE_PRIMITIVE
+                            | STATE_SAFE
+                            | STATE_MAYBE_UNIQUE
+                            | STATE_UNIQUE_PARENT
+                            | STATE_UNIQUE_TREE
                     ) {
                         return fail(at, E::UnescapedUnique(insn.a as u32));
                     }
-                    if s == STATE_UNIQUE_PARENT {
+                    if is_parent_or_tree(s) {
                         check_no_borrowed_local(state, insn.a as usize)?;
                     }
                 } else if s > STATE_MAYBE_UNIQUE {
@@ -1233,6 +1370,7 @@ fn step_ownership(
         O::ReturnUndefined | O::Nop | O::Jmp | O::JmpBack | O::InitialYield | O::AsyncStart => {}
         O::Gosub => set(state, insn.a, STATE_PRIMITIVE),
         O::Ret => check_safe(state, insn.a as usize)?,
+        O::ForInNext => check_safe(state, insn.b as usize)?,
 
         // ---- Generic fallback for all other opcodes ----
         _ => {
@@ -1357,6 +1495,10 @@ fn step_ownership(
                     for offset in 0..(operands + insn.c as usize) {
                         check_safe(state, insn.b as usize + offset)?;
                     }
+                    if !matches!(insn.op, O::TailCall | O::TailCallMethod) {
+                        state[insn.b as usize..].fill(STATE_CLOBBERED);
+                        maybe_unfreeze(state);
+                    }
                 }
             }
 
@@ -1461,7 +1603,7 @@ fn step_ownership(
                     set(state, insn.b, STATE_SAFE);
                 }
                 _ => {
-                    if !insn.has_target() || insn.op == O::ForInNext {
+                    if !insn.has_target() {
                         set(state, insn.a, out_state);
                     }
                 }

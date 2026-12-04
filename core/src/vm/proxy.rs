@@ -159,8 +159,10 @@ pub(crate) fn get_prototype_of(cx: &mut Cx<'_>, proxy: ObjectId) -> Result<Value
                 ..
             } => (target, handler, trap),
         };
-        let result = super::call(cx, trap, Value::object(handler), &[Value::object(target)])?;
-        if result.as_object().is_none() && !result.is_null() {
+        let handler_val = cx.heap.value_of_object(handler);
+        let target_val = cx.heap.value_of_object(target);
+        let result = super::call(cx, trap, handler_val, &[target_val])?;
+        if !result.is_any_object() && !result.is_null() {
             return Err(invariant(cx, "prototype"));
         }
         root(cx, result);
@@ -192,12 +194,9 @@ pub(crate) fn set_prototype_of(
                 ..
             } => (target, handler, trap),
         };
-        let result = super::call(
-            cx,
-            trap,
-            Value::object(handler),
-            &[Value::object(target), prototype],
-        )?;
+        let handler_val = cx.heap.value_of_object(handler);
+        let target_val = cx.heap.value_of_object(target);
+        let result = super::call(cx, trap, handler_val, &[target_val, prototype])?;
         if !ops::to_boolean(cx.heap, result) {
             return Ok(false);
         }
@@ -223,7 +222,9 @@ pub(crate) fn is_extensible(cx: &mut Cx<'_>, proxy: ObjectId) -> Result<bool, Th
                 ..
             } => (target, handler, trap),
         };
-        let result = super::call(cx, trap, Value::object(handler), &[Value::object(target)])?;
+        let handler_val = cx.heap.value_of_object(handler);
+        let target_val = cx.heap.value_of_object(target);
+        let result = super::call(cx, trap, handler_val, &[target_val])?;
         let result = ops::to_boolean(cx.heap, result);
         if result != object::is_extensible(cx, target)? {
             return Err(invariant(cx, "isExtensible"));
@@ -243,7 +244,9 @@ pub(crate) fn prevent_extensions(cx: &mut Cx<'_>, proxy: ObjectId) -> Result<boo
                 ..
             } => (target, handler, trap),
         };
-        let result = super::call(cx, trap, Value::object(handler), &[Value::object(target)])?;
+        let handler_val = cx.heap.value_of_object(handler);
+        let target_val = cx.heap.value_of_object(target);
+        let result = super::call(cx, trap, handler_val, &[target_val])?;
         let result = ops::to_boolean(cx.heap, result);
         if result && object::is_extensible(cx, target)? {
             return Err(invariant(cx, "preventExtensions"));
@@ -277,13 +280,10 @@ pub(crate) fn get_own_property(
             } => (target, handler, trap),
         };
         let name = key_argument(cx, key)?;
-        let result = super::call(
-            cx,
-            trap,
-            Value::object(handler),
-            &[Value::object(target), name],
-        )?;
-        if result.as_object().is_none() && !result.is_undefined() {
+        let handler_val = cx.heap.value_of_object(handler);
+        let target_val = cx.heap.value_of_object(target);
+        let result = super::call(cx, trap, handler_val, &[target_val, name])?;
+        if !result.is_any_object() && !result.is_undefined() {
             return Err(invariant(cx, "getOwnPropertyDescriptor"));
         }
         root(cx, result);
@@ -373,12 +373,9 @@ pub(crate) fn define_own_property(
         let name = key_argument(cx, key)?;
         let object = object::from_property_descriptor(cx, descriptor)?;
         root(cx, object);
-        let result = super::call(
-            cx,
-            trap,
-            Value::object(handler),
-            &[Value::object(target), name, object],
-        )?;
+        let handler_val = cx.heap.value_of_object(handler);
+        let target_val = cx.heap.value_of_object(target);
+        let result = super::call(cx, trap, handler_val, &[target_val, name, object])?;
         if !ops::to_boolean(cx.heap, result) {
             cx.heap.vm.proxy_refused = true;
             return Ok(false);
@@ -426,12 +423,9 @@ pub(crate) fn has(cx: &mut Cx<'_>, proxy: ObjectId, key: PropertyKey) -> Result<
             } => (target, handler, trap),
         };
         let name = key_argument(cx, key)?;
-        let result = super::call(
-            cx,
-            trap,
-            Value::object(handler),
-            &[Value::object(target), name],
-        )?;
+        let handler_val = cx.heap.value_of_object(handler);
+        let target_val = cx.heap.value_of_object(target);
+        let result = super::call(cx, trap, handler_val, &[target_val, name])?;
         let result = ops::to_boolean(cx.heap, result);
         // 10.5.7 step 9.
         if !result
@@ -462,12 +456,9 @@ pub(crate) fn get(
             } => (target, handler, trap),
         };
         let name = key_argument(cx, key)?;
-        let result = super::call(
-            cx,
-            trap,
-            Value::object(handler),
-            &[Value::object(target), name, receiver],
-        )?;
+        let handler_val = cx.heap.value_of_object(handler);
+        let target_val = cx.heap.value_of_object(target);
+        let result = super::call(cx, trap, handler_val, &[target_val, name, receiver])?;
         root(cx, result);
         if let Some(current) = object::get_own_property(cx, target, key)?
             && current.configurable == Some(false)
@@ -509,12 +500,9 @@ pub(crate) fn set(
             } => (target, handler, trap),
         };
         let name = key_argument(cx, key)?;
-        let result = super::call(
-            cx,
-            trap,
-            Value::object(handler),
-            &[Value::object(target), name, value, receiver],
-        )?;
+        let handler_val = cx.heap.value_of_object(handler);
+        let target_val = cx.heap.value_of_object(target);
+        let result = super::call(cx, trap, handler_val, &[target_val, name, value, receiver])?;
         if !ops::to_boolean(cx.heap, result) {
             cx.heap.vm.proxy_refused = true;
             return Ok(false);
@@ -549,12 +537,9 @@ pub(crate) fn delete(cx: &mut Cx<'_>, proxy: ObjectId, key: PropertyKey) -> Resu
             } => (target, handler, trap),
         };
         let name = key_argument(cx, key)?;
-        let result = super::call(
-            cx,
-            trap,
-            Value::object(handler),
-            &[Value::object(target), name],
-        )?;
+        let handler_val = cx.heap.value_of_object(handler);
+        let target_val = cx.heap.value_of_object(target);
+        let result = super::call(cx, trap, handler_val, &[target_val, name])?;
         if !ops::to_boolean(cx.heap, result) {
             return Ok(false);
         }
@@ -582,10 +567,12 @@ pub(crate) fn own_keys(cx: &mut Cx<'_>, proxy: ObjectId) -> Result<Vec<PropertyK
                 ..
             } => (target, handler, trap),
         };
-        let result = super::call(cx, trap, Value::object(handler), &[Value::object(target)])?;
+        let handler_val = cx.heap.value_of_object(handler);
+        let target_val = cx.heap.value_of_object(target);
+        let result = super::call(cx, trap, handler_val, &[target_val])?;
         root(cx, result);
         // 10.5.11: CreateListFromArrayLike(result, property-key).
-        let Some(array) = result.as_object() else {
+        let Some(array) = object::as_object_or_inflate(cx, result)? else {
             return Err(error::type_error(
                 cx,
                 "proxy: ownKeys must return an object",
@@ -701,11 +688,13 @@ pub(crate) fn call(
         };
         let array = object::array_from_list(cx, args)?;
         root(cx, Value::object(array));
+        let handler_val = cx.heap.value_of_object(handler);
+        let target_val = cx.heap.value_of_object(target);
         super::call(
             cx,
             trap,
-            Value::object(handler),
-            &[Value::object(target), this, Value::object(array)],
+            handler_val,
+            &[target_val, this, Value::object(array)],
         )
     })
 }
@@ -747,13 +736,15 @@ pub(crate) fn construct(
         };
         let array = object::array_from_list(cx, args)?;
         root(cx, Value::object(array));
+        let handler_val = cx.heap.value_of_object(handler);
+        let target_val = cx.heap.value_of_object(target);
         let result = super::call(
             cx,
             trap,
-            Value::object(handler),
-            &[Value::object(target), Value::object(array), new_target],
+            handler_val,
+            &[target_val, Value::object(array), new_target],
         )?;
-        if result.as_object().is_none() {
+        if !result.is_any_object() {
             return Err(error::type_error(cx, "not an object"));
         }
         Ok(result)

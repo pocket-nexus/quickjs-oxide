@@ -122,7 +122,7 @@ fn prepare_frame(
         && end + SPAN <= vm.registers.len()
         && !(unit.has(flags::ARGUMENTS) && argc > parameters)
     {
-        let receiver = if unit.has(flags::STRICT) || this.as_object().is_some() {
+        let receiver = if unit.has(flags::STRICT) || this.is_any_object() {
             this
         } else if this.is_undefined() || this.is_null() {
             Value::object(cx.realm.global())
@@ -227,7 +227,7 @@ fn initialize_window(
     if !unit.has(flags::STRICT) {
         if this.is_undefined() || this.is_null() {
             registers[base] = Value::object(cx.realm.global());
-        } else if this.as_object().is_none() {
+        } else if !this.is_any_object() {
             box_receiver(cx, base, root_end, function)?;
         }
     }
@@ -382,7 +382,11 @@ fn rare_op(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: Insn) -> Resul
             let value = reg(cx, insn.b);
             let id = object.as_object().expect("a literal object");
             if cx.heap.is_unique_value(value) {
-                cx.heap.objects.mark_unique_parent(id.0);
+                if crate::heap::arena::is_unique_rc(cx.heap.objects.rc(id.0)) {
+                    cx.heap.objects.mark_unique_parent(id.0);
+                } else {
+                    cx.heap.saturate_value_rc(value);
+                }
             }
             let slot = u32::from(insn.c);
             if cx.heap.shape(cx.heap.shape_of(id)).width > slot {
@@ -491,9 +495,7 @@ fn rare_op(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: Insn) -> Resul
                 Some(result) => (result.map_err(|error| error::heap_error(cx, error))?, true),
                 None => {
                     let operands = cx.heap.vm.registers[operands].to_vec();
-                    let value = ops::concat_n(cx, &operands)?;
-                    let fresh = !operands.contains(&value);
-                    (value, fresh)
+                    ops::concat_n(cx, &operands)?
                 }
             };
             if insn.c != 0
@@ -519,7 +521,8 @@ fn rare_op(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: Insn) -> Resul
         | Opcode::GetPackedSlot
         | Opcode::SetPackedSlot
         | Opcode::TakeUniqueSlot
-        | Opcode::GuardPackedStruct => {
+        | Opcode::GuardPackedStruct
+        | Opcode::IsUniqueFieldSpread => {
             return super::packed_op::packed_op(cx, frame, unit, insn);
         }
         _ => unreachable!("{} is not a rare form", insn.op.name()),
@@ -3162,7 +3165,8 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     | Opcode::GetPackedSlot
                     | Opcode::SetPackedSlot
                     | Opcode::TakeUniqueSlot
-                    | Opcode::GuardPackedStruct => {
+                    | Opcode::GuardPackedStruct
+                    | Opcode::IsUniqueFieldSpread => {
                         let frame = current_frame!();
                         rare_op(cx, &frame, unit, *insn)
                     }
@@ -3456,9 +3460,6 @@ fn unwind_catchable(cx: &mut Cx<'_>, thrown: Value, mut at: usize) -> Result<Res
                 }
             }
         }
-        if done.flags & frame_flags::PERCEUS_BORROW != 0 {
-            clear_perceus_borrow_slots(cx, &done);
-        }
         if done.flags & frame_flags::CONSTRUCT != 0 && cx.heap.objects.has_unique() {
             let slot = done.base as usize;
             if slot < cx.heap.vm.registers.len() {
@@ -3468,6 +3469,11 @@ fn unwind_catchable(cx: &mut Cx<'_>, thrown: Value, mut at: usize) -> Result<Res
                     cx.heap.drop_perceus_value(this);
                 }
             }
+        }
+        if (done.flags & (frame_flags::PERCEUS_CALL | frame_flags::PERCEUS_BORROW) != 0)
+            || cx.heap.has_unique()
+        {
+            clear_popped_frame_window(cx, &done);
         }
         if done.flags & frame_flags::ENTRY != 0 {
             return Err(Throw(thrown));
@@ -3496,9 +3502,6 @@ fn unwind_uncatchable(cx: &mut Cx<'_>, thrown: Value) -> Throw {
                 }
             }
         }
-        if done.flags & frame_flags::PERCEUS_BORROW != 0 {
-            clear_perceus_borrow_slots(cx, &done);
-        }
         if done.flags & frame_flags::CONSTRUCT != 0 && cx.heap.objects.has_unique() {
             let slot = done.base as usize;
             if slot < cx.heap.vm.registers.len() {
@@ -3508,6 +3511,11 @@ fn unwind_uncatchable(cx: &mut Cx<'_>, thrown: Value) -> Throw {
                     cx.heap.drop_perceus_value(this);
                 }
             }
+        }
+        if (done.flags & (frame_flags::PERCEUS_CALL | frame_flags::PERCEUS_BORROW) != 0)
+            || cx.heap.has_unique()
+        {
+            clear_popped_frame_window(cx, &done);
         }
         if done.flags & frame_flags::ENTRY != 0 {
             break;
@@ -3690,6 +3698,12 @@ fn reuse_object_literal(
             return Err(e);
         }
     };
+    if keep_unique {
+        cx.heap.objects.set_unique_rc(object.0);
+        if has_unique_child {
+            cx.heap.objects.mark_unique_parent(object.0);
+        }
+    }
     let entry = cx.heap.ics.entry(site);
     if insn.c != FIELD_NO_SITE
         && entry.is_filled()
@@ -3732,30 +3746,20 @@ fn reuse_object_literal(
         cx.heap.ics.count_miss(site, filled);
     }
     cx.heap.roots().truncate(mark);
-
-    if keep_unique {
-        cx.heap.objects.set_unique_rc(object.0);
-        if has_unique_child {
-            cx.heap.objects.mark_unique_parent(object.0);
-        }
-    }
     Ok(Value::object(object))
 }
 
-/// Clears read-only borrowed parameter registers of a returning/unwinding
-/// `PERCEUS_BORROW` frame without dropping them (the caller still owns them).
+/// Clears the popped callee's overlapping register window so no `rc == 1`
+/// return value aliases, borrowed parameters, or dead unique temporaries can
+/// remain visible in the caller's register window.
 #[inline(never)]
-fn clear_perceus_borrow_slots(cx: &mut Cx<'_>, done: &Frame) {
-    let borrow_args = cx.unit(done.unit).borrow_args;
-    let base = done.base as usize;
+fn clear_popped_frame_window(cx: &mut Cx<'_>, done: &Frame) {
+    let start = done.base as usize;
+    let count = cx.unit(done.unit).register_count as usize;
     let reg_len = cx.heap.vm.registers.len();
-    for k in 0..8usize {
-        if (borrow_args & (1 << k)) != 0 {
-            let slot = base + 1 + k;
-            if slot < reg_len {
-                cx.heap.vm.registers[slot] = Value::UNDEFINED;
-            }
-        }
+    let end = start.saturating_add(count).min(reg_len);
+    if start < end {
+        cx.heap.vm.registers[start..end].fill(Value::UNDEFINED);
     }
 }
 
@@ -3785,6 +3789,11 @@ fn is_pure_object_data_shape(heap: &Heap, obj_proto: ObjectId, shape_id: ShapeId
 /// Whether `value` is eligible for zero-allocation in-place spread delta reuse
 /// (`Opcode::IsUniqueSpread`): `rc == 1`, ordinary, extensible, no dense
 /// elements, and a pure-data `%Object.prototype%` transition shape.
+#[inline(never)]
+pub(super) fn is_unique_spread_value(cx: &Cx<'_>, value: Value) -> bool {
+    is_unique_spread(cx, value)
+}
+
 #[inline(never)]
 fn is_unique_spread(cx: &Cx<'_>, value: Value) -> bool {
     if let Some(sid) = value.as_struct() {
@@ -3984,6 +3993,12 @@ fn reuse_spread_literal(
             .map_err(|error| error::heap_error(cx, error))?;
         cx.heap.roots().push(Value::object(object));
         super::object::copy_data_properties(cx, object, candidate, &[])?;
+        if keep_unique {
+            cx.heap.objects.set_unique_rc(object.0);
+            if has_unique_child {
+                cx.heap.objects.mark_unique_parent(object.0);
+            }
+        }
         for (i, &val) in vals[..count].iter().enumerate() {
             let key_val = cx
                 .heap
@@ -3996,12 +4011,6 @@ fn reuse_spread_literal(
     cx.heap.roots().truncate(mark);
     let object = result?;
     cx.heap.drop_perceus_value(candidate);
-    if keep_unique {
-        cx.heap.objects.set_unique_rc(object.0);
-        if has_unique_child {
-            cx.heap.objects.mark_unique_parent(object.0);
-        }
-    }
     Ok(Value::object(object))
 }
 
@@ -4111,8 +4120,8 @@ impl Test {
                     || nullish(y)
                     || x.as_bool().is_some()
                     || y.as_bool().is_some()
-                    || x.as_object().is_some()
-                    || y.as_object().is_some() =>
+                    || x.is_any_object()
+                    || y.is_any_object() =>
             {
                 Some(false)
             }
@@ -4389,12 +4398,9 @@ fn finish_popped_return(cx: &mut Cx<'_>, mut done: Frame, mut value: Value) -> R
                 }
             }
         }
-        if done.flags & frame_flags::PERCEUS_BORROW != 0 {
-            clear_perceus_borrow_slots(cx, &done);
-        }
         if done.flags & frame_flags::CONSTRUCT != 0 {
             learn_receiver_size(cx, &done);
-            if value.as_object().is_none() {
+            if !value.is_any_object() {
                 value = cx.heap.vm.registers[done.base as usize];
             } else if cx.heap.objects.has_unique() {
                 let this = cx.heap.vm.registers[done.base as usize];
@@ -4402,6 +4408,11 @@ fn finish_popped_return(cx: &mut Cx<'_>, mut done: Frame, mut value: Value) -> R
                     cx.heap.drop_perceus_value(this);
                 }
             }
+        }
+        if (done.flags & (frame_flags::PERCEUS_CALL | frame_flags::PERCEUS_BORROW) != 0)
+            || cx.heap.has_unique()
+        {
+            clear_popped_frame_window(cx, &done);
         }
         if done.flags & frame_flags::ENTRY != 0 {
             cx.heap.vm.frame_base = cx.heap.vm.frames.last().map_or(0, |f| f.base);

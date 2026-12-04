@@ -214,15 +214,22 @@ pub(super) struct PerceusPlan {
     pub(super) sroa_put_pcs: FxHashSet<usize>,
     /// `Instruction::GetLocal` PC (immediately followed by `GetField`) -> scalar register.
     pub(super) sroa_field_reads: FxHashMap<usize, u8>,
-    /// Total extra scalar registers reserved for SROA above `temp_base + max_depth + MAX_REUSE_FIELDS`.
+    /// Total extra scalar registers reserved for SROA (placed below `Lowerer::temp_base`
+    /// at `layout.temp_base .. + sroa_reg_count` so call windows never clobber them).
     pub(super) sroa_reg_count: u32,
+    /// Total callee-saved parking registers reserved for `ReuseObjectLit` /
+    /// `ReuseSpreadLit` (placed below `Lowerer::temp_base` at
+    /// `layout.temp_base + sroa_reg_count .. + reuse_park_reg_count`).
+    pub(super) reuse_park_reg_count: u32,
     /// Map from `Instruction::Object` stack PC to its `PackedLitPlan` (`NewPackedStruct`).
     pub(super) packed_literals: FxHashMap<usize, PackedLitPlan>,
     /// Lookup from non-final `DefineField` PC of a `PackedLitPlan` to `(object_pc, field_index)`.
     pub(super) packed_prefix_fields: FxHashMap<usize, (usize, usize)>,
     /// Lookup from final `DefineField` PC of a `PackedLitPlan` to `object_pc`.
     pub(super) packed_final_fields: FxHashMap<usize, usize>,
-    /// Total extra parking registers needed above `temp_base + max_depth + 8 + sroa_reg_count`.
+    /// Total callee-saved parking registers reserved for `NewPackedStruct`
+    /// (placed below `Lowerer::temp_base` at
+    /// `layout.temp_base + sroa_reg_count + reuse_park_reg_count .. + packed_park_reg_count`).
     pub(super) packed_park_reg_count: u32,
     /// Map from `ReuseLitPlan` `object_pc` to `(schema_idx, tree_mode)` for `ReusePackedStruct`.
     pub(super) reuse_packed_schemas: FxHashMap<usize, (u16, bool)>,
@@ -1459,7 +1466,9 @@ pub(super) fn plan_function(
     // ---- 1d. Unescaped local plain-literal SROA (0B heap allocation) ----
     let mut sroa_claimed_locals: FxHashSet<u16> = FxHashSet::default();
     if !is_script_or_module && no_spilled_temps && metadata.eval_kind == EvalKind::None {
-        let sroa_base = temp_base + analysis.max_depth;
+        // Place SROA registers strictly below `Lowerer::temp_base` so no
+        // overlapping call window (`>= Lowerer::temp_base`) can clobber them.
+        let sroa_base = temp_base;
         let mut next_sroa_reg = sroa_base;
         let mut used_sroa_pcs: FxHashSet<usize> = FxHashSet::default();
         for (obj_pc, insn) in code.iter().enumerate() {
@@ -1500,7 +1509,11 @@ pub(super) fn plan_function(
             {
                 continue;
             }
-            if next_sroa_reg + fields.len() as u32 + MAX_REUSE_FIELDS as u32
+            if next_sroa_reg
+                + fields.len() as u32
+                + analysis.max_depth
+                + (MAX_REUSE_FIELDS as u32 * 2)
+                + 2
                 >= oxide_core::bytecode::WINDOW
             {
                 break;
@@ -1780,6 +1793,24 @@ pub(super) fn plan_function(
         }
     }
 
+    // Compute callee-saved parking register budget for `reuse_literals` / `reuse_spreads`
+    // (placed below `Lowerer::temp_base` so calls inside override expressions cannot clobber them).
+    let mut reuse_park = 0u32;
+    for rp in plan.reuse_literals.values() {
+        if rp.keys.len() > 2 {
+            reuse_park = reuse_park.max(rp.keys.len() as u32);
+        }
+    }
+    for sp in plan.reuse_spreads.values() {
+        if let Some(ref nest) = sp.nested {
+            let needed = (sp.keys.len() + nest.inner_keys.len().max(1) + 1) as u32;
+            reuse_park = reuse_park.max(needed);
+        } else if sp.keys.len() > 1 {
+            reuse_park = reuse_park.max(sp.keys.len() as u32);
+        }
+    }
+    plan.reuse_park_reg_count = reuse_park;
+
     // ---- 3. TypeScript Schema-Aware PackedStruct, Zero-IC Slot Access & Tree Perceus ----
     if !ts_schemas.is_empty() {
         plan_ts_packed_and_slots(
@@ -1789,6 +1820,7 @@ pub(super) fn plan_function(
             captured_locals,
             window_locals,
             temp_base,
+            no_spilled_temps,
             coalesced_slot_of,
             &local_writes,
             &param_schemas,
@@ -2952,6 +2984,7 @@ fn plan_ts_packed_and_slots(
     captured_locals: &[bool],
     window_locals: u32,
     temp_base: u32,
+    no_spilled_temps: bool,
     coalesced_slot_of: &[u16],
     local_writes: &[u32],
     param_schemas: &[Option<u16>; 8],
@@ -2969,131 +3002,133 @@ fn plan_ts_packed_and_slots(
     let in_spread = |pc: usize| spread_ranges.iter().any(|r| r.contains(&pc));
 
     // ---- A. Match plain `1..=16`-field literals -> `NewPackedStruct` ----
-    let packed_park_base =
-        temp_base + analysis.max_depth + MAX_REUSE_FIELDS as u32 + plan.sroa_reg_count;
+    let packed_park_base = temp_base + plan.sroa_reg_count + plan.reuse_park_reg_count;
     // Active enclosing packed literals: `(last_define_pc, park_end, schema_idx, tracked_mode)`.
     let mut active_packed: Vec<(usize, u32, u16, u8)> = Vec::new();
     let mut max_park_used = 0u32;
 
-    for (obj_pc, insn) in code.iter().enumerate() {
-        while let Some(&(last_pc, _, _, _)) = active_packed.last() {
-            if last_pc < obj_pc {
-                active_packed.pop();
-            } else {
-                break;
+    if no_spilled_temps {
+        for (obj_pc, insn) in code.iter().enumerate() {
+            while let Some(&(last_pc, _, _, _)) = active_packed.last() {
+                if last_pc < obj_pc {
+                    active_packed.pop();
+                } else {
+                    break;
+                }
             }
-        }
-        if !matches!(insn, Instruction::Object)
-            || analysis.depth[obj_pc].is_none()
-            || plan.sroa_object_pcs.contains(&obj_pc)
-            || plan.reuse_literals.contains_key(&obj_pc)
-            || plan.reuse_spreads.contains_key(&obj_pc)
-            || in_spread(obj_pc)
-        {
-            continue;
-        }
-        let Some(fields) = scan_plain_literal_fields(function, analysis, obj_pc) else {
-            continue;
-        };
-        let count = fields.len();
-        if count == 0 || count > 16 {
-            continue;
-        }
-        let last_define_pc = fields[count - 1].0;
-        let next_pc = last_define_pc + 1;
+            if !matches!(insn, Instruction::Object)
+                || analysis.depth[obj_pc].is_none()
+                || plan.sroa_object_pcs.contains(&obj_pc)
+                || plan.reuse_literals.contains_key(&obj_pc)
+                || plan.reuse_spreads.contains_key(&obj_pc)
+                || in_spread(obj_pc)
+            {
+                continue;
+            }
+            let Some(fields) = scan_plain_literal_fields(function, analysis, obj_pc) else {
+                continue;
+            };
+            let count = fields.len();
+            if count == 0 || count > 16 {
+                continue;
+            }
+            let last_define_pc = fields[count - 1].0;
+            let next_pc = last_define_pc + 1;
 
-        let mut preferred_schema = None;
-        let mut target_local: Option<u16> = None;
-        let mut parent_is_tree_packed = false;
-        if fusible(next_pc) {
-            match code[next_pc] {
-                Instruction::InitializeLocal(l)
-                | Instruction::PutLocal(l)
-                | Instruction::PutLocalCheck(l) => {
-                    target_local = Some(l);
-                    preferred_schema = local_schemas.get(usize::from(l)).copied().flatten();
-                }
-                Instruction::SetLocal(l) | Instruction::SetLocalCheck(l)
-                    if fusible(next_pc + 1) && matches!(code[next_pc + 1], Instruction::Drop) =>
-                {
-                    target_local = Some(l);
-                    preferred_schema = local_schemas.get(usize::from(l)).copied().flatten();
-                }
-                Instruction::Return => {
-                    preferred_schema = metadata.ts_return_hint.as_struct();
-                }
-                Instruction::DefineField(parent_key) => {
-                    if let Some(&(_, _, parent_sid, parent_mode)) = active_packed.last() {
-                        if let Some((_, TsFieldType::Nested(child_sid))) =
-                            schema_field_slot(ts_schemas, parent_sid, function, parent_key)
-                        {
-                            preferred_schema = Some(child_sid);
-                        }
-                        if parent_mode == 2 {
-                            parent_is_tree_packed = true;
+            let mut preferred_schema = None;
+            let mut target_local: Option<u16> = None;
+            let mut parent_is_tree_packed = false;
+            if fusible(next_pc) {
+                match code[next_pc] {
+                    Instruction::InitializeLocal(l)
+                    | Instruction::PutLocal(l)
+                    | Instruction::PutLocalCheck(l) => {
+                        target_local = Some(l);
+                        preferred_schema = local_schemas.get(usize::from(l)).copied().flatten();
+                    }
+                    Instruction::SetLocal(l) | Instruction::SetLocalCheck(l)
+                        if fusible(next_pc + 1)
+                            && matches!(code[next_pc + 1], Instruction::Drop) =>
+                    {
+                        target_local = Some(l);
+                        preferred_schema = local_schemas.get(usize::from(l)).copied().flatten();
+                    }
+                    Instruction::Return => {
+                        preferred_schema = metadata.ts_return_hint.as_struct();
+                    }
+                    Instruction::DefineField(parent_key) => {
+                        if let Some(&(_, _, parent_sid, parent_mode)) = active_packed.last() {
+                            if let Some((_, TsFieldType::Nested(child_sid))) =
+                                schema_field_slot(ts_schemas, parent_sid, function, parent_key)
+                            {
+                                preferred_schema = Some(child_sid);
+                            }
+                            if parent_mode == 2 {
+                                parent_is_tree_packed = true;
+                            }
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
 
-        let keys: Vec<u32> = fields.iter().map(|&(_, k)| k).collect();
-        let Some(schema_idx) = match_ts_schema(function, &keys, preferred_schema) else {
-            continue;
-        };
+            let keys: Vec<u32> = fields.iter().map(|&(_, k)| k).collect();
+            let Some(schema_idx) = match_ts_schema(function, &keys, preferred_schema) else {
+                continue;
+            };
 
-        let park_offset = active_packed.last().map_or(0, |&(_, end, _, _)| end);
-        let park_end = park_offset + count as u32;
-        if packed_park_base + park_end >= oxide_core::bytecode::WINDOW {
-            continue;
-        }
+            let park_offset = active_packed.last().map_or(0, |&(_, end, _, _)| end);
+            let park_end = park_offset + count as u32;
+            if packed_park_base + park_end + analysis.max_depth >= oxide_core::bytecode::WINDOW {
+                continue;
+            }
 
-        let tracked_mode = if plan.tracked_object_pcs.contains(&obj_pc) {
-            let is_tree_state_init = state_init_obj_local
-                .get(&obj_pc)
-                .is_some_and(|l| tree_locals.contains(l));
-            let has_owned_child = fields
-                .iter()
-                .any(|&(f_pc, _)| plan.owned_child_init_pcs.contains(&f_pc));
-            if is_tree_state_init || has_owned_child {
-                2u8
-            } else {
+            let tracked_mode = if plan.tracked_object_pcs.contains(&obj_pc) {
+                let is_tree_state_init = state_init_obj_local
+                    .get(&obj_pc)
+                    .is_some_and(|l| tree_locals.contains(l));
+                let has_owned_child = fields
+                    .iter()
+                    .any(|&(f_pc, _)| plan.owned_child_init_pcs.contains(&f_pc));
+                if is_tree_state_init || has_owned_child {
+                    2u8
+                } else {
+                    1u8
+                }
+            } else if parent_is_tree_packed {
                 1u8
+            } else {
+                0u8
+            };
+
+            let field_pcs: Vec<usize> = fields.iter().map(|&(f_pc, _)| f_pc).collect();
+            let last_idx = field_pcs.len() - 1;
+            for (i, &f_pc) in field_pcs[..last_idx].iter().enumerate() {
+                plan.packed_prefix_fields.insert(f_pc, (obj_pc, i));
             }
-        } else if parent_is_tree_packed {
-            1u8
-        } else {
-            0u8
-        };
+            plan.packed_final_fields.insert(field_pcs[last_idx], obj_pc);
+            plan.packed_literals.insert(
+                obj_pc,
+                PackedLitPlan {
+                    schema_idx,
+                    field_pcs,
+                    tracked_mode,
+                    park_offset,
+                },
+            );
+            max_park_used = max_park_used.max(park_end);
+            active_packed.push((last_define_pc, park_end, schema_idx, tracked_mode));
 
-        let field_pcs: Vec<usize> = fields.iter().map(|&(f_pc, _)| f_pc).collect();
-        let last_idx = field_pcs.len() - 1;
-        for (i, &f_pc) in field_pcs[..last_idx].iter().enumerate() {
-            plan.packed_prefix_fields.insert(f_pc, (obj_pc, i));
-        }
-        plan.packed_final_fields.insert(field_pcs[last_idx], obj_pc);
-        plan.packed_literals.insert(
-            obj_pc,
-            PackedLitPlan {
-                schema_idx,
-                field_pcs,
-                tracked_mode,
-                park_offset,
-            },
-        );
-        max_park_used = max_park_used.max(park_end);
-        active_packed.push((last_define_pc, park_end, schema_idx, tracked_mode));
-
-        if let Some(l) = target_local
-            && local_writes.get(usize::from(l)).copied() == Some(1)
-            && local_schemas
-                .get(usize::from(l))
-                .copied()
-                .flatten()
-                .is_none()
-        {
-            local_schemas[usize::from(l)] = Some(schema_idx);
+            if let Some(l) = target_local
+                && local_writes.get(usize::from(l)).copied() == Some(1)
+                && local_schemas
+                    .get(usize::from(l))
+                    .copied()
+                    .flatten()
+                    .is_none()
+            {
+                local_schemas[usize::from(l)] = Some(schema_idx);
+            }
         }
     }
     plan.packed_park_reg_count = max_park_used;

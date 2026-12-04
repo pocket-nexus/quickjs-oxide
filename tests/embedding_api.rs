@@ -2854,4 +2854,411 @@ mod typescript_direct {
             );
         }
     }
+
+    fn eval_printed(filename: &str, source: &str, perceus: bool) -> Result<String, String> {
+        let runtime = Runtime::new();
+        let context = runtime.context();
+        let options = EvalOptions::new(filename).with_perceus(perceus);
+        match context.eval_with_options(source, &options) {
+            Ok(value) => {
+                runtime
+                    .run_jobs()
+                    .map_err(|e| format!("jobs error: {e:?}"))?;
+                runtime
+                    .print_value(&value)
+                    .map_err(|e| format!("print error: {e:?}"))
+            }
+            Err(RuntimeError::Exception(exc)) => {
+                let msg = runtime
+                    .print_value(&exc)
+                    .unwrap_or_else(|_| format!("{exc:?}"));
+                Err(format!("Exception({msg})"))
+            }
+            Err(other) => Err(format!("RuntimeError({other:?})")),
+        }
+    }
+
+    fn assert_perceus_on_off_equal(filename: &str, source: &str) -> String {
+        let on = eval_printed(filename, source, true);
+        let off = eval_printed(filename, source, false);
+        assert_eq!(
+            on, off,
+            "Perceus ON vs OFF semantic drift in {filename}:\n  ON:  {on:?}\n  OFF: {off:?}"
+        );
+        on.expect("expected normal completion")
+    }
+
+    #[test]
+    fn perceus_concat_n_single_operand_and_sroa_across_calls() {
+        // 1. Regression for pure-JS `ConcatN (c=1)` UAF: a 1-part template literal
+        //    on an existing string returns the original string without fresh allocation.
+        let concat_src = r#"
+            function makeKey(prefix, n) {
+                let out = "";
+                const shared = prefix + "_" + n;
+                for (let i = 0; i < 64; i++) {
+                    const tmp = `${shared}`;
+                    out = tmp;
+                }
+                return shared + ":" + out;
+            }
+            const kept = [];
+            for (let i = 0; i < 32; i++) {
+                kept.push(makeKey("hello_world", i));
+            }
+            kept[0] + "|" + kept[31]
+        "#;
+        let out = assert_perceus_on_off_equal("concat_n_uaf.js", concat_src);
+        assert_eq!(
+            out,
+            "\"hello_world_0:hello_world_0|hello_world_31:hello_world_31\""
+        );
+
+        // 2. Regression for SROA / parking registers placed inside overlapping call windows:
+        //    live SROA'd fields must survive arbitrary nested calls with many arguments.
+        let sroa_call_src = r#"
+            function leaf(a, b, c, d, e, f) {
+                return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6;
+            }
+            function mid(x, y) {
+                const t = { p: x + 1, q: y + 2 };
+                const r = leaf(t.p, t.q, x, y, x - y, x + y);
+                return r + t.p * 10 + t.q * 100;
+            }
+            function driver(n) {
+                let sum = 0;
+                for (let i = 0; i < n; i++) {
+                    const d = { x: i + 1, y: i + 2, z: i + 3 };
+                    const m = mid(d.x, d.y);
+                    sum += d.x + d.y + d.z + m;
+                }
+                return sum;
+            }
+            driver(50)
+        "#;
+        assert_perceus_on_off_equal("sroa_calls.js", sroa_call_src);
+    }
+
+    #[test]
+    fn packed_struct_polymorphic_get_slot_and_weakref() {
+        // Regression for polymorphic `GetPackedSlot (is_prim=1)` reading an `Any` field
+        // holding a unique `PackedStruct`, plus native-call `cx.heap.has_unique()` saturation
+        // (WeakRef / WeakMap).
+        let src = r#"
+            interface NumBox { a: number; }
+            interface AnyBox { a: any; }
+            interface Inner { v: number; }
+
+            function readA(o: NumBox): any {
+                return o.a;
+            }
+
+            function run(): string {
+                const numBox: NumBox = { a: 42 };
+                const inner: Inner = { v: 99 };
+                const anyBox: AnyBox = { a: inner };
+                // Polymorphic call passes `AnyBox` to a function lowered with `GetPackedSlot (is_prim=1)`.
+                const leaked = readA(anyBox as any);
+                const wr = new WeakRef(leaked);
+                const wm = new WeakMap();
+                wm.set(leaked, "tag");
+                const extra: NumBox = { a: 1 };
+                // Force allocations & let `anyBox` die while `leaked` is still held via WeakRef/WeakMap.
+                let acc = readA(numBox) + readA(extra);
+                for (let i = 0; i < 64; i++) {
+                    const tmp: Inner = { v: i };
+                    acc += tmp.v;
+                }
+                return [leaked.v, wr.deref()?.v, wm.get(leaked), acc].join(",");
+            }
+            run()
+        "#;
+        let out = assert_perceus_on_off_equal("poly_get_slot.ts", src);
+        assert_eq!(out, "\"99,99,tag,2059\"");
+    }
+
+    #[test]
+    fn tree_perceus_nested_spread_eval_order_and_shared_child() {
+        // Regression for Tree-Perceus nested spread evaluation order and shared-child snapshot:
+        // 1) Shared `s.user` with unique `s` must NOT mutate the shared child.
+        // 2) Override expressions must observe `s.user` BEFORE any destructive detachment,
+        //    and side effects / getters / exceptions must execute in strict ECMA-262 order.
+        let src = r#"
+            interface User { score: number; name: string; }
+            interface State { tick: number; user: User; }
+
+            const log: string[] = [];
+
+            function bump(s: State, delta: number): State {
+                return {
+                    ...s,
+                    tick: (log.push("tick:" + s.user.score), s.tick + 1),
+                    user: {
+                        ...s.user,
+                        score: (log.push("score:" + s.user.score), s.user.score + delta),
+                    },
+                };
+            }
+
+            function run(): string {
+                // Case A: unique parent + shared child
+                const sharedUser: User = { score: 10, name: "alice" };
+                const s1: State = { tick: 1, user: sharedUser };
+                const r1 = bump(s1, 5);
+
+                // Case B: shared parent
+                const s2: State = { tick: 2, user: { score: 20, name: "bob" } };
+                const snap2 = s2;
+                const r2 = bump(s2, 7);
+
+                // Case C: getter on `user` property (non-packed exotic/accessor)
+                let getterCount = 0;
+                const s3: any = {
+                    tick: 3,
+                    get user() {
+                        getterCount++;
+                        log.push("get-user:" + getterCount);
+                        return { score: 30 + getterCount, name: "carol" };
+                    },
+                };
+                const r3 = bump(s3, 1);
+
+                // Case D: unique tree hot loop
+                let cur: State = { tick: 0, user: { score: 0, name: "loop" } };
+                for (let i = 0; i < 100; i++) {
+                    cur = bump(cur, 1);
+                }
+
+                return JSON.stringify({
+                    sharedScore: sharedUser.score,
+                    r1: [r1.tick, r1.user.score, r1.user.name],
+                    snap2: [snap2.tick, snap2.user.score],
+                    r2: [r2.tick, r2.user.score],
+                    r3: [r3.tick, r3.user.score, getterCount],
+                    cur: [cur.tick, cur.user.score],
+                    logHead: log.slice(0, 12),
+                });
+            }
+            run()
+        "#;
+        assert_perceus_on_off_equal("nested_spread_order.ts", src);
+    }
+
+    #[test]
+    fn packed_struct_dual_object_semantics_on_vs_off() {
+        // Exhaustive check of JS semantic boundaries where `PackedStruct` must behave
+        // identically to an ordinary `Object` (zero identity split, zero skipped hooks).
+        let src = r#"
+            interface Point { x: number; y: number; }
+            interface Thenable { then: any; val: number; }
+            interface IterRes { value: number; done: boolean; }
+            interface MyIter { next: any; i: number; }
+            interface Desc { value: number; writable: boolean; enumerable: boolean; configurable: boolean; }
+            interface Pair { 0: string; 1: number; length: number; }
+            interface ErrOpts { cause: string; }
+            interface Handler { get: any; getPrototypeOf: any; }
+
+            function mkPoint(x: number, y: number): Point {
+                return { x, y };
+            }
+
+            // 1. Sloppy `this` identity
+            function sloppyThis() { return this; }
+            const p1 = mkPoint(3, 4);
+            const sloppyEq = sloppyThis.call(p1) === p1;
+
+            // 2. Prototype setter `this` identity
+            let setterThis: any = null;
+            Object.defineProperty(Object.prototype, "__packed_test_setter", {
+                set(v: any) { setterThis = this; },
+                configurable: true,
+            });
+            const p2 = mkPoint(5, 6);
+            (p2 as any).__packed_test_setter = 123;
+            const setterEq = setterThis === p2;
+            delete (Object.prototype as any).__packed_test_setter;
+
+            // 3. Reflect.get / Reflect.set / Reflect.setPrototypeOf
+            const p3 = mkPoint(7, 8);
+            const rGet = Reflect.get(p3, "x");
+            Reflect.set(p3, "x", 70);
+            const rSet = p3.x;
+            const childObj = {};
+            const rProtoOk = Reflect.setPrototypeOf(childObj, p3);
+            const rProtoEq = Object.getPrototypeOf(childObj) === p3;
+
+            // 4. Proxy with PackedStruct target & handler (including getPrototypeOf trap)
+            const pTarget = mkPoint(10, 20);
+            const pProto = mkPoint(99, 100);
+            let handlerThisEq = false;
+            let trapTargetEq = false;
+            const handler: Handler = {
+                get(target: any, prop: any, recv: any) {
+                    handlerThisEq = this === handler;
+                    trapTargetEq = target === pTarget;
+                    return Reflect.get(target, prop, target);
+                },
+                getPrototypeOf(target: any) {
+                    return pProto;
+                },
+            };
+            const prox = new Proxy(pTarget, handler);
+            const proxX = prox.x;
+            const proxProtoEq = Object.getPrototypeOf(prox) === pProto;
+            const forInKeys: string[] = [];
+            for (const k in prox) forInKeys.push(k);
+
+            // 5. Constructors (base & derived) returning PackedStruct
+            const pCtor = mkPoint(1, 2);
+            function BaseCtor() { return pCtor; }
+            const baseEq = new (BaseCtor as any)() === pCtor;
+            class BaseClass {}
+            class DerivedClass extends BaseClass {
+                constructor() {
+                    super();
+                    return pCtor as any;
+                }
+            }
+            const derivedEq = new DerivedClass() === pCtor;
+
+            // 6. Object.defineProperty descriptor as PackedStruct
+            const desc: Desc = { value: 321, writable: true, enumerable: true, configurable: true };
+            const defObj: any = {};
+            Object.defineProperty(defObj, "k", desc);
+
+            // 7. ToPrimitive (`this` identity + returning PackedStruct throws TypeError)
+            const pPrim: any = mkPoint(11, 22);
+            let primThisEq = false;
+            pPrim.valueOf = function() { primThisEq = this === pPrim; return 77; };
+            const primVal = +pPrim;
+            const pBadPrim: any = mkPoint(1, 1);
+            pBadPrim.valueOf = () => mkPoint(2, 2);
+            pBadPrim.toString = () => mkPoint(3, 3);
+            let badPrimThrew = false;
+            try { +pBadPrim; } catch (e) { badPrimThrew = e instanceof TypeError; }
+
+            // 8. Error cause options, Object.fromEntries, new Map
+            const errOpts: ErrOpts = { cause: "boom" };
+            const errCause = (new Error("fail", errOpts) as any).cause;
+            const pair1: Pair = { 0: "k1", 1: 42, length: 2 };
+            const fromEnt = Object.fromEntries([pair1 as any]).k1;
+            const mapVal = new Map([pair1 as any]).get("k1");
+
+            // 9. Iterator returning PackedStruct IteratorResult & PackedStruct iterable
+            function mkIter(): MyIter {
+                return {
+                    i: 0,
+                    next(): IterRes {
+                        const idx = this.i++;
+                        return { value: idx * 10, done: idx >= 3 };
+                    },
+                };
+            }
+            const iterable = { [Symbol.iterator]() { return mkIter(); } };
+            const spreadIter = [...iterable];
+
+            function* genWrap() { return yield* iterable; }
+            const genVals = [...genWrap()];
+            const helperVals = Iterator.from(mkIter()).map((v: number) => v + 1).toArray();
+
+            // 10. Async/await thenable PackedStruct & Promise.prototype.finally
+            let asyncRes = "pending";
+            let finallyCalled = false;
+            const thenable: Thenable = {
+                val: 555,
+                then(resolve: any) {
+                    resolve(this === thenable ? this.val : -1);
+                },
+            };
+            Promise.prototype.finally.call(thenable, () => { finallyCalled = true; });
+            (async () => {
+                const v = await thenable;
+                const p4 = mkPoint(8, 9);
+                const awaitedPlain = await p4;
+                asyncRes = v + ":" + (awaitedPlain === p4) + ":" + finallyCalled;
+            })();
+
+            globalThis.__result = () => JSON.stringify({
+                sloppyEq,
+                setterEq,
+                rGet,
+                rSet,
+                rProtoOk,
+                rProtoEq,
+                handlerThisEq,
+                trapTargetEq,
+                proxX,
+                proxProtoEq,
+                forInKeys,
+                baseEq,
+                derivedEq,
+                defK: defObj.k,
+                primThisEq,
+                primVal,
+                badPrimThrew,
+                errCause,
+                fromEnt,
+                mapVal,
+                spreadIter,
+                genVals,
+                helperVals,
+                asyncRes,
+            });
+            "scheduled"
+        "#;
+
+        // Run with jobs drained so asyncRes is resolved, then read `__result()`.
+        let run_full = |perceus: bool| -> String {
+            let runtime = Runtime::new();
+            let context = runtime.context();
+            let opts = EvalOptions::new("dual_obj.ts").with_perceus(perceus);
+            context.eval_with_options(src, &opts).unwrap();
+            runtime.run_jobs().unwrap();
+            let val = context.eval("__result()").unwrap();
+            super::text(&val)
+        };
+
+        let on = run_full(true);
+        let off = run_full(false);
+        assert_eq!(on, off, "ON vs OFF drift:\n  ON:  {on}\n  OFF: {off}");
+        assert!(on.contains("\"sloppyEq\":true"), "{on}");
+        assert!(on.contains("\"setterEq\":true"), "{on}");
+        assert!(on.contains("\"rProtoEq\":true"), "{on}");
+        assert!(on.contains("\"handlerThisEq\":true"), "{on}");
+        assert!(on.contains("\"trapTargetEq\":true"), "{on}");
+        assert!(on.contains("\"proxProtoEq\":true"), "{on}");
+        assert!(on.contains("\"baseEq\":true"), "{on}");
+        assert!(on.contains("\"derivedEq\":true"), "{on}");
+        assert!(on.contains("\"defK\":321"), "{on}");
+        assert!(on.contains("\"primThisEq\":true"), "{on}");
+        assert!(on.contains("\"badPrimThrew\":true"), "{on}");
+        assert!(on.contains("\"errCause\":\"boom\""), "{on}");
+        assert!(on.contains("\"fromEnt\":42"), "{on}");
+        assert!(on.contains("\"mapVal\":42"), "{on}");
+        assert!(on.contains("\"spreadIter\":[0,10,20]"), "{on}");
+        assert!(on.contains("\"genVals\":[0,10,20]"), "{on}");
+        assert!(on.contains("\"helperVals\":[1,11,21]"), "{on}");
+        assert!(on.contains("\"asyncRes\":\"555:true:true\""), "{on}");
+    }
+
+    #[test]
+    fn perceus_corpus_differential_on_vs_off() {
+        // Run the entire Perceus corpus script with Perceus ON vs OFF and verify
+        // byte-for-byte identical output.
+        let corpus = include_str!("../core/tests/corpus/perceus.js");
+        let run_capture = |perceus: bool| -> String {
+            let runtime = Runtime::new();
+            let context = runtime.context();
+            let wrapped = format!(
+                "const __out = []; function print(...a) {{ __out.push(a.join(' ')); }}\n{corpus}\n__out.join('\\n')"
+            );
+            let opts = EvalOptions::new("perceus_corpus.js").with_perceus(perceus);
+            let val = context.eval_with_options(&wrapped, &opts).unwrap();
+            runtime.print_value(&val).unwrap()
+        };
+        let on = run_capture(true);
+        let off = run_capture(false);
+        assert_eq!(on, off, "Perceus corpus ON vs OFF mismatch");
+        assert!(on.len() > 20, "expected non-empty corpus output");
+    }
 }

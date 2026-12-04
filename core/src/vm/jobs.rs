@@ -186,13 +186,13 @@ pub(crate) fn resolve_promise(
         reject_promise(cx, promise, error.0);
         return Ok(());
     }
-    let Some(object) = resolution.as_object() else {
+    if !resolution.is_any_object() {
         fulfill_promise(cx, promise, resolution);
         return Ok(());
-    };
+    }
     let mark = cx.heap.roots().mark();
     root(cx, resolution);
-    let then = object::get_property(cx, object, Names::key(cx.realm.names.then));
+    let then = super::property::get(cx, resolution, Names::key(cx.realm.names.then));
     let result = match then {
         Err(Throw(thrown)) if error::catchable(cx) => {
             reject_promise(cx, promise, thrown);
@@ -347,7 +347,7 @@ pub(crate) fn new_capability(cx: &mut Cx<'_>, constructor: Value) -> Result<[Val
     }
     if !object::is_constructor(cx, constructor) {
         // QuickJS's callers require an object first.
-        if constructor.as_object().is_none() {
+        if !constructor.is_any_object() {
             return Err(error::type_error(cx, "not an object"));
         }
         return Err(error::not_a_constructor(cx, constructor));

@@ -1318,7 +1318,7 @@ impl Heap {
                     if header.kind == super::object::ObjectKind::Array && !self.holey.is_empty() {
                         self.holey.remove(&idx);
                     }
-                    self.objects.free(idx);
+                    self.objects.free_perceus(idx);
                     if super::arena::has_unique_children_rc(current)
                         && self.has_unique()
                         && (slots.len > 0 || elements.len > 0)
@@ -1349,7 +1349,7 @@ impl Heap {
                 if !self.ropes.is_empty() {
                     self.ropes.remove(&idx);
                 }
-                let record = self.strings.free(idx);
+                let record = self.strings.free_perceus(idx);
                 let rb = record.flattened_rope_bytes();
                 if rb != 0 {
                     self.rope_bytes.set(self.rope_bytes.get() - rb);
@@ -1419,7 +1419,7 @@ impl Heap {
                         {
                             self.holey.remove(&idx);
                         }
-                        self.objects.free(idx);
+                        self.objects.free_perceus(idx);
                         if super::arena::has_unique_children_rc(current) && self.has_unique() {
                             if s.len > 0 {
                                 for &v in self.values.slice(s) {

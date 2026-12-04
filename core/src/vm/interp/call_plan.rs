@@ -24,7 +24,7 @@ pub(super) fn value(
     {
         return Value::EMPTY;
     }
-    let this = if unit.has(flags::STRICT) || this.as_object().is_some() {
+    let this = if unit.has(flags::STRICT) || this.is_any_object() {
         this
     } else if this.is_undefined() || this.is_null() {
         Value::object(cx.realm.global())

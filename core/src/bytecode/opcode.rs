@@ -566,6 +566,10 @@ opcodes! {
     /// Sets `a` to `true` when `b` is a clean `PackedStruct` of `unit.packed_schemas[imm]`,
     /// else `false` (paired with `JFalse` just like `IsUniqueSpread`).
     GuardPackedStruct: ABInt,
+    /// Sets `a` to `true` when both `b` and its own plain-data field `imm`
+    /// (hint slot `c`) pass `is_unique_spread` without calling getters or
+    /// mutating `b` (guards nested Tree-Perceus spread fast path).
+    IsUniqueFieldSpread: ABKey,
     /// Tree-Perceus linear child projection: reads field `imm` (hint slot `c`)
     /// from unique parent `b` into `a`; when `b` is unique (`rc == 1/0x81`),
     /// clears `b`'s slot to `undefined` preserving `rc(child) == 1` with 0 RC ops.

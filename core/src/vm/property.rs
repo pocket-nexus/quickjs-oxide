@@ -809,7 +809,8 @@ pub(crate) fn set_on(
         }
         if property.has(PropertyFlags::ACCESSOR) {
             let setter = heap.get_slot(object, slot + 1);
-            return call_setter(cx, setter, Value::object(object), value, strict);
+            let receiver = cx.heap.value_of_object(object);
+            return call_setter(cx, setter, receiver, value, strict);
         }
         if property.has(PropertyFlags::WRITABLE) {
             heap.set_slot(object, slot, value);
@@ -841,7 +842,8 @@ pub(crate) fn set_on(
             _ => match heap.lookup_own(prototype, key) {
                 Some((slot, property)) if property.has(PropertyFlags::ACCESSOR) => {
                     let setter = heap.get_slot(prototype, slot + 1);
-                    return call_setter(cx, setter, Value::object(object), value, strict);
+                    let receiver = cx.heap.value_of_object(object);
+                    return call_setter(cx, setter, receiver, value, strict);
                 }
                 found => found.map(|(_, property)| property),
             },
@@ -913,13 +915,13 @@ fn generic_set(
     // reads it after a trap or setter ran.
     let mark = cx.heap.roots().mark();
     super::object::root_keys(cx, &[key]);
-    let result =
-        super::object::set(cx, object, key, value, Value::object(object)).and_then(|done| {
-            if !done && strict {
-                return Err(set_failed(cx, object, key));
-            }
-            Ok(())
-        });
+    let receiver = cx.heap.value_of_object(object);
+    let result = super::object::set(cx, object, key, value, receiver).and_then(|done| {
+        if !done && strict {
+            return Err(set_failed(cx, object, key));
+        }
+        Ok(())
+    });
     cx.heap.roots().truncate(mark);
     result
 }
@@ -1577,7 +1579,7 @@ fn for_in_next_level(
         let mut current = object;
         loop {
             let prototype = super::object::get_prototype_of(cx, current)?;
-            let Some(prototype) = prototype.as_object() else {
+            let Some(prototype) = super::object::as_object_or_inflate(cx, prototype)? else {
                 return Ok(false);
             };
             let mark = cx.heap.roots().mark();
@@ -1639,7 +1641,7 @@ fn for_in_next_level(
             .set_raw_slot(iterator, 3, Value::int32(FOR_IN_CHAIN));
     }
     let prototype = super::object::get_prototype_of(cx, object)?;
-    let Some(prototype) = prototype.as_object() else {
+    let Some(prototype) = super::object::as_object_or_inflate(cx, prototype)? else {
         return Ok(false);
     };
     cx.heap.set_raw_slot(iterator, 0, Value::object(prototype));

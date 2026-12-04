@@ -904,7 +904,7 @@ pub(crate) fn set(
     if own.writable == Some(false) {
         return Ok(false);
     }
-    let Some(receiver) = receiver.as_object() else {
+    let Some(receiver) = as_object_or_inflate(cx, receiver)? else {
         return Ok(false);
     };
     let mark = cx.heap.roots().mark();
@@ -1598,7 +1598,7 @@ pub(crate) fn prototype_from_constructor(
 ) -> Result<ObjectId, Throw> {
     if let Some(constructor) = new_target.as_object() {
         let prototype = get_property(cx, constructor, Names::key(cx.realm.names.prototype))?;
-        if let Some(prototype) = prototype.as_object() {
+        if let Some(prototype) = as_object_or_inflate(cx, prototype)? {
             return Ok(prototype);
         }
         function_realm(cx, constructor)?;
@@ -1639,11 +1639,11 @@ pub(crate) fn ordinary_has_instance(
         let target = cx.heap.internal_slot(constructor, 0);
         return ops::instance_of(cx, value, target);
     }
-    let Some(mut object) = value.as_object() else {
+    let Some(mut object) = as_object_or_inflate(cx, value)? else {
         return Ok(false);
     };
     let prototype = get_property(cx, constructor, Names::key(cx.realm.names.prototype))?;
-    let Some(prototype) = prototype.as_object() else {
+    let Some(prototype) = as_object_or_inflate(cx, prototype)? else {
         return Err(error::type_error(
             cx,
             "operand 'prototype' property is not an object",
@@ -1651,7 +1651,7 @@ pub(crate) fn ordinary_has_instance(
     };
     loop {
         let next = get_prototype_of(cx, object)?;
-        match next.as_object() {
+        match as_object_or_inflate(cx, next)? {
             None => return Ok(false),
             Some(next) if next == prototype => return Ok(true),
             Some(next) => object = next,
@@ -1661,7 +1661,7 @@ pub(crate) fn ordinary_has_instance(
 
 /// `CreateListFromArrayLike`: the values, rooted on the root stack.
 pub(crate) fn list_from_array_like(cx: &mut Cx<'_>, value: Value) -> Result<Vec<Value>, Throw> {
-    let Some(object) = value.as_object() else {
+    let Some(object) = as_object_or_inflate(cx, value)? else {
         return Err(error::type_error(cx, "not a object"));
     };
     let length = length_of_array_like(cx, object)?;
@@ -1719,7 +1719,7 @@ pub(crate) fn array_create(cx: &mut Cx<'_>, length: u64) -> Result<ObjectId, Thr
 
 /// `ToPropertyDescriptor`. The descriptor's values are rooted.
 pub(crate) fn to_property_descriptor(cx: &mut Cx<'_>, value: Value) -> Result<Descriptor, Throw> {
-    let Some(object) = value.as_object() else {
+    let Some(object) = as_object_or_inflate(cx, value)? else {
         return Err(error::type_error(cx, "not an object"));
     };
     let names = cx.realm.names;

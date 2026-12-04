@@ -302,7 +302,8 @@ fn lookup_accessor_half(cx: &mut Cx<'_>, site: CallSite, setter: bool) -> Result
             }
             return Ok(Value::UNDEFINED);
         }
-        match internal::get_prototype_of(cx, object)?.as_object() {
+        let proto = internal::get_prototype_of(cx, object)?;
+        match internal::as_object_or_inflate(cx, proto)? {
             Some(next) => object = next,
             None => return Ok(Value::UNDEFINED),
         }
@@ -602,12 +603,12 @@ pub(super) fn from_entries(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Thr
         let mark = cx.heap.roots().mark();
         root(cx, entry);
         let result = (|| {
-            let Some(entry) = entry.as_object() else {
+            if !entry.is_any_object() {
                 return Err(error::type_error(cx, "not an object"));
-            };
-            let key = internal::get_property(cx, entry, PropertyKey::index(0).unwrap())?;
+            }
+            let key = crate::vm::property::get(cx, entry, PropertyKey::index(0).unwrap())?;
             root(cx, key);
-            let value = internal::get_property(cx, entry, PropertyKey::index(1).unwrap())?;
+            let value = crate::vm::property::get(cx, entry, PropertyKey::index(1).unwrap())?;
             root(cx, value);
             let key = ops::to_property_key(cx, key)?;
             root(cx, key.to_value());

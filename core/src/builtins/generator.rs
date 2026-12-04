@@ -341,16 +341,16 @@ fn continuation(
     iterator: Value,
     close_on_rejection: bool,
 ) -> Result<Value, Throw> {
-    let Some(result_object) = result.as_object() else {
+    if !result.is_any_object() {
         let error = error::type_error(cx, "iterator must return an object");
         return reject_with(cx, capability, error);
-    };
+    }
     root(cx, result);
     let names = cx.realm.names;
     let outcome = (|| {
-        let done = crate::vm::object::get_property(cx, result_object, Names::key(names.done))?;
+        let done = crate::vm::property::get(cx, result, Names::key(names.done))?;
         let done = crate::vm::ops::to_boolean(cx.heap, done);
-        let value = crate::vm::object::get_property(cx, result_object, Names::key(names.value))?;
+        let value = crate::vm::property::get(cx, result, Names::key(names.value))?;
         Ok((done, value))
     })();
     let (done, value) = match outcome {

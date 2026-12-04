@@ -53,6 +53,11 @@ pub(super) fn packed_op(
             cx.heap.vm.registers[base + insn.a as usize] = Value::bool(ok);
             Ok(())
         }
+        Opcode::IsUniqueFieldSpread => {
+            let ok = is_unique_field_spread(cx, base, insn);
+            cx.heap.vm.registers[base + insn.a as usize] = Value::bool(ok);
+            Ok(())
+        }
         _ => unreachable!("{} is not a packed_op", insn.op.name()),
     }
 }
@@ -307,6 +312,12 @@ fn alloc_ordinary_fallback(
         }
     };
     cx.heap.roots().push(Value::object(obj));
+    if tracked {
+        cx.heap.objects.set_unique_rc(obj.index());
+        if has_unique_child {
+            cx.heap.objects.mark_unique_parent(obj.index());
+        }
+    }
     for (&key, &val) in keys.iter().zip(vals.iter()) {
         if let Err(e) = cx
             .heap
@@ -323,12 +334,6 @@ fn alloc_ordinary_fallback(
         }
     }
     cx.heap.roots().truncate(mark);
-    if tracked {
-        cx.heap.objects.set_unique_rc(obj.index());
-        if has_unique_child {
-            cx.heap.objects.mark_unique_parent(obj.index());
-        }
-    }
     Ok(Value::object(obj))
 }
 
@@ -347,7 +352,13 @@ fn get_packed_slot(cx: &mut Cx<'_>, base: usize, insn: Insn) -> Result<Value, Th
             && slot < slab.field_count()
             && matches!(key.kind(), KeyKind::String(atom) if slab.key(slot) == atom)
         {
-            return Ok(slab.get_field(sid.slot(), slot));
+            let val = slab.get_field(sid.slot(), slot);
+            if (insn.c & 0x80) != 0
+                && slab.field_type(slot) == crate::heap::packed::PackedFieldType::Any
+            {
+                cx.heap.saturate_value_rc(val);
+            }
+            return Ok(val);
         }
     }
     let val = property::get(cx, obj, key)?;
@@ -355,6 +366,45 @@ fn get_packed_slot(cx: &mut Cx<'_>, base: usize, insn: Insn) -> Result<Value, Th
         cx.heap.saturate_value_rc(val);
     }
     Ok(val)
+}
+
+/// Checks `IsUniqueFieldSpread a, b, c, key`: returns `true` only when `b`
+/// passes `is_unique_spread` AND its own plain-data field `key` (hint slot `c`)
+/// also passes `is_unique_spread`, without calling getters or mutating `b`.
+fn is_unique_field_spread(cx: &Cx<'_>, base: usize, insn: Insn) -> bool {
+    let parent = cx.heap.vm.registers[base + insn.b as usize];
+    if !super::interp::is_unique_spread_value(cx, parent) {
+        return false;
+    }
+    let key = insn.key();
+    let child = if let Some(sid) = parent.as_struct() {
+        let slab = cx.heap.packed.slab(sid.schema());
+        let slot_idx = if (insn.c as usize) < slab.field_count()
+            && matches!(key.kind(), KeyKind::String(atom) if slab.key(insn.c as usize) == atom)
+        {
+            Some(insn.c as usize)
+        } else if let KeyKind::String(atom) = key.kind() {
+            slab.lookup_key(atom)
+        } else {
+            None
+        };
+        let Some(idx) = slot_idx else {
+            return false;
+        };
+        slab.get_field(sid.slot(), idx)
+    } else if let Some(id) = parent.as_object() {
+        let header = *cx.heap.objects.get(id.index());
+        let Some((slot, flags)) = cx.heap.shape_lookup(header.shape, key) else {
+            return false;
+        };
+        if flags != PropertyFlags::DEFAULT {
+            return false;
+        }
+        cx.heap.get_slot(id, slot)
+    } else {
+        return false;
+    };
+    super::interp::is_unique_spread_value(cx, child)
 }
 
 /// `SetPackedSlot a, b, c, key`: zero-IC O(1) write on clean `PackedStruct`

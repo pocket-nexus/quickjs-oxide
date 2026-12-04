@@ -138,12 +138,22 @@ pub(crate) fn lower_script_into(
 /// function's source text moves into its unit instead of being copied.
 pub(crate) fn lower_owned_script_into(
     runtime: &mut Compiler<'_>,
+    script: UnlinkedFunction,
+) -> Result<LoweredScript, LowerError> {
+    lower_owned_script_into_with_perceus(runtime, script, true)
+}
+
+/// [`lower_owned_script_into`] with explicit Perceus/PackedStruct lowering toggle.
+pub(crate) fn lower_owned_script_into_with_perceus(
+    runtime: &mut Compiler<'_>,
     mut script: UnlinkedFunction,
+    perceus: bool,
 ) -> Result<LoweredScript, LowerError> {
     let mut sources = Vec::new();
     script.take_sources(&mut sources);
     let tree = TreeCache {
         sources: Some(sources.into_iter()),
+        disable_perceus: !perceus,
         ..TreeCache::default()
     };
     lower_script_with(runtime, &script, tree)
@@ -173,15 +183,20 @@ fn lower_script_with(
 /// Lowers a compiled module's function tree into `runtime` and describes
 /// its bindings, requests, imports and exports for the core's module
 /// records; also returns the root unit.
-pub(crate) fn lower_module_tree_into(
+pub(crate) fn lower_module_tree_into_with_perceus(
     runtime: &mut Compiler<'_>,
     module: &crate::engine::code::module::UnlinkedModule,
+    perceus: bool,
 ) -> Result<(oxide_core::vm::module::ModuleSource, CodeUnitId), LowerError> {
     use crate::engine::code::module::{
         ModuleExportTarget, ModuleImportName, ModuleLinkInitializerValue,
     };
     use oxide_core::vm::module as core;
-    let lowered = lower_script_into(runtime, module.function())?;
+    let tree = TreeCache {
+        disable_perceus: !perceus,
+        ..TreeCache::default()
+    };
+    let lowered = lower_script_with(runtime, module.function(), tree)?;
     let function = module.function();
     let text = |string: &JsString| String::from_utf16_lossy(&string_units(string));
     let name = |name: &ModuleImportName| match name {
@@ -525,6 +540,8 @@ struct TreeCache {
     /// Each function's source text moved out of an owned tree, in the order
     /// the functions lower (children first); `None` copies it from the tree.
     sources: Option<std::vec::IntoIter<Option<Box<[u8]>>>>,
+    /// When `true`, skips Perceus/SROA/PackedStruct planning and emits pure-GC bytecode.
+    disable_perceus: bool,
 }
 
 /// A [`Lowerer`]'s buffers between functions, empty.
@@ -1040,19 +1057,29 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         let origins = std::mem::take(&mut scratch.origins);
         let stack = std::mem::take(&mut scratch.stack);
         debug_assert!(fixups.is_empty() && origins.is_empty() && stack.is_empty());
-        let perceus = plan_function(
-            function,
-            &analysis,
-            &liveness,
-            &captured_locals,
-            &captured_arguments,
-            layout.window_locals,
-            layout.temp_base,
-            layout.temp_registers == u32::MAX,
-            &layout.coalesced.slot_of,
-            child_borrow_args,
-            &tree.perceus_borrow_names,
-        );
+        let perceus = if tree.disable_perceus {
+            PerceusPlan::default()
+        } else {
+            plan_function(
+                function,
+                &analysis,
+                &liveness,
+                &captured_locals,
+                &captured_arguments,
+                layout.window_locals,
+                layout.temp_base,
+                layout.temp_registers == u32::MAX,
+                &layout.coalesced.slot_of,
+                child_borrow_args,
+                &tree.perceus_borrow_names,
+            )
+        };
+        let extra_callee_saved = if layout.temp_registers == u32::MAX {
+            perceus.sroa_reg_count + perceus.reuse_park_reg_count + perceus.packed_park_reg_count
+        } else {
+            0
+        };
+        let temp_base = layout.temp_base + extra_callee_saved;
         Ok(Lowerer {
             runtime,
             tree,
@@ -1061,7 +1088,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             is_script,
             builder: CodeBuilder::with_capacity(function.code().len()),
             stack,
-            temp_base: layout.temp_base,
+            temp_base,
             layout,
             captured_arguments,
             captured_locals,
@@ -1094,6 +1121,18 @@ impl<'a, 'c> Lowerer<'a, 'c> {
     }
 
     // ---- registers ----
+
+    /// Base register of callee-saved `ReuseObjectLit` / `ReuseSpreadLit` parking slots
+    /// (strictly below `self.temp_base` so calls never clobber them).
+    fn reuse_park_base(&self) -> u32 {
+        self.layout.temp_base + self.perceus.sroa_reg_count
+    }
+
+    /// Base register of callee-saved `NewPackedStruct` parking slots
+    /// (strictly below `self.temp_base` so calls never clobber them).
+    fn packed_park_base(&self) -> u32 {
+        self.layout.temp_base + self.perceus.sroa_reg_count + self.perceus.reuse_park_reg_count
+    }
 
     /// The temporary of `depth`: a register, or past the window's
     /// temporaries a slot of the spill scope, named as a spilled local is.
@@ -2267,8 +2306,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                     let pl = &self.perceus.packed_literals[&obj_pc];
                     let tracked_mode = pl.tracked_mode;
                     let park_offset = pl.park_offset;
-                    let packed_park_base =
-                        self.temp_base + self.analysis.max_depth + 8 + self.perceus.sroa_reg_count;
+                    let packed_park_base = self.packed_park_base();
                     let dst_temp = packed_park_base + park_offset + field_idx as u32;
                     let (val_depth, entry) = self.pop()?;
                     if entry == Entry::Canon {
@@ -2294,8 +2332,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 if let Some(&obj_pc) = self.perceus.packed_final_fields.get(&pc) {
                     let pl = self.perceus.packed_literals[&obj_pc].clone();
                     let count = pl.field_pcs.len();
-                    let packed_park_base =
-                        self.temp_base + self.analysis.max_depth + 8 + self.perceus.sroa_reg_count;
+                    let packed_park_base = self.packed_park_base();
                     let last_dst = packed_park_base + pl.park_offset + (count as u32 - 1);
                     let (val_depth, entry) = self.pop()?;
                     if entry == Entry::Canon {
@@ -2319,13 +2356,6 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                     let out_temp = self.temp(base);
                     let out_reg = Self::r8(out_temp)?;
                     let vals_base_reg = Self::r8(packed_park_base + pl.park_offset)?;
-                    self.max_scratch = self.max_scratch.max(
-                        self.analysis.max_depth
-                            + 8
-                            + self.perceus.sroa_reg_count
-                            + pl.park_offset
-                            + count as u32,
-                    );
                     let at = self.emit(|b| {
                         b.raw(oxide_core::Insn::new(
                             Opcode::NewPackedStruct,
@@ -2349,10 +2379,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                     let dst_temp = if count == 2 {
                         self.temp(base)
                     } else {
-                        self.temp_base
-                            + self.analysis.max_depth
-                            + self.perceus.sroa_reg_count
-                            + field_idx as u32
+                        self.reuse_park_base() + field_idx as u32
                     };
                     if entry == Entry::Canon {
                         let src_temp = self.temp(val_depth);
@@ -2403,8 +2430,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                         Self::r8(self.temp(base))?
                     } else {
                         let (_, entry) = self.pop()?;
-                        let park_base =
-                            self.temp_base + self.analysis.max_depth + self.perceus.sroa_reg_count;
+                        let park_base = self.reuse_park_base();
                         let last_dst = park_base + (count as u32 - 1);
                         if entry == Entry::Canon {
                             let src_temp = self.temp(val_depth);
@@ -2416,9 +2442,6 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                         } else {
                             self.load(last_dst, entry)?;
                         }
-                        self.max_scratch = self.max_scratch.max(
-                            self.analysis.max_depth + self.perceus.sroa_reg_count + count as u32,
-                        );
                         Self::r8(park_base)?
                     };
                     let cand_reg = match rp.candidate {
@@ -3609,7 +3632,20 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         };
 
         self.pc = sp.spread_pc;
-        self.emit(|b| b.ab(Opcode::IsUniqueSpread, out_reg, cand_reg));
+        if let Some(ref nest) = sp.nested {
+            let parent_key = self.name_key(nest.parent_key)?;
+            self.emit(|b| {
+                b.raw(oxide_core::Insn::new(
+                    Opcode::IsUniqueFieldSpread,
+                    out_reg,
+                    cand_reg,
+                    nest.parent_slot_hint,
+                    parent_key.raw(),
+                ))
+            });
+        } else {
+            self.emit(|b| b.ab(Opcode::IsUniqueSpread, out_reg, cand_reg));
+        }
         let slow_jmp = self.emit(|b| b.a_jump(Opcode::JFalse, out_reg, 0));
         let saved_checked = self.checked.clone();
 
@@ -3617,7 +3653,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         let count = sp.keys.len();
         let has_nested = sp.nested.is_some();
         self.stack.push(Entry::Undefined);
-        let park_base = self.temp_base + self.analysis.max_depth + self.perceus.sroa_reg_count;
+        let park_base = self.reuse_park_base();
         let inner_park = park_base + count as u32;
         let mut expr_start = sp.spread_pc + 1;
         for (i, &field_pc) in sp.field_pcs.iter().enumerate() {
@@ -3677,10 +3713,6 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         if let Some(ref nest) = sp.nested {
             let inner_count = nest.inner_keys.len();
             let child_temp = inner_park + inner_count.max(1) as u32;
-            let total_park = count + inner_count.max(1) + 1;
-            self.max_scratch = self
-                .max_scratch
-                .max(self.analysis.max_depth + self.perceus.sroa_reg_count + total_park as u32);
             let child_reg = Self::r8(child_temp)?;
             let inner_park_reg = Self::r8(inner_park)?;
             let outer_slot_reg = Self::r8(park_base + nest.override_idx as u32)?;
@@ -3726,9 +3758,6 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         let vals_base_reg = if !has_nested && count <= 1 {
             out_reg
         } else {
-            self.max_scratch = self
-                .max_scratch
-                .max(self.analysis.max_depth + self.perceus.sroa_reg_count + count as u32);
             Self::r8(park_base)?
         };
         let pool_start = self.pool.len() as u32;
@@ -4440,27 +4469,8 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         }
 
         let metadata = self.function.metadata();
-        let sroa_top = if self.perceus.sroa_reg_count > 0 {
-            self.analysis.max_depth + self.perceus.sroa_reg_count
-        } else {
-            0
-        };
-        let packed_top = if self.perceus.packed_park_reg_count > 0 {
-            self.analysis.max_depth
-                + 8
-                + self.perceus.sroa_reg_count
-                + self.perceus.packed_park_reg_count
-        } else {
-            0
-        };
         let register_count = if self.layout.temp_registers == u32::MAX {
-            self.temp_base
-                + self
-                    .analysis
-                    .max_depth
-                    .max(self.max_scratch)
-                    .max(sroa_top)
-                    .max(packed_top)
+            self.temp_base + self.analysis.max_depth.max(self.max_scratch)
         } else {
             self.temp_base + self.layout.temp_registers + SCRATCH
         };

@@ -354,6 +354,7 @@ impl View<'_> {
             options.transient,
             options.typescript
                 || crate::engine::compiler::is_typescript_filename(&options.filename),
+            options.perceus,
         )?;
         self.execute(&script)
     }
@@ -402,6 +403,7 @@ impl View<'_> {
             options.transient,
             options.typescript
                 || crate::engine::compiler::is_typescript_filename(&options.filename),
+            options.perceus,
         )
     }
 
@@ -415,6 +417,7 @@ impl View<'_> {
             filename,
             false,
             crate::engine::compiler::is_typescript_filename(filename),
+            true,
         )
     }
 
@@ -427,6 +430,7 @@ impl View<'_> {
         filename: &str,
         transient: bool,
         typescript: bool,
+        perceus: bool,
     ) -> JsResult<FunctionBytecodeRef> {
         let debug_info = self.shared.debug_info.get();
         let lowered = {
@@ -437,6 +441,7 @@ impl View<'_> {
                 filename,
                 debug_info,
                 typescript,
+                perceus,
             )
         };
         match lowered {
@@ -535,6 +540,7 @@ impl View<'_> {
             Vec::new(),
             options.typescript
                 || crate::engine::compiler::is_typescript_filename(&options.filename),
+            options.perceus,
         )
     }
 
@@ -557,6 +563,7 @@ impl View<'_> {
             filename,
             import_meta,
             crate::engine::compiler::is_typescript_filename(filename),
+            true,
         )
     }
 
@@ -566,6 +573,7 @@ impl View<'_> {
         filename: &str,
         import_meta: Vec<(String, Value)>,
         typescript: bool,
+        perceus: bool,
     ) -> JsResult<ModuleBytecodeRef> {
         self.modules_supported()?;
         let debug_info = self.shared.debug_info.get();
@@ -577,6 +585,7 @@ impl View<'_> {
                 source,
                 debug_info,
                 typescript,
+                perceus,
             )
         };
         match compiled {

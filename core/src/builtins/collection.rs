@@ -335,12 +335,12 @@ fn construct_collection(
         root(cx, item);
         let result = (|| {
             if pairs {
-                let Some(entry) = item.as_object() else {
+                if !item.is_any_object() {
                     return Err(error::type_error(cx, "not an object"));
-                };
-                let key = internal::get_property(cx, entry, PropertyKey::index(0).unwrap())?;
+                }
+                let key = crate::vm::property::get(cx, item, PropertyKey::index(0).unwrap())?;
                 root(cx, key);
-                let value = internal::get_property(cx, entry, PropertyKey::index(1).unwrap())?;
+                let value = crate::vm::property::get(cx, item, PropertyKey::index(1).unwrap())?;
                 root(cx, value);
                 if direct && tag == InternalTag::Map {
                     set_entry(cx, object, key, value)

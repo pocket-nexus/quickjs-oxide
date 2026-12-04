@@ -152,16 +152,22 @@ pub(crate) const MAX_STRING_LEN: usize = (1 << 30) - 1;
 /// A result of at least [`ROPE_MIN`] units is a rope; a shorter one is copied,
 /// which keeps short keys flat.
 pub(crate) fn concat(cx: &mut Cx<'_>, a: StringId, b: StringId) -> Result<Value, Throw> {
+    concat_checked(cx, a, b).map(|(value, _)| value)
+}
+
+/// Like [`concat`], also reporting whether the returned [`Value`] is a freshly
+/// allocated string record (as opposed to an existing operand returned as-is).
+fn concat_checked(cx: &mut Cx<'_>, a: StringId, b: StringId) -> Result<(Value, bool), Throw> {
     let (left_len, right_len) = (cx.heap.string_len(a), cx.heap.string_len(b));
     if right_len == 0 {
         let v = Value::string(a);
         cx.heap.saturate_value_rc(v);
-        return Ok(v);
+        return Ok((v, false));
     }
     if left_len == 0 {
         let v = Value::string(b);
         cx.heap.saturate_value_rc(v);
-        return Ok(v);
+        return Ok((v, false));
     }
     if left_len + right_len >= ROPE_MIN {
         if left_len + right_len > MAX_STRING_LEN {
@@ -170,7 +176,7 @@ pub(crate) fn concat(cx: &mut Cx<'_>, a: StringId, b: StringId) -> Result<Value,
         return cx
             .heap
             .alloc_rope(a, b)
-            .map(Value::string)
+            .map(|id| (Value::string(id), true))
             .map_err(|error| heap_error(cx, error));
     }
     let (left, right) = (cx.heap.string(a).repr(), cx.heap.string(b).repr());
@@ -194,13 +200,13 @@ pub(crate) fn concat(cx: &mut Cx<'_>, a: StringId, b: StringId) -> Result<Value,
         return cx
             .heap
             .alloc_string_repr(repr)
-            .map(Value::string)
+            .map(|id| (Value::string(id), true))
             .map_err(|error| heap_error(cx, error));
     }
     let mut joined = Vec::with_capacity(left.len() + right.len());
     joined.extend(left.units());
     joined.extend(right.units());
-    alloc_units(cx, &joined)
+    alloc_units(cx, &joined).map(|v| (v, true))
 }
 
 /// One operand of a [`concat_n`] join: a string, or a number's digits,
@@ -215,14 +221,19 @@ enum Piece {
 /// sum is a string every later step is a string concatenation, so the
 /// strings are joined once instead of through an intermediate per `+`.
 #[inline(never)]
-pub(crate) fn concat_n(cx: &mut Cx<'_>, operands: &[Value]) -> Result<Value, Throw> {
+pub(crate) fn concat_n(cx: &mut Cx<'_>, operands: &[Value]) -> Result<(Value, bool), Throw> {
     scoped(cx, |cx| {
         let (mut sum, mut rest) = (operands[0], &operands[1..]);
+        let mut newly_allocated = false;
         while sum.as_string().is_none() {
             let Some((&next, tail)) = rest.split_first() else {
-                return Ok(sum);
+                return Ok((sum, newly_allocated));
             };
             sum = add(cx, sum, next)?;
+            // `add` may return an existing string operand unchanged when the
+            // other side is empty, so treat `add` output conservatively unless
+            // a subsequent flat join / fresh rope allocates below.
+            newly_allocated = false;
             root(cx, sum);
             rest = tail;
         }
@@ -252,25 +263,29 @@ pub(crate) fn concat_n(cx: &mut Cx<'_>, operands: &[Value]) -> Result<Value, Thr
         }
         let first_len = cx.heap.string_len(first);
         if len < ROPE_MIN {
-            return join(cx, Some(first), &pieces);
+            return join(cx, Some(first), &pieces).map(|v| (v, true));
         }
         if len - first_len < ROPE_MIN {
             // A long sum ending in short pieces: the pieces join flat and
             // the result is one rope over the first operand.
             let tail = join(cx, None, &pieces)?;
-            return concat(cx, first, tail.as_string().unwrap());
+            return concat_checked(cx, first, tail.as_string().unwrap());
         }
         let mut sum = first;
+        let mut sum_fresh = false;
         for piece in &pieces {
             let next = match piece {
                 Piece::String(id) => *id,
                 Piece::Digits(digits) => alloc_text(cx, digits)?.as_string().unwrap(),
             };
             root(cx, Value::string(next));
-            sum = concat(cx, sum, next)?.as_string().unwrap();
+            let (combined, step_fresh) = concat_checked(cx, sum, next)?;
+            let next_id = combined.as_string().unwrap();
+            sum_fresh = step_fresh || (sum_fresh && next_id == sum);
+            sum = next_id;
             root(cx, Value::string(sum));
         }
-        Ok(Value::string(sum))
+        Ok((Value::string(sum), sum_fresh))
     })
 }
 
@@ -367,20 +382,25 @@ pub(crate) fn to_primitive(cx: &mut Cx<'_>, value: Value, hint: Hint) -> Result<
     let result = scoped(cx, |cx| {
         root(cx, value);
         root(cx, Value::object(object));
-        to_primitive_object(cx, object, hint)
+        to_primitive_object(cx, object, value, hint)
     });
     cx.heap.vm.leave_native();
     result
 }
 
-fn to_primitive_object(cx: &mut Cx<'_>, object: ObjectId, hint: Hint) -> Result<Value, Throw> {
+fn to_primitive_object(
+    cx: &mut Cx<'_>,
+    object: ObjectId,
+    receiver: Value,
+    hint: Hint,
+) -> Result<Value, Throw> {
     let names = cx.realm.names;
     // `@@toPrimitive` first (Date and Symbol prototypes have one).
     let key = crate::runtime::WellKnown::key(cx.realm.symbols.to_primitive);
     let exotic = match property::lookup(cx.heap, &names, object, key) {
         property::Lookup::Miss => Value::UNDEFINED,
         property::Lookup::Hit(property::Found::Data(value)) => value,
-        _ => property::get(cx, Value::object(object), key)?,
+        _ => property::get(cx, receiver, key)?,
     };
     if !exotic.is_undefined() && !exotic.is_null() {
         if !is_callable(cx.heap, exotic) {
@@ -391,19 +411,29 @@ fn to_primitive_object(cx: &mut Cx<'_>, object: ObjectId, hint: Hint) -> Result<
             Hint::Number => names.number,
             Hint::String => names.string,
         };
-        let result = super::call(cx, exotic, Value::object(object), &[Value::string(hint)])?;
-        if result.as_object().is_some() {
+        let result = super::call(cx, exotic, receiver, &[Value::string(hint)])?;
+        if result.is_any_object() {
             return Err(error::type_error(cx, "toPrimitive"));
         }
         return Ok(result);
     }
-    ordinary_to_primitive(cx, object, hint)
+    ordinary_to_primitive_receiver(cx, object, receiver, hint)
 }
 
 /// `OrdinaryToPrimitive(object, hint)`.
 pub(crate) fn ordinary_to_primitive(
     cx: &mut Cx<'_>,
     object: ObjectId,
+    hint: Hint,
+) -> Result<Value, Throw> {
+    let receiver = cx.heap.value_of_object(object);
+    ordinary_to_primitive_receiver(cx, object, receiver, hint)
+}
+
+fn ordinary_to_primitive_receiver(
+    cx: &mut Cx<'_>,
+    object: ObjectId,
+    receiver: Value,
     hint: Hint,
 ) -> Result<Value, Throw> {
     let names = cx.realm.names;
@@ -413,14 +443,15 @@ pub(crate) fn ordinary_to_primitive(
         [names.value_of, names.to_string]
     };
     for name in order {
-        let method = property::get_value(cx, object, Names::key(name))?;
+        let method = property::get(cx, receiver, Names::key(name))?;
         if is_callable(cx.heap, method) {
-            let result = super::call(cx, method, Value::object(object), &[])?;
-            if result.as_object().is_none() {
+            let result = super::call(cx, method, receiver, &[])?;
+            if !result.is_any_object() {
                 return Ok(result);
             }
         }
     }
+    let _ = object;
     Err(error::type_error(cx, "toPrimitive"))
 }
 

@@ -254,6 +254,7 @@ const NOT_EMITTED: &[Opcode] = &[
     Opcode::GetPackedSlot,
     Opcode::SetPackedSlot,
     Opcode::GuardPackedStruct,
+    Opcode::IsUniqueFieldSpread,
     Opcode::TakeUniqueSlot,
 ];
 

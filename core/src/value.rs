@@ -8,10 +8,10 @@
 //! | --- | --- | --- |
 //! | `0xFFF9` | Int32 | `i32` |
 //! | `0xFFFA` | Bool, Undefined, Null, Empty | bits 0–1: 0 Bool, 1 Undefined, 2 Null, 3 Empty; bit 2: the boolean |
-//! | `0xFFFB` | Object | `u32` object index |
-//! | `0xFFFC` | String | `u32` string index |
-//! | `0xFFFD` | Symbol | `u32` symbol index |
-//! | `0xFFFE` | BigInt | `u32` BigInt index |
+//! | `0xFFFB` | String | `u32` string index |
+//! | `0xFFFC` | Symbol | `u32` symbol index |
+//! | `0xFFFD` | BigInt | `u32` BigInt index |
+//! | `0xFFFE` | Object | `u32` object index |
 //! | `0xFFFF` | Struct | `u32` packed struct handle (`10-bit schema_id \| 22-bit slot`) |
 
 use core::fmt;
@@ -19,10 +19,10 @@ use core::fmt;
 const TAG_SHIFT: u32 = 48;
 const TAG_INT32: u64 = 0xFFF9;
 const TAG_SPECIAL: u64 = 0xFFFA;
-const TAG_OBJECT: u64 = 0xFFFB;
-const TAG_STRING: u64 = 0xFFFC;
-const TAG_SYMBOL: u64 = 0xFFFD;
-const TAG_BIGINT: u64 = 0xFFFE;
+const TAG_STRING: u64 = 0xFFFB;
+const TAG_SYMBOL: u64 = 0xFFFC;
+const TAG_BIGINT: u64 = 0xFFFD;
+const TAG_OBJECT: u64 = 0xFFFE;
 const TAG_STRUCT: u64 = 0xFFFF;
 
 /// Lowest boxed bit pattern; everything below it is a double.
@@ -66,10 +66,10 @@ const KIND_TABLE: [Kind; 16] = [
     Kind::Number,
     Kind::Int32,
     Kind::Bool, // replaced by the special payload index, never read
-    Kind::Object,
     Kind::String,
     Kind::Symbol,
     Kind::BigInt,
+    Kind::Object,
     Kind::Struct, // tag `0xFFFF`
     Kind::Bool,
     Kind::Undefined,
@@ -317,17 +317,18 @@ impl Value {
         (self.0 >> 22) == ((TAG_STRUCT << 26) | schema_id as u64)
     }
 
-    /// True when `self` is any JS object (`Object` or `PackedStruct`).
+    /// True when `self` is any JS object (`Object` or `PackedStruct`), in one
+    /// comparison because `TAG_OBJECT` (`0xFFFE`) and `TAG_STRUCT` (`0xFFFF`)
+    /// occupy the top two tags.
     #[inline(always)]
     pub const fn is_any_object(self) -> bool {
-        let tag = self.0 >> TAG_SHIFT;
-        tag == TAG_OBJECT || tag == TAG_STRUCT
+        (self.0 >> TAG_SHIFT) >= TAG_OBJECT
     }
 
     /// True for the kinds whose payload is a heap index.
     #[inline]
     pub const fn is_heap(self) -> bool {
-        (self.0 >> TAG_SHIFT) >= TAG_OBJECT
+        (self.0 >> TAG_SHIFT) >= TAG_STRING
     }
 }
 
