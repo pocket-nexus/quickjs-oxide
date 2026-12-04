@@ -186,11 +186,6 @@ impl ObjectHeader {
         Range::from_log(self.slots_start, self.slots_log)
     }
 
-    #[inline(always)]
-    pub fn slots_len(&self) -> u32 {
-        Range::len_from_log(self.slots_log)
-    }
-
     #[inline]
     pub fn set_slots(&mut self, range: Range) {
         self.slots_start = range.start;
