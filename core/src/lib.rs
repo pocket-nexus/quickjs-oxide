@@ -32,7 +32,7 @@ pub use heap::gc::{Handle, HeapLimits, RootMark};
 pub use heap::hash::{FxHashMap, FxHashSet, FxHasher};
 pub use heap::object::ObjectKind;
 pub use heap::packed::{PackedFieldType, PackedSchemaDesc};
-pub use heap::report::MemoryReport;
+pub use heap::report::{MemoryReport, PerceusStats};
 pub use heap::{AtomMode, BytecodeTemplate, Heap, HeapError};
 pub use runtime::{Intrinsic, Realm, Runtime, RuntimeOptions, ThrownSummary};
 pub use shape::PropertyFlags;

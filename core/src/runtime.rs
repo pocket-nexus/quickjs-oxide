@@ -1215,6 +1215,27 @@ impl Runtime {
         report
     }
 
+    /// Perceus RC and `PackedStruct` runtime counters (zeros unless compiled
+    /// with the `perceus-stats` feature).
+    pub fn perceus_stats(&self) -> crate::heap::report::PerceusStats {
+        #[cfg(feature = "perceus-stats")]
+        {
+            self.heap.perceus_stats
+        }
+        #[cfg(not(feature = "perceus-stats"))]
+        {
+            crate::heap::report::PerceusStats::default()
+        }
+    }
+
+    /// Resets the `perceus-stats` counters to zero.
+    pub fn reset_perceus_stats(&mut self) {
+        #[cfg(feature = "perceus-stats")]
+        {
+            self.heap.perceus_stats = crate::heap::report::PerceusStats::default();
+        }
+    }
+
     /// Holds `value` for the embedder until [`Runtime::release`].
     pub fn hold(&mut self, value: Value) -> Handle {
         self.native_cx().hold(value)

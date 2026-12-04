@@ -77,3 +77,133 @@ fn options_reach_the_heap_and_the_stack() {
     assert_eq!(report.threshold, (8 << 20) - report.gc.live_bytes);
     assert_eq!(RuntimeOptions::default().stack_limit, 1 << 20);
 }
+
+#[test]
+fn static_array_buffer_is_zero_copy_and_immutable() {
+    static ROM: [u8; 64 * 1024] = [0x5Au8; 64 * 1024];
+
+    let mut runtime = Runtime::new(RuntimeOptions::default()).unwrap();
+    // Warm up the lazy Buffer intrinsic group before measuring the static buffer delta.
+    let ab_proto = runtime
+        .ensure_intrinsic(oxide_core::Intrinsic::ArrayBufferPrototype)
+        .unwrap();
+    let before = runtime.memory_report().reserved_bytes();
+
+    let (buf, handle) = runtime.scope(|s| {
+        let rooted = s.new_static_array_buffer(&ROM).unwrap();
+        // Force a collection inside the RootScope to verify `Rooted<ObjectId>` keeps `buf` live.
+        s.cx().run_gc();
+        let h = s.hold(rooted.into());
+        (rooted.get(), h)
+    });
+
+    // The 64 KiB static backing slice must not be billed as heap payload bytes.
+    let after = runtime.memory_report().reserved_bytes();
+    assert!(
+        after.saturating_sub(before) < 4096,
+        "static ArrayBuffer billed {} bytes",
+        after.saturating_sub(before)
+    );
+
+    assert_eq!(runtime.array_buffer_len(buf), Some(ROM.len()));
+    assert_eq!(
+        runtime.array_buffer_bytes(buf).map(<[u8]>::len),
+        Some(ROM.len())
+    );
+    {
+        let mut cx = runtime.native_cx();
+        let mut out = [0u8; 4];
+        cx.array_buffer_read(buf, 1024, &mut out).unwrap();
+        assert_eq!(out, [0x5A; 4]);
+    }
+    assert!(
+        runtime
+            .native_cx()
+            .array_buffer_write(buf, 0, &[1, 2, 3, 4])
+            .is_err(),
+        "writing to a static ArrayBuffer must fail"
+    );
+
+    // Construct a DataView over the static buffer and inspect it via Runtime::data_view_view().
+    let global = runtime.global_object();
+    let dv_ctor = runtime.get_str(global, "DataView").unwrap();
+    let dv_val = runtime
+        .construct(
+            dv_ctor,
+            &[Value::object(buf), Value::number(16.0), Value::number(32.0)],
+            dv_ctor,
+        )
+        .unwrap();
+    let dv_obj = dv_val.as_object().unwrap();
+    let dv_handle = runtime.hold(dv_val);
+    assert_eq!(runtime.data_view_view(dv_obj), Some((buf, 16, Some(32))));
+
+    // Verify transfer() and DataView.prototype.setUint8() reject the immutable buffer.
+    let transfer_key = runtime.heap_mut().property_key("transfer").unwrap();
+    let transfer_fn = runtime
+        .get(ab_proto, transfer_key, Value::object(ab_proto))
+        .unwrap();
+    assert!(
+        runtime.call(transfer_fn, Value::object(buf), &[]).is_err(),
+        "ArrayBuffer.prototype.transfer must reject static buffers"
+    );
+
+    let dv_proto = runtime
+        .ensure_intrinsic(oxide_core::Intrinsic::DataViewPrototype)
+        .unwrap();
+    let set_u8_key = runtime.heap_mut().property_key("setUint8").unwrap();
+    let set_u8_fn = runtime
+        .get(dv_proto, set_u8_key, Value::object(dv_proto))
+        .unwrap();
+    assert!(
+        runtime
+            .call(
+                set_u8_fn,
+                Value::object(dv_obj),
+                &[Value::number(0.0), Value::number(7.0)],
+            )
+            .is_err(),
+        "DataView.prototype.setUint8 must reject static buffers"
+    );
+
+    // Verify Uint8Array views can read while element and bulk mutations reject.
+    let u8_name = runtime.heap_mut().property_key("Uint8Array").unwrap();
+    let u8_ctor = runtime.get(global, u8_name, Value::object(global)).unwrap();
+    let u8_val = runtime
+        .construct(
+            u8_ctor,
+            &[Value::object(buf), Value::number(0.0), Value::number(8.0)],
+            u8_ctor,
+        )
+        .unwrap();
+    let u8_obj = u8_val.as_object().unwrap();
+    let u8_handle = runtime.hold(u8_val);
+    let idx0 = oxide_core::PropertyKey::index(0).unwrap();
+    assert_eq!(
+        runtime.get(u8_obj, idx0, Value::object(u8_obj)).unwrap(),
+        Value::int32(0x5A)
+    );
+    assert!(
+        runtime
+            .set(u8_obj, idx0, Value::int32(1), Value::object(u8_obj))
+            .is_err(),
+        "Uint8Array element write must reject static buffers"
+    );
+    for method in ["fill", "reverse", "copyWithin"] {
+        let key = runtime.heap_mut().property_key(method).unwrap();
+        let func = runtime.get(u8_obj, key, Value::object(u8_obj)).unwrap();
+        let args: &[Value] = match method {
+            "fill" => &[Value::int32(1)],
+            "copyWithin" => &[Value::int32(0), Value::int32(1)],
+            _ => &[],
+        };
+        assert!(
+            runtime.call(func, Value::object(u8_obj), args).is_err(),
+            "Uint8Array.prototype.{method} must reject static buffers"
+        );
+    }
+
+    runtime.release(u8_handle);
+    runtime.release(dv_handle);
+    runtime.release(handle);
+}

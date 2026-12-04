@@ -229,7 +229,10 @@ pub(crate) fn set_element(
     index: f64,
     value: Value,
 ) -> Result<(), Throw> {
-    let (view, _) = view(cx.heap, object);
+    let (view, store) = view(cx.heap, object);
+    if buffer(cx.heap, store).is_immutable() {
+        return Err(super::error::type_error(cx, "ArrayBuffer is immutable"));
+    }
     let bytes = convert(cx, view.kind, value)?;
     write_converted(cx.heap, object, index, &bytes);
     Ok(())

@@ -193,6 +193,8 @@ pub struct Heap {
     pub(crate) jobs: alloc::collections::VecDeque<crate::vm::jobs::Job>,
     /// Schema-keyed compact `0xFFFF` `PackedStruct` slabs and cold inflation table.
     pub(crate) packed: alloc::boxed::Box<PackedStore>,
+    #[cfg(feature = "perceus-stats")]
+    pub(crate) perceus_stats: report::PerceusStats,
 }
 
 /// How long an atom [`Heap::intern`] returns is kept. Atoms are otherwise
@@ -260,6 +262,8 @@ impl Heap {
             arguments_shapes: [None; 2],
             jobs: alloc::collections::VecDeque::new(),
             packed: alloc::boxed::Box::new(PackedStore::default()),
+            #[cfg(feature = "perceus-stats")]
+            perceus_stats: report::PerceusStats::default(),
         };
         let cell = heap
             .cells
@@ -454,6 +458,10 @@ impl Heap {
     pub fn inflate_struct(&mut self, id: StructId) -> Result<ObjectId, HeapError> {
         if let Some(existing) = self.packed.inflated_object(id) {
             return Ok(existing);
+        }
+        #[cfg(feature = "perceus-stats")]
+        {
+            self.perceus_stats.packed_inflations += 1;
         }
         let schema = id.schema();
         let slot = id.slot();

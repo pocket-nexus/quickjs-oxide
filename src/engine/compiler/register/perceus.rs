@@ -656,34 +656,66 @@ fn scan_spread_reuse_literal(
 
 /// Scans a plain literal starting at `pc` (`Instruction::Object`), returning
 /// its `(field_define_pc, key_const)` pairs (`1..=16` distinct string keys).
+///
+/// Field initializer expressions may contain local forward control flow
+/// (`?:`, `||`, `&&`, `??`) as long as every jump stays within its field's
+/// slice `val_start..=def_pc`, no external jump enters the literal, the catch
+/// region stays unchanged, and nothing inside a field expression pops the
+/// object slot at `base`.
 fn scan_plain_literal_fields(
     function: &UnlinkedFunction,
     analysis: &Analysis,
     pc: usize,
 ) -> Option<Vec<(usize, u32)>> {
     let base = analysis.depth[pc]?;
+    let region = analysis.regions[pc];
     let code = function.code();
     let constants = function.constants();
     let mut fields = Vec::new();
+    let mut val_start = pc + 1;
+    let mut max_jump_target = 0usize;
+    let mut saw_internal_label = false;
+
     for (next, insn) in code.iter().enumerate().skip(pc + 1) {
         let depth = analysis.depth[next]?;
         if depth <= base {
+            if max_jump_target > next {
+                return None;
+            }
             break;
         }
-        if analysis.label[next] {
+        if analysis.regions[next] != region {
             return None;
         }
+        if next == val_start {
+            if depth != base + 1 || analysis.label[next] {
+                return None;
+            }
+            if !fields.is_empty() && matches!(insn, Instruction::Goto(_)) {
+                break;
+            }
+        } else if analysis.label[next] {
+            saw_internal_label = true;
+        }
+
         if depth == base + 2
+            && max_jump_target <= next
             && let Instruction::DefineField(name) = *insn
         {
             fields.push((next, name));
             if fields.len() > 16 {
                 return None;
             }
+            val_start = next + 1;
+            max_jump_target = 0;
             continue;
         }
+
         let (popped, _) = insn.stack_effect();
         if popped as u32 >= depth - base {
+            if next != val_start || max_jump_target != 0 {
+                return None;
+            }
             if matches!(
                 insn,
                 Instruction::DefineFieldComputed
@@ -697,9 +729,65 @@ fn scan_plain_literal_fields(
             }
             break;
         }
+
+        match *insn {
+            Instruction::Goto(t) | Instruction::IfTrue(t) | Instruction::IfFalse(t) => {
+                let target = t as usize;
+                if target <= next {
+                    return None;
+                }
+                max_jump_target = max_jump_target.max(target);
+            }
+            Instruction::Catch(_)
+            | Instruction::DropCatch
+            | Instruction::NipCatch
+            | Instruction::Gosub(_)
+            | Instruction::Ret
+            | Instruction::Return
+            | Instruction::ReturnDerived(_)
+            | Instruction::Throw
+            | Instruction::ThrowReadOnly(_)
+            | Instruction::ThrowRedeclaration(_)
+            | Instruction::ThrowDeleteSuper
+            | Instruction::ThrowIteratorMissingThrow
+            | Instruction::ForInStart
+            | Instruction::ForOfStart
+            | Instruction::ForAwaitOfStart
+            | Instruction::InitialYield
+            | Instruction::Yield
+            | Instruction::YieldStar
+            | Instruction::AsyncYieldStar
+            | Instruction::Await => {
+                return None;
+            }
+            _ => {}
+        }
     }
-    if fields.is_empty() {
+    if max_jump_target != 0 || fields.is_empty() {
         return None;
+    }
+    let last_define_pc = fields.last().unwrap().0;
+    if saw_internal_label {
+        let lit_range = (pc + 1)..=last_define_pc;
+        for (src_pc, insn) in code.iter().enumerate() {
+            if analysis.depth[src_pc].is_none() || (src_pc > pc && src_pc < last_define_pc) {
+                continue;
+            }
+            let ext_target = match *insn {
+                Instruction::Goto(t)
+                | Instruction::IfTrue(t)
+                | Instruction::IfFalse(t)
+                | Instruction::Catch(t)
+                | Instruction::Gosub(t) => Some(t as usize),
+                _ => None,
+            };
+            if ext_target.is_some_and(|t| lit_range.contains(&t)) {
+                return None;
+            }
+            if matches!(*insn, Instruction::Gosub(_)) && lit_range.contains(&(src_pc + 1)) {
+                return None;
+            }
+        }
     }
     let mut seen = Vec::with_capacity(fields.len());
     for &(_, name) in &fields {
@@ -1225,8 +1313,12 @@ pub(super) fn plan_function(
     let metadata = function.metadata();
     let code = function.code();
 
-    // Bail out on eval, generator/async, derived constructor, spilled-temp units, or `arguments`/`rest`.
-    if liveness.is_empty()
+    // Bail out on eval, generator/async, derived constructor, spilled-temp units,
+    // `arguments`/`rest`, or oversized functions whose exact liveness table overflowed.
+    if (liveness.is_empty()
+        && (function.ts_schemas().is_empty()
+            || metadata.local_count > 0
+            || metadata.argument_count > 0))
         || !no_spilled_temps
         || metadata.eval_kind != EvalKind::None
         || metadata.function_kind != FunctionKind::Normal
@@ -1745,9 +1837,16 @@ pub(super) fn plan_function(
             {
                 continue;
             }
-            // Never track a local that is live across any enclosing `catch` handler.
-            let any_catch_live = (0..code.len())
-                .any(|pc| analysis.depth[pc].is_some() && liveness.is_local_catch_live(pc, local));
+            // Never track a local that is live across or inside any enclosing `catch`
+            // or iterator region (`validate.rs` propagates register states along
+            // covering handler edges even when `local` is dead in the `catch` body).
+            let any_catch_live = (0..code.len()).any(|pc| {
+                analysis.depth[pc].is_some()
+                    && (liveness.is_local_catch_live(pc, local)
+                        || (analysis.regions[pc] != super::analysis::NO_REGION
+                            && (liveness.is_local_live_out(pc, local)
+                                || insn_touches_local(&code[pc], local))))
+            });
             if any_catch_live {
                 continue;
             }
@@ -2508,7 +2607,9 @@ fn try_plan_eager_drop_local(
         && borrow_calls.is_empty();
     if only_plain_objs && reads.iter().all(|r| r.chained_drop_pc.is_some()) {
         for &obj_pc in &write_obj_pcs {
-            if let Some(fields) = scan_plain_literal_fields(function, analysis, obj_pc) {
+            if analysis.regions[obj_pc] == super::analysis::NO_REGION
+                && let Some(fields) = scan_plain_literal_fields(function, analysis, obj_pc)
+            {
                 for (field_pc, _) in fields {
                     if let Some(&child_obj_pc) = producers.child_obj_for_field.get(&field_pc)
                         && !plan.tracked_object_pcs.contains(&child_obj_pc)
@@ -3090,7 +3191,9 @@ fn plan_ts_packed_and_slots(
                 let has_owned_child = fields
                     .iter()
                     .any(|&(f_pc, _)| plan.owned_child_init_pcs.contains(&f_pc));
-                if is_tree_state_init || has_owned_child {
+                if (is_tree_state_init || has_owned_child)
+                    && analysis.regions[obj_pc] == super::analysis::NO_REGION
+                {
                     2u8
                 } else {
                     1u8

@@ -6,9 +6,10 @@ use super::{
 };
 use crate::bytecode::{
     Capture, CodeUnit, CodeUnitId, DebugInfo, Format, Handler, Insn, Opcode, SourcePosition, flags,
-    validate,
+    perceus_flags, validate,
 };
 use crate::heap::atom::KEY_INDEX_LIMIT;
+use crate::heap::packed::{PackedFieldType, PackedSchemaDesc};
 use crate::vm::compile::Compiler;
 use crate::{
     BytecodeTemplate, HeapError, Intrinsic, KeyKind, ObjectId, PropertyKey, Runtime, StringId,
@@ -224,6 +225,9 @@ fn read_unit(
     let length = reader.u16()?;
     let borrow_args = reader.u8()?;
     let perceus_flags = reader.u8()?;
+    if perceus_flags & !(perceus_flags::TREE_PARAM0 | perceus_flags::TREE_BORROW) != 0 {
+        return Err(ImageError::Malformed);
+    }
     let ic_count = reader.u32()?;
     let name_atom = match reader.u32()? {
         NONE => None,
@@ -297,21 +301,27 @@ fn read_unit(
         return Err(ImageError::Malformed);
     }
     let constants = reader.list(1, |reader| read_constant(reader, strings))?;
-    let packed_schemas = reader.list(4, |reader| {
-        let pairs = reader.list(5, |reader| {
+    let packed_schemas = reader.list(6, |reader| {
+        let field_count = reader.count(5)?;
+        if field_count == 0 || field_count > 16 {
+            return Err(ImageError::Malformed);
+        }
+        let mut keys = Vec::with_capacity(field_count);
+        let mut types = Vec::with_capacity(field_count);
+        for _ in 0..field_count {
             let key = wire_atom(text_ref(reader.u32()?, strings)?);
             let field_type = match reader.u8()? {
-                0 => crate::PackedFieldType::Number,
-                1 => crate::PackedFieldType::Bool,
-                2 => crate::PackedFieldType::Any,
+                0 => PackedFieldType::Number,
+                1 => PackedFieldType::Bool,
+                2 => PackedFieldType::Any,
                 _ => return Err(ImageError::Malformed),
             };
-            Ok((key, field_type))
-        })?;
-        let (keys, types): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
-        Ok(crate::PackedSchemaDesc {
-            keys: keys.into(),
-            types: types.into(),
+            keys.push(key);
+            types.push(field_type);
+        }
+        Ok(PackedSchemaDesc {
+            keys: keys.into_boxed_slice(),
+            types: types.into_boxed_slice(),
         })
     })?;
     let unit = CodeUnit {
@@ -342,7 +352,7 @@ fn read_unit(
         source,
         direct_eval_sites: direct_eval_sites.into(),
         atoms: Box::new([]),
-        packed_schemas: packed_schemas.into(),
+        packed_schemas: packed_schemas.into_boxed_slice(),
     };
     Ok(ImageUnit {
         code: unit,

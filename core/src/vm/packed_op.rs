@@ -16,8 +16,8 @@ use crate::shape::PropertyFlags;
 use crate::value::Value;
 use crate::vm::frame_flags;
 
-/// Executes `NewPackedStruct`, `ReusePackedStruct`, `GetPackedSlot`,
-/// `SetPackedSlot`, and `TakeUniqueSlot`.
+/// Executes all `PackedStruct` (`0xFFFF`) and Tree-Perceus opcodes out of line
+/// from `run_at`.
 #[inline(never)]
 pub(super) fn packed_op(
     cx: &mut Cx<'_>,
@@ -38,11 +38,22 @@ pub(super) fn packed_op(
             Ok(())
         }
         Opcode::GetPackedSlot => {
-            let val = get_packed_slot(cx, base, insn)?;
+            let obj = cx.heap.vm.registers[base + insn.b as usize];
+            let val = match cx.heap.packed.fast_get_slot(obj, insn.c, insn.key()) {
+                Some(val) => val,
+                None => get_packed_slot_slow(cx, obj, insn)?,
+            };
             cx.heap.vm.registers[base + insn.a as usize] = val;
             Ok(())
         }
-        Opcode::SetPackedSlot => set_packed_slot(cx, unit, base, insn),
+        Opcode::SetPackedSlot => {
+            let obj = cx.heap.vm.registers[base + insn.a as usize];
+            let val = cx.heap.vm.registers[base + insn.b as usize];
+            if cx.heap.packed.fast_set_slot(obj, val, insn.c, insn.key()) {
+                return Ok(());
+            }
+            set_packed_slot_slow(cx, unit, obj, val, insn)
+        }
         Opcode::TakeUniqueSlot => {
             let val = take_unique_slot(cx, base, insn)?;
             cx.heap.vm.registers[base + insn.a as usize] = val;
@@ -82,10 +93,49 @@ fn guard_packed_struct(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: In
     sid.schema() == expected && cx.heap.packed.slab(expected).is_clean()
 }
 
+#[inline(never)]
+fn finish_packed_alloc(
+    cx: &mut Cx<'_>,
+    schema_opt: Option<u16>,
+    proto: crate::value::ObjectId,
+    keys: &[crate::value::StringId],
+    vals: &[Value],
+    tracked: bool,
+    has_unique_child: bool,
+) -> Result<Value, Throw> {
+    if let Some(schema_id) = schema_opt {
+        let initial_rc = if !tracked {
+            RC_SATURATED
+        } else if has_unique_child {
+            RC_UNIQUE_PARENT
+        } else {
+            RC_UNIQUE_LEAF
+        };
+        if let Some(sid) = cx
+            .heap
+            .alloc_packed_struct(schema_id, initial_rc, vals)
+            .map_err(|error| error::heap_error(cx, error))?
+        {
+            let slab = cx.heap.packed.slab_mut(schema_id);
+            let slot = sid.slot();
+            for (i, &v) in vals.iter().enumerate() {
+                slab.set_field(slot, i, v);
+            }
+            #[cfg(feature = "perceus-stats")]
+            {
+                cx.heap.perceus_stats.packed_allocs += 1;
+            }
+            return Ok(Value::packed_struct(sid));
+        }
+    }
+    alloc_ordinary_fallback(cx, proto, keys, vals, tracked, has_unique_child)
+}
+
 /// `NewPackedStruct a, b, c, imm`: allocates a `PackedStruct` of
 /// `unit.packed_schemas[imm]` initialized from `b .. b + count`. Falls back to
 /// an ordinary object if any value violates the schema's field type or if the
 /// schema/slot limit is reached.
+#[inline(never)]
 fn new_packed_struct(
     cx: &mut Cx<'_>,
     frame: &Frame,
@@ -125,36 +175,16 @@ fn new_packed_struct(
     }
 
     let proto = cx.realm.intrinsic(Intrinsic::ObjectPrototype);
-    if all_match
-        && let Some(schema_id) =
-            cx.heap
-                .packed
-                .resolve_unit_schema(frame.unit.index(), desc_idx, proto, desc)
-    {
-        let initial_rc = if !tracked {
-            RC_SATURATED
-        } else if has_unique_child {
-            RC_UNIQUE_PARENT
-        } else {
-            RC_UNIQUE_LEAF
-        };
-        if let Some(sid) = cx
-            .heap
-            .alloc_packed_struct(schema_id, initial_rc, &vals[..count])
-            .map_err(|error| error::heap_error(cx, error))?
-        {
-            let slab = cx.heap.packed.slab_mut(schema_id);
-            let slot = sid.slot();
-            for (i, &v) in vals[..count].iter().enumerate() {
-                slab.set_field(slot, i, v);
-            }
-            return Ok(Value::packed_struct(sid));
-        }
-    }
-
-    // Fallback: allocate an ordinary object with the exact same keys and values.
-    alloc_ordinary_fallback(
+    let schema_opt = if all_match {
+        cx.heap
+            .packed
+            .resolve_unit_schema(frame.unit.index(), desc_idx, proto, desc)
+    } else {
+        None
+    };
+    finish_packed_alloc(
         cx,
+        schema_opt,
         proto,
         &desc.keys,
         &vals[..count],
@@ -167,6 +197,7 @@ fn new_packed_struct(
 /// it is a clean unique `PackedStruct` of `schema_id` and all values at
 /// `a .. a + count` match `desc.types`; otherwise drops `b` eagerly and
 /// allocates a fresh `PackedStruct` (or ordinary object fallback).
+#[inline(never)]
 fn reuse_packed_struct(
     cx: &mut Cx<'_>,
     frame: &Frame,
@@ -246,38 +277,24 @@ fn reuse_packed_struct(
                     cx.heap.packed.mark_unique_parent(sid);
                 }
             }
+            #[cfg(feature = "perceus-stats")]
+            {
+                cx.heap.perceus_stats.reuse_packed_hits += 1;
+            }
             return Ok(Value::packed_struct(sid));
         }
     }
 
     // Miss path: drop `candidate` eagerly before allocating fresh (so its slab
     // slot is immediately available on the free list!).
-    cx.heap.drop_perceus_value(candidate);
-
-    if let Some(schema_id) = schema_opt {
-        let initial_rc = if !keep_unique {
-            RC_SATURATED
-        } else if has_unique_child {
-            RC_UNIQUE_PARENT
-        } else {
-            RC_UNIQUE_LEAF
-        };
-        if let Some(sid) = cx
-            .heap
-            .alloc_packed_struct(schema_id, initial_rc, &vals[..count])
-            .map_err(|error| error::heap_error(cx, error))?
-        {
-            let slab = cx.heap.packed.slab_mut(schema_id);
-            let slot = sid.slot();
-            for (i, &v) in vals[..count].iter().enumerate() {
-                slab.set_field(slot, i, v);
-            }
-            return Ok(Value::packed_struct(sid));
-        }
+    #[cfg(feature = "perceus-stats")]
+    {
+        cx.heap.perceus_stats.reuse_packed_misses += 1;
     }
-
-    alloc_ordinary_fallback(
+    cx.heap.drop_perceus_value(candidate);
+    finish_packed_alloc(
         cx,
+        schema_opt,
         proto,
         &desc.keys,
         &vals[..count],
@@ -337,13 +354,10 @@ fn alloc_ordinary_fallback(
     Ok(Value::object(obj))
 }
 
-/// `GetPackedSlot a, b, c, key`: zero-IC O(1) read on clean `PackedStruct`
-/// matching `key` at `slot = c & 0x7f`; falls back to `property::get` on miss.
-/// When `c & 0x80 != 0` (primitive-field hint), saturates any non-primitive
-/// fallback result so `validate.rs`'s `STATE_SAFE` output stays unconditionally sound.
-#[inline]
-fn get_packed_slot(cx: &mut Cx<'_>, base: usize, insn: Insn) -> Result<Value, Throw> {
-    let obj = cx.heap.vm.registers[base + insn.b as usize];
+/// Slow/fallback path of `GetPackedSlot a, b, c, key` after `fast_get_slot` misses.
+#[cold]
+#[inline(never)]
+fn get_packed_slot_slow(cx: &mut Cx<'_>, obj: Value, insn: Insn) -> Result<Value, Throw> {
     let slot = (insn.c & 0x7f) as usize;
     let key = insn.key();
     if let Some(sid) = obj.as_struct() {
@@ -407,13 +421,16 @@ fn is_unique_field_spread(cx: &Cx<'_>, base: usize, insn: Insn) -> bool {
     super::interp::is_unique_spread_value(cx, child)
 }
 
-/// `SetPackedSlot a, b, c, key`: zero-IC O(1) write on clean `PackedStruct`
-/// matching `key` at `slot = c & 0x7f` when `value` matches the field's type;
-/// falls back to `property::set` (inflating if needed) on miss.
-#[inline]
-fn set_packed_slot(cx: &mut Cx<'_>, unit: &CodeUnit, base: usize, insn: Insn) -> Result<(), Throw> {
-    let obj = cx.heap.vm.registers[base + insn.a as usize];
-    let value = cx.heap.vm.registers[base + insn.b as usize];
+/// Slow/fallback path of `SetPackedSlot a, b, c, key` after `fast_set_slot` misses.
+#[cold]
+#[inline(never)]
+fn set_packed_slot_slow(
+    cx: &mut Cx<'_>,
+    unit: &CodeUnit,
+    obj: Value,
+    value: Value,
+    insn: Insn,
+) -> Result<(), Throw> {
     let slot = (insn.c & 0x7f) as usize;
     let key = insn.key();
     if let Some(sid) = obj.as_struct() {
