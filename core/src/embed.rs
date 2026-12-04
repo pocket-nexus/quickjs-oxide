@@ -830,6 +830,15 @@ impl<'a> NativeCx<'a> {
         buffer
     }
 
+    /// A new immutable zero-copy `ArrayBuffer` backed by `bytes` (e.g. Flash rodata).
+    pub fn new_static_array_buffer(&mut self, bytes: &'static [u8]) -> Result<ObjectId, Throw> {
+        let mut cx = self.cx();
+        let mark = cx.heap.roots().mark();
+        let buffer = crate::builtins::new_static_array_buffer(&mut cx, bytes);
+        cx.heap.roots().truncate(mark);
+        buffer
+    }
+
     /// The buffer record of an `ArrayBuffer` or `SharedArrayBuffer`.
     fn buffer(&self, object: ObjectId) -> Option<&crate::heap::buffer::Buffer> {
         match self.heap.internal_tag(object) {
@@ -893,6 +902,12 @@ impl<'a> NativeCx<'a> {
         data: &[u8],
     ) -> Result<(), Throw> {
         self.buffer_range(object, offset, data.len())?;
+        if crate::vm::typed::buffer(self.heap, object).is_immutable() {
+            return Err(crate::vm::error::type_error(
+                &mut self.cx(),
+                "ArrayBuffer is immutable",
+            ));
+        }
         crate::vm::typed::buffer_mut(self.heap, object).write(offset, data);
         Ok(())
     }
@@ -903,6 +918,18 @@ impl<'a> NativeCx<'a> {
         self.buffer(object)
             .filter(|buffer| !buffer.detached)
             .and_then(crate::heap::buffer::Buffer::owned_slice)
+    }
+
+    /// A `DataView`'s backing buffer, byte offset and current byte length
+    /// (`None` when out of bounds or detached); `None` for anything but a `DataView`.
+    pub fn data_view_view(&self, object: ObjectId) -> Option<(ObjectId, usize, Option<usize>)> {
+        if self.heap.internal_tag(object) != InternalTag::DataView {
+            return None;
+        }
+        let (view, buffer) = crate::vm::typed::view(self.heap, object);
+        let store = crate::vm::typed::buffer(self.heap, buffer);
+        let len = view.current_length(store.len(), store.detached, 1);
+        Some((buffer, view.byte_offset, len))
     }
 
     /// A typed array's element kind, buffer, byte offset and current
@@ -1358,6 +1385,75 @@ impl Runtime {
         self.native_cx().new_promise()
     }
 
+    // ---- buffers ----
+
+    /// [`NativeCx::new_array_buffer`].
+    pub fn new_array_buffer(&mut self, len: usize) -> Result<ObjectId, Throw> {
+        self.native_cx().new_array_buffer(len)
+    }
+
+    /// [`NativeCx::new_static_array_buffer`].
+    pub fn new_static_array_buffer(&mut self, bytes: &'static [u8]) -> Result<ObjectId, Throw> {
+        self.native_cx().new_static_array_buffer(bytes)
+    }
+
+    /// [`NativeCx::array_buffer_len`].
+    pub fn array_buffer_len(&self, object: ObjectId) -> Option<usize> {
+        match self.heap.internal_tag(object) {
+            InternalTag::ArrayBuffer | InternalTag::SharedArrayBuffer => {
+                let buf = crate::vm::typed::buffer(&self.heap, object);
+                (!buf.detached).then(|| buf.len())
+            }
+            _ => None,
+        }
+    }
+
+    /// [`NativeCx::array_buffer_bytes`].
+    pub fn array_buffer_bytes(&self, object: ObjectId) -> Option<&[u8]> {
+        match self.heap.internal_tag(object) {
+            InternalTag::ArrayBuffer | InternalTag::SharedArrayBuffer => {
+                let buf = crate::vm::typed::buffer(&self.heap, object);
+                (!buf.detached)
+                    .then_some(buf)
+                    .and_then(crate::heap::buffer::Buffer::owned_slice)
+            }
+            _ => None,
+        }
+    }
+
+    /// [`NativeCx::data_view_view`].
+    pub fn data_view_view(&self, object: ObjectId) -> Option<(ObjectId, usize, Option<usize>)> {
+        if self.heap.internal_tag(object) != InternalTag::DataView {
+            return None;
+        }
+        let (view, buffer) = crate::vm::typed::view(&self.heap, object);
+        let store = crate::vm::typed::buffer(&self.heap, buffer);
+        let len = view.current_length(store.len(), store.detached, 1);
+        Some((buffer, view.byte_offset, len))
+    }
+
+    /// [`NativeCx::typed_array_view`].
+    pub fn typed_array_view(
+        &self,
+        object: ObjectId,
+    ) -> Option<(
+        crate::heap::buffer::ElementKind,
+        ObjectId,
+        usize,
+        Option<usize>,
+    )> {
+        if self.heap.internal_tag(object) != InternalTag::TypedArray {
+            return None;
+        }
+        let (view, buffer) = crate::vm::typed::view(&self.heap, object);
+        Some((
+            view.kind,
+            buffer,
+            view.byte_offset,
+            crate::vm::typed::length(&self.heap, object),
+        ))
+    }
+
     /// [`NativeCx::detach_array_buffer`].
     pub fn detach_array_buffer(&mut self, value: Value) -> Result<(), Throw> {
         self.native_cx().detach_array_buffer(value)
@@ -1667,6 +1763,19 @@ impl<'a, 'id> RootScope<'_, 'a, 'id> {
     pub fn new_array_from(&mut self, values: &[Value]) -> Result<Rooted<'id, ObjectId>, Throw> {
         let arr = self.cx.new_array_from(values)?;
         Ok(self.root_object(arr))
+    }
+
+    pub fn new_array_buffer(&mut self, len: usize) -> Result<Rooted<'id, ObjectId>, Throw> {
+        let buf = self.cx.new_array_buffer(len)?;
+        Ok(self.root_object(buf))
+    }
+
+    pub fn new_static_array_buffer(
+        &mut self,
+        bytes: &'static [u8],
+    ) -> Result<Rooted<'id, ObjectId>, Throw> {
+        let buf = self.cx.new_static_array_buffer(bytes)?;
+        Ok(self.root_object(buf))
     }
 
     pub fn key(&mut self, name: &str) -> Result<Rooted<'id, PropertyKey>, HeapError> {

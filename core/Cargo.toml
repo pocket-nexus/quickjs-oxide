@@ -37,3 +37,5 @@ disasm = []
 gc-stress = []
 # Counts inline-cache hits and misses per kind and site.
 ic-stats = []
+# Counts Perceus eager drops, in-place reuse hits/misses, and PackedStruct operations.
+perceus-stats = []

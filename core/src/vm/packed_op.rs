@@ -148,6 +148,10 @@ fn new_packed_struct(
             for (i, &v) in vals[..count].iter().enumerate() {
                 slab.set_field(slot, i, v);
             }
+            #[cfg(feature = "perceus-stats")]
+            {
+                cx.heap.perceus_stats.packed_allocs += 1;
+            }
             return Ok(Value::packed_struct(sid));
         }
     }
@@ -246,12 +250,20 @@ fn reuse_packed_struct(
                     cx.heap.packed.mark_unique_parent(sid);
                 }
             }
+            #[cfg(feature = "perceus-stats")]
+            {
+                cx.heap.perceus_stats.reuse_packed_hits += 1;
+            }
             return Ok(Value::packed_struct(sid));
         }
     }
 
     // Miss path: drop `candidate` eagerly before allocating fresh (so its slab
     // slot is immediately available on the free list!).
+    #[cfg(feature = "perceus-stats")]
+    {
+        cx.heap.perceus_stats.reuse_packed_misses += 1;
+    }
     cx.heap.drop_perceus_value(candidate);
 
     if let Some(schema_id) = schema_opt {
@@ -271,6 +283,10 @@ fn reuse_packed_struct(
             let slot = sid.slot();
             for (i, &v) in vals[..count].iter().enumerate() {
                 slab.set_field(slot, i, v);
+            }
+            #[cfg(feature = "perceus-stats")]
+            {
+                cx.heap.perceus_stats.packed_allocs += 1;
             }
             return Ok(Value::packed_struct(sid));
         }

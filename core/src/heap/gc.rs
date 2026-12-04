@@ -1294,7 +1294,13 @@ impl Heap {
         }
         if let Some(sid) = root.as_struct() {
             let mut work = Vec::new();
+            #[cfg(feature = "perceus-stats")]
+            let was_unique = self.packed.is_unique(sid);
             self.packed.drop_unique(sid, &mut work);
+            #[cfg(feature = "perceus-stats")]
+            if was_unique {
+                self.perceus_stats.eager_drops_packed += 1;
+            }
             if !work.is_empty() {
                 self.drop_perceus_worklist(work);
             }
@@ -1313,6 +1319,10 @@ impl Heap {
                     super::object::ObjectKind::Ordinary | super::object::ObjectKind::Array
                 ) && header.flags == super::object::flags::EXTENSIBLE;
                 if reclaimable {
+                    #[cfg(feature = "perceus-stats")]
+                    {
+                        self.perceus_stats.eager_drops_object += 1;
+                    }
                     let slots = header.slots();
                     let elements = header.elements();
                     if header.kind == super::object::ObjectKind::Array && !self.holey.is_empty() {
@@ -1399,7 +1409,13 @@ impl Heap {
     pub(crate) fn drop_perceus_worklist(&mut self, mut work: Vec<Value>) {
         while let Some(value) = work.pop() {
             if let Some(sid) = value.as_struct() {
+                #[cfg(feature = "perceus-stats")]
+                let was_unique = self.packed.is_unique(sid);
                 self.packed.drop_unique(sid, &mut work);
+                #[cfg(feature = "perceus-stats")]
+                if was_unique {
+                    self.perceus_stats.eager_drops_packed += 1;
+                }
             } else if let Some(id) = value.as_object() {
                 let idx = id.0;
                 if !self.objects.is_live(idx) {
@@ -1413,6 +1429,10 @@ impl Heap {
                         super::object::ObjectKind::Ordinary | super::object::ObjectKind::Array
                     ) && header.flags == super::object::flags::EXTENSIBLE;
                     if reclaimable {
+                        #[cfg(feature = "perceus-stats")]
+                        {
+                            self.perceus_stats.eager_drops_object += 1;
+                        }
                         let s = header.slots();
                         let e = header.elements();
                         if header.kind == super::object::ObjectKind::Array && !self.holey.is_empty()

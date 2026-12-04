@@ -627,6 +627,7 @@ fn write_internal(w: &mut Writer, internal: &Internal) -> Result<(), SnapshotErr
             w.opt_u32(buffer.max.map(|m| m as u32));
             match &buffer.store {
                 BufferStore::Owned(bytes) => w.blob(bytes)?,
+                BufferStore::Static(bytes) => w.blob(bytes)?,
                 BufferStore::Shared(shared) => {
                     let len = shared.len();
                     w.count(len)?;
@@ -1551,6 +1552,8 @@ impl Runtime {
             arguments_shapes,
             jobs: VecDeque::new(),
             packed: Box::new(crate::heap::packed::PackedStore::default()),
+            #[cfg(feature = "perceus-stats")]
+            perceus_stats: crate::heap::report::PerceusStats::default(),
         };
         let reserved = heap.bytes();
         heap.gc

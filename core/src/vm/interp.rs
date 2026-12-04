@@ -369,6 +369,10 @@ fn rare_op(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: Insn) -> Resul
         Opcode::DropReg => {
             let value = reg(cx, insn.a);
             cx.heap.vm.registers[base + insn.a as usize] = Value::UNDEFINED;
+            #[cfg(feature = "perceus-stats")]
+            {
+                cx.heap.perceus_stats.drop_reg_calls += 1;
+            }
             cx.heap.drop_perceus_value(value);
             return Ok(());
         }
@@ -3673,6 +3677,10 @@ fn reuse_object_literal(
                     cx.heap.objects.mark_unique_parent(idx);
                 }
                 cx.heap.ics.count_hit(IcKind::Literal);
+                #[cfg(feature = "perceus-stats")]
+                {
+                    cx.heap.perceus_stats.reuse_object_hits += 1;
+                }
                 return Ok(Value::object(id));
             }
         }
@@ -3680,6 +3688,10 @@ fn reuse_object_literal(
 
     // Miss path: drop `candidate` eagerly (if `rc == 1`, its header and slots
     // enter the free list before `alloc_object` runs!) and construct fresh.
+    #[cfg(feature = "perceus-stats")]
+    {
+        cx.heap.perceus_stats.reuse_object_misses += 1;
+    }
     cx.heap.drop_perceus_value(candidate);
 
     let mark = cx.heap.roots().mark();
@@ -3903,6 +3915,10 @@ fn reuse_spread_literal(
                 } else if has_unique_child {
                     cx.heap.packed.mark_unique_parent(sid);
                 }
+                #[cfg(feature = "perceus-stats")]
+                {
+                    cx.heap.perceus_stats.reuse_spread_hits += 1;
+                }
                 return Ok(Value::packed_struct(sid));
             }
             // Shared `PackedStruct`: allocate a fresh slot in the same slab and `memcpy`!
@@ -3973,10 +3989,18 @@ fn reuse_spread_literal(
         } else if has_unique_child {
             cx.heap.objects.mark_unique_parent(id.index());
         }
+        #[cfg(feature = "perceus-stats")]
+        {
+            cx.heap.perceus_stats.reuse_spread_hits += 1;
+        }
         return Ok(Value::object(id));
     }
 
     // Fallback path: preserve ECMA-262 CopyDataProperties + DefineField semantics.
+    #[cfg(feature = "perceus-stats")]
+    {
+        cx.heap.perceus_stats.reuse_spread_misses += 1;
+    }
     if cx.heap.is_unique_parent_value(candidate) {
         cx.heap.saturate_value_rc(candidate);
     }

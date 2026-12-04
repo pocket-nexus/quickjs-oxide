@@ -451,6 +451,9 @@ fn copy_elements(
 ) -> Result<(), Throw> {
     let (source_view, source_buffer) = typed::view(cx.heap, source);
     let (target_view, target_buffer) = typed::view(cx.heap, target);
+    if typed::buffer(cx.heap, target_buffer).is_immutable() {
+        return Err(error::type_error(cx, "ArrayBuffer is immutable"));
+    }
     if source_view.kind == target_view.kind {
         let size = source_view.kind.size();
         let bytes = typed::buffer(cx.heap, source_buffer)
@@ -717,6 +720,9 @@ pub(super) fn copy_within(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Thro
             return Err(error::type_error(cx, OUT_OF_BOUNDS));
         };
         let (view, buffer) = typed::view(cx.heap, object);
+        if typed::buffer(cx.heap, buffer).is_immutable() {
+            return Err(error::type_error(cx, "ArrayBuffer is immutable"));
+        }
         let size = view.kind.size();
         // The conversions may have shrunk the array.
         let count = count
@@ -850,6 +856,9 @@ pub(super) fn fill(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     };
     let last = last.min(length);
     let (view, buffer) = typed::view(cx.heap, object);
+    if typed::buffer(cx.heap, buffer).is_immutable() {
+        return Err(error::type_error(cx, "ArrayBuffer is immutable"));
+    }
     let size = kind.size();
     let store = typed::buffer_mut(cx.heap, buffer);
     for index in first..last {
@@ -1040,6 +1049,9 @@ pub(super) fn reduce_right(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Thr
 pub(super) fn reverse(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let (object, length) = this_typed(cx, &site)?;
     let (view, buffer) = typed::view(cx.heap, object);
+    if typed::buffer(cx.heap, buffer).is_immutable() {
+        return Err(error::type_error(cx, "ArrayBuffer is immutable"));
+    }
     let size = view.kind.size();
     let store = typed::buffer_mut(cx.heap, buffer);
     let (mut low, mut high) = (0, length);
@@ -1407,9 +1419,13 @@ fn read_written(cx: &mut Cx<'_>, read: usize, written: usize) -> Result<Value, T
     Ok(Value::object(object))
 }
 
-fn write_decoded(cx: &mut Cx<'_>, object: ObjectId, bytes: &[u8]) {
+fn write_decoded(cx: &mut Cx<'_>, object: ObjectId, bytes: &[u8]) -> Result<(), Throw> {
     let (view, buffer) = typed::view(cx.heap, object);
+    if typed::buffer(cx.heap, buffer).is_immutable() {
+        return Err(error::type_error(cx, "ArrayBuffer is immutable"));
+    }
     typed::buffer_mut(cx.heap, buffer).write(view.byte_offset, bytes);
+    Ok(())
 }
 
 pub(super) fn set_from_base64(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
@@ -1424,7 +1440,7 @@ pub(super) fn set_from_base64(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, 
         return Err(error::type_error(cx, OUT_OF_BOUNDS));
     };
     let decoded = super::base64::decode_base64(&input, url, last, length);
-    write_decoded(cx, object, &decoded.bytes);
+    write_decoded(cx, object, &decoded.bytes)?;
     if let Some(message) = decoded.error {
         return Err(error::throw(cx, crate::ErrorKind::Syntax, message));
     }
@@ -1439,7 +1455,7 @@ pub(super) fn set_from_hex(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Thr
         return Err(error::type_error(cx, OUT_OF_BOUNDS));
     };
     let decoded = super::base64::decode_hex(&input, length);
-    write_decoded(cx, object, &decoded.bytes);
+    write_decoded(cx, object, &decoded.bytes)?;
     if let Some(message) = decoded.error {
         return Err(error::throw(cx, crate::ErrorKind::Syntax, message));
     }

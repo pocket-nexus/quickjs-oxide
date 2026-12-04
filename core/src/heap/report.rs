@@ -10,6 +10,23 @@ use super::Heap;
 use super::arena::{Arena, Record};
 use super::gc::GcStats;
 
+/// Perceus RC and `PackedStruct` runtime counters (populated when built with
+/// `--features perceus-stats`; all zeros otherwise).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PerceusStats {
+    pub drop_reg_calls: u64,
+    pub eager_drops_object: u64,
+    pub eager_drops_packed: u64,
+    pub reuse_object_hits: u64,
+    pub reuse_object_misses: u64,
+    pub reuse_spread_hits: u64,
+    pub reuse_spread_misses: u64,
+    pub packed_allocs: u64,
+    pub reuse_packed_hits: u64,
+    pub reuse_packed_misses: u64,
+    pub packed_inflations: u64,
+}
+
 /// One typed arena's records and storage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ArenaReport {
