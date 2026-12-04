@@ -14,6 +14,7 @@ pub mod code;
 pub mod gc;
 pub(crate) mod hash;
 pub mod object;
+pub mod packed;
 pub mod report;
 pub mod string;
 pub mod symbol;
@@ -33,12 +34,15 @@ use self::object::{
     FunctionBytecode, FunctionRecord, Internal, InternalData, InternalTag, NONE, ObjectHeader,
     ObjectKind, PayloadArenas, flags,
 };
+use self::packed::PackedStore;
 use self::string::{AtomKeep, StringRecord, StringRepr};
 use self::symbol::SymbolRecord;
 use self::values::{Range, ValueHeap};
 use crate::bytecode::CodeUnitId;
 use crate::shape::{Dictionary, PrototypeInfo, STATIC_CELL, Shape, ValidityCell};
-use crate::value::{BigIntId, BytecodeId, ObjectId, ScopeId, ShapeId, StringId, SymbolId, Value};
+use crate::value::{
+    BigIntId, BytecodeId, ObjectId, ScopeId, ShapeId, StringId, StructId, SymbolId, Value,
+};
 use crate::vm::VmStack;
 use crate::vm::ic::IcStore;
 
@@ -187,6 +191,8 @@ pub struct Heap {
     pub(crate) arguments_shapes: [Option<ShapeId>; 2],
     /// The job queue: roots until each runs.
     pub(crate) jobs: alloc::collections::VecDeque<crate::vm::jobs::Job>,
+    /// Schema-keyed compact `0xFFFF` `PackedStruct` slabs and cold inflation table.
+    pub(crate) packed: PackedStore,
 }
 
 /// How long an atom [`Heap::intern`] returns is kept. Atoms are otherwise
@@ -253,6 +259,7 @@ impl Heap {
             pending_closure_shapes: [None; CLOSURE_SHAPES],
             arguments_shapes: [None; 2],
             jobs: alloc::collections::VecDeque::new(),
+            packed: PackedStore::default(),
         };
         let cell = heap
             .cells
@@ -304,6 +311,7 @@ impl Heap {
     /// cap limits and the budget bounds.
     pub fn bytes(&self) -> usize {
         self.objects.bytes()
+            + self.packed.bytes()
             + self.shapes.bytes()
             + self.strings.bytes()
             + self.rope_bytes.get()
@@ -330,6 +338,7 @@ impl Heap {
     /// Bytes held by live records and live value ranges.
     pub fn used_bytes(&self) -> usize {
         self.objects.used_bytes()
+            + self.packed.used_bytes()
             + self.shapes.used_bytes()
             + self.strings.used_bytes()
             + self.rope_bytes.get()
@@ -396,15 +405,17 @@ impl Heap {
         self.cells.live_count()
     }
 
-    /// True while any Perceus-tracked object or string holds `rc < RC_SATURATED`.
+    /// True while any Perceus-tracked object, string, or packed struct holds `rc < RC_SATURATED`.
     #[inline(always)]
     pub fn has_unique(&self) -> bool {
-        self.objects.has_unique() || self.strings.has_unique()
+        self.objects.has_unique() || self.strings.has_unique() || self.packed.has_unique()
     }
 
     pub fn is_live(&self, value: Value) -> bool {
         if let Some(id) = value.as_object() {
             self.objects.is_live(id.0)
+        } else if let Some(id) = value.as_struct() {
+            self.packed.is_live(id)
         } else if let Some(id) = value.as_string() {
             self.strings.is_live(id.0)
         } else if let Some(id) = value.as_symbol() {
@@ -413,6 +424,80 @@ impl Heap {
             self.bigints.is_live(id.0)
         } else {
             true
+        }
+    }
+
+    /// Allocates one `PackedStruct` instance in `schema` with `initial_rc`,
+    /// running a GC safepoint first. Returns `Ok(None)` if the schema's 22-bit
+    /// slot space is full (caller falls back to an ordinary object).
+    pub(crate) fn alloc_packed_struct(
+        &mut self,
+        schema: u16,
+        initial_rc: u8,
+        keep: &[Value],
+    ) -> Result<Option<StructId>, HeapError> {
+        let growth = self.packed.slab(schema).growth_bytes();
+        let stride = self.packed.slab(schema).stride;
+        let need = Need {
+            extra: growth.max(stride),
+            ..Need::default()
+        };
+        self.safepoint(&need, keep)?;
+        Ok(self.packed.alloc_in(schema, initial_rc, &mut self.gc.room))
+    }
+
+    /// Cold-inflates `id` into a backing ordinary `ObjectId` without changing
+    /// its `0xFFFF` `Value` bits. Idempotent: returns the existing backing
+    /// object if already inflated.
+    #[cold]
+    #[inline(never)]
+    pub fn inflate_struct(&mut self, id: StructId) -> Result<ObjectId, HeapError> {
+        if let Some(existing) = self.packed.inflated_object(id) {
+            return Ok(existing);
+        }
+        let schema = id.schema();
+        let slot = id.slot();
+        let field_count = self.packed.slab(schema).field_count();
+        let proto = self.packed.slab(schema).prototype;
+
+        // Root `id` across `alloc_object` and `add_property` safepoints.
+        let mark = self.roots.stack.mark();
+        self.roots.stack.push(Value::packed_struct(id));
+        let obj = match self.alloc_object(ObjectKind::Ordinary, Some(proto), field_count as u32) {
+            Ok(o) => o,
+            Err(e) => {
+                self.roots.stack.truncate(mark);
+                return Err(e);
+            }
+        };
+        self.roots.stack.push(Value::object(obj));
+        for i in 0..field_count {
+            let key = self.packed.slab(schema).key(i);
+            let val = self.packed.slab(schema).get_field(slot, i);
+            self.saturate_value_rc(val);
+            if let Err(e) = self.add_property(
+                obj,
+                PropertyKey::atom(key),
+                crate::shape::PropertyFlags::DEFAULT,
+                val,
+            ) {
+                self.roots.stack.truncate(mark);
+                return Err(e);
+            }
+        }
+        self.roots.stack.truncate(mark);
+        self.packed.record_inflated(id, obj);
+        Ok(obj)
+    }
+
+    /// Wraps an `ObjectId` back into its `Value::packed_struct` identity if it
+    /// is the cold-inflated backing store of a `PackedStruct`.
+    #[inline(always)]
+    pub fn value_of_object(&self, obj: ObjectId) -> Value {
+        if let Some(sid) = self.packed.reverse_struct(obj) {
+            Value::packed_struct(sid)
+        } else {
+            Value::object(obj)
         }
     }
 

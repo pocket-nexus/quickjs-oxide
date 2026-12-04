@@ -200,15 +200,11 @@ impl ValueHeap {
         self.alloc_class(len, class, room)
     }
 
-    /// [`ValueHeap::alloc`] rounded to a power of two: an object's named
-    /// property slots, which the header decodes with one shift.
+    /// [`ValueHeap::alloc`] for an object's named property slots, using the
+    /// exact `{2^k, 3 * 2^(k-1)}` size classes (1, 2, 3, 4, 6, 8, 12, ...).
     #[inline]
     pub fn alloc_slots(&mut self, len: u32, room: &mut Room) -> Range {
-        if len == 0 {
-            return Range::EMPTY;
-        }
-        let len = len.next_power_of_two();
-        self.alloc_class(len, 2 * len.trailing_zeros(), room)
+        self.alloc(len, room)
     }
 
     #[inline]
@@ -279,7 +275,7 @@ impl ValueHeap {
 
     /// Bytes the backing vector grows by if a range of `len` is allocated now.
     pub fn growth_bytes(&self, len: u32) -> usize {
-        let len = len.next_power_of_two() * u32::from(len != 0);
+        let len = class_len(len);
         let end = self.top as usize + len as usize;
         if len == 0
             || end <= self.values.capacity()

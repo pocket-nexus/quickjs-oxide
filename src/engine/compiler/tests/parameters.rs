@@ -499,6 +499,8 @@ fn parameter_assignment_prescan_retains_quickjs_bits_at_the_depth_bound() {
         pending_unsupported: None,
         lookahead: Default::default(),
         stack_guard: crate::engine::compiler::stack_guard::ParserStackGuard::new(),
+        typescript: false,
+        ts_env: Default::default(),
     };
 
     assert_eq!(parser.parenthesized_parameter_has_assignment(), Some(true));
@@ -558,6 +560,8 @@ fn lookahead_test_parser(source: &str) -> Parser<'_> {
         pending_unsupported: None,
         lookahead: Default::default(),
         stack_guard: crate::engine::compiler::stack_guard::ParserStackGuard::new(),
+        typescript: false,
+        ts_env: Default::default(),
     }
 }
 

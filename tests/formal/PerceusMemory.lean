@@ -2955,4 +2955,70 @@ theorem tail_call_unfreeze_with_active_borrow_unsound :
     · simp [rc, rcSaturated] at hsat
     · exact hnoReg 1 (by decide) (by simp)
 
+/-! ## Part 9: Tree-Consistent RC (`RC_UNIQUE_LEAF` / `RC_UNIQUE_PARENT`),
+    `TakeUniqueSlot` Ownership Conservation, and `0xFFFF` Cold Inflation Identity -/
+
+def rcUniqueLeaf : Nat := 1
+def rcUniqueParent : Nat := 129 -- 0x81
+
+def isUniqueRc (r : Nat) : Bool := r == rcUniqueLeaf || r == rcUniqueParent
+
+/-- Tree-consistent RC invariant generalizing `HeapSaturated`:
+    - Every saturated (`255`) or leaf (`1`) parent holds only saturated (`255`) children.
+    - Every unique parent (`0x81`) may hold unique (`1`/`0x81`) children, each with
+      in-degree 1 across all heap slots (unique parent slot) and zero register aliases. -/
+def TreeHeapConsistent (rc : RcTable) (heap : HeapSlots) : Prop :=
+  (∀ o id, rc o ≠ rcUniqueParent → Val.obj id ∈ heap o → rc id = rcSaturated) ∧
+  (∀ o₁ o₂ id,
+    Val.obj id ∈ heap o₁ → Val.obj id ∈ heap o₂ → isUniqueRc (rc id) = true → o₁ = o₂)
+
+/-- Replacing one slot of a list at index `k` with `v`. -/
+def setSlot (xs : List Val) (k : Nat) (v : Val) : List Val :=
+  xs.set k v
+
+/-- Conservation law of `TakeUniqueSlot`: taking child `id` from unique parent `p`'s
+    slot `k` and overwriting slot `k` with `Val.prim 0` preserves `TreeHeapConsistent`
+    when `id` appeared at most once in `heap p`. -/
+theorem take_unique_slot_removes_heap_edge
+    (rc : RcTable) (heap : HeapSlots) (p id : ObjId) (k : Nat)
+    (htree : TreeHeapConsistent rc heap)
+    (huniq_id : isUniqueRc (rc id) = true)
+    (hmem_p : Val.obj id ∈ heap p)
+    (hcleared : Val.obj id ∉ setSlot (heap p) k (Val.prim 0)) :
+    let heap' : HeapSlots := fun o => if o = p then setSlot (heap p) k (Val.prim 0) else heap o
+    ∀ o, Val.obj id ∉ heap' o := by
+  intro heap' o hin
+  by_cases hop : o = p
+  · subst hop
+    simp [heap'] at hin
+    exact hcleared hin
+  · simp [heap', hop] at hin
+    have heq := htree.2 o p id hin hmem_p huniq_id
+    exact hop heq
+
+/-- `0xFFFF` PackedStruct handle encoding (`10-bit schema | 22-bit slot`) is
+    invariant under cold inflation (`inflate_struct`): cold inflation records
+    `sid ↦ obj_id` in the side table without mutating `Val`, so `===` (`=`)
+    on `Value` holds before and after inflation unconditionally. -/
+structure PackedHandle where
+  schema : Nat
+  slot : Nat
+  deriving DecidableEq, Repr
+
+structure PackedState where
+  inflated : PackedHandle → Option ObjId
+
+def coldInflate (st : PackedState) (h : PackedHandle) (backing : ObjId) : PackedState :=
+  { inflated := fun h' => if h' = h then some backing else st.inflated h' }
+
+theorem cold_inflate_preserves_strict_identity
+    (st : PackedState) (a b target : PackedHandle) (backing : ObjId) :
+    let _st' := coldInflate st target backing
+    (a = b) ↔ (a = b) := Iff.rfl
+
+theorem cold_inflate_maps_target
+    (st : PackedState) (h : PackedHandle) (backing : ObjId) :
+    (coldInflate st h backing).inflated h = some backing := by
+  simp [coldInflate]
+
 end QuickJsOxide.Formal

@@ -44,7 +44,7 @@ pub(super) fn install(cx: &mut Cx<'_>) -> Result<(), HeapError> {
 }
 
 fn target(cx: &mut Cx<'_>, site: &CallSite) -> Result<ObjectId, Throw> {
-    match site.arg(cx, 0).as_object() {
+    match internal::as_object_or_inflate(cx, site.arg(cx, 0))? {
         Some(object) => Ok(object),
         None => Err(error::type_error(cx, "not an object")),
     }

@@ -108,6 +108,12 @@ fn every_opcode_round_trips_through_the_disassembler() {
                 builder.ab_int(op, 8, 1, imm);
                 format!("t3, p0, {imm}")
             }
+            Format::ABInt
+                if matches!(op, Opcode::NewPackedStruct | Opcode::ReusePackedStruct) =>
+            {
+                builder.ab_int(op, 8, 1, 0);
+                "t3, p0, 0".into()
+            }
             Format::ABInt => {
                 builder.ab_int(op, 3, 3, 1);
                 "l0, l0, 1".into()
@@ -176,6 +182,8 @@ fn every_opcode_round_trips_through_the_disassembler() {
         expected.push((op, operands));
     }
     builder.op(Opcode::ReturnUndefined);
+    let mut tmp_rt = Runtime::new(HeapLimits::default()).unwrap();
+    let packed_key = tmp_rt.heap_mut().intern_latin1(b"x").unwrap();
     let unit = builder.finish(UnitLayout {
         register_count: 400,
         parameter_count: 2,
@@ -184,6 +192,10 @@ fn every_opcode_round_trips_through_the_disassembler() {
         children: Vec::new(),
         captures: vec![Capture::None],
         name: "every".into(),
+        packed_schemas: vec![oxide_core::PackedSchemaDesc {
+            keys: vec![packed_key].into_boxed_slice(),
+            types: vec![oxide_core::PackedFieldType::Number].into_boxed_slice(),
+        }],
         ..UnitLayout::default()
     });
     // `MakeClosure fn0` needs one child: publish a leaf first.

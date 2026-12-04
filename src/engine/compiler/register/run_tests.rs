@@ -246,6 +246,15 @@ const NOT_EMITTED: &[Opcode] = &[
     // `import()` needs the module host, which the corpus's scripts run
     // without; Test262's dynamic-import tests run it.
     Opcode::ImportCall,
+    // TypeScript schema-aware `PackedStruct` & Tree-Perceus opcodes are only
+    // emitted for `.ts`/`.mts` sources with `TsStructSchema` metadata; covered
+    // by `tests/embedding_api.rs` and `core` unit tests.
+    Opcode::NewPackedStruct,
+    Opcode::ReusePackedStruct,
+    Opcode::GetPackedSlot,
+    Opcode::SetPackedSlot,
+    Opcode::GuardPackedStruct,
+    Opcode::TakeUniqueSlot,
 ];
 
 /// The corpus and probes lower to every opcode the lowering can emit, so the

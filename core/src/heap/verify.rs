@@ -24,6 +24,10 @@ impl fmt::Display for Named {
         let value = self.0;
         match value.kind() {
             Kind::Object => write!(f, "object {}", value.as_object().unwrap().0),
+            Kind::Struct => {
+                let id = value.as_struct().unwrap();
+                write!(f, "struct {}:{}", id.schema(), id.slot())
+            }
             Kind::String => write!(f, "string {}", value.as_string().unwrap().0),
             Kind::Symbol => write!(f, "symbol {}", value.as_symbol().unwrap().0),
             Kind::BigInt => write!(f, "bigint {}", value.as_bigint().unwrap().0),
@@ -52,6 +56,7 @@ impl Heap {
     /// Checks every edge of every live record, side table and root.
     pub(super) fn verify_edges(&self) {
         self.verify_objects();
+        self.verify_packed();
         self.verify_payloads();
         self.verify_code();
         self.verify_shapes();
@@ -102,6 +107,44 @@ impl Heap {
                     header.payload
                 ),
                 _ => {}
+            }
+        }
+    }
+
+    fn verify_packed(&self) {
+        let mut fields = Vec::new();
+        for (schema_idx, slab) in self.packed.slabs().iter().enumerate() {
+            value(
+                self,
+                Value::object(slab.prototype),
+                format_args!("prototype of packed schema {schema_idx}"),
+            );
+            for (k_idx, &key) in slab.keys.iter().enumerate() {
+                value(
+                    self,
+                    Value::string(key),
+                    format_args!("key {k_idx} of packed schema {schema_idx}"),
+                );
+            }
+            for slot in slab.live_indices() {
+                let sid = crate::value::StructId::new(schema_idx as u16, slot);
+                if let Some(obj_id) = self.packed.inflated_object(sid) {
+                    value(
+                        self,
+                        Value::object(obj_id),
+                        format_args!("inflated object of packed struct {schema_idx}:{slot}"),
+                    );
+                } else {
+                    fields.clear();
+                    slab.push_heap_fields(slot, &mut fields);
+                    for (i, &v) in fields.iter().enumerate() {
+                        value(
+                            self,
+                            v,
+                            format_args!("heap field {i} of packed struct {schema_idx}:{slot}"),
+                        );
+                    }
+                }
             }
         }
     }

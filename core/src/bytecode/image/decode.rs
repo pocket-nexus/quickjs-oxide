@@ -289,6 +289,7 @@ fn read_unit(
         local_count,
         flags,
         borrow_args,
+        perceus_flags: 0,
         this_slots,
         constant_count: constants.len() as u32,
         spill_register,
@@ -308,6 +309,7 @@ fn read_unit(
         source,
         direct_eval_sites: direct_eval_sites.into(),
         atoms: Box::new([]),
+        packed_schemas: Box::new([]),
     };
     Ok(ImageUnit {
         code: unit,

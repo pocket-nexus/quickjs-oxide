@@ -93,7 +93,7 @@ impl ModuleScope<'_> {
     fn hold(&mut self, value: oxide_core::Value) -> Value {
         use oxide_core::value::Kind;
         match value.kind() {
-            Kind::Object => Value::Object(ObjectRef {
+            Kind::Object | Kind::Struct => Value::Object(ObjectRef {
                 slot: slot(self.shared, self.compiler.hold(value), value),
             }),
             Kind::Symbol => Value::Symbol(SymbolRef {

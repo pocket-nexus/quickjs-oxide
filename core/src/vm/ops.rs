@@ -68,6 +68,7 @@ pub(crate) fn to_boolean(heap: &Heap, value: Value) -> bool {
         Kind::String => heap.string_len(value.as_string().unwrap()) != 0,
         Kind::BigInt => !heap.bigint(value.as_bigint().unwrap()).limbs.is_empty(),
         Kind::Object => !is_html_dda(heap, value),
+        Kind::Struct => true,
         Kind::Symbol => true,
     }
 }
@@ -102,6 +103,7 @@ pub(crate) fn type_of(cx: &Cx<'_>, value: Value) -> Value {
                 names.object
             }
         }
+        Kind::Struct => names.object,
     };
     Value::string(name)
 }
@@ -356,7 +358,7 @@ fn join(cx: &mut Cx<'_>, first: Option<StringId>, pieces: &[Piece]) -> Result<Va
 /// `ToPrimitive`: `valueOf` then `toString` (or the reverse for a string
 /// hint), the first that returns a primitive.
 pub(crate) fn to_primitive(cx: &mut Cx<'_>, value: Value, hint: Hint) -> Result<Value, Throw> {
-    let Some(object) = value.as_object() else {
+    let Some(object) = super::object::as_object_or_inflate(cx, value)? else {
         return Ok(value);
     };
     if !cx.heap.vm.enter_native() {
@@ -364,6 +366,7 @@ pub(crate) fn to_primitive(cx: &mut Cx<'_>, value: Value, hint: Hint) -> Result<
     }
     let result = scoped(cx, |cx| {
         root(cx, value);
+        root(cx, Value::object(object));
         to_primitive_object(cx, object, hint)
     });
     cx.heap.vm.leave_native();
@@ -464,7 +467,7 @@ pub(crate) fn to_string(cx: &mut Cx<'_>, value: Value) -> Result<Value, Throw> {
             }
             alloc_text(cx, &value.to_string_radix10())
         }
-        Kind::Object => {
+        Kind::Object | Kind::Struct => {
             let primitive = to_primitive(cx, value, Hint::String)?;
             to_string(cx, primitive)
         }
@@ -490,7 +493,7 @@ pub(crate) fn to_number(cx: &mut Cx<'_>, value: Value) -> Result<f64, Throw> {
         }
         Kind::Symbol => Err(error::type_error(cx, "cannot convert symbol to number")),
         Kind::BigInt => Err(error::type_error(cx, "cannot convert bigint to number")),
-        Kind::Object => {
+        Kind::Object | Kind::Struct => {
             let primitive = to_primitive(cx, value, Hint::Number)?;
             to_number(cx, primitive)
         }
@@ -536,7 +539,7 @@ pub(crate) fn to_property_key(cx: &mut Cx<'_>, value: Value) -> Result<PropertyK
                 .map_err(|error| heap_error(cx, error))
         }
         Kind::Symbol => Ok(PropertyKey::symbol(value.as_symbol().unwrap())),
-        Kind::Object => {
+        Kind::Object | Kind::Struct => {
             let primitive = to_primitive(cx, value, Hint::String)?;
             to_property_key(cx, primitive)
         }
@@ -924,7 +927,7 @@ fn class(value: Value) -> Class {
         Kind::Bool => Class::Bool,
         Kind::Symbol => Class::Symbol,
         Kind::BigInt => Class::BigInt,
-        Kind::Object => Class::Object,
+        Kind::Object | Kind::Struct => Class::Object,
     }
 }
 
@@ -947,6 +950,17 @@ pub(crate) fn instance_of(cx: &mut Cx<'_>, x: Value, f: Value) -> Result<bool, T
             )
         && let Some(prototype) = cx.heap.get_slot(function, 2).as_object()
     {
+        if let Some(sid) = x.as_struct() {
+            if let Some(obj) = cx.heap.packed.inflated_object(sid) {
+                return inherits(cx, f, obj, prototype);
+            }
+            let p = cx.heap.packed.slab(sid.schema()).prototype;
+            return if p == prototype {
+                Ok(true)
+            } else {
+                inherits(cx, f, p, prototype)
+            };
+        }
         let Some(object) = x.as_object() else {
             return Ok(false);
         };
@@ -1027,9 +1041,10 @@ fn ordinary_instance_of(
     f: Value,
     function: ObjectId,
 ) -> Result<bool, Throw> {
-    let Some(object) = x.as_object() else {
+    let x_struct = x.as_struct();
+    if x.as_object().is_none() && x_struct.is_none() {
         return Ok(false);
-    };
+    }
     if cx.heap.object_kind(function) != crate::ObjectKind::Function {
         return super::object::ordinary_has_instance(cx, f, x);
     }
@@ -1045,13 +1060,24 @@ fn ordinary_instance_of(
         }
         _ => property::get_value(cx, function, Names::key(names.prototype))?,
     };
-    let Some(prototype) = prototype.as_object() else {
+    let Some(prototype) = super::object::as_object_or_inflate(cx, prototype)? else {
         return Err(error::type_error(
             cx,
             "operand 'prototype' property is not an object",
         ));
     };
-    inherits(cx, f, object, prototype)
+    if let Some(sid) = x_struct {
+        if let Some(obj) = cx.heap.packed.inflated_object(sid) {
+            return inherits(cx, f, obj, prototype);
+        }
+        let p = cx.heap.packed.slab(sid.schema()).prototype;
+        return if p == prototype {
+            Ok(true)
+        } else {
+            inherits(cx, f, p, prototype)
+        };
+    }
+    inherits(cx, f, x.as_object().unwrap(), prototype)
 }
 
 /// Whether `prototype` is on the chain of `object` (a proxy on the way
@@ -1080,6 +1106,24 @@ fn inherits(
 /// `key in object`.
 #[inline(never)]
 pub(crate) fn has_property(cx: &mut Cx<'_>, key: Value, object: Value) -> Result<bool, Throw> {
+    if let Some(sid) = object.as_struct() {
+        let mark = cx.heap.roots().mark();
+        cx.heap.roots().push(object);
+        let key = to_property_key(cx, key);
+        cx.heap.roots().truncate(mark);
+        let key = key?;
+        if let Some(obj) = cx.heap.packed.inflated_object(sid) {
+            return property::has(cx, obj, key);
+        }
+        let slab = cx.heap.packed.slab(sid.schema());
+        if let crate::heap::atom::KeyKind::String(atom) = key.kind()
+            && slab.lookup_key(atom).is_some()
+        {
+            return Ok(true);
+        }
+        let proto = slab.prototype;
+        return property::has(cx, proto, key);
+    }
     let Some(target) = object.as_object() else {
         return Err(error::type_error(cx, "invalid 'in' operand"));
     };

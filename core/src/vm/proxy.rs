@@ -762,9 +762,21 @@ pub(crate) fn construct(
 
 /// `ProxyCreate(target, handler)`.
 pub(crate) fn create(cx: &mut Cx<'_>, target: Value, handler: Value) -> Result<ObjectId, Throw> {
-    let (Some(target_object), Some(_)) = (target.as_object(), handler.as_object()) else {
+    if !target.is_any_object() || !handler.is_any_object() {
         return Err(error::type_error(cx, "not an object"));
-    };
+    }
+    let mark = cx.heap.roots().mark();
+    cx.heap.roots().push(target);
+    cx.heap.roots().push(handler);
+    let inflated = (|| -> Result<(ObjectId, ObjectId), Throw> {
+        let t = object::as_object_or_inflate(cx, target)?.unwrap();
+        cx.heap.roots().push(Value::object(t));
+        let h = object::as_object_or_inflate(cx, handler)?.unwrap();
+        cx.heap.roots().push(Value::object(h));
+        Ok((t, h))
+    })();
+    cx.heap.roots().truncate(mark);
+    let (target_object, handler_object) = inflated?;
     let header = *cx.heap.header(target_object);
     let callable = header.flags & (flags::CALLABLE | flags::CONSTRUCTOR);
     cx.heap
@@ -773,7 +785,11 @@ pub(crate) fn create(cx: &mut Cx<'_>, target: Value, handler: Value) -> Result<O
             crate::heap::object::InternalTag::None,
             None,
             0,
-            &[target, handler, Value::bool(false)],
+            &[
+                Value::object(target_object),
+                Value::object(handler_object),
+                Value::bool(false),
+            ],
             Default::default(),
             callable,
         )

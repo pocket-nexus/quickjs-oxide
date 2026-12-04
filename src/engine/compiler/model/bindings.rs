@@ -194,6 +194,9 @@ pub(in crate::engine::compiler) struct IrBinding {
     /// initializer through this nearer cell.
     pub(in crate::engine::compiler) is_catch_parameter: bool,
     pub(in crate::engine::compiler) declaration_span: Option<Span>,
+    /// Optional TypeScript type annotation on this local/var binding.
+    pub(in crate::engine::compiler) ts_hint:
+        crate::engine::code::function::metadata::TsTypeHint,
 }
 
 #[derive(Debug)]

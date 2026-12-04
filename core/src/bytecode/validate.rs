@@ -6,7 +6,10 @@
 use alloc::{vec, vec::Vec};
 use core::fmt;
 
-use super::{Capture, CodeUnit, Format, Insn, NO_SPILL, Opcode, flags, perceus_call};
+use super::{
+    Capture, CodeUnit, Format, Insn, NO_SPILL, Opcode, REUSE_POOL_MASK, REUSE_TREE_FLAG, flags,
+    perceus_call, perceus_flags,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValidateErrorKind {
@@ -276,7 +279,7 @@ pub fn validate<'a>(
         }
         if insn.op == Opcode::ReuseObjectLit {
             let count = insn.imm >> 24;
-            let pool_start = insn.imm & 0x00ff_ffff;
+            let pool_start = insn.imm & REUSE_POOL_MASK;
             let dst = u32::from(insn.a);
             let candidate = u32::from(insn.b);
             if count == 0
@@ -290,7 +293,7 @@ pub fn validate<'a>(
         }
         if insn.op == Opcode::ReuseSpreadLit {
             let count = insn.imm >> 24;
-            let pool_start = insn.imm & 0x00ff_ffff;
+            let pool_start = insn.imm & REUSE_POOL_MASK;
             let dst = u32::from(insn.a);
             let candidate = u32::from(insn.b);
             let span = count.max(1);
@@ -302,8 +305,53 @@ pub fn validate<'a>(
                 return fail(at, E::ReuseRange);
             }
         }
+        if insn.op == Opcode::NewPackedStruct {
+            let Some(desc) = unit.packed_schemas.get(insn.imm as usize) else {
+                return fail(at, E::ReuseRange);
+            };
+            let count = desc.keys.len() as u32;
+            if count == 0
+                || count > 16
+                || desc.keys.len() != desc.types.len()
+                || insn.c > 2
+                || u32::from(insn.b) + count > registers
+            {
+                return fail(at, E::ReuseRange);
+            }
+        }
+        if insn.op == Opcode::ReusePackedStruct {
+            let Some(desc) = unit.packed_schemas.get(insn.imm as usize) else {
+                return fail(at, E::ReuseRange);
+            };
+            let count = desc.keys.len() as u32;
+            let dst = u32::from(insn.a);
+            let candidate = u32::from(insn.b);
+            if count == 0
+                || count > 16
+                || desc.keys.len() != desc.types.len()
+                || insn.c > 1
+                || dst + count > registers
+                || (candidate >= dst && candidate < dst + count)
+            {
+                return fail(at, E::ReuseRange);
+            }
+        }
+        if insn.op == Opcode::GuardPackedStruct {
+            let desc_idx = u16::from_le_bytes([insn.b, insn.c]) as usize;
+            if desc_idx >= unit.packed_schemas.len() {
+                return fail(at, E::ReuseRange);
+            }
+        }
+        if insn.op == Opcode::TakeUniqueSlot && insn.a == insn.b {
+            return fail(at, E::UnescapedUnique(u32::from(insn.b)));
+        }
         if insn.op == Opcode::CallPerceus {
-            if insn.imm & !(perceus_call::BORROW_MASK | perceus_call::BORROW_ONLY) != 0 {
+            if insn.imm
+                & !(perceus_call::BORROW_MASK
+                    | perceus_call::BORROW_ONLY
+                    | perceus_call::TREE_RETURN)
+                != 0
+            {
                 return fail(at, E::Flags);
             }
             let borrow_mask = (insn.imm & perceus_call::BORROW_MASK) as u8;
@@ -430,13 +478,17 @@ fn join_state(a: u8, b: u8) -> u8 {
 fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
     let introduces_unique = unit.has(flags::PERCEUS_UNIQUE | flags::PERCEUS_CTOR)
         || unit.borrow_args != 0
+        || unit.perceus_flags != 0
         || unit.code.iter().any(|insn| {
             (insn.op == Opcode::NewObjectLit && insn.b != 0)
                 || (matches!(insn.op, Opcode::NewArray | Opcode::ConcatN) && insn.c != 0)
+                || (insn.op == Opcode::NewPackedStruct && insn.c != 0)
                 || matches!(
                     insn.op,
                     Opcode::ReuseObjectLit
                         | Opcode::ReuseSpreadLit
+                        | Opcode::ReusePackedStruct
+                        | Opcode::TakeUniqueSlot
                         | Opcode::CallPerceus
                         | Opcode::NewPerceus
                         | Opcode::BorrowReg
@@ -465,7 +517,11 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
     states[..bound].fill(STATE_SAFE);
     if unit.has(flags::PERCEUS_UNIQUE) {
         if bound > 1 {
-            states[1] = STATE_MAYBE_UNIQUE;
+            states[1] = if unit.perceus_flags & perceus_flags::TREE_PARAM0 != 0 {
+                STATE_UNIQUE_PARENT
+            } else {
+                STATE_MAYBE_UNIQUE
+            };
         }
     } else if unit.has(flags::PERCEUS_CTOR) && bound > 0 {
         states[0] = STATE_MAYBE_UNIQUE;
@@ -669,6 +725,12 @@ fn step_ownership(
                     state[insn.b as usize] = STATE_UNIQUE_FROZEN;
                     set(state, insn.a, STATE_BORROWED_LOCAL);
                 }
+                STATE_UNIQUE_PARENT => {
+                    if insn.a == insn.b {
+                        return fail(at, E::UnescapedUnique(insn.b as u32));
+                    }
+                    set(state, insn.a, STATE_BORROWED_LOCAL);
+                }
                 _ => return fail(at, E::UnescapedUnique(insn.b as u32)),
             }
         }
@@ -689,6 +751,12 @@ fn step_ownership(
                         return fail(at, E::UnescapedUnique(insn.b as u32));
                     }
                     state[insn.b as usize] = STATE_UNIQUE_FROZEN;
+                    set(state, insn.a, STATE_BORROWED_LOCAL);
+                }
+                STATE_UNIQUE_PARENT => {
+                    if insn.a == insn.b {
+                        return fail(at, E::UnescapedUnique(insn.b as u32));
+                    }
                     set(state, insn.a, STATE_BORROWED_LOCAL);
                 }
                 _ => return fail(at, E::UnescapedUnique(insn.b as u32)),
@@ -722,15 +790,165 @@ fn step_ownership(
         }
         O::ReuseObjectLit | O::ReuseSpreadLit => {
             let count = (insn.imm >> 24) as usize;
+            let tree = (insn.imm & REUSE_TREE_FLAG) != 0;
             let dst = insn.a as usize;
-            if state[insn.b as usize] > STATE_MAYBE_UNIQUE {
-                return fail(at, E::UnescapedUnique(insn.b as u32));
-            }
-            for r in dst..dst + count {
-                check_safe(state, r)?;
+            let cand_state = state[insn.b as usize];
+            if tree {
+                if !matches!(
+                    cand_state,
+                    STATE_PRIMITIVE | STATE_SAFE | STATE_MAYBE_UNIQUE | STATE_UNIQUE_PARENT
+                ) {
+                    return fail(at, E::UnescapedUnique(insn.b as u32));
+                }
+                if cand_state == STATE_UNIQUE_PARENT {
+                    check_no_borrowed_local(state, insn.b as usize)?;
+                }
+                for r in dst..dst + count {
+                    let s = state[r];
+                    if !matches!(
+                        s,
+                        STATE_PRIMITIVE | STATE_SAFE | STATE_MAYBE_UNIQUE | STATE_UNIQUE_PARENT
+                    ) {
+                        return fail(at, E::UnescapedUnique(r as u32));
+                    }
+                    if s == STATE_UNIQUE_PARENT {
+                        check_no_borrowed_local(state, r)?;
+                    }
+                }
+                for r in dst..dst + count {
+                    if state[r] >= STATE_MAYBE_UNIQUE {
+                        state[r] = STATE_PRIMITIVE;
+                    }
+                }
+            } else {
+                if cand_state > STATE_MAYBE_UNIQUE {
+                    return fail(at, E::UnescapedUnique(insn.b as u32));
+                }
+                for r in dst..dst + count {
+                    check_safe(state, r)?;
+                }
             }
             set(state, insn.b, STATE_PRIMITIVE);
-            set(state, insn.a, STATE_MAYBE_UNIQUE);
+            set(
+                state,
+                insn.a,
+                if tree {
+                    STATE_UNIQUE_PARENT
+                } else {
+                    STATE_MAYBE_UNIQUE
+                },
+            );
+        }
+        O::NewPackedStruct => {
+            let count = unit.packed_schemas[insn.imm as usize].keys.len();
+            let first = insn.b as usize;
+            if insn.c == 2 {
+                for r in first..first + count {
+                    let s = state[r];
+                    if !matches!(
+                        s,
+                        STATE_PRIMITIVE | STATE_SAFE | STATE_MAYBE_UNIQUE | STATE_UNIQUE_PARENT
+                    ) {
+                        return fail(at, E::UnescapedUnique(r as u32));
+                    }
+                    if s == STATE_UNIQUE_PARENT {
+                        check_no_borrowed_local(state, r)?;
+                    }
+                }
+                for r in first..first + count {
+                    if state[r] >= STATE_MAYBE_UNIQUE {
+                        state[r] = STATE_PRIMITIVE;
+                    }
+                }
+                set(state, insn.a, STATE_UNIQUE_PARENT);
+            } else {
+                for r in first..first + count {
+                    check_safe(state, r)?;
+                }
+                set(
+                    state,
+                    insn.a,
+                    if insn.c == 1 {
+                        STATE_MAYBE_UNIQUE
+                    } else {
+                        STATE_SAFE
+                    },
+                );
+            }
+        }
+        O::ReusePackedStruct => {
+            let count = unit.packed_schemas[insn.imm as usize].keys.len();
+            let dst = insn.a as usize;
+            let tree = insn.c != 0;
+            let cand_state = state[insn.b as usize];
+            if tree {
+                if !matches!(
+                    cand_state,
+                    STATE_PRIMITIVE | STATE_SAFE | STATE_MAYBE_UNIQUE | STATE_UNIQUE_PARENT
+                ) {
+                    return fail(at, E::UnescapedUnique(insn.b as u32));
+                }
+                if cand_state == STATE_UNIQUE_PARENT {
+                    check_no_borrowed_local(state, insn.b as usize)?;
+                }
+                for r in dst..dst + count {
+                    let s = state[r];
+                    if !matches!(
+                        s,
+                        STATE_PRIMITIVE | STATE_SAFE | STATE_MAYBE_UNIQUE | STATE_UNIQUE_PARENT
+                    ) {
+                        return fail(at, E::UnescapedUnique(r as u32));
+                    }
+                    if s == STATE_UNIQUE_PARENT {
+                        check_no_borrowed_local(state, r)?;
+                    }
+                }
+                for r in dst..dst + count {
+                    if state[r] >= STATE_MAYBE_UNIQUE {
+                        state[r] = STATE_PRIMITIVE;
+                    }
+                }
+            } else {
+                if cand_state > STATE_MAYBE_UNIQUE {
+                    return fail(at, E::UnescapedUnique(insn.b as u32));
+                }
+                for r in dst..dst + count {
+                    check_safe(state, r)?;
+                }
+            }
+            set(state, insn.b, STATE_PRIMITIVE);
+            set(
+                state,
+                insn.a,
+                if tree {
+                    STATE_UNIQUE_PARENT
+                } else {
+                    STATE_MAYBE_UNIQUE
+                },
+            );
+        }
+        O::GuardPackedStruct => {
+            check_not_poison(state, insn.a as usize)?;
+        }
+        O::TakeUniqueSlot => {
+            let parent = state[insn.b as usize];
+            if !matches!(
+                parent,
+                STATE_PRIMITIVE | STATE_SAFE | STATE_MAYBE_UNIQUE | STATE_UNIQUE_PARENT
+            ) {
+                return fail(at, E::UnescapedUnique(insn.b as u32));
+            }
+            if parent == STATE_UNIQUE_PARENT {
+                check_no_borrowed_local(state, insn.b as usize)?;
+            }
+            let out = if parent == STATE_UNIQUE_PARENT {
+                STATE_UNIQUE_PARENT
+            } else if parent == STATE_MAYBE_UNIQUE {
+                STATE_MAYBE_UNIQUE
+            } else {
+                STATE_SAFE
+            };
+            set(state, insn.a, out);
         }
         O::CallPerceus => {
             let callee = insn.b as usize;
@@ -738,12 +956,19 @@ fn step_ownership(
             let argc = insn.c as usize;
             let borrow_mask = (insn.imm & perceus_call::BORROW_MASK) as u8;
             let borrow_only = (insn.imm & perceus_call::BORROW_ONLY) != 0;
+            let tree_return = (insn.imm & perceus_call::TREE_RETURN) != 0;
             let linear_arg0 = !borrow_only && argc >= 1 && (borrow_mask & 1) == 0;
             for k in 0..argc {
                 let r = callee + 1 + k;
                 if k == 0 && linear_arg0 {
-                    if state[r] > STATE_MAYBE_UNIQUE {
+                    if !matches!(
+                        state[r],
+                        STATE_PRIMITIVE | STATE_SAFE | STATE_MAYBE_UNIQUE | STATE_UNIQUE_PARENT
+                    ) {
                         return fail(at, E::UnescapedUnique(r as u32));
+                    }
+                    if state[r] == STATE_UNIQUE_PARENT {
+                        check_no_borrowed_local(state, r)?;
                     }
                 } else if k < 8 && (borrow_mask & (1 << k)) != 0 {
                     if !matches!(
@@ -763,6 +988,8 @@ fn step_ownership(
                 insn.a,
                 if borrow_only {
                     STATE_SAFE
+                } else if tree_return {
+                    STATE_UNIQUE_PARENT
                 } else {
                     STATE_MAYBE_UNIQUE
                 },
@@ -861,13 +1088,48 @@ fn step_ownership(
         }
 
         // ---- Pure receiver / type / strict-equality inspections (borrow-safe) ----
+        O::GetPackedSlot => {
+            check_not_poison(state, insn.b as usize)?;
+            let is_prim = (insn.c & 0x80) != 0;
+            let recv = state[insn.b as usize];
+            let out = if is_prim {
+                STATE_SAFE
+            } else if recv == STATE_UNIQUE_PARENT
+                || recv == STATE_BORROWED_LOCAL
+                || (recv == STATE_BORROWED_PARAM
+                    && (unit.perceus_flags & perceus_flags::TREE_BORROW != 0))
+            {
+                STATE_BORROWED_LOCAL
+            } else {
+                STATE_SAFE
+            };
+            set(state, insn.a, out);
+        }
+        O::SetPackedSlot => {
+            let recv = state[insn.a as usize];
+            if !matches!(
+                recv,
+                STATE_PRIMITIVE | STATE_SAFE | STATE_MAYBE_UNIQUE | STATE_UNIQUE_PARENT
+            ) {
+                return fail(at, E::UnescapedUnique(insn.a as u32));
+            }
+            check_safe(state, insn.b as usize)?;
+        }
         O::GetField => {
             // Receiver `b` may be `MaybeUnique`, `UniqueFrozen`, `UniqueParent`,
             // `BorrowedParam`, or `BorrowedLocal` (slow-path getters/Proxies
             // saturate `rc`). Loading from a `UniqueParent` yields `BorrowedLocal`;
             // loading from any other non-poison state yields `Safe`.
             check_not_poison(state, insn.b as usize)?;
-            let out = if state[insn.b as usize] == STATE_UNIQUE_PARENT {
+            let recv = state[insn.b as usize];
+            let out = if recv == STATE_UNIQUE_PARENT
+                || (recv == STATE_BORROWED_LOCAL
+                    && (unit.perceus_flags
+                        & (perceus_flags::TREE_PARAM0 | perceus_flags::TREE_BORROW)
+                        != 0))
+                || (recv == STATE_BORROWED_PARAM
+                    && (unit.perceus_flags & perceus_flags::TREE_BORROW != 0))
+            {
                 STATE_BORROWED_LOCAL
             } else {
                 STATE_SAFE
@@ -943,7 +1205,18 @@ fn step_ownership(
         // ---- Returns ----
         O::Return => {
             if unit.has(flags::PERCEUS_UNIQUE) {
-                if state[insn.a as usize] > STATE_MAYBE_UNIQUE {
+                let s = state[insn.a as usize];
+                if unit.perceus_flags & perceus_flags::TREE_PARAM0 != 0 {
+                    if !matches!(
+                        s,
+                        STATE_PRIMITIVE | STATE_SAFE | STATE_MAYBE_UNIQUE | STATE_UNIQUE_PARENT
+                    ) {
+                        return fail(at, E::UnescapedUnique(insn.a as u32));
+                    }
+                    if s == STATE_UNIQUE_PARENT {
+                        check_no_borrowed_local(state, insn.a as usize)?;
+                    }
+                } else if s > STATE_MAYBE_UNIQUE {
                     return fail(at, E::UnescapedUnique(insn.a as u32));
                 }
             } else if unit.has(flags::PERCEUS_CTOR) {

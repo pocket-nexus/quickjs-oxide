@@ -238,6 +238,21 @@ pub(crate) fn get_computed(cx: &mut Cx<'_>, receiver: Value, key: Value) -> Resu
 pub(crate) fn get(cx: &mut Cx<'_>, receiver: Value, key: PropertyKey) -> Result<Value, Throw> {
     let object = match receiver.kind() {
         Kind::Object => receiver.as_object().unwrap(),
+        Kind::Struct => {
+            let sid = receiver.as_struct().unwrap();
+            if let Some(obj) = cx.heap.packed.inflated_object(sid) {
+                obj
+            } else {
+                let slab = cx.heap.packed.slab(sid.schema());
+                if let KeyKind::String(atom) = key.kind()
+                    && let Some(idx) = slab.lookup_key(atom)
+                {
+                    let val = slab.get_field(sid.slot(), idx);
+                    return Ok(val);
+                }
+                slab.prototype
+            }
+        }
         Kind::String => {
             let id = receiver.as_string().unwrap();
             let length = cx.heap.string_len(id);
@@ -614,6 +629,38 @@ pub(crate) fn set(
 ) -> Result<(), Throw> {
     match receiver.kind() {
         Kind::Object => set_on(cx, receiver.as_object().unwrap(), key, value, strict),
+        Kind::Struct => {
+            let sid = receiver.as_struct().unwrap();
+            if !cx.heap.packed.slab(sid.schema()).is_inflated(sid.slot())
+                && let KeyKind::String(atom) = key.kind()
+                && let Some(idx) = cx.heap.packed.slab(sid.schema()).lookup_key(atom)
+                && cx.heap.packed.slab(sid.schema()).field_type(idx).matches(value)
+            {
+                if !cx.heap.packed.is_unique(sid) {
+                    cx.heap.saturate_value_rc(value);
+                } else if cx.heap.is_unique_value(value) {
+                    cx.heap.packed.mark_unique_parent(sid);
+                }
+                let old = cx.heap.packed.slab(sid.schema()).get_field(sid.slot(), idx);
+                cx.heap
+                    .packed
+                    .slab_mut(sid.schema())
+                    .set_field(sid.slot(), idx, value);
+                if cx.heap.is_unique_value(old) {
+                    cx.heap.drop_perceus_value(old);
+                }
+                return Ok(());
+            }
+            let mark = cx.heap.roots().mark();
+            cx.heap.roots().push(value);
+            cx.heap.roots().push(key.to_value());
+            let obj = cx
+                .heap
+                .inflate_struct(sid)
+                .map_err(|error| error::heap_error(cx, error));
+            cx.heap.roots().truncate(mark);
+            set_on(cx, obj?, key, value, strict)
+        }
         Kind::Undefined | Kind::Null => {
             let message = format!(
                 "cannot set property '{}' of {}",
@@ -1097,6 +1144,10 @@ pub(crate) fn delete(
 ) -> Result<bool, Throw> {
     let object = match receiver.kind() {
         Kind::Object => receiver.as_object().unwrap(),
+        Kind::Struct => cx
+            .heap
+            .inflate_struct(receiver.as_struct().unwrap())
+            .map_err(|error| error::heap_error(cx, error))?,
         Kind::Undefined | Kind::Null => {
             return Err(error::type_error(cx, "cannot convert to object"));
         }

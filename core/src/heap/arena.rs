@@ -62,6 +62,26 @@ pub fn grown_capacity(mut capacity: usize, needed: usize, unit: usize) -> usize 
 /// table: records at `RC_SATURATED` are shared or heap-escaped and reclaimed
 /// by mark-sweep rather than eager Perceus drops.
 pub const RC_SATURATED: u8 = u8::MAX;
+/// Uniquely owned Perceus leaf record with guaranteed zero non-saturated
+/// children (`DropReg` and saturation are O(1) without scanning slots).
+pub const RC_UNIQUE_LEAF: u8 = 1;
+/// Uniquely owned Perceus parent record whose slots/elements may hold
+/// non-saturated (`rc < RC_SATURATED`) child values (`DropReg` and saturation
+/// cascade into its children).
+pub const RC_UNIQUE_PARENT: u8 = 0x81;
+
+/// True when `rc` denotes a uniquely-owned Perceus record (leaf or parent).
+#[inline(always)]
+pub const fn is_unique_rc(rc: u8) -> bool {
+    (rc & 0x7f) == 1
+}
+
+/// True when `rc` denotes a uniquely-owned Perceus parent that may own
+/// non-saturated child records.
+#[inline(always)]
+pub const fn has_unique_children_rc(rc: u8) -> bool {
+    rc == RC_UNIQUE_PARENT
+}
 
 pub struct Arena<T> {
     records: Vec<T>,
@@ -530,7 +550,7 @@ impl<T: Record> Arena<T> {
         self.rc[index as usize]
     }
 
-    /// Marks a freshly allocated record as uniquely owned (`rc = 1`).
+    /// Marks a freshly allocated record as uniquely owned leaf (`rc = 1`).
     #[inline]
     #[track_caller]
     pub fn set_unique_rc(&mut self, index: u32) {
@@ -543,7 +563,19 @@ impl<T: Record> Arena<T> {
         if *c == 0 || *c == RC_SATURATED {
             self.unique_count += 1;
         }
-        *c = 1;
+        *c = RC_UNIQUE_LEAF;
+    }
+
+    /// Upgrades a unique leaf record (`RC_UNIQUE_LEAF`) to `RC_UNIQUE_PARENT`
+    /// when a non-saturated child value is stored into one of its slots.
+    #[inline]
+    #[track_caller]
+    pub fn mark_unique_parent(&mut self, index: u32) {
+        debug_assert!(T::TRACK_RC);
+        self.check(index);
+        if self.rc_active && self.rc[index as usize] == RC_UNIQUE_LEAF {
+            self.rc[index as usize] = RC_UNIQUE_PARENT;
+        }
     }
 
     /// Saturating Perceus increment (`1..254 -> +1`, `255 -> 255`).

@@ -258,6 +258,10 @@ pub(in crate::engine::compiler) struct FunctionIr {
     /// call sites. Multiple calls from the same parser scope share one entry.
     pub(in crate::engine::compiler) eval_environments: Vec<EvalEnvironment<JsString>>,
     pub(in crate::engine::compiler) strict: bool,
+    pub(in crate::engine::compiler) ts_param_hints:
+        Vec<crate::engine::code::function::metadata::TsTypeHint>,
+    pub(in crate::engine::compiler) ts_return_hint:
+        crate::engine::code::function::metadata::TsTypeHint,
 }
 
 #[derive(Clone, Debug)]
@@ -500,6 +504,8 @@ impl FunctionIr {
             },
             eval_environments: Vec::new(),
             strict: options.strict,
+            ts_param_hints: Vec::new(),
+            ts_return_hint: crate::engine::code::function::metadata::TsTypeHint::Unknown,
         };
         for (index, name) in function.parameters.clone().into_iter().enumerate() {
             let Some(name) = name else {
@@ -609,6 +615,7 @@ impl FunctionIr {
             is_scoped_generator: false,
             is_catch_parameter: false,
             declaration_span,
+            ts_hint: crate::engine::code::function::metadata::TsTypeHint::Unknown,
         });
         self.scopes[storage_scope.index()].bindings.push(binding);
         self.scopes[storage_scope.index()].index_binding(name, binding, &self.bindings);
@@ -788,4 +795,7 @@ pub(in crate::engine::compiler) struct FunctionTree<'source> {
     pub(in crate::engine::compiler) pending_unsupported: Option<Error>,
     /// A buffer identifier resolution reuses for ancestor paths.
     pub(in crate::engine::compiler) path_scratch: Vec<FunctionId>,
+    /// Ordered TypeScript `interface`/`type` schemas gathered while parsing.
+    pub(in crate::engine::compiler) ts_schemas:
+        Vec<crate::engine::code::function::metadata::TsStructSchema>,
 }

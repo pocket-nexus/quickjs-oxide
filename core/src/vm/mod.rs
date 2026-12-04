@@ -24,6 +24,7 @@ pub mod native;
 pub(crate) mod number;
 pub(crate) mod object;
 pub(crate) mod ops;
+pub(crate) mod packed_op;
 pub(crate) mod print;
 pub(crate) mod property;
 pub(crate) mod proxy;

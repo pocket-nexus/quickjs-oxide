@@ -153,16 +153,19 @@ fn a_setter_added_after_fill_runs() {
         "var calls = 0;
          function setter(v) { calls = calls + v; }
          function f(o, v) { o.x = v; return o; }
-         for (var i = 0; i < 5; i++) f({ y: 0, z: 0, w: 0 }, i);
+         for (var i = 0; i < 5; i++) f({ y: 0, z: 0, w: 0, u: 0, v: 0 }, i);
          // Keeps both shapes alive, so a stress collection keeps the entry.
-         var keep = f({ y: 0, z: 0, w: 0 }, 0);",
+         var keep = f({ y: 0, z: 0, w: 0, u: 0, v: 0 }, 0);",
     );
     assert_eq!(output, "");
     let site = session.site("f", Opcode::SetField, 0);
     assert!(session.entry(site).is_filled());
-    // Three properties reserve four slots: the add is a transition hit.
+    // Five properties reserve six slots (`{1,2,3,4,6,8,...}`): the add is a transition hit.
     let before = session.stats();
-    assert_eq!(session.run("print(f({ y: 0, z: 0, w: 0 }, 9).x);"), "9\n");
+    assert_eq!(
+        session.run("print(f({ y: 0, z: 0, w: 0, u: 0, v: 0 }, 9).x);"),
+        "9\n"
+    );
     counted(hits(&before, &session.stats(), IcKind::Set), |count| {
         count == 1
     });
@@ -180,7 +183,9 @@ fn a_setter_added_after_fill_runs() {
             setter,
         )
         .unwrap();
-    let output = session.run("var o = f({ y: 0, z: 0, w: 0 }, 5); print(calls, o.x, 'x' in o);");
+    let output = session.run(
+        "var o = f({ y: 0, z: 0, w: 0, u: 0, v: 0 }, 5); print(calls, o.x, 'x' in o);",
+    );
     assert_eq!(output, "5 undefined true\n");
 }
 
@@ -412,8 +417,8 @@ fn untouched_closures_take_no_slots() {
     let touched = counts(&mut session);
     assert_eq!(touched.0, objects + 2000, "one prototype object each");
     assert!(
-        touched.1 >= slots + 5 * 1000,
-        "the closures' and prototypes' slots"
+        touched.1 >= slots + 4 * 1000,
+        "the closures' (3 exact slots) and prototypes' (1 slot) slots"
     );
 }
 

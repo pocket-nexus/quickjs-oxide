@@ -84,7 +84,7 @@ impl View<'_> {
             Kind::Symbol => Value::Symbol(SymbolRef {
                 slot: slot(self.shared, self.core.hold(value), value),
             }),
-            Kind::Object => Value::Object(ObjectRef {
+            Kind::Object | Kind::Struct => Value::Object(ObjectRef {
                 slot: slot(self.shared, self.core.hold(value), value),
             }),
             _ => Value::Undefined,
@@ -149,10 +149,18 @@ impl View<'_> {
         }
     }
 
-    pub(crate) fn object(&self, object: &ObjectRef) -> JsResult<oxide_core::ObjectId> {
-        self.own(&object.slot)?
-            .as_object()
-            .ok_or(RuntimeError::Invariant("an object reference"))
+    pub(crate) fn object(&mut self, object: &ObjectRef) -> JsResult<oxide_core::ObjectId> {
+        let val = self.own(&object.slot)?;
+        if let Some(id) = val.as_object() {
+            Ok(id)
+        } else if let Some(sid) = val.as_struct() {
+            self.core
+                .heap_mut()
+                .inflate_struct(sid)
+                .map_err(|_| RuntimeError::OutOfMemory)
+        } else {
+            Err(RuntimeError::Invariant("an object reference"))
+        }
     }
 
     fn function(&mut self, callable: &CallableRef) -> JsResult<oxide_core::Value> {
@@ -340,7 +348,13 @@ impl View<'_> {
         source: &[u8],
         options: &EvalOptions,
     ) -> JsResult<Value> {
-        let script = self.compile_script_bytes(source, &options.filename, options.transient)?;
+        let script = self.compile_script_bytes(
+            source,
+            &options.filename,
+            options.transient,
+            options.typescript
+                || crate::engine::compiler::is_typescript_filename(&options.filename),
+        )?;
         self.execute(&script)
     }
 
@@ -382,7 +396,13 @@ impl View<'_> {
         source: &[u8],
         options: &CompileOptions,
     ) -> JsResult<FunctionBytecodeRef> {
-        self.compile_script_bytes(source, &options.filename, options.transient)
+        self.compile_script_bytes(
+            source,
+            &options.filename,
+            options.transient,
+            options.typescript
+                || crate::engine::compiler::is_typescript_filename(&options.filename),
+        )
     }
 
     pub(crate) fn compile_bytes_with_filename(
@@ -390,7 +410,12 @@ impl View<'_> {
         source: &[u8],
         filename: &str,
     ) -> JsResult<FunctionBytecodeRef> {
-        self.compile_script_bytes(source, filename, false)
+        self.compile_script_bytes(
+            source,
+            filename,
+            false,
+            crate::engine::compiler::is_typescript_filename(filename),
+        )
     }
 
     /// Compiles `source` as a script named `filename`; `transient` code goes
@@ -401,11 +426,18 @@ impl View<'_> {
         source: &[u8],
         filename: &str,
         transient: bool,
+        typescript: bool,
     ) -> JsResult<FunctionBytecodeRef> {
         let debug_info = self.shared.debug_info.get();
         let lowered = {
             let mut compiler = self.core.compiler(transient);
-            super::compile::compile_script(&mut compiler, source, filename, debug_info)
+            super::compile::compile_script_with_ts(
+                &mut compiler,
+                source,
+                filename,
+                debug_info,
+                typescript,
+            )
         };
         match lowered {
             Ok(lowered) => Ok(FunctionBytecodeRef::new(
@@ -416,6 +448,8 @@ impl View<'_> {
                 filename,
                 #[cfg(test)]
                 debug_info,
+                #[cfg(test)]
+                typescript,
             )),
             Err(ScriptCompileError::Front(error)) => {
                 Err(self.throw_compile_error(&error, source, filename))
@@ -495,7 +529,13 @@ impl View<'_> {
         source: &[u8],
         options: &CompileOptions,
     ) -> JsResult<ModuleBytecodeRef> {
-        self.compile_module_bytes_with_filename(source, &options.filename)
+        self.compile_module_bytes_with_import_meta_and_ts(
+            source,
+            &options.filename,
+            Vec::new(),
+            options.typescript
+                || crate::engine::compiler::is_typescript_filename(&options.filename),
+        )
     }
 
     pub(crate) fn compile_module_bytes_with_filename(
@@ -512,11 +552,32 @@ impl View<'_> {
         filename: &str,
         import_meta: Vec<(String, Value)>,
     ) -> JsResult<ModuleBytecodeRef> {
+        self.compile_module_bytes_with_import_meta_and_ts(
+            source,
+            filename,
+            import_meta,
+            crate::engine::compiler::is_typescript_filename(filename),
+        )
+    }
+
+    pub(crate) fn compile_module_bytes_with_import_meta_and_ts(
+        &mut self,
+        source: &[u8],
+        filename: &str,
+        import_meta: Vec<(String, Value)>,
+        typescript: bool,
+    ) -> JsResult<ModuleBytecodeRef> {
         self.modules_supported()?;
         let debug_info = self.shared.debug_info.get();
         let compiled = {
             let mut compiler = self.core.compiler(false);
-            super::compile::compile_module(&mut compiler, filename, source, debug_info)
+            super::compile::compile_module_with_ts(
+                &mut compiler,
+                filename,
+                source,
+                debug_info,
+                typescript,
+            )
         };
         match compiled {
             Ok((

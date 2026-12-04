@@ -281,7 +281,7 @@ impl Worker {
             Kind::BigInt => "bigint",
             Kind::String => "string",
             Kind::Symbol => "symbol",
-            Kind::Object => "object",
+            Kind::Object | Kind::Struct => "object",
         };
         let message = if kind == "symbol" {
             "Symbol()".to_owned()

@@ -21,9 +21,21 @@ pub fn compile_script_image_with_debug(
     filename: &str,
     debug: DebugInfoMode,
 ) -> Result<Vec<u8>, String> {
+    compile_script_image_with_ts(source, filename, debug, false)
+}
+
+/// Compile an image with optional direct TypeScript parsing and type
+/// specialization.
+pub fn compile_script_image_with_ts(
+    source: &[u8],
+    filename: &str,
+    debug: DebugInfoMode,
+    typescript: bool,
+) -> Result<Vec<u8>, String> {
     let mut runtime = oxide_core::Runtime::new(oxide_core::RuntimeOptions::default())
         .map_err(|e| e.to_string())?;
-    let script = publish_script(&mut runtime, source, filename, debug)?;
+    let typescript = typescript || crate::engine::compiler::is_typescript_filename(filename);
+    let script = publish_script(&mut runtime, source, filename, debug, typescript)?;
     oxide_core::bytecode::image::encode_script(&runtime, script).map_err(|e| e.to_string())
 }
 
@@ -34,7 +46,7 @@ pub fn compile_script_for_runtime(
     source: &[u8],
     filename: &str,
 ) -> Result<oxide_core::ObjectId, String> {
-    publish_script(runtime, source, filename, DebugInfoMode::Full)
+    publish_script(runtime, source, filename, DebugInfoMode::Full, false)
 }
 
 fn publish_script(
@@ -42,13 +54,15 @@ fn publish_script(
     source: &[u8],
     filename: &str,
     debug: DebugInfoMode,
+    typescript: bool,
 ) -> Result<oxide_core::ObjectId, String> {
     use crate::engine::api::core::compile::ScriptCompileError;
-    crate::engine::api::core::compile::compile_script(
+    crate::engine::api::core::compile::compile_script_with_ts(
         &mut runtime.compiler(),
         source,
         filename,
         debug,
+        typescript,
     )
     .map(|script| script.function)
     .map_err(|error| match error {

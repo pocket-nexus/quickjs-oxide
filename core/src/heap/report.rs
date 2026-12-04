@@ -78,6 +78,7 @@ pub struct CodeReport {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MemoryReport {
     pub objects: ArenaReport,
+    pub packed: ArenaReport,
     pub shapes: ArenaReport,
     pub strings: ArenaReport,
     pub symbols: ArenaReport,
@@ -119,9 +120,10 @@ pub struct MemoryReport {
 
 impl MemoryReport {
     /// The arenas by name, in report order.
-    pub fn arenas(&self) -> [(&'static str, &ArenaReport); 9] {
+    pub fn arenas(&self) -> [(&'static str, &ArenaReport); 10] {
         [
             ("objects", &self.objects),
+            ("packed", &self.packed),
             ("shapes", &self.shapes),
             ("strings", &self.strings),
             ("symbols", &self.symbols),
@@ -159,6 +161,12 @@ impl Heap {
         }
         MemoryReport {
             objects: ArenaReport::of(&self.objects),
+            packed: ArenaReport {
+                live: self.packed.live_count(),
+                capacity: self.packed.slot_count(),
+                used_bytes: self.packed.used_bytes(),
+                reserved_bytes: self.packed.bytes(),
+            },
             shapes: ArenaReport::of(&self.shapes),
             strings: ArenaReport::of(&self.strings),
             symbols: ArenaReport::of(&self.symbols),
