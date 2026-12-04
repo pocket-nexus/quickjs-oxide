@@ -79,8 +79,27 @@ pub struct Range {
     pub len: u32,
 }
 
+const LOG_LEN: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 255 {
+        let log = i as u8;
+        let exp = log & 0x7f;
+        if exp <= 31 {
+            table[i] = ((((2 | (log >> 7)) as u64) << exp) >> 1) as u32;
+        }
+        i += 1;
+    }
+    table
+};
+
 impl Range {
     pub const EMPTY: Range = Range { start: 0, len: 0 };
+
+    #[inline(always)]
+    pub const fn len_from_log(log: u8) -> u32 {
+        LOG_LEN[log as usize]
+    }
 
     /// The `u8` code stored in object headers: the class's exponent, with
     /// bit 7 set for three times a power of two (`len = ((2 | m) << e) / 2`);
@@ -121,10 +140,10 @@ impl Range {
 
     #[inline]
     pub const fn from_log(start: u32, log: u8) -> Range {
-        if log == u8::MAX {
+        let len = LOG_LEN[log as usize];
+        if len == 0 {
             Range::EMPTY
         } else {
-            let len = ((((2 | (log >> 7)) as u64) << (log & 0x7f)) >> 1) as u32;
             Range { start, len }
         }
     }
@@ -200,15 +219,11 @@ impl ValueHeap {
         self.alloc_class(len, class, room)
     }
 
-    /// [`ValueHeap::alloc`] rounded to a power of two: an object's named
-    /// property slots, which the header decodes with one shift.
+    /// [`ValueHeap::alloc`] for an object's named property slots, using the
+    /// exact `{2^k, 3 * 2^(k-1)}` size classes (1, 2, 3, 4, 6, 8, 12, ...).
     #[inline]
     pub fn alloc_slots(&mut self, len: u32, room: &mut Room) -> Range {
-        if len == 0 {
-            return Range::EMPTY;
-        }
-        let len = len.next_power_of_two();
-        self.alloc_class(len, 2 * len.trailing_zeros(), room)
+        self.alloc(len, room)
     }
 
     #[inline]
@@ -279,7 +294,7 @@ impl ValueHeap {
 
     /// Bytes the backing vector grows by if a range of `len` is allocated now.
     pub fn growth_bytes(&self, len: u32) -> usize {
-        let len = len.next_power_of_two() * u32::from(len != 0);
+        let len = class_len(len);
         let end = self.top as usize + len as usize;
         if len == 0
             || end <= self.values.capacity()

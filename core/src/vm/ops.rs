@@ -68,6 +68,7 @@ pub(crate) fn to_boolean(heap: &Heap, value: Value) -> bool {
         Kind::String => heap.string_len(value.as_string().unwrap()) != 0,
         Kind::BigInt => !heap.bigint(value.as_bigint().unwrap()).limbs.is_empty(),
         Kind::Object => !is_html_dda(heap, value),
+        Kind::Struct => true,
         Kind::Symbol => true,
     }
 }
@@ -102,6 +103,7 @@ pub(crate) fn type_of(cx: &Cx<'_>, value: Value) -> Value {
                 names.object
             }
         }
+        Kind::Struct => names.object,
     };
     Value::string(name)
 }
@@ -150,16 +152,22 @@ pub(crate) const MAX_STRING_LEN: usize = (1 << 30) - 1;
 /// A result of at least [`ROPE_MIN`] units is a rope; a shorter one is copied,
 /// which keeps short keys flat.
 pub(crate) fn concat(cx: &mut Cx<'_>, a: StringId, b: StringId) -> Result<Value, Throw> {
+    concat_checked(cx, a, b).map(|(value, _)| value)
+}
+
+/// Like [`concat`], also reporting whether the returned [`Value`] is a freshly
+/// allocated string record (as opposed to an existing operand returned as-is).
+fn concat_checked(cx: &mut Cx<'_>, a: StringId, b: StringId) -> Result<(Value, bool), Throw> {
     let (left_len, right_len) = (cx.heap.string_len(a), cx.heap.string_len(b));
     if right_len == 0 {
         let v = Value::string(a);
         cx.heap.saturate_value_rc(v);
-        return Ok(v);
+        return Ok((v, false));
     }
     if left_len == 0 {
         let v = Value::string(b);
         cx.heap.saturate_value_rc(v);
-        return Ok(v);
+        return Ok((v, false));
     }
     if left_len + right_len >= ROPE_MIN {
         if left_len + right_len > MAX_STRING_LEN {
@@ -168,7 +176,7 @@ pub(crate) fn concat(cx: &mut Cx<'_>, a: StringId, b: StringId) -> Result<Value,
         return cx
             .heap
             .alloc_rope(a, b)
-            .map(Value::string)
+            .map(|id| (Value::string(id), true))
             .map_err(|error| heap_error(cx, error));
     }
     let (left, right) = (cx.heap.string(a).repr(), cx.heap.string(b).repr());
@@ -192,13 +200,13 @@ pub(crate) fn concat(cx: &mut Cx<'_>, a: StringId, b: StringId) -> Result<Value,
         return cx
             .heap
             .alloc_string_repr(repr)
-            .map(Value::string)
+            .map(|id| (Value::string(id), true))
             .map_err(|error| heap_error(cx, error));
     }
     let mut joined = Vec::with_capacity(left.len() + right.len());
     joined.extend(left.units());
     joined.extend(right.units());
-    alloc_units(cx, &joined)
+    alloc_units(cx, &joined).map(|v| (v, true))
 }
 
 /// One operand of a [`concat_n`] join: a string, or a number's digits,
@@ -213,14 +221,19 @@ enum Piece {
 /// sum is a string every later step is a string concatenation, so the
 /// strings are joined once instead of through an intermediate per `+`.
 #[inline(never)]
-pub(crate) fn concat_n(cx: &mut Cx<'_>, operands: &[Value]) -> Result<Value, Throw> {
+pub(crate) fn concat_n(cx: &mut Cx<'_>, operands: &[Value]) -> Result<(Value, bool), Throw> {
     scoped(cx, |cx| {
         let (mut sum, mut rest) = (operands[0], &operands[1..]);
+        let mut newly_allocated = false;
         while sum.as_string().is_none() {
             let Some((&next, tail)) = rest.split_first() else {
-                return Ok(sum);
+                return Ok((sum, newly_allocated));
             };
             sum = add(cx, sum, next)?;
+            // `add` may return an existing string operand unchanged when the
+            // other side is empty, so treat `add` output conservatively unless
+            // a subsequent flat join / fresh rope allocates below.
+            newly_allocated = false;
             root(cx, sum);
             rest = tail;
         }
@@ -250,25 +263,29 @@ pub(crate) fn concat_n(cx: &mut Cx<'_>, operands: &[Value]) -> Result<Value, Thr
         }
         let first_len = cx.heap.string_len(first);
         if len < ROPE_MIN {
-            return join(cx, Some(first), &pieces);
+            return join(cx, Some(first), &pieces).map(|v| (v, true));
         }
         if len - first_len < ROPE_MIN {
             // A long sum ending in short pieces: the pieces join flat and
             // the result is one rope over the first operand.
             let tail = join(cx, None, &pieces)?;
-            return concat(cx, first, tail.as_string().unwrap());
+            return concat_checked(cx, first, tail.as_string().unwrap());
         }
         let mut sum = first;
+        let mut sum_fresh = false;
         for piece in &pieces {
             let next = match piece {
                 Piece::String(id) => *id,
                 Piece::Digits(digits) => alloc_text(cx, digits)?.as_string().unwrap(),
             };
             root(cx, Value::string(next));
-            sum = concat(cx, sum, next)?.as_string().unwrap();
+            let (combined, step_fresh) = concat_checked(cx, sum, next)?;
+            let next_id = combined.as_string().unwrap();
+            sum_fresh = step_fresh || (sum_fresh && next_id == sum);
+            sum = next_id;
             root(cx, Value::string(sum));
         }
-        Ok(Value::string(sum))
+        Ok((Value::string(sum), sum_fresh))
     })
 }
 
@@ -356,7 +373,7 @@ fn join(cx: &mut Cx<'_>, first: Option<StringId>, pieces: &[Piece]) -> Result<Va
 /// `ToPrimitive`: `valueOf` then `toString` (or the reverse for a string
 /// hint), the first that returns a primitive.
 pub(crate) fn to_primitive(cx: &mut Cx<'_>, value: Value, hint: Hint) -> Result<Value, Throw> {
-    let Some(object) = value.as_object() else {
+    let Some(object) = super::object::as_object_or_inflate(cx, value)? else {
         return Ok(value);
     };
     if !cx.heap.vm.enter_native() {
@@ -364,20 +381,26 @@ pub(crate) fn to_primitive(cx: &mut Cx<'_>, value: Value, hint: Hint) -> Result<
     }
     let result = scoped(cx, |cx| {
         root(cx, value);
-        to_primitive_object(cx, object, hint)
+        root(cx, Value::object(object));
+        to_primitive_object(cx, object, value, hint)
     });
     cx.heap.vm.leave_native();
     result
 }
 
-fn to_primitive_object(cx: &mut Cx<'_>, object: ObjectId, hint: Hint) -> Result<Value, Throw> {
+fn to_primitive_object(
+    cx: &mut Cx<'_>,
+    object: ObjectId,
+    receiver: Value,
+    hint: Hint,
+) -> Result<Value, Throw> {
     let names = cx.realm.names;
     // `@@toPrimitive` first (Date and Symbol prototypes have one).
     let key = crate::runtime::WellKnown::key(cx.realm.symbols.to_primitive);
     let exotic = match property::lookup(cx.heap, &names, object, key) {
         property::Lookup::Miss => Value::UNDEFINED,
         property::Lookup::Hit(property::Found::Data(value)) => value,
-        _ => property::get(cx, Value::object(object), key)?,
+        _ => property::get(cx, receiver, key)?,
     };
     if !exotic.is_undefined() && !exotic.is_null() {
         if !is_callable(cx.heap, exotic) {
@@ -388,19 +411,29 @@ fn to_primitive_object(cx: &mut Cx<'_>, object: ObjectId, hint: Hint) -> Result<
             Hint::Number => names.number,
             Hint::String => names.string,
         };
-        let result = super::call(cx, exotic, Value::object(object), &[Value::string(hint)])?;
-        if result.as_object().is_some() {
+        let result = super::call(cx, exotic, receiver, &[Value::string(hint)])?;
+        if result.is_any_object() {
             return Err(error::type_error(cx, "toPrimitive"));
         }
         return Ok(result);
     }
-    ordinary_to_primitive(cx, object, hint)
+    ordinary_to_primitive_receiver(cx, object, receiver, hint)
 }
 
 /// `OrdinaryToPrimitive(object, hint)`.
 pub(crate) fn ordinary_to_primitive(
     cx: &mut Cx<'_>,
     object: ObjectId,
+    hint: Hint,
+) -> Result<Value, Throw> {
+    let receiver = cx.heap.value_of_object(object);
+    ordinary_to_primitive_receiver(cx, object, receiver, hint)
+}
+
+fn ordinary_to_primitive_receiver(
+    cx: &mut Cx<'_>,
+    object: ObjectId,
+    receiver: Value,
     hint: Hint,
 ) -> Result<Value, Throw> {
     let names = cx.realm.names;
@@ -410,14 +443,15 @@ pub(crate) fn ordinary_to_primitive(
         [names.value_of, names.to_string]
     };
     for name in order {
-        let method = property::get_value(cx, object, Names::key(name))?;
+        let method = property::get(cx, receiver, Names::key(name))?;
         if is_callable(cx.heap, method) {
-            let result = super::call(cx, method, Value::object(object), &[])?;
-            if result.as_object().is_none() {
+            let result = super::call(cx, method, receiver, &[])?;
+            if !result.is_any_object() {
                 return Ok(result);
             }
         }
     }
+    let _ = object;
     Err(error::type_error(cx, "toPrimitive"))
 }
 
@@ -464,7 +498,7 @@ pub(crate) fn to_string(cx: &mut Cx<'_>, value: Value) -> Result<Value, Throw> {
             }
             alloc_text(cx, &value.to_string_radix10())
         }
-        Kind::Object => {
+        Kind::Object | Kind::Struct => {
             let primitive = to_primitive(cx, value, Hint::String)?;
             to_string(cx, primitive)
         }
@@ -490,7 +524,7 @@ pub(crate) fn to_number(cx: &mut Cx<'_>, value: Value) -> Result<f64, Throw> {
         }
         Kind::Symbol => Err(error::type_error(cx, "cannot convert symbol to number")),
         Kind::BigInt => Err(error::type_error(cx, "cannot convert bigint to number")),
-        Kind::Object => {
+        Kind::Object | Kind::Struct => {
             let primitive = to_primitive(cx, value, Hint::Number)?;
             to_number(cx, primitive)
         }
@@ -536,7 +570,7 @@ pub(crate) fn to_property_key(cx: &mut Cx<'_>, value: Value) -> Result<PropertyK
                 .map_err(|error| heap_error(cx, error))
         }
         Kind::Symbol => Ok(PropertyKey::symbol(value.as_symbol().unwrap())),
-        Kind::Object => {
+        Kind::Object | Kind::Struct => {
             let primitive = to_primitive(cx, value, Hint::String)?;
             to_property_key(cx, primitive)
         }
@@ -924,7 +958,7 @@ fn class(value: Value) -> Class {
         Kind::Bool => Class::Bool,
         Kind::Symbol => Class::Symbol,
         Kind::BigInt => Class::BigInt,
-        Kind::Object => Class::Object,
+        Kind::Object | Kind::Struct => Class::Object,
     }
 }
 
@@ -947,6 +981,17 @@ pub(crate) fn instance_of(cx: &mut Cx<'_>, x: Value, f: Value) -> Result<bool, T
             )
         && let Some(prototype) = cx.heap.get_slot(function, 2).as_object()
     {
+        if let Some(sid) = x.as_struct() {
+            if let Some(obj) = cx.heap.packed.inflated_object(sid) {
+                return inherits(cx, f, obj, prototype);
+            }
+            let p = cx.heap.packed.slab(sid.schema()).prototype;
+            return if p == prototype {
+                Ok(true)
+            } else {
+                inherits(cx, f, p, prototype)
+            };
+        }
         let Some(object) = x.as_object() else {
             return Ok(false);
         };
@@ -1027,9 +1072,10 @@ fn ordinary_instance_of(
     f: Value,
     function: ObjectId,
 ) -> Result<bool, Throw> {
-    let Some(object) = x.as_object() else {
+    let x_struct = x.as_struct();
+    if x.as_object().is_none() && x_struct.is_none() {
         return Ok(false);
-    };
+    }
     if cx.heap.object_kind(function) != crate::ObjectKind::Function {
         return super::object::ordinary_has_instance(cx, f, x);
     }
@@ -1045,13 +1091,24 @@ fn ordinary_instance_of(
         }
         _ => property::get_value(cx, function, Names::key(names.prototype))?,
     };
-    let Some(prototype) = prototype.as_object() else {
+    let Some(prototype) = super::object::as_object_or_inflate(cx, prototype)? else {
         return Err(error::type_error(
             cx,
             "operand 'prototype' property is not an object",
         ));
     };
-    inherits(cx, f, object, prototype)
+    if let Some(sid) = x_struct {
+        if let Some(obj) = cx.heap.packed.inflated_object(sid) {
+            return inherits(cx, f, obj, prototype);
+        }
+        let p = cx.heap.packed.slab(sid.schema()).prototype;
+        return if p == prototype {
+            Ok(true)
+        } else {
+            inherits(cx, f, p, prototype)
+        };
+    }
+    inherits(cx, f, x.as_object().unwrap(), prototype)
 }
 
 /// Whether `prototype` is on the chain of `object` (a proxy on the way
@@ -1080,6 +1137,24 @@ fn inherits(
 /// `key in object`.
 #[inline(never)]
 pub(crate) fn has_property(cx: &mut Cx<'_>, key: Value, object: Value) -> Result<bool, Throw> {
+    if let Some(sid) = object.as_struct() {
+        let mark = cx.heap.roots().mark();
+        cx.heap.roots().push(object);
+        let key = to_property_key(cx, key);
+        cx.heap.roots().truncate(mark);
+        let key = key?;
+        if let Some(obj) = cx.heap.packed.inflated_object(sid) {
+            return property::has(cx, obj, key);
+        }
+        let slab = cx.heap.packed.slab(sid.schema());
+        if let crate::heap::atom::KeyKind::String(atom) = key.kind()
+            && slab.lookup_key(atom).is_some()
+        {
+            return Ok(true);
+        }
+        let proto = slab.prototype;
+        return property::has(cx, proto, key);
+    }
     let Some(target) = object.as_object() else {
         return Err(error::type_error(cx, "invalid 'in' operand"));
     };

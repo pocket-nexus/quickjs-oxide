@@ -158,7 +158,7 @@ pub(crate) fn resume(
         argc: saved.argc,
         flags: frame_flags::ENTRY,
     };
-    cx.heap.vm.frames.push(frame);
+    cx.heap.vm.push_frame(frame);
     let pc = saved.pc as usize;
     let point = pc.checked_sub(1).map(|at| unit.code[at]);
     let mut thrown = None;
@@ -183,7 +183,7 @@ pub(crate) fn resume(
     }
     cx.heap.vm.active.push(record);
     let result = if !cx.heap.vm.enter_native() {
-        cx.heap.vm.frames.pop();
+        cx.heap.vm.pop_frame();
         Err(error::stack_overflow(cx))
     } else {
         let result = match thrown {

@@ -619,11 +619,30 @@ impl Runtime {
 
     /// The disassembly of every unit `source` compiles to, root first.
     pub fn disassemble(&self, source: &[u8], filename: &str) -> Result<String, RuntimeError> {
+        self.disassemble_with_options(
+            source,
+            &crate::engine::compiler::CompileOptions::new(filename),
+        )
+    }
+
+    /// The disassembly of every unit `source` compiles to under `options`, root first.
+    pub fn disassemble_with_options(
+        &self,
+        source: &[u8],
+        options: &crate::engine::compiler::CompileOptions,
+    ) -> Result<String, RuntimeError> {
         let mut entry = self.enter()?;
         let debug_info = self.shared.debug_info.get();
         let lowered = {
             let mut compiler = entry.inner.core.compiler();
-            super::compile::compile_script(&mut compiler, source, filename, debug_info)
+            super::compile::compile_script_with_ts(
+                &mut compiler,
+                source,
+                &options.filename,
+                debug_info,
+                options.typescript,
+                options.perceus,
+            )
         };
         let lowered = match lowered {
             Ok(lowered) => lowered,

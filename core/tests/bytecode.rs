@@ -108,6 +108,15 @@ fn every_opcode_round_trips_through_the_disassembler() {
                 builder.ab_int(op, 8, 1, imm);
                 format!("t3, p0, {imm}")
             }
+            Format::ABInt
+                if matches!(
+                    op,
+                    Opcode::NewPackedStruct | Opcode::ReusePackedStruct | Opcode::GuardPackedStruct
+                ) =>
+            {
+                builder.ab_int(op, 8, 1, 0);
+                "t3, p0, 0".into()
+            }
             Format::ABInt => {
                 builder.ab_int(op, 3, 3, 1);
                 "l0, l0, 1".into()
@@ -176,6 +185,8 @@ fn every_opcode_round_trips_through_the_disassembler() {
         expected.push((op, operands));
     }
     builder.op(Opcode::ReturnUndefined);
+    let mut tmp_rt = Runtime::new(HeapLimits::default()).unwrap();
+    let packed_key = tmp_rt.heap_mut().intern_latin1(b"x").unwrap();
     let unit = builder.finish(UnitLayout {
         register_count: 400,
         parameter_count: 2,
@@ -184,6 +195,10 @@ fn every_opcode_round_trips_through_the_disassembler() {
         children: Vec::new(),
         captures: vec![Capture::None],
         name: "every".into(),
+        packed_schemas: vec![oxide_core::PackedSchemaDesc {
+            keys: vec![packed_key].into_boxed_slice(),
+            types: vec![oxide_core::PackedFieldType::Number].into_boxed_slice(),
+        }],
         ..UnitLayout::default()
     });
     // `MakeClosure fn0` needs one child: publish a leaf first.
@@ -1027,4 +1042,556 @@ fn perceus_ownership_verifier_accepts_linear_and_rejects_aliases() {
         ..UnitLayout::default()
     });
     assert_eq!(validate(&bad_flags_unit), Err(ValidateErrorKind::Flags));
+}
+
+#[test]
+fn validator_closes_perceus_packed_and_tree_soundness_gaps() {
+    use oxide_core::bytecode::perceus_flags;
+    use oxide_core::heap::packed::{PackedFieldType, PackedSchemaDesc};
+
+    let key_a = PropertyKey::index(0).unwrap();
+    let key_b = PropertyKey::index(1).unwrap();
+    // Build schema using Runtime atoms so PackedSchemaDesc is valid for execution too.
+    let mut rt = Runtime::new(HeapLimits::default()).unwrap();
+    let atom_a = rt.heap_mut().intern_pinned("a").unwrap();
+    let atom_b = rt.heap_mut().intern_pinned("b").unwrap();
+    let atom_key_a = PropertyKey::atom(atom_a);
+    let atom_key_b = PropertyKey::atom(atom_b);
+    let schema = PackedSchemaDesc {
+        keys: vec![atom_a].into_boxed_slice(),
+        types: vec![PackedFieldType::Any].into_boxed_slice(),
+    };
+
+    // 1. Rejects `SetPackedSlot` on `UniqueParent` while a `BorrowedLocal` aliases its child.
+    let mut bad_set_packed = CodeBuilder::new();
+    bad_set_packed.a_int(Opcode::LoadInt, 3, 1);
+    bad_set_packed.raw(Insn::new(Opcode::NewPackedStruct, 2, 3, 1, 0)); // r2 = MaybeUnique leaf
+    bad_set_packed.raw(Insn::new(Opcode::NewPackedStruct, 1, 2, 2, 0)); // r1 = UniqueParent
+    bad_set_packed.raw(Insn::new(Opcode::GetPackedSlot, 4, 1, 0, atom_key_a.raw())); // r4 = BorrowedLocal
+    bad_set_packed.a_int(Opcode::LoadInt, 5, 2);
+    bad_set_packed.raw(Insn::new(Opcode::SetPackedSlot, 1, 5, 0, atom_key_a.raw())); // would UAF r4!
+    bad_set_packed.a(Opcode::LoadUndefined, 4);
+    bad_set_packed.a(Opcode::DropReg, 1);
+    bad_set_packed.op(Opcode::ReturnUndefined);
+    let bad_set_packed_unit = bad_set_packed.finish(UnitLayout {
+        register_count: 6,
+        local_count: 2,
+        packed_schemas: vec![schema.clone()],
+        ..UnitLayout::default()
+    });
+    assert_eq!(
+        validate(&bad_set_packed_unit),
+        Err(ValidateErrorKind::UnescapedUnique(4))
+    );
+
+    // 2. Rejects `ToObject`/`BorrowReg` on `UniqueParent` followed by `GetField` escaping via `Return`.
+    for borrow_op in [Opcode::ToObject, Opcode::BorrowReg] {
+        let mut bad_borrow_parent = CodeBuilder::new();
+        bad_borrow_parent.raw(Insn::new(Opcode::NewObjectLit, 1, 1, 0, 1)); // r1 = MaybeUnique
+        bad_borrow_parent.raw(Insn::new(Opcode::NewObjectLit, 2, 1, 0, 1)); // r2 = MaybeUnique child
+        bad_borrow_parent.raw(Insn::new(Opcode::InitField, 1, 2, 0, atom_key_a.raw())); // r1 = UniqueParent, r2 = BorrowedLocal
+        bad_borrow_parent.a(Opcode::LoadUndefined, 2);
+        bad_borrow_parent.ab(borrow_op, 3, 1); // r3 = BorrowedTree (NOT leaf!)
+        bad_borrow_parent.ab_key(Opcode::GetField, 4, 3, atom_key_a); // r4 = BorrowedTree!
+        bad_borrow_parent.a(Opcode::Return, 4); // would escape rc==1 child!
+        let bad_unit = bad_borrow_parent.finish(UnitLayout {
+            register_count: 6,
+            local_count: 2,
+            ..UnitLayout::default()
+        });
+        assert_eq!(
+            validate(&bad_unit),
+            Err(ValidateErrorKind::UnescapedUnique(4))
+        );
+    }
+
+    // 3. Rejects `GetElem` on `BorrowedParam` (`TREE_BORROW`) or `BorrowedTree` escaping via `Return`.
+    let mut bad_get_elem_tree_borrow = CodeBuilder::new();
+    bad_get_elem_tree_borrow.a_int(Opcode::LoadInt, 2, 0);
+    bad_get_elem_tree_borrow.abc(Opcode::GetElem, 3, 1, 2); // r1 = BorrowedParam(TREE_BORROW) -> r3 = BorrowedTree
+    bad_get_elem_tree_borrow.a(Opcode::Return, 3);
+    let bad_elem_unit = bad_get_elem_tree_borrow.finish(UnitLayout {
+        register_count: 4,
+        parameter_count: 1,
+        borrow_args: 0b01,
+        perceus_flags: perceus_flags::TREE_BORROW,
+        ..UnitLayout::default()
+    });
+    assert_eq!(
+        validate(&bad_elem_unit),
+        Err(ValidateErrorKind::UnescapedUnique(3))
+    );
+
+    // 4. Rejects `BorrowReg r1, r2` / `ToObject r1, r2` overwriting `r1` in `PERCEUS_UNIQUE` + `borrow_args`.
+    for borrow_op in [Opcode::BorrowReg, Opcode::ToObject] {
+        let mut bad_overwrite_r1 = CodeBuilder::new();
+        bad_overwrite_r1.a(Opcode::DropReg, 1);
+        bad_overwrite_r1.ab(borrow_op, 1, 2); // r2 = BorrowedParam -> overwriting r1 would drop caller's r2 on return!
+        bad_overwrite_r1.op(Opcode::ReturnUndefined);
+        let bad_unit = bad_overwrite_r1.finish(UnitLayout {
+            register_count: 4,
+            parameter_count: 2,
+            flags: flags::PERCEUS_UNIQUE,
+            borrow_args: 0b10,
+            ..UnitLayout::default()
+        });
+        assert_eq!(
+            validate(&bad_unit),
+            Err(ValidateErrorKind::UnescapedUnique(1))
+        );
+    }
+
+    // 5. Rejects depth-2 `UniqueTree` reading `p.a.b` via `GetField` and escaping via `Return`.
+    let mut bad_depth2 = CodeBuilder::new();
+    bad_depth2.a_int(Opcode::LoadInt, 4, 7);
+    bad_depth2.raw(Insn::new(Opcode::NewPackedStruct, 3, 4, 1, 0)); // r3 = MaybeUnique leaf
+    bad_depth2.raw(Insn::new(Opcode::NewPackedStruct, 2, 3, 2, 0)); // r2 = UniqueParent (depth 1)
+    bad_depth2.raw(Insn::new(Opcode::NewPackedStruct, 1, 2, 2, 0)); // r1 = UniqueTree (depth 2)
+    bad_depth2.ab_key(Opcode::GetField, 5, 1, atom_key_a); // r5 = BorrowedTree
+    bad_depth2.ab_key(Opcode::GetField, 6, 5, atom_key_b); // r6 = BorrowedTree (NOT Safe!)
+    bad_depth2.a(Opcode::Return, 6);
+    let bad_depth2_unit = bad_depth2.finish(UnitLayout {
+        register_count: 7,
+        local_count: 3,
+        packed_schemas: vec![schema.clone()],
+        ..UnitLayout::default()
+    });
+    assert_eq!(
+        validate(&bad_depth2_unit),
+        Err(ValidateErrorKind::UnescapedUnique(6))
+    );
+
+    // 6. `IsUniqueFieldSpread` validates cleanly on non-poison input.
+    let mut good_field_spread = CodeBuilder::new();
+    good_field_spread.raw(Insn::new(
+        Opcode::IsUniqueFieldSpread,
+        2,
+        1,
+        0,
+        atom_key_a.raw(),
+    ));
+    good_field_spread.a(Opcode::Return, 2);
+    let good_field_spread_unit = good_field_spread.finish(UnitLayout {
+        register_count: 3,
+        parameter_count: 1,
+        flags: flags::PERCEUS_UNIQUE,
+        perceus_flags: perceus_flags::TREE_PARAM0,
+        ..UnitLayout::default()
+    });
+    assert_eq!(validate(&good_field_spread_unit), Ok(()));
+
+    // 7. Reading a register inside an overlapping call window (`>= callee`, other than `dst`)
+    //    after `CallPerceus` is rejected (`STATE_CLOBBERED`).
+    let mut bad_clobber = CodeBuilder::new();
+    bad_clobber.a_int(Opcode::LoadInt, 4, 42);
+    bad_clobber.raw(Insn::new(Opcode::CallPerceus, 1, 2, 1, 0)); // callee = r2, clobbers r2..r5
+    bad_clobber.a(Opcode::Return, 4); // r4 was clobbered by the callee frame!
+    let bad_clobber_unit = bad_clobber.finish(UnitLayout {
+        register_count: 5,
+        local_count: 1,
+        ..UnitLayout::default()
+    });
+    assert_eq!(
+        validate(&bad_clobber_unit),
+        Err(ValidateErrorKind::UnescapedUnique(4))
+    );
+
+    // 8. `ForInNext` only reads `b` (iterator) and writes `a` (key) on the taken branch:
+    //    a `STATE_CLOBBERED` `a` is valid on entry, and falling through preserves `a`'s prior state.
+    let mut for_in_clobber = CodeBuilder::new();
+    for_in_clobber.raw(Insn::new(Opcode::CallPerceus, 1, 3, 0, 0)); // pc 0: clobbers r3..r5
+    for_in_clobber.ab(Opcode::ForInStart, 2, 0); // pc 1: r2 = iterator over Safe `this`
+    for_in_clobber.ab_jump(Opcode::ForInNext, 4, 2, 4); // pc 2: a=r4 (was clobbered), b=r2 -> pc 4
+    for_in_clobber.raw(Insn::new(Opcode::ReturnUndefined, 0, 0, 0, 0)); // pc 3
+    for_in_clobber.a(Opcode::Return, 4); // pc 4: r4 is Safe on the taken branch
+    let for_in_unit = for_in_clobber.finish(UnitLayout {
+        register_count: 5,
+        local_count: 2,
+        ..UnitLayout::default()
+    });
+    assert_eq!(validate(&for_in_unit), Ok(()));
+    let _ = (key_a, key_b);
+}
+
+/// Deterministic adversarial fuzzer for `validate.rs` + Perceus/PackedStruct VM execution.
+///
+/// Generates thousands of random short bytecode programs mixing Perceus ownership
+/// opcodes, `PackedStruct` opcodes, borrows, `TakeUniqueSlot`, `Reuse*`, `CallPerceus`,
+/// branches, and `try/catch` handlers. Every program accepted by `validate()` is
+/// executed in a `Runtime` (under `gc-stress`, every allocation safepoint verifies
+/// full heap liveness + Perceus RC graph invariants + quarantine-on-free). Any
+/// soundness hole in `validate.rs` or runtime RC barriers triggers an immediate panic.
+#[test]
+fn perceus_verifier_fuzz_under_gc_stress() {
+    use oxide_core::bytecode::{REUSE_TREE_FLAG, perceus_call, perceus_flags};
+    use oxide_core::heap::packed::{PackedFieldType, PackedSchemaDesc};
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn range(&mut self, n: usize) -> usize {
+            (self.next() as usize) % n
+        }
+        fn u8(&mut self, n: u8) -> u8 {
+            (self.next() as u8) % n
+        }
+    }
+
+    let mut rt = Runtime::new(HeapLimits::default()).unwrap();
+    let atom_a = rt.heap_mut().intern_pinned("a").unwrap();
+    let atom_b = rt.heap_mut().intern_pinned("b").unwrap();
+    let key_a = PropertyKey::atom(atom_a);
+    let key_b = PropertyKey::atom(atom_b);
+
+    let schema_prim = PackedSchemaDesc {
+        keys: vec![atom_a].into_boxed_slice(),
+        types: vec![PackedFieldType::Number].into_boxed_slice(),
+    };
+    let schema_any = PackedSchemaDesc {
+        keys: vec![atom_a].into_boxed_slice(),
+        types: vec![PackedFieldType::Any].into_boxed_slice(),
+    };
+    let schema_pair = PackedSchemaDesc {
+        keys: vec![atom_a, atom_b].into_boxed_slice(),
+        types: vec![PackedFieldType::Any, PackedFieldType::Number].into_boxed_slice(),
+    };
+
+    // Publish helper callees (`PERCEUS_UNIQUE`, `TREE_PARAM0`, `borrow_args`, `TREE_BORROW`)
+    // so the fuzzer also exercises multi-frame `CallPerceus` & unwind paths.
+    let mut helper_units = Vec::new();
+    // Helper 0: `PERCEUS_UNIQUE` leaf reuse (`ReuseObjectLit`)
+    {
+        let mut b = CodeBuilder::new();
+        b.a_int(Opcode::LoadInt, 2, 7);
+        b.ab_int(Opcode::ReuseObjectLit, 2, 1, 1 << 24);
+        b.a(Opcode::Return, 2);
+        let u = b.finish(UnitLayout {
+            register_count: 4,
+            parameter_count: 1,
+            constant_count: 1,
+            flags: flags::PERCEUS_UNIQUE,
+            ..UnitLayout::default()
+        });
+        assert_eq!(validate(&u), Ok(()));
+        helper_units.push(u);
+    }
+    // Helper 1: `TREE_PARAM0` nested `TakeUniqueSlot` + `ReuseSpreadLit`
+    {
+        let mut b = CodeBuilder::new();
+        b.raw(Insn::new(Opcode::TakeUniqueSlot, 2, 1, 0, key_a.raw()));
+        b.a_int(Opcode::LoadInt, 3, 9);
+        b.ab_int(
+            Opcode::ReuseSpreadLit,
+            3,
+            2,
+            ((1u32 << 24) | REUSE_TREE_FLAG) as i32,
+        );
+        b.ab(Opcode::MoveUnique, 4, 3);
+        b.ab_int(
+            Opcode::ReuseSpreadLit,
+            4,
+            1,
+            ((1u32 << 24) | REUSE_TREE_FLAG) as i32,
+        );
+        b.a(Opcode::Return, 4);
+        let u = b.finish(UnitLayout {
+            register_count: 6,
+            parameter_count: 1,
+            constant_count: 1,
+            flags: flags::PERCEUS_UNIQUE,
+            perceus_flags: perceus_flags::TREE_PARAM0,
+            ..UnitLayout::default()
+        });
+        assert_eq!(validate(&u), Ok(()));
+        helper_units.push(u);
+    }
+    // Helper 2: `borrow_args = 0b01`, `TREE_BORROW` read-only helper
+    {
+        let mut b = CodeBuilder::new();
+        b.raw(Insn::new(Opcode::GetPackedSlot, 2, 1, 0x80, key_a.raw()));
+        b.a(Opcode::Return, 2);
+        let u = b.finish(UnitLayout {
+            register_count: 4,
+            parameter_count: 1,
+            constant_count: 1,
+            borrow_args: 0b01,
+            perceus_flags: perceus_flags::TREE_BORROW,
+            ..UnitLayout::default()
+        });
+        assert_eq!(validate(&u), Ok(()));
+        helper_units.push(u);
+    }
+    // Helper 3: throws after receiving `PERCEUS_UNIQUE` + `borrow_args` to exercise unwind
+    {
+        let mut b = CodeBuilder::new();
+        b.a_int(Opcode::LoadInt, 3, 1);
+        b.a(Opcode::Throw, 3);
+        let u = b.finish(UnitLayout {
+            register_count: 4,
+            parameter_count: 2,
+            constant_count: 1,
+            flags: flags::PERCEUS_UNIQUE,
+            borrow_args: 0b10,
+            ..UnitLayout::default()
+        });
+        assert_eq!(validate(&u), Ok(()));
+        helper_units.push(u);
+    }
+
+    let helper_ids: Vec<_> = {
+        let mut compiler = rt.compiler();
+        helper_units
+            .into_iter()
+            .map(|u| compiler.publish(u).unwrap())
+            .collect()
+    };
+    let helper_consts = [Value::string(atom_a)];
+    let mut helper_fns = Vec::new();
+    let mut helper_handles = Vec::new();
+    for &uid in &helper_ids {
+        let f = rt.instantiate(uid, &[&helper_consts]).unwrap();
+        let v = Value::object(f);
+        helper_handles.push(rt.hold(v));
+        helper_fns.push(v);
+    }
+
+    let mut rng = Rng(0x5EED_CAFE_BEEF_1234);
+    let mut validated_and_ran = 0usize;
+    let mut rejected = 0usize;
+    let schemas = vec![schema_prim, schema_any, schema_pair];
+
+    for iter in 0..4000usize {
+        let regs: u8 = 7;
+        let len = 4 + rng.range(10);
+        let mut b = CodeBuilder::new();
+        // Seed register 1..=3 with valid producers so a high fraction pass `validate()`
+        // and actually exercise non-trivial unique/tree/borrow runtime states!
+        let seed_mode = rng.range(4);
+        match seed_mode {
+            0 => {
+                b.raw(Insn::new(Opcode::NewObjectLit, 1, 1, 0, 2));
+                b.raw(Insn::new(Opcode::NewObjectLit, 2, 1, 0, 1));
+            }
+            1 => {
+                b.a_int(Opcode::LoadInt, 3, (iter & 0x7f) as i32);
+                b.raw(Insn::new(Opcode::NewPackedStruct, 2, 3, 1, 0));
+                b.raw(Insn::new(Opcode::NewPackedStruct, 1, 2, 2, 1));
+            }
+            2 => {
+                b.a_int(Opcode::LoadInt, 2, 11);
+                b.a_int(Opcode::LoadInt, 3, 22);
+                b.raw(Insn::new(Opcode::NewPackedStruct, 1, 2, 1, 2));
+            }
+            _ => {
+                b.raw(Insn::new(Opcode::NewObjectLit, 1, 1, 0, 2));
+                b.a_int(Opcode::LoadInt, 2, 5);
+                b.raw(Insn::new(Opcode::NewArray, 2, 2, 1, 1));
+            }
+        }
+
+        let body_start = b.pc();
+        for _ in 0..len {
+            let a = 1 + rng.u8(regs - 1);
+            let rb = 1 + rng.u8(regs - 1);
+            let rc = 1 + rng.u8(regs - 1);
+            let key = if rng.range(2) == 0 { key_a } else { key_b };
+            match rng.range(26) {
+                0 => {
+                    b.raw(Insn::new(Opcode::NewObjectLit, a, rng.u8(2), 0, 2));
+                }
+                1 => {
+                    // `InitField` requires `a` to be an ordinary literal object created by `NewObjectLit`.
+                    if a != rb {
+                        b.raw(Insn::new(Opcode::NewObjectLit, a, rng.u8(2), 0, 2));
+                        b.raw(Insn::new(Opcode::InitField, a, rb, 0, key.raw()));
+                    }
+                }
+                2 => {
+                    let schema_idx = rng.u8(3) as u32;
+                    let src = if schema_idx == 2 {
+                        1 + rng.u8(regs - 2)
+                    } else {
+                        rb
+                    };
+                    b.raw(Insn::new(
+                        Opcode::NewPackedStruct,
+                        a,
+                        src,
+                        rng.u8(3),
+                        schema_idx,
+                    ));
+                }
+                3 => {
+                    let tree = rng.u8(2);
+                    let imm = (1u32 << 24) | if tree != 0 { REUSE_TREE_FLAG } else { 0 };
+                    if a != rb {
+                        b.ab_int(Opcode::ReuseObjectLit, a, rb, imm as i32);
+                    }
+                }
+                4 => {
+                    let tree = rng.u8(2);
+                    let imm = (1u32 << 24) | if tree != 0 { REUSE_TREE_FLAG } else { 0 };
+                    if a != rb {
+                        b.ab_int(Opcode::ReuseSpreadLit, a, rb, imm as i32);
+                    }
+                }
+                5 => {
+                    let schema_idx = rng.u8(2) as u32; // 1-field schemas
+                    let tree = rng.u8(2);
+                    if a != rb {
+                        b.raw(Insn::new(
+                            Opcode::ReusePackedStruct,
+                            a,
+                            rb,
+                            tree,
+                            schema_idx,
+                        ));
+                    }
+                }
+                6 => {
+                    let is_prim = if rng.range(2) == 0 { 0x80 } else { 0 };
+                    b.raw(Insn::new(Opcode::GetPackedSlot, a, rb, is_prim, key.raw()));
+                }
+                7 => {
+                    b.raw(Insn::new(Opcode::SetPackedSlot, a, rb, 0, key.raw()));
+                }
+                8 => {
+                    if a != rb {
+                        b.raw(Insn::new(Opcode::TakeUniqueSlot, a, rb, 0, key.raw()));
+                    }
+                }
+                9 => {
+                    b.ab(Opcode::IsUniqueSpread, a, rb);
+                }
+                10 => {
+                    b.raw(Insn::new(Opcode::IsUniqueFieldSpread, a, rb, 0, key.raw()));
+                }
+                11 => {
+                    b.ab_int(Opcode::GuardPackedStruct, a, rb, rng.u8(3) as i32);
+                }
+                12 => {
+                    b.ab(Opcode::BorrowReg, a, rb);
+                }
+                13 => {
+                    b.ab(Opcode::ToObject, a, rb);
+                }
+                14 => {
+                    b.ab(Opcode::MoveUnique, a, rb);
+                }
+                15 => {
+                    b.a(Opcode::DropReg, a);
+                }
+                16 => {
+                    b.a(Opcode::EscapeReg, a);
+                }
+                17 => {
+                    b.ab_key(Opcode::GetField, a, rb, key);
+                }
+                18 => {
+                    b.abc(Opcode::GetElem, a, rb, rc);
+                }
+                19 => {
+                    b.ab_key(Opcode::SetField, a, rb, key);
+                }
+                20 => {
+                    b.a_int(Opcode::LoadInt, a, rng.u8(16) as i32);
+                }
+                21 => {
+                    b.a(Opcode::LoadUndefined, a);
+                }
+                22 => {
+                    // Load one of the helper functions and call via `CallPerceus`!
+                    let callee_reg = 1 + rng.u8(regs - 3);
+                    let helper_const = 1 + rng.u8(4) as u32;
+                    b.a_const(Opcode::LoadConst, callee_reg, helper_const);
+                    let argc = 1 + rng.u8(2);
+                    if callee_reg + 1 + argc <= regs {
+                        let mode = match rng.range(4) {
+                            0 => 0u32,
+                            1 => perceus_call::TREE_RETURN,
+                            2 => perceus_call::BORROW_ONLY | 0b01,
+                            _ => 0b10,
+                        };
+                        b.raw(Insn::new(Opcode::CallPerceus, a, callee_reg, argc, mode));
+                    }
+                }
+                23 => {
+                    b.raw(Insn::new(Opcode::NewArray, a, rb, rng.u8(2), 1));
+                }
+                24 => {
+                    // Store to global to test escape-checking!
+                    b.a_key(Opcode::SetGlobal, a, key);
+                }
+                _ => {
+                    b.a(Opcode::Throw, a);
+                }
+            }
+        }
+        let ret_reg = 1 + rng.u8(regs - 1);
+        b.a(Opcode::Return, ret_reg);
+        let end_pc = b.pc();
+
+        // Optionally attach a catch handler covering part of the body.
+        if rng.range(3) == 0 && end_pc > body_start + 2 {
+            let catch_pc = end_pc - 1;
+            b.handler(Handler {
+                start: body_start,
+                end: catch_pc,
+                target: catch_pc,
+                register: u16::from(ret_reg),
+            });
+        }
+
+        let unit = b.finish(UnitLayout {
+            register_count: u16::from(regs),
+            local_count: 2,
+            constant_count: 5,
+            packed_schemas: schemas.clone(),
+            ..UnitLayout::default()
+        });
+
+        if validate(&unit).is_err() {
+            rejected += 1;
+            continue;
+        }
+        validated_and_ran += 1;
+
+        let mut constants = vec![Value::string(atom_a)];
+        constants.extend_from_slice(&helper_fns);
+        let (unit_id, func, disasm) = {
+            let mut compiler = rt.transient_compiler();
+            let uid = compiler.publish(unit).unwrap();
+            let f = compiler.instantiate(uid, &[&constants]).unwrap();
+            drop(compiler);
+            let h = rt.hold(Value::object(f));
+            let d = rt.disassemble(uid);
+            (h, f, d)
+        };
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = rt.call(Value::object(func), Value::UNDEFINED, &[]);
+            rt.release(unit_id);
+            rt.run_gc();
+        }));
+        if res.is_err() {
+            panic!("FUZZ FAILURE at iter={iter}:\n{disasm}");
+        }
+        if validated_and_ran.is_multiple_of(32) {
+            rt.run_gc();
+        }
+    }
+    rt.run_gc();
+    for h in helper_handles {
+        rt.release(h);
+    }
+    assert!(
+        validated_and_ran >= 150 && rejected > 0,
+        "expected rich fuzz coverage: validated_and_ran={validated_and_ran}, rejected={rejected}"
+    );
 }

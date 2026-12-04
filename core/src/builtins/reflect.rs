@@ -44,7 +44,7 @@ pub(super) fn install(cx: &mut Cx<'_>) -> Result<(), HeapError> {
 }
 
 fn target(cx: &mut Cx<'_>, site: &CallSite) -> Result<ObjectId, Throw> {
-    match site.arg(cx, 0).as_object() {
+    match internal::as_object_or_inflate(cx, site.arg(cx, 0))? {
         Some(object) => Ok(object),
         None => Err(error::type_error(cx, "not an object")),
     }
@@ -106,12 +106,13 @@ pub(super) fn delete_property(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, 
 }
 
 pub(super) fn get(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
+    let target_val = site.arg(cx, 0);
     let object = target(cx, &site)?;
     let key = key(cx, &site, 1)?;
     let receiver = if site.argc > 2 {
         site.arg(cx, 2)
     } else {
-        Value::object(object)
+        target_val
     };
     internal::get(cx, object, key, receiver)
 }
@@ -159,13 +160,14 @@ pub(super) fn prevent_extensions(cx: &mut Cx<'_>, site: CallSite) -> Result<Valu
 }
 
 pub(super) fn set(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
+    let target_val = site.arg(cx, 0);
     let object = target(cx, &site)?;
     let key = key(cx, &site, 1)?;
     let value = site.arg(cx, 2);
     let receiver = if site.argc > 3 {
         site.arg(cx, 3)
     } else {
-        Value::object(object)
+        target_val
     };
     internal::set(cx, object, key, value, receiver).map(Value::bool)
 }
@@ -173,7 +175,7 @@ pub(super) fn set(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
 pub(super) fn set_prototype_of(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let object = target(cx, &site)?;
     let prototype = site.arg(cx, 1);
-    if prototype.as_object().is_none() && !prototype.is_null() {
+    if !prototype.is_any_object() && !prototype.is_null() {
         return Err(error::type_error(cx, "not an object"));
     }
     internal::set_prototype_of(cx, object, prototype).map(Value::bool)

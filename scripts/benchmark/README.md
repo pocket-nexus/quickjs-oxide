@@ -94,6 +94,31 @@ time ratio to `--reference` and, with `--instructions`, its instruction ratio
 to four places, followed by the geometric means. A workload with any failed
 sample shows `fail`.
 
+## ts-suite
+
+```sh
+python3 scripts/benchmark/bench.py ts-suite build --edition js --oracle node --output target/ts-suite-js
+python3 scripts/benchmark/bench.py ts-suite build --edition ts --output target/ts-suite-ts
+python3 scripts/benchmark/bench.py ts-suite table \
+  target/ts-bench-js/results.json target/ts-bench-ts/results.json --reference base_js
+```
+
+`ts-suite build` generates the eight project-authored TypeScript V8-v7 domain
+programs (`ts-v8-richards`, `ts-v8-deltablue`, `ts-v8-crypto`,
+`ts-v8-raytrace`, `ts-v8-earley-boyer`, `ts-v8-regexp`, `ts-v8-splay`,
+`ts-v8-navier-stokes`) and a `run` manifest. `--edition ts` emits `.ts` sources
+using `const enum`, `interface`, generic classes and explicit type annotations
+for direct TypeScript compilation; `--edition js` emits the paired plain-JS
+baseline with runtime enum objects and erased types, identical loop counts and
+identical checksum outputs. `--smoke` uses small iteration counts for
+verification, and `--oracle` checks every generated program's stdout at build
+time.
+
+`ts-suite table` merges one or more `run` `results.json` files and prints a
+Markdown table of median wall time, retired instructions and peak memory
+footprint alongside each engine's ratios and geometric means relative to
+`--reference`.
+
 ## fixed-matrix
 
 ```sh

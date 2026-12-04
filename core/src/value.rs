@@ -8,21 +8,22 @@
 //! | --- | --- | --- |
 //! | `0xFFF9` | Int32 | `i32` |
 //! | `0xFFFA` | Bool, Undefined, Null, Empty | bits 0–1: 0 Bool, 1 Undefined, 2 Null, 3 Empty; bit 2: the boolean |
-//! | `0xFFFB` | Object | `u32` object index |
-//! | `0xFFFC` | String | `u32` string index |
-//! | `0xFFFD` | Symbol | `u32` symbol index |
-//! | `0xFFFE` | BigInt | `u32` BigInt index |
-//! | `0xFFFF` | reserved | |
+//! | `0xFFFB` | String | `u32` string index |
+//! | `0xFFFC` | Symbol | `u32` symbol index |
+//! | `0xFFFD` | BigInt | `u32` BigInt index |
+//! | `0xFFFE` | Object | `u32` object index |
+//! | `0xFFFF` | Struct | `u32` packed struct handle (`10-bit schema_id \| 22-bit slot`) |
 
 use core::fmt;
 
 const TAG_SHIFT: u32 = 48;
 const TAG_INT32: u64 = 0xFFF9;
 const TAG_SPECIAL: u64 = 0xFFFA;
-const TAG_OBJECT: u64 = 0xFFFB;
-const TAG_STRING: u64 = 0xFFFC;
-const TAG_SYMBOL: u64 = 0xFFFD;
-const TAG_BIGINT: u64 = 0xFFFE;
+const TAG_STRING: u64 = 0xFFFB;
+const TAG_SYMBOL: u64 = 0xFFFC;
+const TAG_BIGINT: u64 = 0xFFFD;
+const TAG_OBJECT: u64 = 0xFFFE;
+const TAG_STRUCT: u64 = 0xFFFF;
 
 /// Lowest boxed bit pattern; everything below it is a double.
 const BOXED_MIN: u64 = TAG_INT32 << TAG_SHIFT;
@@ -53,20 +54,23 @@ pub enum Kind {
     String,
     Symbol,
     BigInt,
+    /// Schema-keyed compact object allocated in a `PackedSlab` (`0xFFFF`).
+    /// Semantically indistinguishable from a plain JS `Object`.
+    Struct,
 }
 
-/// `kind()` lookup: index 0 is every double, 1..=6 are the boxed tags `0xFFF9`
-/// to `0xFFFE`, 7 is the reserved tag, 8..=11 are the special payloads.
-/// Indices 12..=15 are never produced.
+/// `kind()` lookup: index 0 is every double, 1..=7 are the boxed tags `0xFFF9`
+/// to `0xFFFF`, 8..=11 are the special payloads. Indices 12..=15 are never
+/// produced.
 const KIND_TABLE: [Kind; 16] = [
     Kind::Number,
     Kind::Int32,
     Kind::Bool, // replaced by the special payload index, never read
-    Kind::Object,
     Kind::String,
     Kind::Symbol,
     Kind::BigInt,
-    Kind::Number, // reserved tag `0xFFFF`; never constructed
+    Kind::Object,
+    Kind::Struct, // tag `0xFFFF`
     Kind::Bool,
     Kind::Undefined,
     Kind::Null,
@@ -158,6 +162,11 @@ impl Value {
         Value(boxed(TAG_BIGINT, id.0))
     }
 
+    #[inline]
+    pub const fn packed_struct(id: StructId) -> Value {
+        Value(boxed(TAG_STRUCT, id.0))
+    }
+
     /// The raw bit pattern.
     #[inline]
     pub const fn bits(self) -> u64 {
@@ -188,6 +197,12 @@ impl Value {
     #[inline]
     pub const fn is_int32(self) -> bool {
         self.0 >> TAG_SHIFT == TAG_INT32
+    }
+
+    /// `true`, `false`, `null`, or `undefined`.
+    #[inline]
+    pub const fn is_special(self) -> bool {
+        self.0 >> TAG_SHIFT == TAG_SPECIAL
     }
 
     #[inline]
@@ -221,6 +236,17 @@ impl Value {
     pub const fn as_int32(self) -> Option<i32> {
         if self.is_int32() {
             Some(self.0 as u32 as i32)
+        } else {
+            None
+        }
+    }
+
+    /// Unboxes a pair of `Int32` values with a single tag check and branch.
+    #[inline(always)]
+    pub const fn both_int32(x: Value, y: Value) -> Option<(i32, i32)> {
+        const INT32_TAG: u64 = TAG_INT32 << TAG_SHIFT;
+        if (((x.0 ^ INT32_TAG) | (y.0 ^ INT32_TAG)) >> 32) == 0 {
+            Some((x.0 as u32 as i32, y.0 as u32 as i32))
         } else {
             None
         }
@@ -276,11 +302,33 @@ impl Value {
         }
     }
 
+    #[inline]
+    pub const fn as_struct(self) -> Option<StructId> {
+        match self.payload_if(TAG_STRUCT) {
+            Some(index) => Some(StructId(index)),
+            None => None,
+        }
+    }
+
+    /// True when `self` is a `PackedStruct` of `schema_id` (`0..1024`), in one
+    /// shift and compare.
+    #[inline(always)]
+    pub const fn is_struct_schema(self, schema_id: u16) -> bool {
+        (self.0 >> 22) == ((TAG_STRUCT << 26) | schema_id as u64)
+    }
+
+    /// True when `self` is any JS object (`Object` or `PackedStruct`), in one
+    /// comparison because `TAG_OBJECT` (`0xFFFE`) and `TAG_STRUCT` (`0xFFFF`)
+    /// occupy the top two tags.
+    #[inline(always)]
+    pub const fn is_any_object(self) -> bool {
+        (self.0 >> TAG_SHIFT) >= TAG_OBJECT
+    }
+
     /// True for the kinds whose payload is a heap index.
     #[inline]
     pub const fn is_heap(self) -> bool {
-        let tag = self.0 >> TAG_SHIFT;
-        tag >= TAG_OBJECT && tag <= TAG_BIGINT
+        (self.0 >> TAG_SHIFT) >= TAG_STRING
     }
 }
 
@@ -297,6 +345,12 @@ impl fmt::Debug for Value {
             Kind::String => write!(f, "String({})", self.0 as u32),
             Kind::Symbol => write!(f, "Symbol({})", self.0 as u32),
             Kind::BigInt => write!(f, "BigInt({})", self.0 as u32),
+            Kind::Struct => write!(
+                f,
+                "Struct(schema={}, slot={})",
+                (self.0 as u32) >> 22,
+                (self.0 as u32) & 0x3F_FFFF
+            ),
         }
     }
 }
@@ -356,6 +410,36 @@ identifier!(
     /// record: the heap side of one published code unit.
     BytecodeId
 );
+identifier!(
+    /// Handle of a schema-keyed `PackedStruct` (`0xFFFF`): top 10 bits are the
+    /// schema index (`0..1024`), low 22 bits are the slot index inside that
+    /// schema's slab (`0..4_194_304`).
+    StructId
+);
+
+impl StructId {
+    pub const MAX_SCHEMAS: usize = 1 << 10;
+    pub const MAX_SLOTS: u32 = 1 << 22;
+    pub const SLOT_MASK: u32 = Self::MAX_SLOTS - 1;
+    pub const SCHEMA_SHIFT: u32 = 22;
+
+    #[inline(always)]
+    pub const fn new(schema: u16, slot: u32) -> Self {
+        debug_assert!((schema as usize) < Self::MAX_SCHEMAS);
+        debug_assert!(slot < Self::MAX_SLOTS);
+        StructId(((schema as u32) << Self::SCHEMA_SHIFT) | slot)
+    }
+
+    #[inline(always)]
+    pub const fn schema(self) -> u16 {
+        (self.0 >> Self::SCHEMA_SHIFT) as u16
+    }
+
+    #[inline(always)]
+    pub const fn slot(self) -> u32 {
+        self.0 & Self::SLOT_MASK
+    }
+}
 
 impl ScopeId {
     #[inline]

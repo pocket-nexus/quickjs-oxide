@@ -82,7 +82,7 @@ fn convert(cx: &mut Cx<'_>, value: Value, constructor: bool) -> Result<Value, Th
         Kind::Undefined | Kind::Null | Kind::Empty | Kind::Number | Kind::Int32 | Kind::Symbol => {
             Err(error::type_error(cx, failure))
         }
-        Kind::Object => unreachable!("ToPrimitive returned an object"),
+        Kind::Object | Kind::Struct => unreachable!("ToPrimitive returned an object"),
     }
 }
 

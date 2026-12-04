@@ -162,6 +162,14 @@ impl<'source> Parser<'source> {
             return Err(self.syntax_here("invalid method name"));
         }
 
+        if self.typescript {
+            let _ = self.consume_punctuator(Punctuator::Question)?;
+            if !self.current().line_terminator_before && self.is_punctuator(Punctuator::Not) {
+                self.advance()?;
+            }
+            let _ = self.maybe_parse_ts_type_annotation()?;
+        }
+
         let local =
             self.register_private_binding(name, span, BindingKind::PrivateField { is_static })?;
         // Unlike a normal lexical initializer, this opcode allocates and stores
@@ -364,6 +372,8 @@ mod tests {
             pending_unsupported: None,
             lookahead: Default::default(),
             stack_guard: crate::engine::compiler::stack_guard::ParserStackGuard::new(),
+            typescript: false,
+            ts_env: Default::default(),
         };
         parser.push_scope(ScopeKind::ClassPrivate);
         parser

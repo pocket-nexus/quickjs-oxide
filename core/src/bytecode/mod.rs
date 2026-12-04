@@ -191,7 +191,26 @@ pub mod perceus_call {
     /// Bit 8 of `CallPerceus::imm`: borrow-only call (no linear argument 0
     /// transfer and return value is `Safe`, not `MaybeUnique`).
     pub const BORROW_ONLY: u32 = 1 << 8;
+    /// Bit 9 of `CallPerceus::imm`: return value may be a `UniqueParent` tree.
+    pub const TREE_RETURN: u32 = 1 << 9;
 }
+
+/// Extra Perceus unit flags stored in `CodeUnit::perceus_flags`.
+pub mod perceus_flags {
+    /// Parameter 0 (`r1`) enters as `STATE_UNIQUE_PARENT` and `Return` may
+    /// return `STATE_UNIQUE_PARENT` (tree-consistent Perceus ownership).
+    pub const TREE_PARAM0: u8 = 1 << 0;
+    /// Read-only borrowed parameters may be `UniqueParent` trees (reading an
+    /// `Any` field yields `BorrowedLocal` instead of `Safe`).
+    pub const TREE_BORROW: u8 = 1 << 1;
+}
+
+/// Bit 23 of `ReuseObjectLit`/`ReuseSpreadLit` `imm`: enables tree mode
+/// (accepts `UniqueParent` candidate and linearly moves `MaybeUnique`/`UniqueParent`
+/// field values into the result without saturating them).
+pub const REUSE_TREE_FLAG: u32 = 1 << 23;
+/// Mask for the constant-pool start index inside `ReuseObjectLit`/`ReuseSpreadLit` `imm`.
+pub const REUSE_POOL_MASK: u32 = 0x007f_ffff;
 
 /// Where a closure created by `MakeClosure` gets one captured cell, read in
 /// the frame that runs the `MakeClosure`.
@@ -262,6 +281,8 @@ pub struct CodeUnit {
     /// validator: `CallPerceus` may pass `rc == 1` values into these slots
     /// without saturating `rc` to `255`.
     pub borrow_args: u8,
+    /// Extra Perceus unit flags ([`perceus_flags`]), e.g. tree-consistent ownership.
+    pub perceus_flags: u8,
     /// Distinct `this.x =` names in a constructor body: the slots `New`
     /// reserves on the receiver.
     pub this_slots: u16,
@@ -299,6 +320,10 @@ pub struct CodeUnit {
     /// when it is published; empty for a static unit, whose atoms are
     /// pinned.
     pub atoms: Box<[crate::value::StringId]>,
+    /// TypeScript `PackedStruct` schema descriptors referenced by
+    /// `NewPackedStruct`, `ReusePackedStruct`, and `GuardPackedStruct`.
+    /// Empty for plain JavaScript units.
+    pub packed_schemas: Box<[crate::heap::packed::PackedSchemaDesc]>,
 }
 
 impl CodeUnit {
@@ -503,6 +528,11 @@ impl CodeUnit {
                 _ => None,
             })
             .chain(self.name_atom)
+            .chain(
+                self.packed_schemas
+                    .iter()
+                    .flat_map(|s| s.keys.iter().copied()),
+            )
     }
 
     /// Bytes the unit holds: its instructions, tables, positions, source

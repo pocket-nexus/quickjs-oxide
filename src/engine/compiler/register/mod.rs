@@ -39,10 +39,13 @@ use std::fmt;
 
 use oxide_core::bytecode::builder::UnitLayout;
 use oxide_core::bytecode::{
-    Capture, CodeBuilder, CodeUnit, CodeUnitId, Handler, Opcode, ValidateError, flags, perceus_call,
+    Capture, CodeBuilder, CodeUnit, CodeUnitId, Handler, Opcode, REUSE_POOL_MASK, REUSE_TREE_FLAG,
+    ValidateError, flags, perceus_call,
 };
 use oxide_core::vm::compile::Compiler;
-use oxide_core::{HeapError, ObjectId, PropertyKey, Runtime, StringId, Value as CoreValue};
+use oxide_core::{
+    HeapError, ObjectId, PackedSchemaDesc, PropertyKey, Runtime, StringId, Value as CoreValue,
+};
 
 use self::analysis::{Analysis, analyze_into};
 use self::liveness::{
@@ -135,12 +138,22 @@ pub(crate) fn lower_script_into(
 /// function's source text moves into its unit instead of being copied.
 pub(crate) fn lower_owned_script_into(
     runtime: &mut Compiler<'_>,
+    script: UnlinkedFunction,
+) -> Result<LoweredScript, LowerError> {
+    lower_owned_script_into_with_perceus(runtime, script, true)
+}
+
+/// [`lower_owned_script_into`] with explicit Perceus/PackedStruct lowering toggle.
+pub(crate) fn lower_owned_script_into_with_perceus(
+    runtime: &mut Compiler<'_>,
     mut script: UnlinkedFunction,
+    perceus: bool,
 ) -> Result<LoweredScript, LowerError> {
     let mut sources = Vec::new();
     script.take_sources(&mut sources);
     let tree = TreeCache {
         sources: Some(sources.into_iter()),
+        disable_perceus: !perceus,
         ..TreeCache::default()
     };
     lower_script_with(runtime, &script, tree)
@@ -170,15 +183,20 @@ fn lower_script_with(
 /// Lowers a compiled module's function tree into `runtime` and describes
 /// its bindings, requests, imports and exports for the core's module
 /// records; also returns the root unit.
-pub(crate) fn lower_module_tree_into(
+pub(crate) fn lower_module_tree_into_with_perceus(
     runtime: &mut Compiler<'_>,
     module: &crate::engine::code::module::UnlinkedModule,
+    perceus: bool,
 ) -> Result<(oxide_core::vm::module::ModuleSource, CodeUnitId), LowerError> {
     use crate::engine::code::module::{
         ModuleExportTarget, ModuleImportName, ModuleLinkInitializerValue,
     };
     use oxide_core::vm::module as core;
-    let lowered = lower_script_into(runtime, module.function())?;
+    let tree = TreeCache {
+        disable_perceus: !perceus,
+        ..TreeCache::default()
+    };
+    let lowered = lower_script_with(runtime, module.function(), tree)?;
     let function = module.function();
     let text = |string: &JsString| String::from_utf16_lossy(&string_units(string));
     let name = |name: &ModuleImportName| match name {
@@ -522,6 +540,8 @@ struct TreeCache {
     /// Each function's source text moved out of an owned tree, in the order
     /// the functions lower (children first); `None` copies it from the tree.
     sources: Option<std::vec::IntoIter<Option<Box<[u8]>>>>,
+    /// When `true`, skips Perceus/SROA/PackedStruct planning and emits pure-GC bytecode.
+    disable_perceus: bool,
 }
 
 /// A [`Lowerer`]'s buffers between functions, empty.
@@ -1037,19 +1057,29 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         let origins = std::mem::take(&mut scratch.origins);
         let stack = std::mem::take(&mut scratch.stack);
         debug_assert!(fixups.is_empty() && origins.is_empty() && stack.is_empty());
-        let perceus = plan_function(
-            function,
-            &analysis,
-            &liveness,
-            &captured_locals,
-            &captured_arguments,
-            layout.window_locals,
-            layout.temp_base,
-            layout.temp_registers == u32::MAX,
-            &layout.coalesced.slot_of,
-            child_borrow_args,
-            &tree.perceus_borrow_names,
-        );
+        let perceus = if tree.disable_perceus {
+            PerceusPlan::default()
+        } else {
+            plan_function(
+                function,
+                &analysis,
+                &liveness,
+                &captured_locals,
+                &captured_arguments,
+                layout.window_locals,
+                layout.temp_base,
+                layout.temp_registers == u32::MAX,
+                &layout.coalesced.slot_of,
+                child_borrow_args,
+                &tree.perceus_borrow_names,
+            )
+        };
+        let extra_callee_saved = if layout.temp_registers == u32::MAX {
+            perceus.sroa_reg_count + perceus.reuse_park_reg_count + perceus.packed_park_reg_count
+        } else {
+            0
+        };
+        let temp_base = layout.temp_base + extra_callee_saved;
         Ok(Lowerer {
             runtime,
             tree,
@@ -1058,7 +1088,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             is_script,
             builder: CodeBuilder::with_capacity(function.code().len()),
             stack,
-            temp_base: layout.temp_base,
+            temp_base,
             layout,
             captured_arguments,
             captured_locals,
@@ -1091,6 +1121,18 @@ impl<'a, 'c> Lowerer<'a, 'c> {
     }
 
     // ---- registers ----
+
+    /// Base register of callee-saved `ReuseObjectLit` / `ReuseSpreadLit` parking slots
+    /// (strictly below `self.temp_base` so calls never clobber them).
+    fn reuse_park_base(&self) -> u32 {
+        self.layout.temp_base + self.perceus.sroa_reg_count
+    }
+
+    /// Base register of callee-saved `NewPackedStruct` parking slots
+    /// (strictly below `self.temp_base` so calls never clobber them).
+    fn packed_park_base(&self) -> u32 {
+        self.layout.temp_base + self.perceus.sroa_reg_count + self.perceus.reuse_park_reg_count
+    }
 
     /// The temporary of `depth`: a register, or past the window's
     /// temporaries a slot of the spill scope, named as a spilled local is.
@@ -1955,11 +1997,18 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 self.push_result(at)?;
             }
             I::Object => {
+                if self.perceus.sroa_object_pcs.contains(&pc) {
+                    self.stack.push(Entry::Undefined);
+                    return Ok(1);
+                }
                 if let Some(sp) = self.perceus.reuse_spreads.get(&pc).cloned() {
                     return self.lower_reuse_spread(pc, sp);
                 }
-                if self.perceus.reuse_literals.contains_key(&pc) {
-                    // Placeholder for the `1..=8`-field `ReuseObjectLit` lowered at its final `DefineField`.
+                if self.perceus.reuse_literals.contains_key(&pc)
+                    || self.perceus.packed_literals.contains_key(&pc)
+                {
+                    // Placeholder for `ReuseObjectLit` / `ReusePackedStruct` / `NewPackedStruct`
+                    // lowered at its final `DefineField`.
                     self.stack.push(Entry::Undefined);
                     return Ok(1);
                 }
@@ -2052,6 +2101,10 @@ impl<'a, 'c> Lowerer<'a, 'c> {
 
             // ---- locals and parameters ----
             I::GetLocal(local) | I::GetLocalCheck(local) => {
+                if let Some(&sroa_reg) = self.perceus.sroa_field_reads.get(&pc) {
+                    self.stack.push(Entry::Reg(u32::from(sroa_reg)));
+                    return Ok(2);
+                }
                 let check = matches!(instruction, I::GetLocalCheck(_));
                 self.get_local(local, check)?;
                 if self.perceus.escape_local_at_get.contains(&pc) {
@@ -2060,6 +2113,10 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 }
             }
             I::PutLocal(local) | I::InitializeLocal(local) => {
+                if self.perceus.sroa_put_pcs.contains(&pc) {
+                    let _ = self.pop()?;
+                    return Ok(1);
+                }
                 self.put_local(local, false, false)?
             }
             I::SetLocal(local) => self.put_local(local, true, false)?,
@@ -2137,7 +2194,21 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 let key = self.name_key(name)?;
                 let (_, [object]) = self.pop_operands::<1>()?;
                 let dst = self.result_register()?;
-                let at = self.emit(|b| b.ab_key(Opcode::GetField, dst, object, key));
+                let at = if let Some(&(slot_idx, is_prim)) = self.perceus.packed_get_slots.get(&pc)
+                {
+                    let c = slot_idx | if is_prim { 0x80 } else { 0 };
+                    self.emit(|b| {
+                        b.raw(oxide_core::Insn::new(
+                            Opcode::GetPackedSlot,
+                            dst,
+                            object,
+                            c,
+                            key.raw(),
+                        ))
+                    })
+                } else {
+                    self.emit(|b| b.ab_key(Opcode::GetField, dst, object, key))
+                };
                 self.push_result(at)?;
                 self.emit_drop_after_use(pc)?;
             }
@@ -2145,7 +2216,21 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 let key = self.name_key(name)?;
                 let object = self.operand(self.stack.len() - 1)?;
                 let dst = self.result_register()?;
-                let at = self.emit(|b| b.ab_key(Opcode::GetField, dst, object, key));
+                let at = if let Some(&(slot_idx, is_prim)) = self.perceus.packed_get_slots.get(&pc)
+                {
+                    let c = slot_idx | if is_prim { 0x80 } else { 0 };
+                    self.emit(|b| {
+                        b.raw(oxide_core::Insn::new(
+                            Opcode::GetPackedSlot,
+                            dst,
+                            object,
+                            c,
+                            key.raw(),
+                        ))
+                    })
+                } else {
+                    self.emit(|b| b.ab_key(Opcode::GetField, dst, object, key))
+                };
                 self.push_result(at)?;
             }
             I::GetArrayEl => {
@@ -2181,7 +2266,19 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 if object == 0 {
                     self.this_keys.insert(key.raw());
                 }
-                self.emit(|b| b.ab_key(Opcode::SetField, object, value, key));
+                if let Some(&slot_idx) = self.perceus.packed_set_slots.get(&pc) {
+                    self.emit(|b| {
+                        b.raw(oxide_core::Insn::new(
+                            Opcode::SetPackedSlot,
+                            object,
+                            value,
+                            slot_idx,
+                            key.raw(),
+                        ))
+                    });
+                } else {
+                    self.emit(|b| b.ab_key(Opcode::SetField, object, value, key));
+                }
                 self.emit_drop_after_use(pc)?;
             }
             I::PutArrayEl => {
@@ -2190,6 +2287,91 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 self.emit_drop_after_use(pc)?;
             }
             I::DefineField(name) => {
+                if let Some(&sroa_reg) = self.perceus.sroa_field_writes.get(&pc) {
+                    let (val_depth, entry) = self.pop()?;
+                    if entry == Entry::Canon {
+                        let src_temp = self.temp(val_depth);
+                        if self.unique_temps.remove(&src_temp) {
+                            let sr = Self::r8(src_temp)?;
+                            self.emit(|b| b.a(Opcode::EscapeReg, sr));
+                        }
+                        self.mov(u32::from(sroa_reg), src_temp)?;
+                    } else {
+                        self.load(u32::from(sroa_reg), entry)?;
+                    }
+                    self.last_dest = None;
+                    return Ok(1);
+                }
+                if let Some(&(obj_pc, field_idx)) = self.perceus.packed_prefix_fields.get(&pc) {
+                    let pl = &self.perceus.packed_literals[&obj_pc];
+                    let tracked_mode = pl.tracked_mode;
+                    let park_offset = pl.park_offset;
+                    let packed_park_base = self.packed_park_base();
+                    let dst_temp = packed_park_base + park_offset + field_idx as u32;
+                    let (val_depth, entry) = self.pop()?;
+                    if entry == Entry::Canon {
+                        let src_temp = self.temp(val_depth);
+                        if self.unique_temps.remove(&src_temp) {
+                            if tracked_mode == 2 {
+                                let (dr, sr) = (Self::r8(dst_temp)?, Self::r8(src_temp)?);
+                                self.emit(|b| b.ab(Opcode::MoveUnique, dr, sr));
+                            } else {
+                                let sr = Self::r8(src_temp)?;
+                                self.emit(|b| b.a(Opcode::EscapeReg, sr));
+                                self.mov(dst_temp, src_temp)?;
+                            }
+                        } else {
+                            self.mov(dst_temp, src_temp)?;
+                        }
+                    } else {
+                        self.load(dst_temp, entry)?;
+                    }
+                    self.last_dest = None;
+                    return Ok(1);
+                }
+                if let Some(&obj_pc) = self.perceus.packed_final_fields.get(&pc) {
+                    let pl = self.perceus.packed_literals[&obj_pc].clone();
+                    let count = pl.field_pcs.len();
+                    let packed_park_base = self.packed_park_base();
+                    let last_dst = packed_park_base + pl.park_offset + (count as u32 - 1);
+                    let (val_depth, entry) = self.pop()?;
+                    if entry == Entry::Canon {
+                        let src_temp = self.temp(val_depth);
+                        if self.unique_temps.remove(&src_temp) {
+                            if pl.tracked_mode == 2 {
+                                let (dr, sr) = (Self::r8(last_dst)?, Self::r8(src_temp)?);
+                                self.emit(|b| b.ab(Opcode::MoveUnique, dr, sr));
+                            } else {
+                                let sr = Self::r8(src_temp)?;
+                                self.emit(|b| b.a(Opcode::EscapeReg, sr));
+                                self.mov(last_dst, src_temp)?;
+                            }
+                        } else {
+                            self.mov(last_dst, src_temp)?;
+                        }
+                    } else {
+                        self.load(last_dst, entry)?;
+                    }
+                    let base = self.stack.len() - 1;
+                    let out_temp = self.temp(base);
+                    let out_reg = Self::r8(out_temp)?;
+                    let vals_base_reg = Self::r8(packed_park_base + pl.park_offset)?;
+                    let at = self.emit(|b| {
+                        b.raw(oxide_core::Insn::new(
+                            Opcode::NewPackedStruct,
+                            out_reg,
+                            vals_base_reg,
+                            pl.tracked_mode,
+                            u32::from(pl.schema_idx),
+                        ))
+                    });
+                    self.stack[base] = Entry::Canon;
+                    self.last_dest = Some((at, out_temp));
+                    if pl.tracked_mode != 0 {
+                        self.unique_temps.insert(out_temp);
+                    }
+                    return Ok(1);
+                }
                 if let Some(&(obj_pc, field_idx)) = self.perceus.reuse_prefix_fields.get(&pc) {
                     let count = self.perceus.reuse_literals[&obj_pc].keys.len();
                     let (val_depth, entry) = self.pop()?;
@@ -2197,7 +2379,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                     let dst_temp = if count == 2 {
                         self.temp(base)
                     } else {
-                        self.temp_base + self.analysis.max_depth + field_idx as u32
+                        self.reuse_park_base() + field_idx as u32
                     };
                     if entry == Entry::Canon {
                         let src_temp = self.temp(val_depth);
@@ -2248,7 +2430,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                         Self::r8(self.temp(base))?
                     } else {
                         let (_, entry) = self.pop()?;
-                        let park_base = self.temp_base + self.analysis.max_depth;
+                        let park_base = self.reuse_park_base();
                         let last_dst = park_base + (count as u32 - 1);
                         if entry == Entry::Canon {
                             let src_temp = self.temp(val_depth);
@@ -2260,37 +2442,49 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                         } else {
                             self.load(last_dst, entry)?;
                         }
-                        self.max_scratch =
-                            self.max_scratch.max(self.analysis.max_depth + count as u32);
                         Self::r8(park_base)?
                     };
-                    let pool_start = self.pool.len() as u32;
-                    for key_const in rp.keys {
-                        let PrimitiveValue::String(s) = self.function.constants()
-                            [key_const as usize]
-                            .as_primitive()
-                            .ok_or_else(|| {
-                                LowerError::Internal("reuse key not primitive".into())
-                            })?
-                        else {
-                            return Err(LowerError::Internal("reuse key not string".into()));
-                        };
-                        let atom_val = self.atom_value(s)?;
-                        self.pool.push(atom_val);
-                    }
                     let cand_reg = match rp.candidate {
                         ReuseCandidate::Param0 => 1u8,
                         ReuseCandidate::Local(l) => Self::r8(self.local_register(l))?,
                     };
-                    let packed = (pool_start & 0x00ff_ffff) | ((count as u32) << 24);
-                    self.emit(|b| {
-                        b.ab_int(
-                            Opcode::ReuseObjectLit,
-                            vals_base_reg,
-                            cand_reg,
-                            packed as i32,
-                        )
-                    });
+                    if let Some(&(schema_idx, tree_mode)) =
+                        self.perceus.reuse_packed_schemas.get(&obj_pc)
+                    {
+                        self.emit(|b| {
+                            b.raw(oxide_core::Insn::new(
+                                Opcode::ReusePackedStruct,
+                                vals_base_reg,
+                                cand_reg,
+                                u8::from(tree_mode),
+                                u32::from(schema_idx),
+                            ))
+                        });
+                    } else {
+                        let pool_start = self.pool.len() as u32;
+                        for key_const in rp.keys {
+                            let PrimitiveValue::String(s) = self.function.constants()
+                                [key_const as usize]
+                                .as_primitive()
+                                .ok_or_else(|| {
+                                    LowerError::Internal("reuse key not primitive".into())
+                                })?
+                            else {
+                                return Err(LowerError::Internal("reuse key not string".into()));
+                            };
+                            let atom_val = self.atom_value(s)?;
+                            self.pool.push(atom_val);
+                        }
+                        let packed = (pool_start & REUSE_POOL_MASK) | ((count as u32) << 24);
+                        self.emit(|b| {
+                            b.ab_int(
+                                Opcode::ReuseObjectLit,
+                                vals_base_reg,
+                                cand_reg,
+                                packed as i32,
+                            )
+                        });
+                    }
                     if count > 2 {
                         let out_reg = Self::r8(self.temp(base))?;
                         self.emit(|b| b.ab(Opcode::MoveUnique, out_reg, vals_base_reg));
@@ -2544,6 +2738,18 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             I::Return => {
                 let (val_depth, [value]) = self.pop_operands::<1>()?;
                 self.unique_temps.remove(&self.temp(val_depth));
+                if !self.perceus.clear_borrowed_before_return.is_empty() {
+                    let subs = self.perceus.clear_borrowed_before_return.clone();
+                    for sub in subs {
+                        let reg = self.local_register(sub);
+                        if !Self::is_wide(reg) {
+                            let r = Self::r8(reg)?;
+                            if r != value {
+                                self.emit(|b| b.a(Opcode::LoadUndefined, r));
+                            }
+                        }
+                    }
+                }
                 if self.perceus.drop_param0_before_return.contains(&pc) && value != 1 {
                     self.emit(|b| b.a(Opcode::DropReg, 1));
                 }
@@ -3088,7 +3294,8 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             // ---- calls ----
             I::Call(argc) => {
                 if let Some(site) = self.perceus.perceus_calls.get(&pc).cloned() {
-                    self.call_perceus(argc, &site)?;
+                    let tree_return = self.perceus.tree_return_calls.contains(&pc);
+                    self.call_perceus(argc, &site, tree_return)?;
                     self.emit_drop_after_use(pc)?;
                 } else {
                     self.call(Opcode::Call, argc, 1)?;
@@ -3315,7 +3522,12 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         }
     }
 
-    fn call_perceus(&mut self, argc: u16, site: &PerceusCallSite) -> Result<u32, LowerError> {
+    fn call_perceus(
+        &mut self,
+        argc: u16,
+        site: &PerceusCallSite,
+        tree_return: bool,
+    ) -> Result<u32, LowerError> {
         let count = 1 + usize::from(argc);
         let base = self
             .stack
@@ -3378,6 +3590,8 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         let mut imm = u32::from(borrow_mask);
         if site.linear_arg0.is_none() {
             imm |= perceus_call::BORROW_ONLY;
+        } else if tree_return {
+            imm |= perceus_call::TREE_RETURN;
         }
         let at = self.emit(|b| {
             b.raw(oxide_core::Insn::new(
@@ -3418,16 +3632,59 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         };
 
         self.pc = sp.spread_pc;
-        self.emit(|b| b.ab(Opcode::IsUniqueSpread, out_reg, cand_reg));
+        if let Some(ref nest) = sp.nested {
+            let parent_key = self.name_key(nest.parent_key)?;
+            self.emit(|b| {
+                b.raw(oxide_core::Insn::new(
+                    Opcode::IsUniqueFieldSpread,
+                    out_reg,
+                    cand_reg,
+                    nest.parent_slot_hint,
+                    parent_key.raw(),
+                ))
+            });
+        } else {
+            self.emit(|b| b.ab(Opcode::IsUniqueSpread, out_reg, cand_reg));
+        }
         let slow_jmp = self.emit(|b| b.a_jump(Opcode::JFalse, out_reg, 0));
         let saved_checked = self.checked.clone();
 
         // ---- Fast path: evaluate overrides without mutating `cand`, then ReuseSpreadLit ----
         let count = sp.keys.len();
+        let has_nested = sp.nested.is_some();
         self.stack.push(Entry::Undefined);
-        let park_base = self.temp_base + self.analysis.max_depth;
+        let park_base = self.reuse_park_base();
+        let inner_park = park_base + count as u32;
         let mut expr_start = sp.spread_pc + 1;
         for (i, &field_pc) in sp.field_pcs.iter().enumerate() {
+            if let Some(ref nest) = sp.nested
+                && nest.override_idx == i
+            {
+                let mut inner_start = nest.inner_spread_pc + 1;
+                for (j, &inner_fpc) in nest.inner_field_pcs.iter().enumerate() {
+                    let mut sub_pc = inner_start;
+                    while sub_pc < inner_fpc {
+                        self.pc = sub_pc;
+                        sub_pc += self.instruction(sub_pc)?;
+                    }
+                    self.pc = inner_fpc;
+                    let (val_depth, entry) = self.pop()?;
+                    let dst_temp = inner_park + j as u32;
+                    if entry == Entry::Canon {
+                        let src_temp = self.temp(val_depth);
+                        if self.unique_temps.remove(&src_temp) {
+                            let sr = Self::r8(src_temp)?;
+                            self.emit(|b| b.a(Opcode::EscapeReg, sr));
+                        }
+                        self.mov(dst_temp, src_temp)?;
+                    } else {
+                        self.load(dst_temp, entry)?;
+                    }
+                    inner_start = inner_fpc + 1;
+                }
+                expr_start = field_pc + 1;
+                continue;
+            }
             let mut sub_pc = expr_start;
             while sub_pc < field_pc {
                 self.pc = sub_pc;
@@ -3435,7 +3692,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             }
             self.pc = field_pc;
             let (val_depth, entry) = self.pop()?;
-            let dst_temp = if count == 1 {
+            let dst_temp = if !has_nested && count == 1 {
                 self.temp(base)
             } else {
                 park_base + i as u32
@@ -3453,10 +3710,54 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             expr_start = field_pc + 1;
         }
 
-        let vals_base_reg = if count <= 1 {
+        if let Some(ref nest) = sp.nested {
+            let inner_count = nest.inner_keys.len();
+            let child_temp = inner_park + inner_count.max(1) as u32;
+            let child_reg = Self::r8(child_temp)?;
+            let inner_park_reg = Self::r8(inner_park)?;
+            let outer_slot_reg = Self::r8(park_base + nest.override_idx as u32)?;
+            let parent_key = self.name_key(nest.parent_key)?;
+            self.pc = nest.inner_obj_pc;
+            self.emit(|b| {
+                b.raw(oxide_core::Insn::new(
+                    Opcode::TakeUniqueSlot,
+                    child_reg,
+                    cand_reg,
+                    nest.parent_slot_hint,
+                    parent_key.raw(),
+                ))
+            });
+            let inner_pool_start = self.pool.len() as u32;
+            for &key_const in &nest.inner_keys {
+                let PrimitiveValue::String(s) = self.function.constants()[key_const as usize]
+                    .as_primitive()
+                    .ok_or_else(|| {
+                        LowerError::Internal("nested spread key not primitive".into())
+                    })?
+                else {
+                    return Err(LowerError::Internal("nested spread key not string".into()));
+                };
+                let atom_val = self.atom_value(s)?;
+                self.pool.push(atom_val);
+            }
+            let inner_packed = (inner_pool_start & REUSE_POOL_MASK)
+                | REUSE_TREE_FLAG
+                | ((inner_count as u32) << 24);
+            self.pc = nest.inner_last_pc;
+            self.emit(|b| {
+                b.ab_int(
+                    Opcode::ReuseSpreadLit,
+                    inner_park_reg,
+                    child_reg,
+                    inner_packed as i32,
+                )
+            });
+            self.emit(|b| b.ab(Opcode::MoveUnique, outer_slot_reg, inner_park_reg));
+        }
+
+        let vals_base_reg = if !has_nested && count <= 1 {
             out_reg
         } else {
-            self.max_scratch = self.max_scratch.max(self.analysis.max_depth + count as u32);
             Self::r8(park_base)?
         };
         let pool_start = self.pool.len() as u32;
@@ -3470,7 +3771,8 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             let atom_val = self.atom_value(s)?;
             self.pool.push(atom_val);
         }
-        let packed = (pool_start & 0x00ff_ffff) | ((count as u32) << 24);
+        let tree_bit = if sp.tree_mode { REUSE_TREE_FLAG } else { 0 };
+        let packed = (pool_start & REUSE_POOL_MASK) | tree_bit | ((count as u32) << 24);
         self.pc = sp.last_pc;
         self.emit(|b| {
             b.ab_int(
@@ -3480,7 +3782,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 packed as i32,
             )
         });
-        if count >= 2 {
+        if has_nested || count >= 2 {
             self.emit(|b| b.ab(Opcode::MoveUnique, out_reg, vals_base_reg));
         }
         self.stack.pop();
@@ -4278,6 +4580,35 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                     converted
                 }
             });
+        let packed_schemas = if !self.perceus.packed_literals.is_empty()
+            || !self.perceus.reuse_packed_schemas.is_empty()
+        {
+            let ts_schemas = self.function.ts_schemas();
+            let mut descs = Vec::with_capacity(ts_schemas.len());
+            for schema in ts_schemas {
+                let mut keys = Vec::with_capacity(schema.fields.len());
+                let mut types = Vec::with_capacity(schema.fields.len());
+                for (field_name, field_ty) in &schema.fields {
+                    let atom = if field_name.is_ascii() {
+                        self.runtime
+                            .heap_mut()
+                            .intern_latin1(field_name.as_bytes())?
+                    } else {
+                        let units: Vec<u16> = field_name.encode_utf16().collect();
+                        self.runtime.heap_mut().intern_units(&units)?
+                    };
+                    keys.push(atom);
+                    types.push(field_ty.packed_field_type());
+                }
+                descs.push(PackedSchemaDesc {
+                    keys: keys.into_boxed_slice(),
+                    types: types.into_boxed_slice(),
+                });
+            }
+            descs
+        } else {
+            Vec::new()
+        };
         let positions = self.positions(self.builder.pc() as usize);
         self.builder.mark_back_edges();
         let mut unit = self.builder.finish(UnitLayout {
@@ -4287,6 +4618,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 + u16::from(self.layout.new_target.is_some()),
             flags: unit_flags,
             borrow_args: self.perceus.unit_borrow_args,
+            perceus_flags: self.perceus.unit_perceus_flags,
             this_slots,
             constant_count: self.pool.len() as u32,
             spill_register: self.layout.spill.map(|(register, _)| register as u16),
@@ -4303,6 +4635,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             length: metadata.defined_argument_count,
             source,
             filename,
+            packed_schemas,
         });
         unit.debug.positions = positions;
         unit.debug.definition = self

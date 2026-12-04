@@ -549,6 +549,31 @@ opcodes! {
     /// override fields (keys at constant pool `imm & 0x00ff_ffff`) in-place
     /// when `b` is a unique plain data object, else falls back to copy+define.
     ReuseSpreadLit: ABInt,
+
+    // ---- PackedStruct (`0xFFFF`) & Tree Perceus ----
+    /// Allocates a `PackedStruct` of `unit.packed_schemas[imm]` initialized
+    /// from registers `b .. b + count` (`c`: 0 = safe, 1 = leaf unique, 2 = tree parent).
+    NewPackedStruct: ABInt,
+    /// Reuses dying candidate `b` (`b = undefined`) as `unit.packed_schemas[imm]`
+    /// with field values at `a .. a + count` (`c`: 0 = leaf, 1 = tree parent).
+    ReusePackedStruct: ABInt,
+    /// Reads field `c & 0x7f` (key `imm`, prim bit `c >> 7`) from `b` into `a`
+    /// with O(1) `PackedStruct` fast path (zero IC entries) and `property::get` fallback.
+    GetPackedSlot: ABKey,
+    /// Writes `b` to field `c & 0x7f` (key `imm`) of `a` with O(1) `PackedStruct`
+    /// fast path (zero IC entries) and `property::set` fallback.
+    SetPackedSlot: ABKey,
+    /// Sets `a` to `true` when `b` is a clean `PackedStruct` of `unit.packed_schemas[imm]`,
+    /// else `false` (paired with `JFalse` just like `IsUniqueSpread`).
+    GuardPackedStruct: ABInt,
+    /// Sets `a` to `true` when both `b` and its own plain-data field `imm`
+    /// (hint slot `c`) pass `is_unique_spread` without calling getters or
+    /// mutating `b` (guards nested Tree-Perceus spread fast path).
+    IsUniqueFieldSpread: ABKey,
+    /// Tree-Perceus linear child projection: reads field `imm` (hint slot `c`)
+    /// from unique parent `b` into `a`; when `b` is unique (`rc == 1/0x81`),
+    /// clears `b`'s slot to `undefined` preserving `rc(child) == 1` with 0 RC ops.
+    TakeUniqueSlot: ABKey,
 }
 
 /// The flags of `CheckGlobalVar`, `DeclareGlobal` and `DefineGlobal`, in

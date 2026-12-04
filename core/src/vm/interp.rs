@@ -122,7 +122,7 @@ fn prepare_frame(
         && end + SPAN <= vm.registers.len()
         && !(unit.has(flags::ARGUMENTS) && argc > parameters)
     {
-        let receiver = if unit.has(flags::STRICT) || this.as_object().is_some() {
+        let receiver = if unit.has(flags::STRICT) || this.is_any_object() {
             this
         } else if this.is_undefined() || this.is_null() {
             Value::object(cx.realm.global())
@@ -227,7 +227,7 @@ fn initialize_window(
     if !unit.has(flags::STRICT) {
         if this.is_undefined() || this.is_null() {
             registers[base] = Value::object(cx.realm.global());
-        } else if this.as_object().is_none() {
+        } else if !this.is_any_object() {
             box_receiver(cx, base, root_end, function)?;
         }
     }
@@ -244,7 +244,7 @@ fn enter_frame(cx: &mut Cx<'_>, unit: &CodeUnit, frame: &Frame, this: Value) -> 
         this,
         frame.function,
     )?;
-    cx.heap.vm.frames.push(*frame);
+    cx.heap.vm.push_frame(*frame);
     cx.heap.vm.top = end;
     Ok(())
 }
@@ -381,6 +381,13 @@ fn rare_op(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: Insn) -> Resul
             let object = reg(cx, insn.a);
             let value = reg(cx, insn.b);
             let id = object.as_object().expect("a literal object");
+            if cx.heap.is_unique_value(value) {
+                if crate::heap::arena::is_unique_rc(cx.heap.objects.rc(id.0)) {
+                    cx.heap.objects.mark_unique_parent(id.0);
+                } else {
+                    cx.heap.saturate_value_rc(value);
+                }
+            }
             let slot = u32::from(insn.c);
             if cx.heap.shape(cx.heap.shape_of(id)).width > slot {
                 cx.heap.set_slot(id, slot, value);
@@ -433,13 +440,17 @@ fn rare_op(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: Insn) -> Resul
         }
         Opcode::ToObject => {
             let value = reg(cx, insn.b);
-            let object = super::object::to_object(cx, value)?;
-            (insn.a, Value::object(object))
+            if value.as_struct().is_some() {
+                (insn.a, value)
+            } else {
+                let object = super::object::to_object(cx, value)?;
+                (insn.a, Value::object(object))
+            }
         }
         Opcode::SetProto => {
             let (object, prototype) = (reg(cx, insn.a), reg(cx, insn.b));
             let object = object.as_object().expect("an object");
-            if prototype.as_object().is_some() || prototype.is_null() {
+            if prototype.is_any_object() || prototype.is_null() {
                 super::object::ordinary_set_prototype_of(cx, object, prototype)?;
             }
             return Ok(());
@@ -484,9 +495,7 @@ fn rare_op(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: Insn) -> Resul
                 Some(result) => (result.map_err(|error| error::heap_error(cx, error))?, true),
                 None => {
                     let operands = cx.heap.vm.registers[operands].to_vec();
-                    let value = ops::concat_n(cx, &operands)?;
-                    let fresh = !operands.contains(&value);
-                    (value, fresh)
+                    ops::concat_n(cx, &operands)?
                 }
             };
             if insn.c != 0
@@ -506,6 +515,15 @@ fn rare_op(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: Insn) -> Resul
                 Value::object(ObjectId(home))
             };
             (insn.a, home)
+        }
+        Opcode::NewPackedStruct
+        | Opcode::ReusePackedStruct
+        | Opcode::GetPackedSlot
+        | Opcode::SetPackedSlot
+        | Opcode::TakeUniqueSlot
+        | Opcode::GuardPackedStruct
+        | Opcode::IsUniqueFieldSpread => {
+            return super::packed_op::packed_op(cx, frame, unit, insn);
         }
         _ => unreachable!("{} is not a rare form", insn.op.name()),
     };
@@ -1987,7 +2005,7 @@ pub(super) fn run_throwing(cx: &mut Cx<'_>, pc: usize, thrown: Value) -> Result<
         cx.heap.vm.registers[frame.base as usize + handler.register as usize] = thrown;
         return run_at(cx, handler.target as usize);
     }
-    cx.heap.vm.frames.pop();
+    cx.heap.vm.pop_frame();
     Err(Throw(thrown))
 }
 
@@ -2185,25 +2203,36 @@ fn special_call<'a>(
             let argc = insn.c as usize;
             let borrow_mask = (insn.imm & perceus_call::BORROW_MASK) as u8;
             let borrow_only = (insn.imm & perceus_call::BORROW_ONLY) != 0;
+            let tree_return = (insn.imm & perceus_call::TREE_RETURN) != 0;
             let linear_arg0 = !borrow_only && argc >= 1 && (borrow_mask & 1) == 0;
-            let (perceus_unique, callee_borrow) = match target {
+            let (perceus_unique, callee_borrow, callee_pflags) = match target {
                 Callee::Bytecode(_, bytecode) => {
                     let u = cx.unit(cx.heap.bytecode_unit(bytecode));
-                    (u.has(flags::PERCEUS_UNIQUE), u.borrow_args)
+                    (u.has(flags::PERCEUS_UNIQUE), u.borrow_args, u.perceus_flags)
                 }
-                _ => (false, 0u8),
+                _ => (false, 0u8, 0u8),
             };
-            let linear_ok = linear_arg0 && perceus_unique;
-            if linear_arg0 && !perceus_unique {
+            let callee_tree_param0 =
+                (callee_pflags & crate::bytecode::perceus_flags::TREE_PARAM0) != 0;
+            let callee_tree_borrow =
+                (callee_pflags & crate::bytecode::perceus_flags::TREE_BORROW) != 0;
+            let linear_ok = linear_arg0 && perceus_unique && (!callee_tree_param0 || tree_return);
+            if linear_arg0 {
                 let arg0 = cx.heap.vm.registers[base + b + 1];
-                cx.heap.saturate_value_rc(arg0);
+                if !linear_ok || (!callee_tree_param0 && cx.heap.is_unique_parent_value(arg0)) {
+                    cx.heap.saturate_value_rc(arg0);
+                }
             }
             let unsatisfied_borrows = borrow_mask & !callee_borrow;
-            if unsatisfied_borrows != 0 {
+            if unsatisfied_borrows != 0 || (borrow_mask != 0 && !callee_tree_borrow) {
                 for k in 0..argc.min(8) {
-                    if (unsatisfied_borrows & (1 << k)) != 0 {
+                    if (borrow_mask & (1 << k)) != 0 {
                         let arg = cx.heap.vm.registers[base + b + 1 + k];
-                        cx.heap.saturate_value_rc(arg);
+                        if (unsatisfied_borrows & (1 << k)) != 0
+                            || (!callee_tree_borrow && cx.heap.is_unique_parent_value(arg))
+                        {
+                            cx.heap.saturate_value_rc(arg);
+                        }
                     }
                 }
             }
@@ -2331,13 +2360,13 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
     }
     set_unit!(entry.unit);
     let mut code: &[Insn] = &unit.code;
-    let mut base = entry.base as usize;
+    cx.heap.vm.frame_base = entry.base;
     let mut ic_base = unit.ic_base as usize;
     let mut pc = start;
 
     macro_rules! window {
         () => {
-            window(&mut cx.heap.vm.registers, base)
+            window(&mut cx.heap.vm.registers, cx.heap.vm.frame_base as usize)
         };
     }
     let mut regs: &mut Window = window!();
@@ -2358,9 +2387,10 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
             let caller = current_frame!();
             set_unit!(caller.unit);
             code = &unit.code;
-            base = caller.base as usize;
+            cx.heap.vm.frame_base = caller.base;
             ic_base = unit.ic_base as usize;
             raise_top(cx, frame_end(&caller, unit));
+            caller.base as usize
         }};
     }
     // Writes a value computed from the heap, then continues.
@@ -2435,7 +2465,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         UnitRef::Dynamic(next) => hold_dynamic_unit(&mut held, next),
                     };
                     code = &unit.code;
-                    base = $next_frame.base as usize;
+                    let _ = $next_frame.base;
 
                     ic_base = unit.ic_base as usize;
                     pc = 0;
@@ -2470,11 +2500,13 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         continue 'dispatch;
                     }
                     Opcode::LoadWide => {
+                        let base = cx.heap.vm.frame_base as usize;
                         let value = cx.heap.vm.registers[base + insn.imm as usize];
                         set!('dispatch, insn.a, value)
                     }
                     Opcode::StoreWide => {
                         let value = reg!(insn.a);
+                        let base = cx.heap.vm.frame_base as usize;
                         cx.heap.vm.registers[base + insn.imm as usize] = value;
                         regs = window!();
                         continue 'dispatch;
@@ -2644,7 +2676,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         } else {
                             Value::int32(insn.int())
                         };
-                        if let (Some(i), Some(j)) = (x.as_int32(), y.as_int32())
+                        if let Some((i, j)) = Value::both_int32(x, y)
                             && let Some(sum) = i.checked_add(j)
                         {
                             reg!(insn.a) = Value::int32(sum);
@@ -2663,7 +2695,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         } else {
                             Value::int32(insn.int())
                         };
-                        if let (Some(i), Some(j)) = (x.as_int32(), y.as_int32())
+                        if let Some((i, j)) = Value::both_int32(x, y)
                             && let Some(difference) = i.checked_sub(j)
                         {
                             reg!(insn.a) = Value::int32(difference);
@@ -2710,8 +2742,17 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     | Opcode::StrictEq
                     | Opcode::StrictNeq => {
                         let (x, y) = (reg!(insn.b), reg!(insn.c));
+                        let mask = JUMP_MASKS[insn.op as usize];
                         if let Some(order) = order(x, y) {
-                            reg!(insn.a) = Value::bool(JUMP_MASKS[insn.op as usize] & order != 0);
+                            reg!(insn.a) = Value::bool(mask & order != 0);
+                            continue 'dispatch;
+                        }
+                        if mask & STRICT_EQ != 0 && (x.is_special() || y.is_special()) {
+                            reg!(insn.a) = Value::bool((x == y) == (mask & EQUAL != 0));
+                            continue 'dispatch;
+                        }
+                        if mask & EQ_OP != 0 && x == y && !x.is_double() {
+                            reg!(insn.a) = Value::bool(mask & EQUAL != 0);
                             continue 'dispatch;
                         }
                         let (test, when) = test_of(insn.op);
@@ -2810,17 +2851,20 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         } else {
                             reg!(insn.b)
                         };
-                        let taken = match order(x, y) {
-                            Some(order) => mask & order != 0,
-                            None => {
-                                let (test, when) = jump_of(insn.op);
-                                match test.slow(cx, x, y) {
-                                    Ok(holds) => {
-                                        regs = window!();
-                                        holds == when
-                                    }
-                                    Err(throw) => break 'op Err(throw),
+                        let taken = if let Some(order) = order(x, y) {
+                            mask & order != 0
+                        } else if mask & STRICT_EQ != 0 && (x.is_special() || y.is_special()) {
+                            (x == y) == (mask & EQUAL != 0)
+                        } else if mask & EQ_OP != 0 && x == y && !x.is_double() {
+                            mask & EQUAL != 0
+                        } else {
+                            let (test, when) = jump_of(insn.op);
+                            match test.slow(cx, x, y) {
+                                Ok(holds) => {
+                                    regs = window!();
+                                    holds == when
                                 }
+                                Err(throw) => break 'op Err(throw),
                             }
                         };
                         if taken {
@@ -3115,7 +3159,14 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     | Opcode::ReuseObjectLit
                     | Opcode::BorrowReg
                     | Opcode::IsUniqueSpread
-                    | Opcode::ReuseSpreadLit => {
+                    | Opcode::ReuseSpreadLit
+                    | Opcode::NewPackedStruct
+                    | Opcode::ReusePackedStruct
+                    | Opcode::GetPackedSlot
+                    | Opcode::SetPackedSlot
+                    | Opcode::TakeUniqueSlot
+                    | Opcode::GuardPackedStruct
+                    | Opcode::IsUniqueFieldSpread => {
                         let frame = current_frame!();
                         rare_op(cx, &frame, unit, *insn)
                     }
@@ -3189,7 +3240,10 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                                 .alloc_object(ObjectKind::Ordinary, Some(prototype), slots);
                         write!('dispatch, insn.a, object.map(Value::object).map_err(|error| error::heap_error(cx, error)))
                     }
-                    Opcode::NewArray => write!('dispatch, insn.a, new_array(cx, base, *insn)),
+                    Opcode::NewArray => {
+                        let base = cx.heap.vm.frame_base as usize;
+                        write!('dispatch, insn.a, new_array(cx, base, *insn))
+                    }
                     Opcode::MakeClosure => {
                         let frame = current_frame!();
                         write!('dispatch, insn.a, make_closure(cx, &frame, unit, insn.imm))
@@ -3221,6 +3275,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                                     let id = cx.heap.bytecode_unit(bytecode);
                                     if !id.is_dynamic() {
                                         let (next, plan) = cx.static_code.call_entry(id);
+                                        let base = cx.heap.vm.frame_base as usize;
                                         let next_base = base + at;
                                         if !matches!(
                                             plan,
@@ -3258,18 +3313,17 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                                                     argc: u32::from(insn.c),
                                                     flags: 0,
                                                 };
-                                                cx.heap.vm.frames.push(next_frame);
+                                                cx.heap.vm.push_frame(next_frame);
                                                 cx.heap.vm.top = end;
                                                 if held.is_some() {
                                                     clear_dynamic_unit(&mut held);
                                                 }
                                                 unit = next;
                                                 code = &unit.code;
-                                                base = next_frame.base as usize;
 
                                                 ic_base = unit.ic_base as usize;
                                                 pc = 0;
-                                                regs = window!();
+                                                regs = window(&mut cx.heap.vm.registers, next_base);
                                                 continue 'dispatch;
                                             }
                                             Err(throw) => {
@@ -3369,10 +3423,10 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
             }
             break 'restore unwind_catchable(cx, thrown, pc - 1)?;
         };
-        load_frame!();
+        let caller_base = load_frame!();
         cx.heap.vm.registers[resume.dst as usize] = resume.value;
         pc = resume.pc as usize;
-        regs = window!();
+        regs = window(&mut cx.heap.vm.registers, caller_base);
     }
 }
 
@@ -3395,7 +3449,7 @@ fn unwind_catchable(cx: &mut Cx<'_>, thrown: Value, mut at: usize) -> Result<Res
                 value: thrown,
             });
         }
-        let done = cx.heap.vm.frames.pop().expect("an unwinding frame");
+        let done = cx.heap.vm.pop_frame().expect("an unwinding frame");
         if done.flags & frame_flags::PERCEUS_CALL != 0 {
             let slot = done.base as usize + 1;
             if slot < cx.heap.vm.registers.len() {
@@ -3406,9 +3460,6 @@ fn unwind_catchable(cx: &mut Cx<'_>, thrown: Value, mut at: usize) -> Result<Res
                 }
             }
         }
-        if done.flags & frame_flags::PERCEUS_BORROW != 0 {
-            clear_perceus_borrow_slots(cx, &done);
-        }
         if done.flags & frame_flags::CONSTRUCT != 0 && cx.heap.objects.has_unique() {
             let slot = done.base as usize;
             if slot < cx.heap.vm.registers.len() {
@@ -3418,6 +3469,11 @@ fn unwind_catchable(cx: &mut Cx<'_>, thrown: Value, mut at: usize) -> Result<Res
                     cx.heap.drop_perceus_value(this);
                 }
             }
+        }
+        if (done.flags & (frame_flags::PERCEUS_CALL | frame_flags::PERCEUS_BORROW) != 0)
+            || cx.heap.has_unique()
+        {
+            clear_popped_frame_window(cx, &done);
         }
         if done.flags & frame_flags::ENTRY != 0 {
             return Err(Throw(thrown));
@@ -3435,7 +3491,7 @@ fn unwind_catchable(cx: &mut Cx<'_>, thrown: Value, mut at: usize) -> Result<Res
 #[cold]
 #[inline(never)]
 fn unwind_uncatchable(cx: &mut Cx<'_>, thrown: Value) -> Throw {
-    while let Some(done) = cx.heap.vm.frames.pop() {
+    while let Some(done) = cx.heap.vm.pop_frame() {
         if done.flags & frame_flags::PERCEUS_CALL != 0 {
             let slot = done.base as usize + 1;
             if slot < cx.heap.vm.registers.len() {
@@ -3446,9 +3502,6 @@ fn unwind_uncatchable(cx: &mut Cx<'_>, thrown: Value) -> Throw {
                 }
             }
         }
-        if done.flags & frame_flags::PERCEUS_BORROW != 0 {
-            clear_perceus_borrow_slots(cx, &done);
-        }
         if done.flags & frame_flags::CONSTRUCT != 0 && cx.heap.objects.has_unique() {
             let slot = done.base as usize;
             if slot < cx.heap.vm.registers.len() {
@@ -3458,6 +3511,11 @@ fn unwind_uncatchable(cx: &mut Cx<'_>, thrown: Value) -> Throw {
                     cx.heap.drop_perceus_value(this);
                 }
             }
+        }
+        if (done.flags & (frame_flags::PERCEUS_CALL | frame_flags::PERCEUS_BORROW) != 0)
+            || cx.heap.has_unique()
+        {
+            clear_popped_frame_window(cx, &done);
         }
         if done.flags & frame_flags::ENTRY != 0 {
             break;
@@ -3544,21 +3602,35 @@ fn reuse_object_literal(
     insn: Insn,
 ) -> Result<Value, Throw> {
     let count = (insn.imm >> 24) as usize;
-    let pool_start = insn.imm & 0x00ff_ffff;
+    let tree_mode = (insn.imm & crate::bytecode::REUSE_TREE_FLAG) != 0;
+    let pool_start = insn.imm & crate::bytecode::REUSE_POOL_MASK;
     let base = frame.base as usize;
     let dst = base + insn.a as usize;
     let cand_reg = base + insn.b as usize;
     let candidate = cx.heap.vm.registers[cand_reg];
     cx.heap.vm.registers[cand_reg] = Value::UNDEFINED;
 
-    // Ensure every stored field value is marked escaped (`RC_SATURATED`).
-    for i in 0..count {
-        let val = cx.heap.vm.registers[dst + i];
-        cx.heap.saturate_value_rc(val);
-    }
-
     let keep_unique =
         !unit.has(flags::PERCEUS_UNIQUE) || frame.flags & frame_flags::PERCEUS_CALL != 0;
+
+    // Copy/sanitize field values: in tree mode with `keep_unique`, preserve
+    // `MaybeUnique`/`UniqueParent` child ownership linearly instead of saturating.
+    let mut vals = [Value::UNDEFINED; 16];
+    let mut has_unique_child = false;
+    for (i, slot) in vals.iter_mut().enumerate().take(count) {
+        let val = cx.heap.vm.registers[dst + i];
+        *slot = val;
+        if tree_mode && cx.heap.is_unique_value(val) {
+            cx.heap.vm.registers[dst + i] = Value::UNDEFINED;
+            if keep_unique {
+                has_unique_child = true;
+            } else {
+                cx.heap.saturate_value_rc(val);
+            }
+        } else {
+            cx.heap.saturate_value_rc(val);
+        }
+    }
     let site = unit.ic_base as usize + insn.c as usize;
     let cached_shape = if insn.c != FIELD_NO_SITE {
         let entry = cx.heap.ics.entry(site);
@@ -3571,9 +3643,10 @@ fn reuse_object_literal(
         && let Some(target_shape) = cached_shape
     {
         let idx = id.index();
-        if cx.heap.objects.rc(idx) == 1 {
+        let old_rc = cx.heap.objects.rc(idx);
+        if crate::heap::arena::is_unique_rc(old_rc) {
             let header = *cx.heap.objects.get(idx);
-            let needed_cap = (count as u32).next_power_of_two();
+            let needed_cap = crate::heap::values::class_len(count as u32);
             let cap_ok = header.shape == target_shape
                 || (header.slots().len >= count as u32 && header.slots().len <= needed_cap.max(4));
             if header.kind == ObjectKind::Ordinary
@@ -3583,16 +3656,21 @@ fn reuse_object_literal(
                 && cap_ok
             {
                 let slots = header.slots();
+                if crate::heap::arena::has_unique_children_rc(old_rc) {
+                    cx.heap.drop_perceus_slot_children(slots);
+                    cx.heap.objects.set_unique_rc(idx);
+                }
                 if header.shape != target_shape {
                     cx.heap.objects.get_mut(idx).shape = target_shape;
                     cx.heap.values.slice_mut(slots)[count..].fill(Value::EMPTY);
                 }
-                for i in 0..count {
-                    let val = cx.heap.vm.registers[dst + i];
+                for (i, &val) in vals[..count].iter().enumerate() {
                     cx.heap.values.set(slots, i as u32, val);
                 }
                 if !keep_unique {
                     cx.heap.objects.saturate_rc(idx);
+                } else if has_unique_child {
+                    cx.heap.objects.mark_unique_parent(idx);
                 }
                 cx.heap.ics.count_hit(IcKind::Literal);
                 return Ok(Value::object(id));
@@ -3604,11 +3682,28 @@ fn reuse_object_literal(
     // enter the free list before `alloc_object` runs!) and construct fresh.
     cx.heap.drop_perceus_value(candidate);
 
+    let mark = cx.heap.roots().mark();
+    for &v in &vals[..count] {
+        cx.heap.roots().push(v);
+    }
     let prototype = cx.realm.intrinsic(Intrinsic::ObjectPrototype);
-    let object = cx
+    let object_res = cx
         .heap
         .alloc_object(ObjectKind::Ordinary, Some(prototype), count as u32)
-        .map_err(|error| error::heap_error(cx, error))?;
+        .map_err(|error| error::heap_error(cx, error));
+    let object = match object_res {
+        Ok(o) => o,
+        Err(e) => {
+            cx.heap.roots().truncate(mark);
+            return Err(e);
+        }
+    };
+    if keep_unique {
+        cx.heap.objects.set_unique_rc(object.0);
+        if has_unique_child {
+            cx.heap.objects.mark_unique_parent(object.0);
+        }
+    }
     let entry = cx.heap.ics.entry(site);
     if insn.c != FIELD_NO_SITE
         && entry.is_filled()
@@ -3616,27 +3711,26 @@ fn reuse_object_literal(
     {
         cx.heap.objects.get_mut(object.0).shape = ShapeId(entry.w0);
         let slots = cx.heap.objects.get(object.0).slots();
-        for i in 0..count {
-            let val = cx.heap.vm.registers[dst + i];
+        for (i, &val) in vals[..count].iter().enumerate() {
             cx.heap.values.set(slots, i as u32, val);
         }
         cx.heap.ics.count_hit(IcKind::Literal);
     } else {
-        let mark = cx.heap.roots().mark();
         cx.heap.roots().push(Value::object(object));
         let define_res = (|| -> Result<(), Throw> {
-            for i in 0..count {
+            for (i, &val) in vals[..count].iter().enumerate() {
                 let key_val = cx
                     .heap
                     .bytecode_constant(frame.bytecode, pool_start + i as u32);
                 let atom = key_val.as_string().expect("a literal key atom");
-                let val = cx.heap.vm.registers[dst + i];
                 property::define(cx, object, PropertyKey::atom(atom), val)?;
             }
             Ok(())
         })();
-        cx.heap.roots().truncate(mark);
-        define_res?;
+        if let Err(e) = define_res {
+            cx.heap.roots().truncate(mark);
+            return Err(e);
+        }
 
         let final_shape = cx.heap.shape_of(object).index();
         let filled = insn.c != FIELD_NO_SITE
@@ -3651,27 +3745,21 @@ fn reuse_object_literal(
             );
         cx.heap.ics.count_miss(site, filled);
     }
-
-    if keep_unique {
-        cx.heap.objects.set_unique_rc(object.0);
-    }
+    cx.heap.roots().truncate(mark);
     Ok(Value::object(object))
 }
 
-/// Clears read-only borrowed parameter registers of a returning/unwinding
-/// `PERCEUS_BORROW` frame without dropping them (the caller still owns them).
+/// Clears the popped callee's overlapping register window so no `rc == 1`
+/// return value aliases, borrowed parameters, or dead unique temporaries can
+/// remain visible in the caller's register window.
 #[inline(never)]
-fn clear_perceus_borrow_slots(cx: &mut Cx<'_>, done: &Frame) {
-    let borrow_args = cx.unit(done.unit).borrow_args;
-    let base = done.base as usize;
+fn clear_popped_frame_window(cx: &mut Cx<'_>, done: &Frame) {
+    let start = done.base as usize;
+    let count = cx.unit(done.unit).register_count as usize;
     let reg_len = cx.heap.vm.registers.len();
-    for k in 0..8usize {
-        if (borrow_args & (1 << k)) != 0 {
-            let slot = base + 1 + k;
-            if slot < reg_len {
-                cx.heap.vm.registers[slot] = Value::UNDEFINED;
-            }
-        }
+    let end = start.saturating_add(count).min(reg_len);
+    if start < end {
+        cx.heap.vm.registers[start..end].fill(Value::UNDEFINED);
     }
 }
 
@@ -3702,12 +3790,21 @@ fn is_pure_object_data_shape(heap: &Heap, obj_proto: ObjectId, shape_id: ShapeId
 /// (`Opcode::IsUniqueSpread`): `rc == 1`, ordinary, extensible, no dense
 /// elements, and a pure-data `%Object.prototype%` transition shape.
 #[inline(never)]
+pub(super) fn is_unique_spread_value(cx: &Cx<'_>, value: Value) -> bool {
+    is_unique_spread(cx, value)
+}
+
+#[inline(never)]
 fn is_unique_spread(cx: &Cx<'_>, value: Value) -> bool {
+    if let Some(sid) = value.as_struct() {
+        return crate::heap::arena::is_unique_rc(cx.heap.packed.rc(sid))
+            && !cx.heap.packed.slab(sid.schema()).is_inflated(sid.slot());
+    }
     let Some(id) = value.as_object() else {
         return false;
     };
     let idx = id.index();
-    if cx.heap.objects.rc(idx) != 1 {
+    if !crate::heap::arena::is_unique_rc(cx.heap.objects.rc(idx)) {
         return false;
     }
     let header = *cx.heap.objects.get(idx);
@@ -3723,10 +3820,10 @@ fn is_unique_spread(cx: &Cx<'_>, value: Value) -> bool {
 
 /// Perceus spread delta update (`Opcode::ReuseSpreadLit`): consumes candidate
 /// `b` (`b = undefined`) and applies `count = imm >> 24` override field values
-/// at `a .. a + count` (keys at constant pool `imm & 0x00ff_ffff`). When `b`
-/// is a uniquely-owned plain data object, overwrites existing slots in-place
-/// (or defines new own data properties on `b`); otherwise allocates a fresh
-/// object, runs `CopyDataProperties`, defines overrides, and drops `b`.
+/// at `a .. a + count` (keys at constant pool `imm & REUSE_POOL_MASK`).
+/// Supports both `PackedStruct` (`0xFFFF`, in-place overwrite when unique or
+/// `memcpy` clone when shared) and `Ordinary` objects, preserving linear unique
+/// children when `REUSE_TREE_FLAG` is set.
 #[inline(never)]
 fn reuse_spread_literal(
     cx: &mut Cx<'_>,
@@ -3735,41 +3832,132 @@ fn reuse_spread_literal(
     insn: Insn,
 ) -> Result<Value, Throw> {
     let count = (insn.imm >> 24) as usize;
-    let pool_start = insn.imm & 0x00ff_ffff;
+    let tree_mode = (insn.imm & crate::bytecode::REUSE_TREE_FLAG) != 0;
+    let pool_start = insn.imm & crate::bytecode::REUSE_POOL_MASK;
     let base = frame.base as usize;
     let dst = base + insn.a as usize;
     let cand_reg = base + insn.b as usize;
     let candidate = cx.heap.vm.registers[cand_reg];
     cx.heap.vm.registers[cand_reg] = Value::UNDEFINED;
 
-    for i in 0..count {
-        let val = cx.heap.vm.registers[dst + i];
-        cx.heap.saturate_value_rc(val);
-    }
-
     let keep_unique =
         !unit.has(flags::PERCEUS_UNIQUE) || frame.flags & frame_flags::PERCEUS_CALL != 0;
 
-    if is_unique_spread(cx, candidate) {
-        let id = candidate.as_object().expect("unique spread object");
+    let mut vals = [Value::UNDEFINED; 16];
+    let mut has_unique_child = false;
+    for (i, slot) in vals.iter_mut().enumerate().take(count) {
+        let val = cx.heap.vm.registers[dst + i];
+        *slot = val;
+        if tree_mode && cx.heap.is_unique_value(val) {
+            cx.heap.vm.registers[dst + i] = Value::UNDEFINED;
+            if keep_unique {
+                has_unique_child = true;
+            } else {
+                cx.heap.saturate_value_rc(val);
+            }
+        } else {
+            cx.heap.saturate_value_rc(val);
+        }
+    }
+
+    // Fast path for clean `PackedStruct` candidates (both unique in-place reuse
+    // and shared `memcpy` clone inside the same `PackedSlab`).
+    if let Some(sid) = candidate.as_struct()
+        && !cx.heap.packed.slab(sid.schema()).is_inflated(sid.slot())
+    {
+        let schema = sid.schema();
+        let mut field_indices = [0usize; 16];
+        let mut all_compatible = true;
+        for i in 0..count {
+            let key_val = cx
+                .heap
+                .bytecode_constant(frame.bytecode, pool_start + i as u32);
+            let atom = key_val.as_string().expect("a spread key atom");
+            let slab = cx.heap.packed.slab(schema);
+            if let Some(idx) = slab.lookup_key(atom)
+                && slab.field_type(idx).matches(vals[i])
+            {
+                field_indices[i] = idx;
+            } else {
+                all_compatible = false;
+                break;
+            }
+        }
+        if all_compatible {
+            let is_uniq = crate::heap::arena::is_unique_rc(cx.heap.packed.rc(sid));
+            if is_uniq {
+                let slot = sid.slot();
+                for i in 0..count {
+                    let fidx = field_indices[i];
+                    let old = cx.heap.packed.slab(schema).get_field(slot, fidx);
+                    cx.heap
+                        .packed
+                        .slab_mut(schema)
+                        .set_field(slot, fidx, vals[i]);
+                    if cx.heap.is_unique_value(old) {
+                        cx.heap.drop_perceus_value(old);
+                    }
+                }
+                if !keep_unique {
+                    cx.heap.packed.saturate_rc(sid);
+                } else if has_unique_child {
+                    cx.heap.packed.mark_unique_parent(sid);
+                }
+                return Ok(Value::packed_struct(sid));
+            }
+            // Shared `PackedStruct`: allocate a fresh slot in the same slab and `memcpy`!
+            let initial_rc = if !keep_unique {
+                crate::heap::arena::RC_SATURATED
+            } else if has_unique_child {
+                crate::heap::arena::RC_UNIQUE_PARENT
+            } else {
+                crate::heap::arena::RC_UNIQUE_LEAF
+            };
+            let mut keep_vals = [Value::UNDEFINED; 17];
+            keep_vals[0] = candidate;
+            keep_vals[1..1 + count].copy_from_slice(&vals[..count]);
+            if let Some(new_sid) = cx
+                .heap
+                .alloc_packed_struct(schema, initial_rc, &keep_vals[..1 + count])
+                .map_err(|error| error::heap_error(cx, error))?
+            {
+                let slab = cx.heap.packed.slab_mut(schema);
+                slab.clone_slot_bytes(new_sid.slot(), sid.slot());
+                for i in 0..count {
+                    slab.set_field(new_sid.slot(), field_indices[i], vals[i]);
+                }
+                return Ok(Value::packed_struct(new_sid));
+            }
+        }
+    }
+
+    if is_unique_spread(cx, candidate)
+        && let Some(id) = candidate.as_object()
+    {
         let mut cur_shape = cx.heap.shape_of(id);
         let mark = cx.heap.roots().mark();
         let mut rooted = false;
         let apply = (|| -> Result<(), Throw> {
-            for i in 0..count {
+            for (i, &val) in vals[..count].iter().enumerate() {
                 let key_val = cx
                     .heap
                     .bytecode_constant(frame.bytecode, pool_start + i as u32);
                 let atom = key_val.as_string().expect("a spread key atom");
                 let key = PropertyKey::atom(atom);
-                let val = cx.heap.vm.registers[dst + i];
                 if let Some((slot, flags)) = cx.heap.shape_lookup(cur_shape, key)
                     && flags == PropertyFlags::DEFAULT
                 {
+                    let old = cx.heap.get_slot(id, slot);
                     cx.heap.set_slot(id, slot, val);
+                    if cx.heap.is_unique_value(old) {
+                        cx.heap.drop_perceus_value(old);
+                    }
                 } else {
                     if !rooted {
                         cx.heap.roots().push(Value::object(id));
+                        for &v in &vals[i..count] {
+                            cx.heap.roots().push(v);
+                        }
                         rooted = true;
                     }
                     property::define(cx, id, key, val)?;
@@ -3782,13 +3970,21 @@ fn reuse_spread_literal(
         apply?;
         if !keep_unique {
             cx.heap.objects.saturate_rc(id.index());
+        } else if has_unique_child {
+            cx.heap.objects.mark_unique_parent(id.index());
         }
         return Ok(Value::object(id));
     }
 
     // Fallback path: preserve ECMA-262 CopyDataProperties + DefineField semantics.
+    if cx.heap.is_unique_parent_value(candidate) {
+        cx.heap.saturate_value_rc(candidate);
+    }
     let mark = cx.heap.roots().mark();
     cx.heap.roots().push(candidate);
+    for &v in &vals[..count] {
+        cx.heap.roots().push(v);
+    }
     let result = (|| -> Result<ObjectId, Throw> {
         let prototype = cx.realm.intrinsic(Intrinsic::ObjectPrototype);
         let object = cx
@@ -3797,12 +3993,17 @@ fn reuse_spread_literal(
             .map_err(|error| error::heap_error(cx, error))?;
         cx.heap.roots().push(Value::object(object));
         super::object::copy_data_properties(cx, object, candidate, &[])?;
-        for i in 0..count {
+        if keep_unique {
+            cx.heap.objects.set_unique_rc(object.0);
+            if has_unique_child {
+                cx.heap.objects.mark_unique_parent(object.0);
+            }
+        }
+        for (i, &val) in vals[..count].iter().enumerate() {
             let key_val = cx
                 .heap
                 .bytecode_constant(frame.bytecode, pool_start + i as u32);
             let atom = key_val.as_string().expect("a spread key atom");
-            let val = cx.heap.vm.registers[dst + i];
             property::define(cx, object, PropertyKey::atom(atom), val)?;
         }
         Ok(object)
@@ -3810,9 +4011,6 @@ fn reuse_spread_literal(
     cx.heap.roots().truncate(mark);
     let object = result?;
     cx.heap.drop_perceus_value(candidate);
-    if keep_unique {
-        cx.heap.objects.set_unique_rc(object.0);
-    }
     Ok(Value::object(object))
 }
 
@@ -3820,7 +4018,7 @@ fn reuse_spread_literal(
 /// and [`UNORDERED`] bits; `None` unless both are numbers.
 #[inline(always)]
 fn order(x: Value, y: Value) -> Option<u8> {
-    if let (Some(i), Some(j)) = (x.as_int32(), y.as_int32()) {
+    if let Some((i, j)) = Value::both_int32(x, y) {
         return Some(match i.cmp(&j) {
             Ordering::Less => LESS,
             Ordering::Equal => EQUAL,
@@ -3842,6 +4040,10 @@ const GREATER: u8 = 1 << 2;
 const UNORDERED: u8 = 1 << 3;
 /// A compare-jump's right operand is the `i16` literal.
 const IMMEDIATE: u8 = 1 << 4;
+/// `===` or `!==` (bit-exact when either operand is `TAG_SPECIAL`).
+const STRICT_EQ: u8 = 1 << 5;
+/// `==`, `!=`, `===`, or `!==` (`x == y` is true for any non-double).
+const EQ_OP: u8 = 1 << 6;
 
 /// Per opcode, the orders of two numbers for which a compare-jump is taken or
 /// a comparison is true (`==` and `===` agree on numbers), and
@@ -3861,18 +4063,12 @@ static JUMP_MASKS: [u8; 256] = {
             Opcode::JNlte | Opcode::JNlteI => unordered_not & !(LESS | EQUAL),
             Opcode::JNgt | Opcode::JNgtI => unordered_not & !GREATER,
             Opcode::JNgte | Opcode::JNgteI => unordered_not & !(GREATER | EQUAL),
-            Opcode::JEq
-            | Opcode::JEqI
-            | Opcode::JStrictEq
-            | Opcode::JStrictEqI
-            | Opcode::Eq
-            | Opcode::StrictEq => EQUAL,
-            Opcode::JNeq
-            | Opcode::JNeqI
-            | Opcode::JStrictNeq
-            | Opcode::JStrictNeqI
-            | Opcode::Neq
-            | Opcode::StrictNeq => unordered_not & !EQUAL,
+            Opcode::JEq | Opcode::JEqI | Opcode::Eq => EQUAL | EQ_OP,
+            Opcode::JStrictEq | Opcode::JStrictEqI | Opcode::StrictEq => EQUAL | EQ_OP | STRICT_EQ,
+            Opcode::JNeq | Opcode::JNeqI | Opcode::Neq => (unordered_not & !EQUAL) | EQ_OP,
+            Opcode::JStrictNeq | Opcode::JStrictNeqI | Opcode::StrictNeq => {
+                (unordered_not & !EQUAL) | EQ_OP | STRICT_EQ
+            }
             _ => 0,
         };
         let immediate = match op.format() {
@@ -3924,8 +4120,8 @@ impl Test {
                     || nullish(y)
                     || x.as_bool().is_some()
                     || y.as_bool().is_some()
-                    || x.as_object().is_some()
-                    || y.as_object().is_some() =>
+                    || x.is_any_object()
+                    || y.is_any_object() =>
             {
                 Some(false)
             }
@@ -3996,7 +4192,7 @@ fn jump_of(op: Opcode) -> (Test, bool) {
 /// `x op y` for two numbers; `None` sends the operation to the slow path.
 #[inline]
 fn arith_fast(op: Arith, x: Value, y: Value) -> Option<Value> {
-    if let (Some(i), Some(j)) = (x.as_int32(), y.as_int32()) {
+    if let Some((i, j)) = Value::both_int32(x, y) {
         let shift = j as u32 & 31;
         let value = match op {
             Arith::Mul => mul_int(i, j),
@@ -4131,7 +4327,7 @@ fn suspend_op(
             cx.heap.roots().pop_one();
             let record = record?;
             suspend::save_frame(cx, frame, unit, pc as u32, record, suspend::START);
-            let done = cx.heap.vm.frames.pop().expect("the async frame");
+            let done = cx.heap.vm.pop_frame().expect("the async frame");
             cx.heap.vm.top = done.base;
             // The body runs on a frame entered from here: the backtrace
             // places the caller at its call.
@@ -4183,7 +4379,7 @@ fn suspend_op(
 /// to the dispatch loop, which restores the root range before writing it.
 #[inline]
 fn finish_return(cx: &mut Cx<'_>, value: Value) -> Returned {
-    let done = cx.heap.vm.frames.pop().expect("a frame");
+    let done = cx.heap.vm.pop_frame().expect("a frame");
     finish_popped_return(cx, done, value)
 }
 
@@ -4202,12 +4398,9 @@ fn finish_popped_return(cx: &mut Cx<'_>, mut done: Frame, mut value: Value) -> R
                 }
             }
         }
-        if done.flags & frame_flags::PERCEUS_BORROW != 0 {
-            clear_perceus_borrow_slots(cx, &done);
-        }
         if done.flags & frame_flags::CONSTRUCT != 0 {
             learn_receiver_size(cx, &done);
-            if value.as_object().is_none() {
+            if !value.is_any_object() {
                 value = cx.heap.vm.registers[done.base as usize];
             } else if cx.heap.objects.has_unique() {
                 let this = cx.heap.vm.registers[done.base as usize];
@@ -4216,11 +4409,17 @@ fn finish_popped_return(cx: &mut Cx<'_>, mut done: Frame, mut value: Value) -> R
                 }
             }
         }
+        if (done.flags & (frame_flags::PERCEUS_CALL | frame_flags::PERCEUS_BORROW) != 0)
+            || cx.heap.has_unique()
+        {
+            clear_popped_frame_window(cx, &done);
+        }
         if done.flags & frame_flags::ENTRY != 0 {
+            cx.heap.vm.frame_base = cx.heap.vm.frames.last().map_or(0, |f| f.base);
             return Returned::Exit(value);
         }
         if done.flags & frame_flags::TAIL != 0 {
-            done = cx.heap.vm.frames.pop().expect("a tail caller");
+            done = cx.heap.vm.pop_frame().expect("a tail caller");
             continue;
         }
         return Returned::Resume(Resume {

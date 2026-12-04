@@ -221,6 +221,7 @@ impl CodeBuilder {
             local_count: layout.local_count,
             flags: layout.flags,
             borrow_args: layout.borrow_args,
+            perceus_flags: layout.perceus_flags,
             this_slots: layout.this_slots,
             constant_count: layout.constant_count,
             spill_register: layout.spill_register.unwrap_or(super::NO_SPILL),
@@ -240,6 +241,7 @@ impl CodeBuilder {
             source: layout.source,
             direct_eval_sites: Box::new([]),
             atoms: Box::new([]),
+            packed_schemas: layout.packed_schemas.into(),
         }
     }
 }
@@ -298,6 +300,7 @@ pub struct UnitLayout {
     pub local_count: u16,
     pub flags: u16,
     pub borrow_args: u8,
+    pub perceus_flags: u8,
     pub this_slots: u16,
     pub constant_count: u32,
     pub spill_register: Option<u16>,
@@ -315,4 +318,6 @@ pub struct UnitLayout {
     pub source: Option<Box<[u8]>>,
     /// The script or module the function belongs to.
     pub filename: Option<alloc::rc::Rc<str>>,
+    /// TypeScript `PackedStruct` schema descriptors owned by this unit.
+    pub packed_schemas: Vec<crate::heap::packed::PackedSchemaDesc>,
 }

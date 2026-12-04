@@ -189,7 +189,7 @@ impl DynamicUnits {
 
     /// Frees every unmarked unit, passing each to `dead` before it is
     /// dropped. Returns the bytes freed.
-    pub(crate) fn sweep(&mut self, mut dead: impl FnMut(&CodeUnit)) -> usize {
+    pub(crate) fn sweep(&mut self, mut dead: impl FnMut(CodeUnitId, &CodeUnit)) -> usize {
         #[cfg(feature = "gc-stress")]
         let held = {
             let released = core::mem::take(&mut self.quarantine);
@@ -209,7 +209,7 @@ impl DynamicUnits {
                 1,
                 "a swept dynamic unit is still running"
             );
-            dead(&unit);
+            dead(CodeUnitId(index | DYNAMIC), &unit);
             freed += unit.bytes();
             self.live -= 1;
             self.free.push(index);

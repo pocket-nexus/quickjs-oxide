@@ -46,7 +46,10 @@ pub fn encode_script(runtime: &Runtime, script: ObjectId) -> Result<Vec<u8>, Ima
     encoder.units.count(units.len())?;
     for (id, record) in units.into_iter().rev() {
         let unit = runtime.units().get(id);
-        if unit.debug.filename != entry_unit.debug.filename {
+        if unit.debug.filename != entry_unit.debug.filename
+            || unit.perceus_flags != 0
+            || !unit.packed_schemas.is_empty()
+        {
             return Err(ImageError::UnsupportedScript);
         }
         let children = unit.children.iter().map(|id| ids[id]);
@@ -206,7 +209,7 @@ impl Encoder<'_> {
             Kind::String => 7,
             Kind::BigInt => 8,
             Kind::Object => 9,
-            Kind::Symbol => return Err(ImageError::UnsupportedScript),
+            Kind::Symbol | Kind::Struct => return Err(ImageError::UnsupportedScript),
         });
         match kind {
             Kind::Int32 => self.units.u32(value.as_int32().unwrap() as u32),

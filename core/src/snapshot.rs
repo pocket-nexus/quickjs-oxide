@@ -550,6 +550,7 @@ fn read_code_unit(r: &mut Reader<'_>) -> Result<CodeUnit, SnapshotError> {
         local_count,
         flags,
         borrow_args,
+        perceus_flags: 0,
         this_slots,
         constant_count,
         spill_register,
@@ -569,6 +570,7 @@ fn read_code_unit(r: &mut Reader<'_>) -> Result<CodeUnit, SnapshotError> {
         source,
         direct_eval_sites: direct_eval_sites.into(),
         atoms: atoms.into(),
+        packed_schemas: Box::new([]),
     })
 }
 
@@ -1539,6 +1541,7 @@ impl Runtime {
             pending_closure_shapes,
             arguments_shapes,
             jobs: VecDeque::new(),
+            packed: Box::new(crate::heap::packed::PackedStore::default()),
         };
         let reserved = heap.bytes();
         heap.gc

@@ -2332,3 +2332,933 @@ fn into_js_makes_javascript_values() {
     let failed: Result<i32, RuntimeError> = Err(RuntimeError::Invariant("x"));
     assert_eq!(failed.into_js(js), Err(RuntimeError::Invariant("x")));
 }
+
+mod typescript_direct {
+    use quickjs_oxide::engine::api::core::{
+        CompileOptions, EvalOptions, Runtime, RuntimeError, Value,
+    };
+
+    fn format_err(runtime: &Runtime, err: &RuntimeError) -> String {
+        match err {
+            RuntimeError::Exception(v) => {
+                String::from_utf8_lossy(&runtime.qjs_print_value_bytes(v).unwrap_or_default())
+                    .into_owned()
+            }
+            other => format!("{other}"),
+        }
+    }
+
+    #[test]
+    fn direct_typescript_executes_types_generics_classes_and_enums() {
+        let runtime = Runtime::new();
+        let context = runtime.context();
+
+        let source = r#"
+            declare const AMBIENT_IGNORED: number;
+            interface Identifiable {
+                readonly id: number;
+            }
+            type Mode = "fast" | "safe" | 0;
+            const enum Op {
+                Add = 10,
+                Sub = -3,
+                Tag = "ok",
+            }
+            enum Status {
+                Idle,
+                Active = 5,
+                Done,
+            }
+
+            function identity<T, U = string>(value: T, _unused?: U): T {
+                return value!;
+            }
+
+            const arrowAdd = (a: number, b: number = 2): number => (a + b) as number;
+            const genericArrow = <T extends number>(x: T): number => x * 2;
+
+            class Counter<T extends Identifiable> implements Identifiable {
+                public readonly id: number;
+                private count: number = 0;
+                declare ghostField: string;
+
+                constructor(public seed: number) {
+                    this.id = seed;
+                    this.count = seed;
+                }
+
+                public bump(this: Counter<T>, delta: number): number {
+                    this.count = this.count + delta;
+                    return this.count;
+                }
+            }
+
+            const c: Counter<Identifiable> = new Counter<Identifiable>(3);
+            const mode = "fast" satisfies Mode;
+            const total: number =
+                identity<number>(Op.Add) +
+                Op.Sub +
+                arrowAdd(4) +
+                genericArrow(5) +
+                c.bump(2) +
+                Status.Idle +
+                Status.Active +
+                Status.Done;
+            `${Op.Tag}:${mode}:${total}`
+        "#;
+
+        let value = context
+            .eval_with_options(source, &EvalOptions::new("app.ts"))
+            .unwrap_or_else(|e| panic!("TS failed: {}", format_err(&runtime, &e)));
+        let Value::String(text) = value else {
+            panic!("expected string result, got {value:?}");
+        };
+        assert_eq!(text.to_utf8_lossy(), "ok:fast:39");
+    }
+
+    #[test]
+    fn const_enum_inlines_to_load_int_without_get_field_or_object_alloc() {
+        let runtime = Runtime::new();
+        let source = br#"
+            const enum Flags {
+                Read = 1,
+                Write = 2,
+                Exec = 4,
+            }
+            function mask(): number {
+                return Flags.Read | Flags.Write | Flags.Exec;
+            }
+            mask();
+        "#;
+        let disasm = runtime
+            .disassemble_with_options(source, &CompileOptions::new("<eval>").typescript())
+            .expect("disassemble TypeScript");
+        assert!(
+            !disasm.contains("GetField"),
+            "expected const enum member accesses to inline without GetField:\n{disasm}"
+        );
+    }
+
+    #[test]
+    fn interface_guided_four_field_perceus_reuse_eliminates_allocations() {
+        let runtime = Runtime::new();
+        let context = runtime.context();
+        let source = br#"
+            interface Particle {
+                x: number;
+                y: number;
+                vx: number;
+                vy: number;
+            }
+
+            function stepParticle(p: Particle, dt: number): Particle {
+                return {
+                    x: p.x + p.vx * dt,
+                    y: p.y + p.vy * dt,
+                    vx: p.vx,
+                    vy: p.vy - dt,
+                };
+            }
+
+            function simulate(steps: number): number {
+                let p: Particle = { x: 0, y: 0, vx: 2, vy: 100 };
+                for (let i: number = 0; i < steps; i = i + 1) {
+                    p = stepParticle(p, 1);
+                }
+                return p.x + p.y + p.vx + p.vy;
+            }
+            simulate(1500)
+        "#;
+
+        let disasm = runtime
+            .disassemble(source, "physics.ts")
+            .expect("disassemble physics.ts");
+        assert!(
+            disasm.contains("ReusePackedStruct"),
+            "expected 4-field Particle interface to emit ReusePackedStruct:\n{disasm}"
+        );
+        assert!(
+            disasm.contains("NewPackedStruct") && disasm.contains("GetPackedSlot"),
+            "expected Particle interface to emit NewPackedStruct and GetPackedSlot:\n{disasm}"
+        );
+        assert!(
+            disasm.contains("CallPerceus"),
+            "expected simulate() to call stepParticle via CallPerceus:\n{disasm}"
+        );
+
+        let before = runtime.memory_report().unwrap();
+        let result = context
+            .eval_bytes_with_filename(source, "physics.ts")
+            .expect("run physics.ts");
+        let after = runtime.memory_report().unwrap();
+        assert_eq!(result, Value::Int(-972648));
+        if !Runtime::GC_STRESS_AVAILABLE {
+            assert_eq!(after.gc.collections, before.gc.collections);
+            assert!(
+                after.objects.live < before.objects.live + 25,
+                "expected 4-field Particle reuse (< +25 live objects across 1,500 steps), got {} -> {}",
+                before.objects.live,
+                after.objects.live
+            );
+        }
+    }
+
+    #[test]
+    fn typescript_module_strips_type_only_imports_and_exports() {
+        let runtime = Runtime::new();
+        let context = runtime.context();
+        let module_src = br#"
+            import type { NonExistentType } from "./does-not-exist-at-runtime.mts";
+            export interface Vec2 { x: number; y: number; }
+            export type Scalar = number;
+            export const answer: Scalar = 42;
+        "#;
+        let compiled = context
+            .compile_module_bytes_with_options(module_src, &CompileOptions::new("mod.mts"))
+            .expect("compile .mts module without loading type-only import");
+        let _ = context
+            .execute_module(&compiled)
+            .expect("execute .mts module without missing-file error");
+    }
+
+    #[test]
+    fn plain_javascript_rejects_typescript_annotations() {
+        let runtime = Runtime::new();
+        let context = runtime.context();
+        let err = context
+            .eval_with_filename("let x: number = 1;", "plain.js")
+            .expect_err("plain .js must reject TypeScript syntax");
+        let text = format_err(&runtime, &err);
+        assert!(
+            text.contains("SyntaxError"),
+            "expected SyntaxError on plain .js, got {text}"
+        );
+    }
+
+    #[test]
+    fn packed_struct_memory_density_and_zero_ic() {
+        let ts_source = br#"
+            interface Vec3 { x: number; y: number; z: number; }
+            interface Entity { id: number; x: number; y: number; active: boolean; tag: number; }
+
+            function buildAndSum(n: number): number {
+                const vecs: Vec3[] = [];
+                const ents: Entity[] = [];
+                for (let i: number = 0; i < n; i = i + 1) {
+                    vecs.push({ x: i, y: i * 2, z: i * 3 });
+                    ents.push({ id: i, x: i + 0.5, y: i - 0.5, active: (i & 1) === 0, tag: i * 7 });
+                }
+                let sum: number = 0;
+                for (let i: number = 0; i < n; i = i + 1) {
+                    const v: Vec3 = vecs[i];
+                    const e: Entity = ents[i];
+                    sum = sum + v.x + v.y + v.z + e.id + e.x + e.y + (e.active ? e.tag : 0);
+                }
+                (globalThis as any).__keep = [vecs, ents];
+                return sum;
+            }
+            buildAndSum(4000)
+        "#;
+
+        let js_source = br#"
+            function buildAndSum(n) {
+                const vecs = [];
+                const ents = [];
+                for (let i = 0; i < n; i = i + 1) {
+                    vecs.push({ x: i, y: i * 2, z: i * 3 });
+                    ents.push({ id: i, x: i + 0.5, y: i - 0.5, active: (i & 1) === 0, tag: i * 7 });
+                }
+                let sum = 0;
+                for (let i = 0; i < n; i = i + 1) {
+                    const v = vecs[i];
+                    const e = ents[i];
+                    sum = sum + v.x + v.y + v.z + e.id + e.x + e.y + (e.active ? e.tag : 0);
+                }
+                globalThis.__keep = [vecs, ents];
+                return sum;
+            }
+            buildAndSum(4000)
+        "#;
+
+        let ts_rt = Runtime::new();
+        let disasm = ts_rt
+            .disassemble(ts_source, "density.ts")
+            .expect("disassemble density.ts");
+        assert!(
+            disasm.contains("NewPackedStruct") && disasm.contains("GetPackedSlot"),
+            "expected NewPackedStruct and GetPackedSlot in density.ts:\n{disasm}"
+        );
+        let ts_res = ts_rt
+            .context()
+            .eval_bytes_with_filename(ts_source, "density.ts")
+            .expect("run density.ts");
+        let ts_mem = ts_rt.memory_report().unwrap();
+
+        let js_rt = Runtime::new();
+        let js_res = js_rt
+            .context()
+            .eval_bytes_with_filename(js_source, "density.js")
+            .expect("run density.js");
+        let js_mem = js_rt.memory_report().unwrap();
+
+        assert_eq!(ts_res, js_res);
+        assert!(
+            ts_mem.packed.live >= 8000,
+            "expected >= 8000 live packed structs, got {}",
+            ts_mem.packed.live
+        );
+        let ts_struct_bytes =
+            ts_mem.objects.used_bytes + ts_mem.values.used_slots * 8 + ts_mem.packed.used_bytes;
+        let js_struct_bytes = js_mem.objects.used_bytes + js_mem.values.used_slots * 8;
+        assert!(
+            ts_struct_bytes * 100 < js_struct_bytes * 65,
+            "expected >= 35% object+slot+packed live-byte savings for typed TS vs JS: ts={ts_struct_bytes}B, js={js_struct_bytes}B (ts_packed={}B)",
+            ts_mem.packed.used_bytes
+        );
+    }
+
+    #[test]
+    fn packed_struct_cold_inflation_preserves_identity_and_full_ecma262() {
+        let runtime = Runtime::new();
+        let context = runtime.context();
+        let source = br#"
+            interface Vec3 { x: number; y: number; z: number; }
+            interface Point2D { x: number; y: number; }
+
+            function read2D(p: Point2D): number {
+                return p.x * 10 + p.y;
+            }
+
+            function run(): string {
+                const a: Vec3 = { x: 1, y: 2, z: 3 };
+                const b: Vec3 = { x: 4, y: 5, z: 6 };
+                const c: Vec3 = { x: 7, y: 8, z: 9 };
+                const d: Vec3 = { x: 10, y: 20, z: 30 };
+
+                if (typeof a !== "object") return "fail-typeof";
+                if (!(a instanceof Object)) return "fail-instanceof";
+                if (Object.getPrototypeOf(a) !== Object.prototype) return "fail-proto";
+                if (Object.isFrozen(a) || Object.isSealed(a) || !Object.isExtensible(a)) return "fail-flags";
+                if (JSON.stringify(a) !== '{"x":1,"y":2,"z":3}') return "fail-json";
+                const { x, y, z } = a;
+                if (x !== 1 || y !== 2 || z !== 3) return "fail-destructure";
+                if (Object.keys(a).join(",") !== "x,y,z") return "fail-keys";
+                if (Object.values(a).join(",") !== "1,2,3") return "fail-values";
+                if (Object.entries(a).map((e: any) => e[0] + ":" + e[1]).join(",") !== "x:1,y:2,z:3") return "fail-entries";
+                const spread = { ...a, z: 99 };
+                if (spread.x !== 1 || spread.y !== 2 || spread.z !== 99) return "fail-spread";
+                if (read2D(a as any) !== 12) return "fail-subtype";
+
+                const map = new Map();
+                const wm = new WeakMap();
+                map.set(a, "alpha");
+                wm.set(a, "weak-alpha");
+                const refA = a;
+
+                (a as any).x = "not-a-number";
+                if (a !== refA) return "fail-identity-type";
+                if (a.x !== ("not-a-number" as any) || a.y !== 2 || a.z !== 3) return "fail-inflated-read";
+                if (map.get(a) !== "alpha" || wm.get(a) !== "weak-alpha") return "fail-map-after-inflate";
+
+                (a as any).extra = 42;
+                if (Object.keys(a).join(",") !== "x,y,z,extra") return "fail-extra-keys";
+                delete (a as any).y;
+                if ("y" in a || a.y !== undefined) return "fail-delete";
+                Object.defineProperty(a, "z", { get() { return 777; } });
+                if (a.z !== 777) return "fail-getter";
+
+                const frozen = Object.freeze(b);
+                if (frozen !== b || !Object.isFrozen(b) || !Object.isSealed(b) || Object.isExtensible(b)) {
+                    return "fail-freeze";
+                }
+
+                (c as any).tag = "proto";
+                const child = Object.create(c);
+                if (Object.getPrototypeOf(child) !== c) return "fail-proto-identity";
+                if (child.x !== 7 || child.tag !== "proto") return "fail-proto-lookup";
+
+                const prox = new Proxy(d, {
+                    get(target: any, prop: any) {
+                        return prop === "x" ? target.x * 100 : target[prop];
+                    },
+                });
+                if (prox.x !== 1000 || prox.y !== 20) return "fail-proxy";
+
+                let fk = "";
+                for (const k in d) fk += k;
+                if (fk !== "xyz") return "fail-for-in";
+                const assigned = Object.assign({}, d);
+                if (assigned.x !== 10 || assigned.y !== 20 || assigned.z !== 30) return "fail-assign";
+
+                return "ok";
+            }
+            run()
+        "#;
+        let result = context
+            .eval_bytes_with_filename(source, "inflate.ts")
+            .expect("run inflate.ts");
+        let Value::String(s) = result else {
+            panic!("expected string result, got {result:?}");
+        };
+        assert_eq!(s.to_utf8_lossy(), "ok");
+    }
+
+    #[test]
+    fn tree_perceus_nested_state_zero_alloc_and_shared_fallback() {
+        let runtime = Runtime::new();
+        let context = runtime.context();
+        let source = br#"
+            interface User {
+                x: number;
+                y: number;
+                score: number;
+            }
+            interface AppState {
+                tick: number;
+                user: User;
+            }
+
+            function bumpScore(state: AppState): AppState {
+                return {
+                    ...state,
+                    tick: state.tick + 1,
+                    user: {
+                        ...state.user,
+                        score: state.user.score + 1,
+                    },
+                };
+            }
+
+            function readScore(state: AppState): number {
+                const u = state.user;
+                return u.x + u.y + u.score;
+            }
+
+            function run(n: number): number {
+                let state: AppState = { tick: 0, user: { x: 1, y: 2, score: 0 } };
+                let total: number = 0;
+                for (let i: number = 0; i < n; i = i + 1) {
+                    state = bumpScore(state);
+                    total = total + readScore(state);
+                }
+                return state.tick * 1000 + state.user.score + (total > 0 ? 1 : 0);
+            }
+
+            function testSharedFallback(): string {
+                let state: AppState = { tick: 10, user: { x: 1, y: 2, score: 5 } };
+                const snap: AppState = state;
+                const next: AppState = bumpScore(state);
+                if (snap.tick !== 10 || snap.user.score !== 5) return "mutated-snap";
+                if (next.tick !== 11 || next.user.score !== 6) return "bad-next";
+                return "ok";
+            }
+
+            testSharedFallback() + ":" + run(20000)
+        "#;
+
+        let disasm = runtime
+            .disassemble(source, "nested_tree.ts")
+            .expect("disassemble nested_tree.ts");
+        assert!(
+            disasm.contains("TakeUniqueSlot")
+                && disasm.contains("ReuseSpreadLit")
+                && disasm.contains("GetPackedSlot")
+                && disasm.contains("NewPackedStruct")
+                && disasm.contains("CallPerceus"),
+            "expected Tree-Perceus opcodes in nested_tree.ts:\n{disasm}"
+        );
+
+        let before = runtime.memory_report().unwrap();
+        let result = context
+            .eval_bytes_with_filename(source, "nested_tree.ts")
+            .expect("run nested_tree.ts");
+        let after = runtime.memory_report().unwrap();
+        let Value::String(s) = result else {
+            panic!("expected string result, got {result:?}");
+        };
+        assert_eq!(s.to_utf8_lossy(), "ok:20020001");
+
+        if !Runtime::GC_STRESS_AVAILABLE {
+            assert_eq!(
+                after.gc.collections, before.gc.collections,
+                "expected 0 GC collections across 20,000 nested state updates"
+            );
+            assert!(
+                after.objects.live < before.objects.live + 30,
+                "expected zero-alloc nested updates (objects {} -> {})",
+                before.objects.live,
+                after.objects.live
+            );
+            assert!(
+                after.packed.live < before.packed.live + 20,
+                "expected zero-alloc nested updates (packed {} -> {})",
+                before.packed.live,
+                after.packed.live
+            );
+        }
+    }
+
+    #[test]
+    fn local_plain_literal_sroa_zero_alloc_and_var_tdz() {
+        let runtime = Runtime::new();
+        let context = runtime.context();
+        let source = br#"
+            function kernel(n) {
+                let acc = 0;
+                for (let i = 0; i < n; i = i + 1) {
+                    const d = { x: i + 1, y: i + 2, z: i + 3 };
+                    acc = acc + d.x + d.y + d.z;
+                }
+                return acc;
+            }
+            function varBeforeInit(cond) {
+                if (cond) {
+                    return o.x;
+                }
+                var o = { x: 42 };
+                return o.x;
+            }
+            let threw = false;
+            try {
+                varBeforeInit(true);
+            } catch (e) {
+                threw = e instanceof TypeError;
+            }
+            if (!threw || varBeforeInit(false) !== 42) {
+                throw new Error("var TDZ/dominance broken");
+            }
+            kernel(20000)
+        "#;
+
+        let disasm = runtime
+            .disassemble(source, "sroa.js")
+            .expect("disassemble sroa.js");
+        assert!(
+            !disasm.contains("NewObjectLit") || disasm.matches("NewObjectLit").count() <= 1,
+            "expected SROA to eliminate NewObjectLit in kernel():\n{disasm}"
+        );
+
+        let before = runtime.memory_report().unwrap();
+        let result = context
+            .eval_bytes_with_filename(source, "sroa.js")
+            .expect("run sroa.js");
+        let after = runtime.memory_report().unwrap();
+        assert_eq!(result, Value::Int(600_090_000));
+        if !Runtime::GC_STRESS_AVAILABLE {
+            assert_eq!(after.gc.collections, before.gc.collections);
+            assert!(
+                after.objects.live < before.objects.live + 25,
+                "expected 0 loop object allocations under SROA: {} -> {}",
+                before.objects.live,
+                after.objects.live
+            );
+        }
+    }
+
+    fn eval_printed(filename: &str, source: &str, perceus: bool) -> Result<String, String> {
+        let runtime = Runtime::new();
+        let context = runtime.context();
+        let options = EvalOptions::new(filename).with_perceus(perceus);
+        match context.eval_with_options(source, &options) {
+            Ok(value) => {
+                runtime
+                    .run_jobs()
+                    .map_err(|e| format!("jobs error: {e:?}"))?;
+                runtime
+                    .print_value(&value)
+                    .map_err(|e| format!("print error: {e:?}"))
+            }
+            Err(RuntimeError::Exception(exc)) => {
+                let msg = runtime
+                    .print_value(&exc)
+                    .unwrap_or_else(|_| format!("{exc:?}"));
+                Err(format!("Exception({msg})"))
+            }
+            Err(other) => Err(format!("RuntimeError({other:?})")),
+        }
+    }
+
+    fn assert_perceus_on_off_equal(filename: &str, source: &str) -> String {
+        let on = eval_printed(filename, source, true);
+        let off = eval_printed(filename, source, false);
+        assert_eq!(
+            on, off,
+            "Perceus ON vs OFF semantic drift in {filename}:\n  ON:  {on:?}\n  OFF: {off:?}"
+        );
+        on.expect("expected normal completion")
+    }
+
+    #[test]
+    fn perceus_concat_n_single_operand_and_sroa_across_calls() {
+        // 1. Regression for pure-JS `ConcatN (c=1)` UAF: a 1-part template literal
+        //    on an existing string returns the original string without fresh allocation.
+        let concat_src = r#"
+            function makeKey(prefix, n) {
+                let out = "";
+                const shared = prefix + "_" + n;
+                for (let i = 0; i < 64; i++) {
+                    const tmp = `${shared}`;
+                    out = tmp;
+                }
+                return shared + ":" + out;
+            }
+            const kept = [];
+            for (let i = 0; i < 32; i++) {
+                kept.push(makeKey("hello_world", i));
+            }
+            kept[0] + "|" + kept[31]
+        "#;
+        let out = assert_perceus_on_off_equal("concat_n_uaf.js", concat_src);
+        assert_eq!(
+            out,
+            "\"hello_world_0:hello_world_0|hello_world_31:hello_world_31\""
+        );
+
+        // 2. Regression for SROA / parking registers placed inside overlapping call windows:
+        //    live SROA'd fields must survive arbitrary nested calls with many arguments.
+        let sroa_call_src = r#"
+            function leaf(a, b, c, d, e, f) {
+                return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6;
+            }
+            function mid(x, y) {
+                const t = { p: x + 1, q: y + 2 };
+                const r = leaf(t.p, t.q, x, y, x - y, x + y);
+                return r + t.p * 10 + t.q * 100;
+            }
+            function driver(n) {
+                let sum = 0;
+                for (let i = 0; i < n; i++) {
+                    const d = { x: i + 1, y: i + 2, z: i + 3 };
+                    const m = mid(d.x, d.y);
+                    sum += d.x + d.y + d.z + m;
+                }
+                return sum;
+            }
+            driver(50)
+        "#;
+        assert_perceus_on_off_equal("sroa_calls.js", sroa_call_src);
+    }
+
+    #[test]
+    fn packed_struct_polymorphic_get_slot_and_weakref() {
+        // Regression for polymorphic `GetPackedSlot (is_prim=1)` reading an `Any` field
+        // holding a unique `PackedStruct`, plus native-call `cx.heap.has_unique()` saturation
+        // (WeakRef / WeakMap).
+        let src = r#"
+            interface NumBox { a: number; }
+            interface AnyBox { a: any; }
+            interface Inner { v: number; }
+
+            function readA(o: NumBox): any {
+                return o.a;
+            }
+
+            function run(): string {
+                const numBox: NumBox = { a: 42 };
+                const inner: Inner = { v: 99 };
+                const anyBox: AnyBox = { a: inner };
+                // Polymorphic call passes `AnyBox` to a function lowered with `GetPackedSlot (is_prim=1)`.
+                const leaked = readA(anyBox as any);
+                const wr = new WeakRef(leaked);
+                const wm = new WeakMap();
+                wm.set(leaked, "tag");
+                const extra: NumBox = { a: 1 };
+                // Force allocations & let `anyBox` die while `leaked` is still held via WeakRef/WeakMap.
+                let acc = readA(numBox) + readA(extra);
+                for (let i = 0; i < 64; i++) {
+                    const tmp: Inner = { v: i };
+                    acc += tmp.v;
+                }
+                return [leaked.v, wr.deref()?.v, wm.get(leaked), acc].join(",");
+            }
+            run()
+        "#;
+        let out = assert_perceus_on_off_equal("poly_get_slot.ts", src);
+        assert_eq!(out, "\"99,99,tag,2059\"");
+    }
+
+    #[test]
+    fn tree_perceus_nested_spread_eval_order_and_shared_child() {
+        // Regression for Tree-Perceus nested spread evaluation order and shared-child snapshot:
+        // 1) Shared `s.user` with unique `s` must NOT mutate the shared child.
+        // 2) Override expressions must observe `s.user` BEFORE any destructive detachment,
+        //    and side effects / getters / exceptions must execute in strict ECMA-262 order.
+        let src = r#"
+            interface User { score: number; name: string; }
+            interface State { tick: number; user: User; }
+
+            const log: string[] = [];
+
+            function bump(s: State, delta: number): State {
+                return {
+                    ...s,
+                    tick: (log.push("tick:" + s.user.score), s.tick + 1),
+                    user: {
+                        ...s.user,
+                        score: (log.push("score:" + s.user.score), s.user.score + delta),
+                    },
+                };
+            }
+
+            function run(): string {
+                // Case A: unique parent + shared child
+                const sharedUser: User = { score: 10, name: "alice" };
+                const s1: State = { tick: 1, user: sharedUser };
+                const r1 = bump(s1, 5);
+
+                // Case B: shared parent
+                const s2: State = { tick: 2, user: { score: 20, name: "bob" } };
+                const snap2 = s2;
+                const r2 = bump(s2, 7);
+
+                // Case C: getter on `user` property (non-packed exotic/accessor)
+                let getterCount = 0;
+                const s3: any = {
+                    tick: 3,
+                    get user() {
+                        getterCount++;
+                        log.push("get-user:" + getterCount);
+                        return { score: 30 + getterCount, name: "carol" };
+                    },
+                };
+                const r3 = bump(s3, 1);
+
+                // Case D: unique tree hot loop
+                let cur: State = { tick: 0, user: { score: 0, name: "loop" } };
+                for (let i = 0; i < 100; i++) {
+                    cur = bump(cur, 1);
+                }
+
+                return JSON.stringify({
+                    sharedScore: sharedUser.score,
+                    r1: [r1.tick, r1.user.score, r1.user.name],
+                    snap2: [snap2.tick, snap2.user.score],
+                    r2: [r2.tick, r2.user.score],
+                    r3: [r3.tick, r3.user.score, getterCount],
+                    cur: [cur.tick, cur.user.score],
+                    logHead: log.slice(0, 12),
+                });
+            }
+            run()
+        "#;
+        assert_perceus_on_off_equal("nested_spread_order.ts", src);
+    }
+
+    #[test]
+    fn packed_struct_dual_object_semantics_on_vs_off() {
+        // Exhaustive check of JS semantic boundaries where `PackedStruct` must behave
+        // identically to an ordinary `Object` (zero identity split, zero skipped hooks).
+        let src = r#"
+            interface Point { x: number; y: number; }
+            interface Thenable { then: any; val: number; }
+            interface IterRes { value: number; done: boolean; }
+            interface MyIter { next: any; i: number; }
+            interface Desc { value: number; writable: boolean; enumerable: boolean; configurable: boolean; }
+            interface Pair { 0: string; 1: number; length: number; }
+            interface ErrOpts { cause: string; }
+            interface Handler { get: any; getPrototypeOf: any; }
+
+            function mkPoint(x: number, y: number): Point {
+                return { x, y };
+            }
+
+            // 1. Sloppy `this` identity
+            function sloppyThis() { return this; }
+            const p1 = mkPoint(3, 4);
+            const sloppyEq = sloppyThis.call(p1) === p1;
+
+            // 2. Prototype setter `this` identity
+            let setterThis: any = null;
+            Object.defineProperty(Object.prototype, "__packed_test_setter", {
+                set(v: any) { setterThis = this; },
+                configurable: true,
+            });
+            const p2 = mkPoint(5, 6);
+            (p2 as any).__packed_test_setter = 123;
+            const setterEq = setterThis === p2;
+            delete (Object.prototype as any).__packed_test_setter;
+
+            // 3. Reflect.get / Reflect.set / Reflect.setPrototypeOf
+            const p3 = mkPoint(7, 8);
+            const rGet = Reflect.get(p3, "x");
+            Reflect.set(p3, "x", 70);
+            const rSet = p3.x;
+            const childObj = {};
+            const rProtoOk = Reflect.setPrototypeOf(childObj, p3);
+            const rProtoEq = Object.getPrototypeOf(childObj) === p3;
+
+            // 4. Proxy with PackedStruct target & handler (including getPrototypeOf trap)
+            const pTarget = mkPoint(10, 20);
+            const pProto = mkPoint(99, 100);
+            let handlerThisEq = false;
+            let trapTargetEq = false;
+            const handler: Handler = {
+                get(target: any, prop: any, recv: any) {
+                    handlerThisEq = this === handler;
+                    trapTargetEq = target === pTarget;
+                    return Reflect.get(target, prop, target);
+                },
+                getPrototypeOf(target: any) {
+                    return pProto;
+                },
+            };
+            const prox = new Proxy(pTarget, handler);
+            const proxX = prox.x;
+            const proxProtoEq = Object.getPrototypeOf(prox) === pProto;
+            const forInKeys: string[] = [];
+            for (const k in prox) forInKeys.push(k);
+
+            // 5. Constructors (base & derived) returning PackedStruct
+            const pCtor = mkPoint(1, 2);
+            function BaseCtor() { return pCtor; }
+            const baseEq = new (BaseCtor as any)() === pCtor;
+            class BaseClass {}
+            class DerivedClass extends BaseClass {
+                constructor() {
+                    super();
+                    return pCtor as any;
+                }
+            }
+            const derivedEq = new DerivedClass() === pCtor;
+
+            // 6. Object.defineProperty descriptor as PackedStruct
+            const desc: Desc = { value: 321, writable: true, enumerable: true, configurable: true };
+            const defObj: any = {};
+            Object.defineProperty(defObj, "k", desc);
+
+            // 7. ToPrimitive (`this` identity + returning PackedStruct throws TypeError)
+            const pPrim: any = mkPoint(11, 22);
+            let primThisEq = false;
+            pPrim.valueOf = function() { primThisEq = this === pPrim; return 77; };
+            const primVal = +pPrim;
+            const pBadPrim: any = mkPoint(1, 1);
+            pBadPrim.valueOf = () => mkPoint(2, 2);
+            pBadPrim.toString = () => mkPoint(3, 3);
+            let badPrimThrew = false;
+            try { +pBadPrim; } catch (e) { badPrimThrew = e instanceof TypeError; }
+
+            // 8. Error cause options, Object.fromEntries, new Map
+            const errOpts: ErrOpts = { cause: "boom" };
+            const errCause = (new Error("fail", errOpts) as any).cause;
+            const pair1: Pair = { 0: "k1", 1: 42, length: 2 };
+            const fromEnt = Object.fromEntries([pair1 as any]).k1;
+            const mapVal = new Map([pair1 as any]).get("k1");
+
+            // 9. Iterator returning PackedStruct IteratorResult & PackedStruct iterable
+            function mkIter(): MyIter {
+                return {
+                    i: 0,
+                    next(): IterRes {
+                        const idx = this.i++;
+                        return { value: idx * 10, done: idx >= 3 };
+                    },
+                };
+            }
+            const iterable = { [Symbol.iterator]() { return mkIter(); } };
+            const spreadIter = [...iterable];
+
+            function* genWrap() { return yield* iterable; }
+            const genVals = [...genWrap()];
+            const helperVals = Iterator.from(mkIter()).map((v: number) => v + 1).toArray();
+
+            // 10. Async/await thenable PackedStruct & Promise.prototype.finally
+            let asyncRes = "pending";
+            let finallyCalled = false;
+            const thenable: Thenable = {
+                val: 555,
+                then(resolve: any) {
+                    resolve(this === thenable ? this.val : -1);
+                },
+            };
+            Promise.prototype.finally.call(thenable, () => { finallyCalled = true; });
+            (async () => {
+                const v = await thenable;
+                const p4 = mkPoint(8, 9);
+                const awaitedPlain = await p4;
+                asyncRes = v + ":" + (awaitedPlain === p4) + ":" + finallyCalled;
+            })();
+
+            globalThis.__result = () => JSON.stringify({
+                sloppyEq,
+                setterEq,
+                rGet,
+                rSet,
+                rProtoOk,
+                rProtoEq,
+                handlerThisEq,
+                trapTargetEq,
+                proxX,
+                proxProtoEq,
+                forInKeys,
+                baseEq,
+                derivedEq,
+                defK: defObj.k,
+                primThisEq,
+                primVal,
+                badPrimThrew,
+                errCause,
+                fromEnt,
+                mapVal,
+                spreadIter,
+                genVals,
+                helperVals,
+                asyncRes,
+            });
+            "scheduled"
+        "#;
+
+        // Run with jobs drained so asyncRes is resolved, then read `__result()`.
+        let run_full = |perceus: bool| -> String {
+            let runtime = Runtime::new();
+            let context = runtime.context();
+            let opts = EvalOptions::new("dual_obj.ts").with_perceus(perceus);
+            context.eval_with_options(src, &opts).unwrap();
+            runtime.run_jobs().unwrap();
+            let val = context.eval("__result()").unwrap();
+            super::text(&val)
+        };
+
+        let on = run_full(true);
+        let off = run_full(false);
+        assert_eq!(on, off, "ON vs OFF drift:\n  ON:  {on}\n  OFF: {off}");
+        assert!(on.contains("\"sloppyEq\":true"), "{on}");
+        assert!(on.contains("\"setterEq\":true"), "{on}");
+        assert!(on.contains("\"rProtoEq\":true"), "{on}");
+        assert!(on.contains("\"handlerThisEq\":true"), "{on}");
+        assert!(on.contains("\"trapTargetEq\":true"), "{on}");
+        assert!(on.contains("\"proxProtoEq\":true"), "{on}");
+        assert!(on.contains("\"baseEq\":true"), "{on}");
+        assert!(on.contains("\"derivedEq\":true"), "{on}");
+        assert!(on.contains("\"defK\":321"), "{on}");
+        assert!(on.contains("\"primThisEq\":true"), "{on}");
+        assert!(on.contains("\"badPrimThrew\":true"), "{on}");
+        assert!(on.contains("\"errCause\":\"boom\""), "{on}");
+        assert!(on.contains("\"fromEnt\":42"), "{on}");
+        assert!(on.contains("\"mapVal\":42"), "{on}");
+        assert!(on.contains("\"spreadIter\":[0,10,20]"), "{on}");
+        assert!(on.contains("\"genVals\":[0,10,20]"), "{on}");
+        assert!(on.contains("\"helperVals\":[1,11,21]"), "{on}");
+        assert!(on.contains("\"asyncRes\":\"555:true:true\""), "{on}");
+    }
+
+    #[test]
+    fn perceus_corpus_differential_on_vs_off() {
+        // Run the entire Perceus corpus script with Perceus ON vs OFF and verify
+        // byte-for-byte identical output.
+        let corpus = include_str!("../core/tests/corpus/perceus.js");
+        let run_capture = |perceus: bool| -> String {
+            let runtime = Runtime::new();
+            let context = runtime.context();
+            let wrapped = format!(
+                "const __out = []; function print(...a) {{ __out.push(a.join(' ')); }}\n{corpus}\n__out.join('\\n')"
+            );
+            let opts = EvalOptions::new("perceus_corpus.js").with_perceus(perceus);
+            let val = context.eval_with_options(&wrapped, &opts).unwrap();
+            runtime.print_value(&val).unwrap()
+        };
+        let on = run_capture(true);
+        let off = run_capture(false);
+        assert_eq!(on, off, "Perceus corpus ON vs OFF mismatch");
+        assert!(on.len() > 20, "expected non-empty corpus output");
+    }
+}

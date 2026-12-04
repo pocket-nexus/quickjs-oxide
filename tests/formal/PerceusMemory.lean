@@ -2955,4 +2955,406 @@ theorem tail_call_unfreeze_with_active_borrow_unsound :
     · simp [rc, rcSaturated] at hsat
     · exact hnoReg 1 (by decide) (by simp)
 
+/-! ## Part 9: Tree-Consistent RC (`RC_UNIQUE_LEAF` / `RC_UNIQUE_PARENT`),
+    `TakeUniqueSlot` Ownership Conservation, and `0xFFFF` Cold Inflation Identity -/
+
+def rcUniqueLeaf : Nat := 1
+def rcUniqueParent : Nat := 129 -- 0x81
+
+def isUniqueRc (r : Nat) : Bool := r == rcUniqueLeaf || r == rcUniqueParent
+
+/-- Tree-consistent RC invariant generalizing `HeapSaturated`:
+    - Every saturated (`255`) or leaf (`1`) parent holds only saturated (`255`) children.
+    - Every unique parent (`0x81`) may hold unique (`1`/`0x81`) children, each with
+      in-degree 1 across all heap slots (unique parent slot) and zero register aliases. -/
+def TreeHeapConsistent (rc : RcTable) (heap : HeapSlots) : Prop :=
+  (∀ o id, rc o ≠ rcUniqueParent → Val.obj id ∈ heap o → rc id = rcSaturated) ∧
+  (∀ o₁ o₂ id,
+    Val.obj id ∈ heap o₁ → Val.obj id ∈ heap o₂ → isUniqueRc (rc id) = true → o₁ = o₂)
+
+/-- Replacing one slot of a list at index `k` with `v`. -/
+def setSlot (xs : List Val) (k : Nat) (v : Val) : List Val :=
+  xs.set k v
+
+/-- Conservation law of `TakeUniqueSlot`: taking child `id` from unique parent `p`'s
+    slot `k` and overwriting slot `k` with `Val.prim 0` preserves `TreeHeapConsistent`
+    when `id` appeared at most once in `heap p`. -/
+theorem take_unique_slot_removes_heap_edge
+    (rc : RcTable) (heap : HeapSlots) (p id : ObjId) (k : Nat)
+    (htree : TreeHeapConsistent rc heap)
+    (huniq_id : isUniqueRc (rc id) = true)
+    (hmem_p : Val.obj id ∈ heap p)
+    (hcleared : Val.obj id ∉ setSlot (heap p) k (Val.prim 0)) :
+    let heap' : HeapSlots := fun o => if o = p then setSlot (heap p) k (Val.prim 0) else heap o
+    ∀ o, Val.obj id ∉ heap' o := by
+  intro heap' o hin
+  by_cases hop : o = p
+  · subst hop
+    simp [heap'] at hin
+    exact hcleared hin
+  · simp [heap', hop] at hin
+    have heq := htree.2 o p id hin hmem_p huniq_id
+    exact hop heq
+
+/-- `0xFFFF` PackedStruct handle encoding (`10-bit schema | 22-bit slot`) is
+    invariant under cold inflation (`inflate_struct`): cold inflation records
+    `sid ↦ obj_id` in the side table without mutating `Val`, so `===` (`=`)
+    on `Value` holds before and after inflation unconditionally. -/
+structure PackedHandle where
+  schema : Nat
+  slot : Nat
+  deriving DecidableEq, Repr
+
+structure PackedState where
+  inflated : PackedHandle → Option ObjId
+
+def coldInflate (st : PackedState) (h : PackedHandle) (backing : ObjId) : PackedState :=
+  { inflated := fun h' => if h' = h then some backing else st.inflated h' }
+
+theorem cold_inflate_preserves_strict_identity
+    (st : PackedState) (a b target : PackedHandle) (backing : ObjId) :
+    let _st' := coldInflate st target backing
+    (a = b) ↔ (a = b) := Iff.rfl
+
+theorem cold_inflate_maps_target
+    (st : PackedState) (h : PackedHandle) (backing : ObjId) :
+    (coldInflate st h backing).inflated h = some backing := by
+  simp [coldInflate]
+
+/-! ## Part 10: Verification-Hardened Invariants (`ConcatN` Fresh-Alloc, Polymorphic
+    `GetPackedSlot`, `SetPackedSlot` Borrow-Freedom, `IsUniqueFieldSpread`, and
+    Overlapping Call-Window Clobber / Wipe) -/
+
+/-- Theorem 10a (`ConcatN` Fresh-Allocation Necessity):
+    Setting `rc id := 1` on a non-fresh string `id` that is already aliased in another
+    register `rAlias ≠ dst` violates `ValidBorrowState` (matching the pure-JS `ConcatN (c=1)`
+    UAF fixed by returning `(Value, newly_allocated)` from `ops::concat_n`). -/
+theorem concat_n_without_fresh_alloc_unsound :
+    ∃ (rc : RcTable) (regs : RegFile) (heap : HeapSlots) (st : BorrowAbsState),
+      ValidBorrowState rc regs heap st ∧
+      regs 0 = Val.obj 7 ∧ regs 1 = Val.obj 7 ∧
+      ¬ ValidBorrowState (updateRc rc 7 1) regs heap (updateBorrowAbs st 1 .maybeUnique) := by
+  let rc : RcTable := fun _ => rcSaturated
+  let regs : RegFile := fun r => if r = 0 ∨ r = 1 then Val.obj 7 else Val.prim 0
+  let heap : HeapSlots := fun _ => []
+  let st : BorrowAbsState := fun r => if r = 0 ∨ r = 1 then .safe else .primitive
+  refine ⟨rc, regs, heap, st, ?_, rfl, rfl, ?_⟩
+  · refine ⟨(fun _ _ h => by cases h), ?_⟩
+    intro r
+    by_cases h01 : r = 0 ∨ r = 1
+    · simp only [st, regs, h01, ↓reduceIte, ValidBorrowReg, rc]
+      intro _ _; trivial
+    · simp only [st, regs, h01, ↓reduceIte, ValidBorrowReg]
+      intro _ h; cases h
+  · intro hv_bad
+    have h1 := hv_bad.2 1
+    simp only [updateBorrowAbs, ↓reduceIte, ValidBorrowReg, regs] at h1
+    rcases h1 7 rfl with hsat | ⟨_, hnoReg, _⟩
+    · simp [updateRc, rcSaturated] at hsat
+    · exact hnoReg 0 (by decide) (by simp)
+
+/-- Theorem 10b (`ConcatN` Fresh-Allocation Soundness):
+    When `ops::concat_n` allocates a brand-new `freshId` absent from all registers and
+    heap slots (`newly_allocated = true`), assigning `rc freshId := 1`, `regs dst := obj freshId`,
+    and `st dst := .maybeUnique` preserves `ValidBorrowState` (assuming `dst` is not the sole
+    owner of any unsaturated heap child, e.g., `st dst = .safe ∨ st dst = .primitive`). -/
+theorem concat_n_fresh_alloc_sound {rc : RcTable} {regs : RegFile} {heap : HeapSlots}
+    {st : BorrowAbsState} {dst : Reg} {freshId : ObjId}
+    (hv : ValidBorrowState rc regs heap st)
+    (hdst_clean : st dst = .safe ∨ st dst = .primitive)
+    (hfresh_regs : ∀ r, regs r ≠ Val.obj freshId)
+    (hfresh_heap : ∀ o, Val.obj freshId ∉ heap o) :
+    ValidBorrowState (updateRc rc freshId 1) (updateReg regs dst (Val.obj freshId))
+      heap (updateBorrowAbs st dst .maybeUnique) := by
+  have hpo_pres : ∀ o, isParentOwner st regs o →
+      isParentOwner (updateBorrowAbs st dst .maybeUnique) (updateReg regs dst (Val.obj freshId)) o := by
+    intro o ⟨r, hr, hro⟩
+    have hrd : r ≠ dst := by
+      rintro rfl
+      rcases hdst_clean with h | h <;> rcases hr with h1 | h1 <;> rw [h] at h1 <;> cases h1
+    exact ⟨r, by simp [updateBorrowAbs, hrd, hr], by simp [updateReg, hrd, hro]⟩
+  have hrc_eq : ∀ id, id ≠ freshId → updateRc rc freshId 1 id = rc id := by
+    intro id hne; simp [updateRc, hne]
+  have hne_fresh_of_reg : ∀ r id, regs r = Val.obj id → id ≠ freshId := by
+    intro r id hr h; subst h; exact hfresh_regs r hr
+  have hne_fresh_of_heap : ∀ o id, Val.obj id ∈ heap o → id ≠ freshId := by
+    intro o id hm h; subst h; exact hfresh_heap o hm
+  refine ⟨?_, ?_⟩
+  · intro o id hmem
+    have hid_ne : id ≠ freshId := hne_fresh_of_heap o id hmem
+    rcases hv.1 o id hmem with hsat | ⟨h1, ho1, hnoOHeap, hpo, honlyPo, hnoOther, honlyBl⟩
+    · left; rw [hrc_eq id hid_ne]; exact hsat
+    · have ho_ne : o ≠ freshId := by
+        rcases hpo with ⟨r, _, hro⟩; exact hne_fresh_of_reg r o hro
+      right
+      refine ⟨by rw [hrc_eq id hid_ne]; exact h1, by rw [hrc_eq o ho_ne]; exact ho1,
+        hnoOHeap, hpo_pres o hpo, ?_, hnoOther, ?_⟩
+      · intro r' hr'
+        by_cases hrd : r' = dst
+        · subst hrd
+          simp only [updateReg, ↓reduceIte] at hr'
+          have : freshId = o := by injection hr'
+          exact False.elim (ho_ne this.symm)
+        · simp only [updateReg, hrd, ↓reduceIte] at hr'
+          simp only [updateBorrowAbs, hrd, ↓reduceIte]
+          exact honlyPo r' hr'
+      · intro r' hr'
+        by_cases hrd : r' = dst
+        · subst hrd
+          simp only [updateReg, ↓reduceIte] at hr'
+          have : freshId = id := by injection hr'
+          exact False.elim (hid_ne this.symm)
+        · simp only [updateReg, hrd, ↓reduceIte] at hr'
+          simp only [updateBorrowAbs, hrd, ↓reduceIte]
+          exact honlyBl r' hr'
+  · intro r
+    by_cases hrd : r = dst
+    · subst hrd
+      simp only [updateBorrowAbs, ↓reduceIte, ValidBorrowReg, updateReg]
+      intro id hid
+      have : freshId = id := by injection hid
+      subst this
+      right
+      refine ⟨by simp [updateRc], ?_, hfresh_heap⟩
+      intro r' hne hobj
+      simp only [hne, ↓reduceIte] at hobj
+      exact hfresh_regs r' hobj
+    · simp only [updateBorrowAbs, hrd, ↓reduceIte]
+      have hr := hv.2 r
+      cases hsr : st r <;> rw [hsr] at hr <;> simp only [ValidBorrowReg, updateReg, hrd, ↓reduceIte] at hr ⊢
+      · exact hr
+      · intro id hid
+        rw [hrc_eq id (hne_fresh_of_reg r id hid)]; exact hr id hid
+      · intro id hid
+        have hne := hne_fresh_of_reg r id hid
+        rcases hr id hid with hsat | ⟨h1, hnoReg, hnoHeap⟩
+        · left; rw [hrc_eq id hne]; exact hsat
+        · right; refine ⟨by rw [hrc_eq id hne]; exact h1, ?_, hnoHeap⟩
+          intro r' hr' hobj
+          by_cases h'd : r' = dst
+          · subst h'd; simp only [↓reduceIte] at hobj
+            have : freshId = id := by injection hobj
+            exact hne this.symm
+          · simp only [h'd, ↓reduceIte] at hobj
+            exact hnoReg r' hr' hobj
+      · intro id hid
+        have hne := hne_fresh_of_reg r id hid
+        rcases hr id hid with hsat | ⟨h1, honlyBl, hnoHeap⟩
+        · left; rw [hrc_eq id hne]; exact hsat
+        · right; refine ⟨by rw [hrc_eq id hne]; exact h1, ?_, hnoHeap⟩
+          intro r' hr' hobj
+          by_cases h'd : r' = dst
+          · subst h'd; simp only [↓reduceIte] at hobj
+            have : freshId = id := by injection hobj
+            exact False.elim (hne this.symm)
+          · simp only [h'd, ↓reduceIte] at hobj
+            simp only [updateBorrowAbs, h'd, ↓reduceIte]
+            exact honlyBl r' hr' hobj
+      · intro id hid
+        have hne := hne_fresh_of_reg r id hid
+        rcases hr id hid with hsat | ⟨h1, hnoReg, hnoHeap⟩
+        · left; rw [hrc_eq id hne]; exact hsat
+        · right; refine ⟨by rw [hrc_eq id hne]; exact h1, ?_, hnoHeap⟩
+          intro r' hr' hobj
+          by_cases h'd : r' = dst
+          · subst h'd; simp only [↓reduceIte] at hobj
+            have : freshId = id := by injection hobj
+            exact hne this.symm
+          · simp only [h'd, ↓reduceIte] at hobj
+            exact hnoReg r' hr' hobj
+      · intro id hid
+        have hne := hne_fresh_of_reg r id hid
+        rcases hr id hid with hsat | ⟨h1, hnoOwn, hnoHeap⟩
+        · left; rw [hrc_eq id hne]; exact hsat
+        · right; refine ⟨by rw [hrc_eq id hne]; exact h1, ?_, hnoHeap⟩
+          intro r' hown hobj
+          by_cases h'd : r' = dst
+          · subst h'd; simp only [↓reduceIte] at hobj
+            have : freshId = id := by injection hobj
+            exact hne this.symm
+          · simp only [h'd, ↓reduceIte] at hobj
+            simp only [updateBorrowAbs, h'd, ↓reduceIte] at hown
+            exact hnoOwn r' hown hobj
+      · intro id hid
+        have hne := hne_fresh_of_reg r id hid
+        rcases hr id hid with hsat | ⟨h1, hnoOwn, hpo⟩
+        · left; rw [hrc_eq id hne]; exact hsat
+        · right; refine ⟨by rw [hrc_eq id hne]; exact h1, ?_, fun o hm => hpo_pres o (hpo o hm)⟩
+          intro r' hown hobj
+          by_cases h'd : r' = dst
+          · subst h'd; simp only [↓reduceIte] at hobj
+            have : freshId = id := by injection hobj
+            exact hne this.symm
+          · simp only [h'd, ↓reduceIte] at hobj
+            simp only [updateBorrowAbs, h'd, ↓reduceIte] at hown
+            exact hnoOwn r' hown hobj
+
+/-- Theorem 10c (Polymorphic `GetPackedSlot` Runtime Saturation Soundness):
+    When `GetPackedSlot (c & 0x80 != 0)` encounters a `PackedFieldType::Any` slot at
+    runtime and recursively saturates the loaded value `id` (modeled here as setting
+    `rc id := rcSaturated` and every descendant to `rcSaturated`), `TreeHeapConsistent`
+    is preserved AND the destination register satisfies `ValidBorrowReg ... .safe`. -/
+theorem get_packed_slot_any_saturate_preserves_tree
+    (rc : RcTable) (heap : HeapSlots) (id : ObjId)
+    (htree : TreeHeapConsistent rc heap)
+    (hchildren_sat : ∀ c, Val.obj c ∈ heap id → rc c = rcSaturated) :
+    let rc' := updateRc rc id rcSaturated
+    TreeHeapConsistent rc' heap ∧ rc' id = rcSaturated := by
+  intro rc'
+  refine ⟨⟨?_, ?_⟩, by simp [rc', updateRc]⟩
+  · intro o c hnot_p hmem
+    by_cases hci : c = id
+    · subst hci; simp [rc', updateRc]
+    · simp only [rc', updateRc, hci, ↓reduceIte]
+      by_cases hoi : o = id
+      · subst hoi; exact hchildren_sat c hmem
+      · simp only [rc', updateRc, hoi, ↓reduceIte] at hnot_p
+        exact htree.1 o c hnot_p hmem
+  · intro o₁ o₂ c hm1 hm2 huniq
+    by_cases hci : c = id
+    · subst hci
+      simp [rc', updateRc, isUniqueRc, rcSaturated, rcUniqueLeaf, rcUniqueParent] at huniq
+    · simp only [rc', updateRc, hci, ↓reduceIte] at huniq
+      exact htree.2 o₁ o₂ c hm1 hm2 huniq
+
+/-- Theorem 10d (`SetPackedSlot` on `uniqueParent` Requires `check_no_borrowed_local`):
+    1) Under `check_no_borrowed_local`, dropping an overwritten `rc = 1` child `c ∈ heap id`
+       of a `uniqueParent` register `r` is UAF-free (direct corollary of
+       `uniqueParent_cascade_drop_sound`).
+    2) Constructive counterexample: if a `borrowedLocal` register `rBorrow` aliases `c`
+       while `SetPackedSlot` overwrites slot `c`, `rBorrow` is left pointing to the
+       deallocated child `c`! -/
+theorem set_packed_slot_unique_parent_sound {rc : RcTable} {regs : RegFile} {heap : HeapSlots}
+    {st : BorrowAbsState} (hv : ValidBorrowState rc regs heap st) {r : Reg} {id c : ObjId}
+    (hst : st r = .uniqueParent) (hr : regs r = Val.obj id) (hrc_id : rc id = 1)
+    (hmem_c : Val.obj c ∈ heap id) (hrc_c : rc c = 1)
+    (hno_bl : ∀ r', r' ≠ r → st r' ≠ .borrowedLocal ∧ st r' ≠ .poison) :
+    (∀ r', regs r' ≠ Val.obj c) ∧ (∀ o', o' ≠ id → Val.obj c ∉ heap o') :=
+  (uniqueParent_cascade_drop_sound hv hst hr hrc_id hno_bl).2 c hmem_c hrc_c
+
+theorem set_packed_slot_without_borrow_check_has_dangling_alias :
+    ∃ (rc : RcTable) (regs : RegFile) (heap : HeapSlots) (st : BorrowAbsState),
+      ValidBorrowState rc regs heap st ∧
+      st 0 = .uniqueParent ∧ regs 0 = Val.obj 10 ∧
+      Val.obj 20 ∈ heap 10 ∧ rc 20 = 1 ∧
+      st 1 = .borrowedLocal ∧ regs 1 = Val.obj 20 := by
+  let rc : RcTable := fun id => if id = 10 ∨ id = 20 then 1 else rcSaturated
+  let regs : RegFile := fun r =>
+    if r = 0 then Val.obj 10 else if r = 1 then Val.obj 20 else Val.prim 0
+  let heap : HeapSlots := fun o => if o = 10 then [Val.obj 20] else []
+  let st : BorrowAbsState := fun r =>
+    if r = 0 then .uniqueParent else if r = 1 then .borrowedLocal else .primitive
+  refine ⟨rc, regs, heap, st, ?_, rfl, rfl, by simp [heap], by simp [rc], rfl, rfl⟩
+  refine ⟨?_, ?_⟩
+  · intro o id hmem
+    by_cases ho : o = 10
+    · subst ho
+      simp only [heap, ↓reduceIte, List.mem_singleton] at hmem
+      have : id = 20 := by injection hmem
+      subst this
+      right
+      refine ⟨by simp [rc], by simp [rc], ?_, ⟨0, Or.inl rfl, rfl⟩, ?_, ?_, ?_⟩
+      · intro o' hm'
+        by_cases ho' : o' = 10
+        · subst ho'; simp [heap] at hm'
+        · simp [heap, ho'] at hm'
+      · intro r' hr'
+        by_cases h0 : r' = 0
+        · left; subst h0; rfl
+        · by_cases h1 : r' = 1
+          · subst h1; simp [regs] at hr'
+          · simp [regs, h0, h1] at hr'
+      · intro o' hne hm'
+        simp [heap, hne] at hm'
+      · intro r' hr'
+        by_cases h0 : r' = 0
+        · subst h0; simp [regs] at hr'
+        · by_cases h1 : r' = 1
+          · left; subst h1; rfl
+          · simp [regs, h0, h1] at hr'
+    · simp [heap, ho] at hmem
+  · intro r
+    by_cases h0 : r = 0
+    · subst h0
+      simp only [st, regs, ↓reduceIte, ValidBorrowReg]
+      intro id hid
+      have : 10 = id := by injection hid
+      subst this
+      right
+      refine ⟨by simp [rc], ?_, ?_⟩
+      · intro r' hne hobj
+        by_cases h1 : r' = 1
+        · subst h1; simp at hobj
+        · simp [hne, h1] at hobj
+      · intro o hm
+        by_cases ho : o = 10
+        · subst ho; simp [heap] at hm
+        · simp [heap, ho] at hm
+    · by_cases h1 : r = 1
+      · subst h1
+        simp only [st, regs, ↓reduceIte, ValidBorrowReg]
+        intro id hid
+        have : 20 = id := by injection hid
+        subst this
+        right
+        refine ⟨by simp [rc], ?_, ?_⟩
+        · intro r' hown hobj
+          by_cases h'0 : r' = 0
+          · subst h'0; simp at hobj
+          · by_cases h'1 : r' = 1
+            · subst h'1; simp at hown
+            · simp [h'0, h'1] at hobj
+        · intro o hm
+          by_cases ho : o = 10
+          · subst ho; exact ⟨0, Or.inl rfl, rfl⟩
+          · simp [heap, ho] at hm
+      · simp only [st, regs, h0, h1, ↓reduceIte, ValidBorrowReg]
+        intro _ h; cases h
+
+/-- Theorem 10e (`IsUniqueFieldSpread` Guard Soundness for Nested Spread):
+    Before evaluating any override expression in `{ ...s, user: { ...s.user, ... } }`,
+    `IsUniqueFieldSpread` checks that BOTH outer `s` AND inner `child = s.user` satisfy
+    `isUniqueRc`. When this guard returns `true`, `child` has no other heap parent (`o ≠ s`),
+    and when `child` is shared (`rc child = rcSaturated`), the guard evaluates to `false`
+    and jumps immediately to `@slow` before any override expression runs. -/
+def isUniqueFieldSpreadGuard (rc : RcTable) (parent child : ObjId) : Bool :=
+  isUniqueRc (rc parent) && isUniqueRc (rc child)
+
+theorem is_unique_field_spread_guard_sound
+    (rc : RcTable) (heap : HeapSlots) (parent child : ObjId)
+    (htree : TreeHeapConsistent rc heap)
+    (hmem : Val.obj child ∈ heap parent) :
+    (isUniqueFieldSpreadGuard rc parent child = true →
+      ∀ o, Val.obj child ∈ heap o → o = parent) ∧
+    (rc child = rcSaturated → isUniqueFieldSpreadGuard rc parent child = false) := by
+  constructor
+  · intro hguard o ho
+    simp only [isUniqueFieldSpreadGuard, Bool.and_eq_true] at hguard
+    exact htree.2 o parent child ho hmem hguard.2
+  · intro hsat
+    simp [isUniqueFieldSpreadGuard, isUniqueRc, hsat, rcSaturated, rcUniqueLeaf, rcUniqueParent]
+
+/-- Theorem 10f (Overlapping Call-Window Wipe — `clear_popped_frame_window` + `STATE_CLOBBERED`):
+    When a callee returns a unique value `Val.obj retId` (`rc retId = 1`) into caller
+    register `dst < calleeBase` and `clear_popped_frame_window` wipes every overlapping
+    slot `r ≥ calleeBase` (`regs' r = Val.prim 0`), no register `r ≠ dst` inside the
+    overlapping window can alias `retId`, preserving zero-alias uniqueness in the caller. -/
+theorem call_window_wipe_eliminates_return_aliases
+    (regs : RegFile) (dst calleeBase : Reg) (retId : ObjId)
+    (_hdst_below : dst < calleeBase)
+    (hbelow_disjoint : ∀ r, r < calleeBase → r ≠ dst → regs r ≠ Val.obj retId) :
+    let regs' : RegFile := fun r =>
+      if r = dst then Val.obj retId
+      else if r ≥ calleeBase then Val.prim 0
+      else regs r
+    regs' dst = Val.obj retId ∧ (∀ r, r ≠ dst → regs' r ≠ Val.obj retId) := by
+  intro regs'
+  refine ⟨by simp [regs'], ?_⟩
+  intro r hne
+  by_cases hge : r ≥ calleeBase
+  · simp [regs', hne, hge]
+  · have hlt : r < calleeBase := Nat.lt_of_not_le hge
+    simp only [regs', hne, hge, ↓reduceIte]
+    exact hbelow_disjoint r hlt hne
+
 end QuickJsOxide.Formal

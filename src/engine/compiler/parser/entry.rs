@@ -34,25 +34,29 @@ impl<'source> Parser<'source> {
         source: &'source str,
         filename: JsString,
     ) -> Result<FunctionTree<'source>, Error> {
-        Self::parse_root(source, None, filename, RootCompileContext::Script)
+        let ts = crate::engine::compiler::is_typescript_filename(&filename.to_utf8_lossy());
+        Self::parse_root_with_ts(source, None, filename, RootCompileContext::Script, ts)
     }
 
     pub(in crate::engine::compiler) fn parse_module(
         source: &'source str,
         filename: JsString,
     ) -> Result<FunctionTree<'source>, Error> {
-        Self::parse_root(source, None, filename, RootCompileContext::Module)
+        let ts = crate::engine::compiler::is_typescript_filename(&filename.to_utf8_lossy());
+        Self::parse_root_with_ts(source, None, filename, RootCompileContext::Module, ts)
     }
 
-    pub(in crate::engine::compiler) fn parse_module_source(
+    pub(in crate::engine::compiler) fn parse_module_source_with_ts(
         source: &'source SourceText,
         filename: JsString,
+        typescript: bool,
     ) -> Result<FunctionTree<'source>, Error> {
-        Self::parse_root(
+        Self::parse_root_with_ts(
             source.carrier(),
             Some(source),
             filename,
             RootCompileContext::Module,
+            typescript,
         )
     }
 
@@ -60,11 +64,21 @@ impl<'source> Parser<'source> {
         source: &'source SourceText,
         filename: JsString,
     ) -> Result<FunctionTree<'source>, Error> {
-        Self::parse_root(
+        let ts = crate::engine::compiler::is_typescript_filename(&filename.to_utf8_lossy());
+        Self::parse_script_source_with_ts(source, filename, ts)
+    }
+
+    pub(in crate::engine::compiler) fn parse_script_source_with_ts(
+        source: &'source SourceText,
+        filename: JsString,
+        typescript: bool,
+    ) -> Result<FunctionTree<'source>, Error> {
+        Self::parse_root_with_ts(
             source.carrier(),
             Some(source),
             filename,
             RootCompileContext::Script,
+            typescript,
         )
     }
 
@@ -95,6 +109,16 @@ impl<'source> Parser<'source> {
         source_text: Option<&'source SourceText>,
         filename: JsString,
         context: RootCompileContext,
+    ) -> Result<FunctionTree<'source>, Error> {
+        Self::parse_root_with_ts(source, source_text, filename, context, false)
+    }
+
+    pub(in crate::engine::compiler) fn parse_root_with_ts(
+        source: &'source str,
+        source_text: Option<&'source SourceText>,
+        filename: JsString,
+        context: RootCompileContext,
+        typescript: bool,
     ) -> Result<FunctionTree<'source>, Error> {
         validate_source_length(source.len())?;
         let is_module = matches!(&context, RootCompileContext::Module);
@@ -246,6 +270,8 @@ impl<'source> Parser<'source> {
             module_declaration_export: ModuleDeclarationExport::None,
             module_declaration_export_target: None,
             functions: vec![root_function],
+            typescript,
+            ts_env: Default::default(),
         };
         if is_module {
             // QuickJS compiles every module root as an async function. The
@@ -291,6 +317,7 @@ impl<'source> Parser<'source> {
             module: parser.module,
             pending_unsupported: parser.pending_unsupported,
             path_scratch: Vec::new(),
+            ts_schemas: parser.ts_env.schemas,
         })
     }
 }

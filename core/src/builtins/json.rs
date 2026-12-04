@@ -1112,7 +1112,7 @@ impl Serializer {
     ) -> Result<Prepared, Throw> {
         let mut value = internal::get(cx, holder, key, Value::object(holder))?;
         cx.heap.roots().push(value);
-        if matches!(value.kind(), Kind::Object | Kind::BigInt) {
+        if matches!(value.kind(), Kind::Object | Kind::Struct | Kind::BigInt) {
             let to_json = Names::key(cx.realm.names.to_json);
             let method = property::get(cx, value, to_json)?;
             if ops::is_callable(cx.heap, method) {
@@ -1176,8 +1176,9 @@ impl Serializer {
                     "Do not know how to serialize a BigInt",
                 ));
             }
-            Kind::Object if !ops::is_callable(cx.heap, value) => {
-                let object = value.as_object().unwrap();
+            Kind::Object | Kind::Struct if !ops::is_callable(cx.heap, value) => {
+                let object = internal::as_object_or_inflate(cx, value)?.unwrap();
+                cx.heap.roots().push(Value::object(object));
                 if self.stack.contains(&object) {
                     return Err(error::type_error(cx, "circular reference"));
                 }

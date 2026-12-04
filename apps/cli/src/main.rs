@@ -3,12 +3,12 @@
 
 use quickjs_oxide::QUICKJS_COMPAT_VERSION;
 use quickjs_oxide::engine::api::core::{
-    Context, DebugInfoMode, HeapLimits, JsString, ModuleImportAttributes, ModuleLoader,
-    ModuleScope, ModuleSource, NativeErrorKind, PromiseState, QjsHelpers, Runtime, RuntimeError,
-    RuntimeOptions, SnapshotOptions, Value, declare_thread_stack, number_to_string,
-    quickjs_detect_module_bytes,
+    CompileOptions, Context, DebugInfoMode, EvalOptions, HeapLimits, JsString,
+    ModuleImportAttributes, ModuleLoader, ModuleScope, ModuleSource, NativeErrorKind, PromiseState,
+    QjsHelpers, Runtime, RuntimeError, RuntimeOptions, SnapshotOptions, Value,
+    declare_thread_stack, number_to_string, quickjs_detect_module_bytes,
 };
-use quickjs_oxide::engine::api::image::{compile_script_image_with_debug, is_script_image};
+use quickjs_oxide::engine::api::image::{compile_script_image_with_ts, is_script_image};
 use quickjs_oxide_host::SystemHost;
 use std::io::Write as _;
 use std::process::ExitCode;
@@ -41,6 +41,7 @@ usage: qjs [options] [file [args]]
   -e, --eval EXPR       evaluate EXPR
   -m, --module          load as an ES module
       --script          load as a script
+      --typescript      enable direct TypeScript parsing and type specialization
   -s                    strip all debug information
       --strip-source    strip only function source text
       --compile OUT     compile FILE to a portable .oxc code image at OUT
@@ -112,6 +113,7 @@ struct Options {
     compile_out: Option<String>,
     snapshot_out: Option<String>,
     load_snapshot: Option<String>,
+    typescript: bool,
     test262: bool,
     cannot_block: bool,
 }
@@ -184,6 +186,7 @@ fn parse_and_run(args: &[String]) -> Result<ExitCode, String> {
             "--print-result" => options.print_result = true,
             "--module" => source_goal = SourceGoal::Module,
             "--script" => source_goal = SourceGoal::Script,
+            "--typescript" => options.typescript = true,
             "--version" => return Ok(version()),
             "--help" => {
                 println!("{USAGE}");
@@ -480,10 +483,11 @@ fn is_module_file(filename: &str, source: &[u8]) -> bool {
 fn evaluate(request: &EvaluationRequest) -> ExitCode {
     let options = &request.options;
     if let Some(out_path) = &options.compile_out {
-        let bytes = match compile_script_image_with_debug(
+        let bytes = match compile_script_image_with_ts(
             &request.source,
             &request.filename,
             options.debug_info,
+            options.typescript,
         ) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -553,7 +557,11 @@ fn evaluate(request: &EvaluationRequest) -> ExitCode {
         return ExitCode::FAILURE;
     }
     if options.disassemble {
-        return match runtime.disassemble(&request.source, &request.filename) {
+        let mut compile_opts = CompileOptions::new(request.filename.clone());
+        if options.typescript {
+            compile_opts = compile_opts.typescript();
+        }
+        return match runtime.disassemble_with_options(&request.source, &compile_opts) {
             Ok(text) => {
                 print!("{text}");
                 ExitCode::SUCCESS
@@ -575,9 +583,15 @@ fn evaluate(request: &EvaluationRequest) -> ExitCode {
     } else {
         match request.source_goal {
             SourceGoal::Module => evaluate_module(&runtime, &mut context, request),
-            _ => context
-                .eval_bytes_with_filename(&request.source, &request.filename)
-                .map_err(Failure::Runtime),
+            _ => {
+                let mut eval_opts = EvalOptions::new(request.filename.clone());
+                if options.typescript {
+                    eval_opts = eval_opts.typescript();
+                }
+                context
+                    .eval_bytes_with_options(&request.source, &eval_opts)
+                    .map_err(Failure::Runtime)
+            }
         }
     };
     let code = match evaluation {

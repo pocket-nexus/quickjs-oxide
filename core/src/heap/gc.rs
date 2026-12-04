@@ -519,6 +519,7 @@ impl Heap {
 
     fn clear_marks(&mut self) {
         self.objects.clear_marks();
+        self.packed.clear_marks();
         self.shapes.clear_marks();
         self.strings.clear_marks();
         self.symbols.clear_marks();
@@ -578,6 +579,12 @@ impl Heap {
         stack.extend_from_slice(&self.kept);
         stack.extend_from_slice(&self.rejections);
         stack.extend_from_slice(&self.modules);
+        if !self.packed.is_empty() {
+            for slab in self.packed.slabs() {
+                stack.push(Value::object(slab.prototype));
+                stack.extend(slab.keys.iter().map(|&k| Value::string(k)));
+            }
+        }
         self.drain::<false>(&mut stack);
         // Ephemerons: a weak map's value is live once its key is. Each weak
         // map is scanned once: a live key's value is pushed, an unmarked
@@ -639,6 +646,9 @@ impl Heap {
                         && let Some(values) = self.gc.ephemerons.remove(&value)
                     {
                         stack.extend(values);
+                    }
+                    if let Some(sid) = self.packed.reverse_struct(crate::value::ObjectId(index)) {
+                        stack.push(Value::packed_struct(sid));
                     }
                     let header = *self.objects.get(index);
                     // Most objects share a shape already marked.
@@ -739,6 +749,25 @@ impl Heap {
                 Kind::BigInt => {
                     self.bigints.mark(value.as_bigint().unwrap().0);
                 }
+                Kind::Struct => {
+                    let sid = value.as_struct().unwrap();
+                    let schema = sid.schema();
+                    let slot = sid.slot();
+                    if !self.packed.slab_mut(schema).mark(slot) {
+                        continue;
+                    }
+                    if EPHEMERONS
+                        && !self.gc.ephemerons.is_empty()
+                        && let Some(values) = self.gc.ephemerons.remove(&value)
+                    {
+                        stack.extend(values);
+                    }
+                    if let Some(obj_id) = self.packed.inflated_object(sid) {
+                        stack.push(Value::object(obj_id));
+                    } else {
+                        self.packed.slab(schema).push_heap_fields(slot, stack);
+                    }
+                }
                 _ => {}
             }
         }
@@ -818,6 +847,7 @@ impl Heap {
     fn value_marked(&self, value: Value) -> bool {
         match value.kind() {
             Kind::Object => self.objects.is_marked(value.as_object().unwrap().0),
+            Kind::Struct => self.packed.is_marked(value.as_struct().unwrap()),
             Kind::Symbol => self.symbols.is_marked(value.as_symbol().unwrap().0),
             Kind::String => self.strings.is_marked(value.as_string().unwrap().0),
             Kind::BigInt => self.bigints.is_marked(value.as_bigint().unwrap().0),
@@ -966,8 +996,11 @@ impl Heap {
         freed += self.payloads.functions.sweep(|_, _| {});
         freed += self.payloads.internals.sweep(|_, _| {});
         freed += self.shapes.sweep(|_, _| {});
-        let ics = &mut self.ics;
-        self.code.sweep(|unit| ics.release(unit));
+        let (ics, packed) = (&mut self.ics, &mut self.packed);
+        self.code.sweep(|id, unit| {
+            ics.release(unit);
+            packed.release_unit(id.index());
+        });
         self.regexps.sweep();
         let (rope_bytes, atoms) = (&self.rope_bytes, &mut self.atoms);
         freed += self.strings.sweep(|index, record| {
@@ -979,6 +1012,9 @@ impl Heap {
         freed += self.symbols.sweep(|_, _| {});
         freed += self.bigints.sweep(|_, _| {});
         freed += self.cells.sweep(|_, _| {});
+        if !self.packed.is_empty() {
+            freed += self.packed.sweep();
+        }
         freed
     }
 
@@ -1025,6 +1061,7 @@ impl Heap {
         check("function", &self.payloads.functions);
         check("bytecode", &self.payloads.bytecode);
         check("internal", &self.payloads.internals);
+        self.packed.verify();
         self.code.verify();
         self.regexps.verify();
         self.ics.verify_free();
@@ -1157,41 +1194,62 @@ impl Heap {
             }
             return;
         }
-        let Some(root_id) = root.as_object() else {
-            return;
-        };
-        let root_idx = root_id.0;
-        if !self.objects.is_live(root_idx)
-            || self.objects.rc(root_idx) == super::arena::RC_SATURATED
-        {
-            return;
-        }
-        self.objects.saturate_rc(root_idx);
-        if !self.has_unique() {
-            return;
-        }
-        let header = *self.objects.get(root_idx);
-        let slots = header.slots();
-        let elements = header.elements();
-        if slots.len == 0 && elements.len == 0 {
-            return;
-        }
         let mut stack = Vec::new();
-        if slots.len > 0 {
-            push_heap_values(&mut stack, self.values.slice(slots));
-        }
-        if elements.len > 0 {
-            push_heap_values(&mut stack, self.values.slice(elements));
+        if let Some(sid) = root.as_struct() {
+            if !self.packed.is_live(sid) {
+                return;
+            }
+            let prev_rc = self.packed.saturate_rc(sid);
+            if !super::arena::has_unique_children_rc(prev_rc) || !self.has_unique() {
+                return;
+            }
+            if !self.packed.slab(sid.schema()).is_inflated(sid.slot()) {
+                self.packed
+                    .slab(sid.schema())
+                    .push_heap_fields(sid.slot(), &mut stack);
+            }
+        } else if let Some(root_id) = root.as_object() {
+            let root_idx = root_id.0;
+            if !self.objects.is_live(root_idx) {
+                return;
+            }
+            let prev_rc = self.objects.rc(root_idx);
+            if prev_rc == super::arena::RC_SATURATED {
+                return;
+            }
+            self.objects.saturate_rc(root_idx);
+            // O(1) fast path: a `RC_UNIQUE_LEAF` (`1`) has guaranteed zero unique
+            // children, so saturating it needs no slot or element scan.
+            if !super::arena::has_unique_children_rc(prev_rc) || !self.has_unique() {
+                return;
+            }
+            let header = *self.objects.get(root_idx);
+            let slots = header.slots();
+            let elements = header.elements();
+            if slots.len == 0 && elements.len == 0 {
+                return;
+            }
+            if slots.len > 0 {
+                push_heap_values(&mut stack, self.values.slice(slots));
+            }
+            if elements.len > 0 {
+                push_heap_values(&mut stack, self.values.slice(elements));
+            }
+        } else {
+            return;
         }
         while let Some(value) = stack.pop() {
             if let Some(id) = value.as_object() {
                 let idx = id.0;
-                if !self.objects.is_live(idx) || self.objects.rc(idx) == super::arena::RC_SATURATED
-                {
+                if !self.objects.is_live(idx) {
+                    continue;
+                }
+                let child_rc = self.objects.rc(idx);
+                if child_rc == super::arena::RC_SATURATED {
                     continue;
                 }
                 self.objects.saturate_rc(idx);
-                if self.has_unique() {
+                if super::arena::has_unique_children_rc(child_rc) && self.has_unique() {
                     let header = *self.objects.get(idx);
                     let slots = header.slots();
                     if slots.len > 0 {
@@ -1201,6 +1259,19 @@ impl Heap {
                     if elements.len > 0 {
                         push_heap_values(&mut stack, self.values.slice(elements));
                     }
+                }
+            } else if let Some(sid) = value.as_struct() {
+                if !self.packed.is_live(sid) {
+                    continue;
+                }
+                let child_rc = self.packed.saturate_rc(sid);
+                if super::arena::has_unique_children_rc(child_rc)
+                    && self.has_unique()
+                    && !self.packed.slab(sid.schema()).is_inflated(sid.slot())
+                {
+                    self.packed
+                        .slab(sid.schema())
+                        .push_heap_fields(sid.slot(), &mut stack);
                 }
             } else if let Some(id) = value.as_string() {
                 let idx = id.0;
@@ -1212,11 +1283,21 @@ impl Heap {
     }
 
     /// Perceus eager drop (`DropReg`): decrements the side reference count of a
-    /// Perceus-tracked object or non-atom string, immediately reclaiming its
-    /// record and `ValueHeap` slot/element ranges (and cascading to any
-    /// uniquely-owned `rc == 1` child values) when `rc` reaches `0` (`1 -> 0`).
+    /// Perceus-tracked object, packed struct, or non-atom string, immediately
+    /// reclaiming its record and `ValueHeap` slot/element ranges (and cascading
+    /// to any uniquely-owned child values when `rc == RC_UNIQUE_PARENT`).
+    /// Pure-leaf records (`RC_UNIQUE_LEAF`) reclaim in true O(1) without
+    /// scanning slots.
     pub fn drop_perceus_value(&mut self, root: Value) {
         if !self.has_unique() || !root.is_heap() {
+            return;
+        }
+        if let Some(sid) = root.as_struct() {
+            let mut work = Vec::new();
+            self.packed.drop_unique(sid, &mut work);
+            if !work.is_empty() {
+                self.drop_perceus_worklist(work);
+            }
             return;
         }
         if let Some(id) = root.as_object() {
@@ -1225,7 +1306,7 @@ impl Heap {
                 return;
             }
             let current = self.objects.rc(idx);
-            if current == 1 {
+            if super::arena::is_unique_rc(current) {
                 let header = *self.objects.get(idx);
                 let reclaimable = matches!(
                     header.kind,
@@ -1237,8 +1318,11 @@ impl Heap {
                     if header.kind == super::object::ObjectKind::Array && !self.holey.is_empty() {
                         self.holey.remove(&idx);
                     }
-                    self.objects.free(idx);
-                    if self.has_unique() && (slots.len > 0 || elements.len > 0) {
+                    self.objects.free_perceus(idx);
+                    if super::arena::has_unique_children_rc(current)
+                        && self.has_unique()
+                        && (slots.len > 0 || elements.len > 0)
+                    {
                         self.drop_perceus_children(slots, elements);
                     }
                     self.values.free(slots);
@@ -1265,7 +1349,7 @@ impl Heap {
                 if !self.ropes.is_empty() {
                     self.ropes.remove(&idx);
                 }
-                let record = self.strings.free(idx);
+                let record = self.strings.free_perceus(idx);
                 let rb = record.flattened_rope_bytes();
                 if rb != 0 {
                     self.rope_bytes.set(self.rope_bytes.get() - rb);
@@ -1275,6 +1359,13 @@ impl Heap {
             }
         } else if current > 1 && current < super::arena::RC_SATURATED {
             let _ = self.strings.dec_rc(idx);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn drop_perceus_slot_children(&mut self, slots: super::values::Range) {
+        if self.has_unique() && slots.len > 0 {
+            self.drop_perceus_children(slots, super::values::Range::EMPTY);
         }
     }
 
@@ -1300,14 +1391,22 @@ impl Heap {
                 }
             }
         }
+        self.drop_perceus_worklist(work);
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn drop_perceus_worklist(&mut self, mut work: Vec<Value>) {
         while let Some(value) = work.pop() {
-            if let Some(id) = value.as_object() {
+            if let Some(sid) = value.as_struct() {
+                self.packed.drop_unique(sid, &mut work);
+            } else if let Some(id) = value.as_object() {
                 let idx = id.0;
                 if !self.objects.is_live(idx) {
                     continue;
                 }
                 let current = self.objects.rc(idx);
-                if current == 1 {
+                if super::arena::is_unique_rc(current) {
                     let header = *self.objects.get(idx);
                     let reclaimable = matches!(
                         header.kind,
@@ -1320,8 +1419,8 @@ impl Heap {
                         {
                             self.holey.remove(&idx);
                         }
-                        self.objects.free(idx);
-                        if self.has_unique() {
+                        self.objects.free_perceus(idx);
+                        if super::arena::has_unique_children_rc(current) && self.has_unique() {
                             if s.len > 0 {
                                 for &v in self.values.slice(s) {
                                     if self.is_unique_value(v) {
@@ -1352,11 +1451,25 @@ impl Heap {
     }
 
     #[inline(always)]
-    fn is_unique_value(&self, value: Value) -> bool {
+    pub(crate) fn is_unique_value(&self, value: Value) -> bool {
         if let Some(id) = value.as_object() {
             self.objects.is_live(id.0) && self.objects.rc(id.0) < super::arena::RC_SATURATED
+        } else if let Some(sid) = value.as_struct() {
+            self.packed.is_unique(sid)
         } else if let Some(id) = value.as_string() {
             self.strings.is_live(id.0) && self.strings.rc(id.0) < super::arena::RC_SATURATED
+        } else {
+            false
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_unique_parent_value(&self, value: Value) -> bool {
+        if let Some(id) = value.as_object() {
+            self.objects.is_live(id.0)
+                && super::arena::has_unique_children_rc(self.objects.rc(id.0))
+        } else if let Some(sid) = value.as_struct() {
+            self.packed.is_live(sid) && super::arena::has_unique_children_rc(self.packed.rc(sid))
         } else {
             false
         }

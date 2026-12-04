@@ -97,7 +97,7 @@ pub(crate) fn get_iterator(cx: &mut Cx<'_>, value: Value) -> Result<Iter, Throw>
 /// `GetIteratorFromMethod(value, method)`.
 pub(crate) fn from_method(cx: &mut Cx<'_>, value: Value, method: Value) -> Result<Iter, Throw> {
     let iterator = super::call(cx, method, value, &[])?;
-    if iterator.as_object().is_none() {
+    if !iterator.is_any_object() {
         return Err(error::type_error(cx, "not an object"));
     }
     cx.heap.roots().push(iterator);
@@ -109,7 +109,7 @@ pub(crate) fn from_method(cx: &mut Cx<'_>, value: Value, method: Value) -> Resul
 /// `GetIteratorDirect(obj)`: an iterator record over an object and its
 /// `next`, for the iterator helpers.
 pub(crate) fn direct(cx: &mut Cx<'_>, iterator: Value) -> Result<Iter, Throw> {
-    if iterator.as_object().is_none() {
+    if !iterator.is_any_object() {
         return Err(error::type_error(cx, "not an object"));
     }
     cx.heap.roots().push(iterator);
@@ -139,18 +139,18 @@ pub(crate) fn step(cx: &mut Cx<'_>, iter: &mut Iter) -> Result<Option<Value>, Th
         }
         Iter::Protocol { iterator, next } => {
             let result = super::call_next(cx, *next, *iterator)?;
-            let Some(result) = result.as_object() else {
+            if !result.is_any_object() {
                 return Err(error::type_error(cx, "iterator must return an object"));
-            };
+            }
             let mark = cx.heap.roots().mark();
-            cx.heap.roots().push(Value::object(result));
+            cx.heap.roots().push(result);
             let names = cx.realm.names;
             let outcome = (|| {
-                let done = object::get_property(cx, result, Names::key(names.done))?;
+                let done = property::get(cx, result, Names::key(names.done))?;
                 if ops::to_boolean(cx.heap, done) {
                     return Ok(None);
                 }
-                object::get_property(cx, result, Names::key(names.value)).map(Some)
+                property::get(cx, result, Names::key(names.value)).map(Some)
             })();
             cx.heap.roots().truncate(mark);
             outcome
@@ -191,7 +191,7 @@ pub(crate) fn close(
     cx.heap.roots().truncate(mark);
     completion?;
     match result? {
-        Some(value) if value.as_object().is_none() => Err(error::type_error(cx, "not an object")),
+        Some(value) if !value.is_any_object() => Err(error::type_error(cx, "not an object")),
         _ => Ok(()),
     }
 }
@@ -339,7 +339,7 @@ fn iter_op_rooted(cx: &mut Cx<'_>, frame: &Frame, insn: Insn) -> Result<(), Thro
             cx.heap.vm.registers[dst + 1] = Value::bool(missing);
         }
         Opcode::IterCheckObject => {
-            if cx.heap.vm.registers[at(insn.a)].as_object().is_none() {
+            if !cx.heap.vm.registers[at(insn.a)].is_any_object() {
                 return Err(error::type_error(cx, "iterator must return an object"));
             }
         }
@@ -362,18 +362,18 @@ fn iter_op_rooted(cx: &mut Cx<'_>, frame: &Frame, insn: Insn) -> Result<(), Thro
         Opcode::IterResult => {
             let record = at(insn.b);
             let result = cx.heap.vm.registers[at(insn.a)];
-            let Some(result) = result.as_object() else {
+            if !result.is_any_object() {
                 return Err(error::type_error(cx, "iterator must return an object"));
-            };
+            }
             let names = cx.realm.names;
-            let done = object::get_property(cx, result, Names::key(names.done))?;
+            let done = property::get(cx, result, Names::key(names.done))?;
             let done = ops::to_boolean(cx.heap, done);
             // 14.7.5.6 ForIn/OfBodyEvaluation: a done result returns without
             // reading `value`, and the record stays done (no close).
             let value = if done {
                 Value::UNDEFINED
             } else {
-                object::get_property(cx, result, Names::key(names.value))?
+                property::get(cx, result, Names::key(names.value))?
             };
             if !done {
                 cx.heap.vm.registers[record + 2] = Value::FALSE;

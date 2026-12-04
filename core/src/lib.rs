@@ -31,13 +31,14 @@ pub use heap::atom::{KeyKind, PropertyKey};
 pub use heap::gc::{Handle, HeapLimits, RootMark};
 pub use heap::hash::{FxHashMap, FxHashSet, FxHasher};
 pub use heap::object::ObjectKind;
+pub use heap::packed::{PackedFieldType, PackedSchemaDesc};
 pub use heap::report::MemoryReport;
 pub use heap::{AtomMode, BytecodeTemplate, Heap, HeapError};
 pub use runtime::{Intrinsic, Realm, Runtime, RuntimeOptions, ThrownSummary};
 pub use shape::PropertyFlags;
 pub use snapshot::{SnapshotError, SnapshotOptions};
 pub use value::{
-    BigIntId, BytecodeId, Kind, ObjectId, ScopeId, ShapeId, StringId, SymbolId, ValidityCellId,
-    Value,
+    BigIntId, BytecodeId, Kind, ObjectId, ScopeId, ShapeId, StringId, StructId, SymbolId,
+    ValidityCellId, Value,
 };
 pub use vm::{ErrorKind, Output, Throw};
