@@ -798,4 +798,7 @@ pub(in crate::engine::compiler) struct FunctionTree<'source> {
     /// Ordered TypeScript `interface`/`type` schemas gathered while parsing.
     pub(in crate::engine::compiler) ts_schemas:
         Vec<crate::engine::code::function::metadata::TsStructSchema>,
+    /// Interfaces exceeding `MAX_PACKED_FIELDS` (`(name_id, byte_offset, field_count)`).
+    pub(in crate::engine::compiler) ts_oversized_interfaces:
+        Vec<(crate::engine::compiler::names::NameId, usize, usize)>,
 }

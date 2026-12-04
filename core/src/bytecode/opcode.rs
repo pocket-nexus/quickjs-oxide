@@ -574,6 +574,16 @@ opcodes! {
     /// from unique parent `b` into `a`; when `b` is unique (`rc == 1/0x81`),
     /// clears `b`'s slot to `undefined` preserving `rc(child) == 1` with 0 RC ops.
     TakeUniqueSlot: ABKey,
+    /// Tree-Perceus linear array element projection: reads element `c` from
+    /// unique plain dense array `b` into `a`; when `b` is unique (`rc == 1/0x81`)
+    /// and `c` is an in-bounds non-hole index, replaces `b[c]` with `undefined`
+    /// preserving `rc(elem) == 1` with 0 RC ops.
+    TakeUniqueElem: ABC,
+    /// Perceus in-place `Array.prototype.with`: consumes candidate array `b`
+    /// (`b = undefined`) and replacement value `a`, updating index `c` in place
+    /// when `b` is a unique plain `%Array.prototype%` array (else copy/fallback)
+    /// and writing the resulting array into `a`.
+    ReuseArrayWith: ABC,
 }
 
 /// The flags of `CheckGlobalVar`, `DeclareGlobal` and `DefineGlobal`, in

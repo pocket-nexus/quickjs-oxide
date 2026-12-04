@@ -3633,6 +3633,323 @@ mod typescript_direct {
         assert!(out.contains("\\\"proto\\\":[14,51]"), "{out}");
         assert!(out.contains("\\\"outers\\\":[1,10,11,2,20,30]"), "{out}");
     }
+
+    #[test]
+    fn perceus_array_with_wide_packed_struct_ternary_aliases_and_multi_borrow_on_vs_off() {
+        // Differential test (perceus=true vs perceus=false) covering:
+        // 1. >16-field (24-field) `PackedStruct` + >8-override (12-override) nested spreads
+        // 2. `windows: WinBox[]` for-loop `.with(i, ...)` in-place updates (inline spread + helper call)
+        // 3. Ternary expressions inside object literals and spread overrides
+        // 4. Local read-only field aliases (`const hud = s.hud; const wins = s.windows;`)
+        // 5. Multi-child nested updates in a single outer spread (`hud: { ...hud, ... }, windows: wins.with(...)`)
+        // 6. Multi-parameter `TREE_BORROW` views `(s: AppState, ctx: number, theme: ThemeBox)`
+        // 7. Negative indices, RangeError unwinding, shared array COW, and monkey-patched `Array.prototype.with`!
+        let src = r#"
+            interface WinBox {
+                id: number;
+                x: number;
+                y: number;
+                w: number;
+                h: number;
+                open: boolean;
+                alpha: number;
+            }
+            interface Hud24 {
+                f0: number; f1: number; f2: number; f3: number;
+                f4: number; f5: number; f6: number; f7: number;
+                f8: number; f9: number; f10: number; f11: number;
+                f12: number; f13: number; f14: number; f15: number;
+                f16: number; f17: number; f18: number; f19: number;
+                f20: boolean; f21: boolean; f22: boolean; f23: boolean;
+            }
+            interface ThemeBox {
+                scale: number;
+                dark: boolean;
+            }
+            interface AppState {
+                frame: number;
+                activeWin: number;
+                hud: Hud24;
+                windows: WinBox[];
+            }
+
+            function stepOneWin(w: WinBox, dt: number): WinBox {
+                return {
+                    ...w,
+                    x: w.open ? w.x + dt : w.x - 1,
+                    y: w.open ? w.y + 2 : w.y,
+                    alpha: w.open ? 100 : 0,
+                };
+            }
+
+            function stepWindowsLoop(wins: WinBox[], dt: number): WinBox[] {
+                let acc = wins;
+                for (let i = 0; i < acc.length; i = i + 1) {
+                    acc = acc.with(i, stepOneWin(acc[i], dt));
+                }
+                return acc;
+            }
+
+            function stepApp(s: AppState, tick: number): AppState {
+                const hud = s.hud;
+                const wins = s.windows;
+                const targetIdx = tick % wins.length;
+                // 12 overrides inside `hud` (> 8) + ternaries + multi-child (`hud` + `windows`)!
+                let next: AppState = {
+                    ...s,
+                    frame: s.frame + 1,
+                    activeWin: tick % 2 === 0 ? targetIdx : s.activeWin,
+                    hud: {
+                        ...hud,
+                        f0: hud.f0 + 1,
+                        f1: hud.f1 + 2,
+                        f2: tick % 2 === 0 ? hud.f2 + 3 : hud.f2,
+                        f3: hud.f3 + 4,
+                        f4: hud.f4 + 5,
+                        f5: hud.f5 + 6,
+                        f6: hud.f6 + 7,
+                        f7: hud.f7 + 8,
+                        f8: hud.f8 + 9,
+                        f9: hud.f9 + 10,
+                        f18: hud.f18 + 11,
+                        f20: !hud.f20,
+                    },
+                    windows: wins.with(targetIdx, {
+                        ...wins[targetIdx],
+                        open: !wins[targetIdx].open,
+                        w: wins[targetIdx].open ? 320 : 640,
+                    }),
+                };
+                next = {
+                    ...next,
+                    windows: stepWindowsLoop(next.windows, (tick % 3) + 1),
+                };
+                return next;
+            }
+
+            function renderWinRow(w: WinBox, ctx: number): number {
+                return (w.open ? w.x + w.y + w.w : w.alpha) + ctx;
+            }
+
+            // Multi-parameter TREE_BORROW view (struct + primitive + struct + loop sub-local)!
+            function renderApp(s: AppState, ctx: number, theme: ThemeBox): number {
+                let sum = s.frame + s.hud.f0 + s.hud.f9 + s.hud.f18 + (s.hud.f20 ? 10 : 0);
+                for (let i = 0; i < s.windows.length; i = i + 1) {
+                    const w = s.windows[i];
+                    sum = sum + renderWinRow(w, ctx) * theme.scale;
+                }
+                return sum + (theme.dark ? 7 : 3);
+            }
+
+            function initApp(): AppState {
+                return {
+                    frame: 0,
+                    activeWin: 0,
+                    hud: {
+                        f0: 1, f1: 2, f2: 3, f3: 4, f4: 5, f5: 6, f6: 7, f7: 8,
+                        f8: 9, f9: 10, f10: 11, f11: 12, f12: 13, f13: 14, f14: 15, f15: 16,
+                        f16: 17, f17: 18, f18: 19, f19: 20,
+                        f20: false, f21: true, f22: false, f23: true,
+                    },
+                    windows: [
+                        { id: 0, x: 10, y: 20, w: 300, h: 200, open: true, alpha: 100 },
+                        { id: 1, x: 30, y: 40, w: 300, h: 200, open: false, alpha: 0 },
+                        { id: 2, x: 50, y: 60, w: 300, h: 200, open: true, alpha: 100 },
+                        { id: 3, x: 70, y: 80, w: 300, h: 200, open: false, alpha: 0 },
+                    ],
+                };
+            }
+
+            function testEdgeCases(): string {
+                // Shared array COW + negative index + RangeError
+                let shared = [{ id: 0, x: 1, y: 2, w: 3, h: 4, open: true, alpha: 10 },
+                              { id: 1, x: 5, y: 6, w: 7, h: 8, open: false, alpha: 0 }];
+                const keep = shared;
+                shared = shared.with(-1, { ...shared[1], x: 99 });
+                let rangeThrew = false;
+                try {
+                    shared = shared.with(5, { ...shared[0], x: 123 });
+                } catch (e: any) {
+                    rangeThrew = e instanceof RangeError;
+                }
+                // Monkey-patched `Array.prototype.with` must observe unmodified receiver!
+                const origWith = Array.prototype.with;
+                let observedFirstX = -1;
+                (Array.prototype as any).with = function(idx: number, val: any) {
+                    observedFirstX = this[idx].x;
+                    return origWith.call(this, idx, val);
+                };
+                function updatePatched(arr: WinBox[]): WinBox[] {
+                    return arr.with(0, { ...arr[0], x: 777 });
+                }
+                let pArr: WinBox[] = [{ id: 0, x: 42, y: 1, w: 1, h: 1, open: true, alpha: 1 }];
+                pArr = updatePatched(pArr);
+                Array.prototype.with = origWith;
+                return `${keep[1].x}|${shared[1].x}|${rangeThrew}|${observedFirstX}|${pArr[0].x}`;
+            }
+
+            function main(): string {
+                let s: AppState = initApp();
+                const theme: ThemeBox = { scale: 2, dark: true };
+                let viewAcc = 0;
+                for (let t = 0; t < 40; t = t + 1) {
+                    s = stepApp(s, t);
+                    viewAcc = viewAcc + renderApp(s, t, theme);
+                }
+                return `${s.frame}|${s.activeWin}|${s.hud.f0}|${s.hud.f9}|${s.hud.f18}|${s.hud.f20}|${s.windows[0].x}|${s.windows[3].w}|${viewAcc}|${testEdgeCases()}`;
+            }
+            main()
+        "#;
+        assert_perceus_on_off_equal("wide_array_with_perceus.ts", src);
+
+        let rt = Runtime::new();
+        let disasm = rt
+            .disassemble(src.as_bytes(), "wide_array_with_perceus.ts")
+            .unwrap();
+        assert!(
+            disasm.contains("TakeUniqueElem") && disasm.contains("ReuseArrayWith"),
+            "expected TakeUniqueElem and ReuseArrayWith in disassembly:\n{disasm}"
+        );
+    }
+
+    #[test]
+    fn linear_state_cross_frame_api_es_module_perceus_and_diagnostics() {
+        use quickjs_oxide::CompileOptions;
+
+        let runtime = Runtime::new();
+        let context = runtime.context();
+
+        // 1. Cross-frame `set_linear_state_cloned` + `step_linear` + `borrow_linear`
+        //    over an ES Module exporting `initState`, `step`, and `render`!
+        let mod_src = br#"
+            export interface ItemBox {
+                id: number;
+                val: number;
+            }
+            export interface CounterState {
+                ticks: number;
+                items: ItemBox[];
+            }
+            function bumpItem(it: ItemBox, delta: number): ItemBox {
+                return { ...it, val: it.val + delta };
+            }
+            export function initState(): CounterState {
+                return {
+                    ticks: 0,
+                    items: [
+                        { id: 0, val: 10 },
+                        { id: 1, val: 20 },
+                        { id: 2, val: 30 },
+                    ],
+                };
+            }
+            export function step(s: CounterState, delta: number): CounterState {
+                const idx = s.ticks % s.items.length;
+                const items = s.items;
+                return {
+                    ...s,
+                    ticks: s.ticks + 1,
+                    items: items.with(idx, bumpItem(items[idx], delta)),
+                };
+            }
+            export function render(s: CounterState, bonus: number): number {
+                let total = s.ticks + bonus;
+                for (let i = 0; i < s.items.length; i = i + 1) {
+                    const it = s.items[i];
+                    total = total + it.val;
+                }
+                return total;
+            }
+        "#;
+        let mod_opts = CompileOptions::new("linear_app.mts").perceus_report();
+        let compiled_mod = context
+            .compile_module_bytes_with_options(mod_src, &mod_opts)
+            .expect("compile linear_app.mts");
+        let _ = context
+            .execute_module(&compiled_mod)
+            .expect("execute linear_app.mts");
+        let report_lines = runtime.take_perceus_diagnostics().unwrap();
+        assert!(
+            report_lines
+                .iter()
+                .any(|l| l.contains("fn step") && l.contains("unique=true(tree=true)")),
+            "expected step to report unique=true(tree=true): {report_lines:?}"
+        );
+        assert!(
+            report_lines
+                .iter()
+                .any(|l| l.contains("fn render") && l.contains("borrow=0x01(tree=true)")),
+            "expected render to report borrow=0x01(tree=true): {report_lines:?}"
+        );
+
+        let setup_mod = context
+            .compile_module_with_filename(
+                "import { initState, step, render } from 'linear_app.mts';\n\
+                 globalThis.__init = initState();\n\
+                 globalThis.__step = step;\n\
+                 globalThis.__render = render;",
+                "boot.mts",
+            )
+            .unwrap();
+        let _ = context.execute_module(&setup_mod).unwrap();
+
+        let global = context.global_object().unwrap();
+        let init_val = context.get_property(&global, "__init").unwrap();
+        let step_obj: quickjs_oxide::ObjectRef = context.get(&global, "__step").unwrap();
+        let render_obj: quickjs_oxide::ObjectRef = context.get(&global, "__render").unwrap();
+        let step_fn = runtime.as_callable(&step_obj).unwrap().unwrap();
+        let render_fn = runtime.as_callable(&render_obj).unwrap().unwrap();
+
+        assert!(!context.has_linear_state().unwrap());
+        context.set_linear_state_cloned(&init_val).unwrap();
+        assert!(context.has_linear_state().unwrap());
+
+        let mut total_rendered = 0i32;
+        for frame in 0..30i32 {
+            context.step_linear(&step_fn, (frame % 5 + 1,)).unwrap();
+            let v: i32 = context.borrow_linear(&render_fn, (100,)).unwrap();
+            total_rendered += v;
+        }
+        let final_view: i32 = context.borrow_linear(&render_fn, (0,)).unwrap();
+        // Initial sum of items = 60. Sum of (frame % 5 + 1) over 0..29 = 6 * (1+2+3+4+5) = 90.
+        // Final ticks = 30. So final_view = 30 + 60 + 90 = 180.
+        assert_eq!(final_view, 180);
+        assert!(total_rendered > 4000);
+        context.clear_linear_state().unwrap();
+        assert!(!context.has_linear_state().unwrap());
+
+        // 2. Verify `--perceus-warn` reports oversized >64-field interfaces and escaped struct params!
+        let mut fields_66 = String::new();
+        for i in 0..66 {
+            fields_66.push_str(&format!("k{i}: number; "));
+        }
+        let warn_src = format!(
+            "interface TooWide {{ {fields_66} }}\n\
+             interface Box2 {{ a: number; b: number; }}\n\
+             let leaked: any = null;\n\
+             function badStep(s: Box2): Box2 {{\n\
+                 leaked = s;\n\
+                 return {{ ...s, a: s.a + 1 }};\n\
+             }}"
+        );
+        let warn_opts = CompileOptions::new("warn_test.ts").perceus_warn();
+        let _ = context
+            .compile_with_options(&warn_src, &warn_opts)
+            .expect("compile warn_test.ts");
+        let warns = runtime.take_perceus_diagnostics().unwrap();
+        assert!(
+            warns
+                .iter()
+                .any(|w| w.contains("TooWide") && w.contains("66 fields")),
+            "expected >64-field warning in {warns:?}"
+        );
+        assert!(
+            warns
+                .iter()
+                .any(|w| w.contains("[badStep]") && w.contains("struct parameter 's'")),
+            "expected escaped struct parameter warning in {warns:?}"
+        );
+    }
 }
 
 #[test]

@@ -1,0 +1,13 @@
+{
+  "name": "perceus-ui",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "FBIP (Functional-But-In-Place) UI framework & zero-dependency TSX compiler for QuickJS-Oxide",
+  "main": "./src/index.ts",
+  "scripts": {
+    "build:demo": "node ./compiler/compile.mjs ./examples/desktop_demo.tsx --out /tmp/perceus-desktop-demo.ts",
+    "build:tab5": "node ./compiler/compile.mjs ./examples/tab5-factory/main.ts --out /tmp/perceus-tab5-factory.ts",
+    "build:tests": "node ./compiler/compile.mjs ./tests/run_tests.ts --out /tmp/perceus-ui-tests.ts"
+  }
+}

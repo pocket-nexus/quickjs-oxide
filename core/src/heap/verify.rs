@@ -515,6 +515,9 @@ impl Heap {
         for (slot, &v) in self.roots.fixed.iter().enumerate() {
             value(self, v, format_args!("fixed root {slot}"));
         }
+        if let Some(v) = self.roots.linear {
+            value(self, v, format_args!("linear root"));
+        }
         let mut job = Vec::new();
         for (position, queued) in self.jobs.iter().enumerate() {
             job.clear();
@@ -692,6 +695,12 @@ impl Heap {
                 );
             }
         };
+
+        if let Some(v) = self.roots.linear
+            && self.is_unique_value(v)
+        {
+            record_unique_child(Value::EMPTY, v, format_args!("linear root"));
+        }
 
         for idx in self.objects.live_indices() {
             let header = self.objects.get(idx);

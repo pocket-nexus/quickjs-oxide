@@ -270,6 +270,7 @@ pub(super) fn lower_unlinked_tree(
         pending_unsupported: _,
         path_scratch: _,
         ts_schemas,
+        ts_oversized_interfaces,
     } = tree;
     let shared_ts_schemas: Option<
         std::rc::Rc<[crate::engine::code::function::metadata::TsStructSchema]>,
@@ -678,9 +679,24 @@ pub(super) fn lower_unlinked_tree(
         });
     }
 
-    lowered[0]
+    let mut root_fn = lowered[0]
         .take()
-        .ok_or_else(|| Error::internal("root function was not lowered"))
+        .ok_or_else(|| Error::internal("root function was not lowered"))?;
+    if !ts_oversized_interfaces.is_empty() {
+        let locator = QuickJsSourceLocator::from_bytes(source.raw_bytes());
+        let mut entries = Vec::with_capacity(ts_oversized_interfaces.len());
+        for (name_id, byte_offset, count) in ts_oversized_interfaces {
+            let name_str = names.js_string(name_id)?.to_utf8_lossy().into_boxed_str();
+            let (line, col) = locator
+                .locate_byte_offset(byte_offset)
+                .ok()
+                .and_then(|lc| lc.one_based())
+                .unwrap_or((1, 1));
+            entries.push((name_str, line, col, count));
+        }
+        root_fn = root_fn.with_ts_oversized(Some(entries.into_boxed_slice()));
+    }
+    Ok(root_fn)
 }
 
 struct LoweredOps {
