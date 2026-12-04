@@ -336,10 +336,9 @@ pub fn validate<'a>(
                 return fail(at, E::ReuseRange);
             }
         }
-        if insn.op == Opcode::GuardPackedStruct {
-            if (insn.imm as usize) >= unit.packed_schemas.len() {
-                return fail(at, E::ReuseRange);
-            }
+        if insn.op == Opcode::GuardPackedStruct && (insn.imm as usize) >= unit.packed_schemas.len()
+        {
+            return fail(at, E::ReuseRange);
         }
         if insn.op == Opcode::TakeUniqueSlot && insn.a == insn.b {
             return fail(at, E::UnescapedUnique(u32::from(insn.b)));
@@ -814,9 +813,9 @@ fn step_ownership(
                         check_no_borrowed_local(state, r)?;
                     }
                 }
-                for r in dst..dst + count {
-                    if state[r] >= STATE_MAYBE_UNIQUE {
-                        state[r] = STATE_PRIMITIVE;
+                for slot in &mut state[dst..dst + count] {
+                    if *slot >= STATE_MAYBE_UNIQUE {
+                        *slot = STATE_PRIMITIVE;
                     }
                 }
             } else {
@@ -854,9 +853,9 @@ fn step_ownership(
                         check_no_borrowed_local(state, r)?;
                     }
                 }
-                for r in first..first + count {
-                    if state[r] >= STATE_MAYBE_UNIQUE {
-                        state[r] = STATE_PRIMITIVE;
+                for slot in &mut state[first..first + count] {
+                    if *slot >= STATE_MAYBE_UNIQUE {
+                        *slot = STATE_PRIMITIVE;
                     }
                 }
                 set(state, insn.a, STATE_UNIQUE_PARENT);
@@ -902,9 +901,9 @@ fn step_ownership(
                         check_no_borrowed_local(state, r)?;
                     }
                 }
-                for r in dst..dst + count {
-                    if state[r] >= STATE_MAYBE_UNIQUE {
-                        state[r] = STATE_PRIMITIVE;
+                for slot in &mut state[dst..dst + count] {
+                    if *slot >= STATE_MAYBE_UNIQUE {
+                        *slot = STATE_PRIMITIVE;
                     }
                 }
             } else {

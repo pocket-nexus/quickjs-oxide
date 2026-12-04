@@ -309,7 +309,11 @@ fn js_str_eq_str(js: &JsString, s: &str) -> bool {
 }
 
 fn const_string(function: &UnlinkedFunction, key_const: u32) -> Option<&JsString> {
-    match function.constants().get(key_const as usize)?.as_primitive()? {
+    match function
+        .constants()
+        .get(key_const as usize)?
+        .as_primitive()?
+    {
         PrimitiveValue::String(s) => Some(s),
         _ => None,
     }
@@ -332,16 +336,14 @@ fn schema_field_slot(
 }
 
 fn schema_has_nested(schemas: &[TsStructSchema], schema_idx: u16) -> bool {
-    schemas
-        .get(usize::from(schema_idx))
-        .is_some_and(|s| s.fields.iter().any(|(_, ty)| matches!(ty, TsFieldType::Nested(_))))
+    schemas.get(usize::from(schema_idx)).is_some_and(|s| {
+        s.fields
+            .iter()
+            .any(|(_, ty)| matches!(ty, TsFieldType::Nested(_)))
+    })
 }
 
-fn schema_matches_keys(
-    schema: &TsStructSchema,
-    function: &UnlinkedFunction,
-    keys: &[u32],
-) -> bool {
+fn schema_matches_keys(schema: &TsStructSchema, function: &UnlinkedFunction, keys: &[u32]) -> bool {
     if schema.fields.len() != keys.len() {
         return false;
     }
@@ -1478,9 +1480,7 @@ pub(super) fn plan_function(
             let last_define_pc = fields.last().unwrap().0;
             // Skip nested object literals so Perceus `owned_child_init_pcs` reclaims
             // both parent and child instead of leaving nested children untracked.
-            if ((obj_pc + 1)..=last_define_pc)
-                .any(|p| matches!(code[p], Instruction::Object))
-            {
+            if ((obj_pc + 1)..=last_define_pc).any(|p| matches!(code[p], Instruction::Object)) {
                 continue;
             }
             let put_pc = last_define_pc + 1;
@@ -1560,10 +1560,12 @@ pub(super) fn plan_function(
             plan.sroa_object_pcs.insert(obj_pc);
             plan.sroa_put_pcs.insert(put_pc);
             for (field_idx, &(def_pc, _)) in fields.iter().enumerate() {
-                plan.sroa_field_writes.insert(def_pc, base_reg + field_idx as u8);
+                plan.sroa_field_writes
+                    .insert(def_pc, base_reg + field_idx as u8);
             }
             for (get_pc, field_idx) in reads {
-                plan.sroa_field_reads.insert(get_pc, base_reg + field_idx as u8);
+                plan.sroa_field_reads
+                    .insert(get_pc, base_reg + field_idx as u8);
                 used_sroa_pcs.insert(get_pc);
             }
             sroa_claimed_locals.insert(local);
@@ -1594,7 +1596,11 @@ pub(super) fn plan_function(
                         child_obj_for_field.insert(next_pc, pc);
                     } else if let Some(l) = consuming_target(next_pc) {
                         if !ts_schemas.is_empty()
-                            && local_schemas.get(usize::from(l)).copied().flatten().is_none()
+                            && local_schemas
+                                .get(usize::from(l))
+                                .copied()
+                                .flatten()
+                                .is_none()
                         {
                             let keys: Vec<u32> = fields.iter().map(|&(_, k)| k).collect();
                             if let Some(sid) = match_ts_schema(function, &keys, None) {
@@ -1611,8 +1617,8 @@ pub(super) fn plan_function(
                     && let Instruction::GetLocal(l) | Instruction::GetLocalCheck(l) = code[pc + 1]
                     && let Some(sp) = {
                         let cand_schema = local_schemas.get(usize::from(l)).copied().flatten();
-                        let allow_nested = cand_schema
-                            .is_some_and(|sid| schema_has_nested(ts_schemas, sid));
+                        let allow_nested =
+                            cand_schema.is_some_and(|sid| schema_has_nested(ts_schemas, sid));
                         scan_spread_reuse_literal(
                             function,
                             analysis,
@@ -2808,8 +2814,8 @@ fn try_plan_state_reuse_local(
         return false;
     }
 
-    let is_tree_local = tree_reads_ok
-        && (has_nested_spread || (!linear_calls.is_empty() && has_nested_schema));
+    let is_tree_local =
+        tree_reads_ok && (has_nested_spread || (!linear_calls.is_empty() && has_nested_schema));
 
     for obj_pc in init_obj_pcs {
         plan.tracked_object_pcs.insert(obj_pc);
@@ -2963,7 +2969,8 @@ fn plan_ts_packed_and_slots(
     let in_spread = |pc: usize| spread_ranges.iter().any(|r| r.contains(&pc));
 
     // ---- A. Match plain `1..=16`-field literals -> `NewPackedStruct` ----
-    let packed_park_base = temp_base + analysis.max_depth + MAX_REUSE_FIELDS as u32 + plan.sroa_reg_count;
+    let packed_park_base =
+        temp_base + analysis.max_depth + MAX_REUSE_FIELDS as u32 + plan.sroa_reg_count;
     // Active enclosing packed literals: `(last_define_pc, park_end, schema_idx, tracked_mode)`.
     let mut active_packed: Vec<(usize, u32, u16, u8)> = Vec::new();
     let mut max_park_used = 0u32;
@@ -3080,7 +3087,11 @@ fn plan_ts_packed_and_slots(
 
         if let Some(l) = target_local
             && local_writes.get(usize::from(l)).copied() == Some(1)
-            && local_schemas.get(usize::from(l)).copied().flatten().is_none()
+            && local_schemas
+                .get(usize::from(l))
+                .copied()
+                .flatten()
+                .is_none()
         {
             local_schemas[usize::from(l)] = Some(schema_idx);
         }
@@ -3096,7 +3107,8 @@ fn plan_ts_packed_and_slots(
         if let Some(schema_idx) = match_ts_schema(function, &rp.keys, preferred) {
             let tree_mode = match rp.candidate {
                 ReuseCandidate::Param0 => {
-                    (plan.unit_perceus_flags & oxide_core::bytecode::perceus_flags::TREE_PARAM0) != 0
+                    (plan.unit_perceus_flags & oxide_core::bytecode::perceus_flags::TREE_PARAM0)
+                        != 0
                 }
                 ReuseCandidate::Local(l) => tree_locals.contains(&l),
             };
@@ -3136,11 +3148,11 @@ fn plan_ts_packed_and_slots(
         let mut saw_nested_param = false;
         let mut clear_subs: Vec<u16> = Vec::new();
 
-        for arg_idx in 0..8usize {
+        for (arg_idx, &param_schema) in param_schemas.iter().enumerate().take(8usize) {
             if (plan.unit_borrow_args & (1u8 << arg_idx)) == 0 {
                 continue;
             }
-            let Some(sid) = param_schemas[arg_idx] else {
+            let Some(sid) = param_schema else {
                 all_borrowed_tree_safe = false;
                 break;
             };
@@ -3316,7 +3328,7 @@ fn plan_ts_packed_and_slots(
             }
             _ => {
                 let (popped, pushed) = insn.stack_effect();
-                let new_len = schema_stack.len().saturating_sub(usize::from(popped));
+                let new_len = schema_stack.len().saturating_sub(popped);
                 schema_stack.truncate(new_len);
                 for _ in 0..pushed {
                     schema_stack.push(None);

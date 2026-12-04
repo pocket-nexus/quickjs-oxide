@@ -111,9 +111,7 @@ fn every_opcode_round_trips_through_the_disassembler() {
             Format::ABInt
                 if matches!(
                     op,
-                    Opcode::NewPackedStruct
-                        | Opcode::ReusePackedStruct
-                        | Opcode::GuardPackedStruct
+                    Opcode::NewPackedStruct | Opcode::ReusePackedStruct | Opcode::GuardPackedStruct
                 ) =>
             {
                 builder.ab_int(op, 8, 1, 0);

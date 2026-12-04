@@ -3678,9 +3678,9 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             let inner_count = nest.inner_keys.len();
             let child_temp = inner_park + inner_count.max(1) as u32;
             let total_park = count + inner_count.max(1) + 1;
-            self.max_scratch = self.max_scratch.max(
-                self.analysis.max_depth + self.perceus.sroa_reg_count + total_park as u32,
-            );
+            self.max_scratch = self
+                .max_scratch
+                .max(self.analysis.max_depth + self.perceus.sroa_reg_count + total_park as u32);
             let child_reg = Self::r8(child_temp)?;
             let inner_park_reg = Self::r8(inner_park)?;
             let outer_slot_reg = Self::r8(park_base + nest.override_idx as u32)?;
@@ -4580,7 +4580,9 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 let mut types = Vec::with_capacity(schema.fields.len());
                 for (field_name, field_ty) in &schema.fields {
                     let atom = if field_name.is_ascii() {
-                        self.runtime.heap_mut().intern_latin1(field_name.as_bytes())?
+                        self.runtime
+                            .heap_mut()
+                            .intern_latin1(field_name.as_bytes())?
                     } else {
                         let units: Vec<u16> = field_name.encode_utf16().collect();
                         self.runtime.heap_mut().intern_units(&units)?

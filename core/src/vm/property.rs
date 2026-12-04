@@ -634,7 +634,12 @@ pub(crate) fn set(
             if !cx.heap.packed.slab(sid.schema()).is_inflated(sid.slot())
                 && let KeyKind::String(atom) = key.kind()
                 && let Some(idx) = cx.heap.packed.slab(sid.schema()).lookup_key(atom)
-                && cx.heap.packed.slab(sid.schema()).field_type(idx).matches(value)
+                && cx
+                    .heap
+                    .packed
+                    .slab(sid.schema())
+                    .field_type(idx)
+                    .matches(value)
             {
                 if !cx.heap.packed.is_unique(sid) {
                     cx.heap.saturate_value_rc(value);

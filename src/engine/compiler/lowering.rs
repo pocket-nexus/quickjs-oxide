@@ -271,8 +271,9 @@ pub(super) fn lower_unlinked_tree(
         path_scratch: _,
         ts_schemas,
     } = tree;
-    let shared_ts_schemas: Option<std::rc::Rc<[crate::engine::code::function::metadata::TsStructSchema]>> =
-        (!ts_schemas.is_empty()).then(|| std::rc::Rc::from(ts_schemas.into_boxed_slice()));
+    let shared_ts_schemas: Option<
+        std::rc::Rc<[crate::engine::code::function::metadata::TsStructSchema]>,
+    > = (!ts_schemas.is_empty()).then(|| std::rc::Rc::from(ts_schemas.into_boxed_slice()));
     let source_index = if debug_info == DebugInfoMode::StripDebug {
         None
     } else {
@@ -388,7 +389,8 @@ pub(super) fn lower_unlinked_tree(
             };
             *definition = match binding.kind {
                 BindingKind::Lexical { is_const } => {
-                    UnlinkedVariableDefinition::lexical(name, is_const).with_ts_hint(binding.ts_hint)
+                    UnlinkedVariableDefinition::lexical(name, is_const)
+                        .with_ts_hint(binding.ts_hint)
                 }
                 BindingKind::Normal | BindingKind::FunctionName { .. } => {
                     UnlinkedVariableDefinition::ordinary(name).with_ts_hint(binding.ts_hint)

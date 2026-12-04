@@ -101,9 +101,9 @@ fn new_packed_struct(
     let mut vals = [Value::UNDEFINED; 16];
     let mut all_match = true;
     let mut has_unique_child = false;
-    for i in 0..count {
+    for (i, slot) in vals.iter_mut().enumerate().take(count) {
         let v = cx.heap.vm.registers[first + i];
-        vals[i] = v;
+        *slot = v;
         if tree_mode && cx.heap.is_unique_value(v) {
             cx.heap.vm.registers[first + i] = Value::UNDEFINED;
             if tracked {
@@ -148,7 +148,14 @@ fn new_packed_struct(
     }
 
     // Fallback: allocate an ordinary object with the exact same keys and values.
-    alloc_ordinary_fallback(cx, proto, &desc.keys, &vals[..count], tracked, has_unique_child)
+    alloc_ordinary_fallback(
+        cx,
+        proto,
+        &desc.keys,
+        &vals[..count],
+        tracked,
+        has_unique_child,
+    )
 }
 
 /// `ReusePackedStruct a, b, c, imm`: reuses dying candidate `b` in-place when
@@ -177,9 +184,9 @@ fn reuse_packed_struct(
     let mut vals = [Value::UNDEFINED; 16];
     let mut all_match = true;
     let mut has_unique_child = false;
-    for i in 0..count {
+    for (i, slot) in vals.iter_mut().enumerate().take(count) {
         let v = cx.heap.vm.registers[dst + i];
-        vals[i] = v;
+        *slot = v;
         if tree_mode && cx.heap.is_unique_value(v) {
             cx.heap.vm.registers[dst + i] = Value::UNDEFINED;
             if keep_unique {
@@ -303,7 +310,12 @@ fn alloc_ordinary_fallback(
     for (&key, &val) in keys.iter().zip(vals.iter()) {
         if let Err(e) = cx
             .heap
-            .add_property(obj, crate::PropertyKey::atom(key), PropertyFlags::DEFAULT, val)
+            .add_property(
+                obj,
+                crate::PropertyKey::atom(key),
+                PropertyFlags::DEFAULT,
+                val,
+            )
             .map_err(|error| error::heap_error(cx, error))
         {
             cx.heap.roots().truncate(mark);
@@ -349,12 +361,7 @@ fn get_packed_slot(cx: &mut Cx<'_>, base: usize, insn: Insn) -> Result<Value, Th
 /// matching `key` at `slot = c & 0x7f` when `value` matches the field's type;
 /// falls back to `property::set` (inflating if needed) on miss.
 #[inline]
-fn set_packed_slot(
-    cx: &mut Cx<'_>,
-    unit: &CodeUnit,
-    base: usize,
-    insn: Insn,
-) -> Result<(), Throw> {
+fn set_packed_slot(cx: &mut Cx<'_>, unit: &CodeUnit, base: usize, insn: Insn) -> Result<(), Throw> {
     let obj = cx.heap.vm.registers[base + insn.a as usize];
     let value = cx.heap.vm.registers[base + insn.b as usize];
     let slot = (insn.c & 0x7f) as usize;
@@ -371,7 +378,11 @@ fn set_packed_slot(
             } else if cx.heap.is_unique_value(value) {
                 cx.heap.packed.mark_unique_parent(sid);
             }
-            let old = cx.heap.packed.slab(sid.schema()).get_field(sid.slot(), slot);
+            let old = cx
+                .heap
+                .packed
+                .slab(sid.schema())
+                .get_field(sid.slot(), slot);
             cx.heap
                 .packed
                 .slab_mut(sid.schema())

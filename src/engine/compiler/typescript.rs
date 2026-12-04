@@ -1023,6 +1023,7 @@ impl<'source> Parser<'source> {
             .map_or(TsTypeHint::Unknown, TsTypeHint::Struct))
     }
 
+    #[allow(clippy::type_complexity)]
     fn parse_ts_object_type_fields(
         &mut self,
     ) -> Result<Option<Vec<(Box<str>, TsFieldType)>>, Error> {

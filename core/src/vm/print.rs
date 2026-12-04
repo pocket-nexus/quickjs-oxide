@@ -193,7 +193,12 @@ impl Printer<'_, '_> {
                         let units = self.units(key);
                         self.atom_units(&units);
                         self.out.push_str(": ");
-                        let field_val = self.cx.heap.packed.slab(sid.schema()).get_field(sid.slot(), i);
+                        let field_val = self
+                            .cx
+                            .heap
+                            .packed
+                            .slab(sid.schema())
+                            .get_field(sid.slot(), i);
                         self.value(field_val);
                     }
                     self.out.push_str(" }");

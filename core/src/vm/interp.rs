@@ -2216,9 +2216,7 @@ fn special_call<'a>(
             let linear_ok = linear_arg0 && perceus_unique && (!callee_tree_param0 || tree_return);
             if linear_arg0 {
                 let arg0 = cx.heap.vm.registers[base + b + 1];
-                if !linear_ok
-                    || (!callee_tree_param0 && cx.heap.is_unique_parent_value(arg0))
-                {
+                if !linear_ok || (!callee_tree_param0 && cx.heap.is_unique_parent_value(arg0)) {
                     cx.heap.saturate_value_rc(arg0);
                 }
             }
@@ -3611,9 +3609,9 @@ fn reuse_object_literal(
     // `MaybeUnique`/`UniqueParent` child ownership linearly instead of saturating.
     let mut vals = [Value::UNDEFINED; 16];
     let mut has_unique_child = false;
-    for i in 0..count {
+    for (i, slot) in vals.iter_mut().enumerate().take(count) {
         let val = cx.heap.vm.registers[dst + i];
-        vals[i] = val;
+        *slot = val;
         if tree_mode && cx.heap.is_unique_value(val) {
             cx.heap.vm.registers[dst + i] = Value::UNDEFINED;
             if keep_unique {
@@ -3838,9 +3836,9 @@ fn reuse_spread_literal(
 
     let mut vals = [Value::UNDEFINED; 16];
     let mut has_unique_child = false;
-    for i in 0..count {
+    for (i, slot) in vals.iter_mut().enumerate().take(count) {
         let val = cx.heap.vm.registers[dst + i];
-        vals[i] = val;
+        *slot = val;
         if tree_mode && cx.heap.is_unique_value(val) {
             cx.heap.vm.registers[dst + i] = Value::UNDEFINED;
             if keep_unique {
@@ -3883,7 +3881,10 @@ fn reuse_spread_literal(
                 for i in 0..count {
                     let fidx = field_indices[i];
                     let old = cx.heap.packed.slab(schema).get_field(slot, fidx);
-                    cx.heap.packed.slab_mut(schema).set_field(slot, fidx, vals[i]);
+                    cx.heap
+                        .packed
+                        .slab_mut(schema)
+                        .set_field(slot, fidx, vals[i]);
                     if cx.heap.is_unique_value(old) {
                         cx.heap.drop_perceus_value(old);
                     }
@@ -4054,9 +4055,7 @@ static JUMP_MASKS: [u8; 256] = {
             Opcode::JNgt | Opcode::JNgtI => unordered_not & !GREATER,
             Opcode::JNgte | Opcode::JNgteI => unordered_not & !(GREATER | EQUAL),
             Opcode::JEq | Opcode::JEqI | Opcode::Eq => EQUAL | EQ_OP,
-            Opcode::JStrictEq | Opcode::JStrictEqI | Opcode::StrictEq => {
-                EQUAL | EQ_OP | STRICT_EQ
-            }
+            Opcode::JStrictEq | Opcode::JStrictEqI | Opcode::StrictEq => EQUAL | EQ_OP | STRICT_EQ,
             Opcode::JNeq | Opcode::JNeqI | Opcode::Neq => (unordered_not & !EQUAL) | EQ_OP,
             Opcode::JStrictNeq | Opcode::JStrictNeqI | Opcode::StrictNeq => {
                 (unordered_not & !EQUAL) | EQ_OP | STRICT_EQ

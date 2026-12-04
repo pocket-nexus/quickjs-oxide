@@ -183,9 +183,8 @@ fn a_setter_added_after_fill_runs() {
             setter,
         )
         .unwrap();
-    let output = session.run(
-        "var o = f({ y: 0, z: 0, w: 0, u: 0, v: 0 }, 5); print(calls, o.x, 'x' in o);",
-    );
+    let output =
+        session.run("var o = f({ y: 0, z: 0, w: 0, u: 0, v: 0 }, 5); print(calls, o.x, 'x' in o);");
     assert_eq!(output, "5 undefined true\n");
 }
 

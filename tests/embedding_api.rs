@@ -2607,9 +2607,8 @@ mod typescript_direct {
             "expected >= 8000 live packed structs, got {}",
             ts_mem.packed.live
         );
-        let ts_struct_bytes = ts_mem.objects.used_bytes
-            + ts_mem.values.used_slots * 8
-            + ts_mem.packed.used_bytes;
+        let ts_struct_bytes =
+            ts_mem.objects.used_bytes + ts_mem.values.used_slots * 8 + ts_mem.packed.used_bytes;
         let js_struct_bytes = js_mem.objects.used_bytes + js_mem.values.used_slots * 8;
         assert!(
             ts_struct_bytes * 100 < js_struct_bytes * 65,

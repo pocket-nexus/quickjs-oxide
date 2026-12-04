@@ -694,7 +694,10 @@ impl PackedSlab {
                         counted_unique += 1;
                     }
                 } else {
-                    assert!(c == 0, "gc verify: free packed slot {i} has non-zero rc {c}");
+                    assert!(
+                        c == 0,
+                        "gc verify: free packed slot {i} has non-zero rc {c}"
+                    );
                 }
             }
             assert_eq!(
@@ -821,12 +824,7 @@ impl PackedStore {
     }
 
     #[inline]
-    pub fn alloc_in(
-        &mut self,
-        schema: u16,
-        initial_rc: u8,
-        room: &mut Room,
-    ) -> Option<StructId> {
+    pub fn alloc_in(&mut self, schema: u16, initial_rc: u8, room: &mut Room) -> Option<StructId> {
         let slot = self.slabs[schema as usize].alloc(initial_rc, room)?;
         if initial_rc < RC_SATURATED {
             self.unique_count += 1;
