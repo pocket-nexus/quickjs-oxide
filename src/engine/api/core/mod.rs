@@ -19,14 +19,14 @@ mod property;
 mod runtime;
 #[cfg(feature = "test262-host")]
 pub mod test262;
-mod value;
+pub(crate) mod value;
 mod waiter;
 
 pub use buffer::{TypedArrayKind, TypedArrayView};
 #[cfg(feature = "compiler")]
 pub use context::EvalOptions;
 pub use context::{Context, FunctionBytecodeRef, ModuleBytecodeRef, QjsHelpers};
-pub use convert::{FromJs, IntoJs};
+pub use convert::{FromJs, IntoJs, IntoJsArgs};
 pub use error::RuntimeError;
 pub use function::{FunctionOptions, HostFunction, Raw, Scope};
 pub use host::{Host, SystemHost};
@@ -34,8 +34,8 @@ pub use module::{CompiledModule, ModuleLoader, ModuleScope, ModuleSource};
 pub use ops::{Js, JsResult};
 pub use promise::PromiseCapability;
 pub use property::{
-    AccessorValue, CompleteOrdinaryPropertyDescriptor, DescriptorField, OrdinaryPropertyDescriptor,
-    PropertyKey, WellKnownSymbol,
+    AccessorValue, CompleteOrdinaryPropertyDescriptor, DescriptorField, IntoPropertyKey,
+    OrdinaryPropertyDescriptor, PropertyKey, WellKnownSymbol,
 };
 pub use runtime::{
     GcPolicy, GcStats, InterruptHandle, PendingJobOutcome, PromiseSnapshot, PromiseState, Runtime,

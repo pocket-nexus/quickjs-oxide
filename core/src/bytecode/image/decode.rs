@@ -197,6 +197,16 @@ impl Runtime {
             .instantiate(self)
             .map_err(LoadError::Heap)
     }
+
+    /// Decode, instantiate, and execute one classic script image with the
+    /// global object as `this`, automatically rooting the script function.
+    pub fn run_image(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<Result<crate::Value, crate::Throw>, LoadError> {
+        let script = self.load_image(bytes)?;
+        Ok(self.run_script(script))
+    }
 }
 
 fn read_unit(

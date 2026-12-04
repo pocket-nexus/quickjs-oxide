@@ -31,7 +31,7 @@ fn number_construct_converts_before_new_target_prototype_and_uses_its_realm() {
     );
     assert_eq!(
         runtime.get_prototype_of(&default_wrapper).unwrap(),
-        Some(first_prototype.try_clone().expect("duplicate root"))
+        Some(first_prototype.clone())
     );
     assert!(
         runtime
@@ -57,7 +57,7 @@ fn number_construct_converts_before_new_target_prototype_and_uses_its_realm() {
         &runtime,
         &first_global,
         "customNumberPrototype",
-        Value::Object(custom_prototype.try_clone().expect("duplicate root")),
+        Value::Object(custom_prototype.clone()),
     );
 
     let conversion = eval_callable(
@@ -74,7 +74,7 @@ fn number_construct_converts_before_new_target_prototype_and_uses_its_realm() {
                 .well_known_symbol(WellKnownSymbol::ToPrimitive)
                 .expect("well-known symbol"),
         ),
-        Value::Object(conversion.as_object().try_clone().expect("duplicate root")),
+        Value::Object(conversion.as_object().clone()),
     );
 
     let custom_target = bound_constructor(&runtime, &mut second);
@@ -94,7 +94,7 @@ fn number_construct_converts_before_new_target_prototype_and_uses_its_realm() {
             .construct_with_new_target(
                 &first_number,
                 &custom_target,
-                &[Value::Object(argument.try_clone().expect("duplicate root"))],
+                &[Value::Object(argument.clone())],
             )
             .unwrap(),
         "custom-newTarget Number construction",
@@ -109,11 +109,7 @@ fn number_construct_converts_before_new_target_prototype_and_uses_its_realm() {
     );
     assert_number(
         first
-            .call(
-                &second_value_of,
-                Value::Object(custom_wrapper.try_clone().expect("duplicate root")),
-                &[],
-            )
+            .call(&second_value_of, Value::Object(custom_wrapper.clone()), &[])
             .unwrap(),
         7.0,
     );
@@ -135,13 +131,13 @@ fn number_construct_converts_before_new_target_prototype_and_uses_its_realm() {
     );
     assert_eq!(
         runtime.get_prototype_of(&fallback_wrapper).unwrap(),
-        Some(second_prototype.try_clone().expect("duplicate root"))
+        Some(second_prototype.clone())
     );
     assert_number(
         first
             .call(
                 &first_value_of,
-                Value::Object(fallback_wrapper.try_clone().expect("duplicate root")),
+                Value::Object(fallback_wrapper.clone()),
                 &[],
             )
             .unwrap(),
@@ -163,11 +159,7 @@ fn number_construct_converts_before_new_target_prototype_and_uses_its_realm() {
     );
     assert_number(
         first
-            .call(
-                &first_value_of,
-                Value::Object(cross_wrapper.try_clone().expect("duplicate root")),
-                &[],
-            )
+            .call(&first_value_of, Value::Object(cross_wrapper.clone()), &[])
             .unwrap(),
         11.0,
     );
@@ -212,12 +204,7 @@ fn number_construct_preserves_conversion_and_prototype_getter_throws_in_order() 
                 .well_known_symbol(WellKnownSymbol::ToPrimitive)
                 .expect("well-known symbol"),
         ),
-        Value::Object(
-            conversion_throw
-                .as_object()
-                .try_clone()
-                .expect("duplicate root"),
-        ),
+        Value::Object(conversion_throw.as_object().clone()),
     );
     let target = bound_constructor(&runtime, &mut target_context);
     let getter = eval_callable(
@@ -252,7 +239,7 @@ fn number_construct_preserves_conversion_and_prototype_getter_throws_in_order() 
                 .well_known_symbol(WellKnownSymbol::ToPrimitive)
                 .expect("well-known symbol"),
         ),
-        Value::Object(conversion.as_object().try_clone().expect("duplicate root")),
+        Value::Object(conversion.as_object().clone()),
     );
     let getter_throw_target = bound_constructor(&runtime, &mut target_context);
     let throwing_getter = eval_callable(

@@ -99,14 +99,41 @@ impl ModuleScope<'_> {
                 slot: slot(self.shared, self.compiler.hold(value), value),
             }),
             Kind::String => {
-                let units: Vec<u16> = self
-                    .compiler
-                    .heap()
-                    .string(value.as_string().expect("a string"))
-                    .repr()
-                    .units()
-                    .collect();
-                JsString::try_from_utf16(units).map_or(Value::Undefined, Value::String)
+                let id = value.as_string().expect("a string");
+                let len = match self.compiler.heap().string(id).repr().as_slice() {
+                    oxide_core::heap::string::StringSlice::OneByte(b) => b.len(),
+                    oxide_core::heap::string::StringSlice::TwoByte(u) => u.len(),
+                };
+                let core_slot = (len > oxide_core::heap::string::INLINE_ONE_BYTE_MAX)
+                    .then(|| slot(self.shared, self.compiler.hold(value), value));
+                let slice = self.compiler.heap().string(id).repr().as_slice();
+                JsString::from_core_slice(slice, core_slot).map_or(Value::Undefined, Value::String)
+            }
+            Kind::BigInt => {
+                let id = value.as_bigint().expect("a BigInt");
+                let (negative, limbs) = {
+                    let record = self.compiler.heap().bigint(id);
+                    (
+                        record.negative,
+                        crate::engine::value::bigint::JsBigInt::short_i64_from_parts(
+                            record.negative,
+                            &record.limbs,
+                        ),
+                    )
+                };
+                if let Some(short) = limbs {
+                    Value::BigInt(crate::engine::value::bigint::JsBigInt::from_short_i64(
+                        short,
+                    ))
+                } else {
+                    let handle_slot = slot(self.shared, self.compiler.hold(value), value);
+                    let record = self.compiler.heap().bigint(id);
+                    Value::BigInt(crate::engine::value::bigint::JsBigInt::from_core_parts(
+                        negative,
+                        &record.limbs,
+                        Some(handle_slot),
+                    ))
+                }
             }
             Kind::Bool => Value::Bool(value.as_bool().unwrap_or(false)),
             Kind::Int32 => Value::Int(value.as_int32().unwrap_or(0)),
@@ -231,15 +258,41 @@ impl ModuleScope<'_> {
             Value::Int(value) => oxide_core::Value::int32(*value),
             Value::Float(value) => oxide_core::Value::number(*value),
             Value::String(text) => {
-                let units: Vec<u16> = text.utf16_units().collect();
-                match self.compiler.heap_mut().alloc_string_units(&units) {
+                if let Some(cached) = text.core_slot()
+                    && cached.of(self.shared)
+                {
+                    return cached.value;
+                }
+                let allocated = match (text.flat_latin1(), text.flat_utf16()) {
+                    (Some(bytes), _) => self.compiler.heap_mut().alloc_string_repr(
+                        oxide_core::heap::string::StringRepr::from_one_byte(bytes),
+                    ),
+                    (_, Some(units)) => self.compiler.heap_mut().alloc_string_units(units),
+                    _ => {
+                        let units: Vec<u16> = text.utf16_units().collect();
+                        self.compiler.heap_mut().alloc_string_units(&units)
+                    }
+                };
+                match allocated {
                     Ok(id) => oxide_core::Value::string(id),
                     Err(_) => oxide_core::Value::UNDEFINED,
                 }
             }
-            Value::BigInt(_) => oxide_core::Value::UNDEFINED,
-            Value::Symbol(symbol) => symbol.core_value(),
-            Value::Object(object) => object.core_value(),
+            Value::BigInt(big) => {
+                if let Some(cached) = big.core_slot()
+                    && cached.of(self.shared)
+                {
+                    return cached.value;
+                }
+                big.with_limbs(|negative, limbs| {
+                    self.compiler
+                        .heap_mut()
+                        .alloc_bigint(negative, limbs)
+                        .map_or(oxide_core::Value::UNDEFINED, oxide_core::Value::bigint)
+                })
+            }
+            Value::Symbol(symbol) => return symbol.core_value(),
+            Value::Object(object) => return object.core_value(),
         };
         // A temporary handle, released by the next entry.
         if lowered.is_heap() {

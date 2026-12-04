@@ -38,7 +38,7 @@ fn array_reduce_boxing_accumulators_and_errors_use_pinned_realms() {
                 &reduce,
                 Value::String(JsString::try_from_utf8("a").unwrap()),
                 &[
-                    Value::Object(capture.as_object().try_clone().expect("duplicate root")),
+                    Value::Object(capture.as_object().clone()),
                     Value::String(JsString::try_from_utf8("").unwrap()),
                 ],
             )
@@ -54,16 +54,12 @@ fn array_reduce_boxing_accumulators_and_errors_use_pinned_realms() {
 
     let empty = eval_object(&mut caller, "[]", "caller empty Array");
     let invalid_callback = exception_object(
-        caller.call(
-            &reduce,
-            Value::Object(empty.try_clone().expect("duplicate root")),
-            &[Value::Int(0)],
-        ),
+        caller.call(&reduce, Value::Object(empty.clone()), &[Value::Int(0)]),
         "Array.reduce callback TypeError",
     );
     assert_eq!(
         runtime.get_prototype_of(&invalid_callback).unwrap(),
-        Some(defining_type_error.try_clone().expect("duplicate root")),
+        Some(defining_type_error.clone()),
         "Array.reduce callback TypeError did not use the method defining realm",
     );
 
@@ -76,10 +72,8 @@ fn array_reduce_boxing_accumulators_and_errors_use_pinned_realms() {
     let empty_error = exception_object(
         caller.call(
             &reduce,
-            Value::Object(empty.try_clone().expect("duplicate root")),
-            &[Value::Object(
-                identity.as_object().try_clone().expect("duplicate root"),
-            )],
+            Value::Object(empty.clone()),
+            &[Value::Object(identity.as_object().clone())],
         ),
         "Array.reduce empty TypeError",
     );
@@ -96,8 +90,8 @@ fn array_reduce_boxing_accumulators_and_errors_use_pinned_realms() {
                 &reduce,
                 Value::Object(empty),
                 &[
-                    Value::Object(identity.as_object().try_clone().expect("duplicate root")),
-                    Value::Object(marker.try_clone().expect("duplicate root")),
+                    Value::Object(identity.as_object().clone()),
+                    Value::Object(marker.clone()),
                 ],
             )
             .expect("empty reduce with explicit accumulator"),
@@ -115,11 +109,8 @@ fn array_reduce_boxing_accumulators_and_errors_use_pinned_realms() {
     let user_error = exception_object(
         caller.call(
             &reduce,
-            Value::Object(one.try_clone().expect("duplicate root")),
-            &[
-                Value::Object(throwing.as_object().try_clone().expect("duplicate root")),
-                Value::Int(0),
-            ],
+            Value::Object(one.clone()),
+            &[Value::Object(throwing.as_object().clone()), Value::Int(0)],
         ),
         "Array.reduce user callback error",
     );
@@ -140,7 +131,7 @@ fn array_reduce_boxing_accumulators_and_errors_use_pinned_realms() {
             &reduce,
             Value::Object(one),
             &[
-                Value::Object(make_object.as_object().try_clone().expect("duplicate root")),
+                Value::Object(make_object.as_object().clone()),
                 Value::Int(0),
             ],
         )

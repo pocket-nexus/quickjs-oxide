@@ -20,7 +20,8 @@ use super::host::{Host, Hosted, SystemHost};
 use super::module::ModuleLoader;
 use super::ops::View;
 use super::property::{
-    CompleteOrdinaryPropertyDescriptor, OrdinaryPropertyDescriptor, PropertyKey, WellKnownSymbol,
+    CachedKey, CompleteOrdinaryPropertyDescriptor, IntoPropertyKey, Key,
+    OrdinaryPropertyDescriptor, PropertyKey, WellKnownSymbol,
 };
 use super::value::{CallableRef, ObjectRef, Slot, SymbolRef, Value};
 use crate::engine::code::debug::DebugInfoMode;
@@ -216,10 +217,6 @@ pub struct PromiseSnapshot {
 impl PromiseSnapshot {
     pub(crate) fn new(state: PromiseState, result: Value) -> Self {
         PromiseSnapshot { state, result }
-    }
-
-    pub fn try_clone(&self) -> Result<Self, RuntimeError> {
-        Ok(self.clone())
     }
 
     pub const fn state(&self) -> PromiseState {
@@ -675,14 +672,52 @@ impl Runtime {
     // ---- keys and symbols ----
 
     pub fn intern_property_key(&self, text: &str) -> Result<PropertyKey, RuntimeError> {
-        Ok(PropertyKey::from_js_string(JsString::try_from_utf8(text)?))
+        let key = PropertyKey::from_str(text)?;
+        if matches!(key.key, Key::String(_))
+            && !self.shared.poisoned.get()
+            && let Ok(mut inner) = self.shared.inner.try_borrow_mut()
+        {
+            self.shared.drain_released(&mut inner.core.native_cx());
+            let core_key = inner.core.key(text)?;
+            if let Some(atom_val) = core_key.heap_value() {
+                let handle_slot = slot(&self.shared, inner.core.hold(atom_val), atom_val);
+                let _ = key.cached.set(CachedKey {
+                    key: core_key,
+                    slot: handle_slot,
+                });
+            }
+        }
+        Ok(key)
     }
 
     pub fn intern_property_key_js_string(
         &self,
         text: &JsString,
     ) -> Result<PropertyKey, RuntimeError> {
-        Ok(PropertyKey::from_js_string(text.clone()))
+        let key = PropertyKey::from_js_string(text.clone());
+        if matches!(key.key, Key::String(_))
+            && !self.shared.poisoned.get()
+            && let Ok(mut inner) = self.shared.inner.try_borrow_mut()
+        {
+            let mut cx = inner.core.native_cx();
+            self.shared.drain_released(&mut cx);
+            let core_key = match (text.flat_latin1(), text.flat_utf16()) {
+                (Some(bytes), _) => cx.key_latin1(bytes)?,
+                (_, Some(units)) => cx.key_from_units(units)?,
+                _ => {
+                    let units: Vec<u16> = text.utf16_units().collect();
+                    cx.key_from_units(&units)?
+                }
+            };
+            if let Some(atom_val) = core_key.heap_value() {
+                let handle_slot = slot(&self.shared, cx.hold(atom_val), atom_val);
+                let _ = key.cached.set(CachedKey {
+                    key: core_key,
+                    slot: handle_slot,
+                });
+            }
+        }
+        Ok(key)
     }
 
     /// The key as a string; a symbol key's description (empty when it has
@@ -742,43 +777,43 @@ impl Runtime {
         self.enter()?.view().is_error_object(object)
     }
 
-    pub fn define_own_property(
+    pub fn define_own_property<K: IntoPropertyKey>(
         &self,
         object: &ObjectRef,
-        key: &PropertyKey,
+        key: K,
         descriptor: &OrdinaryPropertyDescriptor,
     ) -> Result<bool, RuntimeError> {
         self.context().define_own_property(object, key, descriptor)
     }
 
-    pub fn get_own_property(
+    pub fn get_own_property<K: IntoPropertyKey>(
         &self,
         object: &ObjectRef,
-        key: &PropertyKey,
+        key: K,
     ) -> Result<Option<CompleteOrdinaryPropertyDescriptor>, RuntimeError> {
         self.context().get_own_property(object, key)
     }
 
-    pub fn delete_property(
+    pub fn delete_property<K: IntoPropertyKey>(
         &self,
         object: &ObjectRef,
-        key: &PropertyKey,
+        key: K,
     ) -> Result<bool, RuntimeError> {
         self.enter()?.view().delete_property(object, key)
     }
 
-    pub fn has_property(
+    pub fn has_property<K: IntoPropertyKey>(
         &self,
         object: &ObjectRef,
-        key: &PropertyKey,
+        key: K,
     ) -> Result<bool, RuntimeError> {
         self.enter()?.view().has_property(object, key)
     }
 
-    pub fn has_own_property(
+    pub fn has_own_property<K: IntoPropertyKey>(
         &self,
         object: &ObjectRef,
-        key: &PropertyKey,
+        key: K,
     ) -> Result<bool, RuntimeError> {
         self.enter()?.view().has_own_property(object, key)
     }

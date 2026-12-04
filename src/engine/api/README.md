@@ -1,14 +1,14 @@
 # Rust embedding API
 
-api is the boundary through which Rust callers use quickjs-oxide. `api::core`
-is the API over `quickjs-oxide-core`; `api::error` holds
-the front end's diagnostics (`Error`, `ErrorKind`, `NativeErrorKind`); the API
-root adds `declare_thread_stack`, `number_to_string` and
-`quickjs_detect_module_bytes`. The front end, the lowering and the core's
-internals stay private: `check-source-layout.py` checks that `api::core`
-re-exports only its own items, the API root's, the front end's errors,
-strings, compile options and import attributes, and `quickjs-oxide-core`'s host,
-options and report types.
+api is the boundary through which Rust callers use quickjs-oxide. Its items
+are re-exported at the crate root (`quickjs_oxide::*`) as well as `api::core`;
+`api::error` holds the front end's diagnostics (`Error`, `ErrorKind`,
+`NativeErrorKind`); the API root adds `declare_thread_stack`,
+`number_to_string` and `quickjs_detect_module_bytes`. The front end, the
+lowering and the core's internals stay private: `check-source-layout.py`
+checks that the crate root and `api::core` re-export only public API items,
+the front end's errors, strings, compile options and import attributes, and
+`quickjs-oxide-core`'s host, options and report types.
 
 ## Shape
 
@@ -18,13 +18,13 @@ options and report types.
 | `Context` | the handle of the runtime's one realm: `eval*`, `compile*`, `execute`, `compile_module*`, `execute_module`, `call`, `construct`, objects, arrays and properties, the intrinsics, `new_native_error`, `throw_error`, host functions and host objects, promises (`new_promise`, `promise_then`), buffers, `define_module`, the `qjs` helpers; each method takes `&self` and is one engine entry |
 | `InterruptHandle` | interrupts the runtime's scripts from any thread |
 | `PromiseCapability` | a promise and its resolving functions, settled from Rust |
-| `FromJs`, `IntoJs` | conversions between JavaScript values and Rust types, and the typed host functions over them |
+| `FromJs`, `IntoJs`, `IntoJsArgs` | conversions between JavaScript values and Rust types, argument tuples for `call_as` / `call_method`, and the typed host functions over them |
 | `TypedArrayKind`, `TypedArrayView` | a typed array's element type and its window on its buffer |
-| `Js`, `JsResult` | the operations `Context` and `Scope` share, as a sealed trait for code generic over either; both also have each as an inherent method |
+| `Js`, `JsResult` | the operations `Context` and `Scope` share (`eval`, `eval_as`, `get`, `set`, `call_as`, `call_method`, …), as a sealed trait for code generic over either; both also have each as an inherent method |
 | `Scope`, `FunctionOptions`, `HostFunction`, `Raw` | host functions: the function's view of its call and of the engine, how it is made, what `new_function` takes |
-| `Value` | `Undefined`, `Null`, `Bool`, `Int`, `Float`, `BigInt(JsBigInt)` and `String(JsString)` as Rust data copied out of the core; `Symbol(SymbolRef)` and `Object(ObjectRef)` as handles |
+| `Value` | `Undefined`, `Null`, `Bool`, `Int`, `Float`, `BigInt(JsBigInt)` and `String(JsString)` (retaining core handles when lifted so round-trips into the same runtime do not reallocate); `Symbol(SymbolRef)` and `Object(ObjectRef)` as handles |
 | `ObjectRef`, `SymbolRef`, `CallableRef` | a handle in the core's handle table, released on the last drop |
-| `PropertyKey`, `OrdinaryPropertyDescriptor`, `CompleteOrdinaryPropertyDescriptor`, `DescriptorField`, `AccessorValue`, `WellKnownSymbol` | keys and descriptors |
+| `PropertyKey`, `IntoPropertyKey`, `OrdinaryPropertyDescriptor`, `CompleteOrdinaryPropertyDescriptor`, `DescriptorField`, `AccessorValue`, `WellKnownSymbol` | keys (`&str`, `u32`, `usize`, `SymbolRef`, `WellKnownSymbol`, or cached `PropertyKey`) and descriptors |
 | `RuntimeError` | `Exception(Value)` (the thrown value), `Interrupted`, `Reentered`, `Poisoned`, `Unsupported`, `Compile(Error)`, `OutOfMemory`, `Invariant`, `Internal` |
 | `Host`, `Stream`, `RejectionEvent`, `SystemHost`, `Monotonic` | process-backed host defaults, shared stream/event types and the collector's clock capability |
 | `ModuleLoader`, `ModuleSource`, `CompiledModule`, `ModuleScope` | module loading |

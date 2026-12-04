@@ -248,8 +248,8 @@ fn parse_and_run(args: &[String]) -> Result<ExitCode, String> {
         return Ok(ExitCode::from(1));
     }
 
-    let script = match runtime.load_image(&bytes) {
-        Ok(script) => script,
+    let outcome = match runtime.run_image(&bytes) {
+        Ok(outcome) => outcome,
         Err(LoadError::Heap(error)) => {
             report_heap_error(error);
             report_statistics(&runtime, &options);
@@ -262,27 +262,20 @@ fn parse_and_run(args: &[String]) -> Result<ExitCode, String> {
         }
     };
 
-    let handle = runtime.hold(Value::object(script));
-    let outcome = runtime.run_script(script);
-    runtime.release(handle);
-
     let code = match outcome {
-        Ok(value) => {
-            let value_handle = runtime.hold(value);
-            let drained = drain_pending_jobs(&mut runtime);
-            let unhandled = report_unhandled_rejections(&mut runtime);
-            let code = if !drained || unhandled {
+        Ok(value) => runtime.with_held(value, |runtime, value_handle| {
+            let drained = drain_pending_jobs(runtime);
+            let unhandled = report_unhandled_rejections(runtime);
+            if !drained || unhandled {
                 ExitCode::from(1)
             } else {
                 if options.print_result {
                     let result = runtime.held(value_handle);
-                    println!("{}", completion_text(&mut runtime, result));
+                    println!("{}", completion_text(runtime, result));
                 }
                 ExitCode::SUCCESS
-            };
-            runtime.release(value_handle);
-            code
-        }
+            }
+        }),
         Err(throw) => {
             report_exception(&mut runtime, throw.0);
             ExitCode::from(1)
@@ -324,37 +317,25 @@ fn create_runtime(options: &Options) -> Result<Runtime, ExitCode> {
 }
 
 fn update_script_args(runtime: &mut Runtime, args: &[String]) -> Result<(), HeapError> {
-    let mut cx = runtime.native_cx();
-    let mark = cx.heap_mut().roots().mark();
-    let result = (|| -> Result<(), HeapError> {
+    runtime.scope(|s| {
         let mut values = Vec::with_capacity(args.len());
         for arg in args {
-            let value = cx.new_string(arg)?;
-            cx.heap_mut().roots().push(value);
-            values.push(value);
+            values.push(*s.new_string(arg)?);
         }
-        let array = match cx.new_array_from(&values) {
-            Ok(array) => array,
-            Err(_) => return Err(HeapError::OutOfMemory),
-        };
-        let array_val = Value::object(array);
-        cx.heap_mut().roots().push(array_val);
-        let key_units: Vec<u16> = "scriptArgs".encode_utf16().collect();
-        let key = cx.key_from_units(&key_units)?;
-        let global = cx.realm().global();
+        let array = s
+            .new_array_from(&values)
+            .map_err(|_| HeapError::OutOfMemory)?;
         let desc = oxide_core::PropertyDescriptor {
-            value: Some(array_val),
+            value: Some(Value::from(array)),
             writable: Some(true),
             enumerable: Some(false),
             configurable: Some(true),
             get: None,
             set: None,
         };
-        let _ = cx.define_own_property(global, key, &desc);
+        let _ = s.define_own_str(s.global_object(), "scriptArgs", &desc);
         Ok(())
-    })();
-    cx.heap_mut().roots().truncate(mark);
-    result
+    })
 }
 
 fn configure_runtime(runtime: &mut Runtime, options: &Options) {

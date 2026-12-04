@@ -69,7 +69,7 @@ fn string_index_search_cross_realm_errors_and_user_throws_are_exact() {
         &runtime,
         &caller_global,
         "stringSearchSentinel",
-        Value::Object(sentinel.try_clone().expect("duplicate root")),
+        Value::Object(sentinel.clone()),
     );
     let throwing_position = caller.new_object().unwrap();
     let position_conversion = eval_callable(
@@ -106,7 +106,7 @@ fn define_method(
         runtime,
         object,
         name,
-        Value::Object(callable.as_object().try_clone().expect("duplicate root")),
+        Value::Object(callable.as_object().clone()),
     );
 }
 

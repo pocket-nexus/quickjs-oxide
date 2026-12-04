@@ -43,9 +43,7 @@ fn array_find_native_errors_and_user_throws_use_pinned_realms() {
         .call(
             &find,
             Value::Object(receiver),
-            &[Value::Object(
-                always.as_object().try_clone().expect("duplicate root"),
-            )],
+            &[Value::Object(always.as_object().clone())],
         )
         .expect("cross-realm Array.find call")
     else {
@@ -69,9 +67,7 @@ fn array_find_native_errors_and_user_throws_use_pinned_realms() {
             .call(
                 &find_index,
                 Value::Object(indexed_receiver),
-                &[Value::Object(
-                    twenty.as_object().try_clone().expect("duplicate root")
-                )],
+                &[Value::Object(twenty.as_object().clone())],
             )
             .expect("cross-realm Array.findIndex call"),
         Value::Int(1),
@@ -99,9 +95,7 @@ fn array_find_native_errors_and_user_throws_use_pinned_realms() {
         caller.call(
             &find,
             Value::Object(one),
-            &[Value::Object(
-                throwing.as_object().try_clone().expect("duplicate root"),
-            )],
+            &[Value::Object(throwing.as_object().clone())],
         ),
         "Array.find user predicate error",
     );

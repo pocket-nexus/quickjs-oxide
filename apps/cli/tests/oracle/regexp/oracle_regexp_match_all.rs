@@ -69,11 +69,7 @@ fn regexp_match_all_iterator_and_match_results_use_their_defining_realms() {
 
     let next = callable_property(&runtime, &mut caller, &iterator, "next");
     let Value::Object(iteration_result) = caller
-        .call(
-            &next,
-            Value::Object(iterator.try_clone().expect("duplicate root")),
-            &[],
-        )
+        .call(&next, Value::Object(iterator.clone()), &[])
         .expect("cross-realm RegExp String Iterator next")
     else {
         panic!("RegExp String Iterator next did not return an object");

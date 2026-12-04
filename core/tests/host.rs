@@ -301,3 +301,78 @@ fn many_host_objects_survive_while_rooted() {
         assert_eq!(datum.downcast_ref::<u32>(), Some(&index));
     }
 }
+
+#[test]
+fn root_scope_and_str_helpers_keep_values_live_and_truncate_on_exit() {
+    let mut runtime = runtime();
+    let baseline_roots = runtime.heap_mut().roots().len();
+
+    let promoted = runtime.scope(|s| {
+        let obj = s.new_object().unwrap();
+        let greeting = s.new_string(&"hello-".repeat(16)).unwrap();
+        assert!(s.set_str(*obj, "greeting", *greeting).unwrap());
+        assert!(s.has_str(*obj, "greeting").unwrap());
+        assert!(s.has_own_str(*obj, "greeting").unwrap());
+
+        // Nested scope and early-error truncation.
+        let nested_err: Result<(), oxide_core::HeapError> = s.cx().scope(|inner| {
+            let _temp = inner.new_string("temporary-nested-root")?;
+            Err(oxide_core::HeapError::OutOfMemory)
+        });
+        assert_eq!(nested_err, Err(oxide_core::HeapError::OutOfMemory));
+
+        let desc = oxide_core::PropertyDescriptor {
+            value: Some(Value::int32(42)),
+            writable: Some(false),
+            enumerable: Some(true),
+            configurable: Some(true),
+            get: None,
+            set: None,
+        };
+        assert!(s.define_own_str(*obj, "answer", &desc).unwrap());
+
+        let big = s
+            .new_bigint_limbs(true, &[0x1234_5678_9abc_def0, 0xfeed_face_cafe_babe, 0])
+            .unwrap();
+        assert!(s.set_str(*obj, "big", *big).unwrap());
+
+        // Force a full GC while values are held only by `RootScope`.
+        s.cx().run_gc();
+
+        let got_greeting = s.get_str(*obj, "greeting").unwrap();
+        assert_eq!(
+            s.cx().string_lossy(*got_greeting).as_deref(),
+            Some("hello-".repeat(16).as_str())
+        );
+        assert_eq!(s.get_str(*obj, "answer").unwrap().get(), Value::int32(42));
+        assert!(s.delete_str(*obj, "answer").unwrap());
+        assert!(!s.has_own_str(*obj, "answer").unwrap());
+
+        s.hold(Value::from(obj))
+    });
+
+    assert_eq!(
+        runtime.heap_mut().roots().len(),
+        baseline_roots,
+        "RootScope must truncate all temporary roots on exit"
+    );
+
+    runtime.run_gc();
+    let held_obj = runtime.held(promoted).as_object().unwrap();
+    let big_val = runtime.get_str(held_obj, "big").unwrap();
+    assert_eq!(
+        runtime.bigint_parts(big_val),
+        Some((true, &[0x1234_5678_9abc_def0, 0xfeed_face_cafe_babe][..]))
+    );
+    runtime.release(promoted);
+
+    // `with_held` releases its handle automatically on return.
+    let handles_before = runtime.heap().handles_ref().live_count();
+    let str_val = runtime.new_string("scoped-handle").unwrap();
+    let text = runtime.with_held(str_val, |rt, h| {
+        rt.run_gc();
+        rt.string_lossy(rt.held(h)).unwrap()
+    });
+    assert_eq!(text, "scoped-handle");
+    assert_eq!(runtime.heap().handles_ref().live_count(), handles_before);
+}

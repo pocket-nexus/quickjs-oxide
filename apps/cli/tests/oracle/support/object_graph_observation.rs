@@ -22,7 +22,7 @@ pub(crate) fn intrinsic_prototype(
     let Value::Object(prototype) = context
         .get_property(
             constructor.as_object(),
-            &runtime.intern_property_key("prototype").unwrap(),
+            runtime.intern_property_key("prototype").unwrap(),
         )
         .unwrap()
     else {
@@ -79,7 +79,7 @@ pub(crate) fn int_property(
     name: &str,
 ) -> i32 {
     let Value::Int(value) = context
-        .get_property(object, &runtime.intern_property_key(name).unwrap())
+        .get_property(object, runtime.intern_property_key(name).unwrap())
         .unwrap()
     else {
         panic!("{name} was not an Int property");
@@ -157,7 +157,7 @@ pub(crate) fn global_string(
     name: &str,
 ) -> String {
     let Value::String(value) = context
-        .get_property(global, &runtime.intern_property_key(name).unwrap())
+        .get_property(global, runtime.intern_property_key(name).unwrap())
         .unwrap()
     else {
         panic!("global {name} was not a string");
@@ -196,7 +196,7 @@ pub(crate) fn object_property(
     name: &str,
 ) -> ObjectRef {
     let Value::Object(value) = context
-        .get_property(object, &runtime.intern_property_key(name).unwrap())
+        .get_property(object, runtime.intern_property_key(name).unwrap())
         .unwrap()
     else {
         panic!("{name} was not an object property");
@@ -287,6 +287,6 @@ pub(crate) fn define_to_primitive(runtime: &Runtime, object: &ObjectRef, callabl
                 .well_known_symbol(WellKnownSymbol::ToPrimitive)
                 .expect("well-known symbol"),
         ),
-        Value::Object(callable.as_object().try_clone().expect("duplicate root")),
+        Value::Object(callable.as_object().clone()),
     );
 }

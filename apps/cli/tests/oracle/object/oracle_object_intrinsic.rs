@@ -97,7 +97,7 @@ fn object_constructor_custom_new_target_and_cross_realm_fallback_are_pinned() {
             .set_property(
                 target.as_object(),
                 &prototype_key,
-                Value::Object(custom_prototype.try_clone().expect("duplicate root")),
+                Value::Object(custom_prototype.clone()),
             )
             .unwrap()
     );
@@ -138,11 +138,7 @@ fn object_constructor_custom_new_target_and_cross_realm_fallback_are_pinned() {
     );
     let sample = caller.new_object().unwrap();
     let Value::Object(name_array) = caller
-        .call(
-            &names,
-            Value::Undefined,
-            &[Value::Object(sample.try_clone().expect("duplicate root"))],
-        )
+        .call(&names, Value::Undefined, &[Value::Object(sample.clone())])
         .expect("cross-realm Object.getOwnPropertyNames")
     else {
         panic!("Object.getOwnPropertyNames did not return an Array");

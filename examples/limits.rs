@@ -49,7 +49,7 @@ fn invariants() {
     assert!(matches!(
         second.context().set_property(
             &second.context().global_object().unwrap(),
-            &second.intern_property_key("borrowed").unwrap(),
+            second.intern_property_key("borrowed").unwrap(),
             Value::Object(object),
         ),
         Err(RuntimeError::Invariant(_))

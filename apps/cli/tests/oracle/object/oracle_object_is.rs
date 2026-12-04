@@ -22,11 +22,8 @@ fn object_is_cross_realm_identity_and_constructor_error_realm_are_exact() {
         caller
             .call(
                 &object_is,
-                Value::Object(other.try_clone().expect("duplicate root")),
-                &[
-                    Value::Object(source.try_clone().expect("duplicate root")),
-                    Value::Object(source.try_clone().expect("duplicate root"))
-                ],
+                Value::Object(other.clone()),
+                &[Value::Object(source.clone()), Value::Object(source.clone())],
             )
             .unwrap(),
         Value::Bool(true),

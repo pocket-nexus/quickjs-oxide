@@ -69,7 +69,7 @@ fn array_mutator_boxing_native_errors_and_user_throws_use_pinned_realms() {
     );
     assert_eq!(
         runtime.get_prototype_of(&native_error).unwrap(),
-        Some(defining_type_error.try_clone().expect("duplicate root")),
+        Some(defining_type_error.clone()),
         "Array.push native TypeError did not use the method defining realm",
     );
 

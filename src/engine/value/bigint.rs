@@ -74,10 +74,54 @@ impl fmt::Display for BigIntError {
 
 impl std::error::Error for BigIntError {}
 
+struct HeapBigInt {
+    big: Big,
+    core_slot: Option<Rc<crate::engine::api::core::value::Slot>>,
+}
+
+impl std::ops::Deref for HeapBigInt {
+    type Target = Big;
+
+    #[inline]
+    fn deref(&self) -> &Big {
+        &self.big
+    }
+}
+
+impl PartialEq for HeapBigInt {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.big == other.big
+    }
+}
+
+impl Eq for HeapBigInt {}
+
+impl std::hash::Hash for HeapBigInt {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.big.hash(state);
+    }
+}
+
+impl PartialOrd for HeapBigInt {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HeapBigInt {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.big.cmp(&other.big)
+    }
+}
+
 #[derive(Clone, Eq, Hash, PartialEq)]
 enum BigIntRepr {
     Short(i64),
-    Heap(Rc<Big>),
+    Heap(Rc<HeapBigInt>),
 }
 
 /// An ECMAScript BigInt using the same short/heap split as `QuickJS`.
@@ -131,16 +175,59 @@ impl JsBigInt {
         Ok(Self::normalize(value))
     }
 
-    /// Parse plain decimal text (an optional `-` and digits) with no size
-    /// limit: a value another engine already holds, which may be one limb
-    /// past the allocation guard as `js_bigint_extend` leaves it.
-    pub(crate) fn from_decimal_unchecked(text: &str) -> Option<Self> {
-        let (negative, digits) = match text.as_bytes().first().copied() {
-            Some(b'-') => (true, &text[1..]),
-            Some(b'+') => (false, &text[1..]),
-            _ => (false, text),
-        };
-        Big::parse_radix_digits(digits, 10, negative).map(Self::normalize)
+    /// Fast check for whether `(negative, limbs)` fits in a short `i64`
+    /// without allocating.
+    pub(crate) fn short_i64_from_parts(negative: bool, limbs: &[u64]) -> Option<i64> {
+        match limbs {
+            [] => Some(0),
+            &[limb] if !negative && limb <= i64::MAX as u64 => Some(limb as i64),
+            &[limb] if negative && limb <= (i64::MAX as u64) + 1 => {
+                Some((limb as i64).wrapping_neg())
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn from_short_i64(value: i64) -> Self {
+        Self(BigIntRepr::Short(value))
+    }
+
+    /// Construct a BigInt from core `(negative, limbs)` with no allocation
+    /// guard (the engine already holds it), optionally attaching a handle slot
+    /// so passing it back to the same runtime avoids reallocating limbs.
+    pub(crate) fn from_core_parts(
+        negative: bool,
+        limbs: &[u64],
+        core_slot: Option<Rc<crate::engine::api::core::value::Slot>>,
+    ) -> Self {
+        if let Some(short) = Self::short_i64_from_parts(negative, limbs) {
+            return Self(BigIntRepr::Short(short));
+        }
+        let big = Big::new(negative, limbs.to_vec());
+        if let Some(short) = big.to_i64() {
+            Self(BigIntRepr::Short(short))
+        } else {
+            Self(BigIntRepr::Heap(Rc::new(HeapBigInt { big, core_slot })))
+        }
+    }
+
+    pub(crate) fn core_slot(&self) -> Option<&Rc<crate::engine::api::core::value::Slot>> {
+        match &self.0 {
+            BigIntRepr::Short(_) => None,
+            BigIntRepr::Heap(value) => value.core_slot.as_ref(),
+        }
+    }
+
+    /// Borrow `(negative, limbs)` without allocating a `Vec<u64>`.
+    pub(crate) fn with_limbs<R>(&self, f: impl FnOnce(bool, &[u64]) -> R) -> R {
+        match &self.0 {
+            BigIntRepr::Short(0) => f(false, &[]),
+            BigIntRepr::Short(value) => {
+                let limb = [value.unsigned_abs()];
+                f(*value < 0, &limb)
+            }
+            BigIntRepr::Heap(value) => f(value.big.negative, &value.big.limbs),
+        }
     }
 
     /// Convert an exactly integral finite binary64 value to a BigInt.
@@ -700,14 +787,17 @@ impl JsBigInt {
         if let Some(value) = value.to_i64() {
             Self(BigIntRepr::Short(value))
         } else {
-            Self(BigIntRepr::Heap(Rc::new(value)))
+            Self(BigIntRepr::Heap(Rc::new(HeapBigInt {
+                big: value,
+                core_slot: None,
+            })))
         }
     }
 
     fn as_big(&self) -> Cow<'_, Big> {
         match &self.0 {
             BigIntRepr::Short(value) => Cow::Owned(Big::from_i64(*value)),
-            BigIntRepr::Heap(value) => Cow::Borrowed(value.as_ref()),
+            BigIntRepr::Heap(value) => Cow::Borrowed(&value.big),
         }
     }
 

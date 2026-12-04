@@ -105,6 +105,7 @@ pub fn fail_next_trim_reservation_for_test() {
 
 struct StringRepr {
     content_hash: Cell<Option<u32>>,
+    core_slot: Option<Rc<crate::engine::api::core::value::Slot>>,
     data: StringData,
 }
 
@@ -112,6 +113,18 @@ impl StringRepr {
     fn allocate(data: StringData) -> Rc<Self> {
         Rc::new(Self {
             content_hash: Cell::new(None),
+            core_slot: None,
+            data,
+        })
+    }
+
+    fn allocate_with_slot(
+        data: StringData,
+        core_slot: Option<Rc<crate::engine::api::core::value::Slot>>,
+    ) -> Rc<Self> {
+        Rc::new(Self {
+            content_hash: Cell::new(None),
+            core_slot,
             data,
         })
     }
@@ -666,6 +679,41 @@ impl JsString {
     pub fn from_owned_utf16(units: Vec<u16>) -> Self {
         debug_assert!(units.len() <= Self::MAX_LEN);
         Self(StringRepr::allocate(StringData::Utf16(units)))
+    }
+
+    /// Construct from a core flat [`oxide_core::heap::string::StringSlice`],
+    /// optionally retaining a core handle slot so passing this string back into
+    /// the same runtime reuses its existing heap record without copying.
+    pub(crate) fn from_core_slice(
+        slice: oxide_core::heap::string::StringSlice<'_>,
+        core_slot: Option<Rc<crate::engine::api::core::value::Slot>>,
+    ) -> Result<Self, JsStringError> {
+        match slice {
+            oxide_core::heap::string::StringSlice::OneByte(units) => {
+                if units.len() > Self::MAX_LEN {
+                    return Err(JsStringError::TooLong);
+                }
+                Ok(Self(StringRepr::allocate_with_slot(
+                    StringData::Latin1(units.to_vec()),
+                    core_slot,
+                )))
+            }
+            oxide_core::heap::string::StringSlice::TwoByte(units) => {
+                if units.len() > Self::MAX_LEN {
+                    return Err(JsStringError::TooLong);
+                }
+                let data = if units.iter().all(|&unit| unit <= 0xff) {
+                    StringData::Latin1(units.iter().map(|&unit| unit as u8).collect())
+                } else {
+                    StringData::Utf16(units.to_vec())
+                };
+                Ok(Self(StringRepr::allocate_with_slot(data, core_slot)))
+            }
+        }
+    }
+
+    pub(crate) fn core_slot(&self) -> Option<&Rc<crate::engine::api::core::value::Slot>> {
+        self.0.core_slot.as_ref()
     }
 
     /// Build the compact one-code-unit form used by String exotic indices and

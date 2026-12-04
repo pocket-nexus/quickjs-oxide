@@ -2,8 +2,6 @@
 //! operations themselves).
 
 use super::RuntimeError;
-#[cfg(feature = "test262-host")]
-use super::property::PropertyKey;
 use super::runtime::Runtime;
 use super::value::ObjectRef;
 use super::value::Value;
@@ -187,10 +185,6 @@ impl Context {
         runtime.context()
     }
 
-    pub fn try_clone(&self) -> Result<Self, RuntimeError> {
-        Ok(self.clone())
-    }
-
     pub fn runtime(&self) -> &Runtime {
         &self.runtime
     }
@@ -228,25 +222,17 @@ impl Context {
     /// invoking the source parser or compiler.
     pub fn eval_image_bytes(&self, bytes: &[u8]) -> Result<Value, RuntimeError> {
         let mut entry = self.runtime.enter()?;
-        let script = entry
+        let outcome = entry
             .inner
             .core
-            .load_image(bytes)
+            .run_image(bytes)
             .map_err(|error| match error {
                 oxide_core::bytecode::image::LoadError::Heap(
                     oxide_core::HeapError::OutOfMemory,
                 ) => RuntimeError::OutOfMemory,
                 other => RuntimeError::Internal(other.to_string()),
             })?;
-        let handle = entry.inner.core.hold(oxide_core::Value::object(script));
-        let outcome = entry.inner.core.run_script(script);
-        entry.inner.core.release(handle);
-        let mut view = entry.view();
-        let value = match outcome {
-            Ok(value) => value,
-            Err(throw) => return Err(view.thrown(throw)),
-        };
-        view.lift(value)
+        entry.view().complete(outcome)
     }
 
     /// Defines the Test262 host object `$262`; returns it.
@@ -257,10 +243,6 @@ impl Context {
             entry.inner.core.install_test262_host()?;
         }
         let global = self.global_object()?;
-        let key = PropertyKey::from_js_string(crate::engine::value::JsString::from_static("$262"));
-        match self.get_property(&global, &key)? {
-            Value::Object(host) => Ok(host),
-            _ => Err(RuntimeError::Invariant("$262 is an object")),
-        }
+        self.get(&global, "$262")
     }
 }
