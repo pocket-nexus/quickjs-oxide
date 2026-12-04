@@ -287,6 +287,7 @@ impl Dictionary {
         self.entries.iter().filter(|entry| entry.slot != NONE)
     }
 
+    #[cfg(feature = "snapshot-encode")]
     pub(crate) fn snapshot_parts(&self) -> (u32, &[u32]) {
         (self.next_slot, &self.free_slots)
     }

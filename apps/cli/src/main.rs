@@ -312,8 +312,30 @@ fn parse_and_run(args: &[String]) -> Result<ExitCode, String> {
     }
 
     if quit {
-        let runtime = Runtime::with_host(SystemHost::default(), options.runtime_options());
+        let runtime = if let Some(snapshot_path) = &options.load_snapshot {
+            let bytes = match std::fs::read(snapshot_path) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    eprintln!("{snapshot_path}: {error}");
+                    return Ok(ExitCode::from(1));
+                }
+            };
+            match Runtime::from_snapshot_with_host(
+                &bytes,
+                SystemHost::default(),
+                options.runtime_options(),
+            ) {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    eprintln!("qjs: {error}");
+                    return Ok(ExitCode::from(1));
+                }
+            }
+        } else {
+            Runtime::with_host(SystemHost::default(), options.runtime_options())
+        };
         drop(runtime.context());
+        report_statistics(&runtime, &options);
         return Ok(ExitCode::SUCCESS);
     }
     let request = if let Some(source) = expression {

@@ -89,9 +89,11 @@ impl<'a> Reader<'a> {
     }
 }
 
+#[cfg(any(test, feature = "image-encode"))]
 #[derive(Default)]
 pub(super) struct Writer(pub(super) Vec<u8>);
 
+#[cfg(any(test, feature = "image-encode"))]
 impl Writer {
     pub(super) fn u8(&mut self, value: u8) {
         self.0.push(value);

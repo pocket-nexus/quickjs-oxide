@@ -1,0 +1,2 @@
+# Symbol ordering for `qjs-rt` on x86_64-unknown-linux-gnu.
+# Regenerate on Linux with `python3 scripts/release/gen-symbol-order.py --rt`.

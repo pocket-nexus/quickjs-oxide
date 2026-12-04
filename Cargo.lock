@@ -3,12 +3,6 @@
 version = 4
 
 [[package]]
-name = "autocfg"
-version = "1.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
-
-[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -43,34 +37,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
-name = "num-bigint"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93e7820bc0a80a0238e650327316f929ba18d5be054b647490a3a6a339f3e7c0"
-dependencies = [
- "num-integer",
- "num-traits",
-]
-
-[[package]]
-name = "num-integer"
-version = "0.1.46"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7969661fd2958a5cb096e56c8e1ad0444ac2bbcd0061bd28660485a44879858f"
-dependencies = [
- "num-traits",
-]
-
-[[package]]
-name = "num-traits"
-version = "0.2.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
-dependencies = [
- "autocfg",
-]
-
-[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -89,8 +55,6 @@ dependencies = [
 name = "quickjs-oxide"
 version = "0.5.0"
 dependencies = [
- "num-bigint",
- "num-traits",
  "quickjs-oxide-core",
  "quickjs-oxide-host",
  "quickjs-oxide-regexp",
@@ -119,12 +83,21 @@ name = "quickjs-oxide-host"
 version = "0.5.0"
 dependencies = [
  "quickjs-oxide",
+ "quickjs-oxide-core",
  "tz-rs",
 ]
 
 [[package]]
 name = "quickjs-oxide-regexp"
 version = "0.5.0"
+
+[[package]]
+name = "quickjs-oxide-rt-cli"
+version = "0.5.0"
+dependencies = [
+ "quickjs-oxide-core",
+ "quickjs-oxide-host",
+]
 
 [[package]]
 name = "quickjs-oxide-test262"

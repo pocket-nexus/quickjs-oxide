@@ -26,7 +26,13 @@ libm = { workspace = true }
 oxide-regexp = { workspace = true }
 
 [features]
-default = []
+default = ["image-encode", "snapshot-encode", "disasm"]
+# Portable `.oxc` code-image encoding (`bytecode::image::encode_script`).
+image-encode = []
+# Heap snapshot `.oxs` serialization (`Runtime::snapshot`).
+snapshot-encode = []
+# Bytecode disassembler (`bytecode::disasm`, `Runtime::disassemble`).
+disasm = []
 # Collects before every allocation.
 gc-stress = []
 # Counts inline-cache hits and misses per kind and site.

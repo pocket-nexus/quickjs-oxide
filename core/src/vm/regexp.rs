@@ -107,10 +107,12 @@ impl RegExpStore {
         &self.entry(index).1
     }
 
+    #[cfg(feature = "snapshot-encode")]
     pub(crate) fn slot_count(&self) -> usize {
         self.programs.len()
     }
 
+    #[cfg(feature = "snapshot-encode")]
     pub(crate) fn slot_record(&self, index: usize) -> Option<RegExpRecord> {
         self.programs.get(index)?.as_ref().map(|(rec, _)| *rec)
     }

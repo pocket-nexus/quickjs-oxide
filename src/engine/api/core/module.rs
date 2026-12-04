@@ -7,9 +7,8 @@ use std::rc::Rc;
 use oxide_core::vm::compile::{CompileError, Compiler};
 
 use super::RuntimeError;
-use super::compile::{
-    ModuleCompileError, compile_module, front_compile_error, normalize_module_name,
-};
+#[cfg(feature = "compiler")]
+use super::compile::{ModuleCompileError, compile_module, front_compile_error};
 use super::function::{FunctionOptions, HostFunction, host_body};
 use super::runtime::{Preloaded, Shared, current, slot};
 use super::value::{CallableRef, ObjectRef, SymbolRef, Value};
@@ -187,6 +186,7 @@ impl ModuleScope<'_> {
 
     /// Compiles `text` as the module `name` (its position tables and
     /// functions name it). A syntax error is returned as the error to throw.
+    #[cfg(feature = "compiler")]
     pub fn compile_module(
         &mut self,
         name: &str,
@@ -265,6 +265,7 @@ fn core_error_kind(kind: NativeErrorKind) -> oxide_core::ErrorKind {
 
 /// The error a failed module compilation throws, as a value (no backtrace:
 /// no frame runs the module yet).
+#[cfg(feature = "compiler")]
 fn throw_value(compiler: &mut Compiler<'_>, failure: &CompileError) -> oxide_core::Value {
     let created = match &failure.location {
         Some((file, line, column)) => {
@@ -290,6 +291,42 @@ fn attributes(pairs: &[(String, String)]) -> ModuleImportAttributes {
         })
         .collect();
     ModuleImportAttributes::Present(attributes.into_boxed_slice())
+}
+
+/// QuickJS's default module-name normalizer (`js_default_module_normalize_name`):
+/// resolves relative specifiers against the referrer's directory.
+pub(crate) fn normalize_module_name(referrer: &str, specifier: &str) -> String {
+    if !specifier.starts_with('.') {
+        return specifier.to_owned();
+    }
+    let mut directory = match referrer.rfind('/') {
+        Some(slash) => referrer[..slash].to_owned(),
+        None => String::new(),
+    };
+    let mut rest = specifier;
+    loop {
+        if let Some(next) = rest.strip_prefix("./") {
+            rest = next;
+        } else if let Some(next) = rest.strip_prefix("../") {
+            if directory.is_empty() {
+                break;
+            }
+            let last = directory.rfind('/').map_or(0, |slash| slash + 1);
+            let component = &directory[last..];
+            if component == "." || component == ".." {
+                break;
+            }
+            directory.truncate(last.saturating_sub(1));
+            rest = next;
+        } else {
+            break;
+        }
+    }
+    if directory.is_empty() {
+        rest.to_owned()
+    } else {
+        format!("{directory}/{rest}")
+    }
 }
 
 /// The core's `normalize` hook: the embedder's loader, or QuickJS's rule.
@@ -373,15 +410,26 @@ pub(crate) fn load_shim(
         .map_err(|thrown| CompileError::thrown(scope.lower(&thrown)))?;
     match source {
         ModuleSource::Source { text, import_meta } => {
-            let module = scope
-                .compile_module(name, &text, import_meta)
-                .map_err(|thrown| CompileError::thrown(scope.lower(&thrown)))?;
-            Ok(compiled_source(
-                &mut scope,
-                module.function,
-                module.tables,
-                &module.import_meta,
-            ))
+            #[cfg(feature = "compiler")]
+            {
+                let module = scope
+                    .compile_module(name, &text, import_meta)
+                    .map_err(|thrown| CompileError::thrown(scope.lower(&thrown)))?;
+                Ok(compiled_source(
+                    &mut scope,
+                    module.function,
+                    module.tables,
+                    &module.import_meta,
+                ))
+            }
+            #[cfg(not(feature = "compiler"))]
+            {
+                let _ = (text, import_meta);
+                Err(CompileError::new(
+                    oxide_core::ErrorKind::Internal,
+                    "source compilation is disabled (enable the `compiler` feature)",
+                ))
+            }
         }
         ModuleSource::Compiled(module) => Ok(compiled_source(
             &mut scope,

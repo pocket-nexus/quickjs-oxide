@@ -60,6 +60,7 @@ pub struct Runtime {
 /// `Context::define_module`, waiting for the core to load it by name.
 #[derive(Clone)]
 pub(crate) enum Preloaded {
+    #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
     Compiled {
         function: ObjectRef,
         tables: ModuleTables,
@@ -109,6 +110,7 @@ pub(crate) struct Inner {
 
 /// Host stack an outermost entry keeps below the loop's re-entry budget for
 /// the frames that build and unwind a stack overflow error.
+#[cfg(feature = "compiler")]
 const NATIVE_RESERVE: usize = if cfg!(debug_assertions) {
     256 * 1024
 } else {
@@ -126,6 +128,7 @@ pub(crate) fn current() -> Option<Rc<Shared>> {
     CURRENT.with(|current| current.borrow().last().cloned())
 }
 
+#[cfg(feature = "compiler")]
 pub(crate) fn current_debug_info() -> Option<DebugInfoMode> {
     current().map(|shared| shared.debug_info.get())
 }
@@ -264,6 +267,7 @@ impl Runtime {
         let mut core = oxide_core::Runtime::with_host(options, Box::new(Hosted(host)))
             .expect("the initial realm fits any heap cap the options allow");
         core.set_waiter(super::waiter::ProcessWaiter::shared());
+        #[cfg(feature = "compiler")]
         core.set_compiler(super::compile::compile_for_core);
         core.set_module_host(oxide_core::vm::module::ModuleHost {
             normalize: super::module::normalize_shim,
@@ -294,6 +298,7 @@ impl Runtime {
             oxide_core::Runtime::from_snapshot(bytes, Some(Box::new(Hosted(host))), options)
                 .map_err(|error| RuntimeError::Internal(error.to_string()))?;
         core.set_waiter(super::waiter::ProcessWaiter::shared());
+        #[cfg(feature = "compiler")]
         core.set_compiler(super::compile::compile_for_core);
         core.set_module_host(oxide_core::vm::module::ModuleHost {
             normalize: super::module::normalize_shim,
@@ -315,6 +320,7 @@ impl Runtime {
     }
 
     /// Serializes this quiescent runtime to a `.oxs` heap snapshot.
+    #[cfg(feature = "snapshot-encode")]
     pub fn snapshot(&self, options: oxide_core::SnapshotOptions) -> Result<Vec<u8>, RuntimeError> {
         let mut entry = self.enter()?;
         entry
@@ -348,17 +354,20 @@ impl Runtime {
             // its frames reach at the depths its nesting tests pin, takes
             // larger debug frames here.
             // An undeclared thread keeps the default as a ceiling.
-            let (available, declared) = crate::engine::compiler::stack_guard::available_stack();
-            let budget = available
-                .saturating_sub(available / 8)
-                .saturating_sub(NATIVE_RESERVE)
-                .max(available / 2);
-            let budget = if declared {
-                budget
-            } else {
-                budget.min(oxide_core::vm::NATIVE_STACK_BUDGET)
-            };
-            inner.core.set_native_stack_budget(budget);
+            #[cfg(feature = "compiler")]
+            {
+                let (available, declared) = crate::engine::compiler::stack_guard::available_stack();
+                let budget = available
+                    .saturating_sub(available / 8)
+                    .saturating_sub(NATIVE_RESERVE)
+                    .max(available / 2);
+                let budget = if declared {
+                    budget
+                } else {
+                    budget.min(oxide_core::vm::NATIVE_STACK_BUDGET)
+                };
+                inner.core.set_native_stack_budget(budget);
+            }
         }
         CURRENT.with(|current| current.borrow_mut().push(Rc::clone(&self.shared)));
         Ok(Entry {
@@ -618,6 +627,7 @@ impl Runtime {
     }
 
     /// The disassembly of every unit `source` compiles to, root first.
+    #[cfg(feature = "compiler")]
     pub fn disassemble(&self, source: &[u8], filename: &str) -> Result<String, RuntimeError> {
         self.disassemble_with_options(
             source,
@@ -626,6 +636,7 @@ impl Runtime {
     }
 
     /// The disassembly of every unit `source` compiles to under `options`, root first.
+    #[cfg(feature = "compiler")]
     pub fn disassemble_with_options(
         &self,
         source: &[u8],

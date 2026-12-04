@@ -6,9 +6,9 @@
 //! compacts its result back to the immediate representation when possible.
 //!
 //! `QuickJS` stores heap BigInts as normalized, little-endian two's-complement
-//! limbs. `num_bigint::BigInt` is sign/magnitude internally, so the few places
-//! where the representation is observable (notably `BigInt.asUintN`) explicitly
-//! emulate the upstream signed-limb behavior.
+//! limbs. `oxide_core::vm::bigint::Big` is sign/magnitude internally, so the
+//! few places where the representation is observable (notably `BigInt.asUintN`)
+//! explicitly emulate the upstream signed-limb behavior.
 
 use super::primitive::is_ecmascript_whitespace;
 use std::borrow::Cow;
@@ -17,8 +17,7 @@ use std::fmt;
 use std::rc::Rc;
 use std::str::FromStr;
 
-use num_bigint::{BigInt, BigUint, Sign};
-use num_traits::{FromPrimitive, One, ToPrimitive, Zero};
+use oxide_core::vm::bigint::Big;
 
 /// `QuickJS` normally limits a BigInt allocation to
 /// `(1024 * 1024) / JS_LIMB_BITS` limbs.
@@ -78,7 +77,7 @@ impl std::error::Error for BigIntError {}
 #[derive(Clone, Eq, Hash, PartialEq)]
 enum BigIntRepr {
     Short(i64),
-    Heap(Rc<BigInt>),
+    Heap(Rc<Big>),
 }
 
 /// An ECMAScript BigInt using the same short/heap split as `QuickJS`.
@@ -114,13 +113,18 @@ impl JsBigInt {
         Self(BigIntRepr::Short(1))
     }
 
-    /// Construct and normalize a `num_bigint::BigInt`.
+    /// Construct and normalize a BigInt from sign and little-endian 64-bit
+    /// magnitude limbs.
     ///
     /// # Errors
     ///
     /// Returns [`BigIntError::BigIntTooLarge`] when the signed limb
     /// representation exceeds the `QuickJS` allocation limit.
-    pub fn from_bigint(value: BigInt) -> Result<Self, BigIntError> {
+    pub fn from_u64_digits(negative: bool, limbs: &[u64]) -> Result<Self, BigIntError> {
+        Self::from_big(Big::new(negative, limbs.to_vec()))
+    }
+
+    fn from_big(value: Big) -> Result<Self, BigIntError> {
         if signed_limb_len(&value) > MAX_BIGINT_LIMBS {
             return Err(BigIntError::BigIntTooLarge);
         }
@@ -131,7 +135,12 @@ impl JsBigInt {
     /// limit: a value another engine already holds, which may be one limb
     /// past the allocation guard as `js_bigint_extend` leaves it.
     pub(crate) fn from_decimal_unchecked(text: &str) -> Option<Self> {
-        BigInt::parse_bytes(text.as_bytes(), 10).map(Self::normalize)
+        let (negative, digits) = match text.as_bytes().first().copied() {
+            Some(b'-') => (true, &text[1..]),
+            Some(b'+') => (false, &text[1..]),
+            _ => (false, text),
+        };
+        Big::parse_radix_digits(digits, 10, negative).map(Self::normalize)
     }
 
     /// Convert an exactly integral finite binary64 value to a BigInt.
@@ -141,10 +150,7 @@ impl JsBigInt {
     /// and non-finite JavaScript errors.
     #[must_use]
     pub fn from_integral_f64(value: f64) -> Option<Self> {
-        if !value.is_finite() || value.fract() != 0.0 {
-            return None;
-        }
-        BigInt::from_f64(value).map(Self::normalize)
+        Big::from_f64(value).map(Self::normalize)
     }
 
     /// Parse the string form accepted by the ECMAScript `BigInt` constructor.
@@ -219,7 +225,7 @@ impl JsBigInt {
         validate_radix(radix)?;
         Ok(match &self.0 {
             BigIntRepr::Short(value) => short_to_string_radix(*value, radix),
-            BigIntRepr::Heap(value) => value.to_str_radix(radix),
+            BigIntRepr::Heap(value) => value.to_string_radix(radix),
         })
     }
 
@@ -238,12 +244,14 @@ impl JsBigInt {
         }
     }
 
-    /// Return a cloned arbitrary-precision value for external integrations.
+    /// Return `(negative, limbs)` as sign and little-endian 64-bit magnitude
+    /// digits (empty for zero).
     #[must_use]
-    pub fn to_bigint(&self) -> BigInt {
+    pub fn to_u64_digits(&self) -> (bool, Vec<u64>) {
         match &self.0 {
-            BigIntRepr::Short(value) => BigInt::from(*value),
-            BigIntRepr::Heap(value) => value.as_ref().clone(),
+            BigIntRepr::Short(0) => (false, Vec::new()),
+            BigIntRepr::Short(value) => (*value < 0, vec![value.unsigned_abs()]),
+            BigIntRepr::Heap(value) => (value.negative, value.limbs.clone()),
         }
     }
 
@@ -251,16 +259,12 @@ impl JsBigInt {
     ///
     /// This is the conversion used by the `Number` constructor's `ToNumeric`
     /// path. It is deliberately separate from ordinary `ToNumber`, which must
-    /// continue to reject BigInt primitives. `num-bigint` retains sticky lower
-    /// bits before the final hardware conversion, yielding round-to-nearest,
-    /// ties-to-even and signed infinity on overflow like pinned QuickJS.
+    /// continue to reject BigInt primitives.
     #[must_use]
     pub fn to_f64(&self) -> f64 {
         match &self.0 {
             BigIntRepr::Short(value) => *value as f64,
-            BigIntRepr::Heap(value) => value
-                .to_f64()
-                .expect("an arbitrary-precision integer always has an f64 image"),
+            BigIntRepr::Heap(value) => value.to_f64(),
         }
     }
 
@@ -275,7 +279,7 @@ impl JsBigInt {
             let ordering = match &self.0 {
                 BigIntRepr::Short(value) => value.cmp(&(number.trunc() as i64)),
                 // A heap value lies outside i64 and so beyond this Number.
-                BigIntRepr::Heap(value) if value.sign() == Sign::Minus => Ordering::Less,
+                BigIntRepr::Heap(value) if value.negative => Ordering::Less,
                 BigIntRepr::Heap(_) => Ordering::Greater,
             };
             return Some(ordering.then(0.0.partial_cmp(&number.fract())?));
@@ -283,13 +287,11 @@ impl JsBigInt {
         // |number| >= 2^63 is integral or infinite and beyond every short
         // value; a heap value of the opposite sign is likewise decided.
         match &self.0 {
-            BigIntRepr::Heap(value)
-                if number.is_finite() && (value.sign() == Sign::Minus) == (number < 0.0) =>
-            {
+            BigIntRepr::Heap(value) if number.is_finite() && value.negative == (number < 0.0) => {
                 let number_bits = ((number.to_bits() >> 52) & 0x7ff) - 1022;
-                let magnitude = value.bits().cmp(&number_bits).then_with(|| {
-                    let number = BigUint::from_f64(number.abs()).expect("finite Number");
-                    value.magnitude().cmp(&number)
+                let magnitude = value.bit_len().cmp(&number_bits).then_with(|| {
+                    let number = Big::from_f64(number.abs()).expect("finite Number");
+                    value.cmp_abs(&number)
                 });
                 Some(if number < 0.0 {
                     magnitude.reverse()
@@ -313,7 +315,7 @@ impl JsBigInt {
                 let magnitude = value.unsigned_abs();
                 u64::from(u64::BITS - magnitude.leading_zeros())
             }
-            BigIntRepr::Heap(value) => value.bits(),
+            BigIntRepr::Heap(value) => value.bit_len(),
         }
     }
 
@@ -344,7 +346,7 @@ impl JsBigInt {
     pub fn is_negative(&self) -> bool {
         match &self.0 {
             BigIntRepr::Short(value) => *value < 0,
-            BigIntRepr::Heap(value) => value.sign() == Sign::Minus,
+            BigIntRepr::Heap(value) => value.negative,
         }
     }
 
@@ -363,7 +365,7 @@ impl JsBigInt {
             return Ok(Self::from(result));
         }
         self.ensure_operands_allocatable(rhs)?;
-        self.checked_extending_binary(rhs, |left, right| left + right)
+        self.checked_extending_binary(rhs, Big::add_unbounded)
     }
 
     /// Subtract two BigInts, promoting on short overflow and compacting the
@@ -382,7 +384,7 @@ impl JsBigInt {
             return Ok(Self::from(result));
         }
         self.ensure_operands_allocatable(rhs)?;
-        self.checked_extending_binary(rhs, |left, right| left - right)
+        self.checked_extending_binary(rhs, Big::sub_unbounded)
     }
 
     /// Apply the pinned QuickJS 2026-06-04 BigInt `--` operation.
@@ -425,7 +427,7 @@ impl JsBigInt {
         if allocated_limbs > MAX_BIGINT_LIMBS {
             return Err(BigIntError::AllocationTooLarge);
         }
-        self.checked_binary(rhs, |left, right| left * right)
+        self.checked_binary(rhs, Big::mul_unbounded)
     }
 
     /// Divide with truncation toward zero, as required for ECMAScript BigInt.
@@ -453,7 +455,7 @@ impl JsBigInt {
         }
         // The only overflowing i64 division is MIN / -1. The arbitrary-
         // precision path naturally promotes it instead of panicking.
-        self.checked_binary(rhs, |left, right| left / right)
+        self.checked_binary(rhs, |left, right| left.div_rem_unbounded(right).0)
     }
 
     /// Compute a remainder whose sign follows the dividend.
@@ -480,7 +482,7 @@ impl JsBigInt {
         {
             return Err(BigIntError::AllocationTooLarge);
         }
-        self.checked_binary(rhs, |left, right| left % right)
+        self.checked_binary(rhs, |left, right| left.div_rem_unbounded(right).1)
     }
 
     /// Raise this value to a non-negative BigInt exponent.
@@ -535,13 +537,11 @@ impl JsBigInt {
                 if result_shift > MAX_BIGINT_BITS {
                     return Err(BigIntError::BigIntTooLarge);
                 }
-                let mut result = BigInt::one()
-                    << usize::try_from(result_shift)
-                        .expect("bounded QuickJS BigInt power shift fits usize");
+                let mut result = Big::from_i64(1).shl_bits(result_shift);
                 if base.is_negative() && exponent & 1 != 0 {
-                    result = -result;
+                    result = result.neg();
                 }
-                return Self::from_bigint(result).map_err(|error| match error {
+                return Self::from_big(result).map_err(|error| match error {
                     BigIntError::BigIntTooLarge => BigIntError::AllocationTooLarge,
                     error => error,
                 });
@@ -583,7 +583,7 @@ impl JsBigInt {
         if self.exceeds_allocation_limit() {
             return Err(BigIntError::AllocationTooLarge);
         }
-        let result = -self.as_bigint().as_ref();
+        let result = self.as_big().neg();
         if signed_limb_len(&result) > MAX_BIGINT_LIMBS + 1 {
             return Err(BigIntError::AllocationTooLarge);
         }
@@ -601,7 +601,7 @@ impl JsBigInt {
             return Ok(Self::from(left & right));
         }
         self.ensure_operands_allocatable(rhs)?;
-        Ok(self.unchecked_binary(rhs, |left, right| left & right))
+        Ok(self.unchecked_binary(rhs, Big::bit_and))
     }
 
     /// Infinite-width two's-complement bitwise OR.
@@ -615,7 +615,7 @@ impl JsBigInt {
             return Ok(Self::from(left | right));
         }
         self.ensure_operands_allocatable(rhs)?;
-        Ok(self.unchecked_binary(rhs, |left, right| left | right))
+        Ok(self.unchecked_binary(rhs, Big::bit_or))
     }
 
     /// Infinite-width two's-complement bitwise XOR.
@@ -629,7 +629,7 @@ impl JsBigInt {
             return Ok(Self::from(left ^ right));
         }
         self.ensure_operands_allocatable(rhs)?;
-        Ok(self.unchecked_binary(rhs, |left, right| left ^ right))
+        Ok(self.unchecked_binary(rhs, Big::bit_xor))
     }
 
     /// Infinite-width two's-complement bitwise NOT.
@@ -644,7 +644,7 @@ impl JsBigInt {
         }
         Ok(match &self.0 {
             BigIntRepr::Short(value) => Self::from(!value),
-            BigIntRepr::Heap(value) => Self::normalize(!value.as_ref()),
+            BigIntRepr::Heap(value) => Self::normalize(value.bit_not_unbounded()),
         })
     }
 
@@ -696,7 +696,7 @@ impl JsBigInt {
         self.as_n(bits, false)
     }
 
-    fn normalize(value: BigInt) -> Self {
+    fn normalize(value: Big) -> Self {
         if let Some(value) = value.to_i64() {
             Self(BigIntRepr::Short(value))
         } else {
@@ -704,9 +704,9 @@ impl JsBigInt {
         }
     }
 
-    fn as_bigint(&self) -> Cow<'_, BigInt> {
+    fn as_big(&self) -> Cow<'_, Big> {
         match &self.0 {
-            BigIntRepr::Short(value) => Cow::Owned(BigInt::from(*value)),
+            BigIntRepr::Short(value) => Cow::Owned(Big::from_i64(*value)),
             BigIntRepr::Heap(value) => Cow::Borrowed(value.as_ref()),
         }
     }
@@ -714,11 +714,11 @@ impl JsBigInt {
     fn checked_binary(
         &self,
         rhs: &Self,
-        operation: impl FnOnce(&BigInt, &BigInt) -> BigInt,
+        operation: impl FnOnce(&Big, &Big) -> Big,
     ) -> Result<Self, BigIntError> {
-        let left = self.as_bigint();
-        let right = rhs.as_bigint();
-        Self::from_bigint(operation(left.as_ref(), right.as_ref())).map_err(|error| match error {
+        let left = self.as_big();
+        let right = rhs.as_big();
+        Self::from_big(operation(left.as_ref(), right.as_ref())).map_err(|error| match error {
             BigIntError::BigIntTooLarge => BigIntError::AllocationTooLarge,
             error => error,
         })
@@ -727,10 +727,10 @@ impl JsBigInt {
     fn checked_extending_binary(
         &self,
         rhs: &Self,
-        operation: impl FnOnce(&BigInt, &BigInt) -> BigInt,
+        operation: impl FnOnce(&Big, &Big) -> Big,
     ) -> Result<Self, BigIntError> {
-        let left = self.as_bigint();
-        let right = rhs.as_bigint();
+        let left = self.as_big();
+        let right = rhs.as_big();
         let result = operation(left.as_ref(), right.as_ref());
         if signed_limb_len(&result) > MAX_BIGINT_LIMBS + 1 {
             return Err(BigIntError::AllocationTooLarge);
@@ -746,13 +746,9 @@ impl JsBigInt {
         }
     }
 
-    fn unchecked_binary(
-        &self,
-        rhs: &Self,
-        operation: impl FnOnce(&BigInt, &BigInt) -> BigInt,
-    ) -> Self {
-        let left = self.as_bigint();
-        let right = rhs.as_bigint();
+    fn unchecked_binary(&self, rhs: &Self, operation: impl FnOnce(&Big, &Big) -> Big) -> Self {
+        let left = self.as_big();
+        let right = rhs.as_big();
         let result = operation(left.as_ref(), right.as_ref());
         debug_assert!(signed_limb_len(&result) <= MAX_BIGINT_LIMBS);
         Self::normalize(result)
@@ -769,7 +765,7 @@ impl JsBigInt {
     fn is_odd(&self) -> bool {
         match &self.0 {
             BigIntRepr::Short(value) => value & 1 != 0,
-            BigIntRepr::Heap(value) => value.magnitude().bit(0),
+            BigIntRepr::Heap(value) => value.bit(0),
         }
     }
 
@@ -798,8 +794,7 @@ impl JsBigInt {
             if allocated_limbs > MAX_BIGINT_LIMBS {
                 return Err(BigIntError::ShiftTooLarge);
             }
-            let count = usize::try_from(count).map_err(|_| BigIntError::ShiftTooLarge)?;
-            let result = self.as_bigint().as_ref() << count;
+            let result = self.as_big().shl_bits(count);
             if signed_limb_len(&result) > MAX_BIGINT_LIMBS + 1 {
                 return Err(BigIntError::ShiftTooLarge);
             }
@@ -812,8 +807,7 @@ impl JsBigInt {
             if self.signed_limb_len() - limb_offset > MAX_BIGINT_LIMBS {
                 return Err(BigIntError::ShiftTooLarge);
             }
-            let count = usize::try_from(count).expect("bounded BigInt shift fits usize");
-            Ok(Self::normalize(self.as_bigint().as_ref() >> count))
+            Ok(Self::normalize(self.as_big().shr_bits(count)))
         }
     }
 
@@ -828,7 +822,7 @@ impl JsBigInt {
     fn magnitude_to_u64(&self) -> Option<u64> {
         match &self.0 {
             BigIntRepr::Short(value) => Some(value.unsigned_abs()),
-            BigIntRepr::Heap(value) => value.magnitude().to_u64(),
+            BigIntRepr::Heap(value) => value.to_u64_magnitude(),
         }
     }
 
@@ -853,21 +847,23 @@ impl JsBigInt {
         }
 
         // At this point bits is within the nominal allocation guard.
-        let bits_usize = usize::try_from(bits).expect("bounded BigInt bit width fits usize");
-        let modulus = BigInt::one() << bits_usize;
-        let mut truncated = self.as_bigint().as_ref() % &modulus;
-        if truncated.sign() == Sign::Minus {
-            truncated += &modulus;
-        }
-
+        let len = usize::try_from(allocated_limbs).expect("bounded limb count fits usize");
+        let mut out = self.as_big().to_twos(len);
+        let shift = (bits.wrapping_neg() & 63) as u32;
         // js_bigint_asUintN writes a whole signed limb when bits is a multiple
         // of JS_LIMB_BITS. If that limb's top bit is set, normalization observes
         // a negative result even for asUintN. Preserve that release behavior.
         let interpret_as_signed = signed || bits & (BIGINT_LIMB_BITS - 1) == 0;
-        if interpret_as_signed && truncated.bit(bits - 1) {
-            truncated -= modulus;
+        let top = out[len - 1] << shift;
+        out[len - 1] = if interpret_as_signed {
+            ((top as i64) >> shift) as u64
+        } else {
+            top >> shift
+        };
+        if !interpret_as_signed {
+            out.push(0);
         }
-        Ok(Self::normalize(truncated))
+        Ok(Self::normalize(Big::from_twos(&out)))
     }
 }
 
@@ -900,28 +896,20 @@ impl From<u64> for JsBigInt {
         if let Ok(value) = i64::try_from(value) {
             Self::from(value)
         } else {
-            Self::normalize(BigInt::from(value))
+            Self::normalize(Big::from_u64(value))
         }
     }
 }
 
 impl From<i128> for JsBigInt {
     fn from(value: i128) -> Self {
-        Self::normalize(BigInt::from(value))
+        Self::normalize(Big::from_i128(value))
     }
 }
 
 impl From<u128> for JsBigInt {
     fn from(value: u128) -> Self {
-        Self::normalize(BigInt::from(value))
-    }
-}
-
-impl TryFrom<BigInt> for JsBigInt {
-    type Error = BigIntError;
-
-    fn try_from(value: BigInt) -> Result<Self, Self::Error> {
-        Self::from_bigint(value)
+        Self::normalize(Big::from_u128(value))
     }
 }
 
@@ -939,14 +927,20 @@ impl Ord for JsBigInt {
             (BigIntRepr::Short(left), BigIntRepr::Short(right)) => left.cmp(right),
             (BigIntRepr::Heap(left), BigIntRepr::Heap(right)) => left.cmp(right),
             // A normalized heap value lies outside i64, so its sign decides.
-            (BigIntRepr::Short(_), BigIntRepr::Heap(heap)) => match heap.sign() {
-                Sign::Minus => Ordering::Greater,
-                _ => Ordering::Less,
-            },
-            (BigIntRepr::Heap(heap), BigIntRepr::Short(_)) => match heap.sign() {
-                Sign::Minus => Ordering::Less,
-                _ => Ordering::Greater,
-            },
+            (BigIntRepr::Short(_), BigIntRepr::Heap(heap)) => {
+                if heap.negative {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            }
+            (BigIntRepr::Heap(heap), BigIntRepr::Short(_)) => {
+                if heap.negative {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            }
         }
     }
 }
@@ -961,7 +955,7 @@ impl fmt::Display for JsBigInt {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.0 {
             BigIntRepr::Short(value) => value.fmt(formatter),
-            BigIntRepr::Heap(value) => value.fmt(formatter),
+            BigIntRepr::Heap(value) => formatter.write_str(&value.to_string_radix10()),
         }
     }
 }
@@ -970,7 +964,10 @@ impl fmt::Debug for JsBigInt {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.0 {
             BigIntRepr::Short(value) => formatter.debug_tuple("ShortBigInt").field(value).finish(),
-            BigIntRepr::Heap(value) => formatter.debug_tuple("BigInt").field(value).finish(),
+            BigIntRepr::Heap(value) => formatter
+                .debug_tuple("BigInt")
+                .field(&value.to_string_radix10())
+                .finish(),
         }
     }
 }
@@ -1022,16 +1019,9 @@ fn parse_digits(digits: &str, radix: u32, negative: bool) -> Result<JsBigInt, Bi
         return Err(BigIntError::AllocationTooLarge);
     }
 
-    let magnitude = BigUint::parse_bytes(significant_digits.as_bytes(), radix)
+    let value = Big::parse_radix_digits(significant_digits, radix, negative)
         .ok_or(BigIntError::InvalidSyntax)?;
-    let sign = if negative && !magnitude.is_zero() {
-        Sign::Minus
-    } else if magnitude.is_zero() {
-        Sign::NoSign
-    } else {
-        Sign::Plus
-    };
-    JsBigInt::from_bigint(BigInt::from_biguint(sign, magnitude))
+    JsBigInt::from_big(value)
 }
 
 fn is_radix_digit(byte: u8, radix: u32) -> bool {
@@ -1067,23 +1057,8 @@ fn short_to_string_radix(value: i64, radix: u32) -> String {
     String::from_utf8(reversed).expect("BigInt formatting only emits ASCII")
 }
 
-fn signed_limb_len(value: &BigInt) -> u64 {
-    let signed_bits = match value.sign() {
-        Sign::NoSign => 1,
-        Sign::Plus => value.bits() + 1,
-        // -m needs bits(m - 1) + 1 two's-complement bits; m - 1 only loses a
-        // bit when m is a power of two, so no copy of the magnitude is needed.
-        Sign::Minus => {
-            let magnitude = value.magnitude();
-            let bits = magnitude.bits();
-            if magnitude.trailing_zeros() == Some(bits - 1) {
-                bits
-            } else {
-                bits + 1
-            }
-        }
-    };
-    signed_bits.div_ceil(BIGINT_LIMB_BITS).max(1)
+fn signed_limb_len(value: &Big) -> u64 {
+    value.qjs_limbs() as u64
 }
 
 #[cfg(test)]
@@ -1165,37 +1140,56 @@ mod tests {
 
     #[test]
     fn copy_free_signed_limb_len_matches_decremented_magnitude_formula() {
-        use num_bigint::{BigInt, Sign};
-        fn reference(value: &BigInt) -> u64 {
-            let bits = match value.sign() {
-                Sign::NoSign => 1,
-                Sign::Plus => value.bits() + 1,
-                Sign::Minus => (value.magnitude() - 1u8).bits() + 1,
+        use oxide_core::vm::bigint::Big;
+        fn reference(value: &Big) -> u64 {
+            let bits = if value.is_zero() {
+                1
+            } else if !value.negative {
+                value.bit_len() + 1
+            } else {
+                let mag = Big::new(false, value.limbs.clone());
+                mag.sub_unbounded(&Big::from_i64(1)).bit_len() + 1
             };
             bits.div_ceil(BIGINT_LIMB_BITS).max(1)
         }
-        let mut samples = vec![BigInt::from(0)];
-        for shift in 0..300_u32 {
-            let power = BigInt::from(1) << shift;
-            samples.extend([&power - 1, power.clone(), &power + 1]);
+        let mut samples = vec![Big::zero()];
+        let one = Big::from_i64(1);
+        for shift in 0..300_u64 {
+            let power = one.shl_bits(shift);
+            samples.extend([
+                power.sub_unbounded(&one),
+                power.clone(),
+                power.add_unbounded(&one),
+            ]);
         }
-        let mut state = BigInt::from(0x9e37_79b9_7f4a_7c15_u64);
+        let mut state = Big::from_u64(0x9e37_79b9_7f4a_7c15_u64);
+        let mul = Big::from_u64(6_364_136_223_846_793_005_u64);
+        let inc = Big::from_u64(1_442_695_040_888_963_407_u64);
+        let modulus = one.shl_bits(400);
         for _ in 0..200 {
-            state = (&state * 6_364_136_223_846_793_005_u64 + 1_442_695_040_888_963_407_u64)
-                % (BigInt::from(1) << 400_u32);
-            samples.push(&state >> (state.bits() % 397));
+            state = state
+                .mul_unbounded(&mul)
+                .add_unbounded(&inc)
+                .div_rem_unbounded(&modulus)
+                .1;
+            let shift = state.bit_len() % 397;
+            samples.push(state.shr_bits(shift));
         }
         for magnitude in samples {
-            for value in [magnitude.clone(), -magnitude] {
-                assert_eq!(super::signed_limb_len(&value), reference(&value), "{value}");
+            for value in [magnitude.clone(), magnitude.neg()] {
+                assert_eq!(
+                    super::signed_limb_len(&value),
+                    reference(&value),
+                    "{}",
+                    value.to_string_radix10()
+                );
             }
         }
     }
 
     #[test]
     fn cmp_f64_matches_exact_arbitrary_precision_comparison() {
-        use num_bigint::BigInt;
-        use num_traits::FromPrimitive;
+        use oxide_core::vm::bigint::Big;
         use std::cmp::Ordering;
         fn reference(left: &JsBigInt, number: f64) -> Option<Ordering> {
             if number.is_nan() {
@@ -1208,9 +1202,9 @@ mod tests {
                     Ordering::Greater
                 });
             }
-            let truncated = BigInt::from_f64(number.trunc()).unwrap();
+            let truncated = Big::from_f64(number.trunc()).unwrap();
             Some(
-                left.to_bigint()
+                left.as_big()
                     .cmp(&truncated)
                     .then(0.0.partial_cmp(&number.fract()).unwrap()),
             )
@@ -1682,7 +1676,7 @@ mod tests {
         );
 
         let at_nominal_limit = extended.as_uint_n(MAX_BIGINT_BITS).unwrap();
-        let exact_negative = JsBigInt::normalize(-extended.to_bigint());
+        let exact_negative = JsBigInt::normalize(extended.as_big().neg());
         assert_eq!(at_nominal_limit, exact_negative);
         assert_eq!(extended.as_int_n(MAX_BIGINT_BITS).unwrap(), exact_negative);
 

@@ -8,6 +8,7 @@ use std::iter::FusedIterator;
 use std::rc::{Rc, Weak};
 
 use crate::engine::api::error::{Error, ErrorKind, NativeErrorMessage};
+#[cfg(feature = "compiler")]
 use crate::engine::value::bigint::JsBigInt;
 
 /// ECMAScript strings are sequences of UTF-16 code units, not UTF-8 scalar
@@ -466,6 +467,7 @@ impl JsString {
 
     /// The address of the representation, which [`Self::same_representation`]
     /// compares; it identifies the string while a clone of it is alive.
+    #[cfg(feature = "compiler")]
     #[must_use]
     pub(crate) fn address(&self) -> usize {
         Rc::as_ptr(&self.0).addr()
@@ -1690,6 +1692,7 @@ impl fmt::Display for JsString {
 
 /// A constant-pool value of the front end. Numbers follow `QuickJS`'s split
 /// between immediate 32-bit integers and IEEE-754 doubles.
+#[cfg(feature = "compiler")]
 #[derive(Clone, Debug)]
 pub enum PrimitiveValue {
     Int(i32),
@@ -1698,6 +1701,7 @@ pub enum PrimitiveValue {
     String(JsString),
 }
 
+#[cfg(feature = "compiler")]
 impl PrimitiveValue {
     #[must_use]
     pub fn number(value: f64) -> Self {
@@ -1780,13 +1784,14 @@ pub(super) const fn is_ecmascript_whitespace(unit: u16) -> bool {
     )
 }
 
+#[cfg(feature = "compiler")]
 impl PartialEq for PrimitiveValue {
     fn eq(&self, other: &Self) -> bool {
         self.strict_equal(other)
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use std::cell::Cell;
     use std::collections::hash_map::DefaultHasher;

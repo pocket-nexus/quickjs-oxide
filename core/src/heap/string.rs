@@ -454,6 +454,7 @@ impl StringRecord {
         self.one_byte
     }
 
+    #[cfg(feature = "snapshot-encode")]
     pub(crate) fn cached_hash(&self) -> u32 {
         self.hash.get()
     }

@@ -159,6 +159,7 @@ pub struct FunctionMetadata {
 }
 
 /// Storage class of a field inside a TypeScript `interface` / object-type schema.
+#[cfg_attr(not(feature = "typescript"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TsFieldType {
     /// `number` (or numeric `const enum`).
@@ -195,6 +196,7 @@ pub struct TsStructSchema {
 }
 
 /// Compile-time TypeScript type summary carried into Perceus & register lowering.
+#[cfg_attr(not(feature = "typescript"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TsTypeHint {
     #[default]
@@ -211,6 +213,7 @@ pub enum TsTypeHint {
     Struct(u16),
 }
 
+#[cfg_attr(not(feature = "typescript"), allow(dead_code))]
 impl TsTypeHint {
     #[inline]
     pub const fn as_field_type(self) -> TsFieldType {

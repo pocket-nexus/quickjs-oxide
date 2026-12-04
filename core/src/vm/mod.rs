@@ -11,7 +11,8 @@ use alloc::{boxed::Box, string::String, vec::Vec};
 
 pub(crate) mod arguments;
 pub(crate) mod async_generator;
-pub(crate) mod bigint;
+#[doc(hidden)]
+pub mod bigint;
 pub(crate) mod class;
 pub mod compile;
 pub(crate) mod error;

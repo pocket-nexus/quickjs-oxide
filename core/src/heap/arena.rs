@@ -668,6 +668,7 @@ impl<T: Record> Arena<T> {
     }
 
     /// Live bitmap words, for heap snapshot serialization.
+    #[cfg(feature = "snapshot-encode")]
     pub(crate) fn live_words(&self) -> &[u64] {
         &self.live
     }

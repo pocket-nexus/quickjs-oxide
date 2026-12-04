@@ -9,6 +9,7 @@ use super::value::ObjectRef;
 use super::value::Value;
 
 /// Options of `Context::eval_with_options`.
+#[cfg(feature = "compiler")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvalOptions {
     pub filename: String,
@@ -23,6 +24,7 @@ pub struct EvalOptions {
     pub perceus: bool,
 }
 
+#[cfg(feature = "compiler")]
 impl EvalOptions {
     pub fn new(filename: impl Into<String>) -> Self {
         let filename = filename.into();
@@ -57,6 +59,7 @@ impl EvalOptions {
     }
 }
 
+#[cfg(feature = "compiler")]
 impl Default for EvalOptions {
     fn default() -> Self {
         Self::new(crate::engine::compiler::DEFAULT_EVAL_FILENAME)
@@ -68,20 +71,20 @@ impl Default for EvalOptions {
 pub struct FunctionBytecodeRef {
     function: ObjectRef,
     /// The front end's stack code, which the front end's tests inspect.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "compiler"))]
     pub(crate) stack: StackCode,
 }
 
 /// A function of a compiled script's stack code: the script's unlinked tree
 /// and the child-constant path from its root.
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 #[derive(Clone)]
 pub(crate) struct StackCode {
     pub(crate) root: std::rc::Rc<crate::engine::code::function::UnlinkedFunction>,
     pub(crate) path: Vec<usize>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 impl StackCode {
     pub(crate) fn function(&self) -> &crate::engine::code::function::UnlinkedFunction {
         self.path.iter().fold(&self.root, |function, index| {
@@ -92,7 +95,7 @@ impl StackCode {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 impl std::fmt::Debug for StackCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StackCode")
@@ -101,7 +104,7 @@ impl std::fmt::Debug for StackCode {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 impl PartialEq for StackCode {
     fn eq(&self, other: &Self) -> bool {
         std::rc::Rc::ptr_eq(&self.root, &other.root) && self.path == other.path
@@ -137,6 +140,7 @@ pub struct Context {
 }
 
 impl FunctionBytecodeRef {
+    #[cfg(feature = "compiler")]
     pub(crate) fn new(
         function: ObjectRef,
         #[cfg(test)] source: &[u8],
@@ -146,7 +150,7 @@ impl FunctionBytecodeRef {
     ) -> Self {
         FunctionBytecodeRef {
             function,
-            #[cfg(test)]
+            #[cfg(all(test, feature = "compiler"))]
             stack: StackCode {
                 root: std::rc::Rc::new(
                     crate::engine::compiler::compile_unlinked_script_bytes_with_ts(
@@ -165,6 +169,7 @@ impl FunctionBytecodeRef {
 }
 
 impl ModuleBytecodeRef {
+    #[cfg(feature = "compiler")]
     pub(crate) fn new(name: &str) -> Self {
         ModuleBytecodeRef {
             name: name.to_owned(),

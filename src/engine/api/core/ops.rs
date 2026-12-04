@@ -10,17 +10,25 @@ use oxide_core::{Intrinsic, NativeCx, RootMark};
 
 use super::RuntimeError;
 use super::buffer::{TypedArrayKind, TypedArrayView};
+#[cfg(feature = "compiler")]
 use super::compile::{ScriptCompileError, syntax_location};
-use super::context::{Context, EvalOptions, FunctionBytecodeRef, ModuleBytecodeRef, QjsHelpers};
+#[cfg(feature = "compiler")]
+use super::context::EvalOptions;
+use super::context::{Context, FunctionBytecodeRef, ModuleBytecodeRef, QjsHelpers};
 use super::function::{FunctionOptions, HostFunction, Raw, Scope, host_body};
 use super::promise::PromiseCapability;
 use super::property::{
     AccessorValue, CompleteOrdinaryPropertyDescriptor, DescriptorField, Key,
     OrdinaryPropertyDescriptor, PropertyKey, WellKnownSymbol,
 };
-use super::runtime::{Preloaded, PromiseSnapshot, PromiseState, Shared, slot};
+#[cfg(feature = "compiler")]
+use super::runtime::Preloaded;
+use super::runtime::{PromiseSnapshot, PromiseState, Shared, slot};
 use super::value::{CallableRef, ObjectRef, Slot, SymbolRef, Value};
-use crate::engine::api::error::{Error, NativeErrorKind};
+#[cfg(feature = "compiler")]
+use crate::engine::api::error::Error;
+use crate::engine::api::error::NativeErrorKind;
+#[cfg(feature = "compiler")]
 use crate::engine::compiler::CompileOptions;
 use crate::engine::value::JsString;
 use crate::engine::value::bigint::JsBigInt;
@@ -323,18 +331,22 @@ impl View<'_> {
 
     // ---- scripts ----
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn eval(&mut self, source: &str) -> JsResult<Value> {
         self.eval_bytes(source.as_bytes())
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn eval_bytes(&mut self, source: &[u8]) -> JsResult<Value> {
         self.eval_bytes_with_filename(source, crate::engine::compiler::DEFAULT_EVAL_FILENAME)
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn eval_with_filename(&mut self, source: &str, filename: &str) -> JsResult<Value> {
         self.eval_bytes_with_filename(source.as_bytes(), filename)
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn eval_with_options(
         &mut self,
         source: &str,
@@ -343,6 +355,7 @@ impl View<'_> {
         self.eval_bytes_with_options(source.as_bytes(), options)
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn eval_bytes_with_options(
         &mut self,
         source: &[u8],
@@ -359,6 +372,7 @@ impl View<'_> {
         self.execute(&script)
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn eval_bytes_with_filename(
         &mut self,
         source: &[u8],
@@ -368,14 +382,17 @@ impl View<'_> {
         self.execute(&script)
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn compile(&mut self, source: &str) -> JsResult<FunctionBytecodeRef> {
         self.compile_bytes(source.as_bytes())
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn compile_bytes(&mut self, source: &[u8]) -> JsResult<FunctionBytecodeRef> {
         self.compile_bytes_with_filename(source, crate::engine::compiler::DEFAULT_EVAL_FILENAME)
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn compile_with_filename(
         &mut self,
         source: &str,
@@ -384,6 +401,7 @@ impl View<'_> {
         self.compile_bytes_with_filename(source.as_bytes(), filename)
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn compile_with_options(
         &mut self,
         source: &str,
@@ -392,6 +410,7 @@ impl View<'_> {
         self.compile_bytes_with_options(source.as_bytes(), options)
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn compile_bytes_with_options(
         &mut self,
         source: &[u8],
@@ -407,6 +426,7 @@ impl View<'_> {
         )
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn compile_bytes_with_filename(
         &mut self,
         source: &[u8],
@@ -424,6 +444,7 @@ impl View<'_> {
     /// Compiles `source` as a script named `filename`; `transient` code goes
     /// in the heap, which frees it once no function names it. Inside a host
     /// function all code is transient.
+    #[cfg(feature = "compiler")]
     fn compile_script_bytes(
         &mut self,
         source: &[u8],
@@ -471,6 +492,7 @@ impl View<'_> {
 
     /// A front-end error thrown as QuickJS's `JS_Eval` throws it: an error
     /// object of its kind whose `stack` is its location.
+    #[cfg(feature = "compiler")]
     fn throw_compile_error(
         &mut self,
         error: &Error,
@@ -510,10 +532,12 @@ impl View<'_> {
 
     // ---- modules ----
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn compile_module(&mut self, source: &str) -> JsResult<ModuleBytecodeRef> {
         self.compile_module_bytes(source.as_bytes())
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn compile_module_bytes(&mut self, source: &[u8]) -> JsResult<ModuleBytecodeRef> {
         self.compile_module_bytes_with_filename(
             source,
@@ -521,6 +545,7 @@ impl View<'_> {
         )
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn compile_module_with_filename(
         &mut self,
         source: &str,
@@ -529,6 +554,7 @@ impl View<'_> {
         self.compile_module_bytes_with_filename(source.as_bytes(), filename)
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn compile_module_bytes_with_options(
         &mut self,
         source: &[u8],
@@ -544,6 +570,7 @@ impl View<'_> {
         )
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn compile_module_bytes_with_filename(
         &mut self,
         source: &[u8],
@@ -552,6 +579,7 @@ impl View<'_> {
         self.compile_module_bytes_with_import_meta(source, filename, Vec::new())
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn compile_module_bytes_with_import_meta(
         &mut self,
         source: &[u8],
@@ -567,6 +595,7 @@ impl View<'_> {
         )
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn compile_module_bytes_with_import_meta_and_ts(
         &mut self,
         source: &[u8],
@@ -1251,12 +1280,14 @@ mod sealed {
 /// runtime's, behind the `Rc`.
 macro_rules! js_ops {
     ($(
-        $(#[$doc:meta])*
+        $(#[doc = $doc:expr])*
+        $(#[cfg($cfg:meta)])*
         fn $name:ident $([$($generic:tt)*])? (&mut self $(, $arg:ident: $ty:ty)* $(,)?) -> $ret:ty;
     )*) => {
         impl Context {
             $(
-                $(#[$doc])*
+                $(#[doc = $doc])*
+                $(#[cfg($cfg)])*
                 pub fn $name $(<$($generic)*>)? (&self $(, $arg: $ty)*) -> $ret {
                     let mut entry = self.runtime.enter()?;
                     entry.view().$name($($arg),*)
@@ -1266,7 +1297,8 @@ macro_rules! js_ops {
 
         impl Scope<'_> {
             $(
-                $(#[$doc])*
+                $(#[doc = $doc])*
+                $(#[cfg($cfg)])*
                 pub fn $name $(<$($generic)*>)? (&mut self $(, $arg: $ty)*) -> $ret {
                     self.view().$name($($arg),*)
                 }
@@ -1279,7 +1311,8 @@ macro_rules! js_ops {
         /// import.
         pub trait Js: sealed::Sealed {
             $(
-                $(#[$doc])*
+                $(#[doc = $doc])*
+                $(#[cfg($cfg)])*
                 fn $name $(<$($generic)*>)? (&mut self $(, $arg: $ty)*) -> $ret;
             )*
 
@@ -1291,6 +1324,7 @@ macro_rules! js_ops {
 
         impl Js for Context {
             $(
+                $(#[cfg($cfg)])*
                 fn $name $(<$($generic)*>)? (&mut self $(, $arg: $ty)*) -> $ret {
                     Context::$name(self $(, $arg)*)
                 }
@@ -1303,6 +1337,7 @@ macro_rules! js_ops {
 
         impl Js for Scope<'_> {
             $(
+                $(#[cfg($cfg)])*
                 fn $name $(<$($generic)*>)? (&mut self $(, $arg: $ty)*) -> $ret {
                     Scope::$name(self $(, $arg)*)
                 }
@@ -1336,37 +1371,55 @@ js_ops! {
     // ---- scripts ----
 
     /// Compiles and runs `source` as a script; the completion value.
+    #[cfg(feature = "compiler")]
     fn eval(&mut self, source: &str) -> JsResult<Value>;
+    #[cfg(feature = "compiler")]
     fn eval_bytes(&mut self, source: &[u8]) -> JsResult<Value>;
+    #[cfg(feature = "compiler")]
     fn eval_with_filename(&mut self, source: &str, filename: &str) -> JsResult<Value>;
+    #[cfg(feature = "compiler")]
     fn eval_with_options(&mut self, source: &str, options: &EvalOptions) -> JsResult<Value>;
+    #[cfg(feature = "compiler")]
     fn eval_bytes_with_options(&mut self, source: &[u8], options: &EvalOptions) -> JsResult<Value>;
     /// Compiles and runs `source` as a script named `filename`; the
     /// completion value. A syntax error is thrown (`RuntimeError::Exception`
     /// with a `SyntaxError`), as QuickJS's `JS_Eval` does.
+    #[cfg(feature = "compiler")]
     fn eval_bytes_with_filename(&mut self, source: &[u8], filename: &str) -> JsResult<Value>;
+    #[cfg(feature = "compiler")]
     fn compile(&mut self, source: &str) -> JsResult<FunctionBytecodeRef>;
+    #[cfg(feature = "compiler")]
     fn compile_bytes(&mut self, source: &[u8]) -> JsResult<FunctionBytecodeRef>;
+    #[cfg(feature = "compiler")]
     fn compile_with_filename(&mut self, source: &str, filename: &str) -> JsResult<FunctionBytecodeRef>;
+    #[cfg(feature = "compiler")]
     fn compile_with_options(&mut self, source: &str, options: &CompileOptions) -> JsResult<FunctionBytecodeRef>;
+    #[cfg(feature = "compiler")]
     fn compile_bytes_with_options(&mut self, source: &[u8], options: &CompileOptions) -> JsResult<FunctionBytecodeRef>;
     /// Compiles `source` as a script named `filename`. A syntax error is
     /// thrown (`RuntimeError::Exception` with a `SyntaxError`). Inside a
     /// host function the code is transient whatever the options say.
+    #[cfg(feature = "compiler")]
     fn compile_bytes_with_filename(&mut self, source: &[u8], filename: &str) -> JsResult<FunctionBytecodeRef>;
     /// Runs a compiled script with the global object as `this`.
     fn execute(&mut self, script: &FunctionBytecodeRef) -> JsResult<Value>;
 
     // ---- modules (`Unsupported` inside a host function) ----
 
+    #[cfg(feature = "compiler")]
     fn compile_module(&mut self, source: &str) -> JsResult<ModuleBytecodeRef>;
+    #[cfg(feature = "compiler")]
     fn compile_module_bytes(&mut self, source: &[u8]) -> JsResult<ModuleBytecodeRef>;
+    #[cfg(feature = "compiler")]
     fn compile_module_with_filename(&mut self, source: &str, filename: &str) -> JsResult<ModuleBytecodeRef>;
+    #[cfg(feature = "compiler")]
     fn compile_module_bytes_with_options(&mut self, source: &[u8], options: &CompileOptions) -> JsResult<ModuleBytecodeRef>;
+    #[cfg(feature = "compiler")]
     fn compile_module_bytes_with_filename(&mut self, source: &[u8], filename: &str) -> JsResult<ModuleBytecodeRef>;
     /// Compiles `source` as the module `filename`, whose `import.meta`
     /// starts with `import_meta` (qjs's `url` and `main`). A syntax error is
     /// thrown.
+    #[cfg(feature = "compiler")]
     fn compile_module_bytes_with_import_meta(&mut self, source: &[u8], filename: &str, import_meta: Vec<(String, Value)>) -> JsResult<ModuleBytecodeRef>;
     /// Links and evaluates a compiled module and what it imports; the
     /// promise of its evaluation.

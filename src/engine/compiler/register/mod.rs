@@ -1773,9 +1773,9 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 }
             }
             PrimitiveValue::BigInt(value) => {
-                let (sign, limbs) = value.to_bigint().to_u64_digits();
+                let (negative, limbs) = value.to_u64_digits();
                 let heap = self.runtime.heap_mut();
-                let id = heap.alloc_bigint(sign == num_bigint::Sign::Minus, &limbs)?;
+                let id = heap.alloc_bigint(negative, &limbs)?;
                 let value = CoreValue::bigint(id);
                 heap.roots().push(value);
                 value

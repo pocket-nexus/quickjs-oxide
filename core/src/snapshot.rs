@@ -32,7 +32,9 @@ use crate::heap::object::{
     FunctionBytecode, FunctionRecord, Internal, InternalData, InternalTag, NONE, ObjectHeader,
     ObjectKind, PayloadArenas, SavedFrame,
 };
-use crate::heap::string::{AtomKeep, StringRecord, StringRepr, StringSlice};
+#[cfg(feature = "snapshot-encode")]
+use crate::heap::string::StringSlice;
+use crate::heap::string::{AtomKeep, StringRecord, StringRepr};
 use crate::heap::symbol::SymbolRecord;
 use crate::heap::table::Table;
 use crate::heap::values::{Range, ValueHeap};
@@ -97,9 +99,11 @@ impl core::error::Error for SnapshotError {}
 
 // ---- binary codec ----
 
+#[cfg(feature = "snapshot-encode")]
 #[derive(Default)]
 struct Writer(Vec<u8>);
 
+#[cfg(feature = "snapshot-encode")]
 impl Writer {
     fn u8(&mut self, value: u8) {
         self.0.push(value);
@@ -253,6 +257,7 @@ fn object_kind_from_u8(raw: u8) -> Result<ObjectKind, SnapshotError> {
     })
 }
 
+#[cfg(feature = "snapshot-encode")]
 fn internal_tag_to_u8(tag: InternalTag) -> u8 {
     match tag {
         InternalTag::None => 0,
@@ -326,6 +331,7 @@ fn internal_tag_from_u8(raw: u8) -> Result<InternalTag, SnapshotError> {
     })
 }
 
+#[cfg(feature = "snapshot-encode")]
 fn write_arena<T: Record>(
     w: &mut Writer,
     arena: &Arena<T>,
@@ -384,6 +390,7 @@ fn read_arena<T: Record>(
     Ok(Arena::from_snapshot(slot_count, live, records))
 }
 
+#[cfg(feature = "snapshot-encode")]
 fn write_code_unit(
     w: &mut Writer,
     unit: &CodeUnit,
@@ -574,6 +581,7 @@ fn read_code_unit(r: &mut Reader<'_>) -> Result<CodeUnit, SnapshotError> {
     })
 }
 
+#[cfg(feature = "snapshot-encode")]
 fn write_internal(w: &mut Writer, internal: &Internal) -> Result<(), SnapshotError> {
     w.u8(internal_tag_to_u8(internal.tag));
     w.count(internal.slots.len())?;
@@ -732,6 +740,7 @@ fn read_internal(r: &mut Reader<'_>) -> Result<Internal, SnapshotError> {
 impl Runtime {
     /// Serializes a quiescent runtime (realm, heap, code store, and regular
     /// expressions) into a position-independent `.oxs` snapshot.
+    #[cfg(feature = "snapshot-encode")]
     pub fn snapshot(&mut self, options: SnapshotOptions) -> Result<Vec<u8>, SnapshotError> {
         if !self.heap.vm.frames.is_empty() {
             return Err(SnapshotError::NotQuiescent("active call frames"));
@@ -1569,7 +1578,7 @@ impl Runtime {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "snapshot-encode"))]
 mod tests {
     use super::*;
 

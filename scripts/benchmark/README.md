@@ -219,10 +219,12 @@ python3 scripts/benchmark/bench.py memory --engine base=/tmp/oxide-base-target/r
   --engine candidate=target/release/qjs --markdown /tmp/oxide-memory.md
 ```
 
-Peak RSS of each `--engine NAME=PATH` over a `run` manifest (default
-`target/suite-matrix/manifest.json`; `--case` selects programs). The first
-engine is the reference of every ratio. QuickJS takes part only when named,
-for example `--engine quickjs=target/oracle/quickjs-2026-06-04/qjs`. Each
+Peak RSS of each `--engine NAME="PATH [ARGS...]"` over a `run` manifest
+(default `target/suite-matrix/manifest.json`; `--case` selects programs). The
+first engine is the reference of every ratio. Engines whose executable is
+`qjs-rt` (or named by `--oxc-engine NAME`) automatically receive precompiled
+`.oxc` images built with `--qjsc` (defaulting to `target/release/qjsc`). QuickJS
+takes part only when named, for example `--engine quickjs=target/oracle/quickjs-2026-06-04/qjs`. Each
 sample is one process started by a small C helper (`vfork`, `execvp`,
 `wait4`), so `ru_maxrss` is the measured process's own peak. Each engine that
 accepts `--gc-stats --memory-report` (`qjs`) runs once more per program for the

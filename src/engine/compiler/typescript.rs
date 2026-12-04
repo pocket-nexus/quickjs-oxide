@@ -8,19 +8,32 @@
 use oxide_core::FxHashMap;
 
 use crate::engine::api::error::Error;
+#[cfg(feature = "typescript")]
 use crate::engine::code::bytecode::Instruction;
-use crate::engine::code::function::metadata::{TsFieldType, TsStructSchema, TsTypeHint};
+#[cfg(feature = "typescript")]
+use crate::engine::code::function::metadata::TsFieldType;
+use crate::engine::code::function::metadata::{TsStructSchema, TsTypeHint};
+use crate::engine::compiler::lexer::Lexer;
+#[cfg(feature = "typescript")]
 use crate::engine::compiler::lexer::{
-    Keyword, Lexer, LexicalGoal, Position, Punctuator, TemplatePartKind, TokenKind,
+    Keyword, LexicalGoal, Position, Punctuator, TemplatePartKind, TokenKind,
 };
+#[cfg(feature = "typescript")]
 use crate::engine::compiler::model::ir::{IdentifierAccess, IrConstant, IrOp};
 use crate::engine::compiler::names::NameId;
-use crate::engine::compiler::parser::context::{ForHeadDelimiter, Parser, StatementPosition};
+#[cfg(feature = "typescript")]
+use crate::engine::compiler::parser::context::ForHeadDelimiter;
+use crate::engine::compiler::parser::context::{Parser, StatementPosition};
+#[cfg(feature = "typescript")]
 use crate::engine::compiler::parser::diagnostics::IdentifierContext;
+#[cfg(feature = "typescript")]
 use crate::engine::compiler::parser::literals::parse_number;
-use crate::engine::value::{JsString, PrimitiveValue as Value};
+use crate::engine::value::JsString;
+#[cfg(feature = "typescript")]
+use crate::engine::value::PrimitiveValue as Value;
 
 /// Compile-time value of a `const enum` member inlined at member-access sites.
+#[cfg_attr(not(feature = "typescript"), allow(dead_code))]
 #[derive(Clone, Debug)]
 pub(in crate::engine::compiler) enum TsConstEnumMember {
     Int(i32),
@@ -35,16 +48,20 @@ pub(in crate::engine::compiler) struct TsTypeEnv {
     /// Ordered `interface` / object-type schemas (`0..u16::MAX`).
     pub(in crate::engine::compiler) schemas: Vec<TsStructSchema>,
     /// Deduplication index from exact field layout to `schemas` index.
+    #[cfg(feature = "typescript")]
     schema_index: FxHashMap<TsStructSchema, u16>,
     /// `interface Name { ... }` -> schema index in `schemas`.
+    #[cfg(feature = "typescript")]
     pub(in crate::engine::compiler) interfaces: FxHashMap<NameId, u16>,
     /// `type Alias = ...` -> extracted `TsTypeHint`.
+    #[cfg(feature = "typescript")]
     pub(in crate::engine::compiler) aliases: FxHashMap<NameId, TsTypeHint>,
     /// `const enum Name { Member = ... }` -> compile-time constant table.
     pub(in crate::engine::compiler) const_enums:
         FxHashMap<NameId, FxHashMap<String, TsConstEnumMember>>,
 }
 
+#[cfg(feature = "typescript")]
 impl TsTypeEnv {
     pub(in crate::engine::compiler) fn register_schema(
         &mut self,
@@ -66,6 +83,7 @@ impl TsTypeEnv {
     }
 }
 
+#[cfg(feature = "typescript")]
 impl<'source> Parser<'source> {
     /// True when the current token is an unescaped identifier or strict contextual keyword spelling `word`.
     pub(in crate::engine::compiler) fn is_ts_contextual(&self, word: &str) -> bool {
@@ -1458,5 +1476,108 @@ impl<'source> Parser<'source> {
             return false;
         }
         self.parenthesized_arrow_ahead(paren_tok.span)
+    }
+}
+
+#[cfg(not(feature = "typescript"))]
+impl<'source> Parser<'source> {
+    #[inline(always)]
+    pub(in crate::engine::compiler) fn is_ts_contextual(&self, _word: &str) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub(in crate::engine::compiler) fn peek_next_div_token(
+        &self,
+    ) -> Option<crate::engine::compiler::lexer::Token<'source>> {
+        None
+    }
+
+    #[inline(always)]
+    pub(in crate::engine::compiler) fn try_parse_ts_statement(
+        &mut self,
+        _position: StatementPosition,
+    ) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    #[inline(always)]
+    pub(in crate::engine::compiler) fn parse_ts_interface_declaration(
+        &mut self,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(in crate::engine::compiler) fn parse_ts_type_alias_declaration(
+        &mut self,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(in crate::engine::compiler) fn parse_ts_enum_declaration(
+        &mut self,
+        _is_const: bool,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(in crate::engine::compiler) fn parse_ts_type_parameters(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(in crate::engine::compiler) fn parse_ts_type_arguments(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(in crate::engine::compiler) fn parse_ts_type(&mut self) -> Result<TsTypeHint, Error> {
+        Ok(TsTypeHint::Unknown)
+    }
+
+    #[inline(always)]
+    pub(in crate::engine::compiler) fn maybe_parse_ts_type_annotation(
+        &mut self,
+    ) -> Result<TsTypeHint, Error> {
+        Ok(TsTypeHint::Unknown)
+    }
+
+    #[inline(always)]
+    pub(in crate::engine::compiler) fn try_consume_ts_call_type_arguments(
+        &mut self,
+    ) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    #[inline(always)]
+    pub(in crate::engine::compiler) fn probe_ts_angle_brackets_next_token(
+        &self,
+        _lexer: &mut Lexer<'source>,
+    ) -> Option<crate::engine::compiler::lexer::Token<'source>> {
+        None
+    }
+
+    #[inline(always)]
+    pub(in crate::engine::compiler) fn probe_ts_return_type_then_arrow(
+        &self,
+        _lexer: &mut Lexer<'source>,
+    ) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub(in crate::engine::compiler) fn probe_ts_type_followed_by_equal(
+        &self,
+        _lexer: &mut Lexer<'source>,
+    ) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub(in crate::engine::compiler) fn ts_generic_arrow_ahead(&self) -> bool {
+        false
     }
 }
