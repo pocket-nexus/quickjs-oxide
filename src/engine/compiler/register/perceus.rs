@@ -1225,8 +1225,9 @@ pub(super) fn plan_function(
     let metadata = function.metadata();
     let code = function.code();
 
-    // Bail out on eval, generator/async, derived constructor, spilled-temp units, or `arguments`/`rest`.
-    if liveness.is_empty()
+    // Bail out on eval, generator/async, derived constructor, spilled-temp units,
+    // `arguments`/`rest`, or oversized functions whose exact liveness table overflowed.
+    if (liveness.is_empty() && (metadata.local_count > 0 || metadata.argument_count > 0))
         || !no_spilled_temps
         || metadata.eval_kind != EvalKind::None
         || metadata.function_kind != FunctionKind::Normal

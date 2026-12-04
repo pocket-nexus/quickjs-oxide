@@ -3261,6 +3261,123 @@ mod typescript_direct {
         assert_eq!(on, off, "Perceus corpus ON vs OFF mismatch");
         assert!(on.len() > 20, "expected non-empty corpus output");
     }
+
+    #[test]
+    fn perceus_parked_registers_and_sroa_survive_calls() {
+        let runtime = Runtime::new();
+        let context = runtime.context();
+        let js_source = br#"
+            function helper(a, b) {
+                let t1 = a + 1;
+                let t2 = b + 2;
+                let t3 = Math.fround(t1 + t2);
+                return t3;
+            }
+            function tweenTo(t, target, duration) {
+                return {
+                    value: t.value,
+                    from: t.value,
+                    to: target,
+                    elapsed: helper(0, 1),
+                    duration: Math.fround(duration),
+                };
+            }
+            function spreadWithCall(s, delta) {
+                return {
+                    ...s,
+                    a: s.a + 1,
+                    b: helper(delta, 2),
+                    c: s.c + delta,
+                };
+            }
+            function sroaAcrossCall(x, y) {
+                const box = { x: x + 1, y: y + 2, z: x + y };
+                const k = helper(x, y);
+                return box.x + box.y + box.z + k;
+            }
+            let tw = { value: 0.25, from: 0, to: 1, elapsed: 0, duration: 1 };
+            for (let i = 0; i < 50; i = i + 1) {
+                tw = tweenTo(tw, i * 0.5, 2.5);
+            }
+            let sp = { a: 1, b: 2, c: 3, d: 4 };
+            for (let i = 0; i < 20; i = i + 1) {
+                sp = spreadWithCall(sp, i);
+            }
+            const sr = sroaAcrossCall(10, 20);
+            `${tw.value}|${tw.from}|${tw.to}|${tw.elapsed}|${tw.duration}|${sp.a}|${sp.b}|${sp.c}|${sp.d}|${sr}`
+        "#;
+
+        let disasm = runtime
+            .disassemble(js_source, "park_call.js")
+            .expect("disassemble park_call.js");
+        assert!(
+            disasm.contains("ReuseObjectLit") && disasm.contains("ReuseSpreadLit"),
+            "expected ReuseObjectLit and ReuseSpreadLit:\n{disasm}"
+        );
+        let result = context
+            .eval_bytes_with_filename(js_source, "park_call.js")
+            .expect("run park_call.js");
+        let Value::String(s) = result else {
+            panic!("expected string, got {result:?}");
+        };
+        assert_eq!(s.to_utf8_lossy(), "0.25|0.25|24.5|4|2.5|21|24|193|4|96");
+
+        // Also test TypeScript NewPackedStruct with a call inside a later field initializer.
+        let ts_source = br#"
+            interface Point3 {
+                x: number;
+                y: number;
+                z: number;
+            }
+            function bump(v: number): number {
+                let a = v + 1;
+                let b = a * 2;
+                return Math.fround(b);
+            }
+            function makePoint(x: number, y: number): Point3 {
+                return { x: x + 10, y: y + 20, z: bump(x + y) };
+            }
+            function run(): string {
+                let acc = 0;
+                for (let i = 0; i < 100; i = i + 1) {
+                    const p: Point3 = makePoint(i, i + 1);
+                    acc = acc + p.x + p.y + p.z;
+                }
+                return `${acc}`;
+            }
+            run()
+        "#;
+        let ts_res = context
+            .eval_bytes_with_filename(ts_source, "park_packed.ts")
+            .expect("run park_packed.ts");
+        let Value::String(ts_s) = ts_res else {
+            panic!("expected string, got {ts_res:?}");
+        };
+        // Per iteration: (i+10) + (i+21) + 2*(2i+2) = 6i + 35. Sum over i=0..99: 6*4950 + 3500 = 33200.
+        assert_eq!(ts_s.to_utf8_lossy(), "33200");
+
+        // Zero-arg, zero-local arrow/getter functions also lower matching literals to NewPackedStruct
+        // and only serialize referenced schemas into each CodeUnit.
+        let zero_local_ts = br#"
+            interface UnusedA { u1: number; u2: number; }
+            interface UnusedB { v1: string; v2: boolean; }
+            interface StyleBox { insetT: number; opacity: number; }
+            const makeStyle = () => ({ insetT: 12, opacity: 0.75 });
+            const st = makeStyle();
+            st.insetT + st.opacity * 100
+        "#;
+        let zl_disasm = runtime
+            .disassemble(zero_local_ts, "zero_local_packed.ts")
+            .expect("disassemble zero_local_packed.ts");
+        assert!(
+            zl_disasm.contains("NewPackedStruct"),
+            "expected NewPackedStruct in zero-local arrow function:\n{zl_disasm}"
+        );
+        let zl_res = context
+            .eval_bytes_with_filename(zero_local_ts, "zero_local_packed.ts")
+            .expect("run zero_local_packed.ts");
+        assert_eq!(zl_res, Value::Float(87.0));
+    }
 }
 
 #[test]

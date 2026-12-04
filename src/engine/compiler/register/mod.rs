@@ -1021,6 +1021,9 @@ struct Lowerer<'a, 'c> {
     perceus: PerceusPlan,
     /// Temporary registers currently holding a `MaybeUnique` (`rc == 1`) value.
     unique_temps: FxHashSet<u32>,
+    /// Global `ts_schemas` indices referenced by this unit's `NewPackedStruct` /
+    /// `ReusePackedStruct` instructions, deduplicated into compact per-unit indices.
+    packed_schemas_used: Vec<u16>,
 }
 
 impl<'a, 'c> Lowerer<'a, 'c> {
@@ -1117,6 +1120,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             liveness,
             perceus,
             unique_temps: FxHashSet::default(),
+            packed_schemas_used: Vec::new(),
         })
     }
 
@@ -1183,6 +1187,20 @@ impl<'a, 'c> Lowerer<'a, 'c> {
 
     fn local_register(&self, local: u16) -> u32 {
         self.layout.local(local)
+    }
+
+    /// Maps a global `ts_schemas` index into this unit's compact local `packed_schemas` table.
+    fn local_packed_schema(&mut self, global_idx: u16) -> u16 {
+        if let Some(pos) = self
+            .packed_schemas_used
+            .iter()
+            .position(|&g| g == global_idx)
+        {
+            return pos as u16;
+        }
+        let pos = self.packed_schemas_used.len() as u16;
+        self.packed_schemas_used.push(global_idx);
+        pos
     }
 
     /// A local past the window, in a slot of the spill scope.
@@ -2356,13 +2374,14 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                     let out_temp = self.temp(base);
                     let out_reg = Self::r8(out_temp)?;
                     let vals_base_reg = Self::r8(packed_park_base + pl.park_offset)?;
+                    let local_schema = self.local_packed_schema(pl.schema_idx);
                     let at = self.emit(|b| {
                         b.raw(oxide_core::Insn::new(
                             Opcode::NewPackedStruct,
                             out_reg,
                             vals_base_reg,
                             pl.tracked_mode,
-                            u32::from(pl.schema_idx),
+                            u32::from(local_schema),
                         ))
                     });
                     self.stack[base] = Entry::Canon;
@@ -2451,13 +2470,14 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                     if let Some(&(schema_idx, tree_mode)) =
                         self.perceus.reuse_packed_schemas.get(&obj_pc)
                     {
+                        let local_schema = self.local_packed_schema(schema_idx);
                         self.emit(|b| {
                             b.raw(oxide_core::Insn::new(
                                 Opcode::ReusePackedStruct,
                                 vals_base_reg,
                                 cand_reg,
                                 u8::from(tree_mode),
-                                u32::from(schema_idx),
+                                u32::from(local_schema),
                             ))
                         });
                     } else {
@@ -4580,12 +4600,11 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                     converted
                 }
             });
-        let packed_schemas = if !self.perceus.packed_literals.is_empty()
-            || !self.perceus.reuse_packed_schemas.is_empty()
-        {
+        let packed_schemas = if !self.packed_schemas_used.is_empty() {
             let ts_schemas = self.function.ts_schemas();
-            let mut descs = Vec::with_capacity(ts_schemas.len());
-            for schema in ts_schemas {
+            let mut descs = Vec::with_capacity(self.packed_schemas_used.len());
+            for &global_idx in &self.packed_schemas_used {
+                let schema = &ts_schemas[usize::from(global_idx)];
                 let mut keys = Vec::with_capacity(schema.fields.len());
                 let mut types = Vec::with_capacity(schema.fields.len());
                 for (field_name, field_ty) in &schema.fields {
