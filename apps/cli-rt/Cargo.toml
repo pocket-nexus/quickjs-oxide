@@ -1,0 +1,32 @@
+[package]
+name = "quickjs-oxide-rt-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "The lightweight qjs-rt runtime CLI for executing precompiled quickjs-oxide .oxc bytecode images and .oxs snapshots"
+homepage.workspace = true
+readme = "../../README.md"
+include = ["/src", "/build.rs", "/qjs-rt.order", "/qjs-layout.ld", "/LICENSE", "/NOTICE", "/LICENSES"]
+keywords = ["javascript", "quickjs", "runtime", "bytecode", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+
+[lints]
+workspace = true
+
+[dependencies]
+oxide-core = { workspace = true, default-features = false }
+quickjs-oxide-host = { workspace = true, default-features = false }
+
+[[bin]]
+name = "qjs-rt"
+path = "src/main.rs"
+
+[features]
+default = []
+# `qjs-rt --gc-stress=N`: the stress collector.
+gc-stress = ["oxide-core/gc-stress"]
+# `qjs-rt --ic-stats`: the inline-cache report at exit.
+ic-stats = ["oxide-core/ic-stats"]

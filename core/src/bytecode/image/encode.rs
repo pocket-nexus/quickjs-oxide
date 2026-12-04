@@ -46,10 +46,7 @@ pub fn encode_script(runtime: &Runtime, script: ObjectId) -> Result<Vec<u8>, Ima
     encoder.units.count(units.len())?;
     for (id, record) in units.into_iter().rev() {
         let unit = runtime.units().get(id);
-        if unit.debug.filename != entry_unit.debug.filename
-            || unit.perceus_flags != 0
-            || !unit.packed_schemas.is_empty()
-        {
+        if unit.debug.filename != entry_unit.debug.filename {
             return Err(ImageError::UnsupportedScript);
         }
         let children = unit.children.iter().map(|id| ids[id]);
@@ -130,6 +127,7 @@ impl Encoder<'_> {
             self.units.u16(value);
         }
         self.units.u8(unit.borrow_args);
+        self.units.u8(unit.perceus_flags);
         self.units.u32(unit.ic_count);
         let name = unit.name_atom.map_or(NONE, |id| self.text(id));
         self.units.u32(name);
@@ -192,6 +190,18 @@ impl Encoder<'_> {
         self.units.count(constants.len())?;
         for &value in constants {
             self.constant(value)?;
+        }
+        self.units.count(unit.packed_schemas.len())?;
+        for schema in &unit.packed_schemas {
+            if schema.keys.len() != schema.types.len() {
+                return Err(ImageError::UnsupportedScript);
+            }
+            self.units.count(schema.keys.len())?;
+            for (&key, &field_type) in schema.keys.iter().zip(schema.types.iter()) {
+                let index = self.text(key);
+                self.units.u32(index);
+                self.units.u8(field_type as u8);
+            }
         }
         Ok(())
     }

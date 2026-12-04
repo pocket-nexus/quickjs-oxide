@@ -151,6 +151,11 @@ impl<'a> ScriptImage<'a> {
                 }
             }
             code.name_atom = code.name_atom.map(|id| atoms[id.0 as usize]);
+            for schema in &mut code.packed_schemas {
+                for key in &mut schema.keys {
+                    *key = atoms[key.0 as usize];
+                }
+            }
             let children: Vec<_> = code
                 .children
                 .iter()
@@ -192,6 +197,16 @@ impl Runtime {
             .instantiate(self)
             .map_err(LoadError::Heap)
     }
+
+    /// Decode, instantiate, and execute one classic script image with the
+    /// global object as `this`, automatically rooting the script function.
+    pub fn run_image(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<Result<crate::Value, crate::Throw>, LoadError> {
+        let script = self.load_image(bytes)?;
+        Ok(self.run_script(script))
+    }
 }
 
 fn read_unit(
@@ -208,6 +223,7 @@ fn read_unit(
     let spill_slots = reader.u16()?;
     let length = reader.u16()?;
     let borrow_args = reader.u8()?;
+    let perceus_flags = reader.u8()?;
     let ic_count = reader.u32()?;
     let name_atom = match reader.u32()? {
         NONE => None,
@@ -281,6 +297,23 @@ fn read_unit(
         return Err(ImageError::Malformed);
     }
     let constants = reader.list(1, |reader| read_constant(reader, strings))?;
+    let packed_schemas = reader.list(4, |reader| {
+        let pairs = reader.list(5, |reader| {
+            let key = wire_atom(text_ref(reader.u32()?, strings)?);
+            let field_type = match reader.u8()? {
+                0 => crate::PackedFieldType::Number,
+                1 => crate::PackedFieldType::Bool,
+                2 => crate::PackedFieldType::Any,
+                _ => return Err(ImageError::Malformed),
+            };
+            Ok((key, field_type))
+        })?;
+        let (keys, types): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+        Ok(crate::PackedSchemaDesc {
+            keys: keys.into(),
+            types: types.into(),
+        })
+    })?;
     let unit = CodeUnit {
         code: code.into(),
         handlers: handlers.into(),
@@ -289,7 +322,7 @@ fn read_unit(
         local_count,
         flags,
         borrow_args,
-        perceus_flags: 0,
+        perceus_flags,
         this_slots,
         constant_count: constants.len() as u32,
         spill_register,
@@ -309,7 +342,7 @@ fn read_unit(
         source,
         direct_eval_sites: direct_eval_sites.into(),
         atoms: Box::new([]),
-        packed_schemas: Box::new([]),
+        packed_schemas: packed_schemas.into(),
     };
     Ok(ImageUnit {
         code: unit,

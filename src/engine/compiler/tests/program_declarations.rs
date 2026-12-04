@@ -324,9 +324,7 @@ fn program_vars_instantiate_persist_and_preserve_existing_properties() {
                 &accessor,
                 &OrdinaryPropertyDescriptor {
                     get: DescriptorField::Present(AccessorValue::Undefined),
-                    set: DescriptorField::Present(AccessorValue::Callable(
-                        setter.try_clone().expect("duplicate root")
-                    )),
+                    set: DescriptorField::Present(AccessorValue::Callable(setter.clone())),
                     enumerable: DescriptorField::Present(false),
                     configurable: DescriptorField::Present(true),
                     ..OrdinaryPropertyDescriptor::new()

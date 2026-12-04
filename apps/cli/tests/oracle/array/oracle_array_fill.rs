@@ -35,7 +35,7 @@ fn array_fill_boxing_native_errors_and_user_throws_use_pinned_realms() {
     let Value::Object(result) = caller
         .call(
             &method,
-            Value::Object(receiver.try_clone().expect("duplicate root")),
+            Value::Object(receiver.clone()),
             &[Value::Int(99), Value::Int(1)],
         )
         .expect("cross-realm Array.fill call")

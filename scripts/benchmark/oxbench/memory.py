@@ -21,6 +21,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import statistics
 import subprocess
 import sys
@@ -54,8 +55,13 @@ int main(int argc, char **argv) {
   int status;
   struct rusage usage;
   if (wait4(pid, &status, 0, &usage) < 0) return 1;
+#ifdef __APPLE__
+  long rss_kib = usage.ru_maxrss / 1024;
+#else
+  long rss_kib = usage.ru_maxrss;
+#endif
   printf("%d %ld\n", WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status),
-         usage.ru_maxrss);
+         rss_kib);
   return 0;
 }
 """
@@ -131,7 +137,9 @@ def massif_peak(valgrind, qjs, path, scratch):
 
 
 def evict(path):
-    """Drops a file's clean pages from the page cache."""
+    """Drops a file's clean pages from the page cache (Linux only)."""
+    if not hasattr(os, "posix_fadvise"):
+        return
     descriptor = os.open(path, os.O_RDONLY)
     try:
         os.posix_fadvise(descriptor, 0, 0, os.POSIX_FADV_DONTNEED)
@@ -139,9 +147,32 @@ def evict(path):
         os.close(descriptor)
 
 
-def reports(helper, binary, path, scratch):
+def parse_engine_spec(spec):
+    """Parse NAME=CMD [ARGS...] into (name, [resolved_binary, *extra_args])."""
+    name, separator, raw = spec.partition("=")
+    if not separator or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+        raise ValueError("engines must be unique NAME=PATH entries")
+    tokens = shlex.split(raw)
+    if not tokens:
+        raise ValueError("engines must be unique NAME=PATH entries")
+    binary = Path(tokens[0])
+    if not os.access(binary, os.X_OK):
+        raise ValueError(f"not an executable: {tokens[0]}")
+    return name, [str(binary.resolve()), *tokens[1:]]
+
+
+def is_oxc_engine(name, command, oxc_engines):
+    return name in oxc_engines or Path(command[0]).name in ("qjs-rt", "qjs-rt.exe")
+
+
+def compile_oxc(qjsc, source, target):
+    subprocess.run([str(qjsc), "--strip-source", "-o", str(target), str(source)], check=True)
+    return target
+
+
+def reports(helper, command, path, scratch):
     """The `--gc-stats --memory-report` figures, or None when the engine has no such options."""
-    status, _, _, stderr = sample(helper, [binary, "--gc-stats", "--memory-report", path], scratch)
+    status, _, _, stderr = sample(helper, [*command, "--gc-stats", "--memory-report", path], scratch)
     if status != 0:
         return None
     try:
@@ -151,26 +182,51 @@ def reports(helper, binary, path, scratch):
 
 
 def measure(args, engines):
+    oxc_engines = set(getattr(args, "oxc_engine", None) or [])
+    qjsc = getattr(args, "qjsc", None)
+    needs_oxc = any(is_oxc_engine(name, cmd, oxc_engines) for name, cmd in engines.items())
+    if needs_oxc and qjsc is None:
+        candidate = ROOT / "target/release/qjsc"
+        if candidate.is_file():
+            qjsc = candidate
+        else:
+            raise RuntimeError("an .oxc engine (e.g. qjs-rt) requires --qjsc PATH")
     with tempfile.TemporaryDirectory() as directory:
         scratch = Path(directory)
         helper = build_helper(scratch)
         empty = scratch / "empty.js"
         empty.write_text("")
-        for binary in engines.values():
-            evict(binary)
-            sample(helper, [binary, empty], scratch)
-        floor = {name: statistics.median(sample(helper, [binary, empty], scratch)[1] for _ in range(args.repeat))
-                 for name, binary in engines.items()}
-        reporting = [name for name, binary in engines.items() if reports(helper, binary, empty, scratch)]
+        empty_oxc = compile_oxc(qjsc, empty, scratch / "empty.oxc") if needs_oxc else None
+
+        def workload_for(engine, js_path, oxc_path):
+            return oxc_path if is_oxc_engine(engine, engines[engine], oxc_engines) else js_path
+
+        for name, command in engines.items():
+            evict(command[0])
+            sample(helper, [*command, workload_for(name, empty, empty_oxc)], scratch)
+        floor = {
+            name: statistics.median(
+                sample(helper, [*command, workload_for(name, empty, empty_oxc)], scratch)[1]
+                for _ in range(args.repeat)
+            )
+            for name, command in engines.items()
+        }
+        reporting = [
+            name
+            for name, command in engines.items()
+            if reports(helper, command, workload_for(name, empty, empty_oxc), scratch)
+        ]
         reference = next(iter(engines))
         rows = []
         for name, path, expected in programs(args.manifest, args.case):
+            oxc_path = compile_oxc(qjsc, path, scratch / f"{name}.oxc") if needs_oxc else None
             rss = {engine: [] for engine in engines}
             for repetition in range(args.repeat):
                 offset = repetition % len(engines)
                 order = list(engines)[offset:] + list(engines)[:offset]
                 for engine in order:
-                    status, peak, stdout, stderr = sample(helper, [engines[engine], path], scratch)
+                    target = workload_for(engine, path, oxc_path)
+                    status, peak, stdout, stderr = sample(helper, [*engines[engine], target], scratch)
                     if status != 0:
                         raise RuntimeError(f"{name}: {engine} exited {status}: {stderr[-500:]}")
                     if stdout != expected:
@@ -181,12 +237,13 @@ def measure(args, engines):
                    "ratios": {engine: kib[engine] / kib[reference] for engine in engines if engine != reference},
                    "reports": {}}
             for engine in reporting:
-                figures = reports(helper, engines[engine], path, scratch)
+                target = workload_for(engine, path, oxc_path)
+                figures = reports(helper, engines[engine], target, scratch)
                 if figures is None:
                     raise RuntimeError(f"{name}: the report run of {engine} failed")
                 row["reports"][engine] = figures
-                if args.compile_peak:
-                    figures["compile_peak_kib"] = massif_peak(args.valgrind, engines[engine], path, scratch) / 1024
+                if args.compile_peak and not is_oxc_engine(engine, engines[engine], oxc_engines):
+                    figures["compile_peak_kib"] = massif_peak(args.valgrind, engines[engine][0], path, scratch) / 1024
             rows.append(row)
             print(f"{name}: " + ", ".join(f"{engine} {value:.0f} KiB" for engine, value in kib.items()),
                   file=sys.stderr, flush=True)
@@ -229,7 +286,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="bench.py memory", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--engine", action="append", required=True,
-                        help="NAME=PATH, repeatable; the first is the reference")
+                        help="NAME=PATH [ARGS...], repeatable; the first is the reference")
+    parser.add_argument("--qjsc", type=Path,
+                        help="qjsc binary used to precompile .js workloads for qjs-rt or --oxc-engine entries")
+    parser.add_argument("--oxc-engine", action="append", default=[],
+                        help="engine NAME that should receive precompiled .oxc images instead of .js")
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
     parser.add_argument("--case", action="append", help="a workload of the manifest; repeatable")
     parser.add_argument("--repeat", type=int, default=3)
@@ -243,16 +304,17 @@ def main(argv=None):
         parser.error("--repeat must be positive")
     engines = {}
     for entry in args.engine:
-        name, separator, path = entry.partition("=")
-        if not separator or not re.fullmatch(r"[A-Za-z0-9_-]+", name) or name in engines:
+        try:
+            name, command = parse_engine_spec(entry)
+        except ValueError as error:
+            parser.error(str(error))
+        if name in engines:
             parser.error("engines must be unique NAME=PATH entries")
-        if not os.access(path, os.X_OK):
-            parser.error(f"not an executable: {path}")
-        engines[name] = Path(path).resolve()
+        engines[name] = command
     floor, rows = measure(args, engines)
     table = markdown(floor, rows)
     if args.output:
-        args.output.write_text(json.dumps({"engines": {name: str(path) for name, path in engines.items()},
+        args.output.write_text(json.dumps({"engines": {name: " ".join(cmd) for name, cmd in engines.items()},
                                            "repeat": args.repeat, "empty_kib": floor, "rows": rows}, indent=1) + "\n")
     if args.markdown:
         args.markdown.write_text(table)

@@ -11,6 +11,7 @@
 
 pub mod builder;
 pub(crate) mod call_plan;
+#[cfg(feature = "disasm")]
 pub mod disasm;
 pub mod image;
 pub mod opcode;
@@ -20,6 +21,7 @@ use alloc::{boxed::Box, vec, vec::Vec};
 use core::fmt;
 
 pub use self::builder::CodeBuilder;
+#[cfg(feature = "disasm")]
 pub use self::disasm::disassemble;
 pub use self::opcode::{Format, Opcode};
 pub use self::validate::{ValidateError, ValidateErrorKind};

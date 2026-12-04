@@ -14,8 +14,11 @@ include = ["/src", "/README.md", "/LICENSE", "/NOTICE", "/LICENSES"]
 workspace = true
 
 [dependencies]
-quickjs-oxide = { workspace = true }
+oxide-core = { workspace = true, default-features = false }
+quickjs-oxide = { workspace = true, optional = true }
 tz-rs = { workspace = true }
 
 [features]
-engine-test-support = []
+default = ["api"]
+api = ["dep:quickjs-oxide"]
+engine-test-support = ["api"]

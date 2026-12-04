@@ -56,6 +56,7 @@ impl Table {
         self.width
     }
 
+    #[cfg(feature = "snapshot-encode")]
     pub(crate) fn snapshot_parts(&self) -> (usize, &[u32], &[u32], usize) {
         (self.width, &self.index, &self.hashes, self.live)
     }

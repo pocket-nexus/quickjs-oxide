@@ -67,7 +67,7 @@ fn object_descriptor_cross_realm_results_nested_objects_and_errors_are_exact() {
             &singular,
             Value::Undefined,
             &[
-                Value::Object(source.try_clone().expect("duplicate root")),
+                Value::Object(source.clone()),
                 Value::String(JsString::try_from_utf8("x").unwrap()),
             ],
         )
@@ -77,11 +77,7 @@ fn object_descriptor_cross_realm_results_nested_objects_and_errors_are_exact() {
     };
     assert_eq!(
         runtime.get_prototype_of(&descriptor).unwrap(),
-        Some(
-            defining_object_prototype
-                .try_clone()
-                .expect("duplicate root")
-        ),
+        Some(defining_object_prototype.clone()),
     );
 
     let Value::Object(descriptors) = caller
@@ -92,11 +88,7 @@ fn object_descriptor_cross_realm_results_nested_objects_and_errors_are_exact() {
     };
     assert_eq!(
         runtime.get_prototype_of(&descriptors).unwrap(),
-        Some(
-            defining_object_prototype
-                .try_clone()
-                .expect("duplicate root")
-        ),
+        Some(defining_object_prototype.clone()),
     );
     let nested = object_property(&runtime, &mut caller, &descriptors, "x");
     assert_eq!(

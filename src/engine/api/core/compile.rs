@@ -115,42 +115,6 @@ pub(crate) fn compile_for_core(
     Ok(lowered.function)
 }
 
-/// QuickJS's `js_module_normalize_name`: a specifier starting with `.`
-/// resolves against the referrer's directory; any other is a name as is.
-pub(crate) fn normalize_module_name(referrer: &str, specifier: &str) -> String {
-    if !specifier.starts_with('.') {
-        return specifier.to_owned();
-    }
-    let mut directory = match referrer.rfind('/') {
-        Some(slash) => referrer[..slash].to_owned(),
-        None => String::new(),
-    };
-    let mut rest = specifier;
-    loop {
-        if let Some(next) = rest.strip_prefix("./") {
-            rest = next;
-        } else if let Some(next) = rest.strip_prefix("../") {
-            if directory.is_empty() {
-                break;
-            }
-            let last = directory.rfind('/').map_or(0, |slash| slash + 1);
-            let component = &directory[last..];
-            if component == "." || component == ".." {
-                break;
-            }
-            directory.truncate(last.saturating_sub(1));
-            rest = next;
-        } else {
-            break;
-        }
-    }
-    if directory.is_empty() {
-        rest.to_owned()
-    } else {
-        format!("{directory}/{rest}")
-    }
-}
-
 /// Why a module did not compile: the front end's error, with its position,
 /// or the lowering's.
 pub(crate) enum ModuleCompileError {

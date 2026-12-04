@@ -96,12 +96,14 @@ if {p.name for p in src.iterdir() if p.is_dir()} != {"engine", "source"}:
 if {p.name for p in (src / "engine").iterdir() if p.is_dir()} != expected:
     errors.append("engine directories must match the declared responsibilities")
 
-# The embedding boundary is explicit; old root aliases and implementation
-# modules must not silently become public again.
+# The embedding boundary is explicit; internal implementation modules must not
+# silently become public at the crate root.
 root_code = rust_code_only((src / "lib.rs").read_text())
 engine_code = rust_code_only((src / "engine/mod.rs").read_text())
-if re.search(r"\bpub\s+use\b", root_code):
-    errors.append("lib.rs must not reexport legacy module paths or API items")
+for match in re.finditer(r"\bpub\s+use\s+([^;]+);", root_code):
+    clause = " ".join(match.group(1).split())
+    if not clause.startswith("crate::engine::api::core::") or "test262" in clause:
+        errors.append(f"lib.rs must only re-export public engine::api::core items, got {clause}")
 if set(re.findall(r"\bpub\s+mod\s+(\w+)", engine_code)) != {"api"}:
     errors.append("engine::api must be the only public engine module")
 # The embedding API keeps its implementation

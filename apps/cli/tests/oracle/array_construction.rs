@@ -329,9 +329,7 @@ fn own_descriptor(
 
 fn descriptor_value(descriptor: &CompleteOrdinaryPropertyDescriptor) -> Value {
     match descriptor {
-        CompleteOrdinaryPropertyDescriptor::Data { value, .. } => {
-            value.try_clone().expect("duplicate root")
-        }
+        CompleteOrdinaryPropertyDescriptor::Data { value, .. } => value.clone(),
         CompleteOrdinaryPropertyDescriptor::Accessor { .. } => {
             panic!("expected data property descriptor")
         }

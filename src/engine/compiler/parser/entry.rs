@@ -120,6 +120,13 @@ impl<'source> Parser<'source> {
         context: RootCompileContext,
         typescript: bool,
     ) -> Result<FunctionTree<'source>, Error> {
+        #[cfg(not(feature = "typescript"))]
+        if typescript {
+            return Err(Error::new(
+                crate::engine::api::error::ErrorKind::Unsupported,
+                "TypeScript compilation requires the `typescript` Cargo feature",
+            ));
+        }
         validate_source_length(source.len())?;
         let is_module = matches!(&context, RootCompileContext::Module);
         let (

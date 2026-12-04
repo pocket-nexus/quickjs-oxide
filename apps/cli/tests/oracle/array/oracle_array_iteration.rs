@@ -36,9 +36,7 @@ fn array_iteration_boxing_native_errors_and_user_throws_use_pinned_realms() {
             .call(
                 &every,
                 Value::String(JsString::try_from_utf8("a").unwrap()),
-                &[Value::Object(
-                    capture.as_object().try_clone().expect("duplicate root")
-                )],
+                &[Value::Object(capture.as_object().clone())],
             )
             .expect("cross-realm primitive Array.every call"),
         Value::Bool(true),
@@ -76,9 +74,7 @@ fn array_iteration_boxing_native_errors_and_user_throws_use_pinned_realms() {
         caller.call(
             &every,
             Value::Object(one),
-            &[Value::Object(
-                throwing.as_object().try_clone().expect("duplicate root"),
-            )],
+            &[Value::Object(throwing.as_object().clone())],
         ),
         "Array.every user callback error",
     );

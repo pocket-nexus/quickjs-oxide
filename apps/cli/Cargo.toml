@@ -19,11 +19,15 @@ workspace = true
 
 [dependencies]
 quickjs-oxide-host = { workspace = true }
-quickjs-oxide = { workspace = true }
+quickjs-oxide = { workspace = true, features = ["compiler", "typescript"] }
 
 [[bin]]
 name = "qjs"
 path = "src/main.rs"
+
+[[bin]]
+name = "qjsc"
+path = "src/qjsc.rs"
 
 [features]
 default = []

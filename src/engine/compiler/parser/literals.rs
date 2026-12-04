@@ -16,7 +16,6 @@ use crate::engine::compiler::model::ir::IdentifierAccess;
 use crate::engine::compiler::model::ir::IrConstant;
 use crate::engine::compiler::model::ir::function::FunctionKind;
 use crate::engine::compiler::parser::diagnostics::IdentifierContext;
-use num_traits::ToPrimitive;
 
 use crate::engine::compiler::parser::context::Parser;
 use crate::engine::compiler::parser::diagnostics::source_offset;
@@ -411,7 +410,6 @@ impl<'source> Parser<'source> {
 use crate::engine::compiler::lexer::NumericRadix;
 use crate::engine::compiler::stack_guard::ParserStackFrame;
 use crate::engine::value::bigint::JsBigInt;
-use num_bigint::BigUint;
 
 pub(in crate::engine::compiler) fn parse_number(
     number: &crate::engine::compiler::lexer::NumberLiteral<'_>,
@@ -508,7 +506,7 @@ pub(in crate::engine::compiler) fn parse_digits(digits: &str, radix: u32) -> Res
     if digits.is_empty() {
         return Err("numeric literal has no digits".to_owned());
     }
-    let value = BigUint::parse_bytes(digits.as_bytes(), radix)
+    let value = oxide_core::vm::bigint::Big::parse_radix_digits(digits, radix, false)
         .ok_or_else(|| format!("invalid base-{radix} numeric literal"))?;
-    Ok(value.to_f64().unwrap_or(f64::INFINITY))
+    Ok(value.to_f64())
 }

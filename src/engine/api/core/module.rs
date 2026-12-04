@@ -7,9 +7,8 @@ use std::rc::Rc;
 use oxide_core::vm::compile::{CompileError, Compiler};
 
 use super::RuntimeError;
-use super::compile::{
-    ModuleCompileError, compile_module, front_compile_error, normalize_module_name,
-};
+#[cfg(feature = "compiler")]
+use super::compile::{ModuleCompileError, compile_module, front_compile_error};
 use super::function::{FunctionOptions, HostFunction, host_body};
 use super::runtime::{Preloaded, Shared, current, slot};
 use super::value::{CallableRef, ObjectRef, SymbolRef, Value};
@@ -100,14 +99,41 @@ impl ModuleScope<'_> {
                 slot: slot(self.shared, self.compiler.hold(value), value),
             }),
             Kind::String => {
-                let units: Vec<u16> = self
-                    .compiler
-                    .heap()
-                    .string(value.as_string().expect("a string"))
-                    .repr()
-                    .units()
-                    .collect();
-                JsString::try_from_utf16(units).map_or(Value::Undefined, Value::String)
+                let id = value.as_string().expect("a string");
+                let len = match self.compiler.heap().string(id).repr().as_slice() {
+                    oxide_core::heap::string::StringSlice::OneByte(b) => b.len(),
+                    oxide_core::heap::string::StringSlice::TwoByte(u) => u.len(),
+                };
+                let core_slot = (len > oxide_core::heap::string::INLINE_ONE_BYTE_MAX)
+                    .then(|| slot(self.shared, self.compiler.hold(value), value));
+                let slice = self.compiler.heap().string(id).repr().as_slice();
+                JsString::from_core_slice(slice, core_slot).map_or(Value::Undefined, Value::String)
+            }
+            Kind::BigInt => {
+                let id = value.as_bigint().expect("a BigInt");
+                let (negative, limbs) = {
+                    let record = self.compiler.heap().bigint(id);
+                    (
+                        record.negative,
+                        crate::engine::value::bigint::JsBigInt::short_i64_from_parts(
+                            record.negative,
+                            &record.limbs,
+                        ),
+                    )
+                };
+                if let Some(short) = limbs {
+                    Value::BigInt(crate::engine::value::bigint::JsBigInt::from_short_i64(
+                        short,
+                    ))
+                } else {
+                    let handle_slot = slot(self.shared, self.compiler.hold(value), value);
+                    let record = self.compiler.heap().bigint(id);
+                    Value::BigInt(crate::engine::value::bigint::JsBigInt::from_core_parts(
+                        negative,
+                        &record.limbs,
+                        Some(handle_slot),
+                    ))
+                }
             }
             Kind::Bool => Value::Bool(value.as_bool().unwrap_or(false)),
             Kind::Int32 => Value::Int(value.as_int32().unwrap_or(0)),
@@ -187,6 +213,7 @@ impl ModuleScope<'_> {
 
     /// Compiles `text` as the module `name` (its position tables and
     /// functions name it). A syntax error is returned as the error to throw.
+    #[cfg(feature = "compiler")]
     pub fn compile_module(
         &mut self,
         name: &str,
@@ -231,15 +258,41 @@ impl ModuleScope<'_> {
             Value::Int(value) => oxide_core::Value::int32(*value),
             Value::Float(value) => oxide_core::Value::number(*value),
             Value::String(text) => {
-                let units: Vec<u16> = text.utf16_units().collect();
-                match self.compiler.heap_mut().alloc_string_units(&units) {
+                if let Some(cached) = text.core_slot()
+                    && cached.of(self.shared)
+                {
+                    return cached.value;
+                }
+                let allocated = match (text.flat_latin1(), text.flat_utf16()) {
+                    (Some(bytes), _) => self.compiler.heap_mut().alloc_string_repr(
+                        oxide_core::heap::string::StringRepr::from_one_byte(bytes),
+                    ),
+                    (_, Some(units)) => self.compiler.heap_mut().alloc_string_units(units),
+                    _ => {
+                        let units: Vec<u16> = text.utf16_units().collect();
+                        self.compiler.heap_mut().alloc_string_units(&units)
+                    }
+                };
+                match allocated {
                     Ok(id) => oxide_core::Value::string(id),
                     Err(_) => oxide_core::Value::UNDEFINED,
                 }
             }
-            Value::BigInt(_) => oxide_core::Value::UNDEFINED,
-            Value::Symbol(symbol) => symbol.core_value(),
-            Value::Object(object) => object.core_value(),
+            Value::BigInt(big) => {
+                if let Some(cached) = big.core_slot()
+                    && cached.of(self.shared)
+                {
+                    return cached.value;
+                }
+                big.with_limbs(|negative, limbs| {
+                    self.compiler
+                        .heap_mut()
+                        .alloc_bigint(negative, limbs)
+                        .map_or(oxide_core::Value::UNDEFINED, oxide_core::Value::bigint)
+                })
+            }
+            Value::Symbol(symbol) => return symbol.core_value(),
+            Value::Object(object) => return object.core_value(),
         };
         // A temporary handle, released by the next entry.
         if lowered.is_heap() {
@@ -265,6 +318,7 @@ fn core_error_kind(kind: NativeErrorKind) -> oxide_core::ErrorKind {
 
 /// The error a failed module compilation throws, as a value (no backtrace:
 /// no frame runs the module yet).
+#[cfg(feature = "compiler")]
 fn throw_value(compiler: &mut Compiler<'_>, failure: &CompileError) -> oxide_core::Value {
     let created = match &failure.location {
         Some((file, line, column)) => {
@@ -290,6 +344,42 @@ fn attributes(pairs: &[(String, String)]) -> ModuleImportAttributes {
         })
         .collect();
     ModuleImportAttributes::Present(attributes.into_boxed_slice())
+}
+
+/// QuickJS's default module-name normalizer (`js_default_module_normalize_name`):
+/// resolves relative specifiers against the referrer's directory.
+pub(crate) fn normalize_module_name(referrer: &str, specifier: &str) -> String {
+    if !specifier.starts_with('.') {
+        return specifier.to_owned();
+    }
+    let mut directory = match referrer.rfind('/') {
+        Some(slash) => referrer[..slash].to_owned(),
+        None => String::new(),
+    };
+    let mut rest = specifier;
+    loop {
+        if let Some(next) = rest.strip_prefix("./") {
+            rest = next;
+        } else if let Some(next) = rest.strip_prefix("../") {
+            if directory.is_empty() {
+                break;
+            }
+            let last = directory.rfind('/').map_or(0, |slash| slash + 1);
+            let component = &directory[last..];
+            if component == "." || component == ".." {
+                break;
+            }
+            directory.truncate(last.saturating_sub(1));
+            rest = next;
+        } else {
+            break;
+        }
+    }
+    if directory.is_empty() {
+        rest.to_owned()
+    } else {
+        format!("{directory}/{rest}")
+    }
 }
 
 /// The core's `normalize` hook: the embedder's loader, or QuickJS's rule.
@@ -373,15 +463,26 @@ pub(crate) fn load_shim(
         .map_err(|thrown| CompileError::thrown(scope.lower(&thrown)))?;
     match source {
         ModuleSource::Source { text, import_meta } => {
-            let module = scope
-                .compile_module(name, &text, import_meta)
-                .map_err(|thrown| CompileError::thrown(scope.lower(&thrown)))?;
-            Ok(compiled_source(
-                &mut scope,
-                module.function,
-                module.tables,
-                &module.import_meta,
-            ))
+            #[cfg(feature = "compiler")]
+            {
+                let module = scope
+                    .compile_module(name, &text, import_meta)
+                    .map_err(|thrown| CompileError::thrown(scope.lower(&thrown)))?;
+                Ok(compiled_source(
+                    &mut scope,
+                    module.function,
+                    module.tables,
+                    &module.import_meta,
+                ))
+            }
+            #[cfg(not(feature = "compiler"))]
+            {
+                let _ = (text, import_meta);
+                Err(CompileError::new(
+                    oxide_core::ErrorKind::Internal,
+                    "source compilation is disabled (enable the `compiler` feature)",
+                ))
+            }
         }
         ModuleSource::Compiled(module) => Ok(compiled_source(
             &mut scope,

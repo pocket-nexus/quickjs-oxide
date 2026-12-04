@@ -28,12 +28,12 @@ fn main() {
         return;
     }
     println!(
-        "cargo:rustc-link-arg-bins=-Wl,--symbol-ordering-file={}",
+        "cargo:rustc-link-arg-bin=qjs=-Wl,--symbol-ordering-file={}",
         order.display()
     );
-    println!("cargo:rustc-link-arg-bins=-Wl,--no-warn-symbol-ordering");
+    println!("cargo:rustc-link-arg-bin=qjs=-Wl,--no-warn-symbol-ordering");
     println!(
-        "cargo:rustc-link-arg-bins=-Wl,--script={}",
+        "cargo:rustc-link-arg-bin=qjs=-Wl,--script={}",
         layout.display()
     );
 }

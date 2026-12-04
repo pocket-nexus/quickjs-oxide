@@ -197,21 +197,38 @@ def run_callgrind(valgrind, command, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--qjs", type=Path, default=ROOT / "target/release/qjs")
+    parser.add_argument("--rt", action="store_true",
+                        help="generate apps/cli-rt/qjs-rt.order from qjs-rt snapshot + .oxc workloads")
+    parser.add_argument("--qjs", type=Path, default=None,
+                        help="target binary (default: target/release/qjs, or target/release/qjs-rt with --rt)")
+    parser.add_argument("--qjsc", type=Path, default=ROOT / "target/release/qjsc",
+                        help="qjsc binary used to produce .oxc/.oxs workloads in --rt mode")
     parser.add_argument("--bundles", type=Path, default=DEFAULT_BUNDLES,
                         help="the fixed-work bundles (octane/richards.js, octane/box2d.js)")
     parser.add_argument("--valgrind", default="valgrind")
-    parser.add_argument("--output", type=Path, default=ROOT / "apps/cli/qjs.order")
+    parser.add_argument("--output", type=Path, default=None,
+                        help="output .order file (default: apps/cli/qjs.order, or apps/cli-rt/qjs-rt.order with --rt)")
     parser.add_argument("--layout-reference", type=Path,
                         help="preserve this pre-version-bump binary's function order")
     parser.add_argument("--check-inputs", action="store_true",
                         help="only check that valgrind and the bundles are present")
     args = parser.parse_args()
+    if args.qjs is None:
+        args.qjs = ROOT / ("target/release/qjs-rt" if args.rt else "target/release/qjs")
+    if args.output is None:
+        args.output = ROOT / ("apps/cli-rt/qjs-rt.order" if args.rt else "apps/cli/qjs.order")
     richards = args.bundles / "octane/richards.js"
     compiled = args.bundles / "octane/box2d.js"
     if shutil.which(args.valgrind) is None:
         parser.error(f"missing: {args.valgrind}")
-    for path in ([] if args.check_inputs else [args.qjs]) + [richards, compiled]:
+    required = [] if args.check_inputs else [args.qjs]
+    if args.rt:
+        if not args.check_inputs:
+            required.append(args.qjsc)
+        required.append(richards)
+    else:
+        required.extend([richards, compiled])
+    for path in required:
         if not path.exists():
             parser.error(f"missing: {path}")
     if args.check_inputs:
@@ -230,7 +247,20 @@ def main():
         scratch = Path(directory)
         empty = scratch / "empty.js"
         empty.write_text("")
-        workloads = [[args.qjs, empty], [args.qjs, richards], [args.qjs, "--disassemble", compiled]]
+        if args.rt:
+            empty_oxs = scratch / "empty.oxs"
+            empty_oxc = scratch / "empty.oxc"
+            richards_oxc = scratch / "richards.oxc"
+            subprocess.run([str(args.qjsc), "--snapshot", "--strip-source", "-o", str(empty_oxs)], check=True)
+            subprocess.run([str(args.qjsc), "--strip-source", "-o", str(empty_oxc), str(empty)], check=True)
+            subprocess.run([str(args.qjsc), "--strip-source", "-o", str(richards_oxc), str(richards)], check=True)
+            workloads = [
+                [args.qjs, "--load-snapshot", empty_oxs, "-q"],
+                [args.qjs, empty_oxc],
+                [args.qjs, richards_oxc],
+            ]
+        else:
+            workloads = [[args.qjs, empty], [args.qjs, richards], [args.qjs, "--disassemble", compiled]]
         for index, command in enumerate(workloads):
             text = run_callgrind(args.valgrind, list(map(str, command)), scratch / f"callgrind.{index}")
             for name in profile_names(text, str(args.qjs.resolve())):

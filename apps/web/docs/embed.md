@@ -20,7 +20,7 @@ An application creates a `Runtime`, evaluates JavaScript through its `Context`, 
 
 | Crate | Use it for |
 | --- | --- |
-| `quickjs-oxide` | The engine and its embedding API, under `quickjs_oxide::engine::api::core`. |
+| `quickjs-oxide` | The engine and its embedding API, re-exported at the crate root `quickjs_oxide::*` (also available at `quickjs_oxide::engine::api::core`). |
 | `quickjs-oxide-host` | `SystemHost`: the system clock, the host's time-zone rules (`TZ` or `/etc/localtime`), stdout and stderr, files. |
 | `quickjs-oxide-web-host` | `WebHost`: the browser's clock, time zone and random source, for `wasm32` builds. |
 | `quickjs-oxide-cli` | The `qjs` command line, built on the two crates above. |
@@ -59,7 +59,7 @@ A fresh realm has the ECMAScript built-ins and nothing else. The `qjs` helpers a
 
 <!-- include: examples/embed.rs#read-result -->
 
-A property name is a `PropertyKey`. `Runtime::intern_property_key` makes one from a Rust string, and `PropertyKey::index` makes an array index. [Values and calls](./values.md) covers every variant and conversion.
+Property operations accept `&str`, `u32` / `usize` indices, `SymbolRef`, `WellKnownSymbol`, or a pre-interned `PropertyKey` (`Runtime::intern_property_key`) directly, and `Context::get` / `Context::set` convert values through `FromJs` and `IntoJs`. [Values and calls](./values.md) covers every variant and conversion.
 
 When the script throws, `eval` returns `Err(RuntimeError::Exception(value))` with the thrown value.
 
@@ -67,7 +67,7 @@ When the script throws, `eval` returns `Err(RuntimeError::Exception(value))` wit
 
 ## 4. Call a JavaScript function from Rust
 
-A function is an object; `Runtime::as_callable` turns an `ObjectRef` into a `CallableRef` when the object is callable. `Context::call` takes the function, the `this` value and the arguments.
+`Context::call_method` looks up a callable property on an object and invokes it with typed arguments; for standalone functions, `Runtime::as_callable` turns an `ObjectRef` into a `CallableRef` for `Context::call` or `Context::call_as`.
 
 <!-- include: examples/embed.rs#call-function -->
 

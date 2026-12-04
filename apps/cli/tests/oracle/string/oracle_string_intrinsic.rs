@@ -48,7 +48,7 @@ fn string_cross_realm_results_errors_and_user_throws_are_exact() {
                 caller.construct(&string, &[Value::Symbol(symbol)])
             ))
             .unwrap(),
-        Some(defining_type_error.try_clone().expect("duplicate root")),
+        Some(defining_type_error.clone()),
     );
     assert_eq!(
         runtime
@@ -78,7 +78,7 @@ fn string_cross_realm_results_errors_and_user_throws_are_exact() {
             .set_property(
                 &caller.global_object().unwrap(),
                 &sentinel_key,
-                Value::Object(sentinel.try_clone().expect("duplicate root")),
+                Value::Object(sentinel.clone()),
             )
             .unwrap()
     );

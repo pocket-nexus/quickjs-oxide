@@ -108,10 +108,12 @@ impl DynamicUnits {
     }
 
     /// Total slot count (including vacant slots), for heap snapshots.
+    #[cfg(feature = "snapshot-encode")]
     pub(crate) fn slot_count(&self) -> usize {
         self.slots.len()
     }
 
+    #[cfg(feature = "snapshot-encode")]
     pub(crate) fn slot_unit(&self, index: usize) -> Option<&CodeUnit> {
         self.slots.get(index)?.as_deref()
     }

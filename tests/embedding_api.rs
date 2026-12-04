@@ -140,7 +140,7 @@ fn calls_construct_and_properties() {
         runtime.get_prototype_of(&instance).unwrap(),
         Some(
             match context
-                .get_property(&point, &runtime.intern_property_key("prototype").unwrap())
+                .get_property(&point, runtime.intern_property_key("prototype").unwrap())
                 .unwrap()
             {
                 Value::Object(prototype) => prototype,
@@ -249,7 +249,7 @@ fn symbols_and_conversions() {
     );
     let array = context.new_array().unwrap();
     assert!(matches!(
-        context.get_property(&array, &iterator.into()).unwrap(),
+        context.get_property(&array, &iterator).unwrap(),
         Value::Object(_)
     ));
     assert_eq!(
@@ -3261,4 +3261,136 @@ mod typescript_direct {
         assert_eq!(on, off, "Perceus corpus ON vs OFF mismatch");
         assert!(on.len() > 20, "expected non-empty corpus output");
     }
+}
+
+#[test]
+fn root_exports_into_property_key_and_typed_call_helpers() {
+    let runtime = quickjs_oxide::Runtime::new();
+    let context = runtime.context();
+
+    let answer: i32 = context.eval_as("6 * 7").unwrap();
+    assert_eq!(answer, 42);
+
+    let global = context.global_object().unwrap();
+    context
+        .eval(
+            "function greet(name, times) { return ('hi ' + name + ' ').repeat(times).trim(); }\n\
+             var box = { x: 10, items: ['zero', 'one'] };",
+        )
+        .unwrap();
+
+    // `call_method` with `&str` method name and typed tuple arguments.
+    let greeted: String = context.call_method(&global, "greet", ("Ada", 2)).unwrap();
+    assert_eq!(greeted, "hi Ada hi Ada");
+
+    // `get` and `set` with `&str`, `u32`, `usize`, `SymbolRef`, and `WellKnownSymbol`.
+    let box_obj: quickjs_oxide::ObjectRef = context.get(&global, "box").unwrap();
+    let x: i32 = context.get(&box_obj, "x").unwrap();
+    assert_eq!(x, 10);
+    assert!(context.set(&box_obj, "x", 99).unwrap());
+    assert_eq!(context.get::<i32, _>(&box_obj, "x").unwrap(), 99);
+    assert!(context.has_property(&box_obj, "x").unwrap());
+    assert!(runtime.has_own_property(&box_obj, "x").unwrap());
+
+    let items: quickjs_oxide::ObjectRef = context.get(&box_obj, "items").unwrap();
+    let first: String = context.get(&items, 0u32).unwrap();
+    let second: String = context.get(&items, 1usize).unwrap();
+    assert_eq!((first.as_str(), second.as_str()), ("zero", "one"));
+    assert!(
+        context
+            .get_property(&items, WellKnownSymbol::Iterator)
+            .unwrap()
+            .as_object()
+            .is_some()
+    );
+
+    let tag = runtime
+        .new_symbol(Some(JsString::from_static("secret")))
+        .unwrap();
+    assert!(context.set(&box_obj, &tag, "hidden").unwrap());
+    let hidden: String = context.get(&box_obj, &tag).unwrap();
+    assert_eq!(hidden, "hidden");
+    assert!(runtime.delete_property(&box_obj, &tag).unwrap());
+    assert!(!runtime.has_property(&box_obj, &tag).unwrap());
+
+    // Cached `PropertyKey` works across repeated accesses and also falls back cleanly
+    // when passed to a second runtime.
+    let cached_key = runtime.intern_property_key("x").unwrap();
+    for expected in 0..5 {
+        context.set(&box_obj, &cached_key, expected).unwrap();
+        assert_eq!(
+            context.get::<i32, _>(&box_obj, &cached_key).unwrap(),
+            expected
+        );
+    }
+    let other_rt = quickjs_oxide::Runtime::new();
+    let other_ctx = other_rt.context();
+    let other_obj = other_ctx.new_object().unwrap();
+    other_ctx.set(&other_obj, &cached_key, 777).unwrap();
+    assert_eq!(
+        other_ctx.get::<i32, _>(&other_obj, &cached_key).unwrap(),
+        777
+    );
+}
+
+#[test]
+fn string_and_bigint_handles_avoid_reallocation_on_round_trip() {
+    let (runtime, context) = runtime();
+    let global = context.global_object().unwrap();
+
+    // Allocate one large heap string (>22 inline limit) and one multi-limb BigInt in JS.
+    let long_str = context.eval("'oxide-zero-copy-'.repeat(64)").unwrap();
+    let big_val = context.eval("(1n << 200n) + 123456789n").unwrap();
+    let short_big = context.eval("-42n").unwrap();
+    assert_eq!(short_big.as_bigint().unwrap().as_i64(), Some(-42));
+
+    // Pre-create the property keys so `strings.live` measures the values alone.
+    context.set(&global, "sameStr", Value::Null).unwrap();
+    context.set(&global, "sameBig", Value::Null).unwrap();
+    context.set(&global, "shortBig", Value::Null).unwrap();
+    runtime.run_gc().unwrap();
+    let before = runtime.memory_report().unwrap();
+
+    // Passing the lifted String and BigInt back into the same runtime reuses
+    // their existing core records without allocating new string/bigint slots.
+    for _ in 0..10 {
+        context.set(&global, "sameStr", &long_str).unwrap();
+        context.set(&global, "sameBig", &big_val).unwrap();
+    }
+    context.set(&global, "shortBig", &short_big).unwrap();
+    let after = runtime.memory_report().unwrap();
+    assert_eq!(
+        after.strings.live, before.strings.live,
+        "round-tripping a lifted heap string must not allocate a duplicate StringRecord"
+    );
+    assert_eq!(
+        after.bigints.live,
+        before.bigints.live + 1,
+        "only the short i64 BigInt allocates a core record; the lifted multi-limb BigInt is reused"
+    );
+    assert!(
+        context
+            .eval_as::<bool>("sameStr === 'oxide-zero-copy-'.repeat(64) && sameBig === (1n << 200n) + 123456789n && shortBig === -42n")
+            .unwrap()
+    );
+
+    // Values remain usable in another runtime and after the original runtime drops.
+    let other = Runtime::new();
+    let other_ctx = other.context();
+    let other_global = other_ctx.global_object().unwrap();
+    other_ctx
+        .set(&other_global, "copiedStr", &long_str)
+        .unwrap();
+    other_ctx.set(&other_global, "copiedBig", &big_val).unwrap();
+    drop(context);
+    drop(runtime);
+    assert_eq!(
+        long_str.as_js_string().unwrap().to_utf8_lossy(),
+        "oxide-zero-copy-".repeat(64)
+    );
+    assert!(
+        other_ctx
+            .eval_as::<bool>("copiedStr.length === 1024 && copiedBig === (1n << 200n) + 123456789n")
+            .unwrap()
+    );
 }

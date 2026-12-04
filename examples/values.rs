@@ -131,7 +131,7 @@ fn read_properties(runtime: &Runtime, context: &mut Context) -> Result {
         panic!("expected an array");
     };
     assert!(runtime.is_array_object(&langs)?);
-    let second = context.get_property(&langs, &PropertyKey::index(1))?;
+    let second = context.get_property(&langs, PropertyKey::index(1))?;
     assert_eq!(context.to_js_string(&second)?.to_utf8_lossy(), "fr");
 
     // Own keys in property order.

@@ -228,7 +228,7 @@ jobs:
         run: |
           set -euo pipefail
           for crate in quickjs-oxide-regexp quickjs-oxide-core quickjs-oxide \
-            quickjs-oxide-host quickjs-oxide-cli; do
+            quickjs-oxide-host quickjs-oxide-cli quickjs-oxide-rt-cli; do
             status="$(curl --silent --output /dev/null --write-out '%{http_code}' \
               --user-agent "quickjs-oxide release (${GITHUB_REPOSITORY})" \
               "https://crates.io/api/v1/crates/${crate}/${VERSION}")"

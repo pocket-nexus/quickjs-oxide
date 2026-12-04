@@ -6,6 +6,7 @@
 //! validator checks publication invariants, neither authenticates a publisher.
 
 mod decode;
+#[cfg(feature = "image-encode")]
 mod encode;
 mod wire;
 
@@ -14,13 +15,16 @@ use core::fmt;
 
 use super::{CodeUnit, ValidateError};
 use crate::{HeapError, StringId, Value};
-use wire::{Reader, Writer};
+use wire::Reader;
+#[cfg(feature = "image-encode")]
+use wire::Writer;
 
 pub use decode::ScriptImage;
+#[cfg(feature = "image-encode")]
 pub use encode::encode_script;
 
 const MAGIC: &[u8; 4] = b"OXBC";
-const VERSION: u16 = 3;
+const VERSION: u16 = 4;
 const HEADER_SIZE: u16 = 24;
 const NONE: u32 = u32::MAX;
 

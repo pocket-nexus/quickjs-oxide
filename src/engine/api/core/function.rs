@@ -45,6 +45,11 @@ impl Scope<'_> {
         self.lift(arg)
     }
 
+    #[inline]
+    pub(crate) fn raw_arg(&self, index: usize) -> oxide_core::Value {
+        self.call.arg(&self.core, index)
+    }
+
     /// The number of arguments passed, whatever the function's `length`.
     pub fn argc(&self) -> usize {
         self.call.argc()

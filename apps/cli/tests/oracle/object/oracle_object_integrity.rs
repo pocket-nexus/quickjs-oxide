@@ -43,20 +43,16 @@ fn object_integrity_cross_realm_identity_and_constructor_error_are_exact() {
     );
     assert_eq!(
         caller
-            .call(
-                &seal,
-                Value::Undefined,
-                &[Value::Object(object.try_clone().expect("duplicate root"))],
-            )
+            .call(&seal, Value::Undefined, &[Value::Object(object.clone())],)
             .unwrap(),
-        Value::Object(object.try_clone().expect("duplicate root")),
+        Value::Object(object.clone()),
     );
     assert_eq!(
         caller
             .call(
                 &is_sealed,
                 Value::Undefined,
-                &[Value::Object(object.try_clone().expect("duplicate root"))],
+                &[Value::Object(object.clone())],
             )
             .unwrap(),
         Value::Bool(true),
@@ -66,20 +62,16 @@ fn object_integrity_cross_realm_identity_and_constructor_error_are_exact() {
             .call(
                 &is_frozen,
                 Value::Undefined,
-                &[Value::Object(object.try_clone().expect("duplicate root"))],
+                &[Value::Object(object.clone())],
             )
             .unwrap(),
         Value::Bool(false),
     );
     assert_eq!(
         caller
-            .call(
-                &freeze,
-                Value::Undefined,
-                &[Value::Object(object.try_clone().expect("duplicate root"))],
-            )
+            .call(&freeze, Value::Undefined, &[Value::Object(object.clone())],)
             .unwrap(),
-        Value::Object(object.try_clone().expect("duplicate root")),
+        Value::Object(object.clone()),
     );
     assert_eq!(
         caller

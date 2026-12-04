@@ -1,7 +1,11 @@
 //! Exact source bytes and source coordinates, independent of parsing policy.
+#[cfg(feature = "compiler")]
 pub mod coordinates;
+#[cfg(feature = "compiler")]
 pub use coordinates::{DebugMetadataError, LineColumn, QuickJsSourceLocator, SourceOffset};
+#[cfg(feature = "compiler")]
 pub mod text;
+#[cfg(feature = "compiler")]
 pub use text::*;
 
 /// A byte and human-readable location in a UTF-8 source file.
@@ -37,4 +41,5 @@ impl SourceSpan {
     }
 }
 
+#[cfg(feature = "compiler")]
 pub mod unicode;

@@ -24,11 +24,7 @@ fn detached_date_and_native_method_keep_their_defining_realm_collectable() {
         let caller = runtime.new_context().expect("create context");
         assert_eq!(
             caller
-                .call(
-                    &value_of,
-                    Value::Object(date.try_clone().expect("duplicate root")),
-                    &[]
-                )
+                .call(&value_of, Value::Object(date.clone()), &[])
                 .unwrap()
                 .as_number(),
             Some(42.0),

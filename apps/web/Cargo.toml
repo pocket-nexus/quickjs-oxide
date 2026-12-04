@@ -13,7 +13,7 @@ workspace = true
 
 [dependencies]
 quickjs-oxide-web-host = { workspace = true }
-quickjs-oxide = { workspace = true, default-features = false }
+quickjs-oxide = { workspace = true, default-features = false, features = ["compiler"] }
 js-sys = { workspace = true }
 wasm-bindgen = { workspace = true }
 

@@ -2,13 +2,12 @@
 //! operations themselves).
 
 use super::RuntimeError;
-#[cfg(feature = "test262-host")]
-use super::property::PropertyKey;
 use super::runtime::Runtime;
 use super::value::ObjectRef;
 use super::value::Value;
 
 /// Options of `Context::eval_with_options`.
+#[cfg(feature = "compiler")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvalOptions {
     pub filename: String,
@@ -23,6 +22,7 @@ pub struct EvalOptions {
     pub perceus: bool,
 }
 
+#[cfg(feature = "compiler")]
 impl EvalOptions {
     pub fn new(filename: impl Into<String>) -> Self {
         let filename = filename.into();
@@ -57,6 +57,7 @@ impl EvalOptions {
     }
 }
 
+#[cfg(feature = "compiler")]
 impl Default for EvalOptions {
     fn default() -> Self {
         Self::new(crate::engine::compiler::DEFAULT_EVAL_FILENAME)
@@ -68,20 +69,20 @@ impl Default for EvalOptions {
 pub struct FunctionBytecodeRef {
     function: ObjectRef,
     /// The front end's stack code, which the front end's tests inspect.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "compiler"))]
     pub(crate) stack: StackCode,
 }
 
 /// A function of a compiled script's stack code: the script's unlinked tree
 /// and the child-constant path from its root.
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 #[derive(Clone)]
 pub(crate) struct StackCode {
     pub(crate) root: std::rc::Rc<crate::engine::code::function::UnlinkedFunction>,
     pub(crate) path: Vec<usize>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 impl StackCode {
     pub(crate) fn function(&self) -> &crate::engine::code::function::UnlinkedFunction {
         self.path.iter().fold(&self.root, |function, index| {
@@ -92,7 +93,7 @@ impl StackCode {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 impl std::fmt::Debug for StackCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StackCode")
@@ -101,7 +102,7 @@ impl std::fmt::Debug for StackCode {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 impl PartialEq for StackCode {
     fn eq(&self, other: &Self) -> bool {
         std::rc::Rc::ptr_eq(&self.root, &other.root) && self.path == other.path
@@ -137,6 +138,7 @@ pub struct Context {
 }
 
 impl FunctionBytecodeRef {
+    #[cfg(feature = "compiler")]
     pub(crate) fn new(
         function: ObjectRef,
         #[cfg(test)] source: &[u8],
@@ -146,7 +148,7 @@ impl FunctionBytecodeRef {
     ) -> Self {
         FunctionBytecodeRef {
             function,
-            #[cfg(test)]
+            #[cfg(all(test, feature = "compiler"))]
             stack: StackCode {
                 root: std::rc::Rc::new(
                     crate::engine::compiler::compile_unlinked_script_bytes_with_ts(
@@ -165,6 +167,7 @@ impl FunctionBytecodeRef {
 }
 
 impl ModuleBytecodeRef {
+    #[cfg(feature = "compiler")]
     pub(crate) fn new(name: &str) -> Self {
         ModuleBytecodeRef {
             name: name.to_owned(),
@@ -180,10 +183,6 @@ impl Context {
     /// The runtime's realm (a second call returns the same one).
     pub fn new(runtime: &Runtime) -> Self {
         runtime.context()
-    }
-
-    pub fn try_clone(&self) -> Result<Self, RuntimeError> {
-        Ok(self.clone())
     }
 
     pub fn runtime(&self) -> &Runtime {
@@ -223,25 +222,17 @@ impl Context {
     /// invoking the source parser or compiler.
     pub fn eval_image_bytes(&self, bytes: &[u8]) -> Result<Value, RuntimeError> {
         let mut entry = self.runtime.enter()?;
-        let script = entry
+        let outcome = entry
             .inner
             .core
-            .load_image(bytes)
+            .run_image(bytes)
             .map_err(|error| match error {
                 oxide_core::bytecode::image::LoadError::Heap(
                     oxide_core::HeapError::OutOfMemory,
                 ) => RuntimeError::OutOfMemory,
                 other => RuntimeError::Internal(other.to_string()),
             })?;
-        let handle = entry.inner.core.hold(oxide_core::Value::object(script));
-        let outcome = entry.inner.core.run_script(script);
-        entry.inner.core.release(handle);
-        let mut view = entry.view();
-        let value = match outcome {
-            Ok(value) => value,
-            Err(throw) => return Err(view.thrown(throw)),
-        };
-        view.lift(value)
+        entry.view().complete(outcome)
     }
 
     /// Defines the Test262 host object `$262`; returns it.
@@ -252,10 +243,6 @@ impl Context {
             entry.inner.core.install_test262_host()?;
         }
         let global = self.global_object()?;
-        let key = PropertyKey::from_js_string(crate::engine::value::JsString::from_static("$262"));
-        match self.get_property(&global, &key)? {
-            Value::Object(host) => Ok(host),
-            _ => Err(RuntimeError::Invariant("$262 is an object")),
-        }
+        self.get(&global, "$262")
     }
 }

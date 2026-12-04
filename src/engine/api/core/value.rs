@@ -6,7 +6,6 @@ use std::rc::{Rc, Weak};
 
 use oxide_core::Handle;
 
-use super::RuntimeError;
 use super::runtime::Shared;
 use crate::engine::value::JsString;
 use crate::engine::value::bigint::JsBigInt;
@@ -26,11 +25,6 @@ pub enum Value {
 }
 
 impl Value {
-    /// The same value; never fails (kept for the current API's callers).
-    pub fn try_clone(&self) -> Result<Self, RuntimeError> {
-        Ok(self.clone())
-    }
-
     /// A number: an `Int` when `value` is an integer in `i32` range other
     /// than `-0`, else a `Float`.
     pub fn number(value: f64) -> Self {
@@ -57,6 +51,27 @@ impl Value {
     pub fn as_object(&self) -> Option<&ObjectRef> {
         match self {
             Value::Object(object) => Some(object),
+            _ => None,
+        }
+    }
+
+    pub fn as_js_string(&self) -> Option<&JsString> {
+        match self {
+            Value::String(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    pub fn as_bigint(&self) -> Option<&JsBigInt> {
+        match self {
+            Value::BigInt(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn as_symbol(&self) -> Option<&SymbolRef> {
+        match self {
+            Value::Symbol(symbol) => Some(symbol),
             _ => None,
         }
     }
@@ -184,6 +199,18 @@ impl From<JsString> for Value {
     }
 }
 
+impl From<JsBigInt> for Value {
+    fn from(value: JsBigInt) -> Self {
+        Value::BigInt(value)
+    }
+}
+
+impl From<SymbolRef> for Value {
+    fn from(value: SymbolRef) -> Self {
+        Value::Symbol(value)
+    }
+}
+
 impl From<ObjectRef> for Value {
     fn from(value: ObjectRef) -> Self {
         Value::Object(value)
@@ -241,10 +268,6 @@ pub struct CallableRef(pub(crate) ObjectRef);
 macro_rules! reference {
     ($name:ident) => {
         impl $name {
-            pub fn try_clone(&self) -> Result<Self, RuntimeError> {
-                Ok(self.clone())
-            }
-
             /// Whether this reference belongs to `runtime`.
             pub fn belongs_to(&self, runtime: &super::Runtime) -> bool {
                 self.slot.of(&runtime.shared)
@@ -276,10 +299,6 @@ reference!(ObjectRef);
 reference!(SymbolRef);
 
 impl CallableRef {
-    pub fn try_clone(&self) -> Result<Self, RuntimeError> {
-        Ok(self.clone())
-    }
-
     pub fn as_object(&self) -> &ObjectRef {
         &self.0
     }

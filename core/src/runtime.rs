@@ -1,10 +1,15 @@
 //! The `Runtime`: the heap, the code store and the realm. Every operation is
 //! `fn(&mut Runtime, …)`; there is no shared interior mutability.
 
-use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
+#[cfg(feature = "disasm")]
+use alloc::format;
+use alloc::{boxed::Box, string::String, vec, vec::Vec};
 
 use crate::PropertyKey;
-use crate::bytecode::{self, CodeStore, CodeUnit, CodeUnitId, ValidateError};
+#[cfg(feature = "disasm")]
+use crate::bytecode;
+use crate::bytecode::{CodeStore, CodeUnit, CodeUnitId, ValidateError};
+#[cfg(feature = "disasm")]
 use crate::heap::atom::KeyKind;
 use crate::heap::gc::{Handle, HeapLimits};
 use crate::heap::object::ObjectKind;
@@ -149,6 +154,7 @@ macro_rules! names {
                 })
             }
 
+            #[cfg(feature = "snapshot-encode")]
             pub(crate) fn to_vec(self) -> Vec<StringId> {
                 vec![$(self.$field,)*]
             }
@@ -260,6 +266,7 @@ macro_rules! well_known {
                 vec![$((&$text["Symbol.".len()..], self.$field),)*]
             }
 
+            #[cfg(feature = "snapshot-encode")]
             pub(crate) fn to_vec(self) -> Vec<SymbolId> {
                 vec![$(self.$field,)*]
             }
@@ -478,6 +485,7 @@ impl Realm {
             .set(self.lazy_installed.get() | group.bit());
     }
 
+    #[cfg(feature = "snapshot-encode")]
     #[inline]
     pub(crate) fn lazy_installed_mask(&self) -> u32 {
         self.lazy_installed.get()
@@ -488,6 +496,7 @@ impl Realm {
         self.in_lazy_install.get()
     }
 
+    #[cfg(feature = "snapshot-encode")]
     pub(crate) fn intrinsics_raw(&self) -> [ObjectId; Intrinsic::COUNT] {
         core::array::from_fn(|i| self.intrinsics[i].get())
     }
@@ -1077,6 +1086,7 @@ impl Runtime {
     }
 
     /// The disassembly of `unit`, with atom keys spelled out.
+    #[cfg(feature = "disasm")]
     pub fn disassemble(&self, unit: CodeUnitId) -> String {
         let heap = &self.heap;
         bytecode::disassemble(&self.units().get(unit), &mut |key| match key.kind() {

@@ -1,5 +1,7 @@
 //! Optional native host services for quickjs-oxide.
 mod system;
+pub use system::CoreSystemHost;
+#[cfg(feature = "api")]
 pub use system::SystemHost;
 
 // Cargo compiles a separate engine instance for its own unit tests. This

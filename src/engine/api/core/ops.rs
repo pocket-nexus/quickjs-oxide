@@ -10,17 +10,27 @@ use oxide_core::{Intrinsic, NativeCx, RootMark};
 
 use super::RuntimeError;
 use super::buffer::{TypedArrayKind, TypedArrayView};
+#[cfg(feature = "compiler")]
 use super::compile::{ScriptCompileError, syntax_location};
-use super::context::{Context, EvalOptions, FunctionBytecodeRef, ModuleBytecodeRef, QjsHelpers};
+#[cfg(feature = "compiler")]
+use super::context::EvalOptions;
+use super::context::{Context, FunctionBytecodeRef, ModuleBytecodeRef, QjsHelpers};
+use super::convert::{FromJs, IntoJs, IntoJsArgs};
 use super::function::{FunctionOptions, HostFunction, Raw, Scope, host_body};
 use super::promise::PromiseCapability;
+use super::property::key_sealed::Sealed as _;
 use super::property::{
-    AccessorValue, CompleteOrdinaryPropertyDescriptor, DescriptorField, Key,
-    OrdinaryPropertyDescriptor, PropertyKey, WellKnownSymbol,
+    AccessorValue, CachedKey, CompleteOrdinaryPropertyDescriptor, DescriptorField, IntoPropertyKey,
+    Key, OrdinaryPropertyDescriptor, PropertyKey, WellKnownSymbol,
 };
-use super::runtime::{Preloaded, PromiseSnapshot, PromiseState, Shared, slot};
+#[cfg(feature = "compiler")]
+use super::runtime::Preloaded;
+use super::runtime::{PromiseSnapshot, PromiseState, Shared, slot};
 use super::value::{CallableRef, ObjectRef, Slot, SymbolRef, Value};
-use crate::engine::api::error::{Error, NativeErrorKind};
+#[cfg(feature = "compiler")]
+use crate::engine::api::error::Error;
+use crate::engine::api::error::NativeErrorKind;
+#[cfg(feature = "compiler")]
 use crate::engine::compiler::CompileOptions;
 use crate::engine::value::JsString;
 use crate::engine::value::bigint::JsBigInt;
@@ -63,23 +73,36 @@ impl View<'_> {
             Kind::Bool => Value::Bool(value.as_bool().unwrap_or(false)),
             Kind::Int32 => Value::Int(value.as_int32().unwrap_or(0)),
             Kind::Number => Value::Float(value.as_f64().unwrap_or(f64::NAN)),
-            Kind::String => Value::String(
-                match self.core.string_repr(value).map(StringRepr::as_slice) {
-                    Some(oxide_core::heap::string::StringSlice::OneByte(units)) => {
-                        JsString::try_from_latin1(units)?
-                    }
-                    Some(oxide_core::heap::string::StringSlice::TwoByte(units)) => {
-                        JsString::try_from_utf16_slice(units)?
+            Kind::String => Value::String({
+                let len = self
+                    .core
+                    .string_repr(value)
+                    .map(|repr| match repr.as_slice() {
+                        oxide_core::heap::string::StringSlice::OneByte(units) => units.len(),
+                        oxide_core::heap::string::StringSlice::TwoByte(units) => units.len(),
+                    });
+                match len {
+                    Some(len) => {
+                        let core_slot = (len > oxide_core::heap::string::INLINE_ONE_BYTE_MAX)
+                            .then(|| slot(self.shared, self.core.hold(value), value));
+                        let slice = self.core.string_repr(value).expect("a string").as_slice();
+                        JsString::from_core_slice(slice, core_slot)?
                     }
                     None => JsString::from_static(""),
-                },
-            ),
+                }
+            }),
             Kind::BigInt => {
-                let decimal = self.core.bigint_decimal(value).unwrap_or_default();
-                Value::BigInt(
-                    JsBigInt::from_decimal_unchecked(&decimal)
-                        .ok_or(RuntimeError::Invariant("a BigInt's decimal text"))?,
-                )
+                let (negative, short) = match self.core.bigint_parts(value) {
+                    Some((neg, limbs)) => (neg, JsBigInt::short_i64_from_parts(neg, limbs)),
+                    None => return Ok(Value::BigInt(JsBigInt::zero())),
+                };
+                if let Some(short) = short {
+                    Value::BigInt(JsBigInt::from_short_i64(short))
+                } else {
+                    let core_slot = slot(self.shared, self.core.hold(value), value);
+                    let (_, limbs) = self.core.bigint_parts(value).expect("a BigInt");
+                    Value::BigInt(JsBigInt::from_core_parts(negative, limbs, Some(core_slot)))
+                }
             }
             Kind::Symbol => Value::Symbol(SymbolRef {
                 slot: slot(self.shared, self.core.hold(value), value),
@@ -98,6 +121,35 @@ impl View<'_> {
         }
     }
 
+    pub(crate) fn lower_js_string(&mut self, text: &JsString) -> JsResult<oxide_core::Value> {
+        if let Some(cached) = text.core_slot()
+            && cached.of(self.shared)
+        {
+            return Ok(cached.value);
+        }
+        let value = match (text.flat_latin1(), text.flat_utf16()) {
+            (Some(units), _) => self.core.new_string_repr(StringRepr::from_one_byte(units)),
+            (_, Some(units)) => self.core.new_string_units(units),
+            _ => self
+                .core
+                .new_string_units(&text.utf16_units().collect::<Vec<_>>()),
+        }?;
+        self.temp(value);
+        Ok(value)
+    }
+
+    pub(crate) fn lower_bigint(&mut self, big: &JsBigInt) -> JsResult<oxide_core::Value> {
+        if let Some(cached) = big.core_slot()
+            && cached.of(self.shared)
+        {
+            return Ok(cached.value);
+        }
+        let value =
+            big.with_limbs(|negative, limbs| self.core.new_bigint_limbs(negative, limbs))?;
+        self.temp(value);
+        Ok(value)
+    }
+
     /// The core value of `value`, rooted until the view drops.
     pub(crate) fn lower(&mut self, value: &Value) -> JsResult<oxide_core::Value> {
         let lowered = match value {
@@ -106,28 +158,8 @@ impl View<'_> {
             Value::Bool(value) => oxide_core::Value::bool(*value),
             Value::Int(value) => oxide_core::Value::int32(*value),
             Value::Float(value) => oxide_core::Value::number(*value),
-            Value::String(text) => {
-                let value = match (text.flat_latin1(), text.flat_utf16()) {
-                    (Some(units), _) => self.core.new_string_repr(StringRepr::from_one_byte(units)),
-                    (_, Some(units)) => self.core.new_string_units(units),
-                    _ => self
-                        .core
-                        .new_string_units(&text.utf16_units().collect::<Vec<_>>()),
-                }?;
-                self.temp(value);
-                value
-            }
-            Value::BigInt(big) => {
-                let decimal = big
-                    .to_string_radix(10)
-                    .map_err(|error| RuntimeError::Internal(format!("{error:?}")))?;
-                let value = self
-                    .core
-                    .new_bigint(&decimal)
-                    .ok_or(RuntimeError::Invariant("a BigInt's decimal text"))??;
-                self.temp(value);
-                value
-            }
+            Value::String(text) => self.lower_js_string(text)?,
+            Value::BigInt(big) => self.lower_bigint(big)?,
             Value::Symbol(symbol) => self.own(symbol.slot.as_ref())?,
             Value::Object(object) => self.own(object.slot.as_ref())?,
         };
@@ -169,49 +201,90 @@ impl View<'_> {
         ))
     }
 
-    fn temp(&mut self, value: oxide_core::Value) {
-        self.core.heap_mut().roots().push(value);
+    pub(crate) fn temp(&mut self, value: oxide_core::Value) {
+        if value.is_heap() {
+            self.core.heap_mut().saturate_value_rc(value);
+            self.core.heap_mut().roots().push(value);
+        }
     }
 
-    /// The core key of `key`, rooted until the view drops.
-    pub(crate) fn key(&mut self, key: &PropertyKey) -> JsResult<oxide_core::PropertyKey> {
-        let key = match &key.0 {
-            Key::Index(index) => oxide_core::PropertyKey::index(*index).map_or_else(
-                || {
-                    let units: Vec<u16> = index.to_string().encode_utf16().collect();
-                    self.core.key_from_units(&units)
-                },
-                Ok,
-            )?,
-            Key::String(text) => {
-                let units: Vec<u16> = text.utf16_units().collect();
-                self.core.key_from_units(&units)?
-            }
-            // The symbol's handle roots it.
-            Key::Symbol(symbol) => {
-                let value = self.own(&symbol.slot)?;
-                return self
-                    .core
-                    .key_from_symbol(value)
-                    .ok_or(RuntimeError::Invariant("a symbol reference"));
-            }
-        };
-        // An atom lives only while something names it.
+    pub(crate) fn key_str(&mut self, text: &str) -> JsResult<oxide_core::PropertyKey> {
+        let key = self.core.key(text)?;
         if let Some(value) = key.heap_value() {
             self.temp(value);
         }
         Ok(key)
     }
 
+    pub(crate) fn key_latin1(&mut self, bytes: &[u8]) -> JsResult<oxide_core::PropertyKey> {
+        let key = self.core.key_latin1(bytes)?;
+        if let Some(value) = key.heap_value() {
+            self.temp(value);
+        }
+        Ok(key)
+    }
+
+    pub(crate) fn key_js_string(&mut self, text: &JsString) -> JsResult<oxide_core::PropertyKey> {
+        let key = match (text.flat_latin1(), text.flat_utf16()) {
+            (Some(bytes), _) => self.core.key_latin1(bytes)?,
+            (_, Some(units)) => self.core.key_from_units(units)?,
+            _ => {
+                let units: Vec<u16> = text.utf16_units().collect();
+                self.core.key_from_units(&units)?
+            }
+        };
+        if let Some(value) = key.heap_value() {
+            self.temp(value);
+        }
+        Ok(key)
+    }
+
+    /// The core key of `key`, rooted until the view drops.
+    pub(crate) fn key(&mut self, prop_key: &PropertyKey) -> JsResult<oxide_core::PropertyKey> {
+        if let Some(cached) = prop_key.cached.get()
+            && cached.slot.of(self.shared)
+        {
+            return Ok(cached.key);
+        }
+        match &prop_key.key {
+            Key::Index(index) => (*index).into_core_key(self),
+            Key::String(text) => {
+                let core_key = self.key_js_string(text)?;
+                if prop_key.cached.get().is_none()
+                    && let Some(atom_val) = core_key.heap_value()
+                {
+                    let handle_slot = slot(self.shared, self.core.hold(atom_val), atom_val);
+                    let _ = prop_key.cached.set(CachedKey {
+                        key: core_key,
+                        slot: handle_slot,
+                    });
+                }
+                Ok(core_key)
+            }
+            Key::Symbol(symbol) => symbol.into_core_key(self),
+        }
+    }
+
     /// The API key of a core key.
     pub(crate) fn lift_key(&mut self, key: oxide_core::PropertyKey) -> JsResult<PropertyKey> {
-        Ok(match self.core.key_name(key) {
-            oxide_core::KeyName::Index(index) => PropertyKey(Key::Index(index)),
-            oxide_core::KeyName::String(units) => {
-                PropertyKey(Key::String(JsString::try_from_utf16(units)?))
+        use oxide_core::KeyKind;
+        Ok(match key.kind() {
+            KeyKind::Index(index) => PropertyKey::uncached(Key::Index(index)),
+            KeyKind::String(id) => {
+                let atom_val = oxide_core::Value::string(id);
+                let slice = self.core.heap().string(id).repr().as_slice();
+                let text = JsString::from_core_slice(slice, None)?;
+                let handle_slot = slot(self.shared, self.core.hold(atom_val), atom_val);
+                PropertyKey::with_cache(
+                    Key::String(text),
+                    CachedKey {
+                        key,
+                        slot: handle_slot,
+                    },
+                )
             }
-            oxide_core::KeyName::Symbol(symbol) => match self.lift(symbol)? {
-                Value::Symbol(symbol) => PropertyKey(Key::Symbol(symbol)),
+            KeyKind::Symbol(id) => match self.lift(oxide_core::Value::symbol(id))? {
+                Value::Symbol(symbol) => PropertyKey::uncached(Key::Symbol(symbol)),
                 _ => return Err(RuntimeError::Invariant("a symbol key")),
             },
         })
@@ -323,18 +396,31 @@ impl View<'_> {
 
     // ---- scripts ----
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn eval(&mut self, source: &str) -> JsResult<Value> {
         self.eval_bytes(source.as_bytes())
     }
 
+    #[cfg(feature = "compiler")]
+    pub(crate) fn eval_as<T: FromJs>(&mut self, source: &str) -> JsResult<T> {
+        let script = self.compile_bytes(source.as_bytes())?;
+        let function = self.object(script.function())?;
+        let result = self.core.run_script(function);
+        let raw = self.complete_with(result)?;
+        T::from_core_js(self, raw)
+    }
+
+    #[cfg(feature = "compiler")]
     pub(crate) fn eval_bytes(&mut self, source: &[u8]) -> JsResult<Value> {
         self.eval_bytes_with_filename(source, crate::engine::compiler::DEFAULT_EVAL_FILENAME)
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn eval_with_filename(&mut self, source: &str, filename: &str) -> JsResult<Value> {
         self.eval_bytes_with_filename(source.as_bytes(), filename)
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn eval_with_options(
         &mut self,
         source: &str,
@@ -343,6 +429,7 @@ impl View<'_> {
         self.eval_bytes_with_options(source.as_bytes(), options)
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn eval_bytes_with_options(
         &mut self,
         source: &[u8],
@@ -359,6 +446,7 @@ impl View<'_> {
         self.execute(&script)
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn eval_bytes_with_filename(
         &mut self,
         source: &[u8],
@@ -368,14 +456,17 @@ impl View<'_> {
         self.execute(&script)
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn compile(&mut self, source: &str) -> JsResult<FunctionBytecodeRef> {
         self.compile_bytes(source.as_bytes())
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn compile_bytes(&mut self, source: &[u8]) -> JsResult<FunctionBytecodeRef> {
         self.compile_bytes_with_filename(source, crate::engine::compiler::DEFAULT_EVAL_FILENAME)
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn compile_with_filename(
         &mut self,
         source: &str,
@@ -384,6 +475,7 @@ impl View<'_> {
         self.compile_bytes_with_filename(source.as_bytes(), filename)
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn compile_with_options(
         &mut self,
         source: &str,
@@ -392,6 +484,7 @@ impl View<'_> {
         self.compile_bytes_with_options(source.as_bytes(), options)
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn compile_bytes_with_options(
         &mut self,
         source: &[u8],
@@ -407,6 +500,7 @@ impl View<'_> {
         )
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn compile_bytes_with_filename(
         &mut self,
         source: &[u8],
@@ -424,6 +518,7 @@ impl View<'_> {
     /// Compiles `source` as a script named `filename`; `transient` code goes
     /// in the heap, which frees it once no function names it. Inside a host
     /// function all code is transient.
+    #[cfg(feature = "compiler")]
     fn compile_script_bytes(
         &mut self,
         source: &[u8],
@@ -471,6 +566,7 @@ impl View<'_> {
 
     /// A front-end error thrown as QuickJS's `JS_Eval` throws it: an error
     /// object of its kind whose `stack` is its location.
+    #[cfg(feature = "compiler")]
     fn throw_compile_error(
         &mut self,
         error: &Error,
@@ -510,10 +606,12 @@ impl View<'_> {
 
     // ---- modules ----
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn compile_module(&mut self, source: &str) -> JsResult<ModuleBytecodeRef> {
         self.compile_module_bytes(source.as_bytes())
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn compile_module_bytes(&mut self, source: &[u8]) -> JsResult<ModuleBytecodeRef> {
         self.compile_module_bytes_with_filename(
             source,
@@ -521,6 +619,7 @@ impl View<'_> {
         )
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn compile_module_with_filename(
         &mut self,
         source: &str,
@@ -529,6 +628,7 @@ impl View<'_> {
         self.compile_module_bytes_with_filename(source.as_bytes(), filename)
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn compile_module_bytes_with_options(
         &mut self,
         source: &[u8],
@@ -544,6 +644,7 @@ impl View<'_> {
         )
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn compile_module_bytes_with_filename(
         &mut self,
         source: &[u8],
@@ -552,6 +653,7 @@ impl View<'_> {
         self.compile_module_bytes_with_import_meta(source, filename, Vec::new())
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn compile_module_bytes_with_import_meta(
         &mut self,
         source: &[u8],
@@ -567,6 +669,7 @@ impl View<'_> {
         )
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn compile_module_bytes_with_import_meta_and_ts(
         &mut self,
         source: &[u8],
@@ -641,6 +744,41 @@ impl View<'_> {
         self.complete(result)
     }
 
+    pub(crate) fn call_as<R: FromJs, This: IntoJs, Args: IntoJsArgs>(
+        &mut self,
+        callable: &CallableRef,
+        this_value: This,
+        arguments: Args,
+    ) -> JsResult<R> {
+        let function = self.function(callable)?;
+        let this = this_value.into_core_js(self)?;
+        let args = arguments.into_core_args(self)?;
+        let result = self.core.call(function, this, &args);
+        let raw = self.complete_with(result)?;
+        R::from_core_js(self, raw)
+    }
+
+    pub(crate) fn call_method<R: FromJs, K: IntoPropertyKey, Args: IntoJsArgs>(
+        &mut self,
+        object: &ObjectRef,
+        method: K,
+        arguments: Args,
+    ) -> JsResult<R> {
+        let id = self.object(object)?;
+        let receiver = self.own(&object.slot)?;
+        let key = method.into_core_key(self)?;
+        let got = self.core.get(id, key, receiver);
+        let function = self.complete_with(got)?;
+        if !self.core.is_callable(function) {
+            return Err(self.throw_error(NativeErrorKind::Type, "not a function"));
+        }
+        self.temp(function);
+        let args = arguments.into_core_args(self)?;
+        let result = self.core.call(function, receiver, &args);
+        let raw = self.complete_with(result)?;
+        R::from_core_js(self, raw)
+    }
+
     pub(crate) fn construct(
         &mut self,
         constructor: &CallableRef,
@@ -695,13 +833,13 @@ impl View<'_> {
         Ok(self.lift_object(array))
     }
 
-    pub(crate) fn get_own_property(
+    pub(crate) fn get_own_property<K: IntoPropertyKey>(
         &mut self,
         object: &ObjectRef,
-        key: &PropertyKey,
+        key: K,
     ) -> JsResult<Option<CompleteOrdinaryPropertyDescriptor>> {
         let id = self.object(object)?;
-        let key = self.key(key)?;
+        let key = key.into_core_key(self)?;
         let result = self.core.get_own_property(id, key);
         match self.complete_with(result)? {
             Some(descriptor) => self.lift_descriptor(descriptor).map(Some),
@@ -709,89 +847,124 @@ impl View<'_> {
         }
     }
 
-    pub(crate) fn define_own_property(
+    pub(crate) fn define_own_property<K: IntoPropertyKey>(
         &mut self,
         object: &ObjectRef,
-        key: &PropertyKey,
+        key: K,
         descriptor: &OrdinaryPropertyDescriptor,
     ) -> JsResult<bool> {
         let id = self.object(object)?;
-        let key = self.key(key)?;
+        let key = key.into_core_key(self)?;
         let descriptor = self.lower_descriptor(descriptor)?;
         let result = self.core.define_own_property(id, key, &descriptor);
         self.complete_with(result)
     }
 
-    pub(crate) fn get_property(
+    pub(crate) fn get<T: FromJs, K: IntoPropertyKey>(
         &mut self,
         object: &ObjectRef,
-        key: &PropertyKey,
-    ) -> JsResult<Value> {
-        self.get_property_with_receiver(object, key, Value::Object(object.clone()))
+        key: K,
+    ) -> JsResult<T> {
+        let id = self.object(object)?;
+        let receiver = self.own(&object.slot)?;
+        let key = key.into_core_key(self)?;
+        let result = self.core.get(id, key, receiver);
+        let raw = self.complete_with(result)?;
+        T::from_core_js(self, raw)
     }
 
-    pub(crate) fn get_property_with_receiver(
+    pub(crate) fn set<K: IntoPropertyKey, V: IntoJs>(
         &mut self,
         object: &ObjectRef,
-        key: &PropertyKey,
+        key: K,
+        value: V,
+    ) -> JsResult<bool> {
+        self.set_property(object, key, value)
+    }
+
+    pub(crate) fn get_property<K: IntoPropertyKey>(
+        &mut self,
+        object: &ObjectRef,
+        key: K,
+    ) -> JsResult<Value> {
+        let id = self.object(object)?;
+        let receiver = self.own(&object.slot)?;
+        let key = key.into_core_key(self)?;
+        let result = self.core.get(id, key, receiver);
+        self.complete(result)
+    }
+
+    pub(crate) fn get_property_with_receiver<K: IntoPropertyKey>(
+        &mut self,
+        object: &ObjectRef,
+        key: K,
         receiver: Value,
     ) -> JsResult<Value> {
         let id = self.object(object)?;
-        let key = self.key(key)?;
+        let key = key.into_core_key(self)?;
         let receiver = self.lower(&receiver)?;
         let result = self.core.get(id, key, receiver);
         self.complete(result)
     }
 
-    pub(crate) fn set_property(
+    pub(crate) fn set_property<K: IntoPropertyKey, V: IntoJs>(
         &mut self,
         object: &ObjectRef,
-        key: &PropertyKey,
-        value: Value,
+        key: K,
+        value: V,
     ) -> JsResult<bool> {
-        self.set_property_with_receiver(object, key, value, Value::Object(object.clone()))
+        let id = self.object(object)?;
+        let receiver = self.own(&object.slot)?;
+        let key = key.into_core_key(self)?;
+        let value = value.into_core_js(self)?;
+        let result = self.core.set(id, key, value, receiver);
+        self.complete_with(result)
     }
 
-    pub(crate) fn set_property_with_receiver(
+    pub(crate) fn set_property_with_receiver<K: IntoPropertyKey, V: IntoJs>(
         &mut self,
         object: &ObjectRef,
-        key: &PropertyKey,
-        value: Value,
+        key: K,
+        value: V,
         receiver: Value,
     ) -> JsResult<bool> {
         let id = self.object(object)?;
-        let key = self.key(key)?;
-        let value = self.lower(&value)?;
+        let key = key.into_core_key(self)?;
+        let value = value.into_core_js(self)?;
         let receiver = self.lower(&receiver)?;
         let result = self.core.set(id, key, value, receiver);
         self.complete_with(result)
     }
 
-    pub(crate) fn delete_property(
+    pub(crate) fn delete_property<K: IntoPropertyKey>(
         &mut self,
         object: &ObjectRef,
-        key: &PropertyKey,
+        key: K,
     ) -> JsResult<bool> {
         let id = self.object(object)?;
-        let key = self.key(key)?;
+        let key = key.into_core_key(self)?;
         let result = self.core.delete_property(id, key);
         self.complete_with(result)
     }
 
-    pub(crate) fn has_property(&mut self, object: &ObjectRef, key: &PropertyKey) -> JsResult<bool> {
+    pub(crate) fn has_property<K: IntoPropertyKey>(
+        &mut self,
+        object: &ObjectRef,
+        key: K,
+    ) -> JsResult<bool> {
         let id = self.object(object)?;
-        let key = self.key(key)?;
+        let key = key.into_core_key(self)?;
         let result = self.core.has_property(id, key);
         self.complete_with(result)
     }
 
-    pub(crate) fn has_own_property(
+    pub(crate) fn has_own_property<K: IntoPropertyKey>(
         &mut self,
         object: &ObjectRef,
-        key: &PropertyKey,
+        key: K,
     ) -> JsResult<bool> {
         let id = self.object(object)?;
-        let key = self.key(key)?;
+        let key = key.into_core_key(self)?;
         let result = self.core.has_own_property(id, key);
         self.complete_with(result)
     }
@@ -957,8 +1130,7 @@ impl View<'_> {
     ) -> JsResult<ObjectRef> {
         let fulfilled = self.new_function(FunctionOptions::new("").length(1), on_fulfilled)?;
         let rejected = self.new_function(FunctionOptions::new("").length(1), on_rejected)?;
-        let key = PropertyKey::from_js_string(JsString::from_static("then"));
-        let then = match self.get_property(promise, &key)? {
+        let then = match self.get_property(promise, "then")? {
             Value::Object(then) => self.as_callable(&then)?,
             _ => None,
         };
@@ -1175,14 +1347,13 @@ impl View<'_> {
         function: impl HostFunction<Args>,
     ) -> JsResult<CallableRef> {
         let function = self.new_function(FunctionOptions::new(name).length(length), function)?;
-        let key = PropertyKey::from_js_string(JsString::try_from_utf8(name)?);
         let descriptor = OrdinaryPropertyDescriptor::data(
             Value::Object(function.as_object().clone()),
             true,
             false,
             true,
         );
-        if !self.define_own_property(target, &key, &descriptor)? {
+        if !self.define_own_property(target, name, &descriptor)? {
             let error = self.throw_error(NativeErrorKind::Type, "property is not configurable");
             return Err(error);
         }
@@ -1242,6 +1413,7 @@ mod sealed {
     pub trait Sealed {}
     impl Sealed for super::Context {}
     impl Sealed for super::Scope<'_> {}
+    impl Sealed for super::View<'_> {}
 }
 
 /// Lists every shared operation once, with its documentation, and emits it
@@ -1251,12 +1423,14 @@ mod sealed {
 /// runtime's, behind the `Rc`.
 macro_rules! js_ops {
     ($(
-        $(#[$doc:meta])*
+        $(#[doc = $doc:expr])*
+        $(#[cfg($cfg:meta)])*
         fn $name:ident $([$($generic:tt)*])? (&mut self $(, $arg:ident: $ty:ty)* $(,)?) -> $ret:ty;
     )*) => {
         impl Context {
             $(
-                $(#[$doc])*
+                $(#[doc = $doc])*
+                $(#[cfg($cfg)])*
                 pub fn $name $(<$($generic)*>)? (&self $(, $arg: $ty)*) -> $ret {
                     let mut entry = self.runtime.enter()?;
                     entry.view().$name($($arg),*)
@@ -1266,7 +1440,8 @@ macro_rules! js_ops {
 
         impl Scope<'_> {
             $(
-                $(#[$doc])*
+                $(#[doc = $doc])*
+                $(#[cfg($cfg)])*
                 pub fn $name $(<$($generic)*>)? (&mut self $(, $arg: $ty)*) -> $ret {
                     self.view().$name($($arg),*)
                 }
@@ -1279,7 +1454,8 @@ macro_rules! js_ops {
         /// import.
         pub trait Js: sealed::Sealed {
             $(
-                $(#[$doc])*
+                $(#[doc = $doc])*
+                $(#[cfg($cfg)])*
                 fn $name $(<$($generic)*>)? (&mut self $(, $arg: $ty)*) -> $ret;
             )*
 
@@ -1291,6 +1467,7 @@ macro_rules! js_ops {
 
         impl Js for Context {
             $(
+                $(#[cfg($cfg)])*
                 fn $name $(<$($generic)*>)? (&mut self $(, $arg: $ty)*) -> $ret {
                     Context::$name(self $(, $arg)*)
                 }
@@ -1303,6 +1480,7 @@ macro_rules! js_ops {
 
         impl Js for Scope<'_> {
             $(
+                $(#[cfg($cfg)])*
                 fn $name $(<$($generic)*>)? (&mut self $(, $arg: $ty)*) -> $ret {
                     Scope::$name(self $(, $arg)*)
                 }
@@ -1310,6 +1488,19 @@ macro_rules! js_ops {
 
             fn throw_error(&mut self, kind: NativeErrorKind, message: &str) -> RuntimeError {
                 Scope::throw_error(self, kind, message)
+            }
+        }
+
+        impl Js for View<'_> {
+            $(
+                $(#[cfg($cfg)])*
+                fn $name $(<$($generic)*>)? (&mut self $(, $arg: $ty)*) -> $ret {
+                    View::$name(self $(, $arg)*)
+                }
+            )*
+
+            fn throw_error(&mut self, kind: NativeErrorKind, message: &str) -> RuntimeError {
+                View::throw_error(self, kind, message)
             }
         }
     };
@@ -1336,37 +1527,59 @@ js_ops! {
     // ---- scripts ----
 
     /// Compiles and runs `source` as a script; the completion value.
+    #[cfg(feature = "compiler")]
     fn eval(&mut self, source: &str) -> JsResult<Value>;
+    /// Compiles and runs `source` as a script, converting the completion value
+    /// via [`FromJs`].
+    #[cfg(feature = "compiler")]
+    fn eval_as[T: FromJs](&mut self, source: &str) -> JsResult<T>;
+    #[cfg(feature = "compiler")]
     fn eval_bytes(&mut self, source: &[u8]) -> JsResult<Value>;
+    #[cfg(feature = "compiler")]
     fn eval_with_filename(&mut self, source: &str, filename: &str) -> JsResult<Value>;
+    #[cfg(feature = "compiler")]
     fn eval_with_options(&mut self, source: &str, options: &EvalOptions) -> JsResult<Value>;
+    #[cfg(feature = "compiler")]
     fn eval_bytes_with_options(&mut self, source: &[u8], options: &EvalOptions) -> JsResult<Value>;
     /// Compiles and runs `source` as a script named `filename`; the
     /// completion value. A syntax error is thrown (`RuntimeError::Exception`
     /// with a `SyntaxError`), as QuickJS's `JS_Eval` does.
+    #[cfg(feature = "compiler")]
     fn eval_bytes_with_filename(&mut self, source: &[u8], filename: &str) -> JsResult<Value>;
+    #[cfg(feature = "compiler")]
     fn compile(&mut self, source: &str) -> JsResult<FunctionBytecodeRef>;
+    #[cfg(feature = "compiler")]
     fn compile_bytes(&mut self, source: &[u8]) -> JsResult<FunctionBytecodeRef>;
+    #[cfg(feature = "compiler")]
     fn compile_with_filename(&mut self, source: &str, filename: &str) -> JsResult<FunctionBytecodeRef>;
+    #[cfg(feature = "compiler")]
     fn compile_with_options(&mut self, source: &str, options: &CompileOptions) -> JsResult<FunctionBytecodeRef>;
+    #[cfg(feature = "compiler")]
     fn compile_bytes_with_options(&mut self, source: &[u8], options: &CompileOptions) -> JsResult<FunctionBytecodeRef>;
     /// Compiles `source` as a script named `filename`. A syntax error is
     /// thrown (`RuntimeError::Exception` with a `SyntaxError`). Inside a
     /// host function the code is transient whatever the options say.
+    #[cfg(feature = "compiler")]
     fn compile_bytes_with_filename(&mut self, source: &[u8], filename: &str) -> JsResult<FunctionBytecodeRef>;
     /// Runs a compiled script with the global object as `this`.
     fn execute(&mut self, script: &FunctionBytecodeRef) -> JsResult<Value>;
 
     // ---- modules (`Unsupported` inside a host function) ----
 
+    #[cfg(feature = "compiler")]
     fn compile_module(&mut self, source: &str) -> JsResult<ModuleBytecodeRef>;
+    #[cfg(feature = "compiler")]
     fn compile_module_bytes(&mut self, source: &[u8]) -> JsResult<ModuleBytecodeRef>;
+    #[cfg(feature = "compiler")]
     fn compile_module_with_filename(&mut self, source: &str, filename: &str) -> JsResult<ModuleBytecodeRef>;
+    #[cfg(feature = "compiler")]
     fn compile_module_bytes_with_options(&mut self, source: &[u8], options: &CompileOptions) -> JsResult<ModuleBytecodeRef>;
+    #[cfg(feature = "compiler")]
     fn compile_module_bytes_with_filename(&mut self, source: &[u8], filename: &str) -> JsResult<ModuleBytecodeRef>;
     /// Compiles `source` as the module `filename`, whose `import.meta`
     /// starts with `import_meta` (qjs's `url` and `main`). A syntax error is
     /// thrown.
+    #[cfg(feature = "compiler")]
     fn compile_module_bytes_with_import_meta(&mut self, source: &[u8], filename: &str, import_meta: Vec<(String, Value)>) -> JsResult<ModuleBytecodeRef>;
     /// Links and evaluates a compiled module and what it imports; the
     /// promise of its evaluation.
@@ -1375,6 +1588,13 @@ js_ops! {
     // ---- calls ----
 
     fn call(&mut self, callable: &CallableRef, this_value: Value, arguments: &[Value]) -> JsResult<Value>;
+    /// Calls `callable` with `this_value` and `arguments` converted via
+    /// [`IntoJs`] / [`IntoJsArgs`], converting the return value via [`FromJs`].
+    fn call_as[R: FromJs, This: IntoJs, Args: IntoJsArgs](&mut self, callable: &CallableRef, this_value: This, arguments: Args) -> JsResult<R>;
+    /// Looks up `method` on `object`, invokes it with `object` as `this` and
+    /// `arguments` converted via [`IntoJsArgs`], and converts the return value
+    /// via [`FromJs`].
+    fn call_method[R: FromJs, K: IntoPropertyKey, Args: IntoJsArgs](&mut self, object: &ObjectRef, method: K, arguments: Args) -> JsResult<R>;
     fn construct(&mut self, constructor: &CallableRef, arguments: &[Value]) -> JsResult<Value>;
     fn construct_with_new_target(&mut self, constructor: &CallableRef, new_target: &CallableRef, arguments: &[Value]) -> JsResult<Value>;
 
@@ -1384,15 +1604,19 @@ js_ops! {
     fn new_object_with_prototype(&mut self, prototype: Option<&ObjectRef>) -> JsResult<ObjectRef>;
     fn new_array(&mut self) -> JsResult<ObjectRef>;
     fn new_array_from_values(&mut self, values: Vec<Value>) -> JsResult<ObjectRef>;
-    fn get_own_property(&mut self, object: &ObjectRef, key: &PropertyKey) -> JsResult<Option<CompleteOrdinaryPropertyDescriptor>>;
-    fn define_own_property(&mut self, object: &ObjectRef, key: &PropertyKey, descriptor: &OrdinaryPropertyDescriptor) -> JsResult<bool>;
-    fn get_property(&mut self, object: &ObjectRef, key: &PropertyKey) -> JsResult<Value>;
-    fn get_property_with_receiver(&mut self, object: &ObjectRef, key: &PropertyKey, receiver: Value) -> JsResult<Value>;
-    fn set_property(&mut self, object: &ObjectRef, key: &PropertyKey, value: Value) -> JsResult<bool>;
-    fn set_property_with_receiver(&mut self, object: &ObjectRef, key: &PropertyKey, value: Value, receiver: Value) -> JsResult<bool>;
-    fn delete_property(&mut self, object: &ObjectRef, key: &PropertyKey) -> JsResult<bool>;
-    fn has_property(&mut self, object: &ObjectRef, key: &PropertyKey) -> JsResult<bool>;
-    fn has_own_property(&mut self, object: &ObjectRef, key: &PropertyKey) -> JsResult<bool>;
+    /// Reads `object[key]` and converts the value via [`FromJs`].
+    fn get[T: FromJs, K: IntoPropertyKey](&mut self, object: &ObjectRef, key: K) -> JsResult<T>;
+    /// Sets `object[key] = value` with `value` converted via [`IntoJs`].
+    fn set[K: IntoPropertyKey, V: IntoJs](&mut self, object: &ObjectRef, key: K, value: V) -> JsResult<bool>;
+    fn get_own_property[K: IntoPropertyKey](&mut self, object: &ObjectRef, key: K) -> JsResult<Option<CompleteOrdinaryPropertyDescriptor>>;
+    fn define_own_property[K: IntoPropertyKey](&mut self, object: &ObjectRef, key: K, descriptor: &OrdinaryPropertyDescriptor) -> JsResult<bool>;
+    fn get_property[K: IntoPropertyKey](&mut self, object: &ObjectRef, key: K) -> JsResult<Value>;
+    fn get_property_with_receiver[K: IntoPropertyKey](&mut self, object: &ObjectRef, key: K, receiver: Value) -> JsResult<Value>;
+    fn set_property[K: IntoPropertyKey, V: IntoJs](&mut self, object: &ObjectRef, key: K, value: V) -> JsResult<bool>;
+    fn set_property_with_receiver[K: IntoPropertyKey, V: IntoJs](&mut self, object: &ObjectRef, key: K, value: V, receiver: Value) -> JsResult<bool>;
+    fn delete_property[K: IntoPropertyKey](&mut self, object: &ObjectRef, key: K) -> JsResult<bool>;
+    fn has_property[K: IntoPropertyKey](&mut self, object: &ObjectRef, key: K) -> JsResult<bool>;
+    fn has_own_property[K: IntoPropertyKey](&mut self, object: &ObjectRef, key: K) -> JsResult<bool>;
     fn own_property_keys(&mut self, object: &ObjectRef) -> JsResult<Vec<PropertyKey>>;
     fn get_prototype_of(&mut self, object: &ObjectRef) -> JsResult<Option<ObjectRef>>;
     fn set_prototype_of(&mut self, object: &ObjectRef, prototype: Option<&ObjectRef>) -> JsResult<bool>;

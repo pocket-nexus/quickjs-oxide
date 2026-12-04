@@ -6,19 +6,28 @@
 
 use std::cell::RefCell;
 use std::env;
-
 use std::ffi::{OsStr, OsString};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::io::Write;
+use std::sync::{LazyLock, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use oxide_core::host::{Host as CoreHost, Monotonic, Stream};
+#[cfg(feature = "api")]
 use quickjs_oxide::engine::api::core::Host;
 use tz::TimeZone;
 
-/// The core's host over the system clock and the host TZif/POSIX
-/// rules; output and files are the process's.
+/// Native host services implementing `oxide_core::host::Host` directly,
+/// without pulling in the embedding API or compiler front end.
 #[derive(Debug, Default)]
-pub struct SystemHost {
+pub struct CoreSystemHost {
     cached_time_zone: RefCell<Option<CachedTimeZone>>,
 }
+
+/// The core's host over the system clock and the host TZif/POSIX
+/// rules; output and files are the process's.
+#[cfg(feature = "api")]
+#[derive(Debug, Default)]
+pub struct SystemHost(CoreSystemHost);
 
 #[derive(Debug)]
 struct CachedTimeZone {
@@ -26,7 +35,7 @@ struct CachedTimeZone {
     time_zone: TimeZone,
 }
 
-impl SystemHost {
+impl CoreSystemHost {
     fn timezone_offset_minutes(&self, epoch_millis: i64) -> i32 {
         let unix_seconds = epoch_millis / 1_000;
         let environment = env::var_os("TZ");
@@ -66,7 +75,27 @@ impl SystemHost {
     }
 }
 
-impl Host for SystemHost {
+fn collection_now_ns() -> u64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    START.elapsed().as_nanos() as u64
+}
+
+impl CoreHost for CoreSystemHost {
+    fn write(&mut self, stream: Stream, text: &[u8]) {
+        match stream {
+            Stream::Stdout => {
+                let mut out = std::io::stdout().lock();
+                let _ = out.write_all(text);
+                let _ = out.flush();
+            }
+            Stream::Stderr => {
+                let mut out = std::io::stderr().lock();
+                let _ = out.write_all(text);
+                let _ = out.flush();
+            }
+        }
+    }
+
     fn now_ms(&mut self) -> f64 {
         system_time_millis(SystemTime::now()) as f64
     }
@@ -81,6 +110,60 @@ impl Host for SystemHost {
 
     fn random_seed(&mut self) -> u64 {
         system_time_random_seed(SystemTime::now())
+    }
+
+    fn read_file(&mut self, path: &str) -> Option<String> {
+        std::fs::read_to_string(path).ok()
+    }
+
+    fn monotonic(&mut self) -> Monotonic {
+        Monotonic::new(collection_now_ns)
+    }
+
+    fn performance_now_ms(&mut self) -> f64 {
+        static START: OnceLock<Instant> = OnceLock::new();
+        START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
+    }
+
+    fn sleep_ms(&mut self, milliseconds: f64) {
+        if milliseconds > 0.0 {
+            std::thread::sleep(Duration::from_secs_f64(milliseconds / 1000.0));
+        }
+    }
+}
+
+#[cfg(feature = "api")]
+impl Host for SystemHost {
+    fn write(&mut self, stream: Stream, text: &[u8]) {
+        self.0.write(stream, text);
+    }
+
+    fn now_ms(&mut self) -> f64 {
+        self.0.now_ms()
+    }
+
+    fn local_tz_offset_minutes(&mut self, utc_ms: f64) -> i32 {
+        self.0.local_tz_offset_minutes(utc_ms)
+    }
+
+    fn random_seed(&mut self) -> u64 {
+        self.0.random_seed()
+    }
+
+    fn read_file(&mut self, path: &str) -> Option<String> {
+        self.0.read_file(path)
+    }
+
+    fn monotonic(&mut self) -> Monotonic {
+        self.0.monotonic()
+    }
+
+    fn performance_now_ms(&mut self) -> f64 {
+        self.0.performance_now_ms()
+    }
+
+    fn sleep_ms(&mut self, milliseconds: f64) {
+        self.0.sleep_ms(milliseconds);
     }
 }
 

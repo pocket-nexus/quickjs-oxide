@@ -26,11 +26,7 @@ fn source_members_preserve_quickjs_reads_keys_references_and_method_receivers() 
     let base_name = runtime.intern_property_key("base").unwrap();
     assert!(
         context
-            .define_own_property(
-                &global,
-                &base_name,
-                &data(Value::Object(base.try_clone().expect("duplicate root")))
-            )
+            .define_own_property(&global, &base_name, &data(Value::Object(base.clone())))
             .unwrap()
     );
 

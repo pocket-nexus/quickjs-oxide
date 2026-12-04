@@ -191,6 +191,7 @@ impl ValueHeap {
     }
 
     /// Packed slice `[0..top)` of the value heap (all live after compaction).
+    #[cfg(feature = "snapshot-encode")]
     pub(crate) fn snapshot_values(&self) -> &[Value] {
         &self.values[..self.top as usize]
     }
