@@ -563,8 +563,9 @@ opcodes! {
     /// Writes `b` to field `c & 0x7f` (key `imm`) of `a` with O(1) `PackedStruct`
     /// fast path (zero IC entries) and `property::set` fallback.
     SetPackedSlot: ABKey,
-    /// Jumps to `imm` unless `a` is a clean `PackedStruct` of `unit.packed_schemas[b | c << 8]`.
-    GuardPackedStruct: AJump,
+    /// Sets `a` to `true` when `b` is a clean `PackedStruct` of `unit.packed_schemas[imm]`,
+    /// else `false` (paired with `JFalse` just like `IsUniqueSpread`).
+    GuardPackedStruct: ABInt,
     /// Tree-Perceus linear child projection: reads field `imm` (hint slot `c`)
     /// from unique parent `b` into `a`; when `b` is unique (`rc == 1/0x81`),
     /// clears `b`'s slot to `undefined` preserving `rc(child) == 1` with 0 RC ops.

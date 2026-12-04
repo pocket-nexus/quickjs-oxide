@@ -109,7 +109,12 @@ fn every_opcode_round_trips_through_the_disassembler() {
                 format!("t3, p0, {imm}")
             }
             Format::ABInt
-                if matches!(op, Opcode::NewPackedStruct | Opcode::ReusePackedStruct) =>
+                if matches!(
+                    op,
+                    Opcode::NewPackedStruct
+                        | Opcode::ReusePackedStruct
+                        | Opcode::GuardPackedStruct
+                ) =>
             {
                 builder.ab_int(op, 8, 1, 0);
                 "t3, p0, 0".into()

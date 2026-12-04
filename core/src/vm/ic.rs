@@ -209,7 +209,7 @@ pub(crate) fn set_hit(
     }
     if entry.w1 != entry.w0 {
         let plain = header.flags & (flags::EXTENSIBLE | flags::USED_AS_PROTOTYPE);
-        if entry.w2 >= header.slots().len
+        if entry.w2 >= header.slots_len()
             || plain != flags::EXTENSIBLE
             || !cells.get(entry.w3).valid
         {

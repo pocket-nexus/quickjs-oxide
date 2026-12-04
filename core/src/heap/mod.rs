@@ -192,7 +192,7 @@ pub struct Heap {
     /// The job queue: roots until each runs.
     pub(crate) jobs: alloc::collections::VecDeque<crate::vm::jobs::Job>,
     /// Schema-keyed compact `0xFFFF` `PackedStruct` slabs and cold inflation table.
-    pub(crate) packed: PackedStore,
+    pub(crate) packed: alloc::boxed::Box<PackedStore>,
 }
 
 /// How long an atom [`Heap::intern`] returns is kept. Atoms are otherwise
@@ -259,7 +259,7 @@ impl Heap {
             pending_closure_shapes: [None; CLOSURE_SHAPES],
             arguments_shapes: [None; 2],
             jobs: alloc::collections::VecDeque::new(),
-            packed: PackedStore::default(),
+            packed: alloc::boxed::Box::new(PackedStore::default()),
         };
         let cell = heap
             .cells

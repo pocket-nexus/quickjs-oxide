@@ -1541,7 +1541,7 @@ impl Runtime {
             pending_closure_shapes,
             arguments_shapes,
             jobs: VecDeque::new(),
-            packed: crate::heap::packed::PackedStore::default(),
+            packed: Box::new(crate::heap::packed::PackedStore::default()),
         };
         let reserved = heap.bytes();
         heap.gc

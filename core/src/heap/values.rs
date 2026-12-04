@@ -79,8 +79,27 @@ pub struct Range {
     pub len: u32,
 }
 
+const LOG_LEN: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 255 {
+        let log = i as u8;
+        let exp = log & 0x7f;
+        if exp <= 31 {
+            table[i] = ((((2 | (log >> 7)) as u64) << exp) >> 1) as u32;
+        }
+        i += 1;
+    }
+    table
+};
+
 impl Range {
     pub const EMPTY: Range = Range { start: 0, len: 0 };
+
+    #[inline(always)]
+    pub const fn len_from_log(log: u8) -> u32 {
+        LOG_LEN[log as usize]
+    }
 
     /// The `u8` code stored in object headers: the class's exponent, with
     /// bit 7 set for three times a power of two (`len = ((2 | m) << e) / 2`);
@@ -121,10 +140,10 @@ impl Range {
 
     #[inline]
     pub const fn from_log(start: u32, log: u8) -> Range {
-        if log == u8::MAX {
+        let len = LOG_LEN[log as usize];
+        if len == 0 {
             Range::EMPTY
         } else {
-            let len = ((((2 | (log >> 7)) as u64) << (log & 0x7f)) >> 1) as u32;
             Range { start, len }
         }
     }

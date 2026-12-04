@@ -337,8 +337,7 @@ pub fn validate<'a>(
             }
         }
         if insn.op == Opcode::GuardPackedStruct {
-            let desc_idx = u16::from_le_bytes([insn.b, insn.c]) as usize;
-            if desc_idx >= unit.packed_schemas.len() {
+            if (insn.imm as usize) >= unit.packed_schemas.len() {
                 return fail(at, E::ReuseRange);
             }
         }
@@ -928,7 +927,8 @@ fn step_ownership(
             );
         }
         O::GuardPackedStruct => {
-            check_not_poison(state, insn.a as usize)?;
+            check_not_poison(state, insn.b as usize)?;
+            set(state, insn.a, STATE_PRIMITIVE);
         }
         O::TakeUniqueSlot => {
             let parent = state[insn.b as usize];

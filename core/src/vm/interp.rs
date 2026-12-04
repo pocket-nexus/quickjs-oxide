@@ -514,6 +514,14 @@ fn rare_op(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: Insn) -> Resul
             };
             (insn.a, home)
         }
+        Opcode::NewPackedStruct
+        | Opcode::ReusePackedStruct
+        | Opcode::GetPackedSlot
+        | Opcode::SetPackedSlot
+        | Opcode::TakeUniqueSlot
+        | Opcode::GuardPackedStruct => {
+            return super::packed_op::packed_op(cx, frame, unit, insn);
+        }
         _ => unreachable!("{} is not a rare form", insn.op.name()),
     };
     cx.heap.vm.registers[base + register as usize] = value;
@@ -3135,25 +3143,15 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     | Opcode::ReuseObjectLit
                     | Opcode::BorrowReg
                     | Opcode::IsUniqueSpread
-                    | Opcode::ReuseSpreadLit => {
-                        let frame = current_frame!();
-                        rare_op(cx, &frame, unit, *insn)
-                    }
-                    Opcode::NewPackedStruct
+                    | Opcode::ReuseSpreadLit
+                    | Opcode::NewPackedStruct
                     | Opcode::ReusePackedStruct
                     | Opcode::GetPackedSlot
                     | Opcode::SetPackedSlot
-                    | Opcode::TakeUniqueSlot => {
+                    | Opcode::TakeUniqueSlot
+                    | Opcode::GuardPackedStruct => {
                         let frame = current_frame!();
-                        super::packed_op::packed_op(cx, &frame, unit, *insn)
-                    }
-                    Opcode::GuardPackedStruct => {
-                        let frame = current_frame!();
-                        let ok = super::packed_op::guard_packed_struct(cx, &frame, unit, *insn);
-                        if !ok {
-                            branch!('op, insn.imm as usize);
-                        }
-                        Ok(())
+                        rare_op(cx, &frame, unit, *insn)
                     }
                     Opcode::IterStart
                     | Opcode::IterNext

@@ -48,24 +48,23 @@ pub(super) fn packed_op(
             cx.heap.vm.registers[base + insn.a as usize] = val;
             Ok(())
         }
+        Opcode::GuardPackedStruct => {
+            let ok = guard_packed_struct(cx, frame, unit, insn);
+            cx.heap.vm.registers[base + insn.a as usize] = Value::bool(ok);
+            Ok(())
+        }
         _ => unreachable!("{} is not a packed_op", insn.op.name()),
     }
 }
 
-/// Checks `GuardPackedStruct`: returns `true` when `reg[a]` is a clean
-/// `PackedStruct` matching `unit.packed_schemas[b | c << 8]`.
-#[inline(never)]
-pub(super) fn guard_packed_struct(
-    cx: &mut Cx<'_>,
-    frame: &Frame,
-    unit: &CodeUnit,
-    insn: Insn,
-) -> bool {
-    let val = cx.heap.vm.registers[frame.base as usize + insn.a as usize];
+/// Checks `GuardPackedStruct`: returns `true` when `reg[b]` is a clean
+/// `PackedStruct` matching `unit.packed_schemas[imm]`.
+fn guard_packed_struct(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: Insn) -> bool {
+    let val = cx.heap.vm.registers[frame.base as usize + insn.b as usize];
     let Some(sid) = val.as_struct() else {
         return false;
     };
-    let desc_idx = u16::from_le_bytes([insn.b, insn.c]);
+    let desc_idx = insn.imm as u16;
     let proto = cx.realm.intrinsic(Intrinsic::ObjectPrototype);
     let Some(expected) = cx.heap.packed.resolve_unit_schema(
         frame.unit.index(),
