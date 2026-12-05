@@ -7,7 +7,15 @@
 //   QuickJS-Oxide so `AppState` preserves `rc == 1` (`UniqueTree`) across hardware ticks
 //   with 0 GC, with automatic fallback to `globalThis.frame` on non-Oxide hosts.
 
-import { ActionToken, decodeActionArg, decodeActionId } from "./action";
+import {
+  ActionToken,
+  decodeActionA,
+  decodeActionB,
+  decodeActionC,
+  decodeActionData,
+  decodeActionId,
+  decodeActionText,
+} from "./action";
 import { NODE_ANCHOR, RenderHost } from "./host";
 import { activeSession, bindSessionPress } from "./view";
 
@@ -47,6 +55,11 @@ let NEXT_SIB = new Int32Array(slotCap);
 let PREV_SIB = new Int32Array(slotCap);
 let PRESS_ACTION = new Int32Array(slotCap);
 let PRESS_ARG = new Int32Array(slotCap);
+let PRESS_A_F64 = new Float64Array(0);
+let PRESS_B = new Float64Array(0);
+let PRESS_C = new Float64Array(0);
+let PRESS_TEXT: string[] = [];
+let PRESS_DATA: unknown[] = [];
 const TEXTURE_MAP = new Map<string, number>();
 
 function ensureSlotCap(slot: number): void {
@@ -59,6 +72,11 @@ function ensureSlotCap(slot: number): void {
     dst.set(src);
     return dst;
   };
+  const growF64 = (src: Float64Array): Float64Array => {
+    const dst = new Float64Array(nextCap);
+    dst.set(src);
+    return dst;
+  };
   NODE_HANDLE = grow(NODE_HANDLE);
   PARENT_OF = grow(PARENT_OF);
   FIRST_CHILD = grow(FIRST_CHILD);
@@ -66,7 +84,46 @@ function ensureSlotCap(slot: number): void {
   PREV_SIB = grow(PREV_SIB);
   PRESS_ACTION = grow(PRESS_ACTION);
   PRESS_ARG = grow(PRESS_ARG);
+  if (PRESS_A_F64.length > 0) {
+    PRESS_A_F64 = growF64(PRESS_A_F64);
+  }
+  if (PRESS_B.length > 0) {
+    PRESS_B = growF64(PRESS_B);
+  }
+  if (PRESS_C.length > 0) {
+    PRESS_C = growF64(PRESS_C);
+  }
+  if (PRESS_TEXT.length > 0) {
+    while (PRESS_TEXT.length < nextCap) {
+      PRESS_TEXT.push("");
+    }
+  }
+  if (PRESS_DATA.length > 0) {
+    while (PRESS_DATA.length < nextCap) {
+      PRESS_DATA.push(undefined);
+    }
+  }
   slotCap = nextCap;
+}
+
+function clearPressSlot(slot: number): void {
+  PRESS_ACTION[slot] = 0;
+  PRESS_ARG[slot] = 0;
+  if (slot < PRESS_A_F64.length) {
+    PRESS_A_F64[slot] = 0;
+  }
+  if (slot < PRESS_B.length) {
+    PRESS_B[slot] = 0;
+  }
+  if (slot < PRESS_C.length) {
+    PRESS_C[slot] = 0;
+  }
+  if (slot < PRESS_TEXT.length) {
+    PRESS_TEXT[slot] = "";
+  }
+  if (slot < PRESS_DATA.length) {
+    PRESS_DATA[slot] = undefined;
+  }
 }
 
 function unlinkSlotChild(parentSlot: number, childSlot: number): void {
@@ -149,7 +206,7 @@ function clearSubtreeSlots(rootId: number): void {
       NEXT_SIB[cur] = 0;
       PREV_SIB[cur] = 0;
       PRESS_ACTION[cur] = 0;
-      PRESS_ARG[cur] = 0;
+      clearPressSlot(cur);
       if (cur === rootSlot) {
         break;
       }
@@ -262,35 +319,102 @@ export function curPatchImage(imgSlot: number, nodeId: number, src: string): voi
   patchImageHandle(activeSession(), imgSlot, nodeId, resolvePocketTexture(src));
 }
 
-export function bindPress(nodeId: number, actionId: number, arg: number = 0): void {
+export function bindPress(
+  nodeId: number,
+  actionId: number,
+  a: number = 0,
+  b: number = 0,
+  c: number = 0,
+  text: string = "",
+  data: unknown = undefined
+): void {
   const slot = nodeId & POCKET_SLOT_MASK;
   ensureSlotCap(slot);
   NODE_HANDLE[slot] = nodeId;
   PRESS_ACTION[slot] = actionId | 0;
-  PRESS_ARG[slot] = arg | 0;
+  PRESS_ARG[slot] = a | 0;
+  if ((a | 0) !== a || PRESS_A_F64.length > 0) {
+    if (PRESS_A_F64.length === 0) {
+      PRESS_A_F64 = new Float64Array(slotCap);
+      for (let i = 0; i < slotCap; i = i + 1) {
+        PRESS_A_F64[i] = PRESS_ARG[i];
+      }
+    }
+    PRESS_A_F64[slot] = a;
+  }
+  if (b !== 0 || PRESS_B.length > 0) {
+    if (PRESS_B.length === 0) {
+      PRESS_B = new Float64Array(slotCap);
+    }
+    PRESS_B[slot] = b;
+  }
+  if (c !== 0 || PRESS_C.length > 0) {
+    if (PRESS_C.length === 0) {
+      PRESS_C = new Float64Array(slotCap);
+    }
+    PRESS_C[slot] = c;
+  }
+  if (text !== "" || PRESS_TEXT.length > 0) {
+    if (PRESS_TEXT.length === 0) {
+      PRESS_TEXT = new Array(slotCap);
+      for (let i = 0; i < slotCap; i = i + 1) {
+        PRESS_TEXT[i] = "";
+      }
+    }
+    PRESS_TEXT[slot] = text;
+  }
+  if (data !== undefined || PRESS_DATA.length > 0) {
+    if (PRESS_DATA.length === 0) {
+      PRESS_DATA = new Array(slotCap);
+      for (let i = 0; i < slotCap; i = i + 1) {
+        PRESS_DATA[i] = undefined;
+      }
+    }
+    PRESS_DATA[slot] = data;
+  }
 }
 
 export function bindAction(nodeId: number, token: ActionToken): void {
-  bindPress(nodeId, decodeActionId(token), decodeActionArg(token));
+  bindPress(
+    nodeId,
+    decodeActionId(token),
+    decodeActionA(token),
+    decodeActionB(token),
+    decodeActionC(token),
+    decodeActionText(token),
+    decodeActionData(token)
+  );
 }
 
 export function bindNodeAction(ctx: number, nodeId: number, token: ActionToken): void {
   const actId = decodeActionId(token);
-  const arg = decodeActionArg(token);
-  bindPress(nodeId, actId, arg);
-  bindSessionPress(ctx, nodeId, actId, arg);
+  const a = decodeActionA(token);
+  const b = decodeActionB(token);
+  const c = decodeActionC(token);
+  const text = decodeActionText(token);
+  const data = decodeActionData(token);
+  bindPress(nodeId, actId, a, b, c, text, data);
+  bindSessionPress(ctx, nodeId, actId, a, b, c, text, data);
 }
 
-export function bindNodePress(ctx: number, nodeId: number, actionId: number, arg: number = 0): void {
-  bindPress(nodeId, actionId, arg);
-  bindSessionPress(ctx, nodeId, actionId, arg);
+export function bindNodePress(
+  ctx: number,
+  nodeId: number,
+  actionId: number,
+  a: number = 0,
+  b: number = 0,
+  c: number = 0,
+  text: string = "",
+  data: unknown = undefined
+): void {
+  bindPress(nodeId, actionId, a, b, c, text, data);
+  bindSessionPress(ctx, nodeId, actionId, a, b, c, text, data);
 }
 
 export function clearPress(nodeId: number): void {
   const slot = nodeId & POCKET_SLOT_MASK;
   if (slot < slotCap && NODE_HANDLE[slot] === nodeId) {
-    PRESS_ACTION[slot] = 0;
-    PRESS_ARG[slot] = 0;
+    clearPressSlot(slot);
   }
 }
 
@@ -302,6 +426,21 @@ export function createPocketRenderHost(): RenderHost {
   PREV_SIB.fill(0);
   PRESS_ACTION.fill(0);
   PRESS_ARG.fill(0);
+  if (PRESS_A_F64.length > 0) {
+    PRESS_A_F64.fill(0);
+  }
+  if (PRESS_B.length > 0) {
+    PRESS_B.fill(0);
+  }
+  if (PRESS_C.length > 0) {
+    PRESS_C.fill(0);
+  }
+  for (let i = 0; i < PRESS_TEXT.length; i = i + 1) {
+    PRESS_TEXT[i] = "";
+  }
+  for (let i = 0; i < PRESS_DATA.length; i = i + 1) {
+    PRESS_DATA[i] = undefined;
+  }
   LAST_IMG_CACHE.fill(-999);
   NODE_HANDLE[POCKET_ROOT_ID] = POCKET_ROOT_ID;
   initPocketTextures();
@@ -319,8 +458,7 @@ export function createPocketRenderHost(): RenderHost {
         FIRST_CHILD[s] = 0;
         NEXT_SIB[s] = 0;
         PREV_SIB[s] = 0;
-        PRESS_ACTION[s] = 0;
-        PRESS_ARG[s] = 0;
+        clearPressSlot(s);
         return anchor;
       }
       const id = ui.createNode(kind);
@@ -331,8 +469,7 @@ export function createPocketRenderHost(): RenderHost {
       FIRST_CHILD[s] = 0;
       NEXT_SIB[s] = 0;
       PREV_SIB[s] = 0;
-      PRESS_ACTION[s] = 0;
-      PRESS_ARG[s] = 0;
+      clearPressSlot(s);
       return id;
     },
 
@@ -390,7 +527,11 @@ let activeTouchPanCancelled: boolean = false;
 let wasTouchDown: boolean = false;
 
 let pendingActionCode: number = 0;
-let pendingActionArg: number = 0;
+let pendingActionA: number = 0;
+let pendingActionB: number = 0;
+let pendingActionC: number = 0;
+let pendingActionText: string = "";
+let pendingActionData: unknown = undefined;
 
 function resolveFocusableAncestor(startNode: number): number {
   let cur = startNode;
@@ -451,7 +592,11 @@ export function pumpPocketTouch(
   touchHit: number
 ): void {
   pendingActionCode = 0;
-  pendingActionArg = 0;
+  pendingActionA = 0;
+  pendingActionB = 0;
+  pendingActionC = 0;
+  pendingActionText = "";
+  pendingActionData = undefined;
 
   if (touchState === 2) {
     if (activeTouchNode > 0) {
@@ -504,7 +649,11 @@ export function pumpPocketTouch(
           const act = PRESS_ACTION[slot];
           if (act !== 0) {
             pendingActionCode = act;
-            pendingActionArg = PRESS_ARG[slot];
+            pendingActionA = slot < PRESS_A_F64.length ? PRESS_A_F64[slot] : PRESS_ARG[slot];
+            pendingActionB = slot < PRESS_B.length ? PRESS_B[slot] : 0;
+            pendingActionC = slot < PRESS_C.length ? PRESS_C[slot] : 0;
+            pendingActionText = slot < PRESS_TEXT.length ? PRESS_TEXT[slot] : "";
+            pendingActionData = slot < PRESS_DATA.length ? PRESS_DATA[slot] : undefined;
           }
         }
       }
@@ -518,7 +667,27 @@ export function takePendingPressAction(): number {
 }
 
 export function takePendingPressArg(): number {
-  return pendingActionArg;
+  return pendingActionA;
+}
+
+export function takePendingPressA(): number {
+  return pendingActionA;
+}
+
+export function takePendingPressB(): number {
+  return pendingActionB;
+}
+
+export function takePendingPressC(): number {
+  return pendingActionC;
+}
+
+export function takePendingPressText(): string {
+  return pendingActionText;
+}
+
+export function takePendingPressData<P = unknown>(): P {
+  return pendingActionData as P;
 }
 
 export function isPocketTouchDown(): boolean {

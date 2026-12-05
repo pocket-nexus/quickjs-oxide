@@ -20,6 +20,10 @@
 import fs from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const COMPILER_DIR = path.dirname(fileURLToPath(import.meta.url));
+const RUNTIME_INDEX_FILE = path.resolve(COMPILER_DIR, "../src/index.ts");
 
 const PROP_MAP = {
   x: "PROP_X",
@@ -45,6 +49,9 @@ const TAG_TO_KIND = {
 };
 
 function resolveImportPath(fromDir, spec) {
+  if (spec === "perceus-ui" || spec === "@perceus/ui") {
+    return RUNTIME_INDEX_FILE;
+  }
   const base = path.resolve(fromDir, spec);
   const candidates = [
     base,
@@ -527,28 +534,128 @@ function getAttr(el, name) {
   return null;
 }
 
-function emitOnPressMountOp(nodeVar, exprRaw) {
-  const expr = exprRaw.trim();
-  // 1. Tuple `[ACT_ID, ARG]`
-  const tupleMatch = /^\[\s*([^,\]]+)\s*,\s*([^\]]+)\s*\]$/.exec(expr);
-  if (tupleMatch) {
-    return `  bindNodePress(ctx, ${nodeVar}, ${tupleMatch[1].trim()}, ${tupleMatch[2].trim()});`;
+function splitTopLevelArgs(str) {
+  const parts = [];
+  let start = 0;
+  let p = 0;
+  let par = 0;
+  let br = 0;
+  let bk = 0;
+  while (p < str.length) {
+    const next = skipStringOrComment(str, p);
+    if (next !== p) {
+      p = next;
+      continue;
+    }
+    const ch = str[p];
+    if (ch === "(") par++;
+    else if (ch === ")") par--;
+    else if (ch === "{") br++;
+    else if (ch === "}") br--;
+    else if (ch === "[") bk++;
+    else if (ch === "]") bk--;
+    else if (ch === "," && par === 0 && br === 0 && bk === 0) {
+      parts.push(str.slice(start, p).trim());
+      start = p + 1;
+    }
+    p++;
   }
-  // 2. Zero-arg arrow `() => dispatchAction(ACT, ARG)` or `() => creator(ARG)`
+  const tail = str.slice(start).trim();
+  if (tail.length > 0) parts.push(tail);
+  return parts;
+}
+
+function extractParamNames(paramsStr) {
+  const out = [];
+  for (const part of splitTopLevelArgs(paramsStr)) {
+    const m = /^([A-Za-z_$][A-Za-z0-9_$]*)/.exec(part);
+    if (m) {
+      const name = m[1];
+      if (!/^_?(?:ctx|nb|qb|sb)$/.test(name)) {
+        out.push(name);
+      }
+    }
+  }
+  return out;
+}
+
+function extractLocalNames(bodyPrefix) {
+  const out = [];
+  const re = /\b(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/g;
+  let m;
+  while ((m = re.exec(bodyPrefix)) !== null) {
+    out.push(m[1]);
+  }
+  return out;
+}
+
+function exprReferencesAnyIdent(expr, idents) {
+  if (!idents || idents.length === 0) return false;
+  const set = new Set(idents);
+  let p = 0;
+  while (p < expr.length) {
+    const next = skipStringOrComment(expr, p);
+    if (next !== p) {
+      p = next;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(expr[p])) {
+      const prev = p > 0 ? expr[p - 1] : "";
+      let end = p + 1;
+      while (end < expr.length && /[A-Za-z0-9_$]/.test(expr[end])) end++;
+      const word = expr.slice(p, end);
+      if (prev !== "." && set.has(word)) {
+        return true;
+      }
+      p = end;
+      continue;
+    }
+    p++;
+  }
+  return false;
+}
+
+function emitOnPressOp(nodeVar, exprRaw) {
+  const expr = exprRaw.trim();
+  // 1. Tuple `[ACT_ID, a, b?, c?, text?, data?]`
+  if (expr.startsWith("[") && expr.endsWith("]")) {
+    const args = splitTopLevelArgs(expr.slice(1, -1));
+    if (args.length >= 1) {
+      return `  bindNodePress(ctx, ${nodeVar}, ${args.join(", ")});`;
+    }
+  }
+  // 2. Zero-arg arrow `() => dispatchAction(...)` / `() => dispatchTextAction(...)` /
+  //    `() => dispatchPayloadAction(...)` / `() => creator(...)`
   const arrowMatch = /^\(\s*\)\s*=>\s*([\s\S]+)$/.exec(expr);
   if (arrowMatch) {
     let body = arrowMatch[1].trim();
     if (body.startsWith("{") && body.endsWith("}")) {
       body = body.slice(1, -1).trim().replace(/;$/, "").trim();
     }
-    const dispMatch = /^dispatchAction\s*\(\s*([^,)]+)(?:\s*,\s*([^)]+))?\s*\)$/.exec(body);
-    if (dispMatch) {
-      const argPart = dispMatch[2] ? dispMatch[2].trim() : "0";
-      return `  bindNodePress(ctx, ${nodeVar}, ${dispMatch[1].trim()}, ${argPart});`;
+    const callMatch = /^(dispatchAction|dispatchTextAction|dispatchPayloadAction)\s*\(([\s\S]*)\)$/.exec(
+      body
+    );
+    if (callMatch) {
+      const fn = callMatch[1];
+      const args = splitTopLevelArgs(callMatch[2]);
+      if (fn === "dispatchAction" && args.length >= 1) {
+        return `  bindNodePress(ctx, ${nodeVar}, ${args.join(", ")});`;
+      }
+      if (fn === "dispatchTextAction" && args.length >= 2) {
+        const a = args[2] || "0";
+        const b = args[3] || "0";
+        return `  bindNodePress(ctx, ${nodeVar}, ${args[0]}, ${a}, ${b}, 0, ${args[1]});`;
+      }
+      if (fn === "dispatchPayloadAction" && args.length >= 2) {
+        const a = args[2] || "0";
+        const text = args[3] || '""';
+        return `  bindNodePress(ctx, ${nodeVar}, ${args[0]}, ${a}, 0, 0, ${text}, ${args[1]});`;
+      }
     }
     return `  bindNodeAction(ctx, ${nodeVar}, ${body});`;
   }
-  // 3. Direct ActionToken expression `openWindow(WIN_WIFI)` or `action(ACT_ID, ARG)`
+  // 3. Direct ActionToken expression: `focusWindow(0)`, `moveWindow(0, 120.5, 64.25)`,
+  //    `connectWifi("Lab-5G", 5180)`, `payloadAction(ACT, obj)`, etc.
   return `  bindNodeAction(ctx, ${nodeVar}, ${expr});`;
 }
 
@@ -739,12 +846,17 @@ function compileSubtree(rootEl, ctxConfig) {
       const parsedCb = parseForCallback(el.renderCallback, ctxConfig.fnName);
       const parsedRow = extractReturnOrRootJsx(parsedCb.body);
 
+      const rowParams = [
+        ...extractParamNames(`${parsedCb.itemParam}, ${parsedCb.indexParam}`),
+        ...extractLocalNames(parsedRow.prefixBody),
+      ];
       const rowCompiled = compileSubtree(parsedRow.root, {
         ...ctxConfig,
         uid: `for${listIdx}`,
         nbExpr: "nb",
         qbExpr: "qb",
         sbExpr: "sb",
+        dynamicParams: [...(ctxConfig.dynamicParams || []), ...rowParams],
       });
 
       ctxConfig.extraDecls.push(
@@ -808,7 +920,12 @@ function compileSubtree(rootEl, ctxConfig) {
           patchLines.push(`  patchImage(ctx, ${imgSlot}, ${nVar}, ${attr.value.code});`);
         }
       } else if (attr.name === "onPress") {
-        staticOps.push(emitOnPressMountOp(mountVar, attr.value.code));
+        if (exprReferencesAnyIdent(attr.value.code, ctxConfig.dynamicParams)) {
+          const nVar = ensureNodeVar(mySlot);
+          patchLines.push(emitOnPressOp(nVar, attr.value.code));
+        } else {
+          staticOps.push(emitOnPressOp(mountVar, attr.value.code));
+        }
       } else if (Object.prototype.hasOwnProperty.call(PROP_MAP, attr.name)) {
         const propConst = PROP_MAP[attr.name];
         if (attr.value.kind === "static") {
@@ -871,6 +988,9 @@ function lowerJsxViewFunction(fnName, paramsStr, headBeforeBody, bodySrc, styleT
   const extraDecls = [];
   const counters = { shows: 0, lists: 0, imgs: 64 };
 
+  const prefixBody = bodySrc.slice(0, m.index);
+  const suffixBody = bodySrc.slice(afterPos);
+
   const compiled = compileSubtree(root, {
     fnName,
     uid: "r",
@@ -882,10 +1002,8 @@ function lowerJsxViewFunction(fnName, paramsStr, headBeforeBody, bodySrc, styleT
     styleTable,
     extraDecls,
     counters,
+    dynamicParams: [...extractParamNames(paramsStr), ...extractLocalNames(prefixBody)],
   });
-
-  const prefixBody = bodySrc.slice(0, m.index);
-  const suffixBody = bodySrc.slice(afterPos);
 
   if (hasExplicitSlots) {
     return [
@@ -938,6 +1056,7 @@ function lowerJsxViewFunction(fnName, paramsStr, headBeforeBody, bodySrc, styleT
     prefixBody,
     ...compiled.patchLines,
     `${suffixBody}}`,
+    `registerViewMounter(${fnName}, mount_${fnName});`,
   ].join("\n");
 }
 
@@ -1008,16 +1127,21 @@ export function bundlePerceusTs(
     const dir = path.dirname(abs);
     const importRe = /^\s*import\s+[\s\S]*?from\s+['"]([^'"]+)['"]\s*;?/gm;
     const reExportRe = /^\s*export\s+\*\s+from\s+['"]([^'"]+)['"]\s*;?/gm;
+    const isResolvableSpec = (spec) =>
+      spec.startsWith(".") || spec === "perceus-ui" || spec === "@perceus/ui";
     let m;
     while ((m = importRe.exec(raw)) !== null) {
-      if (m[1].startsWith(".")) walk(resolveImportPath(dir, m[1]));
+      if (isResolvableSpec(m[1])) walk(resolveImportPath(dir, m[1]));
     }
     while ((m = reExportRe.exec(raw)) !== null) {
-      if (m[1].startsWith(".")) walk(resolveImportPath(dir, m[1]));
+      if (isResolvableSpec(m[1])) walk(resolveImportPath(dir, m[1]));
     }
     const baseName = path.basename(abs);
     const produceLowered = baseName === "produce.ts" ? raw : transformProduceInModule(raw);
     const jsxLowered = transformJsxInModule(produceLowered, styleTable);
+    if (jsxLowered !== produceLowered && abs !== RUNTIME_INDEX_FILE && !visited.has(RUNTIME_INDEX_FILE)) {
+      walk(RUNTIME_INDEX_FILE);
+    }
     const cleaned = stripExportsAndImports(jsxLowered).trim();
     if (cleaned.length > 0) {
       ordered.push(`// --- module: ${baseName} ---\n${cleaned}`);

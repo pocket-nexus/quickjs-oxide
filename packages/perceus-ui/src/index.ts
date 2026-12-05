@@ -26,7 +26,13 @@ export interface PerceusBaseProps {
   style?: number;
   class?: string;
   className?: string;
-  onPress?: number | [number, number] | (() => unknown);
+  onPress?:
+    | number
+    | [number, number]
+    | [number, number, number]
+    | [number, number, number, number]
+    | [number, number, number, number, string]
+    | (() => unknown);
   children?: unknown;
 }
 

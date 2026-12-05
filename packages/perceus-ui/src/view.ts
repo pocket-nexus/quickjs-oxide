@@ -6,8 +6,17 @@
 // - `Show` conditional regions and `For` LIS keyed list reconciliation run entirely on
 //   flat typed arrays without per-frame closures or VNode trees.
 
-import { ActionToken, decodeActionArg, decodeActionId, dispatchAction } from "./action";
-import { NODE_ANCHOR, RenderHost } from "./host";
+import {
+  ActionToken,
+  decodeActionA,
+  decodeActionB,
+  decodeActionC,
+  decodeActionData,
+  decodeActionId,
+  decodeActionText,
+  dispatchAction,
+} from "./action";
+import { NODE_ANCHOR, ROOT_NODE_ID, RenderHost } from "./host";
 
 export interface ShowRegion {
   parentId: number;
@@ -68,10 +77,17 @@ export interface UiSession {
   compShBase: Int32Array;
   compLsBase: Int32Array;
   pressAct: Int32Array;
-  pressArg: Int32Array;
+  pressA: Float64Array;
+  pressB: Float64Array;
+  pressC: Float64Array;
+  pressText: string[];
+  pressData: unknown[];
 }
 
+export type ViewMounter = (ctx: number, parentId?: number, anchorId?: number) => number;
+
 const SESSIONS: UiSession[] = [];
+const VIEW_MOUNTERS = new Map<unknown, ViewMounter>();
 let ACTIVE_CTX: number = 0;
 let NEXT_COMP_ID: number = 0;
 
@@ -79,6 +95,23 @@ export function registerCompiledComponent(): number {
   const id = NEXT_COMP_ID;
   NEXT_COMP_ID = id + 1;
   return id;
+}
+
+export function registerViewMounter(viewFn: unknown, mountFn: ViewMounter): void {
+  VIEW_MOUNTERS.set(viewFn, mountFn);
+}
+
+export function mountView(
+  viewFn: unknown,
+  ctx: number,
+  parentId: number = ROOT_NODE_ID,
+  anchorId: number = 0
+): number {
+  const mounter = VIEW_MOUNTERS.get(viewFn);
+  if (!mounter) {
+    throw new Error("perceus-ui: view function has no registered mounter (did you compile it with compile.mjs?)");
+  }
+  return mounter(ctx, parentId, anchorId);
 }
 
 export function resetSessions(): void {
@@ -123,7 +156,11 @@ export function createUiSession(
     compShBase: new Int32Array(compCap),
     compLsBase: new Int32Array(compCap),
     pressAct: new Int32Array(0),
-    pressArg: new Int32Array(0),
+    pressA: new Float64Array(0),
+    pressB: new Float64Array(0),
+    pressC: new Float64Array(0),
+    pressText: [],
+    pressData: [],
   };
   const id = SESSIONS.length;
   SESSIONS.push(session);
@@ -192,23 +229,91 @@ export function compListBase(ctx: number, compId: number): number {
 }
 
 // Host-agnostic node press binding for mock/test sessions (PocketJS also hooks native hit-test).
-export function bindSessionPress(ctx: number, nodeId: number, actionId: number, arg: number = 0): void {
+export function bindSessionPress(
+  ctx: number,
+  nodeId: number,
+  actionId: number,
+  a: number = 0,
+  b: number = 0,
+  c: number = 0,
+  text: string = "",
+  data: unknown = undefined
+): void {
   const s = SESSIONS[ctx];
   if (nodeId >= s.pressAct.length) {
     const nextCap = Math.max(nodeId + 64, s.pressAct.length * 2);
     const na = new Int32Array(nextCap);
-    const ng = new Int32Array(nextCap);
+    const npa = new Float64Array(nextCap);
     na.set(s.pressAct);
-    ng.set(s.pressArg);
+    npa.set(s.pressA);
     s.pressAct = na;
-    s.pressArg = ng;
+    s.pressA = npa;
+    if (s.pressB.length > 0) {
+      const npb = new Float64Array(nextCap);
+      npb.set(s.pressB);
+      s.pressB = npb;
+    }
+    if (s.pressC.length > 0) {
+      const npc = new Float64Array(nextCap);
+      npc.set(s.pressC);
+      s.pressC = npc;
+    }
+    if (s.pressText.length > 0) {
+      while (s.pressText.length < nextCap) {
+        s.pressText.push("");
+      }
+    }
+    if (s.pressData.length > 0) {
+      while (s.pressData.length < nextCap) {
+        s.pressData.push(undefined);
+      }
+    }
   }
   s.pressAct[nodeId] = actionId | 0;
-  s.pressArg[nodeId] = arg | 0;
+  s.pressA[nodeId] = a;
+  if (b !== 0 || s.pressB.length > 0) {
+    if (s.pressB.length === 0) {
+      s.pressB = new Float64Array(s.pressAct.length);
+    }
+    s.pressB[nodeId] = b;
+  }
+  if (c !== 0 || s.pressC.length > 0) {
+    if (s.pressC.length === 0) {
+      s.pressC = new Float64Array(s.pressAct.length);
+    }
+    s.pressC[nodeId] = c;
+  }
+  if (text !== "" || s.pressText.length > 0) {
+    if (s.pressText.length === 0) {
+      s.pressText = new Array(s.pressAct.length);
+      for (let i = 0; i < s.pressAct.length; i = i + 1) {
+        s.pressText[i] = "";
+      }
+    }
+    s.pressText[nodeId] = text;
+  }
+  if (data !== undefined || s.pressData.length > 0) {
+    if (s.pressData.length === 0) {
+      s.pressData = new Array(s.pressAct.length);
+      for (let i = 0; i < s.pressAct.length; i = i + 1) {
+        s.pressData[i] = undefined;
+      }
+    }
+    s.pressData[nodeId] = data;
+  }
 }
 
 export function bindSessionAction(ctx: number, nodeId: number, token: ActionToken): void {
-  bindSessionPress(ctx, nodeId, decodeActionId(token), decodeActionArg(token));
+  bindSessionPress(
+    ctx,
+    nodeId,
+    decodeActionId(token),
+    decodeActionA(token),
+    decodeActionB(token),
+    decodeActionC(token),
+    decodeActionText(token),
+    decodeActionData(token)
+  );
 }
 
 export function triggerSessionPress(ctx: number, nodeId: number): boolean {
@@ -216,7 +321,14 @@ export function triggerSessionPress(ctx: number, nodeId: number): boolean {
   if (nodeId > 0 && nodeId < s.pressAct.length) {
     const act = s.pressAct[nodeId];
     if (act !== 0) {
-      dispatchAction(act, s.pressArg[nodeId]);
+      dispatchAction(
+        act,
+        s.pressA[nodeId],
+        nodeId < s.pressB.length ? s.pressB[nodeId] : 0,
+        nodeId < s.pressC.length ? s.pressC[nodeId] : 0,
+        nodeId < s.pressText.length ? s.pressText[nodeId] : "",
+        nodeId < s.pressData.length ? s.pressData[nodeId] : undefined
+      );
       return true;
     }
   }
@@ -668,8 +780,41 @@ export function reconcileKeyedList<T>(
   const oldLen = list.curLen;
   const newLen = items.length;
   ensureListCapacity(list, newLen);
-  for (let i = 0; i < newLen; i = i + 1) {
-    list.nextKeys[i] = getKey(items[i]);
+
+  // Fast path when length matches and keys are unchanged: skip structural diff/LIS and
+  // only run SlotBank dirty-checked row patches (never retains `items` so Perceus linear
+  // arrays stay `rc == 1` and in-place `.with(i, ...)` item edits still propagate!).
+  if (oldLen === newLen) {
+    let keysMatch: boolean = true;
+    for (let i = 0; i < newLen; i = i + 1) {
+      const k = getKey(items[i]);
+      list.nextKeys[i] = k;
+      if (k !== list.curKeys[i]) {
+        keysMatch = false;
+        for (let j = i + 1; j < newLen; j = j + 1) {
+          list.nextKeys[j] = getKey(items[j]);
+        }
+        break;
+      }
+    }
+    if (keysMatch) {
+      for (let i = 0; i < newLen; i = i + 1) {
+        const row = list.curRows[i];
+        patchRow(
+          items[i],
+          ctx,
+          list.rowNodeBase[row],
+          list.rowNumBase[row],
+          list.rowStrBase[row],
+          i
+        );
+      }
+      return;
+    }
+  } else {
+    for (let i = 0; i < newLen; i = i + 1) {
+      list.nextKeys[i] = getKey(items[i]);
+    }
   }
 
   let start: number = 0;

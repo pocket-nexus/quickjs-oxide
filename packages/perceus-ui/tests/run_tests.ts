@@ -12,9 +12,9 @@
 import {
   EVT_ACTION,
   EVT_TICK,
+  For,
   NODE_TEXT,
   NODE_VIEW,
-  PROP_H,
   PROP_OPACITY,
   PROP_VALUE,
   PROP_W,
@@ -28,45 +28,51 @@ import {
   allocNodeSlots,
   allocNumSlots,
   allocStrSlots,
-  bindNodeAction,
-  bindNodePress,
   checksumFastHost,
   checksumScene,
   commitUiSession,
-  compNodeBase,
-  compNumBase,
-  compStrBase,
   createCallbackDriver,
   createFastBufferHost,
   createKeyedListRegion,
   createShowRegion,
   createTreeMockHost,
   createUiSession,
+  decodeActionA,
   decodeActionArg,
+  decodeActionB,
+  decodeActionC,
+  decodeActionData,
   decodeActionId,
+  decodeActionText,
   defineAction,
   defineApp,
+  definePayloadAction,
+  defineTextAction,
+  dispatchToken,
+  drainActions,
   drainEffects,
   emitEffect,
   emitTextEffect,
-  initCompSlots,
   makeSpring,
   mountApp,
   mountNode,
+  mountView,
   patchProp,
   patchStyle,
   patchText,
   popDispatchedAction,
+  poppedActionA,
   poppedActionArg,
-  produce,
+  poppedActionB,
+  poppedActionC,
+  poppedActionData,
+  poppedActionText,
   reconcileKeyedList,
-  registerCompiledComponent,
   resetActionQueue,
   resetEffects,
   resetSessions,
   retargetSpring,
   setStaticProp,
-  setStaticText,
   showNodeBase,
   showNumBase,
   showStrBase,
@@ -93,8 +99,6 @@ import {
   stepWindows,
 } from "../examples/tab5-factory/model";
 import { ACT_DISMISS_WIN, ACT_OPEN_PANEL, ACT_TOGGLE_CHG } from "../examples/tab5-factory/styles";
-
-declare function mount_ClickCardView(ctx: number, parentId?: number, anchorId?: number): number;
 
 function assertEq(
   actual: number | string | boolean,
@@ -414,15 +418,55 @@ function testFbipPurityAndProduceMacro(): void {
 }
 
 // ---------------------------------------------------------------------------
-// Test 5: Zero-Closure `defineAction` + JSX `onPress` + `EffectQueue`
+// Test 5: Zero-Closure Actions (Scalar, Multi-Float, String & Struct Payloads) + EffectQueue
 // ---------------------------------------------------------------------------
+interface WifiPayload {
+  ssid: string;
+  port: number;
+  tls: boolean;
+}
+
 const ACT_SELECT_ITEM: number = 17;
+const ACT_DRAG_WIN: number = 18;
+const ACT_SEARCH_TEXT: number = 19;
+const ACT_CONNECT_WIFI: number = 20;
+const ACT_ROW_CLICK: number = 21;
+
 const selectItem = defineAction(ACT_SELECT_ITEM);
+const dragWin = defineAction(ACT_DRAG_WIN);
+const searchText = defineTextAction(ACT_SEARCH_TEXT);
+const connectWifi = definePayloadAction<WifiPayload>(ACT_CONNECT_WIFI);
+const clickRow = defineAction(ACT_ROW_CLICK);
+
+const DEMO_WIFI: WifiPayload = { ssid: "Tab5-Lab-5G", port: 8443, tls: true };
 
 function ClickCardView(count: number, ctx: number): void {
   return (
     <View w={100} h={40} value={count} onPress={selectItem(42)} class="btn-primary rounded">
       <Text text="Select 42" />
+      <View w={40} h={20} onPress={dragWin(3, 128.5, 64.25)} />
+      <View w={40} h={20} onPress={searchText("perceus-ui", 7, 1.5)} />
+      <View w={40} h={20} onPress={connectWifi(DEMO_WIFI, 99, "wifi")} />
+    </View>
+  );
+}
+
+interface ClickRowItem {
+  id: number;
+  title: string;
+  score: number;
+}
+
+function AutoForView(rows: ClickRowItem[], ctx: number): void {
+  return (
+    <View w={200} h={100}>
+      <For each={rows} key={(r: ClickRowItem) => r.id}>
+        {(r: ClickRowItem, idx: number) => (
+          <View y={idx * 20} value={r.score} onPress={clickRow(r.id, r.title)}>
+            <Text text={r.title} />
+          </View>
+        )}
+      </For>
     </View>
   );
 }
@@ -432,20 +476,110 @@ function testZeroClosureActionsAndEffectQueue(): void {
   resetActionQueue();
   resetEffects();
 
+  // 1. Compact scalar ActionToken backward compatibility (signed i32)
   const tokNeg = selectItem(-7);
   assertEq(decodeActionId(tokNeg), ACT_SELECT_ITEM, "negative arg token preserves actionId");
   assertEq(decodeActionArg(tokNeg), -7, "negative arg token preserves signed arg");
 
+  // 2. Multi-scalar & floating-point ActionToken (no i32 truncation)
+  const tokDrag = dragWin(3, 128.5, 64.25);
+  assertEq(decodeActionId(tokDrag), ACT_DRAG_WIN, "rich float token preserves actionId");
+  assertEq(decodeActionA(tokDrag), 3, "rich float token preserves arg A");
+  assertEq(decodeActionB(tokDrag), 128.5, "rich float token preserves float arg B");
+  assertEq(decodeActionC(tokDrag), 64.25, "rich float token preserves float arg C");
+
+  // 3. String payload token
+  const tokSearch = searchText("hello world", 12, 0.5);
+  assertEq(decodeActionId(tokSearch), ACT_SEARCH_TEXT, "text action preserves actionId");
+  assertEq(decodeActionText(tokSearch), "hello world", "text action preserves string");
+  assertEq(decodeActionA(tokSearch), 12, "text action preserves numeric arg A");
+  assertEq(decodeActionB(tokSearch), 0.5, "text action preserves float arg B");
+
+  // 4. Structured payload token
+  const tokWifi = connectWifi(DEMO_WIFI, 5, "primary");
+  assertEq(decodeActionId(tokWifi), ACT_CONNECT_WIFI, "payload action preserves actionId");
+  assertEq(decodeActionA(tokWifi), 5, "payload action preserves numeric arg A");
+  assertEq(decodeActionText(tokWifi), "primary", "payload action preserves text");
+  assertEq(decodeActionData<WifiPayload>(tokWifi).ssid, "Tab5-Lab-5G", "payload object ssid matches");
+  assertEq(decodeActionData<WifiPayload>(tokWifi).port, 8443, "payload object port matches");
+
+  // 5. Direct dispatchToken + drainActions
+  dispatchToken(tokDrag);
+  dispatchToken(tokSearch);
+  let actLog = "";
+  const drainedActs = drainActions((id, a, b, c, text) => {
+    actLog = actLog + id + ":" + a + ":" + b + ":" + c + ":" + text + ";";
+  });
+  assertEq(drainedActs, 2, "drainActions drained 2 rich actions");
+  assertEq(actLog, "18:3:128.5:64.25:;19:12:0.5:0:hello world;", "rich action queue preserved all channels");
+
+  // 6. JSX compiled view using `mountView(...)` (no manual `declare function mount_*`!)
   const host = createTreeMockHost(false);
-  const ctx = createUiSession(host, 16, 16, 8);
-  const btnId = mount_ClickCardView(ctx, ROOT_NODE_ID);
+  const ctx = createUiSession(host, 32, 32, 16);
+  const btnId = mountView(ClickCardView, ctx, ROOT_NODE_ID);
   ClickCardView(9, ctx);
 
-  // Trigger simulated press on mounted JSX `<View onPress={selectItem(42)}>`
-  assertTrue(triggerSessionPress(ctx, btnId), "JSX onPress bound static action to node");
-  const poppedId = popDispatchedAction();
-  assertEq(poppedId, ACT_SELECT_ITEM, "dispatched actionId matches");
+  // Trigger scalar press on root node
+  assertTrue(triggerSessionPress(ctx, btnId), "JSX onPress bound static scalar action");
+  assertEq(popDispatchedAction(), ACT_SELECT_ITEM, "dispatched scalar actionId matches");
   assertEq(poppedActionArg(), 42, "dispatched scalar arg matches");
+
+  // Trigger rich child button presses (multi-float, string, structured object)
+  const rootNode = host.nodes.get(btnId)!;
+  const dragNode = rootNode.children[1];
+  const searchNode = rootNode.children[2];
+  const wifiNode = rootNode.children[3];
+
+  assertTrue(triggerSessionPress(ctx, dragNode), "JSX multi-float onPress bound");
+  assertEq(popDispatchedAction(), ACT_DRAG_WIN, "drag actionId matches");
+  assertEq(poppedActionA(), 3, "drag A matches");
+  assertEq(poppedActionB(), 128.5, "drag float B matches");
+  assertEq(poppedActionC(), 64.25, "drag float C matches");
+
+  assertTrue(triggerSessionPress(ctx, searchNode), "JSX string onPress bound");
+  assertEq(popDispatchedAction(), ACT_SEARCH_TEXT, "search actionId matches");
+  assertEq(poppedActionText(), "perceus-ui", "search string payload matches");
+  assertEq(poppedActionA(), 7, "search A matches");
+  assertEq(poppedActionB(), 1.5, "search float B matches");
+
+  assertTrue(triggerSessionPress(ctx, wifiNode), "JSX structured payload onPress bound");
+  assertEq(popDispatchedAction(), ACT_CONNECT_WIFI, "wifi actionId matches");
+  assertEq(poppedActionA(), 99, "wifi A matches");
+  assertEq(poppedActionText(), "wifi", "wifi text matches");
+  assertEq(poppedActionData<WifiPayload>().ssid, "Tab5-Lab-5G", "wifi struct ssid matches");
+  assertEq(poppedActionData<WifiPayload>().port, 8443, "wifi struct port matches");
+
+  // 7. `<For>` without `version` or `maxRows`: automatic fast path, in-place field updates,
+  //    dynamic growth beyond default 16 rows, AND dynamic per-row rich `onPress`!
+  resetSessions();
+  resetActionQueue();
+  const listHost = createTreeMockHost(false);
+  const lctx = createUiSession(listHost, 128, 128, 64);
+  const listRoot = mountView(AutoForView, lctx, ROOT_NODE_ID);
+  const rows1: ClickRowItem[] = [];
+  for (let i = 0; i < 20; i = i + 1) {
+    rows1.push({ id: 100 + i, title: "Row-" + i, score: i * 10 });
+  }
+  AutoForView(rows1, lctx);
+  const writesAfterMount = listHost.stats.propWrites;
+  const insertsAfterMount = listHost.stats.inserts;
+
+  // Same keys & same fields -> 0 host writes, 0 inserts (without any manual `version` prop!)
+  AutoForView(rows1, lctx);
+  assertEq(listHost.stats.propWrites, writesAfterMount, "versionless <For> elides writes when unchanged");
+  assertEq(listHost.stats.inserts, insertsAfterMount, "versionless <For> performs 0 inserts when keys match");
+
+  // Update item score/title in-place while keeping keys identical -> propagates automatically!
+  const rows2 = rows1.with(5, { id: 105, title: "Row-5-Updated", score: 999 });
+  AutoForView(rows2, lctx);
+  assertEq(listHost.stats.inserts, insertsAfterMount, "same-key item edit moves 0 nodes");
+  const container = listHost.nodes.get(listRoot)!;
+  const row5NodeId = container.children[5];
+  assertEq(listHost.nodes.get(row5NodeId)!.props[PROP_VALUE], 999, "same-key item prop edit propagated");
+  assertTrue(triggerSessionPress(lctx, row5NodeId), "dynamic <For> row onPress bound");
+  assertEq(popDispatchedAction(), ACT_ROW_CLICK, "row click actionId matches");
+  assertEq(poppedActionA(), 105, "row click id payload matches");
+  assertEq(poppedActionText(), "Row-5-Updated", "row click updated string payload matches");
 
   // Verify EffectQueue outbox
   emitEffect(1, 80, 1);
@@ -546,6 +680,41 @@ function testDriverEquivalence(): void {
   assertEq(app.peekState().ticks, lin.ticks, "defineApp ticks match linear loop");
   assertEq(app.peekState().score, lin.score, "defineApp score matches linear loop");
   assertEq(checksumScene(h2), checksumScene(h1), "defineApp scene checksum matches linear loop");
+
+  // Also verify `mountApp` without explicit `mount:` using compiled JSX view + rich EVT_ACTION payload!
+  resetSessions();
+  resetActionQueue();
+  const h3 = createTreeMockHost(false);
+  const appSpec = defineApp<RichAppState>({
+    init: () => ({ ticks: 0, lastText: "", lastX: 0 }),
+    update(s: RichAppState, ev: UiEvent): RichAppState {
+      if (ev.kind === EVT_ACTION && ev.a === ACT_SEARCH_TEXT) {
+        return { ...s, lastText: ev.text || "", lastX: ev.c };
+      }
+      return { ...s, ticks: s.ticks + 1 };
+    },
+    view: AutoMountAppView,
+  });
+  const mounted = mountApp(h3, appSpec, 16, 16, 8);
+  dispatchToken(searchText("query-42", 1, 3.25));
+  mounted.tick(16);
+  assertEq(mounted.peekState().ticks, 1, "auto-mounted app ticked");
+  assertEq(mounted.peekState().lastText, "query-42", "mountApp forwarded action string payload");
+  assertEq(mounted.peekState().lastX, 3.25, "mountApp forwarded action float payload");
+}
+
+interface RichAppState {
+  ticks: number;
+  lastText: string;
+  lastX: number;
+}
+
+function AutoMountAppView(s: RichAppState, ctx: number): void {
+  return (
+    <View w={100} h={40} value={s.ticks}>
+      <Text text={s.lastText} />
+    </View>
+  );
 }
 
 // ---------------------------------------------------------------------------

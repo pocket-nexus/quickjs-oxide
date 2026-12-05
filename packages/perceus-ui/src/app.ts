@@ -6,9 +6,16 @@
 // 2. Host-managed `Roots::linear` (`step_linear` + `borrow_linear` / `ui.__mountLinear`), or
 // 3. A standalone callback driver (`createCallbackDriver`) for unit tests.
 
-import { popDispatchedAction, poppedActionArg } from "./action";
+import {
+  popDispatchedAction,
+  poppedActionA,
+  poppedActionB,
+  poppedActionC,
+  poppedActionData,
+  poppedActionText,
+} from "./action";
 import { ROOT_NODE_ID, RenderHost } from "./host";
-import { commitUiSession, createUiSession } from "./view";
+import { commitUiSession, createUiSession, mountView } from "./view";
 
 export const EVT_TICK: number = 0;
 export const EVT_POINTER_DOWN: number = 1;
@@ -21,16 +28,27 @@ export interface UiEvent {
   a: number;
   b: number;
   c: number;
+  d?: number;
+  text?: string;
+  data?: unknown;
 }
 
-export function makeEvent(kind: number, a: number = 0, b: number = 0, c: number = 0): UiEvent {
-  return { kind: kind, a: a, b: b, c: c };
+export function makeEvent(
+  kind: number,
+  a: number = 0,
+  b: number = 0,
+  c: number = 0,
+  d: number = 0,
+  text: string = "",
+  data: unknown = undefined
+): UiEvent {
+  return { kind: kind, a: a, b: b, c: c, d: d, text: text, data: data };
 }
 
 export interface AppSpec<S> {
   init: () => S;
   update: (state: S, ev: UiEvent) => S;
-  mount: (ctx: number, rootId: number) => number;
+  mount?: (ctx: number, rootId: number) => number;
   view: (state: S, ctx: number) => void;
 }
 
@@ -53,7 +71,11 @@ export function mountApp<S>(
   maxStrs: number = 128
 ): MountedApp<S> {
   const ctx = createUiSession(host, maxNodes, maxNums, maxStrs);
-  spec.mount(ctx, ROOT_NODE_ID);
+  if (spec.mount) {
+    spec.mount(ctx, ROOT_NODE_ID);
+  } else {
+    mountView(spec.view, ctx, ROOT_NODE_ID);
+  }
   const driver = createCallbackDriver(ctx, spec.init(), spec.update, spec.view);
   return {
     ctx: ctx,
@@ -64,7 +86,15 @@ export function mountApp<S>(
         if (actId === 0) {
           break;
         }
-        driver.dispatch({ kind: EVT_ACTION, a: actId, b: poppedActionArg(), c: 0 });
+        driver.dispatch({
+          kind: EVT_ACTION,
+          a: actId,
+          b: poppedActionA(),
+          c: poppedActionB(),
+          d: poppedActionC(),
+          text: poppedActionText(),
+          data: poppedActionData(),
+        });
       }
       driver.tick(dtMs);
     },
