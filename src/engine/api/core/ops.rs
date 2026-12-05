@@ -435,13 +435,15 @@ impl View<'_> {
         source: &[u8],
         options: &EvalOptions,
     ) -> JsResult<Value> {
-        let script = self.compile_script_bytes(
+        let script = self.compile_script_bytes_with_diag(
             source,
             &options.filename,
             options.transient,
             options.typescript
                 || crate::engine::compiler::is_typescript_filename(&options.filename),
             options.perceus,
+            options.perceus_warn,
+            options.perceus_report,
         )?;
         self.execute(&script)
     }
@@ -490,13 +492,15 @@ impl View<'_> {
         source: &[u8],
         options: &CompileOptions,
     ) -> JsResult<FunctionBytecodeRef> {
-        self.compile_script_bytes(
+        self.compile_script_bytes_with_diag(
             source,
             &options.filename,
             options.transient,
             options.typescript
                 || crate::engine::compiler::is_typescript_filename(&options.filename),
             options.perceus,
+            options.perceus_warn,
+            options.perceus_report,
         )
     }
 
@@ -506,12 +510,14 @@ impl View<'_> {
         source: &[u8],
         filename: &str,
     ) -> JsResult<FunctionBytecodeRef> {
-        self.compile_script_bytes(
+        self.compile_script_bytes_with_diag(
             source,
             filename,
             false,
             crate::engine::compiler::is_typescript_filename(filename),
             true,
+            false,
+            false,
         )
     }
 
@@ -519,38 +525,53 @@ impl View<'_> {
     /// in the heap, which frees it once no function names it. Inside a host
     /// function all code is transient.
     #[cfg(feature = "compiler")]
-    fn compile_script_bytes(
+    #[allow(clippy::too_many_arguments)]
+    fn compile_script_bytes_with_diag(
         &mut self,
         source: &[u8],
         filename: &str,
         transient: bool,
         typescript: bool,
         perceus: bool,
+        perceus_warn: bool,
+        perceus_report: bool,
     ) -> JsResult<FunctionBytecodeRef> {
         let debug_info = self.shared.debug_info.get();
+        let warn = perceus_warn || self.shared.perceus_warn.get();
+        let report = perceus_report || self.shared.perceus_report.get();
         let lowered = {
             let mut compiler = self.core.compiler(transient);
-            super::compile::compile_script_with_ts(
+            super::compile::compile_script_with_diagnostics(
                 &mut compiler,
                 source,
                 filename,
                 debug_info,
                 typescript,
                 perceus,
+                warn,
+                report,
             )
         };
         match lowered {
-            Ok(lowered) => Ok(FunctionBytecodeRef::new(
-                self.lift_object(lowered.function),
-                #[cfg(test)]
-                source,
-                #[cfg(test)]
-                filename,
-                #[cfg(test)]
-                debug_info,
-                #[cfg(test)]
-                typescript,
-            )),
+            Ok(mut lowered) => {
+                if !lowered.diagnostics.is_empty() {
+                    self.shared
+                        .perceus_diagnostics
+                        .borrow_mut()
+                        .extend(std::mem::take(&mut lowered.diagnostics));
+                }
+                Ok(FunctionBytecodeRef::new(
+                    self.lift_object(lowered.function),
+                    #[cfg(test)]
+                    source,
+                    #[cfg(test)]
+                    filename,
+                    #[cfg(test)]
+                    debug_info,
+                    #[cfg(test)]
+                    typescript,
+                ))
+            }
             Err(ScriptCompileError::Front(error)) => {
                 Err(self.throw_compile_error(&error, source, filename))
             }
@@ -634,13 +655,15 @@ impl View<'_> {
         source: &[u8],
         options: &CompileOptions,
     ) -> JsResult<ModuleBytecodeRef> {
-        self.compile_module_bytes_with_import_meta_and_ts(
+        self.compile_module_bytes_with_import_meta_and_diag(
             source,
             &options.filename,
             Vec::new(),
             options.typescript
                 || crate::engine::compiler::is_typescript_filename(&options.filename),
             options.perceus,
+            options.perceus_warn,
+            options.perceus_report,
         )
     }
 
@@ -678,17 +701,44 @@ impl View<'_> {
         typescript: bool,
         perceus: bool,
     ) -> JsResult<ModuleBytecodeRef> {
+        self.compile_module_bytes_with_import_meta_and_diag(
+            source,
+            filename,
+            import_meta,
+            typescript,
+            perceus,
+            false,
+            false,
+        )
+    }
+
+    #[cfg(feature = "compiler")]
+    #[allow(clippy::too_many_arguments)]
+    fn compile_module_bytes_with_import_meta_and_diag(
+        &mut self,
+        source: &[u8],
+        filename: &str,
+        import_meta: Vec<(String, Value)>,
+        typescript: bool,
+        perceus: bool,
+        perceus_warn: bool,
+        perceus_report: bool,
+    ) -> JsResult<ModuleBytecodeRef> {
         self.modules_supported()?;
         let debug_info = self.shared.debug_info.get();
+        let warn = perceus_warn || self.shared.perceus_warn.get();
+        let report = perceus_report || self.shared.perceus_report.get();
         let compiled = {
             let mut compiler = self.core.compiler(false);
-            super::compile::compile_module_with_ts(
+            super::compile::compile_module_with_diagnostics(
                 &mut compiler,
                 filename,
                 source,
                 debug_info,
                 typescript,
                 perceus,
+                warn,
+                report,
             )
         };
         match compiled {
@@ -775,6 +825,53 @@ impl View<'_> {
         self.temp(function);
         let args = arguments.into_core_args(self)?;
         let result = self.core.call(function, receiver, &args);
+        let raw = self.complete_with(result)?;
+        R::from_core_js(self, raw)
+    }
+
+    pub(crate) fn set_linear_state_cloned(&mut self, value: &Value) -> JsResult<()> {
+        let raw = self.lower(value)?;
+        self.core
+            .set_linear_state_cloned(raw)
+            .map_err(|_| RuntimeError::OutOfMemory)
+    }
+
+    pub(crate) fn clear_linear_state(&mut self) -> JsResult<()> {
+        self.core.clear_linear_state();
+        Ok(())
+    }
+
+    pub(crate) fn has_linear_state(&mut self) -> JsResult<bool> {
+        Ok(self.core.has_linear_state())
+    }
+
+    pub(crate) fn step_linear<Args: IntoJsArgs>(
+        &mut self,
+        step: &CallableRef,
+        arguments: Args,
+    ) -> JsResult<()> {
+        let function = self.function(step)?;
+        let args = arguments.into_core_args(self)?;
+        let state = self.core.take_linear_state();
+        let result = self
+            .core
+            .call_linear(function, oxide_core::Value::UNDEFINED, state, &args);
+        let next_state = self.complete_with(result)?;
+        self.core.set_linear_state(next_state);
+        Ok(())
+    }
+
+    pub(crate) fn borrow_linear<R: FromJs, Args: IntoJsArgs>(
+        &mut self,
+        view: &CallableRef,
+        arguments: Args,
+    ) -> JsResult<R> {
+        let function = self.function(view)?;
+        let args = arguments.into_core_args(self)?;
+        let state = self.core.linear_state();
+        let result =
+            self.core
+                .call_borrow_with(function, oxide_core::Value::UNDEFINED, state, &args);
         let raw = self.complete_with(result)?;
         R::from_core_js(self, raw)
     }
@@ -1728,4 +1825,21 @@ js_ops! {
     /// The value a host object holds; `None` for an ordinary object or a
     /// value of another type.
     fn host_data[T: 'static](&mut self, object: &ObjectRef) -> JsResult<Option<Rc<T>>>;
+
+    // ---- cross-turn Perceus linear state ----
+
+    /// Deep-clones `value`'s `PackedStruct` / plain dense `Array` tree into
+    /// unaliased `rc == 1` slots and installs it as the runtime's single-owner
+    /// linear state root.
+    fn set_linear_state_cloned(&mut self, value: &Value) -> JsResult<()>;
+    /// Drops and clears the runtime's single-owner linear state root.
+    fn clear_linear_state(&mut self) -> JsResult<()>;
+    /// Whether a single-owner linear state root is currently installed.
+    fn has_linear_state(&mut self) -> JsResult<bool>;
+    /// Advances the runtime's linear state root in place by calling
+    /// `step(linear_state, ...arguments)` via `PERCEUS_CALL` without RC saturation.
+    fn step_linear[Args: IntoJsArgs](&mut self, step: &CallableRef, arguments: Args) -> JsResult<()>;
+    /// Invokes `view(linear_state, ...arguments)` borrowing the linear state
+    /// root read-only via `PERCEUS_BORROW` without saturating or dropping it.
+    fn borrow_linear[R: FromJs, Args: IntoJsArgs](&mut self, view: &CallableRef, arguments: Args) -> JsResult<R>;
 }

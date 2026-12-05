@@ -303,7 +303,7 @@ fn read_unit(
     let constants = reader.list(1, |reader| read_constant(reader, strings))?;
     let packed_schemas = reader.list(6, |reader| {
         let field_count = reader.count(5)?;
-        if field_count == 0 || field_count > 16 {
+        if field_count == 0 || field_count > crate::bytecode::MAX_PACKED_FIELDS {
             return Err(ImageError::Malformed);
         }
         let mut keys = Vec::with_capacity(field_count);

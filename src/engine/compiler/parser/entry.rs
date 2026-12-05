@@ -325,6 +325,7 @@ impl<'source> Parser<'source> {
             pending_unsupported: parser.pending_unsupported,
             path_scratch: Vec::new(),
             ts_schemas: parser.ts_env.schemas,
+            ts_oversized_interfaces: parser.ts_env.oversized_interfaces,
         })
     }
 }

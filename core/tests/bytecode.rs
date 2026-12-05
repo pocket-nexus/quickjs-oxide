@@ -1402,7 +1402,7 @@ fn perceus_verifier_fuzz_under_gc_stress() {
             let rb = 1 + rng.u8(regs - 1);
             let rc = 1 + rng.u8(regs - 1);
             let key = if rng.range(2) == 0 { key_a } else { key_b };
-            match rng.range(26) {
+            match rng.range(29) {
                 0 => {
                     b.raw(Insn::new(Opcode::NewObjectLit, a, rng.u8(2), 0, 2));
                 }
@@ -1523,11 +1523,31 @@ fn perceus_verifier_fuzz_under_gc_stress() {
                     }
                 }
                 23 => {
-                    b.raw(Insn::new(Opcode::NewArray, a, rb, rng.u8(2), 1));
+                    b.raw(Insn::new(Opcode::NewArray, a, rb, rng.u8(3), 1));
                 }
                 24 => {
                     // Store to global to test escape-checking!
                     b.a_key(Opcode::SetGlobal, a, key);
+                }
+                25 => {
+                    if a != rb && a != rc {
+                        b.abc(Opcode::TakeUniqueElem, a, rb, rc);
+                    }
+                }
+                26 => {
+                    let method_base = 1 + rng.u8(regs.saturating_sub(4).max(1));
+                    if method_base + 2 < regs
+                        && a != rb
+                        && rb != method_base
+                        && rb != method_base + 1
+                        && rb != method_base + 2
+                    {
+                        b.abc(Opcode::ReuseArrayWith, a, rb, method_base);
+                    }
+                }
+                27 => {
+                    // O(1) Array.length fast slot (`c = 0xff`)
+                    b.raw(Insn::new(Opcode::GetPackedSlot, a, rb, 0xff, key.raw()));
                 }
                 _ => {
                     b.a(Opcode::Throw, a);
@@ -1593,5 +1613,177 @@ fn perceus_verifier_fuzz_under_gc_stress() {
     assert!(
         validated_and_ran >= 150 && rejected > 0,
         "expected rich fuzz coverage: validated_and_ran={validated_and_ran}, rejected={rejected}"
+    );
+}
+
+#[test]
+fn validator_checks_array_with_64_field_packed_and_reborrow_tree() {
+    use oxide_core::HeapLimits;
+    use oxide_core::Runtime;
+    use oxide_core::bytecode::perceus_flags;
+    use oxide_core::heap::packed::{PackedFieldType, PackedSchemaDesc};
+
+    let mut rt = Runtime::new(HeapLimits::default()).unwrap();
+    let atoms_65: Vec<_> = (0..65)
+        .map(|i| {
+            let name = format!("f{i}");
+            rt.heap_mut().intern_pinned(&name).unwrap()
+        })
+        .collect();
+    let keys_65: Vec<PropertyKey> = atoms_65.iter().map(|&a| PropertyKey::atom(a)).collect();
+
+    // 1. 64-field PackedSchemaDesc validates and executes under gc-stress!
+    let schema_64 = PackedSchemaDesc {
+        keys: atoms_65[..64].to_vec().into_boxed_slice(),
+        types: vec![PackedFieldType::Number; 64].into_boxed_slice(),
+    };
+    let mut b64 = CodeBuilder::new();
+    for i in 0..64u8 {
+        b64.a_int(Opcode::LoadInt, 2 + i, i as i32);
+    }
+    b64.raw(Insn::new(Opcode::NewPackedStruct, 1, 2, 1, 0));
+    b64.raw(Insn::new(
+        Opcode::GetPackedSlot,
+        2,
+        1,
+        0x80 | 63,
+        keys_65[63].raw(),
+    ));
+    b64.a(Opcode::DropReg, 1);
+    b64.a(Opcode::Return, 2);
+    let unit64 = b64.finish(UnitLayout {
+        register_count: 68,
+        local_count: 1,
+        packed_schemas: vec![schema_64],
+        ..UnitLayout::default()
+    });
+    validate(&unit64).expect("64-field PackedStruct unit should validate");
+    let uid64 = rt.compiler().publish(unit64).unwrap();
+    let fn64 = rt.compiler().instantiate(uid64, &[&[]]).unwrap();
+    let h64 = rt.hold(Value::object(fn64));
+    let out64 = rt.call(Value::object(fn64), Value::UNDEFINED, &[]).unwrap();
+    assert_eq!(out64.as_int32(), Some(63));
+    rt.release(h64);
+
+    // 2. 65-field PackedSchemaDesc is rejected by validator.
+    let schema_65 = PackedSchemaDesc {
+        keys: atoms_65.clone().into_boxed_slice(),
+        types: vec![PackedFieldType::Number; 65].into_boxed_slice(),
+    };
+    let mut b65 = CodeBuilder::new();
+    for i in 0..65u8 {
+        b65.a_int(Opcode::LoadInt, 2 + i, 0);
+    }
+    b65.raw(Insn::new(Opcode::NewPackedStruct, 1, 2, 0, 0));
+    b65.a(Opcode::Return, 1);
+    let unit65 = b65.finish(UnitLayout {
+        register_count: 70,
+        packed_schemas: vec![schema_65],
+        ..UnitLayout::default()
+    });
+    assert!(
+        validate(&unit65).is_err(),
+        "65-field PackedStruct must be rejected"
+    );
+
+    // 3. NewArray(c = 2) + TakeUniqueElem + ReuseArrayWith positive & negative cases.
+    let mut b_aw_ok = CodeBuilder::new();
+    b_aw_ok.raw(Insn::new(Opcode::NewObjectLit, 2, 1, 0, 1));
+    b_aw_ok.raw(Insn::new(Opcode::NewArray, 1, 2, 2, 1)); // r1 = UniqueTree Array
+    b_aw_ok.a(Opcode::LoadUndefined, 3); // method fallback slot
+    b_aw_ok.a_int(Opcode::LoadInt, 4, 0); // idx = 0
+    b_aw_ok.abc(Opcode::TakeUniqueElem, 6, 1, 4); // r6 = UniqueTree elem
+    b_aw_ok.ab(Opcode::MoveUnique, 5, 6); // r5 = val
+    b_aw_ok.abc(Opcode::ReuseArrayWith, 2, 1, 3); // in-place update (`dst != donor`)!
+    b_aw_ok.a(Opcode::EscapeReg, 2);
+    b_aw_ok.a(Opcode::Return, 2);
+    let unit_aw_ok = b_aw_ok.finish(UnitLayout {
+        register_count: 8,
+        local_count: 1,
+        ..UnitLayout::default()
+    });
+    validate(&unit_aw_ok).expect("valid TakeUniqueElem + ReuseArrayWith should pass");
+
+    // Negative: NewArray(c = 3) malformed
+    let mut b_bad_arr = CodeBuilder::new();
+    b_bad_arr.a_int(Opcode::LoadInt, 2, 1);
+    b_bad_arr.raw(Insn::new(Opcode::NewArray, 1, 2, 3, 1));
+    b_bad_arr.a(Opcode::Return, 1);
+    assert!(
+        validate(&b_bad_arr.finish(UnitLayout {
+            register_count: 4,
+            ..UnitLayout::default()
+        }))
+        .is_err()
+    );
+
+    // Negative: TakeUniqueElem with dst == arr
+    let mut b_bad_take = CodeBuilder::new();
+    b_bad_take.a_int(Opcode::LoadInt, 2, 1);
+    b_bad_take.raw(Insn::new(Opcode::NewArray, 1, 2, 2, 1));
+    b_bad_take.a_int(Opcode::LoadInt, 3, 0);
+    b_bad_take.abc(Opcode::TakeUniqueElem, 1, 1, 3);
+    b_bad_take.a(Opcode::EscapeReg, 1);
+    b_bad_take.a(Opcode::Return, 1);
+    assert!(
+        validate(&b_bad_take.finish(UnitLayout {
+            register_count: 5,
+            ..UnitLayout::default()
+        }))
+        .is_err()
+    );
+
+    // Negative: ReuseArrayWith on unowned `Safe` donor
+    let mut b_bad_reuse = CodeBuilder::new();
+    b_bad_reuse.a_int(Opcode::LoadInt, 2, 1);
+    b_bad_reuse.raw(Insn::new(Opcode::NewArray, 1, 2, 0, 1)); // c = 0 -> Safe!
+    b_bad_reuse.a(Opcode::LoadUndefined, 3);
+    b_bad_reuse.a_int(Opcode::LoadInt, 4, 0);
+    b_bad_reuse.a_int(Opcode::LoadInt, 5, 2);
+    b_bad_reuse.abc(Opcode::ReuseArrayWith, 2, 1, 3);
+    b_bad_reuse.a(Opcode::Return, 2);
+    assert!(
+        validate(&b_bad_reuse.finish(UnitLayout {
+            register_count: 7,
+            ..UnitLayout::default()
+        }))
+        .is_err()
+    );
+
+    // 4. BorrowReg & EscapeReg on BorrowedTree succeed, while BorrowReg clobbering UniqueParent fails.
+    let mut b_reborrow = CodeBuilder::new();
+    b_reborrow.raw(Insn::new(Opcode::GetPackedSlot, 2, 1, 0, keys_65[0].raw())); // r2 = BorrowedTree
+    b_reborrow.ab(Opcode::BorrowReg, 3, 2); // r3 = BorrowedTree
+    b_reborrow.a(Opcode::EscapeReg, 3); // r3 -> Safe
+    b_reborrow.a(Opcode::LoadUndefined, 2); // clear BorrowedTree before Return
+    b_reborrow.a(Opcode::Return, 3);
+    let unit_reborrow = b_reborrow.finish(UnitLayout {
+        register_count: 5,
+        parameter_count: 1,
+        borrow_args: 0b1,
+        perceus_flags: perceus_flags::TREE_BORROW,
+        ..UnitLayout::default()
+    });
+    validate(&unit_reborrow).expect("BorrowReg + EscapeReg on BorrowedTree should validate");
+
+    let mut b_clobber_parent = CodeBuilder::new();
+    b_clobber_parent.raw(Insn::new(Opcode::NewObjectLit, 3, 1, 0, 1));
+    b_clobber_parent.raw(Insn::new(Opcode::NewArray, 2, 3, 2, 1)); // r2 = UniqueTree
+    b_clobber_parent.raw(Insn::new(Opcode::GetPackedSlot, 4, 1, 0, keys_65[0].raw())); // r4 = BorrowedTree
+    b_clobber_parent.ab(Opcode::BorrowReg, 2, 4); // clobbers UniqueTree r2!
+    b_clobber_parent.a(Opcode::LoadUndefined, 2);
+    b_clobber_parent.a(Opcode::LoadUndefined, 4);
+    b_clobber_parent.a_int(Opcode::LoadInt, 5, 0);
+    b_clobber_parent.a(Opcode::Return, 5);
+    assert!(
+        validate(&b_clobber_parent.finish(UnitLayout {
+            register_count: 7,
+            parameter_count: 1,
+            borrow_args: 0b1,
+            perceus_flags: perceus_flags::TREE_BORROW,
+            ..UnitLayout::default()
+        }))
+        .is_err(),
+        "BorrowReg clobbering live UniqueTree must fail validation"
     );
 }

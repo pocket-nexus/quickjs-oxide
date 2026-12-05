@@ -313,7 +313,9 @@ pub(super) fn frame_end(frame: &Frame, unit: &CodeUnit) -> u32 {
 /// loop, which they would otherwise grow past its size gate; each writes its
 /// own result register.
 #[inline(never)]
-fn rare_op(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: Insn) -> Result<(), Throw> {
+fn rare_op(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn) -> Result<(), Throw> {
+    let frame_copy = top_frame(&cx.heap.vm.frames);
+    let frame = &frame_copy;
     let base = frame.base as usize;
     let reg = |cx: &Cx<'_>, register: u8| cx.heap.vm.registers[base + register as usize];
     let (register, value) = match insn.op {
@@ -525,6 +527,8 @@ fn rare_op(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: Insn) -> Resul
         | Opcode::GetPackedSlot
         | Opcode::SetPackedSlot
         | Opcode::TakeUniqueSlot
+        | Opcode::TakeUniqueElem
+        | Opcode::ReuseArrayWith
         | Opcode::GuardPackedStruct
         | Opcode::IsUniqueFieldSpread => {
             return super::packed_op::packed_op(cx, frame, unit, insn);
@@ -1001,6 +1005,133 @@ pub(super) fn call_from_rust(
     }
 }
 
+pub(super) fn call_linear_from_rust(
+    cx: &mut Cx<'_>,
+    function: Value,
+    base: usize,
+    argc: usize,
+) -> Result<Value, Throw> {
+    match callee(cx.heap, function) {
+        Callee::Bytecode(object, bytecode) => {
+            cx.heap.vm.frameless_native = false;
+            let unit_id = cx.heap.bytecode_unit(bytecode);
+            let unit = cx.unit(unit_id);
+            let perceus_unique = argc >= 1
+                && unit.has(flags::PERCEUS_UNIQUE)
+                && cx.heap.function_record(object).fields == NONE;
+            let tree_param0 =
+                (unit.perceus_flags & crate::bytecode::perceus_flags::TREE_PARAM0) != 0;
+            let arg0 = cx.heap.vm.registers[base + 1];
+            let linear_ok =
+                perceus_unique && (tree_param0 || !cx.heap.is_unique_parent_value(arg0));
+            let mut flags = frame_flags::ENTRY;
+            if linear_ok {
+                flags |= frame_flags::PERCEUS_CALL;
+            } else {
+                cx.heap.saturate_value_rc(arg0);
+            }
+            let frame = Frame {
+                unit: unit_id,
+                function: object,
+                bytecode,
+                base: base as u32,
+                return_pc: 0,
+                return_dst: 0,
+                argc: argc as u32,
+                flags,
+            };
+            if !cx.heap.vm.enter_native() {
+                if linear_ok {
+                    let leftover = cx.heap.vm.registers[base + 1];
+                    cx.heap.vm.registers[base + 1] = Value::UNDEFINED;
+                    cx.heap.drop_perceus_value(leftover);
+                }
+                return Err(error::stack_overflow(cx));
+            }
+            let result = match enter(cx, &unit, frame) {
+                Ok(()) => run(cx),
+                Err(throw) => {
+                    if linear_ok {
+                        let leftover = cx.heap.vm.registers[base + 1];
+                        cx.heap.vm.registers[base + 1] = Value::UNDEFINED;
+                        if leftover != throw.0 {
+                            cx.heap.drop_perceus_value(leftover);
+                        }
+                    }
+                    entry_failed(cx, &unit, throw, false)
+                }
+            };
+            cx.heap.vm.leave_native();
+            result
+        }
+        _ => {
+            if argc >= 1 {
+                let arg0 = cx.heap.vm.registers[base + 1];
+                cx.heap.saturate_value_rc(arg0);
+            }
+            call_from_rust(cx, function, base, argc)
+        }
+    }
+}
+
+pub(super) fn call_borrow_from_rust(
+    cx: &mut Cx<'_>,
+    function: Value,
+    base: usize,
+    argc: usize,
+) -> Result<Value, Throw> {
+    match callee(cx.heap, function) {
+        Callee::Bytecode(object, bytecode) => {
+            cx.heap.vm.frameless_native = false;
+            let unit_id = cx.heap.bytecode_unit(bytecode);
+            let unit = cx.unit(unit_id);
+            let arg0 = cx.heap.vm.registers[base + 1];
+            let borrow_arg0 = argc >= 1
+                && (unit.borrow_args & 1) != 0
+                && cx.heap.function_record(object).fields == NONE;
+            let tree_borrow =
+                (unit.perceus_flags & crate::bytecode::perceus_flags::TREE_BORROW) != 0;
+            let borrow_ok = borrow_arg0 && (tree_borrow || !cx.heap.is_unique_parent_value(arg0));
+            let mut flags = frame_flags::ENTRY;
+            if borrow_ok {
+                flags |= frame_flags::PERCEUS_BORROW;
+            } else {
+                cx.heap.saturate_value_rc(arg0);
+            }
+            let frame = Frame {
+                unit: unit_id,
+                function: object,
+                bytecode,
+                base: base as u32,
+                return_pc: 0,
+                return_dst: 0,
+                argc: argc as u32,
+                flags,
+            };
+            if !cx.heap.vm.enter_native() {
+                cx.heap.vm.registers[base + 1] = Value::UNDEFINED;
+                return Err(error::stack_overflow(cx));
+            }
+            let result = match enter(cx, &unit, frame) {
+                Ok(()) => run(cx),
+                Err(throw) => {
+                    cx.heap.vm.registers[base + 1] = Value::UNDEFINED;
+                    entry_failed(cx, &unit, throw, false)
+                }
+            };
+            cx.heap.vm.leave_native();
+            result
+        }
+        _ => {
+            if argc >= 1 {
+                let arg0 = cx.heap.vm.registers[base + 1];
+                cx.heap.saturate_value_rc(arg0);
+            }
+            call_from_rust(cx, function, base, argc)
+        }
+    }
+}
+
 /// A native called from Rust: running, it is listed in a backtrace (QuickJS
 /// gives every C function call a stack frame).
 #[inline(never)]
@@ -1246,12 +1377,9 @@ fn captured_cell(
 /// `MakeClosure`: a function over child `index` of the running unit, with the
 /// cells its capture list names, and a `prototype` object for a constructor.
 #[inline(never)]
-fn make_closure(
-    cx: &mut Cx<'_>,
-    frame: &Frame,
-    unit: &CodeUnit,
-    index: u32,
-) -> Result<Value, Throw> {
+fn make_closure(cx: &mut Cx<'_>, unit: &CodeUnit, index: u32) -> Result<Value, Throw> {
+    let frame_copy = top_frame(&cx.heap.vm.frames);
+    let frame = &frame_copy;
     let child = cx.heap.bytecode_child(frame.bytecode, index);
     let child_unit = cx.unit(unit.children[index as usize]);
     let mark = cx.heap.roots().mark();
@@ -2220,7 +2348,12 @@ fn special_call<'a>(
                 (callee_pflags & crate::bytecode::perceus_flags::TREE_PARAM0) != 0;
             let callee_tree_borrow =
                 (callee_pflags & crate::bytecode::perceus_flags::TREE_BORROW) != 0;
-            let linear_ok = linear_arg0 && perceus_unique && (!callee_tree_param0 || tree_return);
+            let caller_keep_unique = !unit.has(flags::PERCEUS_UNIQUE)
+                || top_frame(&cx.heap.vm.frames).flags & frame_flags::PERCEUS_CALL != 0;
+            let linear_ok = linear_arg0
+                && caller_keep_unique
+                && perceus_unique
+                && (!callee_tree_param0 || tree_return);
             if linear_arg0 {
                 let arg0 = cx.heap.vm.registers[base + b + 1];
                 if !linear_ok || (!callee_tree_param0 && cx.heap.is_unique_parent_value(arg0)) {
@@ -3169,11 +3302,10 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     | Opcode::GetPackedSlot
                     | Opcode::SetPackedSlot
                     | Opcode::TakeUniqueSlot
+                    | Opcode::TakeUniqueElem
+                    | Opcode::ReuseArrayWith
                     | Opcode::GuardPackedStruct
-                    | Opcode::IsUniqueFieldSpread => {
-                        let frame = current_frame!();
-                        rare_op(cx, &frame, unit, *insn)
-                    }
+                    | Opcode::IsUniqueFieldSpread => rare_op(cx, unit, *insn),
                     Opcode::IterStart
                     | Opcode::IterNext
                     | Opcode::IterClose
@@ -3239,18 +3371,20 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         } else {
                             insn.imm
                         };
-                        let object =
-                            cx.heap
-                                .alloc_object(ObjectKind::Ordinary, Some(prototype), slots);
-                        write!('dispatch, insn.a, object.map(Value::object).map_err(|error| error::heap_error(cx, error)))
+                        match cx
+                            .heap
+                            .alloc_object(ObjectKind::Ordinary, Some(prototype), slots)
+                        {
+                            Ok(object) => set!('dispatch, insn.a, Value::object(object)),
+                            Err(error) => Err(error::heap_error(cx, error)),
+                        }
                     }
                     Opcode::NewArray => {
                         let base = cx.heap.vm.frame_base as usize;
                         write!('dispatch, insn.a, new_array(cx, base, *insn))
                     }
                     Opcode::MakeClosure => {
-                        let frame = current_frame!();
-                        write!('dispatch, insn.a, make_closure(cx, &frame, unit, insn.imm))
+                        write!('dispatch, insn.a, make_closure(cx, unit, insn.imm))
                     }
 
                     // ---- calls ----
@@ -3404,14 +3538,11 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     | Opcode::AsyncStart
                     | Opcode::Yield
                     | Opcode::YieldStar
-                    | Opcode::Await => {
-                        let frame = current_frame!();
-                        match suspend_op(cx, &frame, unit, *insn, pc) {
-                            Ok(Returned::Exit(value)) => return Ok(value),
-                            Ok(Returned::Resume(resume)) => break 'restore resume,
-                            Err(throw) => Err(throw),
-                        }
-                    }
+                    | Opcode::Await => match suspend_op(cx, unit, *insn, pc) {
+                        Ok(Returned::Exit(value)) => return Ok(value),
+                        Ok(Returned::Resume(resume)) => break 'restore resume,
+                        Err(throw) => Err(throw),
+                    },
                 }
             };
 
@@ -3528,9 +3659,18 @@ fn unwind_uncatchable(cx: &mut Cx<'_>, thrown: Value) -> Throw {
     Throw(thrown)
 }
 
-/// `NewArray a, b, imm`: an array of the `imm` registers from `b`.
+/// `NewArray a, b, imm`: an array of the `imm` registers from `b` (`c`: 0 = safe,
+/// 1 = leaf unique, 2 = tree parent).
 #[inline(never)]
 fn new_array(cx: &mut Cx<'_>, base: usize, insn: Insn) -> Result<Value, Throw> {
+    let tracked = if insn.c == 0 {
+        false
+    } else {
+        let frame = top_frame(&cx.heap.vm.frames);
+        let unit = cx.unit(frame.unit);
+        !unit.has(flags::PERCEUS_UNIQUE) || frame.flags & frame_flags::PERCEUS_CALL != 0
+    };
+    let tree_mode = insn.c == 2;
     let prototype = cx.realm.intrinsic(Intrinsic::ArrayPrototype);
     let array = cx
         .heap
@@ -3539,13 +3679,28 @@ fn new_array(cx: &mut Cx<'_>, base: usize, insn: Insn) -> Result<Value, Throw> {
     let first = base + insn.b as usize;
     let heap = &mut *cx.heap;
     let elements = heap.header(array).elements();
+    let mut has_unique_child = false;
     for index in 0..insn.imm {
-        let value = heap.vm.registers[first + index as usize];
+        let reg_idx = first + index as usize;
+        let value = heap.vm.registers[reg_idx];
+        if tree_mode && heap.is_unique_value(value) {
+            heap.vm.registers[reg_idx] = Value::UNDEFINED;
+            if tracked {
+                has_unique_child = true;
+            } else {
+                heap.saturate_value_rc(value);
+            }
+        } else if !tracked {
+            heap.saturate_value_rc(value);
+        }
         heap.values.set(elements, index, value);
     }
     heap.set_array_length(array, insn.imm);
-    if insn.c != 0 {
+    if tracked {
         heap.objects.set_unique_rc(array.0);
+        if has_unique_child {
+            heap.objects.mark_unique_parent(array.0);
+        }
     }
     Ok(Value::object(array))
 }
@@ -3619,7 +3774,7 @@ fn reuse_object_literal(
 
     // Copy/sanitize field values: in tree mode with `keep_unique`, preserve
     // `MaybeUnique`/`UniqueParent` child ownership linearly instead of saturating.
-    let mut vals = [Value::UNDEFINED; 16];
+    let mut vals = [Value::UNDEFINED; crate::bytecode::MAX_REUSE_FIELDS];
     let mut has_unique_child = false;
     for (i, slot) in vals.iter_mut().enumerate().take(count) {
         let val = cx.heap.vm.registers[dst + i];
@@ -3855,7 +4010,7 @@ fn reuse_spread_literal(
     let keep_unique =
         !unit.has(flags::PERCEUS_UNIQUE) || frame.flags & frame_flags::PERCEUS_CALL != 0;
 
-    let mut vals = [Value::UNDEFINED; 16];
+    let mut vals = [Value::UNDEFINED; crate::bytecode::MAX_REUSE_FIELDS];
     let mut has_unique_child = false;
     for (i, slot) in vals.iter_mut().enumerate().take(count) {
         let val = cx.heap.vm.registers[dst + i];
@@ -3878,7 +4033,7 @@ fn reuse_spread_literal(
         && !cx.heap.packed.slab(sid.schema()).is_inflated(sid.slot())
     {
         let schema = sid.schema();
-        let mut field_indices = [0usize; 16];
+        let mut field_indices = [0usize; crate::bytecode::MAX_REUSE_FIELDS];
         let mut all_compatible = true;
         for i in 0..count {
             let key_val = cx
@@ -3929,7 +4084,7 @@ fn reuse_spread_literal(
             } else {
                 crate::heap::arena::RC_UNIQUE_LEAF
             };
-            let mut keep_vals = [Value::UNDEFINED; 17];
+            let mut keep_vals = [Value::UNDEFINED; crate::bytecode::MAX_REUSE_FIELDS + 1];
             keep_vals[0] = candidate;
             keep_vals[1..1 + count].copy_from_slice(&vals[..count]);
             if let Some(new_sid) = cx
@@ -4314,15 +4469,11 @@ enum Returned {
 /// `YieldStar` and `Await` leave the nested loop of the resumption (their frame
 /// is its entry frame).
 #[inline(never)]
-fn suspend_op(
-    cx: &mut Cx<'_>,
-    frame: &Frame,
-    unit: &CodeUnit,
-    insn: Insn,
-    pc: usize,
-) -> Result<Returned, Throw> {
+fn suspend_op(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn, pc: usize) -> Result<Returned, Throw> {
     use super::suspend;
     use crate::heap::object::InternalTag;
+    let frame_copy = top_frame(&cx.heap.vm.frames);
+    let frame = &frame_copy;
     match insn.op {
         Opcode::InitialYield => {
             let asynchronous = unit.has(flags::ASYNC);
@@ -4421,6 +4572,8 @@ fn finish_popped_return(cx: &mut Cx<'_>, mut done: Frame, mut value: Value) -> R
                     cx.heap.drop_perceus_value(leftover);
                 }
             }
+        } else if done.flags & frame_flags::CONSTRUCT == 0 && cx.heap.has_unique() {
+            cx.heap.saturate_value_rc(value);
         }
         if done.flags & frame_flags::CONSTRUCT != 0 {
             learn_receiver_size(cx, &done);

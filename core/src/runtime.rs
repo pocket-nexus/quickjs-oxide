@@ -907,6 +907,68 @@ impl Runtime {
         self.native_cx().call(function, this, args)
     }
 
+    /// Calls `function(state_arg0, ...rest_args)` transferring linear Perceus
+    /// ownership of `state_arg0` without saturating its reference count.
+    pub fn call_linear(
+        &mut self,
+        function: Value,
+        this: Value,
+        state_arg0: Value,
+        rest_args: &[Value],
+    ) -> Result<Value, Throw> {
+        self.native_cx()
+            .call_linear(function, this, state_arg0, rest_args)
+    }
+
+    /// Calls `function(borrowed_arg0)` borrowing `borrowed_arg0` read-only via
+    /// `PERCEUS_BORROW` without saturating or dropping `borrowed_arg0`.
+    pub fn call_borrow(
+        &mut self,
+        function: Value,
+        this: Value,
+        borrowed_arg0: Value,
+    ) -> Result<Value, Throw> {
+        self.native_cx().call_borrow(function, this, borrowed_arg0)
+    }
+
+    /// Calls `function(borrowed_arg0, ...rest_args)` borrowing `borrowed_arg0`
+    /// read-only via `PERCEUS_BORROW` and passing `rest_args` as ordinary safe
+    /// arguments.
+    pub fn call_borrow_with(
+        &mut self,
+        function: Value,
+        this: Value,
+        borrowed_arg0: Value,
+        rest_args: &[Value],
+    ) -> Result<Value, Throw> {
+        self.native_cx()
+            .call_borrow_with(function, this, borrowed_arg0, rest_args)
+    }
+
+    pub fn set_linear_state(&mut self, value: Value) {
+        self.native_cx().set_linear_state(value);
+    }
+
+    pub fn set_linear_state_cloned(&mut self, value: Value) -> Result<(), HeapError> {
+        self.native_cx().set_linear_state_cloned(value)
+    }
+
+    pub fn linear_state(&self) -> Value {
+        self.heap.roots.linear.unwrap_or(Value::UNDEFINED)
+    }
+
+    pub fn take_linear_state(&mut self) -> Value {
+        self.native_cx().take_linear_state()
+    }
+
+    pub fn clear_linear_state(&mut self) {
+        self.native_cx().clear_linear_state();
+    }
+
+    pub fn has_linear_state(&self) -> bool {
+        self.heap.roots.linear.is_some()
+    }
+
     /// `ToString(value)` as Rust text, for hosts printing a result or an
     /// uncaught exception. Calls back into JavaScript for objects.
     pub fn display(&mut self, value: Value) -> Result<String, Throw> {

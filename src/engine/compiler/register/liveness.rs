@@ -402,7 +402,12 @@ pub(super) fn compute_into(
         liveness.words = 0;
         return;
     };
-    if words == 0 || len == 0 || total_words > MAX_EXACT_LIVENESS_WORDS {
+    let max_words = if function.ts_schemas().is_empty() {
+        MAX_EXACT_LIVENESS_WORDS
+    } else {
+        MAX_EXACT_LIVENESS_WORDS * 4
+    };
+    if words == 0 || len == 0 || total_words > max_words {
         liveness.words = 0;
         return;
     }

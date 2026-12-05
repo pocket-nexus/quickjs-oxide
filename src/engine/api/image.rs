@@ -35,11 +35,41 @@ pub fn compile_script_image_with_ts(
     debug: DebugInfoMode,
     typescript: bool,
 ) -> Result<Vec<u8>, String> {
+    compile_script_image_with_diagnostics(source, filename, debug, typescript, false, false)
+        .map(|(bytes, _)| bytes)
+}
+
+/// Compile an image with optional direct TypeScript parsing and Perceus diagnostics.
+#[cfg(feature = "compiler")]
+pub fn compile_script_image_with_diagnostics(
+    source: &[u8],
+    filename: &str,
+    debug: DebugInfoMode,
+    typescript: bool,
+    perceus_warn: bool,
+    perceus_report: bool,
+) -> Result<(Vec<u8>, Vec<String>), String> {
+    use crate::engine::api::core::compile::ScriptCompileError;
     let mut runtime = oxide_core::Runtime::new(oxide_core::RuntimeOptions::default())
         .map_err(|e| e.to_string())?;
     let typescript = typescript || crate::engine::compiler::is_typescript_filename(filename);
-    let script = publish_script(&mut runtime, source, filename, debug, typescript)?;
-    oxide_core::bytecode::image::encode_script(&runtime, script).map_err(|e| e.to_string())
+    let lowered = crate::engine::api::core::compile::compile_script_with_diagnostics(
+        &mut runtime.compiler(),
+        source,
+        filename,
+        debug,
+        typescript,
+        true,
+        perceus_warn,
+        perceus_report,
+    )
+    .map_err(|error| match error {
+        ScriptCompileError::Front(error) => error.to_string(),
+        ScriptCompileError::Lower(error) => error.to_string(),
+    })?;
+    let bytes = oxide_core::bytecode::image::encode_script(&runtime, lowered.function)
+        .map_err(|e| e.to_string())?;
+    Ok((bytes, lowered.diagnostics))
 }
 
 /// Publish classic script source directly into a core runtime. A host that

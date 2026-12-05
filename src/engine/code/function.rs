@@ -182,6 +182,9 @@ impl TryFrom<PrimitiveValue> for UnlinkedConstant {
 /// publishes each lowered unit into the runtime's code store, which validates
 /// it. The lowering checks the stack code's operand-stack flow as it goes.
 /// Published code therefore has no mutation path back to this draft.
+/// Oversized TypeScript interface entry: `(name, line, col, field_count)`.
+pub type TsOversizedEntry = (Box<str>, u32, u32, usize);
+
 #[derive(Debug)]
 pub struct UnlinkedFunction {
     code: Vec<Instruction>,
@@ -195,6 +198,7 @@ pub struct UnlinkedFunction {
     eval_environments: Vec<EvalEnvironment<JsString>>,
     debug: Option<UnlinkedFunctionDebug>,
     ts_schemas: Option<std::rc::Rc<[metadata::TsStructSchema]>>,
+    ts_oversized: Option<Box<[TsOversizedEntry]>>,
 }
 
 /// Runtime-independent form of QuickJS's `JSVarDef`/argument metadata.
@@ -329,6 +333,7 @@ impl UnlinkedFunction {
             eval_environments: Vec::new(),
             debug: None,
             ts_schemas: None,
+            ts_oversized: None,
         }
     }
 
@@ -340,6 +345,19 @@ impl UnlinkedFunction {
     ) -> Self {
         self.ts_schemas = ts_schemas;
         self
+    }
+
+    /// Attach oversized TypeScript interface metadata (`(name, line, col, field_count)`) for `--perceus-warn`.
+    #[must_use]
+    pub fn with_ts_oversized(mut self, ts_oversized: Option<Box<[TsOversizedEntry]>>) -> Self {
+        self.ts_oversized = ts_oversized;
+        self
+    }
+
+    /// Oversized TypeScript interfaces (`> 64` fields) recorded on the root unit.
+    #[must_use]
+    pub fn ts_oversized(&self) -> &[TsOversizedEntry] {
+        self.ts_oversized.as_deref().unwrap_or(&[])
     }
 
     /// The compilation unit's TypeScript struct schemas (empty slice in JS mode).

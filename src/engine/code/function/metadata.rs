@@ -168,7 +168,11 @@ pub enum TsFieldType {
     Bool,
     /// Nested known `interface` / object-type schema index in `UnlinkedFunction::ts_schemas`.
     Nested(u16),
-    /// Any other JS type (`string`, `any`, union, class, array, etc.).
+    /// Homogeneous array `T[]` / `Array<T>` whose element is a known `TsStructSchema`.
+    NestedArray(u16),
+    /// Non-struct `Array` (`number[]`, `string[]`, `unknown[]`).
+    Array,
+    /// Any other JS type (`string`, `any`, union, class, etc.).
     Any,
 }
 
@@ -179,17 +183,28 @@ impl TsFieldType {
     }
 
     #[inline]
+    pub const fn is_nested_heap_tree(self) -> bool {
+        matches!(
+            self,
+            TsFieldType::Nested(_) | TsFieldType::NestedArray(_) | TsFieldType::Array
+        )
+    }
+
+    #[inline]
     pub const fn packed_field_type(self) -> oxide_core::PackedFieldType {
         match self {
             TsFieldType::Number => oxide_core::PackedFieldType::Number,
             TsFieldType::Bool => oxide_core::PackedFieldType::Bool,
-            TsFieldType::Nested(_) | TsFieldType::Any => oxide_core::PackedFieldType::Any,
+            TsFieldType::Nested(_)
+            | TsFieldType::NestedArray(_)
+            | TsFieldType::Array
+            | TsFieldType::Any => oxide_core::PackedFieldType::Any,
         }
     }
 }
 
 /// Ordered own-property schema extracted from a TypeScript `interface` or
-/// `type` object literal (`1..=16` required own data properties).
+/// `type` object literal (`1..=64` required own data properties).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TsStructSchema {
     pub fields: Box<[(Box<str>, TsFieldType)]>,
@@ -211,16 +226,30 @@ pub enum TsTypeHint {
     /// Statically annotated `interface` / object type schema index (`0..`)
     /// into `UnlinkedFunction::ts_schemas`.
     Struct(u16),
+    /// Statically annotated homogeneous struct array `T[]` / `Array<T>`.
+    StructArray(u16),
+    /// Statically annotated non-struct array `number[]`, `string[]`, etc.
+    Array,
 }
 
 #[cfg_attr(not(feature = "typescript"), allow(dead_code))]
 impl TsTypeHint {
+    #[inline]
+    pub const fn is_guaranteed_primitive(self) -> bool {
+        matches!(
+            self,
+            TsTypeHint::Number | TsTypeHint::Bool | TsTypeHint::Primitive
+        )
+    }
+
     #[inline]
     pub const fn as_field_type(self) -> TsFieldType {
         match self {
             TsTypeHint::Number => TsFieldType::Number,
             TsTypeHint::Bool => TsFieldType::Bool,
             TsTypeHint::Struct(id) => TsFieldType::Nested(id),
+            TsTypeHint::StructArray(id) => TsFieldType::NestedArray(id),
+            TsTypeHint::Array => TsFieldType::Array,
             TsTypeHint::Primitive | TsTypeHint::Unknown => TsFieldType::Any,
         }
     }
@@ -229,6 +258,14 @@ impl TsTypeHint {
     pub const fn as_struct(self) -> Option<u16> {
         match self {
             TsTypeHint::Struct(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn as_struct_array(self) -> Option<u16> {
+        match self {
+            TsTypeHint::StructArray(id) => Some(id),
             _ => None,
         }
     }
