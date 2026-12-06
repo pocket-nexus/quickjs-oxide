@@ -46,8 +46,8 @@ pub(super) struct CoalescedLocals {
     pub(super) physical_count: u16,
     /// Maps each authored `local: u16` to its physical slot `0..physical_count`.
     pub(super) slot_of: Box<[u16]>,
-    /// For each physical slot `0..physical_count`: `(captured, lexical_prologue_empty, sample_local)`.
-    pub(super) slots: Box<[(bool, bool, u16)]>,
+    /// For each physical slot `0..physical_count`: `(captured, lexical_prologue_empty, is_f32, sample_local)`.
+    pub(super) slots: Box<[(bool, bool, bool, u16)]>,
 }
 
 #[inline]
@@ -154,7 +154,7 @@ impl Liveness {
     ) -> impl Iterator<Item = u16> + 'a {
         let words = self.words;
         (0..usize::from(coalesced.physical_count)).filter_map(move |slot| {
-            let &(captured, _, _) = coalesced.slots.get(slot)?;
+            let &(captured, _, _, _) = coalesced.slots.get(slot)?;
             if captured || words == 0 {
                 return None;
             }
@@ -204,11 +204,14 @@ impl Liveness {
         {
             let defs = function.local_definitions();
             let slot_of: Vec<u16> = (0..total as u16).collect();
-            let slots: Vec<(bool, bool, u16)> = (0..total)
+            let slots: Vec<(bool, bool, bool, u16)> = (0..total)
                 .map(|local| {
                     let cap = captured_locals.get(local).copied().unwrap_or(false);
                     let lex = defs.get(local).is_some_and(|d| d.is_lexical);
-                    (cap, lex, local as u16)
+                    let f32_hint = defs.get(local).is_some_and(|d| {
+                        d.ts_hint == crate::engine::code::function::metadata::TsTypeHint::Float32
+                    });
+                    (cap, lex, f32_hint, local as u16)
                 })
                 .collect();
             return CoalescedLocals {
@@ -284,8 +287,8 @@ impl Liveness {
         }
 
         let mut slot_of = vec![u16::MAX; total];
-        // Each physical slot tracks: (captured, is_lexical, representative_local, combined_interference_offset).
-        let mut slot_meta: Vec<(bool, bool, u16)> = Vec::with_capacity(total);
+        // Each physical slot tracks: (captured, is_lexical, is_f32, representative_local).
+        let mut slot_meta: Vec<(bool, bool, bool, u16)> = Vec::with_capacity(total);
         let mut slot_conflict: Vec<u64> = Vec::with_capacity(total * local_words);
 
         for local in 0..total {
@@ -295,17 +298,20 @@ impl Liveness {
                     d.kind == crate::engine::code::function::metadata::ClosureVariableKind::Normal
                 });
             let is_lexical = defs.get(local).is_some_and(|d| d.is_lexical);
+            let is_f32 = defs.get(local).is_some_and(|d| {
+                d.ts_hint == crate::engine::code::function::metadata::TsTypeHint::Float32
+            });
             let my_conflicts = &interferes[local * local_words..(local + 1) * local_words];
 
             if !pinned {
-                // Find the lowest existing unpinned physical slot with matching `is_lexical`
+                // Find the lowest existing unpinned physical slot with matching `(is_lexical, is_f32)`
                 // that has no interference with `local`.
                 if let Some(found) =
                     slot_meta
                         .iter()
                         .enumerate()
-                        .find_map(|(slot_idx, &(cap, lex, _))| {
-                            if cap || lex != is_lexical {
+                        .find_map(|(slot_idx, &(cap, lex, f32_slot, _))| {
+                            if cap || lex != is_lexical || f32_slot != is_f32 {
                                 return None;
                             }
                             let conflicts = &slot_conflict
@@ -331,6 +337,7 @@ impl Liveness {
             slot_meta.push((
                 captured_locals.get(local).copied().unwrap_or(false),
                 is_lexical,
+                is_f32,
                 local as u16,
             ));
             let start = slot_conflict.len();

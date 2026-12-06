@@ -1407,7 +1407,12 @@ fn step_ownership(
             }
             check_safe(state, insn.b as usize)?;
         }
-        O::SetElem => {
+        O::GetF32Elem => {
+            check_not_poison(state, insn.b as usize)?;
+            check_safe(state, insn.c as usize)?;
+            set(state, insn.a, STATE_PRIMITIVE);
+        }
+        O::SetElem | O::SetF32Elem => {
             // Receiver `a` may be `MaybeUnique`; key `b` and value `c` must be `Safe`.
             if state[insn.a as usize] > STATE_MAYBE_UNIQUE {
                 return fail(at, E::UnescapedUnique(insn.a as u32));
@@ -1644,6 +1649,25 @@ fn step_ownership(
                     | O::DeleteGlobal
                     | O::PrivateIn
                     | O::PrivateBrandIn
+                    | O::ToF32
+                    | O::FromF32
+                    | O::ToI32F32
+                    | O::NegF32
+                    | O::AddF32
+                    | O::SubF32
+                    | O::MulF32
+                    | O::DivF32
+                    | O::SqrtF32
+                    | O::MathUnaryF32
+                    | O::MinF32
+                    | O::MaxF32
+                    | O::Atan2F32
+                    | O::LtF32
+                    | O::LteF32
+                    | O::GtF32
+                    | O::GteF32
+                    | O::EqF32
+                    | O::NeqF32
             );
             let out_state = if writes_primitive {
                 STATE_PRIMITIVE

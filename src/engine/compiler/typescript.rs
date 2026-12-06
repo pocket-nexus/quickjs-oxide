@@ -931,6 +931,8 @@ impl<'source> Parser<'source> {
                 if !qualified && !has_escape && !has_type_args {
                     match raw {
                         "number" => return Ok(TsTypeHint::Number),
+                        "f32" | "float32" => return Ok(TsTypeHint::Float32),
+                        "Float32Array" => return Ok(TsTypeHint::Float32Array),
                         "boolean" => return Ok(TsTypeHint::Bool),
                         "string" | "bigint" | "symbol" | "undefined" | "never" => {
                             return Ok(TsTypeHint::Primitive);

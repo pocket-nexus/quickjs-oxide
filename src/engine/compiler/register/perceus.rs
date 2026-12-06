@@ -3474,7 +3474,11 @@ fn try_plan_perceus_unique_param0(
                         arg_idx,
                         eager_get_pc,
                     } => {
-                        if in_reuse_lit || !no_spilled_temps || eager_get_pc.is_some() {
+                        if in_reuse_lit
+                            || !no_spilled_temps
+                            || eager_get_pc.is_some()
+                            || linear_calls.iter().any(|&(c, _)| c == call_pc)
+                        {
                             return false;
                         }
                         if !can_merge_borrow_call(plan, call_pc, arg_idx, PerceusSource::Param(0)) {
@@ -4578,7 +4582,23 @@ fn find_perceus_call_arg0_source(
             if analysis.depth[pc - 1].is_none_or(|prev| prev < callee_depth) {
                 return None;
             }
-            if ((pc + 1)..call_pc).any(|q| insn_reads_or_writes_source(&code[q], source)) {
+            let needs_eager = range_has_materialize(code, analysis, pc + 1, call_pc);
+            let touches_src =
+                ((pc + 1)..call_pc).any(|q| insn_reads_or_writes_source(&code[q], source));
+            if touches_src
+                && (needs_eager
+                    || ((pc + 1)..call_pc).any(|q| {
+                        insn_writes_source(&code[q], source)
+                            || matches!(code[q], Instruction::Call(_) | Instruction::CallMethod(_))
+                            || (insn_reads_or_writes_source(&code[q], source)
+                                && !matches!(
+                                    classify_non_escaping_use(
+                                        code, analysis, q, source, false, false
+                                    ),
+                                    Some(NonEscapeUse::Read { use_pc, .. }) if use_pc < call_pc
+                                ))
+                    }))
+            {
                 return None;
             }
             if argc > 1
@@ -4594,7 +4614,6 @@ fn find_perceus_call_arg0_source(
             {
                 return None;
             }
-            let needs_eager = range_has_materialize(code, analysis, pc + 1, call_pc);
             return Some((pc, needs_eager));
         }
     }

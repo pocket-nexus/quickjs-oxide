@@ -584,6 +584,62 @@ opcodes! {
     /// when `b` is a unique plain `%Array.prototype%` array (else copy/fallback)
     /// and writing the resulting array into `a`.
     ReuseArrayWith: ABC,
+
+    // ---- single-precision `f32` unboxed register operations ----
+    /// Converts JS value `b` (`ToNumber(b) as f32`) into unboxed `f32` bits in `a`.
+    ToF32: AB,
+    /// Boxes unboxed `f32` bits in `b` into a standard JS `Number`/`Int32` in `a`.
+    FromF32: AB,
+    /// Converts unboxed `f32` bits in `b` directly to `Int32` (`ToInt32`) in `a`.
+    ToI32F32: AB,
+    /// `a = -b` on unboxed `f32` registers.
+    NegF32: AB,
+    /// `a = b + c` on unboxed `f32` registers.
+    AddF32: ABC,
+    /// `a = b - c` on unboxed `f32` registers.
+    SubF32: ABC,
+    /// `a = b * c` on unboxed `f32` registers.
+    MulF32: ABC,
+    /// `a = b / c` on unboxed `f32` registers.
+    DivF32: ABC,
+    /// `a = sqrtf(b)` on unboxed `f32` registers.
+    SqrtF32: AB,
+    /// `a = math_unary_f32(imm, b)` (`0`: abs, `1`: floor, `2`: ceil, `3`: round,
+    /// `4`: trunc, `5`: sin, `6`: cos) on unboxed `f32` registers.
+    MathUnaryF32: ABInt,
+    /// `a = min_f32(b, c)` on unboxed `f32` registers.
+    MinF32: ABC,
+    /// `a = max_f32(b, c)` on unboxed `f32` registers.
+    MaxF32: ABC,
+    /// `a = atan2f(b, c)` on unboxed `f32` registers.
+    Atan2F32: ABC,
+    /// `a = b < c` on unboxed `f32` registers.
+    LtF32: ABC,
+    /// `a = b <= c` on unboxed `f32` registers.
+    LteF32: ABC,
+    /// `a = b > c` on unboxed `f32` registers.
+    GtF32: ABC,
+    /// `a = b >= c` on unboxed `f32` registers.
+    GteF32: ABC,
+    /// `a = b == c` on unboxed `f32` registers.
+    EqF32: ABC,
+    /// `a = b != c` on unboxed `f32` registers.
+    NeqF32: ABC,
+    /// Compare-jumps on unboxed `f32` registers (`a`, `b`, target `imm`).
+    JLtF32: ABJump,
+    JLteF32: ABJump,
+    JGtF32: ABJump,
+    JGteF32: ABJump,
+    JNltF32: ABJump,
+    JNlteF32: ABJump,
+    JNgtF32: ABJump,
+    JNgteF32: ABJump,
+    JEqF32: ABJump,
+    JNeqF32: ABJump,
+    /// `a = f32_bits(b[c])` with zero-conversion `Float32Array` fast path.
+    GetF32Elem: ABC,
+    /// `a[b] = from_f32_bits(c)` with zero-conversion `Float32Array` fast path.
+    SetF32Elem: ABC,
 }
 
 /// The flags of `CheckGlobalVar`, `DeclareGlobal` and `DefineGlobal`, in

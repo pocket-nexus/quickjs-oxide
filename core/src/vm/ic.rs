@@ -254,7 +254,7 @@ pub(crate) fn set_hit_any(
 /// A `GetField` hit: an own hit is one shape compare and a load; a prototype or
 /// string-receiver hit adds the cell test. It takes the heap's arenas rather
 /// than the heap, so the loop keeps its register window borrowed across it.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn get_hit(
     objects: &Arena<ObjectHeader>,
     cells: &Arena<ValidityCell>,
@@ -292,7 +292,7 @@ pub(crate) fn get_hit(
 }
 
 /// A length as a value: an `Int32` below 2^31.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn length_value(length: usize) -> Value {
     match i32::try_from(length) {
         Ok(length) => Value::int32(length),
@@ -304,7 +304,7 @@ fn length_value(length: usize) -> Value {
 /// matches; a transition when the shape matches, the chain's cell holds, the
 /// slot is inside the reserved range and the object is extensible and not a
 /// prototype (whose shape change must invalidate).
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn set_hit(
     objects: &mut Arena<ObjectHeader>,
     cells: &Arena<ValidityCell>,

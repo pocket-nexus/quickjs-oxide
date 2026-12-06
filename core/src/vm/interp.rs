@@ -106,7 +106,7 @@ fn entry_failed(
 /// Admit a non-allocating entry before preparing its registers. Keeping all
 /// polling, growth and receiver allocation in the miss path avoids carrying
 /// call operands through helpers that can mutate the whole execution context.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn prepare_frame(
     cx: &mut Cx<'_>,
     unit: &CodeUnit,
@@ -209,7 +209,7 @@ fn prepare_extra_frame(
     Ok(end as u32)
 }
 
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 #[allow(clippy::too_many_arguments)]
 fn initialize_window(
     cx: &mut Cx<'_>,
@@ -234,7 +234,7 @@ fn initialize_window(
     Ok(())
 }
 
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn enter_frame(cx: &mut Cx<'_>, unit: &CodeUnit, frame: &Frame, this: Value) -> Result<(), Throw> {
     let end = prepare_frame(
         cx,
@@ -918,7 +918,7 @@ enum Entry {
 
 /// Enters `frame` over `unit` for a call from the loop: for a construction
 /// (its frame flags say so), the receiver first; `site` is the `New` cache.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn enter_callee<const CONSTRUCT: bool, const TAIL: bool>(
     cx: &mut Cx<'_>,
     unit: &CodeUnit,
@@ -2079,7 +2079,7 @@ fn global_site(insn: Insn) -> usize {
 /// reserved past `top`, so the window can be taken at any frame's base.
 type Window = [Value; SPAN];
 
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn window(registers: &mut [Value], base: usize) -> &mut Window {
     (&mut registers[base..base + SPAN])
         .try_into()
@@ -2455,7 +2455,7 @@ fn special_call<'a>(
 }
 
 /// Read the published frame without keeping a second full activation live.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn top_frame(frames: &[Frame]) -> Frame {
     *frames.last().expect("a frame")
 }
@@ -2552,18 +2552,10 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
     // first mapping Opcode to Arith leaves another hot jump-table dispatch.
     macro_rules! arith {
         ($label:lifetime, $insn:ident, $op:ident, $immediate:expr) => {{
-            let $insn = *$insn;
-            let x = reg!($insn.b);
-            let y = if $immediate {
-                Value::int32($insn.int())
-            } else {
-                reg!($insn.c)
-            };
-            if let Some(value) = arith_fast(Arith::$op, x, y) {
-                reg!($insn.a) = value;
+            if arith_fast_reg(regs, *$insn, Arith::$op, $immediate) {
                 continue $label;
             }
-            write!($label, $insn.a, arith_slow(cx, $insn.op, x, y))
+            arith_slow_reg(cx, *$insn, $immediate)
         }};
     }
 
@@ -2869,6 +2861,55 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         arith!('dispatch, insn, BitXor, insn.op == Opcode::BitXorI)
                     }
 
+                    // ---- single-precision `f32` unboxed register operations ----
+                    Opcode::ToF32
+                    | Opcode::FromF32
+                    | Opcode::ToI32F32
+                    | Opcode::NegF32
+                    | Opcode::AddF32
+                    | Opcode::SubF32
+                    | Opcode::MulF32
+                    | Opcode::DivF32
+                    | Opcode::SqrtF32
+                    | Opcode::MathUnaryF32
+                    | Opcode::MinF32
+                    | Opcode::MaxF32
+                    | Opcode::Atan2F32
+                    | Opcode::LtF32
+                    | Opcode::LteF32
+                    | Opcode::GtF32
+                    | Opcode::GteF32
+                    | Opcode::EqF32
+                    | Opcode::NeqF32
+                    | Opcode::GetF32Elem
+                    | Opcode::SetF32Elem => {
+                        if fast_f32_op(
+                            &cx.heap.objects,
+                            &mut cx.heap.payloads.internals,
+                            regs,
+                            *insn,
+                        ) {
+                            continue 'dispatch;
+                        }
+                        slow_f32_op(cx, unit, *insn)
+                    }
+                    Opcode::JLtF32
+                    | Opcode::JLteF32
+                    | Opcode::JGtF32
+                    | Opcode::JGteF32
+                    | Opcode::JNltF32
+                    | Opcode::JNlteF32
+                    | Opcode::JNgtF32
+                    | Opcode::JNgteF32
+                    | Opcode::JEqF32
+                    | Opcode::JNeqF32 => {
+                        if JUMP_MASKS[insn.op as usize] & order_f32(reg!(insn.a), reg!(insn.b)) != 0
+                        {
+                            branch!('op, insn.imm as usize);
+                        }
+                        continue 'dispatch;
+                    }
+
                     // ---- comparisons as values ----
                     Opcode::Lt
                     | Opcode::Lte
@@ -2878,20 +2919,10 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     | Opcode::Neq
                     | Opcode::StrictEq
                     | Opcode::StrictNeq => {
+                        if fast_cmp_reg(regs, *insn) {
+                            continue 'dispatch;
+                        }
                         let (x, y) = (reg!(insn.b), reg!(insn.c));
-                        let mask = JUMP_MASKS[insn.op as usize];
-                        if let Some(order) = order(x, y) {
-                            reg!(insn.a) = Value::bool(mask & order != 0);
-                            continue 'dispatch;
-                        }
-                        if mask & STRICT_EQ != 0 && (x.is_special() || y.is_special()) {
-                            reg!(insn.a) = Value::bool((x == y) == (mask & EQUAL != 0));
-                            continue 'dispatch;
-                        }
-                        if mask & EQ_OP != 0 && x == y && !x.is_double() {
-                            reg!(insn.a) = Value::bool(mask & EQUAL != 0);
-                            continue 'dispatch;
-                        }
                         let (test, when) = test_of(insn.op);
                         write!('dispatch,
                             insn.a,
@@ -2981,27 +3012,24 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     | Opcode::JStrictEqI
                     | Opcode::JStrictNeqI => {
                         let insn = *insn;
-                        let mask = JUMP_MASKS[insn.op as usize];
-                        let x = reg!(insn.a);
-                        let y = if mask & IMMEDIATE != 0 {
-                            Value::int32(insn.short().into())
-                        } else {
-                            reg!(insn.b)
-                        };
-                        let taken = if let Some(order) = order(x, y) {
-                            mask & order != 0
-                        } else if mask & STRICT_EQ != 0 && (x.is_special() || y.is_special()) {
-                            (x == y) == (mask & EQUAL != 0)
-                        } else if mask & EQ_OP != 0 && x == y && !x.is_double() {
-                            mask & EQUAL != 0
-                        } else {
-                            let (test, when) = jump_of(insn.op);
-                            match test.slow(cx, x, y) {
-                                Ok(holds) => {
-                                    regs = window!();
-                                    holds == when
+                        let taken = match fast_jcmp_reg(regs, insn) {
+                            Some(taken) => taken,
+                            None => {
+                                let mask = JUMP_MASKS[insn.op as usize];
+                                let x = reg!(insn.a);
+                                let y = if mask & IMMEDIATE != 0 {
+                                    Value::int32(insn.short().into())
+                                } else {
+                                    reg!(insn.b)
+                                };
+                                let (test, when) = jump_of(insn.op);
+                                match test.slow(cx, x, y) {
+                                    Ok(holds) => {
+                                        regs = window!();
+                                        holds == when
+                                    }
+                                    Err(throw) => break 'op Err(throw),
                                 }
-                                Err(throw) => break 'op Err(throw),
                             }
                         };
                         if taken {
@@ -3075,76 +3103,32 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     }
                     Opcode::GetElem => {
                         let insn = *insn;
-                        let (object, key) = (reg!(insn.b), reg!(insn.c));
-                        if let (Some(target), Some(index)) = (object.as_object(), key.as_int32())
-                            && index >= 0
-                        {
-                            let header = cx.heap.objects.get(target.index());
-                            let elements = header.elements();
-                            if (index as u32) < elements.len
-                                && (header.kind != ObjectKind::Array
-                                    || (index as u32) < header.payload)
-                            {
-                                let element = cx.heap.values.get(elements, index as u32);
-                                if !element.is_empty() {
-                                    reg!(insn.a) = element;
-                                    continue 'dispatch;
-                                }
-                            }
-                            // A typed array's element.
-                            if header.kind == ObjectKind::TypedArray
-                                && let Some(element) = typed::fast_get(
-                                    &cx.heap.objects,
-                                    &cx.heap.payloads.internals,
-                                    target,
-                                    index as u32,
-                                )
-                            {
-                                reg!(insn.a) = element;
-                                continue 'dispatch;
-                            }
+                        if fast_get_elem(
+                            &cx.heap.objects,
+                            &cx.heap.values,
+                            &cx.heap.payloads.internals,
+                            regs,
+                            insn,
+                        ) {
+                            continue 'dispatch;
                         }
+                        let (object, key) = (reg!(insn.b), reg!(insn.c));
                         let result = property::get_computed(cx, object, key);
                         write!('dispatch, insn.a, result)
                     }
                     Opcode::SetElem => {
                         let insn = *insn;
-                        let (object, key, value) = (reg!(insn.a), reg!(insn.b), reg!(insn.c));
-                        if let (Some(target), Some(index)) = (object.as_object(), key.as_int32())
-                            && index >= 0
-                        {
-                            let header = cx.heap.objects.get(target.index());
-                            let elements = header.elements();
-                            // An `arguments` object's mapped indices go through
-                            // its cells: only arrays and ordinary objects take the
-                            // dense write.
-                            if header.kind == ObjectKind::TypedArray {
-                                if typed::fast_set(
-                                    &cx.heap.objects,
-                                    &mut cx.heap.payloads.internals,
-                                    target,
-                                    index as u32,
-                                    value,
-                                ) {
-                                    continue 'dispatch;
-                                }
-                            } else {
-                                let length = match header.kind {
-                                    ObjectKind::Array => header.payload,
-                                    ObjectKind::Ordinary => elements.len,
-                                    _ => 0,
-                                };
-                                // A hole defers to the chain unless no prototype
-                                // can intercept it.
-                                if (index as u32) < elements.len.min(length)
-                                    && (cx.heap.holes_writable
-                                        || !cx.heap.values.get(elements, index as u32).is_empty())
-                                {
-                                    cx.heap.values.set(elements, index as u32, value);
-                                    continue 'dispatch;
-                                }
-                            }
+                        if fast_set_elem(
+                            &cx.heap.objects,
+                            &mut cx.heap.values,
+                            &mut cx.heap.payloads.internals,
+                            cx.heap.holes_writable,
+                            regs,
+                            insn,
+                        ) {
+                            continue 'dispatch;
                         }
+                        let (object, key, value) = (reg!(insn.a), reg!(insn.b), reg!(insn.c));
                         ops::to_property_key(cx, key).and_then(|key| {
                             property::set(cx, object, key, value, unit.has(flags::STRICT))
                         })
@@ -4195,7 +4179,7 @@ fn reuse_spread_literal(
 
 /// How two numbers compare, as one of the [`LESS`], [`EQUAL`], [`GREATER`]
 /// and [`UNORDERED`] bits; `None` unless both are numbers.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn order(x: Value, y: Value) -> Option<u8> {
     if let Some((i, j)) = Value::both_int32(x, y) {
         return Some(match i.cmp(&j) {
@@ -4234,17 +4218,25 @@ static JUMP_MASKS: [u8; 256] = {
         let op = Opcode::ALL[index];
         let unordered_not = LESS | EQUAL | GREATER | UNORDERED;
         let mask = match op {
-            Opcode::JLt | Opcode::JLtI | Opcode::Lt => LESS,
-            Opcode::JLte | Opcode::JLteI | Opcode::Lte => LESS | EQUAL,
-            Opcode::JGt | Opcode::JGtI | Opcode::Gt => GREATER,
-            Opcode::JGte | Opcode::JGteI | Opcode::Gte => GREATER | EQUAL,
-            Opcode::JNlt | Opcode::JNltI => unordered_not & !LESS,
-            Opcode::JNlte | Opcode::JNlteI => unordered_not & !(LESS | EQUAL),
-            Opcode::JNgt | Opcode::JNgtI => unordered_not & !GREATER,
-            Opcode::JNgte | Opcode::JNgteI => unordered_not & !(GREATER | EQUAL),
-            Opcode::JEq | Opcode::JEqI | Opcode::Eq => EQUAL | EQ_OP,
+            Opcode::JLt | Opcode::JLtI | Opcode::Lt | Opcode::JLtF32 | Opcode::LtF32 => LESS,
+            Opcode::JLte | Opcode::JLteI | Opcode::Lte | Opcode::JLteF32 | Opcode::LteF32 => {
+                LESS | EQUAL
+            }
+            Opcode::JGt | Opcode::JGtI | Opcode::Gt | Opcode::JGtF32 | Opcode::GtF32 => GREATER,
+            Opcode::JGte | Opcode::JGteI | Opcode::Gte | Opcode::JGteF32 | Opcode::GteF32 => {
+                GREATER | EQUAL
+            }
+            Opcode::JNlt | Opcode::JNltI | Opcode::JNltF32 => unordered_not & !LESS,
+            Opcode::JNlte | Opcode::JNlteI | Opcode::JNlteF32 => unordered_not & !(LESS | EQUAL),
+            Opcode::JNgt | Opcode::JNgtI | Opcode::JNgtF32 => unordered_not & !GREATER,
+            Opcode::JNgte | Opcode::JNgteI | Opcode::JNgteF32 => unordered_not & !(GREATER | EQUAL),
+            Opcode::JEq | Opcode::JEqI | Opcode::Eq | Opcode::JEqF32 | Opcode::EqF32 => {
+                EQUAL | EQ_OP
+            }
             Opcode::JStrictEq | Opcode::JStrictEqI | Opcode::StrictEq => EQUAL | EQ_OP | STRICT_EQ,
-            Opcode::JNeq | Opcode::JNeqI | Opcode::Neq => (unordered_not & !EQUAL) | EQ_OP,
+            Opcode::JNeq | Opcode::JNeqI | Opcode::Neq | Opcode::JNeqF32 | Opcode::NeqF32 => {
+                (unordered_not & !EQUAL) | EQ_OP
+            }
             Opcode::JStrictNeq | Opcode::JStrictNeqI | Opcode::StrictNeq => {
                 (unordered_not & !EQUAL) | EQ_OP | STRICT_EQ
             }
@@ -4409,12 +4401,34 @@ fn divide_numbers(x: f64, y: f64) -> Value {
     number::number(x / y)
 }
 
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn arith_fast_reg(regs: &mut [Value], insn: Insn, op: Arith, immediate: bool) -> bool {
+    let x = regs[insn.b as usize];
+    let y = if immediate {
+        Value::int32(insn.int())
+    } else {
+        regs[insn.c as usize]
+    };
+    if let Some(value) = arith_fast(op, x, y) {
+        regs[insn.a as usize] = value;
+        return true;
+    }
+    false
+}
+
 /// Decode the operation only after the specialized numeric path misses.
 /// Sharing this continuation keeps conversions and exceptions out of the
 /// hot arms, without duplicating their call/throw machinery per operator.
 #[inline(never)]
-fn arith_slow(cx: &mut Cx<'_>, op: Opcode, x: Value, y: Value) -> Result<Value, Throw> {
-    let op = match op {
+fn arith_slow_reg(cx: &mut Cx<'_>, insn: Insn, immediate: bool) -> Result<(), Throw> {
+    let base = top_frame(&cx.heap.vm.frames).base as usize;
+    let x = cx.heap.vm.registers[base + insn.b as usize];
+    let y = if immediate {
+        Value::int32(insn.int())
+    } else {
+        cx.heap.vm.registers[base + insn.c as usize]
+    };
+    let op = match insn.op {
         Opcode::Mul | Opcode::MulI => Arith::Mul,
         Opcode::Div => Arith::Div,
         Opcode::Mod => Arith::Mod,
@@ -4427,11 +4441,130 @@ fn arith_slow(cx: &mut Cx<'_>, op: Opcode, x: Value, y: Value) -> Result<Value, 
         Opcode::BitXor | Opcode::BitXorI => Arith::BitXor,
         _ => unreachable!("an arithmetic opcode"),
     };
-    ops::arith(cx, op, x, y)
+    let value = ops::arith(cx, op, x, y)?;
+    cx.heap.vm.registers[base + insn.a as usize] = value;
+    Ok(())
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn fast_cmp_reg(regs: &mut [Value], insn: Insn) -> bool {
+    let (x, y) = (regs[insn.b as usize], regs[insn.c as usize]);
+    let mask = JUMP_MASKS[insn.op as usize];
+    if let Some(ord) = order(x, y) {
+        regs[insn.a as usize] = Value::bool(mask & ord != 0);
+        return true;
+    }
+    if mask & STRICT_EQ != 0 && (x.is_special() || y.is_special()) {
+        regs[insn.a as usize] = Value::bool((x == y) == (mask & EQUAL != 0));
+        return true;
+    }
+    if mask & EQ_OP != 0 && x == y && !x.is_double() {
+        regs[insn.a as usize] = Value::bool(mask & EQUAL != 0);
+        return true;
+    }
+    false
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn fast_jcmp_reg(regs: &[Value], insn: Insn) -> Option<bool> {
+    let mask = JUMP_MASKS[insn.op as usize];
+    let x = regs[insn.a as usize];
+    let y = if mask & IMMEDIATE != 0 {
+        Value::int32(insn.short().into())
+    } else {
+        regs[insn.b as usize]
+    };
+    if let Some(ord) = order(x, y) {
+        return Some(mask & ord != 0);
+    }
+    if mask & STRICT_EQ != 0 && (x.is_special() || y.is_special()) {
+        return Some((x == y) == (mask & EQUAL != 0));
+    }
+    if mask & EQ_OP != 0 && x == y && !x.is_double() {
+        return Some(mask & EQUAL != 0);
+    }
+    None
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn fast_get_elem(
+    objects: &Arena<ObjectHeader>,
+    values: &ValueHeap,
+    internals: &Arena<crate::heap::object::Internal>,
+    regs: &mut [Value],
+    insn: Insn,
+) -> bool {
+    let (object, key) = (regs[insn.b as usize], regs[insn.c as usize]);
+    let (Some(target), Some(index)) = (object.as_object(), key.as_int32()) else {
+        return false;
+    };
+    if index < 0 {
+        return false;
+    }
+    let header = objects.get(target.index());
+    let elements = header.elements();
+    if (index as u32) < elements.len
+        && (header.kind != ObjectKind::Array || (index as u32) < header.payload)
+    {
+        let element = values.get(elements, index as u32);
+        if !element.is_empty() {
+            regs[insn.a as usize] = element;
+            return true;
+        }
+    }
+    if header.kind == ObjectKind::TypedArray
+        && let Some(element) = typed::fast_get(objects, internals, target, index as u32)
+    {
+        regs[insn.a as usize] = element;
+        return true;
+    }
+    false
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn fast_set_elem(
+    objects: &Arena<ObjectHeader>,
+    values: &mut ValueHeap,
+    internals: &mut Arena<crate::heap::object::Internal>,
+    holes_writable: bool,
+    regs: &[Value],
+    insn: Insn,
+) -> bool {
+    let (object, key, value) = (
+        regs[insn.a as usize],
+        regs[insn.b as usize],
+        regs[insn.c as usize],
+    );
+    let (Some(target), Some(index)) = (object.as_object(), key.as_int32()) else {
+        return false;
+    };
+    if index < 0 {
+        return false;
+    }
+    let header = objects.get(target.index());
+    let elements = header.elements();
+    // An `arguments` object's mapped indices go through its cells: only arrays
+    // and ordinary objects take the dense write.
+    if header.kind == ObjectKind::TypedArray {
+        return typed::fast_set(objects, internals, target, index as u32, value);
+    }
+    let length = match header.kind {
+        ObjectKind::Array => header.payload,
+        ObjectKind::Ordinary => elements.len,
+        _ => 0,
+    };
+    // A hole defers to the chain unless no prototype can intercept it.
+    if (index as u32) < elements.len.min(length)
+        && (holes_writable || !values.get(elements, index as u32).is_empty())
+    {
+        values.set(elements, index as u32, value);
+        return true;
+    }
+    false
 }
 
 /// `Neg`, `Plus`, `ToNumeric` and `BitNot` on numbers.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn unary_fast(op: Opcode, x: Value) -> Option<Value> {
     if let Some(i) = x.as_int32() {
         return match op {
@@ -4446,6 +4579,256 @@ fn unary_fast(op: Opcode, x: Value) -> Option<Value> {
         Opcode::Neg if x.is_double() => Some(number::number(-x.as_f64()?)),
         _ => None,
     }
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn f32_from_reg(x: Value) -> f32 {
+    f32::from_bits(x.bits() as u32)
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn reg_from_f32(f: f32) -> Value {
+    Value::int32(f.to_bits() as i32)
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn fast_to_f32(x: Value) -> Option<Value> {
+    if let Some(i) = x.as_int32() {
+        return Some(reg_from_f32(i as f32));
+    }
+    if x.is_double() {
+        return Some(reg_from_f32(f64::from_bits(x.bits()) as f32));
+    }
+    None
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn fast_get_f32_elem(
+    objects: &crate::heap::arena::Arena<crate::heap::object::ObjectHeader>,
+    internals: &crate::heap::arena::Arena<crate::heap::object::Internal>,
+    object: Value,
+    key: Value,
+) -> Option<Value> {
+    let (Some(target), Some(index)) = (object.as_object(), key.as_int32()) else {
+        return None;
+    };
+    if index < 0 || objects.get(target.index()).kind != ObjectKind::TypedArray {
+        return None;
+    }
+    typed::fast_get_f32_bits(objects, internals, target, index as u32)
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn fast_set_f32_elem(
+    objects: &crate::heap::arena::Arena<crate::heap::object::ObjectHeader>,
+    internals: &mut crate::heap::arena::Arena<crate::heap::object::Internal>,
+    object: Value,
+    key: Value,
+    value: Value,
+) -> bool {
+    let (Some(target), Some(index)) = (object.as_object(), key.as_int32()) else {
+        return false;
+    };
+    if index < 0 || objects.get(target.index()).kind != ObjectKind::TypedArray {
+        return false;
+    };
+    typed::fast_set_f32_bits(
+        objects,
+        internals,
+        target,
+        index as u32,
+        value.bits() as u32,
+    )
+}
+
+#[inline(never)]
+fn fast_f32_op(
+    objects: &crate::heap::arena::Arena<crate::heap::object::ObjectHeader>,
+    internals: &mut crate::heap::arena::Arena<crate::heap::object::Internal>,
+    regs: &mut [Value],
+    insn: Insn,
+) -> bool {
+    match insn.op {
+        Opcode::ToF32 => {
+            let Some(bits) = fast_to_f32(regs[insn.b as usize]) else {
+                return false;
+            };
+            regs[insn.a as usize] = bits;
+        }
+        Opcode::FromF32 => {
+            regs[insn.a as usize] = box_f32(f32_from_reg(regs[insn.b as usize]));
+        }
+        Opcode::ToI32F32 => {
+            regs[insn.a as usize] =
+                Value::int32(f32_to_i32_op(f32_from_reg(regs[insn.b as usize])));
+        }
+        Opcode::NegF32 => {
+            regs[insn.a as usize] = reg_from_f32(-f32_from_reg(regs[insn.b as usize]));
+        }
+        Opcode::AddF32 => {
+            regs[insn.a as usize] = reg_from_f32(
+                f32_from_reg(regs[insn.b as usize]) + f32_from_reg(regs[insn.c as usize]),
+            );
+        }
+        Opcode::SubF32 => {
+            regs[insn.a as usize] = reg_from_f32(
+                f32_from_reg(regs[insn.b as usize]) - f32_from_reg(regs[insn.c as usize]),
+            );
+        }
+        Opcode::MulF32 => {
+            regs[insn.a as usize] = reg_from_f32(
+                f32_from_reg(regs[insn.b as usize]) * f32_from_reg(regs[insn.c as usize]),
+            );
+        }
+        Opcode::DivF32 => {
+            regs[insn.a as usize] = reg_from_f32(
+                f32_from_reg(regs[insn.b as usize]) / f32_from_reg(regs[insn.c as usize]),
+            );
+        }
+        Opcode::SqrtF32 => {
+            regs[insn.a as usize] =
+                reg_from_f32(crate::float::sqrtf(f32_from_reg(regs[insn.b as usize])));
+        }
+        Opcode::MathUnaryF32 | Opcode::MinF32 | Opcode::MaxF32 | Opcode::Atan2F32 => {
+            regs[insn.a as usize] = math_f32_op(insn, regs[insn.b as usize], regs[insn.c as usize]);
+        }
+        Opcode::LtF32
+        | Opcode::LteF32
+        | Opcode::GtF32
+        | Opcode::GteF32
+        | Opcode::EqF32
+        | Opcode::NeqF32 => {
+            regs[insn.a as usize] = Value::bool(
+                JUMP_MASKS[insn.op as usize]
+                    & order_f32(regs[insn.b as usize], regs[insn.c as usize])
+                    != 0,
+            );
+        }
+        Opcode::GetF32Elem => {
+            let Some(bits) = fast_get_f32_elem(
+                objects,
+                internals,
+                regs[insn.b as usize],
+                regs[insn.c as usize],
+            ) else {
+                return false;
+            };
+            regs[insn.a as usize] = bits;
+        }
+        Opcode::SetF32Elem => {
+            if !fast_set_f32_elem(
+                objects,
+                internals,
+                regs[insn.a as usize],
+                regs[insn.b as usize],
+                regs[insn.c as usize],
+            ) {
+                return false;
+            }
+        }
+        _ => unreachable!("fast_f32_op"),
+    }
+    true
+}
+
+#[inline(never)]
+fn slow_f32_op(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn) -> Result<(), Throw> {
+    let base = top_frame(&cx.heap.vm.frames).base as usize;
+    match insn.op {
+        Opcode::ToF32 => {
+            let x = cx.heap.vm.registers[base + insn.b as usize];
+            let v = to_f32_slow(cx, x)?;
+            cx.heap.vm.registers[base + insn.a as usize] = v;
+            Ok(())
+        }
+        Opcode::GetF32Elem => {
+            let object = cx.heap.vm.registers[base + insn.b as usize];
+            let key = cx.heap.vm.registers[base + insn.c as usize];
+            let v = get_f32_elem_slow(cx, object, key)?;
+            cx.heap.vm.registers[base + insn.a as usize] = v;
+            Ok(())
+        }
+        Opcode::SetF32Elem => {
+            let object = cx.heap.vm.registers[base + insn.a as usize];
+            let key = cx.heap.vm.registers[base + insn.b as usize];
+            let raw_bits = cx.heap.vm.registers[base + insn.c as usize].bits() as u32;
+            set_f32_elem_slow(cx, object, key, raw_bits, unit.has(flags::STRICT))
+        }
+        _ => unreachable!("slow_f32_op"),
+    }
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn order_f32(x: Value, y: Value) -> u8 {
+    let (a, b) = (f32_from_reg(x), f32_from_reg(y));
+    match a.partial_cmp(&b) {
+        Some(Ordering::Less) => LESS,
+        Some(Ordering::Equal) => EQUAL,
+        Some(Ordering::Greater) => GREATER,
+        None => UNORDERED,
+    }
+}
+
+#[inline(never)]
+fn box_f32(f: f32) -> Value {
+    crate::float::value_from_f32(f)
+}
+
+#[inline(never)]
+fn f32_to_i32_op(f: f32) -> i32 {
+    crate::float::f32_to_int32(f)
+}
+
+#[inline(never)]
+fn to_f32_slow(cx: &mut Cx<'_>, x: Value) -> Result<Value, Throw> {
+    ops::to_number(cx, x).map(|n| reg_from_f32(n as f32))
+}
+
+#[inline(never)]
+fn math_f32_op(insn: Insn, x: Value, y: Value) -> Value {
+    let fx = f32_from_reg(x);
+    let out = match insn.op {
+        Opcode::MathUnaryF32 => match insn.imm {
+            0 => fx.abs(),
+            1 => crate::float::floorf(fx),
+            2 => crate::float::ceilf(fx),
+            3 => crate::float::round_half_up_f32(fx),
+            4 => crate::float::truncf(fx),
+            5 => crate::float::sinf(fx),
+            6 => crate::float::cosf(fx),
+            _ => f32::NAN,
+        },
+        Opcode::MinF32 => crate::float::min_f32(fx, f32_from_reg(y)),
+        Opcode::MaxF32 => crate::float::max_f32(fx, f32_from_reg(y)),
+        Opcode::Atan2F32 => crate::float::atan2f(fx, f32_from_reg(y)),
+        _ => unreachable!("math_f32_op"),
+    };
+    reg_from_f32(out)
+}
+
+#[inline(never)]
+fn get_f32_elem_slow(cx: &mut Cx<'_>, object: Value, key: Value) -> Result<Value, Throw> {
+    let elem = property::get_computed(cx, object, key)?;
+    if let Some(i) = elem.as_int32() {
+        return Ok(reg_from_f32(i as f32));
+    }
+    if elem.is_double() {
+        return Ok(reg_from_f32(f64::from_bits(elem.bits()) as f32));
+    }
+    cx.heap.saturate_value_rc(elem);
+    to_f32_slow(cx, elem)
+}
+
+#[inline(never)]
+fn set_f32_elem_slow(
+    cx: &mut Cx<'_>,
+    object: Value,
+    key: Value,
+    raw_bits: u32,
+    strict: bool,
+) -> Result<(), Throw> {
+    let val = crate::float::value_from_f32(f32::from_bits(raw_bits));
+    ops::to_property_key(cx, key).and_then(|k| property::set(cx, object, k, val, strict))
 }
 
 /// The completion to install after the dispatch loop restores its caller.

@@ -218,6 +218,8 @@ pub enum TsTypeHint {
     Unknown,
     /// Statically annotated `number` (or numeric `const enum`).
     Number,
+    /// Statically annotated single-precision `f32` / `float32` unboxed register hint.
+    Float32,
     /// Statically annotated `boolean`.
     Bool,
     /// Other statically annotated primitive (`string`, `bigint`, `symbol`,
@@ -230,6 +232,8 @@ pub enum TsTypeHint {
     StructArray(u16),
     /// Statically annotated non-struct array `number[]`, `string[]`, etc.
     Array,
+    /// Statically annotated `Float32Array` view.
+    Float32Array,
 }
 
 #[cfg_attr(not(feature = "typescript"), allow(dead_code))]
@@ -238,19 +242,21 @@ impl TsTypeHint {
     pub const fn is_guaranteed_primitive(self) -> bool {
         matches!(
             self,
-            TsTypeHint::Number | TsTypeHint::Bool | TsTypeHint::Primitive
+            TsTypeHint::Number | TsTypeHint::Float32 | TsTypeHint::Bool | TsTypeHint::Primitive
         )
     }
 
     #[inline]
     pub const fn as_field_type(self) -> TsFieldType {
         match self {
-            TsTypeHint::Number => TsFieldType::Number,
+            TsTypeHint::Number | TsTypeHint::Float32 => TsFieldType::Number,
             TsTypeHint::Bool => TsFieldType::Bool,
             TsTypeHint::Struct(id) => TsFieldType::Nested(id),
             TsTypeHint::StructArray(id) => TsFieldType::NestedArray(id),
             TsTypeHint::Array => TsFieldType::Array,
-            TsTypeHint::Primitive | TsTypeHint::Unknown => TsFieldType::Any,
+            TsTypeHint::Float32Array | TsTypeHint::Primitive | TsTypeHint::Unknown => {
+                TsFieldType::Any
+            }
         }
     }
 

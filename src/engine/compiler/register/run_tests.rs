@@ -258,6 +258,40 @@ const NOT_EMITTED: &[Opcode] = &[
     Opcode::TakeUniqueSlot,
     Opcode::TakeUniqueElem,
     Opcode::ReuseArrayWith,
+    // TypeScript `: f32` / `: Float32Array` specialized single-precision opcodes
+    // are only emitted for `.ts`/`.mts` sources; `ts_f32_corpus_covers_every_f32_opcode`
+    // below verifies that every single one of these 31 opcodes is emitted and executed.
+    Opcode::ToF32,
+    Opcode::FromF32,
+    Opcode::ToI32F32,
+    Opcode::NegF32,
+    Opcode::AddF32,
+    Opcode::SubF32,
+    Opcode::MulF32,
+    Opcode::DivF32,
+    Opcode::SqrtF32,
+    Opcode::MathUnaryF32,
+    Opcode::MinF32,
+    Opcode::MaxF32,
+    Opcode::Atan2F32,
+    Opcode::LtF32,
+    Opcode::LteF32,
+    Opcode::GtF32,
+    Opcode::GteF32,
+    Opcode::EqF32,
+    Opcode::NeqF32,
+    Opcode::JLtF32,
+    Opcode::JLteF32,
+    Opcode::JGtF32,
+    Opcode::JGteF32,
+    Opcode::JNltF32,
+    Opcode::JNlteF32,
+    Opcode::JNgtF32,
+    Opcode::JNgteF32,
+    Opcode::JEqF32,
+    Opcode::JNeqF32,
+    Opcode::GetF32Elem,
+    Opcode::SetF32Elem,
 ];
 
 /// The corpus and probes lower to every opcode the lowering can emit, so the
@@ -279,6 +313,110 @@ fn corpus_covers_every_emitted_opcode() {
         .map(|op| op.name())
         .collect();
     assert!(missing.is_empty(), "not covered: {missing:?}");
+}
+
+#[cfg(feature = "typescript")]
+#[test]
+fn ts_f32_corpus_covers_every_f32_opcode() {
+    use crate::engine::code::debug::DebugInfoMode;
+    use crate::engine::compiler::compile_unlinked_script_bytes_with_ts;
+
+    const F32_OPCODES: &[Opcode] = &[
+        Opcode::ToF32,
+        Opcode::FromF32,
+        Opcode::ToI32F32,
+        Opcode::NegF32,
+        Opcode::AddF32,
+        Opcode::SubF32,
+        Opcode::MulF32,
+        Opcode::DivF32,
+        Opcode::SqrtF32,
+        Opcode::MathUnaryF32,
+        Opcode::MinF32,
+        Opcode::MaxF32,
+        Opcode::Atan2F32,
+        Opcode::LtF32,
+        Opcode::LteF32,
+        Opcode::GtF32,
+        Opcode::GteF32,
+        Opcode::EqF32,
+        Opcode::NeqF32,
+        Opcode::JLtF32,
+        Opcode::JLteF32,
+        Opcode::JGtF32,
+        Opcode::JGteF32,
+        Opcode::JNltF32,
+        Opcode::JNlteF32,
+        Opcode::JNgtF32,
+        Opcode::JNgteF32,
+        Opcode::JEqF32,
+        Opcode::JNeqF32,
+        Opcode::GetF32Elem,
+        Opcode::SetF32Elem,
+    ];
+
+    let ts_source = r#"
+        type f32 = number;
+        const buf = new Float32Array(4);
+        function coverAll(dynVal: any): string {
+            let a: f32 = dynVal;
+            buf[0] = a;
+            let b: f32 = buf[0];
+            b = -b + 4.0 - 1.0;
+            b = (b * 2.0) / 1.5;
+            b = Math.sqrt(Math.abs(b)) + Math.min(a, b) + Math.max(a, b) + Math.atan2(b, a);
+            b = Math.floor(b) + Math.ceil(b) + Math.round(b) + Math.trunc(b) + Math.sin(b) + Math.cos(b);
+            const i: number = b | 0;
+            const cLt = a < b;
+            const cLte = a <= b;
+            const cGt = a > b;
+            const cGte = a >= b;
+            const cEq = a === b;
+            const cNeq = a !== b;
+            let hits = 0;
+            if (a < b) hits += 1;
+            if (a <= b) hits += 2;
+            if (a > b) hits += 4;
+            if (a >= b) hits += 8;
+            if (a === b) hits += 16;
+            if (a !== b) hits += 32;
+            do { hits += 1; } while (a > b);
+            do { hits += 1; } while (a >= b);
+            do { hits += 1; } while (b < a);
+            do { hits += 1; } while (b <= a);
+            do { hits += 1; } while (a === b);
+            return `${i}|${cLt},${cLte},${cGt},${cGte},${cEq},${cNeq}|${hits}|${b.toFixed(2)}`;
+        }
+        print(coverAll(1.5));
+    "#;
+
+    let script = compile_unlinked_script_bytes_with_ts(
+        ts_source.as_bytes(),
+        "cover_f32.ts",
+        DebugInfoMode::Full,
+        true,
+    )
+    .expect("compiles ts f32");
+    let mut runtime = Runtime::new(HeapLimits::default()).unwrap();
+    runtime.install_print().unwrap();
+    runtime.capture_output();
+    let lowered = lower_script(&mut runtime, &script).expect("lowers ts f32");
+    let mut seen = std::collections::HashSet::new();
+    for unit in runtime.code().tree(lowered.root) {
+        seen.extend(runtime.code().get(unit).code.iter().map(|insn| insn.op));
+    }
+    let missing: Vec<&str> = F32_OPCODES
+        .iter()
+        .filter(|op| !seen.contains(*op))
+        .map(|op| op.name())
+        .collect();
+    assert!(missing.is_empty(), "f32 opcodes not covered: {missing:?}");
+
+    let handle = runtime.hold(oxide_core::Value::object(lowered.function));
+    runtime.run_script(lowered.function).expect("runs ts f32");
+    runtime.release(handle);
+    let out = runtime.take_output();
+    assert_eq!(out, "22|true,true,false,false,false,true|40|22.48\n");
 }
 
 /// Measurement hook for `scripts/benchmark/bench.py slopes instructions`:

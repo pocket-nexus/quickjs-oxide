@@ -4083,3 +4083,158 @@ fn string_and_bigint_handles_avoid_reallocation_on_round_trip() {
             .unwrap()
     );
 }
+
+#[cfg(feature = "typescript")]
+#[test]
+fn perceus_f32_unboxed_registers_and_float32array() {
+    use quickjs_oxide::engine::api::image::compile_script_image_with_ts;
+    use quickjs_oxide::{DebugInfoMode, EvalOptions};
+
+    let ts_src = r#"
+        type f32 = number;
+
+        const px = new Float32Array(8);
+        const py = new Float32Array(8);
+        const dens = new Float32Array(8);
+        const levels = new Int32Array(8);
+
+        for (let i = 0; i < 8; i = i + 1) {
+            px[i] = 10.0 + i * 5.5;
+            py[i] = 20.0 - i * 3.25;
+        }
+
+        function stepSph(dt: f32, gx: f32, invH: f32): f32 {
+            let total: f32 = 0;
+            for (let i = 0; i < 8; i = i + 1) {
+                const xi: f32 = px[i] + gx * dt;
+                px[i] = xi;
+                dens[i] = 0;
+            }
+            for (let i = 0; i < 8; i = i + 1) {
+                const xi: f32 = px[i];
+                const yi: f32 = py[i];
+                let di: f32 = dens[i];
+                for (let j = i + 1; j < 8; j = j + 1) {
+                    const dx: f32 = px[j] - xi;
+                    const dy: f32 = py[j] - yi;
+                    const d2: f32 = dx * dx + dy * dy;
+                    if (d2 < 900.0 && d2 > 0.0001) {
+                        const q: f32 = 1.0 - Math.sqrt(d2) * invH;
+                        const q2: f32 = q * q;
+                        di = di + q2;
+                        dens[j] = dens[j] + q2;
+                    }
+                }
+                dens[i] = di;
+                levels[i] = (Math.round(di * 10.0) | 0);
+                total = total + di;
+            }
+            return total;
+        }
+
+        function checkEdges(uptimeMs: number): string {
+            const zNeg: f32 = Math.round(-0.5);
+            const signOk = 1 / zNeg === -Infinity;
+            const nanVal: f32 = px[99]; // out-of-bounds Float32Array -> NaN
+            px[99] = 42.0; // out-of-bounds write ignored
+            let nanBranch = "ok";
+            if (nanVal < 1.0) nanBranch = "bad_lt";
+            if (nanVal >= 1.0) nanBranch = "bad_gte";
+            if (nanVal === nanVal) nanBranch = "bad_eq";
+            if (!(nanVal !== nanVal)) nanBranch = "bad_neq";
+            const neg: f32 = -Math.abs(-3.5);
+            const mm: f32 = Math.min(Math.max(neg, -2.25), 5.0);
+            const strMix = "v=" + mm;
+            // 64-bit f64 Math.floor in the same function must keep full 53-bit precision!
+            const sec64 = Math.floor(uptimeMs / 1000);
+            let caught = "";
+            try {
+                const keepLive: f32 = mm * 2.0;
+                if (keepLive < 0) {
+                    throw new Error("boom:" + keepLive);
+                }
+            } catch (e: any) {
+                caught = e.message;
+            }
+            const tot = stepSph(0.016, 9.8, 1.0 / 30.0);
+            // Slow-path fallbacks: Proxy / plain array typed as Float32Array, missing/coerced f32 args, trig & rounding
+            function polyArr(arr: Float32Array, scale: f32): f32 {
+                arr[0] = (arr[0] + 1.25) * scale;
+                return arr[0];
+            }
+            const proxyBacking = new Float32Array([2.75]);
+            const proxied: any = new Proxy(proxyBacking, {});
+            const proxyOut = polyArr(proxied, "2" as any);
+            const undefArg = polyArr(proxyBacking, undefined as any);
+            const trig: f32 = Math.atan2(Math.sin(0.5), Math.cos(0.5)) + Math.ceil(-1.2) + Math.trunc(-2.9);
+            return `${signOk}|${nanBranch}|${strMix}|${sec64}|${caught}|${tot.toFixed(4)}|${levels[0]},${levels[3]}|${proxyOut}|${Number.isNaN(undefArg)}|${trig.toFixed(3)}`;
+        }
+
+        async function asyncF32(x: f32): Promise<f32> {
+            let acc: f32 = x * 1.5;
+            const delta: number = await Promise.resolve(2.25);
+            acc = acc + delta;
+            return acc;
+        }
+
+        let asyncOut = 0;
+        asyncF32(4.0).then((v) => { asyncOut = v; });
+
+        checkEdges(1765432198765)
+    "#;
+
+    let rt = Runtime::new();
+    let disasm = rt.disassemble(ts_src.as_bytes(), "sph_f32.ts").unwrap();
+    for expected_op in [
+        "GetF32Elem",
+        "SetF32Elem",
+        "AddF32",
+        "SubF32",
+        "MulF32",
+        "SqrtF32",
+        "JNltF32",
+        "ToI32F32",
+    ] {
+        assert!(
+            disasm.contains(expected_op),
+            "expected {expected_op} in disassembly:\n{disasm}"
+        );
+    }
+
+    let run_mode = |perceus: bool| -> String {
+        let r = Runtime::new();
+        let c = r.context();
+        let opts = EvalOptions::new("sph_f32.ts")
+            .typescript()
+            .with_perceus(perceus);
+        let v = c.eval_with_options(ts_src, &opts).unwrap();
+        r.run_jobs().unwrap();
+        let async_v: f64 = c.eval_as("asyncOut").unwrap();
+        assert!(
+            (async_v - 8.25).abs() < 1e-6,
+            "asyncF32 mismatch: {async_v}"
+        );
+        v.as_js_string().unwrap().to_utf8_lossy()
+    };
+    let out_on = run_mode(true);
+    let out_off = run_mode(false);
+    assert_eq!(out_on, out_off, "Perceus ON vs OFF mismatch on f32");
+    assert!(
+        out_on.starts_with("true|ok|v=-2.25|1765432198|boom:-4.5|")
+            && out_on.ends_with("|8|true|-2.500"),
+        "unexpected output: {out_on}"
+    );
+
+    // Also verify `.oxc` bytecode image encode + decode round-trip!
+    let image = compile_script_image_with_ts(
+        ts_src.as_bytes(),
+        "sph_f32.ts",
+        DebugInfoMode::StripSource,
+        true,
+    )
+    .unwrap();
+    let rt2 = Runtime::new();
+    let ctx2 = rt2.context();
+    let img_val = ctx2.eval_image_bytes(&image).unwrap();
+    assert_eq!(img_val.as_js_string().unwrap().to_utf8_lossy(), out_on);
+}

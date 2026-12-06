@@ -166,6 +166,16 @@ impl CodeBuilder {
         self.code[pc as usize].a = a;
     }
 
+    /// Replaces the opcode at `pc` with `op` of the same [`Format`].
+    #[track_caller]
+    pub fn set_op(&mut self, pc: u32, op: Opcode) {
+        debug_assert_eq!(self.code[pc as usize].op.format(), op.format());
+        self.code[pc as usize].op = op;
+        if pc > 0 && self.code[pc as usize - 1].op == Opcode::IncGetElem && op != Opcode::GetElem {
+            self.code[pc as usize - 1].op = Opcode::Inc;
+        }
+    }
+
     /// Sets the target of the jump at `pc`, emitted before its target was
     /// known.
     #[track_caller]
