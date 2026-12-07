@@ -219,6 +219,16 @@ impl<'source> Parser<'source> {
         let export_span = self.current().span;
         self.advance()?;
         if self.typescript {
+            // `export declare ...`
+            if self.is_ts_contextual("declare")
+                && let Some(next) = self.peek_next_div_token()
+                && !next.line_terminator_before
+                && self.try_parse_ts_statement(
+                    crate::engine::compiler::parser::context::StatementPosition::ProgramBody,
+                )?
+            {
+                return Ok(());
+            }
             // `export interface Name { ... }`
             if self.is_ts_contextual("interface")
                 && self.peek_next_div_token().is_some_and(|n| {
@@ -302,6 +312,10 @@ impl<'source> Parser<'source> {
                 })
             {
                 self.advance()?;
+            }
+            // `export [async] function f(...): R;` (bodyless overload signature)
+            if self.ts_function_overload_ahead() {
+                return self.skip_ts_function_overload();
             }
         }
         match self.current().kind {
@@ -756,6 +770,26 @@ impl<'source> Parser<'source> {
     fn parse_module_default_export(&mut self, export_span: Span) -> Result<(), Error> {
         let default_span = self.current().span;
         self.advance()?;
+        if self.typescript {
+            if self.is_ts_contextual("interface")
+                && self.peek_next_div_token().is_some_and(|n| {
+                    !n.line_terminator_before && matches!(n.kind, TokenKind::Identifier(_))
+                })
+            {
+                return self.parse_ts_interface_declaration();
+            }
+            if self.is_ts_contextual("abstract")
+                && self.peek_next_div_token().is_some_and(|n| {
+                    !n.line_terminator_before
+                        && matches!(n.kind, TokenKind::Keyword(Keyword::Class))
+                })
+            {
+                self.advance()?;
+            }
+            if self.ts_function_overload_ahead() {
+                return self.skip_ts_function_overload();
+            }
+        }
         if matches!(self.current().kind, TokenKind::Keyword(Keyword::Class)) {
             return self.with_module_declaration_export(
                 ModuleDeclarationExport::Default,

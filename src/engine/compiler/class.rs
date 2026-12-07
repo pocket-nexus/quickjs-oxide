@@ -447,8 +447,29 @@ impl<'source> Parser<'source> {
             }
             return Ok(());
         }
+        if self.typescript
+            && self.is_punctuator(Punctuator::Question)
+            && self.peek_next_div_token().is_some_and(|n| {
+                matches!(
+                    n.kind,
+                    TokenKind::Punctuator(Punctuator::Less | Punctuator::LeftParen)
+                )
+            })
+        {
+            self.advance()?;
+        }
         if self.typescript && self.is_punctuator(Punctuator::Less) {
             self.parse_ts_type_parameters()?;
+        }
+        if self.typescript && self.ts_method_overload_ahead() {
+            if matches!(key, ClassPropertyKey::Computed) {
+                self.emit_instruction(Instruction::Drop)?;
+            }
+            self.skip_ts_overload_from_lparen()?;
+            if is_static {
+                self.emit_instruction(Instruction::Swap)?;
+            }
+            return Ok(());
         }
         if !self.is_punctuator(Punctuator::LeftParen) {
             if generator || asynchronous || method_kind != DefineMethodKind::Method {

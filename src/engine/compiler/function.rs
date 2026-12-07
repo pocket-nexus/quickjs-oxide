@@ -14,13 +14,16 @@ use crate::engine::compiler::model::ir::function::FunctionKind;
 use crate::engine::compiler::model::ir::function::FunctionSourceInfo;
 use crate::engine::compiler::model::ir::function::ParentLink;
 use crate::engine::compiler::model::ir::function::SuperCapabilities;
-use crate::engine::compiler::model::ir::{FunctionId, IrConstant, IrOp, SpannedIrOp};
+use crate::engine::compiler::model::ir::{
+    FunctionId, IdentifierAccess, IrConstant, IrOp, SpannedIrOp,
+};
 use crate::engine::compiler::names::NameId;
 use crate::engine::compiler::parser::builder::FunctionBuilder;
 use crate::engine::compiler::parser::context::AnonymousFunctionDefinition;
 use crate::engine::compiler::parser::context::Parser;
 use crate::engine::compiler::relocation::insert_hoist_fragment;
 use crate::engine::compiler::stack_guard::ParserStackFrame;
+use crate::engine::value::PrimitiveValue as Value;
 use crate::source::SourceOffset;
 
 pub(super) struct ParsedFunctionDefinition {
@@ -493,6 +496,7 @@ impl<'source> Parser<'source> {
 
         let mut parameter_tokens = Vec::new();
         let mut parameter_list_end_span = self.current().span;
+        let mut ctor_param_props: Vec<(NameId, Span)> = Vec::new();
         if self.is_punctuator(Punctuator::RightParen) {
             self.advance()?;
         } else {
@@ -519,6 +523,7 @@ impl<'source> Parser<'source> {
                     self.expect_punctuator(Punctuator::RightParen)?;
                     break;
                 }
+                let mut is_ctor_param_prop = false;
                 if self.typescript && options.class_constructor {
                     while self.is_ts_contextual("public")
                         || self.is_ts_contextual("private")
@@ -526,6 +531,13 @@ impl<'source> Parser<'source> {
                         || self.is_ts_contextual("readonly")
                         || self.is_ts_contextual("override")
                     {
+                        if self.is_ts_contextual("public")
+                            || self.is_ts_contextual("private")
+                            || self.is_ts_contextual("protected")
+                            || self.is_ts_contextual("readonly")
+                        {
+                            is_ctor_param_prop = true;
+                        }
                         self.advance()?;
                     }
                 }
@@ -605,6 +617,9 @@ impl<'source> Parser<'source> {
                 )?;
                 parameter_tokens.push((identifier, token.span));
                 let parameter = self.intern_identifier(&identifier);
+                if is_ctor_param_prop && !is_rest {
+                    ctor_param_props.push((parameter, token.span));
+                }
                 self.advance()?;
                 if self.typescript && !is_rest {
                     let _ = self.consume_punctuator(Punctuator::Question)?;
@@ -750,6 +765,20 @@ impl<'source> Parser<'source> {
             insert_hoist_fragment(&mut self.functions[child], guard_at, guard)?;
         }
         self.finish_identifier_parameter_environment()?;
+        if !ctor_param_props.is_empty() {
+            if options.derived_class_constructor {
+                self.functions[child].context.ts_ctor_param_props = ctor_param_props;
+            } else {
+                for (param_name, param_span) in &ctor_param_props {
+                    let key_str = self.names.js_string(*param_name)?;
+                    let key = self.add_constant(IrConstant::Primitive(Value::String(key_str)))?;
+                    self.emit_instruction(Instruction::PushThis)?;
+                    self.emit_identifier(*param_name, *param_span, IdentifierAccess::Get)?;
+                    self.emit_instruction(Instruction::DefineField(key))?;
+                    self.emit_instruction(Instruction::Drop)?;
+                }
+            }
+        }
         if matches!(
             options.execution_kind,
             BytecodeFunctionKind::Generator | BytecodeFunctionKind::AsyncGenerator

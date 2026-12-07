@@ -119,8 +119,10 @@ jobs:
           # The lowering and the corpus under stress.
           cargo test --locked -p quickjs-oxide --features gc-stress --lib compiler::register
           # The driver under stress: the fixed probes at smoke size and the corpus.
-          cargo build --locked -p quickjs-oxide-cli --features gc-stress --bin qjs
+          cargo build --locked -p quickjs-oxide-cli --features gc-stress --bin qjs --bin qjsc
           python3 scripts/checks/check-gc-stress.py --qjs target/debug/qjs
+          # Unified TypeScript frontend differential oracle (direct TS & .oxc vs Node/tsc).
+          node scripts/checks/check-ts-frontend-oracle.mjs --qjs target/debug/qjs --qjsc target/debug/qjsc
 
       # The release workflow publishes these; each must build from its
       # packaged sources alone.

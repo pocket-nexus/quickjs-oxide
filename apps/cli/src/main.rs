@@ -505,7 +505,9 @@ fn import_meta(url: &str, is_main: bool) -> Vec<(String, Value)> {
 }
 
 fn is_module_file(filename: &str, source: &[u8]) -> bool {
-    filename.ends_with(".mjs") || quickjs_detect_module_bytes(source)
+    filename.ends_with(".mjs")
+        || filename.ends_with(".mts")
+        || quickjs_detect_module_bytes(source)
 }
 
 fn evaluate(request: &EvaluationRequest) -> ExitCode {

@@ -180,6 +180,12 @@ impl<'source> Parser<'source> {
             return Ok(true);
         }
 
+        // 7. Bodyless function overload signature: `[async] function [*] Name[<T>](...): R;`
+        if self.ts_function_overload_ahead() {
+            self.skip_ts_function_overload()?;
+            return Ok(true);
+        }
+
         Ok(false)
     }
 
@@ -811,17 +817,31 @@ impl<'source> Parser<'source> {
                 self.advance()?;
                 while !self.is_punctuator(Punctuator::RightBracket) {
                     let _ = self.consume_punctuator(Punctuator::Ellipsis)?;
-                    // Optional tuple label `x?: Type` or `x: Type`
+                    // Optional tuple label `x?: Type` or `x: Type` (distinguish from unlabeled `number?`)
                     if matches!(self.current().kind, TokenKind::Identifier(_))
                         && let Some(next) = self.peek_next_div_token()
-                        && matches!(
-                            next.kind,
-                            TokenKind::Punctuator(Punctuator::Colon | Punctuator::Question)
-                        )
                     {
-                        self.advance()?;
-                        let _ = self.consume_punctuator(Punctuator::Question)?;
-                        self.expect_punctuator(Punctuator::Colon)?;
+                        let is_label = match next.kind {
+                            TokenKind::Punctuator(Punctuator::Colon) => true,
+                            TokenKind::Punctuator(Punctuator::Question) => {
+                                let mut lexer = self.lexer.clone();
+                                lexer.seek(next.span.end);
+                                matches!(
+                                    self.probe_token(&mut lexer, LexicalGoal::Div),
+                                    Ok(after_q)
+                                        if matches!(
+                                            after_q.kind,
+                                            TokenKind::Punctuator(Punctuator::Colon)
+                                        )
+                                )
+                            }
+                            _ => false,
+                        };
+                        if is_label {
+                            self.advance()?;
+                            let _ = self.consume_punctuator(Punctuator::Question)?;
+                            self.expect_punctuator(Punctuator::Colon)?;
+                        }
                     }
                     let _ = self.parse_ts_type()?;
                     let _ = self.consume_punctuator(Punctuator::Question)?;
@@ -1525,6 +1545,294 @@ impl<'source> Parser<'source> {
         }
         self.parenthesized_arrow_ahead(paren_tok.span)
     }
+
+    /// Non-committing probe: true when `self.current()` begins a bodyless TypeScript
+    /// function overload signature `[async] function [*] [Name] [<T>] ( ... ) [: R] ;`.
+    pub(in crate::engine::compiler) fn ts_function_overload_ahead(&self) -> bool {
+        if !self.typescript {
+            return false;
+        }
+        let is_fn = matches!(self.current().kind, TokenKind::Keyword(Keyword::Function));
+        let is_async_fn = !is_fn && self.async_function_ahead();
+        if !is_fn && !is_async_fn {
+            return false;
+        }
+        let mut lexer = self.lexer.clone();
+        lexer.seek(self.current().span.start);
+        if is_async_fn && self.probe_token(&mut lexer, LexicalGoal::Div).is_err() {
+            return false;
+        }
+        let Ok(fn_tok) = self.probe_token(&mut lexer, LexicalGoal::Div) else {
+            return false;
+        };
+        if !matches!(fn_tok.kind, TokenKind::Keyword(Keyword::Function)) {
+            return false;
+        }
+        let Ok(mut tok) = self.probe_token(&mut lexer, LexicalGoal::Div) else {
+            return false;
+        };
+        if matches!(tok.kind, TokenKind::Punctuator(Punctuator::Multiply)) {
+            let Ok(next) = self.probe_token(&mut lexer, LexicalGoal::Div) else {
+                return false;
+            };
+            tok = next;
+        }
+        if matches!(tok.kind, TokenKind::Identifier(_) | TokenKind::Keyword(_)) {
+            let Ok(next) = self.probe_token(&mut lexer, LexicalGoal::Div) else {
+                return false;
+            };
+            tok = next;
+        }
+        if matches!(tok.kind, TokenKind::Punctuator(Punctuator::Less)) {
+            let mut angle = 1i32;
+            let mut steps = 0usize;
+            while angle > 0 {
+                steps += 1;
+                if steps > 512 {
+                    return false;
+                }
+                let Ok(t) = self.probe_token(&mut lexer, LexicalGoal::Div) else {
+                    return false;
+                };
+                match t.kind {
+                    TokenKind::Punctuator(Punctuator::Less) => angle += 1,
+                    TokenKind::Punctuator(Punctuator::Greater) => angle -= 1,
+                    TokenKind::Punctuator(Punctuator::ShiftRight) if angle >= 2 => angle -= 2,
+                    TokenKind::Punctuator(Punctuator::UnsignedShiftRight) if angle >= 3 => {
+                        angle -= 3;
+                    }
+                    TokenKind::Eof => return false,
+                    _ => {}
+                }
+            }
+            let Ok(next) = self.probe_token(&mut lexer, LexicalGoal::Div) else {
+                return false;
+            };
+            tok = next;
+        }
+        if !matches!(tok.kind, TokenKind::Punctuator(Punctuator::LeftParen)) {
+            return false;
+        }
+        self.probe_ts_overload_after_lparen(&mut lexer)
+    }
+
+    /// Non-committing probe: true when `self.current()` is `(` of a bodyless TypeScript
+    /// class method or constructor overload signature `( ... ) [: R] ;`.
+    pub(in crate::engine::compiler) fn ts_method_overload_ahead(&self) -> bool {
+        if !self.typescript || !self.is_punctuator(Punctuator::LeftParen) {
+            return false;
+        }
+        let mut lexer = self.lexer.clone();
+        lexer.seek(self.current().span.end);
+        self.probe_ts_overload_after_lparen(&mut lexer)
+    }
+
+    /// Given `lexer` positioned immediately after the opening `(` of a formal parameter
+    /// list, returns `true` iff the signature has no `{ ... }` body.
+    fn probe_ts_overload_after_lparen(&self, lexer: &mut Lexer<'source>) -> bool {
+        let mut delimiters = vec![ForHeadDelimiter::Parenthesis];
+        let mut steps = 0usize;
+        while !delimiters.is_empty() {
+            steps += 1;
+            if steps > 2048 {
+                return false;
+            }
+            let Ok(tok) = self.probe_token(lexer, LexicalGoal::Div) else {
+                return false;
+            };
+            match tok.kind {
+                TokenKind::Punctuator(Punctuator::LeftParen) => {
+                    delimiters.push(ForHeadDelimiter::Parenthesis);
+                }
+                TokenKind::Punctuator(Punctuator::LeftBracket) => {
+                    delimiters.push(ForHeadDelimiter::Bracket);
+                }
+                TokenKind::Punctuator(Punctuator::LeftBrace) => {
+                    delimiters.push(ForHeadDelimiter::Brace);
+                }
+                TokenKind::Punctuator(Punctuator::RightParen) => {
+                    if delimiters.pop() != Some(ForHeadDelimiter::Parenthesis) {
+                        return false;
+                    }
+                }
+                TokenKind::Punctuator(Punctuator::RightBracket) => {
+                    if delimiters.pop() != Some(ForHeadDelimiter::Bracket) {
+                        return false;
+                    }
+                }
+                TokenKind::Punctuator(Punctuator::RightBrace) => {
+                    if delimiters.pop() != Some(ForHeadDelimiter::Brace) {
+                        return false;
+                    }
+                }
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+        }
+
+        let Ok(after_paren) = self.probe_token(lexer, LexicalGoal::Div) else {
+            return false;
+        };
+        match after_paren.kind {
+            TokenKind::Punctuator(Punctuator::LeftBrace) => return false,
+            TokenKind::Punctuator(Punctuator::Semicolon | Punctuator::RightBrace)
+            | TokenKind::Eof => return true,
+            TokenKind::Punctuator(Punctuator::Colon) => {}
+            _ => return after_paren.line_terminator_before,
+        }
+
+        let mut angle_depth = 0i32;
+        let mut expecting_type_operand = true;
+        loop {
+            steps += 1;
+            if steps > 2048 {
+                return false;
+            }
+            let Ok(tok) = self.probe_token(lexer, LexicalGoal::Div) else {
+                return false;
+            };
+            if delimiters.is_empty() && angle_depth == 0 {
+                match &tok.kind {
+                    TokenKind::Punctuator(Punctuator::Semicolon | Punctuator::RightBrace)
+                    | TokenKind::Eof => return true,
+                    TokenKind::Punctuator(Punctuator::LeftBrace) => {
+                        if !expecting_type_operand {
+                            return false;
+                        }
+                        delimiters.push(ForHeadDelimiter::Brace);
+                        continue;
+                    }
+                    _ if !expecting_type_operand
+                        && tok.line_terminator_before
+                        && !matches!(
+                            tok.kind,
+                            TokenKind::Punctuator(
+                                Punctuator::BitOr
+                                    | Punctuator::BitAnd
+                                    | Punctuator::Question
+                                    | Punctuator::Colon
+                            )
+                        ) =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            match &tok.kind {
+                TokenKind::Punctuator(Punctuator::LeftParen) => {
+                    delimiters.push(ForHeadDelimiter::Parenthesis);
+                }
+                TokenKind::Punctuator(Punctuator::LeftBracket) => {
+                    delimiters.push(ForHeadDelimiter::Bracket);
+                }
+                TokenKind::Punctuator(Punctuator::LeftBrace) => {
+                    delimiters.push(ForHeadDelimiter::Brace);
+                }
+                TokenKind::Punctuator(Punctuator::RightParen) => {
+                    if delimiters.pop() != Some(ForHeadDelimiter::Parenthesis) {
+                        return false;
+                    }
+                    if delimiters.is_empty() && angle_depth == 0 {
+                        expecting_type_operand = false;
+                    }
+                }
+                TokenKind::Punctuator(Punctuator::RightBracket) => {
+                    if delimiters.pop() != Some(ForHeadDelimiter::Bracket) {
+                        return false;
+                    }
+                    if delimiters.is_empty() && angle_depth == 0 {
+                        expecting_type_operand = false;
+                    }
+                }
+                TokenKind::Punctuator(Punctuator::RightBrace) => {
+                    if delimiters.pop() != Some(ForHeadDelimiter::Brace) {
+                        return false;
+                    }
+                    if delimiters.is_empty() && angle_depth == 0 {
+                        expecting_type_operand = false;
+                    }
+                }
+                TokenKind::Punctuator(Punctuator::Less) if delimiters.is_empty() => {
+                    angle_depth += 1;
+                }
+                TokenKind::Punctuator(Punctuator::Greater)
+                    if delimiters.is_empty() && angle_depth > 0 =>
+                {
+                    angle_depth -= 1;
+                    if angle_depth == 0 {
+                        expecting_type_operand = false;
+                    }
+                }
+                TokenKind::Punctuator(Punctuator::ShiftRight)
+                    if delimiters.is_empty() && angle_depth >= 2 =>
+                {
+                    angle_depth -= 2;
+                    if angle_depth == 0 {
+                        expecting_type_operand = false;
+                    }
+                }
+                TokenKind::Punctuator(Punctuator::UnsignedShiftRight)
+                    if delimiters.is_empty() && angle_depth >= 3 =>
+                {
+                    angle_depth -= 3;
+                    if angle_depth == 0 {
+                        expecting_type_operand = false;
+                    }
+                }
+                TokenKind::Eof => return true,
+                _ if delimiters.is_empty() && angle_depth == 0 => {
+                    expecting_type_operand = match &tok.kind {
+                        TokenKind::Punctuator(
+                            Punctuator::BitOr
+                            | Punctuator::BitAnd
+                            | Punctuator::Question
+                            | Punctuator::Colon
+                            | Punctuator::Arrow,
+                        ) => true,
+                        TokenKind::Keyword(Keyword::Extends | Keyword::New) => true,
+                        TokenKind::Identifier(id) if !id.has_escape => matches!(
+                            id.raw,
+                            "keyof" | "readonly" | "unique" | "infer" | "is" | "asserts"
+                        ),
+                        _ => false,
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Consumes a bodyless TypeScript function overload signature `[async] function ... ;`.
+    pub(in crate::engine::compiler) fn skip_ts_function_overload(&mut self) -> Result<(), Error> {
+        if self.is_ts_contextual("async") {
+            self.advance()?;
+        }
+        if !matches!(self.current().kind, TokenKind::Keyword(Keyword::Function)) {
+            return Err(self.syntax_here("expecting 'function'"));
+        }
+        self.advance()?;
+        let _ = self.consume_punctuator(Punctuator::Multiply)?;
+        if matches!(
+            self.current().kind,
+            TokenKind::Identifier(_) | TokenKind::Keyword(_)
+        ) {
+            self.advance()?;
+        }
+        if self.is_punctuator(Punctuator::Less) {
+            self.parse_ts_type_parameters()?;
+        }
+        self.skip_ts_overload_from_lparen()
+    }
+
+    /// Consumes `( ... ) [: ReturnType] ;` of a bodyless TypeScript overload signature.
+    pub(in crate::engine::compiler) fn skip_ts_overload_from_lparen(
+        &mut self,
+    ) -> Result<(), Error> {
+        self.skip_ts_balanced_brackets()?;
+        let _ = self.maybe_parse_ts_type_annotation()?;
+        self.consume_statement_terminator()
+    }
 }
 
 #[cfg(not(feature = "typescript"))]
@@ -1627,5 +1935,27 @@ impl<'source> Parser<'source> {
     #[inline(always)]
     pub(in crate::engine::compiler) fn ts_generic_arrow_ahead(&self) -> bool {
         false
+    }
+
+    #[inline(always)]
+    pub(in crate::engine::compiler) fn ts_function_overload_ahead(&self) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub(in crate::engine::compiler) fn ts_method_overload_ahead(&self) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub(in crate::engine::compiler) fn skip_ts_function_overload(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(in crate::engine::compiler) fn skip_ts_overload_from_lparen(
+        &mut self,
+    ) -> Result<(), Error> {
+        Ok(())
     }
 }

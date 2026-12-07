@@ -2536,6 +2536,45 @@ mod typescript_direct {
     }
 
     #[test]
+    fn direct_ts_supports_param_props_overloads_and_unlabeled_optional_tuples() {
+        let ts_src = r#"
+            const enum Bias {
+                Neg = -7,
+            }
+            function decode(x: string): { n: number };
+            function decode(x: number): { n: number };
+            function decode(x: string | number): { n: number } {
+                return { n: typeof x === "string" ? x.length : x };
+            }
+            class Base {
+                constructor(public x: number, protected y: number = 4) {}
+            }
+            class Sub extends Base {
+                constructor(x: number);
+                constructor(x: number, y: number, z?: number);
+                constructor(x: number, y: number = 4, private readonly z: number = 5) {
+                    super(x as number, y);
+                }
+                sum([a = 1, b = 2]: [number?, number?]): number {
+                    return this.x + this.y + this.z + a + b - Bias.Neg;
+                }
+            }
+            const inst = new Sub(10);
+            `${inst.x}:${inst.sum([3])}:${decode("hello").n}`
+        "#;
+
+        let rt = Runtime::new();
+        let cx = rt.context();
+        let val = cx
+            .eval_with_options(ts_src, &EvalOptions::new("check.ts"))
+            .unwrap_or_else(|e| panic!("direct TS failed: {}", format_err(&rt, &e)));
+        let Value::String(s) = val else {
+            panic!("expected string from direct TS, got {val:?}");
+        };
+        assert_eq!(s.to_utf8_lossy(), "10:31:5");
+    }
+
+    #[test]
     fn packed_struct_memory_density_and_zero_ic() {
         let ts_source = br#"
             interface Vec3 { x: number; y: number; z: number; }

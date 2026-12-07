@@ -25,6 +25,9 @@ pub(in crate::engine::compiler) struct FunctionParseContext {
     /// YieldExpression is disabled while generator formal initializers parse
     /// and becomes active only after the InitialYield boundary is installed.
     pub(in crate::engine::compiler) in_function_body: bool,
+    /// TypeScript constructor parameter properties (`public`/`private`/`protected`/`readonly`
+    /// formals) synthesized into `this.<name> = <name>` upon instance creation.
+    pub(in crate::engine::compiler) ts_ctor_param_props: Vec<(NameId, Span)>,
 }
 
 impl FunctionParseContext {
@@ -37,6 +40,7 @@ impl FunctionParseContext {
             stack_depth: 0,
             current_scope: body_scope,
             in_function_body: false,
+            ts_ctor_param_props: Vec::new(),
         }
     }
 }
