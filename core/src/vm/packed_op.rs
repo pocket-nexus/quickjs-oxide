@@ -59,6 +59,16 @@ pub(super) fn packed_op(
             cx.heap.vm.registers[base + insn.a as usize] = val;
             Ok(())
         }
+        Opcode::TakeUniqueElem => {
+            let val = take_unique_elem(cx, base, insn)?;
+            cx.heap.vm.registers[base + insn.a as usize] = val;
+            Ok(())
+        }
+        Opcode::ReuseArrayWith => {
+            let val = reuse_array_with(cx, frame, unit, base, insn)?;
+            cx.heap.vm.registers[base + insn.a as usize] = val;
+            Ok(())
+        }
         Opcode::GuardPackedStruct => {
             let ok = guard_packed_struct(cx, frame, unit, insn);
             cx.heap.vm.registers[base + insn.a as usize] = Value::bool(ok);
@@ -153,7 +163,7 @@ fn new_packed_struct(
     let tree_mode = insn.c == 2;
 
     // Copy values out of registers (and clear linearly moved unique inputs if tree_mode).
-    let mut vals = [Value::UNDEFINED; 16];
+    let mut vals = [Value::UNDEFINED; crate::bytecode::MAX_PACKED_FIELDS];
     let mut all_match = true;
     let mut has_unique_child = false;
     for (i, slot) in vals.iter_mut().enumerate().take(count) {
@@ -217,7 +227,7 @@ fn reuse_packed_struct(
         !unit.has(flags::PERCEUS_UNIQUE) || frame.flags & frame_flags::PERCEUS_CALL != 0;
     let tree_mode = insn.c != 0;
 
-    let mut vals = [Value::UNDEFINED; 16];
+    let mut vals = [Value::UNDEFINED; crate::bytecode::MAX_PACKED_FIELDS];
     let mut all_match = true;
     let mut has_unique_child = false;
     for (i, slot) in vals.iter_mut().enumerate().take(count) {
@@ -360,6 +370,15 @@ fn alloc_ordinary_fallback(
 fn get_packed_slot_slow(cx: &mut Cx<'_>, obj: Value, insn: Insn) -> Result<Value, Throw> {
     let slot = (insn.c & 0x7f) as usize;
     let key = insn.key();
+    if insn.c == 0xff
+        && let Some(arr_id) = obj.as_object()
+        && cx.heap.objects.get(arr_id.index()).kind == ObjectKind::Array
+        && matches!(key.kind(), KeyKind::String(atom) if atom == cx.realm.names.length)
+    {
+        return Ok(Value::number(
+            cx.heap.objects.get(arr_id.index()).payload as f64,
+        ));
+    }
     if let Some(sid) = obj.as_struct() {
         let slab = cx.heap.packed.slab(sid.schema());
         if !slab.is_inflated(sid.slot())
@@ -521,4 +540,225 @@ fn take_unique_slot(cx: &mut Cx<'_>, base: usize, insn: Insn) -> Result<Value, T
     let val = property::get(cx, parent, key)?;
     cx.heap.saturate_value_rc(val);
     Ok(val)
+}
+
+#[inline]
+fn exact_i32_index(val: Value) -> Option<i32> {
+    if let Some(i) = val.as_int32() {
+        return Some(i);
+    }
+    if let Some(f) = val.as_f64()
+        && f.is_finite()
+        && f >= (i32::MIN as f64)
+        && f <= (i32::MAX as f64)
+    {
+        let trunc = f as i32;
+        if (trunc as f64) == f {
+            return Some(trunc);
+        }
+    }
+    None
+}
+
+fn is_intrinsic_array_with(cx: &Cx<'_>, array_proto: crate::value::ObjectId) -> bool {
+    use crate::builtins::Native;
+    use crate::heap::object::NONE;
+    let hash = crate::heap::string::content_hash(b"with".iter().map(|&b| u16::from(b)));
+    let Some(with_atom) = cx.heap.atoms.find_one_byte(&cx.heap.strings, b"with", hash) else {
+        return false;
+    };
+    let proto_shape = cx.heap.objects.get(array_proto.index()).shape;
+    let Some((slot, pflags)) = cx
+        .heap
+        .shape_lookup(proto_shape, crate::PropertyKey::atom(with_atom))
+    else {
+        return false;
+    };
+    if pflags.has(PropertyFlags::ACCESSOR | PropertyFlags::AUTOINIT) {
+        return false;
+    }
+    let fn_val = cx.heap.get_slot(array_proto, slot);
+    let Some(fn_obj) = fn_val.as_object() else {
+        return false;
+    };
+    if cx.heap.object_kind(fn_obj) != ObjectKind::Function {
+        return false;
+    }
+    let rec = cx.heap.function_record(fn_obj);
+    rec.bytecode == NONE && Native::from_index(rec.native) == Some(Native::ArrayWith)
+}
+
+/// `TakeUniqueElem a, b, c`: Tree-Perceus linear array element projection.
+fn take_unique_elem(cx: &mut Cx<'_>, base: usize, insn: Insn) -> Result<Value, Throw> {
+    let arr_val = cx.heap.vm.registers[base + insn.b as usize];
+    let idx_val = cx.heap.vm.registers[base + insn.c as usize];
+
+    if let Some(arr_id) = arr_val.as_object()
+        && let Some(idx) = exact_i32_index(idx_val)
+        && idx >= 0
+    {
+        let obj_idx = arr_id.index();
+        let array_proto = cx.realm.intrinsic(Intrinsic::ArrayPrototype);
+        let array_root_shape = cx.heap.root_shape(Some(array_proto), ObjectKind::Array);
+        if is_unique_rc(cx.heap.objects.rc(obj_idx))
+            && cx.heap.holes_writable()
+            && !cx.heap.holey.contains(&obj_idx)
+        {
+            let header = *cx.heap.objects.get(obj_idx);
+            let len = header.payload;
+            let u = idx as u32;
+            let elements = header.elements();
+            if header.kind == ObjectKind::Array
+                && header.flags == crate::heap::object::flags::EXTENSIBLE
+                && header.shape == array_root_shape
+                && header.slots().len == 0
+                && len <= elements.len
+                && u < len
+                && is_intrinsic_array_with(cx, array_proto)
+            {
+                let elem = cx.heap.values.get(elements, u);
+                if !elem.is_empty() {
+                    cx.heap.values.set(elements, u, Value::UNDEFINED);
+                    return Ok(elem);
+                }
+            }
+        }
+    }
+
+    cx.heap.saturate_value_rc(arr_val);
+    let val = property::get_computed(cx, arr_val, idx_val)?;
+    cx.heap.saturate_value_rc(val);
+    Ok(val)
+}
+
+/// `ReuseArrayWith a, b, c`: Perceus in-place `Array.prototype.with(c, a)` on
+/// candidate `b` (`b = undefined`), writing the resulting array into `a`.
+fn reuse_array_with(
+    cx: &mut Cx<'_>,
+    frame: &Frame,
+    unit: &CodeUnit,
+    base: usize,
+    insn: Insn,
+) -> Result<Value, Throw> {
+    let val_reg = base + insn.a as usize;
+    let cand_reg = base + insn.b as usize;
+    let idx_val = cx.heap.vm.registers[base + insn.c as usize];
+    let val = cx.heap.vm.registers[val_reg];
+    let candidate = cx.heap.vm.registers[cand_reg];
+    cx.heap.vm.registers[cand_reg] = Value::UNDEFINED;
+    cx.heap.vm.registers[val_reg] = Value::UNDEFINED;
+
+    let keep_unique =
+        !unit.has(flags::PERCEUS_UNIQUE) || frame.flags & frame_flags::PERCEUS_CALL != 0;
+    if !keep_unique {
+        cx.heap.saturate_value_rc(val);
+    }
+
+    if let Some(arr_id) = candidate.as_object()
+        && let Some(raw_idx) = exact_i32_index(idx_val)
+    {
+        let array_proto = cx.realm.intrinsic(Intrinsic::ArrayPrototype);
+        let array_root_shape = cx.heap.root_shape(Some(array_proto), ObjectKind::Array);
+        let obj_idx = arr_id.index();
+        let header = *cx.heap.objects.get(obj_idx);
+        let len = header.payload;
+        let elements = header.elements();
+        if header.kind == ObjectKind::Array
+            && header.flags == crate::heap::object::flags::EXTENSIBLE
+            && header.shape == array_root_shape
+            && header.slots().len == 0
+            && len <= elements.len
+            && cx.heap.holes_writable()
+            && is_intrinsic_array_with(cx, array_proto)
+        {
+            let actual_i64 = if raw_idx >= 0 {
+                i64::from(raw_idx)
+            } else {
+                i64::from(len) + i64::from(raw_idx)
+            };
+            if actual_i64 < 0 || actual_i64 >= i64::from(len) {
+                cx.heap.drop_perceus_value(candidate);
+                cx.heap.drop_perceus_value(val);
+                return Err(error::range_error(cx, "invalid array index"));
+            }
+            let actual = actual_i64 as u32;
+            let is_uniq = is_unique_rc(cx.heap.objects.rc(obj_idx));
+            if is_uniq && !cx.heap.holey.contains(&obj_idx) {
+                let old = cx.heap.values.get(elements, actual);
+                cx.heap.values.set(elements, actual, val);
+                if cx.heap.is_unique_value(old) {
+                    cx.heap.drop_perceus_value(old);
+                }
+                if !keep_unique {
+                    cx.heap.objects.saturate_rc(obj_idx);
+                } else if cx.heap.is_unique_value(val) {
+                    cx.heap.objects.mark_unique_parent(obj_idx);
+                }
+                #[cfg(feature = "perceus-stats")]
+                {
+                    cx.heap.perceus_stats.reuse_spread_hits += 1;
+                }
+                return Ok(Value::object(arr_id));
+            }
+            if !is_uniq {
+                // Shared dense `Array`: allocate fresh array of `len` and copy elements.
+                let mark = cx.heap.roots().mark();
+                cx.heap.roots().push(candidate);
+                cx.heap.roots().push(val);
+                let alloc_res = cx.heap.alloc_array(Some(array_proto), len);
+                cx.heap.roots().truncate(mark);
+                let new_arr = match alloc_res {
+                    Ok(a) => a,
+                    Err(e) => {
+                        cx.heap.drop_perceus_value(val);
+                        return Err(error::heap_error(cx, e));
+                    }
+                };
+                let src_elems = cx.heap.objects.get(obj_idx).elements();
+                let dst_elems = cx.heap.objects.get(new_arr.index()).elements();
+                for i in 0..len {
+                    let item = if i == actual {
+                        val
+                    } else {
+                        let e = cx.heap.values.get(src_elems, i);
+                        if e.is_empty() { Value::UNDEFINED } else { e }
+                    };
+                    cx.heap.values.set(dst_elems, i, item);
+                }
+                cx.heap.set_array_length(new_arr, len);
+                if keep_unique {
+                    cx.heap.objects.set_unique_rc(new_arr.index());
+                    if cx.heap.is_unique_value(val) {
+                        cx.heap.objects.mark_unique_parent(new_arr.index());
+                    }
+                }
+                return Ok(Value::object(new_arr));
+            }
+        }
+    }
+
+    // Slow fallback: saturate `candidate` and `val`, invoke `candidate.with(idx_val, val)`.
+    #[cfg(feature = "perceus-stats")]
+    {
+        cx.heap.perceus_stats.reuse_spread_misses += 1;
+    }
+    cx.heap.saturate_value_rc(candidate);
+    cx.heap.saturate_value_rc(val);
+    let mark = cx.heap.roots().mark();
+    cx.heap.roots().push(candidate);
+    cx.heap.roots().push(idx_val);
+    cx.heap.roots().push(val);
+    let res = (|| -> Result<Value, Throw> {
+        let with_atom = cx
+            .heap
+            .intern("with")
+            .map_err(|e| error::heap_error(cx, e))?;
+        let method = property::get(cx, candidate, crate::PropertyKey::atom(with_atom))?;
+        cx.heap.roots().push(method);
+        let out = super::call(cx, method, candidate, &[idx_val, val])?;
+        cx.heap.saturate_value_rc(out);
+        Ok(out)
+    })();
+    cx.heap.roots().truncate(mark);
+    res
 }

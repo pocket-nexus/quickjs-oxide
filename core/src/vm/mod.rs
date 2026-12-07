@@ -525,6 +525,86 @@ pub(crate) fn call(
     result
 }
 
+/// Calls `function(state_arg0, ...rest_args)` transferring linear Perceus
+/// ownership of `state_arg0` when `function` is a `PERCEUS_UNIQUE` bytecode
+/// unit, preserving `rc == 1` (`RC_UNIQUE_LEAF` / `RC_UNIQUE_PARENT`) across
+/// host callback turns without saturating `state_arg0`.
+pub(crate) fn call_linear(
+    cx: &mut Cx<'_>,
+    function: Value,
+    this: Value,
+    state_arg0: Value,
+    rest_args: &[Value],
+) -> Result<Value, Throw> {
+    if cx.heap.has_unique() {
+        cx.heap.saturate_value_rc(function);
+        cx.heap.saturate_value_rc(this);
+        for &arg in rest_args {
+            cx.heap.saturate_value_rc(arg);
+        }
+    }
+    let argc = 1 + rest_args.len();
+    let base = cx.heap.vm.top as usize;
+    let end = base + 1 + argc;
+    if !cx.heap.vm.reserve(end) {
+        cx.heap.drop_perceus_value(state_arg0);
+        return Err(error::stack_overflow(cx));
+    }
+    let saved_top = cx.heap.vm.top;
+    let registers = &mut cx.heap.vm.registers;
+    registers[base] = this;
+    registers[base + 1] = state_arg0;
+    registers[base + 2..end].copy_from_slice(rest_args);
+    cx.heap.vm.top = end as u32;
+    let result = interp::call_linear_from_rust(cx, function, base, argc);
+    if base + 1 < cx.heap.vm.registers.len() {
+        cx.heap.vm.registers[base + 1] = Value::UNDEFINED;
+    }
+    cx.heap.vm.top = saved_top;
+    cx.heap.vm.maybe_shrink();
+    result
+}
+
+/// Calls `function(borrowed_arg0, ...rest_args)` borrowing `borrowed_arg0`
+/// read-only via `PERCEUS_BORROW` when `function` declares `borrow_args & 1 != 0`
+/// (and `TREE_BORROW` when `borrowed_arg0` is a `UniqueParent`), without
+/// saturating or dropping `borrowed_arg0`. Caller must keep `borrowed_arg0`
+/// rooted (e.g. in `Roots::linear`) for the duration of the call.
+pub(crate) fn call_borrow(
+    cx: &mut Cx<'_>,
+    function: Value,
+    this: Value,
+    borrowed_arg0: Value,
+    rest_args: &[Value],
+) -> Result<Value, Throw> {
+    if cx.heap.has_unique() {
+        cx.heap.saturate_value_rc(function);
+        cx.heap.saturate_value_rc(this);
+        for &arg in rest_args {
+            cx.heap.saturate_value_rc(arg);
+        }
+    }
+    let argc = 1 + rest_args.len();
+    let base = cx.heap.vm.top as usize;
+    let end = base + 1 + argc;
+    if !cx.heap.vm.reserve(end) {
+        return Err(error::stack_overflow(cx));
+    }
+    let saved_top = cx.heap.vm.top;
+    let registers = &mut cx.heap.vm.registers;
+    registers[base] = this;
+    registers[base + 1] = borrowed_arg0;
+    registers[base + 2..end].copy_from_slice(rest_args);
+    cx.heap.vm.top = end as u32;
+    let result = interp::call_borrow_from_rust(cx, function, base, argc);
+    if base + 1 < cx.heap.vm.registers.len() {
+        cx.heap.vm.registers[base + 1] = Value::UNDEFINED;
+    }
+    cx.heap.vm.top = saved_top;
+    cx.heap.vm.maybe_shrink();
+    result
+}
+
 /// [`call`] of an iterator's `next` with no arguments, as QuickJS's
 /// `JS_IteratorNext2` makes it: a native `next` runs without a stack frame
 /// of its own (QuickJS calls its `iterator_next` C functions directly).

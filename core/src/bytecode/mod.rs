@@ -213,6 +213,10 @@ pub mod perceus_flags {
 pub const REUSE_TREE_FLAG: u32 = 1 << 23;
 /// Mask for the constant-pool start index inside `ReuseObjectLit`/`ReuseSpreadLit` `imm`.
 pub const REUSE_POOL_MASK: u32 = 0x007f_ffff;
+/// Maximum own-field count of a `PackedStruct` schema (`1..=64`).
+pub const MAX_PACKED_FIELDS: usize = 64;
+/// Maximum field/override count of `ReuseObjectLit` and `ReuseSpreadLit` (`1..=64`).
+pub const MAX_REUSE_FIELDS: usize = 64;
 
 /// Where a closure created by `MakeClosure` gets one captured cell, read in
 /// the frame that runs the `MakeClosure`.

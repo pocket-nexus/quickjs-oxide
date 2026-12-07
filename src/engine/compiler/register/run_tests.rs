@@ -256,6 +256,8 @@ const NOT_EMITTED: &[Opcode] = &[
     Opcode::GuardPackedStruct,
     Opcode::IsUniqueFieldSpread,
     Opcode::TakeUniqueSlot,
+    Opcode::TakeUniqueElem,
+    Opcode::ReuseArrayWith,
 ];
 
 /// The corpus and probes lower to every opcode the lowering can emit, so the

@@ -8,7 +8,7 @@ use oxide_core::vm::module::ModuleSource;
 use crate::engine::api::error::{Error, ErrorKind};
 use crate::engine::code::debug::DebugInfoMode;
 use crate::engine::compiler::register::{
-    LowerError, LoweredScript, lower_owned_script_into, lower_owned_script_into_with_perceus,
+    LowerError, LoweredScript, lower_owned_script_into, lower_owned_script_into_with_diagnostics,
 };
 use crate::engine::compiler::{
     EvalCompileContext, compile_unlinked_eval_source_with_filename,
@@ -77,10 +77,37 @@ pub(crate) fn compile_script_with_ts(
     typescript: bool,
     perceus: bool,
 ) -> Result<LoweredScript, ScriptCompileError> {
+    let (rt_warn, rt_report) = super::runtime::current_perceus_diag_flags();
+    let mut lowered = compile_script_with_diagnostics(
+        compiler, source, filename, debug_info, typescript, perceus, rt_warn, rt_report,
+    )?;
+    if !lowered.diagnostics.is_empty() {
+        super::runtime::record_perceus_diagnostics(std::mem::take(&mut lowered.diagnostics));
+    }
+    Ok(lowered)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_script_with_diagnostics(
+    compiler: &mut Compiler<'_>,
+    source: &[u8],
+    filename: &str,
+    debug_info: DebugInfoMode,
+    typescript: bool,
+    perceus: bool,
+    perceus_warn: bool,
+    perceus_report: bool,
+) -> Result<LoweredScript, ScriptCompileError> {
     let script = compile_unlinked_script_bytes_with_ts(source, filename, debug_info, typescript)
         .map_err(ScriptCompileError::Front)?;
-    lower_owned_script_into_with_perceus(compiler, script, perceus)
-        .map_err(ScriptCompileError::Lower)
+    lower_owned_script_into_with_diagnostics(
+        compiler,
+        script,
+        perceus,
+        perceus_warn,
+        perceus_report,
+    )
+    .map_err(ScriptCompileError::Lower)
 }
 
 /// The debug-information mode `eval` code compiles with: the running API
@@ -148,6 +175,22 @@ pub(crate) fn compile_module_with_ts(
     typescript: bool,
     perceus: bool,
 ) -> Result<(ModuleSource, oxide_core::CodeUnitId), ModuleCompileError> {
+    compile_module_with_diagnostics(
+        compiler, name, source, debug_info, typescript, perceus, false, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_module_with_diagnostics(
+    compiler: &mut Compiler<'_>,
+    name: &str,
+    source: &[u8],
+    debug_info: DebugInfoMode,
+    typescript: bool,
+    perceus: bool,
+    perceus_warn: bool,
+    perceus_report: bool,
+) -> Result<(ModuleSource, oxide_core::CodeUnitId), ModuleCompileError> {
     let failure = |kind: oxide_core::ErrorKind, message: String| {
         ModuleCompileError::Core(CompileError::new(kind, message))
     };
@@ -155,10 +198,20 @@ pub(crate) fn compile_module_with_ts(
         .map_err(|error| failure(oxide_core::ErrorKind::Internal, error.to_string()))?;
     let module = compile_unlinked_module_bytes_with_ts(source, module_name, debug_info, typescript)
         .map_err(ModuleCompileError::Front)?;
-    crate::engine::compiler::register::lower_module_tree_into_with_perceus(
-        compiler, &module, perceus,
-    )
-    .map_err(|error| ModuleCompileError::Core(lower_compile_error(error)))
+    let (rt_warn, rt_report) = super::runtime::current_perceus_diag_flags();
+    let (src, root, diags) =
+        crate::engine::compiler::register::lower_module_tree_into_with_diagnostics(
+            compiler,
+            &module,
+            perceus,
+            perceus_warn || rt_warn,
+            perceus_report || rt_report,
+        )
+        .map_err(|error| ModuleCompileError::Core(lower_compile_error(error)))?;
+    if !diags.is_empty() {
+        super::runtime::record_perceus_diagnostics(diags);
+    }
+    Ok((src, root))
 }
 
 /// `$262.agent.start`'s runner: an agent's script and then its jobs.

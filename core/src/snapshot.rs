@@ -758,6 +758,9 @@ impl Runtime {
         if !self.heap.roots.stack.is_empty() {
             return Err(SnapshotError::NotQuiescent("active root stack"));
         }
+        if self.heap.roots.linear.is_some() {
+            return Err(SnapshotError::NotQuiescent("live linear state root"));
+        }
         if !self.heap.modules.is_empty() {
             return Err(SnapshotError::Unsupported("loaded ES modules"));
         }
@@ -1541,6 +1544,7 @@ impl Runtime {
                 stack: Default::default(),
                 handles: Default::default(),
                 fixed,
+                linear: None,
             },
             gc,
             vm,

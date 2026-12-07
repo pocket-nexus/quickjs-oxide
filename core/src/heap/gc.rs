@@ -135,6 +135,9 @@ pub struct Roots {
     /// Runtime roots: the realm's global object and intrinsics, and from later
     /// phases the job queue and module registry.
     pub fixed: Vec<Value>,
+    /// Optional single-owner linear state root held across host frame turns
+    /// without saturating its Perceus reference count.
+    pub linear: Option<Value>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -544,6 +547,9 @@ impl Heap {
         stack.extend_from_slice(self.roots.stack.values());
         stack.extend(self.roots.handles.values());
         stack.extend_from_slice(&self.roots.fixed);
+        if let Some(linear) = self.roots.linear {
+            stack.push(linear);
+        }
         for job in &self.jobs {
             job.trace(&mut stack);
         }

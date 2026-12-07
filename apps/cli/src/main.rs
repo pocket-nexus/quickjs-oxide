@@ -8,7 +8,7 @@ use quickjs_oxide::engine::api::core::{
     QjsHelpers, Runtime, RuntimeError, RuntimeOptions, SnapshotOptions, Value,
     declare_thread_stack, number_to_string, quickjs_detect_module_bytes,
 };
-use quickjs_oxide::engine::api::image::{compile_script_image_with_ts, is_script_image};
+use quickjs_oxide::engine::api::image::{compile_script_image_with_diagnostics, is_script_image};
 use quickjs_oxide_host::SystemHost;
 use std::io::Write as _;
 use std::process::ExitCode;
@@ -65,6 +65,8 @@ memory and measurement:
       --ic-stats        print the inline-cache report at exit (ic-stats build)
       --gc-stress=N     collect before every N-th allocation (gc-stress build)
       --disassemble     print the register code of FILE and exit
+      --perceus-warn    print Perceus and PackedStruct fallback warnings to stderr
+      --perceus-report  print per-function Perceus lowering summary to stderr
 Test262:
       --test262         define $262 (test262-host build)
       --cannot-block    forbid Atomics.wait from blocking";
@@ -110,6 +112,8 @@ struct Options {
     ic_stats: bool,
     gc_stress: Option<u32>,
     disassemble: bool,
+    perceus_warn: bool,
+    perceus_report: bool,
     compile_out: Option<String>,
     snapshot_out: Option<String>,
     load_snapshot: Option<String>,
@@ -203,6 +207,8 @@ fn parse_and_run(args: &[String]) -> Result<ExitCode, String> {
                 options.ic_stats = true;
             }
             "--disassemble" => options.disassemble = true,
+            "--perceus-warn" => options.perceus_warn = true,
+            "--perceus-report" => options.perceus_report = true,
             "--compile" => {
                 let out = args.get(index).ok_or("--compile requires an output path")?;
                 options.compile_out = Some(out.clone());
@@ -505,18 +511,23 @@ fn is_module_file(filename: &str, source: &[u8]) -> bool {
 fn evaluate(request: &EvaluationRequest) -> ExitCode {
     let options = &request.options;
     if let Some(out_path) = &options.compile_out {
-        let bytes = match compile_script_image_with_ts(
+        let (bytes, diags) = match compile_script_image_with_diagnostics(
             &request.source,
             &request.filename,
             options.debug_info,
             options.typescript,
+            options.perceus_warn,
+            options.perceus_report,
         ) {
-            Ok(bytes) => bytes,
+            Ok(pair) => pair,
             Err(error) => {
                 eprintln!("qjs: {error}");
                 return ExitCode::from(1);
             }
         };
+        for line in diags {
+            eprintln!("{line}");
+        }
         if let Err(error) = std::fs::write(out_path, &bytes) {
             eprintln!("{out_path}: {error}");
             return ExitCode::from(1);
@@ -550,6 +561,7 @@ fn evaluate(request: &EvaluationRequest) -> ExitCode {
     let mut context = runtime.context();
     let setup = (|| -> Result<(), RuntimeError> {
         runtime.set_debug_info_mode(options.debug_info)?;
+        runtime.set_perceus_diagnostics(options.perceus_warn, options.perceus_report)?;
         runtime.set_gc_stress(options.gc_stress)?;
         runtime.set_record_gc_pauses(options.gc_stats)?;
         // QuickJS's `qjs` main thread may not block (`Atomics.wait` throws);
@@ -585,6 +597,11 @@ fn evaluate(request: &EvaluationRequest) -> ExitCode {
         }
         return match runtime.disassemble_with_options(&request.source, &compile_opts) {
             Ok(text) => {
+                if let Ok(diags) = runtime.take_perceus_diagnostics() {
+                    for line in diags {
+                        eprintln!("{line}");
+                    }
+                }
                 print!("{text}");
                 ExitCode::SUCCESS
             }
@@ -799,6 +816,13 @@ fn format_exception(runtime: &Runtime, exception: &Value) -> Option<String> {
 
 /// `--gc-stats`, `--ic-stats` and `--memory-report`, to stderr at exit.
 fn report_statistics(runtime: &Runtime, options: &Options) {
+    if (options.perceus_warn || options.perceus_report)
+        && let Ok(diags) = runtime.take_perceus_diagnostics()
+    {
+        for line in diags {
+            eprintln!("{line}");
+        }
+    }
     if options.ic_stats
         && let Ok(Some(report)) = runtime.ic_report(10)
     {

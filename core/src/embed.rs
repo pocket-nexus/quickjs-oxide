@@ -300,6 +300,82 @@ impl<'a> NativeCx<'a> {
         crate::vm::call(&mut self.cx(), function, this, args)
     }
 
+    /// Calls `function(state_arg0, ...rest_args)` transferring linear Perceus
+    /// ownership of `state_arg0` without saturating its reference count.
+    pub fn call_linear(
+        &mut self,
+        function: Value,
+        this: Value,
+        state_arg0: Value,
+        rest_args: &[Value],
+    ) -> Result<Value, Throw> {
+        crate::vm::call_linear(&mut self.cx(), function, this, state_arg0, rest_args)
+    }
+
+    /// Calls `function(borrowed_arg0)` borrowing `borrowed_arg0` read-only via
+    /// `PERCEUS_BORROW` without saturating or dropping `borrowed_arg0`.
+    pub fn call_borrow(
+        &mut self,
+        function: Value,
+        this: Value,
+        borrowed_arg0: Value,
+    ) -> Result<Value, Throw> {
+        crate::vm::call_borrow(&mut self.cx(), function, this, borrowed_arg0, &[])
+    }
+
+    /// Calls `function(borrowed_arg0, ...rest_args)` borrowing `borrowed_arg0`
+    /// read-only via `PERCEUS_BORROW` and passing `rest_args` as ordinary safe
+    /// arguments.
+    pub fn call_borrow_with(
+        &mut self,
+        function: Value,
+        this: Value,
+        borrowed_arg0: Value,
+        rest_args: &[Value],
+    ) -> Result<Value, Throw> {
+        crate::vm::call_borrow(&mut self.cx(), function, this, borrowed_arg0, rest_args)
+    }
+
+    /// Stores `value` in the runtime's single-owner linear state root without
+    /// saturating its Perceus reference count (dropping any previous linear root).
+    pub fn set_linear_state(&mut self, value: Value) {
+        if let Some(old) = self.heap.roots.linear.replace(value) {
+            self.heap.drop_perceus_value(old);
+        }
+    }
+
+    /// Deep-clones any clean `PackedStruct` / plain dense `Array` tree in `value`
+    /// into fresh unaliased `rc == 1` (`RC_UNIQUE_LEAF` / `RC_UNIQUE_PARENT`)
+    /// slots and installs the result as the runtime's single-owner linear state root.
+    pub fn set_linear_state_cloned(&mut self, value: Value) -> Result<(), HeapError> {
+        let array_proto = self.realm.intrinsic(crate::Intrinsic::ArrayPrototype);
+        let cloned = self.heap.clone_unique_packed_tree(value, array_proto)?;
+        self.set_linear_state(cloned);
+        Ok(())
+    }
+
+    /// Borrows the current linear state root value (`UNDEFINED` if unset).
+    pub fn linear_state(&self) -> Value {
+        self.heap.roots.linear.unwrap_or(Value::UNDEFINED)
+    }
+
+    /// Takes ownership of the runtime's linear state root (leaving it empty).
+    pub fn take_linear_state(&mut self) -> Value {
+        self.heap.roots.linear.take().unwrap_or(Value::UNDEFINED)
+    }
+
+    /// Drops and clears any currently stored linear state root.
+    pub fn clear_linear_state(&mut self) {
+        if let Some(old) = self.heap.roots.linear.take() {
+            self.heap.drop_perceus_value(old);
+        }
+    }
+
+    /// True when a linear state root is currently stored.
+    pub fn has_linear_state(&self) -> bool {
+        self.heap.roots.linear.is_some()
+    }
+
     /// Runs a script function with the global object as `this`, rooting
     /// `script` for the duration of the call.
     pub fn run_script(&mut self, script: ObjectId) -> Result<Value, Throw> {
@@ -1831,5 +1907,59 @@ impl<'a, 'id> RootScope<'_, 'a, 'id> {
 
     pub fn delete_str(&mut self, object: ObjectId, name: &str) -> Result<bool, Throw> {
         self.cx.delete_str(object, name)
+    }
+
+    pub fn set_linear_state(&mut self, value: Value) {
+        self.cx.set_linear_state(value);
+    }
+
+    pub fn set_linear_state_cloned(&mut self, value: Value) -> Result<(), HeapError> {
+        self.cx.set_linear_state_cloned(value)
+    }
+
+    pub fn linear_state(&self) -> Value {
+        self.cx.linear_state()
+    }
+
+    pub fn take_linear_state(&mut self) -> Value {
+        self.cx.take_linear_state()
+    }
+
+    pub fn clear_linear_state(&mut self) {
+        self.cx.clear_linear_state();
+    }
+
+    pub fn has_linear_state(&self) -> bool {
+        self.cx.has_linear_state()
+    }
+
+    pub fn call_linear(
+        &mut self,
+        function: Value,
+        this: Value,
+        state_arg0: Value,
+        rest_args: &[Value],
+    ) -> Result<Value, Throw> {
+        self.cx.call_linear(function, this, state_arg0, rest_args)
+    }
+
+    pub fn call_borrow(
+        &mut self,
+        function: Value,
+        this: Value,
+        borrowed_arg0: Value,
+    ) -> Result<Value, Throw> {
+        self.cx.call_borrow(function, this, borrowed_arg0)
+    }
+
+    pub fn call_borrow_with(
+        &mut self,
+        function: Value,
+        this: Value,
+        borrowed_arg0: Value,
+        rest_args: &[Value],
+    ) -> Result<Value, Throw> {
+        self.cx
+            .call_borrow_with(function, this, borrowed_arg0, rest_args)
     }
 }

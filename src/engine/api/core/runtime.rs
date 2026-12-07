@@ -82,6 +82,12 @@ pub(crate) struct Shared {
     pub(crate) loader: RefCell<Option<Box<dyn ModuleLoader>>>,
     pub(crate) modules: RefCell<HashMap<String, Preloaded>>,
     pub(crate) debug_info: Cell<DebugInfoMode>,
+    #[cfg(feature = "compiler")]
+    pub(crate) perceus_warn: Cell<bool>,
+    #[cfg(feature = "compiler")]
+    pub(crate) perceus_report: Cell<bool>,
+    #[cfg(feature = "compiler")]
+    pub(crate) perceus_diagnostics: RefCell<Vec<String>>,
     /// Execution turns in progress (`with_execution_turn`).
     turns: Cell<u32>,
 }
@@ -132,6 +138,23 @@ pub(crate) fn current() -> Option<Rc<Shared>> {
 #[cfg(feature = "compiler")]
 pub(crate) fn current_debug_info() -> Option<DebugInfoMode> {
     current().map(|shared| shared.debug_info.get())
+}
+
+#[cfg(feature = "compiler")]
+pub(crate) fn current_perceus_diag_flags() -> (bool, bool) {
+    current().map_or((false, false), |shared| {
+        (shared.perceus_warn.get(), shared.perceus_report.get())
+    })
+}
+
+#[cfg(feature = "compiler")]
+pub(crate) fn record_perceus_diagnostics(lines: Vec<String>) {
+    if lines.is_empty() {
+        return;
+    }
+    if let Some(shared) = current() {
+        shared.perceus_diagnostics.borrow_mut().extend(lines);
+    }
 }
 
 /// One engine entry: the borrowed runtime.
@@ -280,6 +303,12 @@ impl Runtime {
                 loader: RefCell::new(None),
                 modules: RefCell::new(HashMap::new()),
                 debug_info: Cell::new(DebugInfoMode::Full),
+                #[cfg(feature = "compiler")]
+                perceus_warn: Cell::new(false),
+                #[cfg(feature = "compiler")]
+                perceus_report: Cell::new(false),
+                #[cfg(feature = "compiler")]
+                perceus_diagnostics: RefCell::new(Vec::new()),
                 turns: Cell::new(0),
             }),
         }
@@ -311,6 +340,12 @@ impl Runtime {
                 loader: RefCell::new(None),
                 modules: RefCell::new(HashMap::new()),
                 debug_info: Cell::new(DebugInfoMode::Full),
+                #[cfg(feature = "compiler")]
+                perceus_warn: Cell::new(false),
+                #[cfg(feature = "compiler")]
+                perceus_report: Cell::new(false),
+                #[cfg(feature = "compiler")]
+                perceus_diagnostics: RefCell::new(Vec::new()),
                 turns: Cell::new(0),
             }),
         })
@@ -632,6 +667,24 @@ impl Runtime {
         )
     }
 
+    /// Configures runtime-wide Perceus / `PackedStruct` compile diagnostics.
+    #[cfg(feature = "compiler")]
+    pub fn set_perceus_diagnostics(&self, warn: bool, report: bool) -> Result<(), RuntimeError> {
+        let _entry = self.enter()?;
+        self.shared.perceus_warn.set(warn);
+        self.shared.perceus_report.set(report);
+        Ok(())
+    }
+
+    /// Drains any Perceus / `PackedStruct` diagnostic lines emitted by compilations on this runtime.
+    #[cfg(feature = "compiler")]
+    pub fn take_perceus_diagnostics(&self) -> Result<Vec<String>, RuntimeError> {
+        let _entry = self.enter()?;
+        Ok(std::mem::take(
+            &mut *self.shared.perceus_diagnostics.borrow_mut(),
+        ))
+    }
+
     /// The disassembly of every unit `source` compiles to under `options`, root first.
     #[cfg(feature = "compiler")]
     pub fn disassemble_with_options(
@@ -641,15 +694,19 @@ impl Runtime {
     ) -> Result<String, RuntimeError> {
         let mut entry = self.enter()?;
         let debug_info = self.shared.debug_info.get();
+        let warn = options.perceus_warn || self.shared.perceus_warn.get();
+        let report = options.perceus_report || self.shared.perceus_report.get();
         let lowered = {
             let mut compiler = entry.inner.core.compiler();
-            super::compile::compile_script_with_ts(
+            super::compile::compile_script_with_diagnostics(
                 &mut compiler,
                 source,
                 &options.filename,
                 debug_info,
                 options.typescript,
                 options.perceus,
+                warn,
+                report,
             )
         };
         let lowered = match lowered {
@@ -661,6 +718,12 @@ impl Runtime {
                 return Err(RuntimeError::Internal(error.to_string()));
             }
         };
+        if !lowered.diagnostics.is_empty() {
+            self.shared
+                .perceus_diagnostics
+                .borrow_mut()
+                .extend(lowered.diagnostics);
+        }
         let mut text = String::new();
         for unit in entry.core.units().tree(lowered.root) {
             text.push_str(&entry.core.disassemble(unit));

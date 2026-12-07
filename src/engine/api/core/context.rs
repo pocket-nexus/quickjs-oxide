@@ -20,6 +20,10 @@ pub struct EvalOptions {
     /// Enable Perceus ownership reuse, SROA, and `PackedStruct` lowering.
     /// Defaults to `true`; set to `false` for pure-GC differential testing.
     pub perceus: bool,
+    /// Emit Perceus / `PackedStruct` fallback warnings (`--perceus-warn`).
+    pub perceus_warn: bool,
+    /// Emit per-function Perceus / `PackedStruct` summary report (`--perceus-report`).
+    pub perceus_report: bool,
 }
 
 #[cfg(feature = "compiler")]
@@ -32,6 +36,8 @@ impl EvalOptions {
             transient: false,
             typescript,
             perceus: true,
+            perceus_warn: false,
+            perceus_report: false,
         }
     }
 
@@ -53,6 +59,20 @@ impl EvalOptions {
     #[must_use]
     pub fn with_perceus(mut self, perceus: bool) -> Self {
         self.perceus = perceus;
+        self
+    }
+
+    /// Enable [`EvalOptions::perceus_warn`].
+    #[must_use]
+    pub fn perceus_warn(mut self) -> Self {
+        self.perceus_warn = true;
+        self
+    }
+
+    /// Enable [`EvalOptions::perceus_report`].
+    #[must_use]
+    pub fn perceus_report(mut self) -> Self {
+        self.perceus_report = true;
         self
     }
 }

@@ -59,6 +59,10 @@ pub(in crate::engine::compiler) struct TsTypeEnv {
     /// `const enum Name { Member = ... }` -> compile-time constant table.
     pub(in crate::engine::compiler) const_enums:
         FxHashMap<NameId, FxHashMap<String, TsConstEnumMember>>,
+    /// Interfaces exceeding `MAX_PACKED_FIELDS`: `(name_id, byte_offset, field_count)`.
+    pub(in crate::engine::compiler) oversized_interfaces: Vec<(NameId, usize, usize)>,
+    #[cfg(feature = "typescript")]
+    last_overflow_field_count: usize,
 }
 
 #[cfg(feature = "typescript")]
@@ -67,7 +71,10 @@ impl TsTypeEnv {
         &mut self,
         fields: Vec<(Box<str>, TsFieldType)>,
     ) -> Option<u16> {
-        if fields.is_empty() || fields.len() > 16 || self.schemas.len() >= u16::MAX as usize {
+        if fields.is_empty()
+            || fields.len() > oxide_core::bytecode::MAX_PACKED_FIELDS
+            || self.schemas.len() >= u16::MAX as usize
+        {
             return None;
         }
         let schema = TsStructSchema {
@@ -217,6 +224,7 @@ impl<'source> Parser<'source> {
     pub(in crate::engine::compiler) fn parse_ts_interface_declaration(
         &mut self,
     ) -> Result<(), Error> {
+        let iface_byte_offset = self.current().span.start.byte_offset;
         self.advance()?; // `interface`
         let TokenKind::Identifier(id) = self.current().kind else {
             return Err(self.syntax_here("interface name expected"));
@@ -251,6 +259,7 @@ impl<'source> Parser<'source> {
             }
         }
         let body_fields = self.parse_ts_object_type_fields()?;
+        let overflow_count = self.ts_env.last_overflow_field_count;
         if let (Some(mut fields), Some(body)) = (combined_fields, body_fields) {
             for (k, t) in body {
                 if let Some(existing) = fields.iter_mut().find(|(ek, _)| *ek == k) {
@@ -259,9 +268,19 @@ impl<'source> Parser<'source> {
                     fields.push((k, t));
                 }
             }
-            if let Some(schema_id) = self.ts_env.register_schema(fields) {
+            if fields.len() > oxide_core::bytecode::MAX_PACKED_FIELDS {
+                self.ts_env.oversized_interfaces.push((
+                    iface_name,
+                    iface_byte_offset,
+                    fields.len(),
+                ));
+            } else if let Some(schema_id) = self.ts_env.register_schema(fields) {
                 self.ts_env.interfaces.insert(iface_name, schema_id);
             }
+        } else if overflow_count > oxide_core::bytecode::MAX_PACKED_FIELDS {
+            self.ts_env
+                .oversized_interfaces
+                .push((iface_name, iface_byte_offset, overflow_count));
         }
         Ok(())
     }
@@ -726,8 +745,11 @@ impl<'source> Parser<'source> {
         {
             self.advance()?;
             if self.consume_punctuator(Punctuator::RightBracket)? {
-                // `T[]` is an Array heap object, not a plain literal or primitive.
-                hint = TsTypeHint::Unknown;
+                // `T[]` is an Array heap object (`StructArray(id)` when `T` is a struct).
+                hint = match hint {
+                    TsTypeHint::Struct(id) => TsTypeHint::StructArray(id),
+                    _ => TsTypeHint::Array,
+                };
             } else {
                 let _ = self.parse_ts_type()?;
                 self.expect_punctuator(Punctuator::RightBracket)?;
@@ -938,6 +960,11 @@ impl<'source> Parser<'source> {
                     }
                 } else if !qualified && !has_escape && matches!(raw, "Readonly" | "Required") {
                     return Ok(first_type_arg);
+                } else if !qualified && !has_escape && matches!(raw, "Array" | "ReadonlyArray") {
+                    return Ok(match first_type_arg {
+                        TsTypeHint::Struct(id) => TsTypeHint::StructArray(id),
+                        _ => TsTypeHint::Array,
+                    });
                 }
                 Ok(TsTypeHint::Unknown)
             }
@@ -1045,8 +1072,11 @@ impl<'source> Parser<'source> {
     fn parse_ts_object_type_fields(
         &mut self,
     ) -> Result<Option<Vec<(Box<str>, TsFieldType)>>, Error> {
+        self.ts_env.last_overflow_field_count = 0;
         self.expect_punctuator(Punctuator::LeftBrace)?;
         let mut exact_fields: Option<Vec<(Box<str>, TsFieldType)>> = Some(Vec::new());
+        let mut plain_field_count = 0usize;
+        let mut had_non_plain = false;
         while !self.is_punctuator(Punctuator::RightBrace) {
             if self.at_eof() {
                 return Err(self.syntax_here("unterminated TypeScript object type"));
@@ -1167,8 +1197,16 @@ impl<'source> Parser<'source> {
                 } else {
                     TsTypeHint::Unknown
                 };
+                if !optional && field_name.is_some() {
+                    plain_field_count += 1;
+                } else {
+                    had_non_plain = true;
+                }
                 if let (Some(fields), Some(name)) = (&mut exact_fields, field_name) {
-                    if fields.len() >= 16 || fields.iter().any(|(k, _)| *k == name) {
+                    if fields.iter().any(|(k, _)| *k == name) {
+                        had_non_plain = true;
+                        exact_fields = None;
+                    } else if fields.len() >= oxide_core::bytecode::MAX_PACKED_FIELDS {
                         exact_fields = None;
                     } else {
                         fields.push((name, field_hint.as_field_type()));
@@ -1179,7 +1217,11 @@ impl<'source> Parser<'source> {
             let _ = self.consume_punctuator(Punctuator::Comma)?;
         }
         self.expect_punctuator(Punctuator::RightBrace)?;
-        Ok(exact_fields.filter(|f| !f.is_empty() && f.len() <= 16))
+        if !had_non_plain && plain_field_count > oxide_core::bytecode::MAX_PACKED_FIELDS {
+            self.ts_env.last_overflow_field_count = plain_field_count;
+        }
+        Ok(exact_fields
+            .filter(|f| !f.is_empty() && f.len() <= oxide_core::bytecode::MAX_PACKED_FIELDS))
     }
 
     /// Consumes an optional `: Type` annotation if in TypeScript mode.
