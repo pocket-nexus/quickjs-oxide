@@ -2,6 +2,8 @@
 pub mod core;
 pub mod error;
 pub mod image;
+#[cfg(feature = "typescript")]
+pub mod ui;
 
 #[cfg(feature = "compiler")]
 pub use crate::engine::compiler::lexer::quickjs_detect_module_bytes;

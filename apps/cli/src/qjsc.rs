@@ -1,7 +1,7 @@
-//! `qjsc`: offline compiler and snapshot exporter for quickjs-oxide.
+//! `qjsc`: offline compiler, Perceus-UI TSX bundler, and snapshot exporter for quickjs-oxide.
 //!
-//! Compiles JavaScript or TypeScript classic scripts into portable `.oxc`
-//! bytecode images (`qjsc -o app.oxc app.ts`) or exports quiescent `.oxs`
+//! Compiles JavaScript, TypeScript, or Perceus-UI TSX applications into portable `.oxc`
+//! bytecode images (`qjsc -o app.oxc app.tsx`) or exports quiescent `.oxs`
 //! heap snapshots (`qjsc --snapshot -o realm.oxs [init.js]`) for execution
 //! with `qjs-rt` or `qjs`.
 
@@ -11,6 +11,7 @@ use quickjs_oxide::engine::api::core::{
     declare_thread_stack,
 };
 use quickjs_oxide::engine::api::image::{compile_script_image_with_ts, is_script_image};
+use quickjs_oxide::engine::api::ui::{UiBundleOptions, UiTarget, bundle_perceus_ui_file};
 use quickjs_oxide_host::SystemHost;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -21,25 +22,68 @@ const COMPILE_STACK_SIZE: usize = 256 * 1024 * 1024;
 const COMPILE_STACK_SIZE: usize = 32 * 1024 * 1024;
 
 const USAGE: &str = "\
-usage: qjsc [options] [-o OUT] <input.js|input.ts>
-       qjsc --snapshot [options] -o <out.oxs> [preload.js|preload.ts|preload.oxc]
+usage: qjsc [options] [-o OUT] <input.js|input.ts|input.tsx>
+       qjsc --snapshot [options] -o <out.oxs> [preload.js|preload.ts|preload.tsx|preload.oxc]
 
-  -o, --output OUT     output file path (default: <input>.oxc for script mode)
-      --snapshot       export a quiescent .oxs heap snapshot instead of .oxc
-      --typescript     force direct TypeScript parsing and type specialization
-  -s, --strip-debug    strip all debug information and function source text
-      --strip-source   strip only function source text
-      --std            install load/read helpers into the snapshot (--snapshot)
-  -v, --version        show version and compatibility target
-  -h, --help           show this help message";
+  -o, --output OUT          output file path (default: <input>.oxc for script mode)
+      --snapshot            export a quiescent .oxs heap snapshot instead of .oxc
+      --typescript          force direct TypeScript parsing and type specialization
+      --ui                  bundle and lower Perceus-UI (TSX + Composable FBIP Elm + tw);
+                            automatically enabled for .tsx and .jsx inputs
+      --ui-target TARGET    Perceus-UI property namespace: generic (default) or pocket
+      --ui-runtime PATH     explicit path to perceus-ui src/index.ts
+      --style-base N        starting integer styleId for Tailwind classes (default: 100)
+      --strip-types         strip TypeScript annotations after --ui lowering
+      --emit-styles PATH    write compiled Tailwind styles.json to PATH (--ui)
+      --emit-ts PATH        write lowered TypeScript/JavaScript bundle to PATH (--ui)
+      --bundle-only         stop after --emit-ts / --emit-styles without writing .oxc
+  -s, --strip-debug         strip all debug information and function source text
+      --strip-source        strip only function source text
+      --std                 install load/read helpers into the snapshot (--snapshot)
+  -v, --version             show version and compatibility target
+  -h, --help                show this help message";
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct Options {
     output: Option<PathBuf>,
     snapshot: bool,
     typescript: bool,
+    ui: bool,
+    ui_target: UiTarget,
+    ui_runtime: Option<PathBuf>,
+    style_base: i32,
+    strip_types: bool,
+    emit_styles: Option<PathBuf>,
+    emit_ts: Option<PathBuf>,
+    bundle_only: bool,
     debug_info: DebugInfoMode,
     std: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            output: None,
+            snapshot: false,
+            typescript: false,
+            ui: false,
+            ui_target: UiTarget::Generic,
+            ui_runtime: None,
+            style_base: 100,
+            strip_types: false,
+            emit_styles: None,
+            emit_ts: None,
+            bundle_only: false,
+            debug_info: DebugInfoMode::Full,
+            std: false,
+        }
+    }
+}
+
+fn is_ui_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("tsx") || ext.eq_ignore_ascii_case("jsx"))
 }
 
 fn version() -> ExitCode {
@@ -106,6 +150,59 @@ fn parse_and_run(args: &[String]) -> Result<ExitCode, String> {
             }
             "--snapshot" => options.snapshot = true,
             "--typescript" => options.typescript = true,
+            "--ui" => options.ui = true,
+            "--ui-target" => {
+                let raw = args
+                    .get(index)
+                    .ok_or("--ui-target requires `generic` or `pocket`")?;
+                options.ui_target = match raw.as_str() {
+                    "generic" => UiTarget::Generic,
+                    "pocket" => UiTarget::Pocket,
+                    other => {
+                        return Err(format!(
+                            "unknown --ui-target `{other}` (expected `generic` or `pocket`)"
+                        ));
+                    }
+                };
+                options.ui = true;
+                index += 1;
+            }
+            "--ui-runtime" => {
+                let path = args.get(index).ok_or("--ui-runtime requires a path")?;
+                options.ui_runtime = Some(PathBuf::from(path));
+                options.ui = true;
+                index += 1;
+            }
+            "--style-base" => {
+                let raw = args.get(index).ok_or("--style-base requires an integer")?;
+                options.style_base = raw
+                    .parse::<i32>()
+                    .map_err(|_| format!("invalid --style-base integer `{raw}`"))?;
+                options.ui = true;
+                index += 1;
+            }
+            "--strip-types" => {
+                options.strip_types = true;
+                options.ui = true;
+            }
+            "--emit-styles" => {
+                let path = args
+                    .get(index)
+                    .ok_or("--emit-styles requires an output path")?;
+                options.emit_styles = Some(PathBuf::from(path));
+                options.ui = true;
+                index += 1;
+            }
+            "--emit-ts" => {
+                let path = args.get(index).ok_or("--emit-ts requires an output path")?;
+                options.emit_ts = Some(PathBuf::from(path));
+                options.ui = true;
+                index += 1;
+            }
+            "--bundle-only" => {
+                options.bundle_only = true;
+                options.ui = true;
+            }
             "-s" | "--strip-debug" => options.debug_info = DebugInfoMode::StripDebug,
             "--strip-source" => options.debug_info = DebugInfoMode::StripSource,
             "--std" => options.std = true,
@@ -153,19 +250,83 @@ fn default_image_output(input: &Path) -> PathBuf {
     input.with_extension("oxc")
 }
 
-fn compile_image(input: &str, output: &Path, options: &Options) -> ExitCode {
-    let source = match std::fs::read(input) {
-        Ok(source) => source,
-        Err(error) => {
-            eprintln!("{input}: {error}");
-            return ExitCode::from(1);
+fn bundle_ui_if_needed(
+    input: &str,
+    options: &Options,
+) -> Result<Option<(Vec<u8>, String, bool)>, ExitCode> {
+    let input_path = Path::new(input);
+    if !options.ui && !is_ui_extension(input_path) {
+        return Ok(None);
+    }
+    let ui_opts = UiBundleOptions {
+        target: options.ui_target,
+        style_base: options.style_base,
+        strip_types: options.strip_types,
+        runtime_entry: options.ui_runtime.clone(),
+    };
+    let bundled = match bundle_perceus_ui_file(input_path, &ui_opts) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("qjsc: {err}");
+            return Err(ExitCode::from(1));
         }
     };
+    if let Some(styles_out) = &options.emit_styles
+        && let Err(e) = std::fs::write(styles_out, &bundled.styles_json)
+    {
+        eprintln!("{}: {e}", styles_out.display());
+        return Err(ExitCode::from(1));
+    }
+    if let Some(ts_out) = &options.emit_ts
+        && let Err(e) = std::fs::write(ts_out, &bundled.code)
+    {
+        eprintln!("{}: {e}", ts_out.display());
+        return Err(ExitCode::from(1));
+    }
+    let virtual_name = if options.strip_types {
+        input_path
+            .with_extension("js")
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        input_path
+            .with_extension("ts")
+            .to_string_lossy()
+            .into_owned()
+    };
+    Ok(Some((
+        bundled.code.into_bytes(),
+        virtual_name,
+        !options.strip_types,
+    )))
+}
+
+fn compile_image(input: &str, output: &Path, options: &Options) -> ExitCode {
+    let ui_res = match bundle_ui_if_needed(input, options) {
+        Ok(res) => res,
+        Err(code) => return code,
+    };
+    if options.bundle_only {
+        return ExitCode::SUCCESS;
+    }
+
+    let (source, effective_name, force_ts) = if let Some((code, vname, ts_mode)) = ui_res {
+        (code, vname, ts_mode || options.typescript)
+    } else {
+        match std::fs::read(input) {
+            Ok(source) => (source, input.to_owned(), options.typescript),
+            Err(error) => {
+                eprintln!("{input}: {error}");
+                return ExitCode::from(1);
+            }
+        }
+    };
+
     let bytes = match compile_script_image_with_ts(
         &source,
-        input,
+        &effective_name,
         options.debug_info,
-        options.typescript,
+        force_ts,
     ) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -198,18 +359,26 @@ fn export_snapshot(input: Option<&str>, output: &Path, options: &Options) -> Exi
     }
 
     if let Some(input) = input {
-        let source = match std::fs::read(input) {
-            Ok(source) => source,
-            Err(error) => {
-                eprintln!("{input}: {error}");
-                return ExitCode::from(1);
+        let ui_res = match bundle_ui_if_needed(input, options) {
+            Ok(res) => res,
+            Err(code) => return code,
+        };
+        let (source, effective_name, force_ts) = if let Some((code, vname, ts_mode)) = ui_res {
+            (code, vname, ts_mode || options.typescript)
+        } else {
+            match std::fs::read(input) {
+                Ok(source) => (source, input.to_owned(), options.typescript),
+                Err(error) => {
+                    eprintln!("{input}: {error}");
+                    return ExitCode::from(1);
+                }
             }
         };
         let outcome = if is_script_image(&source) {
             context.eval_image_bytes(&source)
         } else {
-            let mut eval_opts = EvalOptions::new(input);
-            if options.typescript {
+            let mut eval_opts = EvalOptions::new(effective_name);
+            if force_ts {
                 eval_opts = eval_opts.typescript();
             }
             context.eval_bytes_with_options(&source, &eval_opts)

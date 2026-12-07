@@ -20,6 +20,8 @@ pub use options::{
 mod model;
 mod names;
 mod typescript;
+#[cfg(feature = "typescript")]
+pub(crate) mod ui;
 use model::ir::function::FunctionTree;
 #[cfg(test)]
 use model::ir::function::{FunctionIrOptions, FunctionSourceInfo, SuperCapabilities};
