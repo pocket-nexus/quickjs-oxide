@@ -45,6 +45,18 @@ function hasCommand(cmd) {
   return res.status === 0;
 }
 
+function detectNodeTsArgs(tmpDir) {
+  const probeTs = path.join(tmpDir, "__node_ts_probe.ts");
+  fs.writeFileSync(probeTs, "const __probe: number = 1;\nvoid __probe;\n", "utf8");
+  for (const flags of [[], ["--experimental-strip-types"]]) {
+    const res = spawnSync(process.execPath, [...flags, probeTs], {
+      encoding: "utf8",
+    });
+    if (res.status === 0) return flags;
+  }
+  return null;
+}
+
 function runChecked(cmd, args, label) {
   const res = spawnSync(cmd, args, { encoding: "utf8" });
   if (res.status !== 0) {
@@ -65,6 +77,7 @@ const SCRIPT_CASES = [
   {
     name: "generics_comparisons_and_arrows",
     erasableOnly: true,
+    expectedOut: "true|true|k|10\n",
     code: `${LOG_SHIM}
 function identity<T>(x: T): T {
   return x;
@@ -82,6 +95,7 @@ __log([cmp1, cmp2, p[0], p[1]].join("|"));
   {
     name: "as_satisfies_nonnull_and_precedence",
     erasableOnly: true,
+    expectedOut: "true|11|hi\n",
     code: `${LOG_SHIM}
 interface Rec { n?: number; label: string; }
 const raw: unknown = 42;
@@ -94,6 +108,7 @@ __log([ok, val, cfg.label].join("|"));
   {
     name: "interfaces_inheritance_types_and_enums",
     erasableOnly: false,
+    expectedOut: "3|alpha|47|5\n",
     code: `${LOG_SHIM}
 interface Base { id: number; }
 interface Named extends Base { name: string; }
@@ -108,6 +123,7 @@ __log([item.id, item.name, pairObj.a + pairObj.b, -(Flags.Neg)].join("|"));
   {
     name: "classes_modifiers_implements_param_props_and_overloads",
     erasableOnly: false,
+    expectedOut: "box|3|17|35\n",
     code: `${LOG_SHIM}
 interface Measurable { score(): number; }
 abstract class BaseBox {
@@ -140,6 +156,7 @@ __log([b1.tag, b1.width, b1.score(), b2.scale(2, 1)].join("|"));
   {
     name: "destructuring_renames_defaults_and_optional_tuples",
     erasableOnly: true,
+    expectedOut: "x:2!|none:7?|23|30\n",
     code: `${LOG_SHIM}
 function formatItem(
   { title: name = "none", count: n = 2 }: { title?: string; count?: number },
@@ -159,6 +176,7 @@ __log([
   {
     name: "regex_templates_utf8_comments_and_asi",
     erasableOnly: true,
+    expectedOut: "true|你好 OXIDE 🚀 yes|30\n",
     code: `\uFEFF${LOG_SHIM}
 // Leading comment & UTF-8: 中文 🚀
 const re: RegExp = /a\\/b<T>\\d+/g;
@@ -174,6 +192,7 @@ __log([hit, msg, a + b].join("|"))
   {
     name: "function_overloads_and_object_return_types",
     erasableOnly: true,
+    expectedOut: "str|5|num|99\n",
     code: `${LOG_SHIM}
 function wrap(x: string): { kind: string; len: number };
 function wrap(x: number): { kind: string; len: number };
@@ -218,9 +237,9 @@ export function compute(x: number, mult: number = 3): number {
 export default 7;
 `;
 
-  const makeMainCode = (depSpec) => `${LOG_SHIM}
-import type { Ghost } from "./ghost_only.mjs";
+  const makeMainCode = (depSpec) => `import type { Ghost } from "./ghost_only.mjs";
 import baseVal, { type Item, Kind, compute } from "${depSpec}";
+${LOG_SHIM}
 export type ReExportedGhost = Ghost;
 export interface PublicSummary { total: number; }
 export const enum LocalMask { Bit = 4 }
@@ -301,6 +320,7 @@ function main() {
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "oxide-ts-oracle-"));
   try {
+    const nodeTsArgs = detectNodeTsArgs(tmpDir);
     for (const tc of SCRIPT_CASES) {
       const tsPath = path.join(tmpDir, `${tc.name}.ts`);
       fs.writeFileSync(tsPath, tc.code, "utf8");
@@ -330,12 +350,17 @@ function main() {
           [path.join(tscOutDir, `${tc.name}.js`)],
           `node(tsc) ${tc.name}`
         );
+        if (refOut !== tc.expectedOut) {
+          throw new Error(
+            `[${tc.name}] tsc output drifted from expectedOut:\n  expected: ${JSON.stringify(tc.expectedOut)}\n  tsc:      ${JSON.stringify(refOut)}`
+          );
+        }
       }
 
-      if (tc.erasableOnly) {
+      if (tc.erasableOnly && nodeTsArgs !== null) {
         const nodeNativeOut = runChecked(
           process.execPath,
-          [tsPath],
+          [...nodeTsArgs, tsPath],
           `node(native ts) ${tc.name}`
         );
         if (refOut !== null && nodeNativeOut !== refOut) {
@@ -346,12 +371,14 @@ function main() {
         if (refOut === null) refOut = nodeNativeOut;
       }
 
+      if (refOut === null) refOut = tc.expectedOut;
+
       const qjsDirectOut = runChecked(
         opts.qjs,
         ["--typescript", tsPath],
         `qjs --typescript ${tc.name}`
       );
-      if (refOut !== null && qjsDirectOut !== refOut) {
+      if (qjsDirectOut !== refOut) {
         throw new Error(
           `[${tc.name}] qjs --typescript mismatch:\n  expected: ${JSON.stringify(refOut)}\n  got:      ${JSON.stringify(qjsDirectOut)}`
         );
@@ -365,10 +392,9 @@ function main() {
           [oxcPath],
           `qjs(.oxc) ${tc.name}`
         );
-        const expected = refOut ?? qjsDirectOut;
-        if (qjsOxcOut !== expected) {
+        if (qjsOxcOut !== refOut) {
           throw new Error(
-            `[${tc.name}] qjs(.oxc) mismatch:\n  expected: ${JSON.stringify(expected)}\n  got:      ${JSON.stringify(qjsOxcOut)}`
+            `[${tc.name}] qjs(.oxc) mismatch:\n  expected: ${JSON.stringify(refOut)}\n  got:      ${JSON.stringify(qjsOxcOut)}`
           );
         }
       }
