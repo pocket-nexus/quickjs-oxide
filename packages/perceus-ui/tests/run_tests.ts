@@ -801,6 +801,8 @@ function testSubscriptionsAndIdleZeroPolling(): void {
   assertEq(app.key("A", "click"), false, "onKey('A') inactive after leaving fft");
 
   app.dispose();
+  assertEq(app.tick(1400), false, "tick on disposed app returns false");
+  assertEq(app.flush(1400), false, "flush on disposed app returns false");
 }
 
 // ---------------------------------------------------------------------------
@@ -925,6 +927,49 @@ function testDesktopDemoAndF32HostParity(): void {
   assertTrue(treeHash !== 0, "non-zero deterministic v4 Desktop Demo checksum");
 }
 
+function scheduleAsyncSubTaskVerification(): void {
+  resetSessions();
+  abortedQueries = 0;
+  pendingResolvers.length = 0;
+
+  const host = createTreeMockHost(false);
+  const app = mountElmApp<SubTestState>({
+    init: () => ({
+      mode: "home",
+      toastOpen: false,
+      toastDismissals: 0,
+      heartbeats: 0,
+      keyHits: 0,
+      queryId: 1,
+      fetchedVal: 0,
+      streamSum: 0,
+    }),
+    view: SubTestView,
+    subscriptions: subTestSubscriptions,
+    host,
+  });
+
+  // Supersede queryId=1 with queryId=2 -> aborts queryId=1
+  app.replaceState({ ...app.peekState(), queryId: 2 });
+  assertEq(abortedQueries, 1, "async verify: queryId=1 aborted");
+  assertEq(pendingResolvers.length, 2, "async verify: both task resolvers captured");
+
+  const resolveStale = pendingResolvers[0];
+  const resolveActive = pendingResolvers[1];
+  resolveStale(10);
+  resolveActive(100);
+
+  Promise.resolve().then(() => {
+    app.flush(1300);
+    assertEq(
+      app.peekState().fetchedVal,
+      200,
+      "active sub.task delivered result while stale aborted task was ignored"
+    );
+    app.dispose();
+  });
+}
+
 function runAllTests(): string {
   testDirtyCheckElision();
   testShowLifecycle();
@@ -935,6 +980,7 @@ function runAllTests(): string {
   testSubscriptionsAndIdleZeroPolling();
   testPocketAnimationKineticsAndHitRect();
   testDesktopDemoAndF32HostParity();
+  scheduleAsyncSubTaskVerification();
   return "ALL_PERCEUS_UI_TESTS_PASSED";
 }
 

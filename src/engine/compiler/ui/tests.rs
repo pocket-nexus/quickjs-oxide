@@ -419,3 +419,616 @@ export function InfoPanel(s: Focus<InfoState>) {
             .contains("(\"Count: \") + (s.count) + (\" item's\")")
     );
 }
+
+#[cfg(test)]
+fn bundle_with_real_runtime(
+    entry_name: &str,
+    entry_src: &str,
+    opts: &UiBundleOptions,
+) -> Option<UiBundleOutput> {
+    let runtime_index =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("packages/perceus-ui/src/index.ts");
+    if !runtime_index.is_file() {
+        return None;
+    }
+    let mut full_opts = opts.clone();
+    full_opts.runtime_entry = Some(runtime_index.clone());
+    let bundled = bundle_ui_with_loader(entry_name, &full_opts, |importer, spec| {
+        if importer.is_empty() && spec == entry_name {
+            return Ok((entry_name.to_owned(), entry_src.to_owned()));
+        }
+        let base = if importer == entry_name {
+            runtime_index.as_path()
+        } else {
+            Path::new(importer)
+        };
+        let resolved = resolve_fs_specifier(base, spec, Some(&runtime_index))?;
+        let canon = std::fs::canonicalize(&resolved).map_err(|e| e.to_string())?;
+        let code = std::fs::read_to_string(&canon).map_err(|e| e.to_string())?;
+        Ok((canon.to_string_lossy().into_owned(), code))
+    })
+    .unwrap_or_else(|e| panic!("failed to bundle {entry_name}: {e}"));
+    Some(bundled)
+}
+
+#[cfg(test)]
+fn eval_and_read_global(code: &str, filename: &str, typescript: bool, perceus: bool) -> String {
+    use crate::engine::api::core::{EvalOptions, Runtime, RuntimeError};
+
+    let rt = Runtime::new();
+    let ctx = rt.context();
+    let mut opts = EvalOptions::new(filename).with_perceus(perceus);
+    if typescript {
+        opts = opts.typescript();
+    }
+    ctx.eval_bytes_with_options(code.as_bytes(), &opts)
+        .unwrap_or_else(|err| match err {
+            RuntimeError::Exception(exc) => {
+                let msg = rt.print_value(&exc).unwrap_or_default();
+                panic!("JS exception in {filename} (ts={typescript}, perceus={perceus}): {msg}");
+            }
+            other => {
+                panic!("eval failed in {filename} (ts={typescript}, perceus={perceus}): {other:?}")
+            }
+        });
+    let res = ctx
+        .eval_bytes_with_options(b"globalThis.__result", &EvalOptions::new("read_result.js"))
+        .expect("read globalThis.__result");
+    rt.print_value(&res).expect("stringify __result")
+}
+
+#[test]
+fn perceus_on_vs_off_and_stripped_js_semantic_equivalence() {
+    let app_tsx = r#"
+import {
+  View,
+  Text,
+  Show,
+  For,
+  tw,
+  Focus,
+  $focus,
+  $tx,
+  createTreeMockHost,
+  checksumScene,
+  mountElmApp,
+  PROP_VALUE,
+} from "perceus-ui";
+
+interface BaseRow {
+  id: number;
+}
+interface RichRow extends BaseRow {
+  label: string;
+  active: boolean;
+  score: number;
+}
+type MetaSlice = {
+  title: string;
+  count: number;
+  power: number;
+  tags: string[];
+};
+interface DiffState {
+  meta: MetaSlice;
+  flag: boolean;
+  rows: RichRow[];
+}
+
+function MetaPanel(m: Focus<MetaSlice>) {
+  return (
+    <View
+      value={101}
+      class={tw("p-2", m.count < 5 && "bg-red-500", m.count > 2 || m.power > 4 ? "text-white" : "text-black")}
+      onPress={$tx(m, (d) => {
+        // Leading comment + ASI + prefix ++ + compound ops + 1-arg splice + self-ref spread
+        ++d.count
+        d.power **= 2
+        d.tags.splice(1)
+        const snap = { d }
+        d.title = `${snap.d.title}:${d.count}`
+      })}
+    >
+      <Text>🚀 {m.title} &amp;lt; &#65;&#x42; ({m.count}/{m.power}/{m.tags.length})</Text>
+    </View>
+  );
+}
+
+function DiffApp(s: Focus<DiffState>) {
+  return (
+    <View>
+      <MetaPanel m={$focus(s.meta)} />
+      <For each={$focus(s.rows)} key={(r: RichRow) => r.id}>
+        {(row: Focus<RichRow>, idx: number) => (
+          <View
+            value={200 + idx}
+            onPress={$tx(row, (d) => {
+              /* toggle + dependent read across spread */
+              d.active = !d.active
+              d.score = d.score + (d.active ? 10 : 1)
+            })}
+          >
+            <Show when={row.active} fallback={<Text>{`OFF:${row.label}:${row.score}`}</Text>}>
+              <Text>{`ON:${row.label}:${row.score}`}</Text>
+            </Show>
+          </View>
+        )}
+      </For>
+    </View>
+  );
+}
+
+const host = createTreeMockHost(false);
+const app = mountElmApp<DiffState>({
+  init: () => ({
+    meta: { title: "你好", count: 2, power: 3, tags: ["a", "b", "c"] },
+    flag: false,
+    rows: [
+      { id: 10, label: "r0", active: false, score: 1 },
+      { id: 20, label: "r1", active: true, score: 5 },
+    ],
+  }),
+  view: DiffApp,
+  host,
+});
+
+let metaNode = 0;
+let row0Node = 0;
+let row1Node = 0;
+host.nodes.forEach((n) => {
+  if (!n.alive) return;
+  if (n.props[PROP_VALUE] === 101) metaNode = n.id;
+  if (n.props[PROP_VALUE] === 200) row0Node = n.id;
+  if (n.props[PROP_VALUE] === 201) row1Node = n.id;
+});
+
+app.press(metaNode);
+app.press(row0Node);
+app.press(row1Node);
+app.press(row0Node);
+
+const texts: string[] = [];
+host.nodes.forEach((n) => {
+  if (n.alive && n.text.length > 0) texts.push(n.text);
+});
+texts.sort();
+const st = app.peekState();
+const summary = JSON.stringify({
+  checksum: checksumScene(host) | 0,
+  texts,
+  meta: st.meta,
+  rows: st.rows,
+});
+app.dispose();
+(globalThis as unknown as { __result: string }).__result = summary;
+"#;
+
+    let Some(ts_bundle) =
+        bundle_with_real_runtime("diff_app.tsx", app_tsx, &UiBundleOptions::default())
+    else {
+        return;
+    };
+    let stripped_opts = UiBundleOptions {
+        strip_types: true,
+        ..UiBundleOptions::default()
+    };
+    let Some(js_bundle) = bundle_with_real_runtime("diff_app.tsx", app_tsx, &stripped_opts) else {
+        return;
+    };
+
+    let out_perceus_on = eval_and_read_global(&ts_bundle.code, "diff_app.ts", true, true);
+    let out_perceus_off = eval_and_read_global(&ts_bundle.code, "diff_app.ts", true, false);
+    let out_stripped_js = eval_and_read_global(&js_bundle.code, "diff_app.js", false, true);
+
+    assert_eq!(
+        out_perceus_on, out_perceus_off,
+        "Perceus ON vs OFF semantic divergence"
+    );
+    assert_eq!(
+        out_perceus_on, out_stripped_js,
+        "Direct TS vs formal Parser strip_types plain JS divergence"
+    );
+    assert!(out_perceus_on.contains("🚀 你好:3 &lt; AB (3/9/1)"));
+    assert!(out_perceus_on.contains("OFF:r0:12"));
+    assert!(out_perceus_on.contains("OFF:r1:6"));
+}
+
+#[test]
+fn composition_matrix_for_show_switch_nested_for_slot_and_pocket_target() {
+    let matrix_tsx = r#"
+import {
+  View,
+  Text,
+  Show,
+  Switch,
+  Match,
+  For,
+  Slot,
+  Focus,
+  $focus,
+  $tx,
+  createTreeMockHost,
+  mountElmApp,
+  PROP_VALUE,
+} from "perceus-ui";
+
+interface LeafTag {
+  id: number;
+  name: string;
+}
+interface GroupRow {
+  id: number;
+  mode: number;
+  expanded: boolean;
+  tags: LeafTag[];
+}
+interface MatrixState {
+  showLeft: boolean;
+  showRight: boolean;
+  leftClicks: number;
+  rightClicks: number;
+  groups: GroupRow[];
+}
+
+function CardBox(p: { heading: string }) {
+  return (
+    <View>
+      <Text>{p.heading}</Text>
+      <Slot />
+    </View>
+  );
+}
+
+function MatrixApp(s: Focus<MatrixState>) {
+  const leftTag = s.leftClicks + 1;
+  const rightTag = s.rightClicks + 100;
+  return (
+    <View>
+      {/* Sibling <Show> regions with dynamic captures to verify CaptureBank isolation */}
+      <Show when={s.showLeft}>
+        <CardBox heading="LeftCard">
+          <View value={301} onPress={$tx(s, (d) => { d.leftClicks += leftTag; })}>
+            <Text>{`L=${s.leftClicks}`}</Text>
+          </View>
+        </CardBox>
+      </Show>
+      <Show when={s.showRight}>
+        <View value={302} onPress={$tx(s, (d) => { d.rightClicks += rightTag; })}>
+          <Text>{`R=${s.rightClicks}`}</Text>
+        </View>
+      </Show>
+      {/* <For> containing <Show>, <Switch>/<Match>, and nested <For> */}
+      <For each={$focus(s.groups)} key={(g: GroupRow) => g.id}>
+        {(grp: Focus<GroupRow>, idx: number) => (
+          <View value={400 + idx} onPress={$tx(grp, (d) => { d.expanded = !d.expanded; d.mode = (d.mode + 1) % 3; })}>
+            <Switch>
+              <Match when={grp.mode === 0}><Text>{`M0:${grp.id}`}</Text></Match>
+              <Match when={grp.mode === 1}><Text>{`M1:${grp.id}`}</Text></Match>
+              <Match><Text>{`M2:${grp.id}`}</Text></Match>
+            </Switch>
+            <Show when={grp.expanded}>
+              <For each={grp.tags} key={(t: LeafTag) => t.id}>
+                {(t: Focus<LeafTag>) => <Text>{`TAG:${grp.id}:${t.name}`}</Text>}
+              </For>
+            </Show>
+          </View>
+        )}
+      </For>
+    </View>
+  );
+}
+
+const host = createTreeMockHost(false);
+const app = mountElmApp<MatrixState>({
+  init: () => ({
+    showLeft: true,
+    showRight: true,
+    leftClicks: 0,
+    rightClicks: 0,
+    groups: [
+      { id: 1, mode: 0, expanded: false, tags: [{ id: 11, name: "x" }, { id: 12, name: "y" }] },
+      { id: 2, mode: 1, expanded: true, tags: [{ id: 21, name: "z" }] },
+    ],
+  }),
+  view: MatrixApp,
+  host,
+});
+
+const findNode = (val: number): number => {
+  let found = 0;
+  host.nodes.forEach((n) => {
+    if (n.alive && n.props[PROP_VALUE] === val) found = n.id;
+  });
+  return found;
+};
+
+app.press(findNode(301)); // leftClicks: 0 + 1 = 1
+app.press(findNode(302)); // rightClicks: 0 + 100 = 100
+app.press(findNode(400)); // group 1: expanded -> true, mode -> 1
+app.press(findNode(401)); // group 2: expanded -> false, mode -> 2
+
+const texts: string[] = [];
+host.nodes.forEach((n) => {
+  if (n.alive && n.text.length > 0) texts.push(n.text);
+});
+texts.sort();
+const res = JSON.stringify({
+  leftClicks: app.peekState().leftClicks,
+  rightClicks: app.peekState().rightClicks,
+  texts,
+});
+app.dispose();
+app.dispose(); // idempotent dispose
+(globalThis as unknown as { __result: string }).__result = res;
+"#;
+
+    if let Some(bundled) =
+        bundle_with_real_runtime("matrix.tsx", matrix_tsx, &UiBundleOptions::default())
+    {
+        let out = eval_and_read_global(&bundled.code, "matrix.ts", true, true);
+        assert!(out.contains(r#"\"leftClicks\":1"#), "got: {out}");
+        assert!(out.contains(r#"\"rightClicks\":100"#), "got: {out}");
+        assert!(out.contains("LeftCard"), "got: {out}");
+        assert!(out.contains("M1:1"), "got: {out}");
+        assert!(out.contains("M2:2"), "got: {out}");
+        assert!(out.contains("TAG:1:x"), "got: {out}");
+        assert!(out.contains("TAG:1:y"), "got: {out}");
+        assert!(
+            !out.contains("TAG:2:z"),
+            "collapsed group 2 tags must unmount: {out}"
+        );
+    }
+
+    // Verify `UiTarget::Pocket` lowering (POCKET_PROP_* + gestures + hitRect)
+    let pocket_tsx = r#"
+function PocketCard() {
+  return (
+    <View
+      x={10}
+      y={20}
+      w={120}
+      h={40}
+      hitRect={{ x: 10, y: 20, w: 120, h: 40 }}
+      onLongPress={() => {}}
+      onSwipe={() => {}}
+      onPanMove={() => {}}
+    >
+      <Text>Pocket</Text>
+    </View>
+  );
+}
+"#;
+    let pocket_opts = UiBundleOptions {
+        target: UiTarget::Pocket,
+        style_base: 0,
+        ..UiBundleOptions::default()
+    };
+    let out = compile_single(pocket_tsx, &pocket_opts);
+    assert!(out.code.contains("POCKET_PROP_INSET_L"));
+    assert!(out.code.contains("setNodeHitRect("));
+    assert!(out.code.contains("bindNodeLongPress"));
+    assert!(out.code.contains("bindNodeSwipe"));
+    assert!(out.code.contains("bindNodePanMove"));
+}
+
+#[test]
+fn deterministic_ui_frontend_fuzzer_zero_panics() {
+    let seeds: &[&str] = &[
+        r#"function A(s: { n: number }) { return <View class={tw("a", s.n < 3 && "b")}><Text>{`x ${s.n}`}</Text></View>; }"#,
+        r#"const r = /<View>\/"['`]/g; export function B() { return <View onPress={$tx(s, (d) => { d.x += 1; })} />; }"#,
+        "\u{FEFF}function C() { return <Text>中文 🚀 &amp;lt; &#x1F680;</Text>; }",
+        r#"function D() { return <For each={xs} key={(x) => x.id}>{(it) => <Show when={it.ok}><Text>{it.name}</Text></Show>}</For>; }"#,
+        r#"interface X extends Y { a: Map<string, [number?, string]>; } type Z = { k: number };"#,
+    ];
+
+    let mut state: u64 = 0x517c_c1b7_2722_0a95;
+    let mut next_u64 = || -> u64 {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+
+    let alphabet: &[&str] = &[
+        "<",
+        ">",
+        "/",
+        "{",
+        "}",
+        "(",
+        ")",
+        "[",
+        "]",
+        "\"",
+        "'",
+        "`",
+        "${",
+        "/*",
+        "*/",
+        "//",
+        "=>",
+        "&&",
+        "||",
+        "??",
+        ":",
+        ";",
+        "=",
+        "View",
+        "Text",
+        "Show",
+        "For",
+        "tw",
+        "$tx",
+        "$focus",
+        "interface",
+        "export",
+        "import",
+        "中文",
+        "🚀",
+        "\n",
+        "\r\n",
+        "\0",
+        "\u{FEFF}",
+    ];
+
+    let opts_ts = UiBundleOptions::default();
+    let opts_js = UiBundleOptions {
+        strip_types: true,
+        ..UiBundleOptions::default()
+    };
+
+    // 1. All prefixes & slices of seed programs (truncation fuzzing)
+    for seed in seeds {
+        let char_offsets: Vec<usize> = seed.char_indices().map(|(i, _)| i).collect();
+        for &cut in char_offsets.iter().step_by(3) {
+            let slice = &seed[..cut];
+            let _ = bundle_ui_with_loader("fuzz.tsx", &opts_ts, |_imp, _spec| {
+                Ok(("fuzz.tsx".to_owned(), slice.to_owned()))
+            });
+            let _ = bundle_ui_with_loader("fuzz.tsx", &opts_js, |_imp, _spec| {
+                Ok(("fuzz.tsx".to_owned(), slice.to_owned()))
+            });
+        }
+    }
+
+    // 2. 250 deterministic random token soup & mutated programs
+    for _ in 0..250 {
+        let mut src = String::new();
+        if next_u64() % 3 == 0 {
+            let base = seeds[(next_u64() as usize) % seeds.len()];
+            let chars: Vec<char> = base.chars().collect();
+            let start = (next_u64() as usize) % (chars.len().max(1));
+            let end = start + ((next_u64() as usize) % (chars.len().saturating_sub(start).max(1)));
+            for &ch in &chars[..end.min(chars.len())] {
+                src.push(ch);
+            }
+        }
+        let n_toks = (next_u64() % 28) as usize;
+        for _ in 0..n_toks {
+            src.push_str(alphabet[(next_u64() as usize) % alphabet.len()]);
+            if next_u64() % 2 == 0 {
+                src.push(' ');
+            }
+        }
+        let _ = bundle_ui_with_loader("fuzz_rand.tsx", &opts_ts, |_imp, _spec| {
+            Ok(("fuzz_rand.tsx".to_owned(), src.clone()))
+        });
+        let _ = bundle_ui_with_loader("fuzz_rand.tsx", &opts_js, |_imp, _spec| {
+            Ok(("fuzz_rand.tsx".to_owned(), src.clone()))
+        });
+    }
+}
+
+#[test]
+fn negative_diagnostics_preserve_file_line_col_and_clear_messages() {
+    let opts = UiBundleOptions::default();
+
+    // 1. Mismatched JSX closing tag reports file:line:col
+    let bad_tag = "\n\nfunction Bad() {\n  return <View><Text>hi</View></Text>;\n}\n";
+    let err = bundle_ui_with_loader("bad_tag.tsx", &opts, |_i, _s| {
+        Ok(("bad_tag.tsx".to_owned(), bad_tag.to_owned()))
+    })
+    .expect_err("mismatched tag must fail");
+    assert!(
+        err.contains("bad_tag.tsx:") && err.contains("mismatched closing tag in <Text>"),
+        "unexpected mismatched tag diagnostic: {err}"
+    );
+
+    // 2. Passing children to custom component without `<Slot />` fails at compile time
+    let no_slot = r#"
+function PlainBadge(p: { title: string }) {
+  return <View><Text>{p.title}</Text></View>;
+}
+function Parent() {
+  return <PlainBadge title="x"><Text>illegal child</Text></PlainBadge>;
+}
+"#;
+    let err = bundle_ui_with_loader("no_slot.tsx", &opts, |_i, _s| {
+        Ok(("no_slot.tsx".to_owned(), no_slot.to_owned()))
+    })
+    .expect_err("children on component without <Slot /> must fail");
+    assert!(
+        err.contains("<Slot />") && err.contains("PlainBadge"),
+        "unexpected missing Slot diagnostic: {err}"
+    );
+
+    // 3. >2-level deep `$tx` draft mutation returns explicit compile error
+    let deep_tx = r#"
+interface S { a: { b: { c: number } } }
+function Deep(s: Focus<S>) {
+  return <View onPress={$tx(s, (d) => { d.a.b.c = 1; })} />;
+}
+"#;
+    let err = bundle_ui_with_loader("deep_tx.tsx", &opts, |_i, _s| {
+        Ok(("deep_tx.tsx".to_owned(), deep_tx.to_owned()))
+    })
+    .expect_err(">2-level draft assignment must fail");
+    assert!(
+        err.contains("unsupported deep draft assignment"),
+        "unexpected deep $tx diagnostic: {err}"
+    );
+
+    // 4. Circular import detection
+    let err = bundle_ui_with_loader("a.tsx", &opts, |_imp, spec| match spec {
+        "a.tsx" | "./a" => Ok((
+            "a.tsx".to_owned(),
+            "import { b } from './b'; export const a = b;".to_owned(),
+        )),
+        "./b" => Ok((
+            "b.tsx".to_owned(),
+            "import { a } from './a'; export const b = a;".to_owned(),
+        )),
+        other => Err(format!("unexpected {other}")),
+    })
+    .expect_err("circular import must fail");
+    assert!(
+        err.contains("circular module dependency"),
+        "unexpected circular import diagnostic: {err}"
+    );
+
+    // 5. Missing runtime diagnostic points to `--ui-runtime` (not stale `--runtime`)
+    let err = resolve_fs_specifier_with_cwd(
+        Path::new("/tmp/nonexistent_dir/app.tsx"),
+        "perceus-ui",
+        None,
+        Some(Path::new("/tmp/nonexistent_dir")),
+    )
+    .expect_err("missing runtime must fail");
+    assert!(
+        err.contains("--ui-runtime") && !err.contains(" --runtime "),
+        "unexpected missing runtime diagnostic: {err}"
+    );
+
+    // 6. Exponential `tw(...)` branch explosion is capped at 256 states instead of OOMing
+    let huge_tw = r#"
+function HugeTw(s: { a: boolean }) {
+  return <View class={tw(
+    s.a ? "p-1" : "p-2", s.a ? "m-1" : "m-2", s.a ? "w-1" : "w-2",
+    s.a ? "h-1" : "h-2", s.a ? "top-1" : "top-2", s.a ? "left-1" : "left-2",
+    s.a ? "bg-red-500" : "bg-blue-500", s.a ? "text-xs" : "text-sm",
+    s.a ? "rounded-sm" : "rounded-lg", s.a ? "opacity-50" : "opacity-100"
+  )} />;
+}
+"#;
+    let err = bundle_ui_with_loader("huge_tw.tsx", &opts, |_i, _s| {
+        Ok(("huge_tw.tsx".to_owned(), huge_tw.to_owned()))
+    })
+    .expect_err("2^10 tw() states must be rejected by cap");
+    assert!(err.contains("256"), "unexpected tw cap diagnostic: {err}");
+
+    // 7. `<Switch>` with non-`<Match>` child
+    let bad_switch = r#"
+function BadSw() {
+  return <Switch><View /></Switch>;
+}
+"#;
+    let err = bundle_ui_with_loader("bad_sw.tsx", &opts, |_i, _s| {
+        Ok(("bad_sw.tsx".to_owned(), bad_switch.to_owned()))
+    })
+    .expect_err("Switch with View child must fail");
+    assert!(
+        err.contains("<Match>"),
+        "unexpected Switch diagnostic: {err}"
+    );
+}

@@ -8,8 +8,10 @@
 
 import { NODE_ANCHOR, ROOT_NODE_ID, RenderHost } from "./host";
 import {
+  AbortSignalLike,
   Focus,
   Fx,
+  InternalAbortSignal,
   KeyEventKind,
   SubBuilder,
   SubManager,
@@ -17,6 +19,7 @@ import {
   createSubManager,
   dispatchSubKey,
   disposeSubManager,
+  makeAbortSignal,
   reconcileSubs,
   stepSubTimersAndFrames,
 } from "./kernel";
@@ -49,6 +52,13 @@ export interface ShowRegion {
   fbStrBase: number;
   fbStrCount: number;
   instId: number;
+  shBase: number;
+  lsBase: number;
+  capBase: number;
+  listStart: number;
+  listCount: number;
+  fbListStart: number;
+  fbListCount: number;
 }
 
 export interface KeyedListRegion {
@@ -59,6 +69,9 @@ export interface KeyedListRegion {
   numsPerRow: number;
   strsPerRow: number;
   capsPerRow: number;
+  showsPerRow: number;
+  listsPerRow: number;
+  ownerInst: number;
   capacity: number;
   curLen: number;
   curKeys: Int32Array;
@@ -75,6 +88,8 @@ export interface KeyedListRegion {
   rowNumBase: Int32Array;
   rowStrBase: Int32Array;
   rowCapBase: Int32Array;
+  rowShowBase: Int32Array;
+  rowListBase: Int32Array;
   freeRows: Int32Array;
   freeTop: number;
   rowHighWater: number;
@@ -170,6 +185,7 @@ export interface UiSession {
 
   // Transactional `Fx` outbox + `SubscriptionReconciler`
   pendingFx: Array<() => void>;
+  activeAsyncSignals: InternalAbortSignal[];
   fxHandle: Fx;
   subMgr: SubManager;
 }
@@ -234,11 +250,28 @@ export function mountView(
   return mounter(ctx, parentId, anchorId, -1, -1);
 }
 
+function abortSessionAsyncs(s: UiSession): void {
+  const sigs = s.activeAsyncSignals.slice();
+  s.activeAsyncSignals.length = 0;
+  for (let i = 0; i < sigs.length; i = i + 1) {
+    try {
+      sigs[i]._abort();
+    } catch (_e) {
+      // keep aborting remaining in-flight tasks
+    }
+  }
+}
+
 export function resetSessions(): void {
   for (let i = 0; i < SESSIONS.length; i = i + 1) {
     if (SESSIONS[i].alive) {
-      disposeSubManager(SESSIONS[i].subMgr);
       SESSIONS[i].alive = false;
+      abortSessionAsyncs(SESSIONS[i]);
+      try {
+        disposeSubManager(SESSIONS[i].subMgr);
+      } catch (_e) {
+        // continue resetting remaining sessions
+      }
     }
   }
   SESSIONS.length = 0;
@@ -249,11 +282,15 @@ export function resetSessions(): void {
 export function disposeUiSession(ctx: number): void {
   if (ctx >= 0 && ctx < SESSIONS.length && SESSIONS[ctx].alive) {
     const s = SESSIONS[ctx];
-    disposeSubManager(s.subMgr);
-    s.pendingFx.length = 0;
-    s.txCount = 0;
     s.alive = false;
-    FREE_SESSION_IDS.push(ctx);
+    s.pendingFx.length = 0;
+    clearQueuedTxs(ctx);
+    abortSessionAsyncs(s);
+    try {
+      disposeSubManager(s.subMgr);
+    } finally {
+      FREE_SESSION_IDS.push(ctx);
+    }
   }
 }
 
@@ -280,27 +317,76 @@ export function createUiSession(
   const compCap = NEXT_COMP_ID > 8 ? NEXT_COMP_ID : 8;
   const txInitCap = 32;
   const pendingFx: Array<() => void> = [];
+  const activeAsyncSignals: InternalAbortSignal[] = [];
 
   let sessionId: number = 0;
+  function untrackAsyncSignal(sig: InternalAbortSignal): void {
+    const idx = activeAsyncSignals.indexOf(sig);
+    if (idx >= 0) {
+      activeAsyncSignals.splice(idx, 1);
+    }
+  }
   const fxHandle: Fx = {
     run: (eff: () => void): void => {
       pendingFx.push(eff);
     },
     async: <R>(
-      task: (signal: AbortSignal) => Promise<R>,
+      task: (signal: AbortSignalLike) => Promise<R>,
       onOk: TxBound<[R]>,
       onErr?: TxBound<[unknown]>
     ): void => {
       pendingFx.push(() => {
-        const fakeAbort = { aborted: false } as unknown as AbortSignal;
-        task(fakeAbort).then(
-          (val: R) => onOk(val),
+        if (!session.alive) {
+          return;
+        }
+        const abortSig = makeAbortSignal();
+        activeAsyncSignals.push(abortSig);
+        task(abortSig).then(
+          (val: R) => {
+            untrackAsyncSignal(abortSig);
+            if (!session.alive || abortSig.aborted) {
+              return;
+            }
+            const prevCtx = ACTIVE_CTX;
+            ACTIVE_CTX = sessionId;
+            try {
+              onOk(val);
+            } finally {
+              ACTIVE_CTX = prevCtx;
+            }
+          },
           (err: unknown) => {
-            if (onErr) onErr(err);
+            untrackAsyncSignal(abortSig);
+            if (!session.alive || abortSig.aborted) {
+              return;
+            }
+            if (onErr) {
+              const prevCtx = ACTIVE_CTX;
+              ACTIVE_CTX = sessionId;
+              try {
+                onErr(err);
+              } finally {
+                ACTIVE_CTX = prevCtx;
+              }
+            }
           }
         );
       });
     },
+  };
+
+  const subMgr = createSubManager();
+  subMgr.withContext = (fn: () => void): void => {
+    if (!session.alive) {
+      return;
+    }
+    const prevCtx = ACTIVE_CTX;
+    ACTIVE_CTX = sessionId;
+    try {
+      fn();
+    } finally {
+      ACTIVE_CTX = prevCtx;
+    }
   };
 
   const session: UiSession = {
@@ -360,8 +446,9 @@ export function createUiSession(
     txArg1: new Array(txInitCap),
     txArg2: new Array(txInitCap),
     pendingFx: pendingFx,
+    activeAsyncSignals: activeAsyncSignals,
     fxHandle: fxHandle,
-    subMgr: createSubManager(),
+    subMgr: subMgr,
   };
 
   if (FREE_SESSION_IDS.length > 0) {
@@ -603,6 +690,13 @@ function makeEmptyShowRegion(): ShowRegion {
     fbStrBase: 0,
     fbStrCount: 0,
     instId: -1,
+    shBase: -1,
+    lsBase: -1,
+    capBase: -1,
+    listStart: 0,
+    listCount: 0,
+    fbListStart: 0,
+    fbListCount: 0,
   };
 }
 
@@ -615,6 +709,9 @@ function makeEmptyKeyedListRegion(): KeyedListRegion {
     numsPerRow: 0,
     strsPerRow: 0,
     capsPerRow: 0,
+    showsPerRow: 0,
+    listsPerRow: 0,
+    ownerInst: -1,
     capacity: 0,
     curLen: 0,
     curKeys: new Int32Array(0),
@@ -631,6 +728,8 @@ function makeEmptyKeyedListRegion(): KeyedListRegion {
     rowNumBase: new Int32Array(0),
     rowStrBase: new Int32Array(0),
     rowCapBase: new Int32Array(0),
+    rowShowBase: new Int32Array(0),
+    rowListBase: new Int32Array(0),
     freeRows: new Int32Array(0),
     freeTop: 0,
     rowHighWater: 0,
@@ -934,6 +1033,21 @@ export function bindSessionPressFn(
   s.pressFallbackFn[slot] = fn;
 }
 
+export function clearSessionPressSlot(ctx: number, nodeId: number): void {
+  const s = SESSIONS[ctx];
+  const slot = nodeId & 0xfffff;
+  if (slot > 0 && slot < s.pressNodeId.length && s.pressNodeId[slot] === nodeId) {
+    s.pressNodeId[slot] = 0;
+    s.pressHandlerId[slot] = -1;
+    s.pressInstId[slot] = -1;
+    s.pressElemIdx[slot] = -1;
+    s.pressCapBase[slot] = 0;
+    if (slot < s.pressFallbackFn.length) {
+      s.pressFallbackFn[slot] = undefined;
+    }
+  }
+}
+
 export function hasSessionPress(ctx: number, nodeId: number): boolean {
   const s = SESSIONS[ctx];
   const slot = nodeId & 0xfffff;
@@ -1062,9 +1176,34 @@ export function setStaticText(ctx: number, nodeId: number, text: string): void {
   SESSIONS[ctx].host.setText(nodeId, text);
 }
 
+function clearSessionPressRange(s: UiSession, nodeBase: number, nodeCount: number): void {
+  if (nodeBase < 0 || nodeCount <= 0) {
+    return;
+  }
+  const end = nodeBase + nodeCount;
+  for (let i = nodeBase; i < end && i < s.nodeSlots.length; i = i + 1) {
+    const nodeId = s.nodeSlots[i];
+    if (nodeId > 0) {
+      const slot = nodeId & 0xfffff;
+      if (slot > 0 && slot < s.pressNodeId.length && s.pressNodeId[slot] === nodeId) {
+        s.pressNodeId[slot] = 0;
+        s.pressHandlerId[slot] = -1;
+        s.pressInstId[slot] = -1;
+        s.pressElemIdx[slot] = -1;
+        s.pressCapBase[slot] = 0;
+        if (slot < s.pressFallbackFn.length) {
+          s.pressFallbackFn[slot] = undefined;
+        }
+      }
+      s.nodeSlots[i] = 0;
+    }
+  }
+}
+
 export function checkNumSlot(ctx: number, numSlot: number, value: number): boolean {
   const s = SESSIONS[ctx];
-  if (s.numCache[numSlot] !== value) {
+  const prev = s.numCache[numSlot];
+  if (prev !== value && !(prev !== prev && value !== value)) {
     s.numCache[numSlot] = value;
     return true;
   }
@@ -1089,7 +1228,7 @@ export function patchProp(
 ): void {
   const s = SESSIONS[ctx];
   const prev = s.numCache[numSlot];
-  if (prev !== value) {
+  if (prev !== value && !(prev !== prev && value !== value)) {
     s.numCache[numSlot] = value;
     s.host.setProp(nodeId, propId, value);
   }
@@ -1103,7 +1242,7 @@ export function patchStyle(
 ): void {
   const s = SESSIONS[ctx];
   const prev = s.numCache[numSlot];
-  if (prev !== styleId) {
+  if (prev !== styleId && !(prev !== prev && styleId !== styleId)) {
     s.numCache[numSlot] = styleId;
     s.host.setStyle(nodeId, styleId);
   }
@@ -1168,7 +1307,14 @@ export function ensureShowRegionAt(
   instId: number = -1,
   fbNodeCount: number = 0,
   fbNumCount: number = 0,
-  fbStrCount: number = 0
+  fbStrCount: number = 0,
+  shBase: number = -1,
+  lsBase: number = -1,
+  capBase: number = -1,
+  listStart: number = 0,
+  listCount: number = 0,
+  fbListStart: number = 0,
+  fbListCount: number = 0
 ): number {
   const s = SESSIONS[ctx];
   while (s.shows.length <= showId) {
@@ -1186,6 +1332,20 @@ export function ensureShowRegionAt(
     existing.fbNumCount === fbNumCount &&
     existing.fbStrCount === fbStrCount
   ) {
+    if (existing.primaryRootId !== 0) {
+      clearSessionPressRange(s, existing.nodeBase, existing.nodeCount);
+      if (existing.activeBranch !== 1 && existing.keepAlive) {
+        detachOwnedLists(s, existing, existing.listStart, existing.listCount, true);
+        s.host.destroyNode(existing.primaryRootId);
+      }
+    }
+    if (existing.fallbackRootId !== 0) {
+      clearSessionPressRange(s, existing.fbNodeBase, existing.fbNodeCount);
+      if (existing.activeBranch !== 2 && existing.keepAlive) {
+        detachOwnedLists(s, existing, existing.fbListStart, existing.fbListCount, true);
+        s.host.destroyNode(existing.fallbackRootId);
+      }
+    }
     existing.parentId = parentId;
     existing.anchorId = anchorId;
     existing.keepAlive = keepAlive;
@@ -1195,6 +1355,13 @@ export function ensureShowRegionAt(
     existing.hasCachedFallback = false;
     existing.fallbackRootId = 0;
     existing.instId = instId;
+    existing.shBase = shBase;
+    existing.lsBase = lsBase;
+    existing.capBase = capBase;
+    existing.listStart = listStart;
+    existing.listCount = listCount;
+    existing.fbListStart = fbListStart;
+    existing.fbListCount = fbListCount;
     return showId;
   }
   s.shows[showId] = {
@@ -1219,25 +1386,111 @@ export function ensureShowRegionAt(
     fbStrBase: fbStrCount > 0 ? allocStrSlots(ctx, fbStrCount) : 0,
     fbStrCount: fbStrCount,
     instId: instId,
+    shBase: shBase,
+    lsBase: lsBase,
+    capBase: capBase,
+    listStart: listStart,
+    listCount: listCount,
+    fbListStart: fbListStart,
+    fbListCount: fbListCount,
   };
   return showId;
 }
 
-function detachShowBranch(s: UiSession, reg: ShowRegion, branch: number): void {
-  if (branch === 1 && reg.primaryRootId !== 0) {
-    if (reg.keepAlive) {
-      s.host.removeNode(reg.parentId, reg.primaryRootId);
+function detachOwnedLists(
+  s: UiSession,
+  reg: ShowRegion,
+  startOff: number,
+  count: number,
+  forceDestroy: boolean = false
+): void {
+  if (count <= 0 || reg.lsBase < 0) {
+    return;
+  }
+  for (let i = 0; i < count; i = i + 1) {
+    const listId = reg.lsBase + startOff + i;
+    if (listId < 0 || listId >= s.lists.length) {
+      continue;
+    }
+    const list = s.lists[listId];
+    if (list.capacity <= 0) {
+      continue;
+    }
+    if (reg.keepAlive && !forceDestroy) {
+      if (list.parentId === reg.parentId) {
+        for (let j = 0; j < list.curLen; j = j + 1) {
+          const root = list.rowRootNode[list.curRows[j]];
+          if (root !== 0) {
+            s.host.removeNode(list.parentId, root);
+          }
+        }
+      }
     } else {
-      s.host.destroyNode(reg.primaryRootId);
-      reg.primaryRootId = 0;
+      for (let r = 0; r < list.rowHighWater; r = r + 1) {
+        const root = list.rowRootNode[r];
+        if (root !== 0) {
+          clearSessionPressRange(s, list.rowNodeBase[r], list.nodesPerRow);
+          s.host.destroyNode(root);
+          list.rowRootNode[r] = 0;
+        }
+      }
+      list.curLen = 0;
+      list.freeTop = list.rowHighWater;
+      for (let r = 0; r < list.rowHighWater; r = r + 1) {
+        list.freeRows[r] = list.rowHighWater - 1 - r;
+      }
+    }
+  }
+}
+
+function reattachOwnedLists(s: UiSession, reg: ShowRegion, startOff: number, count: number): void {
+  if (count <= 0 || reg.lsBase < 0) {
+    return;
+  }
+  for (let i = 0; i < count; i = i + 1) {
+    const listId = reg.lsBase + startOff + i;
+    if (listId < 0 || listId >= s.lists.length) {
+      continue;
+    }
+    const list = s.lists[listId];
+    if (list.capacity > 0 && list.parentId === reg.parentId) {
+      for (let j = 0; j < list.curLen; j = j + 1) {
+        const root = list.rowRootNode[list.curRows[j]];
+        if (root !== 0) {
+          s.host.insertBefore(list.parentId, root, list.anchorId);
+        }
+      }
+    }
+  }
+}
+
+function detachShowBranch(s: UiSession, reg: ShowRegion, branch: number): void {
+  if (branch === 1) {
+    detachOwnedLists(s, reg, reg.listStart, reg.listCount);
+    if (reg.primaryRootId !== 0) {
+      if (reg.keepAlive) {
+        s.host.removeNode(reg.parentId, reg.primaryRootId);
+      } else {
+        clearSessionPressRange(s, reg.nodeBase, reg.nodeCount);
+        s.host.destroyNode(reg.primaryRootId);
+        reg.primaryRootId = 0;
+        reg.hasCachedPrimary = false;
+      }
+    } else if (!reg.keepAlive) {
       reg.hasCachedPrimary = false;
     }
-  } else if (branch === 2 && reg.fallbackRootId !== 0) {
-    if (reg.keepAlive) {
-      s.host.removeNode(reg.parentId, reg.fallbackRootId);
-    } else {
-      s.host.destroyNode(reg.fallbackRootId);
-      reg.fallbackRootId = 0;
+  } else if (branch === 2) {
+    detachOwnedLists(s, reg, reg.fbListStart, reg.fbListCount);
+    if (reg.fallbackRootId !== 0) {
+      if (reg.keepAlive) {
+        s.host.removeNode(reg.parentId, reg.fallbackRootId);
+      } else {
+        clearSessionPressRange(s, reg.fbNodeBase, reg.fbNodeCount);
+        s.host.destroyNode(reg.fallbackRootId);
+        reg.fallbackRootId = 0;
+        reg.hasCachedFallback = false;
+      }
+    } else if (!reg.keepAlive) {
       reg.hasCachedFallback = false;
     }
   }
@@ -1263,7 +1516,10 @@ export function syncShowRegion(
     nodeBase: number,
     numBase: number,
     strBase: number,
-    instId: number
+    instId: number,
+    shBase?: number,
+    lsBase?: number,
+    capBase?: number
   ) => number,
   mountFallback?: (
     ctx: number,
@@ -1272,7 +1528,10 @@ export function syncShowRegion(
     nodeBase: number,
     numBase: number,
     strBase: number,
-    instId: number
+    instId: number,
+    shBase?: number,
+    lsBase?: number,
+    capBase?: number
   ) => number
 ): number {
   const s = SESSIONS[ctx];
@@ -1283,7 +1542,10 @@ export function syncShowRegion(
         detachShowBranch(s, reg, 2);
       }
       if (reg.keepAlive && reg.hasCachedPrimary) {
-        s.host.insertBefore(reg.parentId, reg.primaryRootId, reg.anchorId);
+        if (reg.primaryRootId !== 0) {
+          s.host.insertBefore(reg.parentId, reg.primaryRootId, reg.anchorId);
+        }
+        reattachOwnedLists(s, reg, reg.listStart, reg.listCount);
       } else {
         resetSlotCaches(ctx, reg.numBase, reg.numCount, reg.strBase, reg.strCount);
         reg.primaryRootId = mountPrimary(
@@ -1293,7 +1555,10 @@ export function syncShowRegion(
           reg.nodeBase,
           reg.numBase,
           reg.strBase,
-          reg.instId
+          reg.instId,
+          reg.shBase,
+          reg.lsBase,
+          reg.capBase
         );
         reg.hasCachedPrimary = true;
       }
@@ -1308,7 +1573,10 @@ export function syncShowRegion(
         detachShowBranch(s, reg, 1);
       }
       if (reg.keepAlive && reg.hasCachedFallback) {
-        s.host.insertBefore(reg.parentId, reg.fallbackRootId, reg.anchorId);
+        if (reg.fallbackRootId !== 0) {
+          s.host.insertBefore(reg.parentId, reg.fallbackRootId, reg.anchorId);
+        }
+        reattachOwnedLists(s, reg, reg.fbListStart, reg.fbListCount);
       } else {
         resetSlotCaches(ctx, reg.fbNumBase, reg.fbNumCount, reg.fbStrBase, reg.fbStrCount);
         reg.fallbackRootId = mountFallback(
@@ -1318,7 +1586,10 @@ export function syncShowRegion(
           reg.fbNodeBase,
           reg.fbNumBase,
           reg.fbStrBase,
-          reg.instId
+          reg.instId,
+          reg.shBase,
+          reg.lsBase,
+          reg.capBase
         );
         reg.hasCachedFallback = true;
       }
@@ -1371,7 +1642,10 @@ export function createKeyedListRegion(
   numsPerRow: number,
   strsPerRow: number,
   poolNodes: boolean,
-  capsPerRow: number = 0
+  capsPerRow: number = 0,
+  showsPerRow: number = 0,
+  listsPerRow: number = 0,
+  ownerInst: number = -1
 ): number {
   const s = SESSIONS[ctx];
   const listId = s.lists.length;
@@ -1385,7 +1659,10 @@ export function createKeyedListRegion(
     numsPerRow,
     strsPerRow,
     poolNodes,
-    capsPerRow
+    capsPerRow,
+    showsPerRow,
+    listsPerRow,
+    ownerInst
   );
 }
 
@@ -1399,7 +1676,10 @@ export function ensureKeyedListRegionAt(
   numsPerRow: number,
   strsPerRow: number,
   poolNodes: boolean,
-  capsPerRow: number = 0
+  capsPerRow: number = 0,
+  showsPerRow: number = 0,
+  listsPerRow: number = 0,
+  ownerInst: number = -1
 ): number {
   const s = SESSIONS[ctx];
   while (s.lists.length <= listId) {
@@ -1413,14 +1693,21 @@ export function ensureKeyedListRegionAt(
     existing.nodesPerRow === nodesPerRow &&
     existing.numsPerRow === numsPerRow &&
     existing.strsPerRow === strsPerRow &&
-    existing.capsPerRow === capsPerRow
+    existing.capsPerRow === capsPerRow &&
+    existing.showsPerRow === showsPerRow &&
+    existing.listsPerRow === listsPerRow
   ) {
     existing.parentId = parentId;
     existing.anchorId = anchorId;
     existing.poolNodes = poolNodes;
+    existing.ownerInst = ownerInst;
     existing.curLen = 0;
     existing.freeTop = existing.rowHighWater;
     for (let r = 0; r < existing.rowHighWater; r = r + 1) {
+      if (existing.rowRootNode[r] !== 0) {
+        clearSessionPressRange(s, existing.rowNodeBase[r], existing.nodesPerRow);
+        s.host.destroyNode(existing.rowRootNode[r]);
+      }
       existing.rowRootNode[r] = 0;
       existing.freeRows[r] = existing.rowHighWater - 1 - r;
     }
@@ -1435,6 +1722,9 @@ export function ensureKeyedListRegionAt(
     numsPerRow: numsPerRow,
     strsPerRow: strsPerRow,
     capsPerRow: capsPerRow,
+    showsPerRow: showsPerRow,
+    listsPerRow: listsPerRow,
+    ownerInst: ownerInst,
     capacity: cap,
     curLen: 0,
     curKeys: new Int32Array(cap),
@@ -1451,6 +1741,8 @@ export function ensureKeyedListRegionAt(
     rowNumBase: new Int32Array(cap),
     rowStrBase: new Int32Array(cap),
     rowCapBase: new Int32Array(cap),
+    rowShowBase: new Int32Array(cap),
+    rowListBase: new Int32Array(cap),
     freeRows: new Int32Array(cap),
     freeTop: 0,
     rowHighWater: 0,
@@ -1477,6 +1769,8 @@ function ensureListCapacity(list: KeyedListRegion, needed: number): void {
   list.rowNumBase = growInt32Array(list.rowNumBase, nextCap);
   list.rowStrBase = growInt32Array(list.rowStrBase, nextCap);
   list.rowCapBase = growInt32Array(list.rowCapBase, nextCap);
+  list.rowShowBase = growInt32Array(list.rowShowBase, nextCap);
+  list.rowListBase = growInt32Array(list.rowListBase, nextCap);
   list.freeRows = growInt32Array(list.freeRows, nextCap);
   list.capacity = nextCap;
 }
@@ -1492,7 +1786,10 @@ function acquireRowSlot(
     nodeBase: number,
     numBase: number,
     strBase: number,
-    capBase: number
+    capBase: number,
+    shBase?: number,
+    lsBase?: number,
+    ownerInst?: number
   ) => number
 ): number {
   const s = SESSIONS[ctx];
@@ -1518,7 +1815,10 @@ function acquireRowSlot(
       list.rowNodeBase[row],
       list.rowNumBase[row],
       list.rowStrBase[row],
-      list.rowCapBase[row]
+      list.rowCapBase[row],
+      list.rowShowBase[row],
+      list.rowListBase[row],
+      list.ownerInst
     );
     return row;
   }
@@ -1530,11 +1830,38 @@ function acquireRowSlot(
   const qb = allocNumSlots(ctx, list.numsPerRow);
   const sb = allocStrSlots(ctx, list.strsPerRow);
   const cb = list.capsPerRow > 0 ? allocCaptureSlots(ctx, list.capsPerRow) : 0;
+  let shb = 0;
+  if (list.showsPerRow > 0) {
+    shb = s.shows.length;
+    for (let k = 0; k < list.showsPerRow; k = k + 1) {
+      s.shows.push(makeEmptyShowRegion());
+    }
+  }
+  let lsb = 0;
+  if (list.listsPerRow > 0) {
+    lsb = s.lists.length;
+    for (let k = 0; k < list.listsPerRow; k = k + 1) {
+      s.lists.push(makeEmptyKeyedListRegion());
+    }
+  }
   list.rowNodeBase[row] = nb;
   list.rowNumBase[row] = qb;
   list.rowStrBase[row] = sb;
   list.rowCapBase[row] = cb;
-  list.rowRootNode[row] = mountRow(ctx, list.parentId, anchorId, nb, qb, sb, cb);
+  list.rowShowBase[row] = shb;
+  list.rowListBase[row] = lsb;
+  list.rowRootNode[row] = mountRow(
+    ctx,
+    list.parentId,
+    anchorId,
+    nb,
+    qb,
+    sb,
+    cb,
+    shb,
+    lsb,
+    list.ownerInst
+  );
   return row;
 }
 
@@ -1545,6 +1872,7 @@ function releaseRowSlot(ctx: number, list: KeyedListRegion, row: number): void {
     if (list.poolNodes) {
       s.host.removeNode(list.parentId, root);
     } else {
+      clearSessionPressRange(s, list.rowNodeBase[row], list.nodesPerRow);
       s.host.destroyNode(root);
       list.rowRootNode[row] = 0;
     }
@@ -1565,7 +1893,10 @@ export function reconcileKeyedList<T>(
     nodeBase: number,
     numBase: number,
     strBase: number,
-    capBase: number
+    capBase: number,
+    shBase?: number,
+    lsBase?: number,
+    ownerInst?: number
   ) => number,
   patchRow: (
     item: T,
@@ -1574,7 +1905,10 @@ export function reconcileKeyedList<T>(
     numBase: number,
     strBase: number,
     index: number,
-    capBase: number
+    capBase: number,
+    shBase?: number,
+    lsBase?: number,
+    ownerInst?: number
   ) => void
 ): void {
   const s = SESSIONS[ctx];
@@ -1588,12 +1922,12 @@ export function reconcileKeyedList<T>(
   if (oldLen === newLen) {
     let keysMatch: boolean = true;
     for (let i = 0; i < newLen; i = i + 1) {
-      const k = getKey(items[i], i);
+      const k = getKey(items[i], i) | 0;
       list.nextKeys[i] = k;
       if (k !== list.curKeys[i]) {
         keysMatch = false;
         for (let j = i + 1; j < newLen; j = j + 1) {
-          list.nextKeys[j] = getKey(items[j], j);
+          list.nextKeys[j] = getKey(items[j], j) | 0;
         }
         break;
       }
@@ -1608,14 +1942,17 @@ export function reconcileKeyedList<T>(
           list.rowNumBase[row],
           list.rowStrBase[row],
           i,
-          list.rowCapBase[row]
+          list.rowCapBase[row],
+          list.rowShowBase[row],
+          list.rowListBase[row],
+          list.ownerInst
         );
       }
       return;
     }
   } else {
     for (let i = 0; i < newLen; i = i + 1) {
-      list.nextKeys[i] = getKey(items[i], i);
+      list.nextKeys[i] = getKey(items[i], i) | 0;
     }
   }
 
@@ -1753,7 +2090,10 @@ export function reconcileKeyedList<T>(
       list.rowNumBase[row],
       list.rowStrBase[row],
       i,
-      list.rowCapBase[row]
+      list.rowCapBase[row],
+      list.rowShowBase[row],
+      list.rowListBase[row],
+      list.ownerInst
     );
   }
   list.curLen = newLen;
@@ -1770,7 +2110,10 @@ export function reconcileIndexedList<T>(
     nodeBase: number,
     numBase: number,
     strBase: number,
-    capBase: number
+    capBase: number,
+    shBase?: number,
+    lsBase?: number,
+    ownerInst?: number
   ) => number,
   patchRow: (
     item: T,
@@ -1779,7 +2122,10 @@ export function reconcileIndexedList<T>(
     numBase: number,
     strBase: number,
     index: number,
-    capBase: number
+    capBase: number,
+    shBase?: number,
+    lsBase?: number,
+    ownerInst?: number
   ) => void
 ): void {
   const s = SESSIONS[ctx];
@@ -1808,7 +2154,10 @@ export function reconcileIndexedList<T>(
       list.rowNumBase[row],
       list.rowStrBase[row],
       i,
-      list.rowCapBase[row]
+      list.rowCapBase[row],
+      list.rowShowBase[row],
+      list.rowListBase[row],
+      list.ownerInst
     );
   }
 }
@@ -1860,29 +2209,45 @@ export function mountElmApp<S>(spec: ElmAppSpec<S>): MountedElmApp<S> {
   commitUiSession(ctx);
 
   function drainAndRender(nowMs: number): boolean {
+    if (!s.alive) {
+      return false;
+    }
     lastNowMs = nowMs;
-    beginRender(ctx);
-    let ranTx = false;
-    let guard = 0;
-    while (s.txCount > 0 && guard < 16) {
-      if (spec.step) {
-        current = spec.step(current, ctx);
-      } else {
-        clearQueuedTxs(ctx);
+    const prevCtx = ACTIVE_CTX;
+    ACTIVE_CTX = ctx;
+    try {
+      let ranTx = false;
+      let guard = 0;
+      while (s.alive && s.txCount > 0 && guard < 16) {
+        if (spec.step) {
+          try {
+            current = spec.step(current, ctx);
+          } catch (e) {
+            clearQueuedTxs(ctx);
+            throw e;
+          }
+        } else {
+          clearQueuedTxs(ctx);
+        }
+        ranTx = true;
+        if (!s.alive) {
+          return true;
+        }
+        reconcileSubs(s.subMgr, current, nowMs, spec.subscriptions);
+        flushSessionFx(ctx);
+        guard = guard + 1;
       }
-      ranTx = true;
-      reconcileSubs(s.subMgr, current, nowMs, spec.subscriptions);
-      flushSessionFx(ctx);
-      guard = guard + 1;
+      if (s.alive && (ranTx || hasAnyDirtyWork(ctx))) {
+        ACTIVE_CTX = ctx;
+        spec.view(current as unknown as Focus<S>, ctx);
+        clearDirtyPaths(ctx);
+        commitUiSession(ctx);
+        return true;
+      }
+      return false;
+    } finally {
+      ACTIVE_CTX = prevCtx;
     }
-    if (ranTx || hasAnyDirtyWork(ctx)) {
-      beginRender(ctx);
-      spec.view(current as unknown as Focus<S>, ctx);
-      clearDirtyPaths(ctx);
-      commitUiSession(ctx);
-      return true;
-    }
-    return false;
   }
 
   return {
@@ -1891,12 +2256,18 @@ export function mountElmApp<S>(spec: ElmAppSpec<S>): MountedElmApp<S> {
       return current;
     },
     replaceState(next: S): void {
+      if (!s.alive) {
+        return;
+      }
       current = next;
       reconcileSubs(s.subMgr, current, lastNowMs, spec.subscriptions);
       markAllPathsDirty(ctx);
       drainAndRender(lastNowMs);
     },
     tick(nowMs: number): boolean {
+      if (!s.alive) {
+        return false;
+      }
       lastNowMs = nowMs;
       const hasTimer = nowMs >= s.subMgr.nextDueMs;
       const hasFrame = s.subMgr.frameList.length > 0;
@@ -1906,35 +2277,62 @@ export function mountElmApp<S>(spec: ElmAppSpec<S>): MountedElmApp<S> {
         s.subMgr.nowMs = nowMs;
         return false;
       }
-      beginRender(ctx);
-      if (hasTimer || hasFrame) {
-        stepSubTimersAndFrames(s.subMgr, nowMs);
-      } else {
-        s.subMgr.lastTickMs = nowMs;
-        s.subMgr.nowMs = nowMs;
+      const prevCtx = ACTIVE_CTX;
+      ACTIVE_CTX = ctx;
+      try {
+        if (hasTimer || hasFrame) {
+          stepSubTimersAndFrames(s.subMgr, nowMs);
+        } else {
+          s.subMgr.lastTickMs = nowMs;
+          s.subMgr.nowMs = nowMs;
+        }
+        return drainAndRender(nowMs);
+      } finally {
+        ACTIVE_CTX = prevCtx;
       }
-      return drainAndRender(nowMs);
     },
     press(nodeId: number): boolean {
-      beginRender(ctx);
-      const ok = triggerSessionPress(ctx, nodeId);
-      if (ok) {
-        drainAndRender(lastNowMs);
+      if (!s.alive) {
+        return false;
       }
-      return ok;
+      const prevCtx = ACTIVE_CTX;
+      ACTIVE_CTX = ctx;
+      try {
+        const ok = triggerSessionPress(ctx, nodeId);
+        if (ok) {
+          drainAndRender(lastNowMs);
+        }
+        return ok;
+      } finally {
+        ACTIVE_CTX = prevCtx;
+      }
     },
     key(combo: string, event: KeyEventKind = "click"): boolean {
-      beginRender(ctx);
-      const ok = dispatchSubKey(s.subMgr, combo, event);
-      if (ok) {
-        drainAndRender(lastNowMs);
+      if (!s.alive) {
+        return false;
       }
-      return ok;
+      const prevCtx = ACTIVE_CTX;
+      ACTIVE_CTX = ctx;
+      try {
+        const ok = dispatchSubKey(s.subMgr, combo, event);
+        if (ok) {
+          drainAndRender(lastNowMs);
+        }
+        return ok;
+      } finally {
+        ACTIVE_CTX = prevCtx;
+      }
     },
     flush(nowMs: number = lastNowMs): boolean {
+      if (!s.alive) {
+        return false;
+      }
       return drainAndRender(nowMs);
     },
     dispose(): void {
+      if (!s.alive) {
+        return;
+      }
       disposeUiSession(ctx);
     },
   };

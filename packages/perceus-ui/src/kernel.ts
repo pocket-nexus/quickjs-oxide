@@ -41,7 +41,7 @@ export type TxBound<Args extends unknown[] = []> = (...args: Args) => void;
 export interface Fx {
   run: (effect: () => void) => void;
   async: <R>(
-    task: (signal: AbortSignal) => Promise<R>,
+    task: (signal: AbortSignalLike) => Promise<R>,
     onOk: TxBound<[R]>,
     onErr?: TxBound<[unknown]>
   ) => void;
@@ -61,14 +61,14 @@ export function $focus<T>(slice: T): Focus<T> {
 
 // Compile-time named transition marker (draft block lowered to pure Perceus FBIP `State -> State` reducer).
 export function defineTx<S, RawArgs extends unknown[] = []>(
-  recipe: (draft: Draft<S>, ...args: RawArgs) => S | void
+  recipe: (draft: S, ...args: RawArgs) => S | void
 ): TxDef<S, RawArgs> {
   return recipe as unknown as TxDef<S, RawArgs>;
 }
 
 // Compile-time inline transition marker (hoisted to static module function + CaptureBank slot with 0 closures).
 export function $tx<S, RawArgs extends unknown[] = []>(
-  _target: Focus<S>,
+  _target: Focus<S> | S,
   _recipe: (draft: Draft<S>, ...args: RawArgs) => S | void
 ): TxBound<StripTrailingFx<RawArgs>> {
   throw new Error("perceus-ui: $tx(...) must be compiled by the Oxide Perceus-UI compiler");
@@ -81,7 +81,7 @@ export function bindTx<
   Head extends unknown[],
   Tail extends unknown[]
 >(
-  _target: Focus<S>,
+  _target: Focus<S> | S,
   _tx: TxDef<S, RawArgs> & { readonly __txArgs?: [...Head, ...Tail] },
   ..._boundArgs: Head
 ): TxBound<Tail> {
@@ -247,11 +247,11 @@ export interface AbortSignalLike {
   removeEventListener: (type: "abort", listener: () => void) => void;
 }
 
-interface InternalAbortSignal extends AbortSignalLike {
+export interface InternalAbortSignal extends AbortSignalLike {
   _abort: () => void;
 }
 
-function makeAbortSignal(): InternalAbortSignal {
+export function makeAbortSignal(): InternalAbortSignal {
   const listeners: Array<() => void> = [];
   const sig: InternalAbortSignal = {
     aborted: false,
@@ -278,15 +278,33 @@ function makeAbortSignal(): InternalAbortSignal {
     _abort(): void {
       if (!sig.aborted) {
         (sig as { aborted: boolean }).aborted = true;
+        const copy = listeners.slice();
+        listeners.length = 0;
+        let firstErr: unknown = undefined;
+        let hasErr = false;
         if (sig.onabort) {
           const fn = sig.onabort;
           sig.onabort = null;
-          fn();
+          try {
+            fn();
+          } catch (e) {
+            firstErr = e;
+            hasErr = true;
+          }
         }
-        for (let i = 0; i < listeners.length; i = i + 1) {
-          listeners[i]();
+        for (let i = 0; i < copy.length; i = i + 1) {
+          try {
+            copy[i]();
+          } catch (e) {
+            if (!hasErr) {
+              firstErr = e;
+              hasErr = true;
+            }
+          }
         }
-        listeners.length = 0;
+        if (hasErr) {
+          throw firstErr;
+        }
       }
     },
   };
@@ -322,6 +340,7 @@ interface ActiveSub {
   kind: number;
   key: string | number;
   epoch: number;
+  active: boolean;
   ms: number;
   dueMs: number;
   fired: boolean;
@@ -344,6 +363,7 @@ export interface SubManager {
   lastTickMs: number;
   builder: SubBuilder;
   nowMs: number;
+  withContext?: (fn: () => void) => void;
 }
 
 function recomputeNextDueMs(mgr: SubManager): void {
@@ -359,9 +379,11 @@ function recomputeNextDueMs(mgr: SubManager): void {
 }
 
 function cleanupSub(sub: ActiveSub): void {
+  sub.active = false;
   if (sub.abort !== null) {
-    sub.abort._abort();
+    const ab = sub.abort;
     sub.abort = null;
+    ab._abort();
   }
   if (sub.unsubscribe !== null) {
     const unsub = sub.unsubscribe;
@@ -438,6 +460,7 @@ export function createSubManager(): SubManager {
           kind: SUB_TIMEOUT,
           key: key,
           epoch: mgr.epoch,
+          active: true,
           ms: delay,
           dueMs: mgr.nowMs + delay,
           fired: false,
@@ -467,6 +490,7 @@ export function createSubManager(): SubManager {
           kind: SUB_INTERVAL,
           key: key,
           epoch: mgr.epoch,
+          active: true,
           ms: stepMs,
           dueMs: mgr.nowMs + stepMs,
           fired: false,
@@ -490,6 +514,7 @@ export function createSubManager(): SubManager {
           kind: SUB_FRAME,
           key: key,
           epoch: mgr.epoch,
+          active: true,
           ms: 0,
           dueMs: Infinity,
           fired: false,
@@ -514,6 +539,7 @@ export function createSubManager(): SubManager {
           kind: SUB_KEY,
           key: combo,
           epoch: mgr.epoch,
+          active: true,
           ms: 0,
           dueMs: Infinity,
           fired: false,
@@ -546,6 +572,7 @@ export function createSubManager(): SubManager {
           kind: SUB_TASK,
           key: key,
           epoch: mgr.epoch,
+          active: true,
           ms: 0,
           dueMs: Infinity,
           fired: false,
@@ -557,21 +584,21 @@ export function createSubManager(): SubManager {
           unsubscribe: null,
         };
         putSub(existing, rec);
-        fetcher(deps, abortSig).then(
-          (val: R) => {
-            if (!abortSig.aborted) {
-              (rec.cb as TxBound<[Result<R, unknown>]>)(
-                { ok: true, value: val }
-              );
-            }
-          },
-          (err: unknown) => {
-            if (!abortSig.aborted) {
-              (rec.cb as TxBound<[Result<R, unknown>]>)(
-                { ok: false, error: err }
-              );
-            }
+        const invokeTaskResult = (res: Result<R, unknown>): void => {
+          if (!rec.active || abortSig.aborted) {
+            return;
           }
+          if (mgr.withContext) {
+            mgr.withContext(() => {
+              (rec.cb as TxBound<[Result<R, unknown>]>)(res);
+            });
+          } else {
+            (rec.cb as TxBound<[Result<R, unknown>]>)(res);
+          }
+        };
+        fetcher(deps, abortSig).then(
+          (val: R) => invokeTaskResult({ ok: true, value: val }),
+          (err: unknown) => invokeTaskResult({ ok: false, error: err })
         );
       },
 
@@ -590,6 +617,7 @@ export function createSubManager(): SubManager {
           kind: SUB_LISTEN,
           key: key,
           epoch: mgr.epoch,
+          active: true,
           ms: 0,
           dueMs: Infinity,
           fired: false,
@@ -602,7 +630,16 @@ export function createSubManager(): SubManager {
         };
         putSub(undefined, rec);
         rec.unsubscribe = subscribe((ev: E) => {
-          (rec.cb as TxBound<[E]>)(ev);
+          if (!rec.active) {
+            return;
+          }
+          if (mgr.withContext) {
+            mgr.withContext(() => {
+              (rec.cb as TxBound<[E]>)(ev);
+            });
+          } else {
+            (rec.cb as TxBound<[E]>)(ev);
+          }
         });
       },
     },
@@ -638,10 +675,19 @@ export function endSubReconcile(mgr: SubManager): void {
   mgr.keyList.length = 0;
 
   let w = 0;
+  let firstErr: unknown = undefined;
+  let hasErr = false;
   for (let i = 0; i < active.length; i = i + 1) {
     const rec = active[i];
     if (rec.epoch !== epoch) {
-      cleanupSub(rec);
+      try {
+        cleanupSub(rec);
+      } catch (e) {
+        if (!hasErr) {
+          firstErr = e;
+          hasErr = true;
+        }
+      }
     } else {
       active[w] = rec;
       w = w + 1;
@@ -656,6 +702,9 @@ export function endSubReconcile(mgr: SubManager): void {
   }
   active.length = w;
   recomputeNextDueMs(mgr);
+  if (hasErr) {
+    throw firstErr;
+  }
 }
 
 export function reconcileSubs<S>(
@@ -668,8 +717,11 @@ export function reconcileSubs<S>(
     return;
   }
   const builder = beginSubReconcile(mgr, nowMs);
-  subFn(state as unknown as Focus<S>, builder);
-  endSubReconcile(mgr);
+  try {
+    subFn(state as unknown as Focus<S>, builder);
+  } finally {
+    endSubReconcile(mgr);
+  }
 }
 
 export function stepSubTimersAndFrames(mgr: SubManager, nowMs: number): void {
@@ -716,9 +768,7 @@ export function dispatchSubKey(mgr: SubManager, combo: string, event: KeyEventKi
 }
 
 export function disposeSubManager(mgr: SubManager): void {
-  for (let i = 0; i < mgr.activeList.length; i = i + 1) {
-    cleanupSub(mgr.activeList[i]);
-  }
+  const subs = mgr.activeList.slice();
   mgr.activeList.length = 0;
   mgr.dirtyLists = false;
   mgr.timerList.length = 0;
@@ -726,4 +776,19 @@ export function disposeSubManager(mgr: SubManager): void {
   mgr.keyList.length = 0;
   mgr.nextDueMs = Infinity;
   mgr.lastTickMs = -1;
+  let firstErr: unknown = undefined;
+  let hasErr = false;
+  for (let i = 0; i < subs.length; i = i + 1) {
+    try {
+      cleanupSub(subs[i]);
+    } catch (e) {
+      if (!hasErr) {
+        firstErr = e;
+        hasErr = true;
+      }
+    }
+  }
+  if (hasErr) {
+    throw firstErr;
+  }
 }

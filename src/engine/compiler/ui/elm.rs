@@ -3,10 +3,12 @@
 
 use oxide_core::{FxHashMap, FxHashSet};
 
-use super::scan::{
-    ParamSpec, collect_referenced_candidates, find_matching_delim, is_ident_continue,
+use crate::engine::compiler::lexer::Punctuator;
+
+use super::tokens::{
+    ParamSpec, UiTokKind, collect_referenced_candidates, find_matching_delim, is_ident_continue,
     is_ident_start, is_valid_ident, parse_param_spec_list, skip_string_or_comment,
-    split_top_level_args, strip_outer_parens,
+    split_top_level_args, strip_outer_parens, tokenize_ui,
 };
 
 pub(super) const ALL_PATHS_DIRTY: u32 = 0x7fff_ffff;
@@ -75,6 +77,7 @@ pub(super) struct ElmRegistry {
     next_tx_id: i32,
     pub handler_counter: usize,
     pub step_counter: usize,
+    pub trig_counter: usize,
 }
 
 impl ElmRegistry {
@@ -90,6 +93,7 @@ impl ElmRegistry {
             next_tx_id: 1,
             handler_counter: 0,
             step_counter: 0,
+            trig_counter: 0,
         }
     }
 
@@ -269,7 +273,8 @@ pub(super) fn transform_define_tx_in_module(
             p = matched.decl_end;
             continue;
         }
-        p += 1;
+        let c = src[p..].chars().next().unwrap();
+        p += c.len_utf8();
     }
     out.push_str(&src[last_emit..]);
     Ok(out)
@@ -586,7 +591,20 @@ pub(super) fn rewrite_draft_recipe_body(
 
     let mut dirty_set = FxHashSet::default();
     let mut dirty_fields = Vec::new();
-    let ops = parse_draft_statements(inner, draft_ident, "__s", &mut dirty_set, &mut dirty_fields)?;
+    let mut has_full_return = false;
+    let ops = parse_draft_statements(
+        inner,
+        draft_ident,
+        "__s",
+        &mut dirty_set,
+        &mut dirty_fields,
+        &mut has_full_return,
+    )?;
+    if has_full_return {
+        // A conditional or unconditional full-state `return expr` can replace any field,
+        // so clear `dirty_fields` to trigger `ALL_PATHS_DIRTY`.
+        dirty_fields.clear();
+    }
 
     // Fast path: if every op is a simple non-conflicting RootField / NestedField / ArrayElemField
     // and there are no RawStmts, ControlFlow, or ReturnStmts, emit a single direct `return { ...d, ... };`!
@@ -645,145 +663,218 @@ fn replace_ident_token(src: &str, from: &str, to: &str) -> String {
     if from == to {
         return src.to_owned();
     }
-    let bytes = src.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len + 16);
-    let mut p = 0usize;
-
-    while p < len {
-        if bytes[p] == b'`' {
-            out.push('`');
-            p += 1;
-            while p < len && bytes[p] != b'`' {
-                if bytes[p] == b'\\' {
-                    let ch = src[p..].chars().next().unwrap();
-                    out.push(ch);
-                    p += ch.len_utf8();
-                    if p < len {
-                        let ch2 = src[p..].chars().next().unwrap();
-                        out.push(ch2);
-                        p += ch2.len_utf8();
-                    }
-                    continue;
-                }
-                if bytes[p] == b'$'
-                    && p + 1 < len
-                    && bytes[p + 1] == b'{'
-                    && let Ok(close) = find_matching_delim(src, p + 1, b'{', b'}')
-                {
-                    out.push_str("${");
-                    out.push_str(&replace_ident_token(&src[p + 2..close], from, to));
-                    out.push('}');
-                    p = close + 1;
-                    continue;
-                }
-                let ch = src[p..].chars().next().unwrap();
-                out.push(ch);
-                p += ch.len_utf8();
-            }
-            if p < len {
-                out.push('`');
-                p += 1;
-            }
+    let Ok(tokens) = tokenize_ui(src) else {
+        return src.to_owned();
+    };
+    let mut out = String::with_capacity(src.len() + 16);
+    let mut cursor = 0usize;
+    for (i, tok) in tokens.iter().enumerate() {
+        if tok.kind != UiTokKind::Ident || tok.text(src) != from {
             continue;
         }
-        if let Ok(next) = skip_string_or_comment(src, p)
-            && next != p
-        {
-            out.push_str(&src[p..next]);
-            p = next;
-            continue;
-        }
-        if is_ident_start(bytes[p]) {
-            let prev_non_ws = src[..p].trim_end().as_bytes().last().copied().unwrap_or(0);
-            let mut end = p + 1;
-            while end < len && is_ident_continue(bytes[end]) {
-                end += 1;
+        let prev_kind = i.checked_sub(1).map(|p| tokens[p].kind);
+        let next_kind = tokens.get(i + 1).map(|n| n.kind);
+        let is_member_prop = matches!(
+            prev_kind,
+            Some(UiTokKind::Punct(
+                Punctuator::Dot | Punctuator::OptionalChain
+            ))
+        );
+        let is_obj_key = matches!(
+            prev_kind,
+            Some(UiTokKind::Punct(Punctuator::LeftBrace | Punctuator::Comma))
+        ) && matches!(next_kind, Some(UiTokKind::Punct(Punctuator::Colon)));
+        if !is_member_prop && !is_obj_key {
+            let is_shorthand_prop = matches!(
+                prev_kind,
+                Some(UiTokKind::Punct(Punctuator::LeftBrace | Punctuator::Comma))
+            ) && matches!(
+                next_kind,
+                Some(UiTokKind::Punct(Punctuator::Comma | Punctuator::RightBrace))
+            );
+            if tok.start > cursor {
+                out.push_str(&src[cursor..tok.start]);
             }
-            let word = &src[p..end];
-            let after_trimmed = src[end..].trim_start();
-            let is_member_prop = prev_non_ws == b'.';
-            let is_obj_key = (prev_non_ws == b'{' || prev_non_ws == b',')
-                && after_trimmed.starts_with(':')
-                && !after_trimmed.starts_with("::");
-            if !is_member_prop && !is_obj_key && word == from {
+            if is_shorthand_prop {
+                out.push_str(from);
+                out.push_str(": ");
                 out.push_str(to);
             } else {
-                out.push_str(word);
+                out.push_str(to);
             }
-            p = end;
-            continue;
+            cursor = tok.end;
         }
-        let ch = src[p..].chars().next().unwrap();
-        out.push(ch);
-        p += ch.len_utf8();
+    }
+    if cursor < src.len() {
+        out.push_str(&src[cursor..]);
     }
     out
 }
 
+/// Strips leading whitespace and JS comments (`//...`, `/*...*/`) from a statement slice.
+fn strip_leading_ws_and_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if s.starts_with("//") {
+            if let Some(nl) = s.find('\n') {
+                s = &s[nl + 1..];
+                continue;
+            }
+            return "";
+        }
+        if s.starts_with("/*") {
+            if let Some(end) = s[2..].find("*/") {
+                s = &s[2 + end + 2..];
+                continue;
+            }
+            return "";
+        }
+        return s;
+    }
+}
+
 fn split_block_statements(block_inner: &str) -> Result<Vec<String>, String> {
-    let bytes = block_inner.as_bytes();
-    let len = bytes.len();
-    let mut stmts = Vec::new();
-    let mut start = 0usize;
-    let mut p = 0usize;
+    let tokens = tokenize_ui(block_inner)?;
+    let mut raw_stmts: Vec<String> = Vec::new();
+    let mut start_byte = 0usize;
     let mut par = 0i32;
     let mut br = 0i32;
     let mut bk = 0i32;
 
-    while p < len {
-        let next = skip_string_or_comment(block_inner, p)?;
-        if next != p {
-            p = next;
-            continue;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+
+        // Automatic Semicolon Insertion (ASI) between top-level statements separated by a newline
+        if par == 0
+            && br == 0
+            && bk == 0
+            && tok.line_terminator_before
+            && i > 0
+            && tokens[i - 1].end > start_byte
+        {
+            let prev = tokens[i - 1];
+            let prev_ends_stmt = matches!(
+                prev.kind,
+                UiTokKind::Ident
+                    | UiTokKind::Number
+                    | UiTokKind::String
+                    | UiTokKind::RegExp
+                    | UiTokKind::TemplateNoSub
+                    | UiTokKind::TemplateTail
+                    | UiTokKind::Punct(
+                        Punctuator::RightParen
+                            | Punctuator::RightBracket
+                            | Punctuator::RightBrace
+                            | Punctuator::Increment
+                            | Punctuator::Decrement
+                    )
+                    | UiTokKind::Keyword(
+                        crate::engine::compiler::lexer::Keyword::True
+                            | crate::engine::compiler::lexer::Keyword::False
+                            | crate::engine::compiler::lexer::Keyword::Null
+                            | crate::engine::compiler::lexer::Keyword::This
+                            | crate::engine::compiler::lexer::Keyword::Return
+                    )
+            );
+            let next_continues_expr = matches!(
+                tok.kind,
+                UiTokKind::Punct(
+                    Punctuator::Dot
+                        | Punctuator::OptionalChain
+                        | Punctuator::Question
+                        | Punctuator::Colon
+                        | Punctuator::Comma
+                        | Punctuator::LogicalAnd
+                        | Punctuator::LogicalOr
+                        | Punctuator::NullishCoalesce
+                        | Punctuator::Equal
+                        | Punctuator::EqualEqual
+                        | Punctuator::StrictEqual
+                        | Punctuator::NotEqual
+                        | Punctuator::StrictNotEqual
+                        | Punctuator::Less
+                        | Punctuator::LessEqual
+                        | Punctuator::Greater
+                        | Punctuator::GreaterEqual
+                        | Punctuator::Plus
+                        | Punctuator::Minus
+                        | Punctuator::Multiply
+                        | Punctuator::Divide
+                        | Punctuator::Remainder
+                        | Punctuator::BitOr
+                        | Punctuator::BitAnd
+                        | Punctuator::BitXor
+                        | Punctuator::Arrow
+                        | Punctuator::Semicolon
+                ) | UiTokKind::Keyword(crate::engine::compiler::lexer::Keyword::Else)
+            );
+            if prev_ends_stmt && !next_continues_expr {
+                let seg = strip_leading_ws_and_comments(&block_inner[start_byte..prev.end]).trim();
+                if !seg.is_empty() {
+                    raw_stmts.push(seg.to_owned());
+                }
+                start_byte = tok.start;
+            }
         }
-        let ch = bytes[p];
-        match ch {
-            b'(' => par += 1,
-            b')' => par = (par - 1).max(0),
-            b'[' => bk += 1,
-            b']' => bk = (bk - 1).max(0),
-            b'{' => br += 1,
-            b'}' => {
+
+        match tok.kind {
+            UiTokKind::Punct(Punctuator::LeftParen) => par += 1,
+            UiTokKind::Punct(Punctuator::RightParen) => par = (par - 1).max(0),
+            UiTokKind::Punct(Punctuator::LeftBracket) => bk += 1,
+            UiTokKind::Punct(Punctuator::RightBracket) => bk = (bk - 1).max(0),
+            UiTokKind::Punct(Punctuator::LeftBrace) => br += 1,
+            UiTokKind::Punct(Punctuator::RightBrace) => {
                 br = (br - 1).max(0);
                 if par == 0 && br == 0 && bk == 0 {
-                    // Check if followed by `else` for `if (...) { ... } else ...`
-                    let after = block_inner[p + 1..].trim_start();
-                    if after.starts_with("else")
-                        && after
-                            .as_bytes()
-                            .get(4)
-                            .is_none_or(|&b| !is_ident_continue(b))
-                    {
-                        p += 1;
-                        continue;
-                    }
-                    // Make sure this `}` closes a statement block (`if`, `for`, `while`), not an object literal RHS!
-                    let seg_trim = block_inner[start..=p].trim();
-                    if seg_trim.starts_with("if")
-                        || seg_trim.starts_with("for")
-                        || seg_trim.starts_with("while")
-                    {
-                        stmts.push(seg_trim.to_owned());
-                        start = p + 1;
+                    let next_is_else = tokens.get(i + 1).is_some_and(|nt| {
+                        nt.kind == UiTokKind::Keyword(crate::engine::compiler::lexer::Keyword::Else)
+                    });
+                    if !next_is_else {
+                        let seg =
+                            strip_leading_ws_and_comments(&block_inner[start_byte..tok.end]).trim();
+                        if seg.starts_with("if")
+                            || seg.starts_with("for")
+                            || seg.starts_with("while")
+                        {
+                            raw_stmts.push(seg.to_owned());
+                            start_byte = tok.end;
+                        }
                     }
                 }
             }
-            b';' if par == 0 && br == 0 && bk == 0 => {
-                let seg = block_inner[start..p].trim();
+            UiTokKind::Punct(Punctuator::Semicolon) if par == 0 && br == 0 && bk == 0 => {
+                let seg = strip_leading_ws_and_comments(&block_inner[start_byte..tok.start]).trim();
                 if !seg.is_empty() {
-                    stmts.push(seg.to_owned());
+                    raw_stmts.push(seg.to_owned());
                 }
-                start = p + 1;
+                start_byte = tok.end;
             }
             _ => {}
         }
-        p += 1;
+        i += 1;
     }
-    let tail = block_inner[start..].trim();
+
+    let tail = strip_leading_ws_and_comments(&block_inner[start_byte..]).trim();
     if !tail.is_empty() {
-        stmts.push(tail.to_owned());
+        raw_stmts.push(tail.to_owned());
     }
+
+    // Re-attach single-statement `if (...) stmt; else ...` where `;` split `else` into the next item.
+    let mut stmts: Vec<String> = Vec::with_capacity(raw_stmts.len());
+    for seg in raw_stmts {
+        if seg.starts_with("else")
+            && seg.as_bytes().get(4).is_none_or(|&b| !is_ident_continue(b))
+            && let Some(prev) = stmts.last_mut()
+            && prev.starts_with("if")
+        {
+            prev.push_str("; ");
+            prev.push_str(&seg);
+        } else {
+            stmts.push(seg);
+        }
+    }
+
     Ok(stmts)
 }
 
@@ -793,12 +884,13 @@ fn parse_draft_statements(
     accum_var: &str,
     dirty_set: &mut FxHashSet<String>,
     dirty_fields: &mut Vec<String>,
+    has_full_return: &mut bool,
 ) -> Result<Vec<DraftOp>, String> {
     let raw_stmts = split_block_statements(block_inner)?;
     let mut ops = Vec::with_capacity(raw_stmts.len());
 
     for raw in raw_stmts {
-        let stmt = raw.trim();
+        let stmt = strip_leading_ws_and_comments(&raw).trim();
         if stmt.is_empty() {
             continue;
         }
@@ -809,8 +901,14 @@ fn parse_draft_statements(
                 .get(2)
                 .is_some_and(|b| b.is_ascii_whitespace() || *b == b'(')
         {
-            let rewritten_cf =
-                rewrite_if_chain(stmt, draft_ident, accum_var, dirty_set, dirty_fields)?;
+            let rewritten_cf = rewrite_if_chain(
+                stmt,
+                draft_ident,
+                accum_var,
+                dirty_set,
+                dirty_fields,
+                has_full_return,
+            )?;
             ops.push(DraftOp::ControlFlow(rewritten_cf));
             continue;
         }
@@ -840,6 +938,7 @@ fn parse_draft_statements(
                     accum_var,
                     dirty_set,
                     dirty_fields,
+                    has_full_return,
                 )?;
                 let mut body_lines = Vec::new();
                 emit_ops_onto_accum(&sub_ops, accum_var, "    ", &mut body_lines);
@@ -868,6 +967,7 @@ fn parse_draft_statements(
             if arg.is_empty() || arg == draft_ident {
                 ops.push(DraftOp::ReturnStmt(None));
             } else {
+                *has_full_return = true;
                 ops.push(DraftOp::ReturnStmt(Some(replace_ident_token(
                     arg,
                     draft_ident,
@@ -885,7 +985,7 @@ fn parse_draft_statements(
             continue;
         }
 
-        // Draft property/element assignment (`d.x = ...`, `d.x += ...`, `d.x++`, `d.a.b = ...`, `d.arr[i].k = ...`)
+        // Draft property/element assignment (`d.x = ...`, `d.x += ...`, `d.x++`, `++d.x`, `d.a.b = ...`, `d.arr[i].k = ...`)
         if let Some(assign_op) =
             try_parse_draft_assignment(stmt, draft_ident, accum_var, dirty_set, dirty_fields)?
         {
@@ -908,6 +1008,7 @@ fn rewrite_if_chain(
     accum_var: &str,
     dirty_set: &mut FxHashSet<String>,
     dirty_fields: &mut Vec<String>,
+    has_full_return: &mut bool,
 ) -> Result<String, String> {
     let open_p = stmt
         .find('(')
@@ -919,12 +1020,20 @@ fn rewrite_if_chain(
     let (then_inner, rest_after_then) = if after_cond.starts_with('{') {
         let cb = find_matching_delim(after_cond, 0, b'{', b'}')?;
         (&after_cond[1..cb], after_cond[cb + 1..].trim())
+    } else if let Some((before_else, after_else)) = split_single_stmt_if_else(after_cond)? {
+        (before_else, after_else)
     } else {
         (after_cond, "")
     };
 
-    let then_ops =
-        parse_draft_statements(then_inner, draft_ident, accum_var, dirty_set, dirty_fields)?;
+    let then_ops = parse_draft_statements(
+        then_inner,
+        draft_ident,
+        accum_var,
+        dirty_set,
+        dirty_fields,
+        has_full_return,
+    )?;
     let mut then_lines = Vec::new();
     emit_ops_onto_accum(&then_ops, accum_var, "    ", &mut then_lines);
 
@@ -937,8 +1046,14 @@ fn rewrite_if_chain(
                 .get(2)
                 .is_some_and(|b| b.is_ascii_whitespace() || *b == b'(')
         {
-            let nested =
-                rewrite_if_chain(else_body, draft_ident, accum_var, dirty_set, dirty_fields)?;
+            let nested = rewrite_if_chain(
+                else_body,
+                draft_ident,
+                accum_var,
+                dirty_set,
+                dirty_fields,
+                has_full_return,
+            )?;
             out.push_str(" else ");
             out.push_str(&nested);
         } else {
@@ -954,6 +1069,7 @@ fn rewrite_if_chain(
                 accum_var,
                 dirty_set,
                 dirty_fields,
+                has_full_return,
             )?;
             let mut else_lines = Vec::new();
             emit_ops_onto_accum(&else_ops, accum_var, "    ", &mut else_lines);
@@ -961,6 +1077,31 @@ fn rewrite_if_chain(
         }
     }
     Ok(out)
+}
+
+fn split_single_stmt_if_else(after_cond: &str) -> Result<Option<(&str, &str)>, String> {
+    let tokens = tokenize_ui(after_cond)?;
+    let mut par = 0i32;
+    let mut br = 0i32;
+    let mut bk = 0i32;
+    for tok in tokens {
+        match tok.kind {
+            UiTokKind::Punct(Punctuator::LeftParen) => par += 1,
+            UiTokKind::Punct(Punctuator::RightParen) => par = (par - 1).max(0),
+            UiTokKind::Punct(Punctuator::LeftBrace) => br += 1,
+            UiTokKind::Punct(Punctuator::RightBrace) => br = (br - 1).max(0),
+            UiTokKind::Punct(Punctuator::LeftBracket) => bk += 1,
+            UiTokKind::Punct(Punctuator::RightBracket) => bk = (bk - 1).max(0),
+            UiTokKind::Keyword(crate::engine::compiler::lexer::Keyword::Else)
+                if par == 0 && br == 0 && bk == 0 =>
+            {
+                let before = after_cond[..tok.start].trim().trim_end_matches(';').trim();
+                return Ok(Some((before, &after_cond[tok.start..])));
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
 }
 
 fn try_parse_draft_array_method(
@@ -1010,7 +1151,7 @@ fn try_parse_draft_array_method(
                 let del_part = if args.len() >= 2 {
                     args[1..].join(", ")
                 } else {
-                    "1".to_owned()
+                    format!("{arr_expr}.length - ({})", args[0])
                 };
                 Ok(format!(
                     "txArraySplice({arr_expr}, {}, {del_part})",
@@ -1052,8 +1193,8 @@ fn try_parse_draft_assignment(
     dirty_fields: &mut Vec<String>,
 ) -> Result<Option<DraftOp>, String> {
     let prefix = format!("{draft_ident}.");
-    // Handle `++d.x` / `--d.x` or `d.x++` / `d.x--`
-    if let Some(inc_lhs) = stmt.strip_suffix("++") {
+    // Handle prefix `++d.x` / `--d.x` and suffix `d.x++` / `d.x--`
+    if let Some(inc_lhs) = stmt.strip_prefix("++").or_else(|| stmt.strip_suffix("++")) {
         let lhs = inc_lhs.trim();
         if lhs.starts_with(&prefix) {
             let expanded = format!("{lhs} = {lhs} + 1");
@@ -1066,7 +1207,7 @@ fn try_parse_draft_assignment(
             );
         }
     }
-    if let Some(dec_lhs) = stmt.strip_suffix("--") {
+    if let Some(dec_lhs) = stmt.strip_prefix("--").or_else(|| stmt.strip_suffix("--")) {
         let lhs = dec_lhs.trim();
         if lhs.starts_with(&prefix) {
             let expanded = format!("{lhs} = {lhs} - 1");
@@ -1083,52 +1224,48 @@ fn try_parse_draft_assignment(
         return Ok(None);
     }
 
-    // Find top-level assignment operator (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `|=`, `&=`, `^=`)
-    let bytes = stmt.as_bytes();
-    let mut p = 0usize;
+    // Find top-level assignment operator via formal token stream
+    let tokens = tokenize_ui(stmt)?;
     let mut par = 0i32;
     let mut br = 0i32;
     let mut bk = 0i32;
     let mut assign_found: Option<(usize, usize, Option<&str>)> = None;
 
-    while p < bytes.len() {
-        let next = skip_string_or_comment(stmt, p)?;
-        if next != p {
-            p = next;
-            continue;
-        }
-        match bytes[p] {
-            b'(' => par += 1,
-            b')' => par = (par - 1).max(0),
-            b'{' => br += 1,
-            b'}' => br = (br - 1).max(0),
-            b'[' => bk += 1,
-            b']' => bk = (bk - 1).max(0),
-            b'=' if par == 0 && br == 0 && bk == 0 => {
-                let next_b = bytes.get(p + 1).copied().unwrap_or(0);
-                let prev_b = if p > 0 { bytes[p - 1] } else { 0 };
-                if next_b == b'=' || next_b == b'>' || matches!(prev_b, b'!' | b'<' | b'>' | b'=') {
-                    p += 1;
-                    continue;
-                }
-                let compound = match prev_b {
-                    b'+' => Some("+"),
-                    b'-' => Some("-"),
-                    b'*' => Some("*"),
-                    b'/' => Some("/"),
-                    b'%' => Some("%"),
-                    b'|' => Some("|"),
-                    b'&' => Some("&"),
-                    b'^' => Some("^"),
+    for tok in tokens {
+        match tok.kind {
+            UiTokKind::Punct(Punctuator::LeftParen) => par += 1,
+            UiTokKind::Punct(Punctuator::RightParen) => par = (par - 1).max(0),
+            UiTokKind::Punct(Punctuator::LeftBrace) => br += 1,
+            UiTokKind::Punct(Punctuator::RightBrace) => br = (br - 1).max(0),
+            UiTokKind::Punct(Punctuator::LeftBracket) => bk += 1,
+            UiTokKind::Punct(Punctuator::RightBracket) => bk = (bk - 1).max(0),
+            UiTokKind::Punct(p) if par == 0 && br == 0 && bk == 0 => {
+                let compound = match p {
+                    Punctuator::Equal => Some(None),
+                    Punctuator::PlusAssign => Some(Some("+")),
+                    Punctuator::MinusAssign => Some(Some("-")),
+                    Punctuator::MultiplyAssign => Some(Some("*")),
+                    Punctuator::DivideAssign => Some(Some("/")),
+                    Punctuator::RemainderAssign => Some(Some("%")),
+                    Punctuator::ExponentAssign => Some(Some("**")),
+                    Punctuator::ShiftLeftAssign => Some(Some("<<")),
+                    Punctuator::ShiftRightAssign => Some(Some(">>")),
+                    Punctuator::UnsignedShiftRightAssign => Some(Some(">>>")),
+                    Punctuator::BitAndAssign => Some(Some("&")),
+                    Punctuator::BitOrAssign => Some(Some("|")),
+                    Punctuator::BitXorAssign => Some(Some("^")),
+                    Punctuator::LogicalAndAssign => Some(Some("&&")),
+                    Punctuator::LogicalOrAssign => Some(Some("||")),
+                    Punctuator::NullishAssign => Some(Some("??")),
                     _ => None,
                 };
-                let op_start = if compound.is_some() { p - 1 } else { p };
-                assign_found = Some((op_start, p + 1, compound));
-                break;
+                if let Some(op) = compound {
+                    assign_found = Some((tok.start, tok.end, op));
+                    break;
+                }
             }
             _ => {}
         }
-        p += 1;
     }
 
     let Some((op_start, op_end, compound)) = assign_found else {
@@ -1200,11 +1337,48 @@ fn try_parse_draft_assignment(
     ))
 }
 
+/// Returns `true` if `expr` reads any mutated root field on `accum_var`, OR passes/indexes
+/// `accum_var` in a way that could observe any mutated field (e.g. `sumState(__s)` or `__s["k"]`).
+fn expr_reads_mutated_root(expr: &str, accum_var: &str, mutated_roots: &FxHashSet<String>) -> bool {
+    if mutated_roots.is_empty() {
+        return false;
+    }
+    let Ok(tokens) = tokenize_ui(expr) else {
+        return true;
+    };
+    for (i, tok) in tokens.iter().enumerate() {
+        if tok.kind != UiTokKind::Ident || tok.text(expr) != accum_var {
+            continue;
+        }
+        let prev_is_dot = i.checked_sub(1).is_some_and(|p| {
+            matches!(
+                tokens[p].kind,
+                UiTokKind::Punct(Punctuator::Dot | Punctuator::OptionalChain)
+            )
+        });
+        if prev_is_dot {
+            continue;
+        }
+        if let Some(dot) = tokens.get(i + 1)
+            && dot.is_punct(Punctuator::Dot)
+            && let Some(prop) = tokens.get(i + 2)
+            && prop.is_ident_or_kw()
+        {
+            if mutated_roots.contains(prop.text(expr)) {
+                return true;
+            }
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 fn try_emit_direct_single_spread(ops: &[DraftOp], draft_ident: &str) -> Option<String> {
     if ops.is_empty() {
         return Some(draft_ident.to_owned());
     }
-    // Only coalesce into a single direct return if no op reads an earlier mutated field via `__s.<mutated>`
+    // Only coalesce into a single direct return if no op reads an earlier mutated field or bare `__s`
     type FieldOverrides = Vec<(String, String)>;
     let mut mutated_roots = FxHashSet::default();
     let mut root_overrides: FieldOverrides = Vec::new();
@@ -1214,10 +1388,7 @@ fn try_emit_direct_single_spread(ops: &[DraftOp], draft_ident: &str) -> Option<S
     for op in ops {
         match op {
             DraftOp::RootField { field, rhs } => {
-                if mutated_roots
-                    .iter()
-                    .any(|m| rhs.contains(&format!("__s.{m}")))
-                {
+                if expr_reads_mutated_root(rhs, "__s", &mutated_roots) {
                     return None;
                 }
                 if mutated_roots.contains(field) {
@@ -1232,10 +1403,7 @@ fn try_emit_direct_single_spread(ops: &[DraftOp], draft_ident: &str) -> Option<S
                 inner_field,
                 rhs,
             } => {
-                if mutated_roots
-                    .iter()
-                    .any(|m| rhs.contains(&format!("__s.{m}")))
-                {
+                if expr_reads_mutated_root(rhs, "__s", &mutated_roots) {
                     return None;
                 }
                 let clean_rhs = replace_ident_token(rhs, "__s", draft_ident);
@@ -1260,9 +1428,8 @@ fn try_emit_direct_single_spread(ops: &[DraftOp], draft_ident: &str) -> Option<S
                 elem_field,
                 rhs,
             } => {
-                if mutated_roots
-                    .iter()
-                    .any(|m| rhs.contains(&format!("__s.{m}")))
+                if expr_reads_mutated_root(rhs, "__s", &mutated_roots)
+                    || expr_reads_mutated_root(idx_expr, "__s", &mutated_roots)
                 {
                     return None;
                 }
@@ -1293,9 +1460,8 @@ fn try_emit_direct_single_spread(ops: &[DraftOp], draft_ident: &str) -> Option<S
                 idx_expr,
                 rhs,
             } => {
-                if mutated_roots
-                    .iter()
-                    .any(|m| rhs.contains(&format!("__s.{m}")))
+                if expr_reads_mutated_root(rhs, "__s", &mutated_roots)
+                    || expr_reads_mutated_root(idx_expr, "__s", &mutated_roots)
                     || mutated_roots.contains(arr_field)
                 {
                     return None;
@@ -1344,9 +1510,7 @@ fn emit_ops_onto_accum(ops: &[DraftOp], accum_var: &str, indent: &str, out: &mut
             while i < ops.len() {
                 if let DraftOp::RootField { field, rhs } = &ops[i] {
                     if batch_fields.contains(field)
-                        || batch_fields
-                            .iter()
-                            .any(|bf| rhs.contains(&format!("{accum_var}.{bf}")))
+                        || expr_reads_mutated_root(rhs, accum_var, &batch_fields)
                     {
                         break;
                     }
@@ -1569,7 +1733,8 @@ pub(super) fn erase_inline_focus_calls(src: &str) -> Result<String, String> {
                 }
             }
         }
-        p += 1;
+        let c = src[p..].chars().next().unwrap();
+        p += c.len_utf8();
     }
     out.push_str(&src[last..]);
     Ok(out)
@@ -1966,7 +2131,7 @@ pub(super) fn transform_non_jsx_tx_calls_in_fn(
             }
         }
     }
-    for local in super::scan::extract_local_names(body_src) {
+    for local in super::tokens::extract_local_names(body_src) {
         if !dyn_vars.iter().any(|(n, _)| n == &local) {
             dyn_vars.push((local, "unknown".to_owned()));
         }
@@ -2064,8 +2229,10 @@ pub(super) fn rewrite_tx_and_focus_exprs(
                     }
 
                     if spec.captured_exprs.is_empty() && inst_expr == "-1" && elem_code == "-1" {
-                        // Hoist static zero-capture trigger function!
-                        let trig_name = format!("__trig_{fn_name}_{}", spec.tx_id);
+                        // Hoist static zero-capture trigger function with globally unique name!
+                        let trig_uid = elm.trig_counter;
+                        elm.trig_counter += 1;
+                        let trig_name = format!("__trig_{fn_name}_{}_{trig_uid}", spec.tx_id);
                         extra_decls.push(format!(
                             "function {trig_name}({}): void {{ enqueueTx(activeSession(), {}, -1, -1, {}, {}, {}, {}, {}); }}",
                             rt_params.join(", "),
@@ -2096,7 +2263,8 @@ pub(super) fn rewrite_tx_and_focus_exprs(
                 }
             }
         }
-        p += 1;
+        let c = src[p..].chars().next().unwrap();
+        p += c.len_utf8();
     }
     out.push_str(&erase_inline_focus_calls(&src[last..])?);
     Ok(out)
@@ -2224,7 +2392,8 @@ pub(super) fn inject_elm_app_steppers(
                 }
             }
         }
-        p += 1;
+        let c = combined_src[p..].chars().next().unwrap();
+        p += c.len_utf8();
     }
     out.push_str(&combined_src[last..]);
 
@@ -2313,10 +2482,10 @@ fn build_typed_stepper_fn(step_fn_name: &str, root_type: &str, elm: &ElmRegistry
         if tx.fixed_lens_tag > 0
             && let Some(lens) = elm.lenses.get((tx.fixed_lens_tag - 1) as usize)
             && let Some(code) = emit_lens_apply_stmt(
+                step_fn_name,
                 &lens.kind,
                 root_type,
                 &tx.fn_name,
-                tx.tx_id,
                 &extra_args,
                 &mut helper_decls,
             )
@@ -2350,10 +2519,10 @@ fn build_typed_stepper_fn(step_fn_name: &str, root_type: &str, elm: &ElmRegistry
 
         if matching_lenses.len() == 1 {
             if let Some(code) = emit_lens_apply_stmt(
+                step_fn_name,
                 &matching_lenses[0].kind,
                 root_type,
                 &tx.fn_name,
-                tx.tx_id,
                 &extra_args,
                 &mut helper_decls,
             ) {
@@ -2361,12 +2530,12 @@ fn build_typed_stepper_fn(step_fn_name: &str, root_type: &str, elm: &ElmRegistry
             }
         } else if matching_lenses.len() > 1 {
             let mut sub_ifs = Vec::new();
-            for (li, l) in matching_lenses.iter().enumerate() {
+            for l in &matching_lenses {
                 if let Some(code) = emit_lens_apply_stmt(
+                    step_fn_name,
                     &l.kind,
                     root_type,
                     &tx.fn_name,
-                    tx.tx_id * 100 + (li as i32),
                     &extra_args,
                     &mut helper_decls,
                 ) {
@@ -2416,10 +2585,10 @@ fn build_typed_stepper_fn(step_fn_name: &str, root_type: &str, elm: &ElmRegistry
 }
 
 fn emit_lens_apply_stmt(
+    step_fn_name: &str,
     kind: &LensPathKind,
     root_type: &str,
     tx_fn: &str,
-    uid: i32,
     extra_args: &str,
     helper_decls: &mut Vec<String>,
 ) -> Option<String> {
@@ -2445,9 +2614,10 @@ fn emit_lens_apply_stmt(
             arr_field,
             ..
         } if rt == root_type => {
-            // Emit a 1-level Perceus helper so BOTH `TakeUniqueSlot(acc, slice_field)` AND
-            // `TakeUniqueSlot(slice, arr_field) + TakeUniqueElem + ReuseArrayWith` hit 100% in-place reuse!
-            let helper = format!("__lens_nested_{step_uid}", step_uid = uid.unsigned_abs());
+            // Emit a 1-level Perceus helper with a globally unique name so BOTH
+            // `TakeUniqueSlot(acc, slice_field)` AND `TakeUniqueSlot(slice, arr_field) + TakeUniqueElem + ReuseArrayWith`
+            // hit 100% in-place reuse with zero helper-name collisions across apps/lenses!
+            let helper = format!("__lens_{step_fn_name}_{}", helper_decls.len());
             helper_decls.push(format!(
                 "function {helper}(__sub: {slice_type}, ctx: number, __i: number, __eidx: number, __fx: Fx): {slice_type} {{\n  return {{ ...__sub, {arr_field}: __sub.{arr_field}.with(__eidx, {tx_fn}(__sub.{arr_field}[__eidx]{extra_args})) }};\n}}"
             ));

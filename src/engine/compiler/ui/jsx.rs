@@ -9,15 +9,15 @@ use super::elm::{
     transform_non_jsx_tx_calls_in_fn, try_lower_jsx_event_tx, try_unwrap_focus_call,
     unwrap_focus_or_draft_type,
 };
-use super::scan::{
-    ParamSpec, TopLevelFn, expr_references_any, extract_local_names, find_matching_delim,
-    is_ident_continue, is_ident_start, is_single_string_literal, is_valid_ident,
-    parse_param_spec_list, scan_top_level_functions, skip_string_or_comment, split_top_level_args,
-    strip_outer_parens, unquote_string_literal,
-};
 use super::styles::{
     StyleTable, find_last_top_level_and, find_top_level_ternary, lower_class_terms_to_style_expr,
     parse_class_term, prescan_tw_variants, replace_hex_color_literals,
+};
+use super::tokens::{
+    ParamSpec, TopLevelFn, err_at, expr_references_any, extract_local_names, find_matching_delim,
+    is_ident_continue, is_ident_start, is_single_string_literal, is_valid_ident,
+    parse_param_spec_list, safe_preview, scan_interfaces, scan_top_level_functions,
+    skip_string_or_comment, split_top_level_args, strip_outer_parens, unquote_string_literal,
 };
 
 #[derive(Clone, Debug)]
@@ -267,7 +267,8 @@ fn find_jsx_return_in_body(body_src: &str) -> Option<JsxReturnSpan> {
                 }
             }
         }
-        p += 1;
+        let ch = body_src[p..].chars().next().unwrap();
+        p += ch.len_utf8();
     }
     None
 }
@@ -345,23 +346,14 @@ fn analyze_component_params(
 }
 
 fn parse_inline_obj_type_fields(raw_obj_ty: &str) -> Vec<(String, String)> {
-    let inner = &raw_obj_ty[1..raw_obj_ty.len() - 1];
-    let mut out = Vec::new();
-    for seg in inner.split([';', ',', '\n']) {
-        let t = seg.trim();
-        if t.is_empty() {
-            continue;
-        }
-        let t = t.strip_prefix("readonly ").unwrap_or(t).trim();
-        if let Some((k, v)) = t.split_once(':') {
-            let fname = k.trim().trim_end_matches('?').trim();
-            let fty = v.trim();
-            if is_valid_ident(fname) && !fty.is_empty() {
-                out.push((fname.to_owned(), fty.to_owned()));
-            }
-        }
+    let synthetic = format!("interface __Inline {raw_obj_ty}");
+    let mut map = FxHashMap::default();
+    if scan_interfaces(&synthetic, &mut map).is_ok()
+        && let Some(fields) = map.remove("__Inline")
+    {
+        return fields;
     }
-    out
+    Vec::new()
 }
 
 /// Ensures `param_name` only appears as `param_name.<known_field>` in `body_src` before flattening ABI.
@@ -571,10 +563,11 @@ fn parse_jsx_at(src: &str, start_idx: usize) -> Result<(JsxElement, usize), Stri
     fn read_jsx_ident(src: &str, pos: &mut usize) -> Result<String, String> {
         let b = src.as_bytes();
         if *pos >= b.len() || !is_ident_start(b[*pos]) {
-            let preview = &src[*pos..(*pos + 40).min(src.len())];
-            return Err(format!(
-                "expected JSX identifier at offset {}: {preview}",
-                *pos
+            let preview = safe_preview(src, *pos, 40);
+            return Err(err_at(
+                src,
+                *pos,
+                format!("expected JSX identifier near `{preview}`"),
             ));
         }
         let start = *pos;
@@ -589,7 +582,7 @@ fn parse_jsx_at(src: &str, start_idx: usize) -> Result<(JsxElement, usize), Stri
         skip_ws(src, pos);
         let bytes = src.as_bytes();
         if *pos >= len || bytes[*pos] != b'<' {
-            return Err(format!("expected `<` at offset {}", *pos));
+            return Err(err_at(src, *pos, "expected `<`"));
         }
         // Check Fragment `<>...</>`
         if *pos + 1 < len && bytes[*pos + 1] == b'>' {
@@ -688,8 +681,12 @@ fn parse_jsx_at(src: &str, start_idx: usize) -> Result<(JsxElement, usize), Stri
                 return Ok((children, render_callback));
             }
             if !tag.is_empty() && src[*pos..].starts_with("</") {
-                let preview = &src[*pos..(*pos + 32).min(len)];
-                return Err(format!("mismatched closing tag in <{tag}>: got {preview}"));
+                let preview = safe_preview(src, *pos, 32);
+                return Err(err_at(
+                    src,
+                    *pos,
+                    format!("mismatched closing tag in <{tag}>: got `{preview}`"),
+                ));
             }
             if src[*pos..].starts_with("<!--") {
                 if let Some(end_c) = src[*pos + 4..].find("-->") {
@@ -813,7 +810,8 @@ fn try_split_inline_map(expr_raw: &str) -> Option<(String, String)> {
             }
             _ => {}
         }
-        p += 1;
+        let ch = expr[p..].chars().next().unwrap();
+        p += ch.len_utf8();
     }
     None
 }
@@ -875,6 +873,7 @@ fn try_desugar_inline_conditional_jsx(expr_raw: &str) -> Result<Option<JsxElemen
 // Subtree Compilation (`<View>`, `<Show>`, `<Switch>`, `<For>`, `<SubComp>`, `<Slot>`)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
 struct SubtreeCounters {
     shows: usize,
     lists: usize,
@@ -1142,12 +1141,24 @@ fn compile_subtree(
     ) -> Result<ShowBranchCompiled, String> {
         let show_idx = env.counters.shows;
         env.counters.shows += 1;
-        let show_helper = format!("__mount_show_{}_{show_idx}", env.ctx_cfg.fn_name);
-        let sub_uid = format!("sh{show_idx}");
+        let show_helper = format!(
+            "__mount_show_{}_{}_{show_idx}",
+            env.ctx_cfg.fn_name, env.ctx_cfg.uid
+        );
+        let sub_uid = format!("{}_sh{show_idx}", env.ctx_cfg.uid);
         let sub_sh_id_expr = format!("{} + {show_idx}", env.ctx_cfg.sh_base_expr);
-        let sub_nb_var = format!("__snb_{show_idx}");
-        let sub_qb_var = format!("__sqb_{show_idx}");
-        let sub_sb_var = format!("__ssb_{show_idx}");
+        let sub_nb_var = format!("__snb_{}_{show_idx}", env.ctx_cfg.uid);
+        let sub_qb_var = format!("__sqb_{}_{show_idx}", env.ctx_cfg.uid);
+        let sub_sb_var = format!("__ssb_{}_{show_idx}", env.ctx_cfg.uid);
+
+        // Allocate non-overlapping CaptureBank offset for this branch so sibling
+        // branches & parent handlers never clobber `__cb + 0`!
+        let branch_cap_offset = *env.cap_count;
+        let branch_cb_expr = if branch_cap_offset == 0 {
+            env.ctx_cfg.cb_expr.clone()
+        } else {
+            format!("({} + {branch_cap_offset})", env.ctx_cfg.cb_expr)
+        };
 
         let saved_counters = SubtreeCounters {
             shows: env.counters.shows,
@@ -1165,7 +1176,7 @@ fn compile_subtree(
             nb_expr: sub_nb_var.clone(),
             qb_expr: sub_qb_var.clone(),
             sb_expr: sub_sb_var.clone(),
-            cb_expr: env.ctx_cfg.cb_expr.clone(),
+            cb_expr: branch_cb_expr,
             sh_base_expr: env.ctx_cfg.sh_base_expr,
             ls_base_expr: env.ctx_cfg.ls_base_expr,
             inst_expr: env.ctx_cfg.inst_expr,
@@ -1183,14 +1194,15 @@ fn compile_subtree(
         )?;
         *env.cap_count += sub.cap_count;
 
-        // Compile mount helper body using `nb`, `qb`, `sb` parameters
+        // Compile mount helper body using `nb`, `qb`, `sb` parameters and the SAME `uid`
+        // so any `__mount_slot_*` helper calls match the declarations emitted in pass 1!
         let mut dummy_counters = saved_counters;
         let mut dummy_decls = Vec::new();
         let mut dummy_styles = StyleTable::new(env.style_table.next_id);
         dummy_styles.map = env.style_table.map.clone();
         dummy_styles.variants = env.style_table.variants.clone();
         let mount_sub_ctx = SubtreeContext {
-            uid: format!("{sub_uid}m"),
+            uid: sub_uid,
             nb_expr: "nb".to_owned(),
             qb_expr: "qb".to_owned(),
             sb_expr: "sb".to_owned(),
@@ -1213,14 +1225,29 @@ fn compile_subtree(
             env.extra_decls,
         );
 
-        let fb_nb_var = format!("__sfnb_{show_idx}");
-        let fb_qb_var = format!("__sfqb_{show_idx}");
-        let fb_sb_var = format!("__sfsb_{show_idx}");
+        let fb_nb_var = format!("__sfnb_{}_{show_idx}", env.ctx_cfg.uid);
+        let fb_qb_var = format!("__sfqb_{}_{show_idx}", env.ctx_cfg.uid);
+        let fb_sb_var = format!("__sfsb_{}_{show_idx}", env.ctx_cfg.uid);
         let mut fb_helper = None;
         let mut fb_sub = None;
 
+        let sub_list_start = saved_counters.lists;
+        let sub_list_count = env.counters.lists - sub_list_start;
+        let mut fb_list_start = 0usize;
+        let mut fb_list_count = 0usize;
+
         if let Some(fb_el) = fallback_el {
-            let fb_h_name = format!("__mount_show_fb_{}_{show_idx}", env.ctx_cfg.fn_name);
+            let fb_h_name = format!(
+                "__mount_show_fb_{}_{}_{show_idx}",
+                env.ctx_cfg.fn_name, env.ctx_cfg.uid
+            );
+            let fb_uid = format!("{}_shfb{show_idx}", env.ctx_cfg.uid);
+            let fb_cap_offset = *env.cap_count;
+            let fb_cb_expr = if fb_cap_offset == 0 {
+                env.ctx_cfg.cb_expr.clone()
+            } else {
+                format!("({} + {fb_cap_offset})", env.ctx_cfg.cb_expr)
+            };
             let saved_fb_counters = SubtreeCounters {
                 shows: env.counters.shows,
                 lists: env.counters.lists,
@@ -1232,11 +1259,11 @@ fn compile_subtree(
                 fn_name: env.ctx_cfg.fn_name,
                 comp_const: env.ctx_cfg.comp_const,
                 target: env.ctx_cfg.target,
-                uid: format!("shfb{show_idx}"),
+                uid: fb_uid.clone(),
                 nb_expr: fb_nb_var.clone(),
                 qb_expr: fb_qb_var.clone(),
                 sb_expr: fb_sb_var.clone(),
-                cb_expr: env.ctx_cfg.cb_expr.clone(),
+                cb_expr: fb_cb_expr,
                 sh_base_expr: env.ctx_cfg.sh_base_expr,
                 ls_base_expr: env.ctx_cfg.ls_base_expr,
                 inst_expr: env.ctx_cfg.inst_expr,
@@ -1253,6 +1280,8 @@ fn compile_subtree(
                 env.extra_decls,
             )?;
             *env.cap_count += fb_compiled.cap_count;
+            fb_list_start = saved_fb_counters.lists;
+            fb_list_count = env.counters.lists - fb_list_start;
 
             let mut fb_dummy_c = saved_fb_counters;
             let mut fb_dummy_d = Vec::new();
@@ -1260,7 +1289,7 @@ fn compile_subtree(
             fb_dummy_s.map = env.style_table.map.clone();
             fb_dummy_s.variants = env.style_table.variants.clone();
             let mount_fb_ctx = SubtreeContext {
-                uid: format!("shfb{show_idx}m"),
+                uid: fb_uid,
                 nb_expr: "nb".to_owned(),
                 qb_expr: "qb".to_owned(),
                 sb_expr: "sb".to_owned(),
@@ -1285,15 +1314,35 @@ fn compile_subtree(
             fb_sub = Some(fb_compiled);
         }
 
-        let (f_nc, f_qc, f_sc) = fb_sub
+        let (f_nc, f_qc, f_sc, f_cc) = fb_sub
             .as_ref()
-            .map(|f| (f.node_count, f.num_count, f.str_count))
-            .unwrap_or((0, 0, 0));
+            .map(|f| (f.node_count, f.num_count, f.str_count, f.cap_count))
+            .unwrap_or((0, 0, 0, 0));
+        let has_nested_shows = env.counters.shows > saved_counters.shows;
+        let has_nested_lists = sub_list_count > 0 || fb_list_count > 0;
+        let has_nested_caps = sub.cap_count > 0 || f_cc > 0;
+        let sh_arg = if has_nested_shows {
+            env.ctx_cfg.sh_base_expr
+        } else {
+            "-1"
+        };
+        let ls_arg = if has_nested_lists {
+            env.ctx_cfg.ls_base_expr
+        } else {
+            "-1"
+        };
+        let cb_arg = if has_nested_caps {
+            env.ctx_cfg.cb_expr.as_str()
+        } else {
+            "-1"
+        };
 
         if env.ctx_cfg.comp_const.is_some() {
             env.mount_lines.push(format!(
-                "  ensureShowRegionAt(ctx, {sub_sh_id_expr}, {parent_var}, {anchor_expr}, {}, {}, {}, {keep_alive_code}, __inst, {f_nc}, {f_qc}, {f_sc});",
-                sub.node_count, sub.num_count, sub.str_count
+                "  ensureShowRegionAt(ctx, {sub_sh_id_expr}, {parent_var}, {anchor_expr}, {}, {}, {}, {keep_alive_code}, __inst, {f_nc}, {f_qc}, {f_sc}, {sh_arg}, {ls_arg}, {cb_arg}, {sub_list_start}, {sub_list_count}, {fb_list_start}, {fb_list_count});",
+                sub.node_count,
+                sub.num_count,
+                sub.str_count,
             ));
         } else {
             env.mount_lines.push(format!(
@@ -1327,22 +1376,22 @@ fn compile_subtree(
         if let Some(cc) = comp_const {
             if mount_sub.mount_lines.iter().any(|l| l.contains("__shBase")) {
                 prologue.push(format!(
-                    "  const __shBase = __inst >= 0 ? instShowBase(ctx, __inst) : instShowBase(ctx, rootCompInstance(ctx, {cc}));"
+                    "  const __shBase = __shBaseArg >= 0 ? __shBaseArg : (__inst >= 0 ? instShowBase(ctx, __inst) : instShowBase(ctx, rootCompInstance(ctx, {cc})));"
                 ));
             }
             if mount_sub.mount_lines.iter().any(|l| l.contains("__lsBase")) {
                 prologue.push(format!(
-                    "  const __lsBase = __inst >= 0 ? instListBase(ctx, __inst) : instListBase(ctx, rootCompInstance(ctx, {cc}));"
+                    "  const __lsBase = __lsBaseArg >= 0 ? __lsBaseArg : (__inst >= 0 ? instListBase(ctx, __inst) : instListBase(ctx, rootCompInstance(ctx, {cc})));"
                 ));
             }
             if mount_sub.mount_lines.iter().any(|l| l.contains("__cb")) {
                 prologue.push(format!(
-                    "  const __cb = __inst >= 0 ? instCapBase(ctx, __inst) : instCapBase(ctx, rootCompInstance(ctx, {cc}));"
+                    "  const __cb = __cbArg >= 0 ? __cbArg : (__inst >= 0 ? instCapBase(ctx, __inst) : instCapBase(ctx, rootCompInstance(ctx, {cc})));"
                 ));
             }
         }
         let mut lines = vec![format!(
-            "function {helper_name}(ctx: number, parentId: number, anchorId: number, nb: number, qb: number, sb: number, __inst: number = -1): number {{"
+            "function {helper_name}(ctx: number, parentId: number, anchorId: number, nb: number, qb: number, sb: number, __inst: number = -1, __shBaseArg: number = -1, __lsBaseArg: number = -1, __cbArg: number = -1): number {{"
         )];
         lines.extend(prologue);
         lines.extend(mount_sub.mount_lines.iter().cloned());
@@ -1435,9 +1484,18 @@ fn compile_subtree(
 
         let list_idx = env.counters.lists;
         env.counters.lists += 1;
-        let key_helper = format!("__key_for_{}_{list_idx}", env.ctx_cfg.fn_name);
-        let mount_helper = format!("__mount_for_{}_{list_idx}", env.ctx_cfg.fn_name);
-        let patch_helper = format!("__patch_for_{}_{list_idx}", env.ctx_cfg.fn_name);
+        let key_helper = format!(
+            "__key_for_{}_{}_{list_idx}",
+            env.ctx_cfg.fn_name, env.ctx_cfg.uid
+        );
+        let mount_helper = format!(
+            "__mount_for_{}_{}_{list_idx}",
+            env.ctx_cfg.fn_name, env.ctx_cfg.uid
+        );
+        let patch_helper = format!(
+            "__patch_for_{}_{}_{list_idx}",
+            env.ctx_cfg.fn_name, env.ctx_cfg.uid
+        );
         let list_id_expr = format!("{} + {list_idx}", env.ctx_cfg.ls_base_expr);
 
         let mut key_fn_ref = String::new();
@@ -1511,30 +1569,38 @@ fn compile_subtree(
             fn_name: env.ctx_cfg.fn_name,
             comp_const: env.ctx_cfg.comp_const,
             target: env.ctx_cfg.target,
-            uid: format!("ls{list_idx}"),
+            uid: format!("{}_ls{list_idx}", env.ctx_cfg.uid),
             nb_expr: "nb".to_owned(),
             qb_expr: "qb".to_owned(),
             sb_expr: "sb".to_owned(),
             cb_expr: "cb".to_owned(),
-            sh_base_expr: env.ctx_cfg.sh_base_expr,
-            ls_base_expr: env.ctx_cfg.ls_base_expr,
-            inst_expr: env.ctx_cfg.inst_expr,
+            sh_base_expr: "__shBase",
+            ls_base_expr: "__lsBase",
+            inst_expr: "__inst",
             dynamic_vars: row_dyn_vars.clone(),
             focus_scope: row_focus_scope.clone(),
         };
 
+        // Give each row its own isolated show/list region counter space so rows
+        // containing `<Show>`, `<Switch>`, or nested `<For>` never collide!
+        let mut row_counters = SubtreeCounters {
+            shows: 0,
+            lists: 0,
+            switches: 0,
+            slots: 0,
+        };
         let row_compiled = compile_subtree(
             &row_root,
             &row_ctx,
             env.style_table,
             env.comp_registry,
             env.elm,
-            env.counters,
+            &mut row_counters,
             env.extra_decls,
         )?;
 
         env.extra_decls.push(format!(
-            "function {mount_helper}(ctx: number, parentId: number, anchorId: number, nb: number, qb: number, sb: number, cb: number): number {{\n{}\n  return {};\n}}",
+            "function {mount_helper}(ctx: number, parentId: number, anchorId: number, nb: number, qb: number, sb: number, cb: number, __shBase: number = 0, __lsBase: number = 0, __inst: number = -1): number {{\n  void cb; void __shBase; void __lsBase; void __inst;\n{}\n  return {};\n}}",
             row_compiled.mount_lines.join("\n"),
             row_compiled.root_mount_var
         ));
@@ -1591,10 +1657,9 @@ fn compile_subtree(
             format!("{}: number", index_spec.raw)
         };
 
-        let captures_outer_inst = combined_row_patch.contains("__inst");
-        if expr_references_any(&combined_row_patch, &unshadowed_outer) || captures_outer_inst {
+        if expr_references_any(&combined_row_patch, &unshadowed_outer) {
             let mut lines = vec![format!(
-                "  const {patch_helper} = ({item_param_typed}, ctx: number, nb: number, qb: number, sb: number, {index_param_typed}, cb: number): void => {{{clean_prefix}"
+                "  const {patch_helper} = ({item_param_typed}, ctx: number, nb: number, qb: number, sb: number, {index_param_typed}, cb: number, __shBase: number = 0, __lsBase: number = 0, __inst: number = -1): void => {{ void cb; void __shBase; void __lsBase; void __inst; {clean_prefix}"
             )];
             for pl in &row_compiled.patch_lines {
                 lines.push(format!("  {pl}"));
@@ -1603,7 +1668,7 @@ fn compile_subtree(
             env.patch_lines.extend(lines);
         } else {
             let mut lines = vec![format!(
-                "function {patch_helper}({item_param_typed}, ctx: number, nb: number, qb: number, sb: number, {index_param_typed}, cb: number): void {{{clean_prefix}"
+                "function {patch_helper}({item_param_typed}, ctx: number, nb: number, qb: number, sb: number, {index_param_typed}, cb: number, __shBase: number = 0, __lsBase: number = 0, __inst: number = -1): void {{ void cb; void __shBase; void __lsBase; void __inst; {clean_prefix}"
             )];
             lines.extend(row_compiled.patch_lines.iter().cloned());
             lines.push(format!("{clean_suffix}}}"));
@@ -1612,19 +1677,25 @@ fn compile_subtree(
 
         if env.ctx_cfg.comp_const.is_some() {
             env.mount_lines.push(format!(
-                "  ensureKeyedListRegionAt(ctx, {list_id_expr}, {parent_var}, {anchor_expr}, {max_rows_code}, {}, {}, {}, {pool_code}, {});",
+                "  ensureKeyedListRegionAt(ctx, {list_id_expr}, {parent_var}, {anchor_expr}, {max_rows_code}, {}, {}, {}, {pool_code}, {}, {}, {}, {});",
                 row_compiled.node_count,
                 row_compiled.num_count,
                 row_compiled.str_count,
-                row_compiled.cap_count
+                row_compiled.cap_count,
+                row_counters.shows,
+                row_counters.lists,
+                env.ctx_cfg.inst_expr
             ));
         } else {
             env.mount_lines.push(format!(
-                "  createKeyedListRegion(ctx, {parent_var}, {anchor_expr}, {max_rows_code}, {}, {}, {}, {pool_code}, {});",
+                "  createKeyedListRegion(ctx, {parent_var}, {anchor_expr}, {max_rows_code}, {}, {}, {}, {pool_code}, {}, {}, {}, {});",
                 row_compiled.node_count,
                 row_compiled.num_count,
                 row_compiled.str_count,
-                row_compiled.cap_count
+                row_compiled.cap_count,
+                row_counters.shows,
+                row_counters.lists,
+                env.ctx_cfg.inst_expr
             ));
         }
 
@@ -1915,6 +1986,14 @@ fn compile_subtree(
                     .collect();
 
                 if !elem_children.is_empty() {
+                    if let Some(meta) = env.comp_registry.get(&el.tag)
+                        && !meta.uses_slot
+                    {
+                        return Err(format!(
+                            "component `<{}>` used in `{}` does not declare `<Slot />` and cannot accept JSX children",
+                            el.tag, env.ctx_cfg.fn_name
+                        ));
+                    }
                     let wrapper_root = if elem_children.len() == 1 {
                         elem_children[0].clone()
                     } else {
@@ -1971,16 +2050,35 @@ fn compile_subtree(
                     *env.str_count += slot_compiled.str_count;
                     *env.cap_count += slot_compiled.cap_count;
 
-                    // Emit mount & patch closures/functions for the slot!
-                    env.extra_decls.push(format!(
-                        "function {slot_mount_fn}(ctx: number, parentId: number, anchorId: number, __ownerInst: number): number {{\n  const __inst = __ownerInst;\n  const nb = instNodeBase(ctx, __ownerInst);\n  const qb = instNumBase(ctx, __ownerInst);\n  const sb = instStrBase(ctx, __ownerInst);\n  const __cb = instCapBase(ctx, __ownerInst);\n  const __shBase = instShowBase(ctx, __ownerInst);\n  const __lsBase = instListBase(ctx, __ownerInst);\n  void __inst; void nb; void qb; void sb; void __cb; void __shBase; void __lsBase;\n{}\n  return {};\n}}",
-                        slot_compiled.mount_lines.join("\n"),
-                        slot_compiled.root_mount_var
-                    ));
-                    env.patch_lines.push(format!(
-                        "  const {slot_patch_fn} = (ctx: number, __ownerInst: number): void => {{\n    const __inst = __ownerInst;\n    const nb = instNodeBase(ctx, __ownerInst);\n    const qb = instNumBase(ctx, __ownerInst);\n    const sb = instStrBase(ctx, __ownerInst);\n    const __cb = instCapBase(ctx, __ownerInst);\n    const __shBase = instShowBase(ctx, __ownerInst);\n    const __lsBase = instListBase(ctx, __ownerInst);\n    void __inst; void nb; void qb; void sb; void __cb; void __shBase; void __lsBase;\n{}\n  }};",
-                        slot_compiled.patch_lines.join("\n")
-                    ));
+                    // Emit mount & patch functions for the slot.
+                    // At root component scope (`uid == "r"`), hoist `slot_mount_fn` as a top-level
+                    // zero-closure function loading bases from `__ownerInst`.
+                    // Inside nested `<Show>` / `<Switch>` / `<For>` / `<Slot>` regions (`uid != "r"`),
+                    // emit `slot_mount_fn` inline inside `env.mount_lines` so it closes over the
+                    // region's own `nb`/`qb`/`sb`/`__cb`/`__shBase`/`__lsBase` rather than the
+                    // parent component's root instance bases (and avoids duplicate hoisting).
+                    let is_root_scope = env.ctx_cfg.uid == "r";
+                    if is_root_scope {
+                        env.extra_decls.push(format!(
+                            "function {slot_mount_fn}(ctx: number, parentId: number, anchorId: number, __ownerInst: number): number {{\n  const __inst = __ownerInst;\n  const nb = instNodeBase(ctx, __ownerInst);\n  const qb = instNumBase(ctx, __ownerInst);\n  const sb = instStrBase(ctx, __ownerInst);\n  const __cb = instCapBase(ctx, __ownerInst);\n  const __shBase = instShowBase(ctx, __ownerInst);\n  const __lsBase = instListBase(ctx, __ownerInst);\n  void __inst; void nb; void qb; void sb; void __cb; void __shBase; void __lsBase;\n{}\n  return {};\n}}",
+                            slot_compiled.mount_lines.join("\n"),
+                            slot_compiled.root_mount_var
+                        ));
+                        env.patch_lines.push(format!(
+                            "  const {slot_patch_fn} = (ctx: number, __ownerInst: number): void => {{\n    const __inst = __ownerInst;\n    const nb = instNodeBase(ctx, __ownerInst);\n    const qb = instNumBase(ctx, __ownerInst);\n    const sb = instStrBase(ctx, __ownerInst);\n    const __cb = instCapBase(ctx, __ownerInst);\n    const __shBase = instShowBase(ctx, __ownerInst);\n    const __lsBase = instListBase(ctx, __ownerInst);\n    void __inst; void nb; void qb; void sb; void __cb; void __shBase; void __lsBase;\n{}\n  }};",
+                            slot_compiled.patch_lines.join("\n")
+                        ));
+                    } else {
+                        env.mount_lines.push(format!(
+                            "  const {slot_mount_fn} = (ctx: number, parentId: number, anchorId: number, __ownerInst: number): number => {{\n    const __inst = __ownerInst;\n    void __inst;\n{}\n    return {};\n  }};",
+                            slot_compiled.mount_lines.join("\n"),
+                            slot_compiled.root_mount_var
+                        ));
+                        env.patch_lines.push(format!(
+                            "  const {slot_patch_fn} = (ctx: number, __ownerInst: number): void => {{\n    const __inst = __ownerInst;\n    void __inst;\n{}\n  }};",
+                            slot_compiled.patch_lines.join("\n")
+                        ));
+                    }
                     // Allocate child instance first or bind slot before mount:
                     // `mount_<SubComp>` calls `mountInstSlot`, so bind in a 2-step pre-alloc OR pass via `mount_<SubComp>`:
                     let pre_inst_var = format!("__ci_{}_{c_idx}", env.ctx_cfg.uid);
@@ -1996,8 +2094,13 @@ fn compile_subtree(
                         "  const {mount_var} = mount_{}(ctx, {parent_var}, {anchor_expr}, {} + {inst_slot}, {});",
                         el.tag, env.ctx_cfg.nb_expr, env.ctx_cfg.inst_expr
                     ));
+                    let patch_mount_ref = if is_root_scope {
+                        slot_mount_fn.as_str()
+                    } else {
+                        "() => 0"
+                    };
                     env.patch_lines.push(format!(
-                        "  bindInstSlot(ctx, {child_inst_expr}, 0, {slot_mount_fn}, {slot_patch_fn}, {});",
+                        "  bindInstSlot(ctx, {child_inst_expr}, 0, {patch_mount_ref}, {slot_patch_fn}, {});",
                         env.ctx_cfg.inst_expr
                     ));
                 } else {
@@ -2054,10 +2157,19 @@ fn compile_subtree(
                 })
                 .collect();
             if text_parts.len() == 1 {
+                let raw_c = text_parts[0].1;
+                let coerced = if text_parts[0].0
+                    || is_single_string_literal(raw_c)
+                    || raw_c.trim().starts_with('`')
+                {
+                    raw_c.to_owned()
+                } else {
+                    format!("(\"\" + ({raw_c}))")
+                };
                 merged_attrs.push(JsxAttr {
                     name: "text".to_owned(),
                     is_static_lit: text_parts[0].0,
-                    code: text_parts[0].1.to_owned(),
+                    code: coerced,
                     jsx_element: None,
                 });
             } else if text_parts.len() > 1 {
@@ -2438,17 +2550,21 @@ fn resolve_list_each_focus(
                 elem_type: elem_ty.clone(),
             })
         } else {
-            // Check if `base_b.state_type` is itself a slice of some parent Root interface!
-            let mut parent_slice: Option<(String, String)> = None;
-            for (iname, fields) in &elm.interfaces {
-                for (fname, fty) in fields {
-                    if unwrap_focus_or_draft_type(fty).unwrap_or(fty) == base_b.state_type {
-                        parent_slice = Some((iname.clone(), fname.clone()));
-                        break;
+            // Deterministically check if `base_b.state_type` is a UNIQUE slice of some parent Root interface!
+            let mut iface_names: Vec<&String> = elm.interfaces.keys().collect();
+            iface_names.sort();
+            let mut parent_slices: Vec<(String, String)> = Vec::new();
+            for iname in iface_names {
+                if let Some(fields) = elm.interfaces.get(iname) {
+                    for (fname, fty) in fields {
+                        if unwrap_focus_or_draft_type(fty).unwrap_or(fty) == base_b.state_type {
+                            parent_slices.push((iname.clone(), fname.clone()));
+                        }
                     }
                 }
             }
-            if let Some((root_ty, slice_f)) = parent_slice {
+            if parent_slices.len() == 1 {
+                let (root_ty, slice_f) = parent_slices.into_iter().next().unwrap();
                 elm.register_lens(LensPathKind::NestedArrayElem {
                     root_type: root_ty,
                     slice_field: slice_f,

@@ -119,8 +119,17 @@ jobs:
           # The lowering and the corpus under stress.
           cargo test --locked -p quickjs-oxide --features gc-stress --lib compiler::register
           # The driver under stress: the fixed probes at smoke size and the corpus.
-          cargo build --locked -p quickjs-oxide-cli --features gc-stress --bin qjs
+          cargo build --locked -p quickjs-oxide-cli --features gc-stress --bin qjs --bin qjsc
           python3 scripts/checks/check-gc-stress.py --qjs target/debug/qjs
+          # Perceus-UI & TypeScript frontend differential + end-to-end + gc-stress gates.
+          node scripts/checks/check-ts-frontend-oracle.mjs --qjs target/debug/qjs --qjsc target/debug/qjsc
+          target/debug/qjsc --ui packages/perceus-ui/tests/run_tests.ts -o "${RUNNER_TEMP:-/tmp}/perceus-ui-tests.oxc"
+          target/debug/qjs --gc-stress=256 "${RUNNER_TEMP:-/tmp}/perceus-ui-tests.oxc"
+          for tut in packages/perceus-ui/examples/tutorials/0*.tsx; do
+            target/debug/qjs "${tut}"
+          done
+          target/debug/qjsc --ui --ui-target=pocket --style-base=0 packages/perceus-ui/examples/stopwatch-factory/main.ts -o "${RUNNER_TEMP:-/tmp}/stopwatch.oxc"
+          target/debug/qjsc --ui --ui-target=pocket --style-base=0 packages/perceus-ui/examples/tab5-factory/main.ts -o "${RUNNER_TEMP:-/tmp}/tab5.oxc"
 
       # The release workflow publishes these; each must build from its
       # packaged sources alone.

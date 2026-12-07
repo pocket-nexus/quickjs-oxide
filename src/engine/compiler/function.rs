@@ -505,9 +505,12 @@ impl<'source> Parser<'source> {
                         TokenKind::Keyword(crate::engine::compiler::lexer::Keyword::This)
                     )
                 {
+                    let this_start = self.current().span.start.byte_offset;
                     self.advance()?;
                     let _ = self.maybe_parse_ts_type_annotation()?;
                     if self.consume_punctuator(Punctuator::Comma)? {
+                        let end = self.previous_end.unwrap_or(this_start);
+                        self.record_ts_erase(this_start, end);
                         if self.is_punctuator(Punctuator::RightParen) {
                             parameter_list_end_span = self.current().span;
                             self.advance()?;
@@ -515,6 +518,8 @@ impl<'source> Parser<'source> {
                         }
                         continue;
                     }
+                    let end = self.previous_end.unwrap_or(this_start);
+                    self.record_ts_erase(this_start, end);
                     parameter_list_end_span = self.current().span;
                     self.expect_punctuator(Punctuator::RightParen)?;
                     break;
@@ -526,6 +531,8 @@ impl<'source> Parser<'source> {
                         || self.is_ts_contextual("readonly")
                         || self.is_ts_contextual("override")
                     {
+                        let span = self.current().span;
+                        self.record_ts_erase(span.start.byte_offset, span.end.byte_offset);
                         self.advance()?;
                     }
                 }
@@ -606,8 +613,10 @@ impl<'source> Parser<'source> {
                 parameter_tokens.push((identifier, token.span));
                 let parameter = self.intern_identifier(&identifier);
                 self.advance()?;
-                if self.typescript && !is_rest {
-                    let _ = self.consume_punctuator(Punctuator::Question)?;
+                if self.typescript && !is_rest && self.is_punctuator(Punctuator::Question) {
+                    let span = self.current().span;
+                    self.record_ts_erase(span.start.byte_offset, span.end.byte_offset);
+                    self.advance()?;
                 }
                 let param_hint = self.maybe_parse_ts_type_annotation()?;
                 self.functions[child].ts_param_hints.push(param_hint);

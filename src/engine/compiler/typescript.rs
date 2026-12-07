@@ -41,6 +41,16 @@ pub(in crate::engine::compiler) enum TsConstEnumMember {
     String(JsString),
 }
 
+/// Byte-span edit recorded when running the formal TypeScript parser in
+/// source-to-JavaScript type-erasure mode (`Parser::strip_typescript_script`).
+#[cfg(feature = "typescript")]
+#[derive(Clone, Debug)]
+pub(in crate::engine::compiler) struct TsEraseEdit {
+    pub(in crate::engine::compiler) start: usize,
+    pub(in crate::engine::compiler) end: usize,
+    pub(in crate::engine::compiler) replacement: Option<String>,
+}
+
 /// Compact parser-lifetime table of TypeScript types, ordered `interface`/object
 /// schemas, and `const enum` constants.
 #[derive(Debug, Default)]
@@ -63,6 +73,9 @@ pub(in crate::engine::compiler) struct TsTypeEnv {
     pub(in crate::engine::compiler) oversized_interfaces: Vec<(NameId, usize, usize)>,
     #[cfg(feature = "typescript")]
     last_overflow_field_count: usize,
+    /// Active only during `Parser::strip_typescript_script` (`None` on normal compilation).
+    #[cfg(feature = "typescript")]
+    pub(in crate::engine::compiler) erase_edits: Option<Vec<TsEraseEdit>>,
 }
 
 #[cfg(feature = "typescript")]
@@ -110,6 +123,37 @@ impl<'source> Parser<'source> {
         self.probe_token(&mut lexer, LexicalGoal::Div).ok()
     }
 
+    #[inline]
+    pub(in crate::engine::compiler) fn record_ts_erase(&mut self, start: usize, end: usize) {
+        if let Some(edits) = &mut self.ts_env.erase_edits
+            && end > start
+        {
+            edits.push(TsEraseEdit {
+                start,
+                end,
+                replacement: None,
+            });
+        }
+    }
+
+    #[inline]
+    pub(in crate::engine::compiler) fn record_ts_replace(
+        &mut self,
+        start: usize,
+        end: usize,
+        replacement: String,
+    ) {
+        if let Some(edits) = &mut self.ts_env.erase_edits
+            && end > start
+        {
+            edits.push(TsEraseEdit {
+                start,
+                end,
+                replacement: Some(replacement),
+            });
+        }
+    }
+
     /// Whether the current token begins a TypeScript-only statement or declaration
     /// (`interface`, `type Alias = ...`, `const enum`, `enum`, or `declare ...`).
     pub(in crate::engine::compiler) fn try_parse_ts_statement(
@@ -126,8 +170,11 @@ impl<'source> Parser<'source> {
             && !next.line_terminator_before
             && self.can_follow_ts_declare(&next.kind)
         {
+            let start = self.current().span.start.byte_offset;
             self.advance()?;
             self.skip_ts_ambient_declaration()?;
+            let end = self.previous_end.unwrap_or(start);
+            self.record_ts_erase(start, end);
             return Ok(true);
         }
 
@@ -137,7 +184,10 @@ impl<'source> Parser<'source> {
             && !next.line_terminator_before
             && matches!(next.kind, TokenKind::Identifier(_))
         {
+            let start = self.current().span.start.byte_offset;
             self.parse_ts_interface_declaration()?;
+            let end = self.previous_end.unwrap_or(start);
+            self.record_ts_erase(start, end);
             return Ok(true);
         }
 
@@ -148,7 +198,10 @@ impl<'source> Parser<'source> {
             && matches!(next.kind, TokenKind::Identifier(_))
             && self.ts_type_alias_ahead()
         {
+            let start = self.current().span.start.byte_offset;
             self.parse_ts_type_alias_declaration()?;
+            let end = self.previous_end.unwrap_or(start);
+            self.record_ts_erase(start, end);
             return Ok(true);
         }
 
@@ -158,8 +211,11 @@ impl<'source> Parser<'source> {
             && !next.line_terminator_before
             && matches!(next.kind, TokenKind::Keyword(Keyword::Enum))
         {
+            let start = self.current().span.start.byte_offset;
             self.advance()?; // `const`
             self.parse_ts_enum_declaration(true)?;
+            let end = self.previous_end.unwrap_or(start);
+            self.record_ts_erase(start, end);
             return Ok(true);
         }
 
@@ -175,6 +231,8 @@ impl<'source> Parser<'source> {
             && !next.line_terminator_before
             && matches!(next.kind, TokenKind::Keyword(Keyword::Class))
         {
+            let span = self.current().span;
+            self.record_ts_erase(span.start.byte_offset, span.end.byte_offset);
             self.advance()?; // consume `abstract`
             self.parse_class_declaration()?;
             return Ok(true);
@@ -362,6 +420,10 @@ impl<'source> Parser<'source> {
         }
 
         // Runtime `enum Name { ... }`: bind `let Name = {};` and populate own properties.
+        let enum_start = enum_span.start.byte_offset;
+        let enum_name_str = self.names.name(enum_name).to_owned();
+        let recording = self.ts_env.erase_edits.is_some();
+        let mut js_members: Vec<(String, String)> = Vec::new();
         self.register_lexical_binding(enum_name, token.span, enum_span, false, false)?;
         self.emit_instruction(Instruction::Object)?;
         let mut next_int: Option<i32> = Some(0);
@@ -372,6 +434,7 @@ impl<'source> Parser<'source> {
             )))?;
             self.emit_instruction(Instruction::Dup)?;
             if self.consume_punctuator(Punctuator::Equal)? {
+                let expr_start = self.current().span.start.byte_offset;
                 // Track auto-increment when literal integer is written; otherwise general expr.
                 if let TokenKind::Number(num) = self.current().kind {
                     let num_span = self.current().span;
@@ -381,21 +444,42 @@ impl<'source> Parser<'source> {
                         Value::Int(i) => {
                             next_int = i.checked_add(1);
                             self.emit_instruction(Instruction::PushI32(i))?;
+                            if recording {
+                                js_members.push((member_name, i.to_string()));
+                            }
                         }
                         Value::Float(f) => {
                             next_int = None;
                             let c = self.add_constant(IrConstant::Primitive(Value::Float(f)))?;
                             self.emit(IrOp::PushConstant(c))?;
+                            if recording {
+                                js_members.push((
+                                    member_name,
+                                    self.lexer.source()
+                                        [num_span.start.byte_offset..num_span.end.byte_offset]
+                                        .to_owned(),
+                                ));
+                            }
                         }
                         _ => unreachable!(),
                     }
                 } else {
                     next_int = None;
                     self.parse_assignment()?;
+                    if recording {
+                        let expr_end = self.previous_end.unwrap_or(expr_start);
+                        js_members.push((
+                            member_name,
+                            self.lexer.source()[expr_start..expr_end].to_owned(),
+                        ));
+                    }
                 }
             } else if let Some(n) = next_int {
                 next_int = n.checked_add(1);
                 self.emit_instruction(Instruction::PushI32(n))?;
+                if recording {
+                    js_members.push((member_name, n.to_string()));
+                }
             } else {
                 return Err(self.syntax_here("enum member must have initializer"));
             }
@@ -406,6 +490,30 @@ impl<'source> Parser<'source> {
         }
         self.expect_punctuator(Punctuator::RightBrace)?;
         self.emit_identifier(enum_name, token.span, IdentifierAccess::Initialize)?;
+        if recording {
+            let enum_end = self.previous_end.unwrap_or(enum_start);
+            let mut rep = format!("let {enum_name_str} = {{");
+            for (idx, (k, v)) in js_members.iter().enumerate() {
+                if idx > 0 {
+                    rep.push_str(", ");
+                }
+                rep.push('"');
+                for ch in k.chars() {
+                    match ch {
+                        '"' => rep.push_str("\\\""),
+                        '\\' => rep.push_str("\\\\"),
+                        '\n' => rep.push_str("\\n"),
+                        '\r' => rep.push_str("\\r"),
+                        '\t' => rep.push_str("\\t"),
+                        c => rep.push(c),
+                    }
+                }
+                rep.push_str("\": ");
+                rep.push_str(v);
+            }
+            rep.push_str("};");
+            self.record_ts_replace(enum_start, enum_end, rep);
+        }
         Ok(())
     }
 
@@ -582,6 +690,7 @@ impl<'source> Parser<'source> {
 
     /// Parses `<T, const U extends Foo = Default, ...>`.
     pub(in crate::engine::compiler) fn parse_ts_type_parameters(&mut self) -> Result<(), Error> {
+        let start = self.current().span.start.byte_offset;
         self.expect_punctuator(Punctuator::Less)?;
         while !self.at_ts_greater() {
             if matches!(
@@ -611,7 +720,10 @@ impl<'source> Parser<'source> {
                 break;
             }
         }
-        self.expect_ts_greater()
+        self.expect_ts_greater()?;
+        let end = self.previous_end.unwrap_or(start);
+        self.record_ts_erase(start, end);
+        Ok(())
     }
 
     /// Parses `<Type1, Type2, ...>`.
@@ -622,6 +734,7 @@ impl<'source> Parser<'source> {
 
     /// Parses `<Type1, Type2, ...>` and returns the `TsTypeHint` of the first type argument.
     fn parse_ts_type_arguments_first(&mut self) -> Result<TsTypeHint, Error> {
+        let start = self.current().span.start.byte_offset;
         self.expect_punctuator(Punctuator::Less)?;
         let mut first = TsTypeHint::Unknown;
         let mut idx = 0usize;
@@ -636,6 +749,8 @@ impl<'source> Parser<'source> {
             }
         }
         self.expect_ts_greater()?;
+        let end = self.previous_end.unwrap_or(start);
+        self.record_ts_erase(start, end);
         Ok(first)
     }
 
@@ -811,17 +926,31 @@ impl<'source> Parser<'source> {
                 self.advance()?;
                 while !self.is_punctuator(Punctuator::RightBracket) {
                     let _ = self.consume_punctuator(Punctuator::Ellipsis)?;
-                    // Optional tuple label `x?: Type` or `x: Type`
+                    // Optional tuple label `x?: Type` or `x: Type` (distinguish from unlabeled `number?`)
                     if matches!(self.current().kind, TokenKind::Identifier(_))
                         && let Some(next) = self.peek_next_div_token()
-                        && matches!(
-                            next.kind,
-                            TokenKind::Punctuator(Punctuator::Colon | Punctuator::Question)
-                        )
                     {
-                        self.advance()?;
-                        let _ = self.consume_punctuator(Punctuator::Question)?;
-                        self.expect_punctuator(Punctuator::Colon)?;
+                        let is_label = match next.kind {
+                            TokenKind::Punctuator(Punctuator::Colon) => true,
+                            TokenKind::Punctuator(Punctuator::Question) => {
+                                let mut lexer = self.lexer.clone();
+                                lexer.seek(next.span.end);
+                                matches!(
+                                    self.probe_token(&mut lexer, LexicalGoal::Div),
+                                    Ok(after_q)
+                                        if matches!(
+                                            after_q.kind,
+                                            TokenKind::Punctuator(Punctuator::Colon)
+                                        )
+                                )
+                            }
+                            _ => false,
+                        };
+                        if is_label {
+                            self.advance()?;
+                            let _ = self.consume_punctuator(Punctuator::Question)?;
+                            self.expect_punctuator(Punctuator::Colon)?;
+                        }
                     }
                     let _ = self.parse_ts_type()?;
                     let _ = self.consume_punctuator(Punctuator::Question)?;
@@ -1230,8 +1359,13 @@ impl<'source> Parser<'source> {
     pub(in crate::engine::compiler) fn maybe_parse_ts_type_annotation(
         &mut self,
     ) -> Result<TsTypeHint, Error> {
-        if self.typescript && self.consume_punctuator(Punctuator::Colon)? {
-            self.parse_ts_type()
+        if self.typescript && self.is_punctuator(Punctuator::Colon) {
+            let start = self.current().span.start.byte_offset;
+            self.advance()?;
+            let hint = self.parse_ts_type()?;
+            let end = self.previous_end.unwrap_or(start);
+            self.record_ts_erase(start, end);
+            Ok(hint)
         } else {
             Ok(TsTypeHint::Unknown)
         }
@@ -1523,8 +1657,68 @@ impl<'source> Parser<'source> {
     }
 }
 
+/// Applies disjoint/nested TypeScript erasure edits collected by the formal `Parser`,
+/// preserving newlines so line numbers stay 1:1 with the input source.
+#[cfg(feature = "typescript")]
+pub(in crate::engine::compiler) fn apply_ts_erase_edits(
+    source: &str,
+    mut edits: Vec<TsEraseEdit>,
+) -> String {
+    if edits.is_empty() {
+        return source.to_owned();
+    }
+    // Sort by start ascending, then longest range first so outer edits subsume inner ones.
+    edits.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
+    let mut out = String::with_capacity(source.len());
+    let mut cursor = 0usize;
+    for edit in edits {
+        let start = edit.start.min(source.len());
+        let end = edit.end.min(source.len());
+        if end <= cursor || end <= start {
+            continue;
+        }
+        let eff_start = start.max(cursor);
+        if eff_start > cursor {
+            out.push_str(&source[cursor..eff_start]);
+        }
+        if let Some(rep) = edit.replacement {
+            out.push_str(&rep);
+            for b in source[eff_start..end].bytes() {
+                if b == b'\n' {
+                    out.push('\n');
+                }
+            }
+        } else {
+            for b in source[eff_start..end].bytes() {
+                if b == b'\n' || b == b'\r' {
+                    out.push(b as char);
+                } else {
+                    out.push(' ');
+                }
+            }
+        }
+        cursor = end;
+    }
+    if cursor < source.len() {
+        out.push_str(&source[cursor..]);
+    }
+    out
+}
+
 #[cfg(not(feature = "typescript"))]
 impl<'source> Parser<'source> {
+    #[inline(always)]
+    pub(in crate::engine::compiler) fn record_ts_erase(&mut self, _start: usize, _end: usize) {}
+
+    #[inline(always)]
+    pub(in crate::engine::compiler) fn record_ts_replace(
+        &mut self,
+        _start: usize,
+        _end: usize,
+        _replacement: String,
+    ) {
+    }
+
     #[inline(always)]
     pub(in crate::engine::compiler) fn is_ts_contextual(&self, _word: &str) -> bool {
         false

@@ -163,8 +163,14 @@ impl<'source> Parser<'source> {
         }
 
         if self.typescript {
-            let _ = self.consume_punctuator(Punctuator::Question)?;
+            if self.is_punctuator(Punctuator::Question) {
+                let span = self.current().span;
+                self.record_ts_erase(span.start.byte_offset, span.end.byte_offset);
+                self.advance()?;
+            }
             if !self.current().line_terminator_before && self.is_punctuator(Punctuator::Not) {
+                let span = self.current().span;
+                self.record_ts_erase(span.start.byte_offset, span.end.byte_offset);
                 self.advance()?;
             }
             let _ = self.maybe_parse_ts_type_annotation()?;

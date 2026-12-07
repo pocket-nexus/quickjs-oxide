@@ -224,6 +224,7 @@ export function patchSessionImageHandle(
   nodeId: number,
   handle: number
 ): void {
+  if (handle < 0) return;
   if (checkNumSlot(ctx, numSlot, handle)) {
     const host = getSession(ctx).host;
     if (host.setImage) {
@@ -248,25 +249,30 @@ export function patchSessionImage(
 // ---------------------------------------------------------------------------
 
 let slotCap: number = 1024;
-let NODE_HANDLE = new Int32Array(slotCap);
-let NODE_CTX = new Int32Array(slotCap).fill(-1);
-let RECT_X = new Float32Array(slotCap);
-let RECT_Y = new Float32Array(slotCap);
-let RECT_W = new Float32Array(slotCap);
-let RECT_H = new Float32Array(slotCap);
-let HAS_RECT = new Uint8Array(slotCap);
+let NODE_HANDLE: Int32Array = new Int32Array(slotCap);
+let NODE_CTX: Int32Array = new Int32Array(slotCap).fill(-1);
+let RECT_X: Float32Array = new Float32Array(slotCap);
+let RECT_Y: Float32Array = new Float32Array(slotCap);
+let RECT_W: Float32Array = new Float32Array(slotCap);
+let RECT_H: Float32Array = new Float32Array(slotCap);
+let HAS_RECT: Uint8Array = new Uint8Array(slotCap);
 const RECT_SLOTS: number[] = [];
 
-// Static handler IDs (`-1` = none) + fallback closures per 20-bit node slot
-let LONG_HID = new Int32Array(slotCap).fill(-1);
-let SWIPE_HID = new Int32Array(slotCap).fill(-1);
-let PAN_HID = new Int32Array(slotCap).fill(-1);
-let PAN_START_HID = new Int32Array(slotCap).fill(-1);
-let PAN_MOVE_HID = new Int32Array(slotCap).fill(-1);
-let PAN_END_HID = new Int32Array(slotCap).fill(-1);
-let GESTURE_INST = new Int32Array(slotCap).fill(-1);
-let GESTURE_ELEM = new Int32Array(slotCap).fill(-1);
-let GESTURE_CAP = new Int32Array(slotCap);
+// Static handler IDs (`-1` = none) + per-gesture-kind CaptureBank base + fallback closures per 20-bit node slot
+let LONG_HID: Int32Array = new Int32Array(slotCap).fill(-1);
+let SWIPE_HID: Int32Array = new Int32Array(slotCap).fill(-1);
+let PAN_HID: Int32Array = new Int32Array(slotCap).fill(-1);
+let PAN_START_HID: Int32Array = new Int32Array(slotCap).fill(-1);
+let PAN_MOVE_HID: Int32Array = new Int32Array(slotCap).fill(-1);
+let PAN_END_HID: Int32Array = new Int32Array(slotCap).fill(-1);
+let GESTURE_INST: Int32Array = new Int32Array(slotCap).fill(-1);
+let GESTURE_ELEM: Int32Array = new Int32Array(slotCap).fill(-1);
+let LONG_CAP: Int32Array = new Int32Array(slotCap);
+let SWIPE_CAP: Int32Array = new Int32Array(slotCap);
+let PAN_CAP: Int32Array = new Int32Array(slotCap);
+let PAN_START_CAP: Int32Array = new Int32Array(slotCap);
+let PAN_MOVE_CAP: Int32Array = new Int32Array(slotCap);
+let PAN_END_CAP: Int32Array = new Int32Array(slotCap);
 
 let LONG_FN: Array<(() => void) | undefined> = [];
 let SWIPE_FN: Array<((dir: SwipeDir, ev: GestureEvent) => void) | undefined> = [];
@@ -308,7 +314,12 @@ function ensurePocketSlotCap(slot: number): void {
   PAN_END_HID = growPocketI32(PAN_END_HID, nextCap, -1);
   GESTURE_INST = growPocketI32(GESTURE_INST, nextCap, -1);
   GESTURE_ELEM = growPocketI32(GESTURE_ELEM, nextCap, -1);
-  GESTURE_CAP = growPocketI32(GESTURE_CAP, nextCap, 0);
+  LONG_CAP = growPocketI32(LONG_CAP, nextCap, 0);
+  SWIPE_CAP = growPocketI32(SWIPE_CAP, nextCap, 0);
+  PAN_CAP = growPocketI32(PAN_CAP, nextCap, 0);
+  PAN_START_CAP = growPocketI32(PAN_START_CAP, nextCap, 0);
+  PAN_MOVE_CAP = growPocketI32(PAN_MOVE_CAP, nextCap, 0);
+  PAN_END_CAP = growPocketI32(PAN_END_CAP, nextCap, 0);
   slotCap = nextCap;
 }
 
@@ -328,7 +339,12 @@ function clearNodeGestureSlot(slot: number): void {
   PAN_END_HID[slot] = -1;
   GESTURE_INST[slot] = -1;
   GESTURE_ELEM[slot] = -1;
-  GESTURE_CAP[slot] = 0;
+  LONG_CAP[slot] = 0;
+  SWIPE_CAP[slot] = 0;
+  PAN_CAP[slot] = 0;
+  PAN_START_CAP[slot] = 0;
+  PAN_MOVE_CAP[slot] = 0;
+  PAN_END_CAP[slot] = 0;
   if (slot < LONG_FN.length) LONG_FN[slot] = undefined;
   if (slot < SWIPE_FN.length) SWIPE_FN[slot] = undefined;
   if (slot < PAN_FN.length) PAN_FN[slot] = undefined;
@@ -401,13 +417,25 @@ export function bindNodeGestureStatic(
   NODE_CTX[slot] = ctx;
   GESTURE_INST[slot] = instId;
   GESTURE_ELEM[slot] = elemIdx;
-  GESTURE_CAP[slot] = capBase;
-  if (kind === 0) LONG_HID[slot] = handlerId;
-  else if (kind === 1) SWIPE_HID[slot] = handlerId;
-  else if (kind === 2) PAN_HID[slot] = handlerId;
-  else if (kind === 3) PAN_START_HID[slot] = handlerId;
-  else if (kind === 4) PAN_MOVE_HID[slot] = handlerId;
-  else if (kind === 5) PAN_END_HID[slot] = handlerId;
+  if (kind === 0) {
+    LONG_HID[slot] = handlerId;
+    LONG_CAP[slot] = capBase;
+  } else if (kind === 1) {
+    SWIPE_HID[slot] = handlerId;
+    SWIPE_CAP[slot] = capBase;
+  } else if (kind === 2) {
+    PAN_HID[slot] = handlerId;
+    PAN_CAP[slot] = capBase;
+  } else if (kind === 3) {
+    PAN_START_HID[slot] = handlerId;
+    PAN_START_CAP[slot] = capBase;
+  } else if (kind === 4) {
+    PAN_MOVE_HID[slot] = handlerId;
+    PAN_MOVE_CAP[slot] = capBase;
+  } else if (kind === 5) {
+    PAN_END_HID[slot] = handlerId;
+    PAN_END_CAP[slot] = capBase;
+  }
 }
 
 function setOptFn<F>(arr: Array<F | undefined>, slot: number, fn: F | undefined): void {
@@ -503,7 +531,12 @@ export function createPocketRenderHost(): RenderHost {
   PAN_END_HID.fill(-1);
   GESTURE_INST.fill(-1);
   GESTURE_ELEM.fill(-1);
-  GESTURE_CAP.fill(0);
+  LONG_CAP.fill(0);
+  SWIPE_CAP.fill(0);
+  PAN_CAP.fill(0);
+  PAN_START_CAP.fill(0);
+  PAN_MOVE_CAP.fill(0);
+  PAN_END_CAP.fill(0);
   LONG_FN.length = 0;
   SWIPE_FN.length = 0;
   PAN_FN.length = 0;
@@ -681,7 +714,12 @@ export function resetPocketAdapter(): void {
   PAN_END_HID.fill(-1);
   GESTURE_INST.fill(-1);
   GESTURE_ELEM.fill(-1);
-  GESTURE_CAP.fill(0);
+  LONG_CAP.fill(0);
+  SWIPE_CAP.fill(0);
+  PAN_CAP.fill(0);
+  PAN_START_CAP.fill(0);
+  PAN_MOVE_CAP.fill(0);
+  PAN_END_CAP.fill(0);
   LONG_FN.length = 0;
   SWIPE_FN.length = 0;
   PAN_FN.length = 0;
@@ -861,6 +899,31 @@ function fillGestureEvent(nodeId: number, phase: PanPhase, x: number, y: number,
   }
 }
 
+function cloneGestureEvent(): GestureEvent {
+  const e = SHARED_GESTURE_EVENT;
+  return {
+    phase: e.phase,
+    x: e.x,
+    y: e.y,
+    startX: e.startX,
+    startY: e.startY,
+    dx: e.dx,
+    dy: e.dy,
+    fdx: e.fdx,
+    fdy: e.fdy,
+    stepX: e.stepX,
+    stepY: e.stepY,
+    vx: e.vx,
+    vy: e.vy,
+    localX: e.localX,
+    localY: e.localY,
+    rx: e.rx,
+    ry: e.ry,
+    boxW: e.boxW,
+    boxH: e.boxH,
+  };
+}
+
 function firePanCallbacks(nodeId: number, phase: PanPhase): void {
   if (nodeId <= 0) return;
   const slot = nodeId & POCKET_SLOT_MASK;
@@ -868,30 +931,29 @@ function firePanCallbacks(nodeId: number, phase: PanPhase): void {
   const ctx = NODE_CTX[slot];
   const inst = GESTURE_INST[slot];
   const elem = GESTURE_ELEM[slot];
-  const cap = GESTURE_CAP[slot];
 
   if (phase === "start") {
     if (PAN_START_HID[slot] >= 0) {
-      invokeStaticHandler(PAN_START_HID[slot], ctx, inst, elem, cap, SHARED_GESTURE_EVENT);
+      invokeStaticHandler(PAN_START_HID[slot], ctx, inst, elem, PAN_START_CAP[slot], cloneGestureEvent());
     } else if (slot < PAN_START_FN.length && PAN_START_FN[slot] !== undefined) {
       (PAN_START_FN[slot] as (ev: GestureEvent) => void)(SHARED_GESTURE_EVENT);
     }
   } else if (phase === "move") {
     if (PAN_MOVE_HID[slot] >= 0) {
-      invokeStaticHandler(PAN_MOVE_HID[slot], ctx, inst, elem, cap, SHARED_GESTURE_EVENT);
+      invokeStaticHandler(PAN_MOVE_HID[slot], ctx, inst, elem, PAN_MOVE_CAP[slot], cloneGestureEvent());
     } else if (slot < PAN_MOVE_FN.length && PAN_MOVE_FN[slot] !== undefined) {
       (PAN_MOVE_FN[slot] as (ev: GestureEvent) => void)(SHARED_GESTURE_EVENT);
     }
   } else if (phase === "end") {
     if (PAN_END_HID[slot] >= 0) {
-      invokeStaticHandler(PAN_END_HID[slot], ctx, inst, elem, cap, SHARED_GESTURE_EVENT);
+      invokeStaticHandler(PAN_END_HID[slot], ctx, inst, elem, PAN_END_CAP[slot], cloneGestureEvent());
     } else if (slot < PAN_END_FN.length && PAN_END_FN[slot] !== undefined) {
       (PAN_END_FN[slot] as (ev: GestureEvent) => void)(SHARED_GESTURE_EVENT);
     }
   }
 
   if (PAN_HID[slot] >= 0) {
-    invokeStaticHandler(PAN_HID[slot], ctx, inst, elem, cap, SHARED_GESTURE_EVENT);
+    invokeStaticHandler(PAN_HID[slot], ctx, inst, elem, PAN_CAP[slot], cloneGestureEvent());
   } else if (slot < PAN_FN.length && PAN_FN[slot] !== undefined) {
     (PAN_FN[slot] as (ev: GestureEvent) => void)(SHARED_GESTURE_EVENT);
   }
@@ -911,6 +973,12 @@ export function pumpPocketTouch(
   }
 
   if (touchState === 2) {
+    if (activePanNode > 0) {
+      const cancelPan = activePanNode;
+      activePanNode = 0;
+      fillGestureEvent(cancelPan, "end", touchLastX, touchLastY, 0, 0);
+      firePanCallbacks(cancelPan, "end");
+    }
     if (activePressNode > 0) {
       setNodeActiveVisual(activePressNode, 0);
     }
@@ -968,7 +1036,7 @@ export function pumpPocketTouch(
               NODE_CTX[ls],
               GESTURE_INST[ls],
               GESTURE_ELEM[ls],
-              GESTURE_CAP[ls]
+              LONG_CAP[ls]
             );
           } else if (ls < LONG_FN.length && LONG_FN[ls] !== undefined) {
             (LONG_FN[ls] as () => void)();
@@ -1026,9 +1094,9 @@ export function pumpPocketTouch(
               NODE_CTX[swSlot],
               GESTURE_INST[swSlot],
               GESTURE_ELEM[swSlot],
-              GESTURE_CAP[swSlot],
+              SWIPE_CAP[swSlot],
               dir,
-              SHARED_GESTURE_EVENT
+              cloneGestureEvent()
             );
           } else if (swSlot < SWIPE_FN.length && SWIPE_FN[swSlot] !== undefined) {
             swipeHandled = true;

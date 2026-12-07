@@ -568,8 +568,11 @@ impl<'source> Parser<'source> {
                 && !self.current().line_terminator_before
                 && (self.is_ts_contextual("as") || self.is_ts_contextual("satisfies"))
             {
+                let start = self.current().span.start.byte_offset;
                 self.advance()?;
                 let _ = self.parse_ts_type()?;
+                let end = self.previous_end.unwrap_or(start);
+                self.record_ts_erase(start, end);
                 self.anonymous_function_definition = None;
                 self.current_ir_mut().context.last_member_reference = None;
                 self.current_ir_mut().context.last_identifier_reference = None;
@@ -881,6 +884,8 @@ impl<'source> Parser<'source> {
                 && !self.current().line_terminator_before
                 && self.is_punctuator(Punctuator::Not)
             {
+                let span = self.current().span;
+                self.record_ts_erase(span.start.byte_offset, span.end.byte_offset);
                 self.advance()?;
                 self.anonymous_function_definition = None;
                 continue;
@@ -1081,6 +1086,7 @@ impl<'source> Parser<'source> {
                 && base_idx + 1 == self.current_ir().ops.len()
                 && let IrOp::Identifier {
                     name: base_name,
+                    span: base_span_id,
                     access: IdentifierAccess::Get,
                     ..
                 } = self.current_ir().ops[base_idx].op
@@ -1091,19 +1097,39 @@ impl<'source> Parser<'source> {
                     .and_then(|m| m.get(self.names.name(name)))
                     .cloned()
             {
-                let replacement = match member {
+                let base_start = self
+                    .current_ir()
+                    .operands
+                    .span(base_span_id)
+                    .start
+                    .byte_offset;
+                let member_end = token.span.end.byte_offset;
+                let (replacement, rep_text) = match member {
                     crate::engine::compiler::typescript::TsConstEnumMember::Int(n) => {
-                        IrOp::Bytecode(Instruction::PushI32(n))
+                        (IrOp::Bytecode(Instruction::PushI32(n)), n.to_string())
                     }
                     crate::engine::compiler::typescript::TsConstEnumMember::Float(f) => {
                         let c = self.add_constant(IrConstant::Primitive(Value::Float(f)))?;
-                        IrOp::PushConstant(c)
+                        (IrOp::PushConstant(c), format!("{f}"))
                     }
                     crate::engine::compiler::typescript::TsConstEnumMember::String(s) => {
+                        let mut quoted = String::from("\"");
+                        for ch in s.to_utf8_lossy().chars() {
+                            match ch {
+                                '"' => quoted.push_str("\\\""),
+                                '\\' => quoted.push_str("\\\\"),
+                                '\n' => quoted.push_str("\\n"),
+                                '\r' => quoted.push_str("\\r"),
+                                '\t' => quoted.push_str("\\t"),
+                                c => quoted.push(c),
+                            }
+                        }
+                        quoted.push('"');
                         let c = self.add_constant(IrConstant::Primitive(Value::String(s)))?;
-                        IrOp::PushConstant(c)
+                        (IrOp::PushConstant(c), quoted)
                     }
                 };
+                self.record_ts_replace(base_start, member_end, rep_text);
                 let ir = self.current_ir_mut();
                 ir.ops[base_idx].op = replacement;
                 ir.context.last_identifier_reference = None;

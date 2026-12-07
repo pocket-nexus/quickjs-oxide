@@ -204,3 +204,212 @@ fn qjsc_exports_snapshots_usable_by_qjs_and_qjs_rt() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn qjsc_and_qjs_perceus_ui_end_to_end_and_error_cases() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root");
+    let runtime_index = workspace_root.join("packages/perceus-ui/src/index.ts");
+    if !runtime_index.is_file() {
+        // `cargo package` verification builds outside the workspace tree without `packages/`.
+        return;
+    }
+
+    let dir = temp_dir("perceus-ui");
+    let badge_tsx = dir.join("badge.tsx");
+    let app_tsx = dir.join("app.tsx");
+    std::fs::write(
+        &badge_tsx,
+        r#"
+import { View, Text, type Focus } from "perceus-ui";
+
+export interface CounterSlice {
+  count: number;
+}
+
+export function CounterBadge(c: Focus<CounterSlice>) {
+  return (
+    <View class="p-2 bg-[#112233]">
+      <Text>{`CNT:${c.count}`}</Text>
+    </View>
+  );
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &app_tsx,
+        r#"
+import {
+  View,
+  $focus,
+  $tx,
+  createTreeMockHost,
+  mountElmApp,
+  PROP_VALUE,
+  type Focus,
+} from "perceus-ui";
+import { CounterBadge, type CounterSlice } from "./badge";
+
+interface RootState {
+  counter: CounterSlice;
+}
+
+function RootView(s: Focus<RootState>) {
+  return (
+    <View value={77} onPress={$tx(s, (d) => { d.counter.count += 3; })}>
+      <CounterBadge c={$focus(s.counter)} />
+    </View>
+  );
+}
+
+const host = createTreeMockHost(false);
+const app = mountElmApp<RootState>({
+  init: () => ({ counter: { count: 4 } }),
+  view: RootView,
+  host,
+});
+let btn = 0;
+host.nodes.forEach((n) => {
+  if (n.alive && n.props[PROP_VALUE] === 77) btn = n.id;
+});
+app.press(btn);
+let outText = "";
+host.nodes.forEach((n) => {
+  if (n.alive && n.text.startsWith("CNT:")) outText = n.text;
+});
+app.dispose();
+print(outText);
+"#,
+    )
+    .unwrap();
+
+    // 1. Direct `qjs` execution on external `.tsx` with `--ui-runtime=`
+    let qjs_direct = Command::new(qjs_bin())
+        .arg(format!("--ui-runtime={}", runtime_index.display()))
+        .arg(&app_tsx)
+        .output()
+        .expect("run qjs on tsx");
+    assert!(
+        qjs_direct.status.success(),
+        "qjs on tsx failed: stderr={}",
+        String::from_utf8_lossy(&qjs_direct.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&qjs_direct.stdout), "CNT:7\n");
+
+    // 2. `qjsc --ui` with `--emit-styles=`, `--emit-ts=`, `--style-base=`, `--perceus-report`
+    let app_oxc = dir.join("app.oxc");
+    let styles_json = dir.join("styles.json");
+    let emitted_ts = dir.join("emitted.ts");
+    let qjsc_out = Command::new(qjsc_bin())
+        .args([
+            "--ui",
+            "--ui-target=generic",
+            "--style-base=200",
+            "--perceus-report",
+        ])
+        .arg(format!("--ui-runtime={}", runtime_index.display()))
+        .arg(format!("--emit-styles={}", styles_json.display()))
+        .arg(format!("--emit-ts={}", emitted_ts.display()))
+        .arg(format!("--output={}", app_oxc.display()))
+        .arg(&app_tsx)
+        .output()
+        .expect("run qjsc --ui");
+    assert!(
+        qjsc_out.status.success(),
+        "qjsc --ui failed: stderr={}",
+        String::from_utf8_lossy(&qjsc_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&qjsc_out.stderr).contains("perceus-report:"),
+        "expected --perceus-report output on stderr"
+    );
+    let styles_content = std::fs::read_to_string(&styles_json).expect("read styles.json");
+    assert!(styles_content.contains("\"p-2 bg-[#112233]\": 200"));
+    assert!(
+        std::fs::read_to_string(&emitted_ts)
+            .unwrap()
+            .contains("CounterBadge")
+    );
+
+    let oxc_run = Command::new(qjs_bin())
+        .arg(&app_oxc)
+        .output()
+        .expect("run qjs on compiled UI oxc");
+    assert!(oxc_run.status.success());
+    assert_eq!(String::from_utf8_lossy(&oxc_run.stdout), "CNT:7\n");
+
+    // 3. `qjsc --ui --strip-types --bundle-only` produces plain JS runnable without `--typescript`
+    let stripped_js = dir.join("stripped.js");
+    let strip_status = Command::new(qjsc_bin())
+        .args(["--ui", "--strip-types", "--bundle-only"])
+        .arg(format!("--ui-runtime={}", runtime_index.display()))
+        .arg(format!("--emit-ts={}", stripped_js.display()))
+        .arg(&app_tsx)
+        .status()
+        .expect("run qjsc --strip-types --bundle-only");
+    assert!(strip_status.success());
+    let plain_js_run = Command::new(qjs_bin())
+        .arg(&stripped_js)
+        .output()
+        .expect("run qjs on stripped plain JS");
+    assert!(
+        plain_js_run.status.success(),
+        "plain JS run failed: stderr={}",
+        String::from_utf8_lossy(&plain_js_run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&plain_js_run.stdout), "CNT:7\n");
+
+    // 4. `qjsc --snapshot --ui` on precompiled binary `.oxc` skips UI text bundling cleanly
+    let snap_oxs = dir.join("ui.oxs");
+    let snap_out = Command::new(qjsc_bin())
+        .args(["--snapshot", "--ui", "-o"])
+        .arg(&snap_oxs)
+        .arg(&app_oxc)
+        .output()
+        .expect("run qjsc --snapshot --ui on oxc");
+    assert!(
+        snap_out.status.success(),
+        "snapshot on .oxc failed: stderr={}",
+        String::from_utf8_lossy(&snap_out.stderr)
+    );
+
+    // 5. CLI validation error cases
+    let bad_combo = Command::new(qjsc_bin())
+        .args(["--bundle-only", "--snapshot", "-o"])
+        .arg(dir.join("x.oxs"))
+        .arg(&app_tsx)
+        .output()
+        .expect("run invalid combo");
+    assert!(!bad_combo.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_combo.stderr).contains("--bundle-only"),
+        "expected --bundle-only error"
+    );
+
+    let bad_bundle_only = Command::new(qjsc_bin())
+        .args(["--bundle-only"])
+        .arg(&app_tsx)
+        .output()
+        .expect("run bundle-only without emit");
+    assert!(!bad_bundle_only.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_bundle_only.stderr).contains("--emit-ts"),
+        "expected --emit-ts requirement error"
+    );
+
+    let bad_target = Command::new(qjsc_bin())
+        .args(["--ui-target=bogus"])
+        .arg(&app_tsx)
+        .output()
+        .expect("run invalid ui-target");
+    assert!(!bad_target.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_target.stderr).contains("unknown --ui-target"),
+        "expected unknown --ui-target error"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

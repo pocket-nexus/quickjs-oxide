@@ -1094,7 +1094,11 @@ impl<'source> Parser<'source> {
                 BindingSite::Parameter,
             )?;
             if self.typescript {
-                let _ = self.consume_punctuator(Punctuator::Question)?;
+                if self.is_punctuator(Punctuator::Question) {
+                    let span = self.current().span;
+                    self.record_ts_erase(span.start.byte_offset, span.end.byte_offset);
+                    self.advance()?;
+                }
                 let _ = self.maybe_parse_ts_type_annotation()?;
             }
             return Ok(false);
@@ -1115,7 +1119,11 @@ impl<'source> Parser<'source> {
         )?;
         self.require_stack_depth(value_depth - 1, "parameter BindingPattern assignment")?;
         if self.typescript {
-            let _ = self.consume_punctuator(Punctuator::Question)?;
+            if self.is_punctuator(Punctuator::Question) {
+                let span = self.current().span;
+                self.record_ts_erase(span.start.byte_offset, span.end.byte_offset);
+                self.advance()?;
+            }
             let _ = self.maybe_parse_ts_type_annotation()?;
         }
         self.expect_punctuator(Punctuator::Equal)?;

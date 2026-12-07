@@ -99,7 +99,10 @@ export interface PerceusBaseProps {
   rotate?: number;
   originX?: number;
   originY?: number;
+  bg?: number | string;
   bgColor?: number | string;
+  backgroundColor?: number | string;
+  color?: number | string;
   fgColor?: number | string;
   textColor?: number | string;
   borderColor?: number | string;
@@ -177,6 +180,21 @@ export interface SlotProps {
 }
 
 export type PerceusElement = unknown;
+
+/**
+ * Tier-2 component-local transient state slot (`[read, write]`).
+ * Lowered by the Perceus-UI compiler to zero-allocation `readTransient` / `writeTransient`
+ * calls indexed by the component instance slot bank.
+ */
+export function useTransient<T>(init: T): [() => T, (next: T) => void] {
+  let value: T = init;
+  return [
+    () => value,
+    (next: T) => {
+      value = next;
+    },
+  ];
+}
 
 export function View(_props: PerceusBaseProps): PerceusElement { return undefined; }
 export function Text(_props: PerceusTextProps): PerceusElement { return undefined; }

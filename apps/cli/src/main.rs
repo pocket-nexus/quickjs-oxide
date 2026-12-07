@@ -9,8 +9,10 @@ use quickjs_oxide::engine::api::core::{
     declare_thread_stack, number_to_string, quickjs_detect_module_bytes,
 };
 use quickjs_oxide::engine::api::image::{compile_script_image_with_diagnostics, is_script_image};
+use quickjs_oxide::engine::api::ui::{UiBundleOptions, UiTarget, bundle_perceus_ui_file};
 use quickjs_oxide_host::SystemHost;
 use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -42,6 +44,10 @@ usage: qjs [options] [file [args]]
   -m, --module          load as an ES module
       --script          load as a script
       --typescript      enable direct TypeScript parsing and type specialization
+      --ui              bundle and lower Perceus-UI (auto-enabled for .tsx/.jsx)
+      --ui-target T     Perceus-UI property namespace: generic (default) or pocket
+      --ui-runtime PATH explicit path to perceus-ui src/index.ts
+      --style-base N    starting integer styleId for Tailwind classes (default: 100)
   -s                    strip all debug information
       --strip-source    strip only function source text
       --compile OUT     compile FILE to a portable .oxc code image at OUT
@@ -118,8 +124,28 @@ struct Options {
     snapshot_out: Option<String>,
     load_snapshot: Option<String>,
     typescript: bool,
+    ui: bool,
+    ui_target: UiTarget,
+    ui_runtime: Option<PathBuf>,
+    style_base: Option<i32>,
     test262: bool,
     cannot_block: bool,
+}
+
+fn is_ui_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("tsx") || ext.eq_ignore_ascii_case("jsx"))
+}
+
+fn parse_ui_target(raw: &str) -> Result<UiTarget, String> {
+    match raw {
+        "generic" => Ok(UiTarget::Generic),
+        "pocket" => Ok(UiTarget::Pocket),
+        other => Err(format!(
+            "unknown --ui-target `{other}` (expected `generic` or `pocket`)"
+        )),
+    }
 }
 
 impl Options {
@@ -191,6 +217,46 @@ fn parse_and_run(args: &[String]) -> Result<ExitCode, String> {
             "--module" => source_goal = SourceGoal::Module,
             "--script" => source_goal = SourceGoal::Script,
             "--typescript" => options.typescript = true,
+            "--ui" => options.ui = true,
+            "--ui-target" => {
+                let raw = args
+                    .get(index)
+                    .ok_or("--ui-target requires `generic` or `pocket`")?;
+                options.ui_target = parse_ui_target(raw)?;
+                options.ui = true;
+                index += 1;
+            }
+            "--ui-runtime" => {
+                let path = args.get(index).ok_or("--ui-runtime requires a path")?;
+                options.ui_runtime = Some(PathBuf::from(path));
+                options.ui = true;
+                index += 1;
+            }
+            "--style-base" => {
+                options.style_base = Some(parse_count(&option, args.get(index))?);
+                options.ui = true;
+                index += 1;
+            }
+            other if other.starts_with("--ui-target=") => {
+                options.ui_target = parse_ui_target(&other["--ui-target=".len()..])?;
+                options.ui = true;
+            }
+            other if other.starts_with("--ui-runtime=") => {
+                let val = &other["--ui-runtime=".len()..];
+                if val.is_empty() {
+                    return Err("--ui-runtime= requires a path".into());
+                }
+                options.ui_runtime = Some(PathBuf::from(val));
+                options.ui = true;
+            }
+            other if other.starts_with("--style-base=") => {
+                let raw = &other["--style-base=".len()..];
+                let n = raw
+                    .parse::<i32>()
+                    .map_err(|_| format!("invalid value for --style-base: {raw}"))?;
+                options.style_base = Some(n);
+                options.ui = true;
+            }
             "--version" => return Ok(version()),
             "--help" => {
                 println!("{USAGE}");
@@ -366,26 +432,52 @@ fn parse_and_run(args: &[String]) -> Result<ExitCode, String> {
             options,
         }
     } else if let Some(file) = args.get(index) {
-        let source = match std::fs::read(file) {
+        let raw_source = match std::fs::read(file) {
             Ok(source) => source,
             Err(error) => {
                 eprintln!("{file}: {error}");
                 return Ok(ExitCode::from(1));
             }
         };
-        let is_image = is_script_image(&source);
-        let source_goal = if is_image {
-            SourceGoal::Script
-        } else {
-            match source_goal {
-                SourceGoal::Auto if is_module_file(file, &source) => SourceGoal::Module,
-                SourceGoal::Auto => SourceGoal::Script,
-                source_goal => source_goal,
-            }
-        };
+        let is_image = is_script_image(&raw_source);
+        let file_path = Path::new(file);
+        let (source, filename, source_goal) =
+            if !is_image && (options.ui || is_ui_extension(file_path)) {
+                let ui_opts = UiBundleOptions {
+                    target: options.ui_target,
+                    style_base: options.style_base.unwrap_or(100),
+                    strip_types: false,
+                    runtime_entry: options.ui_runtime.clone(),
+                };
+                match bundle_perceus_ui_file(file_path, &ui_opts) {
+                    Ok(bundled) => {
+                        options.typescript = true;
+                        let vname = file_path
+                            .with_extension("ts")
+                            .to_string_lossy()
+                            .into_owned();
+                        (bundled.code.into_bytes(), vname, SourceGoal::Script)
+                    }
+                    Err(err) => {
+                        eprintln!("qjs: {err}");
+                        return Ok(ExitCode::from(1));
+                    }
+                }
+            } else {
+                let goal = if is_image {
+                    SourceGoal::Script
+                } else {
+                    match source_goal {
+                        SourceGoal::Auto if is_module_file(file, &raw_source) => SourceGoal::Module,
+                        SourceGoal::Auto => SourceGoal::Script,
+                        source_goal => source_goal,
+                    }
+                };
+                (raw_source, file.clone(), goal)
+            };
         EvaluationRequest {
             source,
-            filename: file.clone(),
+            filename,
             source_goal,
             main_module_path: Some(file.clone()),
             script_args: args[index..].to_vec(),

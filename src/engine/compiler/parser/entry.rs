@@ -113,6 +113,24 @@ impl<'source> Parser<'source> {
         Self::parse_root_with_ts(source, source_text, filename, context, false)
     }
 
+    #[cfg(feature = "typescript")]
+    pub(in crate::engine::compiler) fn strip_typescript_script(
+        source: &'source str,
+    ) -> Result<String, Error> {
+        let (_, edits) = Self::parse_root_with_ts_inner(
+            source,
+            None,
+            JsString::from_static("<strip.ts>"),
+            RootCompileContext::Script,
+            true,
+            true,
+        )?;
+        Ok(crate::engine::compiler::typescript::apply_ts_erase_edits(
+            source,
+            edits.unwrap_or_default(),
+        ))
+    }
+
     pub(in crate::engine::compiler) fn parse_root_with_ts(
         source: &'source str,
         source_text: Option<&'source SourceText>,
@@ -120,6 +138,26 @@ impl<'source> Parser<'source> {
         context: RootCompileContext,
         typescript: bool,
     ) -> Result<FunctionTree<'source>, Error> {
+        let (tree, _) = Self::parse_root_with_ts_inner(
+            source,
+            source_text,
+            filename,
+            context,
+            typescript,
+            false,
+        )?;
+        Ok(tree)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn parse_root_with_ts_inner(
+        source: &'source str,
+        source_text: Option<&'source SourceText>,
+        filename: JsString,
+        context: RootCompileContext,
+        typescript: bool,
+        _record_ts_erasure: bool,
+    ) -> Result<(FunctionTree<'source>, TsEraseOutput), Error> {
         #[cfg(not(feature = "typescript"))]
         if typescript {
             return Err(Error::new(
@@ -258,6 +296,14 @@ impl<'source> Parser<'source> {
             },
             &mut names,
         )?;
+        #[cfg(feature = "typescript")]
+        let mut ts_env = crate::engine::compiler::typescript::TsTypeEnv::default();
+        #[cfg(not(feature = "typescript"))]
+        let ts_env = crate::engine::compiler::typescript::TsTypeEnv::default();
+        #[cfg(feature = "typescript")]
+        if _record_ts_erasure {
+            ts_env.erase_edits = Some(Vec::new());
+        }
         let mut parser = Self {
             token_context: (
                 lexer.context(),
@@ -278,7 +324,7 @@ impl<'source> Parser<'source> {
             module_declaration_export_target: None,
             functions: vec![root_function],
             typescript,
-            ts_env: Default::default(),
+            ts_env,
         };
         if is_module {
             // QuickJS compiles every module root as an async function. The
@@ -309,7 +355,9 @@ impl<'source> Parser<'source> {
         } else {
             parser.parse_script_body()?;
         }
-        Ok(FunctionTree {
+        #[cfg(feature = "typescript")]
+        let erase_edits = parser.ts_env.erase_edits.take();
+        let tree = FunctionTree {
             functions: parser
                 .functions
                 .into_iter()
@@ -326,9 +374,18 @@ impl<'source> Parser<'source> {
             path_scratch: Vec::new(),
             ts_schemas: parser.ts_env.schemas,
             ts_oversized_interfaces: parser.ts_env.oversized_interfaces,
-        })
+        };
+        #[cfg(feature = "typescript")]
+        return Ok((tree, erase_edits));
+        #[cfg(not(feature = "typescript"))]
+        Ok((tree, ()))
     }
 }
+
+#[cfg(feature = "typescript")]
+type TsEraseOutput = Option<Vec<crate::engine::compiler::typescript::TsEraseEdit>>;
+#[cfg(not(feature = "typescript"))]
+type TsEraseOutput = ();
 
 use crate::engine::api::error::ErrorKind;
 use crate::engine::code::function::metadata::ClosureSource;

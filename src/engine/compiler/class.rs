@@ -175,6 +175,7 @@ impl<'source> Parser<'source> {
             false
         };
         if self.typescript && self.is_ts_contextual("implements") {
+            let start = self.current().span.start.byte_offset;
             self.advance()?;
             loop {
                 let _ = self.parse_ts_type()?;
@@ -182,6 +183,8 @@ impl<'source> Parser<'source> {
                     break;
                 }
             }
+            let end = self.previous_end.unwrap_or(start);
+            self.record_ts_erase(start, end);
         }
         self.expect_punctuator(Punctuator::LeftBrace)?;
         // QuickJS enters a distinct private-name scope only after heritage has
@@ -321,6 +324,8 @@ impl<'source> Parser<'source> {
                     if self.is_ts_contextual("abstract") || self.is_ts_contextual("declare") {
                         is_ts_declare_or_abstract = true;
                     }
+                    let span = self.current().span;
+                    self.record_ts_erase(span.start.byte_offset, span.end.byte_offset);
                     self.advance()?;
                     continue;
                 }
@@ -442,6 +447,8 @@ impl<'source> Parser<'source> {
             }
             let _ = self.maybe_parse_ts_type_annotation()?;
             self.consume_statement_terminator()?;
+            let end = self.previous_end.unwrap_or(element_span.start.byte_offset);
+            self.record_ts_erase(element_span.start.byte_offset, end);
             if is_static {
                 self.emit_instruction(Instruction::Swap)?;
             }

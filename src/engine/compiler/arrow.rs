@@ -230,8 +230,10 @@ impl<'source> Parser<'source> {
                         let parameter = self.intern_identifier(&identifier);
                         parameter_tokens.push((identifier, token.span));
                         self.advance()?;
-                        if self.typescript && !is_rest {
-                            let _ = self.consume_punctuator(Punctuator::Question)?;
+                        if self.typescript && !is_rest && self.is_punctuator(Punctuator::Question) {
+                            let span = self.current().span;
+                            self.record_ts_erase(span.start.byte_offset, span.end.byte_offset);
+                            self.advance()?;
                         }
                         let param_hint = self.maybe_parse_ts_type_annotation()?;
                         self.functions[child].ts_param_hints.push(param_hint);

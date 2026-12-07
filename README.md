@@ -114,8 +114,9 @@ ES modules. A runtime has one realm; separate runtimes isolate code.
 The language, built-ins and ES modules (static and dynamic `import`,
 top-level `await`, import attributes, JSON modules) follow ECMA-262 within
 QuickJS 2026-06-04's feature set, apart from the five ledger entries above.
-The `std` and `os` modules, the REPL, `Worker`, `qjsc` and the C API are not
-yet supported; the Rust embedding API provides the C API's equivalents. [Compatibility](docs/compatibility.md) details the baseline,
+The `std` and `os` modules, the REPL, `Worker` and the C API are not yet
+supported; offline bytecode/snapshot compilation is provided by `qjsc`, and the
+Rust embedding API provides the C API's equivalents. [Compatibility](docs/compatibility.md) details the baseline,
 how conformance is measured, the approved deviations and the full product
 surface.
 

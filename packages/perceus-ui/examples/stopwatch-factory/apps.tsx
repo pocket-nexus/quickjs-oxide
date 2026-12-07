@@ -167,7 +167,10 @@ export function AlarmPage() {
                   style={{ top: 88 + idx * 140 }}
                   visible={vis}
                   onLongPress={() => {
-                    if (vis) alarmDeleteRow = idx;
+                    if (vis) {
+                      alarmDeleteRow = idx;
+                      notifySwInvalidate();
+                    }
                   }}
                 >
                   <View class="absolute left-[49] top-[37] w-[200] h-[44] contain-strict">
@@ -181,7 +184,10 @@ export function AlarmPage() {
                       on ? "bg-[#4ad78c]" : "bg-[#707070]"
                     )}
                     onPress={() => {
-                      if (vis) halSetAlarmEnabled(idx, !on);
+                      if (vis) {
+                        halSetAlarmEnabled(idx, !on);
+                        notifySwInvalidate();
+                      }
                     }}
                   />
                 </View>
@@ -194,6 +200,7 @@ export function AlarmPage() {
                 alarmHourRoller.reset(24, true, 7);
                 alarmMinRoller.reset(60, true, 0);
                 alarmAdding = true;
+                notifySwInvalidate();
               }}
             >
               <View class="absolute left-0 top-[44] w-[374] h-[32] flex items-center justify-center contain-strict">
@@ -210,6 +217,7 @@ export function AlarmPage() {
                   class="absolute left-[63] top-[260] w-[156] h-[70] rounded-[35] bg-[#525252]"
                   onPress={() => {
                     alarmDeleteRow = -1;
+                    notifySwInvalidate();
                   }}
                 >
                   <View class="absolute left-0 top-[19] w-[156] h-[32] flex items-center justify-center">
@@ -221,6 +229,7 @@ export function AlarmPage() {
                   onPress={() => {
                     if (alarmDeleteRow >= 0) halRemoveAlarm(alarmDeleteRow);
                     alarmDeleteRow = -1;
+                    notifySwInvalidate();
                   }}
                 >
                   <View class="absolute left-0 top-[19] w-[156] h-[32] flex items-center justify-center">
@@ -243,6 +252,7 @@ export function AlarmPage() {
               onPress={() => {
                 halAddAlarm(alarmHourRoller.value(), alarmMinRoller.value());
                 alarmAdding = false;
+                notifySwInvalidate();
               }}
             >
               <View class="absolute left-0 top-[19] w-[160] h-[32] flex items-center justify-center contain-strict">
@@ -482,6 +492,7 @@ let setupVersionTaps: number = 0;
 export function closeSetupSubScreen(): boolean {
   if (setupScreen !== 0) {
     setupScreen = 0;
+    notifySwInvalidate();
     return true;
   }
   return false;
@@ -515,6 +526,7 @@ function openSetupItem(id: number): void {
       setupScreen = 7;
     }
   }
+  notifySwInvalidate();
 }
 
 function handleSetupMenuPan(ev: GestureEvent): void {
@@ -601,6 +613,7 @@ export function SetupPage() {
                 if (setupScreen === 1) halSetBrightness(setupLevel, true);
                 else halSetVolume(setupLevel, true);
                 setupScreen = 0;
+                notifySwInvalidate();
               }}
             >
               <View class="absolute left-0 top-[19] w-[160] h-[32] flex items-center justify-center contain-strict">
@@ -624,7 +637,10 @@ export function SetupPage() {
                   "absolute left-[268] top-[26] w-[76] h-[44] rounded-[22]",
                   devButtonSfx ? "bg-[#4ad78c]" : "bg-[#707070]"
                 )}
-                onPress={() => halSetButtonSfx(!devButtonSfx, false)}
+                onPress={() => {
+                  halSetButtonSfx(!devButtonSfx, false);
+                  notifySwInvalidate();
+                }}
               />
             </View>
             <View class="absolute left-[46] top-[216] w-[374] h-[96] rounded-[48] bg-[#343434]">
@@ -636,7 +652,10 @@ export function SetupPage() {
                   "absolute left-[268] top-[26] w-[76] h-[44] rounded-[22]",
                   devButtonVibrate ? "bg-[#4ad78c]" : "bg-[#707070]"
                 )}
-                onPress={() => halSetButtonVibrate(!devButtonVibrate, false)}
+                onPress={() => {
+                  halSetButtonVibrate(!devButtonVibrate, false);
+                  notifySwInvalidate();
+                }}
               />
             </View>
             <View
@@ -645,6 +664,7 @@ export function SetupPage() {
                 halSetButtonSfx(devButtonSfx, true);
                 halSetButtonVibrate(devButtonVibrate, true);
                 setupScreen = 0;
+                notifySwInvalidate();
               }}
             >
               <View class="absolute left-0 top-[19] w-[160] h-[32] flex items-center justify-center">
@@ -670,13 +690,17 @@ export function SetupPage() {
                   "absolute left-[268] top-[26] w-[76] h-[44] rounded-[22]",
                   devWifiEnabled ? "bg-[#4ad78c]" : "bg-[#707070]"
                 )}
-                onPress={() => halSetWifiEnabled(!devWifiEnabled)}
+                onPress={() => {
+                  halSetWifiEnabled(!devWifiEnabled);
+                  notifySwInvalidate();
+                }}
               />
             </View>
             <View
               class="absolute left-[153] top-[336] w-[160] h-[70] rounded-[35] bg-[#4ad78c]"
               onPress={() => {
                 setupScreen = 0;
+                notifySwInvalidate();
               }}
             >
               <View class="absolute left-0 top-[19] w-[160] h-[32] flex items-center justify-center">
@@ -706,6 +730,7 @@ export function SetupPage() {
                   timeSecRoller.value()
                 );
                 setupScreen = 0;
+                notifySwInvalidate();
               }}
             >
               <View class="absolute left-0 top-[19] w-[160] h-[32] flex items-center justify-center">
@@ -715,7 +740,7 @@ export function SetupPage() {
           </View>
         </Match>
 
-        <Match>
+        <Match when={setupScreen === 6}>
           <View class="absolute inset-0 w-[466] h-[466] bg-[#000000] contain-strict">
             <View class="absolute left-0 top-[68] w-[466] h-[34] flex items-center justify-center">
               <Text class="w-[466] h-[34] text-2xl font-bold text-[#ffffff] text-center">Set Date</Text>
@@ -735,6 +760,29 @@ export function SetupPage() {
                   devSecond
                 );
                 setupScreen = 0;
+                notifySwInvalidate();
+              }}
+            >
+              <View class="absolute left-0 top-[19] w-[160] h-[32] flex items-center justify-center">
+                <Text class="w-[160] h-[32] text-2xl font-bold text-[#0f5831] text-center">OK</Text>
+              </View>
+            </View>
+          </View>
+        </Match>
+
+        <Match>
+          <View class="absolute inset-0 w-[466] h-[466] bg-[#000000] contain-strict">
+            <View class="absolute left-0 top-[132] w-[466] h-[36] flex items-center justify-center">
+              <Text class="w-[466] h-[36] text-2xl font-bold text-[#4ad78c] text-center">Factory Diagnostics</Text>
+            </View>
+            <View class="absolute left-0 top-[196] w-[466] h-[32] flex items-center justify-center">
+              <Text class="w-[466] h-[32] text-2xl text-[#ffffff] text-center">Perceus-UI v0.5</Text>
+            </View>
+            <View
+              class="absolute left-[153] top-[336] w-[160] h-[70] rounded-[35] bg-[#4ad78c]"
+              onPress={() => {
+                setupScreen = 0;
+                notifySwInvalidate();
               }}
             >
               <View class="absolute left-0 top-[19] w-[160] h-[32] flex items-center justify-center">

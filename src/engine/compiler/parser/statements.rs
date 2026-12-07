@@ -901,6 +901,8 @@ impl<'source> Parser<'source> {
                     && !self.current().line_terminator_before
                     && self.is_punctuator(Punctuator::Not)
                 {
+                    let span = self.current().span;
+                    self.record_ts_erase(span.start.byte_offset, span.end.byte_offset);
                     self.advance()?;
                 }
                 let local_hint = self.maybe_parse_ts_type_annotation()?;
@@ -994,6 +996,8 @@ impl<'source> Parser<'source> {
                     && !self.current().line_terminator_before
                     && self.is_punctuator(Punctuator::Not)
                 {
+                    let span = self.current().span;
+                    self.record_ts_erase(span.start.byte_offset, span.end.byte_offset);
                     self.advance()?;
                 }
                 let local_hint = self.maybe_parse_ts_type_annotation()?;
