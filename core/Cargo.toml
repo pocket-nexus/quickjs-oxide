@@ -39,3 +39,5 @@ gc-stress = []
 ic-stats = []
 # Counts Perceus eager drops, in-place reuse hits/misses, and PackedStruct operations.
 perceus-stats = []
+# Unboxed single-precision `f32` register instructions for 32-bit FPU hardware.
+f32 = []

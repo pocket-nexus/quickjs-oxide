@@ -138,16 +138,8 @@ pub(crate) fn lower_script_into(
     lower_script_with(runtime, script, TreeCache::default())
 }
 
-/// [`lower_script_into`] for a script the caller no longer needs: each
-/// function's source text moves into its unit instead of being copied.
-pub(crate) fn lower_owned_script_into(
-    runtime: &mut Compiler<'_>,
-    script: UnlinkedFunction,
-) -> Result<LoweredScript, LowerError> {
-    lower_owned_script_into_with_perceus(runtime, script, true)
-}
-
-/// [`lower_owned_script_into`] with explicit Perceus/PackedStruct lowering toggle.
+/// Lowers a script the caller no longer needs with explicit Perceus/PackedStruct lowering toggle:
+/// each function's source text moves into its unit instead of being copied.
 pub(crate) fn lower_owned_script_into_with_perceus(
     runtime: &mut Compiler<'_>,
     script: UnlinkedFunction,
@@ -176,6 +168,7 @@ pub(crate) fn lower_owned_script_into_with_diagnostics(
     lower_script_with(runtime, &script, tree)
 }
 
+#[cfg(feature = "f32")]
 fn tree_uses_ts_f32(function: &UnlinkedFunction) -> bool {
     let meta = function.metadata();
     if matches!(
@@ -202,6 +195,7 @@ fn tree_uses_ts_f32(function: &UnlinkedFunction) -> bool {
 /// Scans a root script/module function for `const name = new Float32Array(...)`
 /// single-write global/module bindings when the tree uses TypeScript `: f32` /
 /// `: Float32Array` hints.
+#[cfg(feature = "f32")]
 fn collect_const_f32_array_globals(script: &UnlinkedFunction, out: &mut FxHashSet<JsString>) {
     let code = script.code();
     let closures = script.closure_variables();
@@ -254,6 +248,7 @@ fn lower_script_with(
     script: &UnlinkedFunction,
     mut tree: TreeCache,
 ) -> Result<LoweredScript, LowerError> {
+    #[cfg(feature = "f32")]
     if tree_uses_ts_f32(script) {
         tree.tree_has_ts_f32 = true;
         collect_const_f32_array_globals(script, &mut tree.ts_f32_array_globals);
@@ -470,15 +465,25 @@ fn negated_jump(op: Opcode) -> Option<Opcode> {
         JNeqI => JEqI,
         JStrictEqI => JStrictNeqI,
         JStrictNeqI => JStrictEqI,
+        #[cfg(feature = "f32")]
         JLtF32 => JNltF32,
+        #[cfg(feature = "f32")]
         JNltF32 => JLtF32,
+        #[cfg(feature = "f32")]
         JLteF32 => JNlteF32,
+        #[cfg(feature = "f32")]
         JNlteF32 => JLteF32,
+        #[cfg(feature = "f32")]
         JGtF32 => JNgtF32,
+        #[cfg(feature = "f32")]
         JNgtF32 => JGtF32,
+        #[cfg(feature = "f32")]
         JGteF32 => JNgteF32,
+        #[cfg(feature = "f32")]
         JNgteF32 => JGteF32,
+        #[cfg(feature = "f32")]
         JEqF32 => JNeqF32,
+        #[cfg(feature = "f32")]
         JNeqF32 => JEqF32,
         _ => return None,
     })
@@ -505,12 +510,14 @@ fn lower_tree(
             let mut analysis = tree.analyses.pop().unwrap_or_default();
             analyze_into(function.code(), &mut analysis, &mut tree.analysis_scratch)?;
             let mut liveness = tree.livenesses.pop().unwrap_or_default();
-            compute_liveness(
-                function,
-                &analysis,
-                &mut liveness,
-                &mut tree.liveness_scratch,
-            );
+            if !tree.disable_perceus {
+                compute_liveness(
+                    function,
+                    &analysis,
+                    &mut liveness,
+                    &mut tree.liveness_scratch,
+                );
+            }
             let layout = Layout::of_with_liveness(function, &analysis, &liveness)?;
             (analysis, liveness, layout)
         }
@@ -530,12 +537,14 @@ fn lower_tree(
                 let mut c_analysis = tree.analyses.pop().unwrap_or_default();
                 analyze_into(child.code(), &mut c_analysis, &mut tree.analysis_scratch)?;
                 let mut c_liveness = tree.livenesses.pop().unwrap_or_default();
-                compute_liveness(
-                    child,
-                    &c_analysis,
-                    &mut c_liveness,
-                    &mut tree.liveness_scratch,
-                );
+                if !tree.disable_perceus {
+                    compute_liveness(
+                        child,
+                        &c_analysis,
+                        &mut c_liveness,
+                        &mut tree.liveness_scratch,
+                    );
+                }
                 let c_layout = Layout::of_with_liveness(child, &c_analysis, &c_liveness)?;
                 if !tree.disable_perceus {
                     let (c_cap_args, _) = captured_bindings(child)?;
@@ -567,23 +576,25 @@ fn lower_tree(
         let mut my_local_borrows: FxHashMap<u16, u8> = FxHashMap::default();
         if !tree.disable_perceus {
             // Propagate enclosing closure/local borrow masks into `function`'s closure slots.
-            for (cv_idx, cv) in function.closure_variables().iter().enumerate() {
-                match cv.source {
-                    ClosureSource::ParentClosure(p_cv) => {
-                        if let Some(&m) = parent_borrows.0.get(&p_cv)
-                            && m != 0
-                        {
-                            my_closure_borrows.insert(cv_idx as u16, m);
+            if !parent_borrows.0.is_empty() || !parent_borrows.1.is_empty() {
+                for (cv_idx, cv) in function.closure_variables().iter().enumerate() {
+                    match cv.source {
+                        ClosureSource::ParentClosure(p_cv) => {
+                            if let Some(&m) = parent_borrows.0.get(&p_cv)
+                                && m != 0
+                            {
+                                my_closure_borrows.insert(cv_idx as u16, m);
+                            }
                         }
-                    }
-                    ClosureSource::ParentLocal(p_loc) => {
-                        if let Some(&m) = parent_borrows.1.get(&p_loc)
-                            && m != 0
-                        {
-                            my_closure_borrows.insert(cv_idx as u16, m);
+                        ClosureSource::ParentLocal(p_loc) => {
+                            if let Some(&m) = parent_borrows.1.get(&p_loc)
+                                && m != 0
+                            {
+                                my_closure_borrows.insert(cv_idx as u16, m);
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
             // Module top-level `export function f(...)` / `function f(...)` link initializers.
@@ -597,70 +608,73 @@ fn lower_tree(
                 }
             }
             // Single-write `FClosure(c_idx); InitializeLocal/PutLocal/InitializeVarRef/PutVar` bindings.
-            let code = function.code();
-            let metadata = function.metadata();
-            let mut l_writes = vec![0u32; usize::from(metadata.local_count)];
-            let mut v_writes = vec![0u32; usize::from(metadata.closure_count)];
-            for insn in code {
-                match *insn {
-                    Instruction::PutLocal(x)
-                    | Instruction::InitializeLocal(x)
-                    | Instruction::SetLocal(x)
-                    | Instruction::PutLocalCheck(x)
-                    | Instruction::SetLocalCheck(x) => {
-                        if let Some(c) = l_writes.get_mut(usize::from(x)) {
-                            *c += 1;
+            if child_preview_by_const.iter().any(|&m| m != 0) {
+                let code = function.code();
+                let metadata = function.metadata();
+                let mut l_writes = vec![0u32; usize::from(metadata.local_count)];
+                let mut v_writes = vec![0u32; usize::from(metadata.closure_count)];
+                for insn in code {
+                    match *insn {
+                        Instruction::PutLocal(x)
+                        | Instruction::InitializeLocal(x)
+                        | Instruction::SetLocal(x)
+                        | Instruction::PutLocalCheck(x)
+                        | Instruction::SetLocalCheck(x) => {
+                            if let Some(c) = l_writes.get_mut(usize::from(x)) {
+                                *c += 1;
+                            }
                         }
-                    }
-                    Instruction::PutVar(x)
-                    | Instruction::PutVarInit(x)
-                    | Instruction::PutVarRef(x)
-                    | Instruction::InitializeVarRef(x)
-                    | Instruction::SetVarRef(x)
-                    | Instruction::PutVarRefCheck(x) => {
-                        if let Some(c) = v_writes.get_mut(usize::from(x)) {
-                            *c += 1;
+                        Instruction::PutVar(x)
+                        | Instruction::PutVarInit(x)
+                        | Instruction::PutVarRef(x)
+                        | Instruction::InitializeVarRef(x)
+                        | Instruction::SetVarRef(x)
+                        | Instruction::PutVarRefCheck(x) => {
+                            if let Some(c) = v_writes.get_mut(usize::from(x)) {
+                                *c += 1;
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
-            }
-            let fusible =
-                |at: usize| at < code.len() && analysis.depth[at].is_some() && !analysis.label[at];
-            for (pc, insn) in code.iter().enumerate() {
-                if analysis.depth[pc].is_none() {
-                    continue;
-                }
-                if let Instruction::FClosure(c_idx) = *insn {
-                    let mask = child_preview_by_const
-                        .get(c_idx as usize)
-                        .copied()
-                        .unwrap_or(0);
-                    if mask == 0 {
+                let fusible = |at: usize| {
+                    at < code.len() && analysis.depth[at].is_some() && !analysis.label[at]
+                };
+                for (pc, insn) in code.iter().enumerate() {
+                    if analysis.depth[pc].is_none() {
                         continue;
                     }
-                    let next = if fusible(pc + 1) && matches!(code[pc + 1], Instruction::SetName(_))
-                    {
-                        pc + 2
-                    } else {
-                        pc + 1
-                    };
-                    if fusible(next) {
-                        match code[next] {
-                            Instruction::PutLocal(l) | Instruction::InitializeLocal(l) => {
-                                if l_writes.get(usize::from(l)).copied() == Some(1) {
-                                    my_local_borrows.insert(l, mask);
+                    if let Instruction::FClosure(c_idx) = *insn {
+                        let mask = child_preview_by_const
+                            .get(c_idx as usize)
+                            .copied()
+                            .unwrap_or(0);
+                        if mask == 0 {
+                            continue;
+                        }
+                        let next =
+                            if fusible(pc + 1) && matches!(code[pc + 1], Instruction::SetName(_)) {
+                                pc + 2
+                            } else {
+                                pc + 1
+                            };
+                        if fusible(next) {
+                            match code[next] {
+                                Instruction::PutLocal(l) | Instruction::InitializeLocal(l) => {
+                                    if l_writes.get(usize::from(l)).copied() == Some(1) {
+                                        my_local_borrows.insert(l, mask);
+                                    }
                                 }
-                            }
-                            Instruction::PutVar(cv)
-                            | Instruction::PutVarInit(cv)
-                            | Instruction::PutVarRef(cv)
-                            | Instruction::InitializeVarRef(cv) => {
-                                if v_writes.get(usize::from(cv)).copied() == Some(1) {
-                                    my_closure_borrows.insert(cv, mask);
+                                Instruction::PutVar(cv)
+                                | Instruction::PutVarInit(cv)
+                                | Instruction::PutVarRef(cv)
+                                | Instruction::InitializeVarRef(cv) => {
+                                    if v_writes.get(usize::from(cv)).copied() == Some(1) {
+                                        my_closure_borrows.insert(cv, mask);
+                                    }
                                 }
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
                 }
@@ -1100,6 +1114,7 @@ fn check_surface(function: &UnlinkedFunction) -> Result<(), LowerError> {
 }
 
 /// A symbolic operand-stack entry.
+#[cfg_attr(not(feature = "f32"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Entry {
     /// In `T(d)` for the entry's own depth `d`.
@@ -1199,6 +1214,7 @@ impl Compare {
         }
     }
 
+    #[cfg(feature = "f32")]
     fn jump_f32(self, taken_when: bool) -> Opcode {
         use Opcode as O;
         match (self, taken_when) {
@@ -1217,6 +1233,7 @@ impl Compare {
         }
     }
 
+    #[cfg(feature = "f32")]
     fn value_f32(self) -> Opcode {
         match self {
             Compare::Lt => Opcode::LtF32,
@@ -1878,8 +1895,16 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 return Err(LowerError::Internal("load of a register entry".into()));
             }
             Entry::F32Reg(src) => {
-                let b = Self::r8(src)?;
-                self.emit(|builder| builder.ab(Opcode::FromF32, a, b));
+                #[cfg(feature = "f32")]
+                {
+                    let b = Self::r8(src)?;
+                    self.emit(|builder| builder.ab(Opcode::FromF32, a, b));
+                }
+                #[cfg(not(feature = "f32"))]
+                {
+                    let _ = (a, src);
+                    return Err(LowerError::Internal("f32 disabled".into()));
+                }
             }
             Entry::F32Const(bits) => {
                 let f = f32::from_bits(bits as u32);
@@ -1932,6 +1957,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             && (self.f32_array_regs[(reg / 64) as usize] & (1u64 << (reg % 64))) != 0
     }
 
+    #[cfg_attr(not(feature = "f32"), allow(dead_code))]
     #[inline]
     fn is_numeric_hint_reg(&self, reg: u32) -> bool {
         self.has_ts_f32
@@ -1939,6 +1965,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             && (self.numeric_hint_regs[(reg / 64) as usize] & (1u64 << (reg % 64))) != 0
     }
 
+    #[cfg_attr(not(feature = "f32"), allow(dead_code))]
     #[inline]
     fn is_f32_entry(&self, entry: Entry) -> bool {
         matches!(
@@ -1947,6 +1974,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         )
     }
 
+    #[cfg_attr(not(feature = "f32"), allow(dead_code))]
     #[inline]
     fn is_f32_array_at(&self, depth: usize) -> bool {
         if !self.has_ts_f32 {
@@ -1961,6 +1989,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
 
     /// True when `entry` is guaranteed numeric (never a string/BigInt/object) so
     /// `+` or relational comparison against an `f32` operand can safely use `*F32`.
+    #[cfg_attr(not(feature = "f32"), allow(dead_code))]
     #[inline]
     fn is_safe_f32_partner(&self, entry: Entry, allow_canon: bool) -> bool {
         match entry {
@@ -1973,6 +2002,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
     }
 
     /// Returns the register holding `depth` as an unboxed `f32` value.
+    #[cfg(feature = "f32")]
     fn operand_f32(&mut self, depth: usize) -> Result<u8, LowerError> {
         let dst = Self::r8(self.temp(depth))?;
         self.max_scratch = self.max_scratch.max(depth as u32 + 1);
@@ -2027,6 +2057,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         }
     }
 
+    #[cfg(feature = "f32")]
     fn push_result_f32(&mut self, pc: u32) -> Result<(), LowerError> {
         let depth = self.stack.len();
         if depth < 64 {
@@ -2052,6 +2083,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         self.max_scratch = self.max_scratch.max(depth as u32 + 1);
         match entry {
             Entry::Canon | Entry::Marker => {}
+            #[cfg(feature = "f32")]
             Entry::CanonF32 => {
                 if self.spilled(depth) {
                     let tr = self.transfer()?;
@@ -2139,6 +2171,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
     fn copy_entry(&mut self, dst: u32, depth: usize) -> Result<(), LowerError> {
         match self.stack[depth] {
             Entry::Canon => self.mov(dst, self.temp(depth)),
+            #[cfg(feature = "f32")]
             Entry::CanonF32 => {
                 if !Self::is_wide(dst) && !Self::is_wide(self.temp(depth)) {
                     let (d, s) = (Self::r8(dst)?, Self::r8(self.temp(depth))?);
@@ -2163,6 +2196,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
     ) -> Result<(), LowerError> {
         match entry {
             Entry::Canon => self.mov(dst, self.temp(val_depth)),
+            #[cfg(feature = "f32")]
             Entry::CanonF32 => {
                 if !Self::is_wide(dst) && !Self::is_wide(self.temp(val_depth)) {
                     let (d, s) = (Self::r8(dst)?, Self::r8(self.temp(val_depth))?);
@@ -2321,6 +2355,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
     ) -> Result<(), LowerError> {
         let producer = self.last_dest;
         let spilled = self.spill_aliases(register)?;
+        #[cfg(feature = "f32")]
         if self.is_f32_reg(register) {
             let dst = Self::r8(register)?;
             match entry {
@@ -2673,6 +2708,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 self.emit(|b| b.ab(Opcode::NewCell, register, register));
             }
         }
+        #[cfg(feature = "f32")]
         if self.has_ts_f32 {
             let param_bound = usize::from(metadata.argument_count).min(8);
             for k in 0..param_bound {
@@ -2772,6 +2808,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             }
         }
         let instruction = &self.code[pc];
+        #[cfg(feature = "f32")]
         if self.has_ts_f32
             && let I::GetVar(cv) = *instruction
             && let Some(consumed) = self.try_lower_math_f32(pc, cv)?
@@ -2782,6 +2819,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             return self.compare(compare, pc);
         }
         if let Some(op) = unary(instruction) {
+            #[cfg(feature = "f32")]
             if self.has_ts_f32
                 && matches!(op, Opcode::Neg | Opcode::Plus)
                 && let Some(top) = self.stack.len().checked_sub(1)
@@ -3172,14 +3210,17 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 self.push_result(at)?;
             }
             I::GetArrayEl => {
-                let top = self.stack.len();
-                if top >= 2 && !self.spilled(top - 1) && self.is_f32_array_at(top - 2) {
-                    let (_, [object, key]) = self.pop_operands::<2>()?;
-                    let dst = self.result_register()?;
-                    let at = self.emit(|b| b.abc(Opcode::GetF32Elem, dst, object, key));
-                    self.push_result_f32(at)?;
-                    self.emit_drop_after_use(pc)?;
-                    return Ok(1);
+                #[cfg(feature = "f32")]
+                {
+                    let top = self.stack.len();
+                    if top >= 2 && !self.spilled(top - 1) && self.is_f32_array_at(top - 2) {
+                        let (_, [object, key]) = self.pop_operands::<2>()?;
+                        let dst = self.result_register()?;
+                        let at = self.emit(|b| b.abc(Opcode::GetF32Elem, dst, object, key));
+                        self.push_result_f32(at)?;
+                        self.emit_drop_after_use(pc)?;
+                        return Ok(1);
+                    }
                 }
                 let (_, [object, key]) = self.pop_operands::<2>()?;
                 let dst = self.result_register()?;
@@ -3229,21 +3270,24 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 self.emit_drop_after_use(pc)?;
             }
             I::PutArrayEl => {
-                let top = self.stack.len();
-                if self.has_ts_f32
-                    && top >= 3
-                    && !self.spilled(top - 1)
-                    && (self.is_f32_entry(self.stack[top - 1])
-                        || (self.is_f32_array_at(top - 3)
-                            && self.is_safe_f32_partner(self.stack[top - 1], true)))
+                #[cfg(feature = "f32")]
                 {
-                    let object = self.operand(top - 3)?;
-                    let key = self.operand(top - 2)?;
-                    let val = self.operand_f32(top - 1)?;
-                    self.stack.truncate(top - 3);
-                    self.emit(|b| b.abc(Opcode::SetF32Elem, object, key, val));
-                    self.emit_drop_after_use(pc)?;
-                    return Ok(1);
+                    let top = self.stack.len();
+                    if self.has_ts_f32
+                        && top >= 3
+                        && !self.spilled(top - 1)
+                        && (self.is_f32_entry(self.stack[top - 1])
+                            || (self.is_f32_array_at(top - 3)
+                                && self.is_safe_f32_partner(self.stack[top - 1], true)))
+                    {
+                        let object = self.operand(top - 3)?;
+                        let key = self.operand(top - 2)?;
+                        let val = self.operand_f32(top - 1)?;
+                        self.stack.truncate(top - 3);
+                        self.emit(|b| b.abc(Opcode::SetF32Elem, object, key, val));
+                        self.emit_drop_after_use(pc)?;
+                        return Ok(1);
+                    }
                 }
                 let (_, [object, key, value]) = self.pop_operands::<3>()?;
                 self.emit(|b| b.abc(Opcode::SetElem, object, key, value));
@@ -4321,6 +4365,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             None
         };
         let top = self.stack.len();
+        #[cfg(feature = "f32")]
         if self.has_ts_f32 && top >= 2 && !self.spilled(top - 1) {
             let (l_ent, r_ent) = (self.stack[top - 2], self.stack[top - 1]);
             if (self.is_f32_entry(l_ent) && self.is_safe_f32_partner(r_ent, false))
@@ -4466,6 +4511,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
 
     fn binary(&mut self, op: Opcode, immediate: Option<Opcode>) -> Result<(), LowerError> {
         let top = self.stack.len();
+        #[cfg(feature = "f32")]
         if self.has_ts_f32 && top >= 2 && !self.spilled(top - 1) {
             let (l_ent, r_ent) = (self.stack[top - 2], self.stack[top - 1]);
             // `(f32_expr | 0)` / `(f32_expr >> 0)` / `(f32_expr << 0)` -> `ToI32F32`!
@@ -4515,6 +4561,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         Ok(())
     }
 
+    #[cfg(feature = "f32")]
     fn range_touches_f32(&self, start_pc: usize, end_pc: usize) -> bool {
         for k in start_pc..end_pc {
             match self.code[k] {
@@ -4565,6 +4612,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
     /// Lowers `Math.<intrinsic>(...)` directly to `*F32` opcodes inside TypeScript
     /// `: f32` / `: Float32Array` units when `Math` is an unshadowed global and
     /// either the intrinsic is `fround` or the call touches an `f32` operand/target.
+    #[cfg(feature = "f32")]
     fn try_lower_math_f32(&mut self, pc: usize, cv: u16) -> Result<Option<usize>, LowerError> {
         let Some(var) = self.function.closure_variables().get(usize::from(cv)) else {
             return Ok(None);

@@ -5,9 +5,10 @@
 //! platform libm; its architecture-specific optimizations remain enabled.
 
 pub(crate) use libm::{
-    atan, atan2, atan2f, cbrt, cos, cosf, cosh, exp, expm1, log, log1p, log2, log10, sin, sinf,
-    sinh, tan, tanh,
+    atan, atan2, cbrt, cos, cosh, exp, expm1, log, log1p, log2, log10, sin, sinh, tan, tanh,
 };
+#[cfg(feature = "f32")]
+pub(crate) use libm::{atan2f, cosf, sinf};
 
 #[cfg(any(test, target_arch = "wasm32"))]
 mod acos;
@@ -19,16 +20,21 @@ mod asinh;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use self::{acos::acos, asin::asin, asinh::asinh};
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use libm::{
-    acos, asin, asinh, ceil, ceilf, floor, floorf, pow, sqrt, sqrtf, trunc, truncf,
-};
+pub(crate) use libm::{acos, asin, asinh, ceil, floor, pow, sqrt, trunc};
+#[cfg(all(not(target_arch = "wasm32"), feature = "f32"))]
+pub(crate) use libm::{ceilf, floorf, sqrtf, truncf};
 #[cfg(target_arch = "wasm32")]
-pub(crate) use wasm::{ceil, ceilf, floor, floorf, pow, sqrt, sqrtf, trunc, truncf};
+pub(crate) use wasm::{ceil, floor, pow, sqrt, trunc};
+#[cfg(all(target_arch = "wasm32", feature = "f32"))]
+pub(crate) use wasm::{ceilf, floorf, sqrtf, truncf};
 
 #[cfg(target_arch = "wasm32")]
 mod wasm {
+    #[cfg(feature = "f32")]
     use core::arch::wasm32::{
         f32x4_ceil, f32x4_extract_lane, f32x4_floor, f32x4_splat, f32x4_sqrt, f32x4_trunc,
+    };
+    use core::arch::wasm32::{
         f64x2_ceil, f64x2_extract_lane, f64x2_floor, f64x2_splat, f64x2_sqrt, f64x2_trunc,
     };
 
@@ -59,24 +65,28 @@ mod wasm {
         f64x2_extract_lane::<0>(f64x2_trunc(f64x2_splat(value)))
     }
 
+    #[cfg(feature = "f32")]
     #[inline]
     #[target_feature(enable = "simd128")]
     pub(crate) fn sqrtf(value: f32) -> f32 {
         f32x4_extract_lane::<0>(f32x4_sqrt(f32x4_splat(value)))
     }
 
+    #[cfg(feature = "f32")]
     #[inline]
     #[target_feature(enable = "simd128")]
     pub(crate) fn floorf(value: f32) -> f32 {
         f32x4_extract_lane::<0>(f32x4_floor(f32x4_splat(value)))
     }
 
+    #[cfg(feature = "f32")]
     #[inline]
     #[target_feature(enable = "simd128")]
     pub(crate) fn ceilf(value: f32) -> f32 {
         f32x4_extract_lane::<0>(f32x4_ceil(f32x4_splat(value)))
     }
 
+    #[cfg(feature = "f32")]
     #[inline]
     #[target_feature(enable = "simd128")]
     pub(crate) fn truncf(value: f32) -> f32 {
@@ -124,6 +134,7 @@ pub(crate) fn log_base(value: f64, base: f64) -> f64 {
 
 /// ECMAScript `Math.round` on `f32`: halves round toward +∞ on the 32-bit
 /// representation, preserving `-0.0` for `[-0.5, -0.0]` with zero `f64` ops.
+#[cfg(any(feature = "f32", test))]
 #[inline]
 pub(crate) fn round_half_up_f32(value: f32) -> f32 {
     let mut bits = value.to_bits();
@@ -145,6 +156,7 @@ pub(crate) fn round_half_up_f32(value: f32) -> f32 {
 }
 
 /// ECMAScript `Math.min(x, y)` on `f32`: propagates `NaN` and orders `-0.0 < +0.0`.
+#[cfg(any(feature = "f32", test))]
 #[inline]
 pub(crate) fn min_f32(x: f32, y: f32) -> f32 {
     if x.is_nan() || y.is_nan() {
@@ -157,6 +169,7 @@ pub(crate) fn min_f32(x: f32, y: f32) -> f32 {
 }
 
 /// ECMAScript `Math.max(x, y)` on `f32`: propagates `NaN` and orders `-0.0 < +0.0`.
+#[cfg(any(feature = "f32", test))]
 #[inline]
 pub(crate) fn max_f32(x: f32, y: f32) -> f32 {
     if x.is_nan() || y.is_nan() {
@@ -169,6 +182,7 @@ pub(crate) fn max_f32(x: f32, y: f32) -> f32 {
 }
 
 /// ECMAScript `ToInt32(f64::from(value))` directly on `f32` without `f64` conversion.
+#[cfg(any(feature = "f32", test))]
 #[inline]
 pub(crate) fn f32_to_int32(value: f32) -> i32 {
     if value > -2_147_483_648.0 && value < 2_147_483_648.0 {
@@ -195,6 +209,7 @@ pub(crate) fn f32_to_int32(value: f32) -> i32 {
 /// Converts an unboxed `f32` to a canonical JS [`crate::Value`] (`Int32` when
 /// integral in `i32` range and not `-0.0`, else IEEE-754 `f64` `Number`) using
 /// pure integer bit operations so 32-bit FPU targets never call `__extendsfdf2`.
+#[cfg(any(feature = "f32", test))]
 #[inline]
 pub(crate) fn value_from_f32(value: f32) -> crate::Value {
     let bits = value.to_bits();

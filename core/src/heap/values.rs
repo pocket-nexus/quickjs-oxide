@@ -79,26 +79,16 @@ pub struct Range {
     pub len: u32,
 }
 
-const LOG_LEN: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0usize;
-    while i < 255 {
-        let log = i as u8;
-        let exp = log & 0x7f;
-        if exp <= 31 {
-            table[i] = ((((2 | (log >> 7)) as u64) << exp) >> 1) as u32;
-        }
-        i += 1;
-    }
-    table
-};
-
 impl Range {
     pub const EMPTY: Range = Range { start: 0, len: 0 };
 
     #[inline(always)]
     pub const fn len_from_log(log: u8) -> u32 {
-        LOG_LEN[log as usize]
+        if log == u8::MAX {
+            0
+        } else {
+            ((((2 | (log >> 7)) as u64) << (log & 0x7f)) >> 1) as u32
+        }
     }
 
     /// The `u8` code stored in object headers: the class's exponent, with
@@ -140,10 +130,10 @@ impl Range {
 
     #[inline]
     pub const fn from_log(start: u32, log: u8) -> Range {
-        let len = LOG_LEN[log as usize];
-        if len == 0 {
+        if log == u8::MAX {
             Range::EMPTY
         } else {
+            let len = ((((2 | (log >> 7)) as u64) << (log & 0x7f)) >> 1) as u32;
             Range { start, len }
         }
     }
@@ -218,6 +208,18 @@ impl ValueHeap {
         }
         let (len, class) = class_for(len);
         self.alloc_class(len, class, room)
+    }
+
+    /// Allocates a range and returns `(start, log)` directly without recomputing `class_of`.
+    #[inline]
+    pub fn alloc_with_log(&mut self, len: u32, room: &mut Room) -> (u32, u8) {
+        if len == 0 {
+            return (0, u8::MAX);
+        }
+        let (len, class) = class_for(len);
+        let log = ((class >> 1) | ((class & 1) << 7)) as u8;
+        let range = self.alloc_class(len, class, room);
+        (range.start, log)
     }
 
     /// [`ValueHeap::alloc`] for an object's named property slots, using the
@@ -337,6 +339,29 @@ impl ValueHeap {
         new
     }
 
+    #[inline(always)]
+    fn poison_slots(&mut self, start: usize, len: usize) {
+        let slice = &mut self.values[start..start + len];
+        match len {
+            1 => slice[0] = Value::EMPTY,
+            2 => {
+                slice[0] = Value::EMPTY;
+                slice[1] = Value::EMPTY;
+            }
+            3 => {
+                slice[0] = Value::EMPTY;
+                slice[1] = Value::EMPTY;
+                slice[2] = Value::EMPTY;
+            }
+            4 => slice.copy_from_slice(&[Value::EMPTY; 4]),
+            6 => slice.copy_from_slice(&[Value::EMPTY; 6]),
+            8 => slice.copy_from_slice(&[Value::EMPTY; 8]),
+            12 => slice.copy_from_slice(&[Value::EMPTY; 12]),
+            16 => slice.copy_from_slice(&[Value::EMPTY; 16]),
+            _ => slice.fill(Value::EMPTY),
+        }
+    }
+
     /// Returns a range to its exact size-class bucket. The slots are poisoned
     /// with `EMPTY`.
     #[inline]
@@ -345,10 +370,23 @@ impl ValueHeap {
             return;
         }
         debug_assert_eq!(class_len(range.len), range.len);
-        let start = range.start as usize;
-        self.values[start..start + range.len as usize].fill(Value::EMPTY);
+        self.poison_slots(range.start as usize, range.len as usize);
         self.push(range.start, class_of(range.len));
         self.free_slots += range.len as usize;
+    }
+
+    /// Sweeps a dead range encoded as `(start, log)` during collection without
+    /// recomputing `class_of`.
+    #[inline]
+    pub fn release_log_below(&mut self, start: u32, log: u8, high_water: u32) {
+        if log == u8::MAX || start >= high_water {
+            return;
+        }
+        let len = Range::len_from_log(log);
+        let class = u32::from(((log & 0x7f) << 1) | (log >> 7));
+        self.poison_slots(start as usize, len as usize);
+        self.push(start, class);
+        self.free_slots += len as usize;
     }
 
     /// Sweeps a dead range during collection: recycles it into its exact class

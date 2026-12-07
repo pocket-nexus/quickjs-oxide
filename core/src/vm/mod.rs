@@ -128,10 +128,6 @@ pub(crate) struct NativeSite {
 pub struct VmStack {
     pub(crate) registers: Vec<Value>,
     pub(crate) frames: Vec<Frame>,
-    /// Cached `frames.last().map_or(0, |f| f.base)` so `run_at` can read the
-    /// active frame base in one scalar load without holding `base` in a
-    /// callee-saved register across dispatch.
-    pub(crate) frame_base: u32,
     /// `registers[..top]` are roots: the running frame's window and
     /// everything below it.
     pub(crate) top: u32,
@@ -199,7 +195,6 @@ impl Default for VmStack {
         VmStack {
             registers: Vec::new(),
             frames: Vec::new(),
-            frame_base: 0,
             top: 0,
             stale_from: u32::MAX,
             limit: DEFAULT_STACK_LIMIT,
@@ -223,15 +218,12 @@ impl Default for VmStack {
 impl VmStack {
     #[inline(always)]
     pub(crate) fn push_frame(&mut self, frame: Frame) {
-        self.frame_base = frame.base;
         self.frames.push(frame);
     }
 
     #[inline(always)]
     pub(crate) fn pop_frame(&mut self) -> Option<Frame> {
-        let frame = self.frames.pop()?;
-        self.frame_base = self.frames.last().map_or(0, |f| f.base);
-        Some(frame)
+        self.frames.pop()
     }
 
     /// Makes `registers[..end]` addressable, plus [`SPAN`] values of

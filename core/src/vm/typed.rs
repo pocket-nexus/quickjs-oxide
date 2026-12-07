@@ -377,6 +377,7 @@ pub(crate) fn fast_set(
 /// `a[i]` for a typed array and a non-negative `i32` index, returning unboxed
 /// `f32` bits in `Value::int32(...)` with zero `f64` conversion on `Float32Array`
 /// and integer typed arrays (`None` defers to the slow path).
+#[cfg(feature = "f32")]
 #[inline(never)]
 pub(crate) fn fast_get_f32_bits(
     objects: &Arena<ObjectHeader>,
@@ -423,6 +424,7 @@ pub(crate) fn fast_get_f32_bits(
 /// `a[i] = from_f32_bits(raw_bits)` for a typed array and a non-negative `i32`
 /// index, writing raw 32-bit IEEE-754 bytes directly on `Float32Array` with
 /// zero `f64` conversion.
+#[cfg(feature = "f32")]
 #[inline(never)]
 pub(crate) fn fast_set_f32_bits(
     objects: &Arena<ObjectHeader>,

@@ -97,27 +97,48 @@ sample shows `fail`.
 ## ts-suite
 
 ```sh
-python3 scripts/benchmark/bench.py ts-suite build --edition js --oracle node --output target/ts-suite-js
-python3 scripts/benchmark/bench.py ts-suite build --edition ts --output target/ts-suite-ts
+python3 scripts/benchmark/bench.py ts-suite build --edition js --group all --oracle node --output target/ts-suite-js
+python3 scripts/benchmark/bench.py ts-suite build --edition ts --group all --oracle node --output target/ts-suite-ts
 python3 scripts/benchmark/bench.py ts-suite table \
-  target/ts-bench-js/results.json target/ts-bench-ts/results.json --reference base_js
+  target/ts-bench-js/results.json target/ts-bench-ts/results.json \
+  --memory-results target/ts-mem-js.json target/ts-mem-ts.json \
+  --reference qjs_js --gate zero-tax
 ```
 
-`ts-suite build` generates the eight project-authored TypeScript V8-v7 domain
-programs (`ts-v8-richards`, `ts-v8-deltablue`, `ts-v8-crypto`,
-`ts-v8-raytrace`, `ts-v8-earley-boyer`, `ts-v8-regexp`, `ts-v8-splay`,
-`ts-v8-navier-stokes`) and a `run` manifest. `--edition ts` emits `.ts` sources
-using `const enum`, `interface`, generic classes and explicit type annotations
-for direct TypeScript compilation; `--edition js` emits the paired plain-JS
-baseline with runtime enum objects and erased types, identical loop counts and
-identical checksum outputs. `--smoke` uses small iteration counts for
-verification, and `--oracle` checks every generated program's stdout at build
-time.
+`ts-suite build` generates paired, strictly symmetric workloads in erasable
+TypeScript (`--edition ts`) and 1:1 type-erased JavaScript (`--edition js`)
+together with a `run`/`memory` manifest. Both editions use identical lexical
+constants (`const MASK = ...`) and identical ES2022 class field declarations,
+avoiding `const enum` vs runtime-object asymmetry or bundler constant folding.
+Both editions run unmodified on Node 23.6+ (`--oracle node`) and `qjs` with
+identical deterministic checksum lines; `--smoke` uses small iteration counts
+for build-time verification.
 
-`ts-suite table` merges one or more `run` `results.json` files and prints a
-Markdown table of median wall time, retired instructions and peak memory
-footprint alongside each engine's ratios and geometric means relative to
-`--reference`.
+`--group` selects one or more of four orthogonal axes (`all`, the default,
+selects the first three = 15 workloads; `all-f32` adds `f32` = 18 workloads):
+
+- `zero-tax` (`ts-zero-*`, 7 cases): compute, OOP, RegExp and `Float64Array`
+  programs (`richards`, `deltablue`, `crypto`, `raytrace`, `earley-boyer`,
+  `regexp`, `navier-stokes`) where untyped JS already gets inline-cache and flat
+  Perceus reuse — measures the pure overhead of direct `.ts` execution;
+- `structural` (`ts-struct-*`, 4 cases): programs (`packed-cloud`,
+  `nested-state`, `array-with`, `sroa-pipeline`) where TypeScript `interface`
+  schemas unlock `PackedSlab` density, nested state-tree Perceus reuse,
+  `ReuseArrayWith` or SROA beyond untyped JS analysis;
+- `polymorphic` (`ts-poly-*`, 4 cases): guardrail programs (`mixed-receivers`,
+  `width-subtypes`, `splay-nullable`, `shared-escape`) exercising mixed
+  `class`/literal dispatch, structural width subtypes, nullable recursive trees
+  and shared (`rc > 1`) copy-on-write escapes;
+- `f32` (`ts-f32-*`, 3 cases): opt-in `--features f32` single-precision
+  `Float32Array` + `: f32` register kernels (`heat-stencil`, `fir-filter`,
+  `spring-soa`).
+
+`ts-suite table` merges one or more `run` `results.json` files (and optional
+`memory --output` JSON files via `--memory-results` for cross-platform RSS KiB
+and GC collection counts), prints a grouped Markdown table with per-group
+geometric means relative to `--reference`, and optionally evaluates `--gate
+zero-tax` (exiting 1 if any `zero-tax` or `polymorphic` workload exceeds
+`--max-instr-ratio`, default `1.02`).
 
 ## fixed-matrix
 

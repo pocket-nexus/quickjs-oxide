@@ -4084,7 +4084,29 @@ fn string_and_bigint_handles_avoid_reallocation_on_round_trip() {
     );
 }
 
-#[cfg(feature = "typescript")]
+#[cfg(all(feature = "typescript", not(feature = "f32")))]
+#[test]
+fn ts_f32_annotation_falls_back_to_number_without_f32_feature() {
+    use quickjs_oxide::EvalOptions;
+    let ts_src = r#"
+        type f32 = number;
+        const arr = new Float32Array([1.5, 2.5]);
+        function add(a: f32, b: f32, buf: Float32Array): f32 {
+            return a + b + buf[0] + buf[1];
+        }
+        globalThis.fallbackOut = add(1.25, 2.75, arr);
+    "#;
+    let rt = Runtime::new();
+    let disasm = rt.disassemble(ts_src.as_bytes(), "fallback.ts").unwrap();
+    assert!(!disasm.contains("F32"), "unexpected F32 opcode:\n{disasm}");
+    let ctx = rt.context();
+    let opts = EvalOptions::new("fallback.ts").typescript();
+    ctx.eval_with_options(ts_src, &opts).unwrap();
+    let out: f64 = ctx.eval_as("fallbackOut").unwrap();
+    assert!((out - 8.0).abs() < 1e-9);
+}
+
+#[cfg(feature = "f32")]
 #[test]
 fn perceus_f32_unboxed_registers_and_float32array() {
     use quickjs_oxide::engine::api::image::compile_script_image_with_ts;

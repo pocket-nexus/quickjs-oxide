@@ -15,8 +15,10 @@ startup are few.
 import argparse
 from collections import defaultdict
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import re
+import resource
 import shutil
 import subprocess
 import sys
@@ -190,8 +192,22 @@ def profile_names(text, binary):
 
 
 def run_callgrind(valgrind, command, output):
-    subprocess.run([valgrind, "--tool=callgrind", "--demangle=no", f"--callgrind-out-file={output}", *command],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    env = dict(os.environ)
+    env["DEBUGINFOD_URLS"] = ""
+
+    def limit_nofile():
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft > 4096:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (min(4096, hard), hard))
+
+    subprocess.run(
+        [valgrind, "--tool=callgrind", "--demangle=no", f"--callgrind-out-file={output}", *command],
+        env=env,
+        preexec_fn=limit_nofile,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=True,
+    )
     return output.read_text(errors="replace")
 
 

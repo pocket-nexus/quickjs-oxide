@@ -50,7 +50,12 @@ pub enum Format {
 }
 
 macro_rules! opcodes {
-    ($($(#[$doc:meta])* $name:ident: $format:ident,)*) => {
+    (
+        $($(#[$doc:meta])* $name:ident: $format:ident,)*
+        @f32 {
+            $($(#[$f32_doc:meta])* $f32_name:ident: $f32_format:ident,)*
+        }
+    ) => {
         /// A register instruction's operation. The lowering builds instructions
         /// as Rust values, so the main loop never decodes or validates an
         /// opcode byte.
@@ -58,22 +63,41 @@ macro_rules! opcodes {
         #[repr(u8)]
         pub enum Opcode {
             $($(#[$doc])* $name,)*
+            $(
+                #[cfg(feature = "f32")]
+                $(#[$f32_doc])*
+                $f32_name,
+            )*
         }
 
         impl Opcode {
             /// Every opcode, in discriminant order.
-            pub const ALL: &'static [Opcode] = &[$(Opcode::$name,)*];
+            pub const ALL: &'static [Opcode] = &[
+                $(Opcode::$name,)*
+                $(
+                    #[cfg(feature = "f32")]
+                    Opcode::$f32_name,
+                )*
+            ];
 
             #[inline]
             pub const fn format(self) -> Format {
                 match self {
                     $(Opcode::$name => Format::$format,)*
+                    $(
+                        #[cfg(feature = "f32")]
+                        Opcode::$f32_name => Format::$f32_format,
+                    )*
                 }
             }
 
             pub const fn name(self) -> &'static str {
                 match self {
                     $(Opcode::$name => stringify!($name),)*
+                    $(
+                        #[cfg(feature = "f32")]
+                        Opcode::$f32_name => stringify!($f32_name),
+                    )*
                 }
             }
         }
@@ -585,61 +609,63 @@ opcodes! {
     /// and writing the resulting array into `a`.
     ReuseArrayWith: ABC,
 
-    // ---- single-precision `f32` unboxed register operations ----
-    /// Converts JS value `b` (`ToNumber(b) as f32`) into unboxed `f32` bits in `a`.
-    ToF32: AB,
-    /// Boxes unboxed `f32` bits in `b` into a standard JS `Number`/`Int32` in `a`.
-    FromF32: AB,
-    /// Converts unboxed `f32` bits in `b` directly to `Int32` (`ToInt32`) in `a`.
-    ToI32F32: AB,
-    /// `a = -b` on unboxed `f32` registers.
-    NegF32: AB,
-    /// `a = b + c` on unboxed `f32` registers.
-    AddF32: ABC,
-    /// `a = b - c` on unboxed `f32` registers.
-    SubF32: ABC,
-    /// `a = b * c` on unboxed `f32` registers.
-    MulF32: ABC,
-    /// `a = b / c` on unboxed `f32` registers.
-    DivF32: ABC,
-    /// `a = sqrtf(b)` on unboxed `f32` registers.
-    SqrtF32: AB,
-    /// `a = math_unary_f32(imm, b)` (`0`: abs, `1`: floor, `2`: ceil, `3`: round,
-    /// `4`: trunc, `5`: sin, `6`: cos) on unboxed `f32` registers.
-    MathUnaryF32: ABInt,
-    /// `a = min_f32(b, c)` on unboxed `f32` registers.
-    MinF32: ABC,
-    /// `a = max_f32(b, c)` on unboxed `f32` registers.
-    MaxF32: ABC,
-    /// `a = atan2f(b, c)` on unboxed `f32` registers.
-    Atan2F32: ABC,
-    /// `a = b < c` on unboxed `f32` registers.
-    LtF32: ABC,
-    /// `a = b <= c` on unboxed `f32` registers.
-    LteF32: ABC,
-    /// `a = b > c` on unboxed `f32` registers.
-    GtF32: ABC,
-    /// `a = b >= c` on unboxed `f32` registers.
-    GteF32: ABC,
-    /// `a = b == c` on unboxed `f32` registers.
-    EqF32: ABC,
-    /// `a = b != c` on unboxed `f32` registers.
-    NeqF32: ABC,
-    /// Compare-jumps on unboxed `f32` registers (`a`, `b`, target `imm`).
-    JLtF32: ABJump,
-    JLteF32: ABJump,
-    JGtF32: ABJump,
-    JGteF32: ABJump,
-    JNltF32: ABJump,
-    JNlteF32: ABJump,
-    JNgtF32: ABJump,
-    JNgteF32: ABJump,
-    JEqF32: ABJump,
-    JNeqF32: ABJump,
-    /// `a = f32_bits(b[c])` with zero-conversion `Float32Array` fast path.
-    GetF32Elem: ABC,
-    /// `a[b] = from_f32_bits(c)` with zero-conversion `Float32Array` fast path.
-    SetF32Elem: ABC,
+    @f32 {
+        // ---- single-precision `f32` unboxed register operations ----
+        /// Converts JS value `b` (`ToNumber(b) as f32`) into unboxed `f32` bits in `a`.
+        ToF32: AB,
+        /// Boxes unboxed `f32` bits in `b` into a standard JS `Number`/`Int32` in `a`.
+        FromF32: AB,
+        /// Converts unboxed `f32` bits in `b` directly to `Int32` (`ToInt32`) in `a`.
+        ToI32F32: AB,
+        /// `a = -b` on unboxed `f32` registers.
+        NegF32: AB,
+        /// `a = b + c` on unboxed `f32` registers.
+        AddF32: ABC,
+        /// `a = b - c` on unboxed `f32` registers.
+        SubF32: ABC,
+        /// `a = b * c` on unboxed `f32` registers.
+        MulF32: ABC,
+        /// `a = b / c` on unboxed `f32` registers.
+        DivF32: ABC,
+        /// `a = sqrtf(b)` on unboxed `f32` registers.
+        SqrtF32: AB,
+        /// `a = math_unary_f32(imm, b)` (`0`: abs, `1`: floor, `2`: ceil, `3`: round,
+        /// `4`: trunc, `5`: sin, `6`: cos) on unboxed `f32` registers.
+        MathUnaryF32: ABInt,
+        /// `a = min_f32(b, c)` on unboxed `f32` registers.
+        MinF32: ABC,
+        /// `a = max_f32(b, c)` on unboxed `f32` registers.
+        MaxF32: ABC,
+        /// `a = atan2f(b, c)` on unboxed `f32` registers.
+        Atan2F32: ABC,
+        /// `a = b < c` on unboxed `f32` registers.
+        LtF32: ABC,
+        /// `a = b <= c` on unboxed `f32` registers.
+        LteF32: ABC,
+        /// `a = b > c` on unboxed `f32` registers.
+        GtF32: ABC,
+        /// `a = b >= c` on unboxed `f32` registers.
+        GteF32: ABC,
+        /// `a = b == c` on unboxed `f32` registers.
+        EqF32: ABC,
+        /// `a = b != c` on unboxed `f32` registers.
+        NeqF32: ABC,
+        /// Compare-jumps on unboxed `f32` registers (`a`, `b`, target `imm`).
+        JLtF32: ABJump,
+        JLteF32: ABJump,
+        JGtF32: ABJump,
+        JGteF32: ABJump,
+        JNltF32: ABJump,
+        JNlteF32: ABJump,
+        JNgtF32: ABJump,
+        JNgteF32: ABJump,
+        JEqF32: ABJump,
+        JNeqF32: ABJump,
+        /// `a = f32_bits(b[c])` with zero-conversion `Float32Array` fast path.
+        GetF32Elem: ABC,
+        /// `a[b] = from_f32_bits(c)` with zero-conversion `Float32Array` fast path.
+        SetF32Elem: ABC,
+    }
 }
 
 /// The flags of `CheckGlobalVar`, `DeclareGlobal` and `DefineGlobal`, in

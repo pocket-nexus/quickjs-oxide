@@ -440,30 +440,31 @@ impl Heap {
         if self.values.free_slots() > 0 {
             self.compact_values();
         }
+        let live = self.used_bytes();
         #[cfg(not(feature = "gc-stress"))]
-        if self.values.free_slots() > 0 {
-            let live_after = self.used_bytes();
-            let next_budget = self
-                .gc
-                .min_heap
-                .max((live_after as f64 * (1.0 + self.gc.growth_factor)) as usize)
-                .min(self.gc.limits.max_bytes);
-            let total = self.values.total_slots();
-            let used = self.values.used_slots();
+        {
             let free_after = self.values.free_slots();
-            let frag_pct = usize::from(self.gc.compact_fragmentation_pct);
-            let frag_triggered =
-                frag_pct != 0 && free_after >= 1_024 && free_after * 100 >= total * frag_pct;
-            let stranded = pre_sweep_free >= 16_384 && pre_sweep_free * 4 >= pre_sweep_total;
-            let collapsed_spike = self.values.bytes() > next_budget && used * 8 < total;
-            if frag_triggered {
-                self.compact_values_keep(0);
-            } else if stranded || collapsed_spike {
-                self.compact_values_keep(next_budget / 8);
+            if free_after > 0 {
+                let next_budget = self
+                    .gc
+                    .min_heap
+                    .max((live as f64 * (1.0 + self.gc.growth_factor)) as usize)
+                    .min(self.gc.limits.max_bytes);
+                let total = self.values.total_slots();
+                let used = total - free_after;
+                let frag_pct = usize::from(self.gc.compact_fragmentation_pct);
+                let frag_triggered =
+                    frag_pct != 0 && free_after >= 1_024 && free_after * 100 >= total * frag_pct;
+                let stranded = pre_sweep_free >= 16_384 && pre_sweep_free * 2 >= pre_sweep_total;
+                let collapsed_spike = self.values.bytes() > next_budget && used * 8 < total;
+                if frag_triggered {
+                    self.compact_values_keep(0);
+                } else if stranded || collapsed_spike {
+                    self.compact_values_keep(next_budget / 8);
+                }
             }
         }
         self.vm.maybe_shrink();
-        let live = self.used_bytes();
         self.set_budget(live);
         let gc = &mut self.gc;
         let pause = start.elapsed();
@@ -640,6 +641,8 @@ impl Heap {
     /// none waiting and skips the check.
     fn drain<const EPHEMERONS: bool>(&mut self, stack: &mut Vec<Value>) {
         let mut shapes = mem::take(&mut self.gc.shape_stack);
+        let mut high_water = self.gc.value_high_water;
+        let has_inflated = !self.packed.inflated_reverse.is_empty();
         while let Some(value) = stack.pop() {
             match value.kind() {
                 Kind::Object => {
@@ -653,7 +656,9 @@ impl Heap {
                     {
                         stack.extend(values);
                     }
-                    if let Some(sid) = self.packed.reverse_struct(crate::value::ObjectId(index)) {
+                    if has_inflated
+                        && let Some(sid) = self.packed.reverse_struct(crate::value::ObjectId(index))
+                    {
                         stack.push(Value::packed_struct(sid));
                     }
                     let header = *self.objects.get(index);
@@ -662,15 +667,16 @@ impl Heap {
                         shapes.push(header.shape);
                         self.mark_shapes(&mut shapes, stack);
                     }
-                    let slots = header.slots();
-                    let elements = header.elements();
-                    self.gc.value_high_water = self
-                        .gc
-                        .value_high_water
-                        .max(slots.start + slots.len)
-                        .max(elements.start + elements.len);
-                    push_heap_values(stack, self.values.slice(slots));
-                    push_heap_values(stack, self.values.slice(elements));
+                    if header.slots_log != u8::MAX {
+                        let slots = header.slots();
+                        high_water = high_water.max(slots.start + slots.len);
+                        push_heap_values(stack, self.values.slice(slots));
+                    }
+                    if header.elements_log != u8::MAX {
+                        let elements = header.elements();
+                        high_water = high_water.max(elements.start + elements.len);
+                        push_heap_values(stack, self.values.slice(elements));
+                    }
                     match header.kind {
                         ObjectKind::Scope | ObjectKind::Arguments if header.payload != NONE => {
                             stack.push(Value::object(crate::ObjectId(header.payload)));
@@ -777,6 +783,7 @@ impl Heap {
                 _ => {}
             }
         }
+        self.gc.value_high_water = self.gc.value_high_water.max(high_water);
         self.gc.shape_stack = shapes;
     }
 
@@ -991,8 +998,8 @@ impl Heap {
             };
         let values = &mut self.values;
         let mut freed = self.objects.sweep(|_, header| {
-            values.release_below(header.slots(), high_water);
-            values.release_below(header.elements(), high_water);
+            values.release_log_below(header.slots_start, header.slots_log, high_water);
+            values.release_log_below(header.elements_start, header.elements_log, high_water);
         });
         freed += self.payloads.bytecode.sweep(|_, bytecode| {
             values.release_below(bytecode.constants, high_water);

@@ -259,38 +259,69 @@ const NOT_EMITTED: &[Opcode] = &[
     Opcode::TakeUniqueElem,
     Opcode::ReuseArrayWith,
     // TypeScript `: f32` / `: Float32Array` specialized single-precision opcodes
-    // are only emitted for `.ts`/`.mts` sources; `ts_f32_corpus_covers_every_f32_opcode`
-    // below verifies that every single one of these 31 opcodes is emitted and executed.
+    // are only emitted for `.ts`/`.mts` sources when `--features f32` is enabled;
+    // `ts_f32_corpus_covers_every_f32_opcode` below verifies every one of them.
+    #[cfg(feature = "f32")]
     Opcode::ToF32,
+    #[cfg(feature = "f32")]
     Opcode::FromF32,
+    #[cfg(feature = "f32")]
     Opcode::ToI32F32,
+    #[cfg(feature = "f32")]
     Opcode::NegF32,
+    #[cfg(feature = "f32")]
     Opcode::AddF32,
+    #[cfg(feature = "f32")]
     Opcode::SubF32,
+    #[cfg(feature = "f32")]
     Opcode::MulF32,
+    #[cfg(feature = "f32")]
     Opcode::DivF32,
+    #[cfg(feature = "f32")]
     Opcode::SqrtF32,
+    #[cfg(feature = "f32")]
     Opcode::MathUnaryF32,
+    #[cfg(feature = "f32")]
     Opcode::MinF32,
+    #[cfg(feature = "f32")]
     Opcode::MaxF32,
+    #[cfg(feature = "f32")]
     Opcode::Atan2F32,
+    #[cfg(feature = "f32")]
     Opcode::LtF32,
+    #[cfg(feature = "f32")]
     Opcode::LteF32,
+    #[cfg(feature = "f32")]
     Opcode::GtF32,
+    #[cfg(feature = "f32")]
     Opcode::GteF32,
+    #[cfg(feature = "f32")]
     Opcode::EqF32,
+    #[cfg(feature = "f32")]
     Opcode::NeqF32,
+    #[cfg(feature = "f32")]
     Opcode::JLtF32,
+    #[cfg(feature = "f32")]
     Opcode::JLteF32,
+    #[cfg(feature = "f32")]
     Opcode::JGtF32,
+    #[cfg(feature = "f32")]
     Opcode::JGteF32,
+    #[cfg(feature = "f32")]
     Opcode::JNltF32,
+    #[cfg(feature = "f32")]
     Opcode::JNlteF32,
+    #[cfg(feature = "f32")]
     Opcode::JNgtF32,
+    #[cfg(feature = "f32")]
     Opcode::JNgteF32,
+    #[cfg(feature = "f32")]
     Opcode::JEqF32,
+    #[cfg(feature = "f32")]
     Opcode::JNeqF32,
+    #[cfg(feature = "f32")]
     Opcode::GetF32Elem,
+    #[cfg(feature = "f32")]
     Opcode::SetF32Elem,
 ];
 
@@ -315,7 +346,7 @@ fn corpus_covers_every_emitted_opcode() {
     assert!(missing.is_empty(), "not covered: {missing:?}");
 }
 
-#[cfg(feature = "typescript")]
+#[cfg(feature = "f32")]
 #[test]
 fn ts_f32_corpus_covers_every_f32_opcode() {
     use crate::engine::code::debug::DebugInfoMode;

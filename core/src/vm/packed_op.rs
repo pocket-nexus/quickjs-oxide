@@ -4,17 +4,68 @@
 
 use alloc::vec::Vec;
 
-use super::{Cx, Frame, Throw, error, property};
+use super::{Cx, Frame, SPAN, Throw, error, property};
 use crate::bytecode::{CodeUnit, Insn, Opcode, flags};
 use crate::heap::arena::{
-    RC_SATURATED, RC_UNIQUE_LEAF, RC_UNIQUE_PARENT, has_unique_children_rc, is_unique_rc,
+    Arena, RC_SATURATED, RC_UNIQUE_LEAF, RC_UNIQUE_PARENT, has_unique_children_rc, is_unique_rc,
 };
 use crate::heap::atom::KeyKind;
-use crate::heap::object::ObjectKind;
+use crate::heap::object::{ObjectHeader, ObjectKind};
+use crate::heap::packed::PackedStore;
+use crate::heap::values::ValueHeap;
 use crate::runtime::Intrinsic;
-use crate::shape::PropertyFlags;
+use crate::shape::{PropertyFlags, Shape};
 use crate::value::Value;
 use crate::vm::frame_flags;
+
+/// Non-allocating fast path for `GetPackedSlot`, `SetPackedSlot`, and `InitField`,
+/// taking at most 6 register arguments and intentionally NOT taking `unit` so
+/// `run_at` never pins `unit` in a callee-saved register across `'dispatch`.
+#[inline(never)]
+pub(super) fn fast_slot_op(
+    objects: &Arena<ObjectHeader>,
+    shapes: &Arena<Shape>,
+    values: &mut ValueHeap,
+    packed: &mut PackedStore,
+    regs: &mut [Value; SPAN],
+    insn: Insn,
+) -> bool {
+    match insn.op {
+        Opcode::InitField => {
+            let Some(id) = regs[insn.a as usize].as_object() else {
+                return false;
+            };
+            let val = regs[insn.b as usize];
+            if val.is_heap()
+                && (val.as_object().is_some_and(|_| objects.has_unique())
+                    || val.as_struct().is_some_and(|_| packed.has_unique())
+                    || val.as_string().is_some())
+            {
+                return false;
+            }
+            let header = objects.get(id.0);
+            let slot = u32::from(insn.c);
+            if shapes.get(header.shape.index()).width <= slot {
+                return false;
+            }
+            values.set_at(header.slots_start + slot, val);
+            true
+        }
+        Opcode::GetPackedSlot => {
+            let obj = regs[insn.b as usize];
+            let Some(val) = packed.fast_get_slot(obj, insn.c, insn.key()) else {
+                return false;
+            };
+            regs[insn.a as usize] = val;
+            true
+        }
+        _ => {
+            let obj = regs[insn.a as usize];
+            let val = regs[insn.b as usize];
+            packed.fast_set_slot(obj, val, insn.c, insn.key())
+        }
+    }
+}
 
 /// Executes all `PackedStruct` (`0xFFFF`) and Tree-Perceus opcodes out of line
 /// from `run_at`.
@@ -160,6 +211,54 @@ fn new_packed_struct(
 
     let tracked = insn.c != 0
         && (!unit.has(flags::PERCEUS_UNIQUE) || frame.flags & frame_flags::PERCEUS_CALL != 0);
+
+    if !cfg!(feature = "perceus-stats") {
+        let proto = cx.realm.intrinsic(Intrinsic::ObjectPrototype);
+        if let Some(schema_id) =
+            cx.heap
+                .packed
+                .resolve_unit_schema(frame.unit.index(), desc_idx, proto, desc)
+            && !cx.heap.packed.slab(schema_id).has_heap_fields()
+            && (0..count).all(|i| desc.types[i].matches(cx.heap.vm.registers[first + i]))
+        {
+            let initial_rc = if tracked {
+                RC_UNIQUE_LEAF
+            } else {
+                RC_SATURATED
+            };
+            if let Some(sid) = cx
+                .heap
+                .alloc_packed_struct(schema_id, initial_rc, &[])
+                .map_err(|error| error::heap_error(cx, error))?
+            {
+                let slot = sid.slot();
+                for i in 0..count {
+                    let v = cx.heap.vm.registers[first + i];
+                    cx.heap.packed.slab_mut(schema_id).set_field(slot, i, v);
+                }
+                return Ok(Value::packed_struct(sid));
+            }
+        }
+    }
+
+    new_packed_struct_general(cx, frame, unit, insn)
+}
+
+#[inline(never)]
+fn new_packed_struct_general(
+    cx: &mut Cx<'_>,
+    frame: &Frame,
+    unit: &CodeUnit,
+    insn: Insn,
+) -> Result<Value, Throw> {
+    let desc_idx = insn.imm as u16;
+    let desc = &unit.packed_schemas[desc_idx as usize];
+    let count = desc.keys.len();
+    let base = frame.base as usize;
+    let first = base + insn.b as usize;
+
+    let tracked = insn.c != 0
+        && (!unit.has(flags::PERCEUS_UNIQUE) || frame.flags & frame_flags::PERCEUS_CALL != 0);
     let tree_mode = insn.c == 2;
 
     // Copy values out of registers (and clear linearly moved unique inputs if tree_mode).
@@ -209,6 +308,57 @@ fn new_packed_struct(
 /// allocates a fresh `PackedStruct` (or ordinary object fallback).
 #[inline(never)]
 fn reuse_packed_struct(
+    cx: &mut Cx<'_>,
+    frame: &Frame,
+    unit: &CodeUnit,
+    insn: Insn,
+) -> Result<Value, Throw> {
+    if !cfg!(feature = "perceus-stats") {
+        let base = frame.base as usize;
+        let cand_reg = base + insn.b as usize;
+        if let Some(sid) = cx.heap.vm.registers[cand_reg].as_struct() {
+            let desc_idx = insn.imm as u16;
+            let desc = &unit.packed_schemas[desc_idx as usize];
+            let proto = cx.realm.intrinsic(Intrinsic::ObjectPrototype);
+            let dst = base + insn.a as usize;
+            let count = desc.keys.len();
+            if (cand_reg < dst || cand_reg >= dst + count)
+                && let Some(schema_id) =
+                    cx.heap
+                        .packed
+                        .resolve_unit_schema(frame.unit.index(), desc_idx, proto, desc)
+                && sid.schema() == schema_id
+            {
+                let slab = cx.heap.packed.slab(schema_id);
+                if !slab.has_heap_fields()
+                    && !slab.is_inflated(sid.slot())
+                    && is_unique_rc(slab.rc(sid.slot()))
+                    && (0..count).all(|i| desc.types[i].matches(cx.heap.vm.registers[dst + i]))
+                {
+                    cx.heap.vm.registers[cand_reg] = Value::UNDEFINED;
+                    let keep_unique = !unit.has(flags::PERCEUS_UNIQUE)
+                        || frame.flags & frame_flags::PERCEUS_CALL != 0;
+                    let slot = sid.slot();
+                    if has_unique_children_rc(cx.heap.packed.slab(schema_id).rc(slot)) {
+                        cx.heap.packed.slab_mut(schema_id).set_unique_rc(slot);
+                    }
+                    for i in 0..count {
+                        let v = cx.heap.vm.registers[dst + i];
+                        cx.heap.packed.slab_mut(schema_id).set_field(slot, i, v);
+                    }
+                    if !keep_unique {
+                        cx.heap.packed.saturate_rc(sid);
+                    }
+                    return Ok(Value::packed_struct(sid));
+                }
+            }
+        }
+    }
+    reuse_packed_struct_general(cx, frame, unit, insn)
+}
+
+#[inline(never)]
+fn reuse_packed_struct_general(
     cx: &mut Cx<'_>,
     frame: &Frame,
     unit: &CodeUnit,

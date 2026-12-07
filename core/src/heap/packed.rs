@@ -79,12 +79,26 @@ fn bit(index: u32) -> (usize, u64) {
     ((index / 64) as usize, 1u64 << (index % 64))
 }
 
+/// Compact 8-byte per-field metadata stored contiguously on [`PackedSlab`] so
+/// slot reads/writes perform a single slice load instead of chasing 3 arrays.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub(crate) struct PackedFieldMeta {
+    pub key: StringId,
+    pub offset: u16,
+    pub ty: PackedFieldType,
+}
+
+const _: () = assert!(size_of::<PackedFieldMeta>() == 8);
+
 /// One schema's contiguous compact instance slab.
 pub struct PackedSlab {
     pub(crate) keys: Box<[StringId]>,
     pub(crate) types: Box<[PackedFieldType]>,
     /// Physical byte offset within each instance for logical field `i`.
     pub(crate) field_offsets: Box<[u16]>,
+    /// Combined `(key, offset, ty)` table for 1-load slot access.
+    pub(crate) fields: Box<[PackedFieldMeta]>,
     /// Physical byte offsets of `PackedFieldType::Any` fields (empty for pure
     /// primitive structs, enabling O(1) GC mark and O(1) Perceus drop).
     pub(crate) any_offsets: Box<[u16]>,
@@ -133,10 +147,18 @@ impl PackedSlab {
             }
         }
         let stride = offset.max(1);
+        let fields: Box<[PackedFieldMeta]> = (0..n)
+            .map(|i| PackedFieldMeta {
+                key: keys[i],
+                offset: field_offsets[i],
+                ty: types[i],
+            })
+            .collect();
         PackedSlab {
             keys,
             types,
             field_offsets: field_offsets.into_boxed_slice(),
+            fields,
             any_offsets: any_offsets.into_boxed_slice(),
             prototype,
             stride,
@@ -380,8 +402,15 @@ impl PackedSlab {
     #[inline(always)]
     pub fn get_field(&self, slot: u32, field: usize) -> Value {
         self.check(slot);
-        let base = (slot as usize) * self.stride + self.field_offsets[field] as usize;
-        match self.types[field] {
+        let meta = self.fields[field];
+        self.get_field_meta(slot, meta)
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_field_meta(&self, slot: u32, meta: PackedFieldMeta) -> Value {
+        self.check(slot);
+        let base = (slot as usize) * self.stride + meta.offset as usize;
+        match meta.ty {
             PackedFieldType::Number | PackedFieldType::Any => {
                 let bytes: [u8; 8] = self.data[base..base + 8].try_into().unwrap();
                 Value::from_raw(u64::from_le_bytes(bytes))
@@ -399,8 +428,15 @@ impl PackedSlab {
     #[inline(always)]
     pub fn set_field(&mut self, slot: u32, field: usize, value: Value) {
         self.check(slot);
-        let base = (slot as usize) * self.stride + self.field_offsets[field] as usize;
-        match self.types[field] {
+        let meta = self.fields[field];
+        self.set_field_meta(slot, meta, value);
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_field_meta(&mut self, slot: u32, meta: PackedFieldMeta, value: Value) {
+        self.check(slot);
+        let base = (slot as usize) * self.stride + meta.offset as usize;
+        match meta.ty {
             PackedFieldType::Number | PackedFieldType::Any => {
                 self.data[base..base + 8].copy_from_slice(&value.bits().to_le_bytes());
             }
@@ -761,11 +797,13 @@ impl PackedSlab {
 
 type SchemaKey = (ObjectId, Box<[StringId]>, Box<[PackedFieldType]>);
 
+const UNIT_MRU_LEN: usize = 16;
+
 /// Heap-owned collection of all [`PackedSlab`]s plus the cold inflation table.
-#[derive(Default)]
 pub struct PackedStore {
     slabs: Vec<PackedSlab>,
     by_key: FxHashMap<SchemaKey, u16>,
+    unit_mru: [(u64, u16); UNIT_MRU_LEN],
     unit_cache: FxHashMap<(u32, u16), u16>,
     /// Cold inflation table: `StructId -> backing ObjectId`.
     pub(crate) inflated: FxHashMap<StructId, ObjectId>,
@@ -774,6 +812,20 @@ pub struct PackedStore {
     pub(crate) inflated_reverse: FxHashMap<ObjectId, StructId>,
     /// Total live unique (`rc < 255`) instances across all slabs.
     unique_count: u32,
+}
+
+impl Default for PackedStore {
+    fn default() -> Self {
+        PackedStore {
+            slabs: Vec::new(),
+            by_key: FxHashMap::default(),
+            unit_mru: [(u64::MAX, 0); UNIT_MRU_LEN],
+            unit_cache: FxHashMap::default(),
+            inflated: FxHashMap::default(),
+            inflated_reverse: FxHashMap::default(),
+            unique_count: 0,
+        }
+    }
 }
 
 impl PackedStore {
@@ -809,7 +861,7 @@ impl PackedStore {
 
     /// Non-allocating fast path for `GetPackedSlot` when `object` is an
     /// uninflated `PackedStruct` matching `slot = c & 0x7f` and `key`.
-    #[inline(never)]
+    #[inline(always)]
     pub(crate) fn fast_get_slot(
         &self,
         object: Value,
@@ -818,21 +870,20 @@ impl PackedStore {
     ) -> Option<Value> {
         let sid = object.as_struct()?;
         let slab = self.slab(sid.schema());
-        let slot = (c & 0x7f) as usize;
-        if slab.is_inflated(sid.slot())
-            || slot >= slab.field_count()
-            || !matches!(key.kind(), crate::heap::atom::KeyKind::String(atom) if slab.key(slot) == atom)
-            || ((c & 0x80) != 0 && slab.field_type(slot) == PackedFieldType::Any)
-        {
+        if slab.is_inflated(sid.slot()) {
             return None;
         }
-        Some(slab.get_field(sid.slot(), slot))
+        let meta = *slab.fields.get((c & 0x7f) as usize)?;
+        if meta.key.0 != key.raw() || ((c & 0x80) != 0 && meta.ty == PackedFieldType::Any) {
+            return None;
+        }
+        Some(slab.get_field_meta(sid.slot(), meta))
     }
 
     /// Non-allocating fast path for `SetPackedSlot` when `object` is an
     /// uninflated `PackedStruct` matching `slot = c & 0x7f`, `key`, and `value`
     /// (with `value` statically `<= STATE_SAFE` per `validate.rs`).
-    #[inline(never)]
+    #[inline(always)]
     pub(crate) fn fast_set_slot(
         &mut self,
         object: Value,
@@ -844,21 +895,22 @@ impl PackedStore {
             return false;
         };
         let slab = self.slab_mut(sid.schema());
-        let slot = (c & 0x7f) as usize;
-        if slab.is_inflated(sid.slot())
-            || slot >= slab.field_count()
-            || !matches!(key.kind(), crate::heap::atom::KeyKind::String(atom) if slab.key(slot) == atom)
-            || !slab.field_type(slot).matches(value)
-        {
+        if slab.is_inflated(sid.slot()) {
             return false;
         }
-        if slab.rc_active
+        let Some(&meta) = slab.fields.get((c & 0x7f) as usize) else {
+            return false;
+        };
+        if meta.key.0 != key.raw() || !meta.ty.matches(value) {
+            return false;
+        }
+        if meta.ty == PackedFieldType::Any
+            && slab.rc_active
             && has_unique_children_rc(slab.rc[sid.slot() as usize])
-            && slab.field_type(slot) == PackedFieldType::Any
         {
             return false;
         }
-        slab.set_field(sid.slot(), slot, value);
+        slab.set_field_meta(sid.slot(), meta, value);
         true
     }
 
@@ -893,17 +945,31 @@ impl PackedStore {
         prototype: ObjectId,
         desc: &PackedSchemaDesc,
     ) -> Option<u16> {
+        let tag = ((unit_id as u64) << 16) | (desc_idx as u64);
+        let mru_idx =
+            ((unit_id as usize).wrapping_mul(31) ^ (desc_idx as usize)) & (UNIT_MRU_LEN - 1);
+        let cached = self.unit_mru[mru_idx];
+        if cached.0 == tag {
+            return Some(cached.1);
+        }
         if let Some(&id) = self.unit_cache.get(&(unit_id, desc_idx)) {
+            self.unit_mru[mru_idx] = (tag, id);
             return Some(id);
         }
         let id = self.intern_schema(prototype, &desc.keys, &desc.types)?;
         self.unit_cache.insert((unit_id, desc_idx), id);
+        self.unit_mru[mru_idx] = (tag, id);
         Some(id)
     }
 
     pub fn release_unit(&mut self, unit_id: u32) {
         if !self.unit_cache.is_empty() {
             self.unit_cache.retain(|&(u, _), _| u != unit_id);
+            for slot in &mut self.unit_mru {
+                if slot.0 != u64::MAX && (slot.0 >> 16) as u32 == unit_id {
+                    *slot = (u64::MAX, 0);
+                }
+            }
         }
     }
 

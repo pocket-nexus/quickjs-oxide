@@ -3743,7 +3743,11 @@ fn try_plan_borrowed_params(
                         arg_idx: call_arg,
                         eager_get_pc,
                     } => {
-                        if in_spread || !no_spilled_temps {
+                        if in_spread
+                            || !no_spilled_temps
+                            || (SymType::from_hint(metadata.ts_param_hints[arg_idx]).is_none()
+                                && !plan.unit_perceus_unique)
+                        {
                             ok = false;
                             break;
                         }

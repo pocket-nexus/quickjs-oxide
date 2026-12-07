@@ -211,7 +211,7 @@ pub struct TsStructSchema {
 }
 
 /// Compile-time TypeScript type summary carried into Perceus & register lowering.
-#[cfg_attr(not(feature = "typescript"), allow(dead_code))]
+#[cfg_attr(not(all(feature = "typescript", feature = "f32")), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TsTypeHint {
     #[default]

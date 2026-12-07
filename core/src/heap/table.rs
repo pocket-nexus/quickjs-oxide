@@ -165,8 +165,11 @@ impl Heap {
             }
             _ => key.bits(),
         };
-        let mixed = bits.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        (mixed >> 32) as u32 ^ mixed as u32
+        let mut z = bits ^ (bits >> 30);
+        z = z.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z ^= z >> 27;
+        z = z.wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) as u32
     }
 
     pub(crate) fn table(&self, object: ObjectId) -> &Table {
@@ -401,5 +404,36 @@ impl Heap {
         let grow = internal.slots.capacity().max(4).max(additional);
         internal.slots.reserve(grow);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::heap::HeapLimits;
+
+    #[test]
+    fn table_hash_avalanche_and_same_value_zero() {
+        let heap = Heap::new(HeapLimits::default());
+        assert_eq!(
+            heap.table_hash(Value::int32(0)),
+            heap.table_hash(Value::number(-0.0))
+        );
+        assert_eq!(
+            heap.table_hash(Value::number(f64::NAN)),
+            heap.table_hash(Value::number(-f64::NAN))
+        );
+        let mut buckets_4096 = alloc::collections::BTreeSet::new();
+        for i in 0..2048i32 {
+            let h_i32 = heap.table_hash(Value::int32(i));
+            let h_f64 = heap.table_hash(Value::number(f64::from(i)));
+            assert_eq!(h_i32, h_f64, "Int32({i}) and f64({i}.0) hashes must match");
+            buckets_4096.insert(h_i32 & 4095);
+        }
+        assert!(
+            buckets_4096.len() > 1400,
+            "expected uniform low-bit distribution across 4096 buckets, got {}",
+            buckets_4096.len()
+        );
     }
 }

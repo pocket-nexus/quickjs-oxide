@@ -38,6 +38,8 @@ gc-stress = ["quickjs-oxide/gc-stress"]
 ic-stats = ["quickjs-oxide/ic-stats"]
 # Every function lowered with its temporaries in spill slots past the second.
 register-stress = ["quickjs-oxide/register-stress"]
+# Unboxed single-precision `f32` register instructions and TypeScript `: f32` specialization.
+f32 = ["quickjs-oxide/f32"]
 
 # `cargo binstall` fetches the archives that .github/workflows/release.yml
 # attaches to each `v*` GitHub Release.

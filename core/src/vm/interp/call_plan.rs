@@ -7,6 +7,67 @@
 use super::*;
 use crate::bytecode::call_plan::CallPlan;
 
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn plan_get(heap: &Heap, ic_base: usize, receiver: Value, site: u8) -> Option<Value> {
+    let entry = heap.ics.entries[ic_base + site as usize];
+    if let Some(value) = ic::get_hit(
+        &heap.objects,
+        &heap.cells,
+        &heap.values,
+        &heap.strings,
+        entry,
+        receiver,
+    ) {
+        return Some(value);
+    }
+    if receiver.as_struct().is_some() {
+        return plan_get_struct(heap, entry, receiver);
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+fn plan_get_struct(heap: &Heap, entry: ic::IcEntry, receiver: Value) -> Option<Value> {
+    let sid = receiver.as_struct()?;
+    ic::get_hit_struct(
+        &heap.packed,
+        &heap.cells,
+        &heap.objects,
+        &heap.values,
+        entry,
+        sid,
+    )
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn plan_set(heap: &mut Heap, ic_base: usize, receiver: Value, value: Value, site: u8) -> bool {
+    let entry = heap.ics.entries[ic_base + site as usize];
+    if ic::set_hit(
+        &mut heap.objects,
+        &heap.cells,
+        &mut heap.values,
+        entry,
+        receiver,
+        value,
+    ) {
+        return true;
+    }
+    if receiver.as_struct().is_some() {
+        return plan_set_struct(heap, entry, receiver, value);
+    }
+    false
+}
+
+#[cold]
+#[inline(never)]
+fn plan_set_struct(heap: &mut Heap, entry: ic::IcEntry, receiver: Value, value: Value) -> bool {
+    let Some(sid) = receiver.as_struct() else {
+        return false;
+    };
+    ic::set_hit_struct(&mut heap.packed, entry, sid, value)
+}
+
 #[inline(never)]
 pub(super) fn value(
     cx: &mut Cx<'_>,
@@ -33,56 +94,63 @@ pub(super) fn value(
     };
     let heap = &mut *cx.heap;
     let ic_base = unit.ic_base as usize;
-    let reg = |r: u8| {
-        if r == 0 {
-            this
-        } else if r as usize <= argc {
-            heap.vm.registers[base + r as usize]
-        } else {
-            Value::UNDEFINED
-        }
-    };
-    let get = |receiver, site: u8| {
-        ic::get_hit_any(
-            &heap.objects,
-            &heap.cells,
-            &heap.values,
-            &heap.strings,
-            &heap.packed,
-            heap.ics.entries[ic_base + site as usize],
-            receiver,
-        )
-    };
-    let constant = |op, imm| match op {
-        Opcode::LoadInt => Value::int32(imm as i32),
-        Opcode::LoadConst => {
-            let bytecode = BytecodeId(heap.function_record(function).bytecode);
-            let constants = heap.payloads.bytecode.get(bytecode.index());
-            debug_assert!(imm < constants.constant_count);
-            heap.values.get(constants.constants, imm)
-        }
-        Opcode::LoadUndefined => Value::UNDEFINED,
-        Opcode::LoadNull => Value::NULL,
-        Opcode::LoadTrue => Value::TRUE,
-        Opcode::LoadFalse => Value::FALSE,
-        _ => unreachable!("a planned constant"),
-    };
-    let global = |site: u16| {
-        let entry = heap.ics.entries[ic_base + site as usize];
-        if entry.w0 != heap.global_generation {
-            return None;
-        }
-        let start = heap.objects.get(entry.w3).slots_start;
-        Some(heap.values.get_at(start + entry.w1))
-    };
+    macro_rules! reg {
+        ($r:expr) => {{
+            let r: u8 = $r;
+            if r == 0 {
+                this
+            } else if r as usize <= argc {
+                heap.vm.registers[base + r as usize]
+            } else {
+                Value::UNDEFINED
+            }
+        }};
+    }
+    macro_rules! get {
+        ($receiver:expr, $site:expr) => {{
+            let recv: Value = $receiver;
+            let s: u8 = $site;
+            plan_get(heap, ic_base, recv, s)
+        }};
+    }
+    macro_rules! constant {
+        ($op:expr, $imm:expr) => {{
+            let (op, imm): (Opcode, u32) = ($op, $imm);
+            match op {
+                Opcode::LoadInt => Value::int32(imm as i32),
+                Opcode::LoadConst => {
+                    let bytecode = BytecodeId(heap.function_record(function).bytecode);
+                    let constants = heap.payloads.bytecode.get(bytecode.index());
+                    debug_assert!(imm < constants.constant_count);
+                    heap.values.get(constants.constants, imm)
+                }
+                Opcode::LoadUndefined => Value::UNDEFINED,
+                Opcode::LoadNull => Value::NULL,
+                Opcode::LoadTrue => Value::TRUE,
+                Opcode::LoadFalse => Value::FALSE,
+                _ => unreachable!("a planned constant"),
+            }
+        }};
+    }
+    macro_rules! global {
+        ($site:expr) => {{
+            let entry = heap.ics.entries[ic_base + ($site as usize)];
+            if entry.w0 != heap.global_generation {
+                None
+            } else {
+                let start = heap.objects.get(entry.w3).slots_start;
+                Some(heap.values.get_at(start + entry.w1))
+            }
+        }};
+    }
     let mut global_hits = 0;
     let mut store_hit = false;
     let mut polls = 1;
     let mut clear_end = end;
     let (value, hits) = match *plan {
         CallPlan::None => return Value::EMPTY,
-        CallPlan::Register(r) => (reg(r), 0),
-        CallPlan::Constant { op, imm } => (constant(op, imm), 0),
+        CallPlan::Register(r) => (reg!(r), 0),
+        CallPlan::Constant { op, imm } => (constant!(op, imm), 0),
         CallPlan::Transfer {
             base: receiver_base,
             target,
@@ -95,11 +163,11 @@ pub(super) fn value(
             if heap.vm.poll <= 3 {
                 return Value::EMPTY;
             }
-            let receiver = reg(receiver_base);
+            let receiver = reg!(receiver_base);
             if !receiver.is_any_object() {
                 return Value::EMPTY;
             }
-            let Some(target) = get(receiver, target) else {
+            let Some(target) = get!(receiver, target) else {
                 return Value::EMPTY;
             };
             let Some((target_unit, target_plan)) = read_target(cx.static_code, heap, target) else {
@@ -120,7 +188,7 @@ pub(super) fn value(
             if !target.is_any_object() {
                 return Value::EMPTY;
             }
-            let Some(source) = get(receiver, source) else {
+            let Some(source) = get!(receiver, source) else {
                 return Value::EMPTY;
             };
             let Some((source_unit, source_plan)) = read_target(cx.static_code, heap, source) else {
@@ -138,24 +206,15 @@ pub(super) fn value(
                 Value::UNDEFINED,
                 0,
             );
-            let Some(value) = get(source, read) else {
+            let Some(value) = get!(source, read) else {
                 return Value::EMPTY;
             };
             if value.is_empty() {
                 return Value::EMPTY;
             }
-            let entry = heap.ics.entries[ic_base + write as usize];
             // This is the sole observable effect, after both calls and the
             // source read have been admitted. Nothing below can miss.
-            if !ic::set_hit_any(
-                &mut heap.objects,
-                &heap.cells,
-                &mut heap.values,
-                &mut heap.packed,
-                entry,
-                target,
-                value,
-            ) {
+            if !plan_set(heap, ic_base, target, value, write) {
                 return Value::EMPTY;
             }
             let (target_hits, target_globals) = read_hits(target_plan);
@@ -177,13 +236,13 @@ pub(super) fn value(
             if heap.vm.poll <= 2 {
                 return Value::EMPTY;
             }
-            let Some(receiver) = get(reg(receiver_base), receiver_site) else {
+            let Some(receiver) = get!(reg!(receiver_base), receiver_site) else {
                 return Value::EMPTY;
             };
             if !receiver.is_any_object() {
                 return Value::EMPTY;
             }
-            let Some(function) = get(receiver, method) else {
+            let Some(function) = get!(receiver, method) else {
                 return Value::EMPTY;
             };
             let Some((next, next_plan)) = read_target(cx.static_code, heap, function) else {
@@ -195,7 +254,8 @@ pub(super) fn value(
             {
                 return Value::EMPTY;
             }
-            let value = delegated_read(heap, next, next_plan, receiver, reg(argument), argc);
+            let arg_val = reg!(argument);
+            let value = delegated_read(heap, next, next_plan, receiver, arg_val, argc);
             if value.is_empty() {
                 return Value::EMPTY;
             }
@@ -213,11 +273,11 @@ pub(super) fn value(
             right_global,
             op,
         } => {
-            let receiver = reg(base);
-            let Some(left) = get(receiver, left).and_then(Value::as_int32) else {
+            let receiver = reg!(base);
+            let Some(left) = get!(receiver, left).and_then(Value::as_int32) else {
                 return Value::EMPTY;
             };
-            let Some(mask) = global(u16::from(left_global)).and_then(Value::as_int32) else {
+            let Some(mask) = global!(u16::from(left_global)).and_then(Value::as_int32) else {
                 return Value::EMPTY;
             };
             global_hits = 1;
@@ -225,10 +285,10 @@ pub(super) fn value(
                 (Value::TRUE, 1)
             } else {
                 // The other arm is not read until the bit test is false.
-                let Some(right) = get(receiver, right) else {
+                let Some(right) = get!(receiver, right) else {
                     return Value::EMPTY;
                 };
-                let Some(other) = global(u16::from(right_global)) else {
+                let Some(other) = global!(u16::from(right_global)) else {
                     return Value::EMPTY;
                 };
                 let Some(order) = order(right, other) else {
@@ -245,11 +305,11 @@ pub(super) fn value(
             op,
             write,
         } => {
-            let receiver = reg(base);
-            let Some(left) = get(receiver, read).and_then(Value::as_int32) else {
+            let receiver = reg!(base);
+            let Some(left) = get!(receiver, read).and_then(Value::as_int32) else {
                 return Value::EMPTY;
             };
-            let Some(right) = global(site).and_then(Value::as_int32) else {
+            let Some(right) = global!(site).and_then(Value::as_int32) else {
                 return Value::EMPTY;
             };
             let value = match op {
@@ -261,16 +321,7 @@ pub(super) fn value(
                 Opcode::Shr => number::number(((left as u32) >> (right as u32 & 31)) as f64),
                 _ => unreachable!("a planned integer update"),
             };
-            let entry = heap.ics.entries[ic_base + write as usize];
-            if !ic::set_hit_any(
-                &mut heap.objects,
-                &heap.cells,
-                &mut heap.values,
-                &mut heap.packed,
-                entry,
-                receiver,
-                value,
-            ) {
+            if !plan_set(heap, ic_base, receiver, value, write) {
                 return Value::EMPTY;
             }
             global_hits = 1;
@@ -278,7 +329,7 @@ pub(super) fn value(
             (Value::UNDEFINED, 1)
         }
         CallPlan::Field { base, site } => {
-            let Some(value) = get(reg(base), site) else {
+            let Some(value) = get!(reg!(base), site) else {
                 return Value::EMPTY;
             };
             (value, 1)
@@ -288,10 +339,10 @@ pub(super) fn value(
             first,
             second,
         } => {
-            let Some(first) = get(reg(base), first) else {
+            let Some(first) = get!(reg!(base), first) else {
                 return Value::EMPTY;
             };
-            let Some(value) = get(first, second) else {
+            let Some(value) = get!(first, second) else {
                 return Value::EMPTY;
             };
             (value, 2)
@@ -303,10 +354,10 @@ pub(super) fn value(
             right_site,
             op,
         } => {
-            let Some(left) = get(reg(left), left_site) else {
+            let Some(left) = get!(reg!(left), left_site) else {
                 return Value::EMPTY;
             };
-            let Some(right) = get(reg(right), right_site) else {
+            let Some(right) = get!(reg!(right), right_site) else {
                 return Value::EMPTY;
             };
             let Some(order) = order(left, right) else {
@@ -315,10 +366,10 @@ pub(super) fn value(
             (Value::bool(JUMP_MASKS[op as usize] & order != 0), 2)
         }
         CallPlan::Element { base, site, index } => {
-            let Some(receiver) = get(reg(base), site) else {
+            let Some(receiver) = get!(reg!(base), site) else {
                 return Value::EMPTY;
             };
-            let (Some(object), Some(index)) = (receiver.as_object(), reg(index).as_int32()) else {
+            let (Some(object), Some(index)) = (receiver.as_object(), reg!(index).as_int32()) else {
                 return Value::EMPTY;
             };
             if index < 0 {
@@ -340,7 +391,7 @@ pub(super) fn value(
             right_site,
             op,
         } => {
-            let Some(left) = get(reg(left), left_site) else {
+            let Some(left) = get!(reg!(left), left_site) else {
                 return Value::EMPTY;
             };
             let entry = heap.ics.entries[ic_base + global as usize];
@@ -349,7 +400,7 @@ pub(super) fn value(
             }
             let start = heap.objects.get(entry.w3).slots_start;
             let global = heap.values.get_at(start + entry.w1);
-            let Some(right) = get(global, right_site) else {
+            let Some(right) = get!(global, right_site) else {
                 return Value::EMPTY;
             };
             let Some(order) = order(left, right) else {
@@ -367,8 +418,8 @@ pub(super) fn value(
             taken,
             fallthrough,
         } => {
-            let receiver = reg(base);
-            let Some(left) = get(receiver, left_site) else {
+            let receiver = reg!(base);
+            let Some(left) = get!(receiver, left_site) else {
                 return Value::EMPTY;
             };
             let entry = heap.ics.entries[ic_base + global as usize];
@@ -377,7 +428,7 @@ pub(super) fn value(
             }
             let start = heap.objects.get(entry.w3).slots_start;
             let global = heap.values.get_at(start + entry.w1);
-            let Some(right) = get(global, right_site) else {
+            let Some(right) = get!(global, right_site) else {
                 return Value::EMPTY;
             };
             let Some(order) = order(left, right) else {
@@ -388,24 +439,15 @@ pub(super) fn value(
             } else {
                 fallthrough
             };
-            let Some(value) = get(receiver, site) else {
+            let Some(value) = get!(receiver, site) else {
                 return Value::EMPTY;
             };
             global_hits = 1;
             (value, 3)
         }
         CallPlan::Store { base, value, site } => {
-            let (object, value) = (reg(base), reg(value));
-            let entry = heap.ics.entries[ic_base + site as usize];
-            if !ic::set_hit_any(
-                &mut heap.objects,
-                &heap.cells,
-                &mut heap.values,
-                &mut heap.packed,
-                entry,
-                object,
-                value,
-            ) {
+            let (object, value) = (reg!(base), reg!(value));
+            if !plan_set(heap, ic_base, object, value, site) {
                 return Value::EMPTY;
             }
             store_hit = true;
@@ -417,17 +459,8 @@ pub(super) fn value(
             op,
             imm,
         } => {
-            let (object, value) = (reg(base), constant(op, imm));
-            let entry = heap.ics.entries[ic_base + site as usize];
-            if !ic::set_hit_any(
-                &mut heap.objects,
-                &heap.cells,
-                &mut heap.values,
-                &mut heap.packed,
-                entry,
-                object,
-                value,
-            ) {
+            let (object, value) = (reg!(base), constant!(op, imm));
+            if !plan_set(heap, ic_base, object, value, site) {
                 return Value::EMPTY;
             }
             store_hit = true;
@@ -439,26 +472,17 @@ pub(super) fn value(
             read_site,
             write_site,
         } => {
-            let object = reg(base);
+            let object = reg!(base);
             let entry = heap.ics.entries[ic_base + global as usize];
             if entry.w0 != heap.global_generation {
                 return Value::EMPTY;
             }
             let start = heap.objects.get(entry.w3).slots_start;
             let global = heap.values.get_at(start + entry.w1);
-            let Some(value) = get(global, read_site) else {
+            let Some(value) = get!(global, read_site) else {
                 return Value::EMPTY;
             };
-            let entry = heap.ics.entries[ic_base + write_site as usize];
-            if !ic::set_hit_any(
-                &mut heap.objects,
-                &heap.cells,
-                &mut heap.values,
-                &mut heap.packed,
-                entry,
-                object,
-                value,
-            ) {
+            if !plan_set(heap, ic_base, object, value, write_site) {
                 return Value::EMPTY;
             }
             global_hits = 1;
@@ -466,9 +490,10 @@ pub(super) fn value(
             (Value::UNDEFINED, 1)
         }
         CallPlan::PackedField { base, slot, key } => {
-            let Some(value) =
-                heap.packed
-                    .fast_get_slot(reg(base), slot, PropertyKey::from_raw(key))
+            let r_val = reg!(base);
+            let Some(value) = heap
+                .packed
+                .fast_get_slot(r_val, slot, PropertyKey::from_raw(key))
             else {
                 return Value::EMPTY;
             };
@@ -497,7 +522,7 @@ pub(super) fn value(
             if receiver.is_empty() {
                 return Value::EMPTY;
             }
-            let Some(value) = get(receiver, site) else {
+            let Some(value) = get!(receiver, site) else {
                 return Value::EMPTY;
             };
             (value, 1)
@@ -567,36 +592,35 @@ fn delegated_read(
             }
         };
     }
-    let reg = |r| match r {
-        0 => this,
-        1 if argc == 1 => argument,
-        _ => Value::UNDEFINED,
-    };
-    let get = |receiver, site: u8| {
-        ic::get_hit_any(
-            &heap.objects,
-            &heap.cells,
-            &heap.values,
-            &heap.strings,
-            &heap.packed,
-            heap.ics.entries[unit.ic_base as usize + site as usize],
-            receiver,
-        )
-    };
+    let ic_base = unit.ic_base as usize;
+    macro_rules! reg {
+        ($r:expr) => {
+            match $r {
+                0 => this,
+                1 if argc == 1 => argument,
+                _ => Value::UNDEFINED,
+            }
+        };
+    }
+    macro_rules! get {
+        ($receiver:expr, $site:expr) => {
+            plan_get(heap, ic_base, $receiver, $site)
+        };
+    }
     match *plan {
-        CallPlan::Register(r) => reg(r),
-        CallPlan::Field { base, site } => need!(get(reg(base), site)),
+        CallPlan::Register(r) => reg!(r),
+        CallPlan::Field { base, site } => need!(get!(reg!(base), site)),
         CallPlan::Chain {
             base,
             first,
             second,
         } => {
-            let first = need!(get(reg(base), first));
-            need!(get(first, second))
+            let first = need!(get!(reg!(base), first));
+            need!(get!(first, second))
         }
         CallPlan::Element { base, site, index } => {
-            let receiver = need!(need!(get(reg(base), site)).as_object());
-            let index = need!(reg(index).as_int32());
+            let receiver = need!(need!(get!(reg!(base), site)).as_object());
+            let index = need!(reg!(index).as_int32());
             if index < 0 {
                 return Value::EMPTY;
             }
@@ -618,24 +642,24 @@ fn delegated_read(
             taken,
             fallthrough,
         } => {
-            let receiver = reg(base);
-            let left = need!(get(receiver, left_site));
-            let entry = heap.ics.entries[unit.ic_base as usize + global as usize];
+            let receiver = reg!(base);
+            let left = need!(get!(receiver, left_site));
+            let entry = heap.ics.entries[ic_base + global as usize];
             if entry.w0 != heap.global_generation {
                 return Value::EMPTY;
             }
             let start = heap.objects.get(entry.w3).slots_start;
-            let right = need!(get(heap.values.get_at(start + entry.w1), right_site));
+            let right = need!(get!(heap.values.get_at(start + entry.w1), right_site));
             let order = need!(order(left, right));
             let site = if JUMP_MASKS[op as usize] & order != 0 {
                 taken
             } else {
                 fallthrough
             };
-            need!(get(receiver, site))
+            need!(get!(receiver, site))
         }
         CallPlan::PackedField { base, slot, key } => need!(heap.packed.fast_get_slot(
-            reg(base),
+            reg!(base),
             slot,
             PropertyKey::from_raw(key),
         )),

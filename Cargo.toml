@@ -42,6 +42,8 @@ gc-stress = ["oxide-core/gc-stress"]
 ic-stats = ["oxide-core/ic-stats"]
 # Perceus RC and PackedStruct runtime telemetry counters.
 perceus-stats = ["oxide-core/perceus-stats"]
+# Unboxed single-precision `f32` register instructions and TypeScript `: f32` specialization.
+f32 = ["typescript", "oxide-core/f32"]
 # Lowers every function as one whose operand stack passes the register
 # window, with two temporaries in registers, so the corpora run the spill
 # paths.

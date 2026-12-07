@@ -8,7 +8,8 @@ use oxide_core::vm::module::ModuleSource;
 use crate::engine::api::error::{Error, ErrorKind};
 use crate::engine::code::debug::DebugInfoMode;
 use crate::engine::compiler::register::{
-    LowerError, LoweredScript, lower_owned_script_into, lower_owned_script_into_with_diagnostics,
+    LowerError, LoweredScript, lower_owned_script_into_with_diagnostics,
+    lower_owned_script_into_with_perceus,
 };
 use crate::engine::compiler::{
     EvalCompileContext, compile_unlinked_eval_source_with_filename,
@@ -138,7 +139,8 @@ pub(crate) fn compile_for_core(
     };
     let script = compiled
         .map_err(|error| front_compile_error(&error, source.raw_bytes(), request.filename))?;
-    let lowered = lower_owned_script_into(compiler, script).map_err(lower_compile_error)?;
+    let lowered = lower_owned_script_into_with_perceus(compiler, script, false)
+        .map_err(lower_compile_error)?;
     Ok(lowered.function)
 }
 

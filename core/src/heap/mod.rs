@@ -101,6 +101,7 @@ impl Need {
     /// reserved conservatively (an operation that might create one asks for
     /// one), so they count toward the cap through [`Heap::growth_bytes`] but
     /// not toward the trigger.
+    #[inline]
     pub fn nominal_bytes(&self) -> usize {
         self.objects * size_of::<ObjectHeader>()
             + self.strings * size_of::<StringRecord>()
@@ -815,9 +816,23 @@ impl Heap {
         };
         self.safepoint(&need, &[prototype.map_or(Value::UNDEFINED, Value::object)])?;
         let shape = self.root_shape(prototype, kind);
-        let slots = self.values.alloc_slots(slot_capacity, &mut self.gc.room);
-        let elements = self.values.alloc(element_capacity, &mut self.gc.room);
-        let header = ObjectHeader::new(kind, shape, slots, elements, 0, flags::EXTENSIBLE);
+        let (slots_start, slots_log) = self.values.alloc_with_log(slot_capacity, &mut self.gc.room);
+        let (elements_start, elements_log) = if element_capacity == 0 {
+            (0, u8::MAX)
+        } else {
+            self.values
+                .alloc_with_log(element_capacity, &mut self.gc.room)
+        };
+        let header = ObjectHeader {
+            shape,
+            slots_start,
+            elements_start,
+            payload: 0,
+            slots_log,
+            elements_log,
+            kind,
+            flags: flags::EXTENSIBLE,
+        };
         Ok(ObjectId(self.objects.alloc(header, &mut self.gc.room)))
     }
 

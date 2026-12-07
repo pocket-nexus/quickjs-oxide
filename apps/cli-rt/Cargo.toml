@@ -30,3 +30,5 @@ default = []
 gc-stress = ["oxide-core/gc-stress"]
 # `qjs-rt --ic-stats`: the inline-cache report at exit.
 ic-stats = ["oxide-core/ic-stats"]
+# Unboxed single-precision `f32` register instructions in `.oxc` bytecode images.
+f32 = ["oxide-core/f32"]
