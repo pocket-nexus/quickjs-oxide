@@ -2978,6 +2978,74 @@ mod typescript_direct {
     }
 
     #[test]
+    fn packed_struct_mega_ic_and_fast_reuse_differential() {
+        let src = r#"
+            interface Pair { a: number; b: number; }
+            interface ReorderedPair { b: number; extra: boolean; a: number; }
+            class ClassPair {
+                a: number;
+                b: number;
+                constructor(a: number, b: number) { this.a = a; this.b = b; }
+            }
+
+            function sumPair(p: Pair): number {
+                return p.a + p.b;
+            }
+
+            function stepPair(p: Pair, d: number): Pair {
+                return { a: p.a + d, b: p.b + d * 2 };
+            }
+
+            function run(): string {
+                const packed: Pair = { a: 1, b: 2 };
+                const reordered: ReorderedPair = { b: 20, extra: true, a: 10 };
+                const cls = new ClassPair(100, 200);
+                const plain: any = Object.assign(Object.create(Object.prototype), { a: 7, b: 8 });
+                let log = 0;
+                for (let i = 0; i < 8; i++) {
+                    log += sumPair(packed) + sumPair(reordered) + sumPair(cls) + sumPair(plain);
+                }
+                // Transition `plain` to dictionary mode via `delete`, then install an accessor on `cls`.
+                delete plain.a;
+                plain.a = 70;
+                let getterHits = 0;
+                Object.defineProperty(cls, "a", {
+                    get() { getterHits++; return 500; },
+                    configurable: true,
+                });
+                const proxy = new Proxy({ a: 3, b: 4 }, {
+                    get(t, k, r) {
+                        const v = Reflect.get(t, k, r);
+                        return typeof v === "number" ? v * 10 : v;
+                    }
+                });
+                const afterInvalidation = sumPair(plain) + sumPair(cls) + sumPair(proxy);
+
+                // Exercise `ReusePackedStruct` both via `CallPerceus` and via dynamic `Call` on shared alias.
+                let cur: Pair = { a: 5, b: 6 };
+                for (let i = 0; i < 16; i++) {
+                    cur = stepPair(cur, 1);
+                }
+                const sharedSnap = cur;
+                const dynFns = [stepPair];
+                const nextFromShared = dynFns[0]!(cur, 100);
+                return [
+                    log,
+                    afterInvalidation,
+                    getterHits,
+                    sharedSnap.a,
+                    sharedSnap.b,
+                    nextFromShared.a,
+                    nextFromShared.b,
+                ].join(",");
+            }
+            run()
+        "#;
+        let out = assert_perceus_on_off_equal("mega_ic_and_fast_reuse.ts", src);
+        assert_eq!(out, "\"2784,848,1,21,38,121,238\"");
+    }
+
+    #[test]
     fn tree_perceus_nested_spread_eval_order_and_shared_child() {
         // Regression for Tree-Perceus nested spread evaluation order and shared-child snapshot:
         // 1) Shared `s.user` with unique `s` must NOT mutate the shared child.
@@ -4210,12 +4278,9 @@ fn perceus_f32_unboxed_registers_and_float32array() {
     for expected_op in [
         "GetF32Elem",
         "SetF32Elem",
-        "AddF32",
-        "SubF32",
-        "MulF32",
-        "SqrtF32",
-        "JNltF32",
-        "ToI32F32",
+        "F32Binary",
+        "F32Unary",
+        "JCmpF32",
     ] {
         assert!(
             disasm.contains(expected_op),

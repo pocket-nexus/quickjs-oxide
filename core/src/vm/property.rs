@@ -1283,43 +1283,6 @@ fn define_slow(
     super::object::create_data_property_or_throw(cx, object, key, value)
 }
 
-/// Defines one half of an own accessor property (`get x() {}` and
-/// `set x(v) {}` in a literal, and the builtins' accessors): the other half
-/// of an existing accessor is kept; a data property is replaced.
-#[inline(never)]
-pub(crate) fn define_accessor(
-    cx: &mut Cx<'_>,
-    object: ObjectId,
-    key: PropertyKey,
-    function: Value,
-    setter: bool,
-    flags: PropertyFlags,
-) -> Result<(), Throw> {
-    super::object::materialize(cx, object)?;
-    let heap = &mut *cx.heap;
-    if let Some((slot, property)) = heap.lookup_own(object, key)
-        && property.has(PropertyFlags::ACCESSOR)
-    {
-        heap.set_slot(object, slot + u32::from(setter), function);
-        return Ok(());
-    }
-    let mark = heap.roots().mark();
-    heap.roots().push(function);
-    let result = (|| {
-        if heap.lookup_own(object, key).is_some() {
-            heap.delete_property(object, key)?;
-        }
-        let (getter, setter) = if setter {
-            (Value::UNDEFINED, function)
-        } else {
-            (function, Value::UNDEFINED)
-        };
-        heap.add_accessor(object, key, flags, getter, setter)
-    })();
-    heap.roots().truncate(mark);
-    result.map_err(|_| error::oom(cx.realm))
-}
-
 /// `delete receiver[key]`.
 #[inline(never)]
 pub(crate) fn delete(

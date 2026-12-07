@@ -266,6 +266,13 @@ impl<T: Record> Arena<T> {
         &self.records[index as usize]
     }
 
+    /// Panic-free lookup in release builds for register-only leaf VM helpers.
+    #[inline(always)]
+    pub(crate) fn try_get(&self, index: u32) -> Option<&T> {
+        self.check(index);
+        self.records.get(index as usize)
+    }
+
     #[inline]
     #[track_caller]
     pub fn get_mut(&mut self, index: u32) -> &mut T {

@@ -319,13 +319,6 @@ fn rare_op(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn) -> Result<(), Throw> {
     let base = frame.base as usize;
     let reg = |cx: &Cx<'_>, register: u8| cx.heap.vm.registers[base + register as usize];
     let (register, value) = match insn.op {
-        Opcode::DefineGetter | Opcode::DefineSetter => {
-            let object = reg(cx, insn.a).as_object().expect("a literal object");
-            let function = reg(cx, insn.b);
-            let setter = insn.op == Opcode::DefineSetter;
-            let flags = PropertyFlags::accessor(true, true);
-            return property::define_accessor(cx, object, insn.key(), function, setter, flags);
-        }
         Opcode::NewSpill => (insn.a, new_spill(cx, insn.imm)?),
         Opcode::ClearCell => {
             let cell = cell(reg(cx, insn.a));
@@ -346,14 +339,6 @@ fn rare_op(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn) -> Result<(), Throw> {
             (insn.a, arguments::new_arguments(cx, frame, unit, mapped)?)
         }
         Opcode::Rest => (insn.a, arguments::rest(cx, frame, unit, insn.imm as usize)?),
-        Opcode::LoadNewTarget => {
-            let target = if frame.flags & frame_flags::CONSTRUCT != 0 {
-                Value::object(frame.function)
-            } else {
-                Value::UNDEFINED
-            };
-            (insn.a, target)
-        }
         Opcode::NewRegExp => (insn.a, regexp::new_regexp(cx, frame.bytecode, insn.imm)?),
         Opcode::NewArrayK => (insn.a, new_array_constants(cx, frame.bytecode, insn)?),
         Opcode::NewObjectLit => (insn.a, new_object_literal(cx, frame, unit, insn)?),
@@ -429,10 +414,6 @@ fn rare_op(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn) -> Result<(), Throw> {
         Opcode::AppendSpread => {
             let (array, index, source) = (reg(cx, insn.a), reg(cx, insn.b), reg(cx, insn.c));
             (insn.b, arguments::append_spread(cx, array, index, source)?)
-        }
-        Opcode::ThrowInternal => {
-            let message = property::key_text(cx.heap, insn.key());
-            return Err(error::throw(cx, ErrorKind::Internal, &message));
         }
         Opcode::CheckCtor => {
             if reg(cx, insn.a).is_undefined() {
@@ -521,14 +502,19 @@ fn rare_op(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn) -> Result<(), Throw> {
             };
             (insn.a, home)
         }
+        Opcode::ReusePackedStruct => {
+            if let Some(val) = super::packed_op::try_fast_reuse_packed(cx, frame, insn) {
+                (insn.a, val)
+            } else {
+                return super::packed_op::packed_op(cx, frame, unit, insn);
+            }
+        }
         Opcode::NewPackedStruct
-        | Opcode::ReusePackedStruct
         | Opcode::GetPackedSlot
         | Opcode::SetPackedSlot
         | Opcode::TakeUniqueSlot
         | Opcode::TakeUniqueElem
         | Opcode::ReuseArrayWith
-        | Opcode::GuardPackedStruct
         | Opcode::IsUniqueFieldSpread => {
             return super::packed_op::packed_op(cx, frame, unit, insn);
         }
@@ -2305,29 +2291,6 @@ fn special_call<'a>(
                 None,
             )
         }
-        Opcode::TailCall | Opcode::TailCallMethod => {
-            let method = insn.op == Opcode::TailCallMethod;
-            let at = b + usize::from(method);
-            let function = cx.heap.vm.registers[base + at];
-            let this = if method {
-                cx.heap.vm.registers[base + b]
-            } else {
-                Value::UNDEFINED
-            };
-            invoke::<false, true>(
-                cx,
-                frame,
-                unit,
-                function,
-                callee(cx.heap, function),
-                at,
-                this,
-                insn.c as usize,
-                pc,
-                insn.a,
-                None,
-            )
-        }
         Opcode::CallPerceus => {
             let function = cx.heap.vm.registers[base + b];
             let target = callee(cx.heap, function);
@@ -2761,8 +2724,6 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
         let resume = 'restore: {
             let outcome: Result<(), Throw> = 'op: {
                 match insn.op {
-                    Opcode::Nop => continue 'dispatch,
-
                     // ---- moves and constants ----
                     Opcode::Mov | Opcode::BorrowReg => {
                         reg!(insn.a) = reg!(insn.b);
@@ -2776,16 +2737,6 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     }
                     Opcode::Swap => {
                         regs.swap(insn.a as usize, insn.b as usize);
-                        continue 'dispatch;
-                    }
-                    Opcode::LoadWide => {
-                        let value = cx.heap.vm.registers[base + insn.imm as usize];
-                        set!('dispatch, insn.a, value)
-                    }
-                    Opcode::StoreWide => {
-                        let value = reg!(insn.a);
-                        cx.heap.vm.registers[base + insn.imm as usize] = value;
-                        regs = window!();
                         continue 'dispatch;
                     }
                     Opcode::LoadInt => {
@@ -2932,18 +2883,6 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         reg!(insn.a) = Value::bool(x.is_undefined() || x.is_null());
                         continue 'dispatch;
                     }
-                    Opcode::IsUndefined | Opcode::TypeOfIsUndefined => {
-                        reg!(insn.a) = Value::bool(reg!(insn.b).is_undefined());
-                        continue 'dispatch;
-                    }
-                    Opcode::IsNull => {
-                        reg!(insn.a) = Value::bool(reg!(insn.b).is_null());
-                        continue 'dispatch;
-                    }
-                    Opcode::TypeOfIsFunction => {
-                        let x = reg!(insn.b);
-                        set!('dispatch, insn.a, Value::bool(ops::is_callable(cx.heap, x)))
-                    }
 
                     // ---- arithmetic ----
                     Opcode::Add | Opcode::AddI => {
@@ -3011,52 +2950,77 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
 
                     // ---- single-precision `f32` unboxed register operations ----
                     #[cfg(feature = "f32")]
-                    Opcode::ToF32
-                    | Opcode::FromF32
-                    | Opcode::ToI32F32
-                    | Opcode::NegF32
-                    | Opcode::AddF32
-                    | Opcode::SubF32
-                    | Opcode::MulF32
-                    | Opcode::DivF32
-                    | Opcode::SqrtF32
-                    | Opcode::MathUnaryF32
-                    | Opcode::MinF32
-                    | Opcode::MaxF32
-                    | Opcode::Atan2F32
-                    | Opcode::LtF32
-                    | Opcode::LteF32
-                    | Opcode::GtF32
-                    | Opcode::GteF32
-                    | Opcode::EqF32
-                    | Opcode::NeqF32
-                    | Opcode::GetF32Elem
-                    | Opcode::SetF32Elem => {
-                        if fast_f32_op(
+                    Opcode::F32Binary => {
+                        use crate::bytecode::f32_binary;
+                        let (b, c) = (reg!(insn.b), reg!(insn.c));
+                        reg!(insn.a) = match insn.int() {
+                            f32_binary::ADD => reg_from_f32(f32_from_reg(b) + f32_from_reg(c)),
+                            f32_binary::SUB => reg_from_f32(f32_from_reg(b) - f32_from_reg(c)),
+                            f32_binary::MUL => reg_from_f32(f32_from_reg(b) * f32_from_reg(c)),
+                            f32_binary::DIV => reg_from_f32(f32_from_reg(b) / f32_from_reg(c)),
+                            _ => math_f32_binary(insn.int(), b, c),
+                        };
+                        continue 'dispatch;
+                    }
+                    #[cfg(feature = "f32")]
+                    Opcode::F32Unary => {
+                        use crate::bytecode::f32_unary;
+                        let b = reg!(insn.b);
+                        let out = match insn.int() {
+                            f32_unary::TO_F32 => match fast_to_f32(b) {
+                                Some(bits) => bits,
+                                None => break 'op slow_f32_op(cx, unit, *insn),
+                            },
+                            f32_unary::FROM_F32 => box_f32(f32_from_reg(b)),
+                            f32_unary::TO_I32 => {
+                                Value::int32(crate::float::f32_to_int32(f32_from_reg(b)))
+                            }
+                            f32_unary::NEG => reg_from_f32(-f32_from_reg(b)),
+                            f32_unary::SQRT => reg_from_f32(crate::float::sqrtf(f32_from_reg(b))),
+                            _ => math_f32_unary(insn.int(), b),
+                        };
+                        reg!(insn.a) = out;
+                        continue 'dispatch;
+                    }
+                    #[cfg(feature = "f32")]
+                    Opcode::F32Cmp => {
+                        reg!(insn.a) = Value::bool(
+                            (insn.imm as u8 & order_f32(reg!(insn.b), reg!(insn.c))) != 0,
+                        );
+                        continue 'dispatch;
+                    }
+                    #[cfg(feature = "f32")]
+                    Opcode::JCmpF32 => {
+                        if (insn.c & order_f32(reg!(insn.a), reg!(insn.b))) != 0 {
+                            branch!('op, insn.imm as usize);
+                        }
+                        continue 'dispatch;
+                    }
+                    #[cfg(feature = "f32")]
+                    Opcode::GetF32Elem => {
+                        if let Some(bits) = fast_get_f32_elem(
                             &cx.heap.objects,
-                            &mut cx.heap.payloads.internals,
-                            regs,
-                            *insn,
+                            &cx.heap.payloads.internals,
+                            reg!(insn.b),
+                            reg!(insn.c),
                         ) {
+                            reg!(insn.a) = bits;
                             continue 'dispatch;
                         }
                         slow_f32_op(cx, unit, *insn)
                     }
                     #[cfg(feature = "f32")]
-                    Opcode::JLtF32
-                    | Opcode::JLteF32
-                    | Opcode::JGtF32
-                    | Opcode::JGteF32
-                    | Opcode::JNltF32
-                    | Opcode::JNlteF32
-                    | Opcode::JNgtF32
-                    | Opcode::JNgteF32
-                    | Opcode::JEqF32
-                    | Opcode::JNeqF32 => {
-                        if fast_jf32(insn.op, reg!(insn.a), reg!(insn.b)) {
-                            branch!('op, insn.imm as usize);
+                    Opcode::SetF32Elem => {
+                        if fast_set_f32_elem(
+                            &cx.heap.objects,
+                            &mut cx.heap.payloads.internals,
+                            reg!(insn.a),
+                            reg!(insn.b),
+                            reg!(insn.c),
+                        ) {
+                            continue 'dispatch;
                         }
-                        continue 'dispatch;
+                        slow_f32_op(cx, unit, *insn)
                     }
 
                     // ---- comparisons as values ----
@@ -3244,12 +3208,6 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         let (object, value) = (reg!(insn.a), reg!(insn.b));
                         let object = object.as_object().expect("an object");
                         property::define(cx, object, insn.key(), value)
-                    }
-                    Opcode::DeleteField => {
-                        let object = reg!(insn.b);
-                        write!('dispatch, insn.a,
-                            property::delete(cx, object, insn.key(), unit.has(flags::STRICT)).map(Value::bool)
-                        )
                     }
                     Opcode::GetElem => {
                         let insn = *insn;
@@ -3439,12 +3397,55 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         continue 'dispatch;
                     }
 
-                    Opcode::GetPackedSlot | Opcode::SetPackedSlot | Opcode::InitField => {
-                        if super::packed_op::fast_slot_op(
+                    Opcode::GetPackedSlot => {
+                        let obj = reg!(insn.b);
+                        let val = if obj.as_struct().is_some() {
+                            let v = cx
+                                .heap
+                                .packed
+                                .fast_get_slot_or_empty(obj, insn.c, insn.key());
+                            if !v.is_empty() {
+                                reg!(insn.a) = v;
+                                continue 'dispatch;
+                            }
+                            super::packed_op::fast_get_packed_struct_mega(
+                                &cx.heap.ics,
+                                &cx.heap.packed,
+                                obj,
+                                *insn,
+                            )
+                        } else {
+                            super::packed_op::fast_get_packed_object_mega(
+                                &cx.heap.objects,
+                                &cx.heap.values,
+                                &cx.heap.ics,
+                                obj,
+                                *insn,
+                            )
+                        };
+                        if !val.is_empty() {
+                            reg!(insn.a) = val;
+                            continue 'dispatch;
+                        }
+                        rare_op(cx, unit, *insn)
+                    }
+                    Opcode::SetPackedSlot => {
+                        if super::packed_op::fast_set_packed_slot(
+                            &mut cx.heap.packed,
+                            reg!(insn.a),
+                            reg!(insn.b),
+                            *insn,
+                        ) {
+                            continue 'dispatch;
+                        }
+                        rare_op(cx, unit, *insn)
+                    }
+                    Opcode::InitField => {
+                        if super::packed_op::fast_init_field(
                             &cx.heap.objects,
                             &cx.heap.shapes,
                             &mut cx.heap.values,
-                            &mut cx.heap.packed,
+                            &cx.heap.packed,
                             regs,
                             *insn,
                         ) {
@@ -3454,22 +3455,18 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     }
 
                     // ---- rare forms, out of line ----
-                    Opcode::DefineGetter
-                    | Opcode::DefineSetter
-                    | Opcode::NewSpill
+                    Opcode::NewSpill
                     | Opcode::ClearCell
                     | Opcode::LoadSlot
                     | Opcode::StoreSlot
                     | Opcode::NewArguments
                     | Opcode::Rest
-                    | Opcode::LoadNewTarget
                     | Opcode::NewRegExp
                     | Opcode::NewArrayK
                     | Opcode::NewObjectLit
                     | Opcode::FinishObjectLit
                     | Opcode::ForInStart
                     | Opcode::AppendSpread
-                    | Opcode::ThrowInternal
                     | Opcode::CheckCtor
                     | Opcode::LoadHomeObject
                     | Opcode::ToObject
@@ -3491,7 +3488,6 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     | Opcode::TakeUniqueSlot
                     | Opcode::TakeUniqueElem
                     | Opcode::ReuseArrayWith
-                    | Opcode::GuardPackedStruct
                     | Opcode::IsUniqueFieldSpread => rare_op(cx, unit, *insn),
                     Opcode::IterStart
                     | Opcode::IterNext
@@ -3574,8 +3570,6 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     // ---- calls ----
                     Opcode::Call
                     | Opcode::CallMethod
-                    | Opcode::TailCall
-                    | Opcode::TailCallMethod
                     | Opcode::New
                     | Opcode::CallSpread
                     | Opcode::NewSpread
@@ -3685,12 +3679,8 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         };
                         called!('dispatch, 'restore, insn, next_frame => result)
                     }
-                    Opcode::Return | Opcode::ReturnUndefined => {
-                        let value = if insn.op == Opcode::Return {
-                            reg!(insn.a)
-                        } else {
-                            Value::UNDEFINED
-                        };
+                    Opcode::Return => {
+                        let value = reg!(insn.a);
                         let frame = cx.heap.vm.frames.pop().expect("a returning frame");
                         // A plain call's frame (not an entry, a construction or
                         // a tail call) returns to the frame below, loaded once;
@@ -4433,26 +4423,6 @@ static JUMP_MASKS: [u8; 256] = {
             | Opcode::JStrictNeq
             | Opcode::JStrictNeqI
             | Opcode::StrictNeq => unordered_not & !EQUAL,
-            #[cfg(feature = "f32")]
-            Opcode::JLtF32 | Opcode::LtF32 => LESS,
-            #[cfg(feature = "f32")]
-            Opcode::JLteF32 | Opcode::LteF32 => LESS | EQUAL,
-            #[cfg(feature = "f32")]
-            Opcode::JGtF32 | Opcode::GtF32 => GREATER,
-            #[cfg(feature = "f32")]
-            Opcode::JGteF32 | Opcode::GteF32 => GREATER | EQUAL,
-            #[cfg(feature = "f32")]
-            Opcode::JNltF32 => unordered_not & !LESS,
-            #[cfg(feature = "f32")]
-            Opcode::JNlteF32 => unordered_not & !(LESS | EQUAL),
-            #[cfg(feature = "f32")]
-            Opcode::JNgtF32 => unordered_not & !GREATER,
-            #[cfg(feature = "f32")]
-            Opcode::JNgteF32 => unordered_not & !(GREATER | EQUAL),
-            #[cfg(feature = "f32")]
-            Opcode::JEqF32 | Opcode::EqF32 => EQUAL,
-            #[cfg(feature = "f32")]
-            Opcode::JNeqF32 | Opcode::NeqF32 => unordered_not & !EQUAL,
             _ => 0,
         };
         let immediate = match op.format() {
@@ -4720,107 +4690,11 @@ fn fast_set_f32_elem(
 
 #[cfg(feature = "f32")]
 #[inline(never)]
-fn fast_jf32(op: Opcode, x: Value, y: Value) -> bool {
-    JUMP_MASKS[op as usize] & order_f32(x, y) != 0
-}
-
-#[cfg(feature = "f32")]
-#[inline(never)]
-fn fast_f32_op(
-    objects: &crate::heap::arena::Arena<crate::heap::object::ObjectHeader>,
-    internals: &mut crate::heap::arena::Arena<crate::heap::object::Internal>,
-    regs: &mut [Value],
-    insn: Insn,
-) -> bool {
-    match insn.op {
-        Opcode::ToF32 => {
-            let Some(bits) = fast_to_f32(regs[insn.b as usize]) else {
-                return false;
-            };
-            regs[insn.a as usize] = bits;
-        }
-        Opcode::FromF32 => {
-            regs[insn.a as usize] = box_f32(f32_from_reg(regs[insn.b as usize]));
-        }
-        Opcode::ToI32F32 => {
-            regs[insn.a as usize] =
-                Value::int32(f32_to_i32_op(f32_from_reg(regs[insn.b as usize])));
-        }
-        Opcode::NegF32 => {
-            regs[insn.a as usize] = reg_from_f32(-f32_from_reg(regs[insn.b as usize]));
-        }
-        Opcode::AddF32 => {
-            regs[insn.a as usize] = reg_from_f32(
-                f32_from_reg(regs[insn.b as usize]) + f32_from_reg(regs[insn.c as usize]),
-            );
-        }
-        Opcode::SubF32 => {
-            regs[insn.a as usize] = reg_from_f32(
-                f32_from_reg(regs[insn.b as usize]) - f32_from_reg(regs[insn.c as usize]),
-            );
-        }
-        Opcode::MulF32 => {
-            regs[insn.a as usize] = reg_from_f32(
-                f32_from_reg(regs[insn.b as usize]) * f32_from_reg(regs[insn.c as usize]),
-            );
-        }
-        Opcode::DivF32 => {
-            regs[insn.a as usize] = reg_from_f32(
-                f32_from_reg(regs[insn.b as usize]) / f32_from_reg(regs[insn.c as usize]),
-            );
-        }
-        Opcode::SqrtF32 => {
-            regs[insn.a as usize] =
-                reg_from_f32(crate::float::sqrtf(f32_from_reg(regs[insn.b as usize])));
-        }
-        Opcode::MathUnaryF32 | Opcode::MinF32 | Opcode::MaxF32 | Opcode::Atan2F32 => {
-            regs[insn.a as usize] = math_f32_op(insn, regs[insn.b as usize], regs[insn.c as usize]);
-        }
-        Opcode::LtF32
-        | Opcode::LteF32
-        | Opcode::GtF32
-        | Opcode::GteF32
-        | Opcode::EqF32
-        | Opcode::NeqF32 => {
-            regs[insn.a as usize] = Value::bool(
-                JUMP_MASKS[insn.op as usize]
-                    & order_f32(regs[insn.b as usize], regs[insn.c as usize])
-                    != 0,
-            );
-        }
-        Opcode::GetF32Elem => {
-            let Some(bits) = fast_get_f32_elem(
-                objects,
-                internals,
-                regs[insn.b as usize],
-                regs[insn.c as usize],
-            ) else {
-                return false;
-            };
-            regs[insn.a as usize] = bits;
-        }
-        Opcode::SetF32Elem => {
-            if !fast_set_f32_elem(
-                objects,
-                internals,
-                regs[insn.a as usize],
-                regs[insn.b as usize],
-                regs[insn.c as usize],
-            ) {
-                return false;
-            }
-        }
-        _ => unreachable!("fast_f32_op"),
-    }
-    true
-}
-
-#[cfg(feature = "f32")]
-#[inline(never)]
 fn slow_f32_op(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn) -> Result<(), Throw> {
     let base = top_frame(&cx.heap.vm.frames).base as usize;
     match insn.op {
-        Opcode::ToF32 => {
+        Opcode::F32Unary => {
+            debug_assert_eq!(insn.int(), crate::bytecode::f32_unary::TO_F32);
             let x = cx.heap.vm.registers[base + insn.b as usize];
             let v = to_f32_slow(cx, x)?;
             cx.heap.vm.registers[base + insn.a as usize] = v;
@@ -4856,15 +4730,9 @@ fn order_f32(x: Value, y: Value) -> u8 {
 }
 
 #[cfg(feature = "f32")]
-#[inline(never)]
+#[inline]
 fn box_f32(f: f32) -> Value {
     crate::float::value_from_f32(f)
-}
-
-#[cfg(feature = "f32")]
-#[inline(never)]
-fn f32_to_i32_op(f: f32) -> i32 {
-    crate::float::f32_to_int32(f)
 }
 
 #[cfg(feature = "f32")]
@@ -4875,23 +4743,32 @@ fn to_f32_slow(cx: &mut Cx<'_>, x: Value) -> Result<Value, Throw> {
 
 #[cfg(feature = "f32")]
 #[inline(never)]
-fn math_f32_op(insn: Insn, x: Value, y: Value) -> Value {
+fn math_f32_unary(op: i32, x: Value) -> Value {
+    use crate::bytecode::f32_unary;
     let fx = f32_from_reg(x);
-    let out = match insn.op {
-        Opcode::MathUnaryF32 => match insn.imm {
-            0 => fx.abs(),
-            1 => crate::float::floorf(fx),
-            2 => crate::float::ceilf(fx),
-            3 => crate::float::round_half_up_f32(fx),
-            4 => crate::float::truncf(fx),
-            5 => crate::float::sinf(fx),
-            6 => crate::float::cosf(fx),
-            _ => f32::NAN,
-        },
-        Opcode::MinF32 => crate::float::min_f32(fx, f32_from_reg(y)),
-        Opcode::MaxF32 => crate::float::max_f32(fx, f32_from_reg(y)),
-        Opcode::Atan2F32 => crate::float::atan2f(fx, f32_from_reg(y)),
-        _ => unreachable!("math_f32_op"),
+    let out = match op {
+        f32_unary::ABS => fx.abs(),
+        f32_unary::FLOOR => crate::float::floorf(fx),
+        f32_unary::CEIL => crate::float::ceilf(fx),
+        f32_unary::ROUND => crate::float::round_half_up_f32(fx),
+        f32_unary::TRUNC => crate::float::truncf(fx),
+        f32_unary::SIN => crate::float::sinf(fx),
+        f32_unary::COS => crate::float::cosf(fx),
+        _ => f32::NAN,
+    };
+    reg_from_f32(out)
+}
+
+#[cfg(feature = "f32")]
+#[inline(never)]
+fn math_f32_binary(op: i32, x: Value, y: Value) -> Value {
+    use crate::bytecode::f32_binary;
+    let (fx, fy) = (f32_from_reg(x), f32_from_reg(y));
+    let out = match op {
+        f32_binary::MIN => crate::float::min_f32(fx, fy),
+        f32_binary::MAX => crate::float::max_f32(fx, fy),
+        f32_binary::ATAN2 => crate::float::atan2f(fx, fy),
+        _ => f32::NAN,
     };
     reg_from_f32(out)
 }

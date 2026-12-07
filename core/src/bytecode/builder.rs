@@ -156,8 +156,8 @@ impl CodeBuilder {
     }
 
     #[track_caller]
-    pub fn a_wide(&mut self, op: Opcode, a: u8, register: u32) -> u32 {
-        self.push(Format::AWide, Insn::new(op, a, 0, 0, register))
+    pub fn abc_int(&mut self, op: Opcode, a: u8, b: u8, c: u8, value: i32) -> u32 {
+        self.push(Format::ABCInt, Insn::new(op, a, b, c, value as u32))
     }
 
     /// Changes the destination register of the instruction at `pc` (the

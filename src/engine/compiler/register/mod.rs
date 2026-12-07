@@ -435,10 +435,15 @@ pub(crate) fn tree_has_import_call(units: oxide_core::Units<'_>, root: CodeUnitI
     })
 }
 
-/// The compare-jump taken exactly when `op` is not, if there is one.
-fn negated_jump(op: Opcode) -> Option<Opcode> {
+/// The compare-jump instruction taken exactly when `test` is not, if there is one.
+fn negated_jump(mut test: oxide_core::Insn) -> Option<oxide_core::Insn> {
     use Opcode::*;
-    Some(match op {
+    #[cfg(feature = "f32")]
+    if test.op == JCmpF32 {
+        test.c ^= oxide_core::bytecode::f32_cmp::ALL;
+        return Some(test);
+    }
+    test.op = match test.op {
         JTrue => JFalse,
         JFalse => JTrue,
         JLt => JNlt,
@@ -465,28 +470,9 @@ fn negated_jump(op: Opcode) -> Option<Opcode> {
         JNeqI => JEqI,
         JStrictEqI => JStrictNeqI,
         JStrictNeqI => JStrictEqI,
-        #[cfg(feature = "f32")]
-        JLtF32 => JNltF32,
-        #[cfg(feature = "f32")]
-        JNltF32 => JLtF32,
-        #[cfg(feature = "f32")]
-        JLteF32 => JNlteF32,
-        #[cfg(feature = "f32")]
-        JNlteF32 => JLteF32,
-        #[cfg(feature = "f32")]
-        JGtF32 => JNgtF32,
-        #[cfg(feature = "f32")]
-        JNgtF32 => JGtF32,
-        #[cfg(feature = "f32")]
-        JGteF32 => JNgteF32,
-        #[cfg(feature = "f32")]
-        JNgteF32 => JGteF32,
-        #[cfg(feature = "f32")]
-        JEqF32 => JNeqF32,
-        #[cfg(feature = "f32")]
-        JNeqF32 => JEqF32,
         _ => return None,
-    })
+    };
+    Some(test)
 }
 
 /// Lowers and publishes `function` after its children. `parent` is the
@@ -554,6 +540,7 @@ fn lower_tree(
                         &c_liveness,
                         &c_cap_args,
                         c_layout.temp_registers == u32::MAX,
+                        &tree.perceus_borrow_names,
                     );
                     child_preview_by_const[index] = preview_mask;
                     let c_name = child
@@ -1215,33 +1202,25 @@ impl Compare {
     }
 
     #[cfg(feature = "f32")]
-    fn jump_f32(self, taken_when: bool) -> Opcode {
-        use Opcode as O;
-        match (self, taken_when) {
-            (Compare::Lt, true) => O::JLtF32,
-            (Compare::Lte, true) => O::JLteF32,
-            (Compare::Gt, true) => O::JGtF32,
-            (Compare::Gte, true) => O::JGteF32,
-            (Compare::Lt, false) => O::JNltF32,
-            (Compare::Lte, false) => O::JNlteF32,
-            (Compare::Gt, false) => O::JNgtF32,
-            (Compare::Gte, false) => O::JNgteF32,
-            (Compare::Eq | Compare::StrictEq, true)
-            | (Compare::Neq | Compare::StrictNeq, false) => O::JEqF32,
-            (Compare::Neq | Compare::StrictNeq, true)
-            | (Compare::Eq | Compare::StrictEq, false) => O::JNeqF32,
+    fn mask_f32(self) -> u8 {
+        use oxide_core::bytecode::f32_cmp;
+        match self {
+            Compare::Lt => f32_cmp::LT,
+            Compare::Lte => f32_cmp::LTE,
+            Compare::Gt => f32_cmp::GT,
+            Compare::Gte => f32_cmp::GTE,
+            Compare::Eq | Compare::StrictEq => f32_cmp::EQ,
+            Compare::Neq | Compare::StrictNeq => f32_cmp::NEQ,
         }
     }
 
     #[cfg(feature = "f32")]
-    fn value_f32(self) -> Opcode {
-        match self {
-            Compare::Lt => Opcode::LtF32,
-            Compare::Lte => Opcode::LteF32,
-            Compare::Gt => Opcode::GtF32,
-            Compare::Gte => Opcode::GteF32,
-            Compare::Eq | Compare::StrictEq => Opcode::EqF32,
-            Compare::Neq | Compare::StrictNeq => Opcode::NeqF32,
+    fn jump_mask_f32(self, taken_when: bool) -> u8 {
+        let m = self.mask_f32();
+        if taken_when {
+            m
+        } else {
+            m ^ oxide_core::bytecode::f32_cmp::ALL
         }
     }
 }
@@ -1812,7 +1791,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         let Some(&test) = self.builder.code().get(head as usize) else {
             return false;
         };
-        let Some(negated) = negated_jump(test.op) else {
+        let Some(mut repeat) = negated_jump(test) else {
             return false;
         };
         let Some(&(_, exit)) = self.fixups.iter().find(|&&(at, _)| at == head) else {
@@ -1821,8 +1800,6 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         if self.analysis.regions[pc] != self.analysis.regions[target] {
             return false;
         }
-        let mut repeat = test;
-        repeat.op = negated;
         repeat.imm = head + 1;
         self.emit(|b| b.raw(repeat));
         let next = (pc + 1..self.code.len()).find(|&at| self.analysis.depth[at].is_some());
@@ -1898,7 +1875,14 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 #[cfg(feature = "f32")]
                 {
                     let b = Self::r8(src)?;
-                    self.emit(|builder| builder.ab(Opcode::FromF32, a, b));
+                    self.emit(|builder| {
+                        builder.ab_int(
+                            Opcode::F32Unary,
+                            a,
+                            b,
+                            oxide_core::bytecode::f32_unary::FROM_F32,
+                        )
+                    });
                 }
                 #[cfg(not(feature = "f32"))]
                 {
@@ -2038,19 +2022,40 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                     self.stack[depth] = Entry::CanonF32;
                     return Ok(dst);
                 }
-                self.emit(|b| b.ab(Opcode::ToF32, dst, dst));
+                self.emit(|b| {
+                    b.ab_int(
+                        Opcode::F32Unary,
+                        dst,
+                        dst,
+                        oxide_core::bytecode::f32_unary::TO_F32,
+                    )
+                });
                 self.stack[depth] = Entry::CanonF32;
                 Ok(dst)
             }
             Entry::Reg(r) => {
                 let src = Self::r8(r)?;
-                self.emit(|b| b.ab(Opcode::ToF32, dst, src));
+                self.emit(|b| {
+                    b.ab_int(
+                        Opcode::F32Unary,
+                        dst,
+                        src,
+                        oxide_core::bytecode::f32_unary::TO_F32,
+                    )
+                });
                 self.stack[depth] = Entry::CanonF32;
                 Ok(dst)
             }
             _ => {
                 let src = self.operand(depth)?;
-                self.emit(|b| b.ab(Opcode::ToF32, dst, src));
+                self.emit(|b| {
+                    b.ab_int(
+                        Opcode::F32Unary,
+                        dst,
+                        src,
+                        oxide_core::bytecode::f32_unary::TO_F32,
+                    )
+                });
                 self.stack[depth] = Entry::CanonF32;
                 Ok(dst)
             }
@@ -2066,7 +2071,14 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         let temp = self.temp(depth);
         if self.spilled(depth) {
             let scratch = self.result_scratch;
-            self.emit(|b| b.ab(Opcode::FromF32, scratch, scratch));
+            self.emit(|b| {
+                b.ab_int(
+                    Opcode::F32Unary,
+                    scratch,
+                    scratch,
+                    oxide_core::bytecode::f32_unary::FROM_F32,
+                )
+            });
             self.written(depth, scratch)?;
             self.stack.push(Entry::Canon);
             return Ok(());
@@ -2088,11 +2100,25 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 if self.spilled(depth) {
                     let tr = self.transfer()?;
                     self.mov(u32::from(tr), self.temp(depth))?;
-                    self.emit(|b| b.ab(Opcode::FromF32, tr, tr));
+                    self.emit(|b| {
+                        b.ab_int(
+                            Opcode::F32Unary,
+                            tr,
+                            tr,
+                            oxide_core::bytecode::f32_unary::FROM_F32,
+                        )
+                    });
                     self.mov(self.temp(depth), u32::from(tr))?;
                 } else {
                     let r = Self::r8(self.temp(depth))?;
-                    self.emit(|b| b.ab(Opcode::FromF32, r, r));
+                    self.emit(|b| {
+                        b.ab_int(
+                            Opcode::F32Unary,
+                            r,
+                            r,
+                            oxide_core::bytecode::f32_unary::FROM_F32,
+                        )
+                    });
                 }
                 if depth < 64 {
                     self.f32_array_depths &= !(1u64 << depth);
@@ -2173,14 +2199,15 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             Entry::Canon => self.mov(dst, self.temp(depth)),
             #[cfg(feature = "f32")]
             Entry::CanonF32 => {
+                let from_f32 = oxide_core::bytecode::f32_unary::FROM_F32;
                 if !Self::is_wide(dst) && !Self::is_wide(self.temp(depth)) {
                     let (d, s) = (Self::r8(dst)?, Self::r8(self.temp(depth))?);
-                    self.emit(|b| b.ab(Opcode::FromF32, d, s));
+                    self.emit(|b| b.ab_int(Opcode::F32Unary, d, s, from_f32));
                     Ok(())
                 } else {
                     let tr = self.transfer()?;
                     self.mov(u32::from(tr), self.temp(depth))?;
-                    self.emit(|b| b.ab(Opcode::FromF32, tr, tr));
+                    self.emit(|b| b.ab_int(Opcode::F32Unary, tr, tr, from_f32));
                     self.mov(dst, u32::from(tr))
                 }
             }
@@ -2198,14 +2225,15 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             Entry::Canon => self.mov(dst, self.temp(val_depth)),
             #[cfg(feature = "f32")]
             Entry::CanonF32 => {
+                let from_f32 = oxide_core::bytecode::f32_unary::FROM_F32;
                 if !Self::is_wide(dst) && !Self::is_wide(self.temp(val_depth)) {
                     let (d, s) = (Self::r8(dst)?, Self::r8(self.temp(val_depth))?);
-                    self.emit(|b| b.ab(Opcode::FromF32, d, s));
+                    self.emit(|b| b.ab_int(Opcode::F32Unary, d, s, from_f32));
                     Ok(())
                 } else {
                     let tr = self.transfer()?;
                     self.mov(u32::from(tr), self.temp(val_depth))?;
-                    self.emit(|b| b.ab(Opcode::FromF32, tr, tr));
+                    self.emit(|b| b.ab_int(Opcode::F32Unary, tr, tr, from_f32));
                     self.mov(dst, u32::from(tr))
                 }
             }
@@ -2403,19 +2431,40 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                         self.last_dest = None;
                     } else {
                         let src = Self::r8(temp)?;
-                        self.emit(|b| b.ab(Opcode::ToF32, dst, src));
+                        self.emit(|b| {
+                            b.ab_int(
+                                Opcode::F32Unary,
+                                dst,
+                                src,
+                                oxide_core::bytecode::f32_unary::TO_F32,
+                            )
+                        });
                     }
                 }
                 Entry::Reg(src) => {
                     let s = Self::r8(src)?;
-                    self.emit(|b| b.ab(Opcode::ToF32, dst, s));
+                    self.emit(|b| {
+                        b.ab_int(
+                            Opcode::F32Unary,
+                            dst,
+                            s,
+                            oxide_core::bytecode::f32_unary::TO_F32,
+                        )
+                    });
                 }
                 Entry::Marker => {
                     return Err(LowerError::Internal("store of a catch marker".into()));
                 }
                 other => {
                     self.load(register, other)?;
-                    self.emit(|b| b.ab(Opcode::ToF32, dst, dst));
+                    self.emit(|b| {
+                        b.ab_int(
+                            Opcode::F32Unary,
+                            dst,
+                            dst,
+                            oxide_core::bytecode::f32_unary::TO_F32,
+                        )
+                    });
                 }
             }
             return Ok(());
@@ -2715,7 +2764,14 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 let r = self.argument_register(k as u16);
                 if self.is_f32_reg(r) {
                     let r8 = Self::r8(r)?;
-                    self.emit(|b| b.ab(Opcode::ToF32, r8, r8));
+                    self.emit(|b| {
+                        b.ab_int(
+                            Opcode::F32Unary,
+                            r8,
+                            r8,
+                            oxide_core::bytecode::f32_unary::TO_F32,
+                        )
+                    });
                 }
             }
         }
@@ -2838,7 +2894,14 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 let src = self.operand_f32(top)?;
                 self.stack.pop();
                 let dst = self.result_register()?;
-                let at = self.emit(|b| b.ab(Opcode::NegF32, dst, src));
+                let at = self.emit(|b| {
+                    b.ab_int(
+                        Opcode::F32Unary,
+                        dst,
+                        src,
+                        oxide_core::bytecode::f32_unary::NEG,
+                    )
+                });
                 self.push_result_f32(at)?;
                 self.emit_drop_after_use(pc)?;
                 return Ok(1);
@@ -3460,12 +3523,14 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                         self.perceus.reuse_packed_schemas.get(&obj_pc)
                     {
                         let local_schema = self.local_packed_schema(schema_idx);
+                        let c_flags =
+                            u8::from(tree_mode) | (u8::from(self.perceus.unit_perceus_unique) << 1);
                         self.emit(|b| {
                             b.raw(oxide_core::Insn::new(
                                 Opcode::ReusePackedStruct,
                                 vals_base_reg,
                                 cand_reg,
-                                u8::from(tree_mode),
+                                c_flags,
                                 u32::from(local_schema),
                             ))
                         });
@@ -4376,12 +4441,16 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 self.stack.truncate(top - 2);
                 if let Some((taken_when, target)) = branch {
                     self.materialize_all()?;
-                    let op = compare.jump_f32(taken_when);
-                    self.emit_jump(|b| b.ab_jump(op, left, right, 0), target);
+                    let mask = compare.jump_mask_f32(taken_when);
+                    self.emit_jump(
+                        |b| b.raw(oxide_core::Insn::new(Opcode::JCmpF32, left, right, mask, 0)),
+                        target,
+                    );
                     return Ok(2);
                 }
                 let dst = self.result_register()?;
-                let at = self.emit(|b| b.abc(compare.value_f32(), dst, left, right));
+                let mask = i32::from(compare.mask_f32());
+                let at = self.emit(|b| b.abc_int(Opcode::F32Cmp, dst, left, right, mask));
                 self.push_result(at)?;
                 self.emit_drop_after_use(pc)?;
                 return Ok(1);
@@ -4522,18 +4591,26 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 let src = self.operand_f32(top - 2)?;
                 self.stack.truncate(top - 2);
                 let dst = self.result_register()?;
-                let at = self.emit(|b| b.ab(Opcode::ToI32F32, dst, src));
+                let at = self.emit(|b| {
+                    b.ab_int(
+                        Opcode::F32Unary,
+                        dst,
+                        src,
+                        oxide_core::bytecode::f32_unary::TO_I32,
+                    )
+                });
                 self.push_result(at)?;
                 return Ok(());
             }
+            use oxide_core::bytecode::f32_binary;
             let f32_op = match op {
-                Opcode::Add => Some((Opcode::AddF32, false)),
-                Opcode::Sub => Some((Opcode::SubF32, true)),
-                Opcode::Mul => Some((Opcode::MulF32, true)),
-                Opcode::Div => Some((Opcode::DivF32, true)),
+                Opcode::Add => Some((f32_binary::ADD, false)),
+                Opcode::Sub => Some((f32_binary::SUB, true)),
+                Opcode::Mul => Some((f32_binary::MUL, true)),
+                Opcode::Div => Some((f32_binary::DIV, true)),
                 _ => None,
             };
-            if let Some((fop, allow_canon)) = f32_op
+            if let Some((fop_imm, allow_canon)) = f32_op
                 && ((self.is_f32_entry(l_ent) && self.is_safe_f32_partner(r_ent, allow_canon))
                     || (self.is_f32_entry(r_ent) && self.is_safe_f32_partner(l_ent, allow_canon)))
             {
@@ -4541,7 +4618,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 let right = self.operand_f32(top - 1)?;
                 self.stack.truncate(top - 2);
                 let dst = self.result_register()?;
-                let at = self.emit(|b| b.abc(fop, dst, left, right));
+                let at = self.emit(|b| b.abc_int(Opcode::F32Binary, dst, left, right, fop_imm));
                 self.push_result_f32(at)?;
                 return Ok(());
             }
@@ -4647,25 +4724,26 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         let Some(method_bytes) = method_str.flat_latin1() else {
             return Ok(None);
         };
-        // (expected_argc, is_fround, unary_op_or_imm, binary_op)
-        let (expected_argc, is_fround, unary_kind, binary_op): (
+        // (expected_argc, is_fround, unary_imm, binary_imm)
+        use oxide_core::bytecode::{f32_binary, f32_unary};
+        let (expected_argc, is_fround, unary_imm, binary_imm): (
             u16,
             bool,
-            Option<(Opcode, i32)>,
-            Option<Opcode>,
+            Option<i32>,
+            Option<i32>,
         ) = match method_bytes {
             b"fround" => (1, true, None, None),
-            b"sqrt" => (1, false, Some((Opcode::SqrtF32, 0)), None),
-            b"abs" => (1, false, Some((Opcode::MathUnaryF32, 0)), None),
-            b"floor" => (1, false, Some((Opcode::MathUnaryF32, 1)), None),
-            b"ceil" => (1, false, Some((Opcode::MathUnaryF32, 2)), None),
-            b"round" => (1, false, Some((Opcode::MathUnaryF32, 3)), None),
-            b"trunc" => (1, false, Some((Opcode::MathUnaryF32, 4)), None),
-            b"sin" => (1, false, Some((Opcode::MathUnaryF32, 5)), None),
-            b"cos" => (1, false, Some((Opcode::MathUnaryF32, 6)), None),
-            b"min" => (2, false, None, Some(Opcode::MinF32)),
-            b"max" => (2, false, None, Some(Opcode::MaxF32)),
-            b"atan2" => (2, false, None, Some(Opcode::Atan2F32)),
+            b"sqrt" => (1, false, Some(f32_unary::SQRT), None),
+            b"abs" => (1, false, Some(f32_unary::ABS), None),
+            b"floor" => (1, false, Some(f32_unary::FLOOR), None),
+            b"ceil" => (1, false, Some(f32_unary::CEIL), None),
+            b"round" => (1, false, Some(f32_unary::ROUND), None),
+            b"trunc" => (1, false, Some(f32_unary::TRUNC), None),
+            b"sin" => (1, false, Some(f32_unary::SIN), None),
+            b"cos" => (1, false, Some(f32_unary::COS), None),
+            b"min" => (2, false, None, Some(f32_binary::MIN)),
+            b"max" => (2, false, None, Some(f32_binary::MAX)),
+            b"atan2" => (2, false, None, Some(f32_binary::ATAN2)),
             _ => return Ok(None),
         };
         let base_depth = self.stack.len();
@@ -4741,12 +4819,8 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             let dst = self.result_register()?;
             let at = if is_fround {
                 self.emit(|b| b.ab(Opcode::Mov, dst, arg_reg))
-            } else if let Some((op, imm)) = unary_kind {
-                if op == Opcode::SqrtF32 {
-                    self.emit(|b| b.ab(Opcode::SqrtF32, dst, arg_reg))
-                } else {
-                    self.emit(|b| b.ab_int(op, dst, arg_reg, imm))
-                }
+            } else if let Some(imm) = unary_imm {
+                self.emit(|b| b.ab_int(Opcode::F32Unary, dst, arg_reg, imm))
             } else {
                 unreachable!()
             };
@@ -4756,8 +4830,8 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             let a1 = self.operand_f32(base_depth + 3)?;
             self.stack.truncate(base_depth);
             let dst = self.result_register()?;
-            let bop = binary_op.expect("binary Math f32 op");
-            let at = self.emit(|b| b.abc(bop, dst, a0, a1));
+            let imm = binary_imm.expect("binary Math f32 op");
+            let at = self.emit(|b| b.abc_int(Opcode::F32Binary, dst, a0, a1, imm));
             self.push_result_f32(at)?;
         }
         self.emit_drop_after_use(call_pc)?;

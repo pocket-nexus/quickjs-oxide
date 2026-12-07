@@ -536,6 +536,12 @@ impl ValueHeap {
         self.values[index as usize]
     }
 
+    /// Panic-free absolute slot read for register-only leaf VM helpers.
+    #[inline(always)]
+    pub(crate) fn try_get_at(&self, index: u32) -> Option<Value> {
+        self.values.get(index as usize).copied()
+    }
+
     #[inline]
     pub fn set_at(&mut self, index: u32, value: Value) {
         self.values[index as usize] = value;

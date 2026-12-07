@@ -4,67 +4,157 @@
 
 use alloc::vec::Vec;
 
+use super::ic::{IcEntry, IcStore, PACKED_SCHEMA_BASE};
 use super::{Cx, Frame, SPAN, Throw, error, property};
 use crate::bytecode::{CodeUnit, Insn, Opcode, flags};
 use crate::heap::arena::{
     Arena, RC_SATURATED, RC_UNIQUE_LEAF, RC_UNIQUE_PARENT, has_unique_children_rc, is_unique_rc,
 };
 use crate::heap::atom::KeyKind;
-use crate::heap::object::{ObjectHeader, ObjectKind};
+use crate::heap::object::{NONE, ObjectHeader, ObjectKind};
 use crate::heap::packed::PackedStore;
 use crate::heap::values::ValueHeap;
 use crate::runtime::Intrinsic;
-use crate::shape::{PropertyFlags, Shape};
+use crate::shape::{PropertyFlags, STATIC_CELL, Shape};
 use crate::value::Value;
 use crate::vm::frame_flags;
 
-/// Non-allocating fast path for `GetPackedSlot`, `SetPackedSlot`, and `InitField`,
-/// taking at most 6 register arguments and intentionally NOT taking `unit` so
-/// `run_at` never pins `unit` in a callee-saved register across `'dispatch`.
+/// Non-allocating fast path for `InitField`, kept out of `run_at` without
+/// touching `unit` so `run_at` never pins `unit` across `'dispatch`.
 #[inline(never)]
-pub(super) fn fast_slot_op(
+pub(super) fn fast_init_field(
     objects: &Arena<ObjectHeader>,
     shapes: &Arena<Shape>,
     values: &mut ValueHeap,
-    packed: &mut PackedStore,
+    packed: &PackedStore,
     regs: &mut [Value; SPAN],
     insn: Insn,
 ) -> bool {
-    match insn.op {
-        Opcode::InitField => {
-            let Some(id) = regs[insn.a as usize].as_object() else {
-                return false;
-            };
-            let val = regs[insn.b as usize];
-            if val.is_heap()
-                && (val.as_object().is_some_and(|_| objects.has_unique())
-                    || val.as_struct().is_some_and(|_| packed.has_unique())
-                    || val.as_string().is_some())
-            {
-                return false;
-            }
-            let header = objects.get(id.0);
-            let slot = u32::from(insn.c);
-            if shapes.get(header.shape.index()).width <= slot {
-                return false;
-            }
-            values.set_at(header.slots_start + slot, val);
-            true
+    let Some(id) = regs[insn.a as usize].as_object() else {
+        return false;
+    };
+    let val = regs[insn.b as usize];
+    if val.is_heap()
+        && (val.as_object().is_some_and(|_| objects.has_unique())
+            || val.as_struct().is_some_and(|_| packed.has_unique())
+            || val.as_string().is_some())
+    {
+        return false;
+    }
+    let header = objects.get(id.0);
+    let slot = u32::from(insn.c);
+    if shapes.get(header.shape.index()).width <= slot {
+        return false;
+    }
+    values.set_at(header.slots_start + slot, val);
+    true
+}
+
+/// 5-register leaf fast path for `GetPackedSlot` when the receiver is not a
+/// `PackedStruct` (e.g. a `class` instance or `PlainObject` meeting a TypeScript
+/// `interface`): probes [`IcStore::mega`] with zero `&mut regs` aliasing and
+/// zero `PackedStore` parameter setup.
+#[inline(never)]
+pub(super) fn fast_get_packed_object_mega(
+    objects: &Arena<ObjectHeader>,
+    values: &ValueHeap,
+    ics: &IcStore,
+    obj: Value,
+    insn: Insn,
+) -> Value {
+    let Some(id) = obj.as_object() else {
+        return Value::EMPTY;
+    };
+    let Some(header) = objects.try_get(id.0) else {
+        return Value::EMPTY;
+    };
+    let Some(slot) = ics.mega_own_slot(header.shape.0, insn.imm) else {
+        return Value::EMPTY;
+    };
+    let Some(val) = values.try_get_at(header.slots_start.wrapping_add(slot)) else {
+        return Value::EMPTY;
+    };
+    if (insn.c & 0x80) != 0 && val.is_heap() {
+        return Value::EMPTY;
+    }
+    val
+}
+
+/// 4-register leaf fallback for `GetPackedSlot` when a reordered width-subtype
+/// `PackedStruct` misses inline `fast_get_slot_or_empty` and hits [`IcStore::mega`].
+#[inline(never)]
+pub(super) fn fast_get_packed_struct_mega(
+    ics: &IcStore,
+    packed: &PackedStore,
+    obj: Value,
+    insn: Insn,
+) -> Value {
+    let Some(sid) = obj.as_struct() else {
+        return Value::EMPTY;
+    };
+    let tag = PACKED_SCHEMA_BASE + u32::from(sid.schema());
+    let Some(encoded) = ics.mega_own_slot(tag, insn.imm) else {
+        return Value::EMPTY;
+    };
+    let Some(slab) = packed.slabs().get(sid.schema() as usize) else {
+        return Value::EMPTY;
+    };
+    if !slab.is_clean() {
+        return Value::EMPTY;
+    }
+    let val = slab.try_get_encoded_or_empty(sid.slot(), encoded);
+    if (insn.c & 0x80) != 0 && val.is_heap() {
+        return Value::EMPTY;
+    }
+    val
+}
+
+/// Non-allocating 4-register leaf fast path for `SetPackedSlot` without `&mut regs`
+/// aliasing or `unit` register pressure in `run_at`.
+#[inline(never)]
+pub(super) fn fast_set_packed_slot(
+    packed: &mut PackedStore,
+    obj: Value,
+    val: Value,
+    insn: Insn,
+) -> bool {
+    packed.fast_set_slot(obj, val, insn.c, insn.key())
+}
+
+/// Fast path for `ReusePackedStruct` called directly from `rare_op` before
+/// `packed_op`, avoiding `ObjectPrototype` lookup and `resolve_unit_schema`
+/// on MRU-cached pure-primitive `RC_UNIQUE_LEAF` instances.
+#[inline]
+pub(super) fn try_fast_reuse_packed(cx: &mut Cx<'_>, frame: &Frame, insn: Insn) -> Option<Value> {
+    if cfg!(feature = "perceus-stats") {
+        return None;
+    }
+    let base = frame.base as usize;
+    let cand_idx = base + insn.b as usize;
+    let sid = cx.heap.vm.registers[cand_idx].as_struct()?;
+    if cx.heap.packed.rc_at(sid) != Some(RC_UNIQUE_LEAF) {
+        return None;
+    }
+    let schema_id = sid.schema();
+    let dst = base + insn.a as usize;
+    {
+        let (packed, vm) = (&mut cx.heap.packed, &cx.heap.vm);
+        let slab = packed.slab_mut_if_unit_mru(frame.unit.index(), insn.imm as u16, schema_id)?;
+        if slab.has_heap_fields() || !slab.is_clean() {
+            return None;
         }
-        Opcode::GetPackedSlot => {
-            let obj = regs[insn.b as usize];
-            let Some(val) = packed.fast_get_slot(obj, insn.c, insn.key()) else {
-                return false;
-            };
-            regs[insn.a as usize] = val;
-            true
-        }
-        _ => {
-            let obj = regs[insn.a as usize];
-            let val = regs[insn.b as usize];
-            packed.fast_set_slot(obj, val, insn.c, insn.key())
+        let count = slab.field_count();
+        let src_vals = vm.registers.get(dst..dst + count)?;
+        if !slab.try_overwrite_primitive_slot(sid.slot(), src_vals) {
+            return None;
         }
     }
+    let keep_unique = (insn.c & 2) == 0 || (frame.flags & frame_flags::PERCEUS_CALL) != 0;
+    if !keep_unique {
+        cx.heap.packed.saturate_known_leaf_rc(sid);
+    }
+    cx.heap.vm.registers[cand_idx] = Value::UNDEFINED;
+    Some(Value::packed_struct(sid))
 }
 
 /// Executes all `PackedStruct` (`0xFFFF`) and Tree-Perceus opcodes out of line
@@ -120,11 +210,6 @@ pub(super) fn packed_op(
             cx.heap.vm.registers[base + insn.a as usize] = val;
             Ok(())
         }
-        Opcode::GuardPackedStruct => {
-            let ok = guard_packed_struct(cx, frame, unit, insn);
-            cx.heap.vm.registers[base + insn.a as usize] = Value::bool(ok);
-            Ok(())
-        }
         Opcode::IsUniqueFieldSpread => {
             let ok = is_unique_field_spread(cx, base, insn);
             cx.heap.vm.registers[base + insn.a as usize] = Value::bool(ok);
@@ -132,26 +217,6 @@ pub(super) fn packed_op(
         }
         _ => unreachable!("{} is not a packed_op", insn.op.name()),
     }
-}
-
-/// Checks `GuardPackedStruct`: returns `true` when `reg[b]` is a clean
-/// `PackedStruct` matching `unit.packed_schemas[imm]`.
-fn guard_packed_struct(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: Insn) -> bool {
-    let val = cx.heap.vm.registers[frame.base as usize + insn.b as usize];
-    let Some(sid) = val.as_struct() else {
-        return false;
-    };
-    let desc_idx = insn.imm as u16;
-    let proto = cx.realm.intrinsic(Intrinsic::ObjectPrototype);
-    let Some(expected) = cx.heap.packed.resolve_unit_schema(
-        frame.unit.index(),
-        desc_idx,
-        proto,
-        &unit.packed_schemas[desc_idx as usize],
-    ) else {
-        return false;
-    };
-    sid.schema() == expected && cx.heap.packed.slab(expected).is_clean()
 }
 
 #[inline(never)]
@@ -232,9 +297,10 @@ fn new_packed_struct(
                 .map_err(|error| error::heap_error(cx, error))?
             {
                 let slot = sid.slot();
-                for i in 0..count {
-                    let v = cx.heap.vm.registers[first + i];
-                    cx.heap.packed.slab_mut(schema_id).set_field(slot, i, v);
+                let regs = &cx.heap.vm.registers[first..first + count];
+                let slab = cx.heap.packed.slab_mut(schema_id);
+                for (i, &v) in regs.iter().enumerate() {
+                    slab.set_field(slot, i, v);
                 }
                 return Ok(Value::packed_struct(sid));
             }
@@ -339,12 +405,15 @@ fn reuse_packed_struct(
                     let keep_unique = !unit.has(flags::PERCEUS_UNIQUE)
                         || frame.flags & frame_flags::PERCEUS_CALL != 0;
                     let slot = sid.slot();
-                    if has_unique_children_rc(cx.heap.packed.slab(schema_id).rc(slot)) {
-                        cx.heap.packed.slab_mut(schema_id).set_unique_rc(slot);
-                    }
-                    for i in 0..count {
-                        let v = cx.heap.vm.registers[dst + i];
-                        cx.heap.packed.slab_mut(schema_id).set_field(slot, i, v);
+                    {
+                        let regs = &cx.heap.vm.registers[dst..dst + count];
+                        let slab = cx.heap.packed.slab_mut(schema_id);
+                        if has_unique_children_rc(slab.rc(slot)) {
+                            slab.set_unique_rc(slot);
+                        }
+                        for (i, &v) in regs.iter().enumerate() {
+                            slab.set_field(slot, i, v);
+                        }
                     }
                     if !keep_unique {
                         cx.heap.packed.saturate_rc(sid);
@@ -375,7 +444,7 @@ fn reuse_packed_struct_general(
 
     let keep_unique =
         !unit.has(flags::PERCEUS_UNIQUE) || frame.flags & frame_flags::PERCEUS_CALL != 0;
-    let tree_mode = insn.c != 0;
+    let tree_mode = (insn.c & 1) != 0;
 
     let mut vals = [Value::UNDEFINED; crate::bytecode::MAX_PACKED_FIELDS];
     let mut all_match = true;
@@ -525,20 +594,62 @@ fn get_packed_slot_slow(cx: &mut Cx<'_>, obj: Value, insn: Insn) -> Result<Value
         && cx.heap.objects.get(arr_id.index()).kind == ObjectKind::Array
         && matches!(key.kind(), KeyKind::String(atom) if atom == cx.realm.names.length)
     {
-        return Ok(Value::number(
-            cx.heap.objects.get(arr_id.index()).payload as f64,
-        ));
+        let len = cx.heap.objects.get(arr_id.index()).payload;
+        return Ok(if len <= i32::MAX as u32 {
+            Value::int32(len as i32)
+        } else {
+            Value::number(len as f64)
+        });
     }
     if let Some(sid) = obj.as_struct() {
         let slab = cx.heap.packed.slab(sid.schema());
         if !slab.is_inflated(sid.slot())
-            && slot < slab.field_count()
-            && matches!(key.kind(), KeyKind::String(atom) if slab.key(slot) == atom)
+            && let KeyKind::String(atom) = key.kind()
         {
-            let val = slab.get_field(sid.slot(), slot);
-            if (insn.c & 0x80) != 0
-                && slab.field_type(slot) == crate::heap::packed::PackedFieldType::Any
-            {
+            let found = if slot < slab.field_count() && slab.key(slot) == atom {
+                Some(slot)
+            } else {
+                slab.lookup_key(atom)
+            };
+            if let Some(idx) = found {
+                let val = slab.get_field(sid.slot(), idx);
+                let ty = slab.field_type(idx);
+                let encoded = slab.encoded_ic_field(idx);
+                cx.heap.ics.record_mega(
+                    key.raw(),
+                    IcEntry {
+                        w0: PACKED_SCHEMA_BASE + u32::from(sid.schema()),
+                        w1: NONE,
+                        w2: encoded,
+                        w3: NONE,
+                    },
+                );
+                if (insn.c & 0x80) != 0 && ty == crate::heap::packed::PackedFieldType::Any {
+                    cx.heap.saturate_value_rc(val);
+                }
+                return Ok(val);
+            }
+        }
+    } else if let Some(id) = obj.as_object()
+        && !matches!(key.kind(), KeyKind::Index(_))
+    {
+        let header = *cx.heap.objects.get(id.index());
+        if header.kind == ObjectKind::Ordinary
+            && !cx.heap.is_dictionary(id)
+            && let Some((prop_slot, prop_flags)) = cx.heap.lookup_own(id, key)
+            && !prop_flags.has(PropertyFlags::ACCESSOR | PropertyFlags::AUTOINIT)
+        {
+            let val = cx.heap.get_slot(id, prop_slot);
+            cx.heap.ics.record_mega(
+                key.raw(),
+                IcEntry {
+                    w0: header.shape.index(),
+                    w1: NONE,
+                    w2: prop_slot,
+                    w3: STATIC_CELL.index(),
+                },
+            );
+            if (insn.c & 0x80) != 0 {
                 cx.heap.saturate_value_rc(val);
             }
             return Ok(val);

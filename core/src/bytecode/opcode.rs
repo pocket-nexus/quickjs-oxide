@@ -45,8 +45,8 @@ pub enum Format {
     ABJump,
     /// `a` register, `b | c << 8` an `i16` literal, `imm` a jump target.
     AShortJump,
-    /// `a` register, `imm` a register above the 8-bit window.
-    AWide,
+    /// `a`, `b`, `c` registers, `imm` an `i32` sub-op selector or immediate.
+    ABCInt,
 }
 
 macro_rules! opcodes {
@@ -105,17 +105,11 @@ macro_rules! opcodes {
 }
 
 opcodes! {
-    Nop: None,
-
     // ---- moves and constants ----
     /// `a = b`.
     Mov: AB,
     /// Exchanges `a` and `b` (cyclic stack shuffles).
     Swap: AB,
-    /// `a = register imm`, for a register above the window.
-    LoadWide: AWide,
-    /// `register imm = a`.
-    StoreWide: AWide,
     LoadInt: AInt,
     LoadConst: AConst,
     LoadUndefined: A,
@@ -144,10 +138,6 @@ opcodes! {
     TypeOf: AB,
     ToPropertyKey: AB,
     IsUndefinedOrNull: AB,
-    IsUndefined: AB,
-    IsNull: AB,
-    TypeOfIsUndefined: AB,
-    TypeOfIsFunction: AB,
 
     // ---- binary operators: a = b op c ----
     Add: ABC,
@@ -231,13 +221,6 @@ opcodes! {
     SetField: ABKey,
     /// Defines own data property `imm` of `a` as `b` (literals).
     DefineField: ABKey,
-    /// `a = delete b.imm`.
-    DeleteField: ABKey,
-    /// Defines the getter of own accessor `imm` of `a` as function `b`
-    /// (`get x() {}` in a literal), keeping an existing setter.
-    DefineGetter: ABKey,
-    /// Defines the setter of own accessor `imm` of `a` as function `b`.
-    DefineSetter: ABKey,
     /// `a = b[c]`.
     GetElem: ABC,
     /// `a[b] = c`.
@@ -310,9 +293,6 @@ opcodes! {
     NewArguments: AInt,
     /// `a` = an array of the arguments from index `imm` (a rest parameter).
     Rest: AInt,
-    /// `a` = new.target: the running function in a `new` call, else
-    /// `undefined`.
-    LoadNewTarget: A,
     /// `a` = a new regular expression over constants `imm` (the source) and
     /// `imm + 1` (the flags).
     NewRegExp: AConst,
@@ -325,9 +305,6 @@ opcodes! {
     /// array in `a` from index `b`, leaving the next index in `b` (a spread
     /// element).
     AppendSpread: ABC,
-    /// Throws `InternalError` whose message is the atom `imm` (a construct
-    /// outside the surface, reached at run time).
-    ThrowInternal: Key,
 
     // ---- classes, modules, iteration and suspension (out of line) ----
     /// Throws `TypeError` when `a` (the `new.target` register) is
@@ -496,11 +473,6 @@ opcodes! {
     /// `a = (b + 1)(b + 2, …)` with receiver `b`: the window starts at
     /// `b + 1`, which receives the receiver.
     CallMethod: Call,
-    /// `Call` that returns the callee's result from this frame; `a` is
-    /// ignored.
-    TailCall: Call,
-    /// `TailCall` with a receiver, as `CallMethod`.
-    TailCallMethod: Call,
     /// `a = new b(b + 2, …)` with new.target in `b + 1`: the window starts at
     /// `b + 1`, which receives the constructed object.
     New: Call,
@@ -512,7 +484,6 @@ opcodes! {
     /// array in `b + 2` as the arguments.
     NewSpread: Call,
     Return: A,
-    ReturnUndefined: None,
     Throw: A,
     /// `a = ToPropertyKey(b)` for the base `c` of a compound assignment: a
     /// `null` or `undefined` base throws first.
@@ -587,9 +558,6 @@ opcodes! {
     /// Writes `b` to field `c & 0x7f` (key `imm`) of `a` with O(1) `PackedStruct`
     /// fast path (zero IC entries) and `property::set` fallback.
     SetPackedSlot: ABKey,
-    /// Sets `a` to `true` when `b` is a clean `PackedStruct` of `unit.packed_schemas[imm]`,
-    /// else `false` (paired with `JFalse` just like `IsUniqueSpread`).
-    GuardPackedStruct: ABInt,
     /// Sets `a` to `true` when both `b` and its own plain-data field `imm`
     /// (hint slot `c`) pass `is_unique_spread` without calling getters or
     /// mutating `b` (guards nested Tree-Perceus spread fast path).
@@ -610,62 +578,73 @@ opcodes! {
     ReuseArrayWith: ABC,
 
     @f32 {
-        // ---- single-precision `f32` unboxed register operations ----
-        /// Converts JS value `b` (`ToNumber(b) as f32`) into unboxed `f32` bits in `a`.
-        ToF32: AB,
-        /// Boxes unboxed `f32` bits in `b` into a standard JS `Number`/`Int32` in `a`.
-        FromF32: AB,
-        /// Converts unboxed `f32` bits in `b` directly to `Int32` (`ToInt32`) in `a`.
-        ToI32F32: AB,
-        /// `a = -b` on unboxed `f32` registers.
-        NegF32: AB,
-        /// `a = b + c` on unboxed `f32` registers.
-        AddF32: ABC,
-        /// `a = b - c` on unboxed `f32` registers.
-        SubF32: ABC,
-        /// `a = b * c` on unboxed `f32` registers.
-        MulF32: ABC,
-        /// `a = b / c` on unboxed `f32` registers.
-        DivF32: ABC,
-        /// `a = sqrtf(b)` on unboxed `f32` registers.
-        SqrtF32: AB,
-        /// `a = math_unary_f32(imm, b)` (`0`: abs, `1`: floor, `2`: ceil, `3`: round,
-        /// `4`: trunc, `5`: sin, `6`: cos) on unboxed `f32` registers.
-        MathUnaryF32: ABInt,
-        /// `a = min_f32(b, c)` on unboxed `f32` registers.
-        MinF32: ABC,
-        /// `a = max_f32(b, c)` on unboxed `f32` registers.
-        MaxF32: ABC,
-        /// `a = atan2f(b, c)` on unboxed `f32` registers.
-        Atan2F32: ABC,
-        /// `a = b < c` on unboxed `f32` registers.
-        LtF32: ABC,
-        /// `a = b <= c` on unboxed `f32` registers.
-        LteF32: ABC,
-        /// `a = b > c` on unboxed `f32` registers.
-        GtF32: ABC,
-        /// `a = b >= c` on unboxed `f32` registers.
-        GteF32: ABC,
-        /// `a = b == c` on unboxed `f32` registers.
-        EqF32: ABC,
-        /// `a = b != c` on unboxed `f32` registers.
-        NeqF32: ABC,
-        /// Compare-jumps on unboxed `f32` registers (`a`, `b`, target `imm`).
-        JLtF32: ABJump,
-        JLteF32: ABJump,
-        JGtF32: ABJump,
-        JGteF32: ABJump,
-        JNltF32: ABJump,
-        JNlteF32: ABJump,
-        JNgtF32: ABJump,
-        JNgteF32: ABJump,
-        JEqF32: ABJump,
-        JNeqF32: ABJump,
+        // ---- folded single-precision `f32` unboxed register operations ----
+        /// Unary `f32` operation selected by `imm` ([`f32_unary`]): conversions
+        /// (`TO_F32`, `FROM_F32`, `TO_I32`), negation (`NEG`), `SQRT`, and unary
+        /// `Math.*` intrinsics (`ABS..=COS`).
+        F32Unary: ABInt,
+        /// Binary `f32` operation `a = op(imm, b, c)` ([`f32_binary`]):
+        /// `ADD`, `SUB`, `MUL`, `DIV`, `MIN`, `MAX`, `ATAN2`.
+        F32Binary: ABCInt,
+        /// Relational/equality `f32` predicate `a = (order_f32(b, c) & imm) != 0`
+        /// ([`f32_cmp`]).
+        F32Cmp: ABCInt,
+        /// Compare-jump on unboxed `f32` registers `a` and `b` to `imm` when
+        /// `(order_f32(a, b) & c) != 0` ([`f32_cmp`]).
+        JCmpF32: ABJump,
         /// `a = f32_bits(b[c])` with zero-conversion `Float32Array` fast path.
         GetF32Elem: ABC,
         /// `a[b] = from_f32_bits(c)` with zero-conversion `Float32Array` fast path.
         SetF32Elem: ABC,
     }
+}
+
+/// Sub-operation selector (`imm`) of [`Opcode::F32Unary`].
+pub mod f32_unary {
+    pub const TO_F32: i32 = 0;
+    pub const FROM_F32: i32 = 1;
+    pub const TO_I32: i32 = 2;
+    pub const NEG: i32 = 3;
+    pub const SQRT: i32 = 4;
+    pub const ABS: i32 = 5;
+    pub const FLOOR: i32 = 6;
+    pub const CEIL: i32 = 7;
+    pub const ROUND: i32 = 8;
+    pub const TRUNC: i32 = 9;
+    pub const SIN: i32 = 10;
+    pub const COS: i32 = 11;
+    pub const MAX_OP: u32 = 11;
+}
+
+/// Sub-operation selector (`imm`) of [`Opcode::F32Binary`].
+pub mod f32_binary {
+    pub const ADD: i32 = 0;
+    pub const SUB: i32 = 1;
+    pub const MUL: i32 = 2;
+    pub const DIV: i32 = 3;
+    pub const MIN: i32 = 4;
+    pub const MAX: i32 = 5;
+    pub const ATAN2: i32 = 6;
+    pub const MAX_OP: u32 = 6;
+}
+
+/// Comparison order bitmask (`imm` of [`Opcode::F32Cmp`], `c` of [`Opcode::JCmpF32`]).
+pub mod f32_cmp {
+    pub const LESS: u8 = 1 << 0;
+    pub const EQUAL: u8 = 1 << 1;
+    pub const GREATER: u8 = 1 << 2;
+    pub const UNORDERED: u8 = 1 << 3;
+    pub const ALL: u8 = LESS | EQUAL | GREATER | UNORDERED;
+    pub const LT: u8 = LESS;
+    pub const LTE: u8 = LESS | EQUAL;
+    pub const GT: u8 = GREATER;
+    pub const GTE: u8 = GREATER | EQUAL;
+    pub const EQ: u8 = EQUAL;
+    pub const NEQ: u8 = ALL ^ EQUAL;
+    pub const NLT: u8 = ALL ^ LT;
+    pub const NLTE: u8 = ALL ^ LTE;
+    pub const NGT: u8 = ALL ^ GT;
+    pub const NGTE: u8 = ALL ^ GTE;
 }
 
 /// The flags of `CheckGlobalVar`, `DeclareGlobal` and `DefineGlobal`, in
@@ -698,14 +677,10 @@ impl Opcode {
             Opcode::Jmp
                 | Opcode::JmpBack
                 | Opcode::Ret
-                | Opcode::TailCall
-                | Opcode::TailCallMethod
                 | Opcode::Return
-                | Opcode::ReturnUndefined
                 | Opcode::Throw
                 | Opcode::ThrowConstAssign
                 | Opcode::ThrowReference
-                | Opcode::ThrowInternal
         )
     }
 }

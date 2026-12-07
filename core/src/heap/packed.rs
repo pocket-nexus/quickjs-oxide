@@ -102,6 +102,8 @@ pub struct PackedSlab {
     /// Physical byte offsets of `PackedFieldType::Any` fields (empty for pure
     /// primitive structs, enabling O(1) GC mark and O(1) Perceus drop).
     pub(crate) any_offsets: Box<[u16]>,
+    /// True when every field has [`PackedFieldType::Number`] (8-byte contiguous IEEE-754/Int32).
+    pub(crate) all_number: bool,
     pub(crate) prototype: ObjectId,
     /// Compact byte size of one instance (`>= 1`).
     pub(crate) stride: usize,
@@ -154,12 +156,14 @@ impl PackedSlab {
                 ty: types[i],
             })
             .collect();
+        let all_number = types.iter().all(|&t| t == PackedFieldType::Number);
         PackedSlab {
             keys,
             types,
             field_offsets: field_offsets.into_boxed_slice(),
             fields,
             any_offsets: any_offsets.into_boxed_slice(),
+            all_number,
             prototype,
             stride,
             data: Vec::new(),
@@ -212,9 +216,12 @@ impl PackedSlab {
 
     #[inline(always)]
     pub fn is_inflated(&self, slot: u32) -> bool {
-        if self.inflated_count == 0 {
-            return false;
-        }
+        self.inflated_count != 0 && self.is_inflated_bit(slot)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_inflated_bit(&self, slot: u32) -> bool {
         let (word, mask) = bit(slot);
         self.inflated.get(word).is_some_and(|w| w & mask != 0)
     }
@@ -366,6 +373,17 @@ impl PackedSlab {
     }
 
     #[inline(always)]
+    pub(crate) fn try_get_encoded_or_empty(&self, slot: u32, encoded: u32) -> Value {
+        self.check(slot);
+        let base = (slot as usize) * self.stride + (encoded >> 2) as usize;
+        if (encoded & 3) == PackedFieldType::Bool as u32 {
+            self.read_raw_bool_or_empty(base)
+        } else {
+            self.read_raw_u64_or_empty(base)
+        }
+    }
+
+    #[inline(always)]
     pub(crate) fn set_encoded(&mut self, slot: u32, encoded: u32, value: Value) -> bool {
         self.check(slot);
         if self.is_inflated(slot)
@@ -425,6 +443,25 @@ impl PackedSlab {
         }
     }
 
+    /// Panic-free 8-byte slot read returning [`Value::EMPTY`] on bounds miss.
+    #[inline(always)]
+    fn read_raw_u64_or_empty(&self, base: usize) -> Value {
+        let Some(s) = self.data.get(base..base + 8) else {
+            return Value::EMPTY;
+        };
+        Value::from_raw(u64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
+    #[inline(always)]
+    fn read_raw_bool_or_empty(&self, base: usize) -> Value {
+        let Some(&b) = self.data.get(base) else {
+            return Value::EMPTY;
+        };
+        if b != 0 { Value::TRUE } else { Value::FALSE }
+    }
+
     #[inline(always)]
     pub fn set_field(&mut self, slot: u32, field: usize, value: Value) {
         self.check(slot);
@@ -443,6 +480,44 @@ impl PackedSlab {
             PackedFieldType::Bool => {
                 self.data[base] = u8::from(value.bits() == Value::TRUE.bits());
             }
+        }
+    }
+
+    /// Overwrites all fields of `slot` on a pure-primitive (`!has_heap_fields()`)
+    /// slab when every value in `values` matches the schema's field types.
+    #[inline]
+    pub(crate) fn try_overwrite_primitive_slot(&mut self, slot: u32, values: &[Value]) -> bool {
+        debug_assert!(!self.has_heap_fields());
+        if values.len() != self.fields.len() {
+            return false;
+        }
+        self.check(slot);
+        if self.all_number {
+            for &v in values {
+                if !v.is_number() {
+                    return false;
+                }
+            }
+            let base = (slot as usize) * self.stride;
+            let byte_len = values.len() * 8;
+            let Some(dst) = self.data.get_mut(base..base + byte_len) else {
+                return false;
+            };
+            for (chunk, &v) in dst.as_chunks_mut::<8>().0.iter_mut().zip(values) {
+                *chunk = v.bits().to_le_bytes();
+            }
+            true
+        } else {
+            for (meta, &v) in self.fields.iter().zip(values) {
+                if !meta.ty.matches(v) {
+                    return false;
+                }
+            }
+            for (i, &v) in values.iter().enumerate() {
+                let meta = self.fields[i];
+                self.set_field_meta(slot, meta, v);
+            }
+            true
         }
     }
 
@@ -859,25 +934,49 @@ impl PackedStore {
         &mut self.slabs[schema as usize]
     }
 
-    /// Non-allocating fast path for `GetPackedSlot` when `object` is an
-    /// uninflated `PackedStruct` matching `slot = c & 0x7f` and `key`.
+    /// Non-allocating fast path for `GetPackedSlot` returning [`Value::EMPTY`]
+    /// on miss (single-register return ABI without 16-byte `Option<Value>`).
     #[inline(always)]
+    pub(crate) fn fast_get_slot_or_empty(
+        &self,
+        object: Value,
+        c: u8,
+        key: crate::PropertyKey,
+    ) -> Value {
+        let Some(sid) = object.as_struct() else {
+            return Value::EMPTY;
+        };
+        let Some(slab) = self.slabs.get(sid.schema() as usize) else {
+            return Value::EMPTY;
+        };
+        if !slab.is_clean() {
+            return Value::EMPTY;
+        }
+        let Some(&meta) = slab.fields.get((c & 0x7f) as usize) else {
+            return Value::EMPTY;
+        };
+        if meta.key.0 != key.raw() {
+            return Value::EMPTY;
+        }
+        slab.check(sid.slot());
+        let base = (sid.slot() as usize) * slab.stride + meta.offset as usize;
+        match meta.ty {
+            PackedFieldType::Number => slab.read_raw_u64_or_empty(base),
+            PackedFieldType::Any if (c & 0x80) == 0 => slab.read_raw_u64_or_empty(base),
+            PackedFieldType::Bool => slab.read_raw_bool_or_empty(base),
+            PackedFieldType::Any => Value::EMPTY,
+        }
+    }
+
+    #[inline]
     pub(crate) fn fast_get_slot(
         &self,
         object: Value,
         c: u8,
         key: crate::PropertyKey,
     ) -> Option<Value> {
-        let sid = object.as_struct()?;
-        let slab = self.slab(sid.schema());
-        if slab.is_inflated(sid.slot()) {
-            return None;
-        }
-        let meta = *slab.fields.get((c & 0x7f) as usize)?;
-        if meta.key.0 != key.raw() || ((c & 0x80) != 0 && meta.ty == PackedFieldType::Any) {
-            return None;
-        }
-        Some(slab.get_field_meta(sid.slot(), meta))
+        let v = self.fast_get_slot_or_empty(object, c, key);
+        (!v.is_empty()).then_some(v)
     }
 
     /// Non-allocating fast path for `SetPackedSlot` when `object` is an
@@ -894,24 +993,99 @@ impl PackedStore {
         let Some(sid) = object.as_struct() else {
             return false;
         };
-        let slab = self.slab_mut(sid.schema());
-        if slab.is_inflated(sid.slot()) {
+        let Some(slab) = self.slabs.get_mut(sid.schema() as usize) else {
+            return false;
+        };
+        if !slab.is_clean() {
             return false;
         }
         let Some(&meta) = slab.fields.get((c & 0x7f) as usize) else {
             return false;
         };
-        if meta.key.0 != key.raw() || !meta.ty.matches(value) {
+        if meta.key.0 != key.raw() {
             return false;
         }
-        if meta.ty == PackedFieldType::Any
-            && slab.rc_active
-            && has_unique_children_rc(slab.rc[sid.slot() as usize])
+        slab.check(sid.slot());
+        let base = (sid.slot() as usize) * slab.stride + meta.offset as usize;
+        match meta.ty {
+            PackedFieldType::Number => {
+                if !value.is_number() {
+                    return false;
+                }
+                let Some(dst) = slab.data.get_mut(base..base + 8) else {
+                    return false;
+                };
+                dst.copy_from_slice(&value.bits().to_le_bytes());
+                true
+            }
+            PackedFieldType::Bool => {
+                let bits = value.bits();
+                if bits != Value::FALSE.bits() && bits != Value::TRUE.bits() {
+                    return false;
+                }
+                let Some(dst) = slab.data.get_mut(base) else {
+                    return false;
+                };
+                *dst = u8::from(bits == Value::TRUE.bits());
+                true
+            }
+            PackedFieldType::Any => {
+                if value.is_empty()
+                    || (slab.rc_active
+                        && slab
+                            .rc
+                            .get(sid.slot() as usize)
+                            .is_some_and(|&rc| has_unique_children_rc(rc)))
+                {
+                    return false;
+                }
+                let Some(dst) = slab.data.get_mut(base..base + 8) else {
+                    return false;
+                };
+                dst.copy_from_slice(&value.bits().to_le_bytes());
+                true
+            }
+        }
+    }
+
+    /// Panic-free saturation for a verified `RC_UNIQUE_LEAF` slot in `fast_packed_write`.
+    #[inline(always)]
+    pub(crate) fn saturate_known_leaf_rc(&mut self, id: StructId) {
+        if let Some(slab) = self.slabs.get_mut(id.schema() as usize)
+            && let Some(rc) = slab.rc.get_mut(id.slot() as usize)
+            && *rc < RC_SATURATED
         {
-            return false;
+            *rc = RC_SATURATED;
+            slab.unique_count -= 1;
+            self.unique_count -= 1;
         }
-        slab.set_field_meta(sid.slot(), meta, value);
-        true
+    }
+
+    /// O(1) MRU check that `(unit_id, desc_idx)` is already mapped to `schema_id`
+    /// and returns a mutable reference to its [`PackedSlab`].
+    #[inline(always)]
+    pub(crate) fn slab_mut_if_unit_mru(
+        &mut self,
+        unit_id: u32,
+        desc_idx: u16,
+        schema_id: u16,
+    ) -> Option<&mut PackedSlab> {
+        let tag = ((unit_id as u64) << 16) | (desc_idx as u64);
+        let mru_idx =
+            ((unit_id as usize).wrapping_mul(31) ^ (desc_idx as usize)) & (UNIT_MRU_LEN - 1);
+        if self.unit_mru[mru_idx] != (tag, schema_id) {
+            return None;
+        }
+        self.slabs.get_mut(schema_id as usize)
+    }
+
+    #[inline(always)]
+    pub(crate) fn rc_at(&self, id: StructId) -> Option<u8> {
+        self.slabs
+            .get(id.schema() as usize)?
+            .rc
+            .get(id.slot() as usize)
+            .copied()
     }
 
     /// Registers or finds a schema for `(prototype, keys, types)`.

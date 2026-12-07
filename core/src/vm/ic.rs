@@ -536,6 +536,14 @@ impl IcStore {
         (entry_shape == shape && entry_key == key).then_some(entry)
     }
 
+    /// Direct own-property slot (`w2` when `w1 == NONE`) in the megamorphic table,
+    /// avoiding copying the full 16-byte `IcEntry` on polymorphic `GetPackedSlot` hits.
+    #[inline(always)]
+    pub(crate) fn mega_own_slot(&self, shape: u32, key: u32) -> Option<u32> {
+        let &(s, k, ref e) = self.mega.get(Self::mega_index(shape, key))?;
+        (s == shape && k == key && e.w1 == NONE).then_some(e.w2)
+    }
+
     /// Records a megamorphic site's fill in the shared table.
     pub(crate) fn record_mega(&mut self, key: u32, fill: IcEntry) {
         if self.mega.is_empty() {

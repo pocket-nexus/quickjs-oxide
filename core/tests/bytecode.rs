@@ -45,7 +45,7 @@ fn constant_array_ranges_are_validated_without_wrapping() {
     for (first, count) in [(1, 2), (u32::MAX, 2), (0, u16::MAX)] {
         let mut code = unit(8, |b| {
             b.a_const_range(Opcode::NewArrayK, 5, first, count);
-            b.op(Opcode::ReturnUndefined);
+            b.a(Opcode::Return, 0);
         });
         code.constant_count = 2;
         assert_eq!(validate(&code), Err(ValidateErrorKind::Constant(first)));
@@ -58,7 +58,7 @@ fn literal_finish_names_its_creator_and_object_register() {
         unit(8, |b| {
             b.a_count(Opcode::NewObjectLit, 5, 2);
             b.a_int(Opcode::FinishObjectLit, register, target);
-            b.op(Opcode::ReturnUndefined);
+            b.a(Opcode::Return, 0);
         })
     };
     assert_eq!(validate(&make(5, 0)), Ok(()));
@@ -108,12 +108,7 @@ fn every_opcode_round_trips_through_the_disassembler() {
                 builder.ab_int(op, 8, 1, imm);
                 format!("t3, p0, {imm}")
             }
-            Format::ABInt
-                if matches!(
-                    op,
-                    Opcode::NewPackedStruct | Opcode::ReusePackedStruct | Opcode::GuardPackedStruct
-                ) =>
-            {
+            Format::ABInt if matches!(op, Opcode::NewPackedStruct | Opcode::ReusePackedStruct) => {
                 builder.ab_int(op, 8, 1, 0);
                 "t3, p0, 0".into()
             }
@@ -170,21 +165,22 @@ fn every_opcode_round_trips_through_the_disassembler() {
                 "p0, @0".into()
             }
             Format::ABJump => {
-                builder.ab_jump(op, 1, 2, 0);
+                let c = u8::from(op.name() == "JCmpF32");
+                builder.raw(Insn::new(op, 1, 2, c, 0));
                 "p0, p1, @0".into()
             }
             Format::AShortJump => {
                 builder.a_short_jump(op, 1, -300, 0);
                 "p0, -300, @0".into()
             }
-            Format::AWide => {
-                builder.a_wide(op, 5, 300);
-                "t0, t295".into()
+            Format::ABCInt => {
+                builder.abc_int(op, 5, 1, 2, 1);
+                "t0, p0, p1, 1".into()
             }
         };
         expected.push((op, operands));
     }
-    builder.op(Opcode::ReturnUndefined);
+    builder.a(Opcode::Return, 0);
     let mut tmp_rt = Runtime::new(HeapLimits::default()).unwrap();
     let packed_key = tmp_rt.heap_mut().intern_latin1(b"x").unwrap();
     let unit = builder.finish(UnitLayout {
@@ -229,14 +225,14 @@ fn every_opcode_round_trips_through_the_disassembler() {
         let wanted = format!("  {pc:04}  {:<20}{operands}", op.name());
         assert_eq!(line, wanted.trim_end(), "{}", op.name());
     }
-    assert!(lines.next().unwrap().contains("ReturnUndefined"));
+    assert!(lines.next().unwrap().contains("Return"));
     assert_eq!(lines.next(), Some("  capture c0 <- none"));
     assert_eq!(lines.next(), None);
 }
 
 fn unit_returning() -> CodeUnit {
     let mut builder = CodeBuilder::new();
-    builder.op(Opcode::ReturnUndefined);
+    builder.a(Opcode::Return, 0);
     builder.finish(UnitLayout {
         register_count: 1,
         ..UnitLayout::default()
@@ -281,7 +277,7 @@ fn validator_accepts_a_minimal_unit() {
 fn validator_rejects_each_malformation() {
     use ValidateErrorKind as E;
     let ret = |b: &mut CodeBuilder| {
-        b.op(Opcode::ReturnUndefined);
+        b.a(Opcode::Return, 0);
     };
     let cases: Vec<(&str, CodeUnit, ValidateErrorKind)> = vec![
         ("empty", unit(6, |_| {}), E::EmptyCode),
@@ -396,14 +392,6 @@ fn validator_rejects_each_malformation() {
             }),
             E::RegisterRange,
         ),
-        (
-            "wide register",
-            unit(6, |b| {
-                b.a_wide(Opcode::LoadWide, 5, 6);
-                ret(b);
-            }),
-            E::WideRegister(6),
-        ),
     ];
     for (name, unit, kind) in cases {
         assert_eq!(validate(&unit), Err(kind), "{name}");
@@ -474,9 +462,9 @@ fn validator_checks_handler_ranges_and_nesting() {
     let with = |handlers: &[Handler]| {
         let mut unit = unit(6, |b| {
             for _ in 0..5 {
-                b.op(Opcode::Nop);
+                b.a(Opcode::LoadUndefined, 0);
             }
-            b.op(Opcode::ReturnUndefined);
+            b.a(Opcode::Return, 0);
         });
         unit.handlers = handlers.into();
         validate(&unit)
@@ -535,7 +523,7 @@ fn instantiated_functions_trace_constants_and_children() {
     let mut root = unit(6, |b| {
         b.a_const(Opcode::LoadConst, 5, 1);
         b.a_child(Opcode::MakeClosure, 5, 0);
-        b.op(Opcode::ReturnUndefined);
+        b.a(Opcode::Return, 0);
     });
     root.constant_count = 2;
     root.children = vec![leaf].into();
@@ -619,7 +607,7 @@ fn cache_sites_are_numbered_per_unit() {
         b.ab_key(Opcode::GetField, 5, 5, key);
         b.a_key(Opcode::SetGlobal, 5, key);
         b.ab_key(Opcode::SetField, 5, 5, key);
-        b.op(Opcode::ReturnUndefined);
+        b.a(Opcode::Return, 0);
     });
     let sites: Vec<Option<u32>> = unit.code.iter().map(|insn| insn.site()).collect();
     assert_eq!(sites, [Some(4), Some(2), Some(0), Some(3), Some(1), None]);
@@ -643,7 +631,7 @@ fn field_sites_past_255_share_the_reserved_site() {
             b.ab_key(Opcode::GetField, 5, 5, key);
         }
         b.a_key(Opcode::GetGlobal, 5, key);
-        b.op(Opcode::ReturnUndefined);
+        b.a(Opcode::Return, 0);
     });
     assert_eq!(unit.code[254].site(), Some(254));
     assert_eq!(unit.code[255].site(), Some(255));
@@ -662,7 +650,7 @@ fn publication_reserves_cache_entries() {
     let two = |b: &mut CodeBuilder| {
         b.ab_key(Opcode::GetField, 5, 5, key);
         b.ab_key(Opcode::GetField, 5, 5, key);
-        b.op(Opcode::ReturnUndefined);
+        b.a(Opcode::Return, 0);
     };
     let first = runtime.publish(unit(8, two)).unwrap();
     let second = runtime.publish(unit(8, two)).unwrap();
@@ -679,7 +667,7 @@ fn spill_scope_accesses_validate() {
     let spilled = |build: &dyn Fn(&mut CodeBuilder)| {
         let mut builder = CodeBuilder::new();
         build(&mut builder);
-        builder.op(Opcode::ReturnUndefined);
+        builder.a(Opcode::Return, 0);
         builder.finish(UnitLayout {
             register_count: 8,
             parameter_count: 1,
@@ -740,7 +728,7 @@ fn perceus_ownership_verifier_accepts_linear_and_rejects_aliases() {
     moved.a(Opcode::EscapeReg, 1);
     moved.ab(Opcode::Mov, 3, 1);
     moved.a(Opcode::DropReg, 1);
-    moved.op(Opcode::ReturnUndefined);
+    moved.a(Opcode::Return, 0);
     let moved_unit = moved.finish(UnitLayout {
         register_count: 5,
         local_count: 1,
@@ -752,7 +740,7 @@ fn perceus_ownership_verifier_accepts_linear_and_rejects_aliases() {
     let mut bad_mov = CodeBuilder::new();
     bad_mov.raw(Insn::new(Opcode::NewObjectLit, 2, 1, 0, 2));
     bad_mov.ab(Opcode::Mov, 1, 2);
-    bad_mov.op(Opcode::ReturnUndefined);
+    bad_mov.a(Opcode::Return, 0);
     let bad_mov_unit = bad_mov.finish(UnitLayout {
         register_count: 5,
         local_count: 1,
@@ -779,7 +767,7 @@ fn perceus_ownership_verifier_accepts_linear_and_rejects_aliases() {
     // Rejects `ReuseObjectLit` whose `donor` (`b`) overlaps `[dst..dst+count)`.
     let mut bad_reuse = CodeBuilder::new();
     bad_reuse.ab_int(Opcode::ReuseObjectLit, 1, 2, 2 << 24);
-    bad_reuse.op(Opcode::ReturnUndefined);
+    bad_reuse.a(Opcode::Return, 0);
     let bad_reuse_unit = bad_reuse.finish(UnitLayout {
         register_count: 5,
         parameter_count: 2,
@@ -819,7 +807,7 @@ fn perceus_ownership_verifier_accepts_linear_and_rejects_aliases() {
     bad_drop_borrowed.a(Opcode::LoadUndefined, 2);
     bad_drop_borrowed.ab_key(Opcode::GetField, 3, 1, key0); // r3 = Borrowed
     bad_drop_borrowed.a(Opcode::DropReg, 1); // UAF hazard: r3 still borrows child!
-    bad_drop_borrowed.op(Opcode::ReturnUndefined);
+    bad_drop_borrowed.a(Opcode::Return, 0);
     let bad_drop_unit = bad_drop_borrowed.finish(UnitLayout {
         register_count: 5,
         local_count: 1,
@@ -851,7 +839,8 @@ fn perceus_ownership_verifier_accepts_linear_and_rejects_aliases() {
     // Valid `PERCEUS_CTOR`: `this` (`r0`) written via `SetField` and returned implicitly.
     let mut good_ctor = CodeBuilder::new();
     good_ctor.ab_key(Opcode::SetField, 0, 1, key0);
-    good_ctor.op(Opcode::ReturnUndefined);
+    good_ctor.a(Opcode::LoadUndefined, 2);
+    good_ctor.a(Opcode::Return, 2);
     let good_ctor_unit = good_ctor.finish(UnitLayout {
         register_count: 3,
         parameter_count: 1,
@@ -863,7 +852,7 @@ fn perceus_ownership_verifier_accepts_linear_and_rejects_aliases() {
     // Rejects `PERCEUS_CTOR` that escapes `this` (`r0`) via `Mov`.
     let mut bad_ctor = CodeBuilder::new();
     bad_ctor.ab(Opcode::Mov, 2, 0);
-    bad_ctor.op(Opcode::ReturnUndefined);
+    bad_ctor.a(Opcode::Return, 2);
     let bad_ctor_unit = bad_ctor.finish(UnitLayout {
         register_count: 3,
         parameter_count: 1,
@@ -922,7 +911,7 @@ fn perceus_ownership_verifier_accepts_linear_and_rejects_aliases() {
     // Rejects `DropReg` or `Return` on a `BorrowedParam` (`r1` when `borrow_args = 0b01`).
     let mut bad_drop_borrowed_param = CodeBuilder::new();
     bad_drop_borrowed_param.a(Opcode::DropReg, 1);
-    bad_drop_borrowed_param.op(Opcode::ReturnUndefined);
+    bad_drop_borrowed_param.a(Opcode::Return, 0);
     let bad_drop_bp_unit = bad_drop_borrowed_param.finish(UnitLayout {
         register_count: 3,
         parameter_count: 1,
@@ -955,7 +944,7 @@ fn perceus_ownership_verifier_accepts_linear_and_rejects_aliases() {
     bad_self_alias.ab(Opcode::BorrowReg, 4, 3); // freezes r3 -> UniqueFrozen, r4 = BorrowedLocal!
     bad_self_alias.raw(Insn::new(Opcode::CallPerceus, 2, 2, 2, 0b10)); // linear arg0 is UniqueFrozen -> REJECT!
     bad_self_alias.a(Opcode::DropReg, 2);
-    bad_self_alias.op(Opcode::ReturnUndefined);
+    bad_self_alias.a(Opcode::Return, 0);
     let bad_self_alias_unit = bad_self_alias.finish(UnitLayout {
         register_count: 6,
         local_count: 1,
@@ -977,7 +966,7 @@ fn perceus_ownership_verifier_accepts_linear_and_rejects_aliases() {
     good_borrow_call.raw(Insn::new(Opcode::CallPerceus, 3, 3, 2, 0b10)); // unfreezes r2!
     good_borrow_call.a(Opcode::DropReg, 3);
     good_borrow_call.a(Opcode::DropReg, 2); // r2 is MaybeUnique again -> ok!
-    good_borrow_call.op(Opcode::ReturnUndefined);
+    good_borrow_call.a(Opcode::Return, 0);
     let good_borrow_call_unit = good_borrow_call.finish(UnitLayout {
         register_count: 7,
         local_count: 2,
@@ -1005,7 +994,7 @@ fn perceus_ownership_verifier_accepts_linear_and_rejects_aliases() {
     bad_destructure.raw(Insn::new(Opcode::NewObjectLit, 1, 1, 0, 2));
     bad_destructure.ab(Opcode::ToObject, 2, 1);
     bad_destructure.a(Opcode::DropReg, 1); // UAF hazard: r2 still aliases r1!
-    bad_destructure.op(Opcode::ReturnUndefined);
+    bad_destructure.a(Opcode::Return, 0);
     let bad_destr_unit = bad_destructure.finish(UnitLayout {
         register_count: 4,
         local_count: 1,
@@ -1033,7 +1022,7 @@ fn perceus_ownership_verifier_accepts_linear_and_rejects_aliases() {
 
     // Rejects invalid `borrow_args` bit past `parameter_count` or bit 0 on `PERCEUS_UNIQUE`.
     let mut bad_flags = CodeBuilder::new();
-    bad_flags.op(Opcode::ReturnUndefined);
+    bad_flags.a(Opcode::Return, 0);
     let bad_flags_unit = bad_flags.finish(UnitLayout {
         register_count: 2,
         parameter_count: 1,
@@ -1072,7 +1061,7 @@ fn validator_closes_perceus_packed_and_tree_soundness_gaps() {
     bad_set_packed.raw(Insn::new(Opcode::SetPackedSlot, 1, 5, 0, atom_key_a.raw())); // would UAF r4!
     bad_set_packed.a(Opcode::LoadUndefined, 4);
     bad_set_packed.a(Opcode::DropReg, 1);
-    bad_set_packed.op(Opcode::ReturnUndefined);
+    bad_set_packed.a(Opcode::Return, 0);
     let bad_set_packed_unit = bad_set_packed.finish(UnitLayout {
         register_count: 6,
         local_count: 2,
@@ -1127,7 +1116,7 @@ fn validator_closes_perceus_packed_and_tree_soundness_gaps() {
         let mut bad_overwrite_r1 = CodeBuilder::new();
         bad_overwrite_r1.a(Opcode::DropReg, 1);
         bad_overwrite_r1.ab(borrow_op, 1, 2); // r2 = BorrowedParam -> overwriting r1 would drop caller's r2 on return!
-        bad_overwrite_r1.op(Opcode::ReturnUndefined);
+        bad_overwrite_r1.a(Opcode::Return, 0);
         let bad_unit = bad_overwrite_r1.finish(UnitLayout {
             register_count: 4,
             parameter_count: 2,
@@ -1202,7 +1191,7 @@ fn validator_closes_perceus_packed_and_tree_soundness_gaps() {
     for_in_clobber.raw(Insn::new(Opcode::CallPerceus, 1, 3, 0, 0)); // pc 0: clobbers r3..r5
     for_in_clobber.ab(Opcode::ForInStart, 2, 0); // pc 1: r2 = iterator over Safe `this`
     for_in_clobber.ab_jump(Opcode::ForInNext, 4, 2, 4); // pc 2: a=r4 (was clobbered), b=r2 -> pc 4
-    for_in_clobber.raw(Insn::new(Opcode::ReturnUndefined, 0, 0, 0, 0)); // pc 3
+    for_in_clobber.a(Opcode::Return, 0); // pc 3
     for_in_clobber.a(Opcode::Return, 4); // pc 4: r4 is Safe on the taken branch
     let for_in_unit = for_in_clobber.finish(UnitLayout {
         register_count: 5,
@@ -1470,11 +1459,8 @@ fn perceus_verifier_fuzz_under_gc_stress() {
                 9 => {
                     b.ab(Opcode::IsUniqueSpread, a, rb);
                 }
-                10 => {
+                10 | 11 => {
                     b.raw(Insn::new(Opcode::IsUniqueFieldSpread, a, rb, 0, key.raw()));
-                }
-                11 => {
-                    b.ab_int(Opcode::GuardPackedStruct, a, rb, rng.u8(3) as i32);
                 }
                 12 => {
                     b.ab(Opcode::BorrowReg, a, rb);

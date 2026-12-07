@@ -47,214 +47,44 @@ fn key(runtime: &mut Runtime, name: &str) -> PropertyKey {
 }
 
 #[test]
-fn wide_registers_shuttle_above_the_window() {
-    let mut runtime = runtime();
-    let root = publish(&mut runtime, layout(300), |b| {
-        b.a_int(Opcode::LoadInt, 1, 7);
-        b.a_wide(Opcode::StoreWide, 1, 290);
-        b.a_int(Opcode::LoadInt, 1, 0);
-        b.a_wide(Opcode::LoadWide, 2, 290);
-        b.a(Opcode::Return, 2);
-    });
-    assert_eq!(run(&mut runtime, root), Ok(Value::int32(7)));
-}
-
-#[test]
-fn return_undefined_and_nop() {
-    let mut runtime = runtime();
-    let root = publish(&mut runtime, layout(1), |b| {
-        b.op(Opcode::Nop);
-        b.op(Opcode::ReturnUndefined);
-    });
-    assert_eq!(run(&mut runtime, root), Ok(Value::UNDEFINED));
-}
-
-/// `t3 = t2 + IsUndefined(x) * 1 + IsNull(x) * 2 + …` over one value.
-fn tests_of(value: impl Fn(&mut CodeBuilder)) -> i32 {
-    let mut runtime = runtime();
-    let root = publish(&mut runtime, layout(6), |b| {
-        value(b);
-        b.a_int(Opcode::LoadInt, 2, 0);
-        for (bit, op) in [
-            Opcode::IsUndefined,
-            Opcode::IsNull,
-            Opcode::TypeOfIsUndefined,
-            Opcode::TypeOfIsFunction,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            b.ab(op, 3, 1);
-            let skip = b.a_jump(Opcode::JFalse, 3, 0);
-            b.ab_int(Opcode::AddI, 2, 2, 1 << bit);
+fn j_undefined_or_null_branches_on_nullish_values() {
+    fn check(value: impl Fn(&mut CodeBuilder)) -> i32 {
+        let mut runtime = runtime();
+        let root = publish(&mut runtime, layout(4), |b| {
+            value(b);
+            b.a_int(Opcode::LoadInt, 2, 0);
+            let skip = b.a_jump(Opcode::JUndefinedOrNull, 1, 0);
+            b.ab_int(Opcode::AddI, 2, 2, 1);
             let next = b.pc();
             b.patch_target(skip, next);
-        }
-        let skip = b.a_jump(Opcode::JUndefinedOrNull, 1, 0);
-        b.ab_int(Opcode::AddI, 2, 2, 16);
-        let next = b.pc();
-        b.patch_target(skip, next);
-        b.a(Opcode::Return, 2);
-    });
-    run(&mut runtime, root).unwrap().as_int32().unwrap()
-}
-
-#[test]
-fn fused_nullish_and_typeof_tests() {
+            b.a(Opcode::Return, 2);
+        });
+        run(&mut runtime, root).unwrap().as_int32().unwrap()
+    }
     assert_eq!(
-        tests_of(|b| {
+        check(|b| {
             b.a(Opcode::LoadUndefined, 1);
         }),
-        0b0101
+        0
     );
     assert_eq!(
-        tests_of(|b| {
+        check(|b| {
             b.a(Opcode::LoadNull, 1);
         }),
-        0b0010
+        0
     );
     assert_eq!(
-        tests_of(|b| {
+        check(|b| {
             b.a_int(Opcode::LoadInt, 1, 0);
         }),
-        0b10000
+        1
     );
     assert_eq!(
-        tests_of(|b| {
+        check(|b| {
             b.a(Opcode::LoadFunction, 1);
         }),
-        0b11000
+        1
     );
-}
-
-#[test]
-fn delete_field_removes_an_own_property() {
-    let mut runtime = runtime();
-    let x = key(&mut runtime, "x");
-    let root = publish(&mut runtime, layout(6), |b| {
-        b.a_count(Opcode::NewObject, 1, 1);
-        b.a_int(Opcode::LoadInt, 2, 5);
-        b.ab_key(Opcode::DefineField, 1, 2, x);
-        b.ab_key(Opcode::DeleteField, 3, 1, x);
-        b.ab_key(Opcode::GetField, 4, 1, x);
-        b.ab(Opcode::IsUndefined, 4, 4);
-        b.abc(Opcode::StrictEq, 5, 3, 4);
-        b.a(Opcode::Return, 5);
-    });
-    assert_eq!(run(&mut runtime, root), Ok(Value::TRUE));
-}
-
-/// `child(p0) = p0 * 2 + this.k`, called by a method tail call from the
-/// root on `{k: 1}`.
-#[test]
-fn tail_calls_return_the_callee_result() {
-    let mut runtime = runtime();
-    let k = key(&mut runtime, "k");
-    let child = publish(
-        &mut runtime,
-        UnitLayout {
-            register_count: 4,
-            parameter_count: 1,
-            flags: flags::STRICT,
-            ..UnitLayout::default()
-        },
-        |b| {
-            b.ab_int(Opcode::MulI, 2, 1, 2);
-            b.ab_key(Opcode::GetField, 3, 0, k);
-            b.abc(Opcode::Add, 2, 2, 3);
-            b.a(Opcode::Return, 2);
-        },
-    );
-    let mut root_layout = layout(6);
-    root_layout.children = vec![child];
-    let root = publish(&mut runtime, root_layout, |b| {
-        // receiver {k: 1} in t0, callee in t1, argument in t2.
-        b.a_count(Opcode::NewObject, 1, 1);
-        b.a_int(Opcode::LoadInt, 2, 1);
-        b.ab_key(Opcode::DefineField, 1, 2, k);
-        b.a_child(Opcode::MakeClosure, 2, 0);
-        b.a_int(Opcode::LoadInt, 3, 20);
-        b.call(Opcode::TailCallMethod, 0, 1, 1);
-    });
-    assert_eq!(run(&mut runtime, root), Ok(Value::int32(41)));
-}
-
-#[test]
-fn tail_call_with_an_undefined_receiver_throws_from_the_callee() {
-    let mut runtime = runtime();
-    let k = key(&mut runtime, "k");
-    let child = publish(
-        &mut runtime,
-        UnitLayout {
-            register_count: 3,
-            parameter_count: 1,
-            flags: flags::STRICT,
-            ..UnitLayout::default()
-        },
-        |b| {
-            b.ab_key(Opcode::GetField, 2, 0, k);
-            b.a(Opcode::Return, 2);
-        },
-    );
-    let mut root_layout = layout(4);
-    root_layout.children = vec![child];
-    let root = publish(&mut runtime, root_layout, |b| {
-        b.a_child(Opcode::MakeClosure, 1, 0);
-        b.a_int(Opcode::LoadInt, 2, 1);
-        b.call(Opcode::TailCall, 0, 1, 1);
-    });
-    let thrown = run(&mut runtime, root).unwrap_err();
-    let text = runtime.display(thrown.0).unwrap();
-    assert_eq!(text, "TypeError: cannot read property 'k' of undefined");
-    assert_eq!(runtime.vm_stack().depth(), 0);
-}
-
-#[test]
-fn tail_call_to_a_native() {
-    let mut runtime = runtime();
-    let print = key(&mut runtime, "print");
-    let root = publish(&mut runtime, layout(4), |b| {
-        b.a_key(Opcode::GetGlobal, 1, print);
-        b.a_int(Opcode::LoadInt, 2, 9);
-        b.call(Opcode::TailCall, 0, 1, 1);
-    });
-    assert_eq!(run(&mut runtime, root), Ok(Value::UNDEFINED));
-    assert_eq!(runtime.take_output(), "9\n");
-}
-
-#[test]
-fn a_native_tail_return_restores_roots_before_writing_a_high_destination() {
-    let mut runtime = runtime();
-    let math = key(&mut runtime, "Math");
-    let abs = key(&mut runtime, "abs");
-    let child = publish(
-        &mut runtime,
-        UnitLayout {
-            register_count: 5,
-            parameter_count: 1,
-            flags: flags::STRICT,
-            ..UnitLayout::default()
-        },
-        |b| {
-            // Under gc-stress this collection lowers stale_from while the
-            // caller's high temporaries lie above the callee's root range.
-            b.a_count(Opcode::NewObject, 2, 1);
-            b.a_key(Opcode::GetGlobal, 2, math);
-            b.ab_key(Opcode::GetField, 3, 2, abs);
-            b.ab(Opcode::Mov, 4, 1);
-            b.call(Opcode::TailCallMethod, 0, 2, 1);
-        },
-    );
-    let mut root_layout = layout(64);
-    root_layout.children = vec![child];
-    let root = publish(&mut runtime, root_layout, |b| {
-        b.a_child(Opcode::MakeClosure, 1, 0);
-        b.a_int(Opcode::LoadInt, 2, -7);
-        b.call(Opcode::Call, 63, 1, 1);
-        b.a(Opcode::Return, 63);
-    });
-    assert_eq!(run(&mut runtime, root), Ok(Value::int32(7)));
-    assert_eq!(runtime.vm_stack().depth(), 0);
 }
 
 #[test]
@@ -280,25 +110,6 @@ fn catching_an_unwind_restores_roots_before_a_high_destination() {
         });
     });
     assert_eq!(run(&mut runtime, root), Ok(Value::int32(37)));
-}
-
-#[test]
-fn a_method_callee_at_register_256_fits_the_reserved_window() {
-    let mut runtime = runtime();
-    let child = publish(&mut runtime, layout(2), |b| {
-        b.a_int(Opcode::LoadInt, 1, 41);
-        b.a(Opcode::Return, 1);
-    });
-    let mut root_layout = layout(257);
-    root_layout.children = vec![child];
-    let root = publish(&mut runtime, root_layout, |b| {
-        b.a_child(Opcode::MakeClosure, 1, 0);
-        b.a_wide(Opcode::StoreWide, 1, 256);
-        b.a(Opcode::LoadUndefined, 255);
-        b.call(Opcode::CallMethod, 1, 255, 0);
-        b.a(Opcode::Return, 1);
-    });
-    assert_eq!(run(&mut runtime, root), Ok(Value::int32(41)));
 }
 
 #[test]
@@ -500,22 +311,4 @@ fn error_kinds_have_their_prototypes() {
         assert_eq!(runtime.display(error).unwrap(), kind.name());
         runtime.release(handle);
     }
-}
-
-/// `ThrowInternal` (a direct `eval` reached at run time) throws
-/// `InternalError` with its key's text.
-#[test]
-fn throw_internal_names_the_construct() {
-    let mut runtime = runtime();
-    let message = key(&mut runtime, "unsupported: eval");
-    let root = publish(&mut runtime, layout(1), |b| {
-        b.key(Opcode::ThrowInternal, message);
-    });
-    let thrown = run(&mut runtime, root).unwrap_err();
-    let handle = runtime.hold(thrown.0);
-    assert_eq!(
-        runtime.display(thrown.0).unwrap(),
-        "InternalError: unsupported: eval"
-    );
-    runtime.release(handle);
 }

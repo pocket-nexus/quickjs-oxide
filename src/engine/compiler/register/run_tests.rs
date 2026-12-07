@@ -209,37 +209,16 @@ fn fixed_probes_print_their_recorded_outputs() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// Opcodes no compiled program lowers to: the wide shuttles (locals and
-/// temporaries past the window live in spill slots), stack-code forms the
-/// compiler never emits (tail calls, `return_undef`, the fused `typeof`/nullish tests,
-/// a field-form `delete`), and `JUndefinedOrNull`, which fuses only the
-/// for-of iterator-close pattern. `core/tests/vm.rs` runs each of them from
-/// built units.
+/// Opcodes not emitted by the plain JS script corpus (`JUndefinedOrNull`
+/// fuses only the for-of iterator-close pattern; `CheckCtor`/`LoadHomeObject`
+/// need class constructors/methods with `super`; `GetRef` needs direct `eval`;
+/// `ImportCall` needs the module host; `PackedStruct` and `: f32` opcodes are
+/// emitted only for TypeScript sources).
 const NOT_EMITTED: &[Opcode] = &[
-    Opcode::Nop,
-    Opcode::LoadWide,
-    Opcode::StoreWide,
-    Opcode::TailCall,
-    Opcode::TailCallMethod,
-    Opcode::ReturnUndefined,
-    Opcode::IsUndefined,
-    Opcode::IsNull,
-    Opcode::TypeOfIsUndefined,
-    Opcode::TypeOfIsFunction,
-    Opcode::DeleteField,
     Opcode::JUndefinedOrNull,
-    // Not emitted: a direct `eval` call lowers as a call of `eval`, which runs
-    // as indirect eval.
-    Opcode::ThrowInternal,
-    // `new.target` is a register; the opcode remains for built units.
-    Opcode::LoadNewTarget,
     // Class constructors and methods with `super`.
     Opcode::CheckCtor,
     Opcode::LoadHomeObject,
-    // Accessors in literals lower through `DefineMethod` with the getter
-    // and setter flags; the opcodes remain for built units.
-    Opcode::DefineGetter,
-    Opcode::DefineSetter,
     // A reference read through a prepared global reference, emitted only
     // in a function that also calls `eval` directly.
     Opcode::GetRef,
@@ -253,7 +232,6 @@ const NOT_EMITTED: &[Opcode] = &[
     Opcode::ReusePackedStruct,
     Opcode::GetPackedSlot,
     Opcode::SetPackedSlot,
-    Opcode::GuardPackedStruct,
     Opcode::IsUniqueFieldSpread,
     Opcode::TakeUniqueSlot,
     Opcode::TakeUniqueElem,
@@ -262,63 +240,13 @@ const NOT_EMITTED: &[Opcode] = &[
     // are only emitted for `.ts`/`.mts` sources when `--features f32` is enabled;
     // `ts_f32_corpus_covers_every_f32_opcode` below verifies every one of them.
     #[cfg(feature = "f32")]
-    Opcode::ToF32,
+    Opcode::F32Unary,
     #[cfg(feature = "f32")]
-    Opcode::FromF32,
+    Opcode::F32Binary,
     #[cfg(feature = "f32")]
-    Opcode::ToI32F32,
+    Opcode::F32Cmp,
     #[cfg(feature = "f32")]
-    Opcode::NegF32,
-    #[cfg(feature = "f32")]
-    Opcode::AddF32,
-    #[cfg(feature = "f32")]
-    Opcode::SubF32,
-    #[cfg(feature = "f32")]
-    Opcode::MulF32,
-    #[cfg(feature = "f32")]
-    Opcode::DivF32,
-    #[cfg(feature = "f32")]
-    Opcode::SqrtF32,
-    #[cfg(feature = "f32")]
-    Opcode::MathUnaryF32,
-    #[cfg(feature = "f32")]
-    Opcode::MinF32,
-    #[cfg(feature = "f32")]
-    Opcode::MaxF32,
-    #[cfg(feature = "f32")]
-    Opcode::Atan2F32,
-    #[cfg(feature = "f32")]
-    Opcode::LtF32,
-    #[cfg(feature = "f32")]
-    Opcode::LteF32,
-    #[cfg(feature = "f32")]
-    Opcode::GtF32,
-    #[cfg(feature = "f32")]
-    Opcode::GteF32,
-    #[cfg(feature = "f32")]
-    Opcode::EqF32,
-    #[cfg(feature = "f32")]
-    Opcode::NeqF32,
-    #[cfg(feature = "f32")]
-    Opcode::JLtF32,
-    #[cfg(feature = "f32")]
-    Opcode::JLteF32,
-    #[cfg(feature = "f32")]
-    Opcode::JGtF32,
-    #[cfg(feature = "f32")]
-    Opcode::JGteF32,
-    #[cfg(feature = "f32")]
-    Opcode::JNltF32,
-    #[cfg(feature = "f32")]
-    Opcode::JNlteF32,
-    #[cfg(feature = "f32")]
-    Opcode::JNgtF32,
-    #[cfg(feature = "f32")]
-    Opcode::JNgteF32,
-    #[cfg(feature = "f32")]
-    Opcode::JEqF32,
-    #[cfg(feature = "f32")]
-    Opcode::JNeqF32,
+    Opcode::JCmpF32,
     #[cfg(feature = "f32")]
     Opcode::GetF32Elem,
     #[cfg(feature = "f32")]
@@ -352,36 +280,13 @@ fn ts_f32_corpus_covers_every_f32_opcode() {
     use crate::engine::code::debug::DebugInfoMode;
     use crate::engine::compiler::compile_unlinked_script_bytes_with_ts;
 
+    use oxide_core::bytecode::{f32_binary, f32_unary};
+
     const F32_OPCODES: &[Opcode] = &[
-        Opcode::ToF32,
-        Opcode::FromF32,
-        Opcode::ToI32F32,
-        Opcode::NegF32,
-        Opcode::AddF32,
-        Opcode::SubF32,
-        Opcode::MulF32,
-        Opcode::DivF32,
-        Opcode::SqrtF32,
-        Opcode::MathUnaryF32,
-        Opcode::MinF32,
-        Opcode::MaxF32,
-        Opcode::Atan2F32,
-        Opcode::LtF32,
-        Opcode::LteF32,
-        Opcode::GtF32,
-        Opcode::GteF32,
-        Opcode::EqF32,
-        Opcode::NeqF32,
-        Opcode::JLtF32,
-        Opcode::JLteF32,
-        Opcode::JGtF32,
-        Opcode::JGteF32,
-        Opcode::JNltF32,
-        Opcode::JNlteF32,
-        Opcode::JNgtF32,
-        Opcode::JNgteF32,
-        Opcode::JEqF32,
-        Opcode::JNeqF32,
+        Opcode::F32Unary,
+        Opcode::F32Binary,
+        Opcode::F32Cmp,
+        Opcode::JCmpF32,
         Opcode::GetF32Elem,
         Opcode::SetF32Elem,
     ];
@@ -433,8 +338,17 @@ fn ts_f32_corpus_covers_every_f32_opcode() {
     runtime.capture_output();
     let lowered = lower_script(&mut runtime, &script).expect("lowers ts f32");
     let mut seen = std::collections::HashSet::new();
+    let mut seen_unary = std::collections::HashSet::new();
+    let mut seen_binary = std::collections::HashSet::new();
     for unit in runtime.code().tree(lowered.root) {
-        seen.extend(runtime.code().get(unit).code.iter().map(|insn| insn.op));
+        for insn in &runtime.code().get(unit).code {
+            seen.insert(insn.op);
+            if insn.op == Opcode::F32Unary {
+                seen_unary.insert(insn.int());
+            } else if insn.op == Opcode::F32Binary {
+                seen_binary.insert(insn.int());
+            }
+        }
     }
     let missing: Vec<&str> = F32_OPCODES
         .iter()
@@ -442,6 +356,18 @@ fn ts_f32_corpus_covers_every_f32_opcode() {
         .map(|op| op.name())
         .collect();
     assert!(missing.is_empty(), "f32 opcodes not covered: {missing:?}");
+    for sub in 0..=(f32_unary::MAX_OP as i32) {
+        assert!(
+            seen_unary.contains(&sub),
+            "F32Unary sub-op {sub} not covered"
+        );
+    }
+    for sub in 0..=(f32_binary::MAX_OP as i32) {
+        assert!(
+            seen_binary.contains(&sub),
+            "F32Binary sub-op {sub} not covered"
+        );
+    }
 
     let handle = runtime.hold(oxide_core::Value::object(lowered.function));
     runtime.run_script(lowered.function).expect("runs ts f32");
@@ -542,7 +468,7 @@ fn census(script: &crate::engine::code::function::UnlinkedFunction) -> Census {
 
     let mut runtime = Runtime::new(HeapLimits::default()).unwrap();
     let mut builder = CodeBuilder::new();
-    builder.op(Opcode::ReturnUndefined);
+    builder.a(Opcode::Return, 0);
     let placeholder = runtime
         .publish(builder.finish(UnitLayout {
             register_count: 1,

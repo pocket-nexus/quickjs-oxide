@@ -19,7 +19,6 @@ pub enum ValidateErrorKind {
     /// `register_count` is below `1 + parameters + locals`.
     LayoutOverflow,
     Register(u32),
-    WideRegister(u32),
     /// A call's callee, receiver or arguments reach past `register_count`.
     CallWindow,
     /// The element range of `NewArray` reaches past `register_count`.
@@ -181,7 +180,7 @@ pub fn validate<'a>(
                 register(insn.a)?;
                 register(insn.b)?;
             }
-            Format::ABC => {
+            Format::ABC | Format::ABCInt => {
                 register(insn.a)?;
                 register(insn.b)?;
                 register(insn.c)?;
@@ -218,10 +217,10 @@ pub fn validate<'a>(
             }
             Format::Call => {
                 register(insn.a)?;
-                // Call, CallPerceus and TailCall: callee, arguments. The others:
+                // Call and CallPerceus: callee, arguments. The others:
                 // receiver or callee, then callee or new.target, then arguments.
                 let operands = match insn.op {
-                    Opcode::Call | Opcode::TailCall | Opcode::CallPerceus => 1,
+                    Opcode::Call | Opcode::CallPerceus => 1,
                     Opcode::CallSpread | Opcode::NewSpread => 3,
                     _ => 2,
                 };
@@ -238,12 +237,6 @@ pub fn validate<'a>(
                 register(insn.a)?;
                 register(insn.b)?;
                 target(insn.imm)?;
-            }
-            Format::AWide => {
-                register(insn.a)?;
-                if insn.imm >= registers {
-                    return fail(at, E::WideRegister(insn.imm));
-                }
             }
         }
         if insn.op == Opcode::FinishObjectLit
@@ -329,19 +322,32 @@ pub fn validate<'a>(
             if count == 0
                 || count as usize > super::MAX_PACKED_FIELDS
                 || desc.keys.len() != desc.types.len()
-                || insn.c > 1
+                || insn.c > 3
+                || (((insn.c & 2) != 0) != unit.has(flags::PERCEUS_UNIQUE))
                 || dst + count > registers
                 || (candidate >= dst && candidate < dst + count)
             {
                 return fail(at, E::ReuseRange);
             }
         }
-        if insn.op == Opcode::GuardPackedStruct && (insn.imm as usize) >= unit.packed_schemas.len()
-        {
-            return fail(at, E::ReuseRange);
-        }
         if insn.op == Opcode::TakeUniqueSlot && insn.a == insn.b {
             return fail(at, E::UnescapedUnique(u32::from(insn.b)));
+        }
+        #[cfg(feature = "f32")]
+        match insn.op {
+            Opcode::F32Unary if insn.imm > super::f32_unary::MAX_OP => {
+                return fail(at, E::Flags);
+            }
+            Opcode::F32Binary if insn.imm > super::f32_binary::MAX_OP => {
+                return fail(at, E::Flags);
+            }
+            Opcode::F32Cmp if insn.imm == 0 || insn.imm > u32::from(super::f32_cmp::ALL) => {
+                return fail(at, E::Flags);
+            }
+            Opcode::JCmpF32 if insn.c == 0 || insn.c > super::f32_cmp::ALL => {
+                return fail(at, E::Flags);
+            }
+            _ => {}
         }
         if insn.op == Opcode::TakeUniqueElem && insn.a == insn.b {
             return fail(at, E::UnescapedUnique(u32::from(insn.b)));
@@ -674,13 +680,9 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
                     merge(insn.imm as usize, &taken);
                 }
                 Opcode::Return
-                | Opcode::ReturnUndefined
-                | Opcode::TailCall
-                | Opcode::TailCallMethod
                 | Opcode::Throw
                 | Opcode::ThrowConstAssign
-                | Opcode::ThrowReference
-                | Opcode::ThrowInternal => {}
+                | Opcode::ThrowReference => {}
                 _ => {
                     if insn.has_target() {
                         merge(insn.imm as usize, &current);
@@ -976,7 +978,7 @@ fn step_ownership(
         O::ReusePackedStruct => {
             let count = unit.packed_schemas[insn.imm as usize].keys.len();
             let dst = insn.a as usize;
-            let tree = insn.c != 0;
+            let tree = (insn.c & 1) != 0;
             let cand_state = state[insn.b as usize];
             let mut out_tree = false;
             if tree {
@@ -1035,10 +1037,6 @@ fn step_ownership(
                     STATE_UNIQUE_PARENT
                 },
             );
-        }
-        O::GuardPackedStruct => {
-            check_not_poison(state, insn.b as usize)?;
-            set(state, insn.a, STATE_PRIMITIVE);
         }
         O::TakeUniqueSlot => {
             let parent = state[insn.b as usize];
@@ -1292,21 +1290,6 @@ fn step_ownership(
             check_safe(state, insn.b as usize)?;
             state.swap(insn.a as usize, insn.b as usize);
         }
-        O::LoadWide => {
-            check_safe(state, insn.imm as usize)?;
-            let src = state[insn.imm as usize];
-            set(state, insn.a, src);
-        }
-        O::StoreWide => {
-            check_safe(state, insn.a as usize)?;
-            let src = state[insn.a as usize];
-            let dst = insn.imm as usize;
-            let was_borrowed_local = is_local_borrow(state[dst]);
-            state[dst] = src;
-            if was_borrowed_local {
-                maybe_unfreeze(state);
-            }
-        }
         O::LoadInt | O::LoadUndefined | O::LoadNull | O::LoadTrue | O::LoadFalse | O::LoadEmpty => {
             set(state, insn.a, STATE_PRIMITIVE);
         }
@@ -1433,12 +1416,7 @@ fn step_ownership(
             check_not_poison(state, insn.b as usize)?;
             set(state, insn.a, STATE_SAFE);
         }
-        O::Not
-        | O::IsUndefinedOrNull
-        | O::IsUndefined
-        | O::IsNull
-        | O::TypeOfIsUndefined
-        | O::TypeOfIsFunction => {
+        O::Not | O::IsUndefinedOrNull => {
             check_not_poison(state, insn.b as usize)?;
             set(state, insn.a, STATE_PRIMITIVE);
         }
@@ -1494,7 +1472,7 @@ fn step_ownership(
                 check_safe(state, insn.a as usize)?;
             }
         }
-        O::ReturnUndefined | O::Nop | O::Jmp | O::JmpBack | O::InitialYield | O::AsyncStart => {}
+        O::Jmp | O::JmpBack | O::InitialYield | O::AsyncStart => {}
         O::Gosub => set(state, insn.a, STATE_PRIMITIVE),
         O::Ret => check_safe(state, insn.a as usize)?,
         O::ForInNext => check_safe(state, insn.b as usize)?,
@@ -1512,8 +1490,7 @@ fn step_ownership(
                 | Format::ACapture
                 | Format::AConst
                 | Format::AConstRange
-                | Format::AChild
-                | Format::AWide => {
+                | Format::AChild => {
                     // Instructions in Format::A* that read `a` before writing or without writing:
                     if matches!(
                         insn.op,
@@ -1549,8 +1526,6 @@ fn step_ownership(
                         insn.op,
                         O::SetField
                             | O::DefineField
-                            | O::DefineGetter
-                            | O::DefineSetter
                             | O::StoreCell
                             | O::StoreSlot
                             | O::SetProto
@@ -1583,7 +1558,7 @@ fn step_ownership(
                     check_safe(state, insn.a as usize)?;
                     check_safe(state, insn.b as usize)?;
                 }
-                Format::ABC => {
+                Format::ABC | Format::ABCInt => {
                     if matches!(
                         insn.op,
                         O::SetElem
@@ -1608,24 +1583,16 @@ fn step_ownership(
                     }
                 }
                 Format::Call => {
-                    if matches!(insn.op, O::TailCall | O::TailCallMethod)
-                        && (unit.borrow_args != 0
-                            || state.iter().any(|&s| s >= STATE_BORROWED_PARAM))
-                    {
-                        return fail(at, E::UnescapedUnique(insn.b as u32));
-                    }
                     let operands = match insn.op {
-                        O::Call | O::TailCall => 1,
+                        O::Call => 1,
                         O::CallSpread | O::NewSpread => 3,
                         _ => 2,
                     };
                     for offset in 0..(operands + insn.c as usize) {
                         check_safe(state, insn.b as usize + offset)?;
                     }
-                    if !matches!(insn.op, O::TailCall | O::TailCallMethod) {
-                        state[insn.b as usize..].fill(STATE_CLOBBERED);
-                        maybe_unfreeze(state);
-                    }
+                    state[insn.b as usize..].fill(STATE_CLOBBERED);
+                    maybe_unfreeze(state);
                 }
             }
 
@@ -1653,7 +1620,6 @@ fn step_ownership(
                     | O::Gte
                     | O::InstanceOf
                     | O::In
-                    | O::DeleteField
                     | O::DeleteElem
                     | O::DeleteGlobal
                     | O::PrivateIn
@@ -1661,28 +1627,7 @@ fn step_ownership(
             ) || {
                 #[cfg(feature = "f32")]
                 {
-                    matches!(
-                        insn.op,
-                        O::ToF32
-                            | O::FromF32
-                            | O::ToI32F32
-                            | O::NegF32
-                            | O::AddF32
-                            | O::SubF32
-                            | O::MulF32
-                            | O::DivF32
-                            | O::SqrtF32
-                            | O::MathUnaryF32
-                            | O::MinF32
-                            | O::MaxF32
-                            | O::Atan2F32
-                            | O::LtF32
-                            | O::LteF32
-                            | O::GtF32
-                            | O::GteF32
-                            | O::EqF32
-                            | O::NeqF32
-                    )
+                    matches!(insn.op, O::F32Unary | O::F32Binary | O::F32Cmp)
                 }
                 #[cfg(not(feature = "f32"))]
                 {
@@ -1697,8 +1642,6 @@ fn step_ownership(
             match insn.op {
                 O::SetField
                 | O::DefineField
-                | O::DefineGetter
-                | O::DefineSetter
                 | O::SetElem
                 | O::DefineElem
                 | O::SetGlobal
@@ -1712,7 +1655,6 @@ fn step_ownership(
                 | O::StoreCaptured
                 | O::StoreSlot
                 | O::ClearCell
-                | O::ThrowInternal
                 | O::SetProto
                 | O::DefineMethod
                 | O::DefineMethodComputed
@@ -1738,9 +1680,7 @@ fn step_ownership(
                 | O::CopyData
                 | O::CopyDataExcluded
                 | O::PutRef
-                | O::Throw
-                | O::TailCall
-                | O::TailCallMethod => {}
+                | O::Throw => {}
                 O::AppendSpread => set(state, insn.b, STATE_PRIMITIVE),
                 O::IterStart | O::IterStartAsync => {
                     set(state, insn.a, STATE_SAFE);

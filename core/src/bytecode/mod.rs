@@ -23,7 +23,7 @@ use core::fmt;
 pub use self::builder::CodeBuilder;
 #[cfg(feature = "disasm")]
 pub use self::disasm::disassemble;
-pub use self::opcode::{Format, Opcode};
+pub use self::opcode::{Format, Opcode, f32_binary, f32_cmp, f32_unary};
 pub use self::validate::{ValidateError, ValidateErrorKind};
 use crate::heap::atom::PropertyKey;
 

@@ -1968,6 +1968,7 @@ pub(super) fn preview_borrow_args(
     liveness: &Liveness,
     captured_arguments: &[bool],
     no_spilled_temps: bool,
+    known_borrow_names: &FxHashMap<JsString, u8>,
 ) -> u8 {
     let metadata = function.metadata();
     let code = function.code();
@@ -1997,6 +1998,22 @@ pub(super) fn preview_borrow_args(
     if code.len() > limit {
         return 0;
     }
+    let mut preview_closures = FxHashMap::default();
+    if !known_borrow_names.is_empty() {
+        for (cv_idx, cv) in function.closure_variables().iter().enumerate() {
+            if let ClosureVariableName::Constant(c) = cv.name
+                && let Some(PrimitiveValue::String(s)) = function
+                    .constants()
+                    .get(c as usize)
+                    .and_then(|v| v.as_primitive())
+                && let Some(&mask) = known_borrow_names.get(s)
+                && mask != 0
+            {
+                preview_closures.insert(cv_idx as u16, mask);
+            }
+        }
+    }
+    let empty_locals = FxHashMap::default();
     let mut dummy = PerceusPlan::default();
     try_plan_borrowed_params(
         function,
@@ -2005,6 +2022,8 @@ pub(super) fn preview_borrow_args(
         captured_arguments,
         no_spilled_temps,
         &[],
+        &empty_locals,
+        &preview_closures,
         &mut dummy,
     );
     let mut mask = dummy.unit_borrow_args;
@@ -2247,29 +2266,6 @@ pub(super) fn plan_function(
         try_plan_perceus_ctor(function, analysis, &mut plan);
     }
 
-    // ---- 1c. Plan read-only borrowed formal parameters (`CodeUnit::borrow_args`) ----
-    let has_ts_struct_param =
-        (0..usize::from(metadata.argument_count).min(8)).any(|i| param_types[i].is_some());
-    let borrow_scan_limit = if has_ts_struct_param {
-        MAX_TS_BORROW_SCAN_LEN
-    } else {
-        MAX_BORROW_SCAN_LEN
-    };
-    if !is_script_or_module
-        && metadata.argument_count >= 1
-        && (plan.unit_perceus_unique || code.len() <= borrow_scan_limit)
-    {
-        try_plan_borrowed_params(
-            function,
-            analysis,
-            liveness,
-            captured_arguments,
-            no_spilled_temps,
-            &spread_ranges,
-            &mut plan,
-        );
-    }
-
     // Identify locals/closure-vars in this function bound to known `borrow_args` callees.
     let mut borrow_callee_locals: FxHashMap<u16, u8> = FxHashMap::default();
     let mut borrow_callee_closures: FxHashMap<u16, u8> = FxHashMap::default();
@@ -2281,23 +2277,6 @@ pub(super) fn plan_function(
                 child_borrow_by_const[c_idx] = mask;
             }
             child_idx += 1;
-        }
-    }
-    if plan.unit_borrow_args != 0 {
-        if let Some(fn_name) = function.func_name() {
-            for (cv_idx, cv) in function.closure_variables().iter().enumerate() {
-                if let ClosureVariableName::Constant(c) = cv.name
-                    && matches!(
-                        function.constants().get(c as usize).and_then(|v| v.as_primitive()),
-                        Some(PrimitiveValue::String(s)) if s == fn_name
-                    )
-                {
-                    borrow_callee_closures.insert(cv_idx as u16, plan.unit_borrow_args);
-                }
-            }
-        }
-        if let Some(fn_local) = metadata.function_name_local {
-            borrow_callee_locals.insert(fn_local, plan.unit_borrow_args);
         }
     }
     for (cv_idx, cv) in function.closure_variables().iter().enumerate() {
@@ -2368,6 +2347,49 @@ pub(super) fn plan_function(
                     _ => {}
                 }
             }
+        }
+    }
+
+    // ---- 1c. Plan read-only borrowed formal parameters (`CodeUnit::borrow_args`) ----
+    let has_ts_struct_param =
+        (0..usize::from(metadata.argument_count).min(8)).any(|i| param_types[i].is_some());
+    let borrow_scan_limit = if has_ts_struct_param {
+        MAX_TS_BORROW_SCAN_LEN
+    } else {
+        MAX_BORROW_SCAN_LEN
+    };
+    if !is_script_or_module
+        && metadata.argument_count >= 1
+        && (plan.unit_perceus_unique || code.len() <= borrow_scan_limit)
+    {
+        try_plan_borrowed_params(
+            function,
+            analysis,
+            liveness,
+            captured_arguments,
+            no_spilled_temps,
+            &spread_ranges,
+            &borrow_callee_locals,
+            &borrow_callee_closures,
+            &mut plan,
+        );
+    }
+
+    if plan.unit_borrow_args != 0 {
+        if let Some(fn_name) = function.func_name() {
+            for (cv_idx, cv) in function.closure_variables().iter().enumerate() {
+                if let ClosureVariableName::Constant(c) = cv.name
+                    && matches!(
+                        function.constants().get(c as usize).and_then(|v| v.as_primitive()),
+                        Some(PrimitiveValue::String(s)) if s == fn_name
+                    )
+                {
+                    borrow_callee_closures.insert(cv_idx as u16, plan.unit_borrow_args);
+                }
+            }
+        }
+        if let Some(fn_local) = metadata.function_name_local {
+            borrow_callee_locals.insert(fn_local, plan.unit_borrow_args);
         }
     }
 
@@ -3646,6 +3668,7 @@ fn find_local_at_depth(
 /// Identifies formal parameters `0..min(argument_count, 8)` that are strictly
 /// read-only borrowed (`CodeUnit::borrow_args`), allowing callers to pass
 /// `rc == 1` objects via `CallPerceus` without saturating `rc` to `255`.
+#[allow(clippy::too_many_arguments)]
 fn try_plan_borrowed_params(
     function: &UnlinkedFunction,
     analysis: &Analysis,
@@ -3653,6 +3676,8 @@ fn try_plan_borrowed_params(
     captured_arguments: &[bool],
     no_spilled_temps: bool,
     spread_ranges: &[std::ops::RangeInclusive<usize>],
+    borrow_callee_locals: &FxHashMap<u16, u8>,
+    borrow_callee_closures: &FxHashMap<u16, u8>,
     plan: &mut PerceusPlan,
 ) {
     let code = function.code();
@@ -3743,10 +3768,23 @@ fn try_plan_borrowed_params(
                         arg_idx: call_arg,
                         eager_get_pc,
                     } => {
+                        let Instruction::Call(call_argc) = code[call_pc] else {
+                            ok = false;
+                            break;
+                        };
                         if in_spread
                             || !no_spilled_temps
                             || (SymType::from_hint(metadata.ts_param_hints[arg_idx]).is_none()
-                                && !plan.unit_perceus_unique)
+                                && !plan.unit_perceus_unique
+                                && !known_callee_borrows_arg(
+                                    code,
+                                    analysis,
+                                    call_pc,
+                                    call_argc,
+                                    call_arg,
+                                    borrow_callee_locals,
+                                    borrow_callee_closures,
+                                ))
                         {
                             ok = false;
                             break;
