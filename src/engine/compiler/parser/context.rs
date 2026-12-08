@@ -302,6 +302,13 @@ pub(in crate::engine::compiler) struct Parser<'source> {
     pub(in crate::engine::compiler) typescript: bool,
     /// Extracted TypeScript `interface` shapes, type aliases, and `const enum` members.
     pub(in crate::engine::compiler) ts_env: crate::engine::compiler::typescript::TsTypeEnv,
+    /// Whether `.tsx` JSX primary-expression parsing is active (`feature = "ui"`).
+    #[cfg(feature = "ui")]
+    pub(in crate::engine::compiler) tsx: bool,
+    /// Recorded JSX View Description tree nodes (`feature = "ui"`).
+    #[cfg(feature = "ui")]
+    pub(in crate::engine::compiler) jsx_views:
+        Vec<crate::engine::compiler::ui::jsx::FrontEndJsxNode>,
 }
 
 pub(in crate::engine::compiler) enum RootCompileContext {

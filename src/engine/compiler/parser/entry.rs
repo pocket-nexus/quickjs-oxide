@@ -258,6 +258,10 @@ impl<'source> Parser<'source> {
             },
             &mut names,
         )?;
+        #[cfg(feature = "ui")]
+        let tsx = crate::engine::compiler::ui::jsx::is_tsx_filename(&filename.to_utf8_lossy());
+        #[cfg(feature = "ui")]
+        let typescript = typescript || tsx;
         let mut parser = Self {
             token_context: (
                 lexer.context(),
@@ -279,6 +283,10 @@ impl<'source> Parser<'source> {
             functions: vec![root_function],
             typescript,
             ts_env: Default::default(),
+            #[cfg(feature = "ui")]
+            tsx,
+            #[cfg(feature = "ui")]
+            jsx_views: Vec::new(),
         };
         if is_module {
             // QuickJS compiles every module root as an async function. The
@@ -326,6 +334,8 @@ impl<'source> Parser<'source> {
             path_scratch: Vec::new(),
             ts_schemas: parser.ts_env.schemas,
             ts_oversized_interfaces: parser.ts_env.oversized_interfaces,
+            #[cfg(feature = "ui")]
+            jsx_views: parser.jsx_views,
         })
     }
 }

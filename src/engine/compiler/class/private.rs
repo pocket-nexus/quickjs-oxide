@@ -374,6 +374,10 @@ mod tests {
             stack_guard: crate::engine::compiler::stack_guard::ParserStackGuard::new(),
             typescript: false,
             ts_env: Default::default(),
+            #[cfg(feature = "ui")]
+            tsx: false,
+            #[cfg(feature = "ui")]
+            jsx_views: Vec::new(),
         };
         parser.push_scope(ScopeKind::ClassPrivate);
         parser

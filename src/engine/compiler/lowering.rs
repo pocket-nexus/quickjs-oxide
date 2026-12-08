@@ -271,6 +271,8 @@ pub(super) fn lower_unlinked_tree(
         path_scratch: _,
         ts_schemas,
         ts_oversized_interfaces,
+        #[cfg(feature = "ui")]
+            jsx_views: _,
     } = tree;
     let shared_ts_schemas: Option<
         std::rc::Rc<[crate::engine::code::function::metadata::TsStructSchema]>,
