@@ -21,6 +21,7 @@ pub mod host;
 pub mod runtime;
 pub mod shape;
 pub mod snapshot;
+pub mod ui_host;
 pub mod value;
 pub mod vm;
 
