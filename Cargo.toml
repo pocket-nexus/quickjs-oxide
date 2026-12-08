@@ -44,6 +44,8 @@ ic-stats = ["oxide-core/ic-stats"]
 perceus-stats = ["oxide-core/perceus-stats"]
 # Unboxed single-precision `f32` register instructions and TypeScript `: f32` specialization.
 f32 = ["typescript", "oxide-core/f32"]
+# Perceus-UI: TSX parsing and the framework's compile stages (`qjsc ui`).
+ui = ["typescript"]
 # Lowers every function as one whose operand stack passes the register
 # window, with two temporaries in registers, so the corpora run the spill
 # paths.

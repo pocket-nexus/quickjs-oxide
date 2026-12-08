@@ -23,6 +23,7 @@ The Elm-architecture UI framework of PocketJS on quickjs-oxide: the full design 
 | [Design](design.md) | what is and is not built; the evidence; the invariants; the reason for each main decision | everyone; read this first |
 | [Programming model](programming-model.md) | how an application is written: model, transactions, views, ports, subscriptions, navigation, styles, tests; the dialect's rules and diagnostic codes | application developers, compiler implementers |
 | [Implementation](implementation.md) | how it is compiled and run: compiler stages, dirty paths, the kernel, the host protocol, PocketJS integration, engine work items | implementers |
+| [Protocol](protocol.md) | the exact contract between an application and its host: operations, registration, the order of calls | host and kernel implementers |
 | [Engine extension: tree reads and shallow updates](engine-tree-reads.md) | what the planner's limit is, why it can be removed, in which layers; the record of the experiments | engine implementers |
 | [Quality and tooling](quality-and-tooling.md) | the toolchain, test layers, benchmark and comparison method, release gates | implementers, reviewers |
 | [Plan](plan.md) | workstreams, stages and exit criteria, dependencies, work in other repositories, risks | whoever carries out the work |
