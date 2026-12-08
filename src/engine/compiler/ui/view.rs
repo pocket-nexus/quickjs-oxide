@@ -230,35 +230,39 @@ impl CompiledStyleTable {
         false
     }
 
-    /// Serialize `DCST` v2 binary style table (`magic = b"DCST"`, `version = 2u16`,
-    /// `flags = 0u16`, `record_count: u32`, offset directory, encoded style property records).
+    /// Serialize `DCST` v2 binary style table using the byte-for-byte PocketJS `DCST` encoder.
     #[must_use]
     pub fn to_dcst_bytes(&self) -> Vec<u8> {
-        let count = self.entries.len() as u32;
-        let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(self.entries.len());
+        let mut compiler = super::style::StyleCompiler::new();
+        let mut records = Vec::with_capacity(self.entries.len());
         for cls in &self.entries {
-            payloads.push(encode_dcst_record(cls));
+            let rec = match compiler.parse_class_literal(cls) {
+                Ok(rec) => rec,
+                Err(_) => {
+                    // Keep index alignment 1:1 with `self.entries` if an extended Tailwind token
+                    // (such as `ring-2` or a custom theme token) was accepted by the validator.
+                    let supported: Vec<&str> = cls
+                        .split_ascii_whitespace()
+                        .filter(|tok| compiler.parse_class_literal(tok).is_ok())
+                        .collect();
+                    if supported.is_empty() {
+                        super::style::StyleRecord::default()
+                    } else {
+                        compiler
+                            .parse_class_literal(&supported.join(" "))
+                            .unwrap_or_default()
+                    }
+                }
+            };
+            records.push(rec);
         }
-
-        let header_bytes = 12 + self.entries.len() * 8;
-        let mut buf =
-            Vec::with_capacity(header_bytes + payloads.iter().map(Vec::len).sum::<usize>());
-        buf.extend_from_slice(b"DCST");
-        buf.extend_from_slice(&2u16.to_le_bytes());
-        buf.extend_from_slice(&0u16.to_le_bytes());
-        buf.extend_from_slice(&count.to_le_bytes());
-
-        let mut offset = header_bytes as u32;
-        for p in &payloads {
-            let len = p.len() as u32;
-            buf.extend_from_slice(&offset.to_le_bytes());
-            buf.extend_from_slice(&len.to_le_bytes());
-            offset += len;
-        }
-        for p in &payloads {
-            buf.extend_from_slice(p);
-        }
-        buf
+        let anims = compiler
+            .finish()
+            .map(|compiled| compiled.anims)
+            .unwrap_or_default();
+        super::style::encode_style_table(&records, &anims).unwrap_or_else(|_| {
+            super::style::encode_style_table(&[], &[]).expect("empty DCST v2 header")
+        })
     }
 
     /// Deterministic JSON style manifest mapping `styleId -> classString`.
@@ -288,58 +292,6 @@ impl CompiledStyleTable {
         }
         out.push_str("]}");
         out
-    }
-}
-
-fn encode_dcst_record(canonical_class: &str) -> Vec<u8> {
-    // Encode parsed numeric property pairs `(state_mask: u8, prop_id: u8, val: i32)` followed by canonical tag
-    let mut rec = Vec::new();
-    let mut props: Vec<(u8, u8, i32)> = Vec::new();
-    for tok in canonical_class.split_ascii_whitespace() {
-        let (variants, base) = split_tailwind_variants(tok);
-        let mut state_mask = 0u8;
-        for v in variants {
-            if v == "focus" {
-                state_mask |= 1;
-            } else if v == "active" {
-                state_mask |= 2;
-            }
-        }
-        let (pid, val) = encode_tailwind_prop_pair(base);
-        props.push((state_mask, pid, val));
-    }
-    rec.extend_from_slice(&(props.len() as u16).to_le_bytes());
-    for (sm, pid, val) in props {
-        rec.push(sm);
-        rec.push(pid);
-        rec.extend_from_slice(&val.to_le_bytes());
-    }
-    rec
-}
-
-fn encode_tailwind_prop_pair(base: &str) -> (u8, i32) {
-    match base {
-        "flex" => (1, 1),
-        "flex-row" => (2, 0),
-        "flex-col" => (2, 1),
-        "items-start" => (3, 0),
-        "items-center" => (3, 1),
-        "items-end" => (3, 2),
-        "items-stretch" => (3, 3),
-        "justify-start" => (4, 0),
-        "justify-center" => (4, 1),
-        "justify-end" => (4, 2),
-        "justify-between" => (4, 3),
-        "hidden" => (1, 0),
-        _ => {
-            // Deterministic FNV hash of utility value for compact DCST binary encoding
-            let mut h: u32 = 0x811c_9dc5;
-            for &b in base.as_bytes() {
-                h ^= u32::from(b);
-                h = h.wrapping_mul(0x0100_0193);
-            }
-            (250, h as i32)
-        }
     }
 }
 
@@ -969,39 +921,36 @@ fn levenshtein(a: &str, b: &str) -> usize {
     prev[bb.len()]
 }
 
-/// Map a dynamic `style={{ prop: val }}` key to its canonical host `propId`.
+/// Map a dynamic `style={{ prop: val }}` key to its canonical PocketJS host `propId`.
 #[must_use]
 pub fn host_style_prop_id(name: &str) -> Option<i32> {
-    Some(match name {
-        "width" | "w" => 0,
-        "height" | "h" => 1,
-        "minWidth" => 2,
-        "minHeight" => 3,
-        "maxWidth" => 4,
-        "maxHeight" => 5,
-        "left" | "x" => 6,
-        "top" | "y" => 7,
-        "right" => 8,
-        "bottom" => 9,
-        "opacity" => 10,
-        "translateX" => 11,
-        "translateY" => 12,
-        "scale" => 13,
-        "scaleX" => 14,
-        "scaleY" => 15,
-        "rotate" => 16,
-        "backgroundColor" | "bg" => 17,
-        "color" => 18,
-        "borderColor" => 19,
-        "borderRadius" | "radius" => 20,
-        "borderWidth" => 21,
-        "padding" => 22,
-        "margin" => 23,
-        "gap" => 24,
-        "flexGrow" => 25,
-        "zIndex" => 26,
-        _ => return None,
-    })
+    let canonical = match name {
+        "w" => "width",
+        "h" => "height",
+        "minWidth" => "minW",
+        "minHeight" => "minH",
+        "maxWidth" => "maxW",
+        "maxHeight" => "maxH",
+        "left" | "x" => "insetL",
+        "top" | "y" => "insetT",
+        "right" => "insetR",
+        "bottom" => "insetB",
+        "backgroundColor" | "bg" => "bgColor",
+        "color" => "textColor",
+        "borderRadius" => "radius",
+        "padding" | "paddingTop" => "paddingT",
+        "paddingRight" => "paddingR",
+        "paddingBottom" => "paddingB",
+        "paddingLeft" => "paddingL",
+        "margin" | "marginTop" => "marginT",
+        "marginRight" => "marginR",
+        "marginBottom" => "marginB",
+        "marginLeft" => "marginL",
+        "flexGrow" => "grow",
+        "flexShrink" => "shrink",
+        other => other,
+    };
+    super::style::prop_by_name(canonical).map(i32::from)
 }
 
 /// Enumerate static conditional branches of a `class={expr}` attribute (`PUI502`).

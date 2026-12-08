@@ -15,6 +15,9 @@ use quickjs_oxide_host::SystemHost;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+#[cfg(feature = "ui")]
+mod qjsc_ui;
+
 #[cfg(debug_assertions)]
 const COMPILE_STACK_SIZE: usize = 256 * 1024 * 1024;
 #[cfg(not(debug_assertions))]
@@ -23,6 +26,7 @@ const COMPILE_STACK_SIZE: usize = 32 * 1024 * 1024;
 const USAGE: &str = "\
 usage: qjsc [options] [-o OUT] <input.js|input.ts>
        qjsc --snapshot [options] -o <out.oxs> [preload.js|preload.ts|preload.oxc]
+       qjsc ui <check|build|test|replay|inspect|pack|new|dev> [options]
 
   -o, --output OUT     output file path (default: <input>.oxc for script mode)
       --snapshot       export a quiescent .oxs heap snapshot instead of .oxc
@@ -83,6 +87,26 @@ fn main() -> ExitCode {
 }
 
 fn parse_and_run(args: &[String]) -> Result<ExitCode, String> {
+    if args.first().map(String::as_str) == Some("ui") {
+        #[cfg(feature = "ui")]
+        {
+            let tail = args[1..].to_vec();
+            return Ok(run_on_compile_stack(move || {
+                match qjsc_ui::run_ui_subcommand(&tail) {
+                    Ok(code) => code,
+                    Err(message) => {
+                        eprintln!("qjsc: {message}");
+                        ExitCode::from(2)
+                    }
+                }
+            }));
+        }
+        #[cfg(not(feature = "ui"))]
+        {
+            return Err("`qjsc ui` requires building quickjs-oxide-cli with `--features ui`".into());
+        }
+    }
+
     let mut options = Options::default();
     let mut inputs = Vec::new();
     let mut index = 0;

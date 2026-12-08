@@ -1,0 +1,1052 @@
+//! `qjsc ui` subcommands for Perceus-UI v1 (`check`, `build`, `test`, `replay`,
+//! `inspect`, `pack`, `new`, `dev`).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, SystemTime};
+
+use quickjs_oxide::engine::api::ui::{
+    HostEncoding, UiBuildOptions, UiCheckOptions, UiDiagnostic, UiSeverity, build_ui_entry,
+    build_ui_reference_entry, check_ui_entry, dev_reload_cycle, diagnostics_to_json,
+    inspect_style_table, inspect_ui_products, pak, pkb, replay_headless_oxc_tape,
+    run_headless_oxc_smoke,
+};
+
+pub const UI_USAGE: &str = "\
+usage: qjsc ui <subcommand> [options]
+
+subcommands:
+  check [--json] [--no-strict] <entry.tsx>
+      parse, link, and run all static dialect, style, and Perceus ownership checks
+  build <entry.tsx> -o <dir> [--backend direct|cmdbuf] [--reference] [--emit-ts]
+      compile an application into app.oxc, styles.bin (DCST), manifest.json, and build-report
+  test [entry.tsx|dir] [--frames N] [--save-tape DIR]
+      run headless Protocol v1 smoke + Layer 3 reference differential checks
+  replay <tape> --app <entry.tsx|build-dir|app.oxc> [--frame N] [--export-model OUT]
+      deterministically replay an input tape frame by frame and verify scene checksums
+  inspect <build-dir|app.oxc|styles.bin|app.pkb> [--json]
+      summarize bytecode image, DCST style table, capabilities, and .pkb sections
+  pack <build-dir> [-o <out.pkb>] [--pak <assets.pak>] [--base-pkb <base.pkb>]
+      pack compiled code and DCST styles into an installable PocketJS .pkb bundle
+  new <dir> [--template blank|stopwatch]
+      scaffold a Perceus-UI v1 project from a built-in template
+  dev <entry.tsx> [--once] [--poll-ms N] [--frames N]
+      watch source files, rebuild on change, and hot-reload while preserving encoded Model";
+
+pub fn run_ui_subcommand(args: &[String]) -> Result<ExitCode, String> {
+    let Some((sub, rest)) = args.split_first() else {
+        println!("{UI_USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    };
+    match sub.as_str() {
+        "-h" | "--help" | "help" => {
+            println!("{UI_USAGE}");
+            Ok(ExitCode::SUCCESS)
+        }
+        "check" => cmd_check(rest),
+        "build" => cmd_build(rest),
+        "test" => cmd_test(rest),
+        "replay" => cmd_replay(rest),
+        "inspect" => cmd_inspect(rest),
+        "pack" => cmd_pack(rest),
+        "new" => cmd_new(rest),
+        "dev" => cmd_dev(rest),
+        other => Err(format!(
+            "unknown `qjsc ui` subcommand: {other}\n\n{UI_USAGE}"
+        )),
+    }
+}
+
+fn auto_packages_root(entry: &Path) -> Option<PathBuf> {
+    let abs = entry.canonicalize().unwrap_or_else(|_| entry.to_path_buf());
+    let mut cur = abs.parent();
+    while let Some(dir) = cur {
+        let candidate = dir.join("packages");
+        if candidate.join("perceus-ui").is_dir() {
+            return Some(candidate);
+        }
+        cur = dir.parent();
+    }
+    let cwd_pkg = Path::new("packages");
+    if cwd_pkg.join("perceus-ui").is_dir() {
+        return Some(cwd_pkg.to_path_buf());
+    }
+    None
+}
+
+fn format_human_diagnostics(diags: &[UiDiagnostic]) -> String {
+    let mut out = String::new();
+    for d in diags {
+        out.push_str(&d.to_human_string());
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn has_errors(diags: &[UiDiagnostic]) -> bool {
+    diags.iter().any(|d| d.severity == UiSeverity::Error)
+}
+
+fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
+    let mut json = false;
+    let mut strict = true;
+    let mut packages_root: Option<PathBuf> = None;
+    let mut entry: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json = true,
+            "--no-strict" => strict = false,
+            "--packages-root" => {
+                i += 1;
+                let p = args.get(i).ok_or("--packages-root requires a directory")?;
+                packages_root = Some(PathBuf::from(p));
+            }
+            "-h" | "--help" => {
+                println!("{UI_USAGE}");
+                return Ok(ExitCode::SUCCESS);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("ui check: unknown option: {other}"));
+            }
+            path => {
+                if entry.is_some() {
+                    return Err("ui check: expected exactly one <entry.tsx>".into());
+                }
+                entry = Some(PathBuf::from(path));
+            }
+        }
+        i += 1;
+    }
+    let entry = entry.ok_or("ui check: missing <entry.tsx>")?;
+    let opts = UiCheckOptions {
+        packages_root: packages_root.or_else(|| auto_packages_root(&entry)),
+        strict_mode: strict,
+        ..UiCheckOptions::default()
+    };
+    let diags = check_ui_entry(&entry, &opts);
+    let failed = has_errors(&diags);
+    if json {
+        println!("{}", diagnostics_to_json(&diags));
+    } else if diags.is_empty() {
+        println!("qjsc ui check: {} OK (0 diagnostics)", entry.display());
+    } else {
+        eprint!("{}", format_human_diagnostics(&diags));
+    }
+    Ok(if failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
+    let mut out_dir: Option<PathBuf> = None;
+    let mut backend = HostEncoding::Direct;
+    let mut reference = false;
+    let mut emit_ts = false;
+    let mut strict = true;
+    let mut packages_root: Option<PathBuf> = None;
+    let mut entry: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--output" => {
+                i += 1;
+                let p = args
+                    .get(i)
+                    .ok_or("-o/--output requires an output directory")?;
+                out_dir = Some(PathBuf::from(p));
+            }
+            "--backend" => {
+                i += 1;
+                let b = args
+                    .get(i)
+                    .ok_or("--backend requires `direct` or `cmdbuf`")?;
+                backend = match b.as_str() {
+                    "direct" => HostEncoding::Direct,
+                    "cmdbuf" | "command-buffer" | "buffer" => HostEncoding::CommandBuffer,
+                    other => return Err(format!("ui build: invalid --backend `{other}`")),
+                };
+            }
+            "--reference" => reference = true,
+            "--emit-ts" => emit_ts = true,
+            "--no-strict" => strict = false,
+            "--packages-root" => {
+                i += 1;
+                let p = args.get(i).ok_or("--packages-root requires a directory")?;
+                packages_root = Some(PathBuf::from(p));
+            }
+            "-h" | "--help" => {
+                println!("{UI_USAGE}");
+                return Ok(ExitCode::SUCCESS);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("ui build: unknown option: {other}"));
+            }
+            path => {
+                if entry.is_some() {
+                    return Err("ui build: expected exactly one <entry.tsx>".into());
+                }
+                entry = Some(PathBuf::from(path));
+            }
+        }
+        i += 1;
+    }
+    let entry = entry.ok_or("ui build: missing <entry.tsx>")?;
+    let out_dir = out_dir.unwrap_or_else(|| entry.with_extension("pui-dist"));
+    let opts = UiBuildOptions {
+        check: UiCheckOptions {
+            packages_root: packages_root.or_else(|| auto_packages_root(&entry)),
+            strict_mode: strict,
+            ..UiCheckOptions::default()
+        },
+        host_encoding: backend,
+        verify_perceus_ownership: true,
+        perceus_enabled: true,
+    };
+
+    let result = if reference {
+        build_ui_reference_entry(&entry, &opts)
+    } else {
+        build_ui_entry(&entry, &opts)
+    };
+    let products = match result {
+        Ok(p) => p,
+        Err(diags) => {
+            eprint!("{}", format_human_diagnostics(&diags));
+            return Ok(ExitCode::from(1));
+        }
+    };
+
+    if !products.diagnostics.is_empty() {
+        eprint!("{}", format_human_diagnostics(&products.diagnostics));
+    }
+
+    std::fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("failed to create {}: {e}", out_dir.display()))?;
+    let oxc_path = out_dir.join("app.oxc");
+    let styles_path = out_dir.join("styles.bin");
+    let style_manifest_path = out_dir.join("style-manifest.json");
+    let app_manifest_path = out_dir.join("manifest.json");
+    let report_json_path = out_dir.join("build-report.json");
+    let report_txt_path = out_dir.join("build-report.txt");
+
+    std::fs::write(&oxc_path, &products.oxc_bytes)
+        .map_err(|e| format!("{}: {e}", oxc_path.display()))?;
+    std::fs::write(&styles_path, &products.styles_bin)
+        .map_err(|e| format!("{}: {e}", styles_path.display()))?;
+    std::fs::write(&style_manifest_path, &products.style_manifest_json)
+        .map_err(|e| format!("{}: {e}", style_manifest_path.display()))?;
+    std::fs::write(&app_manifest_path, &products.app_manifest_json)
+        .map_err(|e| format!("{}: {e}", app_manifest_path.display()))?;
+    std::fs::write(&report_json_path, products.build_report.to_json())
+        .map_err(|e| format!("{}: {e}", report_json_path.display()))?;
+    std::fs::write(&report_txt_path, products.build_report.to_human_string())
+        .map_err(|e| format!("{}: {e}", report_txt_path.display()))?;
+    if emit_ts {
+        let ts_path = out_dir.join("generated.debug.ts");
+        std::fs::write(&ts_path, &products.generated_ts_debug)
+            .map_err(|e| format!("{}: {e}", ts_path.display()))?;
+    }
+
+    println!(
+        "qjsc ui build: {} -> {} (schema={}, app.oxc={} B, styles.bin={} B, perceus_fns={})",
+        entry.display(),
+        out_dir.display(),
+        products.build_report.schema_hash,
+        products.oxc_bytes.len(),
+        products.styles_bin.len(),
+        products.build_report.perceus_qualified_functions,
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn discover_app_entries(target: &Path) -> Result<Vec<PathBuf>, String> {
+    if target.is_file() {
+        return Ok(vec![target.to_path_buf()]);
+    }
+    if !target.is_dir() {
+        return Err(format!("path does not exist: {}", target.display()));
+    }
+    if target.join("app.tsx").is_file() {
+        return Ok(vec![target.join("app.tsx")]);
+    }
+    let mut entries = Vec::new();
+    let read_dir =
+        std::fs::read_dir(target).map_err(|e| format!("{}: {e}", target.display()))?;
+    for item in read_dir {
+        let item = item.map_err(|e| e.to_string())?;
+        let p = item.path();
+        if p.is_file()
+            && p.extension().and_then(|s| s.to_str()) == Some("tsx")
+            && !p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.ends_with(".test.tsx"))
+        {
+            if let Ok(src) = std::fs::read_to_string(&p)
+                && src.contains("defineApp")
+            {
+                entries.push(p);
+            }
+        } else if p.is_dir() && p.join("app.tsx").is_file() {
+            entries.push(p.join("app.tsx"));
+        }
+    }
+    entries.sort();
+    Ok(entries)
+}
+
+fn cmd_test(args: &[String]) -> Result<ExitCode, String> {
+    let mut frames: usize = 30;
+    let mut save_tape_dir: Option<PathBuf> = None;
+    let mut target: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--frames" => {
+                i += 1;
+                let n = args.get(i).ok_or("--frames requires a positive integer")?;
+                frames = n
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --frames value: {n}"))?;
+            }
+            "--save-tape" => {
+                i += 1;
+                let d = args.get(i).ok_or("--save-tape requires a directory")?;
+                save_tape_dir = Some(PathBuf::from(d));
+            }
+            "-h" | "--help" => {
+                println!("{UI_USAGE}");
+                return Ok(ExitCode::SUCCESS);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("ui test: unknown option: {other}"));
+            }
+            path => {
+                if target.is_some() {
+                    return Err("ui test: expected at most one target path".into());
+                }
+                target = Some(PathBuf::from(path));
+            }
+        }
+        i += 1;
+    }
+
+    let target = target.unwrap_or_else(|| PathBuf::from("."));
+    if target.is_dir() && target.join("app.oxc").is_file() {
+        let oxc =
+            std::fs::read(target.join("app.oxc")).map_err(|e| format!("read app.oxc: {e}"))?;
+        let styles = std::fs::read(target.join("styles.bin")).ok();
+        let outcome = run_headless_oxc_smoke(&oxc, styles.as_deref(), None, frames)?;
+        if let Some(dir) = &save_tape_dir {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            std::fs::write(dir.join("app.tape"), &outcome.tape_text).map_err(|e| e.to_string())?;
+        }
+        println!(
+            "PASS {} (mount=0x{:016x}, final=0x{:016x}, frames={}, skipped_idle={}, gc={})",
+            target.display(),
+            outcome.mount_checksum,
+            outcome.final_checksum,
+            outcome.frames_run,
+            outcome.idle_frames_skipped,
+            outcome.gc_collections,
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let entries = discover_app_entries(&target)?;
+    if entries.is_empty() {
+        return Err(format!(
+            "ui test: no Perceus-UI `defineApp` entry found in {}",
+            target.display()
+        ));
+    }
+    if let Some(dir) = &save_tape_dir {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+
+    let mut failed = 0usize;
+    for entry in &entries {
+        let opts = UiBuildOptions {
+            check: UiCheckOptions {
+                packages_root: auto_packages_root(entry),
+                ..UiCheckOptions::default()
+            },
+            ..UiBuildOptions::default()
+        };
+        let opt_build = match build_ui_entry(entry, &opts) {
+            Ok(p) => p,
+            Err(diags) => {
+                eprintln!("FAIL {} (compile error):", entry.display());
+                eprint!("{}", format_human_diagnostics(&diags));
+                failed += 1;
+                continue;
+            }
+        };
+        let ref_build = match build_ui_reference_entry(entry, &opts) {
+            Ok(p) => p,
+            Err(diags) => {
+                eprintln!("FAIL {} (reference backend compile error):", entry.display());
+                eprint!("{}", format_human_diagnostics(&diags));
+                failed += 1;
+                continue;
+            }
+        };
+
+        match run_headless_oxc_smoke(
+            &opt_build.oxc_bytes,
+            Some(&opt_build.styles_bin),
+            Some(&ref_build.oxc_bytes),
+            frames,
+        ) {
+            Ok(outcome) => {
+                if let Some(dir) = &save_tape_dir {
+                    let stem = entry
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("app");
+                    let _ = std::fs::write(dir.join(format!("{stem}.tape")), &outcome.tape_text);
+                }
+                println!(
+                    "PASS {} (differential OK, final=0x{:016x}, frames={}, skipped_idle={}, gc={})",
+                    entry.display(),
+                    outcome.final_checksum,
+                    outcome.frames_run,
+                    outcome.idle_frames_skipped,
+                    outcome.gc_collections,
+                );
+            }
+            Err(err) => {
+                eprintln!("FAIL {}: {err}", entry.display());
+                failed += 1;
+            }
+        }
+    }
+
+    if failed > 0 {
+        eprintln!(
+            "qjsc ui test: {failed} of {} application(s) failed",
+            entries.len()
+        );
+        Ok(ExitCode::from(1))
+    } else {
+        println!(
+            "qjsc ui test: all {} application(s) passed",
+            entries.len()
+        );
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
+fn load_or_build_oxc_and_styles(app_path: &Path) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
+    if app_path.is_dir() {
+        let oxc_file = app_path.join("app.oxc");
+        if oxc_file.is_file() {
+            let oxc = std::fs::read(&oxc_file).map_err(|e| format!("{}: {e}", oxc_file.display()))?;
+            let styles = std::fs::read(app_path.join("styles.bin")).ok();
+            return Ok((oxc, styles));
+        }
+        if app_path.join("app.tsx").is_file() {
+            return load_or_build_oxc_and_styles(&app_path.join("app.tsx"));
+        }
+    }
+    if app_path.extension().and_then(|s| s.to_str()) == Some("oxc") {
+        let oxc = std::fs::read(app_path).map_err(|e| format!("{}: {e}", app_path.display()))?;
+        let styles = app_path
+            .parent()
+            .and_then(|p| std::fs::read(p.join("styles.bin")).ok());
+        return Ok((oxc, styles));
+    }
+    let opts = UiBuildOptions {
+        check: UiCheckOptions {
+            packages_root: auto_packages_root(app_path),
+            ..UiCheckOptions::default()
+        },
+        ..UiBuildOptions::default()
+    };
+    let built = build_ui_entry(app_path, &opts).map_err(|diags| format_human_diagnostics(&diags))?;
+    Ok((built.oxc_bytes, Some(built.styles_bin)))
+}
+
+fn cmd_replay(args: &[String]) -> Result<ExitCode, String> {
+    let mut tape_path: Option<PathBuf> = None;
+    let mut app_path: Option<PathBuf> = None;
+    let mut stop_frame: Option<usize> = None;
+    let mut export_model: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--app" => {
+                i += 1;
+                let p = args
+                    .get(i)
+                    .ok_or("--app requires <entry.tsx|build-dir|app.oxc>")?;
+                app_path = Some(PathBuf::from(p));
+            }
+            "--frame" => {
+                i += 1;
+                let n = args.get(i).ok_or("--frame requires a frame count")?;
+                stop_frame = Some(
+                    n.parse::<usize>()
+                        .map_err(|_| format!("invalid --frame value: {n}"))?,
+                );
+            }
+            "--export-model" => {
+                i += 1;
+                let p = args.get(i).ok_or("--export-model requires an output file")?;
+                export_model = Some(PathBuf::from(p));
+            }
+            "-h" | "--help" => {
+                println!("{UI_USAGE}");
+                return Ok(ExitCode::SUCCESS);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("ui replay: unknown option: {other}"));
+            }
+            path => {
+                if tape_path.is_some() {
+                    return Err("ui replay: expected one <tape> path".into());
+                }
+                tape_path = Some(PathBuf::from(path));
+            }
+        }
+        i += 1;
+    }
+
+    let tape_path = tape_path.ok_or("ui replay: missing <tape> path")?;
+    let app_path = app_path.ok_or("ui replay: --app <entry.tsx|build-dir|app.oxc> is required")?;
+    let tape_text =
+        std::fs::read_to_string(&tape_path).map_err(|e| format!("{}: {e}", tape_path.display()))?;
+    let (oxc, styles) = load_or_build_oxc_and_styles(&app_path)?;
+    let (checksums, encoded_model) =
+        replay_headless_oxc_tape(&oxc, styles.as_deref(), &tape_text, stop_frame)?;
+
+    for (idx, (tick, ck)) in checksums.iter().enumerate() {
+        println!("frame #{idx}: tick={tick} checksum=0x{ck:016x}");
+    }
+    if stop_frame.is_some() {
+        println!("model: {encoded_model}");
+    }
+    if let Some(out) = export_model {
+        std::fs::write(&out, &encoded_model).map_err(|e| format!("{}: {e}", out.display()))?;
+    }
+    println!(
+        "qjsc ui replay: verified {} frame(s) identically",
+        checksums.len()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_inspect(args: &[String]) -> Result<ExitCode, String> {
+    let mut json = false;
+    let mut target: Option<PathBuf> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            "-h" | "--help" => {
+                println!("{UI_USAGE}");
+                return Ok(ExitCode::SUCCESS);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("ui inspect: unknown option: {other}"));
+            }
+            path => {
+                if target.is_some() {
+                    return Err("ui inspect: expected one target path".into());
+                }
+                target = Some(PathBuf::from(path));
+            }
+        }
+    }
+    let target = target.ok_or("ui inspect: missing <build-dir|app.oxc|styles.bin|app.pkb>")?;
+
+    if target.is_dir() {
+        let oxc = std::fs::read(target.join("app.oxc"))
+            .map_err(|e| format!("{}: {e}", target.join("app.oxc").display()))?;
+        let styles = std::fs::read(target.join("styles.bin"))
+            .map_err(|e| format!("{}: {e}", target.join("styles.bin").display()))?;
+        let manifest = std::fs::read_to_string(target.join("manifest.json")).ok();
+        let report = inspect_ui_products(&oxc, &styles, manifest.as_deref())?;
+        if json {
+            println!("{}", report.to_json());
+        } else {
+            print!("{}", report.to_human_string());
+            if let Ok(full_txt) = std::fs::read_to_string(target.join("build-report.txt")) {
+                println!("\n{full_txt}");
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let bytes = std::fs::read(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+    if bytes.starts_with(b"DCST") {
+        let summary = inspect_style_table(&bytes).map_err(|e| e.to_string())?;
+        println!(
+            "DCST v{}: {} styles, {} animations, {} total properties ({} B)",
+            summary.version,
+            summary.style_count,
+            summary.anim_count,
+            summary.total_props,
+            bytes.len()
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    if bytes.len() >= 4
+        && u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) == pkb::BUNDLE_MAGIC
+    {
+        let bundle = pkb::unpack_pkb(&bytes).map_err(|e| e.to_string())?;
+        println!(
+            "PKBD v1 bundle ({} B, host_abi={}, {} sections):",
+            bytes.len(),
+            bundle.host_abi,
+            bundle.sections.len()
+        );
+        for sec in &bundle.sections {
+            println!(
+                "  section {} ({}): {} B",
+                sec.kind,
+                pkb::section_name(sec.kind),
+                sec.bytes.len()
+            );
+            if sec.kind == pkb::section::BYTECODE
+                && let Ok(env) = pkb::decode_qjbc_envelope(&sec.bytes)
+            {
+                let abi_hex: String = env.engine_abi.iter().map(|b| format!("{b:02x}")).collect();
+                println!(
+                    "    QJBC v{}: engine_abi={}, oxbc_payload={} B",
+                    env.version,
+                    abi_hex,
+                    env.bytecode.len()
+                );
+            } else if sec.kind == pkb::section::PAK
+                && let Ok(blobs) = pak::unpack_pak(&sec.bytes)
+            {
+                println!("    PAK entries: {}", blobs.len());
+                for blob in &blobs {
+                    if blob.key == pak::KEY_STYLES
+                        && let Ok(st) = inspect_style_table(&blob.data)
+                    {
+                        println!(
+                            "      ui:styles -> DCST v{} ({} styles, {} anims, {} B)",
+                            st.version,
+                            st.style_count,
+                            st.anim_count,
+                            blob.data.len()
+                        );
+                    }
+                }
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    // Standalone .oxc image
+    let empty_dcst = quickjs_oxide::engine::api::ui::encode_style_table(&[], &[])
+        .map_err(|e| e.to_string())?;
+    let report = inspect_ui_products(&bytes, &empty_dcst, None)?;
+    if json {
+        println!("{}", report.to_json());
+    } else {
+        print!("{}", report.to_human_string());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_pack(args: &[String]) -> Result<ExitCode, String> {
+    let mut build_dir: Option<PathBuf> = None;
+    let mut pak_path: Option<PathBuf> = None;
+    let mut base_pkb_path: Option<PathBuf> = None;
+    let mut out_pkb: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pak" => {
+                i += 1;
+                let p = args.get(i).ok_or("--pak requires an input .pak file")?;
+                pak_path = Some(PathBuf::from(p));
+            }
+            "--base-pkb" => {
+                i += 1;
+                let p = args.get(i).ok_or("--base-pkb requires a base .pkb file")?;
+                base_pkb_path = Some(PathBuf::from(p));
+            }
+            "-o" | "--output" => {
+                i += 1;
+                let p = args.get(i).ok_or("-o/--output requires an output .pkb path")?;
+                out_pkb = Some(PathBuf::from(p));
+            }
+            "-h" | "--help" => {
+                println!("{UI_USAGE}");
+                return Ok(ExitCode::SUCCESS);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("ui pack: unknown option: {other}"));
+            }
+            dir => {
+                if build_dir.is_some() {
+                    return Err("ui pack: expected one <build-dir>".into());
+                }
+                build_dir = Some(PathBuf::from(dir));
+            }
+        }
+        i += 1;
+    }
+
+    let build_dir = build_dir.ok_or("ui pack: missing <build-dir>")?;
+    let oxc_bytes = std::fs::read(build_dir.join("app.oxc"))
+        .map_err(|e| format!("{}: {e}", build_dir.join("app.oxc").display()))?;
+    let styles_bin = std::fs::read(build_dir.join("styles.bin"))
+        .map_err(|e| format!("{}: {e}", build_dir.join("styles.bin").display()))?;
+    let out_pkb = out_pkb.unwrap_or_else(|| build_dir.join("app.pkb"));
+
+    let pkb_bytes = if let Some(base_path) = base_pkb_path {
+        let raw_pkb =
+            std::fs::read(&base_path).map_err(|e| format!("{}: {e}", base_path.display()))?;
+        pkb::repack_pkb_for_oxide(&raw_pkb, &oxc_bytes, Some(&styles_bin), None, false)
+            .map_err(|e| e.to_string())?
+    } else {
+        let pak_bytes = if let Some(in_pak) = pak_path {
+            let raw_pak =
+                std::fs::read(&in_pak).map_err(|e| format!("{}: {e}", in_pak.display()))?;
+            pak::patch_pak_with_dcst(&raw_pak, &styles_bin).map_err(|e| e.to_string())?
+        } else {
+            let blobs = vec![pak::PakBlob {
+                key: pak::KEY_STYLES.to_owned(),
+                dtype: pak::dtype::U8,
+                data: styles_bin.clone(),
+            }];
+            pak::pack_pak(&blobs).map_err(|e| e.to_string())?
+        };
+        let identity = pkb::encode_identity(&pkb::PkbIdentity {
+            output: "app.pkb".to_owned(),
+            id: "nexus.pocket.perceus-ui-app".to_owned(),
+            title: "Perceus-UI Application".to_owned(),
+        })
+        .map_err(|e| e.to_string())?;
+        let engine_abi = pkb::default_oxide_engine_abi();
+        let qjbc = pkb::encode_qjbc_envelope(&engine_abi, &oxc_bytes).map_err(|e| e.to_string())?;
+        let bundle = pkb::PkbBundle {
+            host_abi: 1,
+            profile_hash: [0u8; 32],
+            sections: vec![
+                pkb::PkbSection {
+                    kind: pkb::section::IDENTITY,
+                    bytes: identity,
+                },
+                pkb::PkbSection {
+                    kind: pkb::section::PAK,
+                    bytes: pak_bytes,
+                },
+                pkb::PkbSection {
+                    kind: pkb::section::BYTECODE,
+                    bytes: qjbc,
+                },
+            ],
+        };
+        pkb::pack_pkb(&bundle).map_err(|e| e.to_string())?
+    };
+
+    if let Some(parent) = out_pkb.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&out_pkb, &pkb_bytes).map_err(|e| format!("{}: {e}", out_pkb.display()))?;
+    println!(
+        "qjsc ui pack: wrote {} ({} B, oxbc={} B, styles={} B)",
+        out_pkb.display(),
+        pkb_bytes.len(),
+        oxc_bytes.len(),
+        styles_bin.len()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_new(args: &[String]) -> Result<ExitCode, String> {
+    let mut template = "blank";
+    let mut dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--template" | "-t" => {
+                i += 1;
+                template = args
+                    .get(i)
+                    .ok_or("--template requires `blank` or `stopwatch`")?
+                    .as_str();
+            }
+            "-h" | "--help" => {
+                println!("{UI_USAGE}");
+                return Ok(ExitCode::SUCCESS);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("ui new: unknown option: {other}"));
+            }
+            name => {
+                if dir.is_some() {
+                    return Err("ui new: expected one <dir>".into());
+                }
+                dir = Some(PathBuf::from(name));
+            }
+        }
+        i += 1;
+    }
+    let dir = dir.ok_or("ui new: missing <dir>")?;
+    if dir.exists() {
+        return Err(format!("ui new: {} already exists", dir.display()));
+    }
+    if template != "blank" && template != "stopwatch" {
+        return Err(format!(
+            "ui new: unknown template `{template}` (choose `blank` or `stopwatch`)"
+        ));
+    }
+
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+
+    let app_tsx = if template == "stopwatch" {
+        "\
+import { defineApp, tx, type Draft, type Focus, type Fx, type Sub, port, command, View, Text } from \"perceus-ui\";
+
+export const Buzzer = port(\"m5.buzzer\", {
+  beep: command<[hz: number, ms: number]>(),
+});
+
+interface Model {
+  running: boolean;
+  elapsedMs: number;
+}
+
+export const init = (): Model => ({ running: false, elapsedMs: 0 });
+
+export const toggle = tx((m: Draft<Model>, fx: Fx) => {
+  m.running = !m.running;
+  fx.send(Buzzer.beep(880, 40));
+});
+
+export const reset = tx((m: Draft<Model>) => {
+  m.running = false;
+  m.elapsedMs = 0;
+});
+
+export const tickClock = tx((m: Draft<Model>, dtMs: number) => {
+  if (m.running) m.elapsedMs = m.elapsedMs + dtMs;
+});
+
+function subscriptions(m: Focus<Model>, sub: Sub) {
+  sub.button(\"A\", () => toggle(m));
+  sub.button(\"B\", () => reset(m));
+  if (m.running) {
+    sub.every(16, () => tickClock(m, 16));
+  }
+}
+
+function App(m: Focus<Model>) {
+  const secs = (m.elapsedMs / 1000) | 0;
+  return (
+    <View class=\"w-[466px] h-[466px] rounded-full bg-slate-950 flex flex-col items-center justify-center gap-4\">
+      <Text class=\"text-xs text-slate-400\">M5Stack StopWatch</Text>
+      <Text class=\"text-4xl font-bold text-emerald-400\">{`${secs}s`}</Text>
+      <View class=\"flex flex-row gap-3\">
+        <View class=\"px-4 py-2 rounded-xl bg-emerald-600 active:bg-emerald-500\" onPress={() => toggle(m)}>
+          <Text class=\"text-white\">{m.running ? \"Pause\" : \"Start\"}</Text>
+        </View>
+        <View class=\"px-4 py-2 rounded-xl bg-slate-800 active:bg-slate-700\" onPress={() => reset(m)}>
+          <Text class=\"text-slate-200\">Reset</Text>
+        </View>
+      </View>
+    </View>
+  );
+}
+
+export default defineApp({ init, view: App, subscriptions });
+"
+    } else {
+        "\
+import { defineApp, tx, type Draft, type Focus, View, Text } from \"perceus-ui\";
+
+interface Model {
+  count: number;
+}
+
+export const init = (): Model => ({ count: 0 });
+
+export const increment = tx((m: Draft<Model>) => {
+  m.count += 1;
+});
+
+export const reset = tx((m: Draft<Model>) => {
+  m.count = 0;
+});
+
+function App(m: Focus<Model>) {
+  return (
+    <View class=\"flex flex-col items-center justify-center w-full h-full bg-slate-950 gap-4\">
+      <Text class=\"text-4xl font-bold text-emerald-400\">{`${m.count}`}</Text>
+      <View class=\"flex flex-row gap-3\">
+        <View class=\"px-4 py-2 rounded-lg bg-emerald-600 active:bg-emerald-500\" onPress={() => increment(m)}>
+          <Text class=\"text-white\">Increment</Text>
+        </View>
+        <View class=\"px-4 py-2 rounded-lg bg-slate-800 active:bg-slate-700\" onPress={() => reset(m)}>
+          <Text class=\"text-slate-200\">Reset</Text>
+        </View>
+      </View>
+    </View>
+  );
+}
+
+export default defineApp({ init, view: App });
+"
+    };
+
+    std::fs::write(dir.join("app.tsx"), app_tsx).map_err(|e| e.to_string())?;
+    println!(
+        "qjsc ui new: created `{template}` project in {}",
+        dir.display()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn snapshot_tree_mtimes(root: &Path, out: &mut BTreeMap<PathBuf, SystemTime>) {
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            snapshot_tree_mtimes(&p, out);
+        } else if matches!(
+            p.extension().and_then(|s| s.to_str()),
+            Some("ts" | "tsx")
+        ) && let Ok(meta) = entry.metadata()
+            && let Ok(mtime) = meta.modified()
+        {
+            out.insert(p, mtime);
+        }
+    }
+}
+
+fn cmd_dev(args: &[String]) -> Result<ExitCode, String> {
+    let mut once = false;
+    let mut poll_ms: u64 = 250;
+    let mut frames: usize = 5;
+    let mut entry: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--once" => once = true,
+            "--poll-ms" => {
+                i += 1;
+                let v = args.get(i).ok_or("--poll-ms requires milliseconds")?;
+                poll_ms = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --poll-ms: {v}"))?;
+            }
+            "--frames" => {
+                i += 1;
+                let v = args.get(i).ok_or("--frames requires a count")?;
+                frames = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --frames: {v}"))?;
+            }
+            "-h" | "--help" => {
+                println!("{UI_USAGE}");
+                return Ok(ExitCode::SUCCESS);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("ui dev: unknown option: {other}"));
+            }
+            path => {
+                if entry.is_some() {
+                    return Err("ui dev: expected one <entry.tsx>".into());
+                }
+                entry = Some(PathBuf::from(path));
+            }
+        }
+        i += 1;
+    }
+    let entry = entry.ok_or("ui dev: missing <entry.tsx>")?;
+    let watch_dir = entry
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+
+    let opts = UiBuildOptions {
+        check: UiCheckOptions {
+            packages_root: auto_packages_root(&entry),
+            ..UiCheckOptions::default()
+        },
+        ..UiBuildOptions::default()
+    };
+
+    let mut prev_schema: Option<String> = None;
+    let mut prev_model: Option<String> = None;
+
+    let run_cycle = |prev_s: &mut Option<String>, prev_m: &mut Option<String>| -> bool {
+        match build_ui_entry(&entry, &opts) {
+            Ok(built) => {
+                let new_schema = &built.build_report.schema_hash;
+                match dev_reload_cycle(
+                    &built.oxc_bytes,
+                    Some(&built.styles_bin),
+                    new_schema,
+                    prev_s.as_deref(),
+                    prev_m.as_deref(),
+                    frames,
+                ) {
+                    Ok((schema, ck, encoded, restored)) => {
+                        println!(
+                            "qjsc ui dev: mounted {} (schema={}, restored_model={}, checksum=0x{ck:016x}, model={})",
+                            entry.display(),
+                            schema,
+                            restored,
+                            encoded
+                        );
+                        *prev_s = Some(schema);
+                        *prev_m = Some(encoded);
+                        true
+                    }
+                    Err(err) => {
+                        eprintln!("qjsc ui dev: runtime error: {err}");
+                        false
+                    }
+                }
+            }
+            Err(diags) => {
+                eprint!("{}", format_human_diagnostics(&diags));
+                false
+            }
+        }
+    };
+
+    let first_ok = run_cycle(&mut prev_schema, &mut prev_model);
+    if once {
+        let second_ok = run_cycle(&mut prev_schema, &mut prev_model);
+        return Ok(if first_ok && second_ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        });
+    }
+
+    let mut last_mtimes = BTreeMap::new();
+    snapshot_tree_mtimes(&watch_dir, &mut last_mtimes);
+    println!(
+        "qjsc ui dev: watching {} for changes (Ctrl-C to stop)...",
+        watch_dir.display()
+    );
+    loop {
+        std::thread::sleep(Duration::from_millis(poll_ms.max(50)));
+        let mut next_mtimes = BTreeMap::new();
+        snapshot_tree_mtimes(&watch_dir, &mut next_mtimes);
+        if next_mtimes != last_mtimes {
+            last_mtimes = next_mtimes;
+            let _ = run_cycle(&mut prev_schema, &mut prev_model);
+        }
+    }
+}

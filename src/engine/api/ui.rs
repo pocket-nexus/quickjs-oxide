@@ -15,8 +15,14 @@ pub use crate::engine::compiler::ui::report::{
     ComponentSlotReport, DirtyClassReport, DirtyDomainReport, TxReportEntry, UiBuildReport,
     UiInspectReport,
 };
+pub use crate::engine::compiler::ui::style::{
+    CompiledStyles, StyleCompiler, StyleDiagnostic, StyleDiagnosticCode, StyleRecord,
+    StyleTableError, StyleTableSummary, ThemeConfig, decode_style_table,
+    decode_style_table_summary, encode_style_table, inspect_style_table, pak, pkb,
+};
 pub use crate::engine::compiler::ui::tx::{CopyingArrayOpRecord, SplitFunctionRecord};
 pub use crate::engine::compiler::ui::view::HostEncoding;
+pub use oxide_core::ui_host;
 
 use crate::engine::compiler::ui::{
     DEFAULT_DIRTY_BIT_BUDGET, PipelineConfig, inspect_artifacts, run_check_pipeline,
@@ -183,4 +189,261 @@ pub fn inspect_ui_products(
     app_manifest_json: Option<&str>,
 ) -> Result<UiInspectReport, String> {
     inspect_artifacts(oxc_bytes, styles_bin, app_manifest_json)
+}
+
+/// Summary of an automated headless Protocol v1 smoke & differential test run (`qjsc ui test`).
+#[derive(Clone, Debug)]
+pub struct HeadlessSmokeOutcome {
+    pub schema: String,
+    pub mount_checksum: u64,
+    pub final_checksum: u64,
+    pub frames_run: usize,
+    pub idle_frames_skipped: usize,
+    pub host_ops: u64,
+    pub gc_collections: u64,
+    pub tape_text: String,
+    pub encoded_model: String,
+}
+
+fn boot_oxc_driver(
+    oxc_bytes: &[u8],
+    styles_bin: Option<&[u8]>,
+    viewport: (i32, i32),
+    tick_hz: u32,
+    dev_atomic: bool,
+    encoded_model: Option<&str>,
+) -> Result<
+    (
+        oxide_core::Runtime,
+        ui_host::LinearAppDriver<ui_host::TreeUiHost>,
+    ),
+    String,
+> {
+    let mut runtime = oxide_core::Runtime::new(oxide_core::RuntimeOptions::default())
+        .map_err(|e| format!("failed to create core runtime: {e:?}"))?;
+    let host = ui_host::TreeUiHost::with_viewport(viewport.0, viewport.1);
+    let mut driver = ui_host::LinearAppDriver::with_config(host, viewport, tick_hz);
+    driver.set_dev_atomic_mode(dev_atomic);
+    driver
+        .install(&mut runtime)
+        .map_err(|e| format!("failed to install globalThis.ui: {e}"))?;
+    if let Some(dcst) = styles_bin {
+        driver
+            .backend_mut()
+            .load_styles(dcst)
+            .map_err(|e| format!("failed to load DCST styles: {e}"))?;
+    }
+    match runtime.run_image(oxc_bytes) {
+        Ok(Ok(_)) => {}
+        Ok(Err(_)) => return Err("application image threw an uncaught exception during evaluation".to_owned()),
+        Err(e) => return Err(format!("failed to decode OXBC image: {e}")),
+    }
+    runtime
+        .run_jobs()
+        .map_err(|_| "promise job failed after evaluating application image".to_owned())?;
+    driver.start_recording();
+    if let Some(model_str) = encoded_model {
+        driver
+            .mount_with_encoded_model(&mut runtime, model_str)
+            .map_err(|e| format!("mount_with_encoded_model failed: {e}"))?;
+    } else {
+        driver
+            .mount(&mut runtime)
+            .map_err(|e| format!("Protocol v1 mount failed: {e}"))?;
+    }
+    Ok((runtime, driver))
+}
+
+/// Run a compiled `.oxc` image on [`ui_host::TreeUiHost`] for `frames` ticks (and optionally compare
+/// frame-by-frame against a `reference_oxc` image for Layer 3 semantic differential testing).
+pub fn run_headless_oxc_smoke(
+    oxc_bytes: &[u8],
+    styles_bin: Option<&[u8]>,
+    reference_oxc: Option<&[u8]>,
+    frames: usize,
+) -> Result<HeadlessSmokeOutcome, String> {
+    let viewport = (ui_host::DEFAULT_VIEWPORT_W, ui_host::DEFAULT_VIEWPORT_H);
+    let tick_hz = ui_host::DEFAULT_TICK_HZ;
+    let (mut rt, mut drv) =
+        boot_oxc_driver(oxc_bytes, styles_bin, viewport, tick_hz, true, None)?;
+    let mut ref_pair = match reference_oxc {
+        Some(ref_bytes) => Some(boot_oxc_driver(
+            ref_bytes, styles_bin, viewport, tick_hz, true, None,
+        )?),
+        None => None,
+    };
+
+    let mount_checksum = drv.scene_checksum();
+    if let Some((_, ref rdrv)) = ref_pair {
+        let ref_ck = rdrv.scene_checksum();
+        if mount_checksum != ref_ck {
+            return Err(format!(
+                "Layer 3 differential mismatch at mount: optimized=0x{mount_checksum:016x} vs reference=0x{ref_ck:016x}"
+            ));
+        }
+    }
+
+    let gc_before = rt.memory_report().collections;
+    let mut idle_skipped = 0usize;
+    for step in 1..=frames {
+        let tick = step as u64;
+        // Exercise button A/B edges and periodic idle ticks deterministically.
+        let buttons = match step % 10 {
+            3 => 1,
+            7 => 2,
+            _ => 0,
+        };
+        let input = if buttons != 0 {
+            ui_host::TickInput::buttons(tick, buttons)
+        } else {
+            ui_host::TickInput::idle(tick)
+        };
+        let out = drv
+            .tick(&mut rt, input.clone())
+            .map_err(|e| format!("tick {tick} failed: {e}"))?;
+        if out.skipped_idle {
+            idle_skipped += 1;
+        }
+        if let Some((ref mut rrt, ref mut rdrv)) = ref_pair {
+            rdrv.tick(rrt, input)
+                .map_err(|e| format!("reference tick {tick} failed: {e}"))?;
+            let opt_ck = drv.scene_checksum();
+            let ref_ck = rdrv.scene_checksum();
+            if opt_ck != ref_ck {
+                return Err(format!(
+                    "Layer 3 differential mismatch at tick {tick}: optimized=0x{opt_ck:016x} vs reference=0x{ref_ck:016x}"
+                ));
+            }
+        }
+    }
+
+    let gc_after = rt.memory_report().collections;
+    let final_checksum = drv.scene_checksum();
+    let host_ops = drv.host_op_count();
+    let schema = drv.schema().to_owned();
+    let encoded_model = drv
+        .encode_model(&mut rt)
+        .map_err(|e| format!("encode_model failed: {e}"))?;
+    let tape = drv
+        .take_tape()
+        .ok_or_else(|| "missing recorded tape".to_owned())?;
+    let tape_text = tape.encode();
+    drv.teardown(&mut rt);
+    if let Some((mut rrt, mut rdrv)) = ref_pair {
+        rdrv.teardown(&mut rrt);
+    }
+
+    Ok(HeadlessSmokeOutcome {
+        schema,
+        mount_checksum,
+        final_checksum,
+        frames_run: frames,
+        idle_frames_skipped: idle_skipped,
+        host_ops,
+        gc_collections: gc_after.saturating_sub(gc_before),
+        tape_text,
+        encoded_model,
+    })
+}
+
+/// Replay a serialized `PUI_TAPE v1` tape against `oxc_bytes` up to `max_frames`
+/// (`None` replays all frames), returning `(frame_checksums, encoded_model)`.
+pub fn replay_headless_oxc_tape(
+    oxc_bytes: &[u8],
+    styles_bin: Option<&[u8]>,
+    tape_text: &str,
+    max_frames: Option<usize>,
+) -> Result<(Vec<(u64, u64)>, String), String> {
+    let tape = ui_host::Tape::decode(tape_text).map_err(|e| format!("invalid tape: {e}"))?;
+    let (mut rt, mut drv) = boot_oxc_driver(
+        oxc_bytes,
+        styles_bin,
+        tape.viewport,
+        tape.tick_hz,
+        false,
+        None,
+    )?;
+    drv.stop_recording();
+
+    if let Some(expected_mount) = tape.initial_checksum {
+        let got_mount = drv.scene_checksum();
+        if got_mount != expected_mount {
+            return Err(format!(
+                "mount checksum mismatch: expected 0x{expected_mount:016x}, got 0x{got_mount:016x}"
+            ));
+        }
+    }
+
+    let limit = max_frames.unwrap_or(tape.frames.len()).min(tape.frames.len());
+    let mut frame_checksums = Vec::with_capacity(limit);
+    for (idx, frame) in tape.frames.iter().take(limit).enumerate() {
+        for d in &frame.deliveries {
+            drv.queue_delivery(d.request_id, d.ok, d.value.clone());
+        }
+        let input = ui_host::TickInput {
+            tick: frame.tick,
+            buttons: frame.buttons,
+            touches: frame.touches.clone(),
+            hits: frame.hits.clone(),
+        };
+        drv.tick(&mut rt, input)
+            .map_err(|e| format!("replay frame #{idx} (tick {}) failed: {e}", frame.tick))?;
+        let got = drv.scene_checksum();
+        if got != frame.expected_checksum {
+            return Err(format!(
+                "replay checksum mismatch at frame #{idx} (tick {}): expected 0x{:016x}, got 0x{got:016x}",
+                frame.tick, frame.expected_checksum
+            ));
+        }
+        frame_checksums.push((frame.tick, got));
+    }
+
+    let encoded = drv
+        .encode_model(&mut rt)
+        .map_err(|e| format!("encode_model after replay failed: {e}"))?;
+    drv.teardown(&mut rt);
+    Ok((frame_checksums, encoded))
+}
+
+/// Execute one hot-reload state-preservation step (`qjsc ui dev`): boots `oxc_bytes`
+/// restoring `previous_encoded_model` when `previous_schema` matches, advances `ticks`,
+/// and returns `(schema, scene_checksum, next_encoded_model, restored_previous)`.
+pub fn dev_reload_cycle(
+    oxc_bytes: &[u8],
+    styles_bin: Option<&[u8]>,
+     new_schema: &str,
+    previous_schema: Option<&str>,
+    previous_encoded_model: Option<&str>,
+    ticks: usize,
+) -> Result<(String, u64, String, bool), String> {
+    let can_restore = matches!(
+        (previous_schema, previous_encoded_model),
+        (Some(prev_s), Some(prev_m)) if prev_s == new_schema && !prev_m.is_empty()
+    );
+    let restore_arg = if can_restore {
+        previous_encoded_model
+    } else {
+        None
+    };
+    let (mut rt, mut drv) = boot_oxc_driver(
+        oxc_bytes,
+        styles_bin,
+        (ui_host::DEFAULT_VIEWPORT_W, ui_host::DEFAULT_VIEWPORT_H),
+        ui_host::DEFAULT_TICK_HZ,
+        true,
+        restore_arg,
+    )?;
+    drv.stop_recording();
+    for step in 1..=ticks {
+        let _ = drv
+            .tick(&mut rt, ui_host::TickInput::idle(step as u64))
+            .map_err(|e| format!("dev tick {step} failed: {e}"))?;
+    }
+    let checksum = drv.scene_checksum();
+    let schema = drv.schema().to_owned();
+    let encoded = drv
+        .encode_model(&mut rt)
+        .map_err(|e| format!("dev encode_model failed: {e}"))?;
+    drv.teardown(&mut rt);
+    Ok((schema, checksum, encoded, can_restore))
 }

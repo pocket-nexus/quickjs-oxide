@@ -173,12 +173,10 @@ pub(crate) fn inspect_artifacts(
     if !oxc_valid {
         return Err("Invalid `.oxc` bytecode image: missing OXBC magic header".to_owned());
     }
-    if styles_bin.len() < 12 || &styles_bin[0..4] != b"DCST" {
-        return Err("Invalid `styles.bin`: missing `DCST` magic header".to_owned());
-    }
-    let dcst_version = u16::from_le_bytes([styles_bin[4], styles_bin[5]]);
-    let style_record_count =
-        u32::from_le_bytes([styles_bin[8], styles_bin[9], styles_bin[10], styles_bin[11]]);
+    let dcst_summary = style::inspect_style_table(styles_bin)
+        .map_err(|err| format!("Invalid `styles.bin`: {err}"))?;
+    let dcst_version = dcst_summary.version;
+    let style_record_count = dcst_summary.style_count as u32;
 
     let mut schema_hash = String::new();
     let mut required_capabilities = Vec::new();
