@@ -289,10 +289,9 @@ Recorded and published every week:
 
 ## 9. First steps
 
-1. Approve the design, or say what to change;
-2. Set up the `bench.py ui` skeleton and the Rust flat buffer host, and get the first results on disk;
-3. Build hero and the operations group for Solid and Preact and get the first comparison table on quickjs-oxide;
-4. Bring up OXIDE mode on the StopWatch: first the existing Solid application for a first set of frame times, then the fixed programs for interpretation speed and collection pause;
-5. Make the inspect-only reads change in the planner with its full verification, then run the qualification survey and the two experiments on host-operation encoding and the scalar-write sequence;
-6. Add JSX parsing and the marks on framework constructs to the front end behind the `ui` feature, with Test262, the position cases and the Sweep unchanged;
-7. Draft version 1 of the linear application protocol and the proposed amendment to the agent guide.
+1. Set up the `bench.py ui` skeleton and the Rust flat buffer host, and get the first results on disk;
+2. Build hero and the operations group for Solid and Preact and get the first comparison table on quickjs-oxide;
+3. Bring up OXIDE mode on the StopWatch: first the existing Solid application for a first set of frame times, then the fixed programs for interpretation speed and collection pause;
+4. Make the inspect-only reads change in the planner with its full verification, then run the qualification survey and the two experiments on host-operation encoding and the scalar-write sequence;
+5. Add JSX parsing and the marks on framework constructs to the front end behind the `ui` feature, with Test262, the position cases and the Sweep unchanged;
+6. Draft version 1 of the linear application protocol and the proposed amendment to the agent guide.

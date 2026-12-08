@@ -2,7 +2,7 @@
 
 The Elm-architecture UI framework of PocketJS on quickjs-oxide: the full design and the plan.
 
-**Status: a design draft awaiting approval.** This directory describes the target for v1, not the present state of the repository. There is no Perceus-UI code on this branch. The first device is the M5Stack StopWatch.
+**Status: approved on 2026-12-08.** This directory describes the target for v1, not the present state of the repository; the [plan](plan.md) says in what order it is built. The first device is the M5Stack StopWatch.
 
 ## One-page summary
 
@@ -79,10 +79,6 @@ Defaults the designer chose; each can be overruled. The reasons are in the linke
 | The acceptance application is the StopWatch factory application written in v1 from scratch; dense visualizations use one node per datum and no bitmap drawing | [Stage F](plan.md#36-stage-f-a-complete-application-layer) |
 | On the device, compare with both JS mode (must be clearly faster) and AOT mode (within a bounded distance); the performance factors are proposals | [Release gates](quality-and-tooling.md#8-release-gates) |
 | Fonts and pictures keep being prepared by PocketJS's existing tools; `qjsc` covers code, styles and packing | [Implementation 8.5](implementation.md#85-asset-baking-my-call) |
-
-## Waiting on you
-
-Approval of this design, or what to change. No other question is open.
 
 ## Glossary
 
