@@ -20,6 +20,7 @@ import navTutorialApp from "../../../examples/perceus-ui/tutorials/06-navigation
 import spectrumApp, {
   spectrum,
 } from "../../../examples/perceus-ui/tutorials/07-spectrum-workspace";
+import sharedOutletsApp from "../../../examples/perceus-ui/tutorials/08-shared-outlets";
 
 import operationsBenchApp from "../../../examples/perceus-ui/benchmarks/operations";
 import heroBenchApp from "../../../examples/perceus-ui/benchmarks/hero";
@@ -227,6 +228,31 @@ describe("Graded Tutorials (01..07)", () => {
     const tape = app.tape();
     const rep = replay(spectrumApp, tape);
     expect(rep.matchedAllFrames).toBe(true);
+  });
+
+  test("08-shared-outlets: Shared<T> & Json islands, *.plain.ts helper, share/pack crossings, derived <For>, and Layer 7 self-replay", () => {
+    const app = mountTest(sharedOutletsApp);
+    expect(app.text()).toContain("3 matches");
+    expect(app.text()).toContain("Selected: Ada Lovelace [ir, perceus]");
+    expect(app.text()).toContain("ALL PINNED");
+
+    // Filter via ordinary `searchDirectory` in `08-shared-helpers.plain.ts`
+    app.press("dir-search-input").type("grace");
+    expect(app.text()).toContain("1 matches");
+    app.press("dir-hit-2");
+    expect(app.text()).toContain("Selected: Grace Hopper [esp32, linker]");
+
+    // Clear filter, add member via `share(...)`, and import notes via `pack<PinnedNote[]>(...)`
+    app.type("", { replace: true });
+    app.press("btn-add-alan").press("btn-import-batch");
+    expect(app.model().directory.length).toBe(4);
+    expect(app.model().notes.length).toBe(3);
+    expect(app.text()).toContain("SOME PINNED");
+
+    // Verify deterministic Layer 7 tape self-replay
+    const rep = app.verifyReplay();
+    expect(rep.matchedAllFrames).toBe(true);
+    expect(rep.finalModel.directory.length).toBe(4);
   });
 });
 

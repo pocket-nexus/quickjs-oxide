@@ -13,6 +13,7 @@ import {
   Text,
   View,
   defineApp,
+  find,
   local,
   tx,
   type Draft,
@@ -142,7 +143,7 @@ function HomePage(props: { m: Focus<NavTutorialModel> }) {
 }
 
 function DetailPage(props: { m: Focus<NavTutorialModel>; id: number }) {
-  const found = props.m.items.find((it) => it.id === props.id);
+  const found = find(props.m.items, (it) => it.id === props.id);
   return (
     <View class="flex-col gap-3">
       <Show

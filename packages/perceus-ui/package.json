@@ -6,7 +6,7 @@
   "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
-    "./nav": "./src/nav.ts",
+    "./nav": "./src/nav.tsx",
     "./kit": "./src/kit.tsx",
     "./test": "./src/test.ts",
     "./kernel": "./src/kernel/index.ts",

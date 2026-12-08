@@ -23,10 +23,19 @@ import {
   __pui_styleId,
   __pui_text,
   count,
+  every,
+  find,
+  findIndex,
+  includes,
+  indexOf,
   max,
   min,
   nextRandom,
+  pack,
+  reduce,
   select,
+  share,
+  some,
   sum,
   tx,
   type Draft,
@@ -48,7 +57,10 @@ import {
 import { createHeadlessTreeHost, mountTest, replay, run } from "perceus-ui/test";
 import {
   applyFlatPayload,
+  createIllegalSortInViewApp,
+  createImpureHelperApp,
   createInvalidLoopSubApp,
+  createPermissiveViewApp,
   createRichKitFixtureApp,
   createScrollAndBoundaryApp,
   differentialRefApp,
@@ -57,6 +69,8 @@ import {
   staleRowSafetyApp,
   subscriptionLifecycleApp,
   type DiffModel,
+  type PermItem,
+  type PermModel,
 } from "./fixtures";
 
 describe("Perceus-UI v1 Kernel Primitives", () => {
@@ -106,15 +120,30 @@ describe("Perceus-UI v1 Kernel Primitives", () => {
     expect(after.activeInstances).toBe(0);
   });
 
-  test("message queue splits flat records into scalar slots and rejects nested objects (PUI220)", () => {
+  test("message queue splits flat records, carries plain objects in permissive mode (PUI220), and rejects non-plain data (PUI221)", () => {
     const t = mountTest(flatRecordApp);
     t.press("btn-flat");
-    expect(t.text()).toBe("split-ok:25");
+    expect(t.text()).toContain("split-ok:25");
 
-    // Attempting to enqueue a nested non-flat object throws PUI220
+    // PUI220 is a rule of speed: in permissive / reference execution, nested plain data travels cleanly and replays!
+    t.press("btn-nested-plain");
+    expect(t.text()).toContain("nested-ok:30");
+
+    // PUI221 is a rule of meaning: functions, class instances, Maps, Dates, and Focus/Draft proxies throw PUI221
     expect(() => {
-      __pui_dispatch(applyFlatPayload.__puiTxId, [], [{ nested: { bad: 1 } }]);
-    }).toThrow(/PUI220/);
+      __pui_dispatch(applyFlatPayload.__puiTxId, [], [() => 1]);
+    }).toThrow(/PUI221/);
+
+    class CustomBox {
+      v = 1;
+    }
+    expect(() => {
+      __pui_dispatch(applyFlatPayload.__puiTxId, [], [new CustomBox()]);
+    }).toThrow(/PUI221/);
+
+    expect(() => {
+      __pui_dispatch(applyFlatPayload.__puiTxId, [], [new Map([["k", 1]])]);
+    }).toThrow(/PUI221/);
   });
 
   test("row-key lens safety drops stale message when target row was deleted earlier in the same tick", () => {
@@ -533,5 +562,115 @@ describe("Perceus-UI v1 Kernel Primitives", () => {
     aotHarness.press("Val=1").press("Val=4").press("Val=7");
     expect(aotHarness.text()).toBe(directRun.text());
     __pui_setAotEventDispatcher(null);
+  });
+
+  test("Reference Backend (D17-D19): frozen Focus PUI311, CoW atomic Draft & PUI215 revocation, permissive speed forms, share/pack PUI103, and Layer 7 impurity catch", () => {
+    // 1. `share` and `pack` enforce plain data (`PUI103`) and deep-freeze `Shared<T>`
+    const frozenIsland = share({ items: [{ id: 1, name: "alpha" }] });
+    expect(Object.isFrozen(frozenIsland)).toBe(true);
+    expect(Object.isFrozen(frozenIsland.items[0])).toBe(true);
+    expect(() => share(new Date())).toThrow(/PUI103/);
+    expect(() => pack(new Set([1, 2]))).toThrow(/PUI103/);
+    const cyc: Record<string, unknown> = { a: 1 };
+    cyc.self = cyc;
+    expect(() => pack(cyc)).toThrow(/PUI103/);
+
+    // 2. CoW Draft atomicity & `PUI215` post-tx revocation + permissive native methods on Draft
+    let escapedDraft: Draft<PermModel> | null = null;
+
+    const permissiveFilterSortTx = tx((m: Draft<PermModel>) => {
+      escapedDraft = m;
+      // Speed-rule forms (`try`, closure capturing `m`, `.filter`, `.sort`) work with standard JS meaning
+      try {
+        const helper = () => {
+          m.items = (m.items as unknown as PermItem[]).filter((it) => it.rank >= 10) as unknown as Draft<
+            PermItem[]
+          >;
+          (m.items as unknown as PermItem[]).sort((a, b) => a.rank - b.rank);
+        };
+        helper();
+      } catch {
+        // unreachable
+      }
+    });
+
+    const failingMutateTx = tx((m: Draft<PermModel>) => {
+      m.items.push({ id: 99, rank: 999 });
+      m.items[0]!.rank = -1;
+      throw new Error("Abort CoW draft");
+    });
+
+    const startModel: PermModel = deepFreezeCheck({
+      items: [
+        { id: 1, rank: 30 },
+        { id: 2, rank: 5 },
+        { id: 3, rank: 10 },
+      ],
+    });
+    function deepFreezeCheck<T>(x: T): T {
+      return share(x) as unknown as T;
+    }
+
+    // Throwing tx leaves original frozen model 100% untouched
+    expect(() => run(failingMutateTx, startModel)).toThrow(/Abort CoW draft/);
+    expect(startModel.items.map((x) => x.rank)).toEqual([30, 5, 10]);
+
+    const okRes = run(permissiveFilterSortTx, startModel);
+    expect(Object.isFrozen(okRes.model)).toBe(true);
+    expect(okRes.model.items).toEqual([
+      { id: 3, rank: 10 },
+      { id: 1, rank: 30 },
+    ]);
+
+    // Escaped draft throws PUI215 on any read or write after transaction ended!
+    expect(escapedDraft).not.toBeNull();
+    expect(() => escapedDraft!.items.length).toThrow(/PUI215/);
+    expect(() => {
+      (escapedDraft as any).items = [];
+    }).toThrow(/PUI215/);
+
+    // 3. `D19` borrow-only functions (`some`, `every`, `includes`, `indexOf`, `find`, `findIndex`, `reduce`)
+    const secondItem = okRes.model.items[1]!;
+    expect(some(okRes.model.items, (it) => it.rank === 30)).toBe(true);
+    expect(every(okRes.model.items, (it) => it.rank >= 10)).toBe(true);
+    expect(includes(okRes.model.items, secondItem)).toBe(true);
+    expect(indexOf(okRes.model.items, secondItem)).toBe(1);
+    expect(find(okRes.model.items, (it) => it.id === 999)).toBeNull();
+    expect(find(okRes.model.items, (it) => it.id === 1)?.rank).toBe(30);
+    expect(findIndex(okRes.model.items, (it) => it.id === 1)).toBe(1);
+    expect(reduce(okRes.model.items, (acc, it) => acc + it.rank, 0)).toBe(40);
+
+    // 4. Permissive view: `.slice().sort(...)` and `.map(...)` and non-scalar `local(...)` work,
+    //    while mutating `Focus` directly throws `PUI311`!
+    let focusWriteErr = "";
+    const permTest = mountTest(
+      createPermissiveViewApp((msg) => {
+        focusWriteErr = msg;
+      }),
+    );
+    expect(permTest.text()).toContain("2:10,1:20|boot");
+    permTest.press("btn-push-local");
+    expect(permTest.text()).toContain("2:10,1:20|boot+tap");
+    permTest.press("btn-bad-focus-write");
+    expect(focusWriteErr).toContain("PUI311");
+    expect(permTest.verifyReplay().matchedAllFrames).toBe(true);
+
+    // Also verify mutating `.sort()` directly on `FocusArray` inside a view throws `PUI311`
+    const focusSortErrors: string[] = [];
+    mountTest(
+      createIllegalSortInViewApp((msg) => focusSortErrors.push(msg)),
+      { autoVerifyReplay: false },
+    );
+    expect(focusSortErrors.some((msg) => msg.includes("PUI311"))).toBe(true);
+
+    // 5. Layer 7 automatic tape self-replay catches an impure helper function!
+    let hiddenImpureCounter = 0;
+    const impurePlainHelper = (x: number) => {
+      hiddenImpureCounter += 1;
+      return x + hiddenImpureCounter;
+    };
+    const impureHarness = mountTest(createImpureHelperApp(impurePlainHelper));
+    impureHarness.press("btn-impure");
+    expect(() => impureHarness.verifyReplay()).toThrow(/Replay.*checksum mismatch/);
   });
 });

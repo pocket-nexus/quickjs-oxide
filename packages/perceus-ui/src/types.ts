@@ -9,45 +9,77 @@ declare const __puiDraftTarget: unique symbol;
 declare const __puiElemTarget: unique symbol;
 declare const __puiFxBrand: unique symbol;
 declare const __puiIndexViewBrand: unique symbol;
+declare const __puiSharedBrand: unique symbol;
+
+// ---------------------------------------------------------------------------
+// Shared<T> & Json: Shared islands of deeply read-only plain data (`D18`)
+// ---------------------------------------------------------------------------
+
+/** Plain JSON-compatible acyclic data (`programming-model.md` Section 3.6). */
+export type Json =
+  | null
+  | number
+  | boolean
+  | string
+  | readonly Json[]
+  | { readonly [key: string]: Json };
+
+type DeepReadonlyPlain<T> = T extends number | boolean | string | null | undefined
+  ? T
+  : T extends readonly (infer U)[]
+    ? readonly DeepReadonlyPlain<U>[]
+    : T extends object
+      ? { readonly [K in keyof T]: DeepReadonlyPlain<T[K]> }
+      : T;
+
+/**
+ * A shared island in `Model` (`D18`, `programming-model.md` Section 3.6):
+ * ordinary immutable data managed by the collector, outside `PackedStruct` layout
+ * and in-place update. Any code (including `*.plain.ts` and external libraries)
+ * may read it, call standard array methods on it, and retain references to it.
+ */
+export type Shared<T> = T extends number | boolean | string | null | undefined
+  ? T
+  : DeepReadonlyPlain<T> & { readonly [__puiSharedBrand]: true };
 
 // ---------------------------------------------------------------------------
 // Focus<T>: Deeply read-only borrowed view of the model or a slice (I2)
 // ---------------------------------------------------------------------------
 
 /**
- * Read-only borrowed view of a model array.
- * Exposes borrow-only inspection combinators (Section 6.3) while omitting
- * mutating methods and materializing methods (`map`, `filter`, `slice`, `concat`).
+ * Read-only borrowed view of a linear model array (`D19`).
+ * Standard JavaScript array methods (`.map`, `.filter`, `.some`, `.find`, `.reduce`, `.slice`)
+ * are NEVER reinterpreted (`PUI310` on the linear tree); use `<For>` or the explicit
+ * borrow-only array functions (`some`, `every`, `includes`, `indexOf`, `find`, `findIndex`,
+ * `reduce`, `count`, `sum`, `min`, `max`, `select`) imported from `"perceus-ui"`.
  */
 export interface FocusArray<T> {
   readonly [__puiElemTarget]?: T;
   readonly length: number;
   readonly [index: number]: Focus<T>;
   [Symbol.iterator](): IterableIterator<Focus<T>>;
-  some(predicate: (item: Focus<T>, index: number) => boolean): boolean;
-  every(predicate: (item: Focus<T>, index: number) => boolean): boolean;
-  includes(searchElement: T, fromIndex?: number): boolean;
-  indexOf(searchElement: T, fromIndex?: number): number;
-  find(predicate: (item: Focus<T>, index: number) => boolean): Focus<T> | undefined;
-  findIndex(predicate: (item: Focus<T>, index: number) => boolean): number;
-  reduce<Acc extends number | boolean | string>(
-    callbackfn: (acc: Acc, item: Focus<T>, index: number) => Acc,
-    initialValue: Acc,
-  ): Acc;
 }
 
 /**
  * Read-only borrowed view of a model or model slice.
- * Distributes across unions so discriminated unions (`AsyncData<T>`, `Route`, `T | null`)
- * narrow natively with standard TypeScript `switch` and `if` checks.
+ * Preserves `Shared<T>` islands as ordinary readonly values with full standard JS methods,
+ * while distributing across unions so discriminated unions narrow natively.
  */
-export type Focus<T> = T extends number | boolean | string | null | undefined
+export type Focus<T> = T extends
+  | number
+  | boolean
+  | string
+  | null
+  | undefined
+  | ((...args: any[]) => any)
   ? T
-  : T extends readonly (infer U)[]
-    ? FocusArray<U>
-    : T extends object
-      ? { readonly [K in keyof T]: Focus<T[K]> }
-      : T;
+  : T extends { readonly [__puiSharedBrand]: true }
+    ? T
+    : T extends readonly (infer U)[]
+      ? FocusArray<U>
+      : T extends object
+        ? { readonly [K in keyof T]: Focus<T[K]> }
+        : T;
 
 // ---------------------------------------------------------------------------
 // Draft<T>: Linear mutable draft inside transactions (Section 4)
@@ -92,31 +124,27 @@ export interface DraftArray<T> {
   splice(start: number, deleteCount?: number, ...items: Array<T | Draft<T>>): T[];
   /** Reverse elements in place; O(n). */
   reverse(): void;
-
-  // Borrow-only inspection helpers valid inside transactions:
-  some(predicate: (item: Focus<T>, index: number) => boolean): boolean;
-  every(predicate: (item: Focus<T>, index: number) => boolean): boolean;
-  includes(searchElement: T, fromIndex?: number): boolean;
-  indexOf(searchElement: T, fromIndex?: number): number;
-  find(predicate: (item: Focus<T>, index: number) => boolean): Draft<T> | undefined;
-  findIndex(predicate: (item: Focus<T>, index: number) => boolean): number;
-  reduce<Acc extends number | boolean | string>(
-    callbackfn: (acc: Acc, item: Focus<T>, index: number) => Acc,
-    initialValue: Acc,
-  ): Acc;
 }
 
 /**
  * Mutable linear draft view passed as parameter 0 of a transaction body.
- * Distributes over unions to preserve TypeScript discriminated-union narrowing.
+ * Preserves `Shared<T>` islands as ordinary values replaced by copying (`share(...)`).
  */
-export type Draft<T> = T extends number | boolean | string | null | undefined
+export type Draft<T> = T extends
+  | number
+  | boolean
+  | string
+  | null
+  | undefined
+  | ((...args: any[]) => any)
   ? T
-  : T extends readonly (infer U)[]
-    ? DraftArray<U>
-    : T extends object
-      ? { -readonly [K in keyof T]: Draft<T[K]> } & { readonly [__puiDraftTarget]?: T }
-      : T;
+  : T extends { readonly [__puiSharedBrand]: true }
+    ? T
+    : T extends readonly (infer U)[]
+      ? DraftArray<U>
+      : T extends object
+        ? { -readonly [K in keyof T]: Draft<T[K]> } & { readonly [__puiDraftTarget]?: T }
+        : T;
 
 /** Recover the underlying model/slice type `T` from `Draft<T>`. */
 export type UnwrapDraft<D> = D extends { readonly [__puiDraftTarget]?: infer T }
@@ -352,7 +380,7 @@ export type WidenLocalValue<V> = V extends boolean
         : string
       : V;
 
-export type WidenLocalRecord<T extends LocalRecord> = {
+export type WidenLocalRecord<T extends Record<string, unknown>> = {
   -readonly [K in keyof T]: WidenLocalValue<T[K]>;
 };
 

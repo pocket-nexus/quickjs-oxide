@@ -29,6 +29,7 @@ export type {
   IndexArrayProps,
   IndexNumericProps,
   IndexView,
+  Json,
   LocalRecord,
   LocalScalar,
   MatchProps,
@@ -50,6 +51,7 @@ export type {
   Result,
   ScrollProps,
   SelectOptions,
+  Shared,
   ShowProps,
   Slot,
   SpriteProps,
@@ -104,10 +106,19 @@ export {
   decode,
   defineTheme,
   encode,
+  every,
+  find,
+  findIndex,
+  includes,
+  indexOf,
   max,
   min,
   nextRandom,
+  pack,
+  reduce,
   select,
+  share,
+  some,
   sum,
 } from "./kernel/codecs";
 
@@ -119,6 +130,7 @@ export {
   __pui_LOC_STRS,
   __pui_NODES,
   __pui_NUMS,
+  __pui_VALS,
   __pui_allocInst,
   __pui_bindEvent,
   __pui_capNumBase,
@@ -129,6 +141,7 @@ export {
   __pui_markLocalDirty,
   __pui_nodeBase,
   __pui_numBase,
+  __pui_valBase,
 } from "./kernel/slots";
 
 export {

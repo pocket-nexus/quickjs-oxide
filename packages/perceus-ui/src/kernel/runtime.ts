@@ -50,8 +50,10 @@ import {
   __pui_resetWorkspacesToInitial,
   __pui_restoreWorkspaces,
   __pui_snapshotWorkspaces,
+  assertPlainData,
   clone,
   decode,
+  deepFreezePlain,
   encode,
   fnv1a32,
   isIndexView,
@@ -144,6 +146,7 @@ import {
   type BoundNodeHandlers,
   __pui_LOC_NUMS,
   __pui_LOC_STRS,
+  __pui_VALS,
   __pui_allocInst,
   __pui_bindJsHandlers,
   __pui_consumeGlobalLocalDirty,
@@ -158,6 +161,7 @@ import {
   __pui_setNodeHitRect,
   __pui_setNodeParent,
   __pui_unbindNode,
+  __pui_valBase,
 } from "./slots";
 import {
   __pui_fireDueTimersAndFrameSubs,
@@ -202,128 +206,162 @@ interface RootCarrier {
   value: unknown;
 }
 
+const MUTATING_ARRAY_METHODS = new Set<string>([
+  "push",
+  "pop",
+  "shift",
+  "unshift",
+  "splice",
+  "sort",
+  "reverse",
+  "fill",
+  "copyWithin",
+]);
+
+function unwrapModelTree<T>(val: T): T {
+  if (val === null || val === undefined || typeof val !== "object") {
+    return val;
+  }
+  const direct = unwrapModelValue(val);
+  if (Array.isArray(direct)) {
+    if (Object.isFrozen(direct)) return direct as T;
+    for (let i = 0; i < direct.length; i++) {
+      const el = direct[i];
+      const unwrappedEl = unwrapModelTree(el);
+      if (unwrappedEl !== el) {
+        direct[i] = unwrappedEl;
+      }
+    }
+    return direct as T;
+  }
+  if (ArrayBuffer.isView(direct) || direct instanceof ArrayBuffer) {
+    return direct as T;
+  }
+  if (Object.isFrozen(direct)) {
+    return direct as T;
+  }
+  const rec = direct as Record<string, unknown>;
+  const keys = Object.keys(rec);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i]!;
+    const v = rec[k];
+    const uv = unwrapModelTree(v);
+    if (uv !== v) {
+      rec[k] = uv;
+    }
+  }
+  return direct as T;
+}
+
 function createFocusArrayProxy<T>(
   rawArr: readonly T[],
   lens: LensPath,
   carrier: RootCarrier,
 ): FocusArray<T> {
-  const methods: Record<string, (...args: any[]) => unknown> = {
-    some(pred: (it: Focus<T>, idx: number) => boolean) {
-      for (let i = 0; i < rawArr.length; i++) {
-        const el = createFocusProxy(
-          rawArr[i],
-          [...lens, { kind: "index", index: i }],
-          carrier,
-        ) as Focus<T>;
-        if (pred(el, i)) return true;
-      }
-      return false;
-    },
-    every(pred: (it: Focus<T>, idx: number) => boolean) {
-      for (let i = 0; i < rawArr.length; i++) {
-        const el = createFocusProxy(
-          rawArr[i],
-          [...lens, { kind: "index", index: i }],
-          carrier,
-        ) as Focus<T>;
-        if (!pred(el, i)) return false;
-      }
-      return true;
-    },
-    includes(search: T, fromIndex = 0) {
-      const target = unwrapModelValue(search);
-      for (let i = Math.max(0, fromIndex); i < rawArr.length; i++) {
-        if (Object.is(rawArr[i], target)) return true;
-      }
-      return false;
-    },
-    indexOf(search: T, fromIndex = 0) {
-      const target = unwrapModelValue(search);
-      for (let i = Math.max(0, fromIndex); i < rawArr.length; i++) {
-        if (Object.is(rawArr[i], target)) return i;
-      }
-      return -1;
-    },
-    find(pred: (it: Focus<T>, idx: number) => boolean) {
-      for (let i = 0; i < rawArr.length; i++) {
-        const el = createFocusProxy(
-          rawArr[i],
-          [...lens, { kind: "index", index: i }],
-          carrier,
-        ) as Focus<T>;
-        if (pred(el, i)) return el;
-      }
-      return undefined;
-    },
-    findIndex(pred: (it: Focus<T>, idx: number) => boolean) {
-      for (let i = 0; i < rawArr.length; i++) {
-        const el = createFocusProxy(
-          rawArr[i],
-          [...lens, { kind: "index", index: i }],
-          carrier,
-        ) as Focus<T>;
-        if (pred(el, i)) return i;
-      }
-      return -1;
-    },
-    reduce(fn: (acc: any, it: Focus<T>, idx: number) => any, init: any) {
-      let acc = init;
-      for (let i = 0; i < rawArr.length; i++) {
-        const el = createFocusProxy(
-          rawArr[i],
-          [...lens, { kind: "index", index: i }],
-          carrier,
-        ) as Focus<T>;
-        acc = fn(acc, el, i);
-      }
-      return acc;
-    },
-    map() {
-      throw new Error("PUI310: Model array cannot be materialized with .map() in a view; use <For>");
-    },
-    filter() {
-      throw new Error(
-        "PUI310: Model array cannot be materialized with .filter() in a view; use <For where={...}> or select()",
-      );
-    },
-    sort() {
-      throw new Error("PUI311: Model array cannot be sorted in a view; use <For order={...}> or select()");
-    },
+  // Keep `holder` inside a revocable slot so once `carrier.active` is false, zero reference remains!
+  let holder: readonly T[] | null = rawArr;
+
+  const ensureFocusActive = (): readonly T[] => {
+    if (!carrier.active || !holder) {
+      holder = null;
+      throw new Error("PUI312: Borrowed Focus<T[]> cannot be read after view/subscription finishes");
+    }
+    return holder;
   };
 
-  // Keep `localArr` inside a revocable holder so once `carrier.active` is false, zero reference remains!
-  let holder: readonly T[] | null = rawArr;
+  const buildFocusedSnapshot = (arr: readonly T[]): Focus<T>[] => {
+    const out = new Array<Focus<T>>(arr.length);
+    for (let i = 0; i < arr.length; i++) {
+      out[i] = createFocusProxy(arr[i]!, [...lens, { kind: "index", index: i }], carrier);
+    }
+    return out;
+  };
 
   return new Proxy([] as unknown as FocusArray<T>, {
     get(_target, prop) {
       if (prop === LENS_PATH_SYMBOL) return lens;
-      if (!carrier.active) {
-        holder = null;
-        throw new Error("PUI312: Borrowed Focus<T[]> cannot be read after view/subscription finishes");
-      }
-      if (prop === RAW_TARGET_SYMBOL) return holder;
-      if (prop === "length") return holder!.length;
+      const arr = ensureFocusActive();
+      if (prop === RAW_TARGET_SYMBOL) return arr;
+      if (prop === "length") return arr.length;
       if (prop === Symbol.iterator) {
-        const arr = holder!;
         return function* () {
-          for (let i = 0; i < arr.length; i++) {
-            yield createFocusProxy(arr[i], [...lens, { kind: "index", index: i }], carrier);
+          const live = ensureFocusActive();
+          for (let i = 0; i < live.length; i++) {
+            yield createFocusProxy(live[i]!, [...lens, { kind: "index", index: i }], carrier);
           }
         };
       }
       if (typeof prop === "string") {
-        if (Object.prototype.hasOwnProperty.call(methods, prop)) {
-          return methods[prop];
-        }
         const idx = Number(prop);
-        if (Number.isInteger(idx) && idx >= 0 && idx < holder!.length) {
-          return createFocusProxy(holder![idx], [...lens, { kind: "index", index: idx }], carrier);
+        if (Number.isInteger(idx) && idx >= 0 && idx < arr.length) {
+          return createFocusProxy(arr[idx]!, [...lens, { kind: "index", index: idx }], carrier);
+        }
+        if (MUTATING_ARRAY_METHODS.has(prop)) {
+          return () => {
+            throw new TypeError(
+              `PUI311: Cannot mutate model array in place via .${prop}() through read-only Focus<T[]>`,
+            );
+          };
+        }
+        if (prop === "includes") {
+          return (search: T, fromIndex = 0) => {
+            const live = ensureFocusActive();
+            const target = unwrapModelValue(search);
+            for (let i = Math.max(0, fromIndex | 0); i < live.length; i++) {
+              if (Object.is(live[i], target)) return true;
+            }
+            return false;
+          };
+        }
+        if (prop === "indexOf") {
+          return (search: T, fromIndex = 0) => {
+            const live = ensureFocusActive();
+            const target = unwrapModelValue(search);
+            for (let i = Math.max(0, fromIndex | 0); i < live.length; i++) {
+              if (Object.is(live[i], target)) return i;
+            }
+            return -1;
+          };
+        }
+        if (prop === "lastIndexOf") {
+          return (search: T, fromIndex?: number) => {
+            const live = ensureFocusActive();
+            const target = unwrapModelValue(search);
+            const start =
+              fromIndex === undefined
+                ? live.length - 1
+                : Math.min(live.length - 1, fromIndex | 0);
+            for (let i = start; i >= 0; i--) {
+              if (Object.is(live[i], target)) return i;
+            }
+            return -1;
+          };
+        }
+        if (prop === "join" || prop === "toString" || prop === "toLocaleString") {
+          return (...callArgs: unknown[]) =>
+            ((Array.prototype as unknown as Record<string, (...a: unknown[]) => unknown>)[prop]!).apply(
+              ensureFocusActive(),
+              callArgs,
+            );
+        }
+        const protoFn = (Array.prototype as unknown as Record<string, unknown>)[prop];
+        if (typeof protoFn === "function") {
+          // Reference Backend (`Implementation §2.11` & `D19`): standard non-mutating
+          // Array.prototype methods keep their ordinary JS meaning on permissive builds!
+          return (...callArgs: unknown[]) => {
+            const live = ensureFocusActive();
+            const focusedView = buildFocusedSnapshot(live);
+            return (protoFn as (...a: unknown[]) => unknown).apply(focusedView, callArgs);
+          };
         }
       }
       return undefined;
     },
     set() {
-      throw new Error("PUI301: Cannot mutate model through read-only Focus<T[]>");
+      throw new TypeError("PUI311: Cannot write through read-only Focus<T[]>");
+    },
+    deleteProperty() {
+      throw new TypeError("PUI311: Cannot delete property through read-only Focus<T[]>");
     },
   }) as unknown as FocusArray<T>;
 }
@@ -341,7 +379,10 @@ function createDispatchLensOnlyProxy(lens: LensPath): unknown {
       return undefined;
     },
     set() {
-      throw new Error("PUI301: Cannot mutate model through read-only Focus<T>");
+      throw new TypeError("PUI311: Cannot write through read-only Focus<T>");
+    },
+    deleteProperty() {
+      throw new TypeError("PUI311: Cannot delete property through read-only Focus<T>");
     },
   });
 }
@@ -399,7 +440,10 @@ export function createFocusProxy<T>(
       return undefined;
     },
     set() {
-      throw new Error("PUI301: Cannot mutate model through read-only Focus<T>");
+      throw new TypeError("PUI311: Cannot write through read-only Focus<T>");
+    },
+    deleteProperty() {
+      throw new TypeError("PUI311: Cannot delete property through read-only Focus<T>");
     },
     ownKeys() {
       if (!carrier.active || !holder) return [];
@@ -412,7 +456,7 @@ export function createFocusProxy<T>(
           configurable: true,
           enumerable: true,
           writable: false,
-          value: holder[prop],
+          value: createFocusProxy(holder[prop], [...lens, { kind: "field", prop }], carrier),
         };
       }
       return undefined;
@@ -421,7 +465,7 @@ export function createFocusProxy<T>(
 }
 
 // ---------------------------------------------------------------------------
-// Linear Mutable `Draft<T>` Proxy (Revoked when `step` returns — Section 4)
+// Copy-on-Write Revocable `Draft<T>` Proxy (`Implementation §2.11` & `PUI215`)
 // ---------------------------------------------------------------------------
 
 function createDraftArrayProxy<T>(
@@ -434,15 +478,18 @@ function createDraftArrayProxy<T>(
   const ensureActive = (): T[] => {
     if (!carrier.active || !holder) {
       holder = null;
-      throw new Error("PUI212: Draft<T[]> reference escaped transaction body");
+      throw new Error("PUI215: Draft used after its transaction has ended");
     }
     return holder;
   };
 
+  let proxyRef: DraftArray<T>;
+
   const methods: Record<string, (...args: any[]) => unknown> = {
-    push(v: T | Draft<T>) {
+    push(...vals: Array<T | Draft<T>>) {
       const a = ensureActive();
-      return a.push(unwrapModelValue(v) as T);
+      const unwrapped = vals.map((v) => unwrapModelTree(v) as T);
+      return a.push(...unwrapped);
     },
     pop() {
       return ensureActive().pop();
@@ -450,7 +497,7 @@ function createDraftArrayProxy<T>(
     insert(index: number, v: T | Draft<T>) {
       const a = ensureActive();
       const clamped = Math.max(0, Math.min(a.length, index | 0));
-      a.splice(clamped, 0, unwrapModelValue(v) as T);
+      a.splice(clamped, 0, unwrapModelTree(v) as T);
     },
     removeAt(index: number) {
       const a = ensureActive();
@@ -512,7 +559,6 @@ function createDraftArrayProxy<T>(
     sortBy(keyFn: (item: Focus<T>) => number | string) {
       const a = ensureActive();
       if (a.length <= 1) return;
-      // Stable sort by computed key
       const decorated = a.map((el, idx) => ({
         el,
         idx,
@@ -530,43 +576,49 @@ function createDraftArrayProxy<T>(
     shift() {
       return ensureActive().shift();
     },
-    unshift(v: T | Draft<T>) {
-      return ensureActive().unshift(unwrapModelValue(v) as T);
+    unshift(...vals: Array<T | Draft<T>>) {
+      const a = ensureActive();
+      const unwrapped = vals.map((v) => unwrapModelTree(v) as T);
+      return a.unshift(...unwrapped);
     },
     splice(start: number, deleteCount?: number, ...items: Array<T | Draft<T>>) {
       const a = ensureActive();
       if (deleteCount === undefined) {
         return a.splice(start);
       }
-      const cleanItems = items.map((it) => unwrapModelValue(it) as T);
+      const cleanItems = items.map((it) => unwrapModelTree(it) as T);
       return a.splice(start, deleteCount, ...cleanItems);
     },
     reverse() {
       ensureActive().reverse();
+      return proxyRef;
     },
-    // Read-only borrow helpers valid inside transactions:
-    some(pred: (it: Focus<T>, idx: number) => boolean) {
+    sort(compareFn?: (x: Draft<T>, y: Draft<T>) => number) {
       const a = ensureActive();
-      for (let i = 0; i < a.length; i++) {
-        if (pred(createFocusProxy(a[i]!, [...lens, { kind: "index", index: i }], carrier), i)) {
-          return true;
-        }
+      if (compareFn) {
+        a.sort((lhs, rhs) =>
+          compareFn(
+            createDraftProxy(lhs, lens, carrier),
+            createDraftProxy(rhs, lens, carrier),
+          ),
+        );
+      } else {
+        a.sort();
       }
-      return false;
+      return proxyRef;
     },
-    every(pred: (it: Focus<T>, idx: number) => boolean) {
-      const a = ensureActive();
-      for (let i = 0; i < a.length; i++) {
-        if (!pred(createFocusProxy(a[i]!, [...lens, { kind: "index", index: i }], carrier), i)) {
-          return false;
-        }
-      }
-      return true;
+    fill(value: T | Draft<T>, start?: number, end?: number) {
+      ensureActive().fill(unwrapModelTree(value) as T, start, end);
+      return proxyRef;
+    },
+    copyWithin(target: number, start: number, end?: number) {
+      ensureActive().copyWithin(target, start, end);
+      return proxyRef;
     },
     includes(search: T, fromIndex = 0) {
       const a = ensureActive();
       const target = unwrapModelValue(search);
-      for (let i = Math.max(0, fromIndex); i < a.length; i++) {
+      for (let i = Math.max(0, fromIndex | 0); i < a.length; i++) {
         if (Object.is(a[i], target)) return true;
       }
       return false;
@@ -574,49 +626,14 @@ function createDraftArrayProxy<T>(
     indexOf(search: T, fromIndex = 0) {
       const a = ensureActive();
       const target = unwrapModelValue(search);
-      for (let i = Math.max(0, fromIndex); i < a.length; i++) {
+      for (let i = Math.max(0, fromIndex | 0); i < a.length; i++) {
         if (Object.is(a[i], target)) return i;
       }
       return -1;
     },
-    find(pred: (it: Focus<T>, idx: number) => boolean) {
-      const a = ensureActive();
-      for (let i = 0; i < a.length; i++) {
-        if (pred(createFocusProxy(a[i]!, [...lens, { kind: "index", index: i }], carrier), i)) {
-          return createDraftProxy(a[i]!, [...lens, { kind: "index", index: i }], carrier);
-        }
-      }
-      return undefined;
-    },
-    findIndex(pred: (it: Focus<T>, idx: number) => boolean) {
-      const a = ensureActive();
-      for (let i = 0; i < a.length; i++) {
-        if (pred(createFocusProxy(a[i]!, [...lens, { kind: "index", index: i }], carrier), i)) {
-          return i;
-        }
-      }
-      return -1;
-    },
-    reduce(fn: (acc: any, it: Focus<T>, idx: number) => any, init: any) {
-      const a = ensureActive();
-      let acc = init;
-      for (let i = 0; i < a.length; i++) {
-        acc = fn(acc, createFocusProxy(a[i]!, [...lens, { kind: "index", index: i }], carrier), i);
-      }
-      return acc;
-    },
-    map() {
-      throw new Error("PUI213: Native .map() is forbidden on Draft<T[]>; use an index loop");
-    },
-    filter() {
-      throw new Error("PUI213: Native .filter() is forbidden on Draft<T[]>; use .removeWhere()");
-    },
-    sort() {
-      throw new Error("PUI213: Native .sort() is forbidden on Draft<T[]>; use .sortBy()");
-    },
   };
 
-  return new Proxy([], {
+  proxyRef = new Proxy([], {
     get(_target, prop) {
       if (prop === LENS_PATH_SYMBOL) return lens;
       const a = ensureActive();
@@ -624,8 +641,9 @@ function createDraftArrayProxy<T>(
       if (prop === "length") return a.length;
       if (prop === Symbol.iterator) {
         return function* () {
-          for (let i = 0; i < a.length; i++) {
-            yield createDraftProxy(a[i]!, [...lens, { kind: "index", index: i }], carrier);
+          const live = ensureActive();
+          for (let i = 0; i < live.length; i++) {
+            yield createDraftProxy(live[i]!, [...lens, { kind: "index", index: i }], carrier);
           }
         };
       }
@@ -637,21 +655,53 @@ function createDraftArrayProxy<T>(
         if (Number.isInteger(idx) && idx >= 0 && idx < a.length) {
           return createDraftProxy(a[idx]!, [...lens, { kind: "index", index: idx }], carrier);
         }
+        const protoFn = (Array.prototype as unknown as Record<string, unknown>)[prop];
+        if (typeof protoFn === "function") {
+          // Reference Backend (`Implementation §2.11`): every standard JS Array.prototype method
+          // works on a draft with its ordinary meaning in permissive builds!
+          return (...callArgs: unknown[]) => {
+            const live = ensureActive();
+            if (prop === "join" || prop === "toString" || prop === "toLocaleString") {
+              return (protoFn as (...x: unknown[]) => unknown).apply(live, callArgs);
+            }
+            const draftView = live.map((el, i) =>
+              createDraftProxy(el, [...lens, { kind: "index", index: i }], carrier),
+            );
+            return (protoFn as (...x: unknown[]) => unknown).apply(draftView, callArgs);
+          };
+        }
       }
       return undefined;
     },
     set(_target, prop, value) {
       const a = ensureActive();
+      if (prop === "length") {
+        a.length = Number(value);
+        return true;
+      }
       if (typeof prop === "string") {
         const idx = Number(prop);
         if (Number.isInteger(idx) && idx >= 0) {
-          a[idx] = unwrapModelValue(value);
+          a[idx] = unwrapModelTree(value);
           return true;
         }
       }
-      throw new Error(`PUI213: Unsupported assignment to Draft<T[]> property "${String(prop)}"`);
+      throw new TypeError(`PUI215: Unsupported assignment to Draft<T[]> property "${String(prop)}"`);
+    },
+    deleteProperty(_target, prop) {
+      const a = ensureActive();
+      if (typeof prop === "string") {
+        const idx = Number(prop);
+        if (Number.isInteger(idx) && idx >= 0) {
+          delete a[idx];
+          return true;
+        }
+      }
+      return false;
     },
   }) as unknown as DraftArray<T>;
+
+  return proxyRef;
 }
 
 export function createDraftProxy<T>(
@@ -675,7 +725,7 @@ export function createDraftProxy<T>(
         if (prop === LENS_PATH_SYMBOL) return lens;
         if (!carrier.active || !holder) {
           holder = null;
-          throw new Error("PUI212: Draft<T> reference escaped transaction body");
+          throw new Error("PUI215: Draft used after its transaction has ended");
         }
         if (prop === RAW_TARGET_SYMBOL) return holder;
         if (typeof prop === "string") {
@@ -687,29 +737,42 @@ export function createDraftProxy<T>(
       set(_target, prop, newVal) {
         if (!carrier.active || !holder) {
           holder = null;
-          throw new Error("PUI212: Draft<T> mutated after transaction body completed");
+          throw new Error("PUI215: Draft used after its transaction has ended");
         }
         if (typeof prop !== "string") {
-          throw new Error("PUI213: Symbol properties are not permitted on model structs");
+          throw new TypeError("PUI103: Symbol properties are not permitted on model structs");
         }
-        holder[prop] = unwrapModelValue(newVal);
+        holder[prop] = unwrapModelTree(newVal);
         return true;
       },
-      deleteProperty() {
-        throw new Error("PUI213: Deleting properties from a model struct destroys PackedStruct layout");
+      deleteProperty(_target, prop) {
+        if (!carrier.active || !holder) {
+          holder = null;
+          throw new Error("PUI215: Draft used after its transaction has ended");
+        }
+        if (typeof prop === "string") {
+          return Reflect.deleteProperty(holder, prop);
+        }
+        return false;
       },
       ownKeys() {
-        if (!carrier.active || !holder) return [];
+        if (!carrier.active || !holder) {
+          holder = null;
+          throw new Error("PUI215: Draft used after its transaction has ended");
+        }
         return Reflect.ownKeys(holder);
       },
       getOwnPropertyDescriptor(_target, prop) {
-        if (!carrier.active || !holder) return undefined;
+        if (!carrier.active || !holder) {
+          holder = null;
+          throw new Error("PUI215: Draft used after its transaction has ended");
+        }
         if (typeof prop === "string" && Object.prototype.hasOwnProperty.call(holder, prop)) {
           return {
             configurable: true,
             enumerable: true,
             writable: true,
-            value: holder[prop],
+            value: createDraftProxy(holder[prop], [...lens, { kind: "field", prop }], carrier),
           };
         }
         return undefined;
@@ -881,7 +944,7 @@ export function __pui_getRegisteredTx(txId: number): Tx<any, any> | undefined {
 
 interface LocalHookCell {
   readonly instId: number;
-  readonly proxy: Record<string, LocalScalar>;
+  readonly proxy: Record<string, unknown>;
 }
 
 interface ComponentExecContext {
@@ -891,18 +954,10 @@ interface ComponentExecContext {
 
 let activeComponentCtx: ComponentExecContext | null = null;
 
-export function local<T extends LocalRecord>(initial: T): WidenLocalRecord<T> {
+export function local<T extends LocalRecord>(initial: T): WidenLocalRecord<T>;
+export function local<T extends Record<string, unknown>>(initial: T): WidenLocalRecord<T>;
+export function local<T extends Record<string, unknown>>(initial: T): WidenLocalRecord<T> {
   const keys = Object.keys(initial);
-  for (let i = 0; i < keys.length; i++) {
-    const k = keys[i]!;
-    const v = initial[k];
-    const t = typeof v;
-    if (t !== "number" && t !== "boolean" && t !== "string") {
-      throw new Error(
-        `PUI320: local() field "${k}" must be a number, boolean, or string (got ${t})`,
-      );
-    }
-  }
 
   const ctx = activeComponentCtx;
   if (!ctx) {
@@ -916,41 +971,60 @@ export function local<T extends LocalRecord>(initial: T): WidenLocalRecord<T> {
   }
 
   // First mount of this `local(...)` hook on this component instance:
-  // Allocate real kernel typed-array / string local slots (`implementation.md` Section 4)!
+  // Scalar fields (`number`, `boolean`, `string`) live in typed/string local slots;
+  // non-scalar fields (`PUI320` speed rule) live in per-instance `__pui_VALS` (`Implementation §2.11`).
   const numOffsets = new Map<string, { offset: number; isBool: boolean }>();
   const strOffsets = new Map<string, number>();
+  const valOffsets = new Map<string, number>();
   let numCount = 0;
   let strCount = 0;
+  let valCount = 0;
 
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i]!;
-    const v = initial[k]!;
+    const v = initial[k];
     if (typeof v === "string") {
       strOffsets.set(k, strCount++);
-    } else {
+    } else if (typeof v === "number" || typeof v === "boolean") {
       numOffsets.set(k, { offset: numCount++, isBool: typeof v === "boolean" });
+    } else {
+      valOffsets.set(k, valCount++);
     }
   }
 
-  const instId = __pui_allocInst(9000 + keys.length, 0, 0, 0, 0, 0, numCount, strCount);
+  const instId = __pui_allocInst(
+    9000 + keys.length,
+    0,
+    0,
+    0,
+    0,
+    0,
+    numCount,
+    strCount,
+    valCount,
+  );
   const lnBase = __pui_locNumBase(instId);
   const lsBase = __pui_locStrBase(instId);
+  const lvBase = __pui_valBase(instId);
 
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i]!;
-    const v = initial[k]!;
+    const v = initial[k];
     if (typeof v === "string") {
       __pui_LOC_STRS[lsBase + strOffsets.get(k)!] = v;
-    } else {
+    } else if (typeof v === "number" || typeof v === "boolean") {
       const meta = numOffsets.get(k)!;
       __pui_LOC_NUMS[lnBase + meta.offset] = typeof v === "boolean" ? (v ? 1 : 0) : v;
+    } else {
+      __pui_VALS[lvBase + valOffsets.get(k)!] = v;
     }
   }
 
-  const proxy: Record<string, LocalScalar> = {};
+  const proxy: Record<string, unknown> = {};
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i]!;
     const strOff = strOffsets.get(k);
+    const valOff = valOffsets.get(k);
     if (strOff !== undefined) {
       Object.defineProperty(proxy, k, {
         enumerable: true,
@@ -965,6 +1039,23 @@ export function local<T extends LocalRecord>(initial: T): WidenLocalRecord<T> {
           const s = String(next);
           if (__pui_LOC_STRS[lsBase + strOff] !== s) {
             __pui_LOC_STRS[lsBase + strOff] = s;
+            __pui_markLocalDirty(instId);
+          }
+        },
+      });
+    } else if (valOff !== undefined) {
+      Object.defineProperty(proxy, k, {
+        enumerable: true,
+        configurable: false,
+        get(): unknown {
+          return __pui_VALS[lvBase + valOff];
+        },
+        set(next: unknown) {
+          if (currentPhase === "view" || currentPhase === "subs") {
+            throw new Error(`PUI301: Cannot write local transient "${k}" inside a view body`);
+          }
+          if (!Object.is(__pui_VALS[lvBase + valOff], next)) {
+            __pui_VALS[lvBase + valOff] = next;
             __pui_markLocalDirty(instId);
           }
         },
@@ -2366,7 +2457,9 @@ export function createMountedProtocolApp<M>(appDef: AppDefinition<M>): PuiMounte
     schema: appDef.schemaHash,
 
     init(): M {
-      const initial = cfg.init();
+      const initialRaw = cfg.init();
+      assertPlainData(initialRaw, "Model");
+      const initial = deepFreezePlain(clone(initialRaw)) as M;
       session.lastCheckpointText = encode(initial);
       session.lastWorkspaceSnap = __pui_snapshotWorkspaces();
       return initial;
@@ -2417,16 +2510,15 @@ export function createMountedProtocolApp<M>(appDef: AppDefinition<M>): PuiMounte
     },
 
     step(model: M): M {
-      //Bounded drain policy (`implementation.md` Section 6.2): process only messages queued before `step` began
+      // Bounded drain policy (`implementation.md` Section 6.2): process only messages queued before `step` began
       const toDrain = __pui_queueSize();
       if (toDrain === 0) return model;
 
       __pui_recordMessages(toDrain);
       const devAtomic = cfg.devAtomic !== false;
-      const carrier: RootCarrier = { active: true, value: model };
       const prevPhase = currentPhase;
       currentPhase = "step";
-      activeStepCarrier = carrier;
+      let curModel: M = model;
 
       try {
         for (let i = 0; i < toDrain; i++) {
@@ -2439,38 +2531,52 @@ export function createMountedProtocolApp<M>(appDef: AppDefinition<M>): PuiMounte
           }
 
           const args = __pui_unflattenMessageArgs(msg.argStart, msg.argCount);
-          const resolved = resolveLensOnModel(model, msg.lens);
-          if (!resolved.found) {
+          const checkResolved = resolveLensOnModel(curModel, msg.lens);
+          if (!checkResolved.found) {
             __pui_recordDroppedRowMessage();
             continue;
           }
 
-          // In development atomic mode (`D13`), snapshot before each transaction so a throwing tx leaves 0 trace
-          const atomicModelBackup = devAtomic ? clone(model) : null;
-          const atomicWorkspaceBackup = devAtomic ? __pui_snapshotWorkspaces() : null;
+          // Copy-on-write per transaction (`Implementation §2.11`):
+          // Every transaction runs on a private mutable clone of `curModel` so `curModel`
+          // stays deeply frozen and a throwing transaction leaves `curModel` untouched!
+          const workingRoot = clone(curModel) as M;
+          const atomicWorkspaceBackup = __pui_snapshotWorkspaces();
+          const resolvedWorking = resolveLensOnModel(workingRoot, msg.lens);
+          if (!resolvedWorking.found) {
+            __pui_recordDroppedRowMessage();
+            continue;
+          }
 
+          const txCarrier: RootCarrier = { active: true, value: workingRoot };
+          activeStepCarrier = txCarrier;
           __pui_fxBeginTx();
           try {
-            const draft = createDraftProxy(resolved.slice, msg.lens, carrier);
+            const draft = createDraftProxy(resolvedWorking.slice, msg.lens, txCarrier);
             txObj.__puiApply(draft, args, kernelFxOutlet);
+            assertPlainData(workingRoot, "Model");
             __pui_fxCommitTx();
+            curModel = deepFreezePlain(workingRoot);
           } catch (txErr) {
             __pui_fxRollbackTx();
+            __pui_restoreWorkspaces(atomicWorkspaceBackup);
             lastFailingTxName = __pui_getTxName(msg.txId);
             lastFailingTxArgs = args;
-            if (devAtomic && atomicModelBackup !== null && atomicWorkspaceBackup !== null) {
-              session.lastCheckpointText = encode(atomicModelBackup);
+            if (devAtomic) {
+              session.lastCheckpointText = encode(curModel);
               session.lastWorkspaceSnap = atomicWorkspaceBackup;
             }
             throw txErr;
+          } finally {
+            txCarrier.active = false;
+            txCarrier.value = null;
+            activeStepCarrier = null;
           }
         }
 
         __pui_compactQueueIfEmpty();
-        return model;
+        return curModel;
       } finally {
-        carrier.active = false;
-        carrier.value = null;
         activeStepCarrier = null;
         currentPhase = prevPhase;
       }
@@ -2572,10 +2678,11 @@ export function createMountedProtocolApp<M>(appDef: AppDefinition<M>): PuiMounte
 
     recover(message: string): M {
       __pui_restoreWorkspaces(session.lastWorkspaceSnap);
-      const restored =
+      const restoredRaw =
         session.lastCheckpointText.length > 0
           ? (decode<M>(session.lastCheckpointText) as M)
           : cfg.init();
+      const restored = deepFreezePlain(restoredRaw);
 
       // Force full clean repaint on recovery (`implementation.md` Section 6.4)
       if (session.rootVInst) {
@@ -2607,7 +2714,7 @@ export function createMountedProtocolApp<M>(appDef: AppDefinition<M>): PuiMounte
     },
 
     decode(text: string): M {
-      return decode<M>(text) as M;
+      return deepFreezePlain(decode<M>(text) as M);
     },
   };
 

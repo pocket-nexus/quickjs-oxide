@@ -611,15 +611,17 @@ export function ActionBar(props: ActionBarProps): PuiElement {
       )}
       debugName={props.debugName ?? "action-bar"}
     >
-      {props.actions.map((act) => (
-        <Button
-          label={act.keyLabel ? `[${act.keyLabel}] ${act.label}` : act.label}
-          variant={act.primary ? "primary" : "secondary"}
-          disabled={act.disabled}
-          debugName={act.debugName}
-          onPress={act.onPress}
-        />
-      ))}
+      <For each={props.actions} key={(_act, idx) => idx}>
+        {(act) => (
+          <Button
+            label={act.keyLabel ? `[${act.keyLabel}] ${act.label}` : act.label}
+            variant={act.primary ? "primary" : "secondary"}
+            disabled={act.disabled}
+            debugName={act.debugName}
+            onPress={act.onPress}
+          />
+        )}
+      </For>
     </View>
   );
 }
@@ -762,20 +764,24 @@ export function OnScreenKeyboard(props: OnScreenKeyboardProps): PuiElement {
         class={cx("p-2 rounded-2xl bg-[#0f172a] flex-col gap-1.5", props.class)}
         debugName={props.debugName ?? "on-screen-keyboard"}
       >
-        {rows.map((row) => (
-          <View class="flex-row items-center justify-center gap-1">
-            {row.map((ch) => (
-              <View
-                class="w-9 h-9 rounded-lg bg-[#1e293b] active:bg-[#3b82f6] items-center justify-center"
-                focusable
-                debugName={`osk-key-${ch}`}
-                onPress={() => emitChar(ch)}
-              >
-                <Text class="text-sm font-bold text-white">{ch}</Text>
-              </View>
-            ))}
-          </View>
-        ))}
+        <For each={rows} key={(_row, idx) => idx}>
+          {(row) => (
+            <View class="flex-row items-center justify-center gap-1">
+              <For each={row} key={(ch) => ch}>
+                {(ch) => (
+                  <View
+                    class="w-9 h-9 rounded-lg bg-[#1e293b] active:bg-[#3b82f6] items-center justify-center"
+                    focusable
+                    debugName={`osk-key-${ch}`}
+                    onPress={() => emitChar(ch)}
+                  >
+                    <Text class="text-sm font-bold text-white">{ch}</Text>
+                  </View>
+                )}
+              </For>
+            </View>
+          )}
+        </For>
         <View class="flex-row items-center justify-center gap-1.5">
           <Button
             label={kb.symbols ? "ABC" : "123"}

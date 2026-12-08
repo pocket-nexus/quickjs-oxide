@@ -5,7 +5,7 @@
  * Pure Perceus-UI v1 view component: zero module-level mutable state.
  */
 
-import { Text, View, cx, type Focus } from "perceus-ui";
+import { For, Text, View, cx, type Focus } from "perceus-ui";
 import { Badge, Button } from "perceus-ui/kit";
 import {
   LAUNCHER_APPS,
@@ -106,19 +106,21 @@ export function LauncherPage(props: { m: Focus<StopwatchFactoryModel> }) {
       {/* Quick Dock Dots & Launch Action */}
       <View class="flex-col items-center gap-2.5">
         <View class="flex-row items-center gap-2" debugName="carousel-dots">
-          {LAUNCHER_APPS.map((item, idx) => (
-            <View
-              class={cx(
-                "h-2.5 rounded-md",
-                idx === m.carouselIndex
-                  ? "w-6 bg-[#38bdf8]"
-                  : "w-2.5 bg-[#334155]",
-              )}
-              focusable
-              debugName={`dot-${item.id}`}
-              onPress={() => selectCarouselIndex(m, idx)}
-            />
-          ))}
+          <For each={LAUNCHER_APPS} key={(item) => item.id}>
+            {(item, idx) => (
+              <View
+                class={cx(
+                  "h-2.5 rounded-md",
+                  idx === m.carouselIndex
+                    ? "w-6 bg-[#38bdf8]"
+                    : "w-2.5 bg-[#334155]",
+                )}
+                focusable
+                debugName={`dot-${item.id}`}
+                onPress={() => selectCarouselIndex(m, idx)}
+              />
+            )}
+          </For>
         </View>
 
         <View class="flex-row items-center gap-2">

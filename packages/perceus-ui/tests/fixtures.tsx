@@ -41,8 +41,11 @@ export interface FlatSampleModel {
 }
 
 export const applyFlatPayload = tx(
-  (m: Draft<FlatSampleModel>, payload: { readonly dx: number; readonly tag: string }) => {
-    m.x += payload.dx;
+  (
+    m: Draft<FlatSampleModel>,
+    payload: { readonly dx: number; readonly tag: string; readonly extra?: { readonly a: readonly number[] } },
+  ) => {
+    m.x += payload.dx + (payload.extra ? payload.extra.a.length : 0);
     m.label = payload.tag;
   },
 );
@@ -50,11 +53,21 @@ export const applyFlatPayload = tx(
 export const flatRecordApp = defineApp({
   init: (): FlatSampleModel => ({ x: 10, label: "init" }),
   view: (m) => (
-    <View
-      debugName="btn-flat"
-      onPress={() => applyFlatPayload(m, { dx: 15, tag: "split-ok" })}
-    >
-      <Text>{`${m.label}:${m.x}`}</Text>
+    <View>
+      <View
+        debugName="btn-flat"
+        onPress={() => applyFlatPayload(m, { dx: 15, tag: "split-ok" })}
+      >
+        <Text>{`${m.label}:${m.x}`}</Text>
+      </View>
+      <View
+        debugName="btn-nested-plain"
+        onPress={() =>
+          applyFlatPayload(m, { dx: 3, tag: "nested-ok", extra: { a: [1, 2] } })
+        }
+      >
+        <Text>nested</Text>
+      </View>
     </View>
   ),
 });
@@ -377,3 +390,87 @@ export const differentialRefApp = defineApp({
     </View>
   ),
 });
+
+// 7. Reference Backend (D17-D19) permissive speed forms, PUI311 Focus protection, and Layer 7 impurity catch
+export interface PermItem {
+  id: number;
+  rank: number;
+}
+
+export interface PermModel {
+  items: PermItem[];
+}
+
+export function createPermissiveViewApp(onFocusWriteError: (msg: string) => void) {
+  return defineApp({
+    init: (): PermModel => ({
+      items: [
+        { id: 1, rank: 20 },
+        { id: 2, rank: 10 },
+      ],
+    }),
+    view(m: Focus<PermModel>) {
+      const ui = local({ history: ["boot"] });
+      const sortedLabels = (m.items as unknown as readonly PermItem[])
+        .slice()
+        .sort((a, b) => a.rank - b.rank)
+        .map((it) => `${it.id}:${it.rank}`)
+        .join(",");
+      return (
+        <View>
+          <View
+            debugName="btn-push-local"
+            onPress={() => {
+              ui.history = [...ui.history, "tap"];
+            }}
+          >
+            <Text>{`${sortedLabels}|${ui.history.join("+")}`}</Text>
+          </View>
+          <View
+            debugName="btn-bad-focus-write"
+            onPress={() => {
+              try {
+                (m as any).items = [];
+              } catch (e) {
+                onFocusWriteError((e as Error).message);
+              }
+            }}
+          >
+            <Text>bad</Text>
+          </View>
+        </View>
+      );
+    },
+  });
+}
+
+export function createIllegalSortInViewApp(onError: (msg: string) => void) {
+  return defineApp({
+    init: (): PermModel => ({
+      items: [
+        { id: 1, rank: 2 },
+        { id: 2, rank: 1 },
+      ],
+    }),
+    onError: (e) => onError(e.message),
+    view(m: Focus<PermModel>) {
+      (m.items as unknown as PermItem[]).sort((a, b) => a.rank - b.rank);
+      return <Text>never</Text>;
+    },
+  });
+}
+
+const bumpImpureBase = tx((m: Draft<{ base: number }>) => {
+  m.base += 1;
+});
+
+export function createImpureHelperApp(impureFn: (x: number) => number) {
+  return defineApp({
+    init: () => ({ base: 10 }),
+    view: (m) => (
+      <View debugName="btn-impure" onPress={() => bumpImpureBase(m)}>
+        <Text>{`Out:${impureFn(m.base)}`}</Text>
+      </View>
+    ),
+  });
+}

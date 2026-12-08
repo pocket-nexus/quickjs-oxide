@@ -75,14 +75,16 @@ export function TimerAlarmPage(props: { m: Focus<StopwatchFactoryModel> }) {
                   barClass="h-3 rounded-md bg-[#ef4444]"
                 />
                 <View class="flex-row gap-1.5">
-                  {PRESET_SECONDS.map((p) => (
-                    <Button
-                      label={p.label}
-                      variant={ta.presetSec === p.sec ? "primary" : "secondary"}
-                      debugName={`preset-${p.label}`}
-                      onPress={() => selectCountdownPreset(m, p.sec)}
-                    />
-                  ))}
+                  <For each={PRESET_SECONDS} key={(p) => p.label}>
+                    {(p) => (
+                      <Button
+                        label={p.label}
+                        variant={ta.presetSec === p.sec ? "primary" : "secondary"}
+                        debugName={`preset-${p.label}`}
+                        onPress={() => selectCountdownPreset(m, p.sec)}
+                      />
+                    )}
+                  </For>
                 </View>
                 <View class="flex-row gap-2">
                   <Button

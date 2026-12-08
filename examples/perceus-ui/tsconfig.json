@@ -5,7 +5,7 @@
     "jsxImportSource": "perceus-ui",
     "paths": {
       "perceus-ui": ["../../packages/perceus-ui/src/index.ts"],
-      "perceus-ui/nav": ["../../packages/perceus-ui/src/nav.ts"],
+      "perceus-ui/nav": ["../../packages/perceus-ui/src/nav.tsx"],
       "perceus-ui/kit": ["../../packages/perceus-ui/src/kit.tsx"],
       "perceus-ui/test": ["../../packages/perceus-ui/src/test.ts"],
       "perceus-ui/kernel": ["../../packages/perceus-ui/src/kernel/index.ts"],

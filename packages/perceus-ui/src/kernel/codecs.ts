@@ -13,8 +13,10 @@ import type {
   NumericWorkspaceConstructor,
   Owned,
   SelectOptions,
+  Shared,
   ThemeConfig,
   TypedArrayInstance,
+  WidenLocalValue,
 } from "../types";
 import { __pui_configureGestures } from "./input";
 
@@ -140,6 +142,100 @@ export function clone<T>(value: T | Focus<T> | Draft<T>): Owned<T> {
     dst[k] = clone(src[k]);
   }
   return dst as Owned<T>;
+}
+
+// ---------------------------------------------------------------------------
+// Plain-Data Validation, Deep Freeze, and `share` / `pack` Crossings (`D18`)
+// ---------------------------------------------------------------------------
+
+export function assertPlainData(value: unknown, context: string, seen?: Set<object>): void {
+  const raw = unwrapModelValue(value);
+  if (raw === null || raw === undefined) return;
+  const t = typeof raw;
+  if (t === "number" || t === "boolean" || t === "string") return;
+  if (t === "function" || t === "symbol" || t === "bigint") {
+    throw new TypeError(`PUI103: ${context} must be plain data, got ${t}`);
+  }
+  if (t !== "object") return;
+  const obj = raw as object;
+  if (
+    obj instanceof Map ||
+    obj instanceof Set ||
+    obj instanceof Date ||
+    obj instanceof RegExp ||
+    obj instanceof WeakMap ||
+    obj instanceof WeakSet ||
+    obj instanceof Promise ||
+    ArrayBuffer.isView(obj) ||
+    obj instanceof ArrayBuffer
+  ) {
+    const ctorName = obj.constructor?.name ?? "non-plain object";
+    throw new TypeError(`PUI103: ${context} must be plain data without ${ctorName}`);
+  }
+  const active = seen ?? new Set<object>();
+  if (active.has(obj)) {
+    throw new TypeError(`PUI103: ${context} must be acyclic plain data (cycle detected)`);
+  }
+  active.add(obj);
+  if (Array.isArray(obj)) {
+    for (let i = 0; i < obj.length; i++) {
+      assertPlainData(obj[i], context, active);
+    }
+  } else {
+    const proto = Object.getPrototypeOf(obj);
+    if (proto !== null && proto !== Object.prototype) {
+      const ctorName = (obj as { constructor?: { name?: string } }).constructor?.name ?? "class";
+      throw new TypeError(`PUI103: ${context} must be plain data, got ${ctorName} instance`);
+    }
+    const rec = obj as Record<string, unknown>;
+    if (Object.getOwnPropertySymbols(rec).length > 0) {
+      throw new TypeError(`PUI103: ${context} cannot contain symbol properties`);
+    }
+    const keys = Object.keys(rec);
+    for (let i = 0; i < keys.length; i++) {
+      assertPlainData(rec[keys[i]!], context, active);
+    }
+  }
+  active.delete(obj);
+}
+
+export function deepFreezePlain<T>(value: T): T {
+  if (value === null || value === undefined || typeof value !== "object") {
+    return value;
+  }
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      deepFreezePlain(value[i]);
+    }
+    return Object.freeze(value);
+  }
+  const rec = value as Record<string, unknown>;
+  const keys = Object.keys(rec);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i]!;
+    deepFreezePlain(rec[k]);
+  }
+  return Object.freeze(value);
+}
+
+export function share<T>(value: T | Focus<T> | Draft<T>): Shared<T> {
+  if (value === null || value === undefined || typeof value !== "object") {
+    return value as Shared<T>;
+  }
+  assertPlainData(value, "share() value");
+  return deepFreezePlain(clone<T>(value as T)) as Shared<T>;
+}
+
+/**
+ * Cross from ordinary JS data into a newly owned linear tree value (`D18`, `Section 2.4`):
+ * validates acyclic plain data (`PUI103`) and copies field by field into a fresh tree.
+ */
+export function pack<T>(value: unknown): Owned<T> {
+  assertPlainData(value, "pack() value");
+  return clone(value as T);
 }
 
 // ---------------------------------------------------------------------------
@@ -277,6 +373,121 @@ export function iterateSource<T>(
   for (let i = 0; i < len; i++) {
     visitor(arr[i]!, i, i);
   }
+}
+
+export function some<T>(
+  source: ArraySource<T>,
+  predicate: (item: Focus<T>, index: number) => boolean,
+): boolean {
+  if (isIndexView<T>(source)) {
+    const backing = source.source as ArrayLike<Focus<T>>;
+    for (let i = 0; i < source.count; i++) {
+      if (predicate(backing[source.indices[i]!]!, i)) return true;
+    }
+    return false;
+  }
+  const arr = source as unknown as ArrayLike<Focus<T>>;
+  for (let i = 0; i < arr.length; i++) {
+    if (predicate(arr[i]!, i)) return true;
+  }
+  return false;
+}
+
+export function every<T>(
+  source: ArraySource<T>,
+  predicate: (item: Focus<T>, index: number) => boolean,
+): boolean {
+  if (isIndexView<T>(source)) {
+    const backing = source.source as ArrayLike<Focus<T>>;
+    for (let i = 0; i < source.count; i++) {
+      if (!predicate(backing[source.indices[i]!]!, i)) return false;
+    }
+    return true;
+  }
+  const arr = source as unknown as ArrayLike<Focus<T>>;
+  for (let i = 0; i < arr.length; i++) {
+    if (!predicate(arr[i]!, i)) return false;
+  }
+  return true;
+}
+
+export function indexOf<T>(
+  source: ArraySource<T>,
+  searchElement: T,
+  fromIndex = 0,
+): number {
+  const target = unwrapModelValue(searchElement);
+  const start = Math.max(0, fromIndex | 0);
+  if (isIndexView<T>(source)) {
+    const backing = source.source as ArrayLike<unknown>;
+    for (let i = start; i < source.count; i++) {
+      if (Object.is(unwrapModelValue(backing[source.indices[i]!]), target)) return i;
+    }
+    return -1;
+  }
+  const arr = source as unknown as ArrayLike<unknown>;
+  for (let i = start; i < arr.length; i++) {
+    if (Object.is(unwrapModelValue(arr[i]), target)) return i;
+  }
+  return -1;
+}
+
+export function includes<T>(
+  source: ArraySource<T>,
+  searchElement: T,
+  fromIndex = 0,
+): boolean {
+  return indexOf(source, searchElement, fromIndex) !== -1;
+}
+
+export function find<T>(
+  source: ArraySource<T>,
+  predicate: (item: Focus<T>, index: number) => boolean,
+): Focus<T> | null {
+  if (isIndexView<T>(source)) {
+    const backing = source.source as ArrayLike<Focus<T>>;
+    for (let i = 0; i < source.count; i++) {
+      const el = backing[source.indices[i]!]!;
+      if (predicate(el, i)) return el;
+    }
+    return null;
+  }
+  const arr = source as unknown as ArrayLike<Focus<T>>;
+  for (let i = 0; i < arr.length; i++) {
+    const el = arr[i]!;
+    if (predicate(el, i)) return el;
+  }
+  return null;
+}
+
+export function findIndex<T>(
+  source: ArraySource<T>,
+  predicate: (item: Focus<T>, index: number) => boolean,
+): number {
+  if (isIndexView<T>(source)) {
+    const backing = source.source as ArrayLike<Focus<T>>;
+    for (let i = 0; i < source.count; i++) {
+      if (predicate(backing[source.indices[i]!]!, i)) return i;
+    }
+    return -1;
+  }
+  const arr = source as unknown as ArrayLike<Focus<T>>;
+  for (let i = 0; i < arr.length; i++) {
+    if (predicate(arr[i]!, i)) return i;
+  }
+  return -1;
+}
+
+export function reduce<T, Acc>(
+  source: ArraySource<T>,
+  callbackfn: (acc: WidenLocalValue<Acc>, item: Focus<T>, index: number) => WidenLocalValue<Acc>,
+  initialValue: Acc,
+): WidenLocalValue<Acc> {
+  let acc = initialValue as unknown as WidenLocalValue<Acc>;
+  iterateSource(source, (item, _origIdx, viewIdx) => {
+    acc = callbackfn(acc, item, viewIdx);
+  });
+  return acc;
 }
 
 export function count<T>(

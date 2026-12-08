@@ -6,6 +6,14 @@
  * or `{ ax, ay, az }`) are decomposed into scalar/string arena slots on entry (`PUI220`).
  */
 
+import {
+  LENS_PATH_SYMBOL,
+  RAW_TARGET_SYMBOL,
+  assertPlainData,
+  clone,
+  deepFreezePlain,
+} from "./codecs";
+
 export type LensSegment =
   | { readonly kind: "field"; readonly prop: string }
   | { readonly kind: "index"; readonly index: number }
@@ -33,6 +41,7 @@ const ARG_STRING = 2;
 const ARG_NULL = 3;
 const ARG_UNDEFINED = 4;
 const ARG_FLAT_RECORD = 5;
+const ARG_PLAIN_VALUE = 6;
 
 let maxQueueCapacity = 1024;
 let overflowPolicy: "drop-oldest" | "stop" = "drop-oldest";
@@ -56,6 +65,7 @@ let argKind = new Uint8Array(argCap);
 let argNum = new Float64Array(argCap);
 let argStrIdx = new Int32Array(argCap);
 const argStrings: string[] = [];
+const argValues: unknown[] = [];
 
 // DevTools message log channel
 let messageSeq = 0;
@@ -151,10 +161,54 @@ function isFlatScalarRecord(v: unknown): boolean {
   return true;
 }
 
+function assertTxPlainArgument(value: unknown, seen?: Set<object>): void {
+  if (value === null || value === undefined) return;
+  const t = typeof value;
+  if (t === "number" || t === "boolean" || t === "string") return;
+  if (t === "function" || t === "symbol" || t === "bigint") {
+    throw new TypeError(`PUI221: Transaction argument must be plain data, got ${t}`);
+  }
+  if (t !== "object") return;
+  const obj = value as Record<symbol, unknown>;
+  if (obj[RAW_TARGET_SYMBOL] !== undefined || obj[LENS_PATH_SYMBOL] !== undefined) {
+    throw new TypeError("PUI221: Transaction argument cannot be a Draft or Focus reference");
+  }
+  if (Array.isArray(value)) {
+    const active = seen ?? new Set<object>();
+    if (active.has(value)) {
+      throw new TypeError("PUI221: Transaction argument must be acyclic plain data");
+    }
+    active.add(value);
+    for (let i = 0; i < value.length; i++) {
+      assertTxPlainArgument(value[i], active);
+    }
+    active.delete(value);
+    return;
+  }
+  try {
+    assertPlainData(value, "Transaction argument", seen);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.replace(/^PUI103:/, "PUI221:") : String(err);
+    throw new TypeError(msg);
+  }
+  const active = seen ?? new Set<object>();
+  active.add(value as object);
+  const rec = value as Record<string, unknown>;
+  const keys = Object.keys(rec);
+  for (let i = 0; i < keys.length; i++) {
+    assertTxPlainArgument(rec[keys[i]!], active);
+  }
+  active.delete(value as object);
+}
+
 /**
- * Flatten one transaction argument into scalar/string slots.
- * Supports scalars, strings, flat records of scalars, and `Result<FlatRecord>` wrappers,
- * while rejecting arrays, functions, or arbitrary nested trees (`PUI220`).
+ * Encode one transaction argument into the ring queue arena.
+ * - Rejects any non-plain data (`function`, class instance, `Draft`, `Focus`, `Map`, `Set`,
+ *   `Date`, `RegExp`, cycles) with `PUI221` (rule of meaning).
+ * - Splits scalars, strings, flat scalar records, and `Result<FlatRecord>` into scalar/string
+ *   arena slots with zero object allocation.
+ * - Preserves nested plain objects and plain arrays (`PUI220` speed finding at compile time)
+ *   as plain data in permissive / reference execution (`diagnostics.md` PUI220).
  */
 function writeFlatArg(value: unknown, allowResultEnvelope = true): void {
   const t = typeof value;
@@ -191,6 +245,7 @@ function writeFlatArg(value: unknown, allowResultEnvelope = true): void {
     argTop += 1;
     return;
   }
+  assertTxPlainArgument(value);
   if (t === "object" && !Array.isArray(value)) {
     const rec = value as Record<string, unknown>;
     const keys = Object.keys(rec);
@@ -200,8 +255,7 @@ function writeFlatArg(value: unknown, allowResultEnvelope = true): void {
       typeof rec.ok === "boolean" &&
       ("value" in rec || "error" in rec);
 
-    // Validate flat record rule (`PUI220`): every field must be scalar/string/null
-    // (or the flat-record payload of a `Result<FlatRecord>` port delivery).
+    let canFlatten = true;
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i]!;
       const fv = rec[k];
@@ -209,28 +263,33 @@ function writeFlatArg(value: unknown, allowResultEnvelope = true): void {
         if (isResultWrapper && (k === "value" || k === "error") && isFlatScalarRecord(fv)) {
           continue;
         }
-        throw new Error(
-          `PUI220: Transaction argument field "${k}" must be a scalar, string, or null; pass nested structures via encode()/decode()`,
-        );
+        canFlatten = false;
+        break;
       }
     }
-    ensureArgArena(1 + keys.length * 2);
-    argKind[argTop] = ARG_FLAT_RECORD;
-    argNum[argTop] = keys.length;
-    argTop += 1;
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i]!;
-      ensureArgArena(1);
-      argKind[argTop] = ARG_STRING;
-      argStrIdx[argTop] = pushStringSlot(k);
+    if (canFlatten) {
+      ensureArgArena(1 + keys.length * 2);
+      argKind[argTop] = ARG_FLAT_RECORD;
+      argNum[argTop] = keys.length;
       argTop += 1;
-      writeFlatArg(rec[k], false);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i]!;
+        ensureArgArena(1);
+        argKind[argTop] = ARG_STRING;
+        argStrIdx[argTop] = pushStringSlot(k);
+        argTop += 1;
+        writeFlatArg(rec[k], false);
+      }
+      return;
     }
-    return;
   }
-  throw new Error(
-    "PUI220: Transaction argument must be a number, boolean, string, or flat record of scalars; pass arrays or nested objects via encode()/decode()",
-  );
+  // Permissive plain-data argument (`PUI220` speed rule): carry snapshot as plain data
+  ensureArgArena(1);
+  argKind[argTop] = ARG_PLAIN_VALUE;
+  const valIdx = argValues.length;
+  argValues.push(deepFreezePlain(clone(value)));
+  argStrIdx[argTop] = valIdx;
+  argTop += 1;
 }
 
 function readFlatArg(cursor: { pos: number }): unknown {
@@ -257,6 +316,8 @@ function readFlatArg(cursor: { pos: number }): unknown {
       }
       return obj;
     }
+    case ARG_PLAIN_VALUE:
+      return clone(argValues[argStrIdx[pos]!]);
     default:
       return undefined;
   }
@@ -295,14 +356,18 @@ export function __pui_dispatch(
     msgCount -= 1;
   }
 
-  // Validate and flatten arguments before mutating ring metadata so a PUI220 error is atomic
+  // Validate and flatten arguments before mutating ring metadata so a PUI221 error is atomic
   const startOffset = argTop;
+  const startStrLen = argStrings.length;
+  const startValLen = argValues.length;
   try {
     for (let i = 0; i < args.length; i++) {
       writeFlatArg(args[i]);
     }
   } catch (err) {
     argTop = startOffset;
+    argStrings.length = startStrLen;
+    argValues.length = startValLen;
     throw err;
   }
 
@@ -395,6 +460,7 @@ export function __pui_compactQueueIfEmpty(): void {
     msgHead = 0;
     argTop = 0;
     argStrings.length = 0;
+    argValues.length = 0;
     lensStore.length = 1;
   }
 }
@@ -404,6 +470,7 @@ export function __pui_resetQueue(): void {
   msgCount = 0;
   argTop = 0;
   argStrings.length = 0;
+  argValues.length = 0;
   lensStore.length = 1;
   devMessageLog.length = 0;
   messageSeq = 0;

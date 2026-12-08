@@ -5,7 +5,16 @@
  * docs/perceus-ui/protocol.md (Linear Application Protocol v1).
  */
 
-import { clone, decode, encode, fnv1a32 } from "./kernel/codecs";
+import {
+  __pui_restoreWorkspaces,
+  __pui_snapshotWorkspaces,
+  assertPlainData,
+  clone,
+  decode,
+  deepFreezePlain,
+  encode,
+  fnv1a32,
+} from "./kernel/codecs";
 import {
   NODE_VIEW,
   PRE_FLAG_CHECKPOINT,
@@ -82,6 +91,7 @@ export function run<S, Args extends unknown[]>(
   ...args: NoInfer<Args>
 ): RunResult<S> {
   const workingCopy = clone(model) as S;
+  const wsSnap = __pui_snapshotWorkspaces();
   const prevCmdCount = __pui_getCommandHistory().length;
   const prevReqCount = __pui_getRequestHistory().length;
 
@@ -90,9 +100,11 @@ export function run<S, Args extends unknown[]>(
   try {
     const draft = createDraftProxy(workingCopy, [], carrier);
     transaction.__puiApply(draft, args, kernelFxOutlet);
+    assertPlainData(workingCopy, "Model");
     __pui_fxCommitTx();
   } catch (err) {
     __pui_fxRollbackTx();
+    __pui_restoreWorkspaces(wsSnap);
     throw err;
   } finally {
     carrier.active = false;
@@ -102,7 +114,7 @@ export function run<S, Args extends unknown[]>(
   const commands = __pui_getCommandHistory().slice(prevCmdCount);
   const requests = __pui_getRequestHistory().slice(prevReqCount);
   return {
-    model: workingCopy,
+    model: deepFreezePlain(workingCopy),
     commands,
     requests,
   };
@@ -592,6 +604,7 @@ export type TapeAction =
 export interface FrameChecksumEntry {
   readonly tick: number;
   readonly checksum: number;
+  readonly modelEncoded?: string;
 }
 
 export interface ReplayTape {
@@ -600,6 +613,7 @@ export interface ReplayTape {
   readonly viewport: { readonly w: number; readonly h: number };
   readonly tickHz: number;
   readonly initialChecksum: number;
+  readonly initialModelEncoded?: string;
   readonly actions: readonly TapeAction[];
   readonly frameChecksums: readonly FrameChecksumEntry[];
   readonly finalChecksum: number;
@@ -614,6 +628,7 @@ export interface MountTestOptions {
   readonly textures?: Record<string, number>;
   readonly encoding?: HostOpEncoding;
   readonly suppressPorts?: boolean;
+  readonly autoVerifyReplay?: boolean;
 }
 
 export interface SceneInspector {
@@ -666,12 +681,45 @@ export interface TestApp<M> {
   nextWakeTick(): number;
   scene(): SceneInspector;
   tape(): ReplayTape;
+  verifyReplay(): ReplayResult<M>;
+}
+
+const pendingTestVerifications: Array<() => void> = [];
+let beforeExitHookInstalled = false;
+
+/**
+ * Drain and execute automatic Layer 7 tape self-replays for all active `mountTest`
+ * harnesses (`programming-model.md` Section 15). Invoked automatically when a test
+ * finishes (`qjsc ui test`, `beforeExit`, or before the next `mountTest`).
+ */
+export function __pui_verifyMountedTests(): void {
+  const queue = pendingTestVerifications.splice(0, pendingTestVerifications.length);
+  for (let i = 0; i < queue.length; i++) {
+    queue[i]!();
+  }
+}
+
+function ensureAutoVerifyExitHook(): void {
+  if (beforeExitHookInstalled) return;
+  const proc = (globalThis as { process?: { on?: (ev: string, cb: () => void) => void } }).process;
+  if (proc && typeof proc.on === "function") {
+    beforeExitHookInstalled = true;
+    proc.on("beforeExit", () => {
+      __pui_verifyMountedTests();
+    });
+  }
 }
 
 export function mountTest<M>(
   app: AppDefinition<M> | PuiMountedApp<M>,
   options: MountTestOptions = {},
 ): TestApp<M> {
+  // Verify any completed previous test's `mountTest` session before resetting kernel state!
+  if (pendingTestVerifications.length > 0) {
+    __pui_verifyMountedTests();
+  }
+  ensureAutoVerifyExitHook();
+
   const host = createHeadlessTreeHost({
     viewport: options.viewport,
     tickHz: options.tickHz,
@@ -720,10 +768,15 @@ export function mountTest<M>(
   mounted.checkpoint(linearRoot);
   let wakeTick = mounted.post();
 
+  const canonicalModelEncoded = (): string =>
+    encode(mounted.decode(mounted.encode(linearRoot)));
+
   const initialChecksum = host.checksum();
+  const initialModelEncoded = canonicalModelEncoded();
   let tickCursor = 0;
   let heldButtonsMask = 0;
   let skippedIdleFrames = 0;
+  let selfReplayVerified = false;
 
   const runSingleTick = (
     buttons: number,
@@ -731,6 +784,7 @@ export function mountTest<M>(
     hits: Int32Array | null,
     forceEnter = false,
   ): void => {
+    selfReplayVerified = false;
     tickCursor += 1;
     const t = tickCursor;
 
@@ -752,7 +806,11 @@ export function mountTest<M>(
         touches: null,
         hits: null,
       });
-      frameChecksums.push({ tick: t, checksum: host.checksum() });
+      frameChecksums.push({
+        tick: t,
+        checksum: host.checksum(),
+        modelEncoded: canonicalModelEncoded(),
+      });
       return;
     }
 
@@ -782,7 +840,11 @@ export function mountTest<M>(
       mounted.checkpoint(linearRoot);
     }
     wakeTick = mounted.post();
-    frameChecksums.push({ tick: t, checksum: host.checksum() });
+    frameChecksums.push({
+      tick: t,
+      checksum: host.checksum(),
+      modelEncoded: canonicalModelEncoded(),
+    });
   };
 
   const resolveTargetNodeId = (
@@ -1043,13 +1105,30 @@ export function mountTest<M>(
         viewport: host.ui.__viewport,
         tickHz: host.ui.__tickHz,
         initialChecksum,
+        initialModelEncoded,
         actions: tapeActions.slice(),
         frameChecksums: frameChecksums.slice(),
         finalChecksum: host.checksum(),
-        finalModelEncoded: encode(mounted.decode(mounted.encode(linearRoot))),
+        finalModelEncoded: canonicalModelEncoded(),
       };
     },
+
+    verifyReplay(): ReplayResult<M> {
+      selfReplayVerified = true;
+      return replay(app, harness.tape(), {
+        encoding: options.encoding,
+        strictChecksums: true,
+      });
+    },
   };
+
+  if ((app as AppDefinition<M>).__puiApp === true && options.autoVerifyReplay !== false) {
+    pendingTestVerifications.push(() => {
+      if (!selfReplayVerified) {
+        harness.verifyReplay();
+      }
+    });
+  }
 
   return harness;
 }
@@ -1099,15 +1178,31 @@ export function replay<M>(
   mounted.checkpoint(root);
   let wakeTick = mounted.post();
 
+  const encodeRootCanonical = (): string =>
+    encode(mounted.decode(mounted.encode(root)));
+
   const strict = options?.strictChecksums !== false;
-  if (strict && host.checksum() !== tape.initialChecksum) {
+  const initCs = host.checksum();
+  const initModEnc = encodeRootCanonical();
+  if (strict && initCs !== tape.initialChecksum) {
     throw new Error(
-      `Replay initial checksum mismatch: expected 0x${tape.initialChecksum.toString(16)}, got 0x${host.checksum().toString(16)}`,
+      `Replay initial checksum mismatch: expected 0x${tape.initialChecksum.toString(16)}, got 0x${initCs.toString(16)}`,
+    );
+  }
+  if (
+    strict &&
+    tape.initialModelEncoded !== undefined &&
+    initModEnc !== tape.initialModelEncoded
+  ) {
+    throw new Error(
+      `Replay initial model mismatch: expected ${tape.initialModelEncoded}, got ${initModEnc}`,
     );
   }
 
   const replayedChecksums: FrameChecksumEntry[] = [];
-  let matchedAll = host.checksum() === tape.initialChecksum;
+  let matchedAll =
+    initCs === tape.initialChecksum &&
+    (tape.initialModelEncoded === undefined || initModEnc === tape.initialModelEncoded);
   let pendingInjection = false;
   let frameIdx = 0;
 
@@ -1159,14 +1254,25 @@ export function replay<M>(
       }
 
       const cs = host.checksum();
-      replayedChecksums.push({ tick: act.tick, checksum: cs });
+      const modEnc = encodeRootCanonical();
+      replayedChecksums.push({ tick: act.tick, checksum: cs, modelEncoded: modEnc });
       const expected = tape.frameChecksums[frameIdx];
-      if (expected && expected.checksum !== cs) {
-        matchedAll = false;
-        if (strict) {
-          throw new Error(
-            `Replay checksum mismatch at tick ${act.tick}: expected 0x${expected.checksum.toString(16)}, got 0x${cs.toString(16)}`,
-          );
+      if (expected) {
+        if (expected.checksum !== cs) {
+          matchedAll = false;
+          if (strict) {
+            throw new Error(
+              `Replay checksum mismatch at tick ${act.tick}: expected 0x${expected.checksum.toString(16)}, got 0x${cs.toString(16)}`,
+            );
+          }
+        }
+        if (expected.modelEncoded !== undefined && expected.modelEncoded !== modEnc) {
+          matchedAll = false;
+          if (strict) {
+            throw new Error(
+              `Replay model mismatch at tick ${act.tick}: expected ${expected.modelEncoded}, got ${modEnc}`,
+            );
+          }
         }
       }
       frameIdx += 1;

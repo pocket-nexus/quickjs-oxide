@@ -16,6 +16,7 @@ import {
   buffer,
   cx,
   defineApp,
+  find,
   nextRandom,
   tx,
   type Draft,
@@ -163,7 +164,7 @@ function subscriptions(m: Focus<MusicModel>, sub: Sub) {
 }
 
 function MusicBenchView(m: Focus<MusicModel>) {
-  const current = m.queue.find((t) => t.id === m.currentTrackId);
+  const current = find(m.queue, (t) => t.id === m.currentTrackId);
 
   return (
     <View class="w-full h-full p-4 bg-[#020617] flex-col gap-3">

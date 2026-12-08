@@ -6,7 +6,7 @@
  * Theme selector, RTC hour adjust, and firmware diagnostics unlock card.
  */
 
-import { Scroll, Show, Text, View, type Focus } from "perceus-ui";
+import { For, Scroll, Show, Text, View, type Focus } from "perceus-ui";
 import { Badge, Button, Card, Slider, Toggle } from "perceus-ui/kit";
 import {
   navigateBack,
@@ -85,14 +85,16 @@ export function SettingsPage(props: { m: Focus<StopwatchFactoryModel> }) {
 
           <Card title="Watch Face Theme">
             <View class="flex-row flex-wrap gap-1.5">
-              {WATCH_PALETTES.map((pal) => (
-                <Button
-                  label={pal.label}
-                  variant={s.palette === pal.id ? "primary" : "secondary"}
-                  debugName={`palette-${pal.id}`}
-                  onPress={() => setWatchPalette(m, pal.id)}
-                />
-              ))}
+              <For each={WATCH_PALETTES} key={(pal) => pal.id}>
+                {(pal) => (
+                  <Button
+                    label={pal.label}
+                    variant={s.palette === pal.id ? "primary" : "secondary"}
+                    debugName={`palette-${pal.id}`}
+                    onPress={() => setWatchPalette(m, pal.id)}
+                  />
+                )}
+              </For>
             </View>
           </Card>
 

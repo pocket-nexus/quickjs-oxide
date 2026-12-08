@@ -15,6 +15,7 @@ export let __pui_CAP_NUMS = new Float64Array(256);
 export let __pui_CAP_STRS: string[] = new Array<string>(128).fill("");
 export let __pui_LOC_NUMS = new Float64Array(128);
 export let __pui_LOC_STRS: string[] = new Array<string>(64).fill("");
+export let __pui_VALS: unknown[] = new Array<unknown>(128).fill(undefined);
 
 let nodeTop = 0;
 let numTop = 0;
@@ -22,6 +23,7 @@ let capNumTop = 0;
 let capStrTop = 0;
 let locNumTop = 0;
 let locStrTop = 0;
+let valTop = 0;
 
 // ---------------------------------------------------------------------------
 // Instance Table (parallel integer typed arrays + per-component-type free list)
@@ -43,6 +45,8 @@ let instLocNumBase = new Int32Array(instCap);
 let instLocNumCount = new Int32Array(instCap);
 let instLocStrBase = new Int32Array(instCap);
 let instLocStrCount = new Int32Array(instCap);
+let instValBase = new Int32Array(instCap);
+let instValCount = new Int32Array(instCap);
 let instLocalDirty = new Int32Array(instCap);
 let instLensId = new Int32Array(instCap);
 let instNextFree = new Int32Array(instCap);
@@ -84,6 +88,13 @@ function growStrings(arr: string[], newCap: number): string[] {
   return arr;
 }
 
+function growValues(arr: unknown[], newCap: number): unknown[] {
+  const oldLen = arr.length;
+  arr.length = newCap;
+  for (let i = oldLen; i < newCap; i++) arr[i] = undefined;
+  return arr;
+}
+
 function ensureSlotRanges(
   nodes: number,
   nums: number,
@@ -91,6 +102,7 @@ function ensureSlotRanges(
   capStrs: number,
   locNums: number,
   locStrs: number,
+  vals: number,
 ): void {
   if (nodeTop + nodes > __pui_NODES.length) {
     let c = __pui_NODES.length;
@@ -122,6 +134,11 @@ function ensureSlotRanges(
     while (c < locStrTop + locStrs) c *= 2;
     growStrings(__pui_LOC_STRS, c);
   }
+  if (valTop + vals > __pui_VALS.length) {
+    let c = __pui_VALS.length;
+    while (c < valTop + vals) c *= 2;
+    growValues(__pui_VALS, c);
+  }
 }
 
 function ensureCompTypeHead(compType: number): void {
@@ -149,6 +166,8 @@ function ensureInstCap(id: number): void {
   instLocNumCount = growInt32(instLocNumCount, c);
   instLocStrBase = growInt32(instLocStrBase, c);
   instLocStrCount = growInt32(instLocStrCount, c);
+  instValBase = growInt32(instValBase, c);
+  instValCount = growInt32(instValCount, c);
   instLocalDirty = growInt32(instLocalDirty, c);
   instLensId = growInt32(instLensId, c);
   instNextFree = growInt32(instNextFree, c);
@@ -169,6 +188,7 @@ export function __pui_allocInst(
   capStrCount = 0,
   locNumCount = 0,
   locStrCount = 0,
+  valCount = 0,
 ): number {
   ensureCompTypeHead(compType);
 
@@ -182,7 +202,8 @@ export function __pui_allocInst(
       instCapNumCount[curr]! >= capNumCount &&
       instCapStrCount[curr]! >= capStrCount &&
       instLocNumCount[curr]! >= locNumCount &&
-      instLocStrCount[curr]! >= locStrCount
+      instLocStrCount[curr]! >= locStrCount &&
+      instValCount[curr]! >= valCount
     ) {
       const next = instNextFree[curr]!;
       if (prev === 0) {
@@ -204,7 +225,15 @@ export function __pui_allocInst(
 
   const inst = instTop++;
   ensureInstCap(inst);
-  ensureSlotRanges(nodeCount, numCount, capNumCount, capStrCount, locNumCount, locStrCount);
+  ensureSlotRanges(
+    nodeCount,
+    numCount,
+    capNumCount,
+    capStrCount,
+    locNumCount,
+    locStrCount,
+    valCount,
+  );
 
   instCompType[inst] = compType;
   instParent[inst] = parentInst;
@@ -220,6 +249,8 @@ export function __pui_allocInst(
   instLocNumCount[inst] = locNumCount;
   instLocStrBase[inst] = locStrTop;
   instLocStrCount[inst] = locStrCount;
+  instValBase[inst] = valTop;
+  instValCount[inst] = valCount;
   instLocalDirty[inst] = -1;
   instLensId[inst] = 0;
   instNextFree[inst] = 0;
@@ -229,6 +260,9 @@ export function __pui_allocInst(
   for (let i = 0; i < numCount; i++) {
     __pui_NUMS[numTop + i] = Number.NaN;
   }
+  for (let i = 0; i < valCount; i++) {
+    __pui_VALS[valTop + i] = undefined;
+  }
 
   nodeTop += nodeCount;
   numTop += numCount;
@@ -236,6 +270,7 @@ export function __pui_allocInst(
   capStrTop += capStrCount;
   locNumTop += locNumCount;
   locStrTop += locStrCount;
+  valTop += valCount;
   activeInstCount += 1;
   return inst;
 }
@@ -286,6 +321,12 @@ export function __pui_freeInst(inst: number): void {
     __pui_LOC_STRS[lsBase + i] = "";
   }
 
+  const vBase = instValBase[inst]!;
+  const vCount = instValCount[inst]!;
+  for (let i = 0; i < vCount; i++) {
+    __pui_VALS[vBase + i] = undefined;
+  }
+
   instAlive[inst] = 0;
   instParent[inst] = 0;
   instLocalDirty[inst] = 0;
@@ -324,6 +365,10 @@ export function __pui_locNumBase(inst: number): number {
 
 export function __pui_locStrBase(inst: number): number {
   return instLocStrBase[inst]!;
+}
+
+export function __pui_valBase(inst: number): number {
+  return instValBase[inst]!;
 }
 
 export function __pui_markLocalDirty(inst: number, bit = 1): void {
@@ -684,12 +729,14 @@ export function __pui_resetSlots(): void {
   __pui_CAP_STRS.fill("");
   __pui_LOC_NUMS.fill(0);
   __pui_LOC_STRS.fill("");
+  __pui_VALS.fill(undefined);
   nodeTop = 0;
   numTop = 0;
   capNumTop = 0;
   capStrTop = 0;
   locNumTop = 0;
   locStrTop = 0;
+  valTop = 0;
 
   instTop = 1;
   activeInstCount = 0;
