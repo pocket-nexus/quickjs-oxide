@@ -1,0 +1,24 @@
+{
+  "name": "perceus-ui",
+  "version": "1.0.0",
+  "description": "Zero-allocation linear TEA UI runtime, component kit, and test harness for PocketJS on quickjs-oxide",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./nav": "./src/nav.ts",
+    "./kit": "./src/kit.tsx",
+    "./test": "./src/test.ts",
+    "./kernel": "./src/kernel/index.ts",
+    "./jsx-runtime": "./src/jsx-runtime.ts",
+    "./jsx-dev-runtime": "./src/jsx-dev-runtime.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "bun test"
+  },
+  "license": "MIT"
+}
