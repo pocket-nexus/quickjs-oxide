@@ -643,6 +643,10 @@ impl<'source> Parser<'source> {
                 .parenthesized_arrow_ahead(parameter.span)
                 .then_some(ArrowHead::Parenthesized),
             TokenKind::Punctuator(Punctuator::Less) if self.typescript => {
+                #[cfg(feature = "ui")]
+                if self.tsx_generic_arrow_disallowed(parameter.span) {
+                    return None;
+                }
                 let mut probe = lexer.clone();
                 probe.seek(parameter.span.start);
                 let paren = self.probe_ts_angle_brackets_next_token(&mut probe)?;
