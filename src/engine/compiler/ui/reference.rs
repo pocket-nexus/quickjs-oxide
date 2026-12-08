@@ -62,9 +62,11 @@ pub fn compile_reference_views(
         layout,
         styles: &mut base.styles,
         lenses: &base.lenses,
+        hoisted_defs: String::new(),
         handler_cases: Vec::new(),
         next_uid: 0,
         next_handler_id: 10_000,
+        scalar_ast_by_ts: BTreeMap::new(),
     };
 
     let ref_view_ts = ref_ctx.emit_full_rebuild_view();
@@ -144,6 +146,13 @@ enum RefBinding {
         ty: ModelType,
         key_field: Option<(String, bool)>,
     },
+    FoundRow {
+        arr_ts: String,
+        arr_chain: Vec<String>,
+        idx_var: String,
+        ty: ModelType,
+        key_field: Option<(String, bool)>,
+    },
     Scalar {
         expr_ts: String,
         is_string: bool,
@@ -177,9 +186,11 @@ struct RefViewEmitter<'a> {
     layout: &'a ModelLayout,
     styles: &'a mut crate::engine::compiler::ui::view::CompiledStyleTable,
     lenses: &'a [crate::engine::compiler::ui::tx::CompiledLens],
+    hoisted_defs: String,
     handler_cases: Vec<(u16, String)>,
     next_uid: usize,
     next_handler_id: u16,
+    scalar_ast_by_ts: BTreeMap<String, UiExpr>,
 }
 
 impl<'a> RefViewEmitter<'a> {
@@ -246,8 +257,9 @@ impl<'a> RefViewEmitter<'a> {
 
         let mut out = String::new();
         out.push_str(
-            "let __ref_top_nodes: number[] = [];\nconst __ref_local_map: any = new Map();\nfunction __ref_appendChild(parent: number, child: number): void {\n  if (parent === 1) __ref_top_nodes.push(child);\n  __pui_rawInsert(parent, child, 0);\n}\nfunction __ref_resolveStyle(cls: string, fallbackId: number): number {\n  if (cls.length === 0) return -1;\n  if (typeof (ui as any).__styleId === \"function\") return (ui as any).__styleId(cls);\n  return fallbackId;\n}\n",
+            "let __ref_top_nodes: number[] = [];\nconst __ref_local_map: any = new Map();\nfunction __ref_appendChild(parent: number, child: number): void {\n  if (parent === 1) __ref_top_nodes.push(child);\n  __pui_rawInsert(parent, child, 0);\n}\nfunction __ref_cx(...parts: any[]): string {\n  let res = \"\";\n  for (let i = 0; i < parts.length; i++) {\n    const p = parts[i];\n    if (typeof p === \"string\" && p.length > 0) {\n      res = res.length === 0 ? p : res + \" \" + p;\n    }\n  }\n  return res;\n}\nfunction __ref_resolveStyle(cls: string, fallbackId: number): number {\n  if (cls.length === 0) return -1;\n  if (typeof (ui as any).__styleId === \"function\") return (ui as any).__styleId(cls);\n  return fallbackId;\n}\n",
         );
+        out.push_str(&self.hoisted_defs);
         out.push_str(&format!(
             "function __pui_view_entry(m: {root_ts}): void {{\n  if (m === null) return;\n  for (let __i = 0; __i < __ref_top_nodes.length; __i++) ui.destroyNode(__ref_top_nodes[__i]);\n  __ref_top_nodes = [];\n  __pui_resetAllForRefRebuild();\n  __root_blk: {{\n{render_body}  }}\n{sub_call}  __pui_clearDirty();\n  __pui_view_pass++;\n}}\n"
         ));
@@ -364,6 +376,57 @@ impl<'a> RefViewEmitter<'a> {
                         if let UiBindingPattern::Ident(vname, _) = &d.pattern {
                             if let Some(sb) = self.try_ref_slice(mod_id, env, init) {
                                 env.insert(vname.clone(), sb);
+                            } else if let UiExpr::Call { callee, args, .. } = init.peel_parens()
+                                && let UiExpr::Member {
+                                    object: arr_obj,
+                                    prop,
+                                    optional: false,
+                                    ..
+                                } = callee.peel_parens()
+                                && prop == "find"
+                                && let Some(UiCallArg::Expr(pred_arrow)) = args.first()
+                                && let Some(RefBinding::RootSlice {
+                                    expr_ts: arr_ts,
+                                    chain: arr_chain,
+                                    ty: ModelType::Array(elem_ty),
+                                }) = self.try_ref_slice(mod_id, env, arr_obj)
+                                && elem_ty.is_non_scalar_heap()
+                            {
+                                let u = self.uid();
+                                let fidx = format!("__rfidx_{u}");
+                                let ivar = format!("__rfi_{u}");
+                                let elem_acc = format!("{arr_ts}[{ivar}]");
+                                let pred = self.inline_ref_arrow_1(
+                                    mod_id,
+                                    env,
+                                    pred_arrow,
+                                    &elem_acc,
+                                    &ivar,
+                                    &elem_ty,
+                                );
+                                out.push_str(&format!(
+                                    "{pad}let {fidx} = -1; for (let {ivar} = 0; {ivar} < {arr_ts}.length; {ivar}++) {{ if ({pred}) {{ {fidx} = {ivar}; break; }} }}\n"
+                                ));
+                                let key_field = self.lenses.iter().find_map(|l| match &l.kind {
+                                    crate::engine::compiler::ui::tx::LensKind::ArrayRow {
+                                        array_path,
+                                        key_field,
+                                        ..
+                                    } if array_path == &arr_chain && key_field.is_some() => {
+                                        key_field.clone()
+                                    }
+                                    _ => None,
+                                });
+                                env.insert(
+                                    vname.clone(),
+                                    RefBinding::FoundRow {
+                                        arr_ts,
+                                        arr_chain,
+                                        idx_var: fidx,
+                                        ty: *elem_ty,
+                                        key_field,
+                                    },
+                                );
                             } else {
                                 let u = self.uid();
                                 let lv = format!("__rl_{}_{u}", sanitize_ident(vname));
@@ -605,6 +668,97 @@ impl<'a> RefViewEmitter<'a> {
             }
             other => {
                 if let UiExpr::Call { callee, args, .. } = other
+                    && let UiExpr::Member { object, prop, .. } = callee.peel_parens()
+                    && prop == "map"
+                    && let Some(UiCallArg::Expr(arrow)) = args.first()
+                    && let UiExpr::Arrow { params, body, .. } = arrow.peel_parens()
+                    && let Some((arr_ts, elems)) = resolve_ref_static_const_array(
+                        self.prog,
+                        mod_id,
+                        object,
+                        env,
+                        &self.scalar_ast_by_ts,
+                    )
+                {
+                    let el_param = params.first().and_then(UiParam::ident_name);
+                    let idx_param = params.get(1).and_then(UiParam::ident_name);
+                    for (k, elem) in elems.iter().enumerate() {
+                        let crate::engine::compiler::ui::ast::UiArrayElem::Expr(item_e) = elem
+                        else {
+                            continue;
+                        };
+                        let mut iter_env = env.clone();
+                        if let Some(en) = el_param {
+                            let pv_item =
+                                crate::engine::compiler::ui::view::peel_const_table_expr(item_e);
+                            if let UiExpr::Object(obj_props, _) = pv_item {
+                                let mut sub_props = BTreeMap::new();
+                                for op in obj_props {
+                                    if let UiObjProp::KeyVal { key, value, .. } = op {
+                                        let pv = crate::engine::compiler::ui::view::peel_const_table_expr(value);
+                                        let (ets, is_str) = match pv {
+                                            UiExpr::String(s, sp) => {
+                                                let q = quote_js_str(s);
+                                                self.scalar_ast_by_ts
+                                                    .insert(q.clone(), UiExpr::String(s.clone(), *sp));
+                                                (q, true)
+                                            }
+                                            UiExpr::Number(n, raw, sp) => {
+                                                self.scalar_ast_by_ts.insert(
+                                                    raw.clone(),
+                                                    UiExpr::Number(*n, raw.clone(), *sp),
+                                                );
+                                                (raw.clone(), false)
+                                            }
+                                            UiExpr::Bool(b, sp) => {
+                                                let bs =
+                                                    if *b { "true" } else { "false" }.to_owned();
+                                                self.scalar_ast_by_ts
+                                                    .insert(bs.clone(), UiExpr::Bool(*b, *sp));
+                                                (bs, false)
+                                            }
+                                            _ => (format!("{arr_ts}[{k}].{key}"), false),
+                                        };
+                                        sub_props.insert(
+                                            key.clone(),
+                                            RefBinding::Scalar {
+                                                expr_ts: ets,
+                                                is_string: is_str,
+                                            },
+                                        );
+                                    }
+                                }
+                                iter_env.insert(en.to_owned(), RefBinding::Props(sub_props));
+                            } else {
+                                let ets = format!("{arr_ts}[{k}]");
+                                let is_str = matches!(pv_item, UiExpr::String(..));
+                                self.scalar_ast_by_ts.insert(ets.clone(), pv_item.clone());
+                                iter_env.insert(
+                                    en.to_owned(),
+                                    RefBinding::Scalar {
+                                        expr_ts: ets,
+                                        is_string: is_str,
+                                    },
+                                );
+                            }
+                        }
+                        if let Some(inm) = idx_param {
+                            iter_env.insert(
+                                inm.to_owned(),
+                                RefBinding::Scalar {
+                                    expr_ts: k.to_string(),
+                                    is_string: false,
+                                },
+                            );
+                        }
+                        let mpath = format!("({path_ts} + \"/m{k}\")");
+                        self.emit_ref_arrow_body(
+                            mod_id, body, &mut iter_env, parent_ts, &mpath, out, indent,
+                        );
+                    }
+                    return;
+                }
+                if let UiExpr::Call { callee, args, .. } = other
                     && let Some((smod, mut senv, _children, Some((params, body)))) =
                         self.try_ref_slot(env, callee)
                 {
@@ -644,6 +798,9 @@ impl<'a> RefViewEmitter<'a> {
                             smod, &children, &mut senv, parent_ts, path_ts, out, indent,
                         );
                     }
+                    return;
+                }
+                if is_missing_ref_prop(env, other) {
                     return;
                 }
                 let u = self.uid();
@@ -744,8 +901,11 @@ impl<'a> RefViewEmitter<'a> {
                                 }
                             }
                             UiJsxAttrValue::Expr(e, sp) => {
+                                let mut prog_cl = self.prog.clone();
+                                prog_cl.diagnostics.clear();
                                 if let Some(branches) =
-                                    enumerate_class_branches(&mut self.prog.clone(), mod_id, e, *sp)
+                                    enumerate_class_branches(&mut prog_cl, mod_id, e, *sp)
+                                    && prog_cl.diagnostics.is_empty()
                                 {
                                     let mut items = Vec::new();
                                     for (conds, cls) in branches {
@@ -758,6 +918,13 @@ impl<'a> RefViewEmitter<'a> {
                                     out.push_str(&pre);
                                     out.push_str(&format!(
                                         "{pad}{{ const __sid = __ref_resolveStyle({sel_cls}, {sel_id}); if (__sid >= 0) ui.setStyle({nv}, __sid); }}\n"
+                                    ));
+                                } else {
+                                    let mut pre = String::new();
+                                    let vs = self.emit_ref_expr(mod_id, env, e, &mut pre, indent);
+                                    out.push_str(&pre);
+                                    out.push_str(&format!(
+                                        "{pad}{{ const __rc = {vs}; const __cn = typeof __rc === \"string\" ? __rc.trim().replace(/\\s+/g, \" \") : \"\"; const __sid = __ref_resolveStyle(__cn, -1); if (__sid >= 0) ui.setStyle({nv}, __sid); }}\n"
                                     ));
                                 }
                             }
@@ -931,7 +1098,26 @@ impl<'a> RefViewEmitter<'a> {
                         && let UiExpr::Arrow { params, body, .. } = expr.peel_parens()
                     {
                         if let Some(p0) = params.first().and_then(UiParam::ident_name) {
-                            if let Some(mut sb) = self.try_ref_slice(mod_id, &tenv, &we) {
+                            if let UiExpr::Ident(wn, _) = we.peel_parens()
+                                && let Some(RefBinding::FoundRow {
+                                    arr_ts,
+                                    arr_chain,
+                                    idx_var,
+                                    ty,
+                                    key_field,
+                                }) = tenv.get(wn).cloned()
+                            {
+                                tenv.insert(
+                                    p0.to_owned(),
+                                    RefBinding::RowSlice {
+                                        item_ts: format!("{arr_ts}[{idx_var}]"),
+                                        idx_ts: idx_var,
+                                        arr_chain,
+                                        ty,
+                                        key_field,
+                                    },
+                                );
+                            } else if let Some(mut sb) = self.try_ref_slice(mod_id, &tenv, &we) {
                                 if let RefBinding::RootSlice { ref mut ty, .. } = sb
                                     && let ModelType::Nullable(inner) = ty.clone()
                                 {
@@ -1228,46 +1414,47 @@ impl<'a> RefViewEmitter<'a> {
             crate::engine::compiler::ui::tx::infer_default_key_field(self.layout, &elem_ty)
         });
 
-        let av = format!("__rf_arr_{u}");
         let vv = format!("__rf_vis_{u}");
-        out.push_str(&format!(
-            "{pad}{{\n{pad}  const {av} = {arr_ts};\n{pad}  const {vv}: number[] = [];\n"
-        ));
+        out.push_str(&format!("{pad}{{\n{pad}  const {vv}: number[] = [];\n"));
         if let Some(ref wa) = where_e {
-            let pred = self.inline_ref_arrow_1(mod_id, env, wa, "__el", "__ri", &elem_ty);
+            let elem_ri = format!("{arr_ts}[__ri]");
+            let pred = self.inline_ref_arrow_1(mod_id, env, wa, &elem_ri, "__ri", &elem_ty);
             out.push_str(&format!(
-                "{pad}  for (let __ri = 0; __ri < {av}.length; __ri++) {{ const __el = {av}[__ri]; if ({pred}) {vv}.push(__ri); }}\n"
+                "{pad}  for (let __ri = 0; __ri < {arr_ts}.length; __ri++) {{ if ({pred}) {vv}.push(__ri); }}\n"
             ));
         } else {
             out.push_str(&format!(
-                "{pad}  for (let __ri = 0; __ri < {av}.length; __ri++) {vv}.push(__ri);\n"
+                "{pad}  for (let __ri = 0; __ri < {arr_ts}.length; __ri++) {vv}.push(__ri);\n"
             ));
         }
         if let Some(ref oa) = order_e {
-            let cmp = self.inline_ref_arrow_2(mod_id, env, oa, "__ea", "__eb", &elem_ty);
+            let elem_a = format!("{arr_ts}[{vv}[__sj]]");
+            let elem_b = format!("{arr_ts}[__sv]");
+            let cmp = self.inline_ref_arrow_2(mod_id, env, oa, &elem_a, &elem_b, &elem_ty);
             out.push_str(&format!(
-                "{pad}  for (let __si = 1; __si < {vv}.length; __si++) {{ const __sv = {vv}[__si]; let __sj = __si - 1; while (__sj >= 0) {{ const __ea = {av}[{vv}[__sj]], __eb = {av}[__sv]; if (({cmp}) > 0) {{ {vv}[__sj + 1] = {vv}[__sj]; __sj--; }} else break; }} {vv}[__sj + 1] = __sv; }}\n"
+                "{pad}  for (let __si = 1; __si < {vv}.length; __si++) {{ const __sv = {vv}[__si]; let __sj = __si - 1; while (__sj >= 0) {{ if (({cmp}) > 0) {{ {vv}[__sj + 1] = {vv}[__sj]; __sj--; }} else break; }} {vv}[__sj + 1] = __sv; }}\n"
             ));
         }
 
+        let elem_vi = format!("{arr_ts}[{vv}[__vi]]");
         let kexpr = match &key_e {
-            Some(ka) => self.inline_ref_arrow_1(mod_id, env, ka, "__el", "__vi", &elem_ty),
+            Some(ka) => self.inline_ref_arrow_1(mod_id, env, ka, &elem_vi, "__vi", &elem_ty),
             None => key_field
                 .as_ref()
-                .map_or_else(|| "__vi".to_owned(), |(k, _)| format!("__el.{k}")),
+                .map_or_else(|| "__vi".to_owned(), |(k, _)| format!("{elem_vi}.{k}")),
         };
         out.push_str(&format!(
-            "{pad}  const __rkeys_{u}: any[] = [];\n{pad}  for (let __vi = 0; __vi < {vv}.length; __vi++) {{ const __el = {av}[{vv}[__vi]]; __rkeys_{u}.push({kexpr}); }}\n{pad}  __pui_checkUniqueKeys(__rkeys_{u});\n"
+            "{pad}  const __rkeys_{u}: any[] = [];\n{pad}  for (let __vi = 0; __vi < {vv}.length; __vi++) {{ __rkeys_{u}.push({kexpr}); }}\n{pad}  __pui_checkUniqueKeys(__rkeys_{u});\n"
         ));
 
-        let ivar = format!("__rf_it_{u}");
         let raw_var = format!("__rf_raw_{u}");
         let vis_var = format!("__rf_vi_{u}");
+        let item_acc = format!("{arr_ts}[{raw_var}]");
         let mut renv = env.clone();
         renv.insert(
             p0,
             RefBinding::RowSlice {
-                item_ts: ivar.clone(),
+                item_ts: item_acc,
                 idx_ts: raw_var.clone(),
                 arr_chain,
                 ty: elem_ty,
@@ -1295,7 +1482,7 @@ impl<'a> RefViewEmitter<'a> {
             indent + 4,
         );
         out.push_str(&format!(
-            "{pad}  for (let {vis_var} = 0; {vis_var} < {vv}.length; {vis_var}++) {{\n{pad}    const {raw_var} = {vv}[{vis_var}];\n{pad}    const {ivar} = {av}[{raw_var}];\n{rbody}{pad}  }}\n{pad}}}\n"
+            "{pad}  for (let {vis_var} = 0; {vis_var} < {vv}.length; {vis_var}++) {{\n{pad}    const {raw_var} = {vv}[{vis_var}];\n{rbody}{pad}  }}\n{pad}}}\n"
         ));
     }
 
@@ -1474,6 +1661,7 @@ impl<'a> RefViewEmitter<'a> {
                             e.peel_parens(),
                             UiExpr::String(_, _) | UiExpr::Template { .. }
                         );
+                        self.scalar_ast_by_ts.insert(pv.clone(), e.clone());
                         pmap.insert(
                             name.clone(),
                             RefBinding::Scalar {
@@ -1533,20 +1721,48 @@ impl<'a> RefViewEmitter<'a> {
             }
         }
 
+        let outer_cenv = cenv.clone();
         let mut cbody = String::new();
-        let cpath = format!("({path_ts} + \"/c{cid}_{u}\")");
+        let cpar = format!("__rcpar_{u}");
+        let cpath_var = format!("__rcpath_{u}");
+        let cpath_expr = format!("({path_ts} + \"/c{cid}_{u}\")");
         let clbl = format!("__cblk_{u}");
         self.emit_ref_stmts(
             comp.module_id,
             &comp.body,
             &mut cenv,
-            parent_ts,
-            &cpath,
+            &cpar,
+            &cpath_var,
             &clbl,
             &mut cbody,
-            indent + 2,
+            4,
         );
-        out.push_str(&format!("{pad}{clbl}: {{\n{cbody}{pad}}}\n"));
+        if let Some(mut extra_locals) = collect_ref_hoisted_locals(&outer_cenv, &cbody) {
+            extra_locals.retain(|id| id != &cpar && id != &cpath_var);
+            if extra_locals.len() <= 6 {
+                let root_ts = self
+                    .layout
+                    .root_type
+                    .as_ref()
+                    .map_or_else(|| "any".to_owned(), |rt| rt.ts_type_str(&self.layout.structs));
+                let extra_params: String = extra_locals
+                    .iter()
+                    .map(|id| format!(", {id}: any"))
+                    .collect();
+                let extra_args: String = extra_locals.iter().map(|id| format!(", {id}")).collect();
+                let fn_name = format!("__ref_comp_{u}");
+                self.hoisted_defs.push_str(&format!(
+                    "function {fn_name}(m: {root_ts}, {cpar}: number, {cpath_var}: string{extra_params}): void {{\n  if (m === null) return;\n  {clbl}: {{\n{cbody}  }}\n}}\n"
+                ));
+                out.push_str(&format!(
+                    "{pad}{fn_name}(m, {parent_ts}, {cpath_expr}{extra_args});\n"
+                ));
+                return;
+            }
+        }
+        out.push_str(&format!(
+            "{pad}{{ const {cpar} = {parent_ts}, {cpath_var} = {cpath_expr};\n{pad}{clbl}: {{\n{cbody}{pad}}}\n{pad}}}\n"
+        ));
     }
 
     fn canonical_class_and_id(&mut self, mod_id: ModuleId, sp: Span, raw: &str) -> (String, i32) {
@@ -1831,7 +2047,7 @@ impl<'a> RefViewEmitter<'a> {
                 }
                 henv.insert(name.to_owned(), RefHandlerCap::Props(sub));
             }
-            RefBinding::Slot { .. } => {}
+            RefBinding::Slot { .. } | RefBinding::FoundRow { .. } => {}
         }
     }
 
@@ -2061,7 +2277,17 @@ impl<'a> RefViewEmitter<'a> {
                     } else {
                         let rts = self.emit_ref_h_scalar(mod_id, ce, henv, hlocals);
                         for (fname, fk) in fields {
-                            push_sk(format!("({rts}).{fname}"), fk, &mut nums, &mut strs);
+                            let fts = if let Some((p1, p2)) = fname.split_once('.') {
+                                let def = match fk {
+                                    FlatScalarKind::String => "\"\"",
+                                    FlatScalarKind::NullableString => "null",
+                                    _ => "0",
+                                };
+                                format!("(({rts}).{p1} != null ? ({rts}).{p1}.{p2} : {def})")
+                            } else {
+                                format!("({rts}).{fname}")
+                            };
+                            push_sk(fts, fk, &mut nums, &mut strs);
                         }
                     }
                 }
@@ -2339,6 +2565,7 @@ impl<'a> RefViewEmitter<'a> {
                     RefBinding::RootSlice { expr_ts, .. } | RefBinding::Scalar { expr_ts, .. },
                 ) => expr_ts.clone(),
                 Some(RefBinding::RowSlice { item_ts, .. }) => item_ts.clone(),
+                Some(RefBinding::FoundRow { idx_var, .. }) => format!("({idx_var} >= 0)"),
                 _ => match self.prog.resolve_value(mod_id, n) {
                     Some(ResolvedSymbol::Buffer(bid)) => {
                         self.prog.buffers[bid].mangled_name.clone()
@@ -2357,14 +2584,18 @@ impl<'a> RefViewEmitter<'a> {
                 ..
             } => {
                 if let UiExpr::Ident(on, _) = object.peel_parens() {
-                    if let Some(RefBinding::Props(pm)) = env.get(on)
-                        && let Some(b) = pm.get(prop)
-                    {
-                        return match b {
-                            RefBinding::RootSlice { expr_ts, .. }
-                            | RefBinding::Scalar { expr_ts, .. } => expr_ts.clone(),
-                            RefBinding::RowSlice { item_ts, .. } => item_ts.clone(),
-                            _ => "0".to_owned(),
+                    if let Some(RefBinding::Props(pm)) = env.get(on) {
+                        return match pm.get(prop) {
+                            Some(
+                                RefBinding::RootSlice { expr_ts, .. }
+                                | RefBinding::Scalar { expr_ts, .. },
+                            ) => expr_ts.clone(),
+                            Some(RefBinding::RowSlice { item_ts, .. }) => item_ts.clone(),
+                            Some(RefBinding::FoundRow { idx_var, .. }) => {
+                                format!("({idx_var} >= 0)")
+                            }
+                            None => "undefined".to_owned(),
+                            Some(_) => "0".to_owned(),
                         };
                     }
                     if let Some(RefBinding::LocalPath { path_expr, .. }) = env.get(on) {
@@ -2430,6 +2661,15 @@ impl<'a> RefViewEmitter<'a> {
                 if let Some(ResolvedSymbol::Intrinsic(ik)) =
                     self.prog.resolve_member_symbol(mod_id, callee)
                 {
+                    if ik == IntrinsicKind::Cx {
+                        let mut parts = Vec::with_capacity(args.len());
+                        for a in args {
+                            if let UiCallArg::Expr(ae) = a {
+                                parts.push(self.emit_ref_expr(mod_id, env, ae, pre, indent));
+                            }
+                        }
+                        return format!("__ref_cx({})", parts.join(", "));
+                    }
                     if matches!(
                         ik,
                         IntrinsicKind::Count
@@ -2441,21 +2681,21 @@ impl<'a> RefViewEmitter<'a> {
                         let u = self.uid();
                         let ats = self.emit_ref_expr(mod_id, env, a0, pre, indent);
                         let rv = format!("__rcmb_{u}");
+                        let elem_acc = format!("{ats}[__i]");
                         let body_s = match args.get(1) {
                             Some(UiCallArg::Expr(ar)) => self.inline_ref_arrow_1(
                                 mod_id,
                                 env,
                                 ar,
-                                "__el",
+                                &elem_acc,
                                 "__i",
                                 &ModelType::Number,
                             ),
                             _ => if ik == IntrinsicKind::Count {
-                                "true"
+                                "true".to_owned()
                             } else {
-                                "__el"
-                            }
-                            .to_owned(),
+                                elem_acc
+                            },
                         };
                         let (init_v, step_v) = match ik {
                             IntrinsicKind::Count => ("0", format!("if ({body_s}) {rv}++;")),
@@ -2470,7 +2710,7 @@ impl<'a> RefViewEmitter<'a> {
                             ),
                         };
                         pre.push_str(&format!(
-                            "{pad}let {rv} = {init_v};\n{pad}{{ const __a = {ats}; for (let __i = 0; __i < __a.length; __i++) {{ const __el = __a[__i]; {step_v} }} }}\n"
+                            "{pad}let {rv} = {init_v};\n{pad}for (let __i = 0; __i < {ats}.length; __i++) {{ {step_v} }}\n"
                         ));
                         return rv;
                     }
@@ -2501,6 +2741,7 @@ impl<'a> RefViewEmitter<'a> {
                     let u = self.uid();
                     let ats = self.emit_ref_expr(mod_id, env, arr_o, pre, indent);
                     let rv = format!("__ram_{u}");
+                    let elem_acc = format!("{ats}[__i]");
                     let pred = args
                         .first()
                         .and_then(|a| match a {
@@ -2508,7 +2749,7 @@ impl<'a> RefViewEmitter<'a> {
                                 mod_id,
                                 env,
                                 e,
-                                "__el",
+                                &elem_acc,
                                 "__i",
                                 &ModelType::Number,
                             )),
@@ -2517,46 +2758,55 @@ impl<'a> RefViewEmitter<'a> {
                         .unwrap_or_else(|| "false".to_owned());
                     match mname.as_str() {
                         "some" => pre.push_str(&format!(
-                            "{pad}let {rv} = false; {{ const __a = {ats}; for (let __i = 0; __i < __a.length; __i++) {{ const __el = __a[__i]; if ({pred}) {{ {rv} = true; break; }} }} }}\n"
+                            "{pad}let {rv} = false; for (let __i = 0; __i < {ats}.length; __i++) {{ if ({pred}) {{ {rv} = true; break; }} }}\n"
                         )),
                         "every" => pre.push_str(&format!(
-                            "{pad}let {rv} = true; {{ const __a = {ats}; for (let __i = 0; __i < __a.length; __i++) {{ const __el = __a[__i]; if (!({pred})) {{ {rv} = false; break; }} }} }}\n"
+                            "{pad}let {rv} = true; for (let __i = 0; __i < {ats}.length; __i++) {{ if (!({pred})) {{ {rv} = false; break; }} }}\n"
                         )),
                         "includes" => {
                             let nd = args
                                 .first()
                                 .and_then(|a| match a {
-                                    UiCallArg::Expr(e) => Some(self.emit_ref_expr(mod_id, env, e, pre, indent)),
+                                    UiCallArg::Expr(e) => {
+                                        Some(self.emit_ref_expr(mod_id, env, e, pre, indent))
+                                    }
                                     UiCallArg::Spread(_, _) => None,
                                 })
                                 .unwrap_or_else(|| "undefined".to_owned());
                             pre.push_str(&format!(
-                                "{pad}let {rv} = false; {{ const __a = {ats}; const __n = {nd}; for (let __i = 0; __i < __a.length; __i++) if (__a[__i] === __n) {{ {rv} = true; break; }} }}\n"
+                                "{pad}let {rv} = false; {{ const __n = {nd}; for (let __i = 0; __i < {ats}.length; __i++) if ({ats}[__i] === __n) {{ {rv} = true; break; }} }}\n"
                             ));
                         }
                         "indexOf" => {
                             let nd = args
                                 .first()
                                 .and_then(|a| match a {
-                                    UiCallArg::Expr(e) => Some(self.emit_ref_expr(mod_id, env, e, pre, indent)),
+                                    UiCallArg::Expr(e) => {
+                                        Some(self.emit_ref_expr(mod_id, env, e, pre, indent))
+                                    }
                                     UiCallArg::Spread(_, _) => None,
                                 })
                                 .unwrap_or_else(|| "undefined".to_owned());
                             pre.push_str(&format!(
-                                "{pad}let {rv} = -1; {{ const __a = {ats}; const __n = {nd}; for (let __i = 0; __i < __a.length; __i++) if (__a[__i] === __n) {{ {rv} = __i; break; }} }}\n"
+                                "{pad}let {rv} = -1; {{ const __n = {nd}; for (let __i = 0; __i < {ats}.length; __i++) if ({ats}[__i] === __n) {{ {rv} = __i; break; }} }}\n"
                             ));
                         }
                         "findIndex" => pre.push_str(&format!(
-                            "{pad}let {rv} = -1; {{ const __a = {ats}; for (let __i = 0; __i < __a.length; __i++) {{ const __el = __a[__i]; if ({pred}) {{ {rv} = __i; break; }} }} }}\n"
+                            "{pad}let {rv} = -1; for (let __i = 0; __i < {ats}.length; __i++) {{ if ({pred}) {{ {rv} = __i; break; }} }}\n"
                         )),
-                        "find" => pre.push_str(&format!(
-                            "{pad}let {rv}: any = null; {{ const __a = {ats}; for (let __i = 0; __i < __a.length; __i++) {{ const __el = __a[__i]; if ({pred}) {{ {rv} = __el; break; }} }} }}\n"
-                        )),
+                        "find" => {
+                            pre.push_str(&format!(
+                                "{pad}let {rv} = -1; for (let __i = 0; __i < {ats}.length; __i++) {{ if ({pred}) {{ {rv} = __i; break; }} }}\n"
+                            ));
+                            return format!("({rv} >= 0 ? {ats}[{rv}] : null)");
+                        }
                         "reduce" => {
                             let init_s = args
                                 .get(1)
                                 .and_then(|a| match a {
-                                    UiCallArg::Expr(e) => Some(self.emit_ref_expr(mod_id, env, e, pre, indent)),
+                                    UiCallArg::Expr(e) => {
+                                        Some(self.emit_ref_expr(mod_id, env, e, pre, indent))
+                                    }
                                     UiCallArg::Spread(_, _) => None,
                                 })
                                 .unwrap_or_else(|| "0".to_owned());
@@ -2564,13 +2814,13 @@ impl<'a> RefViewEmitter<'a> {
                                 .first()
                                 .and_then(|a| match a {
                                     UiCallArg::Expr(e) => {
-                                        Some(self.inline_ref_reduce(mod_id, env, e, &rv, "__el"))
+                                        Some(self.inline_ref_reduce(mod_id, env, e, &rv, &elem_acc))
                                     }
                                     UiCallArg::Spread(_, _) => None,
                                 })
                                 .unwrap_or_else(|| rv.clone());
                             pre.push_str(&format!(
-                                "{pad}let {rv} = {init_s}; {{ const __a = {ats}; for (let __i = 0; __i < __a.length; __i++) {{ const __el = __a[__i]; {rv} = {st}; }} }}\n"
+                                "{pad}let {rv} = {init_s}; for (let __i = 0; __i < {ats}.length; __i++) {{ {rv} = {st}; }}\n"
                             ));
                         }
                         _ => {}
@@ -2930,6 +3180,137 @@ enum RefHandlerCap {
     Props(BTreeMap<String, RefHandlerCap>),
 }
 
+fn is_missing_ref_prop(env: &BTreeMap<String, RefBinding>, expr: &UiExpr) -> bool {
+    if let UiExpr::Member {
+        object,
+        prop,
+        optional: false,
+        ..
+    } = expr.peel_parens()
+        && let UiExpr::Ident(on, _) = object.peel_parens()
+        && let Some(RefBinding::Props(pm)) = env.get(on)
+    {
+        return !pm.contains_key(prop);
+    }
+    false
+}
+
+fn scan_ref_local_idents(ts: &str, out: &mut BTreeSet<String>) {
+    let bytes = ts.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            let id = &ts[start..i];
+            if id.starts_with("__rl_")
+                || id.starts_with("__rfidx_")
+                || id.starts_with("__rp_")
+                || id.starts_with("__rh_")
+                || id.starts_with("__rc_")
+                || id.starts_with("__rcpar_")
+                || id.starts_with("__rcpath_")
+                || id.starts_with("__rf_raw_")
+                || id.starts_with("__rf_vi_")
+                || id.starts_with("__ri_v_")
+                || id.starts_with("__ri_i_")
+                || id.starts_with("__rvl_")
+                || id.starts_with("__rel_")
+            {
+                out.insert(id.to_owned());
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn collect_ref_env_locals(env: &BTreeMap<String, RefBinding>, out: &mut BTreeSet<String>) -> bool {
+    for rb in env.values() {
+        match rb {
+            RefBinding::RootSlice { expr_ts, .. } | RefBinding::Scalar { expr_ts, .. } => {
+                scan_ref_local_idents(expr_ts, out);
+            }
+            RefBinding::RowSlice {
+                item_ts, idx_ts, ..
+            } => {
+                scan_ref_local_idents(item_ts, out);
+                scan_ref_local_idents(idx_ts, out);
+            }
+            RefBinding::FoundRow {
+                arr_ts, idx_var, ..
+            } => {
+                scan_ref_local_idents(arr_ts, out);
+                scan_ref_local_idents(idx_var, out);
+            }
+            RefBinding::LocalPath { path_expr, .. } => {
+                scan_ref_local_idents(path_expr, out);
+            }
+            RefBinding::Handler { hid_ts, cinst_ts } => {
+                scan_ref_local_idents(hid_ts, out);
+                scan_ref_local_idents(cinst_ts, out);
+            }
+            RefBinding::Slot { env: senv, .. } => {
+                if !collect_ref_env_locals(senv, out) {
+                    return false;
+                }
+            }
+            RefBinding::Props(pm) => {
+                if !collect_ref_env_locals(pm, out) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn ref_code_mentions_ident(code: &str, target: &str) -> bool {
+    let bytes = code.as_bytes();
+    let tlen = target.len();
+    if tlen == 0 || bytes.len() < tlen {
+        return false;
+    }
+    let is_id_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let mut pos = 0;
+    while let Some(rel) = code[pos..].find(target) {
+        let idx = pos + rel;
+        let before_ok = idx == 0 || !is_id_char(bytes[idx - 1]);
+        let after_ok = idx + tlen == bytes.len() || !is_id_char(bytes[idx + tlen]);
+        if before_ok && after_ok {
+            return true;
+        }
+        pos = idx + tlen;
+    }
+    false
+}
+
+fn collect_ref_hoisted_locals(
+    env: &BTreeMap<String, RefBinding>,
+    code: &str,
+) -> Option<Vec<String>> {
+    let mut candidates = BTreeSet::new();
+    if !collect_ref_env_locals(env, &mut candidates) {
+        return None;
+    }
+    Some(
+        candidates
+            .into_iter()
+            .filter(|id| {
+                ref_code_mentions_ident(code, id)
+                    && !code.contains(&format!("const {id} ="))
+                    && !code.contains(&format!("let {id} ="))
+            })
+            .collect(),
+    )
+}
+
 fn resolve_ref_hprop(
     callee: &UiExpr,
     henv: &BTreeMap<String, RefHandlerCap>,
@@ -3260,4 +3641,58 @@ export default defineApp({{
         source_tsx,
         steps,
     }
+}
+
+fn resolve_ref_static_const_array(
+    prog: &LinkedProgram,
+    mod_id: ModuleId,
+    object: &UiExpr,
+    env: &BTreeMap<String, RefBinding>,
+    scalar_ast_by_ts: &BTreeMap<String, UiExpr>,
+) -> Option<(
+    String,
+    Vec<crate::engine::compiler::ui::ast::UiArrayElem>,
+)> {
+    use crate::engine::compiler::ui::view::peel_const_table_expr;
+    if let Some(ResolvedSymbol::Const(cid)) = prog.resolve_member_symbol(mod_id, object)
+        && let UiExpr::Array(elems, _) = peel_const_table_expr(&prog.consts[cid].init)
+    {
+        return Some((prog.consts[cid].mangled_name.clone(), elems.clone()));
+    }
+    let expr_ts = match object.peel_parens() {
+        UiExpr::Ident(n, _) => match env.get(n) {
+            Some(RefBinding::Scalar { expr_ts, .. }) => Some(expr_ts.clone()),
+            _ => None,
+        },
+        UiExpr::Member {
+            object: obj, prop, ..
+        } => {
+            if let UiExpr::Ident(pn, _) = obj.peel_parens()
+                && let Some(RefBinding::Props(pmap)) = env.get(pn)
+            {
+                match pmap.get(prop) {
+                    Some(RefBinding::Scalar { expr_ts, .. }) => Some(expr_ts.clone()),
+                    None => return Some(("[]".to_owned(), Vec::new())),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }?;
+    let ast = scalar_ast_by_ts.get(&expr_ts)?;
+    if let UiExpr::Array(elems, _) = peel_const_table_expr(ast) {
+        return Some((expr_ts, elems.clone()));
+    }
+    if let UiExpr::Ident(cname, _) = peel_const_table_expr(ast) {
+        for c in &prog.consts {
+            if (c.local_name == *cname || c.mangled_name == *cname)
+                && let UiExpr::Array(elems, _) = peel_const_table_expr(&c.init)
+            {
+                return Some((c.mangled_name.clone(), elems.clone()));
+            }
+        }
+    }
+    None
 }

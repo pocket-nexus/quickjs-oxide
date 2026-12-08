@@ -92,17 +92,20 @@ export const init = (): OperationsModel => ({
   rows: [],
 });
 
-function buildLabel(m: Draft<OperationsModel>): string {
-  const a = ADJECTIVES[Math.floor(nextRandom(m) * ADJECTIVES.length)]!;
-  const c = COLOURS[Math.floor(nextRandom(m) * COLOURS.length)]!;
-  const n = NOUNS[Math.floor(nextRandom(m) * NOUNS.length)]!;
+function buildLabel(r1: number, r2: number, r3: number): string {
+  const a = ADJECTIVES[Math.floor(r1 * ADJECTIVES.length)]!;
+  const c = COLOURS[Math.floor(r2 * COLOURS.length)]!;
+  const n = NOUNS[Math.floor(r3 * NOUNS.length)]!;
   return `${a} ${c} ${n}`;
 }
 
 export const create100 = tx((m: Draft<OperationsModel>) => {
   m.rows.clear();
   for (let i = 0; i < 100; i++) {
-    m.rows.push({ id: m.nextId, label: buildLabel(m) });
+    const r1 = nextRandom(m);
+    const r2 = nextRandom(m);
+    const r3 = nextRandom(m);
+    m.rows.push({ id: m.nextId, label: buildLabel(r1, r2, r3) });
     m.nextId += 1;
   }
 });
@@ -110,7 +113,10 @@ export const create100 = tx((m: Draft<OperationsModel>) => {
 export const create1000 = tx((m: Draft<OperationsModel>) => {
   m.rows.clear();
   for (let i = 0; i < 1000; i++) {
-    m.rows.push({ id: m.nextId, label: buildLabel(m) });
+    const r1 = nextRandom(m);
+    const r2 = nextRandom(m);
+    const r3 = nextRandom(m);
+    m.rows.push({ id: m.nextId, label: buildLabel(r1, r2, r3) });
     m.nextId += 1;
   }
 });
@@ -118,14 +124,20 @@ export const create1000 = tx((m: Draft<OperationsModel>) => {
 export const replaceAll100 = tx((m: Draft<OperationsModel>) => {
   m.rows.clear();
   for (let i = 0; i < 100; i++) {
-    m.rows.push({ id: m.nextId, label: buildLabel(m) });
+    const r1 = nextRandom(m);
+    const r2 = nextRandom(m);
+    const r3 = nextRandom(m);
+    m.rows.push({ id: m.nextId, label: buildLabel(r1, r2, r3) });
     m.nextId += 1;
   }
 });
 
 export const append100 = tx((m: Draft<OperationsModel>) => {
   for (let i = 0; i < 100; i++) {
-    m.rows.push({ id: m.nextId, label: buildLabel(m) });
+    const r1 = nextRandom(m);
+    const r2 = nextRandom(m);
+    const r3 = nextRandom(m);
+    m.rows.push({ id: m.nextId, label: buildLabel(r1, r2, r3) });
     m.nextId += 1;
   }
 });

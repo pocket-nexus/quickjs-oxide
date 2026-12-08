@@ -23,6 +23,7 @@ pub use crate::engine::compiler::ui::style::{
 pub use crate::engine::compiler::ui::tx::{CopyingArrayOpRecord, SplitFunctionRecord};
 pub use crate::engine::compiler::ui::view::HostEncoding;
 pub use oxide_core::ui_host;
+use oxide_core::ui_host::UiBackend;
 
 use crate::engine::compiler::ui::{
     DEFAULT_DIRTY_BIT_BUDGET, PipelineConfig, inspect_artifacts, run_check_pipeline,
@@ -283,7 +284,7 @@ pub fn run_headless_oxc_smoke(
         }
     }
 
-    let gc_before = rt.memory_report().collections;
+    let gc_before = rt.telemetry().gc_collections;
     let mut idle_skipped = 0usize;
     for step in 1..=frames {
         let tick = step as u64;
@@ -317,7 +318,7 @@ pub fn run_headless_oxc_smoke(
         }
     }
 
-    let gc_after = rt.memory_report().collections;
+    let gc_after = rt.telemetry().gc_collections;
     let final_checksum = drv.scene_checksum();
     let host_ops = drv.host_op_count();
     let schema = drv.schema().to_owned();

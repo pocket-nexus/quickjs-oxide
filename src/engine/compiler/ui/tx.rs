@@ -275,8 +275,8 @@ pub fn infer_default_key_field(
 struct RequestCallbackDescriptor {
     cb_id: u16,
     target_tx_id: usize,
-    /// `true` if `Result<T, E>` flat record (`(ok, value, error)`), `false` if direct scalar result.
-    takes_result_record: bool,
+    /// `Some(fields)` if `Result<T, E>` flat record (`(ok, value | value.<f>, error)`), `None` if direct scalar result.
+    result_record_fields: Option<Vec<(String, FlatScalarKind)>>,
 }
 
 struct TxCompiler<'a> {
@@ -398,6 +398,16 @@ impl<'a> TxCompiler<'a> {
                 continue;
             }
             let h = self.prog.helpers[hid].clone();
+            if self.prog.modules[h.module_id]
+                .logical_path
+                .ends_with("perceus-ui/nav.tsx")
+                && matches!(
+                    h.local_name.as_str(),
+                    "push" | "pop" | "replace" | "resetTo" | "top"
+                )
+            {
+                continue;
+            }
             let is_init = Some(hid) == init_hid;
             let expected_ret = if is_init {
                 self.layout.root_type.clone()
@@ -536,7 +546,7 @@ impl<'a> TxCompiler<'a> {
                 FlatArgShape::Record(fields) => {
                     let mut fmap = BTreeMap::new();
                     for (fname, fkind) in fields {
-                        let flat_name = format!("{pname}__{fname}");
+                        let flat_name = format!("{pname}__{}", sanitize_ident(&fname));
                         let (ts_type, is_string) = match fkind {
                             FlatScalarKind::Number | FlatScalarKind::NullableNumber => {
                                 ("number", false)
@@ -1387,11 +1397,21 @@ impl<'a> TxCompiler<'a> {
                 return;
             }
             let mut writes = std::mem::take(pending);
-            for (_, rhs_ts) in &mut writes {
+            for (ch, rhs_ts) in &mut writes {
                 if rhs_ts.contains("_d") {
                     let uid = this.fresh_uid();
                     let tmp = format!("__pw_{uid}");
                     out.push_str(&format!("{pad}const {tmp} = __pui_id({rhs_ts});\n"));
+                    *rhs_ts = tmp;
+                } else if rhs_ts.contains('{') || rhs_ts.contains('[') {
+                    let uid = this.fresh_uid();
+                    let tmp = format!("__pw_{uid}");
+                    let annot = this
+                        .layout
+                        .resolve_field_chain(slice_type, ch)
+                        .map(|mty| format!(": {}", mty.ts_type_str(&this.layout.structs)))
+                        .unwrap_or_default();
+                    out.push_str(&format!("{pad}const {tmp}{annot} = {rhs_ts};\n"));
                     *rhs_ts = tmp;
                 }
             }
@@ -1406,6 +1426,56 @@ impl<'a> TxCompiler<'a> {
         };
 
         for stmt in stmts {
+            // If `stmt` is `UiStmt::Expr` containing `nextRandom(...)`, flush pending writes, hoist `nextRandom(...)`
+            // via spread-friendly `SetPackedSlot`, and then lower the rewritten expression!
+            if let UiStmt::Expr(expr, _) = stmt
+                && self.expr_contains_next_random(mod_id, expr)
+            {
+                flush_pending(
+                    self,
+                    &mut pending_struct_writes,
+                    out,
+                    saw_model_reuse,
+                    shapes_emitted,
+                );
+                let rewritten = self.hoist_next_random_in_expr(
+                    tid,
+                    mod_id,
+                    slice_type,
+                    record_rewrites,
+                    cursors,
+                    expr,
+                    out,
+                    indent,
+                    saw_model_reuse,
+                    shapes_emitted,
+                );
+                if let Some((field_chain, rhs_ts)) = self.try_extract_struct_field_write(
+                    mod_id,
+                    slice_type,
+                    record_rewrites,
+                    cursors,
+                    &rewritten,
+                ) {
+                    pending_struct_writes.push((field_chain, rhs_ts));
+                } else {
+                    self.lower_tx_expr_stmt(
+                        tid,
+                        mod_id,
+                        slice_type,
+                        record_rewrites,
+                        fx_param,
+                        cursors,
+                        &rewritten,
+                        out,
+                        indent,
+                        saw_model_reuse,
+                        shapes_emitted,
+                    );
+                }
+                continue;
+            }
+
             // Try recognizing a simple mergeable struct field write `d.a = v` or `d.a.b += v`!
             if let UiStmt::Expr(expr, _) = stmt
                 && let Some((field_chain, rhs_ts)) = self.try_extract_struct_field_write(
@@ -1536,12 +1606,28 @@ impl<'a> TxCompiler<'a> {
                                 .map(|s| ModelType::Struct(s.id)),
                             _ => None,
                         });
+                        let init_rewritten = if self.expr_contains_next_random(mod_id, init) {
+                            Some(self.hoist_next_random_in_expr(
+                                tid,
+                                mod_id,
+                                slice_type,
+                                record_rewrites,
+                                cursors,
+                                init,
+                                out,
+                                indent,
+                                saw_model_reuse,
+                                shapes_emitted,
+                            ))
+                        } else {
+                            None
+                        };
                         let rhs = self.emit_tx_value_expr(
                             mod_id,
                             slice_type,
                             record_rewrites,
                             cursors,
-                            init,
+                            init_rewritten.as_ref().unwrap_or(init),
                             exp_mty.as_ref(),
                         );
                         out.push_str(&format!("{pad}{kw} {vname} = {rhs};\n"));
@@ -1551,10 +1637,79 @@ impl<'a> TxCompiler<'a> {
                     cond,
                     then_branch,
                     else_branch,
-                    ..
+                    span: if_span,
                 } => {
-                    let cond_ts =
-                        self.emit_tx_cond_expr(mod_id, slice_type, record_rewrites, cursors, cond);
+                    let cond_ts = if let UiExpr::Call { callee, args, .. } = cond.peel_parens()
+                        && let Some(ResolvedSymbol::Helper(hid)) =
+                            self.prog.resolve_member_symbol(mod_id, callee)
+                        && self.prog.modules[self.prog.helpers[hid].module_id]
+                            .logical_path
+                            .ends_with("perceus-ui/nav.tsx")
+                        && self.prog.helpers[hid].local_name == "pop"
+                        && let Some(UiCallArg::Expr(nav_arg)) = args.first()
+                        && let Some(DraftLValue::StructField(nav_chain)) = self
+                            .resolve_draft_lvalue(
+                                mod_id,
+                                slice_type,
+                                record_rewrites,
+                                cursors,
+                                nav_arg,
+                            )
+                    {
+                        let mut stack_chain = nav_chain.clone();
+                        stack_chain.push("stack".to_owned());
+                        let mut index_chain = nav_chain.clone();
+                        index_chain.push("index".to_owned());
+                        let nav_ts = if nav_chain.is_empty() {
+                            "_d".to_owned()
+                        } else {
+                            format!("_d.{}", nav_chain.join("."))
+                        };
+                        let uid = self.fresh_uid();
+                        let pop_flag = format!("__pop_ok_{uid}");
+                        let idx_tmp = format!("__nav_idx_{uid}");
+                        out.push_str(&format!(
+                            "{pad}let {pop_flag} = false;\n{pad}if ({nav_ts}.stack.length > 1) {{\n"
+                        ));
+                        let _ = self.emit_linear_array_op_stmt(
+                            tid,
+                            mod_id,
+                            *if_span,
+                            slice_type,
+                            record_rewrites,
+                            cursors,
+                            &stack_chain,
+                            "pop",
+                            &[],
+                            None,
+                            out,
+                            indent + 2,
+                            saw_model_reuse,
+                            shapes_emitted,
+                        );
+                        out.push_str(&format!(
+                            "{pad}  const {idx_tmp} = ({nav_ts}.stack.length - 1);\n"
+                        ));
+                        self.emit_root_write_dirty(
+                            tid,
+                            &[ModelPath::Field(index_chain.clone())],
+                            out,
+                            indent + 2,
+                        );
+                        let sp_rhs = self.build_merged_spread_expr(
+                            "_d",
+                            slice_type,
+                            &[(index_chain, idx_tmp)],
+                            shapes_emitted,
+                        );
+                        out.push_str(&format!(
+                            "{pad}  _d = {sp_rhs};\n{pad}  {pop_flag} = true;\n{pad}}}\n"
+                        ));
+                        *saw_model_reuse = true;
+                        pop_flag
+                    } else {
+                        self.emit_tx_cond_expr(mod_id, slice_type, record_rewrites, cursors, cond)
+                    };
                     out.push_str(&format!("{pad}if ({cond_ts}) {{\n"));
                     // Set conditional dirty bits on branch entry
                     let dom_id = self.summaries.txs[tid].domain_id;
@@ -2264,6 +2419,198 @@ impl<'a> TxCompiler<'a> {
                     return;
                 }
 
+                // 2b. `perceus-ui/nav` draft helpers: `push(d.nav, r)`, `pop(d.nav)`, `replace(d.nav, r)`, `resetTo(d.nav, r)`
+                if let Some(ResolvedSymbol::Helper(hid)) =
+                    self.prog.resolve_member_symbol(mod_id, callee)
+                    && self.prog.modules[self.prog.helpers[hid].module_id]
+                        .logical_path
+                        .ends_with("perceus-ui/nav.tsx")
+                {
+                    let hname = self.prog.helpers[hid].local_name.clone();
+                    if matches!(hname.as_str(), "push" | "pop" | "replace" | "resetTo")
+                        && let Some(UiCallArg::Expr(nav_arg)) = args.first()
+                        && let Some(DraftLValue::StructField(nav_chain)) = self
+                            .resolve_draft_lvalue(
+                                mod_id,
+                                slice_type,
+                                record_rewrites,
+                                cursors,
+                                nav_arg,
+                            )
+                    {
+                        let mut stack_chain = nav_chain.clone();
+                        stack_chain.push("stack".to_owned());
+                        let mut index_chain = nav_chain.clone();
+                        index_chain.push("index".to_owned());
+                        let nav_ts = if nav_chain.is_empty() {
+                            "_d".to_owned()
+                        } else {
+                            format!("_d.{}", nav_chain.join("."))
+                        };
+                        match hname.as_str() {
+                            "push" => {
+                                let _ = self.emit_linear_array_op_stmt(
+                                    tid,
+                                    mod_id,
+                                    *span,
+                                    slice_type,
+                                    record_rewrites,
+                                    cursors,
+                                    &stack_chain,
+                                    "push",
+                                    &args[1..],
+                                    None,
+                                    out,
+                                    indent,
+                                    saw_model_reuse,
+                                    shapes_emitted,
+                                );
+                                let uid = self.fresh_uid();
+                                let idx_tmp = format!("__nav_idx_{uid}");
+                                out.push_str(&format!(
+                                    "{pad}const {idx_tmp} = ({nav_ts}.stack.length - 1);\n"
+                                ));
+                                self.emit_root_write_dirty(
+                                    tid,
+                                    &[ModelPath::Field(index_chain.clone())],
+                                    out,
+                                    indent,
+                                );
+                                let sp_rhs = self.build_merged_spread_expr(
+                                    "_d",
+                                    slice_type,
+                                    &[(index_chain, idx_tmp)],
+                                    shapes_emitted,
+                                );
+                                out.push_str(&format!("{pad}_d = {sp_rhs};\n"));
+                                *saw_model_reuse = true;
+                            }
+                            "pop" => {
+                                out.push_str(&format!("{pad}if ({nav_ts}.stack.length > 1) {{\n"));
+                                let _ = self.emit_linear_array_op_stmt(
+                                    tid,
+                                    mod_id,
+                                    *span,
+                                    slice_type,
+                                    record_rewrites,
+                                    cursors,
+                                    &stack_chain,
+                                    "pop",
+                                    &[],
+                                    None,
+                                    out,
+                                    indent + 2,
+                                    saw_model_reuse,
+                                    shapes_emitted,
+                                );
+                                let uid = self.fresh_uid();
+                                let idx_tmp = format!("__nav_idx_{uid}");
+                                out.push_str(&format!(
+                                    "{pad}  const {idx_tmp} = ({nav_ts}.stack.length - 1);\n"
+                                ));
+                                self.emit_root_write_dirty(
+                                    tid,
+                                    &[ModelPath::Field(index_chain.clone())],
+                                    out,
+                                    indent + 2,
+                                );
+                                let sp_rhs = self.build_merged_spread_expr(
+                                    "_d",
+                                    slice_type,
+                                    &[(index_chain, idx_tmp)],
+                                    shapes_emitted,
+                                );
+                                out.push_str(&format!("{pad}  _d = {sp_rhs};\n{pad}}}\n"));
+                                *saw_model_reuse = true;
+                            }
+                            "replace" => {
+                                if let Some(UiCallArg::Expr(route_arg)) = args.get(1) {
+                                    let elem_ty = match self
+                                        .layout
+                                        .resolve_field_chain(slice_type, &stack_chain)
+                                    {
+                                        Some(ModelType::Array(e)) => *e,
+                                        _ => ModelType::Number,
+                                    };
+                                    let val_ts = self.emit_tx_value_expr(
+                                        mod_id,
+                                        slice_type,
+                                        record_rewrites,
+                                        cursors,
+                                        route_arg,
+                                        Some(&elem_ty),
+                                    );
+                                    let idx_ts = format!("{nav_ts}.index");
+                                    self.emit_array_elem_update(
+                                        tid,
+                                        slice_type,
+                                        &stack_chain,
+                                        &elem_ty,
+                                        &idx_ts,
+                                        &[],
+                                        AssignOp::Assign,
+                                        &val_ts,
+                                        out,
+                                        indent,
+                                        saw_model_reuse,
+                                        shapes_emitted,
+                                    );
+                                }
+                            }
+                            "resetTo" => {
+                                let _ = self.emit_linear_array_op_stmt(
+                                    tid,
+                                    mod_id,
+                                    *span,
+                                    slice_type,
+                                    record_rewrites,
+                                    cursors,
+                                    &stack_chain,
+                                    "clear",
+                                    &[],
+                                    None,
+                                    out,
+                                    indent,
+                                    saw_model_reuse,
+                                    shapes_emitted,
+                                );
+                                let _ = self.emit_linear_array_op_stmt(
+                                    tid,
+                                    mod_id,
+                                    *span,
+                                    slice_type,
+                                    record_rewrites,
+                                    cursors,
+                                    &stack_chain,
+                                    "push",
+                                    &args[1..],
+                                    None,
+                                    out,
+                                    indent,
+                                    saw_model_reuse,
+                                    shapes_emitted,
+                                );
+                                self.emit_root_write_dirty(
+                                    tid,
+                                    &[ModelPath::Field(index_chain.clone())],
+                                    out,
+                                    indent,
+                                );
+                                let sp_rhs = self.build_merged_spread_expr(
+                                    "_d",
+                                    slice_type,
+                                    &[(index_chain, "0".to_owned())],
+                                    shapes_emitted,
+                                );
+                                out.push_str(&format!("{pad}_d = {sp_rhs};\n"));
+                                *saw_model_reuse = true;
+                            }
+                            _ => {}
+                        }
+                        return;
+                    }
+                }
+
                 // 3. Linear array operations `d.items.push(...)`, `removeWhere(...)`, `sortBy(...)`, `swap(...)`, etc.!
                 if let UiExpr::Member { object, prop, .. } = callee.peel_parens()
                     && let Some(DraftLValue::StructField(arr_chain)) = self.resolve_draft_lvalue(
@@ -2487,6 +2834,44 @@ impl<'a> TxCompiler<'a> {
                 self.ownership_obligations
                     .push((hname.clone(), 0, Span::default(), true));
             }
+            if arr_chain.len() >= 2 {
+                let depth = arr_chain.len() - 1;
+                let parent_chain = arr_chain[..depth].to_vec();
+                let arr_field = &arr_chain[depth];
+                let parent_ty = self
+                    .layout
+                    .resolve_field_chain(slice_type, &parent_chain)
+                    .unwrap_or_else(|| slice_type.clone());
+                let parent_ts = parent_ty.ts_type_str(&self.layout.structs);
+                let wname = format!("__pui_ewrap_{uid}");
+                let inner_spread = self.build_single_field_override_spread(
+                    "_p",
+                    &parent_ty,
+                    arr_field,
+                    &format!("_p.{arr_field}.with(__idx, {hname}(_p.{arr_field}[__idx], __v))"),
+                );
+                self.helper_defs.push_str(&format!(
+                    "function {wname}(_p: {parent_ts}, __idx: number, __v: any): {parent_ts} {{\n  return {inner_spread};\n}}\n"
+                ));
+                if parent_ty.is_non_scalar_heap() {
+                    self.ownership_obligations
+                        .push((wname.clone(), 0, Span::default(), true));
+                }
+                shapes_emitted.insert("array-with-in-place".to_owned());
+                let parent_acc = format_chain_access("_d", &parent_chain);
+                let outer = self.build_merged_spread_expr(
+                    "_d",
+                    slice_type,
+                    &[(
+                        parent_chain,
+                        format!("{wname}({parent_acc}, {idx_var}, {val_var})"),
+                    )],
+                    shapes_emitted,
+                );
+                out.push_str(&format!("{pad}_d = {outer};\n"));
+                *saw_model_reuse = true;
+                return;
+            }
             let arr_acc = format_chain_access("_d", arr_chain);
             format!("{hname}({arr_acc}[{idx_var}], {val_var})")
         };
@@ -2504,15 +2889,35 @@ impl<'a> TxCompiler<'a> {
             );
             out.push_str(&format!("{pad}_d = {outer};\n"));
         } else {
+            let depth = arr_chain.len() - 1;
+            let parent_chain = arr_chain[..depth].to_vec();
+            let arr_field = &arr_chain[depth];
+            let parent_ty = self
+                .layout
+                .resolve_field_chain(slice_type, &parent_chain)
+                .unwrap_or_else(|| slice_type.clone());
+            let parent_ts = parent_ty.ts_type_str(&self.layout.structs);
+            let wname = format!("__pui_ewrap_{uid}");
+            let inner_spread = self.build_single_field_override_spread(
+                "_p",
+                &parent_ty,
+                arr_field,
+                &format!("_p.{arr_field}.with(__idx, __v)"),
+            );
+            self.helper_defs.push_str(&format!(
+                "function {wname}(_p: {parent_ts}, __idx: number, __v: any): {parent_ts} {{\n  return {inner_spread};\n}}\n"
+            ));
+            if parent_ty.is_non_scalar_heap() {
+                self.ownership_obligations
+                    .push((wname.clone(), 0, Span::default(), true));
+            }
+            let parent_acc = format_chain_access("_d", &parent_chain);
             let spread = self.build_merged_spread_expr(
                 "_d",
                 slice_type,
                 &[(
-                    arr_chain.to_vec(),
-                    format!(
-                        "{}.with({idx_var}, {new_elem_expr})",
-                        format_chain_access("_d", arr_chain)
-                    ),
+                    parent_chain,
+                    format!("{wname}({parent_acc}, {idx_var}, {new_elem_expr})"),
                 )],
                 shapes_emitted,
             );
@@ -2583,63 +2988,21 @@ impl<'a> TxCompiler<'a> {
         let arr_access = format_chain_access("_d", arr_chain);
         let uid = self.fresh_uid();
 
-        // `swap(i, j)` uses in-place `.with(...)` with zero array copy!
-        if op_name == "swap" && args.len() >= 2 {
-            let (UiCallArg::Expr(a0), UiCallArg::Expr(a1)) = (&args[0], &args[1]) else {
-                return false;
-            };
-            let i_ts =
-                self.emit_tx_value_expr(mod_id, slice_type, record_rewrites, cursors, a0, None);
-            let j_ts =
-                self.emit_tx_value_expr(mod_id, slice_type, record_rewrites, cursors, a1, None);
-            out.push_str(&format!(
-                "{pad}const __sw_i_{uid} = ({i_ts}) | 0, __sw_j_{uid} = ({j_ts}) | 0;\n"
-            ));
-            out.push_str(&format!(
-                "{pad}if (__sw_i_{uid} !== __sw_j_{uid}) {{\n{pad}  const __sw_a_{uid} = {arr_access}[__sw_i_{uid}], __sw_b_{uid} = {arr_access}[__sw_j_{uid}];\n"
-            ));
-            self.emit_root_write_dirty(
-                tid,
-                &[
-                    ModelPath::ArrayStructure(arr_chain.to_vec()),
-                    ModelPath::ArrayElements(arr_chain.to_vec()),
-                ],
-                out,
-                indent + 2,
-            );
-            let s1 = self.build_merged_spread_expr(
-                "_d",
-                slice_type,
-                &[(
-                    arr_chain.to_vec(),
-                    format!("{arr_access}.with(__sw_i_{uid}, __sw_b_{uid})"),
-                )],
-                shapes_emitted,
-            );
-            let s2 = self.build_merged_spread_expr(
-                "_d",
-                slice_type,
-                &[(
-                    arr_chain.to_vec(),
-                    format!("{arr_access}.with(__sw_j_{uid}, __sw_a_{uid})"),
-                )],
-                shapes_emitted,
-            );
-            out.push_str(&format!("{pad}  _d = {s1};\n{pad}  _d = {s2};\n{pad}}}\n"));
-            shapes_emitted.insert("array-swap-in-place".to_owned());
-            *saw_model_reuse = true;
-            return true;
+        let is_e4_in_place = matches!(
+            (op_name, args.len()),
+            ("push", 1) | ("insert", 2) | ("swap", 2) | ("clear", _) | ("truncate", 1)
+        );
+        if !is_e4_in_place {
+            // Record length-changing / reordering array op that still copies in `UiBuildReport` (`implementation.md` 2.8)
+            let ui_sp = self.prog.span_of(mod_id, span);
+            self.copying_array_ops.push(CopyingArrayOpRecord {
+                tx_name: self.prog.txs[tid].local_name.clone(),
+                operation: format!("{}.{op_name}", arr_chain.join(".")),
+                file: ui_sp.file,
+                line: ui_sp.start_line,
+                col: ui_sp.start_col,
+            });
         }
-
-        // Record length-changing / reordering array op in `UiBuildReport` (`implementation.md` 2.8)
-        let ui_sp = self.prog.span_of(mod_id, span);
-        self.copying_array_ops.push(CopyingArrayOpRecord {
-            tx_name: self.prog.txs[tid].local_name.clone(),
-            operation: format!("{}.{op_name}", arr_chain.join(".")),
-            file: ui_sp.file,
-            line: ui_sp.start_line,
-            col: ui_sp.start_col,
-        });
         shapes_emitted.insert(format!("linear-array-{op_name}"));
 
         // Generate a dedicated closure-free helper `function __pui_arrop_<uid>(_a: T[], ...): T[]`
@@ -2668,19 +3031,24 @@ impl<'a> TxCompiler<'a> {
                         h_call_args.push(tmp);
                     }
                 }
-                let mut h_body = format!("  const __n = _a.length, __out: {arr_ts} = [];\n");
-                if op_name == "unshift" {
-                    for ai in 0..h_call_args.len() {
-                        h_body.push_str(&format!("  __out.push(__v{ai});\n"));
+                let h_body = if op_name == "push" && h_call_args.len() == 1 {
+                    "  return [..._a, __v0];\n".to_owned()
+                } else {
+                    let mut body = format!("  const __n = _a.length, __out: {arr_ts} = [];\n");
+                    if op_name == "unshift" {
+                        for ai in 0..h_call_args.len() {
+                            body.push_str(&format!("  __out.push(__v{ai});\n"));
+                        }
                     }
-                }
-                h_body.push_str("  for (let __i = 0; __i < __n; __i++) __out.push(_a[__i]);\n");
-                if op_name == "push" {
-                    for ai in 0..h_call_args.len() {
-                        h_body.push_str(&format!("  __out.push(__v{ai});\n"));
+                    body.push_str("  for (let __i = 0; __i < __n; __i++) __out.push(_a[__i]);\n");
+                    if op_name == "push" {
+                        for ai in 0..h_call_args.len() {
+                            body.push_str(&format!("  __out.push(__v{ai});\n"));
+                        }
                     }
-                }
-                h_body.push_str("  return __out;\n");
+                    body.push_str("  return __out;\n");
+                    body
+                };
                 self.helper_defs.push_str(&format!(
                     "function {hname}({}): {arr_ts} {{\n{h_body}}}\n",
                     h_params.join(", ")
@@ -2728,16 +3096,20 @@ impl<'a> TxCompiler<'a> {
                     let ti = format!("__ins_i_{uid}");
                     let tv = format!("__ins_v_{uid}");
                     pre_eval.push_str(&format!(
-                        "{pad}const {ti} = ({idx_s}) | 0;\n{pad}const {tv}: {elem_ts} = __pui_id({val_s});\n"
+                        "{pad}const {ti} = Math.max(0, ({idx_s}) | 0);\n{pad}const {tv}: {elem_ts} = __pui_id({val_s});\n"
                     ));
                     h_params.push("__idx: number".to_owned());
                     h_params.push(format!("__val: {elem_ts}"));
                     h_call_args.push(ti);
                     h_call_args.push(tv);
                 }
-                let h_body = format!(
-                    "  const __n = _a.length, __out: {arr_ts} = [];\n  const __at = __idx < 0 ? 0 : (__idx > __n ? __n : __idx);\n  for (let __i = 0; __i < __at; __i++) __out.push(_a[__i]);\n  __out.push(__val);\n  for (let __i = __at; __i < __n; __i++) __out.push(_a[__i]);\n  return __out;\n"
-                );
+                let h_body = if h_call_args.len() == 2 {
+                    "  return _a.toSpliced(__idx, 0, __val);\n".to_owned()
+                } else {
+                    format!(
+                        "  const __n = _a.length, __out: {arr_ts} = [];\n  for (let __i = 0; __i < __n; __i++) __out.push(_a[__i]);\n  return __out;\n"
+                    )
+                };
                 self.helper_defs.push_str(&format!(
                     "function {hname}({}): {arr_ts} {{\n{h_body}}}\n",
                     h_params.join(", ")
@@ -2817,6 +3189,42 @@ impl<'a> TxCompiler<'a> {
                     h_params.join(", ")
                 ));
             }
+            "swap" => {
+                if args.len() >= 2
+                    && let (UiCallArg::Expr(a0), UiCallArg::Expr(a1)) = (&args[0], &args[1])
+                {
+                    let i_ts = self.emit_tx_value_expr(
+                        mod_id,
+                        slice_type,
+                        record_rewrites,
+                        cursors,
+                        a0,
+                        None,
+                    );
+                    let j_ts = self.emit_tx_value_expr(
+                        mod_id,
+                        slice_type,
+                        record_rewrites,
+                        cursors,
+                        a1,
+                        None,
+                    );
+                    let ti = format!("__sw_i_{uid}");
+                    let tj = format!("__sw_j_{uid}");
+                    pre_eval.push_str(&format!(
+                        "{pad}const {ti} = ({i_ts}) | 0, {tj} = ({j_ts}) | 0;\n"
+                    ));
+                    h_params.push("__i: number".to_owned());
+                    h_params.push("__j: number".to_owned());
+                    h_call_args.push(ti);
+                    h_call_args.push(tj);
+                }
+                let h_body = "  return _a.with(__i, _a[__j]).with(__j, _a[__i]);\n";
+                self.helper_defs.push_str(&format!(
+                    "function {hname}({}): {arr_ts} {{\n{h_body}}}\n",
+                    h_params.join(", ")
+                ));
+            }
             "move" => {
                 if args.len() >= 2
                     && let (UiCallArg::Expr(fe), UiCallArg::Expr(te)) = (&args[0], &args[1])
@@ -2856,7 +3264,7 @@ impl<'a> TxCompiler<'a> {
                 ));
             }
             "clear" => {
-                let h_body = format!("  const __out: {arr_ts} = [];\n  return __out;\n");
+                let h_body = "  return _a.slice(0, 0);\n";
                 self.helper_defs.push_str(&format!(
                     "function {hname}({}): {arr_ts} {{\n{h_body}}}\n",
                     h_params.join(", ")
@@ -2873,13 +3281,15 @@ impl<'a> TxCompiler<'a> {
                         None,
                     );
                     let tn = format!("__tr_n_{uid}");
-                    pre_eval.push_str(&format!("{pad}const {tn} = ({n_s}) | 0;\n"));
+                    pre_eval.push_str(&format!("{pad}const {tn} = Math.max(0, ({n_s}) | 0);\n"));
                     h_params.push("__lim: number".to_owned());
                     h_call_args.push(tn);
                 }
-                let h_body = format!(
-                    "  const __m = __lim < 0 ? 0 : (__lim < _a.length ? __lim : _a.length), __out: {arr_ts} = [];\n  for (let __i = 0; __i < __m; __i++) __out.push(_a[__i]);\n  return __out;\n"
-                );
+                let h_body = if h_call_args.len() == 1 {
+                    "  return _a.slice(0, __lim);\n".to_owned()
+                } else {
+                    "  return _a.slice(0, 0);\n".to_owned()
+                };
                 self.helper_defs.push_str(&format!(
                     "function {hname}({}): {arr_ts} {{\n{h_body}}}\n",
                     h_params.join(", ")
@@ -3016,7 +3426,7 @@ impl<'a> TxCompiler<'a> {
                 let field_name = &arr_chain[depth];
                 let wrap_uid = self.fresh_uid();
                 let wrap_fn = format!("__pui_arrwrap_{wrap_uid}");
-                if depth == innermost_depth || 1 + extra_fwd.len() > 8 {
+                if 1 + extra_fwd.len() > 8 {
                     let inner_spread = self.build_merged_spread_expr(
                         "_p",
                         &parent_ty,
@@ -3435,20 +3845,23 @@ impl<'a> TxCompiler<'a> {
         else {
             return None;
         };
-        let takes_result_record = self.prog.txs[target_tx_id]
+        let result_record_fields = self.prog.txs[target_tx_id]
             .arg_params
             .first()
             .and_then(|p| p.ty.as_ref())
             .and_then(|t| {
                 classify_flat_arg_type(self.prog, self.prog.txs[target_tx_id].module_id, t)
             })
-            .is_some_and(|sh| matches!(sh, FlatArgShape::Record(_)));
+            .and_then(|sh| match sh {
+                FlatArgShape::Record(fields) => Some(fields),
+                _ => None,
+            });
 
         let cb_id = self.request_callbacks.len() as u16;
         self.request_callbacks.push(RequestCallbackDescriptor {
             cb_id,
             target_tx_id,
-            takes_result_record,
+            result_record_fields,
         });
         // Current active step message's `(lens, rowKey, rowHint)` are stored in `__pui_cur_lens`, etc.!
         Some((
@@ -3581,13 +3994,25 @@ impl<'a> TxCompiler<'a> {
         expr: &UiExpr,
         expected: Option<&ModelType>,
     ) -> String {
-        // 1. Check flattened record parameter field read `r.ok` -> `r__ok`!
-        if let UiExpr::Member { object, prop, .. } = expr.peel_parens()
-            && let UiExpr::Ident(obj_n, _) = object.peel_parens()
-            && let Some(fmap) = record_rewrites.get(obj_n)
-            && let Some(flat_var) = fmap.get(prop)
-        {
-            return flat_var.clone();
+        // 1. Check flattened record parameter field read `r.ok` -> `r__ok` (or 2-level `r.value.hour` -> `r__value_hour`)!
+        if let UiExpr::Member { object, prop, .. } = expr.peel_parens() {
+            if let UiExpr::Ident(obj_n, _) = object.peel_parens()
+                && let Some(fmap) = record_rewrites.get(obj_n)
+                && let Some(flat_var) = fmap.get(prop)
+            {
+                return flat_var.clone();
+            }
+            if let UiExpr::Member {
+                object: inner_obj,
+                prop: inner_prop,
+                ..
+            } = object.peel_parens()
+                && let UiExpr::Ident(obj_n, _) = inner_obj.peel_parens()
+                && let Some(fmap) = record_rewrites.get(obj_n)
+                && let Some(flat_var) = fmap.get(&format!("{inner_prop}.{prop}"))
+            {
+                return flat_var.clone();
+            }
         }
 
         // 2. Check draft cursor read `d.nextId`, `it.done` -> `_d.nextId`, `_d.items[__idx].done`!
@@ -4056,13 +4481,15 @@ impl<'a> TxCompiler<'a> {
 
         // 2. Emit `__pui_step(m: Model): Model`!
         // Remember: Drain ONLY the messages that were in the queue when `step` started (`implementation.md` 6.2 Drain policy)!
-        out.push_str(&format!(
+        let mut step_wrappers = String::new();
+        let mut step_out = String::new();
+        step_out.push_str(&format!(
             "function __pui_step(m: {root_ts}): {root_ts} {{\n"
         ));
         if self.tx_infos.is_empty() {
-            out.push_str("  __pui_q_clear();\n  return { ...m };\n}\n");
+            step_out.push_str("  __pui_q_clear();\n  return { ...m };\n}\n");
         } else {
-            out.push_str(
+            step_out.push_str(
                 "  const __end = __pui_q_count;\n  for (let __qi = 0; __qi < __end; __qi++) {\n    const __slot = (__pui_q_head + __qi) & __PUI_Q_MASK;\n    const __tx = __PUI_Q_TX[__slot];\n    const __lens = __PUI_Q_LENS[__slot];\n    const __rkn = __PUI_Q_RKN[__slot];\n    const __rks = __PUI_Q_RKS[__slot];\n    const __rh = __PUI_Q_HINT[__slot];\n    const __nb = __PUI_Q_NBASE[__slot];\n    const __sb = __PUI_Q_SBASE[__slot];\n    __pui_cur_tx = __tx; __pui_cur_lens = __lens; __pui_cur_rk_num = __rkn; __pui_cur_rk_str = __rks; __pui_cur_hint = __rh;\n",
             );
 
@@ -4070,7 +4497,7 @@ impl<'a> TxCompiler<'a> {
             for (ti_idx, tinfo) in tx_infos_snapshot.iter().enumerate() {
                 let tid = tinfo.tx_id as usize;
                 let cond_kw = if ti_idx == 0 { "if" } else { "else if" };
-                out.push_str(&format!("    {cond_kw} (__tx === {}) {{\n", tinfo.tx_id));
+                step_out.push_str(&format!("    {cond_kw} (__tx === {}) {{\n", tinfo.tx_id));
 
                 // Unpack queue arguments for `tinfo`
                 let mut num_off = 0usize;
@@ -4082,22 +4509,22 @@ impl<'a> TxCompiler<'a> {
                         if fp.ts_type.contains("null") {
                             let null_flag_off = num_off;
                             num_off += 1;
-                            out.push_str(&format!(
+                            step_out.push_str(&format!(
                                 "      const {arg_var}: string | null = __PUI_Q_NUMS[__nb + {null_flag_off}] === 0 ? null : __PUI_Q_STRS[__sb + {str_off}];\n"
                             ));
                         } else {
-                            out.push_str(&format!(
+                            step_out.push_str(&format!(
                                 "      const {arg_var}: string = __PUI_Q_STRS[__sb + {str_off}];\n"
                             ));
                         }
                         str_off += 1;
                     } else if fp.ts_type == "boolean" {
-                        out.push_str(&format!(
+                        step_out.push_str(&format!(
                             "      const {arg_var}: boolean = __PUI_Q_NUMS[__nb + {num_off}] !== 0;\n"
                         ));
                         num_off += 1;
                     } else {
-                        out.push_str(&format!(
+                        step_out.push_str(&format!(
                             "      const {arg_var}: number = __PUI_Q_NUMS[__nb + {num_off}];\n"
                         ));
                         num_off += 1;
@@ -4107,11 +4534,12 @@ impl<'a> TxCompiler<'a> {
                     } else {
                         let ov = pi - 7;
                         if fp.is_string {
-                            out.push_str(&format!(
+                            step_out.push_str(&format!(
                                 "      __PUI_TX_OSTR[{ov}] = {arg_var} === null ? \"\" : {arg_var};\n"
                             ));
                         } else {
-                            out.push_str(&format!("      __PUI_TX_ONUM[{ov}] = +({arg_var});\n"));
+                            step_out
+                                .push_str(&format!("      __PUI_TX_ONUM[{ov}] = +({arg_var});\n"));
                         }
                     }
                 }
@@ -4131,18 +4559,20 @@ impl<'a> TxCompiler<'a> {
                     let lkw = if li == 0 { "if" } else { "else if" };
                     match &ml.kind {
                         LensKind::Root => {
-                            out.push_str(&format!("      {lkw} (__lens === {}) {{\n", ml.lens_id));
-                            emit_set_dirty_words(&mut out, 0, unc_mask, 8);
+                            step_out
+                                .push_str(&format!("      {lkw} (__lens === {}) {{\n", ml.lens_id));
+                            emit_set_dirty_words(&mut step_out, 0, unc_mask, 8);
                             for (edom, emask) in &self.dirty.tx_elem_domain_masks[tid] {
-                                emit_set_dirty_words(&mut out, *edom, emask, 8);
+                                emit_set_dirty_words(&mut step_out, *edom, emask, 8);
                             }
-                            out.push_str(&format!(
+                            step_out.push_str(&format!(
                                 "        m = {}(m{reg_tail});\n      }}\n",
                                 tinfo.fn_name
                             ));
                         }
                         LensKind::StructPath(chain) => {
-                            out.push_str(&format!("      {lkw} (__lens === {}) {{\n", ml.lens_id));
+                            step_out
+                                .push_str(&format!("      {lkw} (__lens === {}) {{\n", ml.lens_id));
                             // Map slice writes prefixed by `chain` into root domain dirty bits!
                             let mut root_paths = BTreeSet::new();
                             for wp in self.summaries.txs[tid].all_writes() {
@@ -4153,7 +4583,7 @@ impl<'a> TxCompiler<'a> {
                                 }
                             }
                             let rmask = self.dirty.domains[0].write_mask_for(&root_paths);
-                            emit_set_dirty_words(&mut out, 0, &rmask, 8);
+                            emit_set_dirty_words(&mut step_out, 0, &rmask, 8);
                             let sub_acc = format_chain_access("m", chain);
                             let mut dummy = BTreeSet::new();
                             let spread = self.build_merged_spread_expr(
@@ -4165,14 +4595,14 @@ impl<'a> TxCompiler<'a> {
                                 )],
                                 &mut dummy,
                             );
-                            out.push_str(&format!("        m = {spread};\n      }}\n"));
+                            step_out.push_str(&format!("        m = {spread};\n      }}\n"));
                         }
                         LensKind::ArrayRow {
                             array_path,
                             dirty_list_slot,
                             ..
                         } => {
-                            out.push_str(&format!(
+                            step_out.push_str(&format!(
                                 "      {lkw} (__lens === {}) {{\n        const __ri = __pui_find_row_{}(m, __rkn, __rks, __rh);\n        if (__ri >= 0) {{\n",
                                 ml.lens_id, ml.lens_id
                             ));
@@ -4180,40 +4610,92 @@ impl<'a> TxCompiler<'a> {
                             let root_elem_mask = self.dirty.domains[0].write_mask_for(
                                 std::iter::once(&ModelPath::ArrayElements(array_path.clone())),
                             );
-                            emit_set_dirty_words(&mut out, 0, &root_elem_mask, 10);
+                            emit_set_dirty_words(&mut step_out, 0, &root_elem_mask, 10);
                             emit_set_dirty_words(
-                                &mut out,
+                                &mut step_out,
                                 dom_id,
                                 &self.dirty.tx_all_masks[tid],
                                 10,
                             );
                             let elem_w0 = self.dirty.tx_all_masks[tid].words[0];
-                            out.push_str(&format!(
+                            step_out.push_str(&format!(
                                 "          __pui_markDirtyRow({dirty_list_slot}, __ri, {elem_w0});\n"
                             ));
-                            let arr_acc = format_chain_access("m", array_path);
-                            let with_expr = format!(
-                                "{arr_acc}.with(__ri, {}({arr_acc}[__ri]{reg_tail}))",
-                                tinfo.fn_name
-                            );
                             let mut dummy = BTreeSet::new();
-                            let spread = self.build_merged_spread_expr(
-                                "m",
-                                &root_ty,
-                                &[(array_path.clone(), with_expr)],
-                                &mut dummy,
-                            );
-                            out.push_str(&format!(
+                            let spread = if array_path.len() >= 2 && call_reg_args.len() <= 6 {
+                                let depth = array_path.len() - 1;
+                                let parent_chain = array_path[..depth].to_vec();
+                                let arr_field = &array_path[depth];
+                                let parent_ty = self
+                                    .layout
+                                    .resolve_field_chain(&root_ty, &parent_chain)
+                                    .unwrap_or_else(|| root_ty.clone());
+                                let parent_ts = parent_ty.ts_type_str(&self.layout.structs);
+                                let wuid = self.fresh_uid();
+                                let wname = format!("__pui_step_rowwrap_{wuid}");
+                                let w_params: String = call_reg_args
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(k, _)| {
+                                        let pt = tinfo.flat_params[k].ts_type;
+                                        format!(", __a{k}: {pt}")
+                                    })
+                                    .collect();
+                                let w_fwd: String = (0..call_reg_args.len())
+                                    .map(|k| format!(", __a{k}"))
+                                    .collect();
+                                let inner_spread = self.build_single_field_override_spread(
+                                    "_p",
+                                    &parent_ty,
+                                    arr_field,
+                                    &format!(
+                                        "_p.{arr_field}.with(__ri, {}(_p.{arr_field}[__ri]{w_fwd}))",
+                                        tinfo.fn_name
+                                    ),
+                                );
+                                step_wrappers.push_str(&format!(
+                                    "function {wname}(_p: {parent_ts}, __ri: number{w_params}): {parent_ts} {{\n  return {inner_spread};\n}}\n"
+                                ));
+                                if parent_ty.is_non_scalar_heap() {
+                                    self.ownership_obligations
+                                        .push((wname.clone(), 0, Span::default(), true));
+                                }
+                                let parent_acc = format_chain_access("m", &parent_chain);
+                                self.build_merged_spread_expr(
+                                    "m",
+                                    &root_ty,
+                                    &[(
+                                        parent_chain,
+                                        format!("{wname}({parent_acc}, __ri{reg_tail})"),
+                                    )],
+                                    &mut dummy,
+                                )
+                            } else {
+                                let arr_acc = format_chain_access("m", array_path);
+                                let with_expr = format!(
+                                    "{arr_acc}.with(__ri, {}({arr_acc}[__ri]{reg_tail}))",
+                                    tinfo.fn_name
+                                );
+                                self.build_merged_spread_expr(
+                                    "m",
+                                    &root_ty,
+                                    &[(array_path.clone(), with_expr)],
+                                    &mut dummy,
+                                )
+                            };
+                            step_out.push_str(&format!(
                                 "          m = {spread};\n        }}\n      }}\n"
                             ));
                         }
                     }
                 }
                 let _ = dom_id;
-                out.push_str("    }\n");
+                step_out.push_str("    }\n");
             }
-            out.push_str("  }\n  __pui_q_pop_n(__end);\n  return m;\n}\n");
+            step_out.push_str("  }\n  __pui_q_pop_n(__end);\n  return m;\n}\n");
         }
+        out.push_str(&step_wrappers);
+        out.push_str(&step_out);
 
         if root_ty.is_non_scalar_heap() {
             let sp = self
@@ -4236,10 +4718,39 @@ impl<'a> TxCompiler<'a> {
         for cb in &self.request_callbacks {
             let tx_id = self.prog.txs[cb.target_tx_id].tx_id;
             out.push_str(&format!("  if (cbId === {}) {{\n", cb.cb_id));
-            if cb.takes_result_record {
-                // Flatten `Result<T, E>`: `(ok: boolean, value: T | null, error: string)`!
+            if let Some(ref fields) = cb.result_record_fields {
+                let mut nums = Vec::new();
+                let mut strs = Vec::new();
+                for (fname, fkind) in fields {
+                    let fval = if fname == "ok" {
+                        "ok".to_owned()
+                    } else if fname == "error" {
+                        "(ok ? \"\" : (\"\" + val))".to_owned()
+                    } else if fname == "value" {
+                        "(ok ? val : null)".to_owned()
+                    } else if let Some(sf) = fname.strip_prefix("value.") {
+                        format!("(ok && val != null ? val.{sf} : null)")
+                    } else {
+                        format!("(val != null ? val.{fname} : null)")
+                    };
+                    match fkind {
+                        FlatScalarKind::Boolean => nums.push(format!("(({fval}) ? 1 : 0)")),
+                        FlatScalarKind::Number | FlatScalarKind::NullableNumber => {
+                            nums.push(format!("(({fval}) == null ? 0 : +({fval}))"));
+                        }
+                        FlatScalarKind::String => {
+                            strs.push(format!("(({fval}) == null ? \"\" : (\"\" + ({fval})))"));
+                        }
+                        FlatScalarKind::NullableString => {
+                            nums.push(format!("(({fval}) == null ? 0 : 1)"));
+                            strs.push(format!("(({fval}) == null ? \"\" : (\"\" + ({fval})))"));
+                        }
+                    }
+                }
                 out.push_str(&format!(
-                    "    if (typeof val === \"string\" || val === null) {{\n      __pui_q_push({tx_id}, lens, rkn, rks, rh, [ok ? 1 : 0, (ok && val !== null) ? 1 : 0], [ok && val !== null ? (\"\" + val) : \"\", ok ? \"\" : (\"\" + val)]);\n    }} else {{\n      __pui_q_push({tx_id}, lens, rkn, rks, rh, [ok ? 1 : 0, ok ? +val : 0], [ok ? \"\" : (\"\" + val)]);\n    }}\n"
+                    "    __pui_q_push({tx_id}, lens, rkn, rks, rh, [{}], [{}]);\n",
+                    nums.join(", "),
+                    strs.join(", ")
                 ));
             } else {
                 out.push_str(&format!(
@@ -4251,6 +4762,491 @@ impl<'a> TxCompiler<'a> {
         out.push_str("}\n");
 
         out
+    }
+
+    fn expr_contains_next_random(&self, mod_id: ModuleId, expr: &UiExpr) -> bool {
+        match expr.peel_parens() {
+            UiExpr::Call { callee, args, .. } => {
+                if matches!(
+                    self.prog.resolve_member_symbol(mod_id, callee),
+                    Some(ResolvedSymbol::Intrinsic(IntrinsicKind::NextRandom))
+                ) {
+                    return true;
+                }
+                self.expr_contains_next_random(mod_id, callee)
+                    || args.iter().any(|a| match a {
+                        UiCallArg::Expr(e) | UiCallArg::Spread(e, _) => {
+                            self.expr_contains_next_random(mod_id, e)
+                        }
+                    })
+            }
+            UiExpr::Unary { expr: inner, .. }
+            | UiExpr::NonNull(inner, _)
+            | UiExpr::TypeAs { expr: inner, .. }
+            | UiExpr::Member { object: inner, .. } => {
+                self.expr_contains_next_random(mod_id, inner)
+            }
+            UiExpr::Binary { left, right, .. }
+            | UiExpr::Index {
+                object: left,
+                index: right,
+                ..
+            }
+            | UiExpr::Assign {
+                target: left,
+                value: right,
+                ..
+            } => {
+                self.expr_contains_next_random(mod_id, left)
+                    || self.expr_contains_next_random(mod_id, right)
+            }
+            UiExpr::Cond {
+                cond,
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                self.expr_contains_next_random(mod_id, cond)
+                    || self.expr_contains_next_random(mod_id, then_expr)
+                    || self.expr_contains_next_random(mod_id, else_expr)
+            }
+            UiExpr::Template { parts, .. } => parts
+                .iter()
+                .any(|(e, _)| self.expr_contains_next_random(mod_id, e)),
+            UiExpr::Array(elems, _) => elems.iter().any(|el| match el {
+                UiArrayElem::Expr(e) | UiArrayElem::Spread(e, _) => {
+                    self.expr_contains_next_random(mod_id, e)
+                }
+                UiArrayElem::Hole => false,
+            }),
+            UiExpr::Object(props, _) => props.iter().any(|p| match p {
+                UiObjProp::KeyVal { value, .. } | UiObjProp::Spread { expr: value, .. } => {
+                    self.expr_contains_next_random(mod_id, value)
+                }
+                UiObjProp::Method { .. } => false,
+            }),
+            _ => false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hoist_next_random_in_expr(
+        &mut self,
+        tid: usize,
+        mod_id: ModuleId,
+        slice_type: &ModelType,
+        record_rewrites: &BTreeMap<String, BTreeMap<String, String>>,
+        cursors: &BTreeMap<String, CursorTarget>,
+        expr: &UiExpr,
+        out: &mut String,
+        indent: usize,
+        saw_model_reuse: &mut bool,
+        shapes_emitted: &mut BTreeSet<String>,
+    ) -> UiExpr {
+        let pad = " ".repeat(indent);
+        match expr {
+            UiExpr::Paren(inner, sp) => UiExpr::Paren(
+                Box::new(self.hoist_next_random_in_expr(
+                    tid,
+                    mod_id,
+                    slice_type,
+                    record_rewrites,
+                    cursors,
+                    inner,
+                    out,
+                    indent,
+                    saw_model_reuse,
+                    shapes_emitted,
+                )),
+                *sp,
+            ),
+            UiExpr::NonNull(inner, sp) => UiExpr::NonNull(
+                Box::new(self.hoist_next_random_in_expr(
+                    tid,
+                    mod_id,
+                    slice_type,
+                    record_rewrites,
+                    cursors,
+                    inner,
+                    out,
+                    indent,
+                    saw_model_reuse,
+                    shapes_emitted,
+                )),
+                *sp,
+            ),
+            UiExpr::TypeAs {
+                expr: inner,
+                ty,
+                is_const,
+                span,
+            } => UiExpr::TypeAs {
+                expr: Box::new(self.hoist_next_random_in_expr(
+                    tid,
+                    mod_id,
+                    slice_type,
+                    record_rewrites,
+                    cursors,
+                    inner,
+                    out,
+                    indent,
+                    saw_model_reuse,
+                    shapes_emitted,
+                )),
+                ty: ty.clone(),
+                is_const: *is_const,
+                span: *span,
+            },
+            UiExpr::Unary {
+                op,
+                expr: inner,
+                span,
+            } => UiExpr::Unary {
+                op: *op,
+                expr: Box::new(self.hoist_next_random_in_expr(
+                    tid,
+                    mod_id,
+                    slice_type,
+                    record_rewrites,
+                    cursors,
+                    inner,
+                    out,
+                    indent,
+                    saw_model_reuse,
+                    shapes_emitted,
+                )),
+                span: *span,
+            },
+            UiExpr::Binary {
+                op,
+                left,
+                right,
+                span,
+            } => {
+                let l = self.hoist_next_random_in_expr(
+                    tid,
+                    mod_id,
+                    slice_type,
+                    record_rewrites,
+                    cursors,
+                    left,
+                    out,
+                    indent,
+                    saw_model_reuse,
+                    shapes_emitted,
+                );
+                let r = self.hoist_next_random_in_expr(
+                    tid,
+                    mod_id,
+                    slice_type,
+                    record_rewrites,
+                    cursors,
+                    right,
+                    out,
+                    indent,
+                    saw_model_reuse,
+                    shapes_emitted,
+                );
+                UiExpr::Binary {
+                    op: *op,
+                    left: Box::new(l),
+                    right: Box::new(r),
+                    span: *span,
+                }
+            }
+            UiExpr::Assign {
+                op,
+                target,
+                value,
+                span,
+            } => {
+                let v = self.hoist_next_random_in_expr(
+                    tid,
+                    mod_id,
+                    slice_type,
+                    record_rewrites,
+                    cursors,
+                    value,
+                    out,
+                    indent,
+                    saw_model_reuse,
+                    shapes_emitted,
+                );
+                UiExpr::Assign {
+                    op: *op,
+                    target: target.clone(),
+                    value: Box::new(v),
+                    span: *span,
+                }
+            }
+            UiExpr::Cond {
+                cond,
+                then_expr,
+                else_expr,
+                span,
+            } => {
+                let c = self.hoist_next_random_in_expr(
+                    tid,
+                    mod_id,
+                    slice_type,
+                    record_rewrites,
+                    cursors,
+                    cond,
+                    out,
+                    indent,
+                    saw_model_reuse,
+                    shapes_emitted,
+                );
+                let t = self.hoist_next_random_in_expr(
+                    tid,
+                    mod_id,
+                    slice_type,
+                    record_rewrites,
+                    cursors,
+                    then_expr,
+                    out,
+                    indent,
+                    saw_model_reuse,
+                    shapes_emitted,
+                );
+                let e = self.hoist_next_random_in_expr(
+                    tid,
+                    mod_id,
+                    slice_type,
+                    record_rewrites,
+                    cursors,
+                    else_expr,
+                    out,
+                    indent,
+                    saw_model_reuse,
+                    shapes_emitted,
+                );
+                UiExpr::Cond {
+                    cond: Box::new(c),
+                    then_expr: Box::new(t),
+                    else_expr: Box::new(e),
+                    span: *span,
+                }
+            }
+            UiExpr::Call {
+                callee,
+                type_args,
+                args,
+                optional,
+                span,
+            } => {
+                if matches!(
+                    self.prog.resolve_member_symbol(mod_id, callee),
+                    Some(ResolvedSymbol::Intrinsic(IntrinsicKind::NextRandom))
+                ) {
+                    let mut seed_chain = args
+                        .first()
+                        .and_then(|a| match a {
+                            UiCallArg::Expr(a0) => self.resolve_draft_lvalue(
+                                mod_id,
+                                slice_type,
+                                record_rewrites,
+                                cursors,
+                                a0,
+                            ),
+                            UiCallArg::Spread(_, _) => None,
+                        })
+                        .and_then(|lv| match lv {
+                            DraftLValue::StructField(ch) => Some(ch),
+                            DraftLValue::ArrayElem { .. } => None,
+                        })
+                        .unwrap_or_default();
+                    seed_chain.push("seed".to_owned());
+                    let uid = self.fresh_uid();
+                    let nrv = format!("__nr_{uid}");
+                    let val_v = format!("__nrv_{uid}");
+                    let seed_acc = format_chain_access("_d", &seed_chain);
+                    out.push_str(&format!(
+                        "{pad}const {nrv} = (({seed_acc} * 1664525 + 1013904223) >>> 0);\n"
+                    ));
+                    self.emit_root_write_dirty(
+                        tid,
+                        &[ModelPath::Field(seed_chain.clone())],
+                        out,
+                        indent,
+                    );
+                    let spread = self.build_merged_spread_expr(
+                        "_d",
+                        slice_type,
+                        &[(seed_chain, nrv.clone())],
+                        shapes_emitted,
+                    );
+                    out.push_str(&format!(
+                        "{pad}_d = {spread};\n{pad}const {val_v} = ({nrv} / 4294967296);\n"
+                    ));
+                    *saw_model_reuse = true;
+                    return UiExpr::Ident(val_v, *span);
+                }
+                let new_callee = self.hoist_next_random_in_expr(
+                    tid,
+                    mod_id,
+                    slice_type,
+                    record_rewrites,
+                    cursors,
+                    callee,
+                    out,
+                    indent,
+                    saw_model_reuse,
+                    shapes_emitted,
+                );
+                let new_args = args
+                    .iter()
+                    .map(|a| match a {
+                        UiCallArg::Expr(ae) => UiCallArg::Expr(self.hoist_next_random_in_expr(
+                            tid,
+                            mod_id,
+                            slice_type,
+                            record_rewrites,
+                            cursors,
+                            ae,
+                            out,
+                            indent,
+                            saw_model_reuse,
+                            shapes_emitted,
+                        )),
+                        UiCallArg::Spread(ae, sp) => UiCallArg::Spread(
+                            self.hoist_next_random_in_expr(
+                                tid,
+                                mod_id,
+                                slice_type,
+                                record_rewrites,
+                                cursors,
+                                ae,
+                                out,
+                                indent,
+                                saw_model_reuse,
+                                shapes_emitted,
+                            ),
+                            *sp,
+                        ),
+                    })
+                    .collect();
+                UiExpr::Call {
+                    callee: Box::new(new_callee),
+                    type_args: type_args.clone(),
+                    args: new_args,
+                    optional: *optional,
+                    span: *span,
+                }
+            }
+            UiExpr::Template { head, parts, span } => UiExpr::Template {
+                head: head.clone(),
+                parts: parts
+                    .iter()
+                    .map(|(pe, tail)| {
+                        (
+                            self.hoist_next_random_in_expr(
+                                tid,
+                                mod_id,
+                                slice_type,
+                                record_rewrites,
+                                cursors,
+                                pe,
+                                out,
+                                indent,
+                                saw_model_reuse,
+                                shapes_emitted,
+                            ),
+                            tail.clone(),
+                        )
+                    })
+                    .collect(),
+                span: *span,
+            },
+            UiExpr::Array(elems, span) => UiExpr::Array(
+                elems
+                    .iter()
+                    .map(|el| match el {
+                        UiArrayElem::Expr(e) => UiArrayElem::Expr(self.hoist_next_random_in_expr(
+                            tid,
+                            mod_id,
+                            slice_type,
+                            record_rewrites,
+                            cursors,
+                            e,
+                            out,
+                            indent,
+                            saw_model_reuse,
+                            shapes_emitted,
+                        )),
+                        UiArrayElem::Spread(e, sp) => UiArrayElem::Spread(
+                            self.hoist_next_random_in_expr(
+                                tid,
+                                mod_id,
+                                slice_type,
+                                record_rewrites,
+                                cursors,
+                                e,
+                                out,
+                                indent,
+                                saw_model_reuse,
+                                shapes_emitted,
+                            ),
+                            *sp,
+                        ),
+                        UiArrayElem::Hole => UiArrayElem::Hole,
+                    })
+                    .collect(),
+                *span,
+            ),
+            UiExpr::Object(props, span) => UiExpr::Object(
+                props
+                    .iter()
+                    .map(|p| match p {
+                        UiObjProp::KeyVal {
+                            key,
+                            key_span,
+                            value,
+                            shorthand,
+                            span: psp,
+                        } => UiObjProp::KeyVal {
+                            key: key.clone(),
+                            key_span: *key_span,
+                            value: self.hoist_next_random_in_expr(
+                                tid,
+                                mod_id,
+                                slice_type,
+                                record_rewrites,
+                                cursors,
+                                value,
+                                out,
+                                indent,
+                                saw_model_reuse,
+                                shapes_emitted,
+                            ),
+                            shorthand: *shorthand,
+                            span: *psp,
+                        },
+                        UiObjProp::Spread {
+                            expr: se,
+                            span: psp,
+                        } => UiObjProp::Spread {
+                            expr: self.hoist_next_random_in_expr(
+                                tid,
+                                mod_id,
+                                slice_type,
+                                record_rewrites,
+                                cursors,
+                                se,
+                                out,
+                                indent,
+                                saw_model_reuse,
+                                shapes_emitted,
+                            ),
+                            span: *psp,
+                        },
+                        other => other.clone(),
+                    })
+                    .collect(),
+                *span,
+            ),
+            other => other.clone(),
+        }
     }
 }
 
@@ -4903,6 +5899,20 @@ pub fn emit_expr_with_record_and_renames(
                         crate::engine::compiler::ui::ast::ConstEnumValue::Str(s) => quote_js_str(s),
                     };
                 }
+            }
+            if let UiExpr::Member {
+                object: inner_obj,
+                prop: inner_prop,
+                ..
+            } = object.peel_parens()
+                && let UiExpr::Ident(obj_n, _) = inner_obj.peel_parens()
+                && let Some(fmap) = record_rewrites.get(obj_n)
+                && let Some(flat_var) = fmap.get(&format!("{inner_prop}.{prop}"))
+            {
+                return renames
+                    .get(flat_var)
+                    .cloned()
+                    .unwrap_or_else(|| flat_var.clone());
             }
             if let Some(sym) = prog.resolve_member_symbol(mod_id, expr) {
                 match sym {

@@ -689,7 +689,42 @@ impl<'source> Parser<'source> {
     }
 
     fn merge_ts_hints(a: TsTypeHint, b: TsTypeHint) -> TsTypeHint {
-        if a == b { a } else { TsTypeHint::Unknown }
+        if a == b {
+            return a;
+        }
+        if a.is_guaranteed_primitive() && b.is_guaranteed_primitive() {
+            return TsTypeHint::Primitive;
+        }
+        match (a, b) {
+            (TsTypeHint::Struct(id) | TsTypeHint::NullableStruct(id), TsTypeHint::Primitive)
+            | (TsTypeHint::Primitive, TsTypeHint::Struct(id) | TsTypeHint::NullableStruct(id)) => {
+                TsTypeHint::NullableStruct(id)
+            }
+            (TsTypeHint::Struct(s1), TsTypeHint::Struct(s2)) => TsTypeHint::StructUnion {
+                ids: [s1, s2, 0, 0],
+                len: 2,
+            },
+            (TsTypeHint::StructUnion { mut ids, len }, TsTypeHint::Struct(s))
+            | (TsTypeHint::Struct(s), TsTypeHint::StructUnion { mut ids, len }) => {
+                let n = usize::from(len).min(ids.len());
+                if ids[..n].contains(&s) {
+                    TsTypeHint::StructUnion { ids, len }
+                } else if n < ids.len() {
+                    ids[n] = s;
+                    TsTypeHint::StructUnion {
+                        ids,
+                        len: (n + 1) as u8,
+                    }
+                } else {
+                    TsTypeHint::Unknown
+                }
+            }
+            (TsTypeHint::StructUnion { ids, len }, TsTypeHint::Primitive)
+            | (TsTypeHint::Primitive, TsTypeHint::StructUnion { ids, len }) => {
+                TsTypeHint::StructUnion { ids, len }
+            }
+            _ => TsTypeHint::Unknown,
+        }
     }
 
     fn parse_ts_union_or_intersection_type(&mut self) -> Result<TsTypeHint, Error> {

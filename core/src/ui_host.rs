@@ -4048,73 +4048,35 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
             let step_fn = runtime.held(self.fn_step.expect("mounted"));
 
             if self.dev_atomic_mode {
-                // Atomic dev mode: preserve an untouched pre-step backup so zero
-                // state is lost if `step` throws!
-                let cur_root = runtime.linear_state();
-                let encoded_backup = if cur_root.as_struct().is_none()
-                    && self.fn_encode.is_some()
-                    && self.fn_decode.is_some()
-                {
-                    Some(self.encode_model(runtime)?)
-                } else {
-                    None
-                };
-
-                let orig = runtime.take_linear_state();
-                let backup_handle = runtime.hold(orig);
-                let held_backup = runtime.held(backup_handle);
-                let array_proto = runtime.intrinsic(Intrinsic::ArrayPrototype);
-                let working = match runtime
-                    .heap_mut()
-                    .clone_unique_packed_tree(held_backup, array_proto)
-                {
-                    Ok(cloned) => cloned,
-                    Err(err) => {
-                        let keep = runtime.held(backup_handle);
-                        let _ = runtime.set_linear_state_cloned(keep);
-                        runtime.release(backup_handle);
-                        return Err(DriverError::Heap(err));
+                // Atomic dev mode (E2): deep-clones the unique linear root without
+                // saturating the original, steps on the clone, and automatically
+                // restores the untouched original linear root if `step` throws!
+                if let Err(throw) = runtime.step_linear_atomic(step_fn, &[]) {
+                    let err_msg = format_thrown_value(runtime, throw.0);
+                    // Notify `app.recover(err_msg)` for error reporting only;
+                    // discard its returned model so zero state since checkpoint is lost.
+                    if let Some(recover_h) = self.fn_recover {
+                        runtime.scope(|scope| -> Result<(), DriverError> {
+                            let recover_fn = scope.cx().held(recover_h);
+                            let msg_val = scope.new_string(&err_msg)?;
+                            let _ =
+                                scope
+                                    .call(recover_fn, app_val, &[msg_val.get()])
+                                    .map_err(|t| {
+                                        throw_to_driver_error_cx(scope.cx(), "recover", t)
+                                    })?;
+                            Ok(())
+                        })?;
                     }
-                };
-
-                match runtime.call_linear(step_fn, Value::UNDEFINED, working, &[]) {
-                    Ok(next_state) => {
-                        runtime.release(backup_handle);
-                        runtime.set_linear_state(next_state);
+                    let view_fn = runtime.held(self.fn_view.expect("mounted"));
+                    let root = runtime.linear_state();
+                    if let Err(v_throw) = runtime.call_borrow(view_fn, Value::UNDEFINED, root) {
+                        view_error = Some(format_thrown_value(runtime, v_throw.0));
                     }
-                    Err(throw) => {
-                        let err_msg = format_thrown_value(runtime, throw.0);
-                        if let Some(text) = encoded_backup {
-                            runtime.release(backup_handle);
-                            self.decode_into_linear_root(runtime, &text)?;
-                        } else {
-                            let orig_val = runtime.held(backup_handle);
-                            let res = runtime.set_linear_state_cloned(orig_val);
-                            runtime.release(backup_handle);
-                            res?;
-                        }
-                        // Notify `app.recover(err_msg)` for error reporting only;
-                        // discard its returned model so zero state since checkpoint is lost.
-                        if let Some(recover_h) = self.fn_recover {
-                            runtime.scope(|scope| -> Result<(), DriverError> {
-                                let recover_fn = scope.cx().held(recover_h);
-                                let msg_val = scope.new_string(&err_msg)?;
-                                let _ = scope.call(recover_fn, app_val, &[msg_val.get()]).map_err(
-                                    |t| throw_to_driver_error_cx(scope.cx(), "recover", t),
-                                )?;
-                                Ok(())
-                            })?;
-                        }
-                        let view_fn = runtime.held(self.fn_view.expect("mounted"));
-                        let root = runtime.linear_state();
-                        if let Err(v_throw) = runtime.call_borrow(view_fn, Value::UNDEFINED, root) {
-                            view_error = Some(format_thrown_value(runtime, v_throw.0));
-                        }
-                        did_view = true;
-                        recovered_from_error = true;
-                        painted_by_recovery = true;
-                        step_error = Some(err_msg);
-                    }
+                    did_view = true;
+                    recovered_from_error = true;
+                    painted_by_recovery = true;
+                    step_error = Some(err_msg);
                 }
             } else {
                 let state = runtime.take_linear_state();
@@ -4466,9 +4428,15 @@ fn bind_ui_fn(
     length: u32,
     body: impl Fn(&mut NativeCx<'_>, NativeCall) -> Result<Value, Throw> + 'static,
 ) -> Result<(), DriverError> {
-    let func = scope
-        .cx()
-        .new_host_function(name, length, false, &[], Rc::new(body))?;
+    let func = if name == "__pui_mount" {
+        scope
+            .cx()
+            .new_host_function(name, length, false, &[], Rc::new(body))?
+    } else {
+        scope
+            .cx()
+            .new_host_function_non_retaining(name, length, &[], Rc::new(body))?
+    };
     let rooted = scope.root_object(func);
     scope
         .set_str(target, name, rooted.as_value().get())

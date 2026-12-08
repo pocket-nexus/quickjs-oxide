@@ -1051,6 +1051,27 @@ impl<'a> TxSummaryCollector<'a> {
                     prefix.push("seed".to_owned());
                     self.record_write(ModelPath::Field(prefix));
                 }
+                // 4. `perceus-ui/nav` draft helpers `push(d.nav, r)`, `pop(d.nav)`, `replace(d.nav, r)`, `resetTo(d.nav, r)`
+                if let Some(ResolvedSymbol::Helper(hid)) =
+                    self.prog.resolve_member_symbol(self.mod_id, callee)
+                    && self.prog.modules[self.prog.helpers[hid].module_id]
+                        .logical_path
+                        .ends_with("perceus-ui/nav.tsx")
+                    && matches!(
+                        self.prog.helpers[hid].local_name.as_str(),
+                        "push" | "pop" | "replace" | "resetTo"
+                    )
+                    && let Some(UiCallArg::Expr(first_arg)) = args.first()
+                    && let Some((prefix, None)) = self.resolve_draft_target(first_arg)
+                {
+                    let mut stack_p = prefix.clone();
+                    stack_p.push("stack".to_owned());
+                    let mut idx_p = prefix;
+                    idx_p.push("index".to_owned());
+                    self.record_write(ModelPath::ArrayStructure(stack_p.clone()));
+                    self.record_write(ModelPath::ArrayElements(stack_p));
+                    self.record_write(ModelPath::Field(idx_p));
+                }
                 self.scan_expr(callee);
                 for a in args {
                     {
@@ -2505,19 +2526,28 @@ impl<'a> ViewAnalyzer<'a> {
                     }
                 }
                 UiStmt::Expr(e, _) => {
-                    // Check `sub.every(ms, cb, opts)` — don't flag handler arrow inside `sub.*`!
+                    // Check `sub.every(ms, cb, opts)` / `sub.task(Port.req(...), cb, opts)` — don't flag handler arrow or task descriptor!
                     if let UiExpr::Call { callee, args, .. } = e.peel_parens()
-                        && let UiExpr::Member { object, .. } = callee.peel_parens()
+                        && let UiExpr::Member { object, prop, .. } = callee.peel_parens()
                         && matches!(object.peel_parens(), UiExpr::Ident(..))
                         && !self.focus_vars.contains_key(match object.peel_parens() {
                             UiExpr::Ident(n, _) => n.as_str(),
                             _ => "",
                         })
                     {
-                        for a in args {
+                        for (ai, a) in args.iter().enumerate() {
                             if let UiCallArg::Expr(ae) = a {
                                 if let UiExpr::Arrow { params, body, .. } = ae.peel_parens() {
                                     self.collect_handler_capture_reads(params, body, &mut r);
+                                } else if prop == "task"
+                                    && ai == 0
+                                    && let UiExpr::Call { args: p_args, .. } = ae.peel_parens()
+                                {
+                                    for pa in p_args {
+                                        if let UiCallArg::Expr(pae) = pa {
+                                            self.analyze_view_expr(pae, &mut r, true);
+                                        }
+                                    }
                                 } else {
                                     self.analyze_view_expr(ae, &mut r, true);
                                 }

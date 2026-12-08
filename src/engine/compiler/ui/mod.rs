@@ -176,7 +176,7 @@ pub(crate) fn inspect_artifacts(
     let dcst_summary = style::inspect_style_table(styles_bin)
         .map_err(|err| format!("Invalid `styles.bin`: {err}"))?;
     let dcst_version = dcst_summary.version;
-    let style_record_count = dcst_summary.style_count as u32;
+    let style_record_count = dcst_summary.record_count as u32;
 
     let mut schema_hash = String::new();
     let mut required_capabilities = Vec::new();

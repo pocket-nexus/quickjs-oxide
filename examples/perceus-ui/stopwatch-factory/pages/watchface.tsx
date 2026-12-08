@@ -21,6 +21,30 @@ import { getPaletteSpec } from "../theme";
 export function WatchFacePage(props: { m: Focus<StopwatchFactoryModel> }) {
   const { m } = props;
   const palette = getPaletteSpec(m.settings.palette);
+  const accentTextClass =
+    m.settings.palette === "cyan"
+      ? "text-[#38bdf8]"
+      : m.settings.palette === "amber"
+        ? "text-[#fbbf24]"
+        : m.settings.palette === "emerald"
+          ? "text-[#34d399]"
+          : "text-[#d8f2ff]";
+  const accentBgClass =
+    m.settings.palette === "cyan"
+      ? "bg-[#0284c7]"
+      : m.settings.palette === "amber"
+        ? "bg-[#d97706]"
+        : m.settings.palette === "emerald"
+          ? "bg-[#059669]"
+          : "bg-[#38bdf8]";
+  const pillBgClass =
+    m.settings.palette === "cyan"
+      ? "bg-[#0c4a6e]"
+      : m.settings.palette === "amber"
+        ? "bg-[#451a03]"
+        : m.settings.palette === "emerald"
+          ? "bg-[#064e3b]"
+          : "bg-[#1e293b]";
   const weekday = WEEKDAY_NAMES[m.clock.weekday % 7] ?? "MON";
   const dateStr = `${weekday} · ${pad2(m.clock.month)}/${pad2(m.clock.day)}`;
   const timeStr = `${pad2(m.clock.hour)}:${pad2(m.clock.minute)}:${pad2(m.clock.second)}`;
@@ -64,7 +88,7 @@ export function WatchFacePage(props: { m: Focus<StopwatchFactoryModel> }) {
               debugName="hand-hour"
             />
             <View
-              class={cx("w-1 h-16 rounded", palette.accentBgClass)}
+              class={cx("w-1 h-16 rounded", accentBgClass)}
               style={{ rotate: Math.round(minAngle) }}
               debugName="hand-minute"
             />
@@ -74,26 +98,26 @@ export function WatchFacePage(props: { m: Focus<StopwatchFactoryModel> }) {
               debugName="hand-second"
             />
           </View>
-          <Text class={cx("text-2xl font-bold", palette.accentTextClass)} debugName="watchface-time">
+          <Text class={cx("text-2xl font-bold", accentTextClass)} debugName="watchface-time">
             {timeStr}
           </Text>
-          <View class={cx("px-3 py-0.5 rounded-lg", palette.pillBgClass)}>
+          <View class={cx("px-3 py-0.5 rounded-lg", pillBgClass)}>
             <Text class="text-xs text-white">{dateStr}</Text>
           </View>
         </View>
       ) : m.watchFaceMode === "digital" ? (
         <View class="flex-col items-center gap-2" debugName="watchface-digital-dial">
-          <Text class={cx("text-5xl font-bold", palette.accentTextClass)} debugName="watchface-time">
+          <Text class={cx("text-5xl font-bold", accentTextClass)} debugName="watchface-time">
             {hmStr}
           </Text>
           <Text class="text-xl font-bold text-[#94a3b8]">{`:${pad2(m.clock.second)}`}</Text>
-          <View class={cx("px-4 py-1 rounded-xl", palette.pillBgClass)}>
+          <View class={cx("px-4 py-1 rounded-xl", pillBgClass)}>
             <Text class="text-sm font-bold text-white">{dateStr}</Text>
           </View>
         </View>
       ) : (
         <View class="flex-col items-center gap-3" debugName="watchface-minimal-dial">
-          <Text class={cx("text-4xl font-bold", palette.accentTextClass)} debugName="watchface-time">
+          <Text class={cx("text-4xl font-bold", accentTextClass)} debugName="watchface-time">
             {hmStr}
           </Text>
           <Text class="text-xs text-[#64748b]">{`${dateStr} · ${m.power.batteryPct}%`}</Text>

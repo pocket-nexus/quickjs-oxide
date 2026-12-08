@@ -429,7 +429,12 @@ impl LinkedProgram {
 
 /// Embedded standalone dialect source for `"perceus-ui/nav"`.
 const EMBEDDED_PERCEUS_UI_NAV: &str = r#"
-import { View, type Focus, type Draft, type Slot } from "perceus-ui";
+import { View, Text, Show, cx, type Focus, type Draft, type Slot } from "perceus-ui";
+
+export interface NavEntry<R> {
+  key: number;
+  route: R;
+}
 
 export interface Nav<R> {
   stack: R[];
@@ -440,6 +445,32 @@ export function initNav<R>(initial: R): Nav<R> {
   return { stack: [initial], index: 0 };
 }
 
+export function createNav<R>(initial: R): Nav<R> {
+  return { stack: [initial], index: 0 };
+}
+
+export function push<R>(nav: Draft<Nav<R>>, route: R): void {
+  nav.stack.push(route);
+  nav.index = nav.stack.length - 1;
+}
+
+export function pop<R>(nav: Draft<Nav<R>>): void {
+  if (nav.stack.length > 1) {
+    nav.stack.pop();
+    nav.index = nav.stack.length - 1;
+  }
+}
+
+export function replace<R>(nav: Draft<Nav<R>>, route: R): void {
+  nav.stack[nav.index] = route;
+}
+
+export function resetTo<R>(nav: Draft<Nav<R>>, route: R): void {
+  nav.stack.clear();
+  nav.stack.push(route);
+  nav.index = 0;
+}
+
 export function top<R>(nav: Focus<Nav<R>>): Focus<R> {
   return nav.stack[nav.index];
 }
@@ -448,42 +479,494 @@ export function canPop<R>(nav: Focus<Nav<R>>): boolean {
   return nav.index > 0;
 }
 
-export function Stack<R>(props: { nav: Focus<Nav<R>>; keepAlive?: number; children: Slot<[route: Focus<R>]> }) {
-  return <View class="flex-1 flex-col">{props.children(props.nav.stack[props.nav.index])}</View>;
+export function depth<R>(nav: Focus<Nav<R>>): number {
+  return nav.stack.length;
 }
 
-export function Tabs<R>(props: { active: Focus<R>; keepAlive?: number; children: Slot<[tab: Focus<R>]> }) {
-  return <View class="flex-1 flex-col">{props.children(props.active)}</View>;
+export function Stack<R>(props: { nav: Focus<Nav<R>>; keepAlive?: number; class?: string; debugName?: string; children: Slot<[route: Focus<R>]> }) {
+  return <View class={props.class ?? "flex-1 flex-col"} debugName={props.debugName}>{props.children(props.nav.stack[props.nav.index])}</View>;
+}
+
+export interface TabDefinition<Id = string> {
+  readonly id: Id;
+  readonly label: string;
+  readonly badge?: string | number;
+}
+
+export function Tabs<Id = string>(props: {
+  tabs?: readonly TabDefinition<Id>[];
+  active: Id;
+  onSelect?: (id: Id) => void;
+  keepAlive?: boolean;
+  class?: string;
+  barClass?: string;
+  tabClass?: string;
+  activeTabClass?: string;
+  contentClass?: string;
+  debugName?: string;
+  children: Slot<[tab: Id]>;
+}) {
+  return (
+    <View class={props.class ?? "w-full flex-col gap-2"} debugName={props.debugName ?? "nav-tabs"}>
+      <View class={props.barClass ?? "flex-row gap-2"} debugName="tabs-bar">
+        {props.tabs.map((t) => (
+          <View
+            class={cx(
+              props.tabClass ?? "px-3 py-2 rounded-lg items-center justify-center",
+              t.id === props.active ? (props.activeTabClass ?? "bg-[#2563eb]") : "bg-[#1e293b]",
+            )}
+            focusable
+            debugName={`tab-${t.id}`}
+            onPress={() => props.onSelect(t.id)}
+          >
+            <Text class={t.id === props.active ? "text-sm font-bold text-white" : "text-sm text-[#94a3b8]"}>
+              {t.label}
+            </Text>
+          </View>
+        ))}
+      </View>
+      <View class={props.contentClass ?? "flex-col"} debugName="tabs-content">
+        {props.tabs.map((t) => (
+          <Show when={t.id === props.active} keepAlive>
+            {props.children(t.id)}
+          </Show>
+        ))}
+      </View>
+    </View>
+  );
 }
 "#;
 
 /// Embedded standalone dialect source for `"perceus-ui/kit"`.
 const EMBEDDED_PERCEUS_UI_KIT: &str = r#"
-import { View, Scroll, Portal, Show, type Slot } from "perceus-ui";
+import { View, Text, Scroll, Portal, Show, VirtualList, cx, type Focus, type GestureEvent, type Slot } from "perceus-ui";
+
+export { VirtualList };
 
 export function Screen(props: { class?: string; children: Slot }) {
-  return <View class={props.class ? props.class : "flex-1 flex-col"}>{props.children}</View>;
+  return <View class={props.class ?? "flex-1 flex-col"}>{props.children}</View>;
 }
 
 export function Focusable(props: { class?: string; onPress?: () => void; children: Slot }) {
-  return <View class={props.class ? props.class : ""} focusable onPress={props.onPress}>{props.children}</View>;
+  return <View class={props.class ?? ""} focusable onPress={props.onPress}>{props.children}</View>;
 }
 
-export function FocusScope(props: { class?: string; children: Slot }) {
-  return <View class={props.class ? props.class : ""}>{props.children}</View>;
+export function FocusScope(props: { trap?: boolean; class?: string; children?: Slot }) {
+  return <View class={props.class ?? ""}>{props.children}</View>;
 }
 
-export function FocusGrid(props: { cols?: number; class?: string; children: Slot }) {
-  return <View class={props.class ? props.class : "flex-row flex-wrap"}>{props.children}</View>;
+export function FocusGrid(props: { columns?: number; cols?: number; trap?: boolean; class?: string; children?: Slot }) {
+  return <View class={props.class ?? "flex-row flex-wrap"}>{props.children}</View>;
 }
 
-export function Modal(props: { open: boolean; children: Slot }) {
+export interface ButtonProps {
+  readonly label?: string;
+  readonly variant?: "primary" | "secondary" | "ghost" | "danger";
+  readonly disabled?: boolean;
+  readonly focusable?: boolean;
+  readonly class?: string;
+  readonly debugName?: string;
+  readonly onPress?: () => void;
+  readonly onLongPress?: () => void;
+  readonly children?: Slot;
+}
+
+export function Button(props: ButtonProps) {
+  const variant = props.variant ?? "primary";
+  const variantClass =
+    variant === "danger"
+      ? "bg-[#dc2626] active:bg-[#b91c1c]"
+      : variant === "secondary"
+        ? "bg-[#334155] active:bg-[#475569]"
+        : variant === "ghost"
+          ? "bg-transparent active:bg-[#1e293b]"
+          : "bg-[#2563eb] active:bg-[#1d4ed8]";
+  return (
+    <View
+      class={cx(
+        "px-4 py-2 rounded-lg items-center justify-center flex-row gap-1",
+        variantClass,
+        props.disabled && "opacity-50",
+        props.class,
+      )}
+      focusable
+      debugName={props.debugName}
+      onPress={props.onPress}
+      onLongPress={props.onLongPress}
+    >
+      {props.label !== undefined && (
+        <Text class="text-sm font-bold text-white">{props.label}</Text>
+      )}
+      {props.children}
+    </View>
+  );
+}
+
+export interface ToggleProps {
+  readonly checked: boolean;
+  readonly label?: string;
+  readonly disabled?: boolean;
+  readonly focusable?: boolean;
+  readonly class?: string;
+  readonly debugName?: string;
+  readonly onChange: (checked: boolean) => void;
+}
+
+export function Toggle(props: ToggleProps) {
+  return (
+    <View
+      class={cx(
+        "flex-row items-center justify-between gap-3 py-1",
+        props.disabled && "opacity-50",
+        props.class,
+      )}
+      focusable
+      debugName={props.debugName}
+      onPress={() => props.onChange(!props.checked)}
+    >
+      {props.label !== undefined && (
+        <Text class="text-sm text-white">{props.label}</Text>
+      )}
+      <View
+        class={cx(
+          "w-12 h-7 rounded-xl px-1 items-center flex-row",
+          props.checked ? "bg-[#22c55e]" : "bg-[#475569]",
+        )}
+      >
+        <View
+          class="w-5 h-5 rounded-lg bg-white"
+          style={{ translateX: props.checked ? 18 : 0 }}
+        />
+      </View>
+    </View>
+  );
+}
+
+function snapSliderValue(raw: number, minVal: number, maxVal: number, stepVal: number): number {
+  const clamped = Math.max(minVal, Math.min(maxVal, raw));
+  if (stepVal <= 0) return clamped;
+  const steps = Math.round((clamped - minVal) / stepVal);
+  return Math.max(minVal, Math.min(maxVal, minVal + steps * stepVal));
+}
+
+export interface SliderProps {
+  readonly value: number;
+  readonly min?: number;
+  readonly max?: number;
+  readonly step?: number;
+  readonly width?: number;
+  readonly label?: string;
+  readonly showValue?: boolean;
+  readonly class?: string;
+  readonly debugName?: string;
+  readonly onChange: (value: number) => void;
+}
+
+export function Slider(props: SliderProps) {
+  const minVal = props.min ?? 0;
+  const maxVal = props.max ?? 100;
+  const stepVal = props.step ?? 1;
+  const trackWidth = props.width ?? 180;
+  const span = Math.max(1, maxVal - minVal);
+  const ratio = Math.max(0, Math.min(1, (props.value - minVal) / span));
+  const fillWidth = Math.round(ratio * trackWidth);
+  return (
+    <View class={cx("flex-col gap-1", props.class)} debugName={props.debugName}>
+      {(props.label !== undefined || props.showValue) && (
+        <View class="flex-row items-center justify-between">
+          {props.label !== undefined && (
+            <Text class="text-sm text-[#cbd5e1]">{props.label}</Text>
+          )}
+          {props.showValue && (
+            <Text class="text-sm font-bold text-white">{`${props.value}`}</Text>
+          )}
+        </View>
+      )}
+      <View class="flex-row items-center gap-2">
+        <View
+          class="w-7 h-7 rounded-lg bg-[#334155] items-center justify-center"
+          focusable
+          onPress={() => props.onChange(snapSliderValue(props.value - stepVal, minVal, maxVal, stepVal))}
+        >
+          <Text class="text-sm font-bold text-white">-</Text>
+        </View>
+        <View class="h-4 rounded-lg bg-[#1e293b] justify-center" style={{ width: trackWidth }}>
+          <View class="h-4 rounded-lg bg-[#3b82f6]" style={{ width: fillWidth }} />
+        </View>
+        <View
+          class="w-7 h-7 rounded-lg bg-[#334155] items-center justify-center"
+          focusable
+          onPress={() => props.onChange(snapSliderValue(props.value + stepVal, minVal, maxVal, stepVal))}
+        >
+          <Text class="text-sm font-bold text-white">+</Text>
+        </View>
+      </View>
+    </View>
+  );
+}
+
+export interface ProgressProps {
+  readonly value: number;
+  readonly max?: number;
+  readonly width?: number;
+  readonly label?: string;
+  readonly class?: string;
+  readonly barClass?: string;
+  readonly debugName?: string;
+}
+
+export function Progress(props: ProgressProps) {
+  const maxVal = Math.max(1, props.max ?? 100);
+  const trackW = props.width ?? 200;
+  const ratio = Math.max(0, Math.min(1, props.value / maxVal));
+  const fillW = Math.round(ratio * trackW);
+  return (
+    <View class={cx("flex-col gap-1", props.class)} debugName={props.debugName}>
+      {props.label !== undefined && (
+        <Text class="text-xs text-[#94a3b8]">{props.label}</Text>
+      )}
+      <View class="h-3 rounded-md bg-[#1e293b]" style={{ width: trackW }}>
+        <View class={props.barClass ?? "h-3 rounded-md bg-[#22c55e]"} style={{ width: fillW }} />
+      </View>
+    </View>
+  );
+}
+
+export interface BadgeProps {
+  readonly text: string | number;
+  readonly tone?: "default" | "info" | "success" | "warn" | "danger";
+  readonly class?: string;
+  readonly debugName?: string;
+}
+
+export function Badge(props: BadgeProps) {
+  const tone = props.tone ?? "default";
+  const bg =
+    tone === "success"
+      ? "bg-[#166534]"
+      : tone === "warn"
+        ? "bg-[#854d0e]"
+        : tone === "danger"
+          ? "bg-[#991b1b]"
+          : tone === "info"
+            ? "bg-[#1e40af]"
+            : "bg-[#334155]";
+  return (
+    <View class={cx("px-2 py-0.5 rounded-md items-center justify-center", bg, props.class)} debugName={props.debugName}>
+      <Text class="text-xs font-bold text-white">{`${props.text}`}</Text>
+    </View>
+  );
+}
+
+export interface CardProps {
+  readonly title?: string;
+  readonly subtitle?: string;
+  readonly tone?: "default" | "info" | "warn" | "accent";
+  readonly headerRight?: Slot;
+  readonly class?: string;
+  readonly debugName?: string;
+  readonly onPress?: () => void;
+  readonly children?: Slot;
+}
+
+export function Card(props: CardProps) {
+  const tone = props.tone ?? "default";
+  const toneBg =
+    tone === "warn"
+      ? "bg-[#422006]"
+      : tone === "info"
+        ? "bg-[#172554]"
+        : tone === "accent"
+          ? "bg-[#1e1b4b]"
+          : "bg-[#0f172a]";
+  return (
+    <View
+      class={cx("p-3 rounded-xl flex-col gap-2", toneBg, props.class)}
+      debugName={props.debugName}
+      onPress={props.onPress}
+    >
+      {(props.title !== undefined || props.headerRight !== undefined) && (
+        <View class="flex-row items-center justify-between">
+          <View class="flex-col">
+            {props.title !== undefined && (
+              <Text class="text-base font-bold text-white">{props.title}</Text>
+            )}
+            {props.subtitle !== undefined && (
+              <Text class="text-xs text-[#94a3b8]">{props.subtitle}</Text>
+            )}
+          </View>
+          {props.headerRight}
+        </View>
+      )}
+      {props.children}
+    </View>
+  );
+}
+
+export interface ListItemProps {
+  readonly title: string;
+  readonly subtitle?: string;
+  readonly leading?: Slot;
+  readonly trailing?: Slot;
+  readonly selected?: boolean;
+  readonly focusable?: boolean;
+  readonly class?: string;
+  readonly debugName?: string;
+  readonly onPress?: () => void;
+  readonly onLongPress?: () => void;
+}
+
+export function ListItem(props: ListItemProps) {
+  return (
+    <View
+      class={cx(
+        "px-3 py-2 rounded-lg flex-row items-center justify-between gap-2",
+        props.selected ? "bg-[#1d4ed8]" : "bg-[#1e293b]",
+        props.class,
+      )}
+      focusable
+      debugName={props.debugName}
+      onPress={props.onPress}
+      onLongPress={props.onLongPress}
+    >
+      <View class="flex-row items-center gap-2">
+        {props.leading}
+        <View class="flex-col">
+          <Text class="text-sm font-bold text-white">{props.title}</Text>
+          {props.subtitle !== undefined && (
+            <Text class="text-xs text-[#94a3b8]">{props.subtitle}</Text>
+          )}
+        </View>
+      </View>
+      {props.trailing}
+    </View>
+  );
+}
+
+export interface DialogProps {
+  readonly title?: string;
+  readonly description?: string;
+  readonly header?: Slot;
+  readonly confirmLabel?: string;
+  readonly cancelLabel?: string;
+  readonly onConfirm?: () => void;
+  readonly onCancel?: () => void;
+  readonly class?: string;
+  readonly debugName?: string;
+  readonly children?: Slot;
+}
+
+export function Dialog(props: DialogProps) {
+  return (
+    <View class={cx("p-4 rounded-2xl bg-[#0f172a] flex-col gap-3", props.class)} debugName={props.debugName ?? "dialog"}>
+      {props.title !== undefined && (
+        <Text class="text-lg font-bold text-white">{props.title}</Text>
+      )}
+      {props.description !== undefined && (
+        <Text class="text-sm text-[#cbd5e1]">{props.description}</Text>
+      )}
+      {props.children}
+    </View>
+  );
+}
+
+export interface ModalProps {
+  readonly open: boolean;
+  readonly title?: string;
+  readonly onClose?: () => void;
+  readonly trapFocus?: boolean;
+  readonly class?: string;
+  readonly backdropClass?: string;
+  readonly debugName?: string;
+  readonly children?: Slot;
+}
+
+export function Modal(props: ModalProps) {
   return (
     <Show when={props.open}>
       <Portal>
-        <View class="absolute inset-0 items-center justify-center">{props.children}</View>
+        <View
+          class={props.backdropClass ?? "w-full h-full bg-[#000000cc] items-center justify-center p-4"}
+          debugName={props.debugName ?? "modal-backdrop"}
+        >
+          <View class={cx("p-4 rounded-2xl bg-[#0f172a] flex-col gap-3", props.class)}>
+            {(props.title !== undefined || props.onClose !== undefined) && (
+              <View class="flex-row items-center justify-between gap-4">
+                {props.title !== undefined && (
+                  <Text class="text-lg font-bold text-white">{props.title}</Text>
+                )}
+                {props.onClose !== undefined && (
+                  <Button label="Close" variant="ghost" debugName="modal-close" onPress={props.onClose} />
+                )}
+              </View>
+            )}
+            {props.children}
+          </View>
+        </View>
       </Portal>
     </Show>
+  );
+}
+
+export interface ToastProps {
+  readonly open: boolean;
+  readonly message: string;
+  readonly tone?: "info" | "success" | "warn" | "danger";
+  readonly actionLabel?: string;
+  readonly onAction?: () => void;
+  readonly onDismiss?: () => void;
+  readonly debugName?: string;
+}
+
+export function Toast(props: ToastProps) {
+  const tone = props.tone ?? "info";
+  const bg =
+    tone === "success"
+      ? "bg-[#166534]"
+      : tone === "warn"
+        ? "bg-[#854d0e]"
+        : tone === "danger"
+          ? "bg-[#991b1b]"
+          : "bg-[#1e293b]";
+  return (
+    <Show when={props.open}>
+      <Portal>
+        <View class={cx("px-4 py-2 rounded-xl flex-row items-center justify-between gap-3", bg)} debugName={props.debugName ?? "toast"} onPress={props.onDismiss}>
+          <Text class="text-sm text-white">{props.message}</Text>
+        </View>
+      </Portal>
+    </Show>
+  );
+}
+
+export interface ActionBarItem {
+  readonly keyLabel?: string;
+  readonly label: string;
+  readonly primary?: boolean;
+  readonly disabled?: boolean;
+  readonly debugName?: string;
+  readonly onPress: () => void;
+}
+
+export interface ActionBarProps {
+  readonly actions: readonly ActionBarItem[];
+  readonly class?: string;
+  readonly debugName?: string;
+}
+
+export function ActionBar(props: ActionBarProps) {
+  return (
+    <View class={cx("px-3 py-2 bg-[#0f172a] flex-row items-center justify-around gap-2", props.class)} debugName={props.debugName ?? "action-bar"}>
+      {props.actions.map((act) => (
+        <Button
+          label={act.label}
+          variant={act.primary ? "primary" : "secondary"}
+          disabled={act.disabled}
+          debugName={act.debugName}
+          onPress={act.onPress}
+        />
+      ))}
+    </View>
   );
 }
 "#;
@@ -616,8 +1099,6 @@ impl<'a> GraphLoader<'a> {
                     for cand in [
                         pkg.join("perceus-ui/nav/index.tsx"),
                         pkg.join("perceus-ui/nav/index.ts"),
-                        pkg.join("perceus-ui/src/nav.tsx"),
-                        pkg.join("perceus-ui/src/nav.ts"),
                     ] {
                         let n = normalize_path(&cand);
                         if self.path_exists(&n) {
@@ -635,8 +1116,6 @@ impl<'a> GraphLoader<'a> {
                     for cand in [
                         pkg.join("perceus-ui/kit/index.tsx"),
                         pkg.join("perceus-ui/kit/index.ts"),
-                        pkg.join("perceus-ui/src/kit.tsx"),
-                        pkg.join("perceus-ui/src/kit.ts"),
                     ] {
                         let n = normalize_path(&cand);
                         if self.path_exists(&n) {
@@ -1328,6 +1807,8 @@ fn build_linked_program(
                                 &source,
                                 bname,
                                 init,
+                                &modules[mod_id].value_scope,
+                                &consts,
                             ) {
                                 Ok(buf_decl) => {
                                     let bid = buffers.len();
@@ -1428,12 +1909,13 @@ fn build_linked_program(
                             continue;
                         }
 
-                        // 6. `defineTheme(...)` or immutable constant / frozen literal table
+                        // 6. `defineTheme(...)` or immutable constant / frozen / `readonly`-typed literal table
                         if is_intrinsic_call(
                             init,
                             IntrinsicKind::DefineTheme,
                             &modules[mod_id].value_scope,
                         ) || is_immutable_const_expr(init)
+                            || is_readonly_typed_literal_table(b.ty.as_ref(), &source, init)
                         {
                             let cid = consts.len();
                             consts.push(LinkedConst {
@@ -1808,6 +2290,7 @@ fn try_extract_port_decl(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_buffer_decl(
     buffer_id: u16,
     mod_id: ModuleId,
@@ -1815,6 +2298,8 @@ fn extract_buffer_decl(
     source: &str,
     local_name: &str,
     init: &UiExpr,
+    scope: &BTreeMap<String, ResolvedSymbol>,
+    consts: &[LinkedConst],
 ) -> Result<LinkedBuffer, UiDiagnostic> {
     let UiExpr::Call { args, span, .. } = init.peel_parens() else {
         unreachable!();
@@ -1862,16 +2347,13 @@ fn extract_buffer_decl(
             "Pass a positive integer literal length.",
         ));
     };
-    let length = match len_e.peel_parens() {
-        UiExpr::Number(n, _, _) if *n >= 0.0 && n.fract() == 0.0 => *n as usize,
-        _ => {
-            return Err(UiDiagnostic::error(
-                "SYNTAX",
-                ui_sp,
-                "`buffer(...)` length must be a non-negative integer literal.",
-                "Pass a fixed integer length such as `buffer(Float32Array, 64)`.",
-            ));
-        }
+    let Some(length) = eval_const_nonneg_int(len_e, scope, consts) else {
+        return Err(UiDiagnostic::error(
+            "SYNTAX",
+            ui_sp,
+            "`buffer(...)` length must be a non-negative integer literal or constant.",
+            "Pass a fixed integer length such as `buffer(Float32Array, 64)`.",
+        ));
     };
     Ok(LinkedBuffer {
         buffer_id,
@@ -1882,6 +2364,36 @@ fn extract_buffer_decl(
         length,
         span: *span,
     })
+}
+
+fn eval_const_nonneg_int(
+    expr: &UiExpr,
+    scope: &BTreeMap<String, ResolvedSymbol>,
+    consts: &[LinkedConst],
+) -> Option<usize> {
+    use crate::engine::compiler::ui::ast::BinaryOp;
+    match expr.peel_parens() {
+        UiExpr::Number(n, _, _) if *n >= 0.0 && n.fract() == 0.0 => Some(*n as usize),
+        UiExpr::Ident(name, _) => {
+            if let Some(ResolvedSymbol::Const(cid)) = scope.get(name) {
+                return eval_const_nonneg_int(&consts[*cid].init, scope, consts);
+            }
+            None
+        }
+        UiExpr::Binary {
+            op, left, right, ..
+        } => {
+            let l = eval_const_nonneg_int(left, scope, consts)?;
+            let r = eval_const_nonneg_int(right, scope, consts)?;
+            match op {
+                BinaryOp::Add => l.checked_add(r),
+                BinaryOp::Sub => l.checked_sub(r),
+                BinaryOp::Mul => l.checked_mul(r),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 fn extract_tx_decl(
@@ -2073,6 +2585,22 @@ fn is_immutable_const_expr(expr: &UiExpr) -> bool {
         }
         _ => false,
     }
+}
+
+fn is_readonly_typed_literal_table(ty: Option<&UiType>, source: &str, init: &UiExpr) -> bool {
+    let Some(t) = ty else {
+        return false;
+    };
+    let is_ro_type = match t {
+        UiType::Ref { name, .. } if matches!(name.as_str(), "Readonly" | "ReadonlyArray") => true,
+        _ => {
+            let sp = t.span();
+            source
+                .get(sp.start.byte_offset..sp.end.byte_offset)
+                .is_some_and(|raw| raw.trim_start().starts_with("readonly"))
+        }
+    };
+    is_ro_type && is_literal_table(init)
 }
 
 fn is_literal_table(expr: &UiExpr) -> bool {

@@ -78,7 +78,7 @@ fn auto_packages_root(entry: &Path) -> Option<PathBuf> {
 fn format_human_diagnostics(diags: &[UiDiagnostic]) -> String {
     let mut out = String::new();
     for d in diags {
-        out.push_str(&d.to_human_string());
+        out.push_str(&d.to_string());
         if !out.ends_with('\n') {
             out.push('\n');
         }
@@ -589,9 +589,9 @@ fn cmd_inspect(args: &[String]) -> Result<ExitCode, String> {
         println!(
             "DCST v{}: {} styles, {} animations, {} total properties ({} B)",
             summary.version,
-            summary.style_count,
-            summary.anim_count,
-            summary.total_props,
+            summary.record_count,
+            summary.animation_count,
+            summary.total_prop_count,
             bytes.len()
         );
         return Ok(ExitCode::SUCCESS);
@@ -619,7 +619,7 @@ fn cmd_inspect(args: &[String]) -> Result<ExitCode, String> {
                 let abi_hex: String = env.engine_abi.iter().map(|b| format!("{b:02x}")).collect();
                 println!(
                     "    QJBC v{}: engine_abi={}, oxbc_payload={} B",
-                    env.version,
+                    pkb::QJBC_VERSION,
                     abi_hex,
                     env.bytecode.len()
                 );
@@ -634,8 +634,8 @@ fn cmd_inspect(args: &[String]) -> Result<ExitCode, String> {
                         println!(
                             "      ui:styles -> DCST v{} ({} styles, {} anims, {} B)",
                             st.version,
-                            st.style_count,
-                            st.anim_count,
+                            st.record_count,
+                            st.animation_count,
                             blob.data.len()
                         );
                     }

@@ -391,16 +391,29 @@ pub fn classify_flat_arg_type(
             // Built-in `Result<T, E = string>` -> flattened into `(ok: boolean, value: T, error: E)`!
             if name == "Result" {
                 let val_ty = type_args.first()?;
-                let val_sk = classify_flat_scalar(prog, mod_id, val_ty)?;
                 let err_sk = match type_args.get(1) {
                     Some(et) => classify_flat_scalar(prog, mod_id, et)?,
                     None => FlatScalarKind::String,
                 };
-                return Some(FlatArgShape::Record(vec![
-                    ("ok".to_owned(), FlatScalarKind::Boolean),
-                    ("value".to_owned(), val_sk),
-                    ("error".to_owned(), err_sk),
-                ]));
+                if let Some(val_sk) = classify_flat_scalar(prog, mod_id, val_ty) {
+                    return Some(FlatArgShape::Record(vec![
+                        ("ok".to_owned(), FlatScalarKind::Boolean),
+                        ("value".to_owned(), val_sk),
+                        ("error".to_owned(), err_sk),
+                    ]));
+                }
+                if let Some(FlatArgShape::Record(sub_fields)) =
+                    classify_flat_arg_type(prog, mod_id, val_ty)
+                {
+                    let mut fields = Vec::with_capacity(sub_fields.len() + 2);
+                    fields.push(("ok".to_owned(), FlatScalarKind::Boolean));
+                    for (sf_name, sf_kind) in sub_fields {
+                        fields.push((format!("value.{sf_name}"), sf_kind));
+                    }
+                    fields.push(("error".to_owned(), err_sk));
+                    return Some(FlatArgShape::Record(fields));
+                }
+                return None;
             }
             match prog.resolve_type(mod_id, name)? {
                 ResolvedTypeRef::Interface(iid) => {
@@ -1656,6 +1669,9 @@ fn check_ownership_and_layout_ops(prog: &mut LinkedProgram, layout: &ModelLayout
     let helper_ids: Vec<usize> = prog.reachable_helpers.iter().copied().collect();
     for hid in helper_ids {
         let mod_id = prog.helpers[hid].module_id;
+        if prog.modules[mod_id].logical_path.starts_with("<builtin>/") {
+            continue;
+        }
         let mut model_vars = Vec::new();
         for p in &prog.helpers[hid].params {
             if let Some(pname) = p.ident_name()
@@ -2289,30 +2305,8 @@ pub fn emit_schemas_and_codecs_ts(layout: &ModelLayout) -> String {
         out.push_str("}\n");
     }
 
-    // 2. Pure-JS string escaping & compact recursive-descent JSON reader (never calls `JSON.stringify` on structs!)
-    out.push_str(
-        r#"
-function __pui_esc_str(s: string): string {
-  let out = '"';
-  const n = s.length;
-  for (let i = 0; i < n; i++) {
-    const c = s.charCodeAt(i);
-    if (c === 34) out = out + '\\"';
-    else if (c === 92) out = out + '\\\\';
-    else if (c === 10) out = out + '\\n';
-    else if (c === 13) out = out + '\\r';
-    else if (c === 9) out = out + '\\t';
-    else if (c < 32) {
-      const h = c.toString(16);
-      out = out + (h.length < 2 ? '\\u000' + h : '\\u00' + h);
-    } else {
-      out = out + s.charAt(i);
-    }
-  }
-  return out + '"';
-}
-"#,
-    );
+    // Note: `__pui_esc_str(s)` is emitted once in `codegen::emit_runtime_kernel` right before
+    // `emit_schemas_and_codecs_ts(layout)`, avoiding duplicate strict lexical declarations.
 
     // Collect transitive closure of all types needing encode/decode/clone functions
     let mut all_types: BTreeSet<ModelType> = BTreeSet::new();

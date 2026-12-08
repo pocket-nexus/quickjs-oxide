@@ -6,7 +6,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::engine::api::image::{DebugInfoMode, compile_script_image_with_diagnostics};
+use crate::engine::api::image::{
+    DebugInfoMode, DeclaredOwnership, PerceusFunctionReport, compile_script_image_with_reports,
+};
 use crate::engine::compiler::lexer::Span;
 use crate::engine::compiler::ui::diag::{UiDiagnostic, UiSeverity, push_json_escaped};
 use crate::engine::compiler::ui::dirty::DirtyAllocation;
@@ -49,6 +51,11 @@ pub fn assemble_and_compile_oxc(
     // 1. Host `ui` handle + `.host.ts` module code + style table pre-seeding (`protocol.md` Section 1)
     emit_host_and_style_preseed(&mut ts, prog, view_out);
 
+    // Wrap runtime kernel, codecs, transactions, views, and mount in a strict lexical IIFE
+    // so every helper is a static single-assignment lexical binding (enabling inter-function
+    // Perceus `CallLinear` & `CallBorrow` and O(1) closure dispatch instead of global lookups).
+    ts.push_str("(() => {\n\"use strict\";\n");
+
     // 2. Embedded Perceus-UI v1 Protocol runtime kernel
     emit_runtime_kernel(&mut ts, prog, dirty, host_encoding);
 
@@ -68,6 +75,8 @@ pub fn assemble_and_compile_oxc(
     let mut extra_obligations = Vec::new();
     emit_protocol_mount_footer(&mut ts, prog, layout, &mut extra_obligations);
 
+    ts.push_str("})();\n");
+
     // Abort before `.oxc` compilation if any earlier front-end/dialect error diagnostic was emitted
     if prog
         .diagnostics
@@ -83,13 +92,35 @@ pub fn assemble_and_compile_oxc(
         .map_or("__pui_bundle.ts", |m| m.logical_path.as_str());
     let bundle_ts_name = format!("{entry_filename}.__pui_bundle.ts");
 
-    let (oxc_bytes, raw_diags) = match compile_script_image_with_diagnostics(
+    let mut all_obligations = Vec::new();
+    all_obligations.extend(tx_out.ownership_obligations.iter().cloned());
+    all_obligations.extend(view_out.ownership_obligations.iter().cloned());
+    all_obligations.extend(extra_obligations);
+
+    let declared_contracts: Vec<(String, DeclaredOwnership)> = if perceus_enabled && verify_perceus_gate {
+        all_obligations
+            .iter()
+            .map(|(fn_name, _, _, expect_unique)| {
+                let contract = if *expect_unique {
+                    DeclaredOwnership::TreeUniqueInOut
+                } else {
+                    DeclaredOwnership::TreeBorrow
+                };
+                (fn_name.clone(), contract)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let (oxc_bytes, raw_diags, fn_reports) = match compile_script_image_with_reports(
         ts.as_bytes(),
         &bundle_ts_name,
         DebugInfoMode::StripSource,
         perceus_enabled,
         perceus_enabled,
         perceus_enabled,
+        &declared_contracts,
     ) {
         Ok(res) => res,
         Err(err_msg) => {
@@ -119,42 +150,50 @@ pub fn assemble_and_compile_oxc(
         }
     };
 
-    // 7. `PUI801` Ownership Verification Gate: check every step/tx (`unique=true`) and
-    // view/codec/checkpoint/subscription (`borrow != 0`) obligation against `perceus-report:`!
-    let parsed_reports = parse_perceus_reports(&raw_diags);
+    // 7. `PUI801` Ownership Verification Gate: check every step/tx (`TreeUniqueInOut`) and
+    // view/codec/checkpoint/subscription (`TreeBorrow`) obligation against structured
+    // `PerceusFunctionReport` (`E1`)!
+    let mut reports_by_name: BTreeMap<String, &PerceusFunctionReport> = BTreeMap::new();
+    for rep in &fn_reports {
+        reports_by_name.insert(rep.function_name.clone(), rep);
+    }
     let parsed_warnings = parse_perceus_warnings(&raw_diags);
 
     if verify_perceus_gate {
-        let mut all_obligations = Vec::new();
-        all_obligations.extend(tx_out.ownership_obligations.iter().cloned());
-        all_obligations.extend(view_out.ownership_obligations.iter().cloned());
-        all_obligations.extend(extra_obligations);
-
         for (fn_name, orig_mod, orig_span, expect_unique) in &all_obligations {
-            if let Some(rep) = parsed_reports.get(fn_name) {
-                if *expect_unique && !rep.unique {
-                    let reason = parsed_warnings.get(fn_name).cloned().unwrap_or_else(|| {
-                        "Perceus planner could not prove unique in-place reuse".to_owned()
-                    });
+            if let Some(rep) = reports_by_name.get(fn_name) {
+                let first_issue = rep.issues.first().map(|i| i.message.clone());
+                if *expect_unique && (!rep.granted_unique || rep.subtree_object_escapes > 0) {
+                    let reason = first_issue
+                        .or_else(|| parsed_warnings.get(fn_name).cloned())
+                        .unwrap_or_else(|| {
+                            "Perceus planner could not prove unique in-place reuse".to_owned()
+                        });
                     let sp = prog.span_of(*orig_mod, *orig_span);
                     prog.diagnostics.push(UiDiagnostic::error(
                         "PUI801",
                         sp,
                         format!(
-                            "Transaction/step function `{fn_name}` failed Perceus in-place ownership qualification (`unique=false`: {reason})."
+                            "Transaction/step function `{fn_name}` failed Perceus in-place ownership qualification (`unique={}`, `subtree_escapes={}`: {reason}).",
+                            rep.granted_unique, rep.subtree_object_escapes
                         ),
                         "Ensure every path mutates or returns the draft linearly without sharing non-scalar references.".to_owned(),
                     ));
-                } else if !*expect_unique && rep.borrow_mask == 0 {
-                    let reason = parsed_warnings.get(fn_name).cloned().unwrap_or_else(|| {
-                        "model/focus parameter escaped borrow analysis".to_owned()
-                    });
+                } else if !*expect_unique
+                    && ((rep.borrow_args & 1) == 0 || rep.subtree_object_escapes > 0)
+                {
+                    let reason = first_issue
+                        .or_else(|| parsed_warnings.get(fn_name).cloned())
+                        .unwrap_or_else(|| {
+                            "model/focus parameter escaped borrow analysis".to_owned()
+                        });
                     let sp = prog.span_of(*orig_mod, *orig_span);
                     prog.diagnostics.push(UiDiagnostic::error(
                         "PUI801",
                         sp,
                         format!(
-                            "View/borrowing function `{fn_name}` failed Perceus read-only borrow qualification (`borrow=0x0`: {reason})."
+                            "View/borrowing function `{fn_name}` failed Perceus read-only borrow qualification (`borrow=0x{:x}`, `subtree_escapes={}`: {reason}).",
+                            rep.borrow_args, rep.subtree_object_escapes
                         ),
                         "Ensure the function only reads fields of `Focus<T>` and never stores, destructures, or captures model references.".to_owned(),
                     ));
@@ -171,9 +210,9 @@ pub fn assemble_and_compile_oxc(
         return None;
     }
 
-    let qualified_count = parsed_reports
-        .values()
-        .filter(|r| r.unique || r.borrow_mask != 0)
+    let qualified_count = fn_reports
+        .iter()
+        .filter(|r| !r.is_root && (r.granted_unique || r.borrow_args != 0))
         .count();
 
     let styles_bin = view_out.styles.to_dcst_bytes();
@@ -1175,7 +1214,7 @@ function __pui_deliver(reqId: number, ok: boolean, value: any): void {
   __pui_inflight_reqs.delete(reqId);
   if (rec.isSubTask) {
     const se = rec.subEntry;
-    __pui_invokeHandler(se.hid, se.cinst, ok ? value : null, ok ? 1 : 0);
+    __pui_invokeHandler(se.hid, se.cinst, { ok: Boolean(ok), value: ok ? value : null, error: ok ? "" : String(value) }, ok ? 1 : 0);
   } else {
     __pui_deliver_cb(rec.cbId, rec.lens, rec.rkn, rec.rks, rec.rh, Boolean(ok), value);
   }

@@ -21,6 +21,16 @@ import {
 export function LauncherPage(props: { m: Focus<StopwatchFactoryModel> }) {
   const { m } = props;
   const activeApp = LAUNCHER_APPS[m.carouselIndex] ?? LAUNCHER_APPS[0]!;
+  const activeAccentClass =
+    m.carouselIndex === 1
+      ? "bg-[#eab308]"
+      : m.carouselIndex === 2
+        ? "bg-[#dc2626]"
+        : m.carouselIndex === 3
+          ? "bg-[#059669]"
+          : m.carouselIndex === 4
+            ? "bg-[#6366f1]"
+            : "bg-[#0284c7]";
   const batText = m.power.charging
     ? `⚡ ${m.power.batteryPct}%`
     : `${m.power.batteryPct}%`;
@@ -72,7 +82,7 @@ export function LauncherPage(props: { m: Focus<StopwatchFactoryModel> }) {
           <View
             class={cx(
               "w-28 h-28 rounded-3xl items-center justify-center shadow-lg",
-              activeApp.accentClass,
+              activeAccentClass,
             )}
           >
             <Text class="text-4xl font-bold text-white">{activeApp.glyph}</Text>

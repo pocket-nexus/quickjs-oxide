@@ -1011,11 +1011,8 @@ fn collect_class_expr_branches(
             true
         }
         UiExpr::Ident(name, _) => {
-            if let Some(ResolvedSymbol::Const(cid)) = prog.resolve_value(mod_id, name)
-                && let UiExpr::String(s, _) = prog.consts[cid].init.peel_parens()
-            {
-                out.push((Vec::new(), s.clone()));
-                return true;
+            if let Some(ResolvedSymbol::Const(cid)) = prog.resolve_value(mod_id, name) {
+                return collect_class_expr_branches(prog, mod_id, &prog.consts[cid].init, out);
             }
             false
         }
@@ -1025,6 +1022,14 @@ fn collect_class_expr_branches(
             else_expr,
             ..
         } => {
+            if let UiExpr::Bool(b, _) = cond.peel_parens() {
+                return collect_class_expr_branches(
+                    prog,
+                    mod_id,
+                    if *b { then_expr } else { else_expr },
+                    out,
+                );
+            }
             let mut tb = Vec::new();
             let mut eb = Vec::new();
             if !collect_class_expr_branches(prog, mod_id, then_expr, &mut tb)
@@ -1055,11 +1060,50 @@ fn collect_class_expr_branches(
             true
         }
         UiExpr::Binary {
+            op: BinaryOp::Nullish | BinaryOp::Or,
+            left,
+            right,
+            ..
+        } => {
+            let mut lb = Vec::new();
+            if !collect_class_expr_branches(prog, mod_id, left, &mut lb) {
+                return false;
+            }
+            if lb.len() == 1 && lb[0].0.is_empty() {
+                if lb[0].1.is_empty() {
+                    return collect_class_expr_branches(prog, mod_id, right, out);
+                }
+                out.extend(lb);
+                return true;
+            }
+            let mut rb = Vec::new();
+            if !collect_class_expr_branches(prog, mod_id, right, &mut rb) {
+                return false;
+            }
+            for (cs, s) in lb {
+                if !s.is_empty() {
+                    out.push((cs, s));
+                }
+            }
+            out.extend(rb);
+            true
+        }
+        UiExpr::Binary {
             op: BinaryOp::And,
             left,
             right,
             ..
         } => {
+            if matches!(
+                left.peel_parens(),
+                UiExpr::Bool(false, _) | UiExpr::Undefined(_) | UiExpr::Null(_)
+            ) {
+                out.push((Vec::new(), String::new()));
+                return true;
+            }
+            if matches!(left.peel_parens(), UiExpr::Bool(true, _)) {
+                return collect_class_expr_branches(prog, mod_id, right, out);
+            }
             let mut rb = Vec::new();
             if !collect_class_expr_branches(prog, mod_id, right, &mut rb) {
                 return false;
@@ -1197,6 +1241,7 @@ pub fn compile_views(
         next_sub_site_id: 1,
         component_reports: Vec::new(),
         ownership_obligations: Vec::new(),
+        scalar_ast_by_ts: BTreeMap::new(),
     };
 
     ctx.validate_all_reachable_components();
@@ -1239,6 +1284,15 @@ enum ViewBinding {
         item_ts: String,
         idx_ts: String,
         arr_chain: Vec<String>,
+        ty: ModelType,
+        key_field: Option<(String, bool)>,
+        dirty_list_slot: usize,
+    },
+    /// Index-tracked borrow-only `const found = slice.items.find((it) => ...)` (`idx_var = -1` when not found).
+    FoundArrayRow {
+        arr_ts: String,
+        arr_chain: Vec<String>,
+        idx_var: String,
         ty: ModelType,
         key_field: Option<(String, bool)>,
         dirty_list_slot: usize,
@@ -1360,6 +1414,7 @@ struct ViewCompiler<'a> {
     next_sub_site_id: u16,
     component_reports: Vec<ComponentSlotReport>,
     ownership_obligations: Vec<(String, ModuleId, Span, bool)>,
+    scalar_ast_by_ts: BTreeMap<String, UiExpr>,
 }
 
 impl<'a> ViewCompiler<'a> {
@@ -1392,19 +1447,36 @@ impl<'a> ViewCompiler<'a> {
     // ---- Static pre-validation across all reachable components (`PUI401`, `PUI5xx`, `PUI620`) ----
 
     fn validate_all_reachable_components(&mut self) {
+        let root_cid = self.prog.app.as_ref().and_then(|a| match a.view_sym {
+            ResolvedSymbol::Component(c) => Some(c),
+            _ => None,
+        });
         let comp_ids: Vec<usize> = self.prog.reachable_components.iter().copied().collect();
         for cid in comp_ids {
             let mod_id = self.prog.components[cid].module_id;
             let body = self.prog.components[cid].body.clone();
             let params = self.prog.components[cid].params.clone();
+            let is_root = Some(cid) == root_cid;
             let mut local_vars = BTreeSet::new();
             let mut model_vars = BTreeSet::new();
+            let mut prop_params = BTreeSet::new();
             for p in &params {
                 if let Some(n) = p.ident_name() {
                     model_vars.insert(n.to_owned());
+                    if !is_root {
+                        prop_params.insert(n.to_owned());
+                    }
                 }
             }
-            self.prevalidate_stmts(mod_id, &body, &mut local_vars, &mut model_vars);
+            let mut local_consts = BTreeMap::new();
+            self.prevalidate_stmts(
+                mod_id,
+                &body,
+                &mut local_vars,
+                &mut model_vars,
+                &prop_params,
+                &mut local_consts,
+            );
         }
     }
 
@@ -1414,28 +1486,61 @@ impl<'a> ViewCompiler<'a> {
         stmts: &[UiStmt],
         local_objs: &mut BTreeSet<String>,
         model_vars: &mut BTreeSet<String>,
+        prop_params: &BTreeSet<String>,
+        local_consts: &mut BTreeMap<String, UiExpr>,
     ) {
         for stmt in stmts {
             match stmt {
-                UiStmt::Block(bs, _) => self.prevalidate_stmts(mod_id, bs, local_objs, model_vars),
+                UiStmt::Block(bs, _) => self.prevalidate_stmts(
+                    mod_id,
+                    bs,
+                    local_objs,
+                    model_vars,
+                    prop_params,
+                    local_consts,
+                ),
                 UiStmt::Var { decls, .. } => {
                     for d in decls {
                         if let Some(init) = &d.init {
-                            if let UiExpr::Call { callee, .. } = init.peel_parens()
-                                && matches!(
+                            let is_local_call = if let UiExpr::Call { callee, .. } =
+                                init.peel_parens()
+                            {
+                                matches!(
                                     self.prog.resolve_member_symbol(mod_id, callee),
                                     Some(ResolvedSymbol::Intrinsic(IntrinsicKind::Local))
                                 )
-                                && let UiBindingPattern::Ident(n, _) = &d.pattern
-                            {
-                                local_objs.insert(n.clone());
+                            } else {
+                                false
+                            };
+                            if let UiBindingPattern::Ident(n, _) = &d.pattern {
+                                if is_local_call {
+                                    local_objs.insert(n.clone());
+                                } else {
+                                    let subst =
+                                        substitute_local_consts_in_expr(init, local_consts, 0);
+                                    local_consts.insert(n.clone(), subst);
+                                }
                             }
-                            self.prevalidate_expr(mod_id, init, local_objs, model_vars);
+                            self.prevalidate_expr(
+                                mod_id,
+                                init,
+                                local_objs,
+                                model_vars,
+                                prop_params,
+                                local_consts,
+                            );
                         }
                     }
                 }
                 UiStmt::Expr(e, _) | UiStmt::Return(Some(e), _) => {
-                    self.prevalidate_expr(mod_id, e, local_objs, model_vars);
+                    self.prevalidate_expr(
+                        mod_id,
+                        e,
+                        local_objs,
+                        model_vars,
+                        prop_params,
+                        local_consts,
+                    );
                 }
                 UiStmt::If {
                     cond,
@@ -1443,12 +1548,21 @@ impl<'a> ViewCompiler<'a> {
                     else_branch,
                     ..
                 } => {
-                    self.prevalidate_expr(mod_id, cond, local_objs, model_vars);
+                    self.prevalidate_expr(
+                        mod_id,
+                        cond,
+                        local_objs,
+                        model_vars,
+                        prop_params,
+                        local_consts,
+                    );
                     self.prevalidate_stmts(
                         mod_id,
                         std::slice::from_ref(then_branch),
                         local_objs,
                         model_vars,
+                        prop_params,
+                        &mut local_consts.clone(),
                     );
                     if let Some(el) = else_branch {
                         self.prevalidate_stmts(
@@ -1456,16 +1570,39 @@ impl<'a> ViewCompiler<'a> {
                             std::slice::from_ref(el),
                             local_objs,
                             model_vars,
+                            prop_params,
+                            &mut local_consts.clone(),
                         );
                     }
                 }
                 UiStmt::Switch { disc, cases, .. } => {
-                    self.prevalidate_expr(mod_id, disc, local_objs, model_vars);
+                    self.prevalidate_expr(
+                        mod_id,
+                        disc,
+                        local_objs,
+                        model_vars,
+                        prop_params,
+                        local_consts,
+                    );
                     for c in cases {
                         if let Some(t) = &c.test {
-                            self.prevalidate_expr(mod_id, t, local_objs, model_vars);
+                            self.prevalidate_expr(
+                                mod_id,
+                                t,
+                                local_objs,
+                                model_vars,
+                                prop_params,
+                                local_consts,
+                            );
                         }
-                        self.prevalidate_stmts(mod_id, &c.stmts, local_objs, model_vars);
+                        self.prevalidate_stmts(
+                            mod_id,
+                            &c.stmts,
+                            local_objs,
+                            model_vars,
+                            prop_params,
+                            &mut local_consts.clone(),
+                        );
                     }
                 }
                 _ => {}
@@ -1479,49 +1616,69 @@ impl<'a> ViewCompiler<'a> {
         expr: &UiExpr,
         local_objs: &BTreeSet<String>,
         model_vars: &BTreeSet<String>,
+        prop_params: &BTreeSet<String>,
+        local_consts: &BTreeMap<String, UiExpr>,
     ) {
         match expr.peel_parens() {
-            UiExpr::Jsx(node) => self.prevalidate_jsx(mod_id, node, local_objs, model_vars),
+            UiExpr::Jsx(node) => {
+                self.prevalidate_jsx(mod_id, node, local_objs, model_vars, prop_params, local_consts);
+            }
             UiExpr::Cond {
                 cond,
                 then_expr,
                 else_expr,
                 ..
             } => {
-                self.prevalidate_expr(mod_id, cond, local_objs, model_vars);
-                self.prevalidate_expr(mod_id, then_expr, local_objs, model_vars);
-                self.prevalidate_expr(mod_id, else_expr, local_objs, model_vars);
+                self.prevalidate_expr(mod_id, cond, local_objs, model_vars, prop_params, local_consts);
+                self.prevalidate_expr(mod_id, then_expr, local_objs, model_vars, prop_params, local_consts);
+                self.prevalidate_expr(mod_id, else_expr, local_objs, model_vars, prop_params, local_consts);
             }
             UiExpr::Binary { left, right, .. } => {
-                self.prevalidate_expr(mod_id, left, local_objs, model_vars);
-                self.prevalidate_expr(mod_id, right, local_objs, model_vars);
+                self.prevalidate_expr(mod_id, left, local_objs, model_vars, prop_params, local_consts);
+                self.prevalidate_expr(mod_id, right, local_objs, model_vars, prop_params, local_consts);
             }
             UiExpr::Unary { expr: inner, .. } => {
-                self.prevalidate_expr(mod_id, inner, local_objs, model_vars);
+                self.prevalidate_expr(mod_id, inner, local_objs, model_vars, prop_params, local_consts);
             }
             UiExpr::Call { callee, args, .. } => {
-                self.prevalidate_expr(mod_id, callee, local_objs, model_vars);
+                self.prevalidate_expr(mod_id, callee, local_objs, model_vars, prop_params, local_consts);
                 for a in args {
                     {
                         let (UiCallArg::Expr(ae) | UiCallArg::Spread(ae, _)) = a;
-                        self.prevalidate_expr(mod_id, ae, local_objs, model_vars);
+                        self.prevalidate_expr(mod_id, ae, local_objs, model_vars, prop_params, local_consts);
                     }
                 }
             }
             UiExpr::Arrow { params, body, .. } => {
                 let mut child_model = model_vars.clone();
+                let mut child_consts = local_consts.clone();
                 for p in params {
                     if let Some(n) = p.ident_name() {
                         child_model.insert(n.to_owned());
+                        child_consts.remove(n);
                     }
                 }
                 match body {
                     UiArrowBody::Expr(e) => {
-                        self.prevalidate_expr(mod_id, e, local_objs, &child_model);
+                        self.prevalidate_expr(
+                            mod_id,
+                            e,
+                            local_objs,
+                            &child_model,
+                            prop_params,
+                            &child_consts,
+                        );
                     }
                     UiArrowBody::Block(bs) => {
                         let mut child_loc = local_objs.clone();
-                        self.prevalidate_stmts(mod_id, bs, &mut child_loc, &mut child_model);
+                        self.prevalidate_stmts(
+                            mod_id,
+                            bs,
+                            &mut child_loc,
+                            &mut child_model,
+                            prop_params,
+                            &mut child_consts,
+                        );
                     }
                 }
             }
@@ -1535,6 +1692,8 @@ impl<'a> ViewCompiler<'a> {
         node: &UiJsxNode,
         local_objs: &BTreeSet<String>,
         model_vars: &BTreeSet<String>,
+        prop_params: &BTreeSet<String>,
+        local_consts: &BTreeMap<String, UiExpr>,
     ) {
         let resolved_tag = node
             .tag
@@ -1594,8 +1753,12 @@ impl<'a> ViewCompiler<'a> {
                                     .validate_and_intern(self.prog, mod_id, *s_span, s);
                             }
                             UiJsxAttrValue::Expr(e, e_span) => {
-                                if let Some(branches) =
-                                    enumerate_class_branches(self.prog, mod_id, e, *e_span)
+                                let subst_e =
+                                    substitute_local_consts_in_expr(e, local_consts, 0);
+                                if !expr_references_prop_params(&subst_e, prop_params)
+                                    && let Some(branches) = enumerate_class_branches(
+                                        self.prog, mod_id, &subst_e, *e_span,
+                                    )
                                 {
                                     for (_, cls) in branches {
                                         self.styles
@@ -1614,10 +1777,24 @@ impl<'a> ViewCompiler<'a> {
                     } else {
                         match value {
                             UiJsxAttrValue::Expr(e, _) => {
-                                self.prevalidate_expr(mod_id, e, local_objs, model_vars);
+                                self.prevalidate_expr(
+                                    mod_id,
+                                    e,
+                                    local_objs,
+                                    model_vars,
+                                    prop_params,
+                                    local_consts,
+                                );
                             }
                             UiJsxAttrValue::Jsx(jn) => {
-                                self.prevalidate_jsx(mod_id, jn, local_objs, model_vars);
+                                self.prevalidate_jsx(
+                                    mod_id,
+                                    jn,
+                                    local_objs,
+                                    model_vars,
+                                    prop_params,
+                                    local_consts,
+                                );
                             }
                             _ => {}
                         }
@@ -1629,10 +1806,24 @@ impl<'a> ViewCompiler<'a> {
         for ch in &node.children {
             match ch {
                 UiJsxChild::Element(jn) => {
-                    self.prevalidate_jsx(mod_id, jn, local_objs, model_vars);
+                    self.prevalidate_jsx(
+                        mod_id,
+                        jn,
+                        local_objs,
+                        model_vars,
+                        prop_params,
+                        local_consts,
+                    );
                 }
                 UiJsxChild::Expr { expr, .. } => {
-                    self.prevalidate_expr(mod_id, expr, local_objs, model_vars);
+                    self.prevalidate_expr(
+                        mod_id,
+                        expr,
+                        local_objs,
+                        model_vars,
+                        prop_params,
+                        local_consts,
+                    );
                 }
                 UiJsxChild::Text(_, _) => {}
             }
@@ -2053,7 +2244,7 @@ impl<'a> ViewCompiler<'a> {
         let mut out = String::new();
         out.push_str("let __root_inst = 0;\nlet __pui_subs_mounted = false;\n");
         out.push_str(&format!(
-            "function __pui_view_entry(m: {root_ts}): void {{\n  if (m === null) return;\n{load_dirty}  if (__root_inst === 0) {{\n    __root_inst = __pui_allocInst({}, {}, {}, {}, {}, {});\n    const __nb = __PUI_INST_NB[__root_inst];\n    const __qb = __PUI_INST_QB[__root_inst];\n{mount_body}  }} else {{\n    const __nb = __PUI_INST_NB[__root_inst];\n    const __qb = __PUI_INST_QB[__root_inst];\n{patch_body}  }}\n{sub_gate}  __pui_clearDirty();\n  __pui_view_pass++;\n{flush_cmd_buf}}}\n",
+            "function __pui_view_mount(m: {root_ts}): void {{\n  if (m === null) return;\n  __root_inst = __pui_allocInst({}, {}, {}, {}, {}, {});\n  const __nb = __PUI_INST_NB[__root_inst];\n  const __qb = __PUI_INST_QB[__root_inst];\n{mount_body}}}\nfunction __pui_view_patch(m: {root_ts}): void {{\n  if (m === null) return;\n{load_dirty}  const __nb = __PUI_INST_NB[__root_inst];\n  const __qb = __PUI_INST_QB[__root_inst];\n{patch_body}}}\nfunction __pui_view_entry(m: {root_ts}): void {{\n  if (m === null) return;\n{load_dirty}  if (__root_inst === 0) {{\n    __pui_view_mount(m);\n  }} else {{\n    __pui_view_patch(m);\n  }}\n{sub_gate}  __pui_clearDirty();\n  __pui_view_pass++;\n{flush_cmd_buf}}}\n",
             slots.node_slots,
             slots.num_slots,
             slots.cap_num_slots,
@@ -2063,12 +2254,14 @@ impl<'a> ViewCompiler<'a> {
         ));
 
         if root_ty.is_non_scalar_heap() {
-            self.ownership_obligations.push((
-                "__pui_view_entry".to_owned(),
-                root_comp.module_id,
-                root_comp.span,
-                false,
-            ));
+            for fn_name in ["__pui_view_mount", "__pui_view_patch", "__pui_view_entry"] {
+                self.ownership_obligations.push((
+                    fn_name.to_owned(),
+                    root_comp.module_id,
+                    root_comp.span,
+                    false,
+                ));
+            }
         }
 
         out
@@ -2306,10 +2499,83 @@ impl<'a> ViewCompiler<'a> {
                 continue;
             }
 
-            // 3. `const sub = m.subSlice` or `const left = count(m.items, ...)`
+            // 3. `const sub = m.subSlice`, `const found = m.items.find(...)`, or `const left = count(m.items, ...)`
             if let UiBindingPattern::Ident(var_name, _) = &d.pattern {
                 if let Some(slice_b) = self.try_resolve_slice_binding(mod_id, env, init) {
                     env.insert(var_name.clone(), slice_b);
+                    continue;
+                }
+                if let UiExpr::Call { callee, args, .. } = init.peel_parens()
+                    && let UiExpr::Member {
+                        object: arr_obj,
+                        prop,
+                        optional: false,
+                        ..
+                    } = callee.peel_parens()
+                    && prop == "find"
+                    && let Some(UiCallArg::Expr(pred_arrow)) = args.first()
+                    && let Some(ViewBinding::RootSlice {
+                        expr_ts: arr_ts,
+                        chain: arr_chain,
+                        ty: ModelType::Array(elem_ty),
+                    }) = self.try_resolve_slice_binding(mod_id, env, arr_obj)
+                    && elem_ty.is_non_scalar_heap()
+                {
+                    let uid = self.fresh_uid();
+                    let fidx = format!("__fidx_{uid}");
+                    let ivar = format!("__fi_{uid}");
+                    let item_expr = format!("{arr_ts}[{ivar}]");
+                    let pred_m = self.inline_arrow_body_in_view(
+                        mod_id,
+                        env,
+                        pred_arrow,
+                        &item_expr,
+                        &ivar,
+                        &elem_ty,
+                    );
+                    let pred_p = self.inline_arrow_body_in_view(
+                        mod_id,
+                        env,
+                        pred_arrow,
+                        &item_expr,
+                        &ivar,
+                        &elem_ty,
+                    );
+                    mount_out.push_str(&format!(
+                        "{pad}let {fidx} = -1;\n{pad}for (let {ivar} = 0; {ivar} < {arr_ts}.length; {ivar}++) {{ if ({pred_m}) {{ {fidx} = {ivar}; break; }} }}\n"
+                    ));
+                    patch_out.push_str(&format!(
+                        "{pad}let {fidx} = -1;\n{pad}for (let {ivar} = 0; {ivar} < {arr_ts}.length; {ivar}++) {{ if ({pred_p}) {{ {fidx} = {ivar}; break; }} }}\n"
+                    ));
+                    let (key_field, dirty_list_slot) = self
+                        .lenses
+                        .iter()
+                        .find_map(|l| match &l.kind {
+                            LensKind::ArrayRow {
+                                array_path,
+                                key_field,
+                                dirty_list_slot,
+                                ..
+                            } if array_path == &arr_chain && key_field.is_some() => {
+                                Some((key_field.clone(), *dirty_list_slot))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| {
+                            let slot = self.dirty_list_slots.get(&arr_chain).copied().unwrap_or(0);
+                            (None, slot)
+                        });
+                    env.insert(
+                        var_name.clone(),
+                        ViewBinding::FoundArrayRow {
+                            arr_ts,
+                            arr_chain,
+                            idx_var: fidx,
+                            ty: *elem_ty,
+                            key_field,
+                            dirty_list_slot,
+                        },
+                    );
                     continue;
                 }
                 let uid = self.fresh_uid();
@@ -2325,6 +2591,9 @@ impl<'a> ViewCompiler<'a> {
                 patch_out.push_str(&format!("{pad}const {tmp} = {val_p};\n"));
 
                 let is_str = self.infer_expr_is_string(mod_id, env, init);
+                let subst_init =
+                    substitute_view_class_ast(self.prog, mod_id, init, env, &self.scalar_ast_by_ts, 0);
+                self.scalar_ast_by_ts.insert(tmp.clone(), subst_init);
                 env.insert(
                     var_name.clone(),
                     ViewBinding::ScalarExpr {
@@ -2484,6 +2753,32 @@ impl<'a> ViewCompiler<'a> {
                 else_expr,
                 ..
             } => {
+                let folded_cond = substitute_view_class_ast(
+                    self.prog,
+                    mod_id,
+                    cond,
+                    env,
+                    &self.scalar_ast_by_ts,
+                    0,
+                );
+                if let Some(known) = eval_static_truthiness(&folded_cond) {
+                    let chosen = if known { then_expr } else { else_expr };
+                    self.compile_view_return_expr(
+                        mod_id,
+                        owner_comp,
+                        chosen,
+                        env,
+                        slots,
+                        inst_var,
+                        parent_expr,
+                        anchor_expr,
+                        domain_id,
+                        mount_out,
+                        patch_out,
+                        indent,
+                    );
+                    return;
+                }
                 self.compile_multi_branch_region(
                     mod_id,
                     owner_comp,
@@ -2513,6 +2808,33 @@ impl<'a> ViewCompiler<'a> {
                 right,
                 ..
             } => {
+                let folded_left = substitute_view_class_ast(
+                    self.prog,
+                    mod_id,
+                    left,
+                    env,
+                    &self.scalar_ast_by_ts,
+                    0,
+                );
+                if let Some(known) = eval_static_truthiness(&folded_left) {
+                    if known {
+                        self.compile_view_return_expr(
+                            mod_id,
+                            owner_comp,
+                            right,
+                            env,
+                            slots,
+                            inst_var,
+                            parent_expr,
+                            anchor_expr,
+                            domain_id,
+                            mount_out,
+                            patch_out,
+                            indent,
+                        );
+                    }
+                    return;
+                }
                 self.compile_multi_branch_region(
                     mod_id,
                     owner_comp,
@@ -2537,6 +2859,135 @@ impl<'a> ViewCompiler<'a> {
                 );
             }
             other => {
+                // Compile-time unrolling of `STATIC_CONST_ARRAY.map((el, idx) => <JSX />)`!
+                if let UiExpr::Call {
+                    callee, args, span, ..
+                } = other
+                    && let UiExpr::Member { object, prop, .. } = callee.peel_parens()
+                    && prop == "map"
+                    && let Some(UiCallArg::Expr(arrow)) = args.first()
+                    && let UiExpr::Arrow { params, body, .. } = arrow.peel_parens()
+                    && let Some((arr_ts, elems)) = resolve_static_const_array(
+                        self.prog,
+                        mod_id,
+                        object,
+                        env,
+                        &self.scalar_ast_by_ts,
+                    )
+                {
+                    let el_param = params.first().and_then(UiParam::ident_name);
+                    let idx_param = params.get(1).and_then(UiParam::ident_name);
+                    for (k, elem) in elems.iter().enumerate() {
+                        let crate::engine::compiler::ui::ast::UiArrayElem::Expr(item_e) = elem
+                        else {
+                            continue;
+                        };
+                        let mut iter_env = env.clone();
+                        if let Some(en) = el_param {
+                            if let UiExpr::Object(obj_props, _) = peel_const_table_expr(item_e) {
+                                let mut sub_props = BTreeMap::new();
+                                for op in obj_props {
+                                    if let UiObjProp::KeyVal { key, value, .. } = op {
+                                        let pv = peel_const_table_expr(value);
+                                        let (ets, is_str) = match pv {
+                                            UiExpr::String(s, sp) => {
+                                                let q = quote_js_str(s);
+                                                self.scalar_ast_by_ts
+                                                    .insert(q.clone(), UiExpr::String(s.clone(), *sp));
+                                                (q, true)
+                                            }
+                                            UiExpr::Number(n, raw, sp) => {
+                                                self.scalar_ast_by_ts.insert(
+                                                    raw.clone(),
+                                                    UiExpr::Number(*n, raw.clone(), *sp),
+                                                );
+                                                (raw.clone(), false)
+                                            }
+                                            UiExpr::Bool(b, sp) => {
+                                                let bs =
+                                                    if *b { "true" } else { "false" }.to_owned();
+                                                self.scalar_ast_by_ts
+                                                    .insert(bs.clone(), UiExpr::Bool(*b, *sp));
+                                                (bs, false)
+                                            }
+                                            _ => (format!("{arr_ts}[{k}].{key}"), false),
+                                        };
+                                        sub_props.insert(
+                                            key.clone(),
+                                            ViewBinding::ScalarExpr {
+                                                expr_ts: ets,
+                                                is_string: is_str,
+                                            },
+                                        );
+                                    }
+                                }
+                                iter_env.insert(en.to_owned(), ViewBinding::PropsObject(sub_props));
+                            } else {
+                                let ets = format!("{arr_ts}[{k}]");
+                                let is_str =
+                                    matches!(peel_const_table_expr(item_e), UiExpr::String(..));
+                                self.scalar_ast_by_ts
+                                    .insert(ets.clone(), peel_const_table_expr(item_e).clone());
+                                iter_env.insert(
+                                    en.to_owned(),
+                                    ViewBinding::ScalarExpr {
+                                        expr_ts: ets,
+                                        is_string: is_str,
+                                    },
+                                );
+                            }
+                        }
+                        if let Some(inm) = idx_param {
+                            let ks = k.to_string();
+                            self.scalar_ast_by_ts
+                                .insert(ks.clone(), UiExpr::Number(k as f64, ks.clone(), *span));
+                            iter_env.insert(
+                                inm.to_owned(),
+                                ViewBinding::ScalarExpr {
+                                    expr_ts: ks,
+                                    is_string: false,
+                                },
+                            );
+                        }
+                        match body {
+                            UiArrowBody::Expr(be) => {
+                                self.compile_view_return_expr(
+                                    mod_id,
+                                    owner_comp,
+                                    be,
+                                    &mut iter_env,
+                                    slots,
+                                    inst_var,
+                                    parent_expr,
+                                    anchor_expr,
+                                    domain_id,
+                                    mount_out,
+                                    patch_out,
+                                    indent,
+                                );
+                            }
+                            UiArrowBody::Block(bs) => {
+                                let norm = normalize_component_body(bs);
+                                self.compile_normalized_body(
+                                    mod_id,
+                                    owner_comp,
+                                    &norm,
+                                    &mut iter_env,
+                                    slots,
+                                    inst_var,
+                                    parent_expr,
+                                    anchor_expr,
+                                    domain_id,
+                                    mount_out,
+                                    patch_out,
+                                    indent,
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
+
                 // Parameterized slot call (`{props.children(route)}`), plain slot (`{props.children}`), or scalar text!
                 if let UiExpr::Call { callee, args, .. } = other
                     && let Some(slot_payload) = self.try_resolve_slot_expr(env, callee)
@@ -2552,6 +3003,15 @@ impl<'a> ViewCompiler<'a> {
                                 mount_out.push_str(&mp);
                                 patch_out.push_str(&mp);
                                 let is_str = self.infer_expr_is_string(mod_id, env, ae);
+                                let subst_ae = substitute_view_class_ast(
+                                    self.prog,
+                                    mod_id,
+                                    ae,
+                                    env,
+                                    &self.scalar_ast_by_ts,
+                                    0,
+                                );
+                                self.scalar_ast_by_ts.insert(vts.clone(), subst_ae);
                                 slot_args.push(ViewBinding::ScalarExpr {
                                     expr_ts: vts,
                                     is_string: is_str,
@@ -2586,6 +3046,8 @@ impl<'a> ViewCompiler<'a> {
                         patch_out,
                         indent,
                     );
+                } else if is_missing_prop_expr(env, other) {
+                    // Omitted optional prop/slot (`{props.children}`, `{props.headerRight}`, etc.) renders nothing.
                 } else {
                     self.compile_dynamic_text_leaf(
                         mod_id,
@@ -2881,8 +3343,16 @@ impl<'a> ViewCompiler<'a> {
                         }
                     }
                     UiJsxAttrValue::Expr(e, e_span) => {
+                        let subst_e = substitute_view_class_ast(
+                            self.prog,
+                            mod_id,
+                            e,
+                            env,
+                            &self.scalar_ast_by_ts,
+                            0,
+                        );
                         if let Some(branches) =
-                            enumerate_class_branches(self.prog, mod_id, e, *e_span)
+                            enumerate_class_branches(self.prog, mod_id, &subst_e, *e_span)
                         {
                             let qslot = slots.alloc_num();
                             let mut pairs = Vec::with_capacity(branches.len());
@@ -2901,7 +3371,8 @@ impl<'a> ViewCompiler<'a> {
 
                             let (pp, style_expr_p) =
                                 self.emit_class_branch_select(mod_id, env, &pairs, indent + 2);
-                            let mask_gate = self.dirty_gate_for_expr(mod_id, env, e, domain_id);
+                            let mask_gate =
+                                self.dirty_gate_for_expr(mod_id, env, &subst_e, domain_id);
                             patch_out.push_str(&format!(
                                 "{pad}if ({mask_gate}) {{\n{pp}{pad}  const __sv = {style_expr_p};\n{pad}  if (__PUI_NUMS[__qb + {qslot}] !== __sv) {{ __PUI_NUMS[__qb + {qslot}] = __sv; __pui_style({nvar}, __sv); }}\n{pad}}}\n"
                             ));
@@ -3325,6 +3796,14 @@ impl<'a> ViewCompiler<'a> {
                     op: BinaryOp::And, ..
                 }
                 | UiExpr::Jsx(_) => true,
+                UiExpr::Call { callee, .. }
+                    if matches!(
+                        callee.peel_parens(),
+                        UiExpr::Member { prop, .. } if prop == "map"
+                    ) =>
+                {
+                    true
+                }
                 other => self.try_resolve_slot_expr(env, other).is_some(),
             },
         }
@@ -3471,6 +3950,9 @@ impl<'a> ViewCompiler<'a> {
             };
             match value {
                 UiJsxAttrValue::BoolShorthand => {
+                    let bkey = format!("__bool_true_{uid}_{}", sanitize_ident(name));
+                    self.scalar_ast_by_ts
+                        .insert(bkey, UiExpr::Bool(true, node.span));
                     props_map.insert(
                         name.clone(),
                         ViewBinding::ScalarExpr {
@@ -3479,11 +3961,14 @@ impl<'a> ViewCompiler<'a> {
                         },
                     );
                 }
-                UiJsxAttrValue::String(s, _) => {
+                UiJsxAttrValue::String(s, sp) => {
+                    let q = quote_js_str(s);
+                    self.scalar_ast_by_ts
+                        .insert(q.clone(), UiExpr::String(s.clone(), *sp));
                     props_map.insert(
                         name.clone(),
                         ViewBinding::ScalarExpr {
-                            expr_ts: quote_js_str(s),
+                            expr_ts: q,
                             is_string: true,
                         },
                     );
@@ -3563,6 +4048,23 @@ impl<'a> ViewCompiler<'a> {
                         );
                         patch_prop_prelude.push_str(&format!("{pad}const {pvar} = {vp};\n"));
                         let is_str = self.infer_expr_is_string(caller_mod_id, caller_env, e);
+                        let subst_prop_ast = substitute_view_class_ast(
+                            self.prog,
+                            caller_mod_id,
+                            e,
+                            caller_env,
+                            &self.scalar_ast_by_ts,
+                            0,
+                        );
+                        // Record static AST for `pvar` when it contains only literals / top-level consts
+                        // (or rewrite any dynamic conditions to `UiExpr::Ident(pvar)` so `child_env` can evaluate them!).
+                        let child_safe_ast = make_prop_ast_child_safe(
+                            &subst_prop_ast,
+                            &pvar,
+                            e.span(),
+                            is_str || expr_guaranteed_non_nullish(&subst_prop_ast),
+                        );
+                        self.scalar_ast_by_ts.insert(pvar.clone(), child_safe_ast);
                         props_map.insert(
                             name.clone(),
                             ViewBinding::ScalarExpr {
@@ -3645,11 +4147,18 @@ impl<'a> ViewCompiler<'a> {
             }
         }
 
+        let outer_child_env = child_env.clone();
         let mut child_slots = SlotCounter::default();
         let norm = normalize_component_body(&child_comp.body);
         let mut cmount = String::new();
         let mut cpatch = String::new();
+        let cpar = format!("__cpar_{uid}");
         let canc = format!("__canc_{uid}");
+        let child_parent_arg = if domain_id == 0 {
+            cpar.as_str()
+        } else {
+            parent_expr
+        };
         self.compile_normalized_body(
             child_comp.module_id,
             child_cid,
@@ -3657,7 +4166,7 @@ impl<'a> ViewCompiler<'a> {
             &mut child_env,
             &mut child_slots,
             &cinst,
-            parent_expr,
+            child_parent_arg,
             &canc,
             domain_id,
             &mut cmount,
@@ -3687,9 +4196,79 @@ impl<'a> ViewCompiler<'a> {
             });
         }
 
+        if domain_id == 0
+            && (!cmount.trim().is_empty() || !cpatch.trim().is_empty())
+            && let Some(mut extra_locals) =
+                collect_hoisted_extra_locals(&outer_child_env, &cmount, &cpatch)
+        {
+            extra_locals.retain(|id| id != &cinst && id != &cpar && id != &canc);
+            if extra_locals.len() <= 4 {
+                let root_var = find_root_model_expr(&child_env);
+                let root_ts = self
+                    .layout
+                    .root_type
+                    .as_ref()
+                    .map_or_else(|| "any".to_owned(), |rt| rt.ts_type_str(&self.layout.structs));
+                let extra_params: String = extra_locals
+                    .iter()
+                    .map(|id| format!(", {id}: any"))
+                    .collect();
+                let extra_args: String = extra_locals.iter().map(|id| format!(", {id}")).collect();
+                let root_wc = self.dirty.domains[0].word_count;
+                let mut load_dirty = String::new();
+                for w in 0..root_wc {
+                    load_dirty.push_str(&format!("  const __d{w} = __PUI_DIRTY[{w}];\n"));
+                }
+                let cmount_fn = format!("__pui_comp_mount_{uid}");
+                let cpatch_fn = format!("__pui_comp_patch_{uid}");
+                self.hoisted_defs.push_str(&format!(
+                    "function {cmount_fn}({root_var}: {root_ts}, {cinst}: number, {cpar}: number, {canc}: number{extra_params}): void {{\n  if ({root_var} === null) return;\n  const __nb = __PUI_INST_NB[{cinst}], __qb = __PUI_INST_QB[{cinst}];\n{cmount}}}\nfunction {cpatch_fn}({root_var}: {root_ts}, {cinst}: number, {cpar}: number, {canc}: number{extra_params}): void {{\n  if ({root_var} === null) return;\n{load_dirty}  const __nb = __PUI_INST_NB[{cinst}], __qb = __PUI_INST_QB[{cinst}];\n{cpatch}}}\n"
+                ));
+                if self
+                    .layout
+                    .root_type
+                    .as_ref()
+                    .is_some_and(ModelType::is_non_scalar_heap)
+                {
+                    self.ownership_obligations.push((
+                        cmount_fn.clone(),
+                        child_comp.module_id,
+                        child_comp.span,
+                        false,
+                    ));
+                    self.ownership_obligations.push((
+                        cpatch_fn.clone(),
+                        child_comp.module_id,
+                        child_comp.span,
+                        false,
+                    ));
+                }
+                mount_out.push_str(&mount_prop_prelude);
+                mount_out.push_str(&format!(
+                    "{pad}{{\n{pad}  const {cinst} = __pui_allocInst({}, {}, {}, {}, {}, {});\n{pad}  __PUI_NODES[__nb + {inst_slot}] = -{cinst};\n{pad}  {cmount_fn}({root_var}, {cinst}, {parent_expr}, {anchor_expr}{extra_args});\n{pad}}}\n",
+                    child_slots.node_slots,
+                    child_slots.num_slots,
+                    child_slots.cap_num_slots,
+                    child_slots.cap_str_slots,
+                    child_slots.loc_num_slots,
+                    child_slots.loc_str_slots,
+                ));
+                patch_out.push_str(&patch_prop_prelude);
+                patch_out.push_str(&format!(
+                    "{pad}{{\n{pad}  const {cinst} = -__PUI_NODES[__nb + {inst_slot}];\n{pad}  {cpatch_fn}({root_var}, {cinst}, {parent_expr}, {anchor_expr}{extra_args});\n{pad}}}\n"
+                ));
+                return;
+            }
+        }
+
         mount_out.push_str(&mount_prop_prelude);
+        let inline_cpar_m = if domain_id == 0 {
+            format!("const {cpar} = {parent_expr}, {canc} = {anchor_expr};")
+        } else {
+            format!("const {canc} = {anchor_expr};")
+        };
         mount_out.push_str(&format!(
-            "{pad}{{\n{pad}  const {cinst} = __pui_allocInst({}, {}, {}, {}, {}, {});\n{pad}  __PUI_NODES[__nb + {inst_slot}] = -{cinst};\n{pad}  const {canc} = {anchor_expr};\n{pad}  {{ const __nb = __PUI_INST_NB[{cinst}], __qb = __PUI_INST_QB[{cinst}];\n{cmount}{pad}  }}\n{pad}}}\n",
+            "{pad}{{\n{pad}  const {cinst} = __pui_allocInst({}, {}, {}, {}, {}, {});\n{pad}  __PUI_NODES[__nb + {inst_slot}] = -{cinst};\n{pad}  {inline_cpar_m}\n{pad}  {{ const __nb = __PUI_INST_NB[{cinst}], __qb = __PUI_INST_QB[{cinst}];\n{cmount}{pad}  }}\n{pad}}}\n",
             child_slots.node_slots,
             child_slots.num_slots,
             child_slots.cap_num_slots,
@@ -3699,8 +4278,13 @@ impl<'a> ViewCompiler<'a> {
         ));
 
         patch_out.push_str(&patch_prop_prelude);
+        let inline_cpar_p = if domain_id == 0 {
+            format!("const {cpar} = {parent_expr}, {canc} = {anchor_expr};")
+        } else {
+            format!("const {canc} = {anchor_expr};")
+        };
         patch_out.push_str(&format!(
-            "{pad}{{\n{pad}  const {cinst} = -__PUI_NODES[__nb + {inst_slot}];\n{pad}  const {canc} = {anchor_expr};\n{pad}  {{ const __nb = __PUI_INST_NB[{cinst}], __qb = __PUI_INST_QB[{cinst}];\n{cpatch}{pad}  }}\n{pad}}}\n"
+            "{pad}{{\n{pad}  const {cinst} = -__PUI_NODES[__nb + {inst_slot}];\n{pad}  {inline_cpar_p}\n{pad}  {{ const __nb = __PUI_INST_NB[{cinst}], __qb = __PUI_INST_QB[{cinst}];\n{cpatch}{pad}  }}\n{pad}}}\n"
         ));
     }
 
@@ -3867,6 +4451,35 @@ impl<'a> ViewCompiler<'a> {
             }))))
         };
 
+        if !keep_alive && narrowed_param.is_none() {
+            let folded_when = substitute_view_class_ast(
+                self.prog,
+                mod_id,
+                &cond_e,
+                env,
+                &self.scalar_ast_by_ts,
+                0,
+            );
+            if let Some(known) = eval_static_truthiness(&folded_when) {
+                let chosen = if known { &then_body } else { &fallback_body };
+                self.compile_normalized_body(
+                    mod_id,
+                    owner_comp,
+                    chosen,
+                    env,
+                    slots,
+                    inst_var,
+                    parent_expr,
+                    anchor_expr,
+                    domain_id,
+                    mount_out,
+                    patch_out,
+                    indent,
+                );
+                return;
+            }
+        }
+
         self.compile_multi_branch_region(
             mod_id,
             owner_comp,
@@ -4009,7 +4622,9 @@ impl<'a> ViewCompiler<'a> {
             slots: SlotCounter,
             mount_code: String,
             patch_code: String,
+            reattach_patch_code: String,
         }
+        let comp_span = self.prog.components[owner_comp].span;
         let mut compiled_arms = Vec::with_capacity(arms.len());
         for (ai, (cond_opt, arm_body)) in arms.iter().enumerate() {
             let mut arm_env = env.clone();
@@ -4018,7 +4633,30 @@ impl<'a> ViewCompiler<'a> {
             if ai == 0
                 && let Some((ref np_name, ref when_src)) = narrowed_arm0_param
             {
-                if let Some(mut sb) = self.try_resolve_slice_binding(mod_id, &arm_env, when_src) {
+                if let UiExpr::Ident(wn, _) = when_src.peel_parens()
+                    && let Some(ViewBinding::FoundArrayRow {
+                        arr_ts,
+                        arr_chain,
+                        idx_var,
+                        ty,
+                        key_field,
+                        dirty_list_slot,
+                    }) = arm_env.get(wn).cloned()
+                {
+                    arm_env.insert(
+                        np_name.clone(),
+                        ViewBinding::RowSlice {
+                            item_ts: format!("{arr_ts}[{idx_var}]"),
+                            idx_ts: idx_var,
+                            arr_chain,
+                            ty,
+                            key_field,
+                            dirty_list_slot,
+                        },
+                    );
+                } else if let Some(mut sb) =
+                    self.try_resolve_slice_binding(mod_id, &arm_env, when_src)
+                {
                     if let ViewBinding::RootSlice { ref mut ty, .. } = sb
                         && let ModelType::Nullable(inner) = ty.clone()
                     {
@@ -4042,6 +4680,7 @@ impl<'a> ViewCompiler<'a> {
                 self.apply_condition_narrowing(&mut arm_env, ce);
             }
 
+            let outer_arm_env = arm_env.clone();
             let mut arm_slots = SlotCounter::default();
             let mut amount = String::new();
             let mut apatch = String::new();
@@ -4062,10 +4701,76 @@ impl<'a> ViewCompiler<'a> {
                 &mut apatch,
                 indent + 6,
             );
+
+            let mut reattach_patch = apatch.clone();
+            if domain_id == 0
+                && (!amount.trim().is_empty() || !apatch.trim().is_empty())
+                && let Some(mut extra_locals) =
+                    collect_hoisted_extra_locals(&outer_arm_env, &amount, &apatch)
+            {
+                extra_locals.retain(|id| id != &binst && id != &bparent && id != &banchor);
+                if extra_locals.len() <= 6 {
+                    let root_var = find_root_model_expr(&arm_env);
+                    let root_ts = self
+                        .layout
+                        .root_type
+                        .as_ref()
+                        .map_or_else(|| "any".to_owned(), |rt| rt.ts_type_str(&self.layout.structs));
+                    let extra_params: String = extra_locals
+                        .iter()
+                        .map(|id| format!(", {id}: any"))
+                        .collect();
+                    let extra_args: String =
+                        extra_locals.iter().map(|id| format!(", {id}")).collect();
+                    let root_wc = self.dirty.domains[0].word_count;
+                    let mut load_dirty_force = String::new();
+                    for w in 0..root_wc {
+                        load_dirty_force.push_str(&format!(
+                            "  const __d{w} = __force_dirty ? 2147483647 : __PUI_DIRTY[{w}];\n"
+                        ));
+                    }
+                    let arm_mount_fn = format!("__pui_arm_mount_{uid}_{ai}");
+                    let arm_patch_fn = format!("__pui_arm_patch_{uid}_{ai}");
+                    self.hoisted_defs.push_str(&format!(
+                        "function {arm_mount_fn}({root_var}: {root_ts}, {binst}: number, {bparent}: number, {banchor}: number{extra_params}): void {{\n  if ({root_var} === null) return;\n  const __nb = __PUI_INST_NB[{binst}], __qb = __PUI_INST_QB[{binst}];\n{amount}}}\nfunction {arm_patch_fn}({root_var}: {root_ts}, {binst}: number, {bparent}: number, {banchor}: number, __force_dirty: boolean{extra_params}): void {{\n  if ({root_var} === null) return;\n{load_dirty_force}  const __nb = __PUI_INST_NB[{binst}], __qb = __PUI_INST_QB[{binst}];\n{apatch}}}\n"
+                    ));
+                    if self
+                        .layout
+                        .root_type
+                        .as_ref()
+                        .is_some_and(ModelType::is_non_scalar_heap)
+                    {
+                        self.ownership_obligations.push((
+                            arm_mount_fn.clone(),
+                            mod_id,
+                            comp_span,
+                            false,
+                        ));
+                        self.ownership_obligations.push((
+                            arm_patch_fn.clone(),
+                            mod_id,
+                            comp_span,
+                            false,
+                        ));
+                    }
+                    let call_pad = " ".repeat(indent + 6);
+                    amount = format!(
+                        "{call_pad}{arm_mount_fn}({root_var}, {binst}, {bparent}, {banchor}{extra_args});\n"
+                    );
+                    reattach_patch = format!(
+                        "{call_pad}{arm_patch_fn}({root_var}, {binst}, {bparent}, {banchor}, true{extra_args});\n"
+                    );
+                    apatch = format!(
+                        "{call_pad}  {arm_patch_fn}({root_var}, {binst}, {bparent}, {banchor}, false{extra_args});\n"
+                    );
+                }
+            }
+
             compiled_arms.push(CompiledArm {
                 slots: arm_slots,
                 mount_code: amount,
                 patch_code: apatch,
+                reattach_patch_code: reattach_patch,
             });
         }
 
@@ -4080,7 +4785,7 @@ impl<'a> ViewCompiler<'a> {
                 if keep_alive && is_patch {
                     s.push_str(&format!(
                         "{p}  let __binst_{uid} = __pui_regGetSavedInst({reg_var}, {ai});\n{p}  if (__binst_{uid} !== 0) {{\n{p}    __pui_regReattach({reg_var}, {ai}, {parent_expr}, {outer_anc});\n{p}    const __reg_buf_{uid} = {parent_expr}, __reg_anc_{uid} = {outer_anc};\n{p}    const __nb = __PUI_INST_NB[__binst_{uid}], __qb = __PUI_INST_QB[__binst_{uid}];\n{p}    const __d0 = 2147483647;\n{}{p}  }} else {{\n{p}    __binst_{uid} = __pui_allocInst({}, {}, {}, {}, {}, {});\n{p}    const __reg_buf_{uid} = __pui_regBeginMount({reg_var}, {ai}, __binst_{uid}), __reg_anc_{uid} = 0;\n{p}    {{ const __nb = __PUI_INST_NB[__binst_{uid}], __qb = __PUI_INST_QB[__binst_{uid}];\n{}{p}    }}\n{p}    __pui_regCommitMount({reg_var}, {ai}, {parent_expr}, {outer_anc});\n{p}  }}\n",
-                        ca.patch_code,
+                        ca.reattach_patch_code,
                         ca.slots.node_slots,
                         ca.slots.num_slots,
                         ca.slots.cap_num_slots,
@@ -4656,7 +5361,7 @@ impl<'a> ViewCompiler<'a> {
         if !has_where_or_order && !arr_chain.is_empty() {
             // Fast O(1) dirty-row patch when `!(struct_gate)` and `__pui_dirtyRowCount(dirty_slot) > 0`!
             patch_out.push_str(&format!(
-                "{pad}{{\n{pad}  const {lid_var} = (-__PUI_NODES[__nb + {list_slot_node}]) - 1000000;\n{pad}  if ({struct_gate}) {{\n{pad}    {reconcile_fn}({root_expr}, {arr_ts_m}, {lid_var}, {parent_expr}, {anchor_expr}, {edom_dirty_expr});\n{pad}  }} else if ({elem_gate}) {{\n{pad}    const __drc = __pui_dirtyRowCount({dirty_slot});\n{pad}    const __arr_p = {arr_ts_m};\n{pad}    const __insts_p = __pui_listInsts({lid_var});\n{pad}    if (__drc > 0 && __insts_p.length === __arr_p.length) {{\n{pad}      for (let __dk = 0; __dk < __drc; __dk++) {{\n{pad}        const __ri = __pui_dirtyRowIdx({dirty_slot}, __dk);\n{pad}        if (__ri >= 0 && __ri < __insts_p.length) {row_patch_fn}({root_expr}, __arr_p[__ri], __ri, __ri, __insts_p[__ri], __pui_dirtyRowMask({dirty_slot}, __dk));\n{pad}      }}\n{pad}    }} else {{\n{pad}      {reconcile_fn}({root_expr}, __arr_p, {lid_var}, {parent_expr}, {anchor_expr}, {edom_dirty_expr});\n{pad}    }}\n{pad}  }}\n{pad}}}\n"
+                "{pad}{{\n{pad}  const {lid_var} = (-__PUI_NODES[__nb + {list_slot_node}]) - 1000000;\n{pad}  if ({struct_gate}) {{\n{pad}    {reconcile_fn}({root_expr}, {arr_ts_m}, {lid_var}, {parent_expr}, {anchor_expr}, {edom_dirty_expr});\n{pad}  }} else if ({elem_gate}) {{\n{pad}    const __drc = __pui_dirtyRowCount({dirty_slot});\n{pad}    const __insts_p = __pui_listInsts({lid_var});\n{pad}    if (__drc > 0 && __insts_p.length === {arr_ts_m}.length) {{\n{pad}      for (let __dk = 0; __dk < __drc; __dk++) {{\n{pad}        const __ri = __pui_dirtyRowIdx({dirty_slot}, __dk);\n{pad}        const __rmask = __pui_dirtyRowMask({dirty_slot}, __dk);\n{pad}        if (__ri >= 0 && __ri < __insts_p.length) {row_patch_fn}({root_expr}, {arr_ts_m}[__ri], __ri, __ri, __insts_p[__ri], __rmask);\n{pad}      }}\n{pad}    }} else {{\n{pad}      {reconcile_fn}({root_expr}, {arr_ts_m}, {lid_var}, {parent_expr}, {anchor_expr}, {edom_dirty_expr});\n{pad}    }}\n{pad}  }}\n{pad}}}\n"
             ));
         } else {
             patch_out.push_str(&format!(
@@ -4780,12 +5485,12 @@ impl<'a> ViewCompiler<'a> {
         let lid_var = format!("__idxlist_{uid}");
 
         mount_out.push_str(&format!(
-            "{pad}{{\n{mp}{pad}  const {lid_var} = __pui_allocList();\n{pad}  __PUI_NODES[__nb + {list_slot_node}] = -({lid_var} + 1000000);\n{pad}  const __src_a = {arr_ts};\n{pad}  __pui_listPrepareNext({lid_var}, __src_a.length);\n{pad}  for (let __i = 0; __i < __src_a.length; __i++) {{\n{pad}    {rmount_fn}({root_expr}, __src_a[__i], __i, {lid_var});\n{pad}    __pui_listCommitRowInsert({lid_var}, __i, __i, {parent_expr}, {anchor_expr});\n{pad}  }}\n{pad}  __pui_listFinishNext({lid_var});\n{pad}}}\n"
+            "{pad}{{\n{mp}{pad}  const {lid_var} = __pui_allocList();\n{pad}  __PUI_NODES[__nb + {list_slot_node}] = -({lid_var} + 1000000);\n{pad}  const __newN = {arr_ts}.length;\n{pad}  __pui_listPrepareNext({lid_var}, __newN);\n{pad}  for (let __i = 0; __i < __newN; __i++) {{\n{pad}    {rmount_fn}({root_expr}, {arr_ts}[__i], __i, {lid_var});\n{pad}    __pui_listCommitRowInsert({lid_var}, __i, __i, {parent_expr}, {anchor_expr});\n{pad}  }}\n{pad}  __pui_listFinishNext({lid_var});\n{pad}}}\n"
         ));
 
         let gate = self.dirty_gate_for_expr(mod_id, env, &each_e, domain_id);
         patch_out.push_str(&format!(
-            "{pad}if ({gate}) {{\n{mp}{pad}  const {lid_var} = (-__PUI_NODES[__nb + {list_slot_node}]) - 1000000;\n{pad}  const __src_a = {arr_ts};\n{pad}  const __oldInsts = __pui_listInsts({lid_var});\n{pad}  const __oldN = __oldInsts.length, __newN = __src_a.length;\n{pad}  __pui_listPrepareNext({lid_var}, __newN);\n{pad}  const __minN = __oldN < __newN ? __oldN : __newN;\n{pad}  for (let __i = 0; __i < __minN; __i++) {{ __pui_listCopyOldSlot({lid_var}, __i, __i, __i); {rpatch_fn}({root_expr}, __src_a[__i], __i, __oldInsts[__i]); }}\n{pad}  for (let __i = __minN; __i < __newN; __i++) {{ {rmount_fn}({root_expr}, __src_a[__i], __i, {lid_var}); __pui_listCommitRowInsert({lid_var}, __i, __i, {parent_expr}, {anchor_expr}); }}\n{pad}  for (let __i = __newN; __i < __oldN; __i++) __pui_listDestroyOldRow({lid_var}, __i);\n{pad}  __pui_listFinishNext({lid_var});\n{pad}}}\n"
+            "{pad}if ({gate}) {{\n{mp}{pad}  const {lid_var} = (-__PUI_NODES[__nb + {list_slot_node}]) - 1000000;\n{pad}  const __oldInsts = __pui_listInsts({lid_var});\n{pad}  const __oldN = __oldInsts.length, __newN = {arr_ts}.length;\n{pad}  __pui_listPrepareNext({lid_var}, __newN);\n{pad}  const __minN = __oldN < __newN ? __oldN : __newN;\n{pad}  for (let __i = 0; __i < __minN; __i++) {{ __pui_listCopyOldSlot({lid_var}, __i, __i, __i); {rpatch_fn}({root_expr}, {arr_ts}[__i], __i, __oldInsts[__i]); }}\n{pad}  for (let __i = __minN; __i < __newN; __i++) {{ {rmount_fn}({root_expr}, {arr_ts}[__i], __i, {lid_var}); __pui_listCommitRowInsert({lid_var}, __i, __i, {parent_expr}, {anchor_expr}); }}\n{pad}  for (let __i = __newN; __i < __oldN; __i++) __pui_listDestroyOldRow({lid_var}, __i);\n{pad}  __pui_listFinishNext({lid_var});\n{pad}}}\n"
         ));
     }
 
@@ -5274,7 +5979,7 @@ impl<'a> ViewCompiler<'a> {
                 }
                 cap_env.insert(name.to_owned(), HandlerBinding::PropsMap(sub));
             }
-            ViewBinding::SlotProp(_) => {}
+            ViewBinding::SlotProp(_) | ViewBinding::FoundArrayRow { .. } => {}
         }
     }
 
@@ -5540,7 +6245,16 @@ impl<'a> ViewCompiler<'a> {
                         let rts = self.emit_handler_scalar_expr(mod_id, ce, cap_env, h_locals);
                         out.push_str(&format!("{pad}const {rtmp} = {rts};\n"));
                         for (fname, fkind) in fields {
-                            let fts = format!("{rtmp}.{fname}");
+                            let fts = if let Some((p1, p2)) = fname.split_once('.') {
+                                let def = match fkind {
+                                    FlatScalarKind::String => "\"\"",
+                                    FlatScalarKind::NullableString => "null",
+                                    _ => "0",
+                                };
+                                format!("({rtmp}.{p1} != null ? {rtmp}.{p1}.{p2} : {def})")
+                            } else {
+                                format!("{rtmp}.{fname}")
+                            };
                             push_flat_scalar_queue_slot(&fts, fkind, &mut nums, &mut strs);
                         }
                     }
@@ -5873,6 +6587,7 @@ impl<'a> ViewCompiler<'a> {
                         ViewBinding::RootSlice { expr_ts, .. }
                         | ViewBinding::ScalarExpr { expr_ts, .. } => expr_ts.clone(),
                         ViewBinding::RowSlice { item_ts, .. } => item_ts.clone(),
+                        ViewBinding::FoundArrayRow { idx_var, .. } => format!("({idx_var} >= 0)"),
                         _ => name.clone(),
                     };
                 }
@@ -5894,14 +6609,18 @@ impl<'a> ViewCompiler<'a> {
                 ..
             } => {
                 if let UiExpr::Ident(on, _) = object.peel_parens() {
-                    if let Some(ViewBinding::PropsObject(pmap)) = env.get(on)
-                        && let Some(vb) = pmap.get(prop)
-                    {
-                        return match vb {
-                            ViewBinding::RootSlice { expr_ts, .. }
-                            | ViewBinding::ScalarExpr { expr_ts, .. } => expr_ts.clone(),
-                            ViewBinding::RowSlice { item_ts, .. } => item_ts.clone(),
-                            _ => "0".to_owned(),
+                    if let Some(ViewBinding::PropsObject(pmap)) = env.get(on) {
+                        return match pmap.get(prop) {
+                            Some(
+                                ViewBinding::RootSlice { expr_ts, .. }
+                                | ViewBinding::ScalarExpr { expr_ts, .. },
+                            ) => expr_ts.clone(),
+                            Some(ViewBinding::RowSlice { item_ts, .. }) => item_ts.clone(),
+                            Some(ViewBinding::FoundArrayRow { idx_var, .. }) => {
+                                format!("({idx_var} >= 0)")
+                            }
+                            None => "undefined".to_owned(),
+                            Some(_) => "0".to_owned(),
                         };
                     }
                     if let Some(ViewBinding::LocalObj { inst_var, fields }) = env.get(on)
@@ -6114,9 +6833,8 @@ impl<'a> ViewCompiler<'a> {
         let uid = self.fresh_uid();
         let arr_ts = self.emit_view_expr(mod_id, env, arr_arg, prelude_out, indent);
         let res_var = format!("__comb_{uid}");
-        let avar = format!("__ca_arr_{uid}");
         let ivar = format!("__ca_i_{uid}");
-        let elvar = format!("__ca_el_{uid}");
+        let elem_access = format!("{arr_ts}[{ivar}]");
 
         let elem_ty = self
             .infer_view_model_type(mod_id, env, arr_arg)
@@ -6128,11 +6846,11 @@ impl<'a> ViewCompiler<'a> {
 
         let body_expr = match fn_arg {
             Some(UiCallArg::Expr(arrow)) => {
-                self.inline_arrow_body_in_view(mod_id, env, arrow, &elvar, &ivar, &elem_ty)
+                self.inline_arrow_body_in_view(mod_id, env, arrow, &elem_access, &ivar, &elem_ty)
             }
             _ => match kind {
                 IntrinsicKind::Count => "true".to_owned(),
-                _ => elvar.clone(),
+                _ => elem_access,
             },
         };
 
@@ -6155,7 +6873,7 @@ impl<'a> ViewCompiler<'a> {
         };
 
         prelude_out.push_str(&format!(
-            "{pad}let {res_var} = {init_val};\n{pad}{{\n{pad}  const {avar} = {arr_ts};\n{pad}  for (let {ivar} = 0; {ivar} < {avar}.length; {ivar}++) {{\n{pad}    const {elvar} = {avar}[{ivar}];\n{pad}    {step_stmt}\n{pad}  }}\n{pad}}}\n"
+            "{pad}let {res_var} = {init_val};\n{pad}for (let {ivar} = 0; {ivar} < {arr_ts}.length; {ivar}++) {{\n{pad}  {step_stmt}\n{pad}}}\n"
         ));
         res_var
     }
@@ -6175,9 +6893,8 @@ impl<'a> ViewCompiler<'a> {
         let uid = self.fresh_uid();
         let arr_ts = self.emit_view_expr(mod_id, env, arr_obj, prelude_out, indent);
         let res_var = format!("__am_{uid}");
-        let avar = format!("__am_arr_{uid}");
         let ivar = format!("__am_i_{uid}");
-        let elvar = format!("__am_el_{uid}");
+        let elem_access = format!("{arr_ts}[{ivar}]");
         let elem_ty = self
             .infer_view_model_type(mod_id, env, arr_obj)
             .and_then(|t| match t {
@@ -6191,28 +6908,38 @@ impl<'a> ViewCompiler<'a> {
                 let pred = args
                     .first()
                     .and_then(|a| match a {
-                        UiCallArg::Expr(e) => Some(
-                            self.inline_arrow_body_in_view(mod_id, env, e, &elvar, &ivar, &elem_ty),
-                        ),
+                        UiCallArg::Expr(e) => Some(self.inline_arrow_body_in_view(
+                            mod_id,
+                            env,
+                            e,
+                            &elem_access,
+                            &ivar,
+                            &elem_ty,
+                        )),
                         UiCallArg::Spread(_, _) => None,
                     })
                     .unwrap_or_else(|| "false".to_owned());
                 prelude_out.push_str(&format!(
-                    "{pad}let {res_var} = false;\n{pad}{{ const {avar} = {arr_ts}; for (let {ivar} = 0; {ivar} < {avar}.length; {ivar}++) {{ const {elvar} = {avar}[{ivar}]; if ({pred}) {{ {res_var} = true; break; }} }} }}\n"
+                    "{pad}let {res_var} = false;\n{pad}for (let {ivar} = 0; {ivar} < {arr_ts}.length; {ivar}++) {{ if ({pred}) {{ {res_var} = true; break; }} }}\n"
                 ));
             }
             "every" => {
                 let pred = args
                     .first()
                     .and_then(|a| match a {
-                        UiCallArg::Expr(e) => Some(
-                            self.inline_arrow_body_in_view(mod_id, env, e, &elvar, &ivar, &elem_ty),
-                        ),
+                        UiCallArg::Expr(e) => Some(self.inline_arrow_body_in_view(
+                            mod_id,
+                            env,
+                            e,
+                            &elem_access,
+                            &ivar,
+                            &elem_ty,
+                        )),
                         UiCallArg::Spread(_, _) => None,
                     })
                     .unwrap_or_else(|| "true".to_owned());
                 prelude_out.push_str(&format!(
-                    "{pad}let {res_var} = true;\n{pad}{{ const {avar} = {arr_ts}; for (let {ivar} = 0; {ivar} < {avar}.length; {ivar}++) {{ const {elvar} = {avar}[{ivar}]; if (!({pred})) {{ {res_var} = false; break; }} }} }}\n"
+                    "{pad}let {res_var} = true;\n{pad}for (let {ivar} = 0; {ivar} < {arr_ts}.length; {ivar}++) {{ if (!({pred})) {{ {res_var} = false; break; }} }}\n"
                 ));
             }
             "includes" => {
@@ -6226,7 +6953,7 @@ impl<'a> ViewCompiler<'a> {
                     })
                     .unwrap_or_else(|| "undefined".to_owned());
                 prelude_out.push_str(&format!(
-                    "{pad}let {res_var} = false;\n{pad}{{ const {avar} = {arr_ts}; const __nd = {needle}; for (let {ivar} = 0; {ivar} < {avar}.length; {ivar}++) {{ if ({avar}[{ivar}] === __nd) {{ {res_var} = true; break; }} }} }}\n"
+                    "{pad}let {res_var} = false;\n{pad}{{ const __nd = {needle}; for (let {ivar} = 0; {ivar} < {arr_ts}.length; {ivar}++) {{ if ({arr_ts}[{ivar}] === __nd) {{ {res_var} = true; break; }} }} }}\n"
                 ));
             }
             "indexOf" => {
@@ -6240,37 +6967,47 @@ impl<'a> ViewCompiler<'a> {
                     })
                     .unwrap_or_else(|| "undefined".to_owned());
                 prelude_out.push_str(&format!(
-                    "{pad}let {res_var} = -1;\n{pad}{{ const {avar} = {arr_ts}; const __nd = {needle}; for (let {ivar} = 0; {ivar} < {avar}.length; {ivar}++) {{ if ({avar}[{ivar}] === __nd) {{ {res_var} = {ivar}; break; }} }} }}\n"
+                    "{pad}let {res_var} = -1;\n{pad}{{ const __nd = {needle}; for (let {ivar} = 0; {ivar} < {arr_ts}.length; {ivar}++) {{ if ({arr_ts}[{ivar}] === __nd) {{ {res_var} = {ivar}; break; }} }} }}\n"
                 ));
             }
             "findIndex" => {
                 let pred = args
                     .first()
                     .and_then(|a| match a {
-                        UiCallArg::Expr(e) => Some(
-                            self.inline_arrow_body_in_view(mod_id, env, e, &elvar, &ivar, &elem_ty),
-                        ),
+                        UiCallArg::Expr(e) => Some(self.inline_arrow_body_in_view(
+                            mod_id,
+                            env,
+                            e,
+                            &elem_access,
+                            &ivar,
+                            &elem_ty,
+                        )),
                         UiCallArg::Spread(_, _) => None,
                     })
                     .unwrap_or_else(|| "false".to_owned());
                 prelude_out.push_str(&format!(
-                    "{pad}let {res_var} = -1;\n{pad}{{ const {avar} = {arr_ts}; for (let {ivar} = 0; {ivar} < {avar}.length; {ivar}++) {{ const {elvar} = {avar}[{ivar}]; if ({pred}) {{ {res_var} = {ivar}; break; }} }} }}\n"
+                    "{pad}let {res_var} = -1;\n{pad}for (let {ivar} = 0; {ivar} < {arr_ts}.length; {ivar}++) {{ if ({pred}) {{ {res_var} = {ivar}; break; }} }}\n"
                 ));
             }
             "find" => {
                 let pred = args
                     .first()
                     .and_then(|a| match a {
-                        UiCallArg::Expr(e) => Some(
-                            self.inline_arrow_body_in_view(mod_id, env, e, &elvar, &ivar, &elem_ty),
-                        ),
+                        UiCallArg::Expr(e) => Some(self.inline_arrow_body_in_view(
+                            mod_id,
+                            env,
+                            e,
+                            &elem_access,
+                            &ivar,
+                            &elem_ty,
+                        )),
                         UiCallArg::Spread(_, _) => None,
                     })
                     .unwrap_or_else(|| "false".to_owned());
-                let elem_ts = elem_ty.ts_type_str(&self.layout.structs);
                 prelude_out.push_str(&format!(
-                    "{pad}let {res_var}: {elem_ts} | null = null;\n{pad}{{ const {avar} = {arr_ts}; for (let {ivar} = 0; {ivar} < {avar}.length; {ivar}++) {{ const {elvar} = {avar}[{ivar}]; if ({pred}) {{ {res_var} = {elvar}; break; }} }} }}\n"
+                    "{pad}let {res_var} = -1;\n{pad}for (let {ivar} = 0; {ivar} < {arr_ts}.length; {ivar}++) {{ if ({pred}) {{ {res_var} = {ivar}; break; }} }}\n"
                 ));
+                return format!("({res_var} >= 0 ? {arr_ts}[{res_var}] : null)");
             }
             "reduce" => {
                 let init_s = args
@@ -6286,13 +7023,19 @@ impl<'a> ViewCompiler<'a> {
                     .first()
                     .and_then(|a| match a {
                         UiCallArg::Expr(e) => Some(self.inline_reduce_arrow_in_view(
-                            mod_id, env, e, &res_var, &elvar, &ivar, &elem_ty,
+                            mod_id,
+                            env,
+                            e,
+                            &res_var,
+                            &elem_access,
+                            &ivar,
+                            &elem_ty,
                         )),
                         UiCallArg::Spread(_, _) => None,
                     })
                     .unwrap_or_else(|| res_var.clone());
                 prelude_out.push_str(&format!(
-                    "{pad}let {res_var} = {init_s};\n{pad}{{ const {avar} = {arr_ts}; for (let {ivar} = 0; {ivar} < {avar}.length; {ivar}++) {{ const {elvar} = {avar}[{ivar}]; {res_var} = {step}; }} }}\n"
+                    "{pad}let {res_var} = {init_s};\n{pad}for (let {ivar} = 0; {ivar} < {arr_ts}.length; {ivar}++) {{ {res_var} = {step}; }}\n"
                 ));
             }
             _ => {}
@@ -7264,7 +8007,8 @@ impl<'a> ViewCompiler<'a> {
         let Some(UiCallArg::Expr(cb_expr)) = args.get(handler_arg_idx) else {
             return;
         };
-        let (cb_hid, cb_setup) = self.hoist_sub_callback(mod_id, cb_expr, env, indent);
+        let (cb_hid, cb_setup, sub_cinst) =
+            self.hoist_sub_callback(mod_id, site_id, cb_expr, env, indent);
         out.push_str(&cb_setup);
 
         match method.as_str() {
@@ -7274,7 +8018,7 @@ impl<'a> ViewCompiler<'a> {
                     let ms_ts = self.emit_view_expr(mod_id, env, ms_e, &mut pre, indent);
                     out.push_str(&pre);
                     out.push_str(&format!(
-                        "{pad}__pui_subTimer({site_id}, {key_expr_ts}, 1, +({ms_ts}), \"\", {cb_hid}, __sub_cinst);\n"
+                        "{pad}__pui_subTimer({site_id}, {key_expr_ts}, 1, +({ms_ts}), \"\", {cb_hid}, {sub_cinst});\n"
                     ));
                 }
             }
@@ -7284,13 +8028,13 @@ impl<'a> ViewCompiler<'a> {
                     let ms_ts = self.emit_view_expr(mod_id, env, ms_e, &mut pre, indent);
                     out.push_str(&pre);
                     out.push_str(&format!(
-                        "{pad}__pui_subTimer({site_id}, {key_expr_ts}, 0, +({ms_ts}), {restart_on_ts}, {cb_hid}, __sub_cinst);\n"
+                        "{pad}__pui_subTimer({site_id}, {key_expr_ts}, 0, +({ms_ts}), {restart_on_ts}, {cb_hid}, {sub_cinst});\n"
                     ));
                 }
             }
             "frame" => {
                 out.push_str(&format!(
-                    "{pad}__pui_subFrame({site_id}, {key_expr_ts}, {cb_hid}, __sub_cinst);\n"
+                    "{pad}__pui_subFrame({site_id}, {key_expr_ts}, {cb_hid}, {sub_cinst});\n"
                 ));
             }
             "button" => {
@@ -7299,7 +8043,7 @@ impl<'a> ViewCompiler<'a> {
                     let btn_ts = self.emit_view_expr(mod_id, env, btn_e, &mut pre, indent);
                     out.push_str(&pre);
                     out.push_str(&format!(
-                        "{pad}__pui_subButton({site_id}, {key_expr_ts}, \"\" + ({btn_ts}), {button_on_mode}, {cb_hid}, __sub_cinst);\n"
+                        "{pad}__pui_subButton({site_id}, {key_expr_ts}, \"\" + ({btn_ts}), {button_on_mode}, {cb_hid}, {sub_cinst});\n"
                     ));
                 }
             }
@@ -7321,7 +8065,7 @@ impl<'a> ViewCompiler<'a> {
                         .find(|m| m.name == *member_name && m.kind == PortMemberKind::Stream)
                     {
                         out.push_str(&format!(
-                            "{pad}__pui_subStream({site_id}, {key_expr_ts}, {}, {}, {cb_hid}, __sub_cinst);\n",
+                            "{pad}__pui_subStream({site_id}, {key_expr_ts}, {}, {}, {cb_hid}, {sub_cinst});\n",
                             port.port_id, mem.op_index
                         ));
                     }
@@ -7359,7 +8103,7 @@ impl<'a> ViewCompiler<'a> {
                             }
                         }
                         out.push_str(&format!(
-                            "{pad}__pui_subTask({site_id}, {key_expr_ts}, {}, {}, [{}], {restart_on_ts}, {cb_hid}, __sub_cinst);\n",
+                            "{pad}__pui_subTask({site_id}, {key_expr_ts}, {}, {}, [{}], {restart_on_ts}, {cb_hid}, {sub_cinst});\n",
                             port.port_id,
                             mem.op_index,
                             arg_ts.join(", ")
@@ -7391,11 +8135,13 @@ impl<'a> ViewCompiler<'a> {
     fn hoist_sub_callback(
         &mut self,
         mod_id: ModuleId,
+        site_id: u16,
         cb_expr: &UiExpr,
         env: &BTreeMap<String, ViewBinding>,
         indent: usize,
-    ) -> (u16, String) {
+    ) -> (u16, String, String) {
         let pad = " ".repeat(indent);
+        let sub_cinst = format!("__sub_cinst_{site_id}");
         let mut slots = SlotCounter::default();
         let mut mount_cap = String::new();
         let mut dummy_patch = String::new();
@@ -7404,17 +8150,17 @@ impl<'a> ViewCompiler<'a> {
             cb_expr,
             env,
             &mut slots,
-            "__sub_cinst",
+            &sub_cinst,
             &mut mount_cap,
             &mut dummy_patch,
             indent + 2,
         );
         let hid: u16 = hid_s.parse().unwrap_or(0);
         let setup = format!(
-            "{pad}const __sub_cinst = __pui_allocSubCap({}, {});\n{mount_cap}",
+            "{pad}const {sub_cinst} = __pui_allocSubCap({}, {});\n{mount_cap}",
             slots.cap_num_slots, slots.cap_str_slots
         );
-        (hid, setup)
+        (hid, setup, sub_cinst)
     }
 }
 
@@ -7460,21 +8206,569 @@ fn push_flat_scalar_queue_slot(
 
 #[must_use]
 pub fn is_event_attr_name(name: &str) -> bool {
-    matches!(
-        name,
-        "onPress"
-            | "onLongPress"
-            | "onPanStart"
-            | "onPanMove"
-            | "onPanEnd"
-            | "onSwipe"
-            | "onFocus"
-            | "onBlur"
-            | "onInput"
-            | "onSubmit"
-            | "onScroll"
-            | "onEndReached"
-    )
+    name.len() >= 3 && name.starts_with("on") && name.as_bytes()[2].is_ascii_uppercase()
+}
+
+pub(crate) fn peel_const_table_expr(expr: &UiExpr) -> &UiExpr {
+    let mut cur = expr.peel_parens();
+    loop {
+        match cur {
+            UiExpr::Paren(inner, _)
+            | UiExpr::NonNull(inner, _)
+            | UiExpr::TypeAs { expr: inner, .. } => {
+                cur = inner.peel_parens();
+            }
+            UiExpr::Call { callee, args, .. } => {
+                if let UiExpr::Member { object, prop, .. } = callee.peel_parens()
+                    && let UiExpr::Ident(on, _) = object.peel_parens()
+                    && on == "Object"
+                    && prop == "freeze"
+                    && args.len() == 1
+                    && let UiCallArg::Expr(inner) = &args[0]
+                {
+                    cur = inner.peel_parens();
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    cur
+}
+
+fn resolve_static_const_array(
+    prog: &LinkedProgram,
+    mod_id: ModuleId,
+    object: &UiExpr,
+    env: &BTreeMap<String, ViewBinding>,
+    scalar_ast_by_ts: &BTreeMap<String, UiExpr>,
+) -> Option<(
+    String,
+    Vec<crate::engine::compiler::ui::ast::UiArrayElem>,
+)> {
+    if let Some(ResolvedSymbol::Const(cid)) = prog.resolve_member_symbol(mod_id, object)
+        && let UiExpr::Array(elems, _) = peel_const_table_expr(&prog.consts[cid].init)
+    {
+        return Some((prog.consts[cid].mangled_name.clone(), elems.clone()));
+    }
+    let expr_ts = match object.peel_parens() {
+        UiExpr::Ident(n, _) => match env.get(n) {
+            Some(ViewBinding::ScalarExpr { expr_ts, .. }) => Some(expr_ts.clone()),
+            _ => None,
+        },
+        UiExpr::Member {
+            object: obj, prop, ..
+        } => {
+            if let UiExpr::Ident(pn, _) = obj.peel_parens()
+                && let Some(ViewBinding::PropsObject(pmap)) = env.get(pn)
+            {
+                match pmap.get(prop) {
+                    Some(ViewBinding::ScalarExpr { expr_ts, .. }) => Some(expr_ts.clone()),
+                    None => return Some(("[]".to_owned(), Vec::new())),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }?;
+    let ast = scalar_ast_by_ts.get(&expr_ts)?;
+    if let UiExpr::Array(elems, _) = peel_const_table_expr(ast) {
+        return Some((expr_ts, elems.clone()));
+    }
+    if let UiExpr::Ident(cname, _) = peel_const_table_expr(ast) {
+        for c in &prog.consts {
+            if (c.local_name == *cname || c.mangled_name == *cname)
+                && let UiExpr::Array(elems, _) = peel_const_table_expr(&c.init)
+            {
+                return Some((c.mangled_name.clone(), elems.clone()));
+            }
+        }
+    }
+    None
+}
+
+fn substitute_local_consts_in_expr(
+    expr: &UiExpr,
+    local_consts: &BTreeMap<String, UiExpr>,
+    depth: usize,
+) -> UiExpr {
+    if depth > 12 {
+        return expr.clone();
+    }
+    match expr.peel_parens() {
+        UiExpr::Ident(name, _) => {
+            if let Some(found) = local_consts.get(name) {
+                return substitute_local_consts_in_expr(found, local_consts, depth + 1);
+            }
+            expr.clone()
+        }
+        UiExpr::Cond {
+            cond,
+            then_expr,
+            else_expr,
+            span,
+        } => UiExpr::Cond {
+            cond: Box::new(substitute_local_consts_in_expr(
+                cond,
+                local_consts,
+                depth + 1,
+            )),
+            then_expr: Box::new(substitute_local_consts_in_expr(
+                then_expr,
+                local_consts,
+                depth + 1,
+            )),
+            else_expr: Box::new(substitute_local_consts_in_expr(
+                else_expr,
+                local_consts,
+                depth + 1,
+            )),
+            span: *span,
+        },
+        UiExpr::Binary {
+            op,
+            left,
+            right,
+            span,
+        } => UiExpr::Binary {
+            op: *op,
+            left: Box::new(substitute_local_consts_in_expr(
+                left,
+                local_consts,
+                depth + 1,
+            )),
+            right: Box::new(substitute_local_consts_in_expr(
+                right,
+                local_consts,
+                depth + 1,
+            )),
+            span: *span,
+        },
+        UiExpr::Call {
+            callee,
+            type_args,
+            args,
+            optional,
+            span,
+        } => UiExpr::Call {
+            callee: Box::new((**callee).clone()),
+            type_args: type_args.clone(),
+            args: args
+                .iter()
+                .map(|a| match a {
+                    UiCallArg::Expr(ae) => UiCallArg::Expr(substitute_local_consts_in_expr(
+                        ae,
+                        local_consts,
+                        depth + 1,
+                    )),
+                    UiCallArg::Spread(ae, sp) => UiCallArg::Spread(
+                        substitute_local_consts_in_expr(ae, local_consts, depth + 1),
+                        *sp,
+                    ),
+                })
+                .collect(),
+            optional: *optional,
+            span: *span,
+        },
+        _ => expr.clone(),
+    }
+}
+
+fn expr_references_prop_params(expr: &UiExpr, prop_params: &BTreeSet<String>) -> bool {
+    if prop_params.is_empty() {
+        return false;
+    }
+    match expr.peel_parens() {
+        UiExpr::Ident(n, _) => prop_params.contains(n),
+        UiExpr::Member { object, .. } | UiExpr::Unary { expr: object, .. } => {
+            expr_references_prop_params(object, prop_params)
+        }
+        UiExpr::Binary { left, right, .. } | UiExpr::Index { object: left, index: right, .. } => {
+            expr_references_prop_params(left, prop_params)
+                || expr_references_prop_params(right, prop_params)
+        }
+        UiExpr::Cond {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            expr_references_prop_params(cond, prop_params)
+                || expr_references_prop_params(then_expr, prop_params)
+                || expr_references_prop_params(else_expr, prop_params)
+        }
+        UiExpr::Call { callee, args, .. } => {
+            expr_references_prop_params(callee, prop_params)
+                || args.iter().any(|a| match a {
+                    UiCallArg::Expr(ae) | UiCallArg::Spread(ae, _) => {
+                        expr_references_prop_params(ae, prop_params)
+                    }
+                })
+        }
+        _ => false,
+    }
+}
+
+fn expr_guaranteed_non_nullish(expr: &UiExpr) -> bool {
+    match peel_const_table_expr(expr) {
+        UiExpr::String(..)
+        | UiExpr::Number(..)
+        | UiExpr::Bool(..)
+        | UiExpr::Template { .. }
+        | UiExpr::Array(..)
+        | UiExpr::Object(..) => true,
+        UiExpr::NonNull(..) => true,
+        UiExpr::Unary { .. } => true,
+        UiExpr::Binary { op, left, right, .. } => match op {
+            BinaryOp::And | BinaryOp::Or | BinaryOp::Nullish => {
+                expr_guaranteed_non_nullish(left) && expr_guaranteed_non_nullish(right)
+            }
+            _ => true,
+        },
+        UiExpr::Cond {
+            then_expr,
+            else_expr,
+            ..
+        } => expr_guaranteed_non_nullish(then_expr) && expr_guaranteed_non_nullish(else_expr),
+        _ => false,
+    }
+}
+
+fn eval_static_truthiness(expr: &UiExpr) -> Option<bool> {
+    match expr.peel_parens() {
+        UiExpr::Bool(b, _) => Some(*b),
+        UiExpr::Undefined(_) | UiExpr::Null(_) => Some(false),
+        UiExpr::String(s, _) => Some(!s.is_empty()),
+        UiExpr::Number(n, _, _) => Some(*n != 0.0 && !n.is_nan()),
+        _ => None,
+    }
+}
+
+fn make_prop_ast_child_safe(
+    expr: &UiExpr,
+    pvar: &str,
+    sp: Span,
+    guaranteed_non_nullish: bool,
+) -> UiExpr {
+    let wrap_ident = |id_e: UiExpr| -> UiExpr {
+        if guaranteed_non_nullish {
+            UiExpr::NonNull(Box::new(id_e), sp)
+        } else {
+            id_e
+        }
+    };
+    match peel_const_table_expr(expr) {
+        s @ (UiExpr::String(..)
+        | UiExpr::Number(..)
+        | UiExpr::Bool(..)
+        | UiExpr::Null(..)
+        | UiExpr::Undefined(..)
+        | UiExpr::Array(..)) => s.clone(),
+        UiExpr::Cond {
+            then_expr,
+            else_expr,
+            span,
+            ..
+        } => {
+            // If `then_expr` and `else_expr` are static string literals (e.g. `variant={cond ? "primary" : "secondary"}`),
+            // rewrite `cond` to `pvar === then_str` so `child_env` evaluates `pvar` cleanly without needing `caller_env`!
+            if let (UiExpr::String(ts, tsp), UiExpr::String(es, esp)) =
+                (then_expr.peel_parens(), else_expr.peel_parens())
+            {
+                return UiExpr::Cond {
+                    cond: Box::new(UiExpr::Binary {
+                        op: BinaryOp::StrictEq,
+                        left: Box::new(UiExpr::Ident(pvar.to_owned(), *span)),
+                        right: Box::new(UiExpr::String(ts.clone(), *tsp)),
+                        span: *span,
+                    }),
+                    then_expr: Box::new(UiExpr::String(ts.clone(), *tsp)),
+                    else_expr: Box::new(UiExpr::String(es.clone(), *esp)),
+                    span: *span,
+                };
+            }
+            wrap_ident(UiExpr::Ident(pvar.to_owned(), sp))
+        }
+        _ => wrap_ident(UiExpr::Ident(pvar.to_owned(), sp)),
+    }
+}
+
+fn eval_literal_eq(left: &UiExpr, right: &UiExpr) -> Option<bool> {
+    if (matches!(left, UiExpr::NonNull(..))
+        && matches!(right.peel_parens(), UiExpr::Undefined(_) | UiExpr::Null(_)))
+        || (matches!(right, UiExpr::NonNull(..))
+            && matches!(left.peel_parens(), UiExpr::Undefined(_) | UiExpr::Null(_)))
+    {
+        return Some(false);
+    }
+    match (left.peel_parens(), right.peel_parens()) {
+        (UiExpr::String(a, _), UiExpr::String(b, _)) => Some(a == b),
+        (UiExpr::Number(a, _, _), UiExpr::Number(b, _, _)) => Some(a == b),
+        (UiExpr::Bool(a, _), UiExpr::Bool(b, _)) => Some(a == b),
+        (UiExpr::Undefined(_), UiExpr::Undefined(_)) | (UiExpr::Null(_), UiExpr::Null(_)) => {
+            Some(true)
+        }
+        (
+            UiExpr::Undefined(_) | UiExpr::Null(_),
+            UiExpr::String(..) | UiExpr::Number(..) | UiExpr::Bool(..),
+        )
+        | (
+            UiExpr::String(..) | UiExpr::Number(..) | UiExpr::Bool(..),
+            UiExpr::Undefined(_) | UiExpr::Null(_),
+        ) => Some(false),
+        _ => None,
+    }
+}
+
+fn substitute_view_class_ast(
+    prog: &LinkedProgram,
+    mod_id: ModuleId,
+    expr: &UiExpr,
+    env: &BTreeMap<String, ViewBinding>,
+    scalar_ast_by_ts: &BTreeMap<String, UiExpr>,
+    depth: usize,
+) -> UiExpr {
+    if depth > 14 {
+        return expr.clone();
+    }
+    if let UiExpr::NonNull(inner, sp) = expr {
+        return UiExpr::NonNull(
+            Box::new(substitute_view_class_ast(
+                prog,
+                mod_id,
+                inner,
+                env,
+                scalar_ast_by_ts,
+                depth + 1,
+            )),
+            *sp,
+        );
+    }
+    match expr.peel_parens() {
+        UiExpr::Ident(name, _) => {
+            if let Some(ViewBinding::ScalarExpr { expr_ts, .. }) = env.get(name)
+                && expr_ts != name
+                && let Some(ast) = scalar_ast_by_ts.get(expr_ts)
+            {
+                return substitute_view_class_ast(
+                    prog,
+                    mod_id,
+                    ast,
+                    env,
+                    scalar_ast_by_ts,
+                    depth + 1,
+                );
+            }
+            if let Some(ResolvedSymbol::Const(cid)) = prog.resolve_value(mod_id, name) {
+                return peel_const_table_expr(&prog.consts[cid].init).clone();
+            }
+            expr.clone()
+        }
+        UiExpr::Member {
+            object, prop, span, ..
+        } => {
+            if let UiExpr::Ident(p, _) = object.peel_parens()
+                && let Some(ViewBinding::PropsObject(pmap)) = env.get(p)
+            {
+                return match pmap.get(prop) {
+                    None => UiExpr::Undefined(*span),
+                    Some(ViewBinding::ScalarExpr { expr_ts, .. }) => {
+                        if expr_ts == "true" {
+                            UiExpr::Bool(true, *span)
+                        } else if let Some(ast) = scalar_ast_by_ts.get(expr_ts) {
+                            substitute_view_class_ast(
+                                prog,
+                                mod_id,
+                                ast,
+                                env,
+                                scalar_ast_by_ts,
+                                depth + 1,
+                            )
+                        } else {
+                            expr.clone()
+                        }
+                    }
+                    Some(
+                        ViewBinding::SlotProp(_)
+                        | ViewBinding::HandlerProp { .. }
+                        | ViewBinding::RootSlice { .. }
+                        | ViewBinding::RowSlice { .. },
+                    ) => UiExpr::NonNull(Box::new(expr.clone()), *span),
+                    Some(_) => expr.clone(),
+                };
+            }
+            expr.clone()
+        }
+        UiExpr::Unary {
+            op: crate::engine::compiler::ui::ast::UnaryOp::Not,
+            expr: inner,
+            span,
+        } => {
+            let sub =
+                substitute_view_class_ast(prog, mod_id, inner, env, scalar_ast_by_ts, depth + 1);
+            match sub.peel_parens() {
+                UiExpr::Bool(b, _) => UiExpr::Bool(!*b, *span),
+                UiExpr::Undefined(_) | UiExpr::Null(_) => UiExpr::Bool(true, *span),
+                UiExpr::String(s, _) => UiExpr::Bool(s.is_empty(), *span),
+                _ => UiExpr::Unary {
+                    op: crate::engine::compiler::ui::ast::UnaryOp::Not,
+                    expr: Box::new(sub),
+                    span: *span,
+                },
+            }
+        }
+        UiExpr::Binary {
+            op,
+            left,
+            right,
+            span,
+        } => {
+            let l2 =
+                substitute_view_class_ast(prog, mod_id, left, env, scalar_ast_by_ts, depth + 1);
+            let r2 =
+                substitute_view_class_ast(prog, mod_id, right, env, scalar_ast_by_ts, depth + 1);
+            match op {
+                BinaryOp::Nullish => match l2.peel_parens() {
+                    UiExpr::Undefined(_) | UiExpr::Null(_) => return r2,
+                    UiExpr::String(..) | UiExpr::Number(..) | UiExpr::Bool(..) => return l2,
+                    _ => {
+                        if matches!(l2, UiExpr::NonNull(..)) {
+                            return l2;
+                        }
+                    }
+                },
+                BinaryOp::And => match eval_static_truthiness(&l2) {
+                    Some(false) => return l2,
+                    Some(true) => return r2,
+                    None => {}
+                },
+                BinaryOp::Or => match eval_static_truthiness(&l2) {
+                    Some(true) => return l2,
+                    Some(false) => return r2,
+                    None => {}
+                },
+                BinaryOp::StrictEq | BinaryOp::Eq => {
+                    if let Some(eq) = eval_literal_eq(&l2, &r2) {
+                        return UiExpr::Bool(eq, *span);
+                    }
+                    // Distribute `(c ? "a" : "b") === "a"` so dynamic variant props fold cleanly!
+                    if let UiExpr::Cond {
+                        cond,
+                        then_expr,
+                        else_expr,
+                        ..
+                    } = l2.peel_parens()
+                        && let (Some(teq), Some(eeq)) =
+                            (eval_literal_eq(then_expr, &r2), eval_literal_eq(else_expr, &r2))
+                    {
+                        return match (teq, eeq) {
+                            (true, true) => UiExpr::Bool(true, *span),
+                            (false, false) => UiExpr::Bool(false, *span),
+                            (true, false) => (**cond).clone(),
+                            (false, true) => UiExpr::Unary {
+                                op: crate::engine::compiler::ui::ast::UnaryOp::Not,
+                                expr: cond.clone(),
+                                span: *span,
+                            },
+                        };
+                    }
+                }
+                BinaryOp::StrictNeq | BinaryOp::Neq => {
+                    if let Some(eq) = eval_literal_eq(&l2, &r2) {
+                        return UiExpr::Bool(!eq, *span);
+                    }
+                }
+                _ => {}
+            }
+            UiExpr::Binary {
+                op: *op,
+                left: Box::new(l2),
+                right: Box::new(r2),
+                span: *span,
+            }
+        }
+        UiExpr::Cond {
+            cond,
+            then_expr,
+            else_expr,
+            span,
+        } => {
+            let c2 =
+                substitute_view_class_ast(prog, mod_id, cond, env, scalar_ast_by_ts, depth + 1);
+            if let UiExpr::Bool(b, _) = c2.peel_parens() {
+                return substitute_view_class_ast(
+                    prog,
+                    mod_id,
+                    if *b { then_expr } else { else_expr },
+                    env,
+                    scalar_ast_by_ts,
+                    depth + 1,
+                );
+            }
+            let t2 = substitute_view_class_ast(
+                prog,
+                mod_id,
+                then_expr,
+                env,
+                scalar_ast_by_ts,
+                depth + 1,
+            );
+            let e2 = substitute_view_class_ast(
+                prog,
+                mod_id,
+                else_expr,
+                env,
+                scalar_ast_by_ts,
+                depth + 1,
+            );
+            UiExpr::Cond {
+                cond: Box::new(c2),
+                then_expr: Box::new(t2),
+                else_expr: Box::new(e2),
+                span: *span,
+            }
+        }
+        UiExpr::Call {
+            callee,
+            type_args,
+            args,
+            optional,
+            span,
+        } => UiExpr::Call {
+            callee: Box::new((**callee).clone()),
+            type_args: type_args.clone(),
+            args: args
+                .iter()
+                .map(|a| match a {
+                    UiCallArg::Expr(ae) => UiCallArg::Expr(substitute_view_class_ast(
+                        prog,
+                        mod_id,
+                        ae,
+                        env,
+                        scalar_ast_by_ts,
+                        depth + 1,
+                    )),
+                    UiCallArg::Spread(ae, sp) => UiCallArg::Spread(
+                        substitute_view_class_ast(
+                            prog,
+                            mod_id,
+                            ae,
+                            env,
+                            scalar_ast_by_ts,
+                            depth + 1,
+                        ),
+                        *sp,
+                    ),
+                })
+                .collect(),
+            optional: *optional,
+            span: *span,
+        },
+        _ => expr.clone(),
+    }
 }
 
 #[must_use]
@@ -7744,23 +9038,53 @@ fn extract_key_field_from_arrow(
     None
 }
 
-fn find_root_model_expr(env: &BTreeMap<String, ViewBinding>) -> String {
-    for vb in env.values() {
-        match vb {
-            ViewBinding::RootSlice { expr_ts, chain, .. } if chain.is_empty() => {
-                return expr_ts.clone();
+fn is_missing_prop_expr(env: &BTreeMap<String, ViewBinding>, expr: &UiExpr) -> bool {
+    if let UiExpr::Member {
+        object,
+        prop,
+        optional: false,
+        ..
+    } = expr.peel_parens()
+        && let UiExpr::Ident(on, _) = object.peel_parens()
+        && let Some(ViewBinding::PropsObject(pmap)) = env.get(on)
+    {
+        return !pmap.contains_key(prop);
+    }
+    false
+}
+
+fn find_root_model_in_binding(vb: &ViewBinding) -> Option<String> {
+    match vb {
+        ViewBinding::RootSlice { expr_ts, .. }
+        | ViewBinding::FoundArrayRow {
+            arr_ts: expr_ts, ..
+        } => {
+            let trimmed = expr_ts.trim_start_matches(['(', ' ']);
+            if let Some(rest) = trimmed.strip_prefix("__rm")
+                && !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return Some("__rm".to_owned());
             }
-            ViewBinding::PropsObject(pm) => {
-                for pvb in pm.values() {
-                    if let ViewBinding::RootSlice { expr_ts, chain, .. } = pvb
-                        && chain.is_empty()
-                    {
-                        return expr_ts.clone();
-                    }
-                }
-            }
-            _ => {}
+            Some("m".to_owned())
         }
+        ViewBinding::RowSlice { item_ts, .. } if !item_ts.starts_with("__item") => {
+            let trimmed = item_ts.trim_start_matches(['(', ' ']);
+            if let Some(rest) = trimmed.strip_prefix("__rm")
+                && !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return Some("__rm".to_owned());
+            }
+            Some("m".to_owned())
+        }
+        ViewBinding::PropsObject(pm) => pm.values().find_map(find_root_model_in_binding),
+        ViewBinding::SlotProp(p) => p.caller_env.values().find_map(find_root_model_in_binding),
+        _ => None,
+    }
+}
+
+fn find_root_model_expr(env: &BTreeMap<String, ViewBinding>) -> String {
+    if let Some(root) = env.values().find_map(find_root_model_in_binding) {
+        return root;
     }
     if env
         .values()
@@ -7769,6 +9093,140 @@ fn find_root_model_expr(env: &BTreeMap<String, ViewBinding>) -> String {
         return "__rm".to_owned();
     }
     "m".to_owned()
+}
+
+fn is_hoistable_view_local_ident(ident: &str) -> bool {
+    (ident.starts_with("__vl_")
+        || ident.starts_with("__fidx_")
+        || ident.starts_with("__cp_")
+        || ident.starts_with("__hp_")
+        || ident.starts_with("__cinst")
+        || ident.starts_with("__binst")
+        || ident.starts_with("__cpar_")
+        || ident.starts_with("__canc_")
+        || ident.starts_with("__oanc_")
+        || ident.starts_with("__reg_")
+        || ident.starts_with("__n_")
+        || ident.starts_with("__s_")
+        || ident.starts_with("__eb"))
+        && !matches!(ident, "__root_inst" | "__rm" | "__nb" | "__qb")
+}
+
+fn scan_local_double_underscore_idents(ts: &str, out: &mut BTreeSet<String>) {
+    let bytes = ts.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            let ident = &ts[start..i];
+            if is_hoistable_view_local_ident(ident) {
+                out.insert(ident.to_owned());
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn collect_env_local_idents(
+    env: &BTreeMap<String, ViewBinding>,
+    out: &mut BTreeSet<String>,
+) -> bool {
+    for vb in env.values() {
+        match vb {
+            ViewBinding::RowSlice {
+                item_ts, idx_ts, ..
+            } => {
+                if item_ts.starts_with("__item") {
+                    return false;
+                }
+                scan_local_double_underscore_idents(item_ts, out);
+                scan_local_double_underscore_idents(idx_ts, out);
+            }
+            ViewBinding::FoundArrayRow {
+                arr_ts, idx_var, ..
+            } => {
+                scan_local_double_underscore_idents(arr_ts, out);
+                scan_local_double_underscore_idents(idx_var, out);
+            }
+            ViewBinding::RootSlice { expr_ts, .. } | ViewBinding::ScalarExpr { expr_ts, .. } => {
+                scan_local_double_underscore_idents(expr_ts, out);
+            }
+            ViewBinding::LocalObj { inst_var, .. } => {
+                scan_local_double_underscore_idents(inst_var, out);
+            }
+            ViewBinding::HandlerProp { hid_ts, cinst_ts } => {
+                scan_local_double_underscore_idents(hid_ts, out);
+                scan_local_double_underscore_idents(cinst_ts, out);
+            }
+            ViewBinding::SlotProp(p) => {
+                if !collect_env_local_idents(&p.caller_env, out) {
+                    return false;
+                }
+            }
+            ViewBinding::PropsObject(pm) => {
+                if !collect_env_local_idents(pm, out) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn code_mentions_ident(code: &str, target: &str) -> bool {
+    let bytes = code.as_bytes();
+    let tlen = target.len();
+    if tlen == 0 || bytes.len() < tlen {
+        return false;
+    }
+    let is_id_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let mut pos = 0;
+    while let Some(rel) = code[pos..].find(target) {
+        let idx = pos + rel;
+        let before_ok = idx == 0 || !is_id_char(bytes[idx - 1]);
+        let after_ok = idx + tlen == bytes.len() || !is_id_char(bytes[idx + tlen]);
+        if before_ok && after_ok {
+            return true;
+        }
+        pos = idx + tlen;
+    }
+    false
+}
+
+fn code_declares_ident(code: &str, target: &str) -> bool {
+    code.contains(&format!("const {target} ="))
+        || code.contains(&format!("const {target}:"))
+        || code.contains(&format!("let {target} ="))
+        || code.contains(&format!("let {target}:"))
+}
+
+fn collect_hoisted_extra_locals(
+    env: &BTreeMap<String, ViewBinding>,
+    code1: &str,
+    code2: &str,
+) -> Option<Vec<String>> {
+    let mut candidates = BTreeSet::new();
+    if !collect_env_local_idents(env, &mut candidates) {
+        return None;
+    }
+    Some(
+        candidates
+            .into_iter()
+            .filter(|id| {
+                (code_mentions_ident(code1, id) || code_mentions_ident(code2, id))
+                    && !code_declares_ident(code1, id)
+                    && !code_declares_ident(code2, id)
+            })
+            .collect(),
+    )
 }
 
 fn resolve_handler_prop_binding(
@@ -7929,7 +9387,14 @@ fn expr_reads_local_or_derived_scalar(env: &BTreeMap<String, ViewBinding>, expr:
     collect_idents_in_expr(expr, &mut idents);
     for id in idents {
         match env.get(&id) {
-            Some(ViewBinding::LocalObj { .. } | ViewBinding::ScalarExpr { .. }) => return true,
+            Some(
+                ViewBinding::LocalObj { .. }
+                | ViewBinding::ScalarExpr { .. }
+                | ViewBinding::FoundArrayRow { .. },
+            ) => return true,
+            Some(ViewBinding::RowSlice { item_ts, .. }) if !item_ts.starts_with("__item") => {
+                return true;
+            }
             Some(ViewBinding::PropsObject(pm)) => {
                 if pm
                     .values()

@@ -279,6 +279,12 @@ pub fn default_oxide_engine_abi() -> [u8; ENGINE_ABI_BYTES] {
     sha256(OXIDE_ENGINE_ABI_LABEL)
 }
 
+/// Narrowed 32-byte semantic `.oxc` bytecode format fingerprint (`E10`,
+/// `oxide_core::bytecode::image::image_engine_fingerprint()`).
+pub fn semantic_format_engine_abi() -> [u8; ENGINE_ABI_BYTES] {
+    oxide_core::bytecode::image::image_engine_fingerprint()
+}
+
 /// Build-specific 32-byte `QJBC` engine ABI digest derived from `oxide_core`'s `ENGINE_FINGERPRINT`.
 pub fn build_fingerprint_engine_abi() -> [u8; ENGINE_ABI_BYTES] {
     let desc = format!(

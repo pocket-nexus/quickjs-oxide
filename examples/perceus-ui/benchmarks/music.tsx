@@ -87,10 +87,17 @@ export const toggleLikeTrack = tx((t: Draft<Track>) => {
 export const nextTrack = tx((m: Draft<MusicModel>) => {
   if (m.queue.length === 0) return;
   if (m.shuffleOn && m.queue.length > 1) {
-    const idx = Math.floor(nextRandom(m) * m.queue.length);
+    const r = nextRandom(m);
+    const idx = Math.floor(r * m.queue.length);
     m.currentTrackId = m.queue[idx]!.id;
   } else {
-    const curIdx = m.queue.findIndex((t) => t.id === m.currentTrackId);
+    let curIdx = -1;
+    for (let i = 0; i < m.queue.length; i++) {
+      if (m.queue[i]!.id === m.currentTrackId) {
+        curIdx = i;
+        break;
+      }
+    }
     const nextIdx = curIdx >= 0 ? (curIdx + 1) % m.queue.length : 0;
     m.currentTrackId = m.queue[nextIdx]!.id;
   }
@@ -104,7 +111,13 @@ export const prevTrack = tx((m: Draft<MusicModel>) => {
     m.positionSec = 0;
     return;
   }
-  const curIdx = m.queue.findIndex((t) => t.id === m.currentTrackId);
+  let curIdx = -1;
+  for (let i = 0; i < m.queue.length; i++) {
+    if (m.queue[i]!.id === m.currentTrackId) {
+      curIdx = i;
+      break;
+    }
+  }
   const prevIdx = curIdx > 0 ? curIdx - 1 : m.queue.length - 1;
   m.currentTrackId = m.queue[prevIdx]!.id;
   m.positionSec = 0;
@@ -112,8 +125,13 @@ export const prevTrack = tx((m: Draft<MusicModel>) => {
 
 export const advancePlayback = tx((m: Draft<MusicModel>) => {
   if (!m.playing || m.queue.length === 0) return;
-  const active = m.queue.find((t) => t.id === m.currentTrackId);
-  const dur = active ? active.durationSec : 180;
+  let dur = 180;
+  for (let i = 0; i < m.queue.length; i++) {
+    if (m.queue[i]!.id === m.currentTrackId) {
+      dur = m.queue[i]!.durationSec;
+      break;
+    }
+  }
   if (m.positionSec + 1 >= dur) {
     nextTrack(m);
   } else {
