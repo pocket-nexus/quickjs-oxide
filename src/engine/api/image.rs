@@ -1,6 +1,13 @@
 //! Host-side compilation of classic script bundles for the core image loader.
 
 pub use crate::engine::code::debug::DebugInfoMode;
+pub use crate::engine::code::function::metadata::{
+    DeclaredOwnership, PerceusFallbackIssue, PerceusFunctionReport, PerceusIssueKind,
+    PerceusReportSpan,
+};
+pub use oxide_core::bytecode::image::{
+    ImageError, image_engine_fingerprint, peek_image_fingerprint,
+};
 
 /// Whether `bytes` begins with the Oxide code image magic header.
 #[inline]
@@ -49,11 +56,35 @@ pub fn compile_script_image_with_diagnostics(
     perceus_warn: bool,
     perceus_report: bool,
 ) -> Result<(Vec<u8>, Vec<String>), String> {
+    compile_script_image_with_reports(
+        source,
+        filename,
+        debug,
+        typescript,
+        perceus_warn,
+        perceus_report,
+        &[],
+    )
+    .map(|(bytes, diags, _)| (bytes, diags))
+}
+
+/// Compile an image with optional direct TypeScript parsing, Perceus diagnostics,
+/// declared parameter-0 ownership contracts, and structured Perceus function reports (`E1`).
+#[cfg(feature = "compiler")]
+pub fn compile_script_image_with_reports(
+    source: &[u8],
+    filename: &str,
+    debug: DebugInfoMode,
+    typescript: bool,
+    perceus_warn: bool,
+    perceus_report: bool,
+    declared_ownership: &[(String, DeclaredOwnership)],
+) -> Result<(Vec<u8>, Vec<String>, Vec<PerceusFunctionReport>), String> {
     use crate::engine::api::core::compile::ScriptCompileError;
     let mut runtime = oxide_core::Runtime::new(oxide_core::RuntimeOptions::default())
         .map_err(|e| e.to_string())?;
     let typescript = typescript || crate::engine::compiler::is_typescript_filename(filename);
-    let lowered = crate::engine::api::core::compile::compile_script_with_diagnostics(
+    let lowered = crate::engine::api::core::compile::compile_script_with_reports(
         &mut runtime.compiler(),
         source,
         filename,
@@ -62,6 +93,8 @@ pub fn compile_script_image_with_diagnostics(
         true,
         perceus_warn,
         perceus_report,
+        true,
+        declared_ownership,
     )
     .map_err(|error| match error {
         ScriptCompileError::Front(error) => error.to_string(),
@@ -69,7 +102,7 @@ pub fn compile_script_image_with_diagnostics(
     })?;
     let bytes = oxide_core::bytecode::image::encode_script(&runtime, lowered.function)
         .map_err(|e| e.to_string())?;
-    Ok((bytes, lowered.diagnostics))
+    Ok((bytes, lowered.diagnostics, lowered.reports))
 }
 
 /// Publish classic script source directly into a core runtime. A host that

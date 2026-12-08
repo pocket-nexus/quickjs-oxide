@@ -182,6 +182,8 @@ pub struct VmStack {
     /// An interrupt is unwinding: no handler catches it, and no native turns
     /// it into a completion.
     pub(crate) interrupted: bool,
+    /// Cumulative bytecode instructions executed by the dispatch loop (`E9`).
+    pub(crate) executed_instructions: u64,
 }
 
 /// Back-edges and calls between two interrupt polls. QuickJS's
@@ -211,6 +213,7 @@ impl Default for VmStack {
             proxy_refused: false,
             poll: INTERRUPT_INTERVAL,
             interrupted: false,
+            executed_instructions: 0,
         }
     }
 }

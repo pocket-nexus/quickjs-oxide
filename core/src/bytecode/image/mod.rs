@@ -24,8 +24,8 @@ pub use decode::ScriptImage;
 pub use encode::encode_script;
 
 const MAGIC: &[u8; 4] = b"OXBC";
-const VERSION: u16 = 4;
-const HEADER_SIZE: u16 = 24;
+const VERSION: u16 = 5;
+const HEADER_SIZE: u16 = 48;
 const NONE: u32 = u32::MAX;
 
 /// Whether `bytes` begins with the Oxide code image header magic (`OXBC`).
@@ -34,11 +34,59 @@ pub fn has_magic(bytes: &[u8]) -> bool {
     bytes.starts_with(MAGIC)
 }
 
-/// Architecture-independent fingerprint of the interpreter and image schema.
+/// Full-core build fingerprint used by `.oxs` position-independent heap snapshots.
 pub const ENGINE_FINGERPRINT: &str = env!("OXIDE_IMAGE_FINGERPRINT");
 
-fn fingerprint() -> u64 {
-    u64::from_str_radix(ENGINE_FINGERPRINT, 16).expect("build script emitted a hex fingerprint")
+/// Narrowed 256-bit hex fingerprint of the semantic `.oxc` bytecode format (`E10`).
+pub const IMAGE_FORMAT_FINGERPRINT_HEX: &str = env!("OXIDE_BC_FORMAT_FINGERPRINT");
+
+const fn hex_nibble(byte: u8) -> u8 {
+    match byte {
+        b'0'..=b'9' => byte - b'0',
+        b'a'..=b'f' => byte - b'a' + 10,
+        b'A'..=b'F' => byte - b'A' + 10,
+        _ => panic!("invalid hex nibble in OXIDE_BC_FORMAT_FINGERPRINT"),
+    }
+}
+
+const IMAGE_ENGINE_FINGERPRINT_BYTES: [u8; 32] = {
+    let hex = IMAGE_FORMAT_FINGERPRINT_HEX.as_bytes();
+    assert!(hex.len() == 64, "expected 64-char SHA-256 hex fingerprint");
+    let mut out = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        out[i] = (hex_nibble(hex[i * 2]) << 4) | hex_nibble(hex[i * 2 + 1]);
+        i += 1;
+    }
+    out
+};
+
+/// Returns the 32-byte semantic bytecode format fingerprint expected by this
+/// engine build when loading `.oxc` images (`E10`).
+#[inline]
+pub const fn image_engine_fingerprint() -> [u8; 32] {
+    IMAGE_ENGINE_FINGERPRINT_BYTES
+}
+
+/// Reads the 32-byte engine compatibility fingerprint from an `.oxc` image
+/// header without decoding or validating its body (`E10`).
+pub fn peek_image_fingerprint(bytes: &[u8]) -> Result<[u8; 32], ImageError> {
+    let mut reader = Reader(bytes);
+    if reader.take(4)? != MAGIC {
+        return Err(ImageError::Format);
+    }
+    let version = reader.u16()?;
+    if version != VERSION {
+        return Err(ImageError::Version(version));
+    }
+    if reader.u16()? != HEADER_SIZE {
+        return Err(ImageError::Format);
+    }
+    let _body_len = reader.u32()?;
+    let raw = reader.take(32)?;
+    let mut fp = [0u8; 32];
+    fp.copy_from_slice(raw);
+    Ok(fp)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

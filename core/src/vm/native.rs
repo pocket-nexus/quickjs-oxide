@@ -79,7 +79,10 @@ impl CallSite {
 /// the root stack freely: the stack is cut back when it returns.
 #[inline(never)]
 pub(crate) fn call(cx: &mut Cx<'_>, native: Native, site: CallSite) -> Result<Value, Throw> {
-    if cx.heap.has_unique() {
+    if cx.heap.has_unique()
+        && native != Native::StringConcat
+        && !(native == Native::HostFunction && is_non_retaining_host_fn(cx.heap, site.function))
+    {
         let this = site.this(cx);
         cx.heap.saturate_value_rc(this);
         cx.heap.saturate_value_rc(site.function);
@@ -95,13 +98,52 @@ pub(crate) fn call(cx: &mut Cx<'_>, native: Native, site: CallSite) -> Result<Va
     result
 }
 
+/// Whether `callee` is a host function registered with `non_retaining: true`.
+#[inline]
+pub(crate) fn is_non_retaining_host_fn(heap: &crate::Heap, callee: Value) -> bool {
+    let Some(object) = callee.as_object() else {
+        return false;
+    };
+    if heap.object_kind(object) != crate::ObjectKind::Function {
+        return false;
+    }
+    let record = heap.function_record(object);
+    if record.bytecode != crate::heap::object::NONE
+        || Native::from_index(record.native) != Some(Native::HostFunction)
+    {
+        return false;
+    }
+    let Some(data) = heap.function_scope(object) else {
+        return false;
+    };
+    matches!(
+        &heap.internal(data.object()).data,
+        InternalData::HostFn(body) if body.non_retaining
+    )
+}
+
 /// A host function's body: the embedder's Rust code, called with the
 /// engine's view and the call.
 pub type HostFn = dyn Fn(&mut NativeCx<'_>, NativeCall) -> Result<Value, Throw>;
 
-/// `Rc<HostFn>` with a `Debug` that names the kind and not the closure.
+/// `Rc<HostFn>` with a `Debug` that names the kind and not the closure, plus
+/// whether calling the host function borrows its arguments without retaining
+/// or saturating them.
 #[derive(Clone)]
-pub struct HostBody(pub Rc<HostFn>);
+pub struct HostBody {
+    pub func: Rc<HostFn>,
+    pub non_retaining: bool,
+}
+
+impl HostBody {
+    #[inline]
+    pub fn new(func: Rc<HostFn>, non_retaining: bool) -> Self {
+        Self {
+            func,
+            non_retaining,
+        }
+    }
+}
 
 impl core::fmt::Debug for HostBody {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -183,10 +225,11 @@ pub(crate) fn host_call(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw>
         .heap
         .function_scope(function)
         .expect("a host closure's data");
-    let InternalData::HostFn(body) = &cx.heap.internal(data.object()).data else {
+    let InternalData::HostFn(host_body) = &cx.heap.internal(data.object()).data else {
         unreachable!("a host function's data holds its body");
     };
-    let body = Rc::clone(&body.0);
+    let non_retaining = host_body.non_retaining;
+    let body = Rc::clone(&host_body.func);
     // The body may call back in (and so recurse through itself): it counts
     // as a re-entry against the native-stack budget, as a C function's call
     // does in QuickJS.
@@ -195,5 +238,11 @@ pub(crate) fn host_call(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw>
     }
     let result = body(&mut NativeCx::from_cx(cx), NativeCall(site));
     cx.heap.vm.leave_native();
+    if non_retaining && cx.heap.has_unique() {
+        match &result {
+            Ok(val) => cx.heap.saturate_value_rc(*val),
+            Err(Throw(val)) => cx.heap.saturate_value_rc(*val),
+        }
+    }
     result
 }

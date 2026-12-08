@@ -1,6 +1,8 @@
 use alloc::{vec, vec::Vec};
 
-use super::{HEADER_SIZE, ImageError, MAGIC, NONE, VERSION, Writer, fingerprint, wire};
+use super::{
+    HEADER_SIZE, ImageError, MAGIC, NONE, VERSION, Writer, image_engine_fingerprint, wire,
+};
 use crate::bytecode::{Capture, CodeUnit, Format, flags};
 use crate::{FxHashMap, Heap, KeyKind, Kind, ObjectId, ObjectKind, Runtime, StringId, Value};
 
@@ -85,7 +87,7 @@ pub fn encode_script(runtime: &Runtime, script: ObjectId) -> Result<Vec<u8>, Ima
     image.u16(VERSION);
     image.u16(HEADER_SIZE);
     image.count(body.0.len())?;
-    image.u64(fingerprint());
+    image.0.extend_from_slice(&image_engine_fingerprint());
     image.u32(wire::checksum(&body.0));
     image.0.extend(body.0);
     Ok(image.0)

@@ -2,7 +2,7 @@ use alloc::{boxed::Box, rc::Rc, vec::Vec};
 
 use super::{
     Constant, HEADER_SIZE, ImageError, ImageUnit, LoadError, MAGIC, NONE, Reader, Text, VERSION,
-    fingerprint, text_ref, wire, wire_atom,
+    image_engine_fingerprint, text_ref, wire, wire_atom,
 };
 use crate::bytecode::{
     Capture, CodeUnit, CodeUnitId, DebugInfo, Format, Handler, Insn, Opcode, SourcePosition, flags,
@@ -38,7 +38,7 @@ impl<'a> ScriptImage<'a> {
             return Err(ImageError::Format);
         }
         let length = reader.u32()? as usize;
-        if reader.u64()? != fingerprint() {
+        if reader.take(32)? != image_engine_fingerprint() {
             return Err(ImageError::Fingerprint);
         }
         let checksum = reader.u32()?;

@@ -3771,4 +3771,1268 @@ theorem linear_root_cross_turn_sound
   intro rc' heap' nextRootId htree' huniq' hnoHeap'
   exact ⟨htree', huniq', hnoHeap'⟩
 
+/-! ## Part 12: Perceus-UI v1 — Full 11-State Ownership Lattice (`validate.rs`),
+    E13 Tree Reads & Non-Retaining Host / Borrowed Concat (E3),
+    E4 Linear In-Place Array Operations (`ReuseArrayOp`),
+    and E2 Recoverable & Atomic `step_linear` -/
+
+/-! ### 12.1 Full 11-State Ownership Lattice (`OwnState11`) matching `core/src/bytecode/validate.rs` -/
+
+inductive OwnState11 where
+  | primitive      -- 0: STATE_PRIMITIVE
+  | safe           -- 1: STATE_SAFE
+  | maybeUnique    -- 2: STATE_MAYBE_UNIQUE
+  | uniqueFrozen   -- 3: STATE_UNIQUE_FROZEN
+  | uniqueParent   -- 4: STATE_UNIQUE_PARENT
+  | uniqueTree     -- 5: STATE_UNIQUE_TREE
+  | borrowedParam  -- 6: STATE_BORROWED_PARAM
+  | borrowedLocal  -- 7: STATE_BORROWED_LOCAL
+  | borrowedTree   -- 8: STATE_BORROWED_TREE
+  | clobbered      -- 9: STATE_CLOBBERED
+  | poison         -- 10: STATE_POISON
+  deriving DecidableEq, Repr
+
+def OwnState11.code : OwnState11 → Nat
+  | .primitive => 0
+  | .safe => 1
+  | .maybeUnique => 2
+  | .uniqueFrozen => 3
+  | .uniqueParent => 4
+  | .uniqueTree => 5
+  | .borrowedParam => 6
+  | .borrowedLocal => 7
+  | .borrowedTree => 8
+  | .clobbered => 9
+  | .poison => 10
+
+def isParentOrTree11 : OwnState11 → Bool
+  | .uniqueParent | .uniqueTree => true
+  | _ => false
+
+def isLocalBorrow11 : OwnState11 → Bool
+  | .borrowedLocal | .borrowedTree => true
+  | _ => false
+
+def isLocalBorrowOrPoison11 : OwnState11 → Bool
+  | .borrowedLocal | .borrowedTree | .poison => true
+  | _ => false
+
+def isSafeOrBorrowed11 : OwnState11 → Bool
+  | .primitive | .safe | .borrowedParam | .borrowedLocal | .borrowedTree => true
+  | _ => false
+
+def isActiveOwner11 : OwnState11 → Bool
+  | .maybeUnique | .uniqueParent | .uniqueTree => true
+  | _ => false
+
+/-- Exact mirror of `join_state(a, b, tree_borrow)` in `core/src/bytecode/validate.rs`. -/
+def joinState11 (treeBorrow : Bool) (a b : OwnState11) : OwnState11 :=
+  if a == b then a
+  else match a, b with
+  | .primitive, x => x
+  | x, .primitive => x
+  | .safe, x => x
+  | x, .safe => x
+  | .poison, _ => .poison
+  | _, .poison => .poison
+  | .clobbered, _ => .poison
+  | _, .clobbered => .poison
+  | .maybeUnique, x => x
+  | x, .maybeUnique => x
+  | .uniqueParent, .uniqueTree => .uniqueTree
+  | .uniqueTree, .uniqueParent => .uniqueTree
+  | .borrowedParam, .borrowedLocal => if treeBorrow then .borrowedTree else .borrowedLocal
+  | .borrowedLocal, .borrowedParam => if treeBorrow then .borrowedTree else .borrowedLocal
+  | .borrowedParam, .borrowedTree => .borrowedTree
+  | .borrowedTree, .borrowedParam => .borrowedTree
+  | .borrowedLocal, .borrowedTree => .borrowedTree
+  | .borrowedTree, .borrowedLocal => .borrowedTree
+  | _, _ => .poison
+
+def leState11 (treeBorrow : Bool) (a b : OwnState11) : Prop :=
+  joinState11 treeBorrow a b = b
+
+theorem joinState11_idem (tb : Bool) (a : OwnState11) : joinState11 tb a a = a := by
+  cases a <;> rfl
+
+theorem joinState11_comm (tb : Bool) (a b : OwnState11) :
+    joinState11 tb a b = joinState11 tb b a := by
+  cases tb <;> cases a <;> cases b <;> rfl
+
+theorem joinState11_assoc (tb : Bool) (a b c : OwnState11) :
+    joinState11 tb (joinState11 tb a b) c = joinState11 tb a (joinState11 tb b c) := by
+  cases tb <;> cases a <;> cases b <;> cases c <;> rfl
+
+theorem leState11_refl (tb : Bool) (a : OwnState11) : leState11 tb a a :=
+  joinState11_idem tb a
+
+theorem leState11_antisymm (tb : Bool) {a b : OwnState11}
+    (h1 : leState11 tb a b) (h2 : leState11 tb b a) : a = b := by
+  unfold leState11 at h1 h2
+  rw [joinState11_comm] at h2
+  exact h2.symm.trans h1
+
+theorem leState11_trans (tb : Bool) {a b c : OwnState11}
+    (h1 : leState11 tb a b) (h2 : leState11 tb b c) : leState11 tb a c := by
+  unfold leState11 at *
+  calc joinState11 tb a c
+    _ = joinState11 tb a (joinState11 tb b c) := by rw [h2]
+    _ = joinState11 tb (joinState11 tb a b) c := (joinState11_assoc tb a b c).symm
+    _ = joinState11 tb b c := by rw [h1]
+    _ = c := h2
+
+theorem leState11_join_left (tb : Bool) (a b : OwnState11) :
+    leState11 tb a (joinState11 tb a b) := by
+  unfold leState11
+  rw [← joinState11_assoc, joinState11_idem]
+
+theorem leState11_join_right (tb : Bool) (a b : OwnState11) :
+    leState11 tb b (joinState11 tb a b) := by
+  rw [joinState11_comm]
+  exact leState11_join_left tb b a
+
+theorem leState11_join_lub (tb : Bool) {a b c : OwnState11}
+    (ha : leState11 tb a c) (hb : leState11 tb b c) :
+    leState11 tb (joinState11 tb a b) c := by
+  unfold leState11 at *
+  rw [joinState11_assoc, hb, ha]
+
+abbrev AbsState11 := Reg → OwnState11
+
+def updateAbs11 (st : AbsState11) (r : Reg) (s : OwnState11) : AbsState11 :=
+  fun r' => if r' = r then s else st r'
+
+/-- Concrete heap/RC meaning of all 11 states in `core/src/bytecode/validate.rs`. -/
+def ValidReg11 (treeBorrow : Bool) (rc : RcTable) (regs : RegFile) (heap : HeapSlots)
+    (st : AbsState11) (r : Reg) : OwnState11 → Prop
+  | .primitive => ∀ id, regs r ≠ Val.obj id
+  | .safe => ∀ id, regs r = Val.obj id → rc id = rcSaturated
+  | .maybeUnique =>
+      ∀ id, regs r = Val.obj id →
+        rc id = rcSaturated ∨
+          (rc id = rcUniqueLeaf ∧
+            (∀ r', r' ≠ r → regs r' ≠ Val.obj id) ∧
+            (∀ o, Val.obj id ∉ heap o))
+  | .uniqueFrozen =>
+      ∀ id, regs r = Val.obj id →
+        rc id = rcSaturated ∨
+          (rc id = rcUniqueLeaf ∧
+            (∀ r', r' ≠ r → regs r' = Val.obj id → isLocalBorrowOrPoison11 (st r') = true) ∧
+            (∀ o, Val.obj id ∉ heap o))
+  | .uniqueParent =>
+      ∀ id, regs r = Val.obj id →
+        rc id = rcSaturated ∨
+          (isUniqueRc (rc id) = true ∧
+            (∀ c d, Val.obj c ∈ heap id → Val.obj d ∈ heap c → rc d = rcSaturated) ∧
+            (∀ r', r' ≠ r → regs r' ≠ Val.obj id) ∧
+            (∀ o, Val.obj id ∉ heap o))
+  | .uniqueTree =>
+      ∀ id, regs r = Val.obj id →
+        rc id = rcSaturated ∨
+          (isUniqueRc (rc id) = true ∧
+            (∀ r', r' ≠ r → regs r' ≠ Val.obj id) ∧
+            (∀ o, Val.obj id ∉ heap o))
+  | .borrowedParam =>
+      ∀ id, regs r = Val.obj id →
+        rc id = rcSaturated ∨
+          ((if treeBorrow then isUniqueRc (rc id) = true else rc id = rcUniqueLeaf) ∧
+            (∀ r', r' ≠ r → isActiveOwner11 (st r') = true → regs r' ≠ Val.obj id))
+  | .borrowedLocal =>
+      ∀ id, regs r = Val.obj id →
+        rc id = rcSaturated ∨
+          (rc id = rcUniqueLeaf ∧
+            (∀ r', r' ≠ r → isActiveOwner11 (st r') = true → regs r' ≠ Val.obj id))
+  | .borrowedTree =>
+      ∀ id, regs r = Val.obj id →
+        rc id = rcSaturated ∨
+          (isUniqueRc (rc id) = true ∧
+            (∀ r', r' ≠ r → isActiveOwner11 (st r') = true → regs r' ≠ Val.obj id))
+  | .clobbered => True
+  | .poison => True
+
+def ValidState11 (treeBorrow : Bool) (rc : RcTable) (regs : RegFile) (heap : HeapSlots)
+    (st : AbsState11) : Prop :=
+  TreeHeapConsistent rc heap ∧ ∀ r, ValidReg11 treeBorrow rc regs heap st r (st r)
+
+theorem isUniqueRc_of_leaf {n : Nat} (h : n = rcUniqueLeaf) : isUniqueRc n = true := by
+  subst h; rfl
+
+theorem isUniqueRc_ne_saturated {n : Nat} (h : isUniqueRc n = true) : n ≠ rcSaturated := by
+  intro hsat; subst hsat
+  simp [isUniqueRc, rcSaturated, rcUniqueLeaf, rcUniqueParent] at h
+
+theorem isLocalBorrowOrPoison11_join_left (tb : Bool) (a b : OwnState11)
+    (ha : isLocalBorrowOrPoison11 a = true) :
+    isLocalBorrowOrPoison11 (joinState11 tb a b) = true := by
+  cases tb <;> cases a <;> cases b <;> first | contradiction | rfl
+
+theorem isActiveOwner11_join_inv (tb : Bool) (a b : OwnState11)
+    (h : isActiveOwner11 (joinState11 tb a b) = true) :
+    (isActiveOwner11 a = true ∨ a = .primitive ∨ a = .safe) ∧
+    (isActiveOwner11 b = true ∨ b = .primitive ∨ b = .safe) := by
+  cases tb <;> cases a <;> cases b <;>
+    first | contradiction | (simp [isActiveOwner11])
+
+theorem validReg11_lift_env {tb : Bool} {rc : RcTable} {regs : RegFile} {heap : HeapSlots}
+    {st₁ st' : AbsState11}
+    (hregs : ∀ r, ValidReg11 tb rc regs heap st₁ r (st₁ r))
+    (h_lbp : ∀ r', isLocalBorrowOrPoison11 (st₁ r') = true → isLocalBorrowOrPoison11 (st' r') = true)
+    (h_own : ∀ r', isActiveOwner11 (st' r') = true →
+      isActiveOwner11 (st₁ r') = true ∨ st₁ r' = .primitive ∨ st₁ r' = .safe) :
+    ∀ r, ValidReg11 tb rc regs heap st' r (st₁ r) := by
+  intro r
+  have hr := hregs r
+  have hno_alias_from_own : ∀ id, isUniqueRc (rc id) = true →
+      (∀ r', r' ≠ r → isActiveOwner11 (st₁ r') = true → regs r' ≠ Val.obj id) →
+      (∀ r', r' ≠ r → isActiveOwner11 (st' r') = true → regs r' ≠ Val.obj id) := by
+    intro id huniq hno r' hne hown'
+    rcases h_own r' hown' with hown1 | hprim | hsafe
+    · exact hno r' hne hown1
+    · have hr' := hregs r'; rw [hprim] at hr'; exact hr' id
+    · have hr' := hregs r'; rw [hsafe] at hr'
+      intro hobj
+      exact isUniqueRc_ne_saturated huniq (hr' id hobj)
+  cases hs : st₁ r <;> rw [hs] at hr <;> simp only [ValidReg11] at hr ⊢
+  · exact hr
+  · exact hr
+  · exact hr
+  · intro id hid
+    rcases hr id hid with hsat | ⟨hleaf, honly, hnoHeap⟩
+    · exact Or.inl hsat
+    · exact Or.inr ⟨hleaf, fun r' hne hobj => h_lbp r' (honly r' hne hobj), hnoHeap⟩
+  · exact hr
+  · exact hr
+  · intro id hid
+    rcases hr id hid with hsat | ⟨hkind, hnoOwn⟩
+    · exact Or.inl hsat
+    · have huniq : isUniqueRc (rc id) = true := by
+        cases tb
+        · simp at hkind; exact isUniqueRc_of_leaf hkind
+        · simpa using hkind
+      exact Or.inr ⟨hkind, hno_alias_from_own id huniq hnoOwn⟩
+  · intro id hid
+    rcases hr id hid with hsat | ⟨hleaf, hnoOwn⟩
+    · exact Or.inl hsat
+    · exact Or.inr ⟨hleaf, hno_alias_from_own id (isUniqueRc_of_leaf hleaf) hnoOwn⟩
+  · intro id hid
+    rcases hr id hid with hsat | ⟨huniq, hnoOwn⟩
+    · exact Or.inl hsat
+    · exact Or.inr ⟨huniq, hno_alias_from_own id huniq hnoOwn⟩
+
+theorem validReg11_mono {tb : Bool} {rc : RcTable} {regs : RegFile} {heap : HeapSlots}
+    {st : AbsState11} {r : Reg} {a b : OwnState11}
+    (htree : TreeHeapConsistent rc heap)
+    (hle : leState11 tb a b)
+    (ha : ValidReg11 tb rc regs heap st r a) :
+    ValidReg11 tb rc regs heap st r b := by
+  by_cases hab : a = b
+  · subst hab; exact ha
+  · cases a with
+    | primitive =>
+      cases b <;> simp only [ValidReg11]
+      all_goals (intro id hid; exact False.elim (ha id hid))
+    | safe =>
+      cases b <;> simp only [ValidReg11]
+      · exfalso; cases tb <;> cases hle
+      · exact ha
+      all_goals (intro id hid; exact Or.inl (ha id hid))
+    | maybeUnique =>
+      cases b with
+      | primitive | safe | clobbered =>
+        exfalso; cases tb <;> cases hle
+      | maybeUnique => exact ha
+      | poison => trivial
+      | uniqueFrozen =>
+        intro id hid
+        rcases ha id hid with hsat | ⟨hleaf, hnoReg, hnoHeap⟩
+        · exact Or.inl hsat
+        · exact Or.inr ⟨hleaf, fun r' hne hobj => False.elim (hnoReg r' hne hobj), hnoHeap⟩
+      | uniqueParent =>
+        intro id hid
+        rcases ha id hid with hsat | ⟨hleaf, hnoReg, hnoHeap⟩
+        · exact Or.inl hsat
+        · refine Or.inr ⟨isUniqueRc_of_leaf hleaf, ?_, hnoReg, hnoHeap⟩
+          intro c d hc hd
+          have hc_sat : rc c = rcSaturated :=
+            htree.1 id c (by rw [hleaf]; decide) hc
+          exact htree.1 c d (by rw [hc_sat]; decide) hd
+      | uniqueTree =>
+        intro id hid
+        rcases ha id hid with hsat | ⟨hleaf, hnoReg, hnoHeap⟩
+        · exact Or.inl hsat
+        · exact Or.inr ⟨isUniqueRc_of_leaf hleaf, hnoReg, hnoHeap⟩
+      | borrowedParam =>
+        intro id hid
+        rcases ha id hid with hsat | ⟨hleaf, hnoReg, _⟩
+        · exact Or.inl hsat
+        · refine Or.inr ⟨?_, fun r' hne _ => hnoReg r' hne⟩
+          cases tb
+          · simpa using hleaf
+          · simpa using isUniqueRc_of_leaf hleaf
+      | borrowedLocal =>
+        intro id hid
+        rcases ha id hid with hsat | ⟨hleaf, hnoReg, _⟩
+        · exact Or.inl hsat
+        · exact Or.inr ⟨hleaf, fun r' hne _ => hnoReg r' hne⟩
+      | borrowedTree =>
+        intro id hid
+        rcases ha id hid with hsat | ⟨hleaf, hnoReg, _⟩
+        · exact Or.inl hsat
+        · exact Or.inr ⟨isUniqueRc_of_leaf hleaf, fun r' hne _ => hnoReg r' hne⟩
+    | uniqueFrozen =>
+      cases b with
+      | uniqueFrozen => exact ha
+      | poison => trivial
+      | _ => exfalso; cases tb <;> cases hle
+    | uniqueParent =>
+      cases b with
+      | uniqueParent => exact ha
+      | uniqueTree =>
+        intro id hid
+        rcases ha id hid with hsat | ⟨huniq, _, hnoReg, hnoHeap⟩
+        · exact Or.inl hsat
+        · exact Or.inr ⟨huniq, hnoReg, hnoHeap⟩
+      | poison => trivial
+      | _ => exfalso; cases tb <;> cases hle
+    | uniqueTree =>
+      cases b with
+      | uniqueTree => exact ha
+      | poison => trivial
+      | _ => exfalso; cases tb <;> cases hle
+    | borrowedParam =>
+      cases b with
+      | borrowedParam => exact ha
+      | borrowedLocal =>
+        cases tb
+        · exact ha
+        · exfalso; cases hle
+      | borrowedTree =>
+        intro id hid
+        rcases ha id hid with hsat | ⟨hkind, hnoOwn⟩
+        · exact Or.inl hsat
+        · refine Or.inr ⟨?_, hnoOwn⟩
+          cases tb
+          · simp at hkind; exact isUniqueRc_of_leaf hkind
+          · simpa using hkind
+      | poison => trivial
+      | _ => exfalso; cases tb <;> cases hle
+    | borrowedLocal =>
+      cases b with
+      | borrowedLocal => exact ha
+      | borrowedTree =>
+        intro id hid
+        rcases ha id hid with hsat | ⟨hleaf, hnoOwn⟩
+        · exact Or.inl hsat
+        · exact Or.inr ⟨isUniqueRc_of_leaf hleaf, hnoOwn⟩
+      | poison => trivial
+      | _ => exfalso; cases tb <;> cases hle
+    | borrowedTree =>
+      cases b with
+      | borrowedTree => exact ha
+      | poison => trivial
+      | _ => exfalso; cases tb <;> cases hle
+    | clobbered =>
+      cases b with
+      | clobbered | poison => trivial
+      | _ => exfalso; cases tb <;> cases hle
+    | poison =>
+      cases b with
+      | poison => trivial
+      | _ => exfalso; cases tb <;> cases hle
+
+/-- Theorem 12a (11-State Control-Flow & Exception-Handler Join Soundness):
+    For both `TREE_BORROW = false` and `TREE_BORROW = true`, joining any two incoming
+    11-state abstract register maps `st₁` and `st₂` at a CFG merge or exception handler
+    via `joinState11` preserves `ValidState11` along both incoming edges! -/
+theorem joinState11_sound_left {tb : Bool} {rc : RcTable} {regs : RegFile} {heap : HeapSlots}
+    {st₁ : AbsState11} (st₂ : AbsState11)
+    (hv : ValidState11 tb rc regs heap st₁) :
+    ValidState11 tb rc regs heap (fun r => joinState11 tb (st₁ r) (st₂ r)) := by
+  let stJ : AbsState11 := fun r => joinState11 tb (st₁ r) (st₂ r)
+  have hlifted : ∀ r, ValidReg11 tb rc regs heap stJ r (st₁ r) :=
+    validReg11_lift_env hv.2
+      (fun r' h => isLocalBorrowOrPoison11_join_left tb (st₁ r') (st₂ r') h)
+      (fun r' h => (isActiveOwner11_join_inv tb (st₁ r') (st₂ r') h).1)
+  refine ⟨hv.1, fun r => ?_⟩
+  exact validReg11_mono hv.1 (leState11_join_left tb (st₁ r) (st₂ r)) (hlifted r)
+
+theorem joinState11_sound {tb : Bool} {rc : RcTable} {regs : RegFile} {heap : HeapSlots}
+    {st₁ st₂ : AbsState11}
+    (hv : ValidState11 tb rc regs heap st₁ ∨ ValidState11 tb rc regs heap st₂) :
+    ValidState11 tb rc regs heap (fun r => joinState11 tb (st₁ r) (st₂ r)) := by
+  rcases hv with h1 | h2
+  · exact joinState11_sound_left st₂ h1
+  · have hswap := joinState11_sound_left st₁ h2
+    have heq : (fun r => joinState11 tb (st₂ r) (st₁ r)) =
+               (fun r => joinState11 tb (st₁ r) (st₂ r)) := by
+      funext r; exact joinState11_comm tb (st₂ r) (st₁ r)
+    rwa [heq] at hswap
+
+def unfreezeAbs11 (st : AbsState11) : AbsState11 :=
+  fun r => if st r == .uniqueFrozen then .maybeUnique else st r
+
+/-- Theorem 12b (`maybe_unfreeze` Soundness under `is_local_borrow_or_poison` Absence):
+    When zero registers are in `.borrowedLocal`, `.borrowedTree`, or `.poison`,
+    transitioning every `.uniqueFrozen` register back to `.maybeUnique` preserves `ValidState11`. -/
+theorem maybeUnfreeze11_sound {tb : Bool} {rc : RcTable} {regs : RegFile} {heap : HeapSlots}
+    {st : AbsState11}
+    (hv : ValidState11 tb rc regs heap st)
+    (hno_lbp : ∀ r, isLocalBorrowOrPoison11 (st r) = false) :
+    ValidState11 tb rc regs heap (unfreezeAbs11 st) := by
+  refine ⟨hv.1, fun r => ?_⟩
+  have hr := hv.2 r
+  have hno_alias_frozen : ∀ r₀ id, st r₀ = .uniqueFrozen → regs r₀ = Val.obj id →
+      rc id = rcUniqueLeaf → ∀ r', r' ≠ r₀ → regs r' ≠ Val.obj id := by
+    intro r₀ id hfr hval hleaf r' hne hobj
+    have h0 := hv.2 r₀; rw [hfr] at h0
+    rcases h0 id hval with hsat | ⟨_, honly, _⟩
+    · rw [hleaf] at hsat; simp [rcUniqueLeaf, rcSaturated] at hsat
+    · have hlbp := honly r' hne hobj
+      rw [hno_lbp r'] at hlbp; cases hlbp
+  have hown_inv : ∀ r', isActiveOwner11 (unfreezeAbs11 st r') = true →
+      isActiveOwner11 (st r') = true ∨ st r' = .uniqueFrozen := by
+    intro r' h
+    unfold unfreezeAbs11 at h
+    cases hs' : st r' <;> simp [hs', isActiveOwner11] at h ⊢
+  cases hsr : st r <;> rw [hsr] at hr <;>
+    simp only [unfreezeAbs11, hsr, ValidReg11] at hr ⊢
+  · exact hr
+  · exact hr
+  · exact hr
+  · -- `.uniqueFrozen` unfrozen to `.maybeUnique`
+    intro id hid
+    rcases hr id hid with hsat | ⟨hleaf, _, hnoHeap⟩
+    · exact Or.inl hsat
+    · exact Or.inr ⟨hleaf, hno_alias_frozen r id hsr hid hleaf, hnoHeap⟩
+  · exact hr
+  · exact hr
+  · -- `.borrowedParam`
+    intro id hid
+    rcases hr id hid with hsat | ⟨hkind, hnoOwn⟩
+    · exact Or.inl hsat
+    · refine Or.inr ⟨hkind, fun r' hne hown' => ?_⟩
+      rcases hown_inv r' hown' with hown1 | hfr
+      · exact hnoOwn r' hne hown1
+      · intro hobj'
+        have h0 := hv.2 r'; rw [hfr] at h0
+        rcases h0 id hobj' with hsat' | ⟨hleaf', _, _⟩
+        · have huniq : isUniqueRc (rc id) = true := by
+            cases tb
+            · simp at hkind; exact isUniqueRc_of_leaf hkind
+            · simpa using hkind
+          exact isUniqueRc_ne_saturated huniq hsat'
+        · exact hno_alias_frozen r' id hfr hobj' hleaf' r hne.symm hid
+  · exfalso; have h := hno_lbp r; simp [hsr, isLocalBorrowOrPoison11] at h
+  · exfalso; have h := hno_lbp r; simp [hsr, isLocalBorrowOrPoison11] at h
+  · trivial
+  · exfalso; have h := hno_lbp r; simp [hsr, isLocalBorrowOrPoison11] at h
+
+/-! ### 12.2 E13 (Layers 3.1–3.4) + E3: Tree Navigation (`BorrowedTree`), Subtree `EscapeReg`,
+    Non-Retaining Host Calls, and Borrowed String Concatenation -/
+
+/-- Helper: writing any value `v` that satisfies `ValidReg11` for target state `sDst`
+    (`sDst ∈ {.primitive, .safe, .maybeUnique, .borrowedTree}`, i.e. not creating a new
+    `uniqueFrozen` constraint and not clobbering an existing frozen-borrow witness) into `dst`
+    preserves `ValidState11`. -/
+theorem write_reg11_sound {tb : Bool} {rc : RcTable} {regs : RegFile} {heap : HeapSlots}
+    {st : AbsState11} {dst : Reg} {v : Val} {sDst : OwnState11}
+    (hv : ValidState11 tb rc regs heap st)
+    (hdst_not_lbp : isLocalBorrowOrPoison11 (st dst) = false)
+    (hdst_valid : ValidReg11 tb rc (updateReg regs dst v) heap (updateAbs11 st dst sDst) dst sDst)
+    (hv_disjoint_owners : ∀ r₀ id, r₀ ≠ dst →
+      (isActiveOwner11 (st r₀) = true ∨ st r₀ = .uniqueFrozen ∨
+       (isActiveOwner11 sDst = true ∧ (st r₀ = .borrowedParam ∨ st r₀ = .borrowedLocal ∨ st r₀ = .borrowedTree))) →
+      regs r₀ = Val.obj id → isUniqueRc (rc id) = true → v ≠ Val.obj id) :
+    ValidState11 tb rc (updateReg regs dst v) heap (updateAbs11 st dst sDst) := by
+  let regs' := updateReg regs dst v
+  let st' := updateAbs11 st dst sDst
+  refine ⟨hv.1, fun r => ?_⟩
+  by_cases hrd : r = dst
+  · subst hrd
+    simpa [st', updateAbs11] using hdst_valid
+  · have hr_val : regs' r = regs r := by simp [regs', updateReg, hrd]
+    have hr_st : st' r = st r := by simp [st', updateAbs11, hrd]
+    have hr := hv.2 r
+    change ValidReg11 tb rc regs' heap st' r (st' r)
+    rw [hr_st]
+    cases hsr : st r <;> rw [hsr] at hr <;> simp only [ValidReg11, hr_val] at hr ⊢
+    · exact hr
+    · exact hr
+    · -- `.maybeUnique`
+      intro id hid
+      rcases hr id hid with hsat | ⟨hleaf, hnoReg, hnoHeap⟩
+      · exact Or.inl hsat
+      · refine Or.inr ⟨hleaf, ?_, hnoHeap⟩
+        intro r' hne
+        by_cases h'd : r' = dst
+        · subst h'd; simp only [regs', updateReg, ↓reduceIte]
+          exact hv_disjoint_owners r id hrd (Or.inl (by simp [hsr, isActiveOwner11])) hid
+            (isUniqueRc_of_leaf hleaf)
+        · simp only [regs', updateReg, h'd, ↓reduceIte]; exact hnoReg r' hne
+    · -- `.uniqueFrozen`
+      intro id hid
+      rcases hr id hid with hsat | ⟨hleaf, honly, hnoHeap⟩
+      · exact Or.inl hsat
+      · refine Or.inr ⟨hleaf, ?_, hnoHeap⟩
+        intro r' hne hobj'
+        by_cases h'd : r' = dst
+        · subst h'd; simp only [regs', updateReg, ↓reduceIte] at hobj'
+          exact False.elim (hv_disjoint_owners r id hrd (Or.inr (Or.inl hsr)) hid
+            (isUniqueRc_of_leaf hleaf) hobj')
+        · simp only [regs', updateReg, h'd, ↓reduceIte] at hobj'
+          simpa [st', updateAbs11, h'd] using honly r' hne hobj'
+    · -- `.uniqueParent`
+      intro id hid
+      rcases hr id hid with hsat | ⟨huniq, hdepth1, hnoReg, hnoHeap⟩
+      · exact Or.inl hsat
+      · refine Or.inr ⟨huniq, hdepth1, ?_, hnoHeap⟩
+        intro r' hne
+        by_cases h'd : r' = dst
+        · subst h'd; simp only [regs', updateReg, ↓reduceIte]
+          exact hv_disjoint_owners r id hrd (Or.inl (by simp [hsr, isActiveOwner11])) hid huniq
+        · simp only [regs', updateReg, h'd, ↓reduceIte]; exact hnoReg r' hne
+    · -- `.uniqueTree`
+      intro id hid
+      rcases hr id hid with hsat | ⟨huniq, hnoReg, hnoHeap⟩
+      · exact Or.inl hsat
+      · refine Or.inr ⟨huniq, ?_, hnoHeap⟩
+        intro r' hne
+        by_cases h'd : r' = dst
+        · subst h'd; simp only [regs', updateReg, ↓reduceIte]
+          exact hv_disjoint_owners r id hrd (Or.inl (by simp [hsr, isActiveOwner11])) hid huniq
+        · simp only [regs', updateReg, h'd, ↓reduceIte]; exact hnoReg r' hne
+    · -- `.borrowedParam`
+      intro id hid
+      rcases hr id hid with hsat | ⟨hkind, hnoOwn⟩
+      · exact Or.inl hsat
+      · have huniq : isUniqueRc (rc id) = true := by
+          cases tb
+          · simp at hkind; exact isUniqueRc_of_leaf hkind
+          · simpa using hkind
+        refine Or.inr ⟨hkind, ?_⟩
+        intro r' hne hown'
+        by_cases h'd : r' = dst
+        · subst h'd
+          simp only [st', updateAbs11, ↓reduceIte] at hown'
+          simp only [regs', updateReg, ↓reduceIte]
+          exact hv_disjoint_owners r id hrd
+            (Or.inr (Or.inr ⟨hown', Or.inl hsr⟩)) hid huniq
+        · simp only [st', updateAbs11, h'd, ↓reduceIte] at hown'
+          simp only [regs', updateReg, h'd, ↓reduceIte]
+          exact hnoOwn r' hne hown'
+    · -- `.borrowedLocal`
+      intro id hid
+      rcases hr id hid with hsat | ⟨hleaf, hnoOwn⟩
+      · exact Or.inl hsat
+      · refine Or.inr ⟨hleaf, ?_⟩
+        intro r' hne hown'
+        by_cases h'd : r' = dst
+        · subst h'd
+          simp only [st', updateAbs11, ↓reduceIte] at hown'
+          simp only [regs', updateReg, ↓reduceIte]
+          exact hv_disjoint_owners r id hrd
+            (Or.inr (Or.inr ⟨hown', Or.inr (Or.inl hsr)⟩)) hid (isUniqueRc_of_leaf hleaf)
+        · simp only [st', updateAbs11, h'd, ↓reduceIte] at hown'
+          simp only [regs', updateReg, h'd, ↓reduceIte]
+          exact hnoOwn r' hne hown'
+    · -- `.borrowedTree`
+      intro id hid
+      rcases hr id hid with hsat | ⟨huniq, hnoOwn⟩
+      · exact Or.inl hsat
+      · refine Or.inr ⟨huniq, ?_⟩
+        intro r' hne hown'
+        by_cases h'd : r' = dst
+        · subst h'd
+          simp only [st', updateAbs11, ↓reduceIte] at hown'
+          simp only [regs', updateReg, ↓reduceIte]
+          exact hv_disjoint_owners r id hrd
+            (Or.inr (Or.inr ⟨hown', Or.inr (Or.inr hsr)⟩)) hid huniq
+        · simp only [st', updateAbs11, h'd, ↓reduceIte] at hown'
+          simp only [regs', updateReg, h'd, ↓reduceIte]
+          exact hnoOwn r' hne hown'
+
+/-- Theorem 12c (E13.1 & E13.3 — `GetPackedSlot` / `GetField` / `GetElem` Navigation on
+    `uniqueTree`, `borrowedTree`, or `TREE_BORROW` `borrowedParam`):
+    Reading any heap child `v ∈ heap idSrc` (every live heap object has valid RC:
+    `rc c = rcSaturated ∨ isUniqueRc (rc c) = true`) into a clean register `dst` as
+    `.borrowedTree` preserves `ValidState11` without saturating `v` or `idSrc`!
+    Crucially, `v ∈ heap idSrc` automatically proves `v` cannot alias ANY active owning
+    register (`maybeUnique`, `uniqueParent`, `uniqueTree`) or `uniqueFrozen` register
+    because every local owner/frozen root has in-degree 0 in `heap` (`∀ o, Val.obj root ∉ heap o`)! -/
+theorem tree_read_navigation_sound {tb : Bool} {rc : RcTable} {regs : RegFile} {heap : HeapSlots}
+    {st : AbsState11} {dst : Reg} {idSrc : ObjId} {v : Val}
+    (hv : ValidState11 tb rc regs heap st)
+    (hdst_not_lbp : isLocalBorrowOrPoison11 (st dst) = false)
+    (hv_in_heap : v ∈ heap idSrc)
+    (hvalid_rc : ∀ c, v = Val.obj c → rc c = rcSaturated ∨ isUniqueRc (rc c) = true) :
+    ValidState11 tb rc (updateReg regs dst v) heap (updateAbs11 st dst .borrowedTree) := by
+  have hv_not_root : ∀ r₀ id,
+      (isActiveOwner11 (st r₀) = true ∨ st r₀ = .uniqueFrozen) →
+      regs r₀ = Val.obj id → isUniqueRc (rc id) = true → v ≠ Val.obj id := by
+    intro r₀ id hkind hreg huniq hveq
+    have hin : Val.obj id ∈ heap idSrc := hveq ▸ hv_in_heap
+    have hr₀ := hv.2 r₀
+    rcases hkind with hown | hfr
+    · cases hsr : st r₀ <;> simp [hsr, isActiveOwner11] at hown
+      · rw [hsr] at hr₀
+        rcases hr₀ id hreg with hsat | ⟨_, _, hnoHeap⟩
+        · exact isUniqueRc_ne_saturated huniq hsat
+        · exact hnoHeap idSrc hin
+      · rw [hsr] at hr₀
+        rcases hr₀ id hreg with hsat | ⟨_, _, _, hnoHeap⟩
+        · exact isUniqueRc_ne_saturated huniq hsat
+        · exact hnoHeap idSrc hin
+      · rw [hsr] at hr₀
+        rcases hr₀ id hreg with hsat | ⟨_, _, hnoHeap⟩
+        · exact isUniqueRc_ne_saturated huniq hsat
+        · exact hnoHeap idSrc hin
+    · rw [hfr] at hr₀
+      rcases hr₀ id hreg with hsat | ⟨_, _, hnoHeap⟩
+      · exact isUniqueRc_ne_saturated huniq hsat
+      · exact hnoHeap idSrc hin
+  apply write_reg11_sound hv hdst_not_lbp
+  · simp only [ValidReg11, updateReg, ↓reduceIte]
+    intro c hc
+    rcases hvalid_rc c hc with hsat | huniq
+    · exact Or.inl hsat
+    · refine Or.inr ⟨huniq, ?_⟩
+      intro r' hne hown'
+      simp only [updateAbs11, hne, ↓reduceIte] at hown'
+      simp only [hne, ↓reduceIte]
+      intro hreg'
+      exact hv_not_root r' c (Or.inl hown') hreg' huniq hc
+  · intro r₀ id hne hcond hreg huniq
+    rcases hcond with hown | hfr | ⟨hbad, _⟩
+    · exact hv_not_root r₀ id (Or.inl hown) hreg huniq
+    · exact hv_not_root r₀ id (Or.inr hfr) hreg huniq
+    · simp [isActiveOwner11] at hbad
+
+/-- Recursive saturation of a closed heap subtree `inSub : ObjId → Bool`. -/
+def saturateSubtree (rc : RcTable) (inSub : ObjId → Bool) : RcTable :=
+  fun x => if inSub x then rcSaturated else rc x
+
+/-- Theorem 12d (E13.2 — `EscapeReg` Subtree Saturation on `BorrowedTree` Soundness):
+    When a value read from a borrowed/unique tree in register `r` (`st r = .borrowedTree`,
+    `regs r = Val.obj id`) is used as a general JS value, `EscapeReg r` recursively saturates
+    `id` and every descendant of `id` (`inSub`, closed under `heap` edges) and transitions
+    `st' r := .safe`. This preserves `TreeHeapConsistent` AND `ValidState11`, leaving every
+    ancestor `uniqueTree` / `rcUniqueParent` above `id` intact and eligible for in-place reuse! -/
+theorem escape_borrowedTree_subtree_sound {tb : Bool} {rc : RcTable} {regs : RegFile}
+    {heap : HeapSlots} {st : AbsState11} {r : Reg} {id : ObjId} (inSub : ObjId → Bool)
+    (hv : ValidState11 tb rc regs heap st)
+    (hr_bt : st r = .borrowedTree)
+    (hr_val : regs r = Val.obj id)
+    (hroot_in : inSub id = true)
+    (hclosed : ∀ o c, inSub o = true → Val.obj c ∈ heap o → inSub c = true) :
+    let rc' := saturateSubtree rc inSub
+    let st' := updateAbs11 st r .safe
+    ValidState11 tb rc' regs heap st' := by
+  intro rc' st'
+  have htree' : TreeHeapConsistent rc' heap := by
+    refine ⟨?_, ?_⟩
+    · intro o c hnot_p hmem
+      cases hso : inSub o
+      · cases hsc : inSub c
+        · simp only [rc', saturateSubtree, hso, hsc, Bool.false_eq_true, ↓reduceIte] at hnot_p ⊢
+          exact hv.1.1 o c hnot_p hmem
+        · simp [rc', saturateSubtree, hsc]
+      · have hsc : inSub c = true := hclosed o c hso hmem
+        simp [rc', saturateSubtree, hsc]
+    · intro o₁ o₂ c hm1 hm2 huniq'
+      cases hsc : inSub c
+      · simp only [rc', saturateSubtree, hsc, Bool.false_eq_true, ↓reduceIte] at huniq'
+        exact hv.1.2 o₁ o₂ c hm1 hm2 huniq'
+      · simp [rc', saturateSubtree, hsc, isUniqueRc, rcSaturated, rcUniqueLeaf, rcUniqueParent] at huniq'
+  refine ⟨htree', fun r₀ => ?_⟩
+  by_cases hrr : r₀ = r
+  · subst hrr
+    simp only [st', updateAbs11, ↓reduceIte, ValidReg11]
+    intro c hc
+    have : id = c := by injection hr_val.symm.trans hc
+    subst this
+    simp [rc', saturateSubtree, hroot_in]
+  · have hr₀_st : st' r₀ = st r₀ := by simp [st', updateAbs11, hrr]
+    have hr₀ := hv.2 r₀
+    rw [hr₀_st]
+    have hown_unchanged : ∀ r', isActiveOwner11 (st' r') = isActiveOwner11 (st r') := by
+      intro r'
+      by_cases h'r : r' = r
+      · subst h'r; simp [st', updateAbs11, hr_bt, isActiveOwner11]
+      · simp [st', updateAbs11, h'r]
+    cases hsr : st r₀ <;> rw [hsr] at hr₀ <;> simp only [ValidReg11] at hr₀ ⊢
+    · exact hr₀
+    · intro c hc
+      cases hsc : inSub c
+      · simp [rc', saturateSubtree, hsc, hr₀ c hc]
+      · simp [rc', saturateSubtree, hsc]
+    · intro c hc
+      cases hsc : inSub c
+      · simp only [rc', saturateSubtree, hsc, Bool.false_eq_true, ↓reduceIte]
+        exact hr₀ c hc
+      · left; simp [rc', saturateSubtree, hsc]
+    · intro c hc
+      cases hsc : inSub c
+      · simp only [rc', saturateSubtree, hsc, Bool.false_eq_true, ↓reduceIte]
+        rcases hr₀ c hc with hsat | ⟨hleaf, honly, hnoHeap⟩
+        · exact Or.inl hsat
+        · refine Or.inr ⟨hleaf, ?_, hnoHeap⟩
+          intro r' hne hobj'
+          have h'r : r' ≠ r := by
+            intro heq; subst heq
+            have : id = c := by injection hr_val.symm.trans hobj'
+            subst this; rw [hroot_in] at hsc; cases hsc
+          simpa [st', updateAbs11, h'r] using honly r' hne hobj'
+      · left; simp [rc', saturateSubtree, hsc]
+    · intro c hc
+      cases hsc : inSub c
+      · simp only [rc', saturateSubtree, hsc, Bool.false_eq_true, ↓reduceIte]
+        rcases hr₀ c hc with hsat | ⟨huniq, hdepth1, hnoReg, hnoHeap⟩
+        · exact Or.inl hsat
+        · refine Or.inr ⟨huniq, ?_, hnoReg, hnoHeap⟩
+          intro x y hx hy
+          cases hsy : inSub y
+          · simpa using hdepth1 x y hx hy
+          · simp
+      · left; simp [rc', saturateSubtree, hsc]
+    · intro c hc
+      cases hsc : inSub c
+      · simp only [rc', saturateSubtree, hsc, Bool.false_eq_true, ↓reduceIte]
+        exact hr₀ c hc
+      · left; simp [rc', saturateSubtree, hsc]
+    · intro c hc
+      cases hsc : inSub c
+      · simp only [rc', saturateSubtree, hsc, Bool.false_eq_true, ↓reduceIte]
+        rcases hr₀ c hc with hsat | ⟨hkind, hnoOwn⟩
+        · exact Or.inl hsat
+        · exact Or.inr ⟨hkind, fun r' hne hown' =>
+            hnoOwn r' hne ((hown_unchanged r').symm.trans hown')⟩
+      · left; simp [rc', saturateSubtree, hsc]
+    · intro c hc
+      cases hsc : inSub c
+      · simp only [rc', saturateSubtree, hsc, Bool.false_eq_true, ↓reduceIte]
+        rcases hr₀ c hc with hsat | ⟨hleaf, hnoOwn⟩
+        · exact Or.inl hsat
+        · exact Or.inr ⟨hleaf, fun r' hne hown' =>
+            hnoOwn r' hne ((hown_unchanged r').symm.trans hown')⟩
+      · left; simp [rc', saturateSubtree, hsc]
+    · intro c hc
+      cases hsc : inSub c
+      · simp only [rc', saturateSubtree, hsc, Bool.false_eq_true, ↓reduceIte]
+        rcases hr₀ c hc with hsat | ⟨huniq, hnoOwn⟩
+        · exact Or.inl hsat
+        · exact Or.inr ⟨huniq, fun r' hne hown' =>
+            hnoOwn r' hne ((hown_unchanged r').symm.trans hown')⟩
+      · left; simp [rc', saturateSubtree, hsc]
+
+/-- Theorem 12e (E13.4 + E3 — Non-Retaining Host Call & Borrowed String Concatenation Soundness):
+    1. Non-retaining host call (`HostBody::non_retaining = true` / `CallPerceus(BORROW_ONLY)`):
+       reads `isSafeOrBorrowed11` arguments without retaining any `ObjId` in `heap` or
+       mutating `rc`, and writes a primitive/saturated return value `retVal` into a clean `dst`
+       as `.safe`, preserving `ValidState11` with `rc' = rc` (zero `perceus_saturations`).
+    2. Borrowed string concatenation (`ConcatN` / `Add` / `StringConcat`):
+       reads `isSafeOrBorrowed11` operands without saturating them, allocates an independent
+       leaf string `freshStrId` (`rc' freshStrId = rcUniqueLeaf`, `heap freshStrId = []`,
+       absent from all existing registers and heap slots), and writes `Val.obj freshStrId`
+       to `dst` as `.maybeUnique`, preserving `ValidState11` while keeping all borrowed
+       model strings at `rc = 1` for eager deallocation on replacement! -/
+theorem non_retaining_host_call_sound {tb : Bool} {rc : RcTable} {regs : RegFile}
+    {heap : HeapSlots} {st : AbsState11} {dst : Reg} {retVal : Val}
+    (hv : ValidState11 tb rc regs heap st)
+    (hdst_not_lbp : isLocalBorrowOrPoison11 (st dst) = false)
+    (hret_safe : ∀ id, retVal = Val.obj id → rc id = rcSaturated) :
+    ValidState11 tb rc (updateReg regs dst retVal) heap (updateAbs11 st dst .safe) := by
+  apply write_reg11_sound hv hdst_not_lbp
+  · simp only [ValidReg11, updateReg, ↓reduceIte]
+    exact hret_safe
+  · intro r₀ id _ _ _ huniq hveq
+    exact isUniqueRc_ne_saturated huniq (hret_safe id hveq)
+
+theorem borrowed_string_concat_fresh_unique_sound {tb : Bool} {rc : RcTable} {regs : RegFile}
+    {heap : HeapSlots} {st : AbsState11} {dst : Reg} {freshStrId : ObjId}
+    (hv : ValidState11 tb rc regs heap st)
+    (hdst_not_lbp : isLocalBorrowOrPoison11 (st dst) = false)
+    (hfresh_regs : ∀ r, regs r ≠ Val.obj freshStrId)
+    (hfresh_heap : ∀ o, Val.obj freshStrId ∉ heap o)
+    (hfresh_leaf : heap freshStrId = []) :
+    let rc' := updateRc rc freshStrId rcUniqueLeaf
+    let regs' := updateReg regs dst (Val.obj freshStrId)
+    let st' := updateAbs11 st dst .maybeUnique
+    ValidState11 tb rc' regs' heap st' ∧ (∀ id, id ≠ freshStrId → rc' id = rc id) := by
+  intro rc' regs' st'
+  have hrc_other : ∀ id, id ≠ freshStrId → rc' id = rc id := by
+    intro id hne; simp [rc', updateRc, hne]
+  have hne_of_reg : ∀ r id, regs r = Val.obj id → id ≠ freshStrId := by
+    intro r id hr heq; subst heq; exact hfresh_regs r hr
+  have hne_of_heap : ∀ o id, Val.obj id ∈ heap o → id ≠ freshStrId := by
+    intro o id hm heq; subst heq; exact hfresh_heap o hm
+  have htree' : TreeHeapConsistent rc' heap := by
+    refine ⟨?_, ?_⟩
+    · intro o c hnot_p hmem
+      have hc_ne : c ≠ freshStrId := hne_of_heap o c hmem
+      by_cases ho : o = freshStrId
+      · subst ho; rw [hfresh_leaf] at hmem; cases hmem
+      · simp only [rc', updateRc, ho, hc_ne, ↓reduceIte] at hnot_p ⊢
+        exact hv.1.1 o c hnot_p hmem
+    · intro o₁ o₂ c hm1 hm2 huniq'
+      have hc_ne : c ≠ freshStrId := hne_of_heap o₁ c hm1
+      simp only [rc', updateRc, hc_ne, ↓reduceIte] at huniq'
+      exact hv.1.2 o₁ o₂ c hm1 hm2 huniq'
+  have hv_rc' : ValidState11 tb rc' regs heap st := by
+    refine ⟨htree', fun r => ?_⟩
+    have hr := hv.2 r
+    cases hsr : st r <;> rw [hsr] at hr <;> simp only [ValidReg11] at hr ⊢
+    · exact hr
+    · intro id hid; rw [hrc_other id (hne_of_reg r id hid)]; exact hr id hid
+    · intro id hid; rw [hrc_other id (hne_of_reg r id hid)]; exact hr id hid
+    · intro id hid; rw [hrc_other id (hne_of_reg r id hid)]; exact hr id hid
+    · intro id hid
+      rw [hrc_other id (hne_of_reg r id hid)]
+      rcases hr id hid with hsat | ⟨huniq, hdepth1, hnoReg, hnoHeap⟩
+      · exact Or.inl hsat
+      · refine Or.inr ⟨huniq, ?_, hnoReg, hnoHeap⟩
+        intro c d hc hd
+        rw [hrc_other d (hne_of_heap c d hd)]
+        exact hdepth1 c d hc hd
+    · intro id hid; rw [hrc_other id (hne_of_reg r id hid)]; exact hr id hid
+    · intro id hid; rw [hrc_other id (hne_of_reg r id hid)]; exact hr id hid
+    · intro id hid; rw [hrc_other id (hne_of_reg r id hid)]; exact hr id hid
+    · intro id hid; rw [hrc_other id (hne_of_reg r id hid)]; exact hr id hid
+  refine ⟨?_, hrc_other⟩
+  apply write_reg11_sound hv_rc' hdst_not_lbp
+  · simp only [ValidReg11, updateReg, ↓reduceIte]
+    intro id hid
+    have : freshStrId = id := by injection hid
+    subst this
+    right
+    refine ⟨by simp [rc', updateRc], ?_, hfresh_heap⟩
+    intro r' hne
+    simp only [hne, ↓reduceIte]
+    exact hfresh_regs r'
+  · intro r₀ id _ _ hreg _ hveq
+    have : freshStrId = id := by injection hveq
+    exact hne_of_reg r₀ id hreg this.symm
+
+/-! ### 12.3 E4 — Linear In-Place Array Operations (`ReuseArrayOp`:
+    `push`, `pop`, `insert`, `removeAt`, `swap`, `truncate`) & COW Fallback -/
+
+def arrayPush (xs : List Val) (v : Val) : List Val :=
+  xs ++ [v]
+
+def arrayPop (xs : List Val) : List Val :=
+  xs.dropLast
+
+def arrayInsert (xs : List Val) (idx : Nat) (v : Val) : List Val :=
+  xs.take idx ++ v :: xs.drop idx
+
+def arrayRemoveAt (xs : List Val) (idx : Nat) : List Val :=
+  xs.take idx ++ xs.drop (idx + 1)
+
+def arraySwap (xs : List Val) (i j : Nat) : List Val :=
+  match xs[i]?, xs[j]? with
+  | some vi, some vj => (xs.set i vj).set j vi
+  | _, _ => xs
+
+def arrayTruncate (xs : List Val) (n : Nat) : List Val :=
+  xs.take n
+
+/-- `upgrade_parent_for_child`: when a unique array (`rc ∈ {1, 0x81}`) receives a unique
+    child object (`isUniqueRc (rc c) = true`), its RC is upgraded to `rcUniqueParent (0x81)`. -/
+def upgradeArrayRcForVal (rc : RcTable) (arrId : ObjId) (v : Val) : RcTable :=
+  match v with
+  | Val.prim _ => rc
+  | Val.obj elemId =>
+      if isUniqueRc (rc elemId) then updateRc rc arrId rcUniqueParent else rc
+
+private theorem mem_take_sub12 {α : Type} {x : α} :
+    ∀ (n : Nat) (xs : List α), x ∈ xs.take n → x ∈ xs
+  | 0, _, h => by simp at h
+  | _ + 1, [], h => by simp at h
+  | n + 1, _ :: ys, h => by
+      simp only [List.take, List.mem_cons] at h ⊢
+      exact h.imp id (mem_take_sub12 n ys)
+
+private theorem mem_drop_sub12 {α : Type} {x : α} :
+    ∀ (n : Nat) (xs : List α), x ∈ xs.drop n → x ∈ xs
+  | 0, _, h => h
+  | _ + 1, [], h => by simp at h
+  | n + 1, _ :: ys, h => List.mem_cons_of_mem _ (mem_drop_sub12 n ys h)
+
+private theorem mem_dropLast_sub12 {α : Type} {x : α} :
+    ∀ (xs : List α), x ∈ xs.dropLast → x ∈ xs
+  | [] => by simp
+  | [_] => by simp
+  | _ :: z :: zs => fun h => by
+      simp only [List.dropLast, List.mem_cons] at h
+      rcases h with rfl | htail
+      · exact List.mem_cons_self
+      · exact List.mem_cons_of_mem _ (mem_dropLast_sub12 (z :: zs) htail)
+
+private theorem mem_of_getElem_opt12 {α : Type} (xs : List α) (i : Nat) {v : α}
+    (h : xs[i]? = some v) : v ∈ xs := by
+  induction xs generalizing i with
+  | nil => simp at h
+  | cons y ys ih =>
+    cases i with
+    | zero =>
+      simp at h
+      subst h
+      exact List.mem_cons_self
+    | succ k =>
+      simp at h
+      exact List.mem_cons_of_mem _ (ih k h)
+
+private theorem mem_arraySwap_sub12 {x : Val} (xs : List Val) (i j : Nat)
+    (h : x ∈ arraySwap xs i j) : x ∈ xs := by
+  unfold arraySwap at h
+  cases hi : xs[i]? with
+  | none => simp [hi] at h; exact h
+  | some vi =>
+    cases hj : xs[j]? with
+    | none => simp [hi, hj] at h; exact h
+    | some vj =>
+      simp only [hi, hj] at h
+      rcases List.mem_or_eq_of_mem_set h with h1 | rfl
+      · rcases List.mem_or_eq_of_mem_set h1 with h2 | rfl
+        · exact h2
+        · exact mem_of_getElem_opt12 xs j hj
+      · exact mem_of_getElem_opt12 xs i hi
+
+/-- General shrinkage theorem for `pop`, `removeAt`, `swap`, and `truncate`:
+    replacing `heap arrId` with any list `newElems` whose elements are drawn from `heap arrId`
+    (`∀ x, x ∈ newElems → x ∈ heap arrId`) preserves `TreeHeapConsistent`, and any unique
+    removed element `remId` absent from `newElems` has zero remaining heap edges! -/
+theorem array_shrink_or_permute_preserves_tree
+    (rc : RcTable) (heap : HeapSlots) (arrId : ObjId) (newElems : List Val)
+    (htree : TreeHeapConsistent rc heap)
+    (hsub : ∀ x, x ∈ newElems → x ∈ heap arrId) :
+    let heap' : HeapSlots := fun o => if o = arrId then newElems else heap o
+    TreeHeapConsistent rc heap' ∧
+    (∀ remId, isUniqueRc (rc remId) = true → Val.obj remId ∈ heap arrId →
+      Val.obj remId ∉ newElems → ∀ o, Val.obj remId ∉ heap' o) := by
+  intro heap'
+  have hsub_all : ∀ o x, x ∈ heap' o → x ∈ heap o := by
+    intro o x hx
+    by_cases hoa : o = arrId
+    · subst hoa; simp only [heap', ↓reduceIte] at hx; exact hsub x hx
+    · simpa [heap', hoa] using hx
+  refine ⟨⟨?_, ?_⟩, ?_⟩
+  · intro o c hnot_p hm
+    exact htree.1 o c hnot_p (hsub_all o (Val.obj c) hm)
+  · intro o₁ o₂ c hm1 hm2 huniq
+    exact htree.2 o₁ o₂ c (hsub_all o₁ (Val.obj c) hm1) (hsub_all o₂ (Val.obj c) hm2) huniq
+  · intro remId huniq hmem_arr hnot_new o hm'
+    by_cases hoa : o = arrId
+    · subst hoa; simp only [heap', ↓reduceIte] at hm'; exact hnot_new hm'
+    · simp only [heap', hoa, ↓reduceIte] at hm'
+      exact hoa (htree.2 o arrId remId hm' hmem_arr huniq)
+
+/-- General insertion/append theorem for `push` and `insert`:
+    adding `v` (where any object `v = Val.obj elemId` has valid RC `rcSaturated` or `isUniqueRc`,
+    and if unique, has zero prior heap parents `∀ o ≠ arrId, Val.obj elemId ∉ heap o` and
+    `arrId ≠ elemId`) into a unique array `arrId` (`isUniqueRc (rc arrId) = true`, so `arrId`
+    itself is not cycles-aliased into its own child) with `upgradeArrayRcForVal` preserves
+    `TreeHeapConsistent`! -/
+theorem array_add_elem_preserves_tree
+    (rc : RcTable) (heap : HeapSlots) (arrId : ObjId) (v : Val) (newElems : List Val)
+    (htree : TreeHeapConsistent rc heap)
+    (harr_uniq : isUniqueRc (rc arrId) = true)
+    (hsub_or_v : ∀ x, x ∈ newElems → x ∈ heap arrId ∨ x = v)
+    (hv_valid : ∀ elemId, v = Val.obj elemId →
+      rc elemId = rcSaturated ∨
+        (isUniqueRc (rc elemId) = true ∧ elemId ≠ arrId ∧ ∀ o, o ≠ arrId → Val.obj elemId ∉ heap o)) :
+    let rc' := upgradeArrayRcForVal rc arrId v
+    let heap' : HeapSlots := fun o => if o = arrId then newElems else heap o
+    TreeHeapConsistent rc' heap' := by
+  intro rc' heap'
+  have hrc'_other : ∀ x, x ≠ arrId → rc' x = rc x := by
+    intro x hx
+    cases v with
+    | prim _ => rfl
+    | obj elemId =>
+      dsimp only [rc', upgradeArrayRcForVal]
+      cases isUniqueRc (rc elemId) <;> simp [updateRc, hx]
+  have hrc'_not_parent_imp : rc' arrId ≠ rcUniqueParent → rc arrId ≠ rcUniqueParent := by
+    intro hnot hp
+    cases v with
+    | prim _ => exact hnot hp
+    | obj elemId =>
+      dsimp only [rc', upgradeArrayRcForVal] at hnot
+      cases h : isUniqueRc (rc elemId)
+      · simp [h] at hnot; exact hnot hp
+      · simp [h, updateRc] at hnot
+  refine ⟨?_, ?_⟩
+  · intro o c hnot_p hm
+    by_cases hoa : o = arrId
+    · subst hoa
+      simp only [heap', ↓reduceIte] at hm
+      rcases hsub_or_v (Val.obj c) hm with horig | heq
+      · have hsat_c : rc c = rcSaturated :=
+          htree.1 o c (hrc'_not_parent_imp hnot_p) horig
+        by_cases hca : c = o
+        · subst hca
+          exfalso; exact isUniqueRc_ne_saturated harr_uniq hsat_c
+        · rw [hrc'_other c hca]; exact hsat_c
+      · rcases hv_valid c heq.symm with hsat | ⟨huniq_c, _, _⟩
+        · by_cases hca : c = o
+          · subst hca; exfalso; exact isUniqueRc_ne_saturated harr_uniq hsat
+          · rw [hrc'_other c hca]; exact hsat
+        · exfalso
+          apply hnot_p
+          subst heq
+          simp [rc', upgradeArrayRcForVal, huniq_c, updateRc]
+    · simp only [heap', hoa, ↓reduceIte] at hm
+      rw [hrc'_other o hoa] at hnot_p
+      have hsat_c : rc c = rcSaturated := htree.1 o c hnot_p hm
+      by_cases hca : c = arrId
+      · subst hca; exfalso; exact isUniqueRc_ne_saturated harr_uniq hsat_c
+      · rw [hrc'_other c hca]; exact hsat_c
+  · intro o₁ o₂ c hm1 hm2 huniq'
+    have huniq_orig : isUniqueRc (rc c) = true := by
+      by_cases hca : c = arrId
+      · subst hca; exact harr_uniq
+      · rwa [← hrc'_other c hca]
+    have hmem_iff : ∀ o, Val.obj c ∈ heap' o →
+        Val.obj c ∈ heap o ∨ (o = arrId ∧ v = Val.obj c) := by
+      intro o hm
+      by_cases hoa : o = arrId
+      · subst hoa
+        simp only [heap', ↓reduceIte] at hm
+        rcases hsub_or_v (Val.obj c) hm with horig | heq
+        · exact Or.inl horig
+        · exact Or.inr ⟨rfl, heq.symm⟩
+      · simp only [heap', hoa, ↓reduceIte] at hm
+        exact Or.inl hm
+    have hv_no_other : v = Val.obj c → ∀ o, o ≠ arrId → Val.obj c ∉ heap o := by
+      intro hveq
+      rcases hv_valid c hveq with hsat | ⟨_, _, hnoOther⟩
+      · exfalso; exact isUniqueRc_ne_saturated huniq_orig hsat
+      · exact hnoOther
+    rcases hmem_iff o₁ hm1 with ho1 | ⟨rfl, hveq1⟩
+    · rcases hmem_iff o₂ hm2 with ho2 | ⟨rfl, hveq2⟩
+      · exact htree.2 o₁ o₂ c ho1 ho2 huniq_orig
+      · by_cases h1a : o₁ = o₂
+        · exact h1a
+        · exact False.elim (hv_no_other hveq2 o₁ h1a ho1)
+    · rcases hmem_iff o₂ hm2 with ho2 | ⟨rfl, _⟩
+      · by_cases h2a : o₂ = o₁
+        · exact h2a.symm
+        · exact False.elim (hv_no_other hveq1 o₂ h2a ho2)
+      · rfl
+
+/-- Theorem 12f (E4 — In-Place `arrayPush` / `[...arr, v]` Preserves `TreeHeapConsistent`): -/
+theorem array_push_in_place_preserves_tree
+    (rc : RcTable) (heap : HeapSlots) (arrId : ObjId) (v : Val)
+    (htree : TreeHeapConsistent rc heap)
+    (harr_uniq : isUniqueRc (rc arrId) = true)
+    (hv_valid : ∀ elemId, v = Val.obj elemId →
+      rc elemId = rcSaturated ∨
+        (isUniqueRc (rc elemId) = true ∧ elemId ≠ arrId ∧ ∀ o, o ≠ arrId → Val.obj elemId ∉ heap o)) :
+    let rc' := upgradeArrayRcForVal rc arrId v
+    let heap' : HeapSlots := fun o => if o = arrId then arrayPush (heap arrId) v else heap o
+    TreeHeapConsistent rc' heap' := by
+  apply array_add_elem_preserves_tree rc heap arrId v (arrayPush (heap arrId) v) htree harr_uniq _ hv_valid
+  intro x hx
+  simp only [arrayPush, List.mem_append, List.mem_singleton] at hx
+  exact hx
+
+/-- Theorem 12g (E4 — In-Place `arrayPop` / `arr.slice(0, -1)` Preserves `TreeHeapConsistent`
+    and Safely Drops Any Unique Popped Element): -/
+theorem array_pop_in_place_preserves_tree
+    (rc : RcTable) (heap : HeapSlots) (arrId : ObjId)
+    (htree : TreeHeapConsistent rc heap) :
+    let heap' : HeapSlots := fun o => if o = arrId then arrayPop (heap arrId) else heap o
+    TreeHeapConsistent rc heap' ∧
+    (∀ remId, isUniqueRc (rc remId) = true → Val.obj remId ∈ heap arrId →
+      Val.obj remId ∉ arrayPop (heap arrId) → ∀ o, Val.obj remId ∉ heap' o) :=
+  array_shrink_or_permute_preserves_tree rc heap arrId (arrayPop (heap arrId)) htree
+    (fun _ hx => mem_dropLast_sub12 (heap arrId) hx)
+
+/-- Theorem 12h (E4 — In-Place `arrayInsert` / `arr.toSpliced(idx, 0, v)` Preserves `TreeHeapConsistent`): -/
+theorem array_insert_in_place_preserves_tree
+    (rc : RcTable) (heap : HeapSlots) (arrId : ObjId) (idx : Nat) (v : Val)
+    (htree : TreeHeapConsistent rc heap)
+    (harr_uniq : isUniqueRc (rc arrId) = true)
+    (hv_valid : ∀ elemId, v = Val.obj elemId →
+      rc elemId = rcSaturated ∨
+        (isUniqueRc (rc elemId) = true ∧ elemId ≠ arrId ∧ ∀ o, o ≠ arrId → Val.obj elemId ∉ heap o)) :
+    let rc' := upgradeArrayRcForVal rc arrId v
+    let heap' : HeapSlots := fun o => if o = arrId then arrayInsert (heap arrId) idx v else heap o
+    TreeHeapConsistent rc' heap' := by
+  apply array_add_elem_preserves_tree rc heap arrId v (arrayInsert (heap arrId) idx v) htree harr_uniq _ hv_valid
+  intro x hx
+  simp only [arrayInsert, List.mem_append, List.mem_cons] at hx
+  rcases hx with htake | rfl | hdrop
+  · exact Or.inl (mem_take_sub12 idx (heap arrId) htake)
+  · exact Or.inr rfl
+  · exact Or.inl (mem_drop_sub12 idx (heap arrId) hdrop)
+
+/-- Theorem 12i (E4 — In-Place `arrayRemoveAt` / `arr.toSpliced(idx, 1)` Preserves `TreeHeapConsistent`
+    and Safely Drops Any Unique Removed Element): -/
+theorem array_removeAt_in_place_preserves_tree
+    (rc : RcTable) (heap : HeapSlots) (arrId : ObjId) (idx : Nat)
+    (htree : TreeHeapConsistent rc heap) :
+    let heap' : HeapSlots := fun o => if o = arrId then arrayRemoveAt (heap arrId) idx else heap o
+    TreeHeapConsistent rc heap' ∧
+    (∀ remId, isUniqueRc (rc remId) = true → Val.obj remId ∈ heap arrId →
+      Val.obj remId ∉ arrayRemoveAt (heap arrId) idx → ∀ o, Val.obj remId ∉ heap' o) := by
+  apply array_shrink_or_permute_preserves_tree rc heap arrId (arrayRemoveAt (heap arrId) idx) htree
+  intro x hx
+  simp only [arrayRemoveAt, List.mem_append] at hx
+  rcases hx with htake | hdrop
+  · exact mem_take_sub12 idx (heap arrId) htake
+  · exact mem_drop_sub12 (idx + 1) (heap arrId) hdrop
+
+/-- Theorem 12j (E4 — In-Place `arraySwap` Preserves `TreeHeapConsistent`): -/
+theorem array_swap_in_place_preserves_tree
+    (rc : RcTable) (heap : HeapSlots) (arrId : ObjId) (i j : Nat)
+    (htree : TreeHeapConsistent rc heap) :
+    let heap' : HeapSlots := fun o => if o = arrId then arraySwap (heap arrId) i j else heap o
+    TreeHeapConsistent rc heap' :=
+  (array_shrink_or_permute_preserves_tree rc heap arrId (arraySwap (heap arrId) i j) htree
+    (fun _ hx => mem_arraySwap_sub12 (heap arrId) i j hx)).1
+
+/-- Theorem 12k (E4 — In-Place `arrayTruncate` / `arr.slice(0, n)` Preserves `TreeHeapConsistent`
+    and Safely Drops All Unique Tail Elements): -/
+theorem array_truncate_in_place_preserves_tree
+    (rc : RcTable) (heap : HeapSlots) (arrId : ObjId) (n : Nat)
+    (htree : TreeHeapConsistent rc heap) :
+    let heap' : HeapSlots := fun o => if o = arrId then arrayTruncate (heap arrId) n else heap o
+    TreeHeapConsistent rc heap' ∧
+    (∀ remId, isUniqueRc (rc remId) = true → Val.obj remId ∈ heap arrId →
+      Val.obj remId ∉ arrayTruncate (heap arrId) n → ∀ o, Val.obj remId ∉ heap' o) :=
+  array_shrink_or_permute_preserves_tree rc heap arrId (arrayTruncate (heap arrId) n) htree
+    (fun _ hx => mem_take_sub12 n (heap arrId) hx)
+
+/-- Theorem 12l (E4 — Shared Array Copy-On-Write Fallback Preserves `TreeHeapConsistent`):
+    When `arrId` is shared (`rc arrId = rcSaturated`), allocating a fresh saturated array
+    `copyId` (`rc' copyId = rcSaturated`, `∀ o, Val.obj copyId ∉ heap o`) populated with
+    saturated elements `newElems` preserves `TreeHeapConsistent`! -/
+theorem array_op_cow_fallback_preserves_tree
+    (rc : RcTable) (heap : HeapSlots) (copyId : ObjId) (newElems : List Val)
+    (htree : TreeHeapConsistent rc heap)
+    (hcopy_fresh : ∀ o, Val.obj copyId ∉ heap o)
+    (hnew_sat : ∀ c, Val.obj c ∈ newElems → c = copyId ∨ rc c = rcSaturated) :
+    let rc' := updateRc rc copyId rcSaturated
+    let heap' : HeapSlots := fun o => if o = copyId then newElems else heap o
+    TreeHeapConsistent rc' heap' := by
+  intro rc' heap'
+  refine ⟨?_, ?_⟩
+  · intro o c hnot_p hm
+    by_cases hoc : o = copyId
+    · subst hoc
+      simp only [heap', ↓reduceIte] at hm
+      rcases hnew_sat c hm with rfl | hsat
+      · simp [rc', updateRc]
+      · by_cases hcc : c = o
+        · subst hcc; simp [rc', updateRc]
+        · simp [rc', updateRc, hcc, hsat]
+    · simp only [heap', hoc, ↓reduceIte] at hm
+      by_cases hcc : c = copyId
+      · subst hcc; exact False.elim (hcopy_fresh o hm)
+      · simp only [rc', updateRc, hoc, hcc, ↓reduceIte] at hnot_p ⊢
+        exact htree.1 o c hnot_p hm
+  · intro o₁ o₂ c hm1 hm2 huniq'
+    have hcc : c ≠ copyId := by
+      intro heq; subst heq
+      simp [rc', updateRc, isUniqueRc, rcSaturated, rcUniqueLeaf, rcUniqueParent] at huniq'
+    simp only [rc', updateRc, hcc, ↓reduceIte] at huniq'
+    have ho_ne_copy : ∀ o, Val.obj c ∈ heap' o → o ≠ copyId := by
+      intro o hm heq; subst heq
+      simp only [heap', ↓reduceIte] at hm
+      rcases hnew_sat c hm with hbad | hsat
+      · exact hcc hbad
+      · exact isUniqueRc_ne_saturated huniq' hsat
+    have h1 := ho_ne_copy o₁ hm1
+    have h2 := ho_ne_copy o₂ hm2
+    simp only [heap', h1, h2, ↓reduceIte] at hm1 hm2
+    exact htree.2 o₁ o₂ c hm1 hm2 huniq'
+
+/-! ### 12.4 E2 — Recoverable `step_linear` and Atomic Clone-Before-Step (`step_linear_atomic`) -/
+
+/-- Theorem 12m (E2 — Non-Atomic `step_linear` Exception Recovery & `set_linear_state_unique`):
+    1. When `step_linear` takes `Roots::linear` (`none`) and `step` throws `thrown`,
+       saturating the thrown subtree `thrownSub` (`saturateSubtree rcErr thrownSub`) while
+       `TreeHeapConsistent rcErr heapErr` holds preserves `LinearRootValid rcFinal heapErr none`
+       (`has_linear_state() == false`, zero leaked half-mutated linear root).
+    2. Subsequently installing a recovered unique root `recRoot` (`set_linear_state_unique`
+       or `set_linear_state_cloned`) restores `LinearRootValid`! -/
+theorem step_linear_exception_recovery_sound
+    (rcErr : RcTable) (heapErr : HeapSlots) (thrownSub : ObjId → Bool)
+    (htree_err : TreeHeapConsistent rcErr heapErr)
+    (hthrown_closed : ∀ o c, thrownSub o = true → Val.obj c ∈ heapErr o → thrownSub c = true) :
+    let rcFinal := saturateSubtree rcErr thrownSub
+    LinearRootValid rcFinal heapErr none ∧
+    (∀ (recRoot : ObjId),
+      isUniqueRc (rcFinal recRoot) = true →
+      (∀ o, Val.obj recRoot ∉ heapErr o) →
+      LinearRootValid rcFinal heapErr (some recRoot)) := by
+  intro rcFinal
+  have htree_final : TreeHeapConsistent rcFinal heapErr := by
+    refine ⟨?_, ?_⟩
+    · intro o c hnot_p hm
+      cases hso : thrownSub o
+      · cases hsc : thrownSub c
+        · simp only [rcFinal, saturateSubtree, hso, hsc, Bool.false_eq_true, ↓reduceIte] at hnot_p ⊢
+          exact htree_err.1 o c hnot_p hm
+        · simp [rcFinal, saturateSubtree, hsc]
+      · have hsc : thrownSub c = true := hthrown_closed o c hso hm
+        simp [rcFinal, saturateSubtree, hsc]
+    · intro o₁ o₂ c hm1 hm2 huniq'
+      cases hsc : thrownSub c
+      · simp only [rcFinal, saturateSubtree, hsc, Bool.false_eq_true, ↓reduceIte] at huniq'
+        exact htree_err.2 o₁ o₂ c hm1 hm2 huniq'
+      · simp [rcFinal, saturateSubtree, hsc, isUniqueRc, rcSaturated, rcUniqueLeaf, rcUniqueParent] at huniq'
+  refine ⟨⟨htree_final, trivial⟩, ?_⟩
+  intro recRoot huniq hnoHeap
+  exact ⟨htree_final, huniq, hnoHeap⟩
+
+/-- Theorem 12n (E2 — Atomic `step_linear_atomic` Clone-Before-Step Rollback & Commit Soundness):
+    Suppose `LinearRootValid rc heap (some origRoot)` holds, and `origTree : ObjId → Bool`
+    marks the unique subtree owned by `origRoot` (`origTree origRoot = true`).
+    `clone_unique_packed_tree_preserving_src` constructs a disjoint unique clone `cloneRoot`
+    (`origTree cloneRoot = false`) without saturating or mutating any node in `origTree`,
+    and `step` runs on `cloneRoot`.
+    1. **Rollback on exception**: If `step(cloneRoot)` throws after arbitrary tree-consistent
+       mutations/saturations strictly outside `origTree` (`∀ x, origTree x = true → rcErr x = rc x ∧ heapErr x = heap x`,
+       and no external object stores a unique node of `origTree`:
+       `∀ o x, origTree o = false → origTree x = true → Val.obj x ∉ heapErr o`),
+       restoring `Roots::linear := some origRoot` satisfies `LinearRootValid rcErr heapErr (some origRoot)`
+       AND every node `x` in `origTree` retains its exact pre-step slots `heapErr x = heap x`!
+    2. **Commit on success**: If `step(cloneRoot)` returns a valid unique root `nextRoot`
+       (`TreeHeapConsistent rcOk heapOk`, `isUniqueRc (rcOk nextRoot) = true`,
+       `∀ o, Val.obj nextRoot ∉ heapOk o`), dropping `origRoot` and installing `some nextRoot`
+       satisfies `LinearRootValid rcOk heapOk (some nextRoot)`! -/
+theorem step_linear_atomic_rollback_and_commit_sound
+    (rc : RcTable) (heap : HeapSlots) (origRoot : ObjId) (origTree : ObjId → Bool)
+    (hvalid : LinearRootValid rc heap (some origRoot))
+    (horig_in : origTree origRoot = true)
+    (horig_root_no_internal_parent : ∀ o, origTree o = true → Val.obj origRoot ∉ heap o) :
+    -- 1. Exception rollback preserves `LinearRootValid` and exact original subtree slots:
+    (∀ (rcErr : RcTable) (heapErr : HeapSlots),
+      TreeHeapConsistent rcErr heapErr →
+      (∀ x, origTree x = true → rcErr x = rc x ∧ heapErr x = heap x) →
+      (∀ o x, origTree o = false → origTree x = true → Val.obj x ∉ heapErr o) →
+      LinearRootValid rcErr heapErr (some origRoot) ∧
+      (∀ x, origTree x = true → heapErr x = heap x)) ∧
+    -- 2. Normal completion commit installs `some nextRoot` cleanly:
+    (∀ (rcOk : RcTable) (heapOk : HeapSlots) (nextRoot : ObjId),
+      TreeHeapConsistent rcOk heapOk →
+      isUniqueRc (rcOk nextRoot) = true →
+      (∀ o, Val.obj nextRoot ∉ heapOk o) →
+      LinearRootValid rcOk heapOk (some nextRoot)) := by
+  rcases hvalid with ⟨_, huniq_orig, _⟩
+  refine ⟨?_, ?_⟩
+  · intro rcErr heapErr htreeErr hpres hnoExt
+    refine ⟨⟨htreeErr, ?_, ?_⟩, fun x hx => (hpres x hx).2⟩
+    · rw [(hpres origRoot horig_in).1]
+      exact huniq_orig
+    · intro o
+      cases hso : origTree o
+      · exact hnoExt o origRoot hso horig_in
+      · rw [(hpres o hso).2]
+        exact horig_root_no_internal_parent o hso
+  · intro rcOk heapOk nextRoot htreeOk huniqNext hnoHeapNext
+    exact ⟨htreeOk, huniqNext, hnoHeapNext⟩
+
+
 end QuickJsOxide.Formal

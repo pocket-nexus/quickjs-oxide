@@ -171,13 +171,22 @@ impl ModuleScope<'_> {
             data.push(self.lower(value));
         }
         let body = host_body(self.shared, function);
-        let object = self.compiler.new_host_function(
-            &options.name,
-            options.length,
-            options.constructor,
-            &data,
-            body,
-        )?;
+        let object = if options.non_retaining && !options.constructor {
+            self.compiler.new_host_function_non_retaining(
+                &options.name,
+                options.length,
+                &data,
+                body,
+            )?
+        } else {
+            self.compiler.new_host_function(
+                &options.name,
+                options.length,
+                options.constructor,
+                &data,
+                body,
+            )?
+        };
         match self.hold(oxide_core::Value::object(object)) {
             Value::Object(object) => Ok(CallableRef(object)),
             _ => Err(RuntimeError::Invariant("a new function")),

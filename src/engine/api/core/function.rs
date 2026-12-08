@@ -117,6 +117,7 @@ pub struct FunctionOptions {
     pub name: String,
     pub length: u32,
     pub constructor: bool,
+    pub non_retaining: bool,
     pub data: Vec<Value>,
 }
 
@@ -139,6 +140,16 @@ impl FunctionOptions {
     #[must_use]
     pub fn constructor(mut self) -> Self {
         self.constructor = true;
+        self
+    }
+
+    /// Declares that the host function only inspects its arguments during the
+    /// call and does not retain them, allowing Perceus borrowed values (such as
+    /// unique strings in a linear state tree) to be passed without saturating
+    /// their reference counts.
+    #[must_use]
+    pub fn non_retaining(mut self, non_retaining: bool) -> Self {
+        self.non_retaining = non_retaining;
         self
     }
 

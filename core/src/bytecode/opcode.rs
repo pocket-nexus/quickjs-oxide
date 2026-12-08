@@ -576,6 +576,11 @@ opcodes! {
     /// when `b` is a unique plain `%Array.prototype%` array (else copy/fallback)
     /// and writing the resulting array into `a`.
     ReuseArrayWith: ABC,
+    /// Perceus in-place linear array operation selected by `imm` ([`array_op`]):
+    /// `PUSH`, `POP`, `INSERT`, `REMOVE_AT`, `SWAP`, or `TRUNCATE`. Consumes
+    /// candidate array `b` (`b = undefined`), mutating in place when unique or
+    /// copying when shared, and writes the resulting array into `a`.
+    ReuseArrayOp: ABCInt,
 
     @f32 {
         // ---- folded single-precision `f32` unboxed register operations ----
@@ -597,6 +602,17 @@ opcodes! {
         /// `a[b] = from_f32_bits(c)` with zero-conversion `Float32Array` fast path.
         SetF32Elem: ABC,
     }
+}
+
+/// Sub-operation selector (`imm`) of [`Opcode::ReuseArrayOp`].
+pub mod array_op {
+    pub const PUSH: u32 = 0;
+    pub const POP: u32 = 1;
+    pub const INSERT: u32 = 2;
+    pub const REMOVE_AT: u32 = 3;
+    pub const SWAP: u32 = 4;
+    pub const TRUNCATE: u32 = 5;
+    pub const MAX_OP: u32 = 5;
 }
 
 /// Sub-operation selector (`imm`) of [`Opcode::F32Unary`].

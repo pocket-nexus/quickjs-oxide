@@ -38,7 +38,9 @@ pub use property::{
     OrdinaryPropertyDescriptor, PropertyKey, WellKnownSymbol,
 };
 pub use runtime::{
-    GcPolicy, GcStats, InterruptHandle, PendingJobOutcome, PromiseSnapshot, PromiseState, Runtime,
+    DeclaredOwnership, GcPolicy, GcStats, InterruptHandle, PendingJobOutcome, PerceusFallbackIssue,
+    PerceusFunctionReport, PerceusIssueKind, PerceusReportSpan, PromiseSnapshot, PromiseState,
+    Runtime, TelemetrySnapshot,
 };
 pub use value::{CallableRef, ObjectRef, SymbolRef, Value};
 

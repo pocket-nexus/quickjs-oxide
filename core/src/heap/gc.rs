@@ -264,6 +264,12 @@ pub struct GcState {
     /// Highest `start + len` among marked `ValueHeap` ranges in the current
     /// mark pass; every slot at or above this offset is dead at sweep time.
     value_high_water: u32,
+    /// Cumulative heap record allocations since creation or [`Heap::reset_telemetry`] (`E7`).
+    pub(crate) total_alloc_count: u64,
+    /// Cumulative nominal bytes allocated since creation or [`Heap::reset_telemetry`] (`E7`).
+    pub(crate) total_alloc_bytes: u64,
+    /// Baseline of `stats.collections` at the last [`Heap::reset_telemetry`] (`E7`).
+    pub(crate) gc_collections_baseline: u64,
     #[cfg(feature = "gc-stress")]
     pub stress: bool,
     /// Collect before every N-th allocating operation.
@@ -296,6 +302,9 @@ impl GcState {
             shape_stack: Vec::new(),
             bytecode_stack: Vec::new(),
             value_high_water: 0,
+            total_alloc_count: 0,
+            total_alloc_bytes: 0,
+            gc_collections_baseline: 0,
             #[cfg(feature = "gc-stress")]
             stress: true,
             #[cfg(feature = "gc-stress")]
@@ -365,6 +374,7 @@ impl Heap {
         let nominal = need.nominal_bytes();
         if self.gc.allocated + nominal < self.gc.room.threshold && !self.gc.always_slow() {
             self.gc.allocated += nominal;
+            self.gc.total_alloc_bytes += nominal as u64;
             return Ok(());
         }
         self.safepoint_slow(need, keep)
@@ -401,6 +411,7 @@ impl Heap {
             }
         }
         self.gc.allocated += nominal;
+        self.gc.total_alloc_bytes += nominal as u64;
         Ok(())
     }
 
@@ -1484,7 +1495,7 @@ impl Heap {
     }
 
     #[inline(always)]
-    pub(crate) fn is_unique_value(&self, value: Value) -> bool {
+    pub fn is_unique_value(&self, value: Value) -> bool {
         if let Some(id) = value.as_object() {
             self.objects.is_live(id.0) && self.objects.rc(id.0) < super::arena::RC_SATURATED
         } else if let Some(sid) = value.as_struct() {
