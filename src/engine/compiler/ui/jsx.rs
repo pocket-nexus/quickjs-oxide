@@ -9,10 +9,11 @@
 use crate::engine::api::error::Error;
 use crate::engine::code::bytecode::Instruction;
 use crate::engine::compiler::lexer::{LexicalGoal, Position, Punctuator, Span, TokenKind};
-use crate::engine::compiler::model::ir::{FunctionId, IrOp};
+use crate::engine::compiler::model::ir::{FunctionId, IdentifierAccess, IrConstant, IrOp};
 use crate::engine::compiler::parser::context::Parser;
 use crate::engine::compiler::parser::diagnostics::lex_error;
 use crate::engine::compiler::ui::front_end::{UiMarkKind, UiTypeExpr};
+use crate::engine::value::{JsString, PrimitiveValue as Value};
 use std::ops::Range;
 
 /// Whether `filename` carries a `.tsx` extension (case-insensitive).
@@ -22,6 +23,21 @@ pub fn is_tsx_filename(filename: &str) -> bool {
     bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".tsx")
 }
 
+/// True when a JSX element tag name refers to a lexical JS binding or member path
+/// (`View`, `__pui_FocusRegion`, `$Slot`, `UI.Card`, `ns.Item`) rather than an
+/// intrinsic string tag (`div`, `my-widget`, `svg:path`).
+#[must_use]
+pub fn is_lexical_jsx_tag(tag: &str) -> bool {
+    if tag.is_empty() || tag.contains(':') || tag.contains('-') {
+        return false;
+    }
+    if tag.contains('.') {
+        return true;
+    }
+    let first = tag.as_bytes()[0];
+    !first.is_ascii_lowercase()
+}
+
 /// Recorded JSX View Description node produced directly during front-end parsing.
 #[derive(Clone, Debug)]
 pub struct FrontEndJsxNode {
@@ -29,6 +45,8 @@ pub struct FrontEndJsxNode {
     pub owner_function: FunctionId,
     /// `None` for a JSX Fragment `<>...</>`, `Some("View")` / `Some("UI.Card")` for an element.
     pub tag: Option<String>,
+    /// Post-resolution expression marker resolving lexical component/builtin tag names (`View`, `UI.Card`).
+    pub tag_mark_expr_id: Option<u32>,
     pub type_args_raw: Option<String>,
     pub(in crate::engine::compiler) type_args: Vec<UiTypeExpr>,
     pub attributes: Vec<FrontEndJsxAttr>,
@@ -369,6 +387,7 @@ impl<'source> Parser<'source> {
                 id,
                 owner_function,
                 tag: None,
+                tag_mark_expr_id: None,
                 type_args_raw: None,
                 type_args: Vec::new(),
                 attributes: Vec::new(),
@@ -380,7 +399,31 @@ impl<'source> Parser<'source> {
         }
 
         // 2. JSX Element `<TagName<TypeArgs> ...attrs... />` or `<TagName ...>...</TagName>`
-        let (tag_name, _) = self.parse_jsx_element_name()?;
+        let (tag_name, tag_span) = self.parse_jsx_element_name()?;
+        let tag_mark_expr_id = if self.ui_mode && is_lexical_jsx_tag(&tag_name) {
+            let eid = self.ui_meta.alloc_jsx_expr_id();
+            let start_mid = self.ui_meta.push_mark(UiMarkKind::JsxExprStart(eid));
+            self.emit(IrOp::UiMark(start_mid))?;
+            let mut parts = tag_name.split('.');
+            let root = parts.next().unwrap_or("");
+            if root == "this" {
+                self.emit_instruction(Instruction::PushThis)?;
+            } else {
+                let root_id = self.names.intern(root);
+                self.emit_identifier(root_id, tag_span, IdentifierAccess::Get)?;
+            }
+            for member in parts {
+                let js_str = JsString::try_from_utf8(member)?;
+                let key = self.add_constant(IrConstant::Primitive(Value::String(js_str)))?;
+                self.emit_instruction(Instruction::GetField(key))?;
+            }
+            self.emit_instruction(Instruction::Drop)?;
+            let end_mid = self.ui_meta.push_mark(UiMarkKind::JsxExprEnd(eid));
+            self.emit(IrOp::UiMark(end_mid))?;
+            Some(eid)
+        } else {
+            None
+        };
 
         // Optional TypeScript generic type arguments `<Stack<Route> ...>`
         let (type_args_raw, type_args) = if self.is_punctuator(Punctuator::Less) {
@@ -550,6 +593,7 @@ impl<'source> Parser<'source> {
                 id,
                 owner_function,
                 tag: Some(tag_name),
+                tag_mark_expr_id,
                 type_args_raw,
                 type_args,
                 attributes,
@@ -570,6 +614,7 @@ impl<'source> Parser<'source> {
             id,
             owner_function,
             tag: Some(tag_name),
+            tag_mark_expr_id,
             type_args_raw,
             type_args,
             attributes,

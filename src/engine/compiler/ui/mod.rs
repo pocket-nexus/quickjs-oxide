@@ -1,19 +1,25 @@
-//! Perceus-UI v1 TSX dialect compiler pipeline (`docs/perceus-ui/implementation.md`).
+//! Perceus-UI v1 Single-Frontend TSX Dialect Compiler Pipeline
+//! (`docs/perceus-ui/design.md` `D9`, `D15`, `D17`–`D19`; `docs/perceus-ui/implementation.md`).
 //!
 //! Stages:
-//! 1. Native front-end `.tsx` / `.ts` parsing & multi-module linking (`jsx`, `ast`, `module_graph`)
-//! 2. Model layout, `PackedStruct` reordering & pure-borrowing codecs (`model`)
-//! 3. Per-function read/write summaries & call-graph purity (`summary`)
+//! 1. Unified front-end `.tsx` / `.ts` parsing, JSX-to-IR hooks, `theme.ts` compile-time evaluation,
+//!    and multi-module linking (`jsx`, `front_end`, `module_graph`)
+//! 2. Model layout, `Shared<T>` islands, `C5` `PackedStruct` field reordering, and direct
+//!    `StackFnBuilder` pure-borrowing codecs (`model`)
+//! 3. Per-function read/write summaries, `D18` outlet crossings, `D19` borrow combinators,
+//!    and call-graph purity (`summary`)
 //! 4. Read-equivalence-class dirty-bit allocation & subtree dirty masks (`dirty`)
-//! 5. Transaction & dense `step(model)` lowering (`tx`)
-//! 6. Incremental view, hoisted handler, region, Tailwind/`DCST` style & subscription lowering
-//!    (`view`, `style`), naive full-rebuild reference backend (`reference`), and unified `.oxc`
-//!    bytecode assembly with `PUI801` Perceus ownership verification (`codegen`, `report`).
+//! 5. Single `StyleCompiler::with_theme` `DCST` v2 compilation (`reference::compile_program_styles`, `style`)
+//! 6. `D17` backend selection:
+//!    - **Optimized Incremental Backend** (`tx`, `view`, `emitter`, `codegen`) when `0` speed findings,
+//!      verified by the `PUI801` / `PUI802` Perceus ownership gate;
+//!    - **True Reference Backend** (`reference::compile_reference_bundle`) when explicitly requested
+//!      (Layer 3 differential) or in permissive mode with `>= 1` speed findings (`D17`).
 
-pub(crate) mod ast;
 pub(crate) mod codegen;
 pub(crate) mod diag;
 pub(crate) mod dirty;
+pub(crate) mod emitter;
 pub(in crate::engine::compiler) mod front_end;
 pub(crate) mod jsx;
 pub(crate) mod model;
@@ -30,15 +36,16 @@ use std::path::{Path, PathBuf};
 
 use crate::engine::api::image::is_script_image;
 use crate::engine::compiler::ui::codegen::{AssembledUiArtifact, assemble_and_compile_oxc};
-use crate::engine::compiler::ui::diag::{UiDiagnostic, UiSeverity};
+use crate::engine::compiler::ui::diag::{UiDiagnostic, UiRuleClass, UiSeverity};
 use crate::engine::compiler::ui::dirty::allocate_dirty_bits;
 use crate::engine::compiler::ui::model::analyze_model;
 use crate::engine::compiler::ui::module_graph::link_module_graph;
-use crate::engine::compiler::ui::reference::compile_reference_views;
+use crate::engine::compiler::ui::reference::{
+    check_allowed_capabilities, compile_program_styles, compile_reference_bundle,
+};
 use crate::engine::compiler::ui::report::UiInspectReport;
 use crate::engine::compiler::ui::summary::compute_summaries;
-use crate::engine::compiler::ui::tx::compile_transactions;
-use crate::engine::compiler::ui::view::{HostEncoding, compile_views};
+use crate::engine::compiler::ui::view::HostEncoding;
 
 /// Default dirty-bit budget per mask domain (2 signed 31-bit SMI words = 62 equivalence classes).
 pub const DEFAULT_DIRTY_BIT_BUDGET: usize = 62;
@@ -57,62 +64,49 @@ pub(crate) struct PipelineConfig<'a> {
     pub use_reference_backend: bool,
 }
 
-/// Run static dialect checking (`PUI1xx`..`PUI8xx`) without emitting final `.oxc` bytes
-/// when errors are found; when clean, also runs the `PUI801` Perceus ownership gate!
+/// Run static dialect checking (`PUI1xx`..`PUI8xx`) and Perceus ownership verification (`PUI801`).
 pub(crate) fn run_check_pipeline(entry_path: &Path, cfg: &PipelineConfig<'_>) -> Vec<UiDiagnostic> {
     let (_artifact, diags) = run_full_pipeline(entry_path, cfg);
     diags
 }
 
-/// Run the complete 6-stage Perceus-UI compilation pipeline.
+/// Run the complete Perceus-UI compilation pipeline (`D9`, `D15`, `D17`–`D19`).
 pub(crate) fn run_full_pipeline(
     entry_path: &Path,
     cfg: &PipelineConfig<'_>,
 ) -> (Option<AssembledUiArtifact>, Vec<UiDiagnostic>) {
-    let mut prog = link_module_graph(entry_path, cfg.packages_root, cfg.virtual_files);
+    let mut prog = link_module_graph(
+        entry_path,
+        cfg.packages_root,
+        cfg.virtual_files,
+        cfg.strict_mode,
+    );
     if has_errors(&prog.diagnostics) {
         let mut d = prog.diagnostics;
         dedup_and_sort_diagnostics(&mut d);
         return (None, d);
     }
 
-    let layout = analyze_model(&mut prog);
-    let summaries = compute_summaries(&mut prog, &layout);
+    let layout = analyze_model(&mut prog, cfg.strict_mode);
+    let summaries = compute_summaries(
+        &mut prog,
+        &layout,
+        cfg.strict_mode,
+        cfg.allowed_capabilities,
+    );
+    check_allowed_capabilities(
+        &mut prog,
+        &summaries,
+        cfg.allowed_capabilities,
+        cfg.strict_mode,
+    );
     let budget = if cfg.dirty_bit_budget == 0 {
         DEFAULT_DIRTY_BIT_BUDGET
     } else {
         cfg.dirty_bit_budget
     };
     let dirty = allocate_dirty_bits(&mut prog, &layout, &summaries, budget);
-    let tx_out = compile_transactions(
-        &mut prog,
-        &layout,
-        &summaries,
-        &dirty,
-        cfg.strict_mode,
-        cfg.allowed_capabilities,
-    );
-
-    let view_out = if cfg.use_reference_backend {
-        compile_reference_views(
-            &mut prog,
-            &layout,
-            &summaries,
-            &dirty,
-            &tx_out,
-            cfg.allowed_capabilities,
-        )
-    } else {
-        compile_views(
-            &mut prog,
-            &layout,
-            &summaries,
-            &dirty,
-            &tx_out,
-            cfg.host_encoding,
-            cfg.allowed_capabilities,
-        )
-    };
+    let styles = compile_program_styles(&mut prog, cfg.strict_mode);
 
     if has_errors(&prog.diagnostics) {
         let mut d = prog.diagnostics;
@@ -120,20 +114,55 @@ pub(crate) fn run_full_pipeline(
         return (None, d);
     }
 
-    let artifact = assemble_and_compile_oxc(
-        &mut prog,
-        &layout,
-        &dirty,
-        &tx_out,
-        &view_out,
-        if cfg.use_reference_backend {
-            HostEncoding::Direct
+    // `D17` Backend Selection:
+    // - Explicit Reference Backend (`build_ui_reference_entry`), OR
+    // - Permissive mode (`!cfg.strict_mode`) with `>= 1` `UiRuleClass::Speed` finding:
+    //   run the whole application on the Reference Backend (`Implementation §2.11`) while
+    //   reporting every speed finding.
+    let has_speed_findings = prog
+        .diagnostics
+        .iter()
+        .any(|d| d.rule_class == UiRuleClass::Speed);
+
+    let artifact = if cfg.use_reference_backend || (!cfg.strict_mode && has_speed_findings) {
+        compile_reference_bundle(
+            &mut prog,
+            &layout,
+            &summaries,
+            &dirty,
+            &styles,
+            cfg.strict_mode,
+            false,
+        )
+    } else {
+        let opt = assemble_and_compile_oxc(
+            &mut prog,
+            &layout,
+            &summaries,
+            &dirty,
+            &styles,
+            cfg.host_encoding,
+            cfg.strict_mode,
+            cfg.verify_perceus_ownership,
+            cfg.perceus_enabled,
+        );
+        // In permissive mode, if `PUI801` or `PUI802` emitted a `Speed` finding during AOT
+        // lowering/verification (without any `Meaning` error), fall back cleanly to the
+        // Reference Backend by re-parsing from `raw_source`!
+        if opt.is_none() && !cfg.strict_mode && !has_errors(&prog.diagnostics) {
+            compile_reference_bundle(
+                &mut prog,
+                &layout,
+                &summaries,
+                &dirty,
+                &styles,
+                cfg.strict_mode,
+                true,
+            )
         } else {
-            cfg.host_encoding
-        },
-        cfg.verify_perceus_ownership,
-        cfg.perceus_enabled,
-    );
+            opt
+        }
+    };
 
     let mut diags = prog.diagnostics;
     dedup_and_sort_diagnostics(&mut diags);

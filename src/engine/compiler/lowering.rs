@@ -257,7 +257,7 @@ pub(super) fn lower_detached_script(tree: FunctionTree) -> Result<DetachedByteco
     Ok(bytecode)
 }
 
-pub(super) fn lower_unlinked_tree(
+pub(in crate::engine::compiler) fn lower_unlinked_tree(
     tree: FunctionTree,
     debug_info: DebugInfoMode,
 ) -> Result<UnlinkedFunction, Error> {

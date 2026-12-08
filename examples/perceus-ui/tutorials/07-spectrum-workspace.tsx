@@ -103,7 +103,7 @@ function SpectrumWorkspaceView(m: Focus<SpectrumModel>) {
             const barH = Math.max(2, Math.round(val));
             return (
               <View
-                class={idx % 2 === 0 ? "w-2 rounded-t bg-[#38bdf8]" : "w-2 rounded-t bg-[#818cf8]"}
+                class={idx % 2 === 0 ? "w-2 rounded-sm bg-[#38bdf8]" : "w-2 rounded-sm bg-[#818cf8]"}
                 style={{
                   height: barH,
                   translateY: 120 - barH,

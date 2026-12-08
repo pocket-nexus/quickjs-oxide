@@ -66,7 +66,7 @@ export function SensorsPage(props: { m: Focus<StopwatchFactoryModel> }) {
 
       {/* 24-Bar Motion/Audio Spectrum (`buffer(Float32Array, 24)` + `<Index>`) */}
       <View
-        class="w-80 h-24 px-2.5 py-2 rounded-2xl bg-[#0b1120] flex-row items-end justify-between gap-0.5"
+        class="w-80 h-24 px-2.5 py-2 rounded-[16px] bg-[#0b1120] flex-row items-end justify-between gap-0.5"
         debugName="imu-spectrum-bars"
       >
         <Index each={imuSpectrum}>
@@ -76,8 +76,8 @@ export function SensorsPage(props: { m: Focus<StopwatchFactoryModel> }) {
               <View
                 class={
                   idx % 2 === 0
-                    ? "w-2.5 rounded-t bg-[#34d399]"
-                    : "w-2.5 rounded-t bg-[#38bdf8]"
+                    ? "w-2.5 rounded-sm bg-[#34d399]"
+                    : "w-2.5 rounded-sm bg-[#38bdf8]"
                 }
                 style={{
                   height: barH,

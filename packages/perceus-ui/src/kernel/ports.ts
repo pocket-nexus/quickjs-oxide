@@ -56,10 +56,12 @@ const stagedRequests: Array<{
   req: RecordedPortRequest;
   onResult: (res: Result<any, any>) => void;
 }> = [];
+const stagedRunEffects: Array<() => void> = [];
 
 // Frame-committed queues executed in `post()`
 const committedCommands: RecordedPortCommand[] = [];
 const committedRequests: RecordedPortRequest[] = [];
+const committedRunEffects: Array<() => void> = [];
 
 // Historical log for `perceus-ui/test` assertions (`run()` & `app.commands()`)
 const emittedCommandHistory: RecordedPortCommand[] = [];
@@ -166,11 +168,13 @@ export function __pui_setPortHooks(
 export function __pui_fxBeginTx(): void {
   stagedCommands.length = 0;
   stagedRequests.length = 0;
+  stagedRunEffects.length = 0;
 }
 
 export function __pui_fxRollbackTx(): void {
   stagedCommands.length = 0;
   stagedRequests.length = 0;
+  stagedRunEffects.length = 0;
 }
 
 export function __pui_fxCommitTx(): void {
@@ -185,8 +189,12 @@ export function __pui_fxCommitTx(): void {
     committedRequests.push(item.req);
     emittedRequestHistory.push(item.req);
   }
+  for (let i = 0; i < stagedRunEffects.length; i++) {
+    committedRunEffects.push(stagedRunEffects[i]!);
+  }
   stagedCommands.length = 0;
   stagedRequests.length = 0;
+  stagedRunEffects.length = 0;
 }
 
 export function __pui_fxSend(portName: string, op: string, args: readonly unknown[]): void {
@@ -218,12 +226,19 @@ export function __pui_fxRequest<Res = unknown, Err = string>(
   return requestId;
 }
 
+export function __pui_fxRun(effect: () => void): void {
+  stagedRunEffects.push(effect);
+}
+
 export const kernelFxOutlet: Fx = {
   send(cmd) {
     __pui_fxSend(cmd.port, cmd.op, cmd.args);
   },
   request(req, onResult) {
     __pui_fxRequest(req.port, req.op, req.args, onResult);
+  },
+  run(effect) {
+    __pui_fxRun(effect);
   },
 } as Fx;
 
@@ -371,16 +386,25 @@ export function __pui_drainDeliveriesInPre(): void {
  * Execute all committed commands and requests during `post()` (`protocol.md` Section 4).
  */
 export function __pui_flushPortsInPost(): void {
-  if (committedCommands.length === 0 && committedRequests.length === 0) {
+  if (
+    committedCommands.length === 0 &&
+    committedRequests.length === 0 &&
+    committedRunEffects.length === 0
+  ) {
     return;
   }
 
   const cmds = committedCommands.splice(0, committedCommands.length);
   const reqs = committedRequests.splice(0, committedRequests.length);
+  const runs = committedRunEffects.splice(0, committedRunEffects.length);
 
   if (replaySuppressPorts) {
     // In replay mode, commands and requests are discarded; recorded deliveries arrive by frame
     return;
+  }
+
+  for (let i = 0; i < runs.length; i++) {
+    runs[i]!();
   }
 
   for (let i = 0; i < cmds.length; i++) {
@@ -456,8 +480,10 @@ export function __pui_resetPorts(): void {
   activeStreams.clear();
   stagedCommands.length = 0;
   stagedRequests.length = 0;
+  stagedRunEffects.length = 0;
   committedCommands.length = 0;
   committedRequests.length = 0;
+  committedRunEffects.length = 0;
   emittedCommandHistory.length = 0;
   emittedRequestHistory.length = 0;
   activeRequestCallbacks.clear();

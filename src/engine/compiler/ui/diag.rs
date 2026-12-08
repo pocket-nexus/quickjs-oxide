@@ -5,6 +5,40 @@
 
 use std::fmt;
 
+/// Dialect rule class (`docs/perceus-ui/design.md#53-two-classes-of-rule-one-switch`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UiRuleClass {
+    /// A rule of meaning: an error in every build (both permissive and strict).
+    Meaning,
+    /// A rule of speed: a finding (`Warning`) in a permissive build, and an `Error` in a strict build.
+    Speed,
+    /// An informational report note (e.g. `PUI810` merged dirty bits): never an error and never triggers fallback.
+    Note,
+}
+
+impl UiRuleClass {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Meaning => "meaning",
+            Self::Speed => "speed",
+            Self::Note => "note",
+        }
+    }
+}
+
+/// Canonical rule classification table (`docs/perceus-ui/programming-model.md#16-dialect-rules-and-diagnostic-codes`).
+#[must_use]
+pub fn rule_class_for_code(code: &str) -> UiRuleClass {
+    match code {
+        "PUI810" => UiRuleClass::Note,
+        "PUI101" | "PUI102" | "PUI104" | "PUI105" | "PUI107" | "PUI110" | "PUI111" | "PUI120"
+        | "PUI210" | "PUI212" | "PUI213" | "PUI220" | "PUI310" | "PUI312" | "PUI320" | "PUI401"
+        | "PUI502" | "PUI601" | "PUI801" | "PUI802" => UiRuleClass::Speed,
+        _ => UiRuleClass::Meaning,
+    }
+}
+
 /// Diagnostic severity level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UiSeverity {
@@ -85,6 +119,7 @@ pub struct UiRelatedSpan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiDiagnostic {
     pub code: String,
+    pub rule_class: UiRuleClass,
     pub severity: UiSeverity,
     pub span: UiSpan,
     pub message: String,
@@ -95,6 +130,42 @@ pub struct UiDiagnostic {
 }
 
 impl UiDiagnostic {
+    /// Construct a diagnostic whose `rule_class` and `severity` follow `strict_mode` (`D17`).
+    #[must_use]
+    pub fn for_code(
+        code: impl Into<String>,
+        strict_mode: bool,
+        span: UiSpan,
+        message: impl Into<String>,
+        suggestion: impl Into<String>,
+    ) -> Self {
+        let code = code.into();
+        let rule_class = rule_class_for_code(&code);
+        let severity = match rule_class {
+            UiRuleClass::Meaning => UiSeverity::Error,
+            UiRuleClass::Speed => {
+                if strict_mode {
+                    UiSeverity::Error
+                } else {
+                    UiSeverity::Warning
+                }
+            }
+            UiRuleClass::Note => UiSeverity::Warning,
+        };
+        let doc_url = doc_url_for_code(&code).to_owned();
+        Self {
+            code,
+            rule_class,
+            severity,
+            span,
+            message: message.into(),
+            suggestion: suggestion.into(),
+            fix: None,
+            related: Vec::new(),
+            doc_url,
+        }
+    }
+
     #[must_use]
     pub fn error(
         code: impl Into<String>,
@@ -103,9 +174,11 @@ impl UiDiagnostic {
         suggestion: impl Into<String>,
     ) -> Self {
         let code = code.into();
+        let rule_class = rule_class_for_code(&code);
         let doc_url = doc_url_for_code(&code).to_owned();
         Self {
             code,
+            rule_class,
             severity: UiSeverity::Error,
             span,
             message: message.into(),
@@ -124,9 +197,11 @@ impl UiDiagnostic {
         suggestion: impl Into<String>,
     ) -> Self {
         let code = code.into();
+        let rule_class = rule_class_for_code(&code);
         let doc_url = doc_url_for_code(&code).to_owned();
         Self {
             code,
+            rule_class,
             severity: UiSeverity::Warning,
             span,
             message: message.into(),
@@ -158,6 +233,8 @@ impl UiDiagnostic {
         let mut out = String::with_capacity(256);
         out.push_str("{\"code\":\"");
         push_json_escaped(&mut out, &self.code);
+        out.push_str("\",\"class\":\"");
+        out.push_str(self.rule_class.as_str());
         out.push_str("\",\"severity\":\"");
         out.push_str(self.severity.as_str());
         out.push_str("\",\"span\":");
@@ -404,4 +481,19 @@ pub fn diagnostics_to_json(diagnostics: &[UiDiagnostic]) -> String {
 #[must_use]
 pub fn has_errors(diagnostics: &[UiDiagnostic]) -> bool {
     diagnostics.iter().any(|d| d.severity == UiSeverity::Error)
+}
+
+#[must_use]
+pub fn speed_finding_count(diagnostics: &[UiDiagnostic]) -> usize {
+    diagnostics
+        .iter()
+        .filter(|d| d.rule_class == UiRuleClass::Speed)
+        .count()
+}
+
+#[must_use]
+pub fn has_speed_findings(diagnostics: &[UiDiagnostic]) -> bool {
+    diagnostics
+        .iter()
+        .any(|d| d.rule_class == UiRuleClass::Speed)
 }

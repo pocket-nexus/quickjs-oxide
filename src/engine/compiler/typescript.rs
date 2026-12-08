@@ -131,6 +131,17 @@ impl<'source> Parser<'source> {
             return Ok(true);
         }
 
+        // 1b. `namespace Name { ... }` (type-only / ambient TypeScript namespace).
+        if self.is_ts_contextual("namespace")
+            && let Some(next) = self.peek_next_div_token()
+            && !next.line_terminator_before
+            && matches!(next.kind, TokenKind::Identifier(_))
+        {
+            self.advance()?;
+            self.skip_ts_ambient_declaration()?;
+            return Ok(true);
+        }
+
         // 2. `interface Name<T> extends Base { ... }`
         if self.is_ts_contextual("interface")
             && let Some(next) = self.peek_next_div_token()
@@ -1128,6 +1139,7 @@ impl<'source> Parser<'source> {
                 // `T[]` is an Array heap object (`StructArray(id)` when `T` is a struct).
                 hint = match hint {
                     TsTypeHint::Struct(id) => TsTypeHint::StructArray(id),
+                    h if h.is_guaranteed_primitive() => TsTypeHint::PrimitiveArray,
                     _ => TsTypeHint::Array,
                 };
                 #[cfg(feature = "ui")]
@@ -1640,6 +1652,7 @@ impl<'source> Parser<'source> {
                 } else if !qualified && !has_escape && matches!(raw, "Array" | "ReadonlyArray") {
                     return Ok(match first_type_arg {
                         TsTypeHint::Struct(id) => TsTypeHint::StructArray(id),
+                        h if h.is_guaranteed_primitive() => TsTypeHint::PrimitiveArray,
                         _ => TsTypeHint::Array,
                     });
                 }

@@ -287,6 +287,15 @@ impl<'source> Parser<'source> {
         function_span: Span,
         method_kind: DefineMethodKind,
     ) -> Result<FunctionId, Error> {
+        if self.typescript
+            && method_kind == DefineMethodKind::Method
+            && self.is_punctuator(Punctuator::Less)
+        {
+            self.parse_ts_type_parameters()?;
+        }
+        if !self.is_punctuator(Punctuator::LeftParen) {
+            return Err(self.syntax_here("invalid property name"));
+        }
         let parsed = self.parse_function_definition_tail_with_options(
             FunctionDefinitionHeader {
                 span: function_span,

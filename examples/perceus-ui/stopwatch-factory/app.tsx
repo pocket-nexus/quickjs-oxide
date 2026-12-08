@@ -141,7 +141,7 @@ function StopwatchFactoryView(m: Focus<StopwatchFactoryModel>) {
       <Show when={m.statusDrawerOpen}>
         <Portal>
           <View
-            class="w-[466px] p-5 rounded-b-3xl bg-[#0f172aee] flex-col items-center gap-2"
+            class="w-[466px] p-5 rounded-[24px] bg-[#0f172aee] flex-col items-center gap-2"
             debugName="status-drawer"
           >
             <Text class="text-sm font-bold text-white">

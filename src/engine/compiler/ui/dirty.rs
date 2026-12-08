@@ -341,8 +341,9 @@ pub fn allocate_dirty_bits(
             .as_ref()
             .map(|a| prog.span_of(a.module_id, a.span))
             .unwrap_or_else(|| UiSpan::point(entry_path, 1, 1));
-        prog.diagnostics.push(UiDiagnostic::warning(
+        prog.diagnostics.push(UiDiagnostic::for_code(
             "PUI810",
+            false,
             sp,
             format!(
                 "{} dirty-bit equivalence class(es) exceeded budget ({budget}) and were merged into parent classes.",

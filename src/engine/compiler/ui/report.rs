@@ -1,9 +1,48 @@
 //! Build Report and Inspect Report structures and deterministic JSON/text formatters
-//! (`docs/perceus-ui/quality-and-tooling.md#3-the-build-report`).
+//! (`docs/perceus-ui/implementation.md#28-ownership-check`,
+//! `docs/perceus-ui/quality-and-tooling.md#3-the-build-report`).
 
 use crate::engine::compiler::ui::diag::push_json_escaped;
 use crate::engine::compiler::ui::dirty::MergedDirtyClass;
-use crate::engine::compiler::ui::tx::{CopyingArrayOpRecord, SplitFunctionRecord};
+
+/// Record of an array operation inside a transaction that falls back to copying rather than `E4` in-place reuse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyingArrayOpRecord {
+    pub tx_name: String,
+    pub operation: String,
+    pub file: String,
+    pub line: u32,
+    pub col: u32,
+}
+
+/// Record of an oversized function automatically split at statement or region boundaries (`C3`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitFunctionRecord {
+    pub original_name: String,
+    pub part_count: usize,
+    pub reason: String,
+}
+
+/// Record of a `share(...)` or `pack<T>(...)` boundary crossing (`D18`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrossingReportEntry {
+    pub kind: String,
+    pub context: String,
+    pub file: String,
+    pub line: u32,
+    pub col: u32,
+}
+
+/// Record of a direct call to an ordinary module (`*.plain.ts` / package) with its dependent model paths (`D18`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrdinaryCallReportEntry {
+    pub callee: String,
+    pub module: String,
+    pub dependent_paths: Vec<String>,
+    pub file: String,
+    pub line: u32,
+    pub col: u32,
+}
 
 /// Per-transaction entry in the Build Report.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +82,7 @@ pub struct ComponentSlotReport {
     pub cap_str_slots: usize,
     pub loc_num_slots: usize,
     pub loc_str_slots: usize,
+    pub val_slots: usize,
     pub subtree_dirty_words: Vec<u32>,
 }
 
@@ -50,8 +90,13 @@ pub struct ComponentSlotReport {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiBuildReport {
     pub schema_hash: String,
+    pub backend: String,
+    pub strict: bool,
+    pub finding_count: usize,
     pub transactions: Vec<TxReportEntry>,
     pub copying_array_ops: Vec<CopyingArrayOpRecord>,
+    pub share_pack_crossings: Vec<CrossingReportEntry>,
+    pub ordinary_calls: Vec<OrdinaryCallReportEntry>,
     pub split_functions: Vec<SplitFunctionRecord>,
     pub dirty_domains: Vec<DirtyDomainReport>,
     pub merged_dirty_classes: Vec<MergedDirtyClass>,
@@ -68,10 +113,16 @@ impl UiBuildReport {
     /// Deterministic JSON representation of the Build Report.
     #[must_use]
     pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(1024);
+        let mut out = String::with_capacity(1280);
         out.push_str("{\"schema\":\"");
         push_json_escaped(&mut out, &self.schema_hash);
-        out.push_str("\",\"oxcBytes\":");
+        out.push_str("\",\"backend\":\"");
+        push_json_escaped(&mut out, &self.backend);
+        out.push_str("\",\"strict\":");
+        out.push_str(if self.strict { "true" } else { "false" });
+        out.push_str(",\"findingCount\":");
+        out.push_str(&self.finding_count.to_string());
+        out.push_str(",\"oxcBytes\":");
         out.push_str(&self.oxc_bytes.to_string());
         out.push_str(",\"stylesBytes\":");
         out.push_str(&self.styles_bytes.to_string());
@@ -141,6 +192,53 @@ impl UiBuildReport {
             out.push_str(&op.line.to_string());
             out.push_str(",\"col\":");
             out.push_str(&op.col.to_string());
+            out.push('}');
+        }
+        out.push(']');
+
+        out.push_str(",\"sharePackCrossings\":[");
+        for (i, cr) in self.share_pack_crossings.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"kind\":\"");
+            push_json_escaped(&mut out, &cr.kind);
+            out.push_str("\",\"context\":\"");
+            push_json_escaped(&mut out, &cr.context);
+            out.push_str("\",\"file\":\"");
+            push_json_escaped(&mut out, &cr.file);
+            out.push_str("\",\"line\":");
+            out.push_str(&cr.line.to_string());
+            out.push_str(",\"col\":");
+            out.push_str(&cr.col.to_string());
+            out.push('}');
+        }
+        out.push(']');
+
+        out.push_str(",\"ordinaryCalls\":[");
+        for (i, oc) in self.ordinary_calls.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"callee\":\"");
+            push_json_escaped(&mut out, &oc.callee);
+            out.push_str("\",\"module\":\"");
+            push_json_escaped(&mut out, &oc.module);
+            out.push_str("\",\"dependentPaths\":[");
+            for (j, dp) in oc.dependent_paths.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                out.push('"');
+                push_json_escaped(&mut out, dp);
+                out.push('"');
+            }
+            out.push_str("],\"file\":\"");
+            push_json_escaped(&mut out, &oc.file);
+            out.push_str("\",\"line\":");
+            out.push_str(&oc.line.to_string());
+            out.push_str(",\"col\":");
+            out.push_str(&oc.col.to_string());
             out.push('}');
         }
         out.push(']');
@@ -240,6 +338,8 @@ impl UiBuildReport {
             out.push_str(&comp.loc_num_slots.to_string());
             out.push_str(",\"locStrSlots\":");
             out.push_str(&comp.loc_str_slots.to_string());
+            out.push_str(",\"valSlots\":");
+            out.push_str(&comp.val_slots.to_string());
             out.push_str(",\"subtreeDirtyWords\":[");
             for (j, w) in comp.subtree_dirty_words.iter().enumerate() {
                 if j > 0 {
@@ -256,10 +356,10 @@ impl UiBuildReport {
     /// Concise human-readable text rendering of the Build Report.
     #[must_use]
     pub fn to_human_string(&self) -> String {
-        let mut out = String::with_capacity(512);
+        let mut out = String::with_capacity(640);
         out.push_str(&format!(
-            "Perceus-UI Build Report (schema {})\n",
-            self.schema_hash
+            "Perceus-UI Build Report (schema {}, backend={}, strict={}, findings={})\n",
+            self.schema_hash, self.backend, self.strict, self.finding_count
         ));
         out.push_str(&format!(
             "  Artifacts: .oxc = {} B, styles.bin = {} B ({} styles)\n",
@@ -292,6 +392,29 @@ impl UiBuildReport {
                 out.push_str(&format!(
                     "    {}: {} at {}:{}:{}\n",
                     op.tx_name, op.operation, op.file, op.line, op.col
+                ));
+            }
+        }
+        if !self.share_pack_crossings.is_empty() {
+            out.push_str("  share/pack crossings:\n");
+            for cr in &self.share_pack_crossings {
+                out.push_str(&format!(
+                    "    {} ({}) at {}:{}:{}\n",
+                    cr.kind, cr.context, cr.file, cr.line, cr.col
+                ));
+            }
+        }
+        if !self.ordinary_calls.is_empty() {
+            out.push_str("  Ordinary JS calls:\n");
+            for oc in &self.ordinary_calls {
+                out.push_str(&format!(
+                    "    {} [{}] depends on [{}] at {}:{}:{}\n",
+                    oc.callee,
+                    oc.module,
+                    oc.dependent_paths.join(", "),
+                    oc.file,
+                    oc.line,
+                    oc.col
                 ));
             }
         }
@@ -329,14 +452,15 @@ impl UiBuildReport {
         out.push_str(&format!("  Components ({}):\n", self.components.len()));
         for c in &self.components {
             out.push_str(&format!(
-                "    {}: nodes={}, nums={}, cap=({}n,{}s), local=({}n,{}s)\n",
+                "    {}: nodes={}, nums={}, cap=({}n,{}s), local=({}n,{}s), vals={}\n",
                 c.name,
                 c.node_slots,
                 c.num_slots,
                 c.cap_num_slots,
                 c.cap_str_slots,
                 c.loc_num_slots,
-                c.loc_str_slots
+                c.loc_str_slots,
+                c.val_slots
             ));
         }
         out

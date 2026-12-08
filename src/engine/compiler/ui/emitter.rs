@@ -1,0 +1,1928 @@
+//! Direct `UnlinkedFunction` bytecode emitter (`StackFnBuilder`), JSX-to-IR expander,
+//! `C5` `PackedStruct` literal key reorderer, and multi-module `FunctionTree` IR linker
+//! (`docs/perceus-ui/design.md#d9-one-front-end-the-existing-one`,
+//! `docs/perceus-ui/implementation.md#22-the-front-end`, `#6-runtime-kernel`).
+//!
+//! Produces `.oxc` bytecode directly through `lower_owned_script_into_with_reports`
+//! and `encode_script` with **zero** TypeScript source-text generation or re-parsing.
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::rc::Rc;
+
+use crate::engine::api::error::Error;
+use crate::engine::code::bytecode::Instruction;
+use crate::engine::code::debug::DebugInfoMode;
+use crate::engine::code::function::metadata::{
+    ClosureSource, ClosureVariable, ClosureVariableKind, ClosureVariableName, ConstructorKind,
+    DeclaredOwnership, EvalKind, FunctionKind as BytecodeFunctionKind, FunctionMetadata,
+    PerceusFunctionReport, TsStructSchema, TsTypeHint,
+};
+use crate::engine::code::function::{
+    UnlinkedConstant, UnlinkedFunction, UnlinkedFunctionDebug, UnlinkedVariableDefinition,
+};
+use crate::engine::compiler::flow::lowered_max_stack;
+use crate::engine::compiler::lowering::lower_unlinked_tree;
+use crate::engine::compiler::model::ir::function::{FunctionIr, FunctionTree};
+use crate::engine::compiler::model::ir::{FunctionId, IrConstant, IrOp, SpannedIrOp};
+use crate::engine::compiler::register::lower_owned_script_into_with_reports;
+use crate::engine::compiler::ui::front_end::UiMarkKind;
+use crate::engine::compiler::ui::jsx::{
+    FrontEndJsxAttr, FrontEndJsxAttrValue, FrontEndJsxChild, FrontEndJsxNode,
+};
+use crate::engine::value::{JsString, PrimitiveValue};
+
+/// Symbolic branch label inside [`StackFnBuilder`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LabelId(usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JumpOp {
+    Goto,
+    IfFalse,
+    IfTrue,
+    Catch,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingPatch {
+    pc: usize,
+    op: JumpOp,
+    label: LabelId,
+}
+
+/// Safe, zero-text stack-bytecode builder producing [`UnlinkedFunction`] drafts directly.
+#[derive(Debug)]
+pub struct StackFnBuilder {
+    name: Option<String>,
+    code: Vec<Instruction>,
+    constants: Vec<UnlinkedConstant>,
+    string_pool: BTreeMap<String, u32>,
+    atom_pool: BTreeMap<String, u32>,
+    args: Vec<UnlinkedVariableDefinition>,
+    locals: Vec<UnlinkedVariableDefinition>,
+    closures: Vec<ClosureVariable>,
+    parent_local_map: BTreeMap<u16, u16>,
+    parent_closure_map: BTreeMap<u16, u16>,
+    parent_global_map: BTreeMap<u16, u16>,
+    root_global_map: BTreeMap<String, u16>,
+    label_pcs: Vec<Option<u32>>,
+    patches: Vec<PendingPatch>,
+    ts_param_hints: [TsTypeHint; 8],
+    ts_return_hint: TsTypeHint,
+}
+
+impl StackFnBuilder {
+    #[must_use]
+    pub fn new(name: Option<&str>) -> Self {
+        Self {
+            name: name.map(str::to_owned),
+            code: Vec::new(),
+            constants: Vec::new(),
+            string_pool: BTreeMap::new(),
+            atom_pool: BTreeMap::new(),
+            args: Vec::new(),
+            locals: Vec::new(),
+            closures: Vec::new(),
+            parent_local_map: BTreeMap::new(),
+            parent_closure_map: BTreeMap::new(),
+            parent_global_map: BTreeMap::new(),
+            root_global_map: BTreeMap::new(),
+            label_pcs: Vec::new(),
+            patches: Vec::new(),
+            ts_param_hints: [TsTypeHint::Unknown; 8],
+            ts_return_hint: TsTypeHint::Unknown,
+        }
+    }
+
+    pub fn set_return_hint(&mut self, hint: TsTypeHint) {
+        self.ts_return_hint = hint;
+    }
+
+    pub fn add_param(&mut self, name: &str, hint: TsTypeHint) -> Result<u16, String> {
+        let idx = u16::try_from(self.args.len()).map_err(|_| "too many parameters".to_owned())?;
+        let js_name = JsString::try_from_utf8(name).map_err(|e| e.to_string())?;
+        self.args
+            .push(UnlinkedVariableDefinition::ordinary(Some(js_name)).with_ts_hint(hint));
+        if usize::from(idx) < 8 {
+            self.ts_param_hints[usize::from(idx)] = hint;
+        }
+        Ok(idx)
+    }
+
+    pub fn alloc_local(
+        &mut self,
+        name: Option<&str>,
+        is_lexical: bool,
+        is_const: bool,
+        hint: TsTypeHint,
+    ) -> Result<u16, String> {
+        let idx = u16::try_from(self.locals.len()).map_err(|_| "too many locals".to_owned())?;
+        let js_name = name
+            .map(JsString::try_from_utf8)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let def = if is_lexical {
+            UnlinkedVariableDefinition::lexical(js_name, is_const).with_ts_hint(hint)
+        } else {
+            UnlinkedVariableDefinition::ordinary(js_name).with_ts_hint(hint)
+        };
+        self.locals.push(def);
+        Ok(idx)
+    }
+
+    /// Intern a primitive string constant (used for string literals AND property/closure names).
+    pub fn string_const(&mut self, value: &str) -> Result<u32, String> {
+        if let Some(&idx) = self.string_pool.get(value) {
+            return Ok(idx);
+        }
+        let js = JsString::try_from_utf8(value).map_err(|e| e.to_string())?;
+        let c = UnlinkedConstant::primitive(PrimitiveValue::String(js))
+            .map_err(|e| e.to_string())?;
+        let idx = u32::try_from(self.constants.len()).map_err(|_| "constant pool overflow".to_owned())?;
+        self.constants.push(c);
+        self.string_pool.insert(value.to_owned(), idx);
+        Ok(idx)
+    }
+
+    pub fn atom_string_const(&mut self, value: &str) -> Result<u32, String> {
+        if let Some(&idx) = self.atom_pool.get(value) {
+            return Ok(idx);
+        }
+        let js = JsString::try_from_utf8(value).map_err(|e| e.to_string())?;
+        let c = UnlinkedConstant::atom_string(js);
+        let idx = u32::try_from(self.constants.len()).map_err(|_| "constant pool overflow".to_owned())?;
+        self.constants.push(c);
+        self.atom_pool.insert(value.to_owned(), idx);
+        Ok(idx)
+    }
+
+    pub fn number_const(&mut self, value: f64) -> Result<u32, String> {
+        let c = UnlinkedConstant::primitive(PrimitiveValue::Float(value))
+            .map_err(|e| e.to_string())?;
+        let idx = u32::try_from(self.constants.len()).map_err(|_| "constant pool overflow".to_owned())?;
+        self.constants.push(c);
+        Ok(idx)
+    }
+
+    pub fn add_child(&mut self, child: UnlinkedFunction) -> Result<u32, String> {
+        let idx = u32::try_from(self.constants.len()).map_err(|_| "constant pool overflow".to_owned())?;
+        self.constants.push(UnlinkedConstant::child(child));
+        Ok(idx)
+    }
+
+    pub fn add_raw_constant(&mut self, constant: UnlinkedConstant) -> Result<u32, String> {
+        let idx = u32::try_from(self.constants.len()).map_err(|_| "constant pool overflow".to_owned())?;
+        self.constants.push(constant);
+        Ok(idx)
+    }
+
+    /// Capture a local slot of the immediate parent function (`ClosureSource::ParentLocal`).
+    pub fn capture_parent_local(
+        &mut self,
+        parent_local: u16,
+        name: &str,
+        is_lexical: bool,
+        is_const: bool,
+    ) -> Result<u16, String> {
+        if let Some(&cv) = self.parent_local_map.get(&parent_local) {
+            return Ok(cv);
+        }
+        let name_const = self.string_const(name)?;
+        let cv = u16::try_from(self.closures.len()).map_err(|_| "too many closures".to_owned())?;
+        self.closures.push(ClosureVariable {
+            source: ClosureSource::ParentLocal(parent_local),
+            name: ClosureVariableName::Constant(name_const),
+            is_lexical,
+            is_const,
+            kind: ClosureVariableKind::Normal,
+        });
+        self.parent_local_map.insert(parent_local, cv);
+        Ok(cv)
+    }
+
+    /// Capture a closure slot of the immediate parent function (`ClosureSource::ParentClosure`).
+    pub fn capture_parent_closure(
+        &mut self,
+        parent_closure: u16,
+        name: &str,
+        is_lexical: bool,
+        is_const: bool,
+    ) -> Result<u16, String> {
+        if let Some(&cv) = self.parent_closure_map.get(&parent_closure) {
+            return Ok(cv);
+        }
+        let name_const = self.string_const(name)?;
+        let cv = u16::try_from(self.closures.len()).map_err(|_| "too many closures".to_owned())?;
+        self.closures.push(ClosureVariable {
+            source: ClosureSource::ParentClosure(parent_closure),
+            name: ClosureVariableName::Constant(name_const),
+            is_lexical,
+            is_const,
+            kind: ClosureVariableKind::Normal,
+        });
+        self.parent_closure_map.insert(parent_closure, cv);
+        Ok(cv)
+    }
+
+    /// Capture a global relay slot from the immediate parent function (`ClosureSource::ParentGlobal`).
+    pub fn capture_parent_global(
+        &mut self,
+        parent_global_cv: u16,
+        name: &str,
+    ) -> Result<u16, String> {
+        if let Some(&cv) = self.parent_global_map.get(&parent_global_cv) {
+            return Ok(cv);
+        }
+        let name_const = self.string_const(name)?;
+        let cv = u16::try_from(self.closures.len()).map_err(|_| "too many closures".to_owned())?;
+        self.closures.push(ClosureVariable {
+            source: ClosureSource::ParentGlobal(parent_global_cv),
+            name: ClosureVariableName::Constant(name_const),
+            is_lexical: false,
+            is_const: false,
+            kind: ClosureVariableKind::Normal,
+        });
+        self.parent_global_map.insert(parent_global_cv, cv);
+        Ok(cv)
+    }
+
+    /// Capture a root script global binding (`ClosureSource::Global` — only valid on outer script root).
+    pub fn capture_root_global(&mut self, name: &str) -> Result<u16, String> {
+        if let Some(&cv) = self.root_global_map.get(name) {
+            return Ok(cv);
+        }
+        let name_const = self.string_const(name)?;
+        let cv = u16::try_from(self.closures.len()).map_err(|_| "too many closures".to_owned())?;
+        self.closures.push(ClosureVariable {
+            source: ClosureSource::Global,
+            name: ClosureVariableName::Constant(name_const),
+            is_lexical: false,
+            is_const: false,
+            kind: ClosureVariableKind::Normal,
+        });
+        self.root_global_map.insert(name.to_owned(), cv);
+        Ok(cv)
+    }
+
+    #[inline]
+    pub fn current_pc(&self) -> usize {
+        self.code.len()
+    }
+
+    #[inline]
+    pub fn emit(&mut self, insn: Instruction) {
+        self.code.push(insn);
+    }
+
+    pub fn push_i32(&mut self, val: i32) {
+        self.code.push(Instruction::PushI32(val));
+    }
+
+    pub fn push_f64(&mut self, val: f64) -> Result<(), String> {
+        if val.fract() == 0.0 && (val != 0.0 || !val.is_sign_negative()) && val >= f64::from(i32::MIN) && val <= f64::from(i32::MAX) {
+            self.code.push(Instruction::PushI32(val as i32));
+        } else {
+            let c = self.number_const(val)?;
+            self.code.push(Instruction::PushConst(c));
+        }
+        Ok(())
+    }
+
+    pub fn push_bool(&mut self, val: bool) {
+        self.code.push(if val {
+            Instruction::PushTrue
+        } else {
+            Instruction::PushFalse
+        });
+    }
+
+    pub fn push_str(&mut self, val: &str) -> Result<(), String> {
+        let c = self.string_const(val)?;
+        self.code.push(Instruction::PushConst(c));
+        Ok(())
+    }
+
+    pub fn get_field(&mut self, field: &str) -> Result<(), String> {
+        let c = self.string_const(field)?;
+        self.code.push(Instruction::GetField(c));
+        Ok(())
+    }
+
+    pub fn get_field2(&mut self, field: &str) -> Result<(), String> {
+        let c = self.string_const(field)?;
+        self.code.push(Instruction::GetField2(c));
+        Ok(())
+    }
+
+    pub fn put_field(&mut self, field: &str) -> Result<(), String> {
+        let c = self.string_const(field)?;
+        self.code.push(Instruction::PutField(c));
+        Ok(())
+    }
+
+    pub fn define_field(&mut self, field: &str) -> Result<(), String> {
+        let c = self.string_const(field)?;
+        self.code.push(Instruction::DefineField(c));
+        Ok(())
+    }
+
+    pub fn new_label(&mut self) -> LabelId {
+        let id = LabelId(self.label_pcs.len());
+        self.label_pcs.push(None);
+        id
+    }
+
+    pub fn bind_label(&mut self, label: LabelId) -> Result<(), String> {
+        let pc = u32::try_from(self.code.len()).map_err(|_| "bytecode PC overflow".to_owned())?;
+        self.label_pcs[label.0] = Some(pc);
+        Ok(())
+    }
+
+    pub fn emit_jump(&mut self, op: JumpOp, label: LabelId) {
+        let pc = self.code.len();
+        let placeholder = match op {
+            JumpOp::Goto => Instruction::Goto(0),
+            JumpOp::IfFalse => Instruction::IfFalse(0),
+            JumpOp::IfTrue => Instruction::IfTrue(0),
+            JumpOp::Catch => Instruction::Catch(0),
+        };
+        self.code.push(placeholder);
+        self.patches.push(PendingPatch { pc, op, label });
+    }
+
+    pub fn emit_i32_placeholder(&mut self) -> usize {
+        let pc = self.code.len();
+        self.code.push(Instruction::PushI32(0));
+        pc
+    }
+
+    pub fn patch_i32_placeholder(&mut self, pc: usize, value: i32) {
+        self.code[pc] = Instruction::PushI32(value);
+    }
+
+    // ---- Perceus-qualified stack bytecode pattern helpers (`perceus.rs`) ----
+
+    /// Emit `[...arr, elem]` matching `scan_linear_array_op_core` (`ReuseArrayOp::Push`).
+    pub fn emit_reuse_array_push(
+        &mut self,
+        mut emit_arr: impl FnMut(&mut Self) -> Result<(), String>,
+        mut emit_elem: impl FnMut(&mut Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.emit(Instruction::ArrayFrom(0));
+        self.emit(Instruction::PushI32(0));
+        emit_arr(self)?;
+        self.emit(Instruction::Append);
+        emit_elem(self)?;
+        self.emit(Instruction::DefineArrayEl);
+        self.emit(Instruction::Inc);
+        self.emit(Instruction::Drop);
+        Ok(())
+    }
+
+    /// Emit `arr.slice(0, -1)` matching `scan_linear_array_op_core` (`ReuseArrayOp::Pop`).
+    pub fn emit_reuse_array_pop(
+        &mut self,
+        mut emit_arr: impl FnMut(&mut Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        emit_arr(self)?;
+        self.get_field2("slice")?;
+        self.emit(Instruction::PushI32(0));
+        self.emit(Instruction::PushI32(-1));
+        self.emit(Instruction::CallMethod(2));
+        Ok(())
+    }
+
+    /// Emit `arr.slice(0, len)` matching `scan_linear_array_op_core` (`ReuseArrayOp::Truncate`).
+    pub fn emit_reuse_array_truncate(
+        &mut self,
+        mut emit_arr: impl FnMut(&mut Self) -> Result<(), String>,
+        mut emit_len: impl FnMut(&mut Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        emit_arr(self)?;
+        self.get_field2("slice")?;
+        self.emit(Instruction::PushI32(0));
+        emit_len(self)?;
+        self.emit(Instruction::CallMethod(2));
+        Ok(())
+    }
+
+    /// Emit `arr.toSpliced(idx, 0, val)` matching `scan_linear_array_op_core` (`ReuseArrayOp::Insert`).
+    pub fn emit_reuse_array_insert(
+        &mut self,
+        mut emit_arr: impl FnMut(&mut Self) -> Result<(), String>,
+        mut emit_idx: impl FnMut(&mut Self) -> Result<(), String>,
+        mut emit_val: impl FnMut(&mut Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        emit_arr(self)?;
+        self.get_field2("toSpliced")?;
+        emit_idx(self)?;
+        self.emit(Instruction::PushI32(0));
+        emit_val(self)?;
+        self.emit(Instruction::CallMethod(3));
+        Ok(())
+    }
+
+    /// Emit `arr.toSpliced(idx, 1)` matching `scan_linear_array_op_core` (`ReuseArrayOp::RemoveAt`).
+    pub fn emit_reuse_array_remove_at(
+        &mut self,
+        mut emit_arr: impl FnMut(&mut Self) -> Result<(), String>,
+        mut emit_idx: impl FnMut(&mut Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        emit_arr(self)?;
+        self.get_field2("toSpliced")?;
+        emit_idx(self)?;
+        self.emit(Instruction::PushI32(1));
+        self.emit(Instruction::CallMethod(2));
+        Ok(())
+    }
+
+    /// Emit `arr.with(idx, val)` matching `scan_array_with_core` (`ArrayWith`).
+    pub fn emit_reuse_array_with(
+        &mut self,
+        mut emit_arr: impl FnMut(&mut Self) -> Result<(), String>,
+        mut emit_idx: impl FnMut(&mut Self) -> Result<(), String>,
+        mut emit_val: impl FnMut(&mut Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        emit_arr(self)?;
+        self.get_field2("with")?;
+        emit_idx(self)?;
+        emit_val(self)?;
+        self.emit(Instruction::CallMethod(2));
+        Ok(())
+    }
+
+    /// Emit `arr.with(i, arr[j]).with(j, arr[i])` matching `scan_linear_array_op_core` (`ReuseArrayOp::Swap`).
+    pub fn emit_reuse_array_swap(
+        &mut self,
+        mut emit_arr: impl FnMut(&mut Self) -> Result<(), String>,
+        idx_i_insn: Instruction,
+        idx_j_insn: Instruction,
+    ) -> Result<(), String> {
+        emit_arr(self)?;
+        self.get_field2("with")?;
+        self.emit(idx_i_insn.clone());
+        emit_arr(self)?;
+        self.emit(idx_j_insn.clone());
+        self.emit(Instruction::GetArrayEl);
+        self.emit(Instruction::CallMethod(2));
+        self.get_field2("with")?;
+        self.emit(idx_j_insn);
+        emit_arr(self)?;
+        self.emit(idx_i_insn);
+        self.emit(Instruction::GetArrayEl);
+        self.emit(Instruction::CallMethod(2));
+        Ok(())
+    }
+
+    /// Finalize into a verified [`UnlinkedFunction`] with exact `max_stack`.
+    pub fn finish(
+        mut self,
+        filename: &str,
+        ts_schemas: Option<Rc<[TsStructSchema]>>,
+    ) -> Result<UnlinkedFunction, String> {
+        for patch in &self.patches {
+            let target = self.label_pcs[patch.label.0]
+                .ok_or_else(|| format!("unbound label {:?} in {:?}", patch.label, self.name))?;
+            self.code[patch.pc] = match patch.op {
+                JumpOp::Goto => Instruction::Goto(target),
+                JumpOp::IfFalse => Instruction::IfFalse(target),
+                JumpOp::IfTrue => Instruction::IfTrue(target),
+                JumpOp::Catch => Instruction::Catch(target),
+            };
+        }
+        let max_stack = lowered_max_stack(&self.code).map_err(|e| {
+            format!("bytecode stack verification failed in {:?}: {e}", self.name)
+        })?;
+        let arg_count =
+            u16::try_from(self.args.len()).map_err(|_| "too many arguments".to_owned())?;
+        let local_count =
+            u16::try_from(self.locals.len()).map_err(|_| "too many locals".to_owned())?;
+        let closure_count =
+            u16::try_from(self.closures.len()).map_err(|_| "too many closures".to_owned())?;
+
+        let metadata = FunctionMetadata {
+            argument_count: arg_count,
+            defined_argument_count: arg_count,
+            rest_parameter: None,
+            rest_pattern_start: None,
+            parameter_environment_local_count: 0,
+            pattern_argument_count: 0,
+            parameter_pattern_end: None,
+            local_count,
+            function_name_local: None,
+            derived_this_local: None,
+            active_function_local: None,
+            eval_variable_object_local: None,
+            closure_count,
+            max_stack,
+            strict: true,
+            strip_variable_debug: false,
+            is_module: false,
+            super_call_allowed: false,
+            super_allowed: false,
+            arguments_forbidden: false,
+            needs_home_object: false,
+            eval_kind: EvalKind::None,
+            function_kind: BytecodeFunctionKind::Normal,
+            has_prototype: false,
+            constructor_kind: ConstructorKind::None,
+            class_initializer_kind: None,
+            class_private_brand: false,
+            ts_param_hints: self.ts_param_hints,
+            ts_return_hint: self.ts_return_hint,
+        };
+
+        let func_name = self
+            .name
+            .as_deref()
+            .map(JsString::try_from_utf8)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let debug = UnlinkedFunctionDebug {
+            filename: JsString::try_from_utf8(filename).map_err(|e| e.to_string())?,
+            pc2line: None,
+            source: None,
+        };
+
+        Ok(UnlinkedFunction::new(
+            self.code,
+            self.constants,
+            metadata,
+            self.args,
+            self.locals,
+            self.closures,
+        )
+        .with_name(func_name)
+        .with_ts_schemas(ts_schemas)
+        .with_debug(debug))
+    }
+
+    pub fn append_relocated_code(
+        &mut self,
+        slice: &[Instruction],
+        src_pc_base: usize,
+        const_base: u32,
+        local_base: u16,
+        map_closure: &dyn Fn(u16) -> Result<ClosureMapping, String>,
+    ) -> Result<(), String> {
+        let dst_pc_base = self.code.len();
+        for insn in slice {
+            let mapped = relocate_module_instruction(
+                insn,
+                src_pc_base,
+                dst_pc_base,
+                const_base,
+                local_base,
+                map_closure,
+            )?;
+            self.code.push(mapped);
+        }
+        Ok(())
+    }
+}
+
+/// How a module root's `ClosureVariable` maps into `bundle_fn`.
+#[derive(Clone, Copy, Debug)]
+pub enum ClosureMapping {
+    /// Linked top-level module binding or import stored in `bundle_fn` local `local`.
+    BundleLocal { local: u16, is_lexical: bool },
+    /// Global identifier relayed via `bundle_fn` global closure index `global_cv`.
+    BundleGlobal(u16),
+}
+
+fn relocate_module_instruction(
+    insn: &Instruction,
+    src_pc_base: usize,
+    dst_pc_base: usize,
+    const_base: u32,
+    local_base: u16,
+    map_closure: &dyn Fn(u16) -> Result<ClosureMapping, String>,
+) -> Result<Instruction, String> {
+    let map_pc = |t: u32| -> Result<u32, String> {
+        let rel = (t as isize) - (src_pc_base as isize);
+        let next = (dst_pc_base as isize) + rel;
+        u32::try_from(next).map_err(|_| format!("negative or overflowed relocated PC {next}"))
+    };
+    let map_local = |l: u16| -> Result<u16, String> {
+        local_base
+            .checked_add(l)
+            .ok_or_else(|| "bundle local slot overflow".to_owned())
+    };
+    let map_const = |c: u32| -> Result<u32, String> {
+        const_base
+            .checked_add(c)
+            .ok_or_else(|| "bundle constant pool overflow".to_owned())
+    };
+
+    Ok(match *insn {
+        // Constant-pool instructions
+        Instruction::PushConst(c) => Instruction::PushConst(map_const(c)?),
+        Instruction::FClosure(c) => Instruction::FClosure(map_const(c)?),
+        Instruction::RegExp(c) => Instruction::RegExp(map_const(c)?),
+        Instruction::SetName(c) => Instruction::SetName(map_const(c)?),
+        Instruction::ThrowReadOnly(c) => Instruction::ThrowReadOnly(map_const(c)?),
+        Instruction::ThrowRedeclaration(c) => Instruction::ThrowRedeclaration(map_const(c)?),
+        Instruction::GetRefValue(c) => Instruction::GetRefValue(map_const(c)?),
+        Instruction::GetRefValueUndef(c) => Instruction::GetRefValueUndef(map_const(c)?),
+        Instruction::PutRefValue(c) => Instruction::PutRefValue(map_const(c)?),
+        Instruction::GetField(c) => Instruction::GetField(map_const(c)?),
+        Instruction::GetField2(c) => Instruction::GetField2(map_const(c)?),
+        Instruction::PutField(c) => Instruction::PutField(map_const(c)?),
+        Instruction::DefineField(c) => Instruction::DefineField(map_const(c)?),
+        Instruction::DefineMethod {
+            key,
+            kind,
+            enumerable,
+        } => Instruction::DefineMethod {
+            key: map_const(key)?,
+            kind,
+            enumerable,
+        },
+        Instruction::DefineClass { name, has_heritage } => Instruction::DefineClass {
+            name: map_const(name)?,
+            has_heritage,
+        },
+
+        // Local-slot instructions
+        Instruction::GetLocal(l) => Instruction::GetLocal(map_local(l)?),
+        Instruction::PutLocal(l) => Instruction::PutLocal(map_local(l)?),
+        Instruction::SetLocal(l) => Instruction::SetLocal(map_local(l)?),
+        Instruction::SetLocalUninitialized(l) => {
+            Instruction::SetLocalUninitialized(map_local(l)?)
+        }
+        Instruction::GetLocalCheck(l) => Instruction::GetLocalCheck(map_local(l)?),
+        Instruction::InitializeLocal(l) => Instruction::InitializeLocal(map_local(l)?),
+        Instruction::InitializeDerivedLocal(l) => {
+            Instruction::InitializeDerivedLocal(map_local(l)?)
+        }
+        Instruction::PutLocalCheck(l) => Instruction::PutLocalCheck(map_local(l)?),
+        Instruction::SetLocalCheck(l) => Instruction::SetLocalCheck(map_local(l)?),
+        Instruction::CloseLocal(l) => Instruction::CloseLocal(map_local(l)?),
+        Instruction::InitializePrivateName(l) => {
+            Instruction::InitializePrivateName(map_local(l)?)
+        }
+        Instruction::InitializePrivateMethod(l) => {
+            Instruction::InitializePrivateMethod(map_local(l)?)
+        }
+        Instruction::InitializePrivateAccessor(l) => {
+            Instruction::InitializePrivateAccessor(map_local(l)?)
+        }
+        Instruction::ReturnDerived(l) => Instruction::ReturnDerived(map_local(l)?),
+
+        // Closure-slot instructions (module bindings -> `bundle_fn` locals; globals -> `bundle_fn` globals)
+        Instruction::GetVarRef(cv) => match map_closure(cv)? {
+            ClosureMapping::BundleLocal { local, is_lexical } => {
+                if is_lexical {
+                    Instruction::GetLocalCheck(local)
+                } else {
+                    Instruction::GetLocal(local)
+                }
+            }
+            ClosureMapping::BundleGlobal(g) => Instruction::GetVar(g),
+        },
+        Instruction::GetVarRefCheck(cv) => match map_closure(cv)? {
+            ClosureMapping::BundleLocal { local, .. } => Instruction::GetLocalCheck(local),
+            ClosureMapping::BundleGlobal(g) => Instruction::GetVar(g),
+        },
+        Instruction::PutVarRef(cv) => match map_closure(cv)? {
+            ClosureMapping::BundleLocal { local, .. } => Instruction::PutLocal(local),
+            ClosureMapping::BundleGlobal(g) => Instruction::PutVar(g),
+        },
+        Instruction::SetVarRef(cv) => match map_closure(cv)? {
+            ClosureMapping::BundleLocal { local, .. } => Instruction::SetLocal(local),
+            ClosureMapping::BundleGlobal(_) => {
+                return Err("unexpected SetVarRef on global closure".to_owned());
+            }
+        },
+        Instruction::PutVarRefCheck(cv) => match map_closure(cv)? {
+            ClosureMapping::BundleLocal { local, .. } => Instruction::PutLocalCheck(local),
+            ClosureMapping::BundleGlobal(g) => Instruction::PutVar(g),
+        },
+        Instruction::InitializeVarRef(cv)
+        | Instruction::InitializeModuleImportCollision(cv) => match map_closure(cv)? {
+            ClosureMapping::BundleLocal { local, .. } => Instruction::InitializeLocal(local),
+            ClosureMapping::BundleGlobal(g) => Instruction::PutVarInit(g),
+        },
+        Instruction::GetVar(cv) => match map_closure(cv)? {
+            ClosureMapping::BundleGlobal(g) => Instruction::GetVar(g),
+            ClosureMapping::BundleLocal { local, .. } => Instruction::GetLocal(local),
+        },
+        Instruction::GetVarUndef(cv) => match map_closure(cv)? {
+            ClosureMapping::BundleGlobal(g) => Instruction::GetVarUndef(g),
+            ClosureMapping::BundleLocal { local, .. } => Instruction::GetLocal(local),
+        },
+        Instruction::DeleteVar(cv) => match map_closure(cv)? {
+            ClosureMapping::BundleGlobal(g) => Instruction::DeleteVar(g),
+            ClosureMapping::BundleLocal { .. } => Instruction::PushFalse,
+        },
+        Instruction::PutVar(cv) => match map_closure(cv)? {
+            ClosureMapping::BundleGlobal(g) => Instruction::PutVar(g),
+            ClosureMapping::BundleLocal { local, .. } => Instruction::PutLocal(local),
+        },
+        Instruction::PutVarInit(cv) => match map_closure(cv)? {
+            ClosureMapping::BundleGlobal(g) => Instruction::PutVarInit(g),
+            ClosureMapping::BundleLocal { local, .. } => Instruction::InitializeLocal(local),
+        },
+        Instruction::GlobalReference(cv) => match map_closure(cv)? {
+            ClosureMapping::BundleGlobal(g) => Instruction::GlobalReference(g),
+            ClosureMapping::BundleLocal { .. } => {
+                return Err("unexpected GlobalReference on module local".to_owned());
+            }
+        },
+
+        // Control-flow jump targets
+        Instruction::IfFalse(t) => Instruction::IfFalse(map_pc(t)?),
+        Instruction::IfTrue(t) => Instruction::IfTrue(map_pc(t)?),
+        Instruction::Goto(t) => Instruction::Goto(map_pc(t)?),
+        Instruction::Catch(t) => Instruction::Catch(map_pc(t)?),
+        Instruction::Gosub(t) => Instruction::Gosub(map_pc(t)?),
+
+        // All other instructions carry no constant, local, closure, or PC operand
+        ref other => other.clone(),
+    })
+}
+
+/// Recursively attach `ts_schemas` and normalize `debug.filename` on `func` and all child functions
+/// (required by `oxide_core::bytecode::image::encode_script`, which enforces single-image `filename`).
+pub fn attach_schemas_recursively(
+    func: &mut UnlinkedFunction,
+    filename: &JsString,
+    schemas: &Option<Rc<[TsStructSchema]>>,
+) {
+    func.set_debug_filename(filename.clone());
+    for c in func.constants_mut() {
+        if let Some(child) = c.as_child_mut() {
+            attach_schemas_recursively(child, filename, schemas);
+        }
+    }
+    if schemas.is_some() {
+        let taken = core::mem::replace(
+            func,
+            UnlinkedFunction::new(
+                Vec::new(),
+                Vec::new(),
+                FunctionMetadata::default(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+        );
+        *func = taken.with_ts_schemas(schemas.clone());
+    }
+}
+
+/// Wrap a finalized strict IIFE `bundle_fn` inside an outer script `UnlinkedFunction`
+/// (`(() => { ... })()`), lower directly through `lower_owned_script_into_with_reports`,
+/// and serialize to `.oxc` bytecode bytes!
+pub fn compile_bundle_fn_to_oxc(
+    mut bundle_fn: UnlinkedFunction,
+    global_names: &[String],
+    filename: &str,
+    ts_schemas: Option<Rc<[TsStructSchema]>>,
+    perceus_enabled: bool,
+    perceus_warn: bool,
+    perceus_report: bool,
+    declared_ownership: &[(String, DeclaredOwnership)],
+) -> Result<(Vec<u8>, Vec<String>, Vec<PerceusFunctionReport>), String> {
+    let js_filename = JsString::try_from_utf8(filename).map_err(|e| e.to_string())?;
+    attach_schemas_recursively(&mut bundle_fn, &js_filename, &ts_schemas);
+
+    let mut outer = StackFnBuilder::new(None);
+    for g in global_names {
+        outer.capture_root_global(g)?;
+    }
+    let ret_local = outer.alloc_local(Some("<ret>"), false, false, TsTypeHint::Unknown)?;
+    let child_idx = outer.add_child(bundle_fn)?;
+    outer.emit(Instruction::Undefined);
+    outer.emit(Instruction::PutLocal(ret_local));
+    outer.emit(Instruction::FClosure(child_idx));
+    outer.emit(Instruction::Call(0));
+    outer.emit(Instruction::PutLocal(ret_local));
+    outer.emit(Instruction::GetLocal(ret_local));
+    outer.emit(Instruction::Return);
+    let outer_fn = outer.finish(filename, ts_schemas)?;
+
+    let mut runtime =
+        oxide_core::Runtime::new(oxide_core::RuntimeOptions::default()).map_err(|e| e.to_string())?;
+    let lowered = lower_owned_script_into_with_reports(
+        &mut runtime.compiler(),
+        outer_fn,
+        perceus_enabled,
+        perceus_warn,
+        perceus_report,
+        true,
+        declared_ownership,
+    )
+    .map_err(|e| e.to_string())?;
+    let bytes =
+        oxide_core::bytecode::image::encode_script(&runtime, lowered.function).map_err(|e| e.to_string())?;
+    Ok((bytes, lowered.diagnostics, lowered.reports))
+}
+
+// ============================================================================
+// Multi-Module `FunctionTree` -> `bundle_fn` Direct IR Linker
+// ============================================================================
+
+/// Prepared module ready for linking into `bundle_fn`.
+pub struct PreparedLinkModule {
+    pub logical_path: String,
+    pub lowered_root: UnlinkedFunction,
+    /// Map from `lowered_root`'s `closure_index` -> either a `bundle_fn` local slot `(local, is_lexical)`
+    /// or a global variable name `String`.
+    pub closure_targets: Vec<ModuleClosureTarget>,
+}
+
+#[derive(Clone, Debug)]
+pub enum ModuleClosureTarget {
+    BundleLocal { local: u16, is_lexical: bool },
+    Global(String),
+}
+
+/// Multi-module linker assembling lowered `FunctionTree` modules and compiler-synthesized
+/// `UnlinkedFunction`s into a single strict lexical IIFE `UnlinkedFunction`.
+pub struct ModuleIrLinker {
+    pub bundle: StackFnBuilder,
+    global_to_bundle_cv: BTreeMap<String, u16>,
+    global_names: Vec<String>,
+}
+
+impl ModuleIrLinker {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            bundle: StackFnBuilder::new(Some("__pui_bundle")),
+            global_to_bundle_cv: BTreeMap::new(),
+            global_names: Vec::new(),
+        }
+    }
+
+    /// Ensure a global variable relay slot exists on `bundle` (pointing to the matching
+    /// `ClosureSource::Global` slot on the outer script root).
+    pub fn ensure_global(&mut self, name: &str) -> Result<u16, String> {
+        if let Some(&cv) = self.global_to_bundle_cv.get(name) {
+            return Ok(cv);
+        }
+        let outer_idx =
+            u16::try_from(self.global_names.len()).map_err(|_| "too many globals".to_owned())?;
+        self.global_names.push(name.to_owned());
+        let bundle_cv = self.bundle.capture_parent_global(outer_idx, name)?;
+        self.global_to_bundle_cv.insert(name.to_owned(), bundle_cv);
+        Ok(bundle_cv)
+    }
+
+    #[must_use]
+    pub fn global_names(&self) -> &[String] {
+        &self.global_names
+    }
+
+    /// Link an ordered list of lowered modules (Phase A hoisted declarations across all modules,
+    /// followed by Phase B authored module bodies in topological order).
+    pub fn link_modules(&mut self, modules: Vec<PreparedLinkModule>) -> Result<(), String> {
+        struct ExtractedMod {
+            code: Vec<Instruction>,
+            body_pc: usize,
+            const_base: u32,
+            local_base: u16,
+            resolved_closures: Vec<ClosureMapping>,
+        }
+
+        let mut extracted = Vec::with_capacity(modules.len());
+        for m in modules {
+            let (code, constants, _meta, _args, local_defs, _closures) =
+                m.lowered_root.into_parts();
+
+            // Allocate module root scratch locals inside `bundle`
+            let local_base = u16::try_from(self.bundle.locals.len())
+                .map_err(|_| "bundle local overflow".to_owned())?;
+            for def in local_defs {
+                self.bundle.locals.push(def);
+            }
+
+            // Resolve every module-root closure slot to `ClosureMapping`
+            let mut resolved_closures = Vec::with_capacity(m.closure_targets.len());
+            for target in &m.closure_targets {
+                match target {
+                    ModuleClosureTarget::BundleLocal { local, is_lexical } => {
+                        resolved_closures.push(ClosureMapping::BundleLocal {
+                            local: *local,
+                            is_lexical: *is_lexical,
+                        });
+                    }
+                    ModuleClosureTarget::Global(gname) => {
+                        let gcv = self.ensure_global(gname)?;
+                        resolved_closures.push(ClosureMapping::BundleGlobal(gcv));
+                    }
+                }
+            }
+
+            // Remap direct child functions' `ClosureVariable`s so `ParentClosure(c)` -> `ParentLocal(L)`
+            // / `ParentGlobal(c)` -> `ParentGlobal(bundle_gcv)` / `ParentLocal(l)` -> `ParentLocal(local_base + l)`!
+            let const_base = u32::try_from(self.bundle.constants.len())
+                .map_err(|_| "bundle constant overflow".to_owned())?;
+            for mut c in constants {
+                if let Some(child) = c.as_child_mut() {
+                    for cv in child.closure_variables_mut() {
+                        match cv.source {
+                            ClosureSource::ParentLocal(l) => {
+                                cv.source = ClosureSource::ParentLocal(
+                                    local_base
+                                        .checked_add(l)
+                                        .ok_or_else(|| "child ParentLocal overflow".to_owned())?,
+                                );
+                            }
+                            ClosureSource::ParentClosure(c_idx) => {
+                                let mapped = resolved_closures
+                                    .get(usize::from(c_idx))
+                                    .copied()
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "out-of-bounds ParentClosure({c_idx}) in {}",
+                                            m.logical_path
+                                        )
+                                    })?;
+                                match mapped {
+                                    ClosureMapping::BundleLocal { local, is_lexical } => {
+                                        cv.source = ClosureSource::ParentLocal(local);
+                                        cv.is_lexical = is_lexical;
+                                        if cv.kind == ClosureVariableKind::ModuleImportView {
+                                            cv.kind = ClosureVariableKind::Normal;
+                                        }
+                                    }
+                                    ClosureMapping::BundleGlobal(gcv) => {
+                                        cv.source = ClosureSource::ParentGlobal(gcv);
+                                        cv.is_lexical = false;
+                                        cv.is_const = false;
+                                        cv.kind = ClosureVariableKind::Normal;
+                                    }
+                                }
+                            }
+                            ClosureSource::ParentGlobal(c_idx) => {
+                                let mapped = resolved_closures
+                                    .get(usize::from(c_idx))
+                                    .copied()
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "out-of-bounds ParentGlobal({c_idx}) in {}",
+                                            m.logical_path
+                                        )
+                                    })?;
+                                match mapped {
+                                    ClosureMapping::BundleGlobal(gcv) => {
+                                        cv.source = ClosureSource::ParentGlobal(gcv);
+                                    }
+                                    ClosureMapping::BundleLocal { local, is_lexical } => {
+                                        cv.source = ClosureSource::ParentLocal(local);
+                                        cv.is_lexical = is_lexical;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                self.bundle.add_raw_constant(c)?;
+            }
+
+            // Locate the module hoist/body boundary installed by `install_module_declaration_hoists`:
+            // `[0]: PushThis; [1]: IfFalse(body_pc); [2..body_pc-2]: hoists; [body_pc-2..body_pc]: Undefined, Return; [body_pc..len-2]: body`
+            let body_pc = match (code.first(), code.get(1)) {
+                (Some(Instruction::PushThis), Some(Instruction::IfFalse(target))) => {
+                    *target as usize
+                }
+                _ => 0,
+            };
+
+            extracted.push(ExtractedMod {
+                code,
+                body_pc,
+                const_base,
+                local_base,
+                resolved_closures,
+            });
+        }
+
+        // Phase A: Emit all modules' hoisted `var` and `function` declarations first
+        for em in &extracted {
+            if em.body_pc >= 4 {
+                let hoist_slice = &em.code[2..em.body_pc - 2];
+                let closures = &em.resolved_closures;
+                self.bundle.append_relocated_code(
+                    hoist_slice,
+                    2,
+                    em.const_base,
+                    em.local_base,
+                    &|cv| {
+                        closures
+                            .get(usize::from(cv))
+                            .copied()
+                            .ok_or_else(|| format!("out-of-bounds closure {cv} in module hoist"))
+                    },
+                )?;
+            }
+        }
+
+        // Phase B: Emit all modules' authored top-level bodies in topological order
+        for em in &extracted {
+            let end_pc = if em.code.len() >= em.body_pc + 2
+                && matches!(
+                    (&em.code[em.code.len() - 2], &em.code[em.code.len() - 1]),
+                    (Instruction::Undefined, Instruction::Return)
+                ) {
+                em.code.len() - 2
+            } else {
+                em.code.len()
+            };
+            if end_pc > em.body_pc {
+                let body_slice = &em.code[em.body_pc..end_pc];
+                let closures = &em.resolved_closures;
+                self.bundle.append_relocated_code(
+                    body_slice,
+                    em.body_pc,
+                    em.const_base,
+                    em.local_base,
+                    &|cv| {
+                        closures
+                            .get(usize::from(cv))
+                            .copied()
+                            .ok_or_else(|| format!("out-of-bounds closure {cv} in module body"))
+                    },
+                )?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Direct JSX -> `FunctionIr::ops` Lowering (Zero TS-Text Round-Trip)
+// ============================================================================
+
+/// Ensure `fn_id` inside `tree` has a `ClosureVariable` capturing `root_closure_idx` on `tree.functions[0]`,
+/// installing intermediate `ParentClosure` relays along the `parent` chain as needed.
+pub(in crate::engine::compiler) fn ensure_closure_relay_from_module_root(
+    tree: &mut FunctionTree<'_>,
+    fn_id: FunctionId,
+    root_closure_idx: u16,
+    binding_name: &str,
+) -> Result<u16, Error> {
+    if fn_id == 0 {
+        return Ok(root_closure_idx);
+    }
+    let mut chain = Vec::new();
+    let mut cur = fn_id;
+    while cur != 0 {
+        chain.push(cur);
+        cur = tree.functions[cur]
+            .parent
+            .ok_or_else(|| Error::internal("JSX owner function missing parent link"))?
+            .function;
+    }
+    chain.reverse();
+
+    let mut parent_cv = root_closure_idx;
+    let js_name = JsString::try_from_utf8(binding_name)?;
+    for &fid in &chain {
+        if let Some(existing) = tree.functions[fid]
+            .closure_variables
+            .iter()
+            .position(|cv| cv.source == ClosureSource::ParentClosure(parent_cv))
+        {
+            parent_cv = existing as u16;
+            continue;
+        }
+        let name_const = ensure_ir_string_const(&mut tree.functions[fid], js_name.clone())?;
+        let next_cv = u16::try_from(tree.functions[fid].closure_variables.len())
+            .map_err(|_| Error::internal("too many closure variables"))?;
+        tree.functions[fid].closure_variables.push(ClosureVariable {
+            source: ClosureSource::ParentClosure(parent_cv),
+            name: ClosureVariableName::Constant(name_const),
+            is_lexical: true,
+            is_const: true,
+            kind: ClosureVariableKind::Normal,
+        });
+        tree.functions[fid].closure_index = None;
+        parent_cv = next_cv;
+    }
+    Ok(parent_cv)
+}
+
+pub(in crate::engine::compiler) fn ensure_ir_string_const(
+    func: &mut FunctionIr,
+    value: JsString,
+) -> Result<u32, Error> {
+    if let Some(&idx) = func.string_constants.get(&value) {
+        return Ok(idx);
+    }
+    let idx = u32::try_from(func.constants.len())
+        .map_err(|_| Error::internal("IR constant pool overflow"))?;
+    func.string_constants.insert(value.clone(), idx);
+    func.constants
+        .push(IrConstant::Primitive(PrimitiveValue::String(value)));
+    Ok(idx)
+}
+
+/// Expand every `IrOp::UiJsx(node_id)` in `tree` into direct `jsx(type, props, key?)` IR operations
+/// referencing `root_jsx_closure_idx` on `tree.functions[0]` (`packages/perceus-ui/src/jsx-runtime.ts`).
+pub(in crate::engine::compiler) fn expand_jsx_to_runtime_calls_in_tree(
+    tree: &mut FunctionTree<'_>,
+    root_jsx_closure_idx: u16,
+) -> Result<(), Error> {
+    if tree.jsx_views.is_empty() {
+        return Ok(());
+    }
+    let jsx_nodes = tree.jsx_views.clone();
+    // Process in increasing `node.id` (post-order), so any nested `IrOp::UiJsx` inside a `{cond ? <A/> : <B/>}`
+    // expression slice is expanded BEFORE its enclosing `IrOp::UiJsx`!
+    for node_id in 0..jsx_nodes.len() {
+        let owner_fn = jsx_nodes[node_id].owner_function;
+        let Some(ui_jsx_op_idx) = tree.functions[owner_fn]
+            .ops
+            .iter()
+            .position(|sop| matches!(sop.op, IrOp::UiJsx(id) if id as usize == node_id))
+        else {
+            // Direct `FrontEndJsxChild::Element` or `FrontEndJsxAttrValue::Jsx` without standalone `UiJsx`:
+            // expanded inline when its outermost `UiJsx` ancestor is processed.
+            continue;
+        };
+
+        let jsx_cv = ensure_closure_relay_from_module_root(
+            tree,
+            owner_fn,
+            root_jsx_closure_idx,
+            "__pui_jsx",
+        )?;
+
+        let first_op_idx =
+            find_min_mark_start_in_jsx_subtree(tree, owner_fn, node_id, &jsx_nodes)
+                .unwrap_or(ui_jsx_op_idx)
+                .min(ui_jsx_op_idx);
+
+        let mut replacement = Vec::new();
+        build_jsx_node_ir_ops(
+            tree,
+            owner_fn,
+            node_id,
+            &jsx_nodes,
+            jsx_cv,
+            &mut replacement,
+        )?;
+
+        splice_ir_ops_with_relocation(
+            &mut tree.functions[owner_fn],
+            first_op_idx..(ui_jsx_op_idx + 1),
+            replacement,
+        )?;
+    }
+    Ok(())
+}
+
+fn find_min_mark_start_in_jsx_subtree(
+    tree: &FunctionTree<'_>,
+    owner_fn: FunctionId,
+    node_id: usize,
+    all_nodes: &[FrontEndJsxNode],
+) -> Option<usize> {
+    let mut expr_ids = Vec::new();
+    collect_direct_jsx_expr_ids(node_id, all_nodes, &mut expr_ids);
+    if expr_ids.is_empty() {
+        return None;
+    }
+    let ops = &tree.functions[owner_fn].ops;
+    let mut min_idx = None;
+    for (idx, sop) in ops.iter().enumerate() {
+        if let IrOp::UiMark(mid) = sop.op
+            && let Some(UiMarkKind::JsxExprStart(eid)) = tree.ui_meta.marks.get(mid as usize)
+            && expr_ids.contains(eid)
+        {
+            min_idx = Some(min_idx.map_or(idx, |m: usize| m.min(idx)));
+        }
+    }
+    min_idx
+}
+
+fn collect_direct_jsx_expr_ids(
+    node_id: usize,
+    all_nodes: &[FrontEndJsxNode],
+    out: &mut Vec<u32>,
+) {
+    let node = &all_nodes[node_id];
+    if let Some(eid) = node.tag_mark_expr_id {
+        out.push(eid);
+    }
+    for attr in &node.attributes {
+        match attr {
+            FrontEndJsxAttr::Named { value, .. } => match value {
+                FrontEndJsxAttrValue::Expr {
+                    mark_expr_id: Some(eid),
+                    ..
+                } => out.push(*eid),
+                FrontEndJsxAttrValue::Jsx(cid) => {
+                    collect_direct_jsx_expr_ids(*cid, all_nodes, out);
+                }
+                _ => {}
+            },
+            FrontEndJsxAttr::Spread {
+                mark_expr_id: Some(eid),
+                ..
+            } => out.push(*eid),
+            FrontEndJsxAttr::Spread { .. } => {}
+        }
+    }
+    for child in &node.children {
+        match child {
+            FrontEndJsxChild::Element(cid) => collect_direct_jsx_expr_ids(*cid, all_nodes, out),
+            FrontEndJsxChild::Expr {
+                mark_expr_id: Some(eid),
+                ..
+            } => out.push(*eid),
+            _ => {}
+        }
+    }
+}
+
+fn append_cloned_expr_slice(
+    src_ops: &[SpannedIrOp],
+    range: Range<usize>,
+    dst: &mut Vec<SpannedIrOp>,
+) -> Result<(), Error> {
+    let dst_start = dst.len();
+    for i in range.clone() {
+        let mut op_copy = clone_spanned_ir_op(&src_ops[i]);
+        if let IrOp::Bytecode(ref mut insn) = op_copy.op
+            && let Some(target) = instruction_jump_target_mut(insn)
+        {
+            let old_t = *target as usize;
+            if old_t >= range.start && old_t <= range.end {
+                let relocated = dst_start + (old_t - range.start);
+                *target =
+                    u32::try_from(relocated).map_err(|_| Error::internal("JSX jump overflow"))?;
+            }
+        }
+        dst.push(op_copy);
+    }
+    Ok(())
+}
+
+fn build_jsx_node_ir_ops(
+    tree: &mut FunctionTree<'_>,
+    owner_fn: FunctionId,
+    node_id: usize,
+    all_nodes: &[FrontEndJsxNode],
+    jsx_cv: u16,
+    out: &mut Vec<SpannedIrOp>,
+) -> Result<(), Error> {
+    let node = &all_nodes[node_id];
+
+    // 1. Callee `jsx`
+    out.push(SpannedIrOp {
+        op: IrOp::Bytecode(Instruction::GetVarRef(jsx_cv)),
+        pc_site: None,
+    });
+
+    // 2. Arg 0: element type (`"__pui_fragment"`, resolved tag expression, or intrinsic string)
+    match (&node.tag, node.tag_mark_expr_id) {
+        (None, _) => {
+            let c = ensure_ir_string_const(
+                &mut tree.functions[owner_fn],
+                JsString::from_static("__pui_fragment"),
+            )?;
+            out.push(SpannedIrOp {
+                op: IrOp::PushConstant(c),
+                pc_site: None,
+            });
+        }
+        (Some(_), Some(tag_eid)) => {
+            let range = tree
+                .ui_meta
+                .locate_jsx_expr_ops(&tree.functions[owner_fn].ops, tag_eid)
+                .ok_or_else(|| Error::internal("missing JSX tag expression slice"))?;
+            append_cloned_expr_slice(&tree.functions[owner_fn].ops, range, out)?;
+        }
+        (Some(tag_str), None) => {
+            let c = ensure_ir_string_const(
+                &mut tree.functions[owner_fn],
+                JsString::try_from_utf8(tag_str)?,
+            )?;
+            out.push(SpannedIrOp {
+                op: IrOp::PushConstant(c),
+                pc_site: None,
+            });
+        }
+    }
+
+    // 3. Arg 1: props object `{ ...attrs, children? }`
+    out.push(SpannedIrOp {
+        op: IrOp::Bytecode(Instruction::Object),
+        pc_site: None,
+    });
+    let mut key_attr: Option<FrontEndJsxAttrValue> = None;
+    for attr in &node.attributes {
+        match attr {
+            FrontEndJsxAttr::Named { name, value, .. } => {
+                if name == "key" {
+                    key_attr = Some(value.clone());
+                    continue;
+                }
+                emit_jsx_attr_value_ops(tree, owner_fn, value, all_nodes, jsx_cv, out)?;
+                let key_c = ensure_ir_string_const(
+                    &mut tree.functions[owner_fn],
+                    JsString::try_from_utf8(name)?,
+                )?;
+                out.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::DefineField(key_c)),
+                    pc_site: None,
+                });
+            }
+            FrontEndJsxAttr::Spread { mark_expr_id, .. } => {
+                let eid = mark_expr_id
+                    .ok_or_else(|| Error::internal("JSX spread attribute missing mark id"))?;
+                let range = tree
+                    .ui_meta
+                    .locate_jsx_expr_ops(&tree.functions[owner_fn].ops, eid)
+                    .ok_or_else(|| Error::internal("missing JSX spread expression slice"))?;
+                append_cloned_expr_slice(&tree.functions[owner_fn].ops, range, out)?;
+                out.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::CopyDataProperties),
+                    pc_site: None,
+                });
+            }
+        }
+    }
+
+    if !node.children.is_empty() {
+        let has_spread_child = node
+            .children
+            .iter()
+            .any(|c| matches!(c, FrontEndJsxChild::Expr { is_spread: true, .. }));
+        if node.children.len() == 1 && !has_spread_child {
+            emit_jsx_child_ops(tree, owner_fn, &node.children[0], all_nodes, jsx_cv, out)?;
+        } else if !has_spread_child {
+            for ch in &node.children {
+                emit_jsx_child_ops(tree, owner_fn, ch, all_nodes, jsx_cv, out)?;
+            }
+            let cnt = u16::try_from(node.children.len())
+                .map_err(|_| Error::internal("too many JSX children"))?;
+            out.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::ArrayFrom(cnt)),
+                pc_site: None,
+            });
+        } else {
+            out.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::ArrayFrom(0)),
+                pc_site: None,
+            });
+            out.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PushI32(0)),
+                pc_site: None,
+            });
+            for ch in &node.children {
+                match ch {
+                    FrontEndJsxChild::Expr {
+                        is_spread: true,
+                        mark_expr_id: Some(eid),
+                        ..
+                    } => {
+                        let range = tree
+                            .ui_meta
+                            .locate_jsx_expr_ops(&tree.functions[owner_fn].ops, *eid)
+                            .ok_or_else(|| Error::internal("missing JSX spread child slice"))?;
+                        append_cloned_expr_slice(&tree.functions[owner_fn].ops, range, out)?;
+                        out.push(SpannedIrOp {
+                            op: IrOp::Bytecode(Instruction::Append),
+                            pc_site: None,
+                        });
+                    }
+                    other => {
+                        emit_jsx_child_ops(tree, owner_fn, other, all_nodes, jsx_cv, out)?;
+                        out.push(SpannedIrOp {
+                            op: IrOp::Bytecode(Instruction::DefineArrayEl),
+                            pc_site: None,
+                        });
+                        out.push(SpannedIrOp {
+                            op: IrOp::Bytecode(Instruction::Inc),
+                            pc_site: None,
+                        });
+                    }
+                }
+            }
+            out.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::Drop),
+                pc_site: None,
+            });
+        }
+        let children_c = ensure_ir_string_const(
+            &mut tree.functions[owner_fn],
+            JsString::from_static("children"),
+        )?;
+        out.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::DefineField(children_c)),
+            pc_site: None,
+        });
+    }
+
+    // 4. Optional Arg 2: `key`, then `Call(2)` or `Call(3)`
+    if let Some(kv) = &key_attr {
+        emit_jsx_attr_value_ops(tree, owner_fn, kv, all_nodes, jsx_cv, out)?;
+        out.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::Call(3)),
+            pc_site: None,
+        });
+    } else {
+        out.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::Call(2)),
+            pc_site: None,
+        });
+    }
+
+    Ok(())
+}
+
+fn emit_jsx_attr_value_ops(
+    tree: &mut FunctionTree<'_>,
+    owner_fn: FunctionId,
+    val: &FrontEndJsxAttrValue,
+    all_nodes: &[FrontEndJsxNode],
+    jsx_cv: u16,
+    out: &mut Vec<SpannedIrOp>,
+) -> Result<(), Error> {
+    match val {
+        FrontEndJsxAttrValue::BoolShorthand => out.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::PushTrue),
+            pc_site: None,
+        }),
+        FrontEndJsxAttrValue::String { value, .. } => {
+            let c = ensure_ir_string_const(
+                &mut tree.functions[owner_fn],
+                JsString::try_from_utf8(value)?,
+            )?;
+            out.push(SpannedIrOp {
+                op: IrOp::PushConstant(c),
+                pc_site: None,
+            });
+        }
+        FrontEndJsxAttrValue::Expr { mark_expr_id, .. } => {
+            let eid = mark_expr_id
+                .ok_or_else(|| Error::internal("JSX attribute expression missing mark id"))?;
+            let range = tree
+                .ui_meta
+                .locate_jsx_expr_ops(&tree.functions[owner_fn].ops, eid)
+                .ok_or_else(|| Error::internal("missing JSX attribute expression slice"))?;
+            append_cloned_expr_slice(&tree.functions[owner_fn].ops, range, out)?;
+        }
+        FrontEndJsxAttrValue::Jsx(child_id) => {
+            build_jsx_node_ir_ops(tree, owner_fn, *child_id, all_nodes, jsx_cv, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_jsx_child_ops(
+    tree: &mut FunctionTree<'_>,
+    owner_fn: FunctionId,
+    child: &FrontEndJsxChild,
+    all_nodes: &[FrontEndJsxNode],
+    jsx_cv: u16,
+    out: &mut Vec<SpannedIrOp>,
+) -> Result<(), Error> {
+    match child {
+        FrontEndJsxChild::Text { value, .. } => {
+            let c = ensure_ir_string_const(
+                &mut tree.functions[owner_fn],
+                JsString::try_from_utf8(value)?,
+            )?;
+            out.push(SpannedIrOp {
+                op: IrOp::PushConstant(c),
+                pc_site: None,
+            });
+        }
+        FrontEndJsxChild::Element(cid) => {
+            build_jsx_node_ir_ops(tree, owner_fn, *cid, all_nodes, jsx_cv, out)?;
+        }
+        FrontEndJsxChild::Expr { mark_expr_id, .. } => {
+            let eid =
+                mark_expr_id.ok_or_else(|| Error::internal("JSX child expression missing mark id"))?;
+            let range = tree
+                .ui_meta
+                .locate_jsx_expr_ops(&tree.functions[owner_fn].ops, eid)
+                .ok_or_else(|| Error::internal("missing JSX child expression slice"))?;
+            append_cloned_expr_slice(&tree.functions[owner_fn].ops, range, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// Splice `replacement` in place of `old_range` inside `func.ops`, relocating all jump targets
+/// outside `old_range` (internal jumps inside `replacement` must already be relative to `0..replacement.len()`,
+/// which we shift by `+ old_range.start`!).
+pub(in crate::engine::compiler) fn splice_ir_ops_with_relocation(
+    func: &mut FunctionIr,
+    old_range: Range<usize>,
+    mut replacement: Vec<SpannedIrOp>,
+) -> Result<(), Error> {
+    let old_len = old_range.len();
+    let new_len = replacement.len();
+    let delta = (new_len as isize) - (old_len as isize);
+
+    // Shift internal jump targets inside `replacement` (which were 0-based within `replacement`) by `+ old_range.start`
+    for sop in &mut replacement {
+        if let IrOp::Bytecode(ref mut insn) = sop.op
+            && let Some(target) = instruction_jump_target_mut(insn)
+        {
+            let abs = old_range
+                .start
+                .checked_add(*target as usize)
+                .ok_or_else(|| Error::internal("IR splice target overflow"))?;
+            *target = u32::try_from(abs).map_err(|_| Error::internal("IR splice target u32 overflow"))?;
+        }
+    }
+
+    // Relocate external jumps in `func.ops[..old_range.start]` and `func.ops[old_range.end..]`
+    for (idx, sop) in func.ops.iter_mut().enumerate() {
+        if old_range.contains(&idx) {
+            continue;
+        }
+        if let IrOp::Bytecode(ref mut insn) = sop.op
+            && let Some(target) = instruction_jump_target_mut(insn)
+            && *target != u32::MAX
+        {
+            let t = *target as usize;
+            if t >= old_range.end {
+                let shifted = (t as isize) + delta;
+                *target = u32::try_from(shifted)
+                    .map_err(|_| Error::internal("IR jump shift overflow"))?;
+            }
+        }
+    }
+    for scoped in &mut func.scoped_functions {
+        if scoped.authored_closure >= old_range.end {
+            scoped.authored_closure = ((scoped.authored_closure as isize) + delta) as usize;
+        }
+    }
+
+    func.ops.splice(old_range, replacement);
+    Ok(())
+}
+
+pub(crate) fn instruction_jump_target_mut(insn: &mut Instruction) -> Option<&mut u32> {
+    match insn {
+        Instruction::Goto(t)
+        | Instruction::IfFalse(t)
+        | Instruction::IfTrue(t)
+        | Instruction::Catch(t)
+        | Instruction::Gosub(t) => Some(t),
+        _ => None,
+    }
+}
+
+pub(in crate::engine::compiler) fn clone_spanned_ir_op(sop: &SpannedIrOp) -> SpannedIrOp {
+    let op = match &sop.op {
+        IrOp::Bytecode(i) => IrOp::Bytecode(i.clone()),
+        IrOp::ImportMeta { span, scope } => IrOp::ImportMeta {
+            span: *span,
+            scope: *scope,
+        },
+        IrOp::EnterScope(s) => IrOp::EnterScope(*s),
+        IrOp::PrepareCatchScope(s) => IrOp::PrepareCatchScope(*s),
+        IrOp::LeaveScope(s) => IrOp::LeaveScope(*s),
+        IrOp::ParameterInitializationEnd => IrOp::ParameterInitializationEnd,
+        IrOp::TemplateCall {
+            argument_count,
+            method,
+        } => IrOp::TemplateCall {
+            argument_count: *argument_count,
+            method: *method,
+        },
+        IrOp::EvalCall {
+            arguments,
+            scope,
+            environment,
+        } => IrOp::EvalCall {
+            arguments: *arguments,
+            scope: *scope,
+            environment: *environment,
+        },
+        IrOp::PushConstant(c) => IrOp::PushConstant(*c),
+        IrOp::MakeClosure(c) => IrOp::MakeClosure(*c),
+        IrOp::GlobalSet(c) => IrOp::GlobalSet(*c),
+        IrOp::CapturedLexicalSet(c) => IrOp::CapturedLexicalSet(*c),
+        IrOp::DynamicIdentifier { access, operand } => IrOp::DynamicIdentifier {
+            access: *access,
+            operand: *operand,
+        },
+        IrOp::DynamicIdentifierReference { access, operand } => IrOp::DynamicIdentifierReference {
+            access: *access,
+            operand: *operand,
+        },
+        IrOp::Identifier {
+            name,
+            span,
+            scope,
+            access,
+        } => IrOp::Identifier {
+            name: *name,
+            span: *span,
+            scope: *scope,
+            access: *access,
+        },
+        IrOp::IdentifierReference {
+            name,
+            span,
+            scope,
+            access,
+        } => IrOp::IdentifierReference {
+            name: *name,
+            span: *span,
+            scope: *scope,
+            access: *access,
+        },
+        IrOp::PrivateField {
+            name,
+            span,
+            scope,
+            access,
+        } => IrOp::PrivateField {
+            name: *name,
+            span: *span,
+            scope: *scope,
+            access: *access,
+        },
+        IrOp::UiJsx(id) => IrOp::UiJsx(*id),
+        IrOp::UiMark(id) => IrOp::UiMark(*id),
+    };
+    SpannedIrOp {
+        op,
+        pc_site: sop.pc_site,
+    }
+}
+
+/// Lower a module `FunctionTree` directly into an [`UnlinkedFunction`] ready for [`ModuleIrLinker`].
+pub(in crate::engine::compiler) fn lower_ui_module_tree(
+    tree: FunctionTree<'_>,
+) -> Result<UnlinkedFunction, Error> {
+    lower_unlinked_tree(tree, DebugInfoMode::StripSource)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::code::function::metadata::TsFieldType;
+    use crate::engine::compiler::ui::front_end::parse_and_resolve_ui_module;
+    use crate::source::text::SourceText;
+
+    #[test]
+    fn stack_fn_builder_emits_perceus_qualified_spread_and_array_push() {
+        // Schema 0: `{ count: number, rows: number[] }`
+        let schemas: Rc<[TsStructSchema]> = Rc::from(vec![TsStructSchema {
+            fields: vec![
+                ("count".into(), TsFieldType::Number),
+                ("rows".into(), TsFieldType::Array),
+            ]
+            .into_boxed_slice(),
+        }]);
+
+        let mut step_fn = StackFnBuilder::new(Some("__pui_tx_test"));
+        step_fn.add_param("m", TsTypeHint::Struct(0)).unwrap();
+        step_fn.add_param("val", TsTypeHint::Number).unwrap();
+        step_fn.set_return_hint(TsTypeHint::Struct(0));
+
+        // `return { ...m, count: m.count + 1, rows: [...m.rows, val] }`
+        step_fn.emit(Instruction::Object);
+        step_fn.emit(Instruction::GetArg(0));
+        step_fn.emit(Instruction::CopyDataProperties);
+        // `count: m.count + 1`
+        step_fn.emit(Instruction::GetArg(0));
+        step_fn.get_field("count").unwrap();
+        step_fn.push_i32(1);
+        step_fn.emit(Instruction::Add);
+        step_fn.define_field("count").unwrap();
+        // `rows: [...m.rows, val]`
+        step_fn
+            .emit_reuse_array_push(
+                |b| {
+                    b.emit(Instruction::GetArg(0));
+                    b.get_field("rows")
+                },
+                |b| {
+                    b.emit(Instruction::GetArg(1));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        step_fn.define_field("rows").unwrap();
+        step_fn.emit(Instruction::Return);
+
+        let step_unlinked = step_fn.finish("test.tsx", Some(schemas.clone())).unwrap();
+
+        let mut linker = ModuleIrLinker::new();
+        let fn_local = linker
+            .bundle
+            .alloc_local(
+                Some("__pui_tx_test"),
+                true,
+                true,
+                TsTypeHint::Unknown,
+            )
+            .unwrap();
+        let fn_const = linker.bundle.add_child(step_unlinked).unwrap();
+        linker.bundle.emit(Instruction::FClosure(fn_const));
+        linker.bundle.emit(Instruction::InitializeLocal(fn_local));
+        linker.bundle.emit(Instruction::GetLocalCheck(fn_local));
+        linker.bundle.emit(Instruction::Return);
+
+        let gnames = linker.global_names().to_vec();
+        let bundle_fn = linker
+            .bundle
+            .finish("test.tsx", Some(schemas.clone()))
+            .unwrap();
+
+        let contracts = vec![("__pui_tx_test".to_owned(), DeclaredOwnership::TreeUniqueInOut)];
+        let (oxc, _diags, reports) = compile_bundle_fn_to_oxc(
+            bundle_fn,
+            &gnames,
+            "test.tsx",
+            Some(schemas),
+            true,
+            true,
+            true,
+            &contracts,
+        )
+        .expect("direct UnlinkedFunction -> OXBC compilation");
+
+        assert!(crate::engine::api::image::is_script_image(&oxc));
+        let rep = reports
+            .iter()
+            .find(|r| r.function_name == "__pui_tx_test")
+            .expect("PerceusFunctionReport for __pui_tx_test");
+        assert!(rep.granted_unique, "expected granted_unique: {rep:?}");
+        assert!(rep.granted_tree_unique, "expected granted_tree_unique: {rep:?}");
+        assert_eq!(rep.subtree_object_escapes, 0, "expected 0 escapes: {rep:?}");
+        assert!(rep.array_ops >= 1, "expected E4 array_ops >= 1: {rep:?}");
+    }
+
+    #[test]
+    fn module_ir_linker_links_tsx_and_jsx_runtime_with_zero_text_roundtrip() {
+        let jsx_src = SourceText::from_utf8(
+            r#"
+            export const Fragment = "__pui_fragment";
+            export function jsx(type: any, props: any, key?: any): any {
+                return { type, props, key: key ?? null };
+            }
+            "#,
+        );
+        let app_src = SourceText::from_utf8(
+            r#"
+            function Badge(props: { label: string }): any {
+                return <View class="p-1">{props.label}</View>;
+            }
+            const View = "View";
+            export function render(ok: boolean): any {
+                return <>{ok ? <Badge key="b1" label="yes" /> : <View class="no" />}</>;
+            }
+            "#,
+        );
+
+        let jsx_tree = parse_and_resolve_ui_module(&jsx_src, "jsx-runtime.ts").unwrap();
+        let mut app_tree = parse_and_resolve_ui_module(&app_src, "app.tsx").unwrap();
+
+        // Add a synthetic import closure slot on `app_tree.functions[0]` pointing to `jsx`
+        let jsx_name_c =
+            ensure_ir_string_const(&mut app_tree.functions[0], JsString::from_static("jsx"))
+                .unwrap();
+        let app_jsx_cv = app_tree.functions[0].closure_variables.len() as u16;
+        app_tree.functions[0].closure_variables.push(ClosureVariable {
+            source: ClosureSource::ModuleImport,
+            name: ClosureVariableName::Constant(jsx_name_c),
+            is_lexical: true,
+            is_const: true,
+            kind: ClosureVariableKind::Normal,
+        });
+        expand_jsx_to_runtime_calls_in_tree(&mut app_tree, app_jsx_cv).unwrap();
+
+        let mut linker = ModuleIrLinker::new();
+        // Allocate bundle locals for `Fragment`, `jsx`, `Badge`, `View`, `render`
+        let loc_frag = linker
+            .bundle
+            .alloc_local(Some("Fragment"), true, true, TsTypeHint::Unknown)
+            .unwrap();
+        let loc_jsx = linker
+            .bundle
+            .alloc_local(Some("jsx"), false, false, TsTypeHint::Unknown)
+            .unwrap();
+        let loc_badge = linker
+            .bundle
+            .alloc_local(Some("Badge"), false, false, TsTypeHint::Unknown)
+            .unwrap();
+        let loc_view = linker
+            .bundle
+            .alloc_local(Some("View"), true, true, TsTypeHint::Unknown)
+            .unwrap();
+        let loc_render = linker
+            .bundle
+            .alloc_local(Some("render"), false, false, TsTypeHint::Unknown)
+            .unwrap();
+
+        let map_tree_closures =
+            |tree: &FunctionTree<'_>, map_name: &dyn Fn(&str) -> Option<(u16, bool)>| {
+                tree.functions[0]
+                    .closure_variables
+                    .iter()
+                    .map(|cv| {
+                        let ClosureVariableName::Constant(nc) = cv.name else {
+                            panic!("expected named module closure");
+                        };
+                        let IrConstant::Primitive(PrimitiveValue::String(ref s)) =
+                            tree.functions[0].constants[nc as usize]
+                        else {
+                            panic!("expected string constant");
+                        };
+                        let name = s.to_utf8_lossy();
+                        if matches!(cv.source, ClosureSource::Global) {
+                            ModuleClosureTarget::Global(name)
+                        } else if let Some((local, is_lex)) = map_name(&name) {
+                            ModuleClosureTarget::BundleLocal {
+                                local,
+                                is_lexical: is_lex,
+                            }
+                        } else {
+                            panic!("unmapped module binding {name}");
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
+
+        let jsx_targets = map_tree_closures(&jsx_tree, &|n| match n {
+            "Fragment" => Some((loc_frag, true)),
+            "jsx" => Some((loc_jsx, false)),
+            _ => None,
+        });
+        let app_targets = map_tree_closures(&app_tree, &|n| match n {
+            "jsx" => Some((loc_jsx, false)),
+            "Badge" => Some((loc_badge, false)),
+            "View" => Some((loc_view, true)),
+            "render" => Some((loc_render, false)),
+            _ => None,
+        });
+
+        // Initialize TDZ on lexical bundle locals before running module bodies
+        linker
+            .bundle
+            .emit(Instruction::SetLocalUninitialized(loc_frag));
+        linker
+            .bundle
+            .emit(Instruction::SetLocalUninitialized(loc_view));
+
+        linker
+            .link_modules(vec![
+                PreparedLinkModule {
+                    logical_path: "jsx-runtime.ts".to_owned(),
+                    lowered_root: lower_ui_module_tree(jsx_tree).unwrap(),
+                    closure_targets: jsx_targets,
+                },
+                PreparedLinkModule {
+                    logical_path: "app.tsx".to_owned(),
+                    lowered_root: lower_ui_module_tree(app_tree).unwrap(),
+                    closure_targets: app_targets,
+                },
+            ])
+            .unwrap();
+
+        // Call `render(true)` and store JSON string on `globalThis.__out`!
+        let json_g = linker.ensure_global("JSON").unwrap();
+        let gt_g = linker.ensure_global("globalThis").unwrap();
+        linker.bundle.emit(Instruction::GetVar(gt_g));
+        linker.bundle.emit(Instruction::GetVar(json_g));
+        linker.bundle.get_field2("stringify").unwrap();
+        linker.bundle.emit(Instruction::GetLocal(loc_render));
+        linker.bundle.push_bool(true);
+        linker.bundle.emit(Instruction::Call(1));
+        linker.bundle.emit(Instruction::CallMethod(1));
+        linker.bundle.put_field("__out").unwrap();
+        linker.bundle.emit(Instruction::Undefined);
+        linker.bundle.emit(Instruction::Return);
+
+        let gnames = linker.global_names().to_vec();
+        let bundle_fn = linker.bundle.finish("bundle.tsx", None).unwrap();
+        let (oxc, _, _) = compile_bundle_fn_to_oxc(
+            bundle_fn,
+            &gnames,
+            "bundle.tsx",
+            None,
+            true,
+            false,
+            false,
+            &[],
+        )
+        .unwrap();
+
+        let rt = crate::Runtime::new();
+        let ctx = rt.context();
+        ctx.eval_image_bytes(&oxc).unwrap();
+        let out: String = ctx.eval_as("globalThis.__out").unwrap();
+        assert!(out.contains("\"type\":\"__pui_fragment\""), "{out}");
+        assert!(out.contains("\"key\":\"b1\""), "{out}");
+        assert!(out.contains("\"label\":\"yes\""), "{out}");
+    }
+}

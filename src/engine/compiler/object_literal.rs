@@ -71,7 +71,9 @@ impl<'source> Parser<'source> {
                 // QuickJS performs ToPropertyKey before evaluating the value.
                 self.emit_instruction(Instruction::ToPropKey)?;
                 self.expect_punctuator(Punctuator::RightBracket)?;
-                if self.is_punctuator(Punctuator::LeftParen) {
+                if self.is_punctuator(Punctuator::LeftParen)
+                    || (self.typescript && self.is_punctuator(Punctuator::Less))
+                {
                     self.parse_object_method_definition(property_span, DefineMethodKind::Method)?;
                     self.emit_instruction(Instruction::DefineMethodComputed {
                         kind: DefineMethodKind::Method,
@@ -166,7 +168,9 @@ impl<'source> Parser<'source> {
                         || (prefix == "async" && self.is_punctuator(Punctuator::Multiply)))
                         && (prefix != "async" || !async_prefix_has_line_terminator)
                 });
-                if self.is_punctuator(Punctuator::LeftParen) {
+                if self.is_punctuator(Punctuator::LeftParen)
+                    || (self.typescript && self.is_punctuator(Punctuator::Less))
+                {
                     self.parse_object_method_definition(token.span, DefineMethodKind::Method)?;
                     let key_constant =
                         self.add_constant(IrConstant::Primitive(Value::String(key)))?;

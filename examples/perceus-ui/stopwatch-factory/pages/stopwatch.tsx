@@ -72,7 +72,7 @@ export function StopwatchPage(props: { m: Focus<StopwatchFactoryModel> }) {
       </View>
 
       {/* Keyed Lap List (`<For>`) with Fastest/Slowest Highlighting */}
-      <View class="w-80 h-32 rounded-2xl bg-[#0b1120] p-2.5 flex-col gap-1" debugName="sw-lap-list">
+      <View class="w-80 h-32 rounded-[16px] bg-[#0b1120] p-2.5 flex-col gap-1" debugName="sw-lap-list">
         <Show
           when={lapCount > 0}
           fallback={

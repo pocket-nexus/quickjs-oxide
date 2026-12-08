@@ -47,7 +47,7 @@ export function LauncherPage(props: { m: Focus<StopwatchFactoryModel> }) {
     >
       {/* Top Curved Clock & Battery Pill */}
       <View
-        class="px-4 py-1.5 rounded-2xl bg-[#0f172a] flex-row items-center gap-3"
+        class="px-4 py-1.5 rounded-[16px] bg-[#0f172a] flex-row items-center gap-3"
         focusable
         debugName="launcher-status-pill"
         onPress={() => toggleStatusDrawer(m)}
@@ -65,7 +65,7 @@ export function LauncherPage(props: { m: Focus<StopwatchFactoryModel> }) {
       {/* Center Circular App Carousel */}
       <View class="w-full flex-row items-center justify-between px-2">
         <View
-          class="w-11 h-11 rounded-2xl bg-[#1e293b] active:bg-[#334155] items-center justify-center"
+          class="w-11 h-11 rounded-[16px] bg-[#1e293b] active:bg-[#334155] items-center justify-center"
           focusable
           debugName="carousel-prev"
           onPress={() => carouselStep(m, -1)}
@@ -81,7 +81,7 @@ export function LauncherPage(props: { m: Focus<StopwatchFactoryModel> }) {
         >
           <View
             class={cx(
-              "w-28 h-28 rounded-3xl items-center justify-center shadow-lg",
+              "w-28 h-28 rounded-[24px] items-center justify-center shadow-lg",
               activeAccentClass,
             )}
           >
@@ -94,7 +94,7 @@ export function LauncherPage(props: { m: Focus<StopwatchFactoryModel> }) {
         </View>
 
         <View
-          class="w-11 h-11 rounded-2xl bg-[#1e293b] active:bg-[#334155] items-center justify-center"
+          class="w-11 h-11 rounded-[16px] bg-[#1e293b] active:bg-[#334155] items-center justify-center"
           focusable
           debugName="carousel-next"
           onPress={() => carouselStep(m, 1)}

@@ -175,14 +175,27 @@ export interface ListRegionState {
   strKeys: string[];
   instIds: Int32Array;
   rootNodes: Int32Array;
+  origIndices: Int32Array;
+  // Re-entrant zero-closure AOT staging & action plan buffers
+  stagedCount: number;
+  stagedNumKeys: Float64Array;
+  stagedStrKeys: string[];
+  stagedOrigIndices: Int32Array;
+  planWords: Int32Array;
+  planStepCount: number;
+  cursorAnchor: number;
+  pendingUnmountInst: number;
+  pendingUnmountNode: number;
+  pendingUnmountBranch: number;
   // Dirty-row fixed-capacity buffer (`implementation.md` Section 3.5)
   readonly dirtyRows: Int32Array;
   dirtyCount: number;
   dirtyOverflow: boolean;
-  // Branch state (`Show` / `Switch`)
+  // Branch state (`Show` / `Switch`) & `<For fallback>`
   activeBranch: number;
   branchInsts: number[];
   branchNodes: number[];
+  fallbackNode: number;
 }
 
 const DIRTY_ROW_CAPACITY = 64;
@@ -211,12 +224,24 @@ export function __pui_allocRegion(
     strKeys: [],
     instIds: new Int32Array(cap),
     rootNodes: new Int32Array(cap),
+    origIndices: new Int32Array(cap),
+    stagedCount: 0,
+    stagedNumKeys: new Float64Array(cap),
+    stagedStrKeys: [],
+    stagedOrigIndices: new Int32Array(cap),
+    planWords: new Int32Array(cap * 4),
+    planStepCount: 0,
+    cursorAnchor: endAnchor,
+    pendingUnmountInst: 0,
+    pendingUnmountNode: 0,
+    pendingUnmountBranch: -1,
     dirtyRows: new Int32Array(DIRTY_ROW_CAPACITY),
     dirtyCount: 0,
     dirtyOverflow: false,
     activeBranch: -1,
     branchInsts: [],
     branchNodes: [],
+    fallbackNode: 0,
   };
   if (reused !== undefined) {
     regions[reused] = state;
@@ -735,9 +760,9 @@ export function __pui_switchUpdate(
   if (prev >= 0) {
     const prevInst = r.branchInsts[prev] ?? 0;
     const prevNode = r.branchNodes[prev] ?? 0;
-    if (prevNode > 0 || prevInst > 0) {
-      if (keepAlive && prevNode > 0) {
-        __pui_remove(r.parentNode, prevNode);
+    if (prevNode !== 0 || prevInst > 0) {
+      if (keepAlive && prevNode !== 0) {
+        removeHandle(r.parentNode, prevNode);
       } else {
         unmountBranch(prev, prevInst, prevNode);
         r.branchInsts[prev] = 0;
@@ -752,13 +777,14 @@ export function __pui_switchUpdate(
   if (branchIndex >= 0) {
     const existingInst = r.branchInsts[branchIndex] ?? 0;
     const existingNode = r.branchNodes[branchIndex] ?? 0;
-    if (keepAlive && (existingInst > 0 || existingNode > 0)) {
-      if (existingNode > 0) {
-        __pui_insert(r.parentNode, existingNode, r.endAnchor);
+    const resolvedEnd = __pui_resolveAnchor(r.endAnchor);
+    if (keepAlive && (existingInst > 0 || existingNode !== 0)) {
+      if (existingNode !== 0) {
+        moveHandleBefore(r.parentNode, existingNode, resolvedEnd);
       }
       patchBranch(branchIndex, existingInst);
     } else {
-      const mounted = mountBranch(branchIndex, r.parentNode, r.endAnchor);
+      const mounted = mountBranch(branchIndex, r.parentNode, resolvedEnd);
       r.branchInsts[branchIndex] = mounted.instId;
       r.branchNodes[branchIndex] = mounted.rootNodeId;
     }
@@ -793,4 +819,731 @@ export function __pui_resetRegions(): void {
   regions[0] = null;
   freeRegionIds.length = 0;
   strKeyMap.clear();
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Closure Re-Entrant AOT Region Plan Machine (`TreeBorrow`-Safe)
+// ---------------------------------------------------------------------------
+
+// Plan step opcodes (`4` Int32 words per step: `[op, a, b, c]`):
+// 1 = UNMOUNT(a=instId, b=rootNodeId)
+// 2 = MOUNT_ANCHOR(a=newPos, b=origIdx, c=anchorNode)
+// 3 = MOUNT_CURSOR(a=newPos, b=origIdx) -> mount before `r.cursorAnchor`, update `r.cursorAnchor`
+// 4 = MOVE_CURSOR(a=newPos, b=instId, c=origIdx) -> insert before `r.cursorAnchor`, update `r.cursorAnchor`, patch
+// 5 = KEEP_CURSOR(a=newPos, b=instId, c=origIdx) -> update `r.cursorAnchor`, patch
+// 6 = PATCH(a=newPos, b=instId, c=origIdx) -> patch in place
+
+function ensureStagedCap(r: ListRegionState, needed: number): void {
+  if (needed <= r.stagedNumKeys.length) return;
+  let c = r.stagedNumKeys.length;
+  while (c < needed) c *= 2;
+  const nk = new Float64Array(c);
+  nk.set(r.stagedNumKeys.subarray(0, r.stagedCount));
+  r.stagedNumKeys = nk;
+  const oi = new Int32Array(c);
+  oi.set(r.stagedOrigIndices.subarray(0, r.stagedCount));
+  r.stagedOrigIndices = oi;
+}
+
+function ensureRegionMountedCap(r: ListRegionState, needed: number): void {
+  if (needed <= r.instIds.length) return;
+  let c = r.instIds.length;
+  while (c < needed) c *= 2;
+  const ni = new Int32Array(c);
+  ni.set(r.instIds);
+  r.instIds = ni;
+  const nn = new Int32Array(c);
+  nn.set(r.rootNodes);
+  r.rootNodes = nn;
+  const no = new Int32Array(c);
+  no.set(r.origIndices);
+  r.origIndices = no;
+  const nk = new Float64Array(c);
+  nk.set(r.numKeys);
+  r.numKeys = nk;
+}
+
+function pushPlanStep(r: ListRegionState, op: number, a: number, b: number, c: number): void {
+  const base = r.planStepCount * 4;
+  if (base + 4 > r.planWords.length) {
+    let cap = Math.max(16, r.planWords.length);
+    while (cap < base + 4) cap *= 2;
+    const nw = new Int32Array(cap);
+    nw.set(r.planWords.subarray(0, base));
+    r.planWords = nw;
+  }
+  r.planWords[base] = op;
+  r.planWords[base + 1] = a;
+  r.planWords[base + 2] = b;
+  r.planWords[base + 3] = c;
+  r.planStepCount += 1;
+}
+
+function firstMountedNodeOfHandle(handle: number): number {
+  if (handle > 0) return handle;
+  if (handle < 0) return firstMountedNodeOfRegion(-handle);
+  return 0;
+}
+
+function firstMountedNodeOfRegion(regionId: number): number {
+  const r = regions[regionId];
+  if (!r) return 0;
+  if (r.kind === "branch") {
+    if (r.activeBranch >= 0) {
+      return firstMountedNodeOfHandle(r.branchNodes[r.activeBranch] ?? 0);
+    }
+    return 0;
+  }
+  for (let i = 0; i < r.count; i++) {
+    const n = firstMountedNodeOfHandle(r.rootNodes[i]!);
+    if (n > 0) return n;
+  }
+  if (r.fallbackNode !== 0) {
+    return firstMountedNodeOfHandle(r.fallbackNode);
+  }
+  return 0;
+}
+
+function moveHandleBefore(parentNode: number, handle: number, anchor: number): void {
+  if (handle > 0) {
+    __pui_insert(parentNode, handle, anchor);
+    return;
+  }
+  if (handle < 0) {
+    const r = regions[-handle];
+    if (!r) return;
+    if (r.kind === "branch") {
+      if (r.activeBranch >= 0) {
+        moveHandleBefore(parentNode, r.branchNodes[r.activeBranch] ?? 0, anchor);
+      }
+      return;
+    }
+    for (let i = 0; i < r.count; i++) {
+      moveHandleBefore(parentNode, r.rootNodes[i]!, anchor);
+    }
+    if (r.count === 0 && r.fallbackNode !== 0) {
+      moveHandleBefore(parentNode, r.fallbackNode, anchor);
+    }
+  }
+}
+
+function removeHandle(parentNode: number, handle: number): void {
+  if (handle > 0) {
+    __pui_remove(parentNode, handle);
+    return;
+  }
+  if (handle < 0) {
+    const r = regions[-handle];
+    if (!r) return;
+    if (r.kind === "branch") {
+      if (r.activeBranch >= 0) {
+        removeHandle(parentNode, r.branchNodes[r.activeBranch] ?? 0);
+      }
+      return;
+    }
+    for (let i = 0; i < r.count; i++) {
+      removeHandle(parentNode, r.rootNodes[i]!);
+    }
+    if (r.count === 0 && r.fallbackNode !== 0) {
+      removeHandle(parentNode, r.fallbackNode);
+    }
+  }
+}
+
+function resolveSliceAnchor(
+  nodes: Int32Array,
+  fromIdx: number,
+  len: number,
+  fallbackEndAnchor: number,
+): number {
+  for (let i = fromIdx; i < len; i++) {
+    const n = firstMountedNodeOfHandle(nodes[i]!);
+    if (n > 0) return n;
+  }
+  return __pui_resolveAnchor(fallbackEndAnchor);
+}
+
+/**
+ * Resolve a concrete host anchor (`>= 0`) from a direct node ID (`> 0`), `0` (append),
+ * or a negative sibling region chain (`-nextRegionId < 0`).
+ */
+export function __pui_resolveAnchor(anchor: number): number {
+  let cur = anchor;
+  let guard = 0;
+  while (cur < 0 && guard++ < 1024) {
+    const regId = -cur;
+    const first = firstMountedNodeOfRegion(regId);
+    if (first > 0) return first;
+    const r = regions[regId];
+    if (!r) return 0;
+    cur = r.endAnchor;
+  }
+  return cur > 0 ? cur : 0;
+}
+
+export function __pui_setRegionAnchor(regionId: number, endAnchor: number): void {
+  const r = __pui_getRegion(regionId);
+  r.endAnchor = endAnchor;
+  r.cursorAnchor = endAnchor;
+}
+
+export function __pui_regionSetFallbackNode(regionId: number, nodeId: number): void {
+  __pui_getRegion(regionId).fallbackNode = nodeId;
+}
+
+export function __pui_regionParent(regionId: number): number {
+  return __pui_getRegion(regionId).parentNode;
+}
+
+export function __pui_regionAnchor(regionId: number): number {
+  return __pui_resolveAnchor(__pui_getRegion(regionId).endAnchor);
+}
+
+export function __pui_regionCount(regionId: number): number {
+  return __pui_getRegion(regionId).count;
+}
+
+export function __pui_regionInst(regionId: number, idx: number): number {
+  return __pui_getRegion(regionId).instIds[idx]!;
+}
+
+export function __pui_regionNode(regionId: number, idx: number): number {
+  return __pui_getRegion(regionId).rootNodes[idx]!;
+}
+
+export function __pui_regionSetCount(regionId: number, len: number): void {
+  const r = __pui_getRegion(regionId);
+  ensureRegionMountedCap(r, len);
+  r.count = len;
+}
+
+export function __pui_regionSetSlot(
+  regionId: number,
+  idx: number,
+  instId: number,
+  rootNodeId: number,
+): void {
+  const r = __pui_getRegion(regionId);
+  ensureRegionMountedCap(r, idx + 1);
+  r.instIds[idx] = instId;
+  r.rootNodes[idx] = rootNodeId;
+  r.origIndices[idx] = idx;
+}
+
+export function __pui_forStageReset(regionId: number): void {
+  const r = __pui_getRegion(regionId);
+  r.stagedCount = 0;
+  r.stagedStrKeys.length = 0;
+  r.planStepCount = 0;
+}
+
+export function __pui_forStageNum(regionId: number, key: number, origIdx: number): void {
+  const r = __pui_getRegion(regionId);
+  const pos = r.stagedCount;
+  ensureStagedCap(r, pos + 1);
+  r.stagedNumKeys[pos] = key;
+  r.stagedOrigIndices[pos] = origIdx;
+  r.stagedCount = pos + 1;
+}
+
+export function __pui_forStageStr(regionId: number, key: string, origIdx: number): void {
+  const r = __pui_getRegion(regionId);
+  const pos = r.stagedCount;
+  ensureStagedCap(r, pos + 1);
+  r.stagedStrKeys[pos] = key;
+  r.stagedOrigIndices[pos] = origIdx;
+  r.stagedCount = pos + 1;
+}
+
+export function __pui_forBuildPlanNum(regionId: number): number {
+  const r = __pui_getRegion(regionId);
+  r.kind = "num";
+  r.planStepCount = 0;
+  const newLen = r.stagedCount;
+  const newKeys = r.stagedNumKeys;
+  const newOrig = r.stagedOrigIndices;
+  const oldLen = r.count;
+  const oldKeys = r.numKeys;
+  const oldInsts = r.instIds;
+  const oldNodes = r.rootNodes;
+
+  if (checkDuplicateKeys && newLen > 1) {
+    ensureNumHashCap(newLen);
+    for (let i = 0; i < newLen; i++) {
+      const prev = numHashPut(newKeys[i]!, i);
+      if (prev !== -1) {
+        throw new Error(
+          `Perceus-UI: duplicate numeric key ${newKeys[i]!} in <For> at indices ${prev} and ${i}`,
+        );
+      }
+    }
+  }
+
+  ensureScratch(Math.max(newLen, 4));
+  ensureRegionMountedCap(r, newLen);
+
+  if (oldLen === 0 && newLen === 0) {
+    r.dirtyCount = 0;
+    r.dirtyOverflow = false;
+    return 0;
+  }
+
+  if (oldLen === 0) {
+    const resolvedEnd = __pui_resolveAnchor(r.endAnchor);
+    for (let i = 0; i < newLen; i++) {
+      r.numKeys[i] = newKeys[i]!;
+      r.origIndices[i] = newOrig[i]!;
+      pushPlanStep(r, 2, i, newOrig[i]!, resolvedEnd);
+    }
+    r.count = newLen;
+    r.dirtyCount = 0;
+    r.dirtyOverflow = false;
+    return r.planStepCount;
+  }
+
+  if (newLen === 0) {
+    for (let i = 0; i < oldLen; i++) {
+      pushPlanStep(r, 1, oldInsts[i]!, oldNodes[i]!, 0);
+    }
+    r.count = 0;
+    r.dirtyCount = 0;
+    r.dirtyOverflow = false;
+    return r.planStepCount;
+  }
+
+  let start = 0;
+  let oldEnd = oldLen - 1;
+  let newEnd = newLen - 1;
+
+  while (start <= oldEnd && start <= newEnd && Object.is(oldKeys[start]!, newKeys[start]!)) {
+    scratchInsts[start] = oldInsts[start]!;
+    scratchNodes[start] = oldNodes[start]!;
+    scratchNumKeys[start] = newKeys[start]!;
+    pushPlanStep(r, 6, start, oldInsts[start]!, newOrig[start]!);
+    start += 1;
+  }
+
+  while (oldEnd >= start && newEnd >= start && Object.is(oldKeys[oldEnd]!, newKeys[newEnd]!)) {
+    scratchInsts[newEnd] = oldInsts[oldEnd]!;
+    scratchNodes[newEnd] = oldNodes[oldEnd]!;
+    scratchNumKeys[newEnd] = newKeys[newEnd]!;
+    pushPlanStep(r, 6, newEnd, oldInsts[oldEnd]!, newOrig[newEnd]!);
+    oldEnd -= 1;
+    newEnd -= 1;
+  }
+
+  const initialAnchor =
+    newEnd + 1 < newLen
+      ? resolveSliceAnchor(scratchNodes, newEnd + 1, newLen, r.endAnchor)
+      : __pui_resolveAnchor(r.endAnchor);
+  r.cursorAnchor = initialAnchor;
+
+  if (start > oldEnd && start <= newEnd) {
+    for (let i = start; i <= newEnd; i++) {
+      scratchInsts[i] = 0;
+      scratchNodes[i] = 0;
+      scratchNumKeys[i] = newKeys[i]!;
+      pushPlanStep(r, 2, i, newOrig[i]!, initialAnchor);
+    }
+  } else if (start > newEnd && start <= oldEnd) {
+    for (let i = start; i <= oldEnd; i++) {
+      pushPlanStep(r, 1, oldInsts[i]!, oldNodes[i]!, 0);
+    }
+  } else if (start <= oldEnd && start <= newEnd) {
+    const span = newEnd - start + 1;
+    ensureNumHashCap(span);
+    for (let i = start; i <= newEnd; i++) {
+      numHashPut(newKeys[i]!, i);
+      scratchNumKeys[i] = newKeys[i]!;
+    }
+    ensureLisWorkspace(span);
+    for (let i = 0; i < span; i++) {
+      oldIdxForNew[i] = -1;
+    }
+    let moved = false;
+    let maxNewSoFar = -1;
+    for (let oldIdx = start; oldIdx <= oldEnd; oldIdx++) {
+      const newIdx = numHashGet(oldKeys[oldIdx]!);
+      if (newIdx === -1) {
+        pushPlanStep(r, 1, oldInsts[oldIdx]!, oldNodes[oldIdx]!, 0);
+      } else {
+        oldIdxForNew[newIdx - start] = oldIdx;
+        scratchInsts[newIdx] = oldInsts[oldIdx]!;
+        scratchNodes[newIdx] = oldNodes[oldIdx]!;
+        if (newIdx < maxNewSoFar) moved = true;
+        else maxNewSoFar = newIdx;
+      }
+    }
+    if (moved) {
+      markLongestIncreasingSubsequence(span);
+    }
+    for (let rel = span - 1; rel >= 0; rel--) {
+      const newIdx = start + rel;
+      const oldIdx = oldIdxForNew[rel]!;
+      if (oldIdx === -1) {
+        scratchInsts[newIdx] = 0;
+        scratchNodes[newIdx] = 0;
+        pushPlanStep(r, 3, newIdx, newOrig[newIdx]!, 0);
+      } else if (moved && lisKeepStamp[rel] !== currentLisGen) {
+        pushPlanStep(r, 4, newIdx, scratchInsts[newIdx]!, newOrig[newIdx]!);
+      } else {
+        pushPlanStep(r, 5, newIdx, scratchInsts[newIdx]!, newOrig[newIdx]!);
+      }
+    }
+  }
+
+  for (let i = 0; i < newLen; i++) {
+    r.numKeys[i] = scratchNumKeys[i]!;
+    r.instIds[i] = scratchInsts[i]!;
+    r.rootNodes[i] = scratchNodes[i]!;
+    r.origIndices[i] = newOrig[i]!;
+  }
+  r.count = newLen;
+  r.dirtyCount = 0;
+  r.dirtyOverflow = false;
+  return r.planStepCount;
+}
+
+export function __pui_forBuildPlanStr(regionId: number): number {
+  const r = __pui_getRegion(regionId);
+  r.kind = "str";
+  r.planStepCount = 0;
+  const newLen = r.stagedCount;
+  const newKeys = r.stagedStrKeys;
+  const newOrig = r.stagedOrigIndices;
+  const oldLen = r.count;
+  const oldKeys = r.strKeys;
+  const oldInsts = r.instIds;
+  const oldNodes = r.rootNodes;
+
+  if (checkDuplicateKeys && newLen > 1) {
+    strKeyMap.clear();
+    for (let i = 0; i < newLen; i++) {
+      const k = newKeys[i]!;
+      const prev = strKeyMap.get(k);
+      if (prev !== undefined) {
+        strKeyMap.clear();
+        throw new Error(
+          `Perceus-UI: duplicate string key "${k}" in <For> at indices ${prev} and ${i}`,
+        );
+      }
+      strKeyMap.set(k, i);
+    }
+    strKeyMap.clear();
+  }
+
+  ensureScratch(Math.max(newLen, 4));
+  ensureRegionMountedCap(r, newLen);
+
+  if (oldLen === 0 && newLen === 0) {
+    r.dirtyCount = 0;
+    r.dirtyOverflow = false;
+    return 0;
+  }
+
+  if (oldLen === 0) {
+    const resolvedEnd = __pui_resolveAnchor(r.endAnchor);
+    r.strKeys.length = newLen;
+    for (let i = 0; i < newLen; i++) {
+      r.strKeys[i] = newKeys[i]!;
+      r.origIndices[i] = newOrig[i]!;
+      pushPlanStep(r, 2, i, newOrig[i]!, resolvedEnd);
+    }
+    r.count = newLen;
+    r.dirtyCount = 0;
+    r.dirtyOverflow = false;
+    return r.planStepCount;
+  }
+
+  if (newLen === 0) {
+    for (let i = 0; i < oldLen; i++) {
+      pushPlanStep(r, 1, oldInsts[i]!, oldNodes[i]!, 0);
+    }
+    r.strKeys.length = 0;
+    r.count = 0;
+    r.dirtyCount = 0;
+    r.dirtyOverflow = false;
+    return r.planStepCount;
+  }
+
+  let start = 0;
+  let oldEnd = oldLen - 1;
+  let newEnd = newLen - 1;
+
+  while (start <= oldEnd && start <= newEnd && oldKeys[start] === newKeys[start]) {
+    scratchInsts[start] = oldInsts[start]!;
+    scratchNodes[start] = oldNodes[start]!;
+    pushPlanStep(r, 6, start, oldInsts[start]!, newOrig[start]!);
+    start += 1;
+  }
+
+  while (oldEnd >= start && newEnd >= start && oldKeys[oldEnd] === newKeys[newEnd]) {
+    scratchInsts[newEnd] = oldInsts[oldEnd]!;
+    scratchNodes[newEnd] = oldNodes[oldEnd]!;
+    pushPlanStep(r, 6, newEnd, oldInsts[oldEnd]!, newOrig[newEnd]!);
+    oldEnd -= 1;
+    newEnd -= 1;
+  }
+
+  const initialAnchor =
+    newEnd + 1 < newLen
+      ? resolveSliceAnchor(scratchNodes, newEnd + 1, newLen, r.endAnchor)
+      : __pui_resolveAnchor(r.endAnchor);
+  r.cursorAnchor = initialAnchor;
+
+  if (start > oldEnd && start <= newEnd) {
+    for (let i = start; i <= newEnd; i++) {
+      scratchInsts[i] = 0;
+      scratchNodes[i] = 0;
+      pushPlanStep(r, 2, i, newOrig[i]!, initialAnchor);
+    }
+  } else if (start > newEnd && start <= oldEnd) {
+    for (let i = start; i <= oldEnd; i++) {
+      pushPlanStep(r, 1, oldInsts[i]!, oldNodes[i]!, 0);
+    }
+  } else if (start <= oldEnd && start <= newEnd) {
+    const span = newEnd - start + 1;
+    strKeyMap.clear();
+    for (let i = start; i <= newEnd; i++) {
+      strKeyMap.set(newKeys[i]!, i);
+    }
+    ensureLisWorkspace(span);
+    for (let i = 0; i < span; i++) {
+      oldIdxForNew[i] = -1;
+    }
+    let moved = false;
+    let maxNewSoFar = -1;
+    for (let oldIdx = start; oldIdx <= oldEnd; oldIdx++) {
+      const newIdx = strKeyMap.get(oldKeys[oldIdx]!);
+      if (newIdx === undefined) {
+        pushPlanStep(r, 1, oldInsts[oldIdx]!, oldNodes[oldIdx]!, 0);
+      } else {
+        oldIdxForNew[newIdx - start] = oldIdx;
+        scratchInsts[newIdx] = oldInsts[oldIdx]!;
+        scratchNodes[newIdx] = oldNodes[oldIdx]!;
+        if (newIdx < maxNewSoFar) moved = true;
+        else maxNewSoFar = newIdx;
+      }
+    }
+    strKeyMap.clear();
+    if (moved) {
+      markLongestIncreasingSubsequence(span);
+    }
+    for (let rel = span - 1; rel >= 0; rel--) {
+      const newIdx = start + rel;
+      const oldIdx = oldIdxForNew[rel]!;
+      if (oldIdx === -1) {
+        scratchInsts[newIdx] = 0;
+        scratchNodes[newIdx] = 0;
+        pushPlanStep(r, 3, newIdx, newOrig[newIdx]!, 0);
+      } else if (moved && lisKeepStamp[rel] !== currentLisGen) {
+        pushPlanStep(r, 4, newIdx, scratchInsts[newIdx]!, newOrig[newIdx]!);
+      } else {
+        pushPlanStep(r, 5, newIdx, scratchInsts[newIdx]!, newOrig[newIdx]!);
+      }
+    }
+  }
+
+  r.strKeys.length = newLen;
+  for (let i = 0; i < newLen; i++) {
+    r.strKeys[i] = newKeys[i]!;
+    r.instIds[i] = scratchInsts[i]!;
+    r.rootNodes[i] = scratchNodes[i]!;
+    r.origIndices[i] = newOrig[i]!;
+  }
+  r.count = newLen;
+  r.dirtyCount = 0;
+  r.dirtyOverflow = false;
+  return r.planStepCount;
+}
+
+/**
+ * Build an O(1) dirty-row patch plan (`FOR_OP_PATCH = 6`) for element-only updates (`ArrayStructure` clear)!
+ * If `r.dirtyCount === 0 && !r.dirtyOverflow` (e.g. when dirty rows were not individually indexed or a derived
+ * closure captured another dirty field), `patchAllIfEmpty` patches all `r.count` rows.
+ */
+export function __pui_forBuildDirtyPlan(regionId: number, patchAllIfEmpty: boolean): number {
+  const r = __pui_getRegion(regionId);
+  r.planStepCount = 0;
+  if (r.dirtyOverflow || (r.dirtyCount === 0 && patchAllIfEmpty)) {
+    for (let pos = 0; pos < r.count; pos++) {
+      pushPlanStep(r, 6, pos, r.instIds[pos]!, r.origIndices[pos]!);
+    }
+  } else {
+    for (let k = 0; k < r.dirtyCount; k++) {
+      const origIdx = r.dirtyRows[k]!;
+      // Fast O(1) direct check at `pos = origIdx` when unfiltered, falling back to scan when filtered
+      if (origIdx >= 0 && origIdx < r.count && r.origIndices[origIdx] === origIdx) {
+        pushPlanStep(r, 6, origIdx, r.instIds[origIdx]!, origIdx);
+      } else {
+        for (let pos = 0; pos < r.count; pos++) {
+          if (r.origIndices[pos] === origIdx) {
+            pushPlanStep(r, 6, pos, r.instIds[pos]!, origIdx);
+            break;
+          }
+        }
+      }
+    }
+  }
+  r.dirtyCount = 0;
+  r.dirtyOverflow = false;
+  return r.planStepCount;
+}
+
+export function __pui_forPlanOp(regionId: number, step: number): number {
+  return __pui_getRegion(regionId).planWords[step * 4]!;
+}
+
+export function __pui_forPlanA(regionId: number, step: number): number {
+  return __pui_getRegion(regionId).planWords[step * 4 + 1]!;
+}
+
+export function __pui_forPlanB(regionId: number, step: number): number {
+  return __pui_getRegion(regionId).planWords[step * 4 + 2]!;
+}
+
+export function __pui_forPlanC(regionId: number, step: number): number {
+  return __pui_getRegion(regionId).planWords[step * 4 + 3]!;
+}
+
+export function __pui_forCursorAnchor(regionId: number): number {
+  return __pui_resolveAnchor(__pui_getRegion(regionId).cursorAnchor);
+}
+
+export function __pui_forRecordMount(
+  regionId: number,
+  newPos: number,
+  instId: number,
+  rootNodeId: number,
+): void {
+  const r = __pui_getRegion(regionId);
+  r.instIds[newPos] = instId;
+  r.rootNodes[newPos] = rootNodeId;
+}
+
+export function __pui_forRecordMountCursor(
+  regionId: number,
+  newPos: number,
+  instId: number,
+  rootNodeId: number,
+): void {
+  const r = __pui_getRegion(regionId);
+  r.instIds[newPos] = instId;
+  r.rootNodes[newPos] = rootNodeId;
+  const n = firstMountedNodeOfHandle(rootNodeId);
+  if (n > 0) r.cursorAnchor = n;
+}
+
+export function __pui_forApplyMoveCursor(regionId: number, newPos: number): void {
+  const r = __pui_getRegion(regionId);
+  const rowNode = r.rootNodes[newPos]!;
+  moveHandleBefore(r.parentNode, rowNode, __pui_resolveAnchor(r.cursorAnchor));
+  const n = firstMountedNodeOfHandle(rowNode);
+  if (n > 0) r.cursorAnchor = n;
+}
+
+export function __pui_forApplyKeepCursor(regionId: number, newPos: number): void {
+  const r = __pui_getRegion(regionId);
+  const n = firstMountedNodeOfHandle(r.rootNodes[newPos]!);
+  if (n > 0) r.cursorAnchor = n;
+}
+
+/**
+ * Zero-closure `<Show>` / `<Switch>` transition state machine:
+ * Returns:
+ * - `0`: nothing to mount or patch (`nextBranch < 0` and any previous branch already detached/cleared)
+ * - `1`: patch active `nextBranch` in place (`__pui_branchInst(regionId, nextBranch)`)
+ * - `2`: mount `nextBranch` fresh into `(__pui_regionParent, __pui_regionAnchor)` and call `__pui_branchRecordMount`
+ * - `3`: first unmount `(__pui_branchPendingUnmountBranch, __pui_branchPendingUnmountInst, __pui_branchPendingUnmountNode)`,
+ *        then if `nextBranch >= 0` mount `nextBranch` (or if `nextBranch < 0`, done!)
+ * - `4`: first unmount previous branch, then re-attach & patch kept-alive `nextBranch` (`__pui_branchInst`)
+ */
+export function __pui_branchBegin(
+  regionId: number,
+  nextBranch: number,
+  keepAlive: boolean,
+): number {
+  const r = __pui_getRegion(regionId);
+  r.kind = "branch";
+  r.pendingUnmountBranch = -1;
+  r.pendingUnmountInst = 0;
+  r.pendingUnmountNode = 0;
+
+  const prev = r.activeBranch;
+  if (prev === nextBranch) {
+    if (nextBranch >= 0 && (r.branchInsts[nextBranch] ?? 0) > 0) {
+      return 1;
+    }
+    return 0;
+  }
+
+  let needCallerUnmount = false;
+  if (prev >= 0) {
+    const prevInst = r.branchInsts[prev] ?? 0;
+    const prevNode = r.branchNodes[prev] ?? 0;
+    if (prevInst > 0 || prevNode !== 0) {
+      if (keepAlive && prevNode !== 0) {
+        removeHandle(r.parentNode, prevNode);
+      } else {
+        r.pendingUnmountBranch = prev;
+        r.pendingUnmountInst = prevInst;
+        r.pendingUnmountNode = prevNode;
+        r.branchInsts[prev] = 0;
+        r.branchNodes[prev] = 0;
+        needCallerUnmount = true;
+      }
+    }
+  }
+
+  r.activeBranch = nextBranch;
+
+  if (nextBranch < 0) {
+    return needCallerUnmount ? 3 : 0;
+  }
+
+  const existingInst = r.branchInsts[nextBranch] ?? 0;
+  const existingNode = r.branchNodes[nextBranch] ?? 0;
+  if (keepAlive && (existingInst > 0 || existingNode !== 0)) {
+    if (existingNode !== 0) {
+      moveHandleBefore(r.parentNode, existingNode, __pui_resolveAnchor(r.endAnchor));
+    }
+    return needCallerUnmount ? 4 : 1;
+  }
+
+  return needCallerUnmount ? 3 : 2;
+}
+
+export function __pui_branchRecordMount(
+  regionId: number,
+  branchIdx: number,
+  instId: number,
+  rootNodeId: number,
+): void {
+  const r = __pui_getRegion(regionId);
+  r.branchInsts[branchIdx] = instId;
+  r.branchNodes[branchIdx] = rootNodeId;
+}
+
+export function __pui_branchInst(regionId: number, branchIdx: number): number {
+  return __pui_getRegion(regionId).branchInsts[branchIdx] ?? 0;
+}
+
+export function __pui_branchNode(regionId: number, branchIdx: number): number {
+  return __pui_getRegion(regionId).branchNodes[branchIdx] ?? 0;
+}
+
+export function __pui_branchMaxCount(regionId: number): number {
+  return __pui_getRegion(regionId).branchInsts.length;
+}
+
+export function __pui_branchPendingUnmountBranch(regionId: number): number {
+  return __pui_getRegion(regionId).pendingUnmountBranch;
+}
+
+export function __pui_branchPendingUnmountInst(regionId: number): number {
+  return __pui_getRegion(regionId).pendingUnmountInst;
+}
+
+export function __pui_branchPendingUnmountNode(regionId: number): number {
+  return __pui_getRegion(regionId).pendingUnmountNode;
 }

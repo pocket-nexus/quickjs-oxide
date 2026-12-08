@@ -11,8 +11,9 @@ use std::rc::Rc;
 use quickjs_oxide::engine::api::core::{Js, JsString, PendingJobOutcome, Scope};
 use quickjs_oxide::engine::api::ui::{
     HostEncoding, RandomUiStep, UiBuildOptions, UiBuildProducts, UiCheckOptions, UiDiagnostic,
-    UiSeverity, build_ui_entry, build_ui_reference_entry, check_ui_entry, diagnostics_to_json,
-    generate_random_ui_case, inspect_ui_products,
+    UiRuleClass, UiSeverity, build_ui_entry, build_ui_reference_entry, check_ui_entry,
+    diagnostics_to_json, generate_random_ui_case, inspect_ui_products, run_headless_oxc_smoke,
+    verify_layer7_self_replay,
 };
 use quickjs_oxide::{CallableRef, Context, ObjectRef, Runtime, Value};
 
@@ -540,7 +541,17 @@ impl HeadlessProtocolHost {
         drop(init_model);
 
         // 3. `app.view(root)` borrowing: first view mounts whole interface
-        let _: Value = context.borrow_linear(&view_fn, ()).unwrap();
+        let _: Value = context.borrow_linear(&view_fn, ()).unwrap_or_else(|e| {
+            let extra = match &e {
+                quickjs_oxide::RuntimeError::Exception(Value::Object(o)) => {
+                    let msg: Option<String> = context.get(o, "message").ok();
+                    let stk: Option<String> = context.get(o, "stack").ok();
+                    format!("msg={msg:?} stack={stk:?}")
+                }
+                _ => String::new(),
+            };
+            panic!("initial view_fn threw on mount: {e} {extra}");
+        });
         // 4. `app.checkpoint(root)` borrowing
         let _: Value = context.borrow_linear(&checkpoint_fn, ()).unwrap();
         // 5. `wake = app.post()`
@@ -674,6 +685,7 @@ impl HeadlessProtocolHost {
             "debugName {debug_name:?} not found in mounted scene"
         );
         self.run_tick(0, Some(nid));
+        self.run_tick(0, None);
     }
 
     fn press_nth_debug_name(&mut self, debug_name: &str, idx: usize) -> bool {
@@ -683,6 +695,7 @@ impl HeadlessProtocolHost {
         let nid = val_i32(&self.context.eval(&script).unwrap());
         if nid > 0 {
             self.run_tick(0, Some(nid));
+            self.run_tick(0, None);
             true
         } else {
             self.run_tick(0, None);
@@ -804,7 +817,7 @@ function CounterView(m: Focus<Model>) {
     <View class="flex flex-col items-center p-4 gap-2 bg-slate-900">
       <Text class="text-2xl font-bold text-white">{`Count: ${m.count}`}</Text>
       <View class="flex flex-row gap-2">
-        <View class="px-4 py-2 rounded bg-blue-600 focus:ring-2 active:opacity-80" focusable debugName="inc" onPress={() => increment(m)}>
+        <View class="px-4 py-2 rounded bg-blue-600 focus:border-2 active:opacity-80" focusable debugName="inc" onPress={() => increment(m)}>
           <Text class="text-white">+</Text>
         </View>
         <View class="px-4 py-2 rounded bg-slate-700" debugName="rst" onPress={() => reset(m)}>
@@ -1035,7 +1048,12 @@ globalThis.ui.__pui_ports["data.kv"] = {
     host.input_text("todo-input", "  test perceus  ");
     host.press_debug_name("todo-submit");
     assert!(host.visible_text().contains("To do · 3 left"));
-    assert!(host.visible_text().contains("test perceus"));
+    assert!(
+        host.visible_text().contains("test perceus"),
+        "expected 'test perceus' in visible_text, got: {:?}, model: {}",
+        host.visible_text(),
+        host.encode_model()
+    );
     let put_count = val_i32(&host.context.eval("globalThis.__kv_puts.length").unwrap());
     assert_eq!(
         put_count, 1,
@@ -1063,7 +1081,7 @@ import {
   View, Text, Show, Portal, Defer, ErrorBoundary, Index,
   type Draft, type Focus, type Sub
 } from "perceus-ui";
-import { type Nav, initNav, Stack } from "perceus-ui/nav";
+import { type Nav, createNav, push, pop, depth, Stack } from "perceus-ui/nav";
 
 type Route =
   | { page: "home" }
@@ -1081,7 +1099,7 @@ interface Model {
 
 function init(): Model {
   return {
-    nav: initNav<Route>({ page: "home" }),
+    nav: createNav<Route>({ page: "home" }),
     ticks: 0,
     running: true,
     modalOpen: false,
@@ -1090,15 +1108,11 @@ function init(): Model {
 }
 
 const openDetail = tx((m: Draft<Model>, id: number) => {
-  m.nav.stack.push({ page: "detail", itemId: id });
-  m.nav.index = m.nav.stack.length - 1;
+  push(m.nav, { page: "detail", itemId: id });
 });
 
 const goHome = tx((m: Draft<Model>) => {
-  if (m.nav.stack.length > 1) {
-    m.nav.stack.pop();
-    m.nav.index = m.nav.stack.length - 1;
-  }
+  pop(m.nav);
 });
 
 const onTimerTick = tx((m: Draft<Model>) => {
@@ -1151,7 +1165,7 @@ function AppView(m: Focus<Model>) {
       <Stack nav={m.nav}>
         {(route) => <PageView m={m} route={route} />}
       </Stack>
-      <Show when={m.nav.index === 0} keepAlive>
+      <Show when={depth(m.nav) === 1} keepAlive>
         <KeepAliveCounter />
       </Show>
       <Index each={spectrum}>
@@ -1224,8 +1238,8 @@ export default defineApp({ init, view: AppView, subscriptions });
     );
     assert!(host.visible_text().contains("b0=10") || host.visible_text().contains("b0=20"));
 
-    // Physical button `"A"` (`buttons = 1`) triggers `sub.button("A", () => toggleModal(m))` -> mounts `<Portal>`!
-    host.run_tick(1, None);
+    // Physical button `"A"` (`BTN.LTRIGGER = 0x0100`) triggers `sub.button("A", () => toggleModal(m))` -> mounts `<Portal>`!
+    host.run_tick(0x0100, None);
     assert!(host.visible_text().contains("portal-overlay"));
 
     // Refresh checkpoint, then trigger `faultyStep` which mutates `m.ticks = 9999`, `spectrum[0] = 9999`, and throws!
@@ -1717,9 +1731,9 @@ export default defineApp({ init, view: V });
         d503.suggestion
     );
     assert!(
-        d503.fix
-            .as_ref()
-            .is_some_and(|f| f.replacement.contains("flex p-2"))
+        d503.fix.as_ref().is_some_and(|f| {
+            f.replacement == "flex" && &bad_503[f.span.start_byte..f.span.end_byte] == "flxe"
+        })
     );
 
     // PUI601: `fx.run(...)` rejected in `strict_mode: true`, allowed in `strict_mode: false`
@@ -1876,7 +1890,7 @@ export default defineApp({ init, view: V });
 
     let mut huge_expr = "0".to_owned();
     for _ in 0..620 {
-        huge_expr = format!("({huge_expr} + 1)");
+        huge_expr = format!("{huge_expr} + 1");
     }
     let bad_802 = format!(
         "import {{ defineApp, tx, View, Text, type Draft, type Focus }} from \"perceus-ui\";\ninterface Model {{ n: number; }}\nfunction init(): Model {{ return {{ n: 0 }}; }}\nconst unsplit = tx((d: Draft<Model>) => {{ d.n = {huge_expr}; }});\nfunction V(m: Focus<Model>) {{ return <View onPress={{() => unsplit(m)}}><Text>{{m.n}}</Text></View>; }}\nexport default defineApp({{ init, view: V }});"
@@ -2112,7 +2126,8 @@ fn layer4_perceus_on_vs_off_and_virtual_list_differential_equivalence() {
 
     // 2. `<VirtualList>` windowing + `inspect_ui_products` verification
     let vlist_src = r#"
-import { defineApp, tx, VirtualList, View, Text, type Draft, type Focus } from "perceus-ui";
+import { defineApp, tx, View, Text, type Draft, type Focus } from "perceus-ui";
+import { VirtualList } from "perceus-ui/kit";
 
 interface Row { id: number; name: string; }
 interface Model { rows: Row[]; offset: number; }
@@ -2153,3 +2168,555 @@ export default defineApp({ init, view: V });
     assert!(vhost.visible_text().contains("r5"));
     assert!(!vhost.visible_text().contains("r0"));
 }
+
+// ============================================================================
+// 4. Revised Design Tests (`D17`–`D19`, True Reference Backend, Layer 7 & Examples)
+// ============================================================================
+
+#[test]
+fn d17_rule_classes_and_permissive_fallback_to_reference_backend() {
+    // App with two `Speed` findings:
+    // - `PUI310`: calling standard JS `.filter(...)` on a linear array in a view (`D19` — never reinterpreted!)
+    // - `PUI320`: non-scalar `local({ tags: ["a", "b"] })`
+    let speed_app = r#"
+import { defineApp, tx, local, View, Text, For, type Draft, type Focus } from "perceus-ui";
+
+interface Item { id: number; name: string; keep: boolean; }
+interface Model { items: Item[]; }
+
+function init(): Model {
+  return {
+    items: [
+      { id: 1, name: "alpha", keep: true },
+      { id: 2, name: "beta", keep: false },
+      { id: 3, name: "gamma", keep: true },
+    ],
+  };
+}
+
+const flipSecond = tx((m: Draft<Model>) => {
+  m.items[1].keep = !m.items[1].keep;
+});
+
+function AppView(m: Focus<Model>) {
+  const ui = local({ tags: ["x", "y"] });
+  const kept = m.items.filter((it) => it.keep);
+  return (
+    <View class="flex flex-col p-2">
+      <Text>{`kept=${kept.length} tags=${ui.tags.length}`}</Text>
+      <For each={kept} key={(it) => it.id}>
+        {(it) => <Text>{it.name}</Text>}
+      </For>
+      <View debugName="flip" onPress={() => flipSecond(m)}><Text>Flip</Text></View>
+    </View>
+  );
+}
+
+export default defineApp({ init, view: AppView });
+"#;
+
+    // 1. Strict build (`strict_mode: true`) rejects speed findings as errors
+    let strict_err = build_virtual_single(speed_app).expect_err("strict mode must reject PUI310/PUI320");
+    let d310 = assert_has_diag_code(&strict_err, "PUI310");
+    assert_eq!(d310.rule_class, UiRuleClass::Speed);
+    assert_eq!(d310.severity, UiSeverity::Error);
+    let d320 = assert_has_diag_code(&strict_err, "PUI320");
+    assert_eq!(d320.rule_class, UiRuleClass::Speed);
+    assert_eq!(d320.severity, UiSeverity::Error);
+
+    // 2. Permissive build (`strict_mode: false`) downgrades speed findings to warnings and compiles
+    //    the entire application onto the True Reference Backend (`Implementation §2.11`)!
+    let mut perm_opts = UiBuildOptions::default();
+    perm_opts.check.strict_mode = false;
+    let perm_prod = build_virtual_files("/app/speed.tsx", &[("/app/speed.tsx", speed_app)], perm_opts.clone())
+        .expect("permissive mode must compile onto Reference Backend");
+    assert_eq!(perm_prod.build_report.backend, "reference");
+    assert!(!perm_prod.build_report.strict);
+    assert!(perm_prod.build_report.finding_count >= 2);
+    assert!(perm_prod.diagnostics.iter().any(|d| d.code == "PUI310" && d.severity == UiSeverity::Warning));
+    assert!(perm_prod.diagnostics.iter().any(|d| d.code == "PUI320" && d.severity == UiSeverity::Warning));
+
+    // Verify standard `.filter(...)` executes with exact builtin JS semantics (`D19`)!
+    let mut host = HeadlessProtocolHost::mount(&perm_prod.oxc_bytes, None);
+    assert!(host.visible_text().contains("kept=2 tags=2"));
+    assert!(host.visible_text().contains("alpha"));
+    assert!(!host.visible_text().contains("beta"));
+    host.press_debug_name("flip");
+    assert!(host.visible_text().contains("kept=3 tags=2"));
+    assert!(host.visible_text().contains("beta"));
+
+    // 3. Permissive build with `0` speed findings compiles onto the **Optimized Backend**!
+    let clean_app = r#"
+import { defineApp, Text, type Focus } from "perceus-ui";
+interface Model { n: number; }
+export default defineApp({
+  init: (): Model => ({ n: 7 }),
+  view: (m: Focus<Model>) => <Text>{`n=${m.n}`}</Text>,
+});
+"#;
+    let clean_perm = build_virtual_files("/app/clean.tsx", &[("/app/clean.tsx", clean_app)], perm_opts)
+        .expect("permissive clean build");
+    assert_eq!(clean_perm.build_report.backend, "optimized");
+    assert_eq!(clean_perm.build_report.finding_count, 0);
+}
+
+#[test]
+fn reference_backend_deep_freeze_pui311_and_revocable_cow_draft_pui215() {
+    // 1. Mutating a `Focus` slice in a view via an ordinary helper must throw `PUI311` on Reference Backend
+    let helper_plain = r#"
+export function sneakMutate(obj: any): number {
+  obj.count = 999;
+  return obj.count;
+}
+"#;
+    let freeze_app = r#"
+import { defineApp, Text, type Focus } from "perceus-ui";
+import { sneakMutate } from "./sneak.plain";
+interface Model { count: number; }
+export default defineApp({
+  init: (): Model => ({ count: 1 }),
+  view: (m: Focus<Model>) => <Text>{`${sneakMutate(m)}`}</Text>,
+});
+"#;
+    let mut ref_opts = UiBuildOptions::default();
+    ref_opts.check.strict_mode = false;
+    let mut vfiles = BTreeMap::new();
+    vfiles.insert(PathBuf::from("/app/sneak.plain.ts"), helper_plain.to_owned());
+    vfiles.insert(PathBuf::from("/app/app.tsx"), freeze_app.to_owned());
+    ref_opts.check.virtual_files = Some(vfiles);
+    let freeze_prod = build_ui_reference_entry(Path::new("/app/app.tsx"), &ref_opts)
+        .expect("Reference build of sneakMutate");
+
+    // Mounting must catch/throw `PUI311`!
+    let res = std::panic::catch_unwind(|| {
+        let _ = HeadlessProtocolHost::mount(&freeze_prod.oxc_bytes, None);
+    });
+    assert!(res.is_err(), "Focus mutation in view must throw PUI311 on Reference Backend");
+
+    // 2. Revocable COW draft (`PUI215` after tx ends + atomic rollback when tx throws!)
+    let stash_plain = r#"
+let stashedDraft: any = null;
+export function stash(d: any): void { stashedDraft = d; }
+export function readStashed(): string {
+  try {
+    return "leaked:" + stashedDraft.count;
+  } catch (e: any) {
+    return String(e?.message ?? e);
+  }
+}
+"#;
+    let cow_app = r#"
+import { defineApp, tx, View, Text, type Draft, type Focus } from "perceus-ui";
+import { stash, readStashed } from "./stash.plain";
+
+interface Model { count: number; items: number[]; probe: string; }
+
+function init(): Model {
+  return { count: 10, items: [1, 2], probe: "init" };
+}
+
+const okAndStash = tx((d: Draft<Model>) => {
+  d.count += 5;
+  stash(d);
+});
+
+const checkRevoked = tx((d: Draft<Model>) => {
+  d.probe = readStashed();
+});
+
+const atomicAbort = tx((d: Draft<Model>) => {
+  d.count = 7777;
+  d.items.push(99);
+  throw new Error("boom");
+});
+
+function V(m: Focus<Model>) {
+  return (
+    <View class="flex flex-col">
+      <Text>{`c=${m.count} len=${m.items.length} p=${m.probe}`}</Text>
+      <View debugName="b-stash" onPress={() => okAndStash(m)}><Text>S</Text></View>
+      <View debugName="b-probe" onPress={() => checkRevoked(m)}><Text>P</Text></View>
+      <View debugName="b-abort" onPress={() => atomicAbort(m)}><Text>A</Text></View>
+    </View>
+  );
+}
+
+export default defineApp({ init, view: V });
+"#;
+    let mut cow_files = BTreeMap::new();
+    cow_files.insert(PathBuf::from("/app/stash.plain.ts"), stash_plain.to_owned());
+    cow_files.insert(PathBuf::from("/app/app.tsx"), cow_app.to_owned());
+    let mut cow_opts = UiBuildOptions::default();
+    cow_opts.check.strict_mode = false;
+    cow_opts.check.virtual_files = Some(cow_files);
+    let cow_prod = build_ui_reference_entry(Path::new("/app/app.tsx"), &cow_opts)
+        .expect("Reference build of COW draft app");
+
+    let mut host = HeadlessProtocolHost::mount(&cow_prod.oxc_bytes, None);
+    host.press_debug_name("b-stash");
+    assert!(host.visible_text().contains("c=15 len=2 p=init"));
+    host.press_debug_name("b-probe");
+    assert!(
+        host.visible_text().contains("PUI215"),
+        "post-transaction Draft access must throw PUI215, got: {}",
+        host.visible_text()
+    );
+    let model_before_abort = host.encode_model();
+    host.press_debug_name("b-abort");
+    assert_eq!(
+        host.encode_model(),
+        model_before_abort,
+        "throwing transaction on Reference Backend must roll back COW draft atomically"
+    );
+}
+
+#[test]
+fn d18_three_outlets_shared_islands_plain_modules_derived_vals_and_layer7_self_replay() {
+    let plain_ts = r#"
+export interface GeoPoint { id: number; label: string; }
+export function formatPlainPoints(raw: unknown): GeoPoint[] {
+  const arr = Array.isArray(raw) ? raw : [];
+  return arr.map((x: any, i: number) => ({
+    id: Number(x?.id ?? i + 1),
+    label: String(x?.name ?? "pt").toUpperCase(),
+  }));
+}
+"#;
+    let app_tsx = r#"
+import {
+  defineApp, tx, share, pack,
+  View, Text, For,
+  type Draft, type Focus, type Shared, type Json
+} from "perceus-ui";
+import { formatPlainPoints } from "./geo.plain";
+
+interface Stats { hits: number; }
+interface Model {
+  linearCount: number;
+  stats: Stats;
+  payload: Shared<{ items: { id: number; name: string }[] }>;
+  meta: Json;
+}
+
+function init(): Model {
+  return {
+    linearCount: 1,
+    stats: { hits: 10 },
+    payload: share({ items: [{ id: 1, name: "tokyo" }, { id: 2, name: "osaka" }] }),
+    meta: { ver: 1 },
+  };
+}
+
+const addCity = tx((d: Draft<Model>, city: string) => {
+  d.linearCount += 1;
+  d.stats = pack<Stats>({ hits: d.stats.hits + 1 });
+  d.payload = share({
+    items: [...d.payload.items, { id: d.linearCount + 1, name: city }],
+  });
+});
+
+function AppView(m: Focus<Model>) {
+  const points = formatPlainPoints(m.payload.items);
+  return (
+    <View class="flex flex-col p-2">
+      <Text>{`lc=${m.linearCount} hits=${m.stats.hits} pts=${points.length}`}</Text>
+      <For each={points} key={(p) => p.id}>
+        {(p) => <Text>{p.label}</Text>}
+      </For>
+      <View debugName="add-city" onPress={() => addCity(m, "kyoto")}><Text>Add</Text></View>
+    </View>
+  );
+}
+
+export default defineApp({ init, view: AppView });
+"#;
+
+    let prod = build_virtual_files(
+        "/app/outlets.tsx",
+        &[("/app/geo.plain.ts", plain_ts), ("/app/outlets.tsx", app_tsx)],
+        UiBuildOptions::default(),
+    )
+    .expect("D18 three outlets must compile cleanly in strict mode on Optimized Backend");
+
+    assert_eq!(prod.build_report.backend, "optimized");
+    assert!(!prod.build_report.share_pack_crossings.is_empty());
+    assert!(!prod.build_report.ordinary_calls.is_empty());
+
+    let mut ref_opts = UiBuildOptions::default();
+    let mut rfiles = BTreeMap::new();
+    rfiles.insert(PathBuf::from("/app/geo.plain.ts"), plain_ts.to_owned());
+    rfiles.insert(PathBuf::from("/app/outlets.tsx"), app_tsx.to_owned());
+    ref_opts.check.virtual_files = Some(rfiles);
+    let ref_prod = build_ui_reference_entry(Path::new("/app/outlets.tsx"), &ref_opts)
+        .expect("Reference build of D18 outlets");
+
+    // Verify Layer 3 differential AND Layer 7 self-replay via `run_headless_oxc_smoke`!
+    let smoke = run_headless_oxc_smoke(
+        &prod.oxc_bytes,
+        Some(&prod.styles_bin),
+        Some(&ref_prod.oxc_bytes),
+        12,
+    )
+    .expect("Layer 3 + Layer 7 smoke on D18 outlets");
+    assert!(smoke.self_replay_verified);
+
+    // Also test interactive city addition and `encode_model()` parity!
+    let mut h_opt = HeadlessProtocolHost::mount(&prod.oxc_bytes, None);
+    let mut h_ref = HeadlessProtocolHost::mount(&ref_prod.oxc_bytes, None);
+    assert!(h_opt.visible_text().contains("TOKYO"));
+    h_opt.press_debug_name("add-city");
+    h_ref.press_debug_name("add-city");
+    assert!(h_opt.visible_text().contains("KYOTO"));
+    assert_eq!(h_opt.encode_model(), h_ref.encode_model());
+    assert_eq!(h_opt.scene_checksum(), h_ref.scene_checksum());
+
+    // Negative Layer 7 test: an IMPURE `*.plain.ts` helper with hidden mutable module state
+    // passes static compilation (ordinary JS outlet) and MUST be caught by Layer 7 self-replay
+    // when its hidden counter diverges on a second fresh runtime replay if non-deterministic,
+    // or when replaying against expected per-frame checksums!
+    let impure_plain = r#"
+export function timeDependentTag(): string {
+  return "rand-" + Math.random();
+}
+"#;
+    let impure_app = r#"
+import { defineApp, tx, View, Text, type Draft, type Focus, type Sub } from "perceus-ui";
+import { timeDependentTag } from "./impure.plain";
+interface Model { ticks: number; }
+const step = tx((d: Draft<Model>) => { d.ticks += 1; });
+export default defineApp({
+  init: (): Model => ({ ticks: 0 }),
+  view: (m: Focus<Model>) => <View><Text>{`${m.ticks}:${timeDependentTag()}`}</Text></View>,
+  subscriptions: (_m: Focus<Model>, sub: Sub) => { sub.every(16, () => step(_m)); },
+});
+"#;
+    let impure_prod = build_virtual_files(
+        "/app/impure.tsx",
+        &[
+            ("/app/impure.plain.ts", impure_plain),
+            ("/app/impure.tsx", impure_app),
+        ],
+        UiBuildOptions::default(),
+    )
+    .expect("impure *.plain.ts compiles statically via ordinary JS outlet");
+    let impure_smoke = run_headless_oxc_smoke(
+        &impure_prod.oxc_bytes,
+        Some(&impure_prod.styles_bin),
+        None,
+        4,
+    );
+    assert!(
+        impure_smoke.is_err(),
+        "Layer 7 self-replay must reject non-deterministic `*.plain.ts` helper!"
+    );
+    let _ = verify_layer7_self_replay;
+}
+
+#[test]
+fn d19_explicit_borrow_array_combinators_and_new_diagnostics_pui111_pui221_pui701_pui810() {
+    let combinators_app = r#"
+import {
+  defineApp, tx,
+  count, sum, some, every, includes, indexOf, find, findIndex, reduce, min, max, select,
+  View, Text, For,
+  type Draft, type Focus
+} from "perceus-ui";
+
+interface Entry { id: number; val: number; tag: string; }
+interface Model { list: Entry[]; nums: number[]; }
+
+function init(): Model {
+  return {
+    list: [
+      { id: 1, val: 10, tag: "a" },
+      { id: 2, val: 25, tag: "b" },
+      { id: 3, val: 5, tag: "a" },
+    ],
+    nums: [4, 8, 15],
+  };
+}
+
+const bump = tx((d: Draft<Model>) => {
+  d.list[0].val += 20;
+  d.nums.push(2);
+});
+
+function V(m: Focus<Model>) {
+  const c = count(m.list, (e) => e.tag === "a");
+  const s = sum(m.list, (e) => e.val);
+  const hasBig = some(m.list, (e) => e.val > 20);
+  const allPos = every(m.list, (e) => e.val > 0);
+  const has8 = includes(m.nums, 8);
+  const idx15 = indexOf(m.nums, 15);
+  const fIdx = findIndex(m.list, (e) => e.tag === "b");
+  const foundB = find(m.list, (e) => e.tag === "b");
+  const foundVal = foundB ? foundB.val : -1;
+  const prod = reduce(m.list, (acc, e) => acc * e.id, 1);
+  const lo = min(m.list, (e) => e.val);
+  const hi = max(m.list, (e) => e.val);
+  return (
+    <View class="flex flex-col">
+      <Text>{`c=${c} s=${s} big=${hasBig} pos=${allPos} h8=${has8} i15=${idx15} fi=${fIdx} fv=${foundVal} p=${prod} lo=${lo} hi=${hi}`}</Text>
+      <For each={select(m.list, { where: (e) => e.val >= 10 })} key={(e) => e.id}>
+        {(e) => <Text>{`${e.tag}:${e.val}`}</Text>}
+      </For>
+      <View debugName="bump" onPress={() => bump(m)}><Text>Bump</Text></View>
+    </View>
+  );
+}
+
+export default defineApp({ init, view: V });
+"#;
+
+    let opt = build_virtual_single(combinators_app)
+        .expect("All D19 borrow array combinators must compile in strict mode");
+    let rf = build_virtual_reference_single(combinators_app)
+        .expect("Reference build of D19 borrow combinators");
+
+    let mut h_opt = HeadlessProtocolHost::mount(&opt.oxc_bytes, None);
+    let mut h_ref = HeadlessProtocolHost::mount(&rf.oxc_bytes, None);
+    assert_eq!(h_opt.visible_text(), h_ref.visible_text());
+    assert!(h_opt.visible_text().contains("c=2 s=40 big=true pos=true h8=true i15=2 fi=1 fv=25 p=6 lo=5 hi=25"));
+    h_opt.press_debug_name("bump");
+    h_ref.press_debug_name("bump");
+    assert_eq!(h_opt.visible_text(), h_ref.visible_text());
+    assert_eq!(h_opt.scene_checksum(), h_ref.scene_checksum());
+
+    // `PUI111` (rule of speed): handing a linear `Focus` / `Draft` object directly to an
+    // ordinary `*.plain.ts` function without `share(...)` (`diagnostics.md` PUI111)!
+    let inspect_plain = "export function inspectPlain(obj: any): number { return Number(obj?.x ?? 0); }\n";
+    let bad_111 = r#"
+import { defineApp, Text, type Focus } from "perceus-ui";
+import { inspectPlain } from "./inspect.plain";
+interface Inner { x: number; }
+interface Model { inner: Inner; }
+export default defineApp({
+  init: (): Model => ({ inner: { x: 1 } }),
+  view: (m: Focus<Model>) => <Text>{`${inspectPlain(m.inner)}`}</Text>,
+});
+"#;
+    let err_111 = build_virtual_files(
+        "/app/bad111.tsx",
+        &[
+            ("/app/inspect.plain.ts", inspect_plain),
+            ("/app/bad111.tsx", bad_111),
+        ],
+        UiBuildOptions::default(),
+    )
+    .expect_err("passing linear slice directly to ordinary module must emit PUI111 in strict mode");
+    let diag_111 = assert_has_diag_code(&err_111, "PUI111");
+    assert_eq!(diag_111.rule_class, UiRuleClass::Speed);
+
+    // `PUI221` / `PUI311`: mutating a `Shared<T>` property through `Focus<Model>` inside a view
+    let bad_221 = r#"
+import { defineApp, share, View, Text, type Focus, type Shared } from "perceus-ui";
+interface Model { island: Shared<{ count: number }>; }
+function V(m: Focus<Model>) {
+  m.island.count = 42;
+  return <View><Text>{`${m.island.count}`}</Text></View>;
+}
+export default defineApp({
+  init: (): Model => ({ island: share({ count: 0 }) }),
+  view: V,
+});
+"#;
+    let d221 = check_virtual_single(bad_221);
+    assert!(
+        d221.iter().any(|d| matches!(d.code.as_str(), "PUI221" | "PUI311" | "PUI301") && d.rule_class == UiRuleClass::Meaning),
+        "expected PUI221/PUI311 meaning error, got: {d221:#?}"
+    );
+
+    // `PUI701` exempts `*.plain.ts` while rejecting top-level `let` in an `App` module!
+    let plain_with_const_table = "let memoHits = 0;\nexport function pureAdd(a: number, b: number): number { void memoHits; return a + b; }\n";
+    let app_using_plain = r#"
+import { defineApp, Text, type Focus } from "perceus-ui";
+import { pureAdd } from "./calc.plain";
+interface Model { a: number; b: number; }
+export default defineApp({
+  init: (): Model => ({ a: 3, b: 4 }),
+  view: (m: Focus<Model>) => <Text>{`${pureAdd(m.a, m.b)}`}</Text>,
+});
+"#;
+    let ok_plain = build_virtual_files(
+        "/app/main.tsx",
+        &[
+            ("/app/calc.plain.ts", plain_with_const_table),
+            ("/app/main.tsx", app_using_plain),
+        ],
+        UiBuildOptions::default(),
+    )
+    .expect("`*.plain.ts` must be exempt from PUI701");
+    assert!(!ok_plain.diagnostics.iter().any(|d| d.code == "PUI701"));
+    let _ = diagnostics_to_json(&ok_plain.diagnostics);
+}
+
+#[test]
+fn all_workspace_tutorials_benchmarks_and_stopwatch_factory_compile_and_execute_strict() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let packages_root = manifest_dir.join("packages");
+    let mut opts = UiBuildOptions::default();
+    opts.check.packages_root = Some(packages_root.clone());
+    opts.check.strict_mode = true;
+
+    let entries = [
+        "examples/perceus-ui/tutorials/01-counter.tsx",
+        "examples/perceus-ui/tutorials/02-todo.tsx",
+        "examples/perceus-ui/tutorials/03-tabs-dialog.tsx",
+        "examples/perceus-ui/tutorials/04-timer-subs.tsx",
+        "examples/perceus-ui/tutorials/05-async-ports.tsx",
+        "examples/perceus-ui/tutorials/06-navigation.tsx",
+        "examples/perceus-ui/tutorials/07-spectrum-workspace.tsx",
+        "examples/perceus-ui/tutorials/08-shared-outlets.tsx",
+        "examples/perceus-ui/benchmarks/hero.tsx",
+        "examples/perceus-ui/benchmarks/music.tsx",
+        "examples/perceus-ui/benchmarks/operations.tsx",
+        "examples/perceus-ui/benchmarks/stats.tsx",
+        "examples/perceus-ui/stopwatch-factory/app.tsx",
+    ];
+
+    let mut failures = Vec::new();
+    for rel in entries {
+        let entry = manifest_dir.join(rel);
+        let prod = match build_ui_entry(&entry, &opts) {
+            Ok(p) => p,
+            Err(diags) => {
+                failures.push(format!("strict Optimized build failed for `{rel}`:\n{diags:#?}"));
+                continue;
+            }
+        };
+        assert_eq!(
+            prod.build_report.backend, "optimized",
+            "`{rel}` must compile onto the Optimized Backend with 0 speed findings"
+        );
+        assert_eq!(prod.build_report.finding_count, 0);
+
+        let ref_prod = match build_ui_reference_entry(&entry, &opts) {
+            Ok(r) => r,
+            Err(diags) => {
+                failures.push(format!("Reference build failed for `{rel}`:\n{diags:#?}"));
+                continue;
+            }
+        };
+
+        match run_headless_oxc_smoke(
+            &prod.oxc_bytes,
+            Some(&prod.styles_bin),
+            Some(&ref_prod.oxc_bytes),
+            6,
+        ) {
+            Ok(smoke) => {
+                assert!(smoke.self_replay_verified, "`{rel}` Layer 7 self-replay must pass");
+            }
+            Err(err) => {
+                failures.push(format!("Layer 3/7 failed for `{rel}`:\n{err}"));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} workspace app(s) failed:\n{}",
+        failures.len(),
+        failures.join("\n========================================\n")
+    );
+}
+

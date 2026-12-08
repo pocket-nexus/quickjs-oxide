@@ -42,10 +42,10 @@ use crate::engine::code::module::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) struct ModuleBindingId(pub(super) usize);
+pub(in crate::engine::compiler) struct ModuleBindingId(pub(in crate::engine::compiler) usize);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ModuleDeclarationOrigin {
+pub(in crate::engine::compiler) enum ModuleDeclarationOrigin {
     Var,
     Lexical {
         is_const: bool,
@@ -57,19 +57,19 @@ pub(super) enum ModuleDeclarationOrigin {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ModuleImportKind {
+pub(in crate::engine::compiler) enum ModuleImportKind {
     Named,
     Namespace,
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct IrModuleBinding {
-    pub(super) name: NameId,
-    pub(super) declaration: Option<ModuleDeclarationOrigin>,
-    pub(super) declaration_scope: Option<ScopeId>,
-    pub(super) import: Option<ModuleImportKind>,
-    pub(super) is_import_meta: bool,
-    pub(super) closure_index: Option<u16>,
+pub(in crate::engine::compiler) struct IrModuleBinding {
+    pub(in crate::engine::compiler) name: NameId,
+    pub(in crate::engine::compiler) declaration: Option<ModuleDeclarationOrigin>,
+    pub(in crate::engine::compiler) declaration_scope: Option<ScopeId>,
+    pub(in crate::engine::compiler) import: Option<ModuleImportKind>,
+    pub(in crate::engine::compiler) is_import_meta: bool,
+    pub(in crate::engine::compiler) closure_index: Option<u16>,
 }
 
 #[derive(Clone, Debug)]
@@ -219,8 +219,8 @@ impl<'source> Parser<'source> {
         let export_span = self.current().span;
         self.advance()?;
         if self.typescript {
-            // `export declare ...`
-            if self.is_ts_contextual("declare")
+            // `export declare ...` or `export namespace Name { ... }`
+            if (self.is_ts_contextual("declare") || self.is_ts_contextual("namespace"))
                 && let Some(next) = self.peek_next_div_token()
                 && !next.line_terminator_before
                 && self.try_parse_ts_statement(

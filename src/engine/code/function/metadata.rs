@@ -178,6 +178,8 @@ pub enum TsFieldType {
     NestedArray(u16),
     /// Non-struct `Array` (`number[]`, `string[]`, `unknown[]`).
     Array,
+    /// Homogeneous primitive array (`number[]`, `boolean[]`, `string[]`).
+    PrimitiveArray,
     /// `Shared<T>` island holding permanently shared (`rc == 255`) plain data (`D18`).
     Shared,
     /// Any other JS type (`any`, unknown union, class, etc.).
@@ -219,6 +221,7 @@ impl TsFieldType {
             | TsFieldType::Nullable(_)
             | TsFieldType::Union { .. }
             | TsFieldType::NestedArray(_)
+            | TsFieldType::PrimitiveArray
             | TsFieldType::Array
             | TsFieldType::Shared
             | TsFieldType::Any => oxide_core::PackedFieldType::Any,
@@ -257,7 +260,9 @@ pub enum TsTypeHint {
     StructUnion { ids: [u16; 4], len: u8 },
     /// Statically annotated homogeneous struct array `T[]` / `Array<T>`.
     StructArray(u16),
-    /// Statically annotated non-struct array `number[]`, `string[]`, etc.
+    /// Statically annotated homogeneous primitive array `number[]`, `boolean[]`, `string[]`.
+    PrimitiveArray,
+    /// Statically annotated non-struct array `(T | null)[]`, `unknown[][]`, etc.
     Array,
     /// Statically annotated `Shared<T>` island (`D18`).
     Shared,
@@ -285,6 +290,7 @@ impl TsTypeHint {
             TsTypeHint::NullableStruct(id) => TsFieldType::Nullable(id),
             TsTypeHint::StructUnion { ids, len } => TsFieldType::Union { ids, len },
             TsTypeHint::StructArray(id) => TsFieldType::NestedArray(id),
+            TsTypeHint::PrimitiveArray => TsFieldType::PrimitiveArray,
             TsTypeHint::Array => TsFieldType::Array,
             TsTypeHint::Shared => TsFieldType::Shared,
             TsTypeHint::Float32Array | TsTypeHint::Unknown => TsFieldType::Any,

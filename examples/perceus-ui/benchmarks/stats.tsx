@@ -141,7 +141,7 @@ function StatsBenchView(m: Focus<StatsModel>) {
             const h = Math.max(3, Math.min(72, Math.round(msVal * 4)));
             return (
               <View
-                class={msVal > 14 ? "w-3 rounded-t bg-[#f59e0b]" : "w-3 rounded-t bg-[#22c55e]"}
+                class={msVal > 14 ? "w-3 rounded-sm bg-[#f59e0b]" : "w-3 rounded-sm bg-[#22c55e]"}
                 style={{ height: h }}
               />
             );

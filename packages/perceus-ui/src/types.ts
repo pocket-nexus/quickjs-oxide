@@ -293,6 +293,8 @@ export interface Fx {
     req: PortRequest<Res, Err, Args>,
     onResult: (result: Result<Res, Err>) => void,
   ): void;
+  /** Permissive non-replayable closure effect (`PUI601` finding in permissive mode; error in strict mode). */
+  run(effect: () => void): void;
 }
 
 export type ButtonTrigger = "press" | "release" | "hold" | "click";
@@ -736,6 +738,7 @@ export interface PuiHostUi {
   measureText(text: string, fontSlot: number): number;
   loadStyles?(buffer: ArrayBuffer | Uint8Array): void;
   getNodeBounds?(id: number): HitRect | null;
+  flushCommands?(words: Int32Array, wordLen?: number): number;
   flushCommandBuffer?(ops: Float64Array, opWords: number, strings: readonly string[]): void;
   __styleId?(classString: string): number;
   __pui_mount<M>(app: PuiMountedApp<M>): void;
@@ -749,4 +752,10 @@ export interface PuiHostUi {
 declare global {
   // eslint-disable-next-line no-var
   var ui: PuiHostUi | undefined;
+  // eslint-disable-next-line no-var
+  var __pui_style_map: Record<string, number> | undefined;
+  // eslint-disable-next-line no-var
+  var __pui_compiled_schema: string | undefined;
+  // eslint-disable-next-line no-var
+  var __pui_aot_compiled: boolean | undefined;
 }

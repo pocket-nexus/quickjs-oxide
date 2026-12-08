@@ -188,7 +188,7 @@ function MusicBenchView(m: Focus<MusicModel>) {
               <Index each={eqBars}>
                 {(barVal) => (
                   <View
-                    class="w-3 rounded-t bg-[#a855f7]"
+                    class="w-3 rounded-sm bg-[#a855f7]"
                     style={{ height: Math.max(4, Math.round(barVal)) }}
                   />
                 )}

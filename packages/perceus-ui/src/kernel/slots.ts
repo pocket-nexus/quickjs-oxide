@@ -56,6 +56,7 @@ let instAlive = new Uint8Array(instCap);
 let freeListHeads = new Int32Array(128);
 
 let globalLocalDirty = false;
+let frameHasLocalDirty = 0;
 let activeInstCount = 0;
 
 function growInt32(arr: Int32Array<ArrayBuffer>, newCap: number): Int32Array<ArrayBuffer> {
@@ -376,6 +377,22 @@ export function __pui_markLocalDirty(inst: number, bit = 1): void {
     instLocalDirty[inst] = instLocalDirty[inst]! | bit;
   }
   globalLocalDirty = true;
+  frameHasLocalDirty = 1;
+}
+
+export function __pui_consumeInstLocalDirty(inst: number): number {
+  if (inst <= 0 || inst >= instTop) return 0;
+  const mask = instLocalDirty[inst]!;
+  instLocalDirty[inst] = 0;
+  return mask;
+}
+
+export function __pui_hasFrameLocalDirty(): number {
+  return frameHasLocalDirty;
+}
+
+export function __pui_clearFrameLocalDirty(): void {
+  frameHasLocalDirty = 0;
 }
 
 export function __pui_consumeGlobalLocalDirty(): boolean {
@@ -433,6 +450,10 @@ const NODE_SLOT_MASK = 0xfffff;
 
 let hitCap = 256;
 let nodeParentTable = new Int32Array(hitCap);
+let nodeFirstChild = new Int32Array(hitCap);
+let nodeLastChild = new Int32Array(hitCap);
+let nodePrevSib = new Int32Array(hitCap);
+let nodeNextSib = new Int32Array(hitCap);
 let nodeEventMask = new Int32Array(hitCap);
 let nodeAotHandlerId = new Int32Array(hitCap);
 let nodeAotInstId = new Int32Array(hitCap);
@@ -460,6 +481,10 @@ function ensureHitCap(slot: number): void {
   let c = hitCap;
   while (c <= slot) c *= 2;
   nodeParentTable = growInt32(nodeParentTable, c);
+  nodeFirstChild = growInt32(nodeFirstChild, c);
+  nodeLastChild = growInt32(nodeLastChild, c);
+  nodePrevSib = growInt32(nodePrevSib, c);
+  nodeNextSib = growInt32(nodeNextSib, c);
   nodeEventMask = growInt32(nodeEventMask, c);
   nodeAotHandlerId = growInt32(nodeAotHandlerId, c);
   nodeAotInstId = growInt32(nodeAotInstId, c);
@@ -471,11 +496,90 @@ function ensureHitCap(slot: number): void {
   hitCap = c;
 }
 
+function unlinkChildFromParent(childSlot: number): void {
+  const oldParent = nodeParentTable[childSlot]!;
+  if (oldParent <= 0) return;
+  const ps = nodeSlot(oldParent);
+  const prev = nodePrevSib[childSlot]!;
+  const next = nodeNextSib[childSlot]!;
+  if (prev > 0) {
+    nodeNextSib[nodeSlot(prev)] = next;
+  } else if (ps < hitCap && nodeFirstChild[ps] === (nodeFirstChild[ps]!)) {
+    if (nodeSlot(nodeFirstChild[ps]!) === childSlot) {
+      nodeFirstChild[ps] = next;
+    }
+  }
+  if (next > 0) {
+    nodePrevSib[nodeSlot(next)] = prev;
+  } else if (ps < hitCap) {
+    if (nodeSlot(nodeLastChild[ps]!) === childSlot) {
+      nodeLastChild[ps] = prev;
+    }
+  }
+  nodePrevSib[childSlot] = 0;
+  nodeNextSib[childSlot] = 0;
+  nodeParentTable[childSlot] = 0;
+}
+
+export function __pui_setNodeInserted(
+  parentNodeId: number,
+  childNodeId: number,
+  anchorNodeId: number,
+): void {
+  if (parentNodeId <= 0 || childNodeId <= 0) return;
+  const ps = nodeSlot(parentNodeId);
+  const cs = nodeSlot(childNodeId);
+  ensureHitCap(Math.max(ps, cs));
+  unlinkChildFromParent(cs);
+  nodeParentTable[cs] = parentNodeId;
+
+  if (anchorNodeId > 0) {
+    const as = nodeSlot(anchorNodeId);
+    ensureHitCap(as);
+    if (nodeParentTable[as] === parentNodeId) {
+      const prev = nodePrevSib[as]!;
+      nodePrevSib[cs] = prev;
+      nodeNextSib[cs] = anchorNodeId;
+      nodePrevSib[as] = childNodeId;
+      if (prev > 0) {
+        nodeNextSib[nodeSlot(prev)] = childNodeId;
+      } else {
+        nodeFirstChild[ps] = childNodeId;
+      }
+      return;
+    }
+  }
+
+  const last = nodeLastChild[ps]!;
+  nodePrevSib[cs] = last;
+  nodeNextSib[cs] = 0;
+  if (last > 0) {
+    nodeNextSib[nodeSlot(last)] = childNodeId;
+  } else {
+    nodeFirstChild[ps] = childNodeId;
+  }
+  nodeLastChild[ps] = childNodeId;
+}
+
+export function __pui_setNodeRemoved(childNodeId: number): void {
+  if (childNodeId <= 0) return;
+  const cs = nodeSlot(childNodeId);
+  if (cs < hitCap) {
+    unlinkChildFromParent(cs);
+  }
+}
+
 export function __pui_setNodeParent(childNodeId: number, parentNodeId: number): void {
   if (childNodeId <= 0) return;
+  if (parentNodeId <= 0) {
+    __pui_setNodeRemoved(childNodeId);
+    return;
+  }
   const s = nodeSlot(childNodeId);
   ensureHitCap(s);
-  nodeParentTable[s] = parentNodeId;
+  if (nodeParentTable[s] !== parentNodeId) {
+    __pui_setNodeInserted(parentNodeId, childNodeId, 0);
+  }
 }
 
 export function __pui_getNodeParent(nodeId: number): number {
@@ -568,11 +672,64 @@ export function __pui_getNodeDebugName(nodeId: number): string | undefined {
   return nodeDebugNames.get(nodeId);
 }
 
+function collectDebugNodesDfs(rootId: number, name: string, out: number[], stopFirst: boolean): boolean {
+  const rs = nodeSlot(rootId);
+  if (rs >= hitCap) return false;
+  if (nodeDebugNames.get(rootId) === name) {
+    out.push(rootId);
+    if (stopFirst) return true;
+  }
+  let child = nodeFirstChild[rs]!;
+  while (child > 0) {
+    if (collectDebugNodesDfs(child, name, out, stopFirst)) return true;
+    const cs = nodeSlot(child);
+    child = cs < hitCap ? nodeNextSib[cs]! : 0;
+  }
+  return false;
+}
+
 export function __pui_findNodeByDebugName(name: string): number {
-  for (const [nid, dbg] of nodeDebugNames.entries()) {
-    if (dbg === name) return nid;
+  if (nodeDebugNames.size === 0) return 0;
+  const out: number[] = [];
+  if (collectDebugNodesDfs(1, name, out, true)) {
+    return out[0]!;
   }
   return 0;
+}
+
+export function __pui_findAllNodesByDebugName(name: string): number[] {
+  if (nodeDebugNames.size === 0) return [];
+  const out: number[] = [];
+  collectDebugNodesDfs(1, name, out, false);
+  return out;
+}
+
+export function __pui_installHostDriver(
+  withDispatch?: <R>(fn: () => R) => R,
+): void {
+  const host = globalThis.ui as
+    | (typeof globalThis.ui & {
+        __pui_driver?: {
+          findNodeByDebugName: (name: string) => number;
+          findAllByDebugName: (name: string) => number[];
+          fireEvent: (nid: number, code: number, arg0?: unknown, arg1?: unknown) => boolean;
+        };
+      })
+    | undefined;
+  if (!host) return;
+  host.__pui_driver = {
+    findNodeByDebugName: __pui_findNodeByDebugName,
+    findAllByDebugName: __pui_findAllNodesByDebugName,
+    fireEvent(nid: number, code: number, arg0?: unknown, arg1?: unknown): boolean {
+      const s = nodeSlot(nid);
+      const mask = s < hitCap ? nodeEventMask[s]! : 0;
+      const ordBit = code >= 1 && code <= 16 ? 1 << (code - 1) : 0;
+      const bit = (mask & ordBit) !== 0 ? ordBit : code;
+      return withDispatch
+        ? withDispatch(() => __pui_invokeNodeEvent(nid, bit, arg0, arg1))
+        : __pui_invokeNodeEvent(nid, bit, arg0, arg1);
+    },
+  };
 }
 
 export function __pui_setNodeFocusable(
@@ -710,7 +867,9 @@ export function __pui_unbindNode(nodeId: number): void {
       const idx = focusOrderList.indexOf(nodeId);
       if (idx >= 0) focusOrderList.splice(idx, 1);
     }
-    nodeParentTable[s] = 0;
+    unlinkChildFromParent(s);
+    nodeFirstChild[s] = 0;
+    nodeLastChild[s] = 0;
     nodeEventMask[s] = 0;
     nodeAotHandlerId[s] = 0;
     nodeAotInstId[s] = 0;
@@ -722,7 +881,40 @@ export function __pui_unbindNode(nodeId: number): void {
   nodeDebugNames.delete(nodeId);
 }
 
+const pendingAotDefers: Array<{ instId: number; locSlot: number }> = [];
+
+export function __pui_deferInit(instId: number, locSlot: number, frames: number): void {
+  const f = frames >= 1 ? Math.floor(frames) : 1;
+  __pui_LOC_NUMS[instLocNumBase[instId]! + locSlot] = f;
+  pendingAotDefers.push({ instId, locSlot });
+}
+
+export function __pui_deferAdvanceInPre(): boolean {
+  let anyReady = false;
+  for (let i = pendingAotDefers.length - 1; i >= 0; i--) {
+    const entry = pendingAotDefers[i]!;
+    if (entry.instId <= 0 || entry.instId >= instTop || instAlive[entry.instId] === 0) {
+      pendingAotDefers.splice(i, 1);
+      continue;
+    }
+    const idx = instLocNumBase[entry.instId]! + entry.locSlot;
+    const rem = (__pui_LOC_NUMS[idx]! | 0) - 1;
+    __pui_LOC_NUMS[idx] = rem;
+    if (rem <= 0) {
+      __pui_markLocalDirty(entry.instId);
+      pendingAotDefers.splice(i, 1);
+      anyReady = true;
+    }
+  }
+  return anyReady;
+}
+
+export function __pui_deferHasPending(): boolean {
+  return pendingAotDefers.length > 0;
+}
+
 export function __pui_resetSlots(): void {
+  pendingAotDefers.length = 0;
   __pui_NODES.fill(0);
   __pui_NUMS.fill(Number.NaN);
   __pui_CAP_NUMS.fill(0);
@@ -744,8 +936,13 @@ export function __pui_resetSlots(): void {
   instNextFree.fill(0);
   freeListHeads.fill(0);
   globalLocalDirty = false;
+  frameHasLocalDirty = 0;
 
   nodeParentTable.fill(0);
+  nodeFirstChild.fill(0);
+  nodeLastChild.fill(0);
+  nodePrevSib.fill(0);
+  nodeNextSib.fill(0);
   nodeEventMask.fill(0);
   nodeAotHandlerId.fill(0);
   nodeAotInstId.fill(0);

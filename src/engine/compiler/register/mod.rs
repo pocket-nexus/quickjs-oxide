@@ -567,9 +567,16 @@ fn lower_tree(
                 }
                 let c_layout = Layout::of_with_liveness(child, &c_analysis, &c_liveness)?;
                 if !tree.disable_perceus {
+                    let c_inferred = names.get(index).copied().flatten();
+                    let c_name = child
+                        .func_name()
+                        .filter(|n| !n.is_empty())
+                        .or(c_inferred);
                     let (c_cap_args, _) = captured_bindings(child)?;
                     let preview_mask = preview_borrow_args(
                         child,
+                        c_inferred,
+                        &tree.declared_ownership,
                         &c_analysis,
                         &c_liveness,
                         &c_cap_args,
@@ -577,10 +584,6 @@ fn lower_tree(
                         &tree.perceus_borrow_names,
                     );
                     child_preview_by_const[index] = preview_mask;
-                    let c_name = child
-                        .func_name()
-                        .filter(|n| !n.is_empty())
-                        .or_else(|| names.get(index).copied().flatten());
                     if preview_mask != 0
                         && let Some(fn_name) = c_name
                         && !fn_name.is_empty()
@@ -1412,6 +1415,10 @@ struct Lowerer<'a, 'c> {
     /// The last instruction, if it only wrote a temporary: its PC and the
     /// temporary, for retargeting into a local.
     last_dest: Option<(u32, u32)>,
+    /// Whether `last_dest`'s temporary previously held `(borrowed_temps, param_borrowed_temps)`
+    /// before `push_result` overwrote it; retargeting `last_dest` to a different register
+    /// uncovers that prior borrow in the temporary.
+    last_dest_uncovered_borrow: (bool, bool),
     checked: FxHashSet<u32>,
     literal_field_slots: FxHashMap<usize, u32>,
     literal_finishes: FxHashMap<usize, u32>,
@@ -1648,6 +1655,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             named_children: Vec::new(),
             pc: 0,
             last_dest: None,
+            last_dest_uncovered_borrow: (false, false),
             checked: FxHashSet::default(),
             literal_field_slots: FxHashMap::default(),
             literal_finishes: FxHashMap::default(),
@@ -1817,6 +1825,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         let pc = build(&mut self.builder);
         self.origins.push(self.pc);
         self.last_dest = None;
+        self.last_dest_uncovered_borrow = (false, false);
         pc
     }
 
@@ -2339,8 +2348,8 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             self.f32_array_depths &= !(1u64 << depth);
         }
         let temp = self.temp(depth);
-        self.borrowed_temps.remove(&temp);
-        self.param_borrowed_temps.remove(&temp);
+        let had_borrowed = self.borrowed_temps.remove(&temp);
+        let had_param_borrowed = self.param_borrowed_temps.remove(&temp);
         if self.spilled(depth) {
             let scratch = self.result_scratch;
             self.emit(|b| {
@@ -2358,6 +2367,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         self.stack.push(Entry::CanonF32);
         self.max_scratch = self.max_scratch.max(self.stack.len() as u32);
         self.last_dest = Some((pc, temp));
+        self.last_dest_uncovered_borrow = (had_borrowed, had_param_borrowed);
         Ok(())
     }
 
@@ -2614,8 +2624,8 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             self.f32_array_depths &= !(1u64 << depth);
         }
         let temp = self.temp(depth);
-        self.borrowed_temps.remove(&temp);
-        self.param_borrowed_temps.remove(&temp);
+        let had_borrowed = self.borrowed_temps.remove(&temp);
+        let had_param_borrowed = self.param_borrowed_temps.remove(&temp);
         if self.spilled(depth) {
             self.written(depth, self.result_scratch)?;
             self.stack.push(Entry::Canon);
@@ -2624,6 +2634,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         self.stack.push(Entry::Canon);
         self.max_scratch = self.max_scratch.max(self.stack.len() as u32);
         self.last_dest = Some((pc, temp));
+        self.last_dest_uncovered_borrow = (had_borrowed, had_param_borrowed);
         Ok(())
     }
 
@@ -2657,6 +2668,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         entry: Entry,
     ) -> Result<(), LowerError> {
         let producer = self.last_dest;
+        let uncovered = self.last_dest_uncovered_borrow;
         let spilled = self.spill_aliases(register)?;
         #[cfg(feature = "f32")]
         if self.is_f32_reg(register) {
@@ -2668,6 +2680,16 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                         Some((pc, written)) if written == temp && !spilled => {
                             self.builder.retarget(pc, dst);
                             self.last_dest = None;
+                            self.last_dest_uncovered_borrow = (false, false);
+                            if u32::from(dst) != temp && (uncovered.0 || uncovered.1) {
+                                if uncovered.0 {
+                                    self.borrowed_temps.insert(temp);
+                                }
+                                if uncovered.1 {
+                                    self.param_borrowed_temps.insert(temp);
+                                }
+                                self.clear_popped_borrowed_above()?;
+                            }
                         }
                         _ => self.mov(register, temp)?,
                     }
@@ -2704,6 +2726,16 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                         self.builder.set_op(pc, Opcode::GetF32Elem);
                         self.builder.retarget(pc, dst);
                         self.last_dest = None;
+                        self.last_dest_uncovered_borrow = (false, false);
+                        if u32::from(dst) != temp && (uncovered.0 || uncovered.1) {
+                            if uncovered.0 {
+                                self.borrowed_temps.insert(temp);
+                            }
+                            if uncovered.1 {
+                                self.param_borrowed_temps.insert(temp);
+                            }
+                            self.clear_popped_borrowed_above()?;
+                        }
                     } else {
                         let src = Self::r8(temp)?;
                         self.emit(|b| {
@@ -2752,8 +2784,19 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                     self.borrowed_temps.remove(&temp) || self.param_borrowed_temps.remove(&temp);
                 match producer {
                     Some((pc, written)) if written == temp && !spilled => {
-                        self.builder.retarget(pc, Self::r8(register)?);
+                        let dst = Self::r8(register)?;
+                        self.builder.retarget(pc, dst);
                         self.last_dest = None;
+                        self.last_dest_uncovered_borrow = (false, false);
+                        if u32::from(dst) != temp && (uncovered.0 || uncovered.1) {
+                            if uncovered.0 {
+                                self.borrowed_temps.insert(temp);
+                            }
+                            if uncovered.1 {
+                                self.param_borrowed_temps.insert(temp);
+                            }
+                            self.clear_popped_borrowed_above()?;
+                        }
                     }
                     _ if is_unique && !Self::is_wide(register) && !Self::is_wide(temp) => {
                         let (dst, src) = (Self::r8(register)?, Self::r8(temp)?);
@@ -5372,7 +5415,11 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         }
 
         // Emit linear `MoveUnique` BEFORE any `BorrowReg` so zero `BorrowedLocal`
-        // exists when moving the unique argument 0.
+        // exists when moving the unique argument 0. Also clear any popped borrowed
+        // scratch temporaries strictly above the call argument window first.
+        if site.linear_arg0.is_some() {
+            self.clear_popped_borrowed_above()?;
+        }
         if let Some(src) = site.linear_arg0 {
             if src == PerceusSource::PreMaterialized {
                 self.materialize(base + fixed)?;

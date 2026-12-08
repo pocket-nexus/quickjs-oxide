@@ -1166,6 +1166,41 @@ impl TreeUiHost {
         }
         fnv1a_byte(hash, 0xFF);
     }
+
+    /// Formats the mounted scene tree rooted at node `1` for differential diagnostics.
+    #[must_use]
+    pub fn debug_dump(&self) -> String {
+        let mut out = String::new();
+        self.dump_subtree(ROOT_NODE_ID, 0, &mut out);
+        out
+    }
+
+    fn dump_subtree(&self, id: u32, depth: usize, out: &mut String) {
+        let Ok(slot) = self.resolve_slot(id) else {
+            return;
+        };
+        let node = &self.nodes[slot];
+        for _ in 0..depth {
+            out.push_str("  ");
+        }
+        let _ = core::fmt::Write::write_fmt(
+            out,
+            format_args!(
+                "t={} style={} img={} foc={} act={} dbg={:?} props={:?} text={:?}\n",
+                node.node_type,
+                node.style_id,
+                node.image,
+                self.focused == id,
+                node.active,
+                node.debug_name.as_deref().unwrap_or(""),
+                node.props,
+                node.text
+            ),
+        );
+        for &child_id in &node.children {
+            self.dump_subtree(child_id, depth + 1, out);
+        }
+    }
 }
 
 impl UiBackend for TreeUiHost {

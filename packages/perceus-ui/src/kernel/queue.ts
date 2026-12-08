@@ -52,6 +52,8 @@ let msgHead = 0;
 let msgCount = 0;
 let msgTxId = new Int32Array(msgCap);
 let msgLensSlot = new Int32Array(msgCap);
+let msgRowKeyNum = new Float64Array(msgCap);
+let msgRowKeyStrIdx = new Int32Array(msgCap);
 let msgArgStart = new Int32Array(msgCap);
 let msgArgCount = new Int32Array(msgCap);
 
@@ -105,6 +107,8 @@ function growMsgRing(): void {
   const newCap = msgCap * 2;
   const nextTx = new Int32Array(newCap);
   const nextLens = new Int32Array(newCap);
+  const nextKeyN = new Float64Array(newCap);
+  const nextKeyS = new Int32Array(newCap);
   const nextArgS = new Int32Array(newCap);
   const nextArgC = new Int32Array(newCap);
 
@@ -112,12 +116,16 @@ function growMsgRing(): void {
     const idx = (msgHead + i) % msgCap;
     nextTx[i] = msgTxId[idx]!;
     nextLens[i] = msgLensSlot[idx]!;
+    nextKeyN[i] = msgRowKeyNum[idx]!;
+    nextKeyS[i] = msgRowKeyStrIdx[idx]!;
     nextArgS[i] = msgArgStart[idx]!;
     nextArgC[i] = msgArgCount[idx]!;
   }
 
   msgTxId = nextTx;
   msgLensSlot = nextLens;
+  msgRowKeyNum = nextKeyN;
+  msgRowKeyStrIdx = nextKeyS;
   msgArgStart = nextArgS;
   msgArgCount = nextArgC;
   msgHead = 0;
@@ -428,6 +436,95 @@ export function __pui_popMessage(): DequeuedMessage | null {
   const argCount = msgArgCount[slot]!;
 
   return { txId, lens, argStart, argCount };
+}
+
+// ---- Zero-allocation scalar AOT queue entry points (`Implementation §6.2`) ----
+
+export function __pui_beginAotMessage(): number {
+  return argTop;
+}
+
+export function __pui_pushArgNum(val: number): void {
+  ensureArgArena(1);
+  argKind[argTop] = ARG_NUMBER;
+  argNum[argTop] = val;
+  argTop += 1;
+}
+
+export function __pui_pushArgBool(val: boolean): void {
+  ensureArgArena(1);
+  argKind[argTop] = ARG_BOOLEAN;
+  argNum[argTop] = val ? 1 : 0;
+  argTop += 1;
+}
+
+export function __pui_pushArgStr(val: string): void {
+  ensureArgArena(1);
+  argKind[argTop] = ARG_STRING;
+  argStrIdx[argTop] = argStrings.push(val) - 1;
+  argTop += 1;
+}
+
+export function __pui_commitAotMessage(
+  txId: number,
+  lensId: number,
+  rowKeyNum: number,
+  rowKeyStr: string,
+  argStart: number,
+  argCount: number,
+): void {
+  if (msgCount >= maxQueueCapacity) {
+    onOverflowCallback?.(overflowPolicy, maxQueueCapacity);
+    if (overflowPolicy === "stop") {
+      throw new Error(`Perceus-UI: message queue exceeded maximum capacity (${maxQueueCapacity})`);
+    }
+    msgHead = (msgHead + 1) % msgCap;
+    msgCount -= 1;
+  }
+  if (msgCount >= msgCap) {
+    growMsgRing();
+  }
+  const slot = (msgHead + msgCount) % msgCap;
+  msgTxId[slot] = txId;
+  msgLensSlot[slot] = lensId;
+  msgRowKeyNum[slot] = rowKeyNum;
+  msgRowKeyStrIdx[slot] = rowKeyStr.length > 0 ? argStrings.push(rowKeyStr) - 1 : -1;
+  msgArgStart[slot] = argStart;
+  msgArgCount[slot] = argCount;
+  msgCount += 1;
+}
+
+export function __pui_popMessageSlot(): number {
+  if (msgCount === 0) return -1;
+  const slot = msgHead;
+  msgHead = (msgHead + 1) % msgCap;
+  msgCount -= 1;
+  return slot;
+}
+
+export function __pui_slotTxId(slot: number): number {
+  return msgTxId[slot]!;
+}
+
+export function __pui_slotLensId(slot: number): number {
+  return msgLensSlot[slot]!;
+}
+
+export function __pui_slotRowKeyNum(slot: number): number {
+  return msgRowKeyNum[slot]!;
+}
+
+export function __pui_slotRowKeyStr(slot: number): string {
+  const sidx = msgRowKeyStrIdx[slot]!;
+  return sidx >= 0 ? (argStrings[sidx] ?? "") : "";
+}
+
+export function __pui_slotArgStart(slot: number): number {
+  return msgArgStart[slot]!;
+}
+
+export function __pui_slotArgCount(slot: number): number {
+  return msgArgCount[slot]!;
 }
 
 export function __pui_readArgNum(argOffset: number): number {

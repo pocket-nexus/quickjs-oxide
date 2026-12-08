@@ -15,7 +15,11 @@ import {
   CMD_SET_STYLE,
   CMD_SET_TEXT,
 } from "./constants";
-import { __pui_setNodeParent } from "./slots";
+import {
+  __pui_setNodeInserted,
+  __pui_setNodeRemoved,
+  __pui_unbindNode,
+} from "./slots";
 
 export type HostOpEncoding = "direct" | "buffer";
 
@@ -37,7 +41,7 @@ const cmdStrings: string[] = [];
 
 // Canonical class string -> styleId fallback cache when `ui.__styleId` is omitted
 const fallbackStyleIds = new Map<string, number>();
-let nextFallbackStyleId = 1;
+let nextFallbackStyleId = 0;
 
 // Frame cost metrics (Developer Tools Channel 3: Frame cost)
 const frameCost: FrameCostMetrics = {
@@ -80,14 +84,12 @@ export function __pui_resetFrameCost(): void {
 }
 
 export function __pui_commitFrameCost(): void {
-  lastCompletedFrameCost = {
-    messages: frameCost.messages,
-    bindingsEvaluated: frameCost.bindingsEvaluated,
-    hostOps: frameCost.hostOps,
-    nodesCreated: frameCost.nodesCreated,
-    nodesDestroyed: frameCost.nodesDestroyed,
-    droppedRowMessages: frameCost.droppedRowMessages,
-  };
+  lastCompletedFrameCost.messages = frameCost.messages;
+  lastCompletedFrameCost.bindingsEvaluated = frameCost.bindingsEvaluated;
+  lastCompletedFrameCost.hostOps = frameCost.hostOps;
+  lastCompletedFrameCost.nodesCreated = frameCost.nodesCreated;
+  lastCompletedFrameCost.nodesDestroyed = frameCost.nodesDestroyed;
+  lastCompletedFrameCost.droppedRowMessages = frameCost.droppedRowMessages;
 }
 
 export function __pui_recordBindingEval(count = 1): void {
@@ -162,8 +164,17 @@ export function canonicalizeClassNames(raw: string): string {
 
 export function __pui_styleId(classString: string | undefined): number {
   if (!classString) return -1;
+  const compiledMap = globalThis.__pui_style_map;
+  if (compiledMap) {
+    const direct = compiledMap[classString];
+    if (direct !== undefined) return direct;
+  }
   const canonical = canonicalizeClassNames(classString);
   if (canonical.length === 0) return -1;
+  if (compiledMap) {
+    const mapped = compiledMap[canonical];
+    if (mapped !== undefined) return mapped;
+  }
   const host = globalThis.ui;
   if (host && typeof host.__styleId === "function") {
     return host.__styleId(canonical);
@@ -201,6 +212,7 @@ export function __pui_create(
 
 export function __pui_destroy(id: number): void {
   if (id <= 0) return;
+  __pui_unbindNode(id);
   frameCost.hostOps += 1;
   frameCost.nodesDestroyed += 1;
   if (currentEncoding === "buffer") {
@@ -212,7 +224,7 @@ export function __pui_destroy(id: number): void {
 
 export function __pui_insert(parent: number, child: number, anchor: number): void {
   if (parent <= 0 || child <= 0) return;
-  __pui_setNodeParent(child, parent);
+  __pui_setNodeInserted(parent, child, anchor);
   frameCost.hostOps += 1;
   if (currentEncoding === "buffer") {
     pushCmd4(CMD_INSERT_BEFORE, parent, child, anchor);
@@ -223,7 +235,7 @@ export function __pui_insert(parent: number, child: number, anchor: number): voi
 
 export function __pui_remove(parent: number, child: number): void {
   if (parent <= 0 || child <= 0) return;
-  __pui_setNodeParent(child, 0);
+  __pui_setNodeRemoved(child);
   frameCost.hostOps += 1;
   if (currentEncoding === "buffer") {
     pushCmd3(CMD_REMOVE_CHILD, parent, child);
@@ -298,10 +310,168 @@ export function __pui_active(id: number, on: number): void {
   getHostUi().setActive(id, on);
 }
 
+// Native `ui.flushCommands(Int32Array, wordLen)` backing buffer (`core/src/ui_host.rs` opcodes)
+const NATIVE_CMD_DESTROY_NODE = 3;
+const NATIVE_CMD_INSERT_BEFORE = 4;
+const NATIVE_CMD_REMOVE_CHILD = 5;
+const NATIVE_CMD_SET_STYLE = 6;
+const NATIVE_CMD_SET_PROP_BITS = 7;
+const NATIVE_CMD_SET_PROP_INT = 8;
+const NATIVE_CMD_SET_IMAGE = 9;
+const NATIVE_CMD_SET_FOCUS = 10;
+const NATIVE_CMD_SET_ACTIVE = 11;
+const NATIVE_CMD_SET_TEXT_UTF8 = 13;
+
+let nativeInt32Buf = new Int32Array(256);
+const f64ConvBuf = new ArrayBuffer(8);
+const f64ConvView = new Float64Array(f64ConvBuf);
+const u32ConvView = new Int32Array(f64ConvBuf);
+
+function ensureNativeInt32Cap(needed: number): void {
+  if (needed <= nativeInt32Buf.length) return;
+  let cap = nativeInt32Buf.length;
+  while (cap < needed) cap *= 2;
+  const next = new Int32Array(cap);
+  next.set(nativeInt32Buf);
+  nativeInt32Buf = next;
+}
+
+function packUtf8WordsIntoNative(str: string, offset: number): number {
+  // Encode JS string to UTF-8 bytes without requiring `TextEncoder` (`no_std` embedded engine!)
+  const bytes: number[] = [];
+  for (let i = 0; i < str.length; i++) {
+    let cp = str.charCodeAt(i);
+    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < str.length) {
+      const lo = str.charCodeAt(i + 1);
+      if (lo >= 0xdc00 && lo <= 0xdfff) {
+        cp = ((cp - 0xd800) << 10) + (lo - 0xdc00) + 0x10000;
+        i += 1;
+      }
+    }
+    if (cp < 0x80) {
+      bytes.push(cp);
+    } else if (cp < 0x800) {
+      bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    } else if (cp < 0x10000) {
+      bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    } else {
+      bytes.push(
+        0xf0 | (cp >> 18),
+        0x80 | ((cp >> 12) & 0x3f),
+        0x80 | ((cp >> 6) & 0x3f),
+        0x80 | (cp & 0x3f),
+      );
+    }
+  }
+  const byteLen = bytes.length;
+  const wordCount = (byteLen + 3) >> 2;
+  ensureNativeInt32Cap(offset + 1 + wordCount);
+  nativeInt32Buf[offset] = byteLen;
+  let bIdx = 0;
+  for (let w = 0; w < wordCount; w++) {
+    const b0 = bIdx < byteLen ? bytes[bIdx++]! : 0;
+    const b1 = bIdx < byteLen ? bytes[bIdx++]! : 0;
+    const b2 = bIdx < byteLen ? bytes[bIdx++]! : 0;
+    const b3 = bIdx < byteLen ? bytes[bIdx++]! : 0;
+    nativeInt32Buf[offset + 1 + w] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+  }
+  return offset + 1 + wordCount;
+}
+
 export function __pui_flushOps(): void {
   if (cmdLen === 0) return;
   const host = getHostUi();
-  if (host.flushCommandBuffer) {
+  if (typeof host.flushCommands === "function") {
+    let i = 0;
+    let out = 0;
+    while (i < cmdLen) {
+      const op = cmdBuf[i]!;
+      switch (op) {
+        case CMD_DESTROY_NODE:
+          ensureNativeInt32Cap(out + 2);
+          nativeInt32Buf[out++] = NATIVE_CMD_DESTROY_NODE;
+          nativeInt32Buf[out++] = cmdBuf[i + 1]! | 0;
+          i += 2;
+          break;
+        case CMD_INSERT_BEFORE:
+          ensureNativeInt32Cap(out + 4);
+          nativeInt32Buf[out++] = NATIVE_CMD_INSERT_BEFORE;
+          nativeInt32Buf[out++] = cmdBuf[i + 1]! | 0;
+          nativeInt32Buf[out++] = cmdBuf[i + 2]! | 0;
+          nativeInt32Buf[out++] = cmdBuf[i + 3]! | 0;
+          i += 4;
+          break;
+        case CMD_REMOVE_CHILD:
+          ensureNativeInt32Cap(out + 3);
+          nativeInt32Buf[out++] = NATIVE_CMD_REMOVE_CHILD;
+          nativeInt32Buf[out++] = cmdBuf[i + 1]! | 0;
+          nativeInt32Buf[out++] = cmdBuf[i + 2]! | 0;
+          i += 3;
+          break;
+        case CMD_SET_STYLE:
+          ensureNativeInt32Cap(out + 3);
+          nativeInt32Buf[out++] = NATIVE_CMD_SET_STYLE;
+          nativeInt32Buf[out++] = cmdBuf[i + 1]! | 0;
+          nativeInt32Buf[out++] = cmdBuf[i + 2]! | 0;
+          i += 3;
+          break;
+        case CMD_SET_PROP: {
+          const id = cmdBuf[i + 1]! | 0;
+          const propId = cmdBuf[i + 2]! | 0;
+          const val = cmdBuf[i + 3]!;
+          if ((val | 0) === val) {
+            ensureNativeInt32Cap(out + 4);
+            nativeInt32Buf[out++] = NATIVE_CMD_SET_PROP_INT;
+            nativeInt32Buf[out++] = id;
+            nativeInt32Buf[out++] = propId;
+            nativeInt32Buf[out++] = val | 0;
+          } else {
+            ensureNativeInt32Cap(out + 5);
+            f64ConvView[0] = val;
+            nativeInt32Buf[out++] = NATIVE_CMD_SET_PROP_BITS;
+            nativeInt32Buf[out++] = id;
+            nativeInt32Buf[out++] = propId;
+            nativeInt32Buf[out++] = u32ConvView[0]!;
+            nativeInt32Buf[out++] = u32ConvView[1]!;
+          }
+          i += 4;
+          break;
+        }
+        case CMD_SET_TEXT: {
+          const str = cmdStrings[cmdBuf[i + 2]!] ?? "";
+          ensureNativeInt32Cap(out + 3);
+          nativeInt32Buf[out++] = NATIVE_CMD_SET_TEXT_UTF8;
+          nativeInt32Buf[out++] = cmdBuf[i + 1]! | 0;
+          out = packUtf8WordsIntoNative(str, out);
+          i += 3;
+          break;
+        }
+        case CMD_SET_IMAGE:
+          ensureNativeInt32Cap(out + 3);
+          nativeInt32Buf[out++] = NATIVE_CMD_SET_IMAGE;
+          nativeInt32Buf[out++] = cmdBuf[i + 1]! | 0;
+          nativeInt32Buf[out++] = cmdBuf[i + 2]! | 0;
+          i += 3;
+          break;
+        case CMD_SET_FOCUS:
+          ensureNativeInt32Cap(out + 2);
+          nativeInt32Buf[out++] = NATIVE_CMD_SET_FOCUS;
+          nativeInt32Buf[out++] = cmdBuf[i + 1]! | 0;
+          i += 2;
+          break;
+        case CMD_SET_ACTIVE:
+          ensureNativeInt32Cap(out + 3);
+          nativeInt32Buf[out++] = NATIVE_CMD_SET_ACTIVE;
+          nativeInt32Buf[out++] = cmdBuf[i + 1]! | 0;
+          nativeInt32Buf[out++] = cmdBuf[i + 2]! | 0;
+          i += 3;
+          break;
+        default:
+          throw new Error(`Perceus-UI: unknown buffered command opcode ${op}`);
+      }
+    }
+    host.flushCommands(nativeInt32Buf, out);
+  } else if (host.flushCommandBuffer) {
     host.flushCommandBuffer(cmdBuf, cmdLen, cmdStrings);
   } else {
     let i = 0;
@@ -363,7 +533,7 @@ export function __pui_resetHostOpState(): void {
   cmdLen = 0;
   cmdStrings.length = 0;
   fallbackStyleIds.clear();
-  nextFallbackStyleId = 1;
+  nextFallbackStyleId = 0;
   __pui_resetFrameCost();
   __pui_commitFrameCost();
 }

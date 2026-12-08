@@ -8,7 +8,7 @@ use crate::engine::api::error::{Error, ErrorKind};
 use crate::engine::code::bytecode::{Instruction, compute_stack_size};
 use crate::engine::compiler::MAX_BYTECODE_STACK;
 
-pub(super) fn lowered_max_stack(code: &[Instruction]) -> Result<u16, Error> {
+pub(in crate::engine::compiler) fn lowered_max_stack(code: &[Instruction]) -> Result<u16, Error> {
     compute_stack_size(code, MAX_BYTECODE_STACK as u16)
         .map(|verified| verified.max_stack)
         .map_err(|error| {

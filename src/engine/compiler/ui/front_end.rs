@@ -301,6 +301,41 @@ pub(crate) fn parse_and_resolve_ui_module<'source>(
     Ok(tree)
 }
 
+/// Owned-source variant returning `FunctionTree<'static>` (`Cow::Owned(SourceText)`).
+pub(crate) fn parse_and_resolve_ui_module_owned(
+    raw_source: &str,
+    filename: &str,
+) -> Result<FunctionTree<'static>, Error> {
+    let source = SourceText::from_utf8(raw_source);
+    let tree = parse_and_resolve_ui_module(&source, filename)?;
+    let FunctionTree {
+        functions,
+        names,
+        source: _,
+        filename: fname,
+        module,
+        pending_unsupported,
+        path_scratch,
+        ts_schemas,
+        ts_oversized_interfaces,
+        jsx_views,
+        ui_meta,
+    } = tree;
+    Ok(FunctionTree {
+        functions,
+        names,
+        source: std::borrow::Cow::Owned(source),
+        filename: fname,
+        module,
+        pending_unsupported,
+        path_scratch,
+        ts_schemas,
+        ts_oversized_interfaces,
+        jsx_views,
+        ui_meta,
+    })
+}
+
 impl<'source> Parser<'source> {
     pub(in crate::engine::compiler) fn record_ui_param_type(
         &mut self,
@@ -522,6 +557,57 @@ mod tests {
             comp_fn.ops[count_slice]
                 .iter()
                 .all(|sop| !matches!(sop.op, IrOp::Identifier { .. }))
+        );
+    }
+
+    #[test]
+    fn single_frontend_parses_all_perceus_ui_package_and_example_files() {
+        fn collect_ts_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect_ts_files(&path, out);
+                } else if let Some(name) = path.file_name().and_then(|s| s.to_str())
+                    && (name.ends_with(".ts") || name.ends_with(".tsx"))
+                    && !name.ends_with(".d.ts")
+                    && !name.ends_with(".test.ts")
+                {
+                    out.push(path);
+                }
+            }
+        }
+
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        collect_ts_files(&manifest_dir.join("packages/perceus-ui/src"), &mut files);
+        collect_ts_files(&manifest_dir.join("examples/perceus-ui"), &mut files);
+        files.sort();
+        assert!(
+            files.len() >= 30,
+            "expected >= 30 perceus-ui package + example files, found {}",
+            files.len()
+        );
+
+        let mut failures = Vec::new();
+        for path in &files {
+            let raw = std::fs::read_to_string(path).expect("read ts/tsx file");
+            let source = SourceText::from_utf8(&raw);
+            let rel = path
+                .strip_prefix(manifest_dir)
+                .unwrap_or(path)
+                .to_string_lossy();
+            if let Err(err) = parse_and_resolve_ui_module(&source, &rel) {
+                failures.push(format!("{rel}: {err}"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "single front end failed on {} file(s):\n{}",
+            failures.len(),
+            failures.join("\n")
         );
     }
 }

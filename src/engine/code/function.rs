@@ -164,6 +164,15 @@ impl UnlinkedConstant {
             UnlinkedConstantKind::Child(function) => Some(function),
         }
     }
+
+    /// Mutably borrow a child-function draft during multi-module IR linking.
+    #[cfg(feature = "ui")]
+    pub(crate) fn as_child_mut(&mut self) -> Option<&mut UnlinkedFunction> {
+        match &mut self.0 {
+            UnlinkedConstantKind::Child(function) => Some(function),
+            _ => None,
+        }
+    }
 }
 
 impl TryFrom<PrimitiveValue> for UnlinkedConstant {
@@ -485,6 +494,72 @@ impl UnlinkedFunction {
     #[must_use]
     pub const fn debug(&self) -> Option<&UnlinkedFunctionDebug> {
         self.debug.as_ref()
+    }
+
+    #[cfg(feature = "ui")]
+    #[allow(dead_code)]
+    pub(crate) fn set_debug_filename(&mut self, filename: crate::engine::value::JsString) {
+        if let Some(dbg) = &mut self.debug {
+            dbg.filename = filename;
+        } else {
+            self.debug = Some(UnlinkedFunctionDebug {
+                filename,
+                pc2line: None,
+                source: None,
+            });
+        }
+    }
+
+    #[cfg(feature = "ui")]
+    #[allow(dead_code)]
+    pub(crate) fn closure_variables_mut(&mut self) -> &mut Vec<ClosureVariable> {
+        &mut self.closure_variables
+    }
+
+    #[cfg(feature = "ui")]
+    #[allow(dead_code)]
+    pub(crate) fn constants_mut(&mut self) -> &mut Vec<UnlinkedConstant> {
+        &mut self.constants
+    }
+
+    #[cfg(feature = "ui")]
+    #[allow(dead_code)]
+    pub(crate) fn metadata_mut(&mut self) -> &mut FunctionMetadata {
+        &mut self.metadata
+    }
+
+    #[cfg(feature = "ui")]
+    #[allow(dead_code)]
+    pub(crate) fn local_definitions_mut(&mut self) -> &mut Vec<UnlinkedVariableDefinition> {
+        &mut self.local_definitions
+    }
+
+    #[cfg(feature = "ui")]
+    #[allow(dead_code)]
+    pub(crate) fn argument_definitions_mut(&mut self) -> &mut Vec<UnlinkedVariableDefinition> {
+        &mut self.argument_definitions
+    }
+
+    #[cfg(feature = "ui")]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        Vec<Instruction>,
+        Vec<UnlinkedConstant>,
+        FunctionMetadata,
+        Vec<UnlinkedVariableDefinition>,
+        Vec<UnlinkedVariableDefinition>,
+        Vec<ClosureVariable>,
+    ) {
+        (
+            self.code,
+            self.constants,
+            self.metadata,
+            self.argument_definitions,
+            self.local_definitions,
+            self.closure_variables,
+        )
     }
 }
 

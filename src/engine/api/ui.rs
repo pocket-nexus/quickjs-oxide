@@ -1,18 +1,19 @@
 //! Public Rust entry points of the Perceus-UI v1 compiler (`qjsc ui check`,
-//! `qjsc ui build`, `qjsc ui inspect`, reference backend, and differential generator).
+//! `qjsc ui build`, `qjsc ui inspect`, Reference Backend, Layer 7 self-replay, and differential generator).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub use crate::engine::compiler::ui::diag::{
-    UiDiagnostic, UiFixEdit, UiRelatedSpan, UiSeverity, UiSpan, diagnostics_to_json,
+    UiDiagnostic, UiFixEdit, UiRelatedSpan, UiRuleClass, UiSeverity, UiSpan, diagnostics_to_json,
 };
 pub use crate::engine::compiler::ui::dirty::MergedDirtyClass;
 pub use crate::engine::compiler::ui::reference::{
     RandomUiCase, RandomUiStep, generate_random_ui_case,
 };
 pub use crate::engine::compiler::ui::report::{
-    ComponentSlotReport, DirtyClassReport, DirtyDomainReport, TxReportEntry, UiBuildReport,
+    ComponentSlotReport, CopyingArrayOpRecord, CrossingReportEntry, DirtyClassReport,
+    DirtyDomainReport, OrdinaryCallReportEntry, SplitFunctionRecord, TxReportEntry, UiBuildReport,
     UiInspectReport,
 };
 pub use crate::engine::compiler::ui::style::{
@@ -20,7 +21,6 @@ pub use crate::engine::compiler::ui::style::{
     StyleTableError, StyleTableSummary, ThemeConfig, decode_style_table,
     decode_style_table_summary, encode_style_table, inspect_style_table, pak, pkb,
 };
-pub use crate::engine::compiler::ui::tx::{CopyingArrayOpRecord, SplitFunctionRecord};
 pub use crate::engine::compiler::ui::view::HostEncoding;
 pub use oxide_core::ui_host;
 use oxide_core::ui_host::UiBackend;
@@ -30,18 +30,19 @@ use crate::engine::compiler::ui::{
     run_full_pipeline,
 };
 
-/// Options controlling static Perceus-UI dialect checking (`check_ui_entry`).
+/// Options controlling Perceus-UI dialect checking (`check_ui_entry`).
 #[derive(Clone, Debug)]
 pub struct UiCheckOptions {
     /// Optional root directory containing `"perceus-ui"` packages; falls back to embedded prelude when `None`.
     pub packages_root: Option<PathBuf>,
     /// Optional in-memory virtual file map (`path -> source`) overriding filesystem reads.
     pub virtual_files: Option<BTreeMap<PathBuf, String>>,
-    /// Reject non-replayable escape hatches such as `fx.run(...)` (`PUI601`). Enabled by default.
+    /// Enforce rules of speed as errors (`D17`). When `false` (permissive), speed rules are reported
+    /// as warnings (`finding_count`) and programs with `>= 1` speed findings run on the Reference Backend.
     pub strict_mode: bool,
     /// Optional whitelist of target host capabilities; any undeclared capability triggers `PUI620`.
     pub allowed_capabilities: Option<BTreeSet<String>>,
-    /// Maximum dirty-bit equivalence classes per mask domain before merging (`PUI810` warning; default `62`).
+    /// Maximum dirty-bit equivalence classes per mask domain before merging (`PUI810` note; default `62`).
     pub dirty_bit_budget: usize,
 }
 
@@ -86,17 +87,17 @@ impl Default for UiBuildOptions {
 pub struct UiBuildProducts {
     /// Precompiled Oxide bytecode image (`.oxc`).
     pub oxc_bytes: Vec<u8>,
-    /// Generated TypeScript bundle source (for `--emit-ts` debugging and inspection).
+    /// Human-readable direct IR & Perceus ownership summary (`--print-ir` / `--emit-ts`).
     pub generated_ts_debug: String,
     /// Compiled `DCST` v2 binary style table (`styles.bin`).
     pub styles_bin: Vec<u8>,
     /// JSON style & image resource manifest (`style-manifest.json`).
     pub style_manifest_json: String,
-    /// JSON application manifest (`version`, `schema`, `capabilities`, `transactions`).
+    /// JSON application manifest (`version`, `schema`, `backend`, `strict`, `capabilities`, `transactions`).
     pub app_manifest_json: String,
     /// Machine-readable and human-readable Build Report (`--report`).
     pub build_report: UiBuildReport,
-    /// Non-error warnings (such as `PUI810` merged dirty-bit classes) emitted during build.
+    /// Non-error diagnostics (speed findings in permissive mode and `PUI810` notes) emitted during build.
     pub diagnostics: Vec<UiDiagnostic>,
 }
 
@@ -118,8 +119,11 @@ pub fn check_ui_entry(entry_path: &Path, options: &UiCheckOptions) -> Vec<UiDiag
     run_check_pipeline(entry_path, &cfg)
 }
 
-/// Compile a Perceus-UI `.tsx` entry point using the **Optimized Incremental Backend**
-/// into `.oxc` bytecode, `DCST` binary styles, manifests, and a Build Report.
+/// Compile a Perceus-UI `.tsx` entry point (`D17`):
+/// - in strict mode (or permissive mode with `0` speed findings), compiles via the
+///   **Optimized Incremental Backend** into `.oxc` bytecode verified by `PUI801`;
+/// - in permissive mode with `>= 1` speed findings, compiles via the **Reference Backend**
+///   (`Implementation §2.11`) while reporting all findings in `diagnostics` and `build_report`.
 pub fn build_ui_entry(
     entry_path: &Path,
     options: &UiBuildOptions,
@@ -150,9 +154,9 @@ pub fn build_ui_entry(
     })
 }
 
-/// Compile a Perceus-UI `.tsx` entry point using the **Naive Full-Rebuild Reference Backend**
-/// (no dirty-bit gating, no `NUMS` slot caching, no region/LIS reconciliation) for Layer 3
-/// frame-by-frame scene checksum differential verification.
+/// Compile a Perceus-UI `.tsx` entry point explicitly onto the **True Reference Backend**
+/// (`Implementation §2.11`: frozen ordinary JS model, copy-on-write revocable drafts, ordinary
+/// JS reconciler) for Layer 3 frame-by-frame scene checksum differential verification.
 pub fn build_ui_reference_entry(
     entry_path: &Path,
     options: &UiBuildOptions,
@@ -192,7 +196,7 @@ pub fn inspect_ui_products(
     inspect_artifacts(oxc_bytes, styles_bin, app_manifest_json)
 }
 
-/// Summary of an automated headless Protocol v1 smoke & differential test run (`qjsc ui test`).
+/// Summary of an automated headless Protocol v1 smoke, Layer 3 differential, and Layer 7 self-replay run (`qjsc ui test`).
 #[derive(Clone, Debug)]
 pub struct HeadlessSmokeOutcome {
     pub schema: String,
@@ -204,6 +208,7 @@ pub struct HeadlessSmokeOutcome {
     pub gc_collections: u64,
     pub tape_text: String,
     pub encoded_model: String,
+    pub self_replay_verified: bool,
 }
 
 fn boot_oxc_driver(
@@ -236,7 +241,11 @@ fn boot_oxc_driver(
     }
     match runtime.run_image(oxc_bytes) {
         Ok(Ok(_)) => {}
-        Ok(Err(_)) => return Err("application image threw an uncaught exception during evaluation".to_owned()),
+        Ok(Err(_)) => {
+            return Err(
+                "application image threw an uncaught exception during evaluation".to_owned(),
+            );
+        }
         Err(e) => return Err(format!("failed to decode OXBC image: {e}")),
     }
     runtime
@@ -255,8 +264,9 @@ fn boot_oxc_driver(
     Ok((runtime, driver))
 }
 
-/// Run a compiled `.oxc` image on [`ui_host::TreeUiHost`] for `frames` ticks (and optionally compare
-/// frame-by-frame against a `reference_oxc` image for Layer 3 semantic differential testing).
+/// Run a compiled `.oxc` image on [`ui_host::TreeUiHost`] for `frames` ticks, optionally comparing
+/// frame-by-frame against a `reference_oxc` image (Layer 3 semantic differential), and automatically
+/// verifying Layer 7 deterministic tape self-replay (`D18`, `Quality & Tooling §2`).
 pub fn run_headless_oxc_smoke(
     oxc_bytes: &[u8],
     styles_bin: Option<&[u8]>,
@@ -279,16 +289,18 @@ pub fn run_headless_oxc_smoke(
         let ref_ck = rdrv.scene_checksum();
         if mount_checksum != ref_ck {
             return Err(format!(
-                "Layer 3 differential mismatch at mount: optimized=0x{mount_checksum:016x} vs reference=0x{ref_ck:016x}"
+                "Layer 3 differential mismatch at mount: optimized=0x{mount_checksum:016x} vs reference=0x{ref_ck:016x}\n--- OPTIMIZED ---\n{}--- REFERENCE ---\n{}",
+                drv.backend().debug_dump(),
+                rdrv.backend().debug_dump()
             ));
         }
     }
 
     let gc_before = rt.telemetry().gc_collections;
     let mut idle_skipped = 0usize;
+    let mut per_frame_models = Vec::with_capacity(frames);
     for step in 1..=frames {
         let tick = step as u64;
-        // Exercise button A/B edges and periodic idle ticks deterministically.
         let buttons = match step % 10 {
             3 => 1,
             7 => 2,
@@ -305,6 +317,11 @@ pub fn run_headless_oxc_smoke(
         if out.skipped_idle {
             idle_skipped += 1;
         }
+        let step_model = drv
+            .encode_model(&mut rt)
+            .map_err(|e| format!("encode_model at tick {tick} failed: {e}"))?;
+        per_frame_models.push((tick, step_model));
+
         if let Some((ref mut rrt, ref mut rdrv)) = ref_pair {
             rdrv.tick(rrt, input)
                 .map_err(|e| format!("reference tick {tick} failed: {e}"))?;
@@ -312,7 +329,9 @@ pub fn run_headless_oxc_smoke(
             let ref_ck = rdrv.scene_checksum();
             if opt_ck != ref_ck {
                 return Err(format!(
-                    "Layer 3 differential mismatch at tick {tick}: optimized=0x{opt_ck:016x} vs reference=0x{ref_ck:016x}"
+                    "Layer 3 differential mismatch at tick {tick}: optimized=0x{opt_ck:016x} vs reference=0x{ref_ck:016x}\n--- OPTIMIZED ---\n{}--- REFERENCE ---\n{}",
+                    drv.backend().debug_dump(),
+                    rdrv.backend().debug_dump()
                 ));
             }
         }
@@ -334,6 +353,17 @@ pub fn run_headless_oxc_smoke(
         rdrv.teardown(&mut rrt);
     }
 
+    // Automatic Layer 7 Tape Self-Replay (`D18` / `Quality & Tooling §2`):
+    // Re-runs the recorded tape in a fresh `Runtime` and verifies both scene checksum AND
+    // encoded model equality on every single frame (catching impure `*.plain.ts` helpers!).
+    verify_layer7_self_replay(
+        oxc_bytes,
+        styles_bin,
+        &tape_text,
+        Some(&per_frame_models),
+        &encoded_model,
+    )?;
+
     Ok(HeadlessSmokeOutcome {
         schema,
         mount_checksum,
@@ -344,7 +374,118 @@ pub fn run_headless_oxc_smoke(
         gc_collections: gc_after.saturating_sub(gc_before),
         tape_text,
         encoded_model,
+        self_replay_verified: true,
     })
+}
+
+fn perturb_runtime_ambient_entropy(runtime: &mut oxide_core::Runtime) -> Result<(), String> {
+    let probe_oxc =
+        crate::engine::api::image::compile_script_image(b"Math.random();", "__pui_layer7_probe.js")
+            .map_err(|e| format!("failed to compile entropy probe: {e}"))?;
+    let _ = runtime
+        .run_image(&probe_oxc)
+        .map_err(|e| format!("failed to run entropy probe: {e}"))?;
+    Ok(())
+}
+
+/// Layer 7 deterministic tape self-replay verification (`Quality & Tooling §2`, `D18`):
+/// replays `tape_text` in a clean VM (with perturbed ambient PRNG state so hidden `Math.random()`
+/// calls inside ordinary `*.plain.ts` helpers cannot hide behind identical startup seeds) and checks
+/// every frame's scene checksum (plus per-frame encoded model snapshots when provided, and final model).
+pub fn verify_layer7_self_replay(
+    oxc_bytes: &[u8],
+    styles_bin: Option<&[u8]>,
+    tape_text: &str,
+    expected_frame_models: Option<&[(u64, String)]>,
+    expected_final_model: &str,
+) -> Result<(), String> {
+    let tape = ui_host::Tape::decode(tape_text).map_err(|e| format!("invalid tape: {e}"))?;
+    let mut rt = oxide_core::Runtime::new(oxide_core::RuntimeOptions::default())
+        .map_err(|e| format!("failed to create core runtime: {e:?}"))?;
+    perturb_runtime_ambient_entropy(&mut rt)?;
+    let host = ui_host::TreeUiHost::with_viewport(tape.viewport.0, tape.viewport.1);
+    let mut drv = ui_host::LinearAppDriver::with_config(host, tape.viewport, tape.tick_hz);
+    drv.set_dev_atomic_mode(false);
+    drv.install(&mut rt)
+        .map_err(|e| format!("failed to install globalThis.ui: {e}"))?;
+    if let Some(dcst) = styles_bin {
+        drv.backend_mut()
+            .load_styles(dcst)
+            .map_err(|e| format!("failed to load DCST styles: {e}"))?;
+    }
+    match rt.run_image(oxc_bytes) {
+        Ok(Ok(_)) => {}
+        Ok(Err(_)) => {
+            return Err("application image threw during Layer 7 evaluation".to_owned());
+        }
+        Err(e) => return Err(format!("failed to decode OXBC image: {e}")),
+    }
+    rt.run_jobs()
+        .map_err(|_| "promise job failed after evaluating application image".to_owned())?;
+    drv.mount(&mut rt)
+        .map_err(|e| format!("Protocol v1 mount failed: {e}"))?;
+    drv.stop_recording();
+
+    if let Some(expected_mount) = tape.initial_checksum {
+        let got_mount = drv.scene_checksum();
+        if got_mount != expected_mount {
+            drv.teardown(&mut rt);
+            return Err(format!(
+                "Layer 7 self-replay mount checksum mismatch (impure `init()` or ordinary module state): expected 0x{expected_mount:016x}, got 0x{got_mount:016x}"
+            ));
+        }
+    }
+
+    for (idx, frame) in tape.frames.iter().enumerate() {
+        for d in &frame.deliveries {
+            drv.queue_delivery(d.request_id, d.ok, d.value.clone());
+        }
+        let input = ui_host::TickInput {
+            tick: frame.tick,
+            buttons: frame.buttons,
+            touches: frame.touches.clone(),
+            hits: frame.hits.clone(),
+        };
+        drv.tick(&mut rt, input).map_err(|e| {
+            format!(
+                "Layer 7 self-replay frame #{idx} (tick {}) failed: {e}",
+                frame.tick
+            )
+        })?;
+        let got_ck = drv.scene_checksum();
+        if got_ck != frame.expected_checksum {
+            drv.teardown(&mut rt);
+            return Err(format!(
+                "Layer 7 self-replay scene checksum mismatch at frame #{idx} (tick {}): expected 0x{:016x}, got 0x{got_ck:016x} (check ordinary `*.plain.ts` helpers for hidden state or non-determinism)",
+                frame.tick, frame.expected_checksum
+            ));
+        }
+        if let Some(models) = expected_frame_models
+            && let Some((_, exp_m)) = models.get(idx)
+        {
+            let got_m = drv
+                .encode_model(&mut rt)
+                .map_err(|e| format!("Layer 7 self-replay encode_model failed: {e}"))?;
+            if got_m != *exp_m {
+                drv.teardown(&mut rt);
+                return Err(format!(
+                    "Layer 7 self-replay model divergence at frame #{idx} (tick {}): expected `{exp_m}`, got `{got_m}`",
+                    frame.tick
+                ));
+            }
+        }
+    }
+
+    let final_m = drv
+        .encode_model(&mut rt)
+        .map_err(|e| format!("Layer 7 self-replay final encode_model failed: {e}"))?;
+    drv.teardown(&mut rt);
+    if final_m != expected_final_model {
+        return Err(format!(
+            "Layer 7 self-replay final model mismatch: expected `{expected_final_model}`, got `{final_m}`"
+        ));
+    }
+    Ok(())
 }
 
 /// Replay a serialized `PUI_TAPE v1` tape against `oxc_bytes` up to `max_frames`
@@ -412,7 +553,7 @@ pub fn replay_headless_oxc_tape(
 pub fn dev_reload_cycle(
     oxc_bytes: &[u8],
     styles_bin: Option<&[u8]>,
-     new_schema: &str,
+    new_schema: &str,
     previous_schema: Option<&str>,
     previous_encoded_model: Option<&str>,
     ticks: usize,

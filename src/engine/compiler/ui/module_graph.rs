@@ -1,23 +1,123 @@
-//! Multi-module graph resolution, `PUI7xx` / `PUI201` checks, deterministic symbol
-//! mangling, cross-module unified type environment, and reachability tree-shaking
+//! Single-frontend multi-module graph resolution, embedded `packages/perceus-ui/src/**`
+//! loader (`D15`), `ModuleRole` classification (`D18`), compile-time `defineTheme`
+//! evaluation (`Implementation §2.9`), and `PUI7xx` / `PUI201` static checks
 //! (`docs/perceus-ui/implementation.md#23-the-module-graph`).
-#![allow(dead_code, clippy::result_large_err, clippy::needless_range_loop)]
+#![allow(dead_code, clippy::too_many_arguments)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
-use crate::engine::compiler::lexer::Span;
-use crate::engine::compiler::ui::ast::{
-    ConstEnumValue, UiArrowBody, UiBindingPattern, UiCallArg, UiConstEnumDecl, UiExpr,
-    UiInterfaceDecl, UiJsxAttr, UiJsxAttrValue, UiJsxChild, UiJsxNode, UiModuleAst, UiObjProp,
-    UiParam, UiStmt, UiTopDecl, UiType, UiTypeAliasDecl, VarDeclKind, parse_ui_module,
+use crate::engine::code::bytecode::Instruction;
+use crate::engine::code::function::metadata::{ClosureSource, ClosureVariableName};
+use crate::engine::code::module::{ModuleExportTarget, ModuleImportName};
+use crate::engine::compiler::lexer::{Position, Span};
+use crate::engine::compiler::model::ir::function::FunctionTree;
+use crate::engine::compiler::model::ir::{FunctionId, IrConstant, IrOp, SpannedIrOp};
+use crate::engine::compiler::module::{ModuleBindingId, ModuleDeclarationOrigin};
+use crate::engine::compiler::ui::diag::{UiDiagnostic, UiSpan};
+use crate::engine::compiler::ui::front_end::{
+    UiMarkKind, UiTypeExpr, parse_and_resolve_ui_module_owned,
 };
-use crate::engine::compiler::ui::diag::{UiDiagnostic, UiFixEdit, UiSpan};
+use crate::engine::compiler::ui::style::ThemeConfig;
+use crate::engine::value::PrimitiveValue;
 
 pub type ModuleId = usize;
 
-/// Built-in compiler intrinsics exported by `"perceus-ui"`.
+/// Virtual prefix representing embedded `packages/perceus-ui/src/**` files (`D15`).
+pub const EMBEDDED_PKG_PREFIX: &str = "/__perceus_ui__";
+
+/// Authoritative embedded `packages/perceus-ui/src/**` files (`D15` — zero duplicate JS strings!).
+pub const EMBEDDED_PERCEUS_UI_FILES: &[(&str, &str)] = &[
+    (
+        "/__perceus_ui__/index.ts",
+        include_str!("../../../../packages/perceus-ui/src/index.ts"),
+    ),
+    (
+        "/__perceus_ui__/types.ts",
+        include_str!("../../../../packages/perceus-ui/src/types.ts"),
+    ),
+    (
+        "/__perceus_ui__/jsx-runtime.ts",
+        include_str!("../../../../packages/perceus-ui/src/jsx-runtime.ts"),
+    ),
+    (
+        "/__perceus_ui__/jsx-dev-runtime.ts",
+        include_str!("../../../../packages/perceus-ui/src/jsx-dev-runtime.ts"),
+    ),
+    (
+        "/__perceus_ui__/nav.tsx",
+        include_str!("../../../../packages/perceus-ui/src/nav.tsx"),
+    ),
+    (
+        "/__perceus_ui__/kit.tsx",
+        include_str!("../../../../packages/perceus-ui/src/kit.tsx"),
+    ),
+    (
+        "/__perceus_ui__/test.ts",
+        include_str!("../../../../packages/perceus-ui/src/test.ts"),
+    ),
+    (
+        "/__perceus_ui__/kernel/index.ts",
+        include_str!("../../../../packages/perceus-ui/src/kernel/index.ts"),
+    ),
+    (
+        "/__perceus_ui__/kernel/constants.ts",
+        include_str!("../../../../packages/perceus-ui/src/kernel/constants.ts"),
+    ),
+    (
+        "/__perceus_ui__/kernel/slots.ts",
+        include_str!("../../../../packages/perceus-ui/src/kernel/slots.ts"),
+    ),
+    (
+        "/__perceus_ui__/kernel/host_ops.ts",
+        include_str!("../../../../packages/perceus-ui/src/kernel/host_ops.ts"),
+    ),
+    (
+        "/__perceus_ui__/kernel/queue.ts",
+        include_str!("../../../../packages/perceus-ui/src/kernel/queue.ts"),
+    ),
+    (
+        "/__perceus_ui__/kernel/ports.ts",
+        include_str!("../../../../packages/perceus-ui/src/kernel/ports.ts"),
+    ),
+    (
+        "/__perceus_ui__/kernel/lists.ts",
+        include_str!("../../../../packages/perceus-ui/src/kernel/lists.ts"),
+    ),
+    (
+        "/__perceus_ui__/kernel/timers_subs.ts",
+        include_str!("../../../../packages/perceus-ui/src/kernel/timers_subs.ts"),
+    ),
+    (
+        "/__perceus_ui__/kernel/input.ts",
+        include_str!("../../../../packages/perceus-ui/src/kernel/input.ts"),
+    ),
+    (
+        "/__perceus_ui__/kernel/codecs.ts",
+        include_str!("../../../../packages/perceus-ui/src/kernel/codecs.ts"),
+    ),
+    (
+        "/__perceus_ui__/kernel/runtime.ts",
+        include_str!("../../../../packages/perceus-ui/src/kernel/runtime.ts"),
+    ),
+];
+
+/// Classification of a module in the Perceus-UI program (`D18`, `Implementation §2.3`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ModuleRole {
+    /// `packages/perceus-ui/src/**` framework kernel, `nav.tsx`, `kit.tsx`, `test.ts`.
+    Framework,
+    /// `*.host.ts` / `*.host.js` host simulator / port mock module (exempt from `PUI701` and purity checks).
+    Host,
+    /// `*.plain.ts` / `*.plain.js` or external package module (exempt from dialect rules, pure by promise, verified by Layer 7 replay).
+    Ordinary,
+    /// Application `.ts` / `.tsx` dialect module.
+    App,
+}
+
+/// Built-in compiler intrinsics exported by `"perceus-ui"` (and `"perceus-ui/kit"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IntrinsicKind {
     // App & State
     DefineApp,
@@ -31,10 +131,19 @@ pub enum IntrinsicKind {
     Clone,
     Encode,
     Decode,
+    Share,
+    Pack,
     Cx,
     NextRandom,
     DefineTheme,
-    // Array combinators
+    // D19 Borrow-only array operations (`programming-model.md` §6.1)
+    Some,
+    Every,
+    Includes,
+    IndexOf,
+    Find,
+    FindIndex,
+    Reduce,
     Count,
     Sum,
     Min,
@@ -58,11 +167,18 @@ pub enum IntrinsicKind {
     RegionPortal,
     RegionDefer,
     RegionErrorBoundary,
+    RegionFocusRegion,
 }
 
 impl IntrinsicKind {
     #[must_use]
-    pub fn from_perceus_ui_export(name: &str) -> Option<Self> {
+    pub fn from_framework_export(logical_path: &str, name: &str) -> Option<Self> {
+        if logical_path.ends_with("/kit.tsx") {
+            return (name == "VirtualList").then_some(Self::RegionVirtualList);
+        }
+        if !logical_path.starts_with(EMBEDDED_PKG_PREFIX) {
+            return None;
+        }
         Some(match name {
             "defineApp" => Self::DefineApp,
             "tx" => Self::Tx,
@@ -75,9 +191,18 @@ impl IntrinsicKind {
             "clone" => Self::Clone,
             "encode" => Self::Encode,
             "decode" => Self::Decode,
+            "share" => Self::Share,
+            "pack" => Self::Pack,
             "cx" => Self::Cx,
             "nextRandom" => Self::NextRandom,
             "defineTheme" => Self::DefineTheme,
+            "some" => Self::Some,
+            "every" => Self::Every,
+            "includes" => Self::Includes,
+            "indexOf" => Self::IndexOf,
+            "find" => Self::Find,
+            "findIndex" => Self::FindIndex,
+            "reduce" => Self::Reduce,
             "count" => Self::Count,
             "sum" => Self::Sum,
             "min" => Self::Min,
@@ -99,11 +224,12 @@ impl IntrinsicKind {
             "Portal" => Self::RegionPortal,
             "Defer" => Self::RegionDefer,
             "ErrorBoundary" => Self::RegionErrorBoundary,
+            "__pui_FocusRegion" => Self::RegionFocusRegion,
             _ => return None,
         })
     }
 
-    /// Host node type integer (`protocol.md` Section 1: 0 view, 1 text, 2 image, 3 surface).
+    /// Host node type integer (`protocol.md` §1: `0` view, `1` text, `2` image, `3` surface).
     #[must_use]
     pub const fn host_node_type(self) -> Option<i32> {
         Some(match self {
@@ -113,6 +239,25 @@ impl IntrinsicKind {
             Self::ElemSurface => 3,
             _ => return None,
         })
+    }
+
+    #[must_use]
+    pub const fn is_borrow_array_fn(self) -> bool {
+        matches!(
+            self,
+            Self::Some
+                | Self::Every
+                | Self::Includes
+                | Self::IndexOf
+                | Self::Find
+                | Self::FindIndex
+                | Self::Reduce
+                | Self::Count
+                | Self::Sum
+                | Self::Min
+                | Self::Max
+                | Self::Select
+        )
     }
 }
 
@@ -170,19 +315,20 @@ pub enum PortMemberKind {
 }
 
 #[derive(Clone, Debug)]
-pub struct PortMemberDecl {
+pub(crate) struct PortMemberDecl {
     pub op_index: u16,
     pub name: String,
     pub kind: PortMemberKind,
-    pub param_types: Vec<UiType>,
-    pub result_type: Option<UiType>,
+    pub param_types: Vec<UiTypeExpr>,
+    pub result_type: Option<UiTypeExpr>,
     pub span: Span,
 }
 
 #[derive(Clone, Debug)]
-pub struct LinkedPort {
+pub(crate) struct LinkedPort {
     pub port_id: u16,
     pub module_id: ModuleId,
+    pub binding_id: usize,
     pub local_name: String,
     pub mangled_name: String,
     pub capability: String,
@@ -194,6 +340,7 @@ pub struct LinkedPort {
 pub struct LinkedBuffer {
     pub buffer_id: u16,
     pub module_id: ModuleId,
+    pub binding_id: usize,
     pub local_name: String,
     pub mangled_name: String,
     pub elem_kind: BufferElemKind,
@@ -202,1098 +349,649 @@ pub struct LinkedBuffer {
 }
 
 #[derive(Clone, Debug)]
-pub struct LinkedTx {
+pub(crate) struct LinkedTx {
     pub tx_id: u16,
     pub stable_key: String,
     pub module_id: ModuleId,
+    pub binding_id: usize,
+    pub body_fn_id: FunctionId,
     pub local_name: String,
     pub mangled_name: String,
-    pub draft_param: UiParam,
-    pub arg_params: Vec<UiParam>,
-    pub fx_param: Option<String>,
-    pub is_async: bool,
-    pub body: Vec<UiStmt>,
     pub span: Span,
 }
 
 #[derive(Clone, Debug)]
-pub struct LinkedComponent {
-    pub comp_id: usize,
-    pub module_id: ModuleId,
-    pub local_name: String,
-    pub mangled_name: String,
-    pub type_params: Vec<String>,
-    pub params: Vec<UiParam>,
-    pub body: Vec<UiStmt>,
-    pub span: Span,
-}
-
-#[derive(Clone, Debug)]
-pub struct LinkedHelperFn {
+pub(crate) struct LinkedHelper {
     pub helper_id: usize,
     pub module_id: ModuleId,
+    pub binding_id: Option<usize>,
+    pub fn_id: FunctionId,
+    pub role: ModuleRole,
     pub local_name: String,
     pub mangled_name: String,
-    pub type_params: Vec<String>,
-    pub params: Vec<UiParam>,
-    pub ret_ty: Option<UiType>,
-    pub is_async: bool,
-    pub is_generator: bool,
-    pub body: Vec<UiStmt>,
     pub span: Span,
 }
 
 #[derive(Clone, Debug)]
-pub struct LinkedConst {
+pub(crate) struct LinkedComponent {
+    pub comp_id: usize,
+    pub module_id: ModuleId,
+    pub binding_id: Option<usize>,
+    pub fn_id: FunctionId,
+    pub role: ModuleRole,
+    pub local_name: String,
+    pub mangled_name: String,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LinkedConst {
     pub const_id: usize,
     pub module_id: ModuleId,
+    pub binding_id: usize,
     pub local_name: String,
     pub mangled_name: String,
-    pub ty: Option<UiType>,
-    pub init: UiExpr,
+    pub init_ops: Option<Range<usize>>,
     pub span: Span,
 }
 
 #[derive(Clone, Debug)]
-pub struct LinkedAppEntry {
+pub struct LinkedApp {
     pub module_id: ModuleId,
-    pub init_sym: ResolvedSymbol,
-    pub view_sym: ResolvedSymbol,
+    pub init_sym: Option<ResolvedSymbol>,
+    pub view_sym: Option<ResolvedSymbol>,
     pub subscriptions_sym: Option<ResolvedSymbol>,
     pub on_error_sym: Option<ResolvedSymbol>,
-    pub explicit_schema: Option<u64>,
-    pub migrate_sym: Option<ResolvedSymbol>,
+    pub schema_override: Option<String>,
+    pub queue_capacity: Option<usize>,
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ResolvedSymbol {
     Intrinsic(IntrinsicKind),
     Tx(usize),
     Port(usize),
     Buffer(usize),
-    Component(usize),
     Helper(usize),
+    Component(usize),
     Const(usize),
-    ConstEnum(ModuleId, String),
+    Enum(ModuleId, usize),
     Namespace(ModuleId),
-    HostBinding(ModuleId, String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ResolvedTypeRef {
-    Builtin(String),
-    Interface(usize),
-    TypeAlias(usize),
-    ConstEnum(usize),
+    Interface(ModuleId, usize),
+    TypeAlias(ModuleId, usize),
+    Enum(ModuleId, usize),
+    Namespace(ModuleId),
 }
 
-#[derive(Clone, Debug)]
-pub struct LinkedInterface {
-    pub id: usize,
-    pub module_id: ModuleId,
-    pub local_name: String,
-    pub mangled_name: String,
-    pub decl: UiInterfaceDecl,
-}
-
-#[derive(Clone, Debug)]
-pub struct LinkedTypeAlias {
-    pub id: usize,
-    pub module_id: ModuleId,
-    pub local_name: String,
-    pub mangled_name: String,
-    pub decl: UiTypeAliasDecl,
-}
-
-#[derive(Clone, Debug)]
-pub struct LinkedConstEnum {
-    pub id: usize,
-    pub module_id: ModuleId,
-    pub local_name: String,
-    pub mangled_name: String,
-    pub decl: UiConstEnumDecl,
-}
-
-#[derive(Clone, Debug)]
-pub struct LinkedModule {
+/// One parsed & resolved module in the linked Perceus-UI module graph.
+pub(crate) struct LinkedModule {
     pub id: ModuleId,
+    pub path: PathBuf,
     pub logical_path: String,
-    pub ast: UiModuleAst,
-    pub value_scope: BTreeMap<String, ResolvedSymbol>,
-    pub type_scope: BTreeMap<String, ResolvedTypeRef>,
+    pub role: ModuleRole,
+    pub raw_source: String,
+    pub(in crate::engine::compiler) tree: FunctionTree<'static>,
+    /// Map from `IrModule::requested_modules` index -> target `ModuleId`.
+    pub resolved_requests: Vec<Option<ModuleId>>,
+    /// Map from local identifier name -> `ResolvedSymbol`.
+    pub value_symbols: BTreeMap<String, ResolvedSymbol>,
+    /// Map from exported value name -> `ResolvedSymbol`.
     pub value_exports: BTreeMap<String, ResolvedSymbol>,
+    /// Map from `tree.functions[0].closure_variables` index -> canonical `(def_mod_id, def_binding_id)`!
+    pub closure_to_canonical_binding: BTreeMap<u16, (ModuleId, usize)>,
+    /// Map from exported value name -> canonical `(def_mod_id, def_binding_id)`!
+    pub export_to_canonical_binding: BTreeMap<String, (ModuleId, usize)>,
+    /// Map from `tree.functions[0].closure_variables` index -> `ResolvedSymbol`.
+    pub closure_to_symbol: BTreeMap<u16, ResolvedSymbol>,
+    /// Map from local type name -> `ResolvedTypeRef`.
+    pub type_symbols: BTreeMap<String, ResolvedTypeRef>,
+    /// Map from exported type name -> `ResolvedTypeRef`.
     pub type_exports: BTreeMap<String, ResolvedTypeRef>,
 }
 
-/// Complete linked multi-module compilation unit.
-#[derive(Clone, Debug)]
-pub struct LinkedProgram {
+/// Complete multi-module linked Perceus-UI program (`Implementation §2.3`).
+pub(crate) struct LinkedProgram {
     pub entry_module: ModuleId,
+    pub jsx_runtime_module: Option<ModuleId>,
+    pub runtime_index_module: Option<ModuleId>,
     pub modules: Vec<LinkedModule>,
-    pub interfaces: Vec<LinkedInterface>,
-    pub type_aliases: Vec<LinkedTypeAlias>,
-    pub const_enums: Vec<LinkedConstEnum>,
+    /// Topological execution order of modules (`0..modules.len()`).
+    pub topo_order: Vec<ModuleId>,
+    pub theme: ThemeConfig,
+    pub has_theme_module: bool,
+    pub app: Option<LinkedApp>,
+    pub txs: Vec<LinkedTx>,
     pub ports: Vec<LinkedPort>,
     pub buffers: Vec<LinkedBuffer>,
-    pub txs: Vec<LinkedTx>,
+    pub helpers: Vec<LinkedHelper>,
     pub components: Vec<LinkedComponent>,
-    pub helpers: Vec<LinkedHelperFn>,
     pub consts: Vec<LinkedConst>,
-    pub app: Option<LinkedAppEntry>,
-    pub reachable_txs: BTreeSet<usize>,
-    pub reachable_ports: BTreeSet<usize>,
-    pub reachable_buffers: BTreeSet<usize>,
-    pub reachable_components: BTreeSet<usize>,
     pub reachable_helpers: BTreeSet<usize>,
-    pub reachable_consts: BTreeSet<usize>,
+    pub reachable_components: BTreeSet<usize>,
+    pub reachable_txs: BTreeSet<usize>,
     pub diagnostics: Vec<UiDiagnostic>,
 }
 
 impl LinkedProgram {
     #[must_use]
-    pub fn span_of(&self, module_id: ModuleId, span: Span) -> UiSpan {
-        let m = &self.modules[module_id];
+    pub fn span_of(&self, mod_id: ModuleId, span: Span) -> UiSpan {
+        if let Some(m) = self.modules.get(mod_id) {
+            UiSpan::from_bytes(
+                &m.logical_path,
+                &m.raw_source,
+                span.start.byte_offset,
+                span.end.byte_offset,
+            )
+        } else {
+            UiSpan::point("<unknown>", span.start.line.max(1), span.start.column.max(1))
+        }
+    }
+
+    #[must_use]
+    pub fn span_at_offset(&self, mod_id: ModuleId, byte_offset: usize) -> UiSpan {
+        if let Some(m) = self.modules.get(mod_id) {
+            let end = (byte_offset + 1).min(m.raw_source.len());
+            UiSpan::from_bytes(&m.logical_path, &m.raw_source, byte_offset, end)
+        } else {
+            UiSpan::point("<unknown>", 1, 1)
+        }
+    }
+
+    /// Resolve a `ClosureVariable` index on ANY function `(mod_id, fn_id)` back to its
+    /// top-level `ResolvedSymbol` (following `ParentClosure` relays up to `functions[0]`)!
+    #[must_use]
+    pub fn resolve_fn_closure_symbol(
+        &self,
+        mod_id: ModuleId,
+        mut fn_id: FunctionId,
+        mut cv_idx: u16,
+    ) -> Option<ResolvedSymbol> {
+        let m = self.modules.get(mod_id)?;
+        while fn_id != 0 {
+            let cv = m.tree.functions.get(fn_id)?.closure_variables.get(usize::from(cv_idx))?;
+            match cv.source {
+                ClosureSource::ParentClosure(parent_cv) => {
+                    fn_id = m.tree.functions[fn_id].parent?.function;
+                    cv_idx = parent_cv;
+                }
+                _ => return None,
+            }
+        }
+        m.closure_to_symbol.get(&cv_idx).copied()
+    }
+
+    /// Resolve a `ClosureVariable` index on `(mod_id, fn_id)` to a global identifier name if it is a `Global`/`ParentGlobal`.
+    #[must_use]
+    pub fn resolve_fn_global_name(
+        &self,
+        mod_id: ModuleId,
+        mut fn_id: FunctionId,
+        mut cv_idx: u16,
+    ) -> Option<String> {
+        let m = self.modules.get(mod_id)?;
+        loop {
+            let func = m.tree.functions.get(fn_id)?;
+            let cv = func.closure_variables.get(usize::from(cv_idx))?;
+            match cv.source {
+                ClosureSource::Global | ClosureSource::GlobalDeclaration => {
+                    return closure_name_string(func, cv.name);
+                }
+                ClosureSource::ParentGlobal(parent_cv) => {
+                    fn_id = func.parent?.function;
+                    cv_idx = parent_cv;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn resolve_type_name(&self, mod_id: ModuleId, name: &str) -> Option<ResolvedTypeRef> {
+        let m = self.modules.get(mod_id)?;
+        if let Some((ns_name, member)) = name.split_once('.') {
+            if let Some(ResolvedTypeRef::Namespace(ns_mod)) = m.type_symbols.get(ns_name) {
+                return self.modules.get(*ns_mod)?.type_exports.get(member).copied();
+            }
+            if let Some(ResolvedSymbol::Namespace(ns_mod)) = m.value_symbols.get(ns_name) {
+                return self.modules.get(*ns_mod)?.type_exports.get(member).copied();
+            }
+        }
+        m.type_symbols.get(name).copied()
+    }
+}
+
+pub(in crate::engine::compiler) fn closure_name_string(
+    func: &crate::engine::compiler::model::ir::function::FunctionIr,
+    cname: ClosureVariableName,
+) -> Option<String> {
+    let ClosureVariableName::Constant(c_idx) = cname else {
+        return None;
+    };
+    match func.constants.get(c_idx as usize)? {
+        IrConstant::Primitive(PrimitiveValue::String(s)) | IrConstant::AtomString(s) => {
+            Some(s.to_utf8_lossy())
+        }
+        _ => None,
+    }
+}
+
+pub(in crate::engine::compiler) fn ir_const_string(
+    func: &crate::engine::compiler::model::ir::function::FunctionIr,
+    c_idx: u32,
+) -> Option<String> {
+    match func.constants.get(c_idx as usize)? {
+        IrConstant::Primitive(PrimitiveValue::String(s)) | IrConstant::AtomString(s) => {
+            Some(s.to_utf8_lossy())
+        }
+        _ => None,
+    }
+}
+
+/// Parse, resolve, and link the complete Perceus-UI module graph starting from `entry_path`.
+pub(crate) fn link_module_graph(
+    entry_path: &Path,
+    packages_root: Option<&Path>,
+    virtual_files: Option<&BTreeMap<PathBuf, String>>,
+    strict_mode: bool,
+) -> LinkedProgram {
+    let mut loader = GraphBuilder {
+        packages_root,
+        virtual_files,
+        strict_mode,
+        path_to_id: BTreeMap::new(),
+        modules: Vec::new(),
+        visiting_stack: Vec::new(),
+        topo_order: Vec::new(),
+        diagnostics: Vec::new(),
+    };
+
+    let norm_entry = normalize_path(entry_path);
+    let entry_id = loader.load_recursive(&norm_entry, None).unwrap_or(0);
+
+    // Ensure embedded `perceus-ui/jsx-runtime` and `perceus-ui` root index are loaded so both
+    // Reference Backend (`jsx`, `defineApp`) and Optimized Backend (`__pui_boot`, `__pui_*` slots/lists/ops)
+    // can link directly against `packages/perceus-ui/src/**`!
+    let jsx_rt_id = loader.load_recursive(Path::new("/__perceus_ui__/jsx-runtime.ts"), None);
+    let rt_idx_id = loader.load_recursive(Path::new("/__perceus_ui__/index.ts"), None);
+
+    let mut prog = LinkedProgram {
+        entry_module: entry_id,
+        jsx_runtime_module: jsx_rt_id,
+        runtime_index_module: rt_idx_id,
+        modules: loader.modules,
+        topo_order: loader.topo_order,
+        theme: ThemeConfig::default(),
+        has_theme_module: false,
+        app: None,
+        txs: Vec::new(),
+        ports: Vec::new(),
+        buffers: Vec::new(),
+        helpers: Vec::new(),
+        components: Vec::new(),
+        consts: Vec::new(),
+        reachable_helpers: BTreeSet::new(),
+        reachable_components: BTreeSet::new(),
+        reachable_txs: BTreeSet::new(),
+        diagnostics: loader.diagnostics,
+    };
+
+    if prog.modules.is_empty() {
+        return prog;
+    }
+
+    // 1. Check `PUI720` (dynamic `import()`, `eval()`, `Function()`, `require()`) and `PUI701` (mutable module bindings in `App`)
+    check_module_level_rules(&mut prog, strict_mode);
+
+    // 2. Link cross-module type exports & imports (`UiModuleMeta`)
+    link_type_environments(&mut prog);
+
+    // 3. First pass: classify direct framework intrinsics, top-level functions/components/enums/consts,
+    //    and propagate imports/exports to fixpoint so `tx(...)`, `port(...)`, `buffer(...)`, `defineApp(...)`,
+    //    and `defineTheme(...)` calls recognize imported intrinsics across re-exports!
+    classify_and_link_value_symbols(&mut prog, strict_mode);
+
+    // 4. Check `PUI201` (`tx(...)` invoked inside non-root function or non-`const` binding)
+    check_pui201_non_toplevel_tx(&mut prog, strict_mode);
+
+    // 5. Compute reachable helpers, components, and transactions from `defineApp`
+    compute_reachability(&mut prog);
+
+    prog
+}
+
+struct GraphBuilder<'a> {
+    packages_root: Option<&'a Path>,
+    virtual_files: Option<&'a BTreeMap<PathBuf, String>>,
+    strict_mode: bool,
+    path_to_id: BTreeMap<PathBuf, ModuleId>,
+    modules: Vec<LinkedModule>,
+    visiting_stack: Vec<PathBuf>,
+    topo_order: Vec<ModuleId>,
+    diagnostics: Vec<UiDiagnostic>,
+}
+
+impl<'a> GraphBuilder<'a> {
+    fn load_recursive(
+        &mut self,
+        target_path: &Path,
+        requester: Option<(ModuleId, Span, &str)>,
+    ) -> Option<ModuleId> {
+        let norm = normalize_path(target_path);
+
+        // Cycle check (`PUI710` — rule of meaning)
+        if self.visiting_stack.contains(&norm) {
+            let cycle_chain = self
+                .visiting_stack
+                .iter()
+                .chain(std::iter::once(&norm))
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            let sp = if let Some((req_mod, req_span, _)) = requester {
+                let m = &self.modules[req_mod];
+                UiSpan::from_bytes(
+                    &m.logical_path,
+                    &m.raw_source,
+                    req_span.start.byte_offset,
+                    req_span.end.byte_offset,
+                )
+            } else {
+                UiSpan::point(norm.to_string_lossy(), 1, 1)
+            };
+            self.diagnostics.push(UiDiagnostic::for_code(
+                "PUI710",
+                self.strict_mode,
+                sp,
+                format!("Circular module import detected: {cycle_chain}."),
+                "Extract shared types, constants, or transactions into a leaf module imported by both.",
+            ));
+            return self.path_to_id.get(&norm).copied();
+        }
+
+        if let Some(&existing) = self.path_to_id.get(&norm) {
+            return Some(existing);
+        }
+
+        let (raw_source, role) = match self.read_module_source(&norm) {
+            Ok(pair) => pair,
+            Err(err_msg) => {
+                let sp = if let Some((req_mod, req_span, _)) = requester {
+                    let m = &self.modules[req_mod];
+                    UiSpan::from_bytes(
+                        &m.logical_path,
+                        &m.raw_source,
+                        req_span.start.byte_offset,
+                        req_span.end.byte_offset,
+                    )
+                } else {
+                    UiSpan::point(norm.to_string_lossy(), 1, 1)
+                };
+                self.diagnostics.push(UiDiagnostic::error(
+                    "SYNTAX",
+                    sp,
+                    err_msg,
+                    "Verify the import path and file extension (`.ts`, `.tsx`, `.plain.ts`, `.host.ts`).",
+                ));
+                return None;
+            }
+        };
+
+        let logical_path = norm.to_string_lossy().into_owned();
+        let tree = match parse_and_resolve_ui_module_owned(&raw_source, &logical_path) {
+            Ok(t) => t,
+            Err(err) => {
+                let sp = if let Some(err_span) = err.span() {
+                    UiSpan::from_bytes(
+                        &logical_path,
+                        &raw_source,
+                        err_span.start.byte_offset,
+                        err_span.end.byte_offset,
+                    )
+                } else {
+                    UiSpan::point(&logical_path, 1, 1)
+                };
+                let msg = err.message().to_owned();
+                let code = if msg.contains("import(") || msg.contains("eval") {
+                    "PUI720"
+                } else {
+                    "SYNTAX"
+                };
+                self.diagnostics.push(UiDiagnostic::error(
+                    code,
+                    sp,
+                    format!("Parse error in `{logical_path}`: {msg}"),
+                    "Fix the TypeScript/TSX syntax error.",
+                ));
+                return None;
+            }
+        };
+
+        // Gather runtime module requests AND type-only import specifiers
+        let value_specs: Vec<(String, Span)> = tree
+            .module
+            .as_ref()
+            .map(|im| {
+                im.requested_modules
+                    .iter()
+                    .map(|r| (r.specifier.to_utf8_lossy(), dummy_span_at_start(&raw_source, &r.specifier.to_utf8_lossy())))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let type_specs: Vec<(String, Span)> = tree
+            .ui_meta
+            .type_imports
+            .iter()
+            .map(|ti| (ti.specifier.clone(), ti.span))
+            .chain(
+                tree.ui_meta
+                    .type_exports
+                    .iter()
+                    .filter_map(|te| te.specifier.as_ref().map(|s| (s.clone(), te.span))),
+            )
+            .collect();
+
+        let mod_id = self.modules.len();
+        self.path_to_id.insert(norm.clone(), mod_id);
+        self.modules.push(LinkedModule {
+            id: mod_id,
+            path: norm.clone(),
+            logical_path,
+            role,
+            raw_source,
+            tree,
+            resolved_requests: vec![None; value_specs.len()],
+            value_symbols: BTreeMap::new(),
+            value_exports: BTreeMap::new(),
+            closure_to_canonical_binding: BTreeMap::new(),
+            export_to_canonical_binding: BTreeMap::new(),
+            closure_to_symbol: BTreeMap::new(),
+            type_symbols: BTreeMap::new(),
+            type_exports: BTreeMap::new(),
+        });
+
+        self.visiting_stack.push(norm.clone());
+
+        for (req_idx, (spec, sp)) in value_specs.iter().enumerate() {
+            if let Some(dep_path) = self.resolve_specifier(&norm, spec) {
+                let dep_id = self.load_recursive(&dep_path, Some((mod_id, *sp, spec)));
+                self.modules[mod_id].resolved_requests[req_idx] = dep_id;
+            } else {
+                let diag_sp = self.module_span(mod_id, *sp);
+                self.diagnostics.push(UiDiagnostic::error(
+                    "SYNTAX",
+                    diag_sp,
+                    format!("Cannot resolve imported module `{spec}`."),
+                    "Check the relative path or package specifier (`\"perceus-ui\"`, `\"perceus-ui/nav\"`, `\"perceus-ui/kit\"`).",
+                ));
+            }
+        }
+
+        // Load type-only imported modules without participating in value-import cycle failures
+        let saved_stack = core::mem::take(&mut self.visiting_stack);
+        for (spec, sp) in &type_specs {
+            if let Some(dep_path) = self.resolve_specifier(&norm, spec)
+                && !self.path_to_id.contains_key(&normalize_path(&dep_path))
+            {
+                let _ = self.load_recursive(&dep_path, Some((mod_id, *sp, spec)));
+            }
+        }
+        self.visiting_stack = saved_stack;
+        self.visiting_stack.pop();
+
+        self.topo_order.push(mod_id);
+        Some(mod_id)
+    }
+
+    fn module_span(&self, mod_id: ModuleId, span: Span) -> UiSpan {
+        let m = &self.modules[mod_id];
         UiSpan::from_bytes(
             &m.logical_path,
-            &m.ast.source,
+            &m.raw_source,
             span.start.byte_offset,
             span.end.byte_offset,
         )
     }
 
-    #[must_use]
-    pub fn resolve_value(&self, module_id: ModuleId, name: &str) -> Option<ResolvedSymbol> {
-        self.modules[module_id].value_scope.get(name).cloned()
-    }
-
-    #[must_use]
-    pub fn resolve_member_symbol(
-        &self,
-        module_id: ModuleId,
-        expr: &UiExpr,
-    ) -> Option<ResolvedSymbol> {
-        match expr.peel_parens() {
-            UiExpr::Ident(name, _) => self.resolve_value(module_id, name),
-            UiExpr::Member {
-                object,
-                prop,
-                optional: false,
-                ..
-            } => {
-                if let UiExpr::Ident(ns_name, _) = object.peel_parens()
-                    && let Some(ResolvedSymbol::Namespace(target_mod)) =
-                        self.resolve_value(module_id, ns_name)
-                {
-                    return self.modules[target_mod].value_exports.get(prop).cloned();
-                }
-                None
-            }
+    fn resolve_specifier(&self, from_module: &Path, spec: &str) -> Option<PathBuf> {
+        // 1. `"perceus-ui"` package family
+        if let Some(embedded_target) = match spec {
+            "perceus-ui" => Some("/__perceus_ui__/index.ts"),
+            "perceus-ui/jsx-runtime" => Some("/__perceus_ui__/jsx-runtime.ts"),
+            "perceus-ui/jsx-dev-runtime" => Some("/__perceus_ui__/jsx-dev-runtime.ts"),
+            "perceus-ui/nav" => Some("/__perceus_ui__/nav.tsx"),
+            "perceus-ui/kit" => Some("/__perceus_ui__/kit.tsx"),
+            "perceus-ui/test" => Some("/__perceus_ui__/test.ts"),
+            "perceus-ui/kernel" => Some("/__perceus_ui__/kernel/index.ts"),
             _ => None,
+        } {
+            return Some(PathBuf::from(embedded_target));
         }
-    }
 
-    #[must_use]
-    pub fn resolve_type(&self, module_id: ModuleId, name: &str) -> Option<ResolvedTypeRef> {
-        if let Some((ns, member)) = name.split_once('.')
-            && let Some(ResolvedSymbol::Namespace(target_mod)) = self.resolve_value(module_id, ns)
-        {
-            return self.modules[target_mod].type_exports.get(member).cloned();
-        }
-        self.modules[module_id].type_scope.get(name).cloned()
-    }
-
-    #[must_use]
-    pub fn lookup_const_enum_member(
-        &self,
-        module_id: ModuleId,
-        enum_name: &str,
-        member: &str,
-    ) -> Option<&ConstEnumValue> {
-        let sym = self.resolve_value(module_id, enum_name)?;
-        if let ResolvedSymbol::ConstEnum(m_id, local) = sym {
-            let ce = self
-                .const_enums
-                .iter()
-                .find(|c| c.module_id == m_id && c.local_name == local)?;
-            return ce
-                .decl
-                .members
-                .iter()
-                .find(|(k, _)| k == member)
-                .map(|(_, v)| v);
-        }
-        None
-    }
-}
-
-/// Embedded standalone dialect source for `"perceus-ui/nav"`.
-const EMBEDDED_PERCEUS_UI_NAV: &str = r#"
-import { View, Text, Show, cx, type Focus, type Draft, type Slot } from "perceus-ui";
-
-export interface NavEntry<R> {
-  key: number;
-  route: R;
-}
-
-export interface Nav<R> {
-  stack: R[];
-  index: number;
-}
-
-export function initNav<R>(initial: R): Nav<R> {
-  return { stack: [initial], index: 0 };
-}
-
-export function createNav<R>(initial: R): Nav<R> {
-  return { stack: [initial], index: 0 };
-}
-
-export function push<R>(nav: Draft<Nav<R>>, route: R): void {
-  nav.stack.push(route);
-  nav.index = nav.stack.length - 1;
-}
-
-export function pop<R>(nav: Draft<Nav<R>>): void {
-  if (nav.stack.length > 1) {
-    nav.stack.pop();
-    nav.index = nav.stack.length - 1;
-  }
-}
-
-export function replace<R>(nav: Draft<Nav<R>>, route: R): void {
-  nav.stack[nav.index] = route;
-}
-
-export function resetTo<R>(nav: Draft<Nav<R>>, route: R): void {
-  nav.stack.clear();
-  nav.stack.push(route);
-  nav.index = 0;
-}
-
-export function top<R>(nav: Focus<Nav<R>>): Focus<R> {
-  return nav.stack[nav.index];
-}
-
-export function canPop<R>(nav: Focus<Nav<R>>): boolean {
-  return nav.index > 0;
-}
-
-export function depth<R>(nav: Focus<Nav<R>>): number {
-  return nav.stack.length;
-}
-
-export function Stack<R>(props: { nav: Focus<Nav<R>>; keepAlive?: number; class?: string; debugName?: string; children: Slot<[route: Focus<R>]> }) {
-  return <View class={props.class ?? "flex-1 flex-col"} debugName={props.debugName}>{props.children(props.nav.stack[props.nav.index])}</View>;
-}
-
-export interface TabDefinition<Id = string> {
-  readonly id: Id;
-  readonly label: string;
-  readonly badge?: string | number;
-}
-
-export function Tabs<Id = string>(props: {
-  tabs?: readonly TabDefinition<Id>[];
-  active: Id;
-  onSelect?: (id: Id) => void;
-  keepAlive?: boolean;
-  class?: string;
-  barClass?: string;
-  tabClass?: string;
-  activeTabClass?: string;
-  contentClass?: string;
-  debugName?: string;
-  children: Slot<[tab: Id]>;
-}) {
-  return (
-    <View class={props.class ?? "w-full flex-col gap-2"} debugName={props.debugName ?? "nav-tabs"}>
-      <View class={props.barClass ?? "flex-row gap-2"} debugName="tabs-bar">
-        {props.tabs.map((t) => (
-          <View
-            class={cx(
-              props.tabClass ?? "px-3 py-2 rounded-lg items-center justify-center",
-              t.id === props.active ? (props.activeTabClass ?? "bg-[#2563eb]") : "bg-[#1e293b]",
-            )}
-            focusable
-            debugName={`tab-${t.id}`}
-            onPress={() => props.onSelect(t.id)}
-          >
-            <Text class={t.id === props.active ? "text-sm font-bold text-white" : "text-sm text-[#94a3b8]"}>
-              {t.label}
-            </Text>
-          </View>
-        ))}
-      </View>
-      <View class={props.contentClass ?? "flex-col"} debugName="tabs-content">
-        {props.tabs.map((t) => (
-          <Show when={t.id === props.active} keepAlive>
-            {props.children(t.id)}
-          </Show>
-        ))}
-      </View>
-    </View>
-  );
-}
-"#;
-
-/// Embedded standalone dialect source for `"perceus-ui/kit"`.
-const EMBEDDED_PERCEUS_UI_KIT: &str = r#"
-import { View, Text, Scroll, Portal, Show, VirtualList, cx, type Focus, type GestureEvent, type Slot } from "perceus-ui";
-
-export { VirtualList };
-
-export function Screen(props: { class?: string; children: Slot }) {
-  return <View class={props.class ?? "flex-1 flex-col"}>{props.children}</View>;
-}
-
-export function Focusable(props: { class?: string; onPress?: () => void; children: Slot }) {
-  return <View class={props.class ?? ""} focusable onPress={props.onPress}>{props.children}</View>;
-}
-
-export function FocusScope(props: { trap?: boolean; class?: string; children?: Slot }) {
-  return <View class={props.class ?? ""}>{props.children}</View>;
-}
-
-export function FocusGrid(props: { columns?: number; cols?: number; trap?: boolean; class?: string; children?: Slot }) {
-  return <View class={props.class ?? "flex-row flex-wrap"}>{props.children}</View>;
-}
-
-export interface ButtonProps {
-  readonly label?: string;
-  readonly variant?: "primary" | "secondary" | "ghost" | "danger";
-  readonly disabled?: boolean;
-  readonly focusable?: boolean;
-  readonly class?: string;
-  readonly debugName?: string;
-  readonly onPress?: () => void;
-  readonly onLongPress?: () => void;
-  readonly children?: Slot;
-}
-
-export function Button(props: ButtonProps) {
-  const variant = props.variant ?? "primary";
-  const variantClass =
-    variant === "danger"
-      ? "bg-[#dc2626] active:bg-[#b91c1c]"
-      : variant === "secondary"
-        ? "bg-[#334155] active:bg-[#475569]"
-        : variant === "ghost"
-          ? "bg-transparent active:bg-[#1e293b]"
-          : "bg-[#2563eb] active:bg-[#1d4ed8]";
-  return (
-    <View
-      class={cx(
-        "px-4 py-2 rounded-lg items-center justify-center flex-row gap-1",
-        variantClass,
-        props.disabled && "opacity-50",
-        props.class,
-      )}
-      focusable
-      debugName={props.debugName}
-      onPress={props.onPress}
-      onLongPress={props.onLongPress}
-    >
-      {props.label !== undefined && (
-        <Text class="text-sm font-bold text-white">{props.label}</Text>
-      )}
-      {props.children}
-    </View>
-  );
-}
-
-export interface ToggleProps {
-  readonly checked: boolean;
-  readonly label?: string;
-  readonly disabled?: boolean;
-  readonly focusable?: boolean;
-  readonly class?: string;
-  readonly debugName?: string;
-  readonly onChange: (checked: boolean) => void;
-}
-
-export function Toggle(props: ToggleProps) {
-  return (
-    <View
-      class={cx(
-        "flex-row items-center justify-between gap-3 py-1",
-        props.disabled && "opacity-50",
-        props.class,
-      )}
-      focusable
-      debugName={props.debugName}
-      onPress={() => props.onChange(!props.checked)}
-    >
-      {props.label !== undefined && (
-        <Text class="text-sm text-white">{props.label}</Text>
-      )}
-      <View
-        class={cx(
-          "w-12 h-7 rounded-xl px-1 items-center flex-row",
-          props.checked ? "bg-[#22c55e]" : "bg-[#475569]",
-        )}
-      >
-        <View
-          class="w-5 h-5 rounded-lg bg-white"
-          style={{ translateX: props.checked ? 18 : 0 }}
-        />
-      </View>
-    </View>
-  );
-}
-
-function snapSliderValue(raw: number, minVal: number, maxVal: number, stepVal: number): number {
-  const clamped = Math.max(minVal, Math.min(maxVal, raw));
-  if (stepVal <= 0) return clamped;
-  const steps = Math.round((clamped - minVal) / stepVal);
-  return Math.max(minVal, Math.min(maxVal, minVal + steps * stepVal));
-}
-
-export interface SliderProps {
-  readonly value: number;
-  readonly min?: number;
-  readonly max?: number;
-  readonly step?: number;
-  readonly width?: number;
-  readonly label?: string;
-  readonly showValue?: boolean;
-  readonly class?: string;
-  readonly debugName?: string;
-  readonly onChange: (value: number) => void;
-}
-
-export function Slider(props: SliderProps) {
-  const minVal = props.min ?? 0;
-  const maxVal = props.max ?? 100;
-  const stepVal = props.step ?? 1;
-  const trackWidth = props.width ?? 180;
-  const span = Math.max(1, maxVal - minVal);
-  const ratio = Math.max(0, Math.min(1, (props.value - minVal) / span));
-  const fillWidth = Math.round(ratio * trackWidth);
-  return (
-    <View class={cx("flex-col gap-1", props.class)} debugName={props.debugName}>
-      {(props.label !== undefined || props.showValue) && (
-        <View class="flex-row items-center justify-between">
-          {props.label !== undefined && (
-            <Text class="text-sm text-[#cbd5e1]">{props.label}</Text>
-          )}
-          {props.showValue && (
-            <Text class="text-sm font-bold text-white">{`${props.value}`}</Text>
-          )}
-        </View>
-      )}
-      <View class="flex-row items-center gap-2">
-        <View
-          class="w-7 h-7 rounded-lg bg-[#334155] items-center justify-center"
-          focusable
-          onPress={() => props.onChange(snapSliderValue(props.value - stepVal, minVal, maxVal, stepVal))}
-        >
-          <Text class="text-sm font-bold text-white">-</Text>
-        </View>
-        <View class="h-4 rounded-lg bg-[#1e293b] justify-center" style={{ width: trackWidth }}>
-          <View class="h-4 rounded-lg bg-[#3b82f6]" style={{ width: fillWidth }} />
-        </View>
-        <View
-          class="w-7 h-7 rounded-lg bg-[#334155] items-center justify-center"
-          focusable
-          onPress={() => props.onChange(snapSliderValue(props.value + stepVal, minVal, maxVal, stepVal))}
-        >
-          <Text class="text-sm font-bold text-white">+</Text>
-        </View>
-      </View>
-    </View>
-  );
-}
-
-export interface ProgressProps {
-  readonly value: number;
-  readonly max?: number;
-  readonly width?: number;
-  readonly label?: string;
-  readonly class?: string;
-  readonly barClass?: string;
-  readonly debugName?: string;
-}
-
-export function Progress(props: ProgressProps) {
-  const maxVal = Math.max(1, props.max ?? 100);
-  const trackW = props.width ?? 200;
-  const ratio = Math.max(0, Math.min(1, props.value / maxVal));
-  const fillW = Math.round(ratio * trackW);
-  return (
-    <View class={cx("flex-col gap-1", props.class)} debugName={props.debugName}>
-      {props.label !== undefined && (
-        <Text class="text-xs text-[#94a3b8]">{props.label}</Text>
-      )}
-      <View class="h-3 rounded-md bg-[#1e293b]" style={{ width: trackW }}>
-        <View class={props.barClass ?? "h-3 rounded-md bg-[#22c55e]"} style={{ width: fillW }} />
-      </View>
-    </View>
-  );
-}
-
-export interface BadgeProps {
-  readonly text: string | number;
-  readonly tone?: "default" | "info" | "success" | "warn" | "danger";
-  readonly class?: string;
-  readonly debugName?: string;
-}
-
-export function Badge(props: BadgeProps) {
-  const tone = props.tone ?? "default";
-  const bg =
-    tone === "success"
-      ? "bg-[#166534]"
-      : tone === "warn"
-        ? "bg-[#854d0e]"
-        : tone === "danger"
-          ? "bg-[#991b1b]"
-          : tone === "info"
-            ? "bg-[#1e40af]"
-            : "bg-[#334155]";
-  return (
-    <View class={cx("px-2 py-0.5 rounded-md items-center justify-center", bg, props.class)} debugName={props.debugName}>
-      <Text class="text-xs font-bold text-white">{`${props.text}`}</Text>
-    </View>
-  );
-}
-
-export interface CardProps {
-  readonly title?: string;
-  readonly subtitle?: string;
-  readonly tone?: "default" | "info" | "warn" | "accent";
-  readonly headerRight?: Slot;
-  readonly class?: string;
-  readonly debugName?: string;
-  readonly onPress?: () => void;
-  readonly children?: Slot;
-}
-
-export function Card(props: CardProps) {
-  const tone = props.tone ?? "default";
-  const toneBg =
-    tone === "warn"
-      ? "bg-[#422006]"
-      : tone === "info"
-        ? "bg-[#172554]"
-        : tone === "accent"
-          ? "bg-[#1e1b4b]"
-          : "bg-[#0f172a]";
-  return (
-    <View
-      class={cx("p-3 rounded-xl flex-col gap-2", toneBg, props.class)}
-      debugName={props.debugName}
-      onPress={props.onPress}
-    >
-      {(props.title !== undefined || props.headerRight !== undefined) && (
-        <View class="flex-row items-center justify-between">
-          <View class="flex-col">
-            {props.title !== undefined && (
-              <Text class="text-base font-bold text-white">{props.title}</Text>
-            )}
-            {props.subtitle !== undefined && (
-              <Text class="text-xs text-[#94a3b8]">{props.subtitle}</Text>
-            )}
-          </View>
-          {props.headerRight}
-        </View>
-      )}
-      {props.children}
-    </View>
-  );
-}
-
-export interface ListItemProps {
-  readonly title: string;
-  readonly subtitle?: string;
-  readonly leading?: Slot;
-  readonly trailing?: Slot;
-  readonly selected?: boolean;
-  readonly focusable?: boolean;
-  readonly class?: string;
-  readonly debugName?: string;
-  readonly onPress?: () => void;
-  readonly onLongPress?: () => void;
-}
-
-export function ListItem(props: ListItemProps) {
-  return (
-    <View
-      class={cx(
-        "px-3 py-2 rounded-lg flex-row items-center justify-between gap-2",
-        props.selected ? "bg-[#1d4ed8]" : "bg-[#1e293b]",
-        props.class,
-      )}
-      focusable
-      debugName={props.debugName}
-      onPress={props.onPress}
-      onLongPress={props.onLongPress}
-    >
-      <View class="flex-row items-center gap-2">
-        {props.leading}
-        <View class="flex-col">
-          <Text class="text-sm font-bold text-white">{props.title}</Text>
-          {props.subtitle !== undefined && (
-            <Text class="text-xs text-[#94a3b8]">{props.subtitle}</Text>
-          )}
-        </View>
-      </View>
-      {props.trailing}
-    </View>
-  );
-}
-
-export interface DialogProps {
-  readonly title?: string;
-  readonly description?: string;
-  readonly header?: Slot;
-  readonly confirmLabel?: string;
-  readonly cancelLabel?: string;
-  readonly onConfirm?: () => void;
-  readonly onCancel?: () => void;
-  readonly class?: string;
-  readonly debugName?: string;
-  readonly children?: Slot;
-}
-
-export function Dialog(props: DialogProps) {
-  return (
-    <View class={cx("p-4 rounded-2xl bg-[#0f172a] flex-col gap-3", props.class)} debugName={props.debugName ?? "dialog"}>
-      {props.title !== undefined && (
-        <Text class="text-lg font-bold text-white">{props.title}</Text>
-      )}
-      {props.description !== undefined && (
-        <Text class="text-sm text-[#cbd5e1]">{props.description}</Text>
-      )}
-      {props.children}
-    </View>
-  );
-}
-
-export interface ModalProps {
-  readonly open: boolean;
-  readonly title?: string;
-  readonly onClose?: () => void;
-  readonly trapFocus?: boolean;
-  readonly class?: string;
-  readonly backdropClass?: string;
-  readonly debugName?: string;
-  readonly children?: Slot;
-}
-
-export function Modal(props: ModalProps) {
-  return (
-    <Show when={props.open}>
-      <Portal>
-        <View
-          class={props.backdropClass ?? "w-full h-full bg-[#000000cc] items-center justify-center p-4"}
-          debugName={props.debugName ?? "modal-backdrop"}
-        >
-          <View class={cx("p-4 rounded-2xl bg-[#0f172a] flex-col gap-3", props.class)}>
-            {(props.title !== undefined || props.onClose !== undefined) && (
-              <View class="flex-row items-center justify-between gap-4">
-                {props.title !== undefined && (
-                  <Text class="text-lg font-bold text-white">{props.title}</Text>
-                )}
-                {props.onClose !== undefined && (
-                  <Button label="Close" variant="ghost" debugName="modal-close" onPress={props.onClose} />
-                )}
-              </View>
-            )}
-            {props.children}
-          </View>
-        </View>
-      </Portal>
-    </Show>
-  );
-}
-
-export interface ToastProps {
-  readonly open: boolean;
-  readonly message: string;
-  readonly tone?: "info" | "success" | "warn" | "danger";
-  readonly actionLabel?: string;
-  readonly onAction?: () => void;
-  readonly onDismiss?: () => void;
-  readonly debugName?: string;
-}
-
-export function Toast(props: ToastProps) {
-  const tone = props.tone ?? "info";
-  const bg =
-    tone === "success"
-      ? "bg-[#166534]"
-      : tone === "warn"
-        ? "bg-[#854d0e]"
-        : tone === "danger"
-          ? "bg-[#991b1b]"
-          : "bg-[#1e293b]";
-  return (
-    <Show when={props.open}>
-      <Portal>
-        <View class={cx("px-4 py-2 rounded-xl flex-row items-center justify-between gap-3", bg)} debugName={props.debugName ?? "toast"} onPress={props.onDismiss}>
-          <Text class="text-sm text-white">{props.message}</Text>
-        </View>
-      </Portal>
-    </Show>
-  );
-}
-
-export interface ActionBarItem {
-  readonly keyLabel?: string;
-  readonly label: string;
-  readonly primary?: boolean;
-  readonly disabled?: boolean;
-  readonly debugName?: string;
-  readonly onPress: () => void;
-}
-
-export interface ActionBarProps {
-  readonly actions: readonly ActionBarItem[];
-  readonly class?: string;
-  readonly debugName?: string;
-}
-
-export function ActionBar(props: ActionBarProps) {
-  return (
-    <View class={cx("px-3 py-2 bg-[#0f172a] flex-row items-center justify-around gap-2", props.class)} debugName={props.debugName ?? "action-bar"}>
-      {props.actions.map((act) => (
-        <Button
-          label={act.label}
-          variant={act.primary ? "primary" : "secondary"}
-          disabled={act.disabled}
-          debugName={act.debugName}
-          onPress={act.onPress}
-        />
-      ))}
-    </View>
-  );
-}
-"#;
-
-/// Embedded standalone dialect stub for `"perceus-ui/test"`.
-const EMBEDDED_PERCEUS_UI_TEST: &str = r#"
-export interface TestMountOptions {
-  ports?: unknown;
-}
-"#;
-
-/// Link an application module graph starting from `entry_path`.
-pub fn link_module_graph(
-    entry_path: &Path,
-    packages_root: Option<&Path>,
-    virtual_files: Option<&BTreeMap<PathBuf, String>>,
-) -> LinkedProgram {
-    let mut loader = GraphLoader {
-        packages_root,
-        virtual_files,
-        norm_virtual: virtual_files.map(|vf| {
-            vf.iter()
-                .map(|(k, v)| (normalize_path(k), v.clone()))
-                .collect()
-        }),
-        path_to_id: BTreeMap::new(),
-        raw_modules: Vec::new(),
-        edges: Vec::new(),
-        visiting_stack: Vec::new(),
-        diagnostics: Vec::new(),
-    };
-
-    let norm_entry = normalize_path(entry_path);
-    let entry_id = loader.load_module(&norm_entry, None);
-    let entry_module = entry_id.unwrap_or(0);
-
-    if loader.raw_modules.is_empty() {
-        return LinkedProgram {
-            entry_module: 0,
-            modules: Vec::new(),
-            interfaces: Vec::new(),
-            type_aliases: Vec::new(),
-            const_enums: Vec::new(),
-            ports: Vec::new(),
-            buffers: Vec::new(),
-            txs: Vec::new(),
-            components: Vec::new(),
-            helpers: Vec::new(),
-            consts: Vec::new(),
-            app: None,
-            reachable_txs: BTreeSet::new(),
-            reachable_ports: BTreeSet::new(),
-            reachable_buffers: BTreeSet::new(),
-            reachable_components: BTreeSet::new(),
-            reachable_helpers: BTreeSet::new(),
-            reachable_consts: BTreeSet::new(),
-            diagnostics: loader.diagnostics,
-        };
-    }
-
-    build_linked_program(
-        entry_module,
-        loader.raw_modules,
-        &loader.edges,
-        loader.diagnostics,
-    )
-}
-
-struct RawLoadedModule {
-    logical_path: String,
-    resolved_key: PathBuf,
-    ast: UiModuleAst,
-}
-
-#[derive(Clone, Debug)]
-enum ResolvedSpecifier {
-    BuiltinCore,
-    Module(ModuleId),
-}
-
-struct GraphLoader<'a> {
-    packages_root: Option<&'a Path>,
-    virtual_files: Option<&'a BTreeMap<PathBuf, String>>,
-    norm_virtual: Option<BTreeMap<PathBuf, String>>,
-    path_to_id: BTreeMap<PathBuf, ModuleId>,
-    raw_modules: Vec<RawLoadedModule>,
-    edges: Vec<BTreeMap<String, ResolvedSpecifier>>,
-    visiting_stack: Vec<(PathBuf, String)>,
-    diagnostics: Vec<UiDiagnostic>,
-}
-
-impl<'a> GraphLoader<'a> {
-    fn read_source(&self, path: &Path) -> Option<String> {
-        if let Some(vf) = &self.norm_virtual
-            && let Some(src) = vf.get(path)
-        {
-            return Some(src.clone());
-        }
-        if let Some(vf) = self.virtual_files
-            && let Some(src) = vf.get(path)
-        {
-            return Some(src.clone());
-        }
-        std::fs::read_to_string(path).ok()
-    }
-
-    fn path_exists(&self, path: &Path) -> bool {
-        if let Some(vf) = &self.norm_virtual
-            && vf.contains_key(path)
-        {
-            return true;
-        }
-        if let Some(vf) = self.virtual_files
-            && vf.contains_key(path)
-        {
-            return true;
-        }
-        path.is_file()
-    }
-
-    fn resolve_import_path(
-        &self,
-        from_file: &Path,
-        spec: &str,
-    ) -> Option<(PathBuf, Option<&'static str>)> {
-        // Built-in package subpaths
-        match spec {
-            "perceus-ui/nav" => {
-                if let Some(pkg) = self.packages_root {
-                    for cand in [
-                        pkg.join("perceus-ui/nav/index.tsx"),
-                        pkg.join("perceus-ui/nav/index.ts"),
-                    ] {
-                        let n = normalize_path(&cand);
-                        if self.path_exists(&n) {
-                            return Some((n, None));
-                        }
-                    }
+        // 2. Relative imports (`./foo`, `../bar`)
+        if spec.starts_with("./") || spec.starts_with("../") {
+            let parent = from_module.parent().unwrap_or_else(|| Path::new("/"));
+            let joined = normalize_path(&parent.join(spec));
+            if self.module_file_exists(&joined) {
+                return Some(joined);
+            }
+            for ext in [
+                ".ts",
+                ".tsx",
+                ".plain.ts",
+                ".plain.js",
+                ".host.ts",
+                ".js",
+                "/index.ts",
+                "/index.tsx",
+            ] {
+                let cand = PathBuf::from(format!("{}{ext}", joined.to_string_lossy()));
+                let norm_cand = normalize_path(&cand);
+                if self.module_file_exists(&norm_cand) {
+                    return Some(norm_cand);
                 }
-                return Some((
-                    PathBuf::from("<builtin>/perceus-ui/nav.tsx"),
-                    Some(EMBEDDED_PERCEUS_UI_NAV),
-                ));
             }
-            "perceus-ui/kit" => {
-                if let Some(pkg) = self.packages_root {
-                    for cand in [
-                        pkg.join("perceus-ui/kit/index.tsx"),
-                        pkg.join("perceus-ui/kit/index.ts"),
-                    ] {
-                        let n = normalize_path(&cand);
-                        if self.path_exists(&n) {
-                            return Some((n, None));
-                        }
-                    }
-                }
-                return Some((
-                    PathBuf::from("<builtin>/perceus-ui/kit.tsx"),
-                    Some(EMBEDDED_PERCEUS_UI_KIT),
-                ));
-            }
-            "perceus-ui/test" => {
-                return Some((
-                    PathBuf::from("<builtin>/perceus-ui/test.ts"),
-                    Some(EMBEDDED_PERCEUS_UI_TEST),
-                ));
-            }
-            _ => {}
-        }
-
-        if !spec.starts_with("./") && !spec.starts_with("../") && !spec.starts_with('/') {
             return None;
         }
-        let base_dir = from_file.parent().unwrap_or_else(|| Path::new("."));
-        let raw_target = if spec.starts_with('/') {
-            PathBuf::from(spec)
-        } else {
-            base_dir.join(spec)
-        };
-        let norm_base = normalize_path(&raw_target);
-        let candidates = [
-            norm_base.clone(),
-            with_added_ext(&norm_base, "tsx"),
-            with_added_ext(&norm_base, "ts"),
-            with_added_ext(&norm_base, "host.ts"),
-            norm_base.join("index.tsx"),
-            norm_base.join("index.ts"),
-        ];
-        for cand in candidates {
-            if self.path_exists(&cand) {
-                return Some((cand, None));
+
+        // 3. External package under `packages_root` or `node_modules`
+        if let Some(pkg_root) = self.packages_root {
+            for suffix in ["src/index.ts", "index.ts", "index.js"] {
+                let cand = normalize_path(&pkg_root.join(spec).join(suffix));
+                if self.module_file_exists(&cand) {
+                    return Some(cand);
+                }
             }
+        }
+        let mut dir_opt = from_module.parent();
+        while let Some(dir) = dir_opt {
+            for suffix in ["index.ts", "index.js", "src/index.ts"] {
+                let cand = normalize_path(&dir.join("node_modules").join(spec).join(suffix));
+                if self.module_file_exists(&cand) {
+                    return Some(cand);
+                }
+            }
+            dir_opt = dir.parent();
         }
         None
     }
 
-    fn load_module(
-        &mut self,
-        path: &Path,
-        import_site: Option<(&UiSpan, &str)>,
-    ) -> Option<ModuleId> {
-        self.load_module_with_embedded(path, None, import_site)
-    }
-
-    fn load_module_with_embedded(
-        &mut self,
-        path: &Path,
-        embedded: Option<&'static str>,
-        import_site: Option<(&UiSpan, &str)>,
-    ) -> Option<ModuleId> {
-        // Check circular import stack (`PUI710`) BEFORE checking `path_to_id`!
-        if let Some(cycle_idx) = self.visiting_stack.iter().position(|(p, _)| p == path) {
-            let mut chain: Vec<String> = self.visiting_stack[cycle_idx..]
-                .iter()
-                .map(|(_, disp)| disp.clone())
-                .collect();
-            chain.push(path.to_string_lossy().into_owned());
-            let cycle_str = chain.join(" -> ");
-            let sp = import_site
-                .map(|(s, _)| s.clone())
-                .unwrap_or_else(|| UiSpan::point(path.to_string_lossy(), 1, 1));
-            self.diagnostics.push(UiDiagnostic::error(
-                "PUI710",
-                sp,
-                format!("Circular module import detected: {cycle_str}."),
-                "Extract shared types, ports, or transactions into an acyclic leaf module.",
-            ));
-            return None;
-        }
-
-        if let Some(&existing) = self.path_to_id.get(path) {
-            return Some(existing);
-        }
-
-        let logical_path = path.to_string_lossy().into_owned();
-        let Some(source) = embedded
-            .map(str::to_owned)
-            .or_else(|| self.read_source(path))
-        else {
-            let sp = import_site
-                .map(|(s, _)| s.clone())
-                .unwrap_or_else(|| UiSpan::point(&logical_path, 1, 1));
-            self.diagnostics.push(UiDiagnostic::error(
-                "PUI720",
-                sp,
-                format!("Cannot resolve module '{logical_path}'."),
-                "Check the relative module path and ensure a `.ts`, `.tsx`, or `.host.ts` file exists.",
-            ));
-            return None;
-        };
-
-        let is_host = is_host_filename(&logical_path);
-        let ast = match parse_ui_module(&logical_path, &source, is_host) {
-            Ok(ast) => ast,
-            Err(diag) => {
-                self.diagnostics.push(diag);
-                return None;
-            }
-        };
-
-        let mod_id = self.raw_modules.len();
-        self.path_to_id.insert(path.to_path_buf(), mod_id);
-        self.edges.push(BTreeMap::new());
-
-        // Collect all static specifiers referenced by `import` and `export ... from`
-        let mut specs: Vec<(String, Span)> = Vec::new();
-        for imp in &ast.imports {
-            specs.push((imp.specifier.clone(), imp.span));
-        }
-        for re in &ast.exports {
-            specs.push((re.specifier.clone(), re.span));
-        }
-
-        self.raw_modules.push(RawLoadedModule {
-            logical_path: logical_path.clone(),
-            resolved_key: path.to_path_buf(),
-            ast,
-        });
-
-        self.visiting_stack
-            .push((path.to_path_buf(), logical_path.clone()));
-        let mut resolved_edges = BTreeMap::new();
-        for (spec, span) in specs {
-            if resolved_edges.contains_key(&spec) {
-                continue;
-            }
-            if spec == "perceus-ui" {
-                resolved_edges.insert(spec, ResolvedSpecifier::BuiltinCore);
-                continue;
-            }
-            let site_span = UiSpan::from_bytes(
-                &logical_path,
-                &self.raw_modules[mod_id].ast.source,
-                span.start.byte_offset,
-                span.end.byte_offset,
-            );
-            if let Some((target_path, emb)) = self.resolve_import_path(path, &spec) {
-                if let Some(target_id) =
-                    self.load_module_with_embedded(&target_path, emb, Some((&site_span, &spec)))
-                {
-                    resolved_edges.insert(spec, ResolvedSpecifier::Module(target_id));
+    fn module_file_exists(&self, norm_path: &Path) -> bool {
+        let s = norm_path.to_string_lossy();
+        if s.starts_with(EMBEDDED_PKG_PREFIX) {
+            if let Some(pkg_root) = self.packages_root {
+                let rel = s.trim_start_matches("/__perceus_ui__/");
+                if pkg_root.join("perceus-ui/src").join(rel).is_file() {
+                    return true;
                 }
-            } else {
-                self.diagnostics.push(UiDiagnostic::error(
-                    "PUI720",
-                    site_span,
-                    format!("Unsupported or unresolvable import specifier '{spec}'."),
-                    "Use static relative imports (`./...`) or `perceus-ui` subpaths (`perceus-ui`, `perceus-ui/nav`, `perceus-ui/kit`).",
-                ));
             }
+            return EMBEDDED_PERCEUS_UI_FILES.iter().any(|(k, _)| *k == s);
         }
-        let _ = self.visiting_stack.pop();
-        self.edges[mod_id] = resolved_edges;
-        Some(mod_id)
+        if let Some(vf) = self.virtual_files
+            && vf.contains_key(norm_path)
+        {
+            return true;
+        }
+        norm_path.is_file()
+    }
+
+    fn read_module_source(&self, norm_path: &Path) -> Result<(String, ModuleRole), String> {
+        let s = norm_path.to_string_lossy();
+        if s.starts_with(EMBEDDED_PKG_PREFIX) {
+            if let Some(pkg_root) = self.packages_root {
+                let rel = s.trim_start_matches("/__perceus_ui__/");
+                let disk_path = pkg_root.join("perceus-ui/src").join(rel);
+                if let Ok(disk_src) = std::fs::read_to_string(&disk_path) {
+                    return Ok((disk_src, ModuleRole::Framework));
+                }
+            }
+            if let Some((_, src)) = EMBEDDED_PERCEUS_UI_FILES.iter().find(|(k, _)| *k == s) {
+                return Ok(((*src).to_owned(), ModuleRole::Framework));
+            }
+            return Err(format!("Embedded perceus-ui module `{s}` not found."));
+        }
+
+        let role = classify_path_role(&s, self.packages_root);
+        if let Some(vf) = self.virtual_files
+            && let Some(content) = vf.get(norm_path)
+        {
+            return Ok((content.clone(), role));
+        }
+        let content = std::fs::read_to_string(norm_path)
+            .map_err(|e| format!("Failed to read `{s}`: {e}"))?;
+        Ok((content, role))
     }
 }
 
-fn is_host_filename(filename: &str) -> bool {
-    let bytes = filename.as_bytes();
-    bytes.len() >= 8 && bytes[bytes.len() - 8..].eq_ignore_ascii_case(b".host.ts")
-}
-
-fn with_added_ext(path: &Path, ext: &str) -> PathBuf {
-    let mut s = path.as_os_str().to_os_string();
-    s.push(".");
-    s.push(ext);
-    PathBuf::from(s)
+fn classify_path_role(path_str: &str, packages_root: Option<&Path>) -> ModuleRole {
+    if path_str.starts_with(EMBEDDED_PKG_PREFIX) {
+        return ModuleRole::Framework;
+    }
+    if let Some(pr) = packages_root {
+        let pr_str = normalize_path(pr).to_string_lossy().into_owned();
+        if path_str.starts_with(&format!("{pr_str}/perceus-ui/")) {
+            return ModuleRole::Framework;
+        }
+    }
+    if path_str.contains("/packages/perceus-ui/src/") {
+        return ModuleRole::Framework;
+    }
+    if path_str.ends_with(".host.ts") || path_str.ends_with(".host.js") {
+        return ModuleRole::Host;
+    }
+    if path_str.ends_with(".plain.ts")
+        || path_str.ends_with(".plain.js")
+        || path_str.ends_with(".plain.tsx")
+        || path_str.contains("/node_modules/")
+    {
+        return ModuleRole::Ordinary;
+    }
+    ModuleRole::App
 }
 
 #[must_use]
@@ -1303,9 +1001,7 @@ pub fn normalize_path(path: &Path) -> PathBuf {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
-                }
+                out.pop();
             }
             other => out.push(other.as_os_str()),
         }
@@ -1313,747 +1009,576 @@ pub fn normalize_path(path: &Path) -> PathBuf {
     out
 }
 
-fn mangle_sym(module_id: ModuleId, local_name: &str) -> String {
-    let clean: String = local_name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' {
-                c
+fn dummy_span_at_start(source: &str, needle: &str) -> Span {
+    if let Some(idx) = source.find(needle) {
+        let mut line = 1u32;
+        let mut col = 1u32;
+        for ch in source[..idx].chars() {
+            if ch == '\n' {
+                line += 1;
+                col = 1;
             } else {
-                '_'
+                col += 1;
             }
-        })
-        .collect();
-    format!("__m{module_id}_{clean}")
+        }
+        let start = Position {
+            byte_offset: idx,
+            line,
+            column: col,
+        };
+        let end = Position {
+            byte_offset: idx + needle.len(),
+            line,
+            column: col + needle.len() as u32,
+        };
+        Span::new(start, end)
+    } else {
+        let p = Position {
+            byte_offset: 0,
+            line: 1,
+            column: 1,
+        };
+        Span::new(p, p)
+    }
 }
 
-#[allow(clippy::too_many_lines)]
-fn build_linked_program(
-    entry_module: ModuleId,
-    raw_modules: Vec<RawLoadedModule>,
-    edges: &[BTreeMap<String, ResolvedSpecifier>],
-    mut diagnostics: Vec<UiDiagnostic>,
-) -> LinkedProgram {
-    let mut modules: Vec<LinkedModule> = raw_modules
-        .into_iter()
-        .enumerate()
-        .map(|(id, rm)| {
-            let _ = rm.resolved_key;
-            LinkedModule {
-                id,
-                logical_path: rm.logical_path,
-                ast: rm.ast,
-                value_scope: BTreeMap::new(),
-                type_scope: BTreeMap::new(),
-                value_exports: BTreeMap::new(),
-                type_exports: BTreeMap::new(),
+// ============================================================================
+// Module-Level Rules: `PUI720` (Dynamic Import/Eval) & `PUI701` (Mutable Top-Level)
+// ============================================================================
+
+fn check_module_level_rules(prog: &mut LinkedProgram, strict_mode: bool) {
+    let mod_count = prog.modules.len();
+    for mod_id in 0..mod_count {
+        let role = prog.modules[mod_id].role;
+        if role == ModuleRole::Framework {
+            continue;
+        }
+
+        // 1. `PUI720`: dynamic `import(...)`, `eval(...)`, `Function(...)`, `require(...)`
+        let fn_count = prog.modules[mod_id].tree.functions.len();
+        for fn_id in 0..fn_count {
+            let mut pui720_offsets: Vec<(usize, &'static str)> = Vec::new();
+            {
+                let func = &prog.modules[mod_id].tree.functions[fn_id];
+                for (op_idx, sop) in func.ops.iter().enumerate() {
+                    let off = sop
+                        .pc_site
+                        .map_or(func.source.span.start.byte_offset, |s| s.as_usize());
+                    match &sop.op {
+                        IrOp::Bytecode(Instruction::Import) => {
+                            pui720_offsets.push((off, "Dynamic `import()`"));
+                        }
+                        IrOp::EvalCall { .. } => {
+                            pui720_offsets.push((off, "Dynamic `eval()`"));
+                        }
+                        IrOp::Bytecode(Instruction::GetVar(cv)) => {
+                            if let Some(gname) = prog.resolve_fn_global_name(mod_id, fn_id, *cv) {
+                                if matches!(gname.as_str(), "eval" | "require") {
+                                    pui720_offsets.push((off, "Dynamic `eval`/`require`"));
+                                } else if gname == "Function"
+                                    && func.ops.get(op_idx + 1).is_some_and(|next| {
+                                        matches!(
+                                            next.op,
+                                            IrOp::Bytecode(
+                                                Instruction::Call(_)
+                                                    | Instruction::Construct(_)
+                                                    | Instruction::Dup
+                                            )
+                                        )
+                                    })
+                                {
+                                    pui720_offsets.push((off, "Dynamic `Function` constructor"));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
+            for (off, label) in pui720_offsets {
+                let sp = prog.span_at_offset(mod_id, off);
+                prog.diagnostics.push(UiDiagnostic::for_code(
+                    "PUI720",
+                    strict_mode,
+                    sp,
+                    format!("{label} is forbidden in Perceus-UI precompiled bytecode images."),
+                    "Use static `import` declarations at module top level.",
+                ));
+            }
+        }
+
+        // 2. `PUI701`: in `ModuleRole::App` ONLY, reject module-level `let` / `var` bindings (and `class` declarations)
+        if role == ModuleRole::App {
+            let mut bad_bindings: Vec<(String, usize)> = Vec::new();
+            if let Some(im) = prog.modules[mod_id].tree.module.as_ref() {
+                for b in &im.bindings {
+                    if b.import.is_some() || b.is_import_meta {
+                        continue;
+                    }
+                    let bname = prog.modules[mod_id].tree.names.name(b.name).to_owned();
+                    if bname == crate::engine::code::module::MODULE_DEFAULT_BINDING_NAME
+                        || bname.starts_with('<')
+                    {
+                        continue;
+                    }
+                    match b.declaration {
+                        Some(ModuleDeclarationOrigin::Var) => {
+                            let off = find_decl_offset(&prog.modules[mod_id].raw_source, &bname);
+                            bad_bindings.push((bname, off));
+                        }
+                        Some(ModuleDeclarationOrigin::Lexical { is_const: false }) => {
+                            let off = find_decl_offset(&prog.modules[mod_id].raw_source, &bname);
+                            bad_bindings.push((bname, off));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for (bname, off) in bad_bindings {
+                let sp = prog.span_at_offset(mod_id, off);
+                prog.diagnostics.push(UiDiagnostic::for_code(
+                    "PUI701",
+                    strict_mode,
+                    sp,
+                    format!(
+                        "Module-level mutable binding `{bname}` is forbidden in application modules."
+                    ),
+                    "Move persistent state into `Model`, presentation state into `local(...)`, numeric workspaces into `buffer(...)`, or pure helpers into `*.plain.ts`.",
+                ));
+            }
+            // Classes declared in `ModuleRole::App`
+            let classes = prog.modules[mod_id].tree.ui_meta.classes.clone();
+            for (cname, _, cspan) in classes {
+                let sp = prog.span_of(mod_id, cspan);
+                prog.diagnostics.push(UiDiagnostic::for_code(
+                    "PUI103",
+                    strict_mode,
+                    sp,
+                    format!(
+                        "`class {cname}` is not plain data and cannot reside in an application module."
+                    ),
+                    "Use `interface` plain data in `Model`, or move non-model helper classes to `*.plain.ts` / `*.host.ts`.",
+                ));
+            }
+        }
+    }
+}
+
+fn find_decl_offset(source: &str, ident: &str) -> usize {
+    for pat in [
+        format!("let {ident}"),
+        format!("var {ident}"),
+        format!("const {ident}"),
+        ident.to_owned(),
+    ] {
+        if let Some(pos) = source.find(&pat) {
+            return pos;
+        }
+    }
+    0
+}
+
+// ============================================================================
+// Cross-Module Type Environment Linking (`UiModuleMeta`)
+// ============================================================================
+
+fn link_type_environments(prog: &mut LinkedProgram) {
+    // 1. Seed local type declarations & direct type exports on every module
+    for mod_id in 0..prog.modules.len() {
+        let mut local_types = BTreeMap::new();
+        let mut exported_types = BTreeMap::new();
+        {
+            let meta = &prog.modules[mod_id].tree.ui_meta;
+            for (idx, iface) in meta.interfaces.iter().enumerate() {
+                let r = ResolvedTypeRef::Interface(mod_id, idx);
+                local_types.insert(iface.name.clone(), r);
+                if iface.exported {
+                    exported_types.insert(iface.name.clone(), r);
+                }
+            }
+            for (idx, alias) in meta.type_aliases.iter().enumerate() {
+                let r = ResolvedTypeRef::TypeAlias(mod_id, idx);
+                local_types.insert(alias.name.clone(), r);
+                if alias.exported {
+                    exported_types.insert(alias.name.clone(), r);
+                }
+            }
+            for (idx, en) in meta.enums.iter().enumerate() {
+                let r = ResolvedTypeRef::Enum(mod_id, idx);
+                local_types.insert(en.name.clone(), r);
+                if en.exported {
+                    exported_types.insert(en.name.clone(), r);
+                }
+            }
+        }
+        prog.modules[mod_id].type_symbols = local_types;
+        prog.modules[mod_id].type_exports = exported_types;
+    }
+
+    // 2. Propagate `import type`, inline `import { type X }`, `export type { ... }`, `export *` to fixpoint
+    for _ in 0..prog.modules.len() + 2 {
+        let mut changed = false;
+        for mod_id in 0..prog.modules.len() {
+            let mod_path = prog.modules[mod_id].path.clone();
+            let type_imports = prog.modules[mod_id].tree.ui_meta.type_imports.clone();
+            let type_exports = prog.modules[mod_id].tree.ui_meta.type_exports.clone();
+
+            // Also include regular ES `import { Foo } from "./m"` when `Foo` is a type in `./m`!
+            let value_import_pairs: Vec<(Option<ModuleId>, String, String, bool)> = prog.modules
+                [mod_id]
+                .tree
+                .module
+                .as_ref()
+                .map(|im| {
+                    im.imports
+                        .iter()
+                        .filter_map(|imp| {
+                            let target_mod = prog.modules[mod_id]
+                                .resolved_requests
+                                .get(imp.request.0 as usize)
+                                .copied()
+                                .flatten();
+                            let local_name = prog.modules[mod_id]
+                                .tree
+                                .names
+                                .name(im.bindings[imp.binding.0].name)
+                                .to_owned();
+                            match &imp.import_name {
+                                ModuleImportName::Name(n) => {
+                                    Some((target_mod, n.to_utf8_lossy(), local_name, false))
+                                }
+                                ModuleImportName::Namespace => {
+                                    Some((target_mod, "*".to_owned(), local_name, true))
+                                }
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let star_export_targets: Vec<ModuleId> = prog.modules[mod_id]
+                .tree
+                .module
+                .as_ref()
+                .map(|im| {
+                    im.star_exports
+                        .iter()
+                        .filter_map(|se| {
+                            prog.modules[mod_id]
+                                .resolved_requests
+                                .get(se.request.0 as usize)
+                                .copied()
+                                .flatten()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            for ti in &type_imports {
+                if let Some(target_mod) = find_loaded_module_by_spec(prog, &mod_path, &ti.specifier)
+                {
+                    let resolved = if ti.is_namespace {
+                        Some(ResolvedTypeRef::Namespace(target_mod))
+                    } else {
+                        prog.modules[target_mod]
+                            .type_exports
+                            .get(&ti.imported)
+                            .copied()
+                    };
+                    if let Some(r) = resolved
+                        && prog.modules[mod_id]
+                            .type_symbols
+                            .insert(ti.local.clone(), r)
+                            != Some(r)
+                    {
+                        changed = true;
+                    }
+                }
+            }
+
+            for (target_opt, imported, local, is_ns) in value_import_pairs {
+                if let Some(target_mod) = target_opt {
+                    let resolved = if is_ns {
+                        Some(ResolvedTypeRef::Namespace(target_mod))
+                    } else {
+                        prog.modules[target_mod]
+                            .type_exports
+                            .get(&imported)
+                            .copied()
+                    };
+                    if let Some(r) = resolved
+                        && prog.modules[mod_id].type_symbols.insert(local, r) != Some(r)
+                    {
+                        changed = true;
+                    }
+                }
+            }
+
+            for te in &type_exports {
+                if let Some(spec) = &te.specifier {
+                    if let Some(target_mod) = find_loaded_module_by_spec(prog, &mod_path, spec) {
+                        if te.is_star {
+                            let entries: Vec<(String, ResolvedTypeRef)> = prog.modules[target_mod]
+                                .type_exports
+                                .iter()
+                                .map(|(k, v)| (k.clone(), *v))
+                                .collect();
+                            for (k, v) in entries {
+                                if prog.modules[mod_id].type_exports.insert(k, v) != Some(v) {
+                                    changed = true;
+                                }
+                            }
+                        } else if let Some(&r) = prog.modules[target_mod].type_exports.get(&te.local)
+                            && prog.modules[mod_id]
+                                .type_exports
+                                .insert(te.exported.clone(), r)
+                                != Some(r)
+                        {
+                            changed = true;
+                        }
+                    }
+                } else if let Some(&r) = prog.modules[mod_id].type_symbols.get(&te.local)
+                    && prog.modules[mod_id]
+                        .type_exports
+                        .insert(te.exported.clone(), r)
+                        != Some(r)
+                {
+                    changed = true;
+                }
+            }
+
+            for target_mod in star_export_targets {
+                let entries: Vec<(String, ResolvedTypeRef)> = prog.modules[target_mod]
+                    .type_exports
+                    .iter()
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect();
+                for (k, v) in entries {
+                    if prog.modules[mod_id].type_exports.insert(k, v) != Some(v) {
+                        changed = true;
+                    }
+                }
+            }
+
+            // Also propagate `export { Foo }` when `Foo` is a type in `type_symbols`!
+            let local_reexports: Vec<(String, String)> = prog.modules[mod_id]
+                .tree
+                .module
+                .as_ref()
+                .map(|im| {
+                    im.local_exports
+                        .iter()
+                        .map(|le| {
+                            (
+                                prog.modules[mod_id].tree.names.name(le.local_name).to_owned(),
+                                le.export_name.to_utf8_lossy(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (local, exported) in local_reexports {
+                if let Some(&r) = prog.modules[mod_id].type_symbols.get(&local)
+                    && prog.modules[mod_id].type_exports.insert(exported, r) != Some(r)
+                {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn find_loaded_module_by_spec(
+    prog: &LinkedProgram,
+    from_module: &Path,
+    spec: &str,
+) -> Option<ModuleId> {
+    if let Some(embedded) = match spec {
+        "perceus-ui" => Some("/__perceus_ui__/index.ts"),
+        "perceus-ui/jsx-runtime" => Some("/__perceus_ui__/jsx-runtime.ts"),
+        "perceus-ui/jsx-dev-runtime" => Some("/__perceus_ui__/jsx-dev-runtime.ts"),
+        "perceus-ui/nav" => Some("/__perceus_ui__/nav.tsx"),
+        "perceus-ui/kit" => Some("/__perceus_ui__/kit.tsx"),
+        "perceus-ui/test" => Some("/__perceus_ui__/test.ts"),
+        "perceus-ui/kernel" => Some("/__perceus_ui__/kernel/index.ts"),
+        _ => None,
+    } {
+        return prog
+            .modules
+            .iter()
+            .position(|m| m.logical_path == embedded);
+    }
+    if spec.starts_with("./") || spec.starts_with("../") {
+        let parent = from_module.parent().unwrap_or_else(|| Path::new("/"));
+        let joined = normalize_path(&parent.join(spec));
+        for ext in [
+            "",
+            ".ts",
+            ".tsx",
+            ".plain.ts",
+            ".plain.js",
+            ".host.ts",
+            ".js",
+            "/index.ts",
+            "/index.tsx",
+        ] {
+            let cand = normalize_path(&PathBuf::from(format!(
+                "{}{ext}",
+                joined.to_string_lossy()
+            )));
+            if let Some(id) = prog.modules.iter().position(|m| m.path == cand) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+// ============================================================================
+// Value Symbol Linking, Canonical Binding Resolution & Declaration Extraction
+// ============================================================================
+
+fn classify_and_link_value_symbols(prog: &mut LinkedProgram, strict_mode: bool) {
+    // Step A: Build canonical `(def_mod_id, def_binding_id)` map for every module binding & export
+    // First record each module's own non-import declarations: `export_table[mod_id][export_name] = (def_mod, def_bid)`
+    let mut export_canonical: Vec<BTreeMap<String, (ModuleId, usize)>> =
+        vec![BTreeMap::new(); prog.modules.len()];
+    let mut binding_canonical: Vec<Vec<Option<(ModuleId, usize)>>> = prog
+        .modules
+        .iter()
+        .map(|m| {
+            let len = m.tree.module.as_ref().map_or(0, |im| im.bindings.len());
+            vec![None; len]
         })
         .collect();
 
-    let mut interfaces = Vec::new();
-    let mut type_aliases = Vec::new();
-    let mut const_enums = Vec::new();
-    let mut ports = Vec::new();
-    let mut buffers = Vec::new();
-    let mut txs = Vec::new();
-    let mut components = Vec::new();
-    let mut helpers = Vec::new();
-    let mut consts = Vec::new();
-
-    // Pass 1: Seed `import` bindings from `"perceus-ui"` first so construct recognition
-    // (`tx(...)`, `port(...)`, `buffer(...)`, `defineApp(...)`) works under any import alias!
-    for mod_id in 0..modules.len() {
-        let mut core_values = BTreeMap::new();
-        let mut core_types = BTreeMap::new();
-        for imp in &modules[mod_id].ast.imports {
-            if matches!(
-                edges[mod_id].get(&imp.specifier),
-                Some(ResolvedSpecifier::BuiltinCore)
-            ) {
-                for item in &imp.named {
-                    if let Some(intr) = IntrinsicKind::from_perceus_ui_export(&item.imported) {
-                        core_values.insert(item.local.clone(), ResolvedSymbol::Intrinsic(intr));
-                    } else if matches!(
-                        item.imported.as_str(),
-                        "Focus"
-                            | "Draft"
-                            | "Fx"
-                            | "Sub"
-                            | "Slot"
-                            | "Element"
-                            | "AsyncData"
-                            | "Result"
-                            | "GestureEvent"
-                    ) {
-                        core_types.insert(
-                            item.local.clone(),
-                            ResolvedTypeRef::Builtin(item.imported.clone()),
-                        );
-                    }
+    for mod_id in 0..prog.modules.len() {
+        if let Some(im) = prog.modules[mod_id].tree.module.as_ref() {
+            for (bid, b) in im.bindings.iter().enumerate() {
+                if b.import.is_none() && b.declaration.is_some() {
+                    binding_canonical[mod_id][bid] = Some((mod_id, bid));
                 }
             }
-        }
-        modules[mod_id].value_scope.extend(core_values);
-        modules[mod_id].type_scope.extend(core_types);
-    }
-
-    // Pass 2: Register own type & value declarations in every module, checking `PUI701`, `PUI720`, `PUI201`!
-    let module_count = modules.len();
-    for mod_id in 0..module_count {
-        let is_host = modules[mod_id].ast.is_host;
-        let logical_path = modules[mod_id].logical_path.clone();
-        let source = modules[mod_id].ast.source.clone();
-        let decls = modules[mod_id].ast.decls.clone();
-        let local_export_pairs = modules[mod_id].ast.local_exports.clone();
-
-        for decl in &decls {
-            // Check dynamic `import()` / `eval` / `require` (`PUI720`) in all non-host modules
-            if !is_host {
-                check_dynamic_code_in_top_decl(
-                    decl,
-                    &logical_path,
-                    &source,
-                    &modules[mod_id].value_scope,
-                    &mut diagnostics,
-                );
-            }
-
-            match decl {
-                UiTopDecl::Interface(iface) => {
-                    let id = interfaces.len();
-                    let mangled = mangle_sym(mod_id, &iface.name);
-                    interfaces.push(LinkedInterface {
-                        id,
-                        module_id: mod_id,
-                        local_name: iface.name.clone(),
-                        mangled_name: mangled,
-                        decl: iface.clone(),
-                    });
-                    let tref = ResolvedTypeRef::Interface(id);
-                    modules[mod_id]
-                        .type_scope
-                        .insert(iface.name.clone(), tref.clone());
-                    if iface.exported {
-                        modules[mod_id]
-                            .type_exports
-                            .insert(iface.name.clone(), tref);
-                    }
-                }
-                UiTopDecl::TypeAlias(ta) => {
-                    let id = type_aliases.len();
-                    let mangled = mangle_sym(mod_id, &ta.name);
-                    type_aliases.push(LinkedTypeAlias {
-                        id,
-                        module_id: mod_id,
-                        local_name: ta.name.clone(),
-                        mangled_name: mangled,
-                        decl: ta.clone(),
-                    });
-                    let tref = ResolvedTypeRef::TypeAlias(id);
-                    modules[mod_id]
-                        .type_scope
-                        .insert(ta.name.clone(), tref.clone());
-                    if ta.exported {
-                        modules[mod_id].type_exports.insert(ta.name.clone(), tref);
-                    }
-                }
-                UiTopDecl::ConstEnum(ce) => {
-                    let id = const_enums.len();
-                    let mangled = mangle_sym(mod_id, &ce.name);
-                    const_enums.push(LinkedConstEnum {
-                        id,
-                        module_id: mod_id,
-                        local_name: ce.name.clone(),
-                        mangled_name: mangled,
-                        decl: ce.clone(),
-                    });
-                    let tref = ResolvedTypeRef::ConstEnum(id);
-                    let vsym = ResolvedSymbol::ConstEnum(mod_id, ce.name.clone());
-                    modules[mod_id]
-                        .type_scope
-                        .insert(ce.name.clone(), tref.clone());
-                    modules[mod_id]
-                        .value_scope
-                        .insert(ce.name.clone(), vsym.clone());
-                    if ce.exported {
-                        modules[mod_id].type_exports.insert(ce.name.clone(), tref);
-                        modules[mod_id].value_exports.insert(ce.name.clone(), vsym);
-                    }
-                }
-                UiTopDecl::RuntimeEnum {
-                    name,
-                    exported,
-                    span,
-                } => {
-                    if !is_host {
-                        let ui_sp = UiSpan::from_bytes(
-                            &logical_path,
-                            &source,
-                            span.start.byte_offset,
-                            span.end.byte_offset,
-                        );
-                        diagnostics.push(
-                            UiDiagnostic::error(
-                                "PUI701",
-                                ui_sp.clone(),
-                                format!(
-                                    "Runtime `enum {name}` allocates a mutable module-level object."
-                                ),
-                                "Use `const enum` or a union of string literals instead.",
-                            )
-                            .with_fix(UiFixEdit {
-                                description: "Convert runtime `enum` to `const enum`".to_owned(),
-                                span: UiSpan::from_bytes(
-                                    &logical_path,
-                                    &source,
-                                    span.start.byte_offset,
-                                    span.start.byte_offset + if *exported { 11 } else { 4 },
-                                ),
-                                replacement: if *exported {
-                                    "export const enum".to_owned()
-                                } else {
-                                    "const enum".to_owned()
-                                },
-                            }),
-                        );
-                    }
-                }
-                UiTopDecl::ClassDecl {
-                    name,
-                    exported: _,
-                    span,
-                } => {
-                    if !is_host {
-                        // Record in type scope as Builtin("class:<Name>") so PUI103 triggers if used in Model,
-                        // and also emit PUI701 / PUI103 if instantiated at module top level.
-                        modules[mod_id].type_scope.insert(
-                            name.clone(),
-                            ResolvedTypeRef::Builtin(format!("class:{name}")),
-                        );
-                        let _ = span;
-                    }
-                }
-                UiTopDecl::Fn(f) => {
-                    if is_host {
-                        let sym = ResolvedSymbol::HostBinding(mod_id, f.name.clone());
-                        modules[mod_id]
-                            .value_scope
-                            .insert(f.name.clone(), sym.clone());
-                        if f.exported {
-                            let exp_name = if f.is_default_export {
-                                "default".to_owned()
-                            } else {
-                                f.name.clone()
-                            };
-                            modules[mod_id].value_exports.insert(exp_name, sym);
-                        }
-                    } else if stmts_contain_jsx(&f.body) {
-                        let comp_id = components.len();
-                        let mangled = mangle_sym(mod_id, &f.name);
-                        components.push(LinkedComponent {
-                            comp_id,
-                            module_id: mod_id,
-                            local_name: f.name.clone(),
-                            mangled_name: mangled,
-                            type_params: f.type_params.clone(),
-                            params: f.params.clone(),
-                            body: f.body.clone(),
-                            span: f.span,
-                        });
-                        let sym = ResolvedSymbol::Component(comp_id);
-                        modules[mod_id]
-                            .value_scope
-                            .insert(f.name.clone(), sym.clone());
-                        if f.exported {
-                            let exp_name = if f.is_default_export {
-                                "default".to_owned()
-                            } else {
-                                f.name.clone()
-                            };
-                            modules[mod_id].value_exports.insert(exp_name, sym);
-                        }
-                    } else {
-                        let helper_id = helpers.len();
-                        let mangled = mangle_sym(mod_id, &f.name);
-                        helpers.push(LinkedHelperFn {
-                            helper_id,
-                            module_id: mod_id,
-                            local_name: f.name.clone(),
-                            mangled_name: mangled,
-                            type_params: f.type_params.clone(),
-                            params: f.params.clone(),
-                            ret_ty: f.ret_ty.clone(),
-                            is_async: f.is_async,
-                            is_generator: f.is_generator,
-                            body: f.body.clone(),
-                            span: f.span,
-                        });
-                        let sym = ResolvedSymbol::Helper(helper_id);
-                        modules[mod_id]
-                            .value_scope
-                            .insert(f.name.clone(), sym.clone());
-                        if f.exported {
-                            let exp_name = if f.is_default_export {
-                                "default".to_owned()
-                            } else {
-                                f.name.clone()
-                            };
-                            modules[mod_id].value_exports.insert(exp_name, sym);
-                        }
-                    }
-                }
-                UiTopDecl::Var(v) => {
-                    if is_host {
-                        for b in &v.bindings {
-                            if let UiBindingPattern::Ident(bname, _) = &b.pattern {
-                                // A `.host.ts` module may ALSO export `port(...)` declarations!
-                                if v.kind == VarDeclKind::Const
-                                    && let Some(init) = &b.init
-                                    && let Some(port) = try_extract_port_decl(
-                                        ports.len() as u16,
-                                        mod_id,
-                                        bname,
-                                        init,
-                                        &modules[mod_id].value_scope,
-                                    )
-                                {
-                                    let pid = ports.len();
-                                    ports.push(port);
-                                    let sym = ResolvedSymbol::Port(pid);
-                                    modules[mod_id]
-                                        .value_scope
-                                        .insert(bname.clone(), sym.clone());
-                                    if v.exported {
-                                        modules[mod_id].value_exports.insert(bname.clone(), sym);
-                                    }
-                                    continue;
-                                }
-                                let sym = ResolvedSymbol::HostBinding(mod_id, bname.clone());
-                                modules[mod_id]
-                                    .value_scope
-                                    .insert(bname.clone(), sym.clone());
-                                if v.exported {
-                                    modules[mod_id].value_exports.insert(bname.clone(), sym);
-                                }
-                            }
-                        }
-                        continue;
-                    }
-
-                    // Application module: `let` and `var` are `PUI701` (or `PUI201` if `tx(...)`!)
-                    if v.kind != VarDeclKind::Const {
-                        for b in &v.bindings {
-                            if let Some(init) = &b.init
-                                && is_intrinsic_call(
-                                    init,
-                                    IntrinsicKind::Tx,
-                                    &modules[mod_id].value_scope,
-                                )
-                            {
-                                let sp = UiSpan::from_bytes(
-                                    &logical_path,
-                                    &source,
-                                    v.span.start.byte_offset,
-                                    v.span.end.byte_offset,
-                                );
-                                diagnostics.push(UiDiagnostic::error(
-                                    "PUI201",
-                                    sp,
-                                    "A transaction `tx(...)` must be declared with `const` at module top level.",
-                                    "Change `let`/`var` to `const`.",
-                                ));
-                                continue;
-                            }
-                        }
-                        let kw_str = if v.kind == VarDeclKind::Let {
-                            "let"
-                        } else {
-                            "var"
-                        };
-                        let sp = UiSpan::from_bytes(
-                            &logical_path,
-                            &source,
-                            v.span.start.byte_offset,
-                            v.span.end.byte_offset,
-                        );
-                        let kw_offset = if v.exported {
-                            source[v.span.start.byte_offset..v.span.end.byte_offset]
-                                .find(kw_str)
-                                .map_or(v.span.start.byte_offset, |rel| {
-                                    v.span.start.byte_offset + rel
-                                })
-                        } else {
-                            v.span.start.byte_offset
-                        };
-                        diagnostics.push(
-                            UiDiagnostic::error(
-                                "PUI701",
-                                sp,
-                                format!("Application modules cannot have module-level mutable `{kw_str}` bindings."),
-                                "Move mutable state into `Model`, component `local(...)`, or a top-level numeric `buffer(...)`, or use `const` for immutable constants.",
-                            )
-                            .with_fix(UiFixEdit {
-                                description: format!("Replace `{kw_str}` with `const`"),
-                                span: UiSpan::from_bytes(
-                                    &logical_path,
-                                    &source,
-                                    kw_offset,
-                                    kw_offset + kw_str.len(),
-                                ),
-                                replacement: "const".to_owned(),
-                            }),
-                        );
-                        continue;
-                    }
-
-                    // `const` at module top level in an application module
-                    for b in &v.bindings {
-                        let UiBindingPattern::Ident(bname, _) = &b.pattern else {
-                            let sp = UiSpan::from_bytes(
-                                &logical_path,
-                                &source,
-                                b.span.start.byte_offset,
-                                b.span.end.byte_offset,
-                            );
-                            diagnostics.push(UiDiagnostic::error(
-                                "PUI701",
-                                sp,
-                                "Top-level destructuring bindings are not supported in application modules.",
-                                "Declare explicit named `const` bindings.",
-                            ));
-                            continue;
-                        };
-                        let Some(init) = &b.init else {
-                            continue;
-                        };
-
-                        // 1. `const name = tx((d: Draft<S>, ...args, fx?: Fx) => { ... })`
-                        if is_intrinsic_call(init, IntrinsicKind::Tx, &modules[mod_id].value_scope)
-                        {
-                            match extract_tx_decl(
-                                txs.len() as u16,
-                                mod_id,
-                                &logical_path,
-                                &source,
-                                bname,
-                                init,
-                            ) {
-                                Ok(tx_decl) => {
-                                    let tid = txs.len();
-                                    txs.push(tx_decl);
-                                    let sym = ResolvedSymbol::Tx(tid);
-                                    modules[mod_id]
-                                        .value_scope
-                                        .insert(bname.clone(), sym.clone());
-                                    if v.exported {
-                                        modules[mod_id].value_exports.insert(bname.clone(), sym);
-                                    }
-                                }
-                                Err(diag) => diagnostics.push(diag),
-                            }
-                            continue;
-                        }
-
-                        // 2. `const Port = port("cap", { ... })`
-                        if is_intrinsic_call(
-                            init,
-                            IntrinsicKind::Port,
-                            &modules[mod_id].value_scope,
-                        ) {
-                            if let Some(port_decl) = try_extract_port_decl(
-                                ports.len() as u16,
-                                mod_id,
-                                bname,
-                                init,
-                                &modules[mod_id].value_scope,
-                            ) {
-                                let pid = ports.len();
-                                ports.push(port_decl);
-                                let sym = ResolvedSymbol::Port(pid);
-                                modules[mod_id]
-                                    .value_scope
-                                    .insert(bname.clone(), sym.clone());
-                                if v.exported {
-                                    modules[mod_id].value_exports.insert(bname.clone(), sym);
-                                }
-                            } else {
-                                let sp = UiSpan::from_bytes(
-                                    &logical_path,
-                                    &source,
-                                    init.span().start.byte_offset,
-                                    init.span().end.byte_offset,
-                                );
-                                diagnostics.push(UiDiagnostic::error(
-                                    "SYNTAX",
-                                    sp,
-                                    "Malformed `port(capabilityName, { ... })` declaration.",
-                                    "Pass a string literal capability name and an object of `command`, `request`, or `stream` members.",
-                                ));
-                            }
-                            continue;
-                        }
-
-                        // 3. `const buf = buffer(Float32Array, 64)`
-                        if is_intrinsic_call(
-                            init,
-                            IntrinsicKind::Buffer,
-                            &modules[mod_id].value_scope,
-                        ) {
-                            match extract_buffer_decl(
-                                buffers.len() as u16,
-                                mod_id,
-                                &logical_path,
-                                &source,
-                                bname,
-                                init,
-                                &modules[mod_id].value_scope,
-                                &consts,
-                            ) {
-                                Ok(buf_decl) => {
-                                    let bid = buffers.len();
-                                    buffers.push(buf_decl);
-                                    let sym = ResolvedSymbol::Buffer(bid);
-                                    modules[mod_id]
-                                        .value_scope
-                                        .insert(bname.clone(), sym.clone());
-                                    if v.exported {
-                                        modules[mod_id].value_exports.insert(bname.clone(), sym);
-                                    }
-                                }
-                                Err(diag) => diagnostics.push(diag),
-                            }
-                            continue;
-                        }
-
-                        // 4. `const app = defineApp({ ... })` (sometimes assigned then default-exported)
-                        if is_intrinsic_call(
-                            init,
-                            IntrinsicKind::DefineApp,
-                            &modules[mod_id].value_scope,
-                        ) {
-                            let cid = consts.len();
-                            consts.push(LinkedConst {
-                                const_id: cid,
-                                module_id: mod_id,
-                                local_name: bname.clone(),
-                                mangled_name: mangle_sym(mod_id, bname),
-                                ty: b.ty.clone(),
-                                init: init.clone(),
-                                span: b.span,
-                            });
-                            let sym = ResolvedSymbol::Const(cid);
-                            modules[mod_id]
-                                .value_scope
-                                .insert(bname.clone(), sym.clone());
-                            if v.exported {
-                                modules[mod_id].value_exports.insert(bname.clone(), sym);
-                            }
-                            continue;
-                        }
-
-                        // 5. Arrow / function expression assigned to top-level `const`
-                        if let Some((is_async, is_gen, tparams, params, ret_ty, body)) =
-                            extract_callable_expr(init)
-                        {
-                            // Check if any nested `tx(...)` exists inside function body -> `PUI201`!
-                            check_nested_tx_in_stmts(
-                                &body,
-                                &logical_path,
-                                &source,
-                                &modules[mod_id].value_scope,
-                                &mut diagnostics,
-                            );
-                            if stmts_contain_jsx(&body) {
-                                let comp_id = components.len();
-                                components.push(LinkedComponent {
-                                    comp_id,
-                                    module_id: mod_id,
-                                    local_name: bname.clone(),
-                                    mangled_name: mangle_sym(mod_id, bname),
-                                    type_params: tparams,
-                                    params,
-                                    body,
-                                    span: b.span,
-                                });
-                                let sym = ResolvedSymbol::Component(comp_id);
-                                modules[mod_id]
-                                    .value_scope
-                                    .insert(bname.clone(), sym.clone());
-                                if v.exported {
-                                    modules[mod_id].value_exports.insert(bname.clone(), sym);
-                                }
-                            } else {
-                                let helper_id = helpers.len();
-                                helpers.push(LinkedHelperFn {
-                                    helper_id,
-                                    module_id: mod_id,
-                                    local_name: bname.clone(),
-                                    mangled_name: mangle_sym(mod_id, bname),
-                                    type_params: tparams,
-                                    params,
-                                    ret_ty,
-                                    is_async,
-                                    is_generator: is_gen,
-                                    body,
-                                    span: b.span,
-                                });
-                                let sym = ResolvedSymbol::Helper(helper_id);
-                                modules[mod_id]
-                                    .value_scope
-                                    .insert(bname.clone(), sym.clone());
-                                if v.exported {
-                                    modules[mod_id].value_exports.insert(bname.clone(), sym);
-                                }
-                            }
-                            continue;
-                        }
-
-                        // 6. `defineTheme(...)` or immutable constant / frozen / `readonly`-typed literal table
-                        if is_intrinsic_call(
-                            init,
-                            IntrinsicKind::DefineTheme,
-                            &modules[mod_id].value_scope,
-                        ) || is_immutable_const_expr(init)
-                            || is_readonly_typed_literal_table(b.ty.as_ref(), &source, init)
-                        {
-                            let cid = consts.len();
-                            consts.push(LinkedConst {
-                                const_id: cid,
-                                module_id: mod_id,
-                                local_name: bname.clone(),
-                                mangled_name: mangle_sym(mod_id, bname),
-                                ty: b.ty.clone(),
-                                init: init.clone(),
-                                span: b.span,
-                            });
-                            let sym = ResolvedSymbol::Const(cid);
-                            modules[mod_id]
-                                .value_scope
-                                .insert(bname.clone(), sym.clone());
-                            if v.exported {
-                                modules[mod_id].value_exports.insert(bname.clone(), sym);
-                            }
-                        } else {
-                            let sp = UiSpan::from_bytes(
-                                &logical_path,
-                                &source,
-                                b.span.start.byte_offset,
-                                b.span.end.byte_offset,
-                            );
-                            diagnostics.push(UiDiagnostic::error(
-                                "PUI701",
-                                sp,
-                                format!("Top-level `const {bname}` holds a mutable object, array, or stateful value."),
-                                "Move application state into `Model`, use `buffer(...)` for numeric workspaces, or freeze constant literal tables with `as const` / `Object.freeze(...)`.",
-                            ));
-                        }
-                    }
-                }
-                UiTopDecl::DefaultExport { expr, .. } => {
-                    if !is_host {
-                        check_nested_tx_in_expr(
-                            expr,
-                            &logical_path,
-                            &source,
-                            &modules[mod_id].value_scope,
-                            false,
-                            &mut diagnostics,
-                        );
-                    }
-                }
-                UiTopDecl::Stmt(stmt) => {
-                    if !is_host {
-                        check_nested_tx_in_stmts(
-                            std::slice::from_ref(stmt),
-                            &logical_path,
-                            &source,
-                            &modules[mod_id].value_scope,
-                            &mut diagnostics,
-                        );
-                    }
-                }
-            }
-
-            if !is_host && let UiTopDecl::Fn(f) = decl {
-                check_nested_tx_in_stmts(
-                    &f.body,
-                    &logical_path,
-                    &source,
-                    &modules[mod_id].value_scope,
-                    &mut diagnostics,
-                );
-            }
-        }
-
-        // Apply `export { local as exported }` clauses
-        for (local, exported, _) in local_export_pairs {
-            if let Some(vs) = modules[mod_id].value_scope.get(&local).cloned() {
-                modules[mod_id].value_exports.insert(exported.clone(), vs);
-            }
-            if let Some(ts) = modules[mod_id].type_scope.get(&local).cloned() {
-                modules[mod_id].type_exports.insert(exported, ts);
-            }
-        }
-    }
-
-    // Pass 3: Propagate re-exports (`export * from`, `export { a as b } from`) to fixpoint,
-    // then bind all cross-module `import` clauses into each module's `value_scope` & `type_scope`!
-    for _ in 0..modules.len() + 1 {
-        let mut changed = false;
-        for mod_id in 0..modules.len() {
-            let re_exports = modules[mod_id].ast.exports.clone();
-            for re in re_exports {
-                let Some(ResolvedSpecifier::Module(target_id)) = edges[mod_id].get(&re.specifier)
-                else {
+            for le in &im.local_exports {
+                let Some(ModuleBindingId(bid)) = le.binding else {
                     continue;
                 };
-                let target_id = *target_id;
-                match &re.items {
-                    None => {
-                        let tv = modules[target_id].value_exports.clone();
-                        let tt = modules[target_id].type_exports.clone();
-                        if !re.is_type_only {
-                            for (k, v) in tv {
-                                if k != "default" && !modules[mod_id].value_exports.contains_key(&k)
+                if let Some(canon) = binding_canonical[mod_id][bid] {
+                    export_canonical[mod_id].insert(le.export_name.to_utf8_lossy(), canon);
+                }
+            }
+        }
+    }
+
+    // Propagate imports, indirect exports, and star exports to fixpoint
+    for _ in 0..prog.modules.len() + 3 {
+        let mut changed = false;
+        for mod_id in 0..prog.modules.len() {
+            let Some(im) = prog.modules[mod_id].tree.module.as_ref() else {
+                continue;
+            };
+            let imports: Vec<(usize, Option<ModuleId>, Option<String>)> = im
+                .imports
+                .iter()
+                .map(|imp| {
+                    let tmod = prog.modules[mod_id]
+                        .resolved_requests
+                        .get(imp.request.0 as usize)
+                        .copied()
+                        .flatten();
+                    let name = match &imp.import_name {
+                        ModuleImportName::Name(n) => Some(n.to_utf8_lossy()),
+                        ModuleImportName::Namespace => None,
+                    };
+                    (imp.binding.0, tmod, name)
+                })
+                .collect();
+            let local_exports: Vec<(Option<usize>, String)> = im
+                .local_exports
+                .iter()
+                .map(|le| (le.binding.map(|b| b.0), le.export_name.to_utf8_lossy()))
+                .collect();
+            let indirect_exports: Vec<(String, ModuleExportTarget)> = im
+                .exports
+                .iter()
+                .map(|e| (e.export_name.to_utf8_lossy(), e.target.clone()))
+                .collect();
+            let star_targets: Vec<ModuleId> = im
+                .star_exports
+                .iter()
+                .filter_map(|se| {
+                    prog.modules[mod_id]
+                        .resolved_requests
+                        .get(se.request.0 as usize)
+                        .copied()
+                        .flatten()
+                })
+                .collect();
+
+            for (bid, tmod_opt, iname_opt) in imports {
+                if let (Some(tmod), Some(iname)) = (tmod_opt, iname_opt)
+                    && let Some(&canon) = export_canonical[tmod].get(&iname)
+                    && binding_canonical[mod_id][bid] != Some(canon)
+                {
+                    binding_canonical[mod_id][bid] = Some(canon);
+                    changed = true;
+                }
+            }
+            for (bid_opt, ename) in local_exports {
+                if let Some(bid) = bid_opt
+                    && let Some(canon) = binding_canonical[mod_id][bid]
+                    && export_canonical[mod_id].insert(ename, canon) != Some(canon)
+                {
+                    changed = true;
+                }
+            }
+            for (ename, target) in indirect_exports {
+                match target {
+                    ModuleExportTarget::Local { closure_index: cv } => {
+                        // Find binding with `closure_index == Some(cv)`
+                        if let Some(im2) = prog.modules[mod_id].tree.module.as_ref()
+                            && let Some(bid) = im2
+                                .bindings
+                                .iter()
+                                .position(|b| b.closure_index == Some(cv))
+                            && let Some(canon) = binding_canonical[mod_id][bid]
+                            && export_canonical[mod_id].insert(ename, canon) != Some(canon)
+                        {
+                            changed = true;
+                        }
+                    }
+                    ModuleExportTarget::Indirect {
+                        request: req_idx,
+                        import_name,
+                    } => {
+                        if let Some(Some(tmod)) =
+                            prog.modules[mod_id].resolved_requests.get(req_idx.0 as usize)
+                        {
+                            if let ModuleImportName::Name(n) = import_name {
+                                let ns = n.to_utf8_lossy();
+                                if let Some(&canon) = export_canonical[*tmod].get(&ns)
+                                    && export_canonical[mod_id].insert(ename, canon) != Some(canon)
                                 {
-                                    modules[mod_id].value_exports.insert(k, v);
                                     changed = true;
                                 }
-                            }
-                        }
-                        for (k, t) in tt {
-                            if k != "default" && !modules[mod_id].type_exports.contains_key(&k) {
-                                modules[mod_id].type_exports.insert(k, t);
-                                changed = true;
                             }
                         }
                     }
-                    Some(pairs) => {
-                        for (src_name, dst_name, _) in pairs {
-                            if src_name == "*" {
-                                let ns = ResolvedSymbol::Namespace(target_id);
-                                if !modules[mod_id].value_exports.contains_key(dst_name) {
-                                    modules[mod_id].value_exports.insert(dst_name.clone(), ns);
-                                    changed = true;
-                                }
-                                continue;
-                            }
-                            if !re.is_type_only
-                                && let Some(v) =
-                                    modules[target_id].value_exports.get(src_name).cloned()
-                                && !modules[mod_id].value_exports.contains_key(dst_name)
-                            {
-                                modules[mod_id].value_exports.insert(dst_name.clone(), v);
-                                changed = true;
-                            }
-                            if let Some(t) = modules[target_id].type_exports.get(src_name).cloned()
-                                && !modules[mod_id].type_exports.contains_key(dst_name)
-                            {
-                                modules[mod_id].type_exports.insert(dst_name.clone(), t);
-                                changed = true;
-                            }
-                        }
+                }
+            }
+            for tmod in star_targets {
+                let entries: Vec<(String, (ModuleId, usize))> = export_canonical[tmod]
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != "default")
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect();
+                for (k, v) in entries {
+                    if !export_canonical[mod_id].contains_key(&k) {
+                        export_canonical[mod_id].insert(k, v);
+                        changed = true;
                     }
                 }
             }
@@ -2063,1450 +1588,1119 @@ fn build_linked_program(
         }
     }
 
-    // Bind `import` declarations across modules
-    for mod_id in 0..modules.len() {
-        let is_host = modules[mod_id].ast.is_host;
-        let logical_path = modules[mod_id].logical_path.clone();
-        let source = modules[mod_id].ast.source.clone();
-        let imports = modules[mod_id].ast.imports.clone();
-        for imp in imports {
-            let Some(ResolvedSpecifier::Module(target_id)) = edges[mod_id].get(&imp.specifier)
-            else {
-                continue;
-            };
-            let target_id = *target_id;
-            if let Some((def_local, def_sp)) = &imp.default_binding {
-                if let Some(vs) = modules[target_id].value_exports.get("default").cloned() {
-                    if !is_host && matches!(vs, ResolvedSymbol::HostBinding(..)) {
-                        let sp = UiSpan::from_bytes(
-                            &logical_path,
-                            &source,
-                            def_sp.start.byte_offset,
-                            def_sp.end.byte_offset,
-                        );
-                        diagnostics.push(UiDiagnostic::error(
-                            "PUI701",
-                            sp,
-                            "An application module cannot import mutable host implementation bindings from a `.host.ts` module.",
-                            "Import only `port(...)` declarations or types from `.host.ts` modules.",
-                        ));
-                    } else {
-                        modules[mod_id].value_scope.insert(def_local.clone(), vs);
-                    }
-                }
-                if let Some(ts) = modules[target_id].type_exports.get("default").cloned() {
-                    modules[mod_id].type_scope.insert(def_local.clone(), ts);
-                }
-            }
-            if let Some((ns_local, _)) = &imp.namespace_binding {
-                modules[mod_id]
-                    .value_scope
-                    .insert(ns_local.clone(), ResolvedSymbol::Namespace(target_id));
-            }
-            for item in &imp.named {
-                if !imp.is_type_only
-                    && !item.is_type
-                    && let Some(vs) = modules[target_id]
-                        .value_exports
-                        .get(&item.imported)
-                        .cloned()
-                {
-                    if !is_host && matches!(vs, ResolvedSymbol::HostBinding(..)) {
-                        let sp = UiSpan::from_bytes(
-                            &logical_path,
-                            &source,
-                            item.span.start.byte_offset,
-                            item.span.end.byte_offset,
-                        );
-                        diagnostics.push(UiDiagnostic::error(
-                            "PUI701",
-                            sp,
-                            format!(
-                                "Application module cannot import host implementation binding '{}'.",
-                                item.imported
-                            ),
-                            "Import only `port(...)` declarations or types into application modules.",
-                        ));
-                    } else {
-                        modules[mod_id].value_scope.insert(item.local.clone(), vs);
-                    }
-                }
-                if let Some(ts) = modules[target_id].type_exports.get(&item.imported).cloned() {
-                    modules[mod_id].type_scope.insert(item.local.clone(), ts);
+    // Store `closure_to_canonical_binding` and `export_to_canonical_binding` on every module
+    for mod_id in 0..prog.modules.len() {
+        let m = &mut prog.modules[mod_id];
+        m.export_to_canonical_binding = export_canonical[mod_id].clone();
+        if let Some(im) = m.tree.module.as_ref() {
+            for (bid, b) in im.bindings.iter().enumerate() {
+                if let (Some(cv), Some(canon)) = (b.closure_index, binding_canonical[mod_id][bid]) {
+                    m.closure_to_canonical_binding.insert(cv, canon);
                 }
             }
         }
     }
 
-    // Pass 4: Extract `defineApp({ init, view, subscriptions?, onError?, schema?, migrate? })` from entry module!
-    let app = extract_app_entry(
-        entry_module,
-        &modules,
-        &consts,
-        &mut helpers,
-        &mut components,
-        &mut diagnostics,
-    );
+    // Step B: Classify every canonical defining binding `(def_mod, def_bid)` in topological order!
+    let mut canonical_symbol: BTreeMap<(ModuleId, usize), ResolvedSymbol> = BTreeMap::new();
+    let topo = prog.topo_order.clone();
 
-    let mut prog = LinkedProgram {
-        entry_module,
-        modules,
-        interfaces,
-        type_aliases,
-        const_enums,
-        ports,
-        buffers,
-        txs,
-        components,
-        helpers,
-        consts,
-        app,
-        reachable_txs: BTreeSet::new(),
-        reachable_ports: BTreeSet::new(),
-        reachable_buffers: BTreeSet::new(),
-        reachable_components: BTreeSet::new(),
-        reachable_helpers: BTreeSet::new(),
-        reachable_consts: BTreeSet::new(),
-        diagnostics,
-    };
+    for &mod_id in &topo {
+        let role = prog.modules[mod_id].role;
+        let logical_path = prog.modules[mod_id].logical_path.clone();
 
-    compute_reachability(&mut prog);
-    prog
+        // Populate `closure_to_symbol` for already-classified imported canonical bindings in `mod_id`!
+        let c_to_canon: Vec<(u16, (ModuleId, usize))> = prog.modules[mod_id]
+            .closure_to_canonical_binding
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        for (cv, canon) in c_to_canon {
+            if let Some(&sym) = canonical_symbol.get(&canon) {
+                prog.modules[mod_id].closure_to_symbol.insert(cv, sym);
+            }
+        }
+
+        // Map top-level `InitializeVarRef(cv)` / `PutVarRef(cv)` initializer op slices in `functions[0]`
+        let init_slices = collect_top_level_initializer_slices(&prog.modules[mod_id].tree);
+
+        // Classify enums first
+        for idx in 0..prog.modules[mod_id].tree.ui_meta.enums.len() {
+            let ename = prog.modules[mod_id].tree.ui_meta.enums[idx].name.clone();
+            let sym = ResolvedSymbol::Enum(mod_id, idx);
+            prog.modules[mod_id].value_symbols.insert(ename.clone(), sym);
+            if prog.modules[mod_id].tree.ui_meta.enums[idx].exported {
+                prog.modules[mod_id].value_exports.insert(ename.clone(), sym);
+            }
+            if let Some(im) = prog.modules[mod_id].tree.module.as_ref()
+                && let Some((bid, b)) = im
+                    .bindings
+                    .iter()
+                    .enumerate()
+                    .find(|(_, b)| prog.modules[mod_id].tree.names.name(b.name) == ename)
+            {
+                canonical_symbol.insert((mod_id, bid), sym);
+                if let Some(cv) = b.closure_index {
+                    prog.modules[mod_id].closure_to_symbol.insert(cv, sym);
+                }
+            }
+        }
+
+        let num_bindings = prog.modules[mod_id]
+            .tree
+            .module
+            .as_ref()
+            .map_or(0, |im| im.bindings.len());
+
+        for bid in 0..num_bindings {
+            let (bname, decl_opt, import_opt, cv_opt) = {
+                let im = prog.modules[mod_id].tree.module.as_ref().unwrap();
+                let b = &im.bindings[bid];
+                (
+                    prog.modules[mod_id].tree.names.name(b.name).to_owned(),
+                    b.declaration,
+                    b.import,
+                    b.closure_index,
+                )
+            };
+            if import_opt.is_some() {
+                // Namespace import `import * as NS from "./m"`?
+                if let Some(im) = prog.modules[mod_id].tree.module.as_ref()
+                    && let Some(imp) = im.imports.iter().find(|i| i.binding.0 == bid)
+                    && matches!(imp.import_name, ModuleImportName::Namespace)
+                    && let Some(Some(tmod)) =
+                        prog.modules[mod_id].resolved_requests.get(imp.request.0 as usize)
+                {
+                    let sym = ResolvedSymbol::Namespace(*tmod);
+                    prog.modules[mod_id].value_symbols.insert(bname, sym);
+                    if let Some(cv) = cv_opt {
+                        prog.modules[mod_id].closure_to_symbol.insert(cv, sym);
+                    }
+                } else if let Some(cv) = cv_opt
+                    && let Some(&sym) = prog.modules[mod_id].closure_to_symbol.get(&cv)
+                {
+                    prog.modules[mod_id].value_symbols.insert(bname, sym);
+                }
+                continue;
+            }
+            let Some(decl) = decl_opt else {
+                continue;
+            };
+            if canonical_symbol.contains_key(&(mod_id, bid)) {
+                continue;
+            }
+
+            // 1. Defining framework intrinsic? (`packages/perceus-ui/src/**`, except `VirtualList` in `kit.tsx` which is BOTH a real `.tsx` component AND `RegionVirtualList`?
+            // Wait: `VirtualList` in `packages/perceus-ui/src/kit.tsx` IS written in `.tsx` dialect (`D15`)!
+            // Keeping `VirtualList` as `ResolvedSymbol::Component` means it compiles cleanly as a real `.tsx` component in BOTH Reference and Optimized!)
+            if role == ModuleRole::Framework
+                && !logical_path.ends_with("/kit.tsx")
+                && !logical_path.ends_with("/nav.tsx")
+                && let Some(ik) = IntrinsicKind::from_framework_export(&logical_path, &bname)
+            {
+                let sym = ResolvedSymbol::Intrinsic(ik);
+                canonical_symbol.insert((mod_id, bid), sym);
+                prog.modules[mod_id].value_symbols.insert(bname, sym);
+                if let Some(cv) = cv_opt {
+                    prog.modules[mod_id].closure_to_symbol.insert(cv, sym);
+                }
+                continue;
+            }
+
+            // 2. Top-level `function Foo(...) {}` declaration
+            if let ModuleDeclarationOrigin::Function { constant, .. } = decl {
+                let child_fn_id = match prog.modules[mod_id]
+                    .tree
+                    .functions[0]
+                    .constants
+                    .get(constant as usize)
+                {
+                    Some(IrConstant::Child(fid)) => *fid,
+                    _ => continue,
+                };
+                let fn_span = prog.modules[mod_id].tree.functions[child_fn_id].source.span;
+                let is_comp = function_is_jsx_component(&prog.modules[mod_id].tree, child_fn_id, &bname);
+                let mangled = mangle_symbol_name(mod_id, &bname);
+                let sym = if is_comp {
+                    let cid = prog.components.len();
+                    prog.components.push(LinkedComponent {
+                        comp_id: cid,
+                        module_id: mod_id,
+                        binding_id: Some(bid),
+                        fn_id: child_fn_id,
+                        role,
+                        local_name: bname.clone(),
+                        mangled_name: mangled,
+                        span: fn_span,
+                    });
+                    ResolvedSymbol::Component(cid)
+                } else {
+                    let hid = prog.helpers.len();
+                    prog.helpers.push(LinkedHelper {
+                        helper_id: hid,
+                        module_id: mod_id,
+                        binding_id: Some(bid),
+                        fn_id: child_fn_id,
+                        role,
+                        local_name: bname.clone(),
+                        mangled_name: mangled,
+                        span: fn_span,
+                    });
+                    ResolvedSymbol::Helper(hid)
+                };
+                canonical_symbol.insert((mod_id, bid), sym);
+                prog.modules[mod_id].value_symbols.insert(bname, sym);
+                if let Some(cv) = cv_opt {
+                    prog.modules[mod_id].closure_to_symbol.insert(cv, sym);
+                }
+                continue;
+            }
+
+            // 3. Top-level `const x = <init>;` / `let` / `var`
+            let init_range = cv_opt.and_then(|cv| init_slices.get(&cv).cloned());
+            let is_const_decl = matches!(
+                decl,
+                ModuleDeclarationOrigin::Lexical { is_const: true }
+            );
+            let sym = classify_top_level_initializer(
+                prog,
+                mod_id,
+                bid,
+                &bname,
+                role,
+                is_const_decl,
+                init_range,
+                strict_mode,
+            );
+            canonical_symbol.insert((mod_id, bid), sym);
+            prog.modules[mod_id].value_symbols.insert(bname, sym);
+            if let Some(cv) = cv_opt {
+                prog.modules[mod_id].closure_to_symbol.insert(cv, sym);
+            }
+        }
+
+        // Populate `value_exports` for `mod_id` from `export_canonical[mod_id]`
+        let exp_entries: Vec<(String, (ModuleId, usize))> = export_canonical[mod_id]
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        for (ename, canon) in exp_entries {
+            if let Some(&sym) = canonical_symbol.get(&canon) {
+                prog.modules[mod_id].value_exports.insert(ename, sym);
+            }
+        }
+
+        // Also scan standalone top-level expression statements (`defineApp({...});` or `defineTheme({...});`)
+        inspect_standalone_top_level_calls(prog, mod_id, strict_mode);
+    }
+
+    // Final sync of `closure_to_symbol` and `value_symbols` across all modules
+    for mod_id in 0..prog.modules.len() {
+        let pairs: Vec<(u16, (ModuleId, usize))> = prog.modules[mod_id]
+            .closure_to_canonical_binding
+            .iter()
+            .map(|(&cv, &c)| (cv, c))
+            .collect();
+        for (cv, canon) in pairs {
+            if let Some(&sym) = canonical_symbol.get(&canon) {
+                prog.modules[mod_id].closure_to_symbol.insert(cv, sym);
+            }
+        }
+        if let Some(im) = prog.modules[mod_id].tree.module.as_ref() {
+            let names_and_cvs: Vec<(String, Option<u16>)> = im
+                .bindings
+                .iter()
+                .map(|b| {
+                    (
+                        prog.modules[mod_id].tree.names.name(b.name).to_owned(),
+                        b.closure_index,
+                    )
+                })
+                .collect();
+            for (bname, cv_opt) in names_and_cvs {
+                if let Some(cv) = cv_opt
+                    && let Some(&sym) = prog.modules[mod_id].closure_to_symbol.get(&cv)
+                {
+                    prog.modules[mod_id].value_symbols.insert(bname, sym);
+                }
+            }
+        }
+    }
 }
 
-fn is_intrinsic_call(
-    expr: &UiExpr,
-    expected: IntrinsicKind,
-    scope: &BTreeMap<String, ResolvedSymbol>,
+#[must_use]
+pub fn mangle_symbol_name(mod_id: ModuleId, local_name: &str) -> String {
+    let mut clean = String::with_capacity(local_name.len() + 12);
+    clean.push_str("__pui_m");
+    clean.push_str(&mod_id.to_string());
+    clean.push('_');
+    for ch in local_name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            clean.push(ch);
+        } else {
+            clean.push('_');
+        }
+    }
+    clean
+}
+
+fn function_is_jsx_component(
+    tree: &FunctionTree<'_>,
+    fn_id: FunctionId,
+    local_name: &str,
 ) -> bool {
-    if let UiExpr::Call { callee, .. } = expr.peel_parens()
-        && let UiExpr::Ident(name, _) = callee.peel_parens()
+    // 1. Directly owns a `FrontEndJsxNode`!
+    if tree.jsx_views.iter().any(|n| n.owner_function == fn_id) {
+        return true;
+    }
+    // 2. Explicit return type `PuiElement` / `PuiNode` / `JSX.Element` on an uppercase function
+    if local_name
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_uppercase)
     {
-        return scope.get(name) == Some(&ResolvedSymbol::Intrinsic(expected));
+        for (fid, rty) in &tree.ui_meta.return_types {
+            if *fid == fn_id
+                && let UiTypeExpr::Ref { name, .. } = rty
+                && matches!(
+                    name.as_str(),
+                    "PuiElement" | "PuiNode" | "JSX.Element" | "Element"
+                )
+            {
+                return true;
+            }
+        }
     }
     false
 }
 
-fn try_extract_port_decl(
-    port_id: u16,
+/// Walk `tree.functions[0].ops` (authored body after the module hoist prefix) and record
+/// `closure_index -> op_slice` for every top-level `InitializeVarRef(cv)` / `PutVarRef(cv)`.
+fn collect_top_level_initializer_slices(tree: &FunctionTree<'_>) -> BTreeMap<u16, Range<usize>> {
+    let mut map = BTreeMap::new();
+    let ops = &tree.functions[0].ops;
+    let body_start = match (ops.first(), ops.get(1)) {
+        (
+            Some(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PushThis),
+                ..
+            }),
+            Some(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::IfFalse(target)),
+                ..
+            }),
+        ) => (*target as usize).min(ops.len()),
+        _ => 0,
+    };
+
+    let mut depth: isize = 0;
+    let mut last_depth_zero = body_start;
+    for (idx, sop) in ops.iter().enumerate().skip(body_start) {
+        if depth == 0 {
+            last_depth_zero = idx;
+        }
+        match sop.op {
+            IrOp::Bytecode(
+                Instruction::InitializeVarRef(cv)
+                | Instruction::PutVarRef(cv)
+                | Instruction::InitializeModuleImportCollision(cv),
+            ) if depth == 1 => {
+                map.entry(cv).or_insert(last_depth_zero..idx);
+                depth = 0;
+                last_depth_zero = idx + 1;
+                continue;
+            }
+            _ => {}
+        }
+        let (popped, pushed) = sop.op.stack_effect();
+        depth = (depth - popped as isize).max(0) + pushed as isize;
+    }
+    map
+}
+
+fn classify_top_level_initializer(
+    prog: &mut LinkedProgram,
     mod_id: ModuleId,
-    local_name: &str,
-    init: &UiExpr,
-    scope: &BTreeMap<String, ResolvedSymbol>,
-) -> Option<LinkedPort> {
-    let UiExpr::Call {
-        callee, args, span, ..
-    } = init.peel_parens()
-    else {
-        return None;
+    bid: usize,
+    bname: &str,
+    role: ModuleRole,
+    is_const_decl: bool,
+    init_range: Option<Range<usize>>,
+    strict_mode: bool,
+) -> ResolvedSymbol {
+    let mangled = mangle_symbol_name(mod_id, bname);
+    let default_span = {
+        let off = find_decl_offset(&prog.modules[mod_id].raw_source, bname);
+        dummy_span_from_offset(&prog.modules[mod_id].raw_source, off)
     };
-    let UiExpr::Ident(cname, _) = callee.peel_parens() else {
-        return None;
+
+    if let Some(range) = init_range.clone() {
+        // 1. Direct arrow / function expression: `export const init = () => ({ ... });` or `const Card = (props) => <View/>;`
+        if let Some(child_fn_id) = extract_single_closure_expr(&prog.modules[mod_id].tree, &range) {
+            let fn_span = prog.modules[mod_id].tree.functions[child_fn_id].source.span;
+            let is_comp = function_is_jsx_component(&prog.modules[mod_id].tree, child_fn_id, bname);
+            return if is_comp {
+                let cid = prog.components.len();
+                prog.components.push(LinkedComponent {
+                    comp_id: cid,
+                    module_id: mod_id,
+                    binding_id: Some(bid),
+                    fn_id: child_fn_id,
+                    role,
+                    local_name: bname.to_owned(),
+                    mangled_name: mangled,
+                    span: fn_span,
+                });
+                ResolvedSymbol::Component(cid)
+            } else {
+                let hid = prog.helpers.len();
+                prog.helpers.push(LinkedHelper {
+                    helper_id: hid,
+                    module_id: mod_id,
+                    binding_id: Some(bid),
+                    fn_id: child_fn_id,
+                    role,
+                    local_name: bname.to_owned(),
+                    mangled_name: mangled,
+                    span: fn_span,
+                });
+                ResolvedSymbol::Helper(hid)
+            };
+        }
+
+        // 2. Top-level intrinsic call: `tx(...)`, `port(...)`, `buffer(...)`, `defineApp(...)`, `defineTheme(...)`
+        if let Some((callee_sym, argc, arg_ranges, call_span)) =
+            extract_top_level_call(prog, mod_id, &range)
+        {
+            match callee_sym {
+                ResolvedSymbol::Intrinsic(IntrinsicKind::Tx) if argc >= 1 => {
+                    if !is_const_decl && role == ModuleRole::App {
+                        let sp = prog.span_of(mod_id, call_span);
+                        prog.diagnostics.push(UiDiagnostic::for_code(
+                            "PUI201",
+                            strict_mode,
+                            sp,
+                            format!(
+                                "Transaction `{bname}` must be declared at module top level with `const`."
+                            ),
+                            format!("Change the declaration to `const {bname} = tx(...);`."),
+                        ));
+                    }
+                    if let Some(body_fn_id) =
+                        extract_single_closure_expr(&prog.modules[mod_id].tree, &arg_ranges[0])
+                    {
+                        let tx_id = prog.txs.len() as u16;
+                        let stable_key =
+                            format!("{}::{}", prog.modules[mod_id].logical_path, bname);
+                        let fn_span = prog.modules[mod_id].tree.functions[body_fn_id].source.span;
+                        let idx = prog.txs.len();
+                        prog.txs.push(LinkedTx {
+                            tx_id,
+                            stable_key,
+                            module_id: mod_id,
+                            binding_id: bid,
+                            body_fn_id,
+                            local_name: bname.to_owned(),
+                            mangled_name: mangled,
+                            span: fn_span,
+                        });
+                        return ResolvedSymbol::Tx(idx);
+                    }
+                }
+                ResolvedSymbol::Intrinsic(IntrinsicKind::Port) if argc >= 2 => {
+                    if let Some(cap) =
+                        extract_string_literal(&prog.modules[mod_id].tree, &arg_ranges[0])
+                    {
+                        let members =
+                            extract_port_members(prog, mod_id, &arg_ranges[1], call_span);
+                        let port_id = prog.ports.len() as u16;
+                        let idx = prog.ports.len();
+                        prog.ports.push(LinkedPort {
+                            port_id,
+                            module_id: mod_id,
+                            binding_id: bid,
+                            local_name: bname.to_owned(),
+                            mangled_name: mangled,
+                            capability: cap,
+                            members,
+                            span: call_span,
+                        });
+                        return ResolvedSymbol::Port(idx);
+                    }
+                }
+                ResolvedSymbol::Intrinsic(IntrinsicKind::Buffer) if argc >= 2 => {
+                    let ctor_name =
+                        extract_global_ident(prog, mod_id, &arg_ranges[0]).unwrap_or_default();
+                    let elem_kind =
+                        BufferElemKind::from_ctor_name(&ctor_name).unwrap_or(BufferElemKind::Float64);
+                    let len = extract_usize_literal(&prog.modules[mod_id].tree, &arg_ranges[1])
+                        .unwrap_or(0);
+                    let buffer_id = prog.buffers.len() as u16;
+                    let idx = prog.buffers.len();
+                    prog.buffers.push(LinkedBuffer {
+                        buffer_id,
+                        module_id: mod_id,
+                        binding_id: bid,
+                        local_name: bname.to_owned(),
+                        mangled_name: mangled,
+                        elem_kind,
+                        length: len,
+                        span: call_span,
+                    });
+                    return ResolvedSymbol::Buffer(idx);
+                }
+                ResolvedSymbol::Intrinsic(IntrinsicKind::DefineApp) if argc >= 1 => {
+                    if role != ModuleRole::Framework {
+                        extract_define_app(prog, mod_id, &arg_ranges[0], call_span);
+                    }
+                }
+                ResolvedSymbol::Intrinsic(IntrinsicKind::DefineTheme) if argc >= 1 => {
+                    if role != ModuleRole::Framework {
+                        evaluate_module_theme(prog, mod_id, call_span);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let cid = prog.consts.len();
+    prog.consts.push(LinkedConst {
+        const_id: cid,
+        module_id: mod_id,
+        binding_id: bid,
+        local_name: bname.to_owned(),
+        mangled_name: mangled,
+        init_ops: init_range,
+        span: default_span,
+    });
+    ResolvedSymbol::Const(cid)
+}
+
+fn inspect_standalone_top_level_calls(
+    prog: &mut LinkedProgram,
+    mod_id: ModuleId,
+    _strict_mode: bool,
+) {
+    if prog.modules[mod_id].role == ModuleRole::Framework {
+        return;
+    }
+    // Scan depth-0..depth-1..Drop statement slices in `functions[0]`
+    let slices: Vec<Range<usize>> = {
+        let ops = &prog.modules[mod_id].tree.functions[0].ops;
+        let body_start = match (ops.first(), ops.get(1)) {
+            (
+                Some(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PushThis),
+                    ..
+                }),
+                Some(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::IfFalse(t)),
+                    ..
+                }),
+            ) => (*t as usize).min(ops.len()),
+            _ => 0,
+        };
+        let mut out = Vec::new();
+        let mut depth: isize = 0;
+        let mut stmt_start = body_start;
+        for (idx, sop) in ops.iter().enumerate().skip(body_start) {
+            if depth == 0 {
+                stmt_start = idx;
+            }
+            if depth == 1 && matches!(sop.op, IrOp::Bytecode(Instruction::Drop)) {
+                out.push(stmt_start..idx);
+                depth = 0;
+                stmt_start = idx + 1;
+                continue;
+            }
+            let (popped, pushed) = sop.op.stack_effect();
+            depth = (depth - popped as isize).max(0) + pushed as isize;
+        }
+        out
     };
-    if scope.get(cname) != Some(&ResolvedSymbol::Intrinsic(IntrinsicKind::Port)) {
+
+    for range in slices {
+        if let Some((callee_sym, argc, arg_ranges, call_span)) =
+            extract_top_level_call(prog, mod_id, &range)
+        {
+            match callee_sym {
+                ResolvedSymbol::Intrinsic(IntrinsicKind::DefineApp) if argc >= 1 => {
+                    if prog.app.is_none() {
+                        extract_define_app(prog, mod_id, &arg_ranges[0], call_span);
+                    }
+                }
+                ResolvedSymbol::Intrinsic(IntrinsicKind::DefineTheme) if argc >= 1 => {
+                    evaluate_module_theme(prog, mod_id, call_span);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn evaluate_module_theme(prog: &mut LinkedProgram, mod_id: ModuleId, span: Span) {
+    if prog.has_theme_module {
+        return;
+    }
+    let raw = prog.modules[mod_id].raw_source.clone();
+    match ThemeConfig::from_theme_ts(&raw) {
+        Ok(theme) => {
+            prog.theme = theme;
+            prog.has_theme_module = true;
+        }
+        Err(err) => {
+            let sp = prog.span_of(mod_id, span);
+            prog.diagnostics.push(UiDiagnostic::error(
+                "PUI503",
+                sp,
+                format!("Invalid `defineTheme` configuration: {err}"),
+                "Verify theme color, spacing, fontSlot, keyframe, and tickHz definitions.",
+            ));
+        }
+    }
+}
+
+fn extract_single_closure_expr(
+    tree: &FunctionTree<'_>,
+    range: &Range<usize>,
+) -> Option<FunctionId> {
+    let ops = &tree.functions[0].ops[range.clone()];
+    let mut closure_const = None;
+    for sop in ops {
+        match sop.op {
+            IrOp::UiMark(_) | IrOp::Bytecode(Instruction::SetName(_)) => {}
+            IrOp::MakeClosure(c) if closure_const.is_none() => closure_const = Some(c),
+            _ => return None,
+        }
+    }
+    match tree.functions[0].constants.get(closure_const? as usize)? {
+        IrConstant::Child(fid) => Some(*fid),
+        _ => None,
+    }
+}
+
+fn extract_top_level_call(
+    prog: &LinkedProgram,
+    mod_id: ModuleId,
+    range: &Range<usize>,
+) -> Option<(ResolvedSymbol, usize, Vec<Range<usize>>, Span)> {
+    let m = &prog.modules[mod_id];
+    let ops = &m.tree.functions[0].ops;
+    if range.is_empty() {
         return None;
     }
-    if args.len() != 2 {
+    // Trim trailing `SetName` / `UiMark`
+    let mut end = range.end;
+    while end > range.start
+        && matches!(
+            ops[end - 1].op,
+            IrOp::UiMark(_) | IrOp::Bytecode(Instruction::SetName(_))
+        )
+    {
+        end -= 1;
+    }
+    if end <= range.start {
         return None;
     }
-    let UiCallArg::Expr(cap_expr) = &args[0] else {
+    let call_idx = end - 1;
+    let IrOp::Bytecode(Instruction::Call(argc_u16)) = ops[call_idx].op else {
         return None;
     };
-    let UiExpr::String(capability, _) = cap_expr.peel_parens() else {
-        return None;
-    };
-    let UiCallArg::Expr(obj_expr) = &args[1] else {
-        return None;
-    };
-    let UiExpr::Object(props, _) = obj_expr.peel_parens() else {
-        return None;
-    };
-    let mut members = Vec::new();
-    for prop in props {
-        let UiObjProp::KeyVal {
-            key,
-            value,
-            span: p_span,
-            ..
-        } = prop
-        else {
+    let argc = usize::from(argc_u16);
+
+    // Partition `range.start .. call_idx` into `[callee_range, arg_0_range, ..., arg_{argc-1}_range]` by stack depth!
+    let mut sub_ranges: Vec<Range<usize>> = Vec::with_capacity(argc + 1);
+    let mut depth: isize = 0;
+    let mut seg_start = range.start;
+    for idx in range.start..call_idx {
+        let (popped, pushed) = ops[idx].op.stack_effect();
+        if popped == 0 && pushed == 0 {
             continue;
-        };
-        let UiExpr::Call {
-            callee: m_callee,
-            type_args,
-            ..
-        } = value.peel_parens()
-        else {
+        }
+        let next_depth = (depth - popped as isize) + pushed as isize;
+        let expected_slot = sub_ranges.len() as isize + 1;
+        if next_depth == expected_slot && sub_ranges.len() <= argc {
+            // Check if the next op consumes this value (e.g. `.member` or binary op) before finalizing segment!
+            sub_ranges.push(seg_start..(idx + 1));
+            seg_start = idx + 1;
+        } else if next_depth <= sub_ranges.len() as isize {
+            // The previous segment continued (e.g. `GetVarRef` -> `GetField` or binary `+`)!
+            while sub_ranges.len() as isize >= next_depth && !sub_ranges.is_empty() {
+                let prev = sub_ranges.pop().unwrap();
+                seg_start = prev.start;
+            }
+            if next_depth == (sub_ranges.len() as isize + 1) {
+                sub_ranges.push(seg_start..(idx + 1));
+                seg_start = idx + 1;
+            }
+        }
+        depth = next_depth;
+    }
+
+    if sub_ranges.len() != argc + 1 {
+        return None;
+    }
+    let callee_range = sub_ranges.remove(0);
+    let callee_sym = extract_symbol_ref(prog, mod_id, &callee_range)?;
+    let call_off = ops[call_idx].pc_site.map_or(0, |s| s.as_usize());
+    let call_span = dummy_span_from_offset(&m.raw_source, call_off);
+    Some((callee_sym, argc, sub_ranges, call_span))
+}
+
+fn extract_symbol_ref(
+    prog: &LinkedProgram,
+    mod_id: ModuleId,
+    range: &Range<usize>,
+) -> Option<ResolvedSymbol> {
+    let m = &prog.modules[mod_id];
+    let ops = &m.tree.functions[0].ops[range.clone()];
+    let mut base_sym: Option<ResolvedSymbol> = None;
+    for sop in ops {
+        match sop.op {
+            IrOp::UiMark(_) => {}
+            IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv))
+                if base_sym.is_none() =>
+            {
+                base_sym = m.closure_to_symbol.get(&cv).copied();
+            }
+            IrOp::Bytecode(Instruction::GetField(key_c)) => {
+                if let Some(ResolvedSymbol::Namespace(ns_mod)) = base_sym {
+                    let field = ir_const_string(&m.tree.functions[0], key_c)?;
+                    base_sym = prog.modules.get(ns_mod)?.value_exports.get(&field).copied();
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    base_sym
+}
+
+fn extract_string_literal(tree: &FunctionTree<'_>, range: &Range<usize>) -> Option<String> {
+    for sop in &tree.functions[0].ops[range.clone()] {
+        match sop.op {
+            IrOp::UiMark(_) => {}
+            IrOp::PushConstant(c) => return ir_const_string(&tree.functions[0], c),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn extract_usize_literal(tree: &FunctionTree<'_>, range: &Range<usize>) -> Option<usize> {
+    for sop in &tree.functions[0].ops[range.clone()] {
+        match sop.op {
+            IrOp::UiMark(_) => {}
+            IrOp::Bytecode(Instruction::PushI32(n)) if n >= 0 => return Some(n as usize),
+            IrOp::PushConstant(c) => match tree.functions[0].constants.get(c as usize)? {
+                IrConstant::Primitive(PrimitiveValue::Int(n)) if *n >= 0 => {
+                    return Some(*n as usize);
+                }
+                IrConstant::Primitive(PrimitiveValue::Float(f)) if *f >= 0.0 => {
+                    return Some(*f as usize);
+                }
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn extract_global_ident(
+    prog: &LinkedProgram,
+    mod_id: ModuleId,
+    range: &Range<usize>,
+) -> Option<String> {
+    let ops = &prog.modules[mod_id].tree.functions[0].ops[range.clone()];
+    for sop in ops {
+        match sop.op {
+            IrOp::UiMark(_) => {}
+            IrOp::Bytecode(Instruction::GetVar(cv)) => {
+                return prog.resolve_fn_global_name(mod_id, 0, cv);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Extract `{ key_0: val_range_0, ... }` property slices from an `Instruction::Object` expression range.
+fn extract_object_literal_fields(
+    tree: &FunctionTree<'_>,
+    range: &Range<usize>,
+) -> Vec<(String, Range<usize>)> {
+    let ops = &tree.functions[0].ops;
+    let mut start = range.start;
+    while start < range.end && matches!(ops[start].op, IrOp::UiMark(_)) {
+        start += 1;
+    }
+    if start >= range.end || !matches!(ops[start].op, IrOp::Bytecode(Instruction::Object)) {
+        return Vec::new();
+    }
+    let mut fields = Vec::new();
+    let mut depth: isize = 1; // object on stack
+    let mut prop_start = start + 1;
+    for idx in (start + 1)..range.end {
+        if depth == 2
+            && let IrOp::Bytecode(Instruction::DefineField(key_c)) = ops[idx].op
+        {
+            if let Some(k) = ir_const_string(&tree.functions[0], key_c) {
+                fields.push((k, prop_start..idx));
+            }
+            depth = 1;
+            prop_start = idx + 1;
             continue;
-        };
-        let UiExpr::Ident(m_fn, _) = m_callee.peel_parens() else {
-            continue;
-        };
-        let kind = match scope.get(m_fn) {
-            Some(ResolvedSymbol::Intrinsic(IntrinsicKind::Command)) => PortMemberKind::Command,
-            Some(ResolvedSymbol::Intrinsic(IntrinsicKind::Request)) => PortMemberKind::Request,
-            Some(ResolvedSymbol::Intrinsic(IntrinsicKind::Stream)) => PortMemberKind::Stream,
-            _ => continue,
+        }
+        let (popped, pushed) = ops[idx].op.stack_effect();
+        depth = (depth - popped as isize) + pushed as isize;
+    }
+    fields
+}
+
+fn extract_port_members(
+    prog: &LinkedProgram,
+    mod_id: ModuleId,
+    obj_range: &Range<usize>,
+    fallback_span: Span,
+) -> Vec<PortMemberDecl> {
+    let fields = extract_object_literal_fields(&prog.modules[mod_id].tree, obj_range);
+    let mut members = Vec::with_capacity(fields.len());
+    for (op_idx, (mname, val_range)) in fields.into_iter().enumerate() {
+        // Look for `CallTypeArgs(ta_idx)` inside `val_range`
+        let mut type_args: Vec<UiTypeExpr> = Vec::new();
+        {
+            let tree = &prog.modules[mod_id].tree;
+            for sop in &tree.functions[0].ops[val_range.clone()] {
+                if let IrOp::UiMark(mid) = sop.op
+                    && let Some(UiMarkKind::CallTypeArgs(ta_idx)) = tree.ui_meta.marks.get(mid as usize)
+                    && let Some((tas, _)) = tree.ui_meta.call_type_args.get(*ta_idx as usize)
+                {
+                    type_args = tas.clone();
+                }
+            }
+        }
+        let kind = match extract_top_level_call(prog, mod_id, &val_range) {
+            Some((ResolvedSymbol::Intrinsic(IntrinsicKind::Request), _, _, _)) => {
+                PortMemberKind::Request
+            }
+            Some((ResolvedSymbol::Intrinsic(IntrinsicKind::Stream), _, _, _)) => {
+                PortMemberKind::Stream
+            }
+            _ => PortMemberKind::Command,
         };
         let (param_types, result_type) = match kind {
             PortMemberKind::Command => {
-                let p = match type_args.first() {
-                    Some(UiType::Tuple(ts, _)) => ts.clone(),
-                    Some(single) => vec![single.clone()],
+                let pts = match type_args.first() {
+                    Some(UiTypeExpr::Tuple { elems, .. }) => elems.clone(),
+                    Some(other) => vec![other.clone()],
                     None => Vec::new(),
                 };
-                (p, None)
+                (pts, None)
             }
             PortMemberKind::Request => {
-                let p = match type_args.first() {
-                    Some(UiType::Tuple(ts, _)) => ts.clone(),
-                    Some(single) => vec![single.clone()],
+                let pts = match type_args.first() {
+                    Some(UiTypeExpr::Tuple { elems, .. }) => elems.clone(),
+                    Some(other) => vec![other.clone()],
                     None => Vec::new(),
                 };
-                let r = type_args.get(1).cloned();
-                (p, r)
+                let res = type_args.get(1).cloned();
+                (pts, res)
             }
             PortMemberKind::Stream => (Vec::new(), type_args.first().cloned()),
         };
-        let op_index = members.len() as u16;
         members.push(PortMemberDecl {
-            op_index,
-            name: key.clone(),
+            op_index: op_idx as u16,
+            name: mname,
             kind,
             param_types,
             result_type,
-            span: *p_span,
+            span: fallback_span,
         });
     }
-    Some(LinkedPort {
-        port_id,
-        module_id: mod_id,
-        local_name: local_name.to_owned(),
-        mangled_name: mangle_sym(mod_id, local_name),
-        capability: capability.clone(),
-        members,
-        span: *span,
-    })
+    members
 }
 
-#[allow(clippy::too_many_arguments)]
-fn extract_buffer_decl(
-    buffer_id: u16,
+fn extract_define_app(
+    prog: &mut LinkedProgram,
     mod_id: ModuleId,
-    logical_path: &str,
-    source: &str,
-    local_name: &str,
-    init: &UiExpr,
-    scope: &BTreeMap<String, ResolvedSymbol>,
-    consts: &[LinkedConst],
-) -> Result<LinkedBuffer, UiDiagnostic> {
-    let UiExpr::Call { args, span, .. } = init.peel_parens() else {
-        unreachable!();
-    };
-    let ui_sp = UiSpan::from_bytes(
-        logical_path,
-        source,
-        span.start.byte_offset,
-        span.end.byte_offset,
-    );
-    if args.len() != 2 {
-        return Err(UiDiagnostic::error(
-            "SYNTAX",
-            ui_sp,
-            "`buffer(TypedArrayConstructor, length)` requires 2 arguments.",
-            "Write `buffer(Float32Array, 64)` with a typed-array constructor and a positive integer literal.",
-        ));
-    }
-    let UiCallArg::Expr(ctor_e) = &args[0] else {
-        return Err(UiDiagnostic::error(
-            "SYNTAX",
-            ui_sp,
-            "Invalid typed-array constructor in `buffer(...)`.",
-            "Use `Float32Array`, `Int32Array`, `Uint8Array`, etc.",
-        ));
-    };
-    let elem_kind = match ctor_e.peel_parens() {
-        UiExpr::Ident(n, _) => BufferElemKind::from_ctor_name(n),
-        _ => None,
-    }
-    .ok_or_else(|| {
-        UiDiagnostic::error(
-            "SYNTAX",
-            ui_sp.clone(),
-            "Unsupported typed-array constructor in `buffer(...)`.",
-            "Use one of `Float32Array`, `Float64Array`, `Int32Array`, `Uint32Array`, `Int16Array`, `Uint16Array`, `Int8Array`, `Uint8Array`, `Uint8ClampedArray`.",
-        )
-    })?;
-
-    let UiCallArg::Expr(len_e) = &args[1] else {
-        return Err(UiDiagnostic::error(
-            "SYNTAX",
-            ui_sp,
-            "Invalid length argument in `buffer(...)`.",
-            "Pass a positive integer literal length.",
-        ));
-    };
-    let Some(length) = eval_const_nonneg_int(len_e, scope, consts) else {
-        return Err(UiDiagnostic::error(
-            "SYNTAX",
-            ui_sp,
-            "`buffer(...)` length must be a non-negative integer literal or constant.",
-            "Pass a fixed integer length such as `buffer(Float32Array, 64)`.",
-        ));
-    };
-    Ok(LinkedBuffer {
-        buffer_id,
-        module_id: mod_id,
-        local_name: local_name.to_owned(),
-        mangled_name: mangle_sym(mod_id, local_name),
-        elem_kind,
-        length,
-        span: *span,
-    })
-}
-
-fn eval_const_nonneg_int(
-    expr: &UiExpr,
-    scope: &BTreeMap<String, ResolvedSymbol>,
-    consts: &[LinkedConst],
-) -> Option<usize> {
-    use crate::engine::compiler::ui::ast::BinaryOp;
-    match expr.peel_parens() {
-        UiExpr::Number(n, _, _) if *n >= 0.0 && n.fract() == 0.0 => Some(*n as usize),
-        UiExpr::Ident(name, _) => {
-            if let Some(ResolvedSymbol::Const(cid)) = scope.get(name) {
-                return eval_const_nonneg_int(&consts[*cid].init, scope, consts);
-            }
-            None
-        }
-        UiExpr::Binary {
-            op, left, right, ..
-        } => {
-            let l = eval_const_nonneg_int(left, scope, consts)?;
-            let r = eval_const_nonneg_int(right, scope, consts)?;
-            match op {
-                BinaryOp::Add => l.checked_add(r),
-                BinaryOp::Sub => l.checked_sub(r),
-                BinaryOp::Mul => l.checked_mul(r),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
-fn extract_tx_decl(
-    tx_id: u16,
-    mod_id: ModuleId,
-    logical_path: &str,
-    source: &str,
-    local_name: &str,
-    init: &UiExpr,
-) -> Result<LinkedTx, UiDiagnostic> {
-    let UiExpr::Call { args, span, .. } = init.peel_parens() else {
-        unreachable!();
-    };
-    let ui_sp = UiSpan::from_bytes(
-        logical_path,
-        source,
-        span.start.byte_offset,
-        span.end.byte_offset,
-    );
-    if args.len() != 1 {
-        return Err(UiDiagnostic::error(
-            "SYNTAX",
-            ui_sp,
-            "`tx(...)` expects a single function argument `(draft: Draft<S>, ...args, fx?: Fx) => { ... }`.",
-            "Pass one arrow or function expression to `tx(...)`.",
-        ));
-    }
-    let UiCallArg::Expr(fn_expr) = &args[0] else {
-        return Err(UiDiagnostic::error(
-            "SYNTAX",
-            ui_sp,
-            "Spread arguments are not supported in `tx(...)`.",
-            "Pass a single arrow function to `tx(...)`.",
-        ));
-    };
-    let Some((is_async, is_gen, _, mut params, _, body)) = extract_callable_expr(fn_expr) else {
-        return Err(UiDiagnostic::error(
-            "SYNTAX",
-            ui_sp,
-            "`tx(...)` argument must be an arrow or function expression.",
-            "Write `tx((d: Draft<Model>) => { ... })`.",
-        ));
-    };
-    if is_async || is_gen {
-        return Err(UiDiagnostic::error(
-            "PUI211",
-            ui_sp,
-            "Transactions cannot be `async` or generator functions.",
-            "Keep the transaction synchronous and perform asynchronous work via `fx.request(...)` on a port.",
-        ));
-    }
-    if params.is_empty() {
-        return Err(UiDiagnostic::error(
-            "SYNTAX",
-            ui_sp,
-            "`tx(...)` requires at least its first `draft: Draft<T>` parameter.",
-            "Add `d: Draft<Model>` as the first parameter.",
-        ));
-    }
-
-    let draft_param = params.remove(0);
-    // Check if last parameter has type `Fx`
-    let fx_param = if params.last().is_some_and(is_fx_param) {
-        let last = params.pop().expect("checked");
-        last.ident_name().map(str::to_owned)
-    } else {
-        None
-    };
-
-    let stable_key = format!("{logical_path}::{local_name}");
-    Ok(LinkedTx {
-        tx_id,
-        stable_key,
-        module_id: mod_id,
-        local_name: local_name.to_owned(),
-        mangled_name: mangle_sym(mod_id, local_name),
-        draft_param,
-        arg_params: params,
-        fx_param,
-        is_async,
-        body,
-        span: *span,
-    })
-}
-
-fn is_fx_param(param: &UiParam) -> bool {
-    match &param.ty {
-        Some(UiType::Ref { name, .. }) => name == "Fx" || name.ends_with(".Fx"),
-        _ => param.ident_name() == Some("fx"),
-    }
-}
-
-#[allow(clippy::type_complexity)]
-fn extract_callable_expr(
-    expr: &UiExpr,
-) -> Option<(
-    bool,
-    bool,
-    Vec<String>,
-    Vec<UiParam>,
-    Option<UiType>,
-    Vec<UiStmt>,
-)> {
-    match expr.peel_parens() {
-        UiExpr::Arrow {
-            is_async,
-            type_params,
-            params,
-            ret_ty,
-            body,
-            span,
-        } => {
-            let stmts = match body {
-                UiArrowBody::Block(b) => b.clone(),
-                UiArrowBody::Expr(e) => vec![UiStmt::Return(Some((**e).clone()), *span)],
-            };
-            Some((
-                *is_async,
-                false,
-                type_params.clone(),
-                params.clone(),
-                ret_ty.clone(),
-                stmts,
-            ))
-        }
-        UiExpr::FnExpr {
-            is_async,
-            is_generator,
-            params,
-            ret_ty,
-            body,
-            ..
-        } => Some((
-            *is_async,
-            *is_generator,
-            Vec::new(),
-            params.clone(),
-            ret_ty.clone(),
-            body.clone(),
-        )),
-        _ => None,
-    }
-}
-
-fn is_immutable_const_expr(expr: &UiExpr) -> bool {
-    match expr.peel_parens() {
-        UiExpr::Null(_)
-        | UiExpr::Undefined(_)
-        | UiExpr::Bool(..)
-        | UiExpr::Number(..)
-        | UiExpr::String(..)
-        | UiExpr::Ident(..) => true,
-        UiExpr::Template { parts, .. } => parts.iter().all(|(e, _)| is_immutable_const_expr(e)),
-        UiExpr::Unary {
-            op, expr: inner, ..
-        } => {
-            !matches!(op, crate::engine::compiler::ui::ast::UnaryOp::Delete)
-                && is_immutable_const_expr(inner)
-        }
-        UiExpr::Binary { left, right, .. } => {
-            is_immutable_const_expr(left) && is_immutable_const_expr(right)
-        }
-        UiExpr::Cond {
-            cond,
-            then_expr,
-            else_expr,
-            ..
-        } => {
-            is_immutable_const_expr(cond)
-                && is_immutable_const_expr(then_expr)
-                && is_immutable_const_expr(else_expr)
-        }
-        UiExpr::TypeAs {
-            expr: inner,
-            is_const: true,
-            ..
-        } => is_literal_table(inner),
-        UiExpr::Call { callee, args, .. } => {
-            if let UiExpr::Member { object, prop, .. } = callee.peel_parens()
-                && let UiExpr::Ident(obj_name, _) = object.peel_parens()
-                && obj_name == "Object"
-                && prop == "freeze"
-                && args.len() == 1
-                && let UiCallArg::Expr(inner) = &args[0]
-            {
-                return is_literal_table(inner);
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-fn is_readonly_typed_literal_table(ty: Option<&UiType>, source: &str, init: &UiExpr) -> bool {
-    let Some(t) = ty else {
-        return false;
-    };
-    let is_ro_type = match t {
-        UiType::Ref { name, .. } if matches!(name.as_str(), "Readonly" | "ReadonlyArray") => true,
-        _ => {
-            let sp = t.span();
-            source
-                .get(sp.start.byte_offset..sp.end.byte_offset)
-                .is_some_and(|raw| raw.trim_start().starts_with("readonly"))
-        }
-    };
-    is_ro_type && is_literal_table(init)
-}
-
-fn is_literal_table(expr: &UiExpr) -> bool {
-    match expr.peel_parens() {
-        UiExpr::Array(elems, _) => elems.iter().all(|el| match el {
-            crate::engine::compiler::ui::ast::UiArrayElem::Expr(e) => {
-                is_immutable_const_expr(e) || is_literal_table(e)
-            }
-            _ => false,
-        }),
-        UiExpr::Object(props, _) => props.iter().all(|p| match p {
-            UiObjProp::KeyVal { value, .. } => {
-                is_immutable_const_expr(value) || is_literal_table(value)
-            }
-            _ => false,
-        }),
-        other => is_immutable_const_expr(other),
-    }
-}
-
-pub fn stmts_contain_jsx(stmts: &[UiStmt]) -> bool {
-    stmts.iter().any(stmt_contains_jsx)
-}
-
-fn stmt_contains_jsx(stmt: &UiStmt) -> bool {
-    match stmt {
-        UiStmt::Block(s, _) => stmts_contain_jsx(s),
-        UiStmt::Return(Some(e), _) | UiStmt::Expr(e, _) => expr_contains_jsx(e),
-        UiStmt::Var { decls, .. } => decls
-            .iter()
-            .any(|d| d.init.as_ref().is_some_and(expr_contains_jsx)),
-        UiStmt::If {
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            stmt_contains_jsx(then_branch) || else_branch.as_deref().is_some_and(stmt_contains_jsx)
-        }
-        UiStmt::Switch { cases, .. } => cases.iter().any(|c| stmts_contain_jsx(&c.stmts)),
-        _ => false,
-    }
-}
-
-fn expr_contains_jsx(expr: &UiExpr) -> bool {
-    match expr.peel_parens() {
-        UiExpr::Jsx(_) => true,
-        UiExpr::Cond {
-            then_expr,
-            else_expr,
-            ..
-        } => expr_contains_jsx(then_expr) || expr_contains_jsx(else_expr),
-        UiExpr::Binary { left, right, .. } => expr_contains_jsx(left) || expr_contains_jsx(right),
-        _ => false,
-    }
-}
-
-fn check_dynamic_code_in_top_decl(
-    decl: &UiTopDecl,
-    file: &str,
-    source: &str,
-    _scope: &BTreeMap<String, ResolvedSymbol>,
-    diags: &mut Vec<UiDiagnostic>,
+    obj_range: &Range<usize>,
+    span: Span,
 ) {
-    match decl {
-        UiTopDecl::Fn(f) => check_dynamic_in_stmts(&f.body, file, source, diags),
-        UiTopDecl::Var(v) => {
-            for b in &v.bindings {
-                if let Some(init) = &b.init {
-                    check_dynamic_in_expr(init, file, source, diags);
-                }
-            }
-        }
-        UiTopDecl::DefaultExport { expr, .. } => check_dynamic_in_expr(expr, file, source, diags),
-        UiTopDecl::Stmt(s) => check_dynamic_in_stmts(std::slice::from_ref(s), file, source, diags),
-        _ => {}
-    }
-}
-
-fn check_dynamic_in_stmts(
-    stmts: &[UiStmt],
-    file: &str,
-    source: &str,
-    diags: &mut Vec<UiDiagnostic>,
-) {
-    for stmt in stmts {
-        match stmt {
-            UiStmt::Block(b, _) => check_dynamic_in_stmts(b, file, source, diags),
-            UiStmt::Var { decls, .. } => {
-                for d in decls {
-                    if let Some(e) = &d.init {
-                        check_dynamic_in_expr(e, file, source, diags);
-                    }
-                }
-            }
-            UiStmt::Expr(e, _) | UiStmt::Return(Some(e), _) | UiStmt::Throw(e, _) => {
-                check_dynamic_in_expr(e, file, source, diags);
-            }
-            UiStmt::If {
-                cond,
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                check_dynamic_in_expr(cond, file, source, diags);
-                check_dynamic_in_stmts(std::slice::from_ref(then_branch), file, source, diags);
-                if let Some(el) = else_branch {
-                    check_dynamic_in_stmts(std::slice::from_ref(el), file, source, diags);
-                }
-            }
-            UiStmt::Switch { disc, cases, .. } => {
-                check_dynamic_in_expr(disc, file, source, diags);
-                for c in cases {
-                    if let Some(t) = &c.test {
-                        check_dynamic_in_expr(t, file, source, diags);
-                    }
-                    check_dynamic_in_stmts(&c.stmts, file, source, diags);
-                }
-            }
-            UiStmt::For {
-                init,
-                cond,
-                update,
-                body,
-                ..
-            } => {
-                if let Some(fi) = init {
-                    match &**fi {
-                        crate::engine::compiler::ui::ast::UiForInit::Var { decls, .. } => {
-                            for d in decls {
-                                if let Some(e) = &d.init {
-                                    check_dynamic_in_expr(e, file, source, diags);
-                                }
-                            }
-                        }
-                        crate::engine::compiler::ui::ast::UiForInit::Expr(e) => {
-                            check_dynamic_in_expr(e, file, source, diags);
-                        }
-                    }
-                }
-                if let Some(c) = cond {
-                    check_dynamic_in_expr(c, file, source, diags);
-                }
-                if let Some(u) = update {
-                    check_dynamic_in_expr(u, file, source, diags);
-                }
-                check_dynamic_in_stmts(std::slice::from_ref(body), file, source, diags);
-            }
-            UiStmt::ForOf { iterable, body, .. } => {
-                check_dynamic_in_expr(iterable, file, source, diags);
-                check_dynamic_in_stmts(std::slice::from_ref(body), file, source, diags);
-            }
-            UiStmt::ForIn { object, body, .. } => {
-                check_dynamic_in_expr(object, file, source, diags);
-                check_dynamic_in_stmts(std::slice::from_ref(body), file, source, diags);
-            }
-            UiStmt::While { cond, body, .. } | UiStmt::DoWhile { body, cond, .. } => {
-                check_dynamic_in_expr(cond, file, source, diags);
-                check_dynamic_in_stmts(std::slice::from_ref(body), file, source, diags);
-            }
-            UiStmt::Try {
-                try_block,
-                catch_block,
-                finally_block,
-                ..
-            } => {
-                check_dynamic_in_stmts(try_block, file, source, diags);
-                if let Some(cb) = catch_block {
-                    check_dynamic_in_stmts(cb, file, source, diags);
-                }
-                if let Some(fb) = finally_block {
-                    check_dynamic_in_stmts(fb, file, source, diags);
-                }
-            }
-            UiStmt::Fn(f) => check_dynamic_in_stmts(&f.body, file, source, diags),
-            _ => {}
-        }
-    }
-}
-
-fn check_dynamic_in_expr(expr: &UiExpr, file: &str, source: &str, diags: &mut Vec<UiDiagnostic>) {
-    match expr {
-        UiExpr::DynamicImport { span, .. } => {
-            diags.push(UiDiagnostic::error(
-                "PUI720",
-                UiSpan::from_bytes(file, source, span.start.byte_offset, span.end.byte_offset),
-                "Dynamic `import()` is not supported in Perceus-UI.",
-                "Use static ESM `import ... from \"...\"` at the top of the module.",
-            ));
-        }
-        UiExpr::Call {
-            callee, args, span, ..
-        } => {
-            if let UiExpr::Ident(name, _) = callee.peel_parens()
-                && matches!(name.as_str(), "eval" | "require")
-            {
-                diags.push(UiDiagnostic::error(
-                    "PUI720",
-                    UiSpan::from_bytes(file, source, span.start.byte_offset, span.end.byte_offset),
-                    format!("`{name}(...)` dynamic code loading is not supported in Perceus-UI."),
-                    "Use static ESM `import` declarations.",
-                ));
-            }
-            check_dynamic_in_expr(callee, file, source, diags);
-            for a in args {
-                match a {
-                    UiCallArg::Expr(e) | UiCallArg::Spread(e, _) => {
-                        check_dynamic_in_expr(e, file, source, diags);
-                    }
-                }
-            }
-        }
-        UiExpr::New {
-            callee, args, span, ..
-        } => {
-            if let UiExpr::Ident(name, _) = callee.peel_parens()
-                && name == "Function"
-            {
-                diags.push(UiDiagnostic::error(
-                    "PUI720",
-                    UiSpan::from_bytes(file, source, span.start.byte_offset, span.end.byte_offset),
-                    "`new Function(...)` dynamic code generation is not supported in Perceus-UI.",
-                    "Write static functions or transactions.",
-                ));
-            }
-            check_dynamic_in_expr(callee, file, source, diags);
-            for a in args {
-                match a {
-                    UiCallArg::Expr(e) | UiCallArg::Spread(e, _) => {
-                        check_dynamic_in_expr(e, file, source, diags);
-                    }
-                }
-            }
-        }
-        UiExpr::Paren(e, _)
-        | UiExpr::NonNull(e, _)
-        | UiExpr::TypeAs { expr: e, .. }
-        | UiExpr::Unary { expr: e, .. }
-        | UiExpr::Update { expr: e, .. }
-        | UiExpr::Member { object: e, .. } => check_dynamic_in_expr(e, file, source, diags),
-        UiExpr::Index { object, index, .. } => {
-            check_dynamic_in_expr(object, file, source, diags);
-            check_dynamic_in_expr(index, file, source, diags);
-        }
-        UiExpr::Binary { left, right, .. }
-        | UiExpr::Assign {
-            target: left,
-            value: right,
-            ..
-        } => {
-            check_dynamic_in_expr(left, file, source, diags);
-            check_dynamic_in_expr(right, file, source, diags);
-        }
-        UiExpr::Cond {
-            cond,
-            then_expr,
-            else_expr,
-            ..
-        } => {
-            check_dynamic_in_expr(cond, file, source, diags);
-            check_dynamic_in_expr(then_expr, file, source, diags);
-            check_dynamic_in_expr(else_expr, file, source, diags);
-        }
-        UiExpr::Array(elems, _) => {
-            for el in elems {
-                if let crate::engine::compiler::ui::ast::UiArrayElem::Expr(e)
-                | crate::engine::compiler::ui::ast::UiArrayElem::Spread(e, _) = el
-                {
-                    check_dynamic_in_expr(e, file, source, diags);
-                }
-            }
-        }
-        UiExpr::Object(props, _) => {
-            for p in props {
-                match p {
-                    UiObjProp::KeyVal { value, .. } | UiObjProp::Spread { expr: value, .. } => {
-                        check_dynamic_in_expr(value, file, source, diags);
-                    }
-                    UiObjProp::Method { body, .. } => {
-                        check_dynamic_in_stmts(body, file, source, diags);
-                    }
-                }
-            }
-        }
-        UiExpr::Template { parts, .. } => {
-            for (e, _) in parts {
-                check_dynamic_in_expr(e, file, source, diags);
-            }
-        }
-        UiExpr::Arrow { body, .. } => match body {
-            UiArrowBody::Expr(e) => check_dynamic_in_expr(e, file, source, diags),
-            UiArrowBody::Block(b) => check_dynamic_in_stmts(b, file, source, diags),
-        },
-        UiExpr::FnExpr { body, .. } => check_dynamic_in_stmts(body, file, source, diags),
-        UiExpr::Seq(es, _) => {
-            for e in es {
-                check_dynamic_in_expr(e, file, source, diags);
-            }
-        }
-        UiExpr::Jsx(j) => check_dynamic_in_jsx(j, file, source, diags),
-        _ => {}
-    }
-}
-
-fn check_dynamic_in_jsx(node: &UiJsxNode, file: &str, source: &str, diags: &mut Vec<UiDiagnostic>) {
-    for attr in &node.attrs {
-        match attr {
-            UiJsxAttr::Named {
-                value: UiJsxAttrValue::Expr(e, _),
-                ..
-            }
-            | UiJsxAttr::Spread { expr: e, .. } => check_dynamic_in_expr(e, file, source, diags),
-            UiJsxAttr::Named {
-                value: UiJsxAttrValue::Jsx(j),
-                ..
-            } => check_dynamic_in_jsx(j, file, source, diags),
-            _ => {}
-        }
-    }
-    for ch in &node.children {
-        match ch {
-            UiJsxChild::Element(el) => check_dynamic_in_jsx(el, file, source, diags),
-            UiJsxChild::Expr { expr, .. } => check_dynamic_in_expr(expr, file, source, diags),
-            UiJsxChild::Text(..) => {}
-        }
-    }
-}
-
-fn check_nested_tx_in_stmts(
-    stmts: &[UiStmt],
-    file: &str,
-    source: &str,
-    scope: &BTreeMap<String, ResolvedSymbol>,
-    diags: &mut Vec<UiDiagnostic>,
-) {
-    for stmt in stmts {
-        match stmt {
-            UiStmt::Block(b, _) => check_nested_tx_in_stmts(b, file, source, scope, diags),
-            UiStmt::Var { decls, .. } => {
-                for d in decls {
-                    if let Some(e) = &d.init {
-                        check_nested_tx_in_expr(e, file, source, scope, true, diags);
-                    }
-                }
-            }
-            UiStmt::Expr(e, _) | UiStmt::Return(Some(e), _) | UiStmt::Throw(e, _) => {
-                check_nested_tx_in_expr(e, file, source, scope, true, diags);
-            }
-            UiStmt::If {
-                cond,
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                check_nested_tx_in_expr(cond, file, source, scope, true, diags);
-                check_nested_tx_in_stmts(
-                    std::slice::from_ref(then_branch),
-                    file,
-                    source,
-                    scope,
-                    diags,
-                );
-                if let Some(el) = else_branch {
-                    check_nested_tx_in_stmts(std::slice::from_ref(el), file, source, scope, diags);
-                }
-            }
-            UiStmt::Fn(f) => check_nested_tx_in_stmts(&f.body, file, source, scope, diags),
-            _ => {}
-        }
-    }
-}
-
-fn check_nested_tx_in_expr(
-    expr: &UiExpr,
-    file: &str,
-    source: &str,
-    scope: &BTreeMap<String, ResolvedSymbol>,
-    inside_fn: bool,
-    diags: &mut Vec<UiDiagnostic>,
-) {
-    let _ = inside_fn;
-    if is_intrinsic_call(expr, IntrinsicKind::Tx, scope) {
-        let sp = expr.span();
-        diags.push(UiDiagnostic::error(
-            "PUI201",
-            UiSpan::from_bytes(file, source, sp.start.byte_offset, sp.end.byte_offset),
-            "`tx(...)` must be declared with `const` at module top level so it receives a stable transaction id.",
-            "Hoist `const myTx = tx(...)` to module top level.",
-        ));
-        return;
-    }
-    match expr {
-        UiExpr::Call { callee, args, .. } => {
-            check_nested_tx_in_expr(callee, file, source, scope, true, diags);
-            for a in args {
-                {
-                    let (UiCallArg::Expr(e) | UiCallArg::Spread(e, _)) = a;
-                    check_nested_tx_in_expr(e, file, source, scope, true, diags);
-                }
-            }
-        }
-        UiExpr::Object(props, _) => {
-            for p in props {
-                if let UiObjProp::KeyVal { value, .. } | UiObjProp::Spread { expr: value, .. } = p {
-                    check_nested_tx_in_expr(value, file, source, scope, true, diags);
-                }
-            }
-        }
-        UiExpr::Arrow { body, .. } => match body {
-            UiArrowBody::Expr(e) => check_nested_tx_in_expr(e, file, source, scope, true, diags),
-            UiArrowBody::Block(b) => check_nested_tx_in_stmts(b, file, source, scope, diags),
-        },
-        UiExpr::Jsx(j) => {
-            for attr in &j.attrs {
-                if let UiJsxAttr::Named {
-                    value: UiJsxAttrValue::Expr(e, _),
-                    ..
-                } = attr
-                {
-                    check_nested_tx_in_expr(e, file, source, scope, true, diags);
-                }
-            }
-            for ch in &j.children {
-                if let UiJsxChild::Expr { expr: e, .. } = ch {
-                    check_nested_tx_in_expr(e, file, source, scope, true, diags);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn extract_app_entry(
-    entry_mod: ModuleId,
-    modules: &[LinkedModule],
-    consts: &[LinkedConst],
-    helpers: &mut Vec<LinkedHelperFn>,
-    components: &mut Vec<LinkedComponent>,
-    diags: &mut Vec<UiDiagnostic>,
-) -> Option<LinkedAppEntry> {
-    let m = &modules[entry_mod];
-    let mut define_expr: Option<&UiExpr> = None;
-
-    for decl in &m.ast.decls {
-        if let UiTopDecl::DefaultExport { expr, .. } = decl {
-            match expr.peel_parens() {
-                UiExpr::Ident(name, _) => {
-                    if let Some(ResolvedSymbol::Const(cid)) = m.value_scope.get(name) {
-                        define_expr = Some(&consts[*cid].init);
-                    }
-                }
-                other => define_expr = Some(other),
-            }
-        }
-    }
-    if define_expr.is_none()
-        && let Some(ResolvedSymbol::Const(cid)) = m.value_exports.get("default")
-    {
-        define_expr = Some(&consts[*cid].init);
-    }
-
-    let Some(def_e) = define_expr else {
-        diags.push(UiDiagnostic::error(
-            "SYNTAX",
-            UiSpan::point(&m.logical_path, 1, 1),
-            "Entry module must have a default export `export default defineApp({ init, view, ... })`.",
-            "Add `export default defineApp({ init, view });` at the bottom of the entry module.",
-        ));
-        return None;
-    };
-
-    if !is_intrinsic_call(def_e, IntrinsicKind::DefineApp, &m.value_scope) {
-        let sp = def_e.span();
-        diags.push(UiDiagnostic::error(
-            "SYNTAX",
-            UiSpan::from_bytes(
-                &m.logical_path,
-                &m.ast.source,
-                sp.start.byte_offset,
-                sp.end.byte_offset,
-            ),
-            "Default export of entry module must call `defineApp({ init, view, ... })`.",
-            "Wrap the application descriptor with `defineApp({ init, view })`.",
-        ));
-        return None;
-    }
-
-    let UiExpr::Call { args, span, .. } = def_e.peel_parens() else {
-        return None;
-    };
-    let Some(UiCallArg::Expr(cfg_expr)) = args.first() else {
-        return None;
-    };
-    let UiExpr::Object(props, _) = cfg_expr.peel_parens() else {
-        return None;
-    };
-
+    let fields = extract_object_literal_fields(&prog.modules[mod_id].tree, obj_range);
     let mut init_sym = None;
     let mut view_sym = None;
     let mut subscriptions_sym = None;
     let mut on_error_sym = None;
-    let mut explicit_schema = None;
-    let mut migrate_sym = None;
+    let mut schema_override = None;
+    let mut queue_capacity = None;
 
-    let mut resolve_or_synth = |key: &str, val: &UiExpr| -> Option<ResolvedSymbol> {
-        if let UiExpr::Ident(name, _) = val.peel_parens() {
-            return m.value_scope.get(name).cloned();
-        }
-        if let Some((is_async, is_gen, tparams, params, ret_ty, body)) = extract_callable_expr(val)
-        {
-            let synth_name = format!("__app_{key}");
-            if stmts_contain_jsx(&body) {
-                let cid = components.len();
-                components.push(LinkedComponent {
-                    comp_id: cid,
-                    module_id: entry_mod,
-                    local_name: synth_name.clone(),
-                    mangled_name: mangle_sym(entry_mod, &synth_name),
-                    type_params: tparams,
-                    params,
-                    body,
-                    span: val.span(),
-                });
-                return Some(ResolvedSymbol::Component(cid));
-            }
-            let hid = helpers.len();
-            helpers.push(LinkedHelperFn {
-                helper_id: hid,
-                module_id: entry_mod,
-                local_name: synth_name.clone(),
-                mangled_name: mangle_sym(entry_mod, &synth_name),
-                type_params: tparams,
-                params,
-                ret_ty,
-                is_async,
-                is_generator: is_gen,
-                body,
-                span: val.span(),
-            });
-            return Some(ResolvedSymbol::Helper(hid));
-        }
-        None
-    };
-
-    for prop in props {
-        let UiObjProp::KeyVal { key, value, .. } = prop else {
-            continue;
-        };
+    for (key, val_range) in fields {
         match key.as_str() {
-            "init" => init_sym = resolve_or_synth("init", value),
-            "view" => view_sym = resolve_or_synth("view", value),
-            "subscriptions" => subscriptions_sym = resolve_or_synth("subscriptions", value),
-            "onError" => on_error_sym = resolve_or_synth("onError", value),
-            "migrate" => migrate_sym = resolve_or_synth("migrate", value),
+            "init" => {
+                init_sym = resolve_or_register_app_callback(prog, mod_id, &val_range, "__pui_init", false);
+            }
+            "view" => {
+                view_sym = resolve_or_register_app_callback(prog, mod_id, &val_range, "__pui_root_view", true);
+            }
+            "subscriptions" => {
+                subscriptions_sym =
+                    resolve_or_register_app_callback(prog, mod_id, &val_range, "__pui_subs_fn", false);
+            }
+            "onError" => {
+                on_error_sym =
+                    resolve_or_register_app_callback(prog, mod_id, &val_range, "__pui_on_error", false);
+            }
             "schema" => {
-                if let UiExpr::Number(n, _, _) = value.peel_parens() {
-                    explicit_schema = Some(*n as u64);
-                }
+                schema_override = extract_string_literal(&prog.modules[mod_id].tree, &val_range)
+                    .or_else(|| {
+                        extract_usize_literal(&prog.modules[mod_id].tree, &val_range)
+                            .map(|n| n.to_string())
+                    });
+            }
+            "queueCapacity" => {
+                queue_capacity = extract_usize_literal(&prog.modules[mod_id].tree, &val_range);
             }
             _ => {}
         }
     }
 
-    let (Some(init_sym), Some(view_sym)) = (init_sym, view_sym) else {
-        diags.push(UiDiagnostic::error(
-            "SYNTAX",
-            UiSpan::from_bytes(
-                &m.logical_path,
-                &m.ast.source,
-                span.start.byte_offset,
-                span.end.byte_offset,
-            ),
-            "`defineApp` requires both `init` and `view` functions.",
-            "Pass `{ init, view }` to `defineApp`.",
-        ));
-        return None;
-    };
-
-    Some(LinkedAppEntry {
-        module_id: entry_mod,
+    prog.app = Some(LinkedApp {
+        module_id: mod_id,
         init_sym,
         view_sym,
         subscriptions_sym,
         on_error_sym,
-        explicit_schema,
-        migrate_sym,
-        span: *span,
-    })
+        schema_override,
+        queue_capacity,
+        span,
+    });
+}
+
+fn resolve_or_register_app_callback(
+    prog: &mut LinkedProgram,
+    mod_id: ModuleId,
+    val_range: &Range<usize>,
+    synth_name: &str,
+    prefer_component: bool,
+) -> Option<ResolvedSymbol> {
+    if let Some(sym) = extract_symbol_ref(prog, mod_id, val_range) {
+        // If `view: RootView` was classified as `Helper` (e.g., delegates to `<Child/>` via a helper or has no direct JSX),
+        // promote it to `Component` when `prefer_component` is true!
+        if prefer_component
+            && let ResolvedSymbol::Helper(hid) = sym
+        {
+            let h = prog.helpers[hid].clone();
+            let cid = prog.components.len();
+            prog.components.push(LinkedComponent {
+                comp_id: cid,
+                module_id: h.module_id,
+                binding_id: h.binding_id,
+                fn_id: h.fn_id,
+                role: h.role,
+                local_name: h.local_name,
+                mangled_name: h.mangled_name,
+                span: h.span,
+            });
+            return Some(ResolvedSymbol::Component(cid));
+        }
+        return Some(sym);
+    }
+    if let Some(fn_id) = extract_single_closure_expr(&prog.modules[mod_id].tree, val_range) {
+        let role = prog.modules[mod_id].role;
+        let fn_span = prog.modules[mod_id].tree.functions[fn_id].source.span;
+        let mangled = mangle_symbol_name(mod_id, synth_name);
+        if prefer_component {
+            let cid = prog.components.len();
+            prog.components.push(LinkedComponent {
+                comp_id: cid,
+                module_id: mod_id,
+                binding_id: None,
+                fn_id,
+                role,
+                local_name: synth_name.to_owned(),
+                mangled_name: mangled,
+                span: fn_span,
+            });
+            return Some(ResolvedSymbol::Component(cid));
+        }
+        let hid = prog.helpers.len();
+        prog.helpers.push(LinkedHelper {
+            helper_id: hid,
+            module_id: mod_id,
+            binding_id: None,
+            fn_id,
+            role,
+            local_name: synth_name.to_owned(),
+            mangled_name: mangled,
+            span: fn_span,
+        });
+        return Some(ResolvedSymbol::Helper(hid));
+    }
+    None
+}
+
+fn dummy_span_from_offset(source: &str, byte_offset: usize) -> Span {
+    let off = byte_offset.min(source.len());
+    let mut line = 1u32;
+    let mut col = 1u32;
+    for ch in source[..off].chars() {
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    let p = Position {
+        byte_offset: off,
+        line,
+        column: col,
+    };
+    Span::new(p, p)
+}
+
+// ============================================================================
+// `PUI201` Check (`tx(...)` called inside non-root function) & Reachability
+// ============================================================================
+
+fn check_pui201_non_toplevel_tx(prog: &mut LinkedProgram, strict_mode: bool) {
+    let mod_count = prog.modules.len();
+    for mod_id in 0..mod_count {
+        if prog.modules[mod_id].role != ModuleRole::App {
+            continue;
+        }
+        let fn_count = prog.modules[mod_id].tree.functions.len();
+        for fn_id in 1..fn_count {
+            let mut tx_call_offsets = Vec::new();
+            {
+                let func = &prog.modules[mod_id].tree.functions[fn_id];
+                for (idx, sop) in func.ops.iter().enumerate() {
+                    if let IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) = sop.op
+                        && prog.resolve_fn_closure_symbol(mod_id, fn_id, cv)
+                            == Some(ResolvedSymbol::Intrinsic(IntrinsicKind::Tx))
+                    {
+                        // Confirm it is actually invoked (next non-closure op is `MakeClosure; Call(1)`)
+                        let invoked = func.ops[idx + 1..]
+                            .iter()
+                            .take(6)
+                            .any(|n| matches!(n.op, IrOp::Bytecode(Instruction::Call(_))));
+                        if invoked {
+                            let off = sop
+                                .pc_site
+                                .map_or(func.source.span.start.byte_offset, |s| s.as_usize());
+                            tx_call_offsets.push(off);
+                        }
+                    }
+                }
+            }
+            for off in tx_call_offsets {
+                let sp = prog.span_at_offset(mod_id, off);
+                prog.diagnostics.push(UiDiagnostic::for_code(
+                    "PUI201",
+                    strict_mode,
+                    sp,
+                    "`tx(...)` must be declared at module top level with `const`, not inside a function.",
+                    "Hoist `export const myTx = tx((d: Draft<Model>, ...) => { ... });` to module top level.",
+                ));
+            }
+        }
+    }
 }
 
 fn compute_reachability(prog: &mut LinkedProgram) {
-    let mut worklist: Vec<ResolvedSymbol> = Vec::new();
-    if let Some(app) = &prog.app {
-        worklist.push(app.init_sym.clone());
-        worklist.push(app.view_sym.clone());
-        if let Some(s) = &app.subscriptions_sym {
-            worklist.push(s.clone());
+    let mut fn_queue: Vec<(ModuleId, FunctionId)> = Vec::new();
+
+    let enqueue_sym = |sym: ResolvedSymbol,
+                       prog: &mut LinkedProgram,
+                       q: &mut Vec<(ModuleId, FunctionId)>| {
+        match sym {
+            ResolvedSymbol::Helper(hid) => {
+                if prog.reachable_helpers.insert(hid) {
+                    q.push((prog.helpers[hid].module_id, prog.helpers[hid].fn_id));
+                }
+            }
+            ResolvedSymbol::Component(cid) => {
+                if prog.reachable_components.insert(cid) {
+                    q.push((prog.components[cid].module_id, prog.components[cid].fn_id));
+                }
+            }
+            ResolvedSymbol::Tx(tid) => {
+                if prog.reachable_txs.insert(tid) {
+                    q.push((prog.txs[tid].module_id, prog.txs[tid].body_fn_id));
+                }
+            }
+            _ => {}
         }
-        if let Some(s) = &app.on_error_sym {
-            worklist.push(s.clone());
-        }
-        if let Some(s) = &app.migrate_sym {
-            worklist.push(s.clone());
+    };
+
+    if let Some(app) = prog.app.clone() {
+        for sym in [
+            app.init_sym,
+            app.view_sym,
+            app.subscriptions_sym,
+            app.on_error_sym,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            enqueue_sym(sym, prog, &mut fn_queue);
         }
     } else {
-        // When checking modules with errors before `defineApp`, mark all authored declarations reachable for full diagnostics!
-        for i in 0..prog.txs.len() {
-            worklist.push(ResolvedSymbol::Tx(i));
-        }
-        for i in 0..prog.components.len() {
-            worklist.push(ResolvedSymbol::Component(i));
-        }
-        for i in 0..prog.helpers.len() {
-            worklist.push(ResolvedSymbol::Helper(i));
-        }
-    }
-    // Also mark exported transactions in entry module as reachable (e.g. `export const add = tx(...)` tested via `run(add, ...)`!)
-    let entry_exports: Vec<ResolvedSymbol> = prog.modules[prog.entry_module]
-        .value_exports
-        .values()
-        .cloned()
-        .collect();
-    for sym in entry_exports {
-        if matches!(
-            sym,
-            ResolvedSymbol::Tx(_) | ResolvedSymbol::Buffer(_) | ResolvedSymbol::Port(_)
-        ) {
-            worklist.push(sym);
-        }
-    }
-
-    while let Some(sym) = worklist.pop() {
-        match sym {
-            ResolvedSymbol::Tx(id) => {
-                if prog.reachable_txs.insert(id) {
-                    let mod_id = prog.txs[id].module_id;
-                    let body = prog.txs[id].body.clone();
-                    collect_refs_in_stmts(prog, mod_id, &body, &mut worklist);
-                }
-            }
-            ResolvedSymbol::Port(id) => {
-                prog.reachable_ports.insert(id);
-            }
-            ResolvedSymbol::Buffer(id) => {
-                prog.reachable_buffers.insert(id);
-            }
-            ResolvedSymbol::Component(id) => {
-                if prog.reachable_components.insert(id) {
-                    let mod_id = prog.components[id].module_id;
-                    let body = prog.components[id].body.clone();
-                    collect_refs_in_stmts(prog, mod_id, &body, &mut worklist);
-                }
-            }
-            ResolvedSymbol::Helper(id) => {
-                if prog.reachable_helpers.insert(id) {
-                    let mod_id = prog.helpers[id].module_id;
-                    let body = prog.helpers[id].body.clone();
-                    collect_refs_in_stmts(prog, mod_id, &body, &mut worklist);
-                }
-            }
-            ResolvedSymbol::Const(id) => {
-                if prog.reachable_consts.insert(id) {
-                    let mod_id = prog.consts[id].module_id;
-                    let init = prog.consts[id].init.clone();
-                    collect_refs_in_expr(prog, mod_id, &init, &mut worklist);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn collect_refs_in_stmts(
-    prog: &LinkedProgram,
-    mod_id: ModuleId,
-    stmts: &[UiStmt],
-    out: &mut Vec<ResolvedSymbol>,
-) {
-    for stmt in stmts {
-        match stmt {
-            UiStmt::Block(b, _) => collect_refs_in_stmts(prog, mod_id, b, out),
-            UiStmt::Var { decls, .. } => {
-                for d in decls {
-                    if let Some(e) = &d.init {
-                        collect_refs_in_expr(prog, mod_id, e, out);
-                    }
-                }
-            }
-            UiStmt::Expr(e, _) | UiStmt::Return(Some(e), _) | UiStmt::Throw(e, _) => {
-                collect_refs_in_expr(prog, mod_id, e, out);
-            }
-            UiStmt::If {
-                cond,
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                collect_refs_in_expr(prog, mod_id, cond, out);
-                collect_refs_in_stmts(prog, mod_id, std::slice::from_ref(then_branch), out);
-                if let Some(el) = else_branch {
-                    collect_refs_in_stmts(prog, mod_id, std::slice::from_ref(el), out);
-                }
-            }
-            UiStmt::Switch { disc, cases, .. } => {
-                collect_refs_in_expr(prog, mod_id, disc, out);
-                for c in cases {
-                    if let Some(t) = &c.test {
-                        collect_refs_in_expr(prog, mod_id, t, out);
-                    }
-                    collect_refs_in_stmts(prog, mod_id, &c.stmts, out);
-                }
-            }
-            UiStmt::For {
-                init,
-                cond,
-                update,
-                body,
-                ..
-            } => {
-                if let Some(fi) = init {
-                    match &**fi {
-                        crate::engine::compiler::ui::ast::UiForInit::Var { decls, .. } => {
-                            for d in decls {
-                                if let Some(e) = &d.init {
-                                    collect_refs_in_expr(prog, mod_id, e, out);
-                                }
-                            }
-                        }
-                        crate::engine::compiler::ui::ast::UiForInit::Expr(e) => {
-                            collect_refs_in_expr(prog, mod_id, e, out);
-                        }
-                    }
-                }
-                if let Some(c) = cond {
-                    collect_refs_in_expr(prog, mod_id, c, out);
-                }
-                if let Some(u) = update {
-                    collect_refs_in_expr(prog, mod_id, u, out);
-                }
-                collect_refs_in_stmts(prog, mod_id, std::slice::from_ref(body), out);
-            }
-            UiStmt::ForOf { iterable, body, .. } => {
-                collect_refs_in_expr(prog, mod_id, iterable, out);
-                collect_refs_in_stmts(prog, mod_id, std::slice::from_ref(body), out);
-            }
-            UiStmt::ForIn { object, body, .. } => {
-                collect_refs_in_expr(prog, mod_id, object, out);
-                collect_refs_in_stmts(prog, mod_id, std::slice::from_ref(body), out);
-            }
-            UiStmt::While { cond, body, .. } | UiStmt::DoWhile { body, cond, .. } => {
-                collect_refs_in_expr(prog, mod_id, cond, out);
-                collect_refs_in_stmts(prog, mod_id, std::slice::from_ref(body), out);
-            }
-            UiStmt::Try {
-                try_block,
-                catch_block,
-                finally_block,
-                ..
-            } => {
-                collect_refs_in_stmts(prog, mod_id, try_block, out);
-                if let Some(cb) = catch_block {
-                    collect_refs_in_stmts(prog, mod_id, cb, out);
-                }
-                if let Some(fb) = finally_block {
-                    collect_refs_in_stmts(prog, mod_id, fb, out);
-                }
-            }
-            UiStmt::Fn(f) => collect_refs_in_stmts(prog, mod_id, &f.body, out),
-            _ => {}
-        }
-    }
-}
-
-fn collect_refs_in_expr(
-    prog: &LinkedProgram,
-    mod_id: ModuleId,
-    expr: &UiExpr,
-    out: &mut Vec<ResolvedSymbol>,
-) {
-    match expr {
-        UiExpr::Ident(name, _) => {
-            if let Some(sym) = prog.resolve_value(mod_id, name) {
-                out.push(sym);
+        // Library/check mode without `defineApp`: analyze all App helpers, components, and txs!
+        for hid in 0..prog.helpers.len() {
+            if prog.helpers[hid].role == ModuleRole::App && prog.reachable_helpers.insert(hid) {
+                fn_queue.push((prog.helpers[hid].module_id, prog.helpers[hid].fn_id));
             }
         }
-        UiExpr::Member { object, prop, .. } => {
-            if let Some(sym) = prog.resolve_member_symbol(mod_id, expr) {
-                out.push(sym);
-            } else {
-                collect_refs_in_expr(prog, mod_id, object, out);
-                let _ = prop;
-            }
-        }
-        UiExpr::Index { object, index, .. } => {
-            collect_refs_in_expr(prog, mod_id, object, out);
-            collect_refs_in_expr(prog, mod_id, index, out);
-        }
-        UiExpr::Call { callee, args, .. } | UiExpr::New { callee, args, .. } => {
-            collect_refs_in_expr(prog, mod_id, callee, out);
-            for a in args {
-                {
-                    let (UiCallArg::Expr(e) | UiCallArg::Spread(e, _)) = a;
-                    collect_refs_in_expr(prog, mod_id, e, out);
-                }
-            }
-        }
-        UiExpr::Paren(e, _)
-        | UiExpr::NonNull(e, _)
-        | UiExpr::TypeAs { expr: e, .. }
-        | UiExpr::Unary { expr: e, .. }
-        | UiExpr::Update { expr: e, .. } => collect_refs_in_expr(prog, mod_id, e, out),
-        UiExpr::Binary { left, right, .. }
-        | UiExpr::Assign {
-            target: left,
-            value: right,
-            ..
-        } => {
-            collect_refs_in_expr(prog, mod_id, left, out);
-            collect_refs_in_expr(prog, mod_id, right, out);
-        }
-        UiExpr::Cond {
-            cond,
-            then_expr,
-            else_expr,
-            ..
-        } => {
-            collect_refs_in_expr(prog, mod_id, cond, out);
-            collect_refs_in_expr(prog, mod_id, then_expr, out);
-            collect_refs_in_expr(prog, mod_id, else_expr, out);
-        }
-        UiExpr::Array(elems, _) => {
-            for el in elems {
-                if let crate::engine::compiler::ui::ast::UiArrayElem::Expr(e)
-                | crate::engine::compiler::ui::ast::UiArrayElem::Spread(e, _) = el
-                {
-                    collect_refs_in_expr(prog, mod_id, e, out);
-                }
-            }
-        }
-        UiExpr::Object(props, _) => {
-            for p in props {
-                match p {
-                    UiObjProp::KeyVal { value, .. } | UiObjProp::Spread { expr: value, .. } => {
-                        collect_refs_in_expr(prog, mod_id, value, out);
-                    }
-                    UiObjProp::Method { body, .. } => {
-                        collect_refs_in_stmts(prog, mod_id, body, out);
-                    }
-                }
-            }
-        }
-        UiExpr::Template { parts, .. } => {
-            for (e, _) in parts {
-                collect_refs_in_expr(prog, mod_id, e, out);
-            }
-        }
-        UiExpr::Arrow { body, .. } => match body {
-            UiArrowBody::Expr(e) => collect_refs_in_expr(prog, mod_id, e, out),
-            UiArrowBody::Block(b) => collect_refs_in_stmts(prog, mod_id, b, out),
-        },
-        UiExpr::FnExpr { body, .. } => collect_refs_in_stmts(prog, mod_id, body, out),
-        UiExpr::Seq(es, _) => {
-            for e in es {
-                collect_refs_in_expr(prog, mod_id, e, out);
-            }
-        }
-        UiExpr::Jsx(j) => collect_refs_in_jsx(prog, mod_id, j, out),
-        _ => {}
-    }
-}
-
-fn collect_refs_in_jsx(
-    prog: &LinkedProgram,
-    mod_id: ModuleId,
-    node: &UiJsxNode,
-    out: &mut Vec<ResolvedSymbol>,
-) {
-    if let Some(tag) = &node.tag {
-        if let Some((ns, member)) = tag.split_once('.') {
-            if let Some(ResolvedSymbol::Namespace(tmod)) = prog.resolve_value(mod_id, ns)
-                && let Some(sym) = prog.modules[tmod].value_exports.get(member).cloned()
+        for cid in 0..prog.components.len() {
+            if prog.components[cid].role == ModuleRole::App && prog.reachable_components.insert(cid)
             {
-                out.push(sym);
+                fn_queue.push((prog.components[cid].module_id, prog.components[cid].fn_id));
             }
-        } else if let Some(sym) = prog.resolve_value(mod_id, tag) {
-            out.push(sym);
+        }
+        for tid in 0..prog.txs.len() {
+            if prog.reachable_txs.insert(tid) {
+                fn_queue.push((prog.txs[tid].module_id, prog.txs[tid].body_fn_id));
+            }
         }
     }
-    for attr in &node.attrs {
-        match attr {
-            UiJsxAttr::Named {
-                value: UiJsxAttrValue::Expr(e, _),
-                ..
-            }
-            | UiJsxAttr::Spread { expr: e, .. } => collect_refs_in_expr(prog, mod_id, e, out),
-            UiJsxAttr::Named {
-                value: UiJsxAttrValue::Jsx(j),
-                ..
-            } => collect_refs_in_jsx(prog, mod_id, j, out),
-            _ => {}
+
+    let mut visited_fns: BTreeSet<(ModuleId, FunctionId)> = BTreeSet::new();
+    while let Some((mod_id, fn_id)) = fn_queue.pop() {
+        if !visited_fns.insert((mod_id, fn_id)) {
+            continue;
         }
-    }
-    for ch in &node.children {
-        match ch {
-            UiJsxChild::Element(el) => collect_refs_in_jsx(prog, mod_id, el, out),
-            UiJsxChild::Expr { expr, .. } => collect_refs_in_expr(prog, mod_id, expr, out),
-            UiJsxChild::Text(..) => {}
+        // Discover nested closures (`MakeClosure(c)`) and referenced module symbols (`GetVarRef(cv)`)
+        let (child_fns, ref_syms) = {
+            let func = &prog.modules[mod_id].tree.functions[fn_id];
+            let mut cfns = Vec::new();
+            let mut syms = Vec::new();
+            for sop in &func.ops {
+                match sop.op {
+                    IrOp::MakeClosure(c) => {
+                        if let Some(IrConstant::Child(cid)) = func.constants.get(c as usize) {
+                            cfns.push(*cid);
+                        }
+                    }
+                    IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) => {
+                        if let Some(sym) = prog.resolve_fn_closure_symbol(mod_id, fn_id, cv) {
+                            syms.push(sym);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (cfns, syms)
+        };
+
+        for cf in child_fns {
+            fn_queue.push((mod_id, cf));
+        }
+        for sym in ref_syms {
+            enqueue_sym(sym, prog, &mut fn_queue);
         }
     }
 }

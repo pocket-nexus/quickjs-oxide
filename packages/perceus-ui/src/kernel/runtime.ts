@@ -99,6 +99,7 @@ import {
   __pui_remove,
   __pui_resetFrameCost,
   __pui_resetHostOpState,
+  __pui_setOpEncoding,
   __pui_style,
   __pui_styleId,
   __pui_text,
@@ -150,12 +151,16 @@ import {
   __pui_allocInst,
   __pui_bindJsHandlers,
   __pui_consumeGlobalLocalDirty,
+  __pui_deferAdvanceInPre,
+  __pui_deferHasPending,
   __pui_freeInst,
   __pui_hasGlobalLocalDirty,
+  __pui_installHostDriver,
   __pui_locNumBase,
   __pui_locStrBase,
   __pui_markLocalDirty,
   __pui_resetSlots,
+  __pui_setAotEventDispatcher,
   __pui_setNodeDebugName,
   __pui_setNodeFocusable,
   __pui_setNodeHitRect,
@@ -363,6 +368,9 @@ function createFocusArrayProxy<T>(
     deleteProperty() {
       throw new TypeError("PUI311: Cannot delete property through read-only Focus<T[]>");
     },
+    defineProperty() {
+      throw new TypeError("PUI311: Cannot define property through read-only Focus<T[]>");
+    },
   }) as unknown as FocusArray<T>;
 }
 
@@ -383,6 +391,9 @@ function createDispatchLensOnlyProxy(lens: LensPath): unknown {
     },
     deleteProperty() {
       throw new TypeError("PUI311: Cannot delete property through read-only Focus<T>");
+    },
+    defineProperty() {
+      throw new TypeError("PUI311: Cannot define property through read-only Focus<T>");
     },
   });
 }
@@ -444,6 +455,9 @@ export function createFocusProxy<T>(
     },
     deleteProperty() {
       throw new TypeError("PUI311: Cannot delete property through read-only Focus<T>");
+    },
+    defineProperty() {
+      throw new TypeError("PUI311: Cannot define property through read-only Focus<T>");
     },
     ownKeys() {
       if (!carrier.active || !holder) return [];
@@ -884,9 +898,9 @@ export function tx<D, Rest extends unknown[]>(
   type S = UnwrapDraft<D>;
   type CallerArgs = Rest extends [...infer Init, Fx] ? Init : Rest;
 
-  const txId = nextTxId++;
-  const txName = body.name || `tx_${txId}`;
-  __pui_registerTxName(txId, txName);
+  let assignedTxId = nextTxId++;
+  const txName = body.name || `tx_${assignedTxId}`;
+  __pui_registerTxName(assignedTxId, txName);
 
   const apply = (draft: Draft<S>, callerArgs: unknown[], fx: Fx) => {
     // Detect optional trailing `fx: Fx` parameter via declared parameter arity
@@ -920,18 +934,35 @@ export function tx<D, Rest extends unknown[]>(
       target !== null && typeof target === "object" && (target as any)[LENS_PATH_SYMBOL]
         ? ((target as any)[LENS_PATH_SYMBOL] as LensPath)
         : [];
-    __pui_dispatch(txId, lens, args);
+    __pui_dispatch(assignedTxId, lens, args);
   }) as Tx<S, CallerArgs>;
 
   Object.defineProperties(callable, {
-    __puiTxId: { value: txId, enumerable: false, writable: false },
+    __puiTxId: {
+      get: () => assignedTxId,
+      set: (id: number) => {
+        assignedTxId = id;
+        __pui_registerTxName(id, txName);
+        txRegistry.set(id, callable);
+      },
+      enumerable: false,
+    },
     __puiTxName: { value: txName, enumerable: false, writable: false },
     __puiHasFx: { value: body.length >= 2, enumerable: false, writable: false },
     __puiApply: { value: apply, enumerable: false, writable: false },
   });
 
-  txRegistry.set(txId, callable);
+  txRegistry.set(assignedTxId, callable);
   return callable;
+}
+
+export function __pui_setCompiledTxId(txFn: unknown, id: number, name?: string): void {
+  if ((typeof txFn === "function" || (txFn !== null && typeof txFn === "object")) && id > 0) {
+    (txFn as { __puiTxId?: number }).__puiTxId = id;
+    if (name) {
+      __pui_registerTxName(id, name);
+    }
+  }
 }
 
 export function __pui_getRegisteredTx(txId: number): Tx<any, any> | undefined {
@@ -1276,6 +1307,15 @@ function getFirstHostNode(v: VNodeInstance | undefined): number {
   if (!v) return 0;
   if (v.kind === "portal") return 0; // Portals live in overlay layer, never anchor lexical siblings
   if (v.hostNode > 0) return v.hostNode;
+  if (v.keyedOrder && v.keyedRows && v.keyedOrder.length > 0) {
+    for (let i = 0; i < v.keyedOrder.length; i++) {
+      const entry = v.keyedRows.get(v.keyedOrder[i]!);
+      if (entry) {
+        const found = getFirstHostNode(entry.inst);
+        if (found > 0) return found;
+      }
+    }
+  }
   for (let i = 0; i < v.children.length; i++) {
     const found = getFirstHostNode(v.children[i]);
     if (found > 0) return found;
@@ -1288,6 +1328,14 @@ function collectHostNodes(v: VNodeInstance, out: number[]): void {
   if (v.hostNode > 0) {
     out.push(v.hostNode);
     return;
+  }
+  if (v.keyedOrder && v.keyedRows && v.keyedOrder.length > 0) {
+    for (let i = 0; i < v.keyedOrder.length; i++) {
+      const entry = v.keyedRows.get(v.keyedOrder[i]!);
+      if (entry) {
+        collectHostNodes(entry.inst, out);
+      }
+    }
   }
   for (let i = 0; i < v.children.length; i++) {
     collectHostNodes(v.children[i]!, out);
@@ -1338,7 +1386,7 @@ const session: SessionState = {
   appConfig: undefined,
 };
 
-function getOverlayRoot(): number {
+export function __pui_getOverlayRoot(): number {
   if (session.overlayRootNode > 0) return session.overlayRootNode;
   const id = __pui_createNodeOnly(NODE_VIEW);
   __pui_prop(id, PROP_ID.posType, 1); // absolute full-screen overlay
@@ -1557,7 +1605,7 @@ function applyElementCommonProps(
   __pui_bindJsHandlers(nodeId, mask, mask !== 0 ? handlers : null);
 }
 
-function resolveTextureHandle(src: string | number): number {
+export function __pui_resolveTextureHandle(src: string | number): number {
   if (typeof src === "number") return src;
   if (!src) return -1;
   const custom = globalThis.ui?.__pui_textures?.[src];
@@ -1767,6 +1815,18 @@ function reconcileKeyedFor<T>(
   }
 
   const nextOrder = new Array<number | string>(newLen);
+  if (oldOrder.length === 0) {
+    for (let i = 0; i < newLen; i++) {
+      const row = rows[i]!;
+      nextOrder[i] = row.key;
+      const rendered = props.children(row.item, i);
+      const mounted = reconcileNode(parentNode, null, rendered, endAnchor, focusCtx);
+      rowMap.set(row.key, { inst: mounted, key: row.key });
+    }
+    v.keyedOrder = nextOrder;
+    return v;
+  }
+
   let cursorAnchor = endAnchor;
 
   for (let i = newLen - 1; i >= 0; i--) {
@@ -1924,7 +1984,7 @@ function reconcileNode(
         inst.lastText = txt;
       }
     } else if (intrinsicTag === "__pui_image" || intrinsicTag === "__pui_sprite") {
-      const tex = resolveTextureHandle((props.src as string | number) ?? -1);
+      const tex = __pui_resolveTextureHandle((props.src as string | number) ?? -1);
       if (inst.lastImageTex !== tex) {
         __pui_image(nid, tex);
         inst.lastImageTex = tex;
@@ -2240,7 +2300,7 @@ function reconcileNode(
       oldV && oldV.kind === "portal"
         ? oldV
         : (oldV && destroyVInst(oldV, true), createEmptyVInst("portal"));
-    const overlay = getOverlayRoot();
+    const overlay = __pui_getOverlayRoot();
     inst.children = reconcileChildList(
       overlay,
       inst.children,
@@ -2419,12 +2479,14 @@ export function __pui_resetAllKernelState(): void {
   __pui_resetInputState();
   __pui_resetRegions();
   __pui_resetSlots();
+  __pui_installHostDriver(__pui_withDispatchPhase);
   __pui_resetHostOpState();
   __pui_resetWorkspacesToInitial();
   currentPhase = "idle";
 }
 
 export function createMountedProtocolApp<M>(appDef: AppDefinition<M>): PuiMountedApp<M> {
+  __pui_installHostDriver(__pui_withDispatchPhase);
   const cfg = appDef.config;
   session.onError = cfg.onError;
   session.appConfig = cfg;
@@ -2489,6 +2551,10 @@ export function createMountedProtocolApp<M>(appDef: AppDefinition<M>): PuiMounte
       });
 
       if (advancePendingDefers()) {
+        viewNeeded = true;
+      }
+
+      if (__pui_deferAdvanceInPre()) {
         viewNeeded = true;
       }
 
@@ -2620,6 +2686,9 @@ export function createMountedProtocolApp<M>(appDef: AppDefinition<M>): PuiMounte
       } catch (viewErr) {
         const err = viewErr instanceof Error ? viewErr : new Error(String(viewErr));
         cfg.onError?.(err, { phase: "view", recovered: false });
+        if (!cfg.onError && /^PUI\d{3}:/.test(err.message)) {
+          throw err;
+        }
         // Show application-level error screen if no ErrorBoundary caught it (`implementation.md` 6.4)
         if (session.rootVInst) {
           destroyVInst(session.rootVInst, true);
@@ -2728,16 +2797,26 @@ export function createMountedProtocolApp<M>(appDef: AppDefinition<M>): PuiMounte
  */
 export function defineApp<M>(config: AppConfig<M>): AppDefinition<M> {
   const rawSchema = config.schema !== undefined ? String(config.schema) : "v1";
-  const schemaHash = `${rawSchema}:${fnv1a32(rawSchema).toString(16).padStart(8, "0")}`;
+  const compiledSchema = (globalThis as { __pui_compiled_schema?: string }).__pui_compiled_schema;
+  const schemaHash =
+    typeof compiledSchema === "string" && compiledSchema.length > 0
+      ? compiledSchema
+      : `${rawSchema}:${fnv1a32(rawSchema).toString(16).padStart(8, "0")}`;
 
   const appDef: AppDefinition<M> = Object.freeze({
     __puiApp: true as const,
     config,
     schemaHash,
   });
+  session.appConfig = config as AppConfig<any>;
 
   const host = globalThis.ui as (typeof globalThis.ui & { __pui_testHarness?: boolean }) | undefined;
-  if (host && typeof host.__pui_mount === "function" && !host.__pui_testHarness) {
+  if (
+    host &&
+    typeof host.__pui_mount === "function" &&
+    !host.__pui_testHarness &&
+    !globalThis.__pui_aot_compiled
+  ) {
     __pui_resetAllKernelState();
     host.__pui_mount(createMountedProtocolApp(appDef));
   }
@@ -2752,19 +2831,39 @@ export function defineApp<M>(config: AppConfig<M>): AppDefinition<M> {
 export interface AotBootSpec<M> {
   readonly schema: string;
   readonly init: () => M;
-  readonly step: (
+  readonly step?: (
     model: M,
     txId: number,
     lens: LensPath,
     argStart: number,
     argCount: number,
   ) => M;
-  readonly mount: (model: M) => void;
-  readonly patch: (model: M) => void;
+  readonly compiledStep?: (model: M) => M;
+  readonly mount?: (model: M) => void;
+  readonly patch?: (model: M) => void;
+  readonly compiledView?: (model: M) => void;
+  readonly compiledCheckpoint?: (model: M) => void;
+  readonly onRecover?: (message: string) => M;
   readonly subscriptions?: (model: M) => void;
   readonly encode?: (model: M) => string;
   readonly decode?: (text: string) => M;
   readonly onError?: (error: Error, info: ErrorInfo) => void;
+  readonly opEncoding?: "direct" | "buffer";
+  readonly queueCapacity?: number;
+  readonly eventDispatcher?: (
+    groupId: number,
+    armIndex: number,
+    instId: number,
+    arg0?: unknown,
+    arg1?: unknown,
+  ) => void;
+}
+
+export function __pui_callUserInit(): any {
+  if (!session.appConfig) {
+    throw new Error("Perceus-UI: defineApp(...) was not called before init()");
+  }
+  return session.appConfig.init();
 }
 
 /**
@@ -2772,8 +2871,30 @@ export interface AotBootSpec<M> {
  * and Linear Application Protocol v1 (`ui.__pui_mount(app)`).
  */
 export function __pui_boot<M>(spec: AotBootSpec<M>): PuiMountedApp<M> {
+  const savedAppCfg = session.appConfig;
   __pui_resetAllKernelState();
-  session.onError = spec.onError;
+  session.appConfig = savedAppCfg;
+  const onErrorFn = spec.onError ?? savedAppCfg?.onError;
+  session.onError = onErrorFn;
+  if (spec.opEncoding) {
+    __pui_setOpEncoding(spec.opEncoding);
+  }
+  __pui_configureQueue(
+    spec.queueCapacity ?? savedAppCfg?.maxQueueSize ?? 1024,
+    savedAppCfg?.queueOverflow ?? "drop-oldest",
+  );
+  __pui_setQueueOverflowHandler((policy, maxCap) => {
+    onErrorFn?.(
+      new Error(`Message queue exceeded capacity ${maxCap} (policy: ${policy})`),
+      { phase: "queue", recovered: policy === "drop-oldest" },
+    );
+  });
+  if (spec.eventDispatcher) {
+    __pui_setAotEventDispatcher(spec.eventDispatcher);
+  }
+  __pui_setPortHooks((err) => {
+    onErrorFn?.(err, { phase: "port", recovered: true });
+  });
 
   const encodeFn = spec.encode ?? ((m: M) => encode(m));
   const decodeFn = spec.decode ?? ((t: string) => decode<M>(t) as M);
@@ -2786,6 +2907,47 @@ export function __pui_boot<M>(spec: AotBootSpec<M>): PuiMountedApp<M> {
   const tickToMs = (tick: number): number => (tick * 1000) / getTickHz();
   const msToTickCeil = (ms: number): number => Math.ceil((ms * getTickHz()) / 1000 - 1e-9);
 
+  const fallbackStep = (model: M): M => {
+    const toDrain = __pui_queueSize();
+    if (toDrain === 0) return model;
+    __pui_recordMessages(toDrain);
+
+    let cur = model;
+    for (let i = 0; i < toDrain; i++) {
+      const msg = __pui_popMessage();
+      if (!msg) break;
+      __pui_fxBeginTx();
+      try {
+        cur = spec.step ? spec.step(cur, msg.txId, msg.lens, msg.argStart, msg.argCount) : cur;
+        __pui_fxCommitTx();
+      } catch (err) {
+        __pui_fxRollbackTx();
+        throw err;
+      }
+    }
+    __pui_compactQueueIfEmpty();
+    return cur;
+  };
+
+  const fallbackView = (model: M): void => {
+    if (!mountedOnce) {
+      mountedOnce = true;
+      spec.mount?.(model);
+    } else {
+      spec.patch?.(model);
+    }
+    if (spec.subscriptions) {
+      __pui_subBegin();
+      spec.subscriptions(model);
+      __pui_subEnd();
+    }
+  };
+
+  const fallbackCheckpoint = (model: M): void => {
+    session.lastCheckpointText = encodeFn(model);
+    session.lastWorkspaceSnap = __pui_snapshotWorkspaces();
+  };
+
   const protocolApp: PuiMountedApp<M> = {
     version: 1,
     schema: spec.schema,
@@ -2793,8 +2955,10 @@ export function __pui_boot<M>(spec: AotBootSpec<M>): PuiMountedApp<M> {
     init(): M {
       mountedOnce = false;
       const m = spec.init();
-      session.lastCheckpointText = encodeFn(m);
-      session.lastWorkspaceSnap = __pui_snapshotWorkspaces();
+      if (!spec.compiledCheckpoint) {
+        session.lastCheckpointText = encodeFn(m);
+        session.lastWorkspaceSnap = __pui_snapshotWorkspaces();
+      }
       return m;
     },
 
@@ -2810,11 +2974,15 @@ export function __pui_boot<M>(spec: AotBootSpec<M>): PuiMountedApp<M> {
         if (__pui_hasPendingDeliveries()) {
           __pui_drainDeliveriesInPre();
         }
+        __pui_fireDueTimersAndFrameSubs(nowMs);
         if (__pui_processFrameInput(nowMs, buttons, touches, hits)) {
           viewNeeded = true;
         }
-        __pui_fireDueTimersAndFrameSubs(nowMs);
       });
+
+      if (__pui_deferAdvanceInPre()) {
+        viewNeeded = true;
+      }
 
       if (__pui_consumeGlobalLocalDirty()) {
         viewNeeded = true;
@@ -2829,46 +2997,11 @@ export function __pui_boot<M>(spec: AotBootSpec<M>): PuiMountedApp<M> {
       return flags;
     },
 
-    step(model: M): M {
-      const toDrain = __pui_queueSize();
-      if (toDrain === 0) return model;
-      __pui_recordMessages(toDrain);
+    step: spec.compiledStep ?? fallbackStep,
 
-      let cur = model;
-      for (let i = 0; i < toDrain; i++) {
-        const msg = __pui_popMessage();
-        if (!msg) break;
-        __pui_fxBeginTx();
-        try {
-          cur = spec.step(cur, msg.txId, msg.lens, msg.argStart, msg.argCount);
-          __pui_fxCommitTx();
-        } catch (err) {
-          __pui_fxRollbackTx();
-          throw err;
-        }
-      }
-      __pui_compactQueueIfEmpty();
-      return cur;
-    },
+    view: spec.compiledView ?? fallbackView,
 
-    view(model: M): void {
-      if (!mountedOnce) {
-        mountedOnce = true;
-        spec.mount(model);
-      } else {
-        spec.patch(model);
-      }
-      if (spec.subscriptions) {
-        __pui_subBegin();
-        spec.subscriptions(model);
-        __pui_subEnd();
-      }
-    },
-
-    checkpoint(model: M): void {
-      session.lastCheckpointText = encodeFn(model);
-      session.lastWorkspaceSnap = __pui_snapshotWorkspaces();
-    },
+    checkpoint: spec.compiledCheckpoint ?? fallbackCheckpoint,
 
     post(): number {
       __pui_flushOps();
@@ -2882,7 +3015,8 @@ export function __pui_boot<M>(spec: AotBootSpec<M>): PuiMountedApp<M> {
       if (
         __pui_queueSize() > 0 ||
         __pui_hasPendingDeliveries() ||
-        __pui_hasGlobalLocalDirty()
+        __pui_hasGlobalLocalDirty() ||
+        __pui_deferHasPending()
       ) {
         return nextTick;
       }
@@ -2897,10 +3031,16 @@ export function __pui_boot<M>(spec: AotBootSpec<M>): PuiMountedApp<M> {
     },
 
     recover(message: string): M {
-      __pui_restoreWorkspaces(session.lastWorkspaceSnap);
-      mountedOnce = false;
-      const restored = decodeFn(session.lastCheckpointText);
-      spec.onError?.(new Error(message), { phase: "step", recovered: true });
+      __pui_fxRollbackTx();
+      let restored: M;
+      if (spec.onRecover) {
+        restored = spec.onRecover(message);
+      } else {
+        __pui_restoreWorkspaces(session.lastWorkspaceSnap);
+        mountedOnce = false;
+        restored = decodeFn(session.lastCheckpointText);
+      }
+      onErrorFn?.(new Error(message), { phase: "step", recovered: true });
       return restored;
     },
 
@@ -2908,17 +3048,14 @@ export function __pui_boot<M>(spec: AotBootSpec<M>): PuiMountedApp<M> {
       __pui_deliverRequest(reqId, ok, val);
     },
 
-    encode(model: M): string {
-      return encodeFn(model);
-    },
+    encode: encodeFn,
 
-    decode(text: string): M {
-      return decodeFn(text);
-    },
+    decode: decodeFn,
   };
 
-  if (globalThis.ui && typeof globalThis.ui.__pui_mount === "function") {
-    globalThis.ui.__pui_mount(protocolApp);
+  const host = globalThis.ui as (typeof globalThis.ui & { __pui_testHarness?: boolean }) | undefined;
+  if (host && typeof host.__pui_mount === "function" && !host.__pui_testHarness) {
+    host.__pui_mount(protocolApp);
   }
   return protocolApp;
 }

@@ -1,31 +1,41 @@
-//! Per-function read/write summaries, call-graph purity analysis, and `PUI3xx` /
-//! `PUI402` / `PUI403` static view checks
-//! (`docs/perceus-ui/implementation.md#21-stages`, `#25-transactions`, `#26-views`).
-#![allow(dead_code)]
+//! Single-frontend symbolic IR analyzer for per-function read/write summaries (`R`, `W`),
+//! call-graph purity, `D17`–`D19` dialect checks (`PUI110`–`PUI120`, `PUI210`–`PUI221`,
+//! `PUI301`–`PUI320`, `PUI401`–`PUI403`, `PUI601`–`PUI620`), `share`/`pack` crossing reports,
+//! and ordinary-module call reports (`docs/perceus-ui/implementation.md#21-stages`, `#25`, `#26`).
+#![allow(dead_code, clippy::too_many_arguments)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
-use crate::engine::compiler::lexer::Span;
-use crate::engine::compiler::ui::ast::{
-    UiArrayElem, UiArrowBody, UiBindingPattern, UiCallArg, UiExpr, UiForInit, UiJsxAttr,
-    UiJsxAttrValue, UiJsxChild, UiJsxNode, UiObjProp, UiParam, UiStmt, UiType, UnaryOp,
+use crate::engine::code::bytecode::Instruction;
+use crate::engine::code::function::metadata::{
+    ClosureSource, FunctionKind as BytecodeFunctionKind,
 };
+use crate::engine::compiler::lexer::Span;
+use crate::engine::compiler::model::bindings::BindingStorage;
+use crate::engine::compiler::model::ir::{FunctionId, IrConstant, IrOp};
 use crate::engine::compiler::ui::diag::UiDiagnostic;
-use crate::engine::compiler::ui::model::{DomainId, ModelLayout, ModelType, unwrap_focus_or_draft};
+use crate::engine::compiler::ui::front_end::UiTypeExpr;
+use crate::engine::compiler::ui::jsx::{
+    FrontEndJsxAttr, FrontEndJsxAttrValue, FrontEndJsxChild, FrontEndJsxNode,
+};
+use crate::engine::compiler::ui::model::{
+    DomainId, ModelLayout, ModelType, TxArgClassification, classify_tx_arg_type,
+    resolve_type_for_hint,
+};
 use crate::engine::compiler::ui::module_graph::{
-    IntrinsicKind, LinkedProgram, ModuleId, ResolvedSymbol,
+    IntrinsicKind, LinkedProgram, ModuleId, ModuleRole, ResolvedSymbol, ir_const_string,
+};
+use crate::engine::compiler::ui::report::{
+    CopyingArrayOpRecord, CrossingReportEntry, OrdinaryCallReportEntry,
 };
 
 /// A static dependency path within a mask domain.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ModelPath {
-    /// Whole domain root or struct/scalar field path (`["clock", "running"]`).
     Field(Vec<String>),
-    /// Array length / order / membership (`["items"]`).
     ArrayStructure(Vec<String>),
-    /// Some element(s) inside array (`["items"]`).
     ArrayElements(Vec<String>),
-    /// Top-level numeric workspace buffer (`buffer_id`).
     Buffer(u16),
 }
 
@@ -66,7 +76,6 @@ impl ModelPath {
     }
 }
 
-/// True when a write to `write_path` can affect a reader of `read_path` (`implementation.md` 3.1-3.2).
 #[must_use]
 pub fn paths_related(write_path: &ModelPath, read_path: &ModelPath) -> bool {
     match (write_path, read_path) {
@@ -77,14 +86,10 @@ pub fn paths_related(write_path: &ModelPath, read_path: &ModelPath) -> bool {
             is_prefix(w, r)
         }
         (ModelPath::ArrayStructure(w) | ModelPath::ArrayElements(w), ModelPath::Field(r)) => {
-            // Writing array structure/elements affects readers of an ancestor struct slice `m` or `m.items`
             is_prefix(r, w)
         }
         (ModelPath::ArrayStructure(w), ModelPath::ArrayStructure(r)) => w == r,
         (ModelPath::ArrayElements(w), ModelPath::ArrayElements(r)) => w == r,
-        // Note: `ArrayStructure(w)` vs `ArrayElements(r)` is intentionally DISJOINT when ONLY elements changed!
-        // A structural mutation (`push`, `remove`, `d.items = ...`) records BOTH `ArrayStructure` and `ArrayElements` in `W(tx)`
-        // when elements could also be read, while an element-only mutation (`d.items[i].f = v`) records ONLY `ArrayElements`!
         (ModelPath::ArrayStructure(_), ModelPath::ArrayElements(_))
         | (ModelPath::ArrayElements(_), ModelPath::ArrayStructure(_)) => false,
     }
@@ -97,11 +102,11 @@ fn is_prefix(short: &[String], long: &[String]) -> bool {
 #[derive(Clone, Debug)]
 pub struct HelperSummary {
     pub helper_id: usize,
-    /// Relative paths read through each formal parameter `0..params.len()`.
     pub param_reads: Vec<BTreeSet<ModelPath>>,
     pub buffer_reads: BTreeSet<u16>,
+    pub buffer_writes: BTreeSet<u16>,
     pub is_pure: bool,
-    pub impure_site: Option<(ModuleId, Span, String)>,
+    pub impure_site: Option<(ModuleId, usize, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -111,9 +116,7 @@ pub struct TxWriteSummary {
     pub slice_type: Option<ModelType>,
     pub unconditional_writes: BTreeSet<ModelPath>,
     pub conditional_writes: BTreeSet<ModelPath>,
-    /// Writes inside child element domains when `tx` mutates `d.items[i].field = ...` (`(elem_domain, path)`).
     pub element_domain_writes: Vec<(DomainId, ModelPath)>,
-    /// Reads performed by the `tx` body (`R(tx)`).
     pub reads: BTreeSet<ModelPath>,
 }
 
@@ -126,7 +129,6 @@ impl TxWriteSummary {
     }
 }
 
-/// Identified reader site for read-equivalence-class dirty-bit allocation.
 #[derive(Clone, Debug)]
 pub struct ReaderSite {
     pub id: usize,
@@ -136,22 +138,24 @@ pub struct ReaderSite {
     pub paths: BTreeSet<ModelPath>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalFieldKind {
+    Number,
+    Boolean,
+    String,
+    AnyVal,
+}
+
 #[derive(Clone, Debug)]
 pub struct ComponentSummary {
     pub comp_id: usize,
     pub reader_ids: Vec<usize>,
     pub child_components: BTreeSet<usize>,
     pub local_fields: Vec<(String, LocalFieldKind)>,
+    /// Count of derived non-scalar `const` value slots (`__pui_VALS`) in this component (`D18`).
+    pub derived_val_slots: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LocalFieldKind {
-    Number,
-    Boolean,
-    String,
-}
-
-/// Complete program summaries across helpers, transactions, components, and subscriptions.
 #[derive(Clone, Debug)]
 pub struct ProgramSummaries {
     pub helpers: Vec<HelperSummary>,
@@ -159,22 +163,175 @@ pub struct ProgramSummaries {
     pub components: Vec<ComponentSummary>,
     pub readers: Vec<ReaderSite>,
     pub subscription_reader_id: Option<usize>,
+    pub required_capabilities: BTreeSet<String>,
+    pub copying_array_ops: Vec<CopyingArrayOpRecord>,
+    pub share_pack_crossings: Vec<CrossingReportEntry>,
+    pub ordinary_calls: Vec<OrdinaryCallReportEntry>,
 }
 
-/// Compute per-function summaries (`R`, `W`, call-graph purity) and check `PUI3xx`, `PUI402`, `PUI403`.
-pub fn compute_summaries(prog: &mut LinkedProgram, layout: &ModelLayout) -> ProgramSummaries {
-    // 1. Compute helper summaries + call-graph purity to fixpoint
-    let helpers = compute_helper_summaries(prog, layout);
+const MUTATING_ARRAY_METHODS: &[&str] = &[
+    "push",
+    "pop",
+    "shift",
+    "unshift",
+    "splice",
+    "sort",
+    "reverse",
+    "fill",
+    "copyWithin",
+];
 
-    // 2. Compute transaction write/read summaries (propagating synchronous sub-tx composition)
-    let txs = compute_tx_summaries(prog, layout, &helpers);
+const DRAFT_LINEAR_ARRAY_METHODS: &[&str] = &[
+    "push",
+    "pop",
+    "shift",
+    "unshift",
+    "splice",
+    "clear",
+    "truncate",
+    "insert",
+    "removeAt",
+    "removeWhere",
+    "swap",
+];
 
-    // 3. Analyze components & subscriptions, checking `PUI301`, `PUI310`, `PUI311`, `PUI312`, `PUI320`, `PUI402`, `PUI403`
+const STANDARD_ARRAY_READ_OR_COPY_METHODS: &[&str] = &[
+    "map",
+    "filter",
+    "some",
+    "every",
+    "find",
+    "findIndex",
+    "findLast",
+    "findLastIndex",
+    "includes",
+    "indexOf",
+    "lastIndexOf",
+    "reduce",
+    "reduceRight",
+    "slice",
+    "concat",
+    "flat",
+    "flatMap",
+    "join",
+    "toSorted",
+    "toReversed",
+    "toSpliced",
+    "with",
+    "forEach",
+    "entries",
+    "keys",
+    "values",
+];
+
+#[must_use]
+pub fn is_impure_global_call(global_name: &str, method: Option<&str>) -> bool {
+    match (global_name, method) {
+        ("Date", Some("now") | None) => true,
+        ("Math", Some("random")) => true,
+        ("performance", Some("now")) => true,
+        ("console" | "ui", _) => true,
+        (
+            "fetch"
+            | "setTimeout"
+            | "setInterval"
+            | "clearTimeout"
+            | "clearInterval"
+            | "queueMicrotask"
+            | "requestAnimationFrame",
+            _,
+        ) => true,
+        _ => false,
+    }
+}
+
+/// Symbolic value tracked on the abstract operand stack while scanning `FunctionIr::ops`.
+#[derive(Clone, Debug)]
+enum SymVal {
+    Unknown,
+    Scalar,
+    Closure(FunctionId),
+    Symbol(ResolvedSymbol),
+    Global(String),
+    GlobalMethod {
+        global: String,
+        method: String,
+    },
+    /// Linear or shared path rooted at parameter `param_idx` (e.g. `Draft<S>` or `Focus<S>`).
+    ModelSlice {
+        param_idx: u16,
+        domain_id: DomainId,
+        fields: Vec<String>,
+        ty: Option<ModelType>,
+        is_array_elem: bool,
+    },
+    /// Method reference on a `ModelSlice`: `(receiver, method_name)`.
+    SliceMethod {
+        slice: Box<SymVal>,
+        method: String,
+    },
+    /// Fresh uncloned heap allocation created in this function (`{ ... }` or `[...]`) with identity `alloc_id`.
+    FreshObject {
+        alloc_id: usize,
+        from_ordinary_call: bool,
+    },
+    /// `Fx` parameter (`param_idx`) or `fx.method`.
+    FxOutlet,
+    FxMethod(String),
+    /// `Sub` parameter (`param_idx`) or `sub.method`.
+    SubBuilder,
+    SubMethod(String),
+    /// `local({ ... })` transient state proxy or method.
+    LocalTransient,
+    /// Handler prop (`props.onAction`).
+    HandlerProp(String),
+    /// Port member (`MyPort.op`).
+    PortMember {
+        port_idx: usize,
+        member_name: String,
+    },
+    /// Top-level `buffer(...)` workspace.
+    Workspace(u16),
+}
+
+/// Compute all summaries and run static `D17`–`D19` dialect checks across the linked program.
+pub(crate) fn compute_summaries(
+    prog: &mut LinkedProgram,
+    layout: &ModelLayout,
+    strict_mode: bool,
+    allowed_capabilities: Option<&BTreeSet<String>>,
+) -> ProgramSummaries {
+    let mut ctx = SummaryAnalyzer {
+        prog,
+        layout,
+        strict_mode,
+        allowed_capabilities,
+        required_capabilities: BTreeSet::new(),
+        copying_array_ops: Vec::new(),
+        share_pack_crossings: Vec::new(),
+        ordinary_calls: Vec::new(),
+    };
+
+    // Check port capabilities (`PUI620`)
+    ctx.check_port_capabilities();
+
+    // Check `init()` function for `PUI110` / `PUI111` / `PUI120` / `PUI214`
+    if let Some(ResolvedSymbol::Helper(init_hid)) = ctx.prog.app.as_ref().and_then(|a| a.init_sym) {
+        ctx.check_init_fn(init_hid);
+    }
+
+    // 1. Helper summaries & call-graph purity (exempting `ModuleRole::Ordinary` from `PUI301`!)
+    let helpers = ctx.compute_helper_summaries();
+
+    // 2. Transaction write/read summaries & `PUI2xx` / `PUI601` checks
+    let txs = ctx.compute_tx_summaries(&helpers);
+
+    // 3. Component view summaries & `PUI3xx` / `PUI4xx` / `PUI620` checks
     let mut readers = Vec::new();
-    let mut components = Vec::with_capacity(prog.components.len());
-    for cid in 0..prog.components.len() {
-        if prog.reachable_components.contains(&cid) {
-            let cs = analyze_component_view(prog, layout, &helpers, cid, &mut readers);
+    let mut components = Vec::with_capacity(ctx.prog.components.len());
+    for cid in 0..ctx.prog.components.len() {
+        if ctx.prog.reachable_components.contains(&cid) {
+            let cs = ctx.analyze_component_view(&helpers, cid, &mut readers);
             components.push(cs);
         } else {
             components.push(ComponentSummary {
@@ -182,21 +339,17 @@ pub fn compute_summaries(prog: &mut LinkedProgram, layout: &ModelLayout) -> Prog
                 reader_ids: Vec::new(),
                 child_components: BTreeSet::new(),
                 local_fields: Vec::new(),
+                derived_val_slots: 0,
             });
         }
     }
 
+    // 4. Subscriptions summary & `PUI610` check
     let mut subscription_reader_id = None;
-    if let Some(app) = prog.app.clone()
-        && let Some(ResolvedSymbol::Helper(sub_hid)) = app.subscriptions_sym
+    if let Some(ResolvedSymbol::Helper(sub_hid)) =
+        ctx.prog.app.as_ref().and_then(|a| a.subscriptions_sym)
     {
-        subscription_reader_id = Some(analyze_subscriptions_fn(
-            prog,
-            layout,
-            &helpers,
-            sub_hid,
-            &mut readers,
-        ));
+        subscription_reader_id = Some(ctx.analyze_subscriptions_fn(&helpers, sub_hid, &mut readers));
     }
 
     ProgramSummaries {
@@ -205,2395 +358,2876 @@ pub fn compute_summaries(prog: &mut LinkedProgram, layout: &ModelLayout) -> Prog
         components,
         readers,
         subscription_reader_id,
+        required_capabilities: ctx.required_capabilities,
+        copying_array_ops: ctx.copying_array_ops,
+        share_pack_crossings: ctx.share_pack_crossings,
+        ordinary_calls: ctx.ordinary_calls,
     }
 }
 
-fn compute_helper_summaries(prog: &LinkedProgram, _layout: &ModelLayout) -> Vec<HelperSummary> {
-    let mut summaries: Vec<HelperSummary> = prog
-        .helpers
+pub(crate) fn resolve_tx_slice_type(
+    prog: &LinkedProgram,
+    layout: &ModelLayout,
+    tx_idx: usize,
+) -> (DomainId, Option<ModelType>) {
+    let tx = &prog.txs[tx_idx];
+    if let Some((_, _, p0_ty)) = prog.modules[tx.module_id]
+        .tree
+        .ui_meta
+        .param_types
         .iter()
-        .map(|h| HelperSummary {
-            helper_id: h.helper_id,
-            param_reads: vec![BTreeSet::new(); h.params.len()],
-            buffer_reads: BTreeSet::new(),
-            is_pure: !h.is_async && !h.is_generator,
-            impure_site: if h.is_async || h.is_generator {
-                Some((
-                    h.module_id,
-                    h.span,
-                    "async/generator functions are not pure view helpers".to_owned(),
-                ))
-            } else {
-                None
-            },
-        })
-        .collect();
+        .find(|(fid, pidx, _)| *fid == tx.body_fn_id && *pidx == 0)
+        && let Some(mty) = resolve_type_for_hint(prog, layout, tx.module_id, p0_ty)
+    {
+        if Some(&mty) == layout.root_type.as_ref() {
+            return (0, Some(mty));
+        }
+        if let Some(&dom_id) = layout.elem_type_to_domain.get(&mty) {
+            return (dom_id, Some(mty));
+        }
+        return (0, Some(mty));
+    }
+    (0, layout.root_type.clone())
+}
 
-    // Direct scan per helper
-    let mut callee_edges: Vec<Vec<(usize, Vec<Option<usize>>)>> =
-        vec![Vec::new(); prog.helpers.len()];
-    for h in &prog.helpers {
-        let mut param_map: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
-        for (i, p) in h.params.iter().enumerate() {
-            if let Some(name) = p.ident_name() {
-                param_map.insert(name.to_owned(), (i, Vec::new()));
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanRole {
+    Init,
+    Helper,
+    Tx { tx_idx: usize },
+    View { comp_id: usize },
+    EventHandler { comp_id: usize },
+    Subscriptions,
+}
+
+struct SummaryAnalyzer<'a> {
+    prog: &'a mut LinkedProgram,
+    layout: &'a ModelLayout,
+    strict_mode: bool,
+    allowed_capabilities: Option<&'a BTreeSet<String>>,
+    required_capabilities: BTreeSet<String>,
+    copying_array_ops: Vec<CopyingArrayOpRecord>,
+    share_pack_crossings: Vec<CrossingReportEntry>,
+    ordinary_calls: Vec<OrdinaryCallReportEntry>,
+}
+
+impl<'a> SummaryAnalyzer<'a> {
+    fn check_port_capabilities(&mut self) {
+        let ports: Vec<(ModuleId, Span, String)> = self
+            .prog
+            .ports
+            .iter()
+            .map(|p| (p.module_id, p.span, p.capability.clone()))
+            .collect();
+        for (mod_id, sp, cap) in ports {
+            self.required_capabilities.insert(cap.clone());
+            if let Some(allowed) = self.allowed_capabilities
+                && !allowed.contains(&cap)
+            {
+                let usp = self.prog.span_of(mod_id, sp);
+                self.prog.diagnostics.push(UiDiagnostic::for_code(
+                    "PUI620",
+                    self.strict_mode,
+                    usp,
+                    format!("Target profile does not provide required port capability `{cap}`."),
+                    format!("Add `\"{cap}\"` to allowed host capabilities or remove the port."),
+                ));
             }
         }
-        let mut scanner = HelperScanner {
-            prog,
-            mod_id: h.module_id,
-            param_map,
-            param_reads: vec![BTreeSet::new(); h.params.len()],
-            buffer_reads: BTreeSet::new(),
-            impure_site: summaries[h.helper_id].impure_site.clone(),
-            helper_calls: Vec::new(),
-        };
-        scanner.scan_stmts(&h.body);
-        summaries[h.helper_id].param_reads = scanner.param_reads;
-        summaries[h.helper_id].buffer_reads = scanner.buffer_reads;
-        if let Some(imp) = scanner.impure_site {
-            summaries[h.helper_id].is_pure = false;
-            summaries[h.helper_id].impure_site = Some(imp);
-        }
-        callee_edges[h.helper_id] = scanner.helper_calls;
     }
 
-    // Propagate purity and parameter read sets across helper call graph
-    for _ in 0..prog.helpers.len() + 1 {
-        let mut changed = false;
-        for hid in 0..prog.helpers.len() {
-            for (callee_id, arg_param_origins) in &callee_edges[hid] {
-                if !summaries[*callee_id].is_pure && summaries[hid].is_pure {
-                    summaries[hid].is_pure = false;
-                    summaries[hid].impure_site = summaries[*callee_id].impure_site.clone();
-                    changed = true;
+    fn record_capability(&mut self, mod_id: ModuleId, span: Span, cap: &str) {
+        self.required_capabilities.insert(cap.to_owned());
+        if let Some(allowed) = self.allowed_capabilities
+            && !allowed.contains(cap)
+        {
+            let usp = self.prog.span_of(mod_id, span);
+            self.prog.diagnostics.push(UiDiagnostic::for_code(
+                "PUI620",
+                self.strict_mode,
+                usp,
+                format!("Target profile does not provide required capability `{cap}`."),
+                format!("Declare `\"{cap}\"` in target capabilities."),
+            ));
+        }
+    }
+
+    fn check_init_fn(&mut self, init_hid: usize) {
+        let h = self.prog.helpers[init_hid].clone();
+        if h.role != ModuleRole::App {
+            return;
+        }
+        let mut dummy_reads = Vec::new();
+        let mut dummy_bufs = BTreeSet::new();
+        let mut dummy_impure = None;
+        let mut dummy_writes = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+        let mut dummy_comps = BTreeSet::new();
+        let mut dummy_locals = Vec::new();
+        let mut dummy_vals = 0usize;
+        self.scan_function_ir(
+            h.module_id,
+            h.fn_id,
+            &h.local_name,
+            ScanRole::Init,
+            0,
+            None,
+            &[],
+            &mut dummy_reads,
+            &mut dummy_bufs,
+            &mut dummy_impure,
+            &mut dummy_writes,
+            &mut dummy_comps,
+            &mut dummy_locals,
+            &mut dummy_vals,
+        );
+    }
+
+    fn compute_helper_summaries(&mut self) -> Vec<HelperSummary> {
+        let count = self.prog.helpers.len();
+        let mut summaries: Vec<HelperSummary> = (0..count)
+            .map(|hid| {
+                let h = &self.prog.helpers[hid];
+                let pcount = self.prog.modules[h.module_id].tree.functions[h.fn_id]
+                    .parameters
+                    .len();
+                HelperSummary {
+                    helper_id: hid,
+                    param_reads: vec![BTreeSet::new(); pcount],
+                    buffer_reads: BTreeSet::new(),
+                    buffer_writes: BTreeSet::new(),
+                    is_pure: true,
+                    impure_site: None,
                 }
-                let callee_bufs = summaries[*callee_id].buffer_reads.clone();
-                for b in callee_bufs {
-                    if summaries[hid].buffer_reads.insert(b) {
+            })
+            .collect();
+
+        // Direct pass on `App` and `Framework` helpers (`ModuleRole::Ordinary` is pure by promise — `D18`!)
+        let mut helper_callees: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); count];
+        for hid in 0..count {
+            let h = self.prog.helpers[hid].clone();
+            if !self.prog.reachable_helpers.contains(&hid) || h.role == ModuleRole::Ordinary {
+                continue;
+            }
+            let pcount = summaries[hid].param_reads.len();
+            let mut preads = vec![BTreeSet::new(); pcount];
+            let mut bufs = BTreeSet::new();
+            let mut impure = None;
+            let mut dummy_w = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+            let mut dummy_c = BTreeSet::new();
+            let mut dummy_l = Vec::new();
+            let mut dummy_v = 0usize;
+
+            // Only perform dialect checks on `ModuleRole::App`
+            if h.role == ModuleRole::App {
+                self.scan_function_ir(
+                    h.module_id,
+                    h.fn_id,
+                    &h.local_name,
+                    ScanRole::Helper,
+                    0,
+                    self.layout.root_type.clone(),
+                    &[],
+                    &mut preads,
+                    &mut bufs,
+                    &mut impure,
+                    &mut dummy_w,
+                    &mut dummy_c,
+                    &mut dummy_l,
+                    &mut dummy_v,
+                );
+            }
+
+            // Record helper-to-helper call edges for transitive purity propagation
+            {
+                let func = &self.prog.modules[h.module_id].tree.functions[h.fn_id];
+                for sop in &func.ops {
+                    if let IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) = sop.op
+                        && let Some(ResolvedSymbol::Helper(target_hid)) =
+                            self.prog.resolve_fn_closure_symbol(h.module_id, h.fn_id, cv)
+                    {
+                        helper_callees[hid].insert(target_hid);
+                    }
+                }
+            }
+
+            let mut buf_writes = BTreeSet::new();
+            for mp in dummy_w.0.iter().chain(dummy_w.1.iter()) {
+                if let ModelPath::Buffer(bid) = mp {
+                    buf_writes.insert(*bid);
+                }
+            }
+            summaries[hid].param_reads = preads;
+            summaries[hid].buffer_reads = bufs;
+            summaries[hid].buffer_writes = buf_writes;
+            if let Some(site) = impure {
+                summaries[hid].is_pure = false;
+                summaries[hid].impure_site = Some(site);
+            }
+        }
+
+        // Propagate impurity & workspace buffer writes transitively across `App` helper call graph
+        for _ in 0..count + 1 {
+            let mut changed = false;
+            for hid in 0..count {
+                for &callee in &helper_callees[hid] {
+                    if !summaries[callee].is_pure && summaries[hid].is_pure {
+                        summaries[hid].is_pure = false;
+                        summaries[hid].impure_site = summaries[callee].impure_site.clone();
                         changed = true;
                     }
+                    let callee_bw: Vec<u16> =
+                        summaries[callee].buffer_writes.iter().copied().collect();
+                    for bw in callee_bw {
+                        if summaries[hid].buffer_writes.insert(bw) {
+                            changed = true;
+                        }
+                    }
                 }
-                for (arg_idx, caller_p) in arg_param_origins.iter().enumerate() {
-                    if let Some(cp_idx) = caller_p
-                        && let Some(c_reads) =
-                            summaries[*callee_id].param_reads.get(arg_idx).cloned()
-                    {
-                        for p in c_reads {
-                            if summaries[hid].param_reads[*cp_idx].insert(p) {
-                                changed = true;
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        summaries
+    }
+
+    fn compute_tx_summaries(&mut self, helpers: &[HelperSummary]) -> Vec<TxWriteSummary> {
+        let tx_count = self.prog.txs.len();
+        let mut summaries = Vec::with_capacity(tx_count);
+        let mut sub_tx_calls: Vec<Vec<(usize, Vec<String>)>> = vec![Vec::new(); tx_count];
+
+        for tid in 0..tx_count {
+            let tx = self.prog.txs[tid].clone();
+            let (dom_id, slice_ty) = resolve_tx_slice_type(self.prog, self.layout, tid);
+
+            // Check `PUI211` (async / generator)
+            let exec_kind =
+                self.prog.modules[tx.module_id].tree.functions[tx.body_fn_id].execution_kind;
+            if exec_kind != BytecodeFunctionKind::Normal {
+                let sp = self.prog.span_of(tx.module_id, tx.span);
+                self.prog.diagnostics.push(UiDiagnostic::for_code(
+                    "PUI211",
+                    self.strict_mode,
+                    sp,
+                    format!(
+                        "Transaction `{}` cannot be `async` or a generator.",
+                        tx.local_name
+                    ),
+                    "Execute synchronous state transitions in `tx` and issue asynchronous work via `fx.request(...)`.",
+                ));
+            }
+
+            // Check `PUI220` / `PUI221` on formal parameters `1..` (excluding `: Fx`)
+            let param_types: Vec<(u16, UiTypeExpr)> = self.prog.modules[tx.module_id]
+                .tree
+                .ui_meta
+                .param_types
+                .iter()
+                .filter(|(fid, pidx, _)| *fid == tx.body_fn_id && *pidx >= 1)
+                .map(|(_, pidx, ty)| (*pidx, ty.clone()))
+                .collect();
+
+            for (_pidx, pty) in param_types {
+                if matches!(&pty, UiTypeExpr::Ref { name, .. } if name == "Fx") {
+                    continue;
+                }
+                match classify_tx_arg_type(self.prog, tx.module_id, &pty, &BTreeMap::new()) {
+                    TxArgClassification::Flat(_) => {}
+                    TxArgClassification::NonFlatPlain => {
+                        let sp = self.prog.span_of(tx.module_id, pty.span());
+                        self.prog.diagnostics.push(UiDiagnostic::for_code(
+                            "PUI220",
+                            self.strict_mode,
+                            sp,
+                            format!(
+                                "Non-flat object or array parameter in transaction `{}` cannot be flattened into scalar queue slots.",
+                                tx.local_name
+                            ),
+                            "Pass scalars, strings, flat scalar records, or encoded JSON text decoded via `decode<T>(raw)`.",
+                        ));
+                    }
+                    TxArgClassification::NotPlainData(why) => {
+                        let sp = self.prog.span_of(tx.module_id, pty.span());
+                        self.prog.diagnostics.push(UiDiagnostic::for_code(
+                            "PUI221",
+                            self.strict_mode,
+                            sp,
+                            format!(
+                                "Transaction `{}` parameter is not plain serializable message data ({why}).",
+                                tx.local_name
+                            ),
+                            "Pass plain data values (`number`, `boolean`, `string`, or flat scalar record) instead of callbacks or object handles.",
+                        ));
+                    }
+                }
+            }
+
+            let mut preads = vec![BTreeSet::new(); 1];
+            let mut bufs = BTreeSet::new();
+            let mut impure = None;
+            let mut writes = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+            let mut dummy_c = BTreeSet::new();
+            let mut dummy_l = Vec::new();
+            let mut dummy_v = 0usize;
+
+            let composed = self.scan_function_ir(
+                tx.module_id,
+                tx.body_fn_id,
+                &tx.local_name,
+                ScanRole::Tx { tx_idx: tid },
+                dom_id,
+                slice_ty.clone(),
+                helpers,
+                &mut preads,
+                &mut bufs,
+                &mut impure,
+                &mut writes,
+                &mut dummy_c,
+                &mut dummy_l,
+                &mut dummy_v,
+            );
+            sub_tx_calls[tid] = composed;
+
+            if let Some((imod, ioff, reason)) = impure {
+                let sp = self.prog.span_at_offset(imod, ioff);
+                self.prog.diagnostics.push(UiDiagnostic::for_code(
+                    "PUI214",
+                    self.strict_mode,
+                    sp,
+                    format!(
+                        "Non-deterministic or direct host call ({reason}) inside transaction `{}`.",
+                        tx.local_name
+                    ),
+                    "Pass virtual clock time from `subscriptions`, use `nextRandom(d)`, and stage host effects through `fx.send(...)`.",
+                ));
+            }
+
+            let mut reads = preads.into_iter().next().unwrap_or_default();
+            for b in bufs {
+                reads.insert(ModelPath::Buffer(b));
+            }
+            // Fallback conservative whole-domain write if `tx` called a helper like `push(d.nav, ...)`
+            if writes.0.is_empty() && writes.1.is_empty() {
+                writes.1.insert(ModelPath::Field(Vec::new()));
+            }
+
+            summaries.push(TxWriteSummary {
+                tx_id: tid,
+                domain_id: dom_id,
+                slice_type: slice_ty,
+                unconditional_writes: writes.0,
+                conditional_writes: writes.1,
+                element_domain_writes: writes.2,
+                reads,
+            });
+        }
+
+        // Propagate sub-transaction writes across `otherTx(d.sub, ...)`
+        for _ in 0..tx_count + 1 {
+            let mut changed = false;
+            for tid in 0..tx_count {
+                let edges = sub_tx_calls[tid].clone();
+                for (sub_tid, prefix) in edges {
+                    let sub_w: Vec<ModelPath> = summaries[sub_tid].all_writes().into_iter().collect();
+                    for wp in sub_w {
+                        let prefixed = prefix_model_path(&prefix, &wp);
+                        if summaries[tid].conditional_writes.insert(prefixed) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        summaries
+    }
+
+    fn analyze_component_view(
+        &mut self,
+        helpers: &[HelperSummary],
+        comp_id: usize,
+        readers: &mut Vec<ReaderSite>,
+    ) -> ComponentSummary {
+        let comp = self.prog.components[comp_id].clone();
+        let is_root_view = self
+            .prog
+            .app
+            .as_ref()
+            .and_then(|a| a.view_sym)
+            == Some(ResolvedSymbol::Component(comp_id));
+        let root_slice = if is_root_view {
+            self.layout.root_type.clone()
+        } else {
+            self.infer_component_param0_model_type(comp.module_id, comp.fn_id)
+        };
+
+        let mut preads = vec![BTreeSet::new(); 1];
+        let mut bufs = BTreeSet::new();
+        let mut impure = None;
+        let mut dummy_w = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+        let mut child_components = BTreeSet::new();
+        let mut local_fields = Vec::new();
+        let mut derived_val_slots = 0usize;
+
+        if comp.role == ModuleRole::App {
+            let exec_kind =
+                self.prog.modules[comp.module_id].tree.functions[comp.fn_id].execution_kind;
+            if exec_kind != BytecodeFunctionKind::Normal {
+                let sp = self.prog.span_of(comp.module_id, comp.span);
+                self.prog.diagnostics.push(UiDiagnostic::for_code(
+                    "PUI301",
+                    self.strict_mode,
+                    sp,
+                    format!("View component `{}` must be a synchronous pure function.", comp.local_name),
+                    "Remove `async` / generator modifiers from view components.",
+                ));
+            }
+        }
+
+        self.scan_function_ir(
+            comp.module_id,
+            comp.fn_id,
+            &comp.local_name,
+            ScanRole::View { comp_id },
+            0,
+            root_slice,
+            helpers,
+            &mut preads,
+            &mut bufs,
+            &mut impure,
+            &mut dummy_w,
+            &mut child_components,
+            &mut local_fields,
+            &mut derived_val_slots,
+        );
+
+        if comp.role == ModuleRole::App
+            && let Some((imod, ioff, reason)) = impure
+        {
+            let sp = self.prog.span_at_offset(imod, ioff);
+            self.prog.diagnostics.push(UiDiagnostic::for_code(
+                "PUI301",
+                self.strict_mode,
+                sp,
+                format!(
+                    "View `{}` is not pure (reaches impure operation `{reason}`).",
+                    comp.local_name
+                ),
+                "Keep views pure functions of `Focus<Model>` and `local(...)`; move effects to transactions or ordinary `*.plain.ts` helpers.",
+            ));
+        }
+
+        let mut all_paths = preads.into_iter().next().unwrap_or_default();
+        for b in bufs {
+            all_paths.insert(ModelPath::Buffer(b));
+        }
+
+        // Create fine-grained reader sites (one per path read by this component so distinct fields
+        // read by different bindings get distinct dirty bits!)
+        let mut reader_ids = Vec::new();
+        if all_paths.is_empty() && is_root_view {
+            let rid = readers.len();
+            readers.push(ReaderSite {
+                id: rid,
+                domain_id: 0,
+                owner_component: Some(comp_id),
+                label: comp.local_name.clone(),
+                paths: BTreeSet::from([ModelPath::Field(Vec::new())]),
+            });
+            reader_ids.push(rid);
+        } else {
+            for p in all_paths {
+                let rid = readers.len();
+                readers.push(ReaderSite {
+                    id: rid,
+                    domain_id: 0,
+                    owner_component: Some(comp_id),
+                    label: format!("{}:{}", comp.local_name, p.display_name()),
+                    paths: BTreeSet::from([p]),
+                });
+                reader_ids.push(rid);
+            }
+        }
+
+        ComponentSummary {
+            comp_id,
+            reader_ids,
+            child_components,
+            local_fields,
+            derived_val_slots,
+        }
+    }
+
+    fn infer_component_param0_model_type(
+        &self,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+    ) -> Option<ModelType> {
+        let (_, _, ty) = self.prog.modules[mod_id]
+            .tree
+            .ui_meta
+            .param_types
+            .iter()
+            .find(|(fid, pidx, _)| *fid == fn_id && *pidx == 0)?;
+        resolve_type_for_hint(self.prog, self.layout, mod_id, ty)
+    }
+
+    fn analyze_subscriptions_fn(
+        &mut self,
+        helpers: &[HelperSummary],
+        sub_hid: usize,
+        readers: &mut Vec<ReaderSite>,
+    ) -> usize {
+        let h = self.prog.helpers[sub_hid].clone();
+        let mut preads = vec![BTreeSet::new(); 1];
+        let mut bufs = BTreeSet::new();
+        let mut impure = None;
+        let mut dummy_w = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+        let mut dummy_c = BTreeSet::new();
+        let mut dummy_l = Vec::new();
+        let mut dummy_v = 0usize;
+
+        self.scan_function_ir(
+            h.module_id,
+            h.fn_id,
+            &h.local_name,
+            ScanRole::Subscriptions,
+            0,
+            self.layout.root_type.clone(),
+            helpers,
+            &mut preads,
+            &mut bufs,
+            &mut impure,
+            &mut dummy_w,
+            &mut dummy_c,
+            &mut dummy_l,
+            &mut dummy_v,
+        );
+
+        let mut paths = preads.into_iter().next().unwrap_or_default();
+        for b in bufs {
+            paths.insert(ModelPath::Buffer(b));
+        }
+        let rid = readers.len();
+        readers.push(ReaderSite {
+            id: rid,
+            domain_id: 0,
+            owner_component: None,
+            label: "subscriptions".to_owned(),
+            paths,
+        });
+        rid
+    }
+
+    /// Core symbolic IR scanner over `(mod_id, fn_id)`.
+    #[allow(clippy::too_many_lines)]
+    fn scan_function_ir(
+        &mut self,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+        caller_name: &str,
+        role: ScanRole,
+        domain_id: DomainId,
+        param0_ty: Option<ModelType>,
+        helpers: &[HelperSummary],
+        param_reads: &mut [BTreeSet<ModelPath>],
+        buffer_reads: &mut BTreeSet<u16>,
+        impure_site: &mut Option<(ModuleId, usize, String)>,
+        tx_writes: &mut (
+            BTreeSet<ModelPath>,
+            BTreeSet<ModelPath>,
+            Vec<(DomainId, ModelPath)>,
+        ),
+        child_components: &mut BTreeSet<usize>,
+        local_fields: &mut Vec<(String, LocalFieldKind)>,
+        derived_val_slots: &mut usize,
+    ) -> Vec<(usize, Vec<String>)> {
+        let mut composed_sub_txs = Vec::new();
+        let mod_role = self.prog.modules[mod_id].role;
+        if mod_role != ModuleRole::App {
+            return composed_sub_txs;
+        }
+
+        // Identify handler-typed props (`on*`) on `View` components for `PUI403`
+        let handler_prop_names = self.collect_component_handler_prop_names(mod_id, fn_id);
+
+        // Identify backward jump ranges `[loop_header .. back_edge]` to detect loops (`PUI401`, `PUI610`)
+        // and forward branch ranges to distinguish unconditional vs conditional `tx` writes!
+        let (ops_len, loop_ranges, branch_ranges, has_catch, fn_start_off, local_count, arg_count) = {
+            let func = &self.prog.modules[mod_id].tree.functions[fn_id];
+            let mut loops = Vec::new();
+            let mut branches = Vec::new();
+            let mut catch_off = None;
+            for (idx, sop) in func.ops.iter().enumerate() {
+                if let IrOp::Bytecode(ref insn) = sop.op {
+                    match *insn {
+                        Instruction::Goto(t) | Instruction::IfFalse(t) | Instruction::IfTrue(t) => {
+                            let tu = t as usize;
+                            if tu <= idx {
+                                loops.push(tu..=idx);
+                            } else {
+                                branches.push(idx..tu);
                             }
                         }
-                    }
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    summaries
-}
-
-struct HelperScanner<'a> {
-    prog: &'a LinkedProgram,
-    mod_id: ModuleId,
-    /// `local_var -> (param_idx, field_prefix)`
-    param_map: BTreeMap<String, (usize, Vec<String>)>,
-    param_reads: Vec<BTreeSet<ModelPath>>,
-    buffer_reads: BTreeSet<u16>,
-    impure_site: Option<(ModuleId, Span, String)>,
-    helper_calls: Vec<(usize, Vec<Option<usize>>)>,
-}
-
-impl<'a> HelperScanner<'a> {
-    fn mark_impure(&mut self, span: Span, reason: impl Into<String>) {
-        if self.impure_site.is_none() {
-            self.impure_site = Some((self.mod_id, span, reason.into()));
-        }
-    }
-
-    fn extract_param_chain(&self, expr: &UiExpr) -> Option<(usize, Vec<String>)> {
-        match expr.peel_parens() {
-            UiExpr::Ident(n, _) => self.param_map.get(n).cloned(),
-            UiExpr::Member { object, prop, .. } => {
-                let (pidx, mut chain) = self.extract_param_chain(object)?;
-                if prop != "length" {
-                    chain.push(prop.clone());
-                }
-                Some((pidx, chain))
-            }
-            UiExpr::Index { object, .. } => self.extract_param_chain(object),
-            _ => None,
-        }
-    }
-
-    fn scan_stmts(&mut self, stmts: &[UiStmt]) {
-        for s in stmts {
-            match s {
-                UiStmt::Block(b, _) => self.scan_stmts(b),
-                UiStmt::Var { decls, .. } => {
-                    for d in decls {
-                        if let Some(init) = &d.init {
-                            self.scan_expr(init);
-                            if let UiBindingPattern::Ident(vname, _) = &d.pattern
-                                && let Some(chain) = self.extract_param_chain(init)
-                            {
-                                self.param_map.insert(vname.clone(), chain);
-                            }
-                        }
-                    }
-                }
-                UiStmt::Expr(e, _) | UiStmt::Return(Some(e), _) | UiStmt::Throw(e, _) => {
-                    self.scan_expr(e);
-                }
-                UiStmt::If {
-                    cond,
-                    then_branch,
-                    else_branch,
-                    ..
-                } => {
-                    self.scan_expr(cond);
-                    self.scan_stmts(std::slice::from_ref(then_branch));
-                    if let Some(el) = else_branch {
-                        self.scan_stmts(std::slice::from_ref(el));
-                    }
-                }
-                UiStmt::Switch { disc, cases, .. } => {
-                    self.scan_expr(disc);
-                    for c in cases {
-                        if let Some(t) = &c.test {
-                            self.scan_expr(t);
-                        }
-                        self.scan_stmts(&c.stmts);
-                    }
-                }
-                UiStmt::For {
-                    init,
-                    cond,
-                    update,
-                    body,
-                    ..
-                } => {
-                    if let Some(fi) = init {
-                        match &**fi {
-                            UiForInit::Var { decls, .. } => {
-                                for d in decls {
-                                    if let Some(e) = &d.init {
-                                        self.scan_expr(e);
-                                    }
-                                }
-                            }
-                            UiForInit::Expr(e) => self.scan_expr(e),
-                        }
-                    }
-                    if let Some(c) = cond {
-                        self.scan_expr(c);
-                    }
-                    if let Some(u) = update {
-                        self.scan_expr(u);
-                    }
-                    self.scan_stmts(std::slice::from_ref(body));
-                }
-                UiStmt::ForOf { iterable, body, .. } => {
-                    self.scan_expr(iterable);
-                    self.scan_stmts(std::slice::from_ref(body));
-                }
-                UiStmt::While { cond, body, .. } | UiStmt::DoWhile { body, cond, .. } => {
-                    self.scan_expr(cond);
-                    self.scan_stmts(std::slice::from_ref(body));
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn scan_expr(&mut self, expr: &UiExpr) {
-        match expr {
-            UiExpr::Ident(name, _) => {
-                if let Some((pidx, chain)) = self.param_map.get(name) {
-                    self.param_reads[*pidx].insert(ModelPath::Field(chain.clone()));
-                } else if let Some(ResolvedSymbol::Buffer(bid)) =
-                    self.prog.resolve_value(self.mod_id, name)
-                {
-                    self.buffer_reads.insert(self.prog.buffers[bid].buffer_id);
-                }
-            }
-            UiExpr::Member {
-                object, prop, span, ..
-            } => {
-                if let Some((pidx, mut chain)) = self.extract_param_chain(object) {
-                    if prop == "length" {
-                        self.param_reads[pidx].insert(ModelPath::ArrayStructure(chain));
-                    } else {
-                        chain.push(prop.clone());
-                        self.param_reads[pidx].insert(ModelPath::Field(chain));
-                    }
-                } else {
-                    self.scan_expr(object);
-                }
-                let _ = span;
-            }
-            UiExpr::Index { object, index, .. } => {
-                if let Some((pidx, chain)) = self.extract_param_chain(object) {
-                    self.param_reads[pidx].insert(ModelPath::ArrayElements(chain.clone()));
-                    self.param_reads[pidx].insert(ModelPath::Field(chain));
-                } else {
-                    self.scan_expr(object);
-                }
-                self.scan_expr(index);
-            }
-            UiExpr::Assign {
-                target,
-                value,
-                span,
-                ..
-            } => {
-                // Check if mutating a parameter property or top-level buffer!
-                if matches!(
-                    target.peel_parens(),
-                    UiExpr::Member { .. } | UiExpr::Index { .. }
-                ) {
-                    if self.extract_param_chain(target).is_some() {
-                        self.mark_impure(*span, "mutates a parameter object");
-                    }
-                    if let UiExpr::Index { object, .. } = target.peel_parens()
-                        && let Some(ResolvedSymbol::Buffer(_)) =
-                            self.prog.resolve_member_symbol(self.mod_id, object)
-                    {
-                        self.mark_impure(*span, "mutates a numeric workspace buffer");
-                    }
-                }
-                self.scan_expr(target);
-                self.scan_expr(value);
-            }
-            UiExpr::Update {
-                expr: inner, span, ..
-            } => {
-                if matches!(
-                    inner.peel_parens(),
-                    UiExpr::Member { .. } | UiExpr::Index { .. }
-                ) && self.extract_param_chain(inner).is_some()
-                {
-                    self.mark_impure(*span, "mutates a parameter object");
-                }
-                self.scan_expr(inner);
-            }
-            UiExpr::Call {
-                callee, args, span, ..
-            } => {
-                if let Some(imp_reason) = is_impure_global_call(self.prog, self.mod_id, callee) {
-                    self.mark_impure(*span, imp_reason);
-                }
-                if let Some(sym) = self.prog.resolve_member_symbol(self.mod_id, callee) {
-                    match sym {
-                        ResolvedSymbol::Tx(_) => {
-                            self.mark_impure(*span, "dispatches a transaction");
-                        }
-                        ResolvedSymbol::Port(_) | ResolvedSymbol::HostBinding(..) => {
-                            self.mark_impure(*span, "invokes a host port directly");
-                        }
-                        ResolvedSymbol::Helper(hid) => {
-                            let origins: Vec<Option<usize>> = args
-                                .iter()
-                                .map(|a| match a {
-                                    UiCallArg::Expr(e) => {
-                                        self.extract_param_chain(e).map(|(idx, _)| idx)
-                                    }
-                                    UiCallArg::Spread(..) => None,
-                                })
-                                .collect();
-                            self.helper_calls.push((hid, origins));
+                        Instruction::Catch(_) => {
+                            let off = sop
+                                .pc_site
+                                .map_or(func.source.span.start.byte_offset, |s| s.as_usize());
+                            catch_off = Some(off);
                         }
                         _ => {}
                     }
                 }
-                self.scan_expr(callee);
-                for a in args {
+            }
+            (
+                func.ops.len(),
+                loops,
+                branches,
+                catch_off,
+                func.source.span.start.byte_offset,
+                func.locals.len(),
+                func.parameters.len(),
+            )
+        };
+
+        // Check `PUI210` (`try`/`catch` in `tx`) and `PUI401` (loops or `try`/`catch` in event handler)
+        if let Some(coff) = has_catch {
+            if matches!(role, ScanRole::Tx { .. }) {
+                let sp = self.prog.span_at_offset(mod_id, coff);
+                self.prog.diagnostics.push(UiDiagnostic::for_code(
+                    "PUI210",
+                    self.strict_mode,
+                    sp,
+                    "`try` / `catch` / `finally` inside a transaction body blocks Perceus in-place reuse.",
+                    "Validate preconditions with `if` checks before mutating the draft, or handle fallible I/O via `fx.request(...)`.",
+                ));
+            } else if matches!(role, ScanRole::EventHandler { .. }) {
+                let sp = self.prog.span_at_offset(mod_id, coff);
+                self.prog.diagnostics.push(UiDiagnostic::for_code(
+                    "PUI401",
+                    self.strict_mode,
+                    sp,
+                    "`try` / `catch` inside an inline event handler prevents static handler hoisting.",
+                    "Move complex logic into a top-level `tx(...)` and keep the handler a simple dispatch.",
+                ));
+            }
+        }
+        if matches!(role, ScanRole::EventHandler { .. })
+            && let Some(first_loop) = loop_ranges.first()
+        {
+            let loff = self.prog.modules[mod_id].tree.functions[fn_id]
+                .ops
+                .get(*first_loop.start())
+                .and_then(|s| s.pc_site)
+                .map_or(fn_start_off, |s| s.as_usize());
+            let sp = self.prog.span_at_offset(mod_id, loff);
+            self.prog.diagnostics.push(UiDiagnostic::for_code(
+                "PUI401",
+                self.strict_mode,
+                sp,
+                "Loops inside an inline event handler prevent static handler hoisting.",
+                "Dispatch a top-level `tx(...)` from the event handler and put the loop inside the transaction.",
+            ));
+        }
+
+        // Seed initial argument symbolic values
+        let mut arg_syms: Vec<SymVal> = vec![SymVal::Unknown; arg_count.max(4)];
+        if arg_count >= 1 {
+            arg_syms[0] = SymVal::ModelSlice {
+                param_idx: 0,
+                domain_id,
+                fields: Vec::new(),
+                ty: param0_ty.clone(),
+                is_array_elem: false,
+            };
+        }
+        if matches!(role, ScanRole::Tx { .. }) && arg_count >= 2 {
+            // Check if last parameter is `: Fx` or named `fx`
+            let is_fx_last = {
+                let tree = &self.prog.modules[mod_id].tree;
+                let last_idx = (arg_count - 1) as u16;
+                let typed_fx = tree.ui_meta.param_types.iter().any(|(fid, pidx, ty)| {
+                    *fid == fn_id
+                        && *pidx == last_idx
+                        && matches!(ty, UiTypeExpr::Ref { name, .. } if name == "Fx")
+                });
+                let named_fx = tree.functions[fn_id]
+                    .parameters
+                    .get(last_idx as usize)
+                    .and_then(|n| *n)
+                    .is_some_and(|nid| tree.names.name(nid) == "fx");
+                typed_fx || named_fx
+            };
+            if is_fx_last {
+                arg_syms[arg_count - 1] = SymVal::FxOutlet;
+            }
+        }
+        if matches!(role, ScanRole::Subscriptions) && arg_count >= 2 {
+            arg_syms[1] = SymVal::SubBuilder;
+        }
+
+        let mut local_syms: Vec<SymVal> = vec![SymVal::Unknown; local_count + 8];
+        // Track fresh uncloned object `alloc_id` store counts for `PUI110`!
+        let mut next_alloc_id = 1usize;
+        let mut alloc_store_count: BTreeMap<usize, usize> = BTreeMap::new();
+
+        // Map `local_slot -> is_const` for `derived_val_slots` accounting in views
+        let const_locals: BTreeSet<u16> = {
+            let func = &self.prog.modules[mod_id].tree.functions[fn_id];
+            func.bindings
+                .iter()
+                .filter_map(|b| match (b.kind, b.storage) {
+                    (
+                        crate::engine::compiler::model::bindings::BindingKind::Lexical {
+                            is_const: true,
+                        },
+                        BindingStorage::Local(l),
+                    ) => Some(l),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let mut stack: Vec<SymVal> = Vec::with_capacity(32);
+
+        for op_idx in 0..ops_len {
+            let (op_clone, pc_off) = {
+                let func = &self.prog.modules[mod_id].tree.functions[fn_id];
+                let sop = &func.ops[op_idx];
+                (
+                    crate::engine::compiler::ui::emitter::clone_spanned_ir_op(sop).op,
+                    sop.pc_site.map_or(fn_start_off, |s| s.as_usize()),
+                )
+            };
+            let in_branch = branch_ranges.iter().any(|r| r.contains(&op_idx));
+            let in_loop = loop_ranges.iter().any(|r| r.contains(&op_idx));
+
+            match op_clone {
+                IrOp::UiMark(_)
+                | IrOp::EnterScope(_)
+                | IrOp::PrepareCatchScope(_)
+                | IrOp::LeaveScope(_)
+                | IrOp::ParameterInitializationEnd => {}
+
+                IrOp::UiJsx(jsx_id) => {
+                    self.scan_jsx_subtree(
+                        mod_id,
+                        fn_id,
+                        caller_name,
+                        role,
+                        domain_id,
+                        param0_ty.as_ref(),
+                        helpers,
+                        jsx_id as usize,
+                        &arg_syms,
+                        &local_syms,
+                        param_reads,
+                        buffer_reads,
+                        impure_site,
+                        child_components,
+                    );
+                    stack.push(SymVal::Unknown);
+                }
+
+                IrOp::PushConstant(_) => stack.push(SymVal::Scalar),
+
+                IrOp::MakeClosure(c_idx) => {
+                    let child_fid = match self.prog.modules[mod_id]
+                        .tree
+                        .functions[fn_id]
+                        .constants
+                        .get(c_idx as usize)
                     {
-                        let (UiCallArg::Expr(e) | UiCallArg::Spread(e, _)) = a;
-                        self.scan_expr(e);
+                        Some(IrConstant::Child(fid)) => Some(*fid),
+                        _ => None,
+                    };
+                    if let Some(cfid) = child_fid
+                        && matches!(role, ScanRole::Tx { .. })
+                    {
+                        self.check_tx_closure_capture(mod_id, fn_id, cfid, op_idx, pc_off);
+                    }
+                    stack.push(child_fid.map_or(SymVal::Unknown, SymVal::Closure));
+                }
+
+                IrOp::Bytecode(insn) => match insn {
+                    Instruction::PushI32(_)
+                    | Instruction::PushTrue
+                    | Instruction::PushFalse
+                    | Instruction::Null
+                    | Instruction::Undefined => stack.push(SymVal::Scalar),
+
+                    Instruction::GetArg(a) => {
+                        stack.push(
+                            arg_syms
+                                .get(usize::from(a))
+                                .cloned()
+                                .unwrap_or(SymVal::Unknown),
+                        );
+                    }
+                    Instruction::PutArg(a) => {
+                        let v = stack.pop().unwrap_or(SymVal::Unknown);
+                        if let Some(slot) = arg_syms.get_mut(usize::from(a)) {
+                            *slot = v;
+                        }
+                    }
+                    Instruction::SetArg(a) => {
+                        let v = stack.last().cloned().unwrap_or(SymVal::Unknown);
+                        if let Some(slot) = arg_syms.get_mut(usize::from(a)) {
+                            *slot = v;
+                        }
+                    }
+
+                    Instruction::GetLocal(l) | Instruction::GetLocalCheck(l) => {
+                        stack.push(
+                            local_syms
+                                .get(usize::from(l))
+                                .cloned()
+                                .unwrap_or(SymVal::Unknown),
+                        );
+                    }
+                    Instruction::PutLocal(l)
+                    | Instruction::PutLocalCheck(l)
+                    | Instruction::InitializeLocal(l) => {
+                        let v = stack.pop().unwrap_or(SymVal::Unknown);
+                        if matches!(role, ScanRole::View { .. })
+                            && const_locals.contains(&l)
+                            && !matches!(v, SymVal::Scalar | SymVal::LocalTransient)
+                        {
+                            *derived_val_slots += 1;
+                        }
+                        if let Some(slot) = local_syms.get_mut(usize::from(l)) {
+                            *slot = v;
+                        }
+                    }
+                    Instruction::SetLocal(l) | Instruction::SetLocalCheck(l) => {
+                        let v = stack.last().cloned().unwrap_or(SymVal::Unknown);
+                        if let Some(slot) = local_syms.get_mut(usize::from(l)) {
+                            *slot = v;
+                        }
+                    }
+
+                    Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv) => {
+                        if let Some(sym) = self.prog.resolve_fn_closure_symbol(mod_id, fn_id, cv) {
+                            if let ResolvedSymbol::Buffer(bidx) = sym {
+                                let bid = self.prog.buffers[bidx].buffer_id;
+                                buffer_reads.insert(bid);
+                                stack.push(SymVal::Workspace(bid));
+                            } else {
+                                stack.push(SymVal::Symbol(sym));
+                            }
+                        } else {
+                            stack.push(SymVal::Unknown);
+                        }
+                    }
+
+                    Instruction::GetVar(cv) | Instruction::GetVarUndef(cv) => {
+                        if let Some(gname) = self.prog.resolve_fn_global_name(mod_id, fn_id, cv) {
+                            stack.push(SymVal::Global(gname));
+                        } else {
+                            stack.push(SymVal::Unknown);
+                        }
+                    }
+
+                    Instruction::Object => {
+                        let aid = next_alloc_id;
+                        next_alloc_id += 1;
+                        stack.push(SymVal::FreshObject {
+                            alloc_id: aid,
+                            from_ordinary_call: false,
+                        });
+                    }
+                    Instruction::ArrayFrom(cnt) => {
+                        for _ in 0..cnt {
+                            let elem = stack.pop().unwrap_or(SymVal::Unknown);
+                            self.record_value_stored_in_container(&elem, role, mod_id, pc_off, &mut alloc_store_count);
+                        }
+                        let aid = next_alloc_id;
+                        next_alloc_id += 1;
+                        stack.push(SymVal::FreshObject {
+                            alloc_id: aid,
+                            from_ordinary_call: false,
+                        });
+                    }
+
+                    Instruction::Append => {
+                        // `[...iterable]` spread!
+                        let iter_val = stack.pop().unwrap_or(SymVal::Unknown);
+                        if let SymVal::ModelSlice {
+                            ty,
+                            fields,
+                            param_idx,
+                            ..
+                        } = &iter_val
+                        {
+                            if usize::from(*param_idx) < param_reads.len() {
+                                param_reads[usize::from(*param_idx)]
+                                    .insert(ModelPath::ArrayElements(fields.clone()));
+                            }
+                            let is_linear = ty.as_ref().is_none_or(ModelType::is_linear_heap);
+                            if is_linear {
+                                let code = if matches!(role, ScanRole::Tx { .. }) {
+                                    "PUI213"
+                                } else {
+                                    "PUI310"
+                                };
+                                let sp = self.prog.span_at_offset(mod_id, pc_off);
+                                self.prog.diagnostics.push(UiDiagnostic::for_code(
+                                    code,
+                                    self.strict_mode,
+                                    sp,
+                                    "Array spread `[...arr]` on a linear model array copies and shares element references.",
+                                    "Use `<For>` / `select(...)` in views, or linear `DraftArray` operations (`push`, `removeWhere`) in transactions.",
+                                ));
+                            }
+                        }
+                        // `Append` consumes `(array, index, iterable)` -> pushes `(array, index)`
+                    }
+
+                    Instruction::DefineField(_key_c) => {
+                        let val = stack.pop().unwrap_or(SymVal::Unknown);
+                        self.record_value_stored_in_container(&val, role, mod_id, pc_off, &mut alloc_store_count);
+                    }
+                    Instruction::DefineArrayEl => {
+                        let val = stack.pop().unwrap_or(SymVal::Unknown);
+                        self.record_value_stored_in_container(&val, role, mod_id, pc_off, &mut alloc_store_count);
+                    }
+
+                    Instruction::GetField(key_c) => {
+                        let base = stack.pop().unwrap_or(SymVal::Unknown);
+                        let fname = ir_const_string(
+                            &self.prog.modules[mod_id].tree.functions[fn_id],
+                            key_c,
+                        )
+                        .unwrap_or_default();
+                        let next_sym = self.step_get_field(
+                            base,
+                            &fname,
+                            &handler_prop_names,
+                            param_reads,
+                        );
+                        stack.push(next_sym);
+                    }
+
+                    Instruction::GetField2(key_c) => {
+                        let base = stack.last().cloned().unwrap_or(SymVal::Unknown);
+                        let fname = ir_const_string(
+                            &self.prog.modules[mod_id].tree.functions[fn_id],
+                            key_c,
+                        )
+                        .unwrap_or_default();
+                        let method_sym = match &base {
+                            SymVal::Global(g) => SymVal::GlobalMethod {
+                                global: g.clone(),
+                                method: fname,
+                            },
+                            SymVal::ModelSlice { fields, .. }
+                                if fields.is_empty() && handler_prop_names.contains(&fname) =>
+                            {
+                                SymVal::HandlerProp(fname)
+                            }
+                            SymVal::ModelSlice { .. } => SymVal::SliceMethod {
+                                slice: Box::new(base),
+                                method: fname,
+                            },
+                            SymVal::FxOutlet => SymVal::FxMethod(fname),
+                            SymVal::SubBuilder => SymVal::SubMethod(fname),
+                            SymVal::Symbol(ResolvedSymbol::Port(pidx)) => SymVal::PortMember {
+                                port_idx: *pidx,
+                                member_name: fname,
+                            },
+                            _ => self.step_get_field(
+                                base,
+                                &fname,
+                                &handler_prop_names,
+                                param_reads,
+                            ),
+                        };
+                        stack.push(method_sym);
+                    }
+
+                    Instruction::GetArrayEl => {
+                        let _idx = stack.pop().unwrap_or(SymVal::Unknown);
+                        let base = stack.pop().unwrap_or(SymVal::Unknown);
+                        match base {
+                            SymVal::ModelSlice {
+                                param_idx,
+                                domain_id: dom,
+                                fields,
+                                ty,
+                                ..
+                            } => {
+                                if usize::from(param_idx) < param_reads.len() {
+                                    param_reads[usize::from(param_idx)]
+                                        .insert(ModelPath::ArrayElements(fields.clone()));
+                                }
+                                let elem_ty = match ty {
+                                    Some(ModelType::Array(inner)) => Some(*inner),
+                                    Some(ModelType::Shared) => Some(ModelType::Shared),
+                                    _ => None,
+                                };
+                                stack.push(SymVal::ModelSlice {
+                                    param_idx,
+                                    domain_id: dom,
+                                    fields,
+                                    ty: elem_ty,
+                                    is_array_elem: true,
+                                });
+                            }
+                            SymVal::Workspace(bid) => {
+                                buffer_reads.insert(bid);
+                                stack.push(SymVal::Scalar);
+                            }
+                            _ => stack.push(SymVal::Unknown),
+                        }
+                    }
+
+                    Instruction::GetArrayEl2 => {
+                        let _idx = stack.pop().unwrap_or(SymVal::Unknown);
+                        let base = stack.last().cloned().unwrap_or(SymVal::Unknown);
+                        if let SymVal::ModelSlice {
+                            param_idx,
+                            fields,
+                            ..
+                        } = &base
+                            && usize::from(*param_idx) < param_reads.len()
+                        {
+                            param_reads[usize::from(*param_idx)]
+                                .insert(ModelPath::ArrayElements(fields.clone()));
+                        }
+                        stack.push(SymVal::Unknown);
+                    }
+
+                    Instruction::PutField(key_c) => {
+                        let val = stack.pop().unwrap_or(SymVal::Unknown);
+                        let base = stack.pop().unwrap_or(SymVal::Unknown);
+                        let fname = ir_const_string(
+                            &self.prog.modules[mod_id].tree.functions[fn_id],
+                            key_c,
+                        )
+                        .unwrap_or_default();
+                        self.handle_property_write(
+                            mod_id,
+                            pc_off,
+                            role,
+                            &base,
+                            Some(&fname),
+                            &val,
+                            in_branch || in_loop,
+                            tx_writes,
+                            &mut alloc_store_count,
+                        );
+                    }
+
+                    Instruction::PutArrayEl => {
+                        let val = stack.pop().unwrap_or(SymVal::Unknown);
+                        let _key = stack.pop().unwrap_or(SymVal::Unknown);
+                        let base = stack.pop().unwrap_or(SymVal::Unknown);
+                        if let SymVal::Workspace(_) = &base
+                            && matches!(role, ScanRole::View { .. })
+                            && impure_site.is_none()
+                        {
+                            *impure_site =
+                                Some((mod_id, pc_off, "mutating numeric `buffer` workspace".to_owned()));
+                        }
+                        self.handle_property_write(
+                            mod_id,
+                            pc_off,
+                            role,
+                            &base,
+                            None,
+                            &val,
+                            in_branch || in_loop,
+                            tx_writes,
+                            &mut alloc_store_count,
+                        );
+                    }
+
+                    Instruction::Delete => {
+                        let _key = stack.pop().unwrap_or(SymVal::Unknown);
+                        let base = stack.pop().unwrap_or(SymVal::Unknown);
+                        if let SymVal::ModelSlice { ty, .. } = &base
+                            && ty.as_ref().is_none_or(ModelType::is_linear_heap)
+                        {
+                            let code = if matches!(role, ScanRole::View { .. }) {
+                                "PUI311"
+                            } else {
+                                "PUI120"
+                            };
+                            let sp = self.prog.span_at_offset(mod_id, pc_off);
+                            self.prog.diagnostics.push(UiDiagnostic::for_code(
+                                code,
+                                self.strict_mode,
+                                sp,
+                                "`delete` on a model property violates fixed `PackedStruct` layout and read-only `Focus`.",
+                                "Set nullable fields to `null` inside a transaction instead of `delete`.",
+                            ));
+                        }
+                        stack.push(SymVal::Scalar);
+                    }
+
+                    Instruction::ForInStart => {
+                        let target = stack.pop().unwrap_or(SymVal::Unknown);
+                        if let SymVal::ModelSlice { ty, .. } = &target
+                            && ty.as_ref().is_none_or(ModelType::is_linear_heap)
+                        {
+                            let sp = self.prog.span_at_offset(mod_id, pc_off);
+                            self.prog.diagnostics.push(UiDiagnostic::for_code(
+                                "PUI120",
+                                self.strict_mode,
+                                sp,
+                                "`for...in` enumerates keys dynamically, inflating `PackedStruct` into a dictionary.",
+                                "Read static interface fields directly, or wrap dynamic dictionaries in `Shared<Record<string, V>>`.",
+                            ));
+                        }
+                        stack.push(SymVal::Unknown);
+                    }
+
+                    Instruction::Call(argc_u16) => {
+                        let argc = usize::from(argc_u16);
+                        let mut args = Vec::with_capacity(argc);
+                        for _ in 0..argc {
+                            args.push(stack.pop().unwrap_or(SymVal::Unknown));
+                        }
+                        args.reverse();
+                        let callee = stack.pop().unwrap_or(SymVal::Unknown);
+
+                        let ret = self.handle_direct_call(
+                            mod_id,
+                            fn_id,
+                            caller_name,
+                            op_idx,
+                            pc_off,
+                            role,
+                            callee,
+                            &args,
+                            helpers,
+                            param_reads,
+                            buffer_reads,
+                            impure_site,
+                            Some(tx_writes),
+                            local_fields,
+                            &mut next_alloc_id,
+                            &mut composed_sub_txs,
+                        );
+                        stack.push(ret);
+                    }
+
+                    Instruction::CallMethod(argc_u16) => {
+                        let argc = usize::from(argc_u16);
+                        let mut args = Vec::with_capacity(argc);
+                        for _ in 0..argc {
+                            args.push(stack.pop().unwrap_or(SymVal::Unknown));
+                        }
+                        args.reverse();
+                        let method = stack.pop().unwrap_or(SymVal::Unknown);
+                        let receiver = stack.pop().unwrap_or(SymVal::Unknown);
+
+                        let ret = self.handle_method_call(
+                            mod_id,
+                            fn_id,
+                            caller_name,
+                            op_idx,
+                            pc_off,
+                            role,
+                            receiver,
+                            method,
+                            &args,
+                            in_loop,
+                            in_branch || in_loop,
+                            param_reads,
+                            impure_site,
+                            tx_writes,
+                            &mut alloc_store_count,
+                        );
+                        stack.push(ret);
+                    }
+
+                    Instruction::Construct(argc_u16) => {
+                        let argc = usize::from(argc_u16);
+                        for _ in 0..argc {
+                            let _ = stack.pop();
+                        }
+                        let _new_target = stack.pop();
+                        let ctor = stack.pop().unwrap_or(SymVal::Unknown);
+                        if let SymVal::Global(g) = &ctor {
+                            if g == "Date" && impure_site.is_none() {
+                                *impure_site = Some((mod_id, pc_off, "`new Date()`".to_owned()));
+                            } else if g == "Proxy" {
+                                let sp = self.prog.span_at_offset(mod_id, pc_off);
+                                self.prog.diagnostics.push(UiDiagnostic::for_code(
+                                    "PUI120",
+                                    self.strict_mode,
+                                    sp,
+                                    "`new Proxy(...)` is not supported on linear model structs.",
+                                    "Use plain `Model` data or move custom object wrappers into `*.plain.ts`.",
+                                ));
+                            }
+                        }
+                        stack.push(SymVal::Unknown);
+                    }
+
+                    Instruction::Return => {
+                        let ret_val = stack.pop().unwrap_or(SymVal::Unknown);
+                        if matches!(role, ScanRole::Tx { .. })
+                            && matches!(ret_val, SymVal::ModelSlice { .. })
+                        {
+                            let sp = self.prog.span_at_offset(mod_id, pc_off);
+                            self.prog.diagnostics.push(UiDiagnostic::for_code(
+                                "PUI215",
+                                self.strict_mode,
+                                sp,
+                                "Transaction cannot return a `Draft` reference that outlives the transaction.",
+                                "Mutate `d` in place and return `void` (`return;`).",
+                            ));
+                        }
+                    }
+
+                    Instruction::Drop => {
+                        let _ = stack.pop();
+                    }
+                    Instruction::Nip => {
+                        let top = stack.pop().unwrap_or(SymVal::Unknown);
+                        let _ = stack.pop();
+                        stack.push(top);
+                    }
+                    Instruction::Dup => {
+                        let top = stack.last().cloned().unwrap_or(SymVal::Unknown);
+                        stack.push(top);
+                    }
+                    Instruction::Dup1 => {
+                        let top = stack.pop().unwrap_or(SymVal::Unknown);
+                        let below = stack.last().cloned().unwrap_or(SymVal::Unknown);
+                        stack.push(below);
+                        stack.push(top);
+                    }
+                    Instruction::Swap => {
+                        if stack.len() >= 2 {
+                            let n = stack.len();
+                            stack.swap(n - 1, n - 2);
+                        }
+                    }
+                    Instruction::Insert2 => {
+                        // `base val -> val base val`
+                        let val = stack.pop().unwrap_or(SymVal::Unknown);
+                        let base = stack.pop().unwrap_or(SymVal::Unknown);
+                        stack.push(val.clone());
+                        stack.push(base);
+                        stack.push(val);
+                    }
+                    Instruction::Insert3 => {
+                        // `base key val -> val base key val`
+                        let val = stack.pop().unwrap_or(SymVal::Unknown);
+                        let key = stack.pop().unwrap_or(SymVal::Unknown);
+                        let base = stack.pop().unwrap_or(SymVal::Unknown);
+                        stack.push(val.clone());
+                        stack.push(base);
+                        stack.push(key);
+                        stack.push(val);
+                    }
+                    Instruction::Perm3 => {
+                        // `base old new -> old base new`
+                        let new_v = stack.pop().unwrap_or(SymVal::Unknown);
+                        let old_v = stack.pop().unwrap_or(SymVal::Unknown);
+                        let base = stack.pop().unwrap_or(SymVal::Unknown);
+                        stack.push(old_v);
+                        stack.push(base);
+                        stack.push(new_v);
+                    }
+                    Instruction::Perm4 => {
+                        let new_v = stack.pop().unwrap_or(SymVal::Unknown);
+                        let old_v = stack.pop().unwrap_or(SymVal::Unknown);
+                        let key = stack.pop().unwrap_or(SymVal::Unknown);
+                        let base = stack.pop().unwrap_or(SymVal::Unknown);
+                        stack.push(old_v);
+                        stack.push(base);
+                        stack.push(key);
+                        stack.push(new_v);
+                    }
+
+                    other => {
+                        let (popped, pushed) = other.stack_effect();
+                        for _ in 0..popped {
+                            let _ = stack.pop();
+                        }
+                        for _ in 0..pushed {
+                            stack.push(SymVal::Scalar);
+                        }
+                    }
+                },
+
+                other_ir => {
+                    let (popped, pushed) = other_ir.stack_effect();
+                    for _ in 0..popped {
+                        let _ = stack.pop();
+                    }
+                    for _ in 0..pushed {
+                        stack.push(SymVal::Unknown);
                     }
                 }
             }
-            UiExpr::New {
-                callee, args, span, ..
-            } => {
-                if let UiExpr::Ident(cname, _) = callee.peel_parens()
-                    && cname == "Date"
+        }
+
+        composed_sub_txs
+    }
+
+    fn collect_component_handler_prop_names(
+        &self,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+    ) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        for (fid, pidx, ty) in &self.prog.modules[mod_id].tree.ui_meta.param_types {
+            if *fid == fn_id && *pidx == 0 {
+                if let UiTypeExpr::Object { members, .. } = ty {
+                    for m in members {
+                        if let crate::engine::compiler::ui::front_end::UiObjectMember::Property {
+                            name,
+                            ty: pty,
+                            ..
+                        } = m
+                            && (matches!(pty, UiTypeExpr::Function { .. }) || is_on_handler_name(name))
+                        {
+                            names.insert(name.clone());
+                        }
+                    }
+                } else if let UiTypeExpr::Ref { name: rname, .. } = ty
+                    && let Some( crate::engine::compiler::ui::module_graph::ResolvedTypeRef::Interface(imod, iidx)) =
+                        self.prog.resolve_type_name(mod_id, rname)
                 {
-                    self.mark_impure(*span, "`new Date()` reads wall-clock time");
-                }
-                for a in args {
-                    {
-                        let (UiCallArg::Expr(e) | UiCallArg::Spread(e, _)) = a;
-                        self.scan_expr(e);
+                    for m in &self.prog.modules[imod].tree.ui_meta.interfaces[iidx].members {
+                        if let crate::engine::compiler::ui::front_end::UiObjectMember::Property {
+                            name,
+                            ty: pty,
+                            ..
+                        } = m
+                            && (matches!(pty, UiTypeExpr::Function { .. }) || is_on_handler_name(name))
+                        {
+                            names.insert(name.clone());
+                        }
                     }
                 }
             }
-            UiExpr::Paren(e, _)
-            | UiExpr::NonNull(e, _)
-            | UiExpr::TypeAs { expr: e, .. }
-            | UiExpr::Unary { expr: e, .. } => self.scan_expr(e),
-            UiExpr::Binary { left, right, .. } => {
-                self.scan_expr(left);
-                self.scan_expr(right);
+        }
+        names
+    }
+
+    fn step_get_field(
+        &self,
+        base: SymVal,
+        fname: &str,
+        handler_prop_names: &BTreeSet<String>,
+        param_reads: &mut [BTreeSet<ModelPath>],
+    ) -> SymVal {
+        match base {
+            SymVal::ModelSlice {
+                param_idx,
+                domain_id,
+                mut fields,
+                ty,
+                is_array_elem,
+            } => {
+                if fields.is_empty() && handler_prop_names.contains(fname) {
+                    return SymVal::HandlerProp(fname.to_owned());
+                }
+                if matches!(ty, Some(ModelType::Array(_))) && fname == "length" {
+                    if usize::from(param_idx) < param_reads.len() {
+                        param_reads[usize::from(param_idx)]
+                            .insert(ModelPath::ArrayStructure(fields));
+                    }
+                    return SymVal::Scalar;
+                }
+                let next_ty = ty
+                    .as_ref()
+                    .and_then(|t| self.layout.resolve_single_field(t, fname));
+                fields.push(fname.to_owned());
+                if usize::from(param_idx) < param_reads.len() && !is_array_elem {
+                    param_reads[usize::from(param_idx)].insert(ModelPath::Field(fields.clone()));
+                }
+                if next_ty.as_ref().is_some_and(ModelType::is_scalar_or_string) {
+                    SymVal::Scalar
+                } else {
+                    SymVal::ModelSlice {
+                        param_idx,
+                        domain_id,
+                        fields,
+                        ty: next_ty,
+                        is_array_elem,
+                    }
+                }
             }
-            UiExpr::Cond {
-                cond,
-                then_expr,
-                else_expr,
+            SymVal::Global(g) => SymVal::GlobalMethod {
+                global: g,
+                method: fname.to_owned(),
+            },
+            SymVal::Symbol(ResolvedSymbol::Namespace(ns_mod)) => self
+                .prog
+                .modules
+                .get(ns_mod)
+                .and_then(|m| m.value_exports.get(fname).copied())
+                .map_or(SymVal::Unknown, SymVal::Symbol),
+            SymVal::Symbol(ResolvedSymbol::Port(pidx)) => SymVal::PortMember {
+                port_idx: pidx,
+                member_name: fname.to_owned(),
+            },
+            _ => SymVal::Unknown,
+        }
+    }
+
+    fn record_value_stored_in_container(
+        &mut self,
+        val: &SymVal,
+        role: ScanRole,
+        mod_id: ModuleId,
+        pc_off: usize,
+        alloc_store_count: &mut BTreeMap<usize, usize>,
+    ) {
+        if let SymVal::FreshObject {
+            alloc_id,
+            from_ordinary_call,
+        } = val
+            && matches!(role, ScanRole::Init | ScanRole::Tx { .. })
+        {
+            if *from_ordinary_call {
+                let sp = self.prog.span_at_offset(mod_id, pc_off);
+                self.prog.diagnostics.push(UiDiagnostic::for_code(
+                    "PUI110",
+                    self.strict_mode,
+                    sp,
+                    "Value returned by an ordinary module may already be shared (`rc > 1`) and cannot enter the linear model directly.",
+                    "Wrap the value in `pack<T>(val)` (or store it in a `Shared<T>` field via `share(val)`).",
+                ));
+            } else {
+                let c = alloc_store_count.entry(*alloc_id).or_insert(0);
+                *c += 1;
+                if *c >= 2 {
+                    let sp = self.prog.span_at_offset(mod_id, pc_off);
+                    self.prog.diagnostics.push(UiDiagnostic::for_code(
+                        "PUI110",
+                        self.strict_mode,
+                        sp,
+                        "Non-scalar object or array reference is stored in two linear model slots (`rc > 1`).",
+                        "Construct a distinct literal or call `clone(value)` explicitly for the second slot.",
+                    ));
+                }
+            }
+        }
+    }
+
+    fn handle_property_write(
+        &mut self,
+        mod_id: ModuleId,
+        pc_off: usize,
+        role: ScanRole,
+        base: &SymVal,
+        field: Option<&str>,
+        val: &SymVal,
+        is_conditional: bool,
+        tx_writes: &mut (
+            BTreeSet<ModelPath>,
+            BTreeSet<ModelPath>,
+            Vec<(DomainId, ModelPath)>,
+        ),
+        alloc_store_count: &mut BTreeMap<usize, usize>,
+    ) {
+        match base {
+            SymVal::ModelSlice {
+                fields,
+                ty,
+                is_array_elem,
                 ..
             } => {
-                self.scan_expr(cond);
-                self.scan_expr(then_expr);
-                self.scan_expr(else_expr);
-            }
-            UiExpr::Array(elems, _) => {
-                for el in elems {
-                    if let UiArrayElem::Expr(e) | UiArrayElem::Spread(e, _) = el {
-                        self.scan_expr(e);
+                if matches!(
+                    role,
+                    ScanRole::View { .. } | ScanRole::EventHandler { .. } | ScanRole::Subscriptions
+                ) {
+                    let sp = self.prog.span_at_offset(mod_id, pc_off);
+                    self.prog.diagnostics.push(UiDiagnostic::for_code(
+                        "PUI311",
+                        self.strict_mode,
+                        sp,
+                        "Cannot mutate model state through a read-only `Focus`.",
+                        "Dispatch a `tx(...)` from an event handler or subscription to update `Model`.",
+                    ));
+                    return;
+                }
+                if matches!(role, ScanRole::Tx { .. }) {
+                    self.record_value_stored_in_container(val, role, mod_id, pc_off, alloc_store_count);
+                    let mut wpath = fields.clone();
+                    if *is_array_elem {
+                        let mp = ModelPath::ArrayElements(wpath.clone());
+                        if is_conditional {
+                            tx_writes.1.insert(mp);
+                        } else {
+                            tx_writes.0.insert(mp);
+                        }
+                        if let (Some(f), Some(et)) = (field, ty)
+                            && let Some(&edom) = self.layout.elem_type_to_domain.get(et)
+                        {
+                            tx_writes
+                                .2
+                                .push((edom, ModelPath::Field(vec![f.to_owned()])));
+                        }
+                    } else if let Some(f) = field {
+                        if matches!(ty, Some(ModelType::Array(_))) && f == "length" {
+                            tx_writes.0.insert(ModelPath::ArrayStructure(wpath.clone()));
+                            tx_writes.0.insert(ModelPath::ArrayElements(wpath));
+                        } else {
+                            wpath.push(f.to_owned());
+                            let mp = ModelPath::Field(wpath);
+                            if is_conditional {
+                                tx_writes.1.insert(mp);
+                            } else {
+                                tx_writes.0.insert(mp);
+                            }
+                        }
+                    } else {
+                        let mp = ModelPath::ArrayElements(wpath);
+                        if is_conditional {
+                            tx_writes.1.insert(mp);
+                        } else {
+                            tx_writes.0.insert(mp);
+                        }
                     }
                 }
             }
-            UiExpr::Object(props, _) => {
-                for p in props {
-                    if let UiObjProp::KeyVal { value, .. } | UiObjProp::Spread { expr: value, .. } =
-                        p
-                    {
-                        self.scan_expr(value);
-                    }
+            SymVal::LocalTransient => {
+                // `ui.selected = m.items[0]` (`PUI312` speed)
+                if let SymVal::ModelSlice { ty, .. } = val
+                    && ty.as_ref().is_none_or(ModelType::is_linear_heap)
+                {
+                    let sp = self.prog.span_at_offset(mod_id, pc_off);
+                    self.prog.diagnostics.push(UiDiagnostic::for_code(
+                        "PUI312",
+                        self.strict_mode,
+                        sp,
+                        "Storing a non-scalar `Focus` model reference in `local(...)` transient state escapes the view borrow.",
+                        "Store a scalar ID or key in `local(...)` and look up the item during `view` with `find(...)`.",
+                    ));
                 }
             }
-            UiExpr::Template { parts, .. } => {
-                for (e, _) in parts {
-                    self.scan_expr(e);
-                }
-            }
-            UiExpr::Arrow { body, .. } => match body {
-                UiArrowBody::Expr(e) => self.scan_expr(e),
-                UiArrowBody::Block(b) => self.scan_stmts(b),
-            },
             _ => {}
         }
     }
-}
 
-pub fn is_impure_global_call(
-    prog: &LinkedProgram,
-    mod_id: ModuleId,
-    callee: &UiExpr,
-) -> Option<&'static str> {
-    match callee.peel_parens() {
-        UiExpr::Member { object, prop, .. } => {
-            if let UiExpr::Ident(obj_name, _) = object.peel_parens() {
-                if prog.resolve_value(mod_id, obj_name).is_none() {
-                    if obj_name == "Date" && prop == "now" {
-                        return Some("`Date.now()` reads nondeterministic wall-clock time");
-                    }
-                    if obj_name == "performance" && prop == "now" {
-                        return Some("`performance.now()` reads nondeterministic host time");
-                    }
-                    if obj_name == "Math" && prop == "random" {
-                        return Some("`Math.random()` is nondeterministic");
-                    }
-                    if obj_name == "ui" {
-                        return Some("direct `ui.*` host call");
-                    }
-                    if obj_name == "console" {
-                        return Some("`console.*` side effect");
-                    }
+    fn handle_direct_call(
+        &mut self,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+        caller_name: &str,
+        op_idx: usize,
+        pc_off: usize,
+        role: ScanRole,
+        callee: SymVal,
+        args: &[SymVal],
+        helpers: &[HelperSummary],
+        param_reads: &mut [BTreeSet<ModelPath>],
+        buffer_reads: &mut BTreeSet<u16>,
+        impure_site: &mut Option<(ModuleId, usize, String)>,
+        mut tx_writes: Option<&mut (
+            BTreeSet<ModelPath>,
+            BTreeSet<ModelPath>,
+            Vec<(DomainId, ModelPath)>,
+        )>,
+        local_fields: &mut Vec<(String, LocalFieldKind)>,
+        next_alloc_id: &mut usize,
+        composed_sub_txs: &mut Vec<(usize, Vec<String>)>,
+    ) -> SymVal {
+        match callee {
+            SymVal::Global(g) => {
+                if is_impure_global_call(&g, None) && impure_site.is_none() {
+                    *impure_site = Some((mod_id, pc_off, format!("`{g}(...)`")));
                 }
-                if let Some(ResolvedSymbol::Port(_)) = prog.resolve_value(mod_id, obj_name) {
-                    // Note: `Port.op(...)` merely constructs command data when passed to `fx.send`,
-                    // handled explicitly in `tx.rs`; in a view it is impure (`PUI301`).
-                    return Some("port command inside a pure view/helper");
-                }
+                SymVal::Unknown
             }
-            None
+            SymVal::HandlerProp(pname) => {
+                if matches!(role, ScanRole::View { .. }) {
+                    let sp = self.prog.span_at_offset(mod_id, pc_off);
+                    self.prog.diagnostics.push(UiDiagnostic::for_code(
+                        "PUI403",
+                        self.strict_mode,
+                        sp,
+                        format!(
+                            "Handler prop `{pname}` cannot be invoked directly during view rendering."
+                        ),
+                        format!("Bind it to an event attribute (`onPress={{props.{pname}}}`)."),
+                    ));
+                }
+                SymVal::Unknown
+            }
+            SymVal::Symbol(ResolvedSymbol::Tx(target_tid)) => {
+                // `PUI402`: calling `tx` directly in view body!
+                if matches!(role, ScanRole::View { .. }) {
+                    let sp = self.prog.span_at_offset(mod_id, pc_off);
+                    let tx_name = &self.prog.txs[target_tid].local_name;
+                    self.prog.diagnostics.push(UiDiagnostic::for_code(
+                        "PUI402",
+                        self.strict_mode,
+                        sp,
+                        format!(
+                            "Transaction `{tx_name}` cannot be dispatched directly during view rendering."
+                        ),
+                        format!("Wrap the call in an event handler (`onPress={{() => {tx_name}(m)}}`)."),
+                    ));
+                }
+                // Check `PUI221` if any message argument `args[1..]` is a closure or `ModelSlice`!
+                for arg in args.iter().skip(1) {
+                    if matches!(arg, SymVal::Closure(_)) {
+                        let sp = self.prog.span_at_offset(mod_id, pc_off);
+                        self.prog.diagnostics.push(UiDiagnostic::for_code(
+                            "PUI221",
+                            self.strict_mode,
+                            sp,
+                            "Cannot pass a function closure as a transaction message argument.",
+                            "Pass plain data scalars or records instead of a callback.",
+                        ));
+                    }
+                }
+                // Record synchronous sub-transaction composition inside `tx`
+                if matches!(role, ScanRole::Tx { .. })
+                    && let Some(SymVal::ModelSlice { fields, .. }) = args.first()
+                {
+                    composed_sub_txs.push((target_tid, fields.clone()));
+                }
+                SymVal::Scalar
+            }
+            SymVal::Symbol(ResolvedSymbol::Helper(hid)) => {
+                let h = self.prog.helpers[hid].clone();
+                if h.role == ModuleRole::Ordinary {
+                    // `D18` Ordinary module outlet!
+                    // Check `PUI111` (speed): handing a linear model object (`is_linear_heap()`) to ordinary code!
+                    let mut dep_paths = Vec::new();
+                    for arg in args {
+                        if let SymVal::ModelSlice { ty, fields, param_idx, .. } = arg {
+                            let mp = ModelPath::Field(fields.clone());
+                            dep_paths.push(mp.display_name());
+                            if usize::from(*param_idx) < param_reads.len() {
+                                param_reads[usize::from(*param_idx)].insert(mp);
+                            }
+                            if ty.as_ref().is_none_or(ModelType::is_linear_heap) {
+                                let sp = self.prog.span_at_offset(mod_id, pc_off);
+                                self.prog.diagnostics.push(UiDiagnostic::for_code(
+                                    "PUI111",
+                                    self.strict_mode,
+                                    sp,
+                                    format!(
+                                        "Linear model slice passed directly to ordinary module function `{}`.",
+                                        h.local_name
+                                    ),
+                                    "Pass scalars/strings, declare the field as `Shared<T>`, or copy once via `share(slice)`.",
+                                ));
+                            }
+                        }
+                    }
+                    let sp = self.prog.span_at_offset(mod_id, pc_off);
+                    self.ordinary_calls.push(OrdinaryCallReportEntry {
+                        callee: h.local_name.clone(),
+                        module: self.prog.modules[h.module_id].logical_path.clone(),
+                        dependent_paths: dep_paths,
+                        file: sp.file,
+                        line: sp.start_line,
+                        col: sp.start_col,
+                    });
+                    let aid = *next_alloc_id;
+                    *next_alloc_id += 1;
+                    return SymVal::FreshObject {
+                        alloc_id: aid,
+                        from_ordinary_call: true,
+                    };
+                }
+
+                // Propagate helper `param_reads`, `buffer_reads`, `buffer_writes`, and `impure_site`!
+                if let Some(hs) = helpers.get(hid) {
+                    for b in &hs.buffer_reads {
+                        buffer_reads.insert(*b);
+                    }
+                    if !hs.is_pure && impure_site.is_none() {
+                        *impure_site = hs.impure_site.clone();
+                    }
+                    if !hs.buffer_writes.is_empty() {
+                        if matches!(role, ScanRole::View { .. }) && impure_site.is_none() {
+                            *impure_site = Some((
+                                mod_id,
+                                pc_off,
+                                "mutating numeric `buffer` workspace".to_owned(),
+                            ));
+                        } else if matches!(role, ScanRole::Tx { .. })
+                            && let Some(ref mut tw) = tx_writes
+                        {
+                            for &bw in &hs.buffer_writes {
+                                tw.0.insert(ModelPath::Buffer(bw));
+                            }
+                        }
+                    }
+                    for (ai, arg) in args.iter().enumerate() {
+                        if let (
+                            Some(h_preads),
+                            SymVal::ModelSlice {
+                                param_idx, fields, ..
+                            },
+                        ) = (hs.param_reads.get(ai), arg)
+                            && usize::from(*param_idx) < param_reads.len()
+                        {
+                            if h_preads.is_empty() {
+                                param_reads[usize::from(*param_idx)]
+                                    .insert(ModelPath::Field(fields.clone()));
+                            } else {
+                                for rp in h_preads {
+                                    param_reads[usize::from(*param_idx)]
+                                        .insert(prefix_model_path(fields, rp));
+                                }
+                            }
+                        }
+                    }
+                }
+                // Special case: `top(m.nav)` from `perceus-ui/nav` returns a borrowed `Focus<R>` slice!
+                if h.role == ModuleRole::Framework
+                    && h.local_name == "top"
+                    && let Some(SymVal::ModelSlice {
+                        param_idx,
+                        domain_id: dom,
+                        mut fields,
+                        ty,
+                        ..
+                    }) = args.first().cloned()
+                {
+                    let entries_ty = ty
+                        .as_ref()
+                        .and_then(|t| self.layout.resolve_single_field(t, "entries"));
+                    let route_ty = match entries_ty {
+                        Some(ModelType::Array(elem)) => {
+                            self.layout.resolve_single_field(&elem, "route")
+                        }
+                        _ => None,
+                    };
+                    fields.push("entries".to_owned());
+                    if usize::from(param_idx) < param_reads.len() {
+                        param_reads[usize::from(param_idx)]
+                            .insert(ModelPath::ArrayStructure(fields.clone()));
+                        param_reads[usize::from(param_idx)]
+                            .insert(ModelPath::ArrayElements(fields.clone()));
+                    }
+                    return SymVal::ModelSlice {
+                        param_idx,
+                        domain_id: dom,
+                        fields,
+                        ty: route_ty,
+                        is_array_elem: true,
+                    };
+                }
+                SymVal::Unknown
+            }
+            SymVal::Symbol(ResolvedSymbol::Intrinsic(ik)) => match ik {
+                IntrinsicKind::Share | IntrinsicKind::Pack => {
+                    let kind_str = if ik == IntrinsicKind::Share {
+                        "share"
+                    } else {
+                        "pack"
+                    };
+                    if let Some(SymVal::ModelSlice {
+                        param_idx, fields, ..
+                    }) = args.first()
+                        && usize::from(*param_idx) < param_reads.len()
+                    {
+                        param_reads[usize::from(*param_idx)]
+                            .insert(ModelPath::Field(fields.clone()));
+                    }
+                    let sp = self.prog.span_at_offset(mod_id, pc_off);
+                    self.share_pack_crossings.push(CrossingReportEntry {
+                        kind: kind_str.to_owned(),
+                        context: caller_name.to_owned(),
+                        file: sp.file,
+                        line: sp.start_line,
+                        col: sp.start_col,
+                    });
+                    SymVal::Scalar
+                }
+                IntrinsicKind::Encode => {
+                    if let Some(SymVal::ModelSlice {
+                        param_idx, fields, ..
+                    }) = args.first()
+                        && usize::from(*param_idx) < param_reads.len()
+                    {
+                        param_reads[usize::from(*param_idx)]
+                            .insert(ModelPath::Field(fields.clone()));
+                    }
+                    SymVal::Scalar
+                }
+                IntrinsicKind::Clone | IntrinsicKind::Decode => {
+                    if let Some(SymVal::ModelSlice {
+                        param_idx, fields, ..
+                    }) = args.first()
+                        && usize::from(*param_idx) < param_reads.len()
+                    {
+                        param_reads[usize::from(*param_idx)]
+                            .insert(ModelPath::Field(fields.clone()));
+                    }
+                    let aid = *next_alloc_id;
+                    *next_alloc_id += 1;
+                    SymVal::FreshObject {
+                        alloc_id: aid,
+                        from_ordinary_call: false,
+                    }
+                }
+                IntrinsicKind::Local => {
+                    self.validate_local_transient_init(mod_id, fn_id, op_idx, pc_off, local_fields);
+                    SymVal::LocalTransient
+                }
+                IntrinsicKind::NextRandom => SymVal::Scalar,
+                ik if ik.is_borrow_array_fn() => {
+                    // `D19` borrow-only array functions (`some`, `every`, `includes`, `indexOf`, `find`, `findIndex`, `reduce`, `count`, `sum`, `min`, `max`, `select`)!
+                    if let Some(SymVal::ModelSlice {
+                        param_idx,
+                        domain_id: dom,
+                        fields,
+                        ty,
+                        ..
+                    }) = args.first()
+                    {
+                        if usize::from(*param_idx) < param_reads.len() {
+                            param_reads[usize::from(*param_idx)]
+                                .insert(ModelPath::ArrayStructure(fields.clone()));
+                            param_reads[usize::from(*param_idx)]
+                                .insert(ModelPath::ArrayElements(fields.clone()));
+                        }
+                        // Scan predicate/mapper callback closure on `elem_ty` so purity & read checks apply inside `(it) => it.ok`!
+                        let elem_ty = match ty {
+                            Some(ModelType::Array(el)) => Some((**el).clone()),
+                            _ => None,
+                        };
+                        for cb_arg in args.iter().skip(1) {
+                            if let SymVal::Closure(cb_fid) = cb_arg {
+                                let mut cb_reads = vec![BTreeSet::new(); 1];
+                                let mut cb_w = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+                                let mut cb_c = BTreeSet::new();
+                                let mut cb_l = Vec::new();
+                                let mut cb_v = 0usize;
+                                self.scan_function_ir(
+                                    mod_id,
+                                    *cb_fid,
+                                    caller_name,
+                                    role,
+                                    *dom,
+                                    elem_ty.clone(),
+                                    helpers,
+                                    &mut cb_reads,
+                                    buffer_reads,
+                                    impure_site,
+                                    &mut cb_w,
+                                    &mut cb_c,
+                                    &mut cb_l,
+                                    &mut cb_v,
+                                );
+                            }
+                        }
+                        if ik == IntrinsicKind::Find
+                            && let Some(et) = elem_ty
+                        {
+                            return SymVal::ModelSlice {
+                                param_idx: *param_idx,
+                                domain_id: *dom,
+                                fields: fields.clone(),
+                                ty: Some(ModelType::Nullable(Box::new(et))),
+                                is_array_elem: true,
+                            };
+                        }
+                    }
+                    SymVal::Scalar
+                }
+                _ => SymVal::Scalar,
+            },
+            _ => SymVal::Unknown,
         }
-        UiExpr::Ident(fname, _) => {
-            if prog.resolve_value(mod_id, fname).is_none()
+    }
+
+    fn handle_method_call(
+        &mut self,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+        caller_name: &str,
+        op_idx: usize,
+        pc_off: usize,
+        role: ScanRole,
+        receiver: SymVal,
+        method: SymVal,
+        args: &[SymVal],
+        in_loop: bool,
+        is_conditional: bool,
+        param_reads: &mut [BTreeSet<ModelPath>],
+        impure_site: &mut Option<(ModuleId, usize, String)>,
+        tx_writes: &mut (
+            BTreeSet<ModelPath>,
+            BTreeSet<ModelPath>,
+            Vec<(DomainId, ModelPath)>,
+        ),
+        alloc_store_count: &mut BTreeMap<usize, usize>,
+    ) -> SymVal {
+        // 0. Direct invocation of handler prop (`props.onAction()`) inside view body (`PUI403`)
+        if let SymVal::HandlerProp(pname) = &method {
+            if matches!(role, ScanRole::View { .. }) {
+                let sp = self.prog.span_at_offset(mod_id, pc_off);
+                self.prog.diagnostics.push(UiDiagnostic::for_code(
+                    "PUI403",
+                    self.strict_mode,
+                    sp,
+                    format!(
+                        "Handler prop `{pname}` cannot be invoked directly during view rendering."
+                    ),
+                    format!("Bind it to an event attribute (`onPress={{props.{pname}}}`)."),
+                ));
+            }
+            return SymVal::Unknown;
+        }
+
+        // 1. Global method call (`Date.now()`, `Math.random()`, `JSON.stringify(m)`, `Object.keys(m)`, `console.log(...)`)
+        if let SymVal::GlobalMethod {
+            global,
+            method: mname,
+        } = &method
+        {
+            if is_impure_global_call(global, Some(mname)) && impure_site.is_none() {
+                *impure_site = Some((mod_id, pc_off, format!("`{global}.{mname}(...)`")));
+            }
+            if matches!(
+                (global.as_str(), mname.as_str()),
+                ("JSON", "stringify")
+                    | (
+                        "Object",
+                        "keys"
+                            | "values"
+                            | "entries"
+                            | "assign"
+                            | "freeze"
+                            | "seal"
+                            | "getOwnPropertyNames"
+                    )
+                    | ("Reflect", _)
+            ) && let Some(SymVal::ModelSlice { ty, .. }) = args.first()
+                && ty.as_ref().is_none_or(ModelType::is_linear_heap)
+            {
+                let sp = self.prog.span_at_offset(mod_id, pc_off);
+                self.prog.diagnostics.push(UiDiagnostic::for_code(
+                    "PUI120",
+                    self.strict_mode,
+                    sp,
+                    format!(
+                        "`{global}.{mname}(...)` on a linear model slice inflates `PackedStruct` layout."
+                    ),
+                    "Use `encode(m)` for serialization, or declare the field as `Shared<T>` for arbitrary reflection.",
+                ));
+            }
+            return SymVal::Scalar;
+        }
+
+        // 2. `fx.send(...)` / `fx.request(...)` / `fx.run(...)`
+        if let SymVal::FxMethod(mname) = &method {
+            if mname == "run" {
+                let sp = self.prog.span_at_offset(mod_id, pc_off);
+                self.prog.diagnostics.push(UiDiagnostic::for_code(
+                    "PUI601",
+                    self.strict_mode,
+                    sp,
+                    "`fx.run(...)` executes an arbitrary closure that cannot be recorded or suppressed during tape replay.",
+                    "Declare a typed `port(...)` command and dispatch `fx.send(MyPort.op(...))`.",
+                ));
+                // Check `PUI215` if the closure passed to `fx.run(cb)` captures the transaction's `Draft`!
+                if let Some(SymVal::Closure(cb_fid)) = args.first()
+                    && self.closure_captures_param0(mod_id, *cb_fid)
+                {
+                    let sp2 = self.prog.span_at_offset(mod_id, pc_off);
+                    self.prog.diagnostics.push(UiDiagnostic::for_code(
+                        "PUI215",
+                        self.strict_mode,
+                        sp2,
+                        "Callback passed to `fx.run(...)` captures `Draft`, which is revoked before `post()` runs.",
+                        "Dispatch a follow-up `tx(...)` instead of using `Draft` after the transaction ends.",
+                    ));
+                }
+            } else if mname == "request"
+                && let Some(SymVal::Closure(cb_fid)) = args.get(1)
+                && self.closure_mutates_captured_param0_directly(mod_id, *cb_fid)
+            {
+                let sp2 = self.prog.span_at_offset(mod_id, pc_off);
+                self.prog.diagnostics.push(UiDiagnostic::for_code(
+                    "PUI215",
+                    self.strict_mode,
+                    sp2,
+                    "`fx.request` settlement callback mutates outer `Draft` directly after the transaction has ended.",
+                    "Dispatch a second transaction from the callback: `fx.request(req, (res) => finishTx(d, res))`.",
+                ));
+            }
+            return SymVal::Scalar;
+        }
+
+        // 3. `sub.every(...)` / `sub.after(...)` / `sub.frame(...)` / `sub.button(...)` / `sub.listen(...)` / `sub.task(...)`
+        if let SymVal::SubMethod(mname) = &method {
+            if in_loop
                 && matches!(
-                    fname.as_str(),
-                    "fetch"
-                        | "setTimeout"
-                        | "setInterval"
-                        | "requestAnimationFrame"
-                        | "queueMicrotask"
+                    mname.as_str(),
+                    "every" | "after" | "frame" | "button" | "listen" | "task"
                 )
             {
-                return Some("direct host async/timer effect");
+                let expected_opts_pos = match mname.as_str() {
+                    "frame" => 1,
+                    _ => 2,
+                };
+                let has_opts = args.len() > expected_opts_pos
+                    && self.call_site_has_key_option(mod_id, fn_id, op_idx);
+                if !has_opts {
+                    let sp = self.prog.span_at_offset(mod_id, pc_off);
+                    self.prog.diagnostics.push(UiDiagnostic::for_code(
+                        "PUI610",
+                        self.strict_mode,
+                        sp,
+                        format!(
+                            "`sub.{mname}(...)` inside a loop requires an explicit `{{ key }}` option."
+                        ),
+                        format!("Pass `{{ key: uniqueId }}` as the options argument to `sub.{mname}(...)`."),
+                    ));
+                }
             }
-            None
+            return SymVal::Scalar;
         }
-        _ => None,
+
+        // 4. Method call on a `ModelSlice` (`Draft` or `Focus`)!
+        if let SymVal::SliceMethod {
+            slice,
+            method: mname,
+        } = &method
+            && let SymVal::ModelSlice {
+                param_idx,
+                fields,
+                ty,
+                ..
+            } = slice.as_ref()
+        {
+            let is_linear = ty.as_ref().is_none_or(ModelType::is_linear_heap);
+            let is_array = matches!(ty, Some(ModelType::Array(_)));
+            match role {
+                ScanRole::Tx { .. } => {
+                    if is_array && DRAFT_LINEAR_ARRAY_METHODS.contains(&mname.as_str()) {
+                        for a in args {
+                            self.record_value_stored_in_container(a, role, mod_id, pc_off, alloc_store_count);
+                        }
+                        let s_mp = ModelPath::ArrayStructure(fields.clone());
+                        let e_mp = ModelPath::ArrayElements(fields.clone());
+                        if is_conditional {
+                            tx_writes.1.insert(s_mp);
+                            tx_writes.1.insert(e_mp);
+                        } else {
+                            tx_writes.0.insert(s_mp);
+                            tx_writes.0.insert(e_mp);
+                        }
+                        if matches!(mname.as_str(), "splice" | "unshift" | "shift" | "insert" | "removeAt" | "removeWhere") {
+                            let sp = self.prog.span_at_offset(mod_id, pc_off);
+                            self.copying_array_ops.push(CopyingArrayOpRecord {
+                                tx_name: caller_name.to_owned(),
+                                operation: mname.clone(),
+                                file: sp.file,
+                                line: sp.start_line,
+                                col: sp.start_col,
+                            });
+                        }
+                    } else if is_linear
+                        && is_array
+                        && STANDARD_ARRAY_READ_OR_COPY_METHODS.contains(&mname.as_str())
+                    {
+                        let sp = self.prog.span_at_offset(mod_id, pc_off);
+                        self.prog.diagnostics.push(UiDiagnostic::for_code(
+                            "PUI213",
+                            self.strict_mode,
+                            sp,
+                            format!(
+                                "Standard native array method `.{mname}(...)` on a linear `Draft` array saturates its reference count."
+                            ),
+                            "Use linear `DraftArray` operations (`push`, `pop`, `removeWhere`, `clear`, `swap`) or an explicit index loop.",
+                        ));
+                    }
+                }
+                _ => {
+                    // View / Helper / Subscriptions / EventHandler (`Focus`)
+                    if usize::from(*param_idx) < param_reads.len() {
+                        param_reads[usize::from(*param_idx)]
+                            .insert(ModelPath::ArrayStructure(fields.clone()));
+                        param_reads[usize::from(*param_idx)]
+                            .insert(ModelPath::ArrayElements(fields.clone()));
+                    }
+                    if is_array && MUTATING_ARRAY_METHODS.contains(&mname.as_str()) {
+                        // `PUI311` (meaning): mutating array method directly on `Focus`!
+                        let sp = self.prog.span_at_offset(mod_id, pc_off);
+                        self.prog.diagnostics.push(UiDiagnostic::for_code(
+                            "PUI311",
+                            self.strict_mode,
+                            sp,
+                            format!(
+                                "Mutating array method `.{mname}(...)` cannot be called on a read-only `Focus` array."
+                            ),
+                            "Mutate arrays only inside `tx(...)`, or sort/filter declaratively in `<For order={...} where={...}>`.",
+                        ));
+                    } else if is_linear
+                        && is_array
+                        && STANDARD_ARRAY_READ_OR_COPY_METHODS.contains(&mname.as_str())
+                    {
+                        // `PUI310` (speed, `D19`): standard array method on linear `Focus` array — NEVER rewritten!
+                        let sp = self.prog.span_at_offset(mod_id, pc_off);
+                        self.prog.diagnostics.push(UiDiagnostic::for_code(
+                            "PUI310",
+                            self.strict_mode,
+                            sp,
+                            format!(
+                                "Standard array method `.{mname}(...)` on a linear `Focus` array crosses the native boundary and shares elements."
+                            ),
+                            format!(
+                                "Import borrow-only `{mname}` / `find` / `some` / `reduce` / `select` / `count` from `\"perceus-ui\"`, or use `<For where={{...}} order={{...}}>`."
+                            ),
+                        ));
+                        // Note: `.slice()` returns a fresh non-Focus array copy, so `.slice().sort()` does NOT emit `PUI311` (`diagnostics.md` §PUI311)!
+                        return SymVal::Unknown;
+                    }
+                }
+            }
+        }
+
+        let _ = receiver;
+        SymVal::Unknown
     }
-}
 
-// ---- Transaction Write & Read Summaries ----
+    fn check_tx_closure_capture(
+        &mut self,
+        mod_id: ModuleId,
+        parent_fn_id: FunctionId,
+        child_fn_id: FunctionId,
+        make_closure_op_idx: usize,
+        pc_off: usize,
+    ) {
+        if !self.closure_captures_param0(mod_id, child_fn_id) {
+            return;
+        }
+        // Check if this closure is immediately passed to `fx.request(..., cb)` or `fx.run(cb)` or `.removeWhere(cb)`!
+        let ops = &self.prog.modules[mod_id].tree.functions[parent_fn_id].ops;
+        let window_end = (make_closure_op_idx + 8).min(ops.len());
+        for idx in (make_closure_op_idx + 1)..window_end {
+            if let IrOp::Bytecode(Instruction::CallMethod(_)) = ops[idx].op {
+                // Look back for `GetField2("request" | "run" | "removeWhere")`
+                let is_exempt = ops[..idx].iter().rev().take(12).any(|prev| {
+                    if let IrOp::Bytecode(Instruction::GetField2(kc)) = prev.op
+                        && let Some(mn) =
+                            ir_const_string(&self.prog.modules[mod_id].tree.functions[parent_fn_id], kc)
+                    {
+                        matches!(mn.as_str(), "request" | "run" | "removeWhere")
+                    } else {
+                        false
+                    }
+                });
+                if is_exempt {
+                    return;
+                }
+            }
+        }
 
-fn compute_tx_summaries(
-    prog: &LinkedProgram,
-    layout: &ModelLayout,
-    _helpers: &[HelperSummary],
-) -> Vec<TxWriteSummary> {
-    let mut out = Vec::with_capacity(prog.txs.len());
-    let mut sub_tx_calls: Vec<Vec<(usize, Vec<String>, bool)>> = vec![Vec::new(); prog.txs.len()];
+        let sp = self.prog.span_at_offset(mod_id, pc_off);
+        self.prog.diagnostics.push(UiDiagnostic::for_code(
+            "PUI212",
+            self.strict_mode,
+            sp,
+            "Closure inside a transaction captures the `Draft` parameter, blocking Perceus single-owner reuse.",
+            "Mutate the draft directly inside the transaction body or call another top-level `tx(...)`.",
+        ));
+    }
 
-    for tx in &prog.txs {
-        let draft_name = tx.draft_param.ident_name().unwrap_or("d").to_owned();
-        let slice_type = resolve_tx_slice_type(prog, layout, tx.module_id, &tx.draft_param);
-        let domain_id = slice_type
-            .as_ref()
-            .and_then(|st| layout.elem_type_to_domain.get(st).copied())
-            .unwrap_or(0);
+    fn closure_captures_param0(&self, mod_id: ModuleId, child_fn_id: FunctionId) -> bool {
+        let func = &self.prog.modules[mod_id].tree.functions[child_fn_id];
+        func.closure_variables
+            .iter()
+            .any(|cv| cv.source == ClosureSource::ParentArgument(0))
+    }
 
-        let mut collector = TxSummaryCollector {
-            prog,
-            layout,
-            mod_id: tx.module_id,
-            draft_cursors: BTreeMap::from([(draft_name, (Vec::new(), false))]),
-            slice_type: slice_type.clone(),
-            unconditional_writes: BTreeSet::new(),
-            conditional_writes: BTreeSet::new(),
-            element_domain_writes: Vec::new(),
-            reads: BTreeSet::new(),
-            sub_calls: Vec::new(),
-            in_branch: false,
+    fn closure_mutates_captured_param0_directly(
+        &self,
+        mod_id: ModuleId,
+        child_fn_id: FunctionId,
+    ) -> bool {
+        let func = &self.prog.modules[mod_id].tree.functions[child_fn_id];
+        let Some(cv_idx) = func
+            .closure_variables
+            .iter()
+            .position(|cv| cv.source == ClosureSource::ParentArgument(0))
+        else {
+            return false;
         };
-        collector.scan_stmts(&tx.body);
-        sub_tx_calls[tx.tx_id as usize] = collector.sub_calls;
-        out.push(TxWriteSummary {
-            tx_id: tx.tx_id as usize,
-            domain_id,
-            slice_type,
-            unconditional_writes: collector.unconditional_writes,
-            conditional_writes: collector.conditional_writes,
-            element_domain_writes: collector.element_domain_writes,
-            reads: collector.reads,
-        });
+        let cv_u16 = cv_idx as u16;
+        // True if `GetVarRef(cv_u16)` is followed by `PutField` / `PutArrayEl` (direct draft mutation after tx ended)
+        for (i, sop) in func.ops.iter().enumerate() {
+            if matches!(
+                sop.op,
+                IrOp::Bytecode(Instruction::GetVarRef(c) | Instruction::GetVarRefCheck(c)) if c == cv_u16
+            ) && func.ops[i + 1..].iter().take(6).any(|n| {
+                matches!(
+                    n.op,
+                    IrOp::Bytecode(Instruction::PutField(_) | Instruction::PutArrayEl)
+                )
+            }) {
+                return true;
+            }
+        }
+        false
     }
 
-    // Propagate synchronous sub-transaction writes `subTx(d.slice, ...)`!
-    for _ in 0..prog.txs.len() + 1 {
-        let mut changed = false;
-        for tid in 0..prog.txs.len() {
-            for (sub_id, prefix, is_elem) in sub_tx_calls[tid].clone() {
-                if is_elem {
-                    let p = ModelPath::ArrayElements(prefix);
-                    if out[tid].conditional_writes.insert(p) {
-                        changed = true;
+    fn validate_local_transient_init(
+        &mut self,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+        call_op_idx: usize,
+        pc_off: usize,
+        local_fields: &mut Vec<(String, LocalFieldKind)>,
+    ) {
+        let func = &self.prog.modules[mod_id].tree.functions[fn_id];
+        // Find the `Instruction::Object` immediately preceding `call_op_idx`
+        let Some(obj_pos) = (0..call_op_idx)
+            .rev()
+            .find(|&i| matches!(func.ops[i].op, IrOp::Bytecode(Instruction::Object)))
+        else {
+            return;
+        };
+        let mut depth: isize = 1;
+        let mut prop_start = obj_pos + 1;
+        for idx in (obj_pos + 1)..call_op_idx {
+            if depth == 2
+                && let IrOp::Bytecode(Instruction::DefineField(key_c)) = func.ops[idx].op
+            {
+                let fname = ir_const_string(func, key_c).unwrap_or_default();
+                let slice = &func.ops[prop_start..idx];
+                let mut is_bad_non_scalar = false;
+                let mut kind = LocalFieldKind::Number;
+                for sop in slice {
+                    match &sop.op {
+                        IrOp::Bytecode(
+                            Instruction::Object
+                            | Instruction::ArrayFrom(_)
+                            | Instruction::Construct(_),
+                        )
+                        | IrOp::MakeClosure(_) => {
+                            is_bad_non_scalar = true;
+                        }
+                        IrOp::Bytecode(Instruction::PushTrue | Instruction::PushFalse) => {
+                            kind = LocalFieldKind::Boolean;
+                        }
+                        IrOp::PushConstant(c) => {
+                            if ir_const_string(func, *c).is_some() {
+                                kind = LocalFieldKind::String;
+                            }
+                        }
+                        _ => {}
                     }
-                    let sub_dom = out[sub_id].domain_id;
-                    for wp in out[sub_id].all_writes() {
-                        let pair = (sub_dom, wp);
-                        if !out[tid].element_domain_writes.contains(&pair) {
-                            out[tid].element_domain_writes.push(pair);
-                            changed = true;
+                }
+                if is_bad_non_scalar {
+                    kind = LocalFieldKind::AnyVal;
+                    let sp = self.prog.span_at_offset(mod_id, pc_off);
+                    self.prog.diagnostics.push(UiDiagnostic::for_code(
+                        "PUI320",
+                        self.strict_mode,
+                        sp,
+                        format!(
+                            "`local(...)` field `{fname}` holds a non-scalar object or array, which cannot pack into typed scalar/string slots."
+                        ),
+                        "Keep only `number`, `boolean`, or `string` fields in `local({ ... })`; move structured state into `Model`.",
+                    ));
+                }
+                if !local_fields.iter().any(|(n, _)| n == &fname) {
+                    local_fields.push((fname, kind));
+                }
+                depth = 1;
+                prop_start = idx + 1;
+                continue;
+            }
+            let (popped, pushed) = func.ops[idx].op.stack_effect();
+            depth = (depth - popped as isize) + pushed as isize;
+        }
+    }
+
+    fn call_site_has_key_option(
+        &self,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+        call_op_idx: usize,
+    ) -> bool {
+        let func = &self.prog.modules[mod_id].tree.functions[fn_id];
+        let start = call_op_idx.saturating_sub(16);
+        func.ops[start..call_op_idx].iter().any(|sop| {
+            if let IrOp::Bytecode(Instruction::DefineField(kc)) = sop.op {
+                ir_const_string(func, kc).as_deref() == Some("key")
+            } else {
+                false
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn scan_jsx_subtree(
+        &mut self,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+        caller_name: &str,
+        role: ScanRole,
+        domain_id: DomainId,
+        param0_ty: Option<&ModelType>,
+        helpers: &[HelperSummary],
+        node_id: usize,
+        arg_syms: &[SymVal],
+        local_syms: &[SymVal],
+        param_reads: &mut [BTreeSet<ModelPath>],
+        buffer_reads: &mut BTreeSet<u16>,
+        impure_site: &mut Option<(ModuleId, usize, String)>,
+        child_components: &mut BTreeSet<usize>,
+    ) {
+        let node: FrontEndJsxNode = self.prog.modules[mod_id].tree.jsx_views[node_id].clone();
+
+        // 1. Resolve tag (`<Sprite>`, `<Surface>` capabilities `PUI620`, or child component `child_components`)
+        if let Some(tag_eid) = node.tag_mark_expr_id {
+            let tag_sym = self.resolve_jsx_tag_symbol(mod_id, fn_id, tag_eid);
+            match tag_sym {
+                Some(ResolvedSymbol::Intrinsic(IntrinsicKind::ElemSprite)) => {
+                    self.record_capability(mod_id, node.span, "ui.sprite");
+                }
+                Some(ResolvedSymbol::Intrinsic(IntrinsicKind::ElemSurface)) => {
+                    self.record_capability(mod_id, node.span, "ui.surface");
+                }
+                Some(ResolvedSymbol::Component(cid)) => {
+                    child_components.insert(cid);
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Scan attributes
+        for attr in &node.attributes {
+            match attr {
+                FrontEndJsxAttr::Spread { span, .. } => {
+                    let sp = self.prog.span_of(mod_id, *span);
+                    self.prog.diagnostics.push(UiDiagnostic::for_code(
+                        "PUI312",
+                        self.strict_mode,
+                        sp,
+                        "JSX attribute spread `{...props}` prevents static slot allocation in the incremental view compiler.",
+                        "Pass explicit named props (`class={...} onPress={...}`) instead of `{...props}`.",
+                    ));
+                }
+                FrontEndJsxAttr::Named { name, value, .. } => match value {
+                    FrontEndJsxAttrValue::BoolShorthand | FrontEndJsxAttrValue::String { .. } => {}
+                    FrontEndJsxAttrValue::Jsx(cid) => {
+                        self.scan_jsx_subtree(
+                            mod_id,
+                            fn_id,
+                            caller_name,
+                            role,
+                            domain_id,
+                            param0_ty,
+                            helpers,
+                            *cid,
+                            arg_syms,
+                            local_syms,
+                            param_reads,
+                            buffer_reads,
+                            impure_site,
+                            child_components,
+                        );
+                    }
+                    FrontEndJsxAttrValue::Expr {
+                        mark_expr_id: Some(eid),
+                        ..
+                    } => {
+                        let is_event = is_on_handler_name(name);
+                        self.scan_jsx_expr_slice(
+                            mod_id,
+                            fn_id,
+                            caller_name,
+                            role,
+                            domain_id,
+                            param0_ty,
+                            helpers,
+                            *eid,
+                            is_event,
+                            arg_syms,
+                            local_syms,
+                            param_reads,
+                            buffer_reads,
+                            impure_site,
+                            child_components,
+                        );
+                    }
+                    FrontEndJsxAttrValue::Expr { .. } => {}
+                },
+            }
+        }
+
+        // 3. Scan children
+        for ch in &node.children {
+            match ch {
+                FrontEndJsxChild::Text { .. } => {}
+                FrontEndJsxChild::Element(cid) => {
+                    self.scan_jsx_subtree(
+                        mod_id,
+                        fn_id,
+                        caller_name,
+                        role,
+                        domain_id,
+                        param0_ty,
+                        helpers,
+                        *cid,
+                        arg_syms,
+                        local_syms,
+                        param_reads,
+                        buffer_reads,
+                        impure_site,
+                        child_components,
+                    );
+                }
+                FrontEndJsxChild::Expr {
+                    mark_expr_id: Some(eid),
+                    ..
+                } => {
+                    self.scan_jsx_expr_slice(
+                        mod_id,
+                        fn_id,
+                        caller_name,
+                        role,
+                        domain_id,
+                        param0_ty,
+                        helpers,
+                        *eid,
+                        false,
+                        arg_syms,
+                        local_syms,
+                        param_reads,
+                        buffer_reads,
+                        impure_site,
+                        child_components,
+                    );
+                }
+                FrontEndJsxChild::Expr { .. } => {}
+            }
+        }
+    }
+
+    fn resolve_jsx_tag_symbol(
+        &self,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+        tag_eid: u32,
+    ) -> Option<ResolvedSymbol> {
+        let tree = &self.prog.modules[mod_id].tree;
+        let range = tree
+            .ui_meta
+            .locate_jsx_expr_ops(&tree.functions[fn_id].ops, tag_eid)?;
+        let mut sym = None;
+        for sop in &tree.functions[fn_id].ops[range] {
+            match sop.op {
+                IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv))
+                    if sym.is_none() =>
+                {
+                    sym = self.prog.resolve_fn_closure_symbol(mod_id, fn_id, cv);
+                }
+                IrOp::Bytecode(Instruction::GetField(kc)) => {
+                    if let Some(ResolvedSymbol::Namespace(ns_mod)) = sym {
+                        let fname = ir_const_string(&tree.functions[fn_id], kc)?;
+                        sym = self.prog.modules.get(ns_mod)?.value_exports.get(&fname).copied();
+                    }
+                }
+                _ => {}
+            }
+        }
+        sym
+    }
+
+    fn scan_jsx_expr_slice(
+        &mut self,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+        caller_name: &str,
+        role: ScanRole,
+        domain_id: DomainId,
+        param0_ty: Option<&ModelType>,
+        helpers: &[HelperSummary],
+        expr_id: u32,
+        is_event_attr: bool,
+        arg_syms: &[SymVal],
+        local_syms: &[SymVal],
+        param_reads: &mut [BTreeSet<ModelPath>],
+        buffer_reads: &mut BTreeSet<u16>,
+        impure_site: &mut Option<(ModuleId, usize, String)>,
+        child_components: &mut BTreeSet<usize>,
+    ) {
+        let Some(range): Option<Range<usize>> = self.prog.modules[mod_id]
+            .tree
+            .ui_meta
+            .locate_jsx_expr_ops(&self.prog.modules[mod_id].tree.functions[fn_id].ops, expr_id)
+        else {
+            return;
+        };
+
+        // If `is_event_attr` and the expression is a single closure `onPress={() => ...}`,
+        // scan that closure as `ScanRole::EventHandler` (checking `PUI401`, allowing `tx` dispatches)!
+        if is_event_attr {
+            let single_closure = {
+                let func = &self.prog.modules[mod_id].tree.functions[fn_id];
+                let mut found = None;
+                let mut other = false;
+                for sop in &func.ops[range.clone()] {
+                    match sop.op {
+                        IrOp::UiMark(_) => {}
+                        IrOp::MakeClosure(c) if found.is_none() => {
+                            if let Some(IrConstant::Child(cfid)) = func.constants.get(c as usize) {
+                                found = Some(*cfid);
+                            }
+                        }
+                        _ => other = true,
+                    }
+                }
+                if other { None } else { found }
+            };
+            if let Some(handler_fid) = single_closure {
+                let comp_id = match role {
+                    ScanRole::View { comp_id } | ScanRole::EventHandler { comp_id } => comp_id,
+                    _ => 0,
+                };
+                let exec_kind =
+                    self.prog.modules[mod_id].tree.functions[handler_fid].execution_kind;
+                if exec_kind != BytecodeFunctionKind::Normal {
+                    let sp = self.prog.span_of(
+                        mod_id,
+                        self.prog.modules[mod_id].tree.functions[handler_fid]
+                            .source
+                            .span,
+                    );
+                    self.prog.diagnostics.push(UiDiagnostic::for_code(
+                        "PUI401",
+                        self.strict_mode,
+                        sp,
+                        "Event handler cannot be `async` or a generator.",
+                        "Dispatch a synchronous `tx(...)` and use `fx.request(...)` for async I/O.",
+                    ));
+                }
+                let mut h_reads = vec![BTreeSet::new(); 1];
+                let mut h_bufs = BTreeSet::new();
+                let mut h_impure = None;
+                let mut h_w = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+                let mut h_c = BTreeSet::new();
+                let mut h_l = Vec::new();
+                let mut h_v = 0usize;
+                self.scan_function_ir(
+                    mod_id,
+                    handler_fid,
+                    caller_name,
+                    ScanRole::EventHandler { comp_id },
+                    domain_id,
+                    param0_ty.cloned(),
+                    helpers,
+                    &mut h_reads,
+                    &mut h_bufs,
+                    &mut h_impure,
+                    &mut h_w,
+                    &mut h_c,
+                    &mut h_l,
+                    &mut h_v,
+                );
+                return;
+            }
+        }
+
+        // Otherwise evaluate the JSX `{expr}` slice symbolically in the enclosing component's scope!
+        let handler_prop_names = self.collect_component_handler_prop_names(mod_id, fn_id);
+        let mut stack: Vec<SymVal> = Vec::new();
+        let mut dummy_allocs = BTreeMap::new();
+        let mut next_aid = 10_000usize;
+        let mut dummy_w = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+        let mut dummy_l = Vec::new();
+        let mut dummy_composed = Vec::new();
+
+        for idx in range {
+            let (op_clone, pc_off) = {
+                let func = &self.prog.modules[mod_id].tree.functions[fn_id];
+                let sop = &func.ops[idx];
+                (
+                    crate::engine::compiler::ui::emitter::clone_spanned_ir_op(sop).op,
+                    sop.pc_site
+                        .map_or(func.source.span.start.byte_offset, |s| s.as_usize()),
+                )
+            };
+            match op_clone {
+                IrOp::UiJsx(nested_jid) => {
+                    self.scan_jsx_subtree(
+                        mod_id,
+                        fn_id,
+                        caller_name,
+                        role,
+                        domain_id,
+                        param0_ty,
+                        helpers,
+                        nested_jid as usize,
+                        arg_syms,
+                        local_syms,
+                        param_reads,
+                        buffer_reads,
+                        impure_site,
+                        child_components,
+                    );
+                    stack.push(SymVal::Unknown);
+                }
+                IrOp::MakeClosure(c_idx) => {
+                    let cfid = match self.prog.modules[mod_id]
+                        .tree
+                        .functions[fn_id]
+                        .constants
+                        .get(c_idx as usize)
+                    {
+                        Some(IrConstant::Child(fid)) => Some(*fid),
+                        _ => None,
+                    };
+                    if let Some(child_fn) = cfid {
+                        // Render prop `(item) => <Row item={item} />` inside `<For>` / `<Show>` / `<Stack>`!
+                        let child_role = if is_event_attr {
+                            let cid = match role {
+                                ScanRole::View { comp_id } => comp_id,
+                                _ => 0,
+                            };
+                            ScanRole::EventHandler { comp_id: cid }
+                        } else {
+                            role
+                        };
+                        let mut c_reads = vec![BTreeSet::new(); 1];
+                        let mut c_w = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+                        let mut c_l = Vec::new();
+                        let mut c_v = 0usize;
+                        self.scan_function_ir(
+                            mod_id,
+                            child_fn,
+                            caller_name,
+                            child_role,
+                            domain_id,
+                            None,
+                            helpers,
+                            &mut c_reads,
+                            buffer_reads,
+                            impure_site,
+                            &mut c_w,
+                            child_components,
+                            &mut c_l,
+                            &mut c_v,
+                        );
+                    }
+                    stack.push(cfid.map_or(SymVal::Unknown, SymVal::Closure));
+                }
+                IrOp::PushConstant(_) => stack.push(SymVal::Scalar),
+                IrOp::Bytecode(insn) => match insn {
+                    Instruction::GetArg(a) => stack.push(
+                        arg_syms
+                            .get(usize::from(a))
+                            .cloned()
+                            .unwrap_or(SymVal::Unknown),
+                    ),
+                    Instruction::GetLocal(l) | Instruction::GetLocalCheck(l) => stack.push(
+                        local_syms
+                            .get(usize::from(l))
+                            .cloned()
+                            .unwrap_or(SymVal::Unknown),
+                    ),
+                    Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv) => {
+                        if let Some(sym) = self.prog.resolve_fn_closure_symbol(mod_id, fn_id, cv) {
+                            if let ResolvedSymbol::Buffer(bidx) = sym {
+                                let bid = self.prog.buffers[bidx].buffer_id;
+                                buffer_reads.insert(bid);
+                                stack.push(SymVal::Workspace(bid));
+                            } else {
+                                stack.push(SymVal::Symbol(sym));
+                            }
+                        } else {
+                            stack.push(SymVal::Unknown);
                         }
                     }
-                } else {
-                    for wp in out[sub_id].all_writes() {
-                        let prefixed = prefix_model_path(&prefix, &wp);
-                        if out[tid].conditional_writes.insert(prefixed) {
-                            changed = true;
+                    Instruction::GetVar(cv) | Instruction::GetVarUndef(cv) => {
+                        if let Some(g) = self.prog.resolve_fn_global_name(mod_id, fn_id, cv) {
+                            stack.push(SymVal::Global(g));
+                        } else {
+                            stack.push(SymVal::Unknown);
                         }
+                    }
+                    Instruction::GetField(kc) => {
+                        let base = stack.pop().unwrap_or(SymVal::Unknown);
+                        let fname = ir_const_string(
+                            &self.prog.modules[mod_id].tree.functions[fn_id],
+                            kc,
+                        )
+                        .unwrap_or_default();
+                        let next =
+                            self.step_get_field(base, &fname, &handler_prop_names, param_reads);
+                        stack.push(next);
+                    }
+                    Instruction::GetField2(kc) => {
+                        let base = stack.last().cloned().unwrap_or(SymVal::Unknown);
+                        let fname = ir_const_string(
+                            &self.prog.modules[mod_id].tree.functions[fn_id],
+                            kc,
+                        )
+                        .unwrap_or_default();
+                        let m = match &base {
+                            SymVal::Global(g) => SymVal::GlobalMethod {
+                                global: g.clone(),
+                                method: fname,
+                            },
+                            SymVal::ModelSlice { fields, .. }
+                                if fields.is_empty() && handler_prop_names.contains(&fname) =>
+                            {
+                                SymVal::HandlerProp(fname)
+                            }
+                            SymVal::ModelSlice { .. } => SymVal::SliceMethod {
+                                slice: Box::new(base),
+                                method: fname,
+                            },
+                            _ => self.step_get_field(base, &fname, &handler_prop_names, param_reads),
+                        };
+                        stack.push(m);
+                    }
+                    Instruction::GetArrayEl => {
+                        let _i = stack.pop();
+                        let base = stack.pop().unwrap_or(SymVal::Unknown);
+                        if let SymVal::ModelSlice {
+                            param_idx,
+                            domain_id: dom,
+                            fields,
+                            ty,
+                            ..
+                        } = base
+                        {
+                            if usize::from(param_idx) < param_reads.len() {
+                                param_reads[usize::from(param_idx)]
+                                    .insert(ModelPath::ArrayElements(fields.clone()));
+                            }
+                            let et = match ty {
+                                Some(ModelType::Array(inner)) => Some(*inner),
+                                _ => None,
+                            };
+                            stack.push(SymVal::ModelSlice {
+                                param_idx,
+                                domain_id: dom,
+                                fields,
+                                ty: et,
+                                is_array_elem: true,
+                            });
+                        } else if let SymVal::Workspace(bid) = base {
+                            buffer_reads.insert(bid);
+                            stack.push(SymVal::Scalar);
+                        } else {
+                            stack.push(SymVal::Unknown);
+                        }
+                    }
+                    Instruction::Call(argc_u16) => {
+                        let argc = usize::from(argc_u16);
+                        let mut args = Vec::with_capacity(argc);
+                        for _ in 0..argc {
+                            args.push(stack.pop().unwrap_or(SymVal::Unknown));
+                        }
+                        args.reverse();
+                        let callee = stack.pop().unwrap_or(SymVal::Unknown);
+                        let r = self.handle_direct_call(
+                            mod_id,
+                            fn_id,
+                            caller_name,
+                            idx,
+                            pc_off,
+                            role,
+                            callee,
+                            &args,
+                            helpers,
+                            param_reads,
+                            buffer_reads,
+                            impure_site,
+                            None,
+                            &mut dummy_l,
+                            &mut next_aid,
+                            &mut dummy_composed,
+                        );
+                        stack.push(r);
+                    }
+                    Instruction::CallMethod(argc_u16) => {
+                        let argc = usize::from(argc_u16);
+                        let mut args = Vec::with_capacity(argc);
+                        for _ in 0..argc {
+                            args.push(stack.pop().unwrap_or(SymVal::Unknown));
+                        }
+                        args.reverse();
+                        let method = stack.pop().unwrap_or(SymVal::Unknown);
+                        let recv = stack.pop().unwrap_or(SymVal::Unknown);
+                        let r = self.handle_method_call(
+                            mod_id,
+                            fn_id,
+                            caller_name,
+                            idx,
+                            pc_off,
+                            role,
+                            recv,
+                            method,
+                            &args,
+                            false,
+                            false,
+                            param_reads,
+                            impure_site,
+                            &mut dummy_w,
+                            &mut dummy_allocs,
+                        );
+                        stack.push(r);
+                    }
+                    other => {
+                        let (popped, pushed) = other.stack_effect();
+                        for _ in 0..popped {
+                            let _ = stack.pop();
+                        }
+                        for _ in 0..pushed {
+                            stack.push(SymVal::Scalar);
+                        }
+                    }
+                },
+                other_op => {
+                    let (popped, pushed) = other_op.stack_effect();
+                    for _ in 0..popped {
+                        let _ = stack.pop();
+                    }
+                    for _ in 0..pushed {
+                        stack.push(SymVal::Unknown);
                     }
                 }
             }
         }
-        if !changed {
-            break;
-        }
-    }
-
-    out
-}
-
-pub fn resolve_tx_slice_type(
-    prog: &LinkedProgram,
-    layout: &ModelLayout,
-    mod_id: ModuleId,
-    draft_param: &UiParam,
-) -> Option<ModelType> {
-    let uty = draft_param.ty.as_ref().and_then(unwrap_focus_or_draft)?;
-    match uty {
-        UiType::Ref { name, .. } => {
-            if let Some(crate::engine::compiler::ui::module_graph::ResolvedTypeRef::Interface(
-                iid,
-            )) = prog.resolve_type(mod_id, name)
-            {
-                let iname = &prog.interfaces[iid].local_name;
-                return layout
-                    .structs
-                    .iter()
-                    .find(|s| s.original_name == *iname)
-                    .map(|s| ModelType::Struct(s.id));
-            }
-            layout.root_type.clone()
-        }
-        UiType::Array(elem, _) => {
-            if let UiType::Ref { name, .. } = elem.as_ref()
-                && let Some(crate::engine::compiler::ui::module_graph::ResolvedTypeRef::Interface(
-                    iid,
-                )) = prog.resolve_type(mod_id, name)
-            {
-                let iname = &prog.interfaces[iid].local_name;
-                if let Some(st) = layout.structs.iter().find(|s| s.original_name == *iname) {
-                    return Some(ModelType::Array(Box::new(ModelType::Struct(st.id))));
-                }
-            }
-            None
-        }
-        _ => layout.root_type.clone(),
     }
 }
 
-fn prefix_model_path(prefix: &[String], path: &ModelPath) -> ModelPath {
+fn prefix_model_path(prefix: &[String], rel: &ModelPath) -> ModelPath {
     if prefix.is_empty() {
-        return path.clone();
+        return rel.clone();
     }
-    match path {
-        ModelPath::Field(f) => {
-            let mut v = prefix.to_vec();
-            v.extend(f.iter().cloned());
-            ModelPath::Field(v)
+    let mut joined = prefix.to_vec();
+    match rel {
+        ModelPath::Field(p) => {
+            joined.extend(p.iter().cloned());
+            ModelPath::Field(joined)
         }
-        ModelPath::ArrayStructure(f) => {
-            let mut v = prefix.to_vec();
-            v.extend(f.iter().cloned());
-            ModelPath::ArrayStructure(v)
+        ModelPath::ArrayStructure(p) => {
+            joined.extend(p.iter().cloned());
+            ModelPath::ArrayStructure(joined)
         }
-        ModelPath::ArrayElements(f) => {
-            let mut v = prefix.to_vec();
-            v.extend(f.iter().cloned());
-            ModelPath::ArrayElements(v)
+        ModelPath::ArrayElements(p) => {
+            joined.extend(p.iter().cloned());
+            ModelPath::ArrayElements(joined)
         }
         ModelPath::Buffer(b) => ModelPath::Buffer(*b),
     }
 }
 
-struct TxSummaryCollector<'a> {
-    prog: &'a LinkedProgram,
-    layout: &'a ModelLayout,
-    mod_id: ModuleId,
-    /// `cursor_var -> (array_or_struct_prefix, has_index_hop)`
-    /// If `has_index_hop == true`, `prefix` is the array field chain (e.g. `["items"]`).
-    draft_cursors: BTreeMap<String, (Vec<String>, bool)>,
-    slice_type: Option<ModelType>,
-    unconditional_writes: BTreeSet<ModelPath>,
-    conditional_writes: BTreeSet<ModelPath>,
-    element_domain_writes: Vec<(DomainId, ModelPath)>,
-    reads: BTreeSet<ModelPath>,
-    sub_calls: Vec<(usize, Vec<String>, bool)>,
-    in_branch: bool,
-}
-
-impl<'a> TxSummaryCollector<'a> {
-    fn record_write(&mut self, path: ModelPath) {
-        if self.in_branch {
-            self.conditional_writes.insert(path);
-        } else {
-            self.unconditional_writes.insert(path);
-        }
-    }
-
-    /// Resolve a draft expression to `(root_prefix, elem_sub_fields_if_indexed)`:
-    /// - `d.a.b` -> `Some((["a", "b"], None))`
-    /// - `d.items[i]` -> `Some((["items"], Some([])))`
-    /// - `d.items[i].done` -> `Some((["items"], Some(["done"])))`
-    fn resolve_draft_target(&self, expr: &UiExpr) -> Option<(Vec<String>, Option<Vec<String>>)> {
-        match expr.peel_parens() {
-            UiExpr::Ident(n, _) => {
-                let (p, indexed) = self.draft_cursors.get(n)?;
-                if *indexed {
-                    Some((p.clone(), Some(Vec::new())))
-                } else {
-                    Some((p.clone(), None))
-                }
-            }
-            UiExpr::Member { object, prop, .. } => {
-                let (mut base, elem_sub) = self.resolve_draft_target(object)?;
-                if let Some(mut sub) = elem_sub {
-                    sub.push(prop.clone());
-                    Some((base, Some(sub)))
-                } else {
-                    base.push(prop.clone());
-                    Some((base, None))
-                }
-            }
-            UiExpr::Index { object, .. } => {
-                let (base, _) = self.resolve_draft_target(object)?;
-                Some((base, Some(Vec::new())))
-            }
-            _ => None,
-        }
-    }
-
-    fn record_elem_domain_write(&mut self, arr_chain: &[String], elem_fields: Vec<String>) {
-        if let Some(root_ty) = &self.slice_type
-            && let Some(ModelType::Array(elem_ty)) =
-                self.layout.resolve_field_chain(root_ty, arr_chain)
-            && let Some(&edom) = self.layout.elem_type_to_domain.get(elem_ty.as_ref())
-        {
-            let p = ModelPath::Field(elem_fields);
-            if !self.element_domain_writes.contains(&(edom, p.clone())) {
-                self.element_domain_writes.push((edom, p));
-            }
-        }
-    }
-
-    fn scan_stmts(&mut self, stmts: &[UiStmt]) {
-        for s in stmts {
-            match s {
-                UiStmt::Block(b, _) => self.scan_stmts(b),
-                UiStmt::Var { decls, .. } => {
-                    for d in decls {
-                        if let Some(init) = &d.init {
-                            self.scan_expr(init);
-                            if let UiBindingPattern::Ident(vname, _) = &d.pattern
-                                && let Some((prefix, elem_sub)) = self.resolve_draft_target(init)
-                            {
-                                self.draft_cursors
-                                    .insert(vname.clone(), (prefix, elem_sub.is_some()));
-                            }
-                        }
-                    }
-                }
-                UiStmt::Return(e, _) => {
-                    if let Some(ex) = e {
-                        self.scan_expr(ex);
-                    }
-                    // Anything after an early return is conditional!
-                    self.in_branch = true;
-                }
-                UiStmt::If {
-                    cond,
-                    then_branch,
-                    else_branch,
-                    ..
-                } => {
-                    self.scan_expr(cond);
-                    let prev = self.in_branch;
-                    self.in_branch = true;
-                    self.scan_stmts(std::slice::from_ref(then_branch));
-                    if let Some(el) = else_branch {
-                        self.scan_stmts(std::slice::from_ref(el));
-                    }
-                    // If `then` or `else` contained a `Return`, subsequent statements remain conditional!
-                    if !stmt_has_return(then_branch)
-                        && !else_branch.as_deref().is_some_and(stmt_has_return)
-                    {
-                        self.in_branch = prev;
-                    }
-                }
-                UiStmt::Switch { disc, cases, .. } => {
-                    self.scan_expr(disc);
-                    let prev = self.in_branch;
-                    self.in_branch = true;
-                    let mut any_ret = false;
-                    for c in cases {
-                        if let Some(t) = &c.test {
-                            self.scan_expr(t);
-                        }
-                        self.scan_stmts(&c.stmts);
-                        if c.stmts.iter().any(stmt_has_return) {
-                            any_ret = true;
-                        }
-                    }
-                    if !any_ret {
-                        self.in_branch = prev;
-                    }
-                }
-                UiStmt::For {
-                    init,
-                    cond,
-                    update,
-                    body,
-                    ..
-                } => {
-                    if let Some(fi) = init {
-                        match &**fi {
-                            UiForInit::Var { decls, .. } => {
-                                for d in decls {
-                                    if let Some(e) = &d.init {
-                                        self.scan_expr(e);
-                                    }
-                                }
-                            }
-                            UiForInit::Expr(e) => self.scan_expr(e),
-                        }
-                    }
-                    if let Some(c) = cond {
-                        self.scan_expr(c);
-                    }
-                    if let Some(u) = update {
-                        self.scan_expr(u);
-                    }
-                    let prev = self.in_branch;
-                    self.in_branch = true;
-                    self.scan_stmts(std::slice::from_ref(body));
-                    self.in_branch = prev;
-                }
-                UiStmt::ForOf {
-                    binding,
-                    iterable,
-                    body,
-                    ..
-                } => {
-                    self.scan_expr(iterable);
-                    if let UiBindingPattern::Ident(bname, _) = binding
-                        && let Some((prefix, _)) = self.resolve_draft_target(iterable)
-                    {
-                        self.draft_cursors.insert(bname.clone(), (prefix, true));
-                    }
-                    let prev = self.in_branch;
-                    self.in_branch = true;
-                    self.scan_stmts(std::slice::from_ref(body));
-                    self.in_branch = prev;
-                }
-                UiStmt::While { cond, body, .. } | UiStmt::DoWhile { body, cond, .. } => {
-                    self.scan_expr(cond);
-                    let prev = self.in_branch;
-                    self.in_branch = true;
-                    self.scan_stmts(std::slice::from_ref(body));
-                    self.in_branch = prev;
-                }
-                UiStmt::Expr(e, _) | UiStmt::Throw(e, _) => self.scan_expr(e),
-                _ => {}
-            }
-        }
-    }
-
-    fn scan_expr(&mut self, expr: &UiExpr) {
-        match expr {
-            UiExpr::Assign { target, value, .. } => {
-                if let Some((prefix, elem_sub)) = self.resolve_draft_target(target) {
-                    if let Some(sub) = elem_sub {
-                        self.record_write(ModelPath::ArrayElements(prefix.clone()));
-                        self.record_elem_domain_write(&prefix, sub);
-                    } else {
-                        // If replacing an entire array field `d.items = [...]`, mark both structure and elements!
-                        let is_arr = self
-                            .slice_type
-                            .as_ref()
-                            .and_then(|st| self.layout.resolve_field_chain(st, &prefix))
-                            .is_some_and(|t| matches!(t, ModelType::Array(_)));
-                        if is_arr {
-                            self.record_write(ModelPath::ArrayStructure(prefix.clone()));
-                            self.record_write(ModelPath::ArrayElements(prefix.clone()));
-                        }
-                        self.record_write(ModelPath::Field(prefix));
-                    }
-                } else if let UiExpr::Index { object, index, .. } = target.peel_parens() {
-                    if let Some(ResolvedSymbol::Buffer(bid)) =
-                        self.prog.resolve_member_symbol(self.mod_id, object)
-                    {
-                        let buf_id = self.prog.buffers[bid].buffer_id;
-                        self.record_write(ModelPath::Buffer(buf_id));
-                    }
-                    self.scan_expr(index);
-                }
-                self.scan_expr(value);
-            }
-            UiExpr::Update { expr: inner, .. } => {
-                if let Some((prefix, elem_sub)) = self.resolve_draft_target(inner) {
-                    if let Some(sub) = elem_sub {
-                        self.record_write(ModelPath::ArrayElements(prefix.clone()));
-                        self.record_elem_domain_write(&prefix, sub);
-                    } else {
-                        self.record_write(ModelPath::Field(prefix));
-                    }
-                }
-                self.scan_expr(inner);
-            }
-            UiExpr::Call { callee, args, .. } => {
-                // 1. Linear array mutation methods `d.items.push(...)`, `removeWhere(...)`, etc.
-                if let UiExpr::Member { object, prop, .. } = callee.peel_parens()
-                    && let Some((arr_prefix, None)) = self.resolve_draft_target(object)
-                    && matches!(
-                        prop.as_str(),
-                        "push"
-                            | "pop"
-                            | "insert"
-                            | "removeAt"
-                            | "removeWhere"
-                            | "swap"
-                            | "move"
-                            | "clear"
-                            | "truncate"
-                            | "sortBy"
-                            | "shift"
-                            | "unshift"
-                            | "splice"
-                            | "reverse"
-                    )
-                {
-                    self.record_write(ModelPath::ArrayStructure(arr_prefix.clone()));
-                    self.record_write(ModelPath::ArrayElements(arr_prefix));
-                }
-                // 2. Synchronous sub-transaction composition `subTx(d.slice, ...)`
-                if let Some(ResolvedSymbol::Tx(sub_tid)) =
-                    self.prog.resolve_member_symbol(self.mod_id, callee)
-                    && let Some(UiCallArg::Expr(first_arg)) = args.first()
-                    && let Some((prefix, elem_sub)) = self.resolve_draft_target(first_arg)
-                {
-                    self.sub_calls.push((sub_tid, prefix, elem_sub.is_some()));
-                }
-                // 3. `nextRandom(d)` mutates `d.seed` (or root)
-                if let Some(ResolvedSymbol::Intrinsic(IntrinsicKind::NextRandom)) =
-                    self.prog.resolve_member_symbol(self.mod_id, callee)
-                    && let Some(UiCallArg::Expr(first_arg)) = args.first()
-                    && let Some((mut prefix, None)) = self.resolve_draft_target(first_arg)
-                {
-                    prefix.push("seed".to_owned());
-                    self.record_write(ModelPath::Field(prefix));
-                }
-                // 4. `perceus-ui/nav` draft helpers `push(d.nav, r)`, `pop(d.nav)`, `replace(d.nav, r)`, `resetTo(d.nav, r)`
-                if let Some(ResolvedSymbol::Helper(hid)) =
-                    self.prog.resolve_member_symbol(self.mod_id, callee)
-                    && self.prog.modules[self.prog.helpers[hid].module_id]
-                        .logical_path
-                        .ends_with("perceus-ui/nav.tsx")
-                    && matches!(
-                        self.prog.helpers[hid].local_name.as_str(),
-                        "push" | "pop" | "replace" | "resetTo"
-                    )
-                    && let Some(UiCallArg::Expr(first_arg)) = args.first()
-                    && let Some((prefix, None)) = self.resolve_draft_target(first_arg)
-                {
-                    let mut stack_p = prefix.clone();
-                    stack_p.push("stack".to_owned());
-                    let mut idx_p = prefix;
-                    idx_p.push("index".to_owned());
-                    self.record_write(ModelPath::ArrayStructure(stack_p.clone()));
-                    self.record_write(ModelPath::ArrayElements(stack_p));
-                    self.record_write(ModelPath::Field(idx_p));
-                }
-                self.scan_expr(callee);
-                for a in args {
-                    {
-                        let (UiCallArg::Expr(e) | UiCallArg::Spread(e, _)) = a;
-                        self.scan_expr(e);
-                    }
-                }
-            }
-            UiExpr::Member { object, prop, .. } => {
-                if let Some((mut prefix, elem_sub)) = self.resolve_draft_target(object) {
-                    if elem_sub.is_none() {
-                        if prop == "length" {
-                            self.reads.insert(ModelPath::ArrayStructure(prefix));
-                        } else {
-                            prefix.push(prop.clone());
-                            self.reads.insert(ModelPath::Field(prefix));
-                        }
-                    }
-                } else {
-                    self.scan_expr(object);
-                }
-            }
-            UiExpr::Index { object, index, .. } => {
-                self.scan_expr(object);
-                self.scan_expr(index);
-            }
-            UiExpr::Paren(e, _)
-            | UiExpr::NonNull(e, _)
-            | UiExpr::TypeAs { expr: e, .. }
-            | UiExpr::Unary { expr: e, .. } => self.scan_expr(e),
-            UiExpr::Binary { left, right, .. } => {
-                self.scan_expr(left);
-                self.scan_expr(right);
-            }
-            UiExpr::Cond {
-                cond,
-                then_expr,
-                else_expr,
-                ..
-            } => {
-                self.scan_expr(cond);
-                self.scan_expr(then_expr);
-                self.scan_expr(else_expr);
-            }
-            UiExpr::Object(props, _) => {
-                for p in props {
-                    if let UiObjProp::KeyVal { value, .. } | UiObjProp::Spread { expr: value, .. } =
-                        p
-                    {
-                        self.scan_expr(value);
-                    }
-                }
-            }
-            UiExpr::Array(elems, _) => {
-                for el in elems {
-                    if let UiArrayElem::Expr(e) | UiArrayElem::Spread(e, _) = el {
-                        self.scan_expr(e);
-                    }
-                }
-            }
-            UiExpr::Template { parts, .. } => {
-                for (e, _) in parts {
-                    self.scan_expr(e);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn stmt_has_return(stmt: &UiStmt) -> bool {
-    match stmt {
-        UiStmt::Return(..) => true,
-        UiStmt::Block(b, _) => b.iter().any(stmt_has_return),
-        UiStmt::If {
-            then_branch,
-            else_branch,
-            ..
-        } => stmt_has_return(then_branch) || else_branch.as_deref().is_some_and(stmt_has_return),
-        UiStmt::Switch { cases, .. } => cases.iter().any(|c| c.stmts.iter().any(stmt_has_return)),
-        _ => false,
-    }
-}
-
-// ---- Component View Analysis (`PUI301`, `PUI310`, `PUI311`, `PUI312`, `PUI320`, `PUI402`, `PUI403`) ----
-
-fn analyze_component_view(
-    prog: &mut LinkedProgram,
-    layout: &ModelLayout,
-    helpers: &[HelperSummary],
-    comp_id: usize,
-    readers: &mut Vec<ReaderSite>,
-) -> ComponentSummary {
-    let mod_id = prog.components[comp_id].module_id;
-    let comp_name = prog.components[comp_id].local_name.clone();
-    let params = prog.components[comp_id].params.clone();
-    let body = prog.components[comp_id].body.clone();
-
-    let is_root_view = prog
-        .app
-        .as_ref()
-        .is_some_and(|a| a.view_sym == ResolvedSymbol::Component(comp_id));
-
-    // Determine domain and Focus/handler-prop bindings in scope!
-    let mut focus_vars: BTreeMap<String, (DomainId, Vec<String>, Option<ModelType>)> =
-        BTreeMap::new();
-    let mut handler_props: BTreeSet<String> = BTreeSet::new();
-    let mut props_param_name: Option<String> = None;
-    let mut props_focus_fields: BTreeMap<String, (DomainId, Option<ModelType>)> = BTreeMap::new();
-    let mut props_handler_fields: BTreeSet<String> = BTreeSet::new();
-
-    if is_root_view {
-        if let Some(p0) = params.first()
-            && let Some(pname) = p0.ident_name()
-        {
-            focus_vars.insert(pname.to_owned(), (0, Vec::new(), layout.root_type.clone()));
-        }
-    } else if let Some(p0) = params.first() {
-        let p_fields = extract_component_prop_fields(prog, mod_id, p0);
-        for (fname, fty) in &p_fields {
-            if matches!(
-                fty,
-                crate::engine::compiler::ui::ast::UiType::Function { .. }
-            ) {
-                props_handler_fields.insert(fname.clone());
-            } else if let Some(mty) = resolve_focus_prop_model_type(prog, layout, mod_id, fty) {
-                let dom = layout.elem_type_to_domain.get(&mty).copied().unwrap_or(0);
-                props_focus_fields.insert(fname.clone(), (dom, Some(mty)));
-            }
-        }
-        match &p0.pattern {
-            UiBindingPattern::Ident(pname, _) => {
-                props_param_name = Some(pname.clone());
-            }
-            UiBindingPattern::Object(obj_props, _) => {
-                for op in obj_props {
-                    if let UiBindingPattern::Ident(bname, _) = &op.target {
-                        if props_handler_fields.contains(&op.key) {
-                            handler_props.insert(bname.clone());
-                        } else if let Some((dom, mty)) = props_focus_fields.get(&op.key) {
-                            focus_vars.insert(bname.clone(), (*dom, Vec::new(), mty.clone()));
-                        }
-                    }
-                }
-            }
-            UiBindingPattern::Array(..) => {}
-        }
-    }
-
-    let mut analyzer = ViewAnalyzer {
-        prog,
-        layout,
-        helpers,
-        mod_id,
-        comp_id: Some(comp_id),
-        comp_name,
-        focus_vars,
-        derived_reads: BTreeMap::new(),
-        handler_props,
-        props_param_name,
-        props_focus_fields,
-        props_handler_fields,
-        local_vars: BTreeSet::new(),
-        local_fields: Vec::new(),
-        reader_ids: Vec::new(),
-        child_components: BTreeSet::new(),
-        readers,
-    };
-
-    analyzer.analyze_stmts(&body);
-
-    ComponentSummary {
-        comp_id,
-        reader_ids: analyzer.reader_ids,
-        child_components: analyzer.child_components,
-        local_fields: analyzer.local_fields,
-    }
-}
-
-fn analyze_subscriptions_fn(
-    prog: &mut LinkedProgram,
-    layout: &ModelLayout,
-    helpers: &[HelperSummary],
-    helper_id: usize,
-    readers: &mut Vec<ReaderSite>,
-) -> usize {
-    let mod_id = prog.helpers[helper_id].module_id;
-    let params = prog.helpers[helper_id].params.clone();
-    let body = prog.helpers[helper_id].body.clone();
-    let mut focus_vars = BTreeMap::new();
-    if let Some(p0) = params.first()
-        && let Some(pname) = p0.ident_name()
-    {
-        focus_vars.insert(pname.to_owned(), (0, Vec::new(), layout.root_type.clone()));
-    }
-    let mut analyzer = ViewAnalyzer {
-        prog,
-        layout,
-        helpers,
-        mod_id,
-        comp_id: None,
-        comp_name: "subscriptions".to_owned(),
-        focus_vars,
-        derived_reads: BTreeMap::new(),
-        handler_props: BTreeSet::new(),
-        props_param_name: None,
-        props_focus_fields: BTreeMap::new(),
-        props_handler_fields: BTreeSet::new(),
-        local_vars: BTreeSet::new(),
-        local_fields: Vec::new(),
-        reader_ids: Vec::new(),
-        child_components: BTreeSet::new(),
-        readers,
-    };
-    let mut all_sub_paths: BTreeSet<ModelPath> = BTreeSet::new();
-    analyzer.collect_sub_stmts(&body, &mut all_sub_paths);
-    let rid = analyzer.readers.len();
-    analyzer.readers.push(ReaderSite {
-        id: rid,
-        domain_id: 0,
-        owner_component: None,
-        label: "subscriptions".to_owned(),
-        paths: all_sub_paths,
-    });
-    rid
-}
-
-pub fn extract_component_prop_fields(
-    prog: &LinkedProgram,
-    mod_id: ModuleId,
-    param: &UiParam,
-) -> Vec<(String, crate::engine::compiler::ui::ast::UiType)> {
-    let Some(ty) = &param.ty else {
-        return Vec::new();
-    };
-    match ty {
-        crate::engine::compiler::ui::ast::UiType::Object(obj) => obj
-            .fields
-            .iter()
-            .map(|f| (f.name.clone(), f.ty.clone()))
-            .collect(),
-        crate::engine::compiler::ui::ast::UiType::Ref { name, .. } => {
-            match prog.resolve_type(mod_id, name) {
-                Some(crate::engine::compiler::ui::module_graph::ResolvedTypeRef::Interface(
-                    iid,
-                )) => prog.interfaces[iid]
-                    .decl
-                    .obj
-                    .fields
-                    .iter()
-                    .map(|f| (f.name.clone(), f.ty.clone()))
-                    .collect(),
-                Some(crate::engine::compiler::ui::module_graph::ResolvedTypeRef::TypeAlias(
-                    aid,
-                )) => {
-                    if let crate::engine::compiler::ui::ast::UiType::Object(obj) =
-                        &prog.type_aliases[aid].decl.ty
-                    {
-                        obj.fields
-                            .iter()
-                            .map(|f| (f.name.clone(), f.ty.clone()))
-                            .collect()
-                    } else {
-                        Vec::new()
-                    }
-                }
-                _ => Vec::new(),
-            }
-        }
-        _ => Vec::new(),
-    }
-}
-
-pub fn resolve_focus_prop_model_type(
-    prog: &LinkedProgram,
-    layout: &ModelLayout,
-    mod_id: ModuleId,
-    ty: &crate::engine::compiler::ui::ast::UiType,
-) -> Option<ModelType> {
-    let crate::engine::compiler::ui::ast::UiType::Ref {
-        name, type_args, ..
-    } = ty
-    else {
-        return None;
-    };
-    if name != "Focus" {
-        return None;
-    }
-    let inner = type_args.first()?;
-    match inner {
-        crate::engine::compiler::ui::ast::UiType::Ref { name: iname, .. } => {
-            if let Some(crate::engine::compiler::ui::module_graph::ResolvedTypeRef::Interface(
-                iid,
-            )) = prog.resolve_type(mod_id, iname)
-            {
-                let orig = &prog.interfaces[iid].local_name;
-                return layout
-                    .structs
-                    .iter()
-                    .find(|s| s.original_name == *orig)
-                    .map(|s| ModelType::Struct(s.id));
-            }
-            layout.root_type.clone()
-        }
-        crate::engine::compiler::ui::ast::UiType::Array(elem, _) => {
-            if let crate::engine::compiler::ui::ast::UiType::Ref { name: ename, .. } = elem.as_ref()
-                && let Some(crate::engine::compiler::ui::module_graph::ResolvedTypeRef::Interface(
-                    iid,
-                )) = prog.resolve_type(mod_id, ename)
-            {
-                let orig = &prog.interfaces[iid].local_name;
-                if let Some(st) = layout.structs.iter().find(|s| s.original_name == *orig) {
-                    return Some(ModelType::Array(Box::new(ModelType::Struct(st.id))));
-                }
-            }
-            None
-        }
-        _ => layout.root_type.clone(),
-    }
-}
-
-struct ViewAnalyzer<'a> {
-    prog: &'a mut LinkedProgram,
-    layout: &'a ModelLayout,
-    helpers: &'a [HelperSummary],
-    mod_id: ModuleId,
-    comp_id: Option<usize>,
-    comp_name: String,
-    focus_vars: BTreeMap<String, (DomainId, Vec<String>, Option<ModelType>)>,
-    /// `derived_const_name -> Vec<(DomainId, ModelPath)>`
-    derived_reads: BTreeMap<String, Vec<(DomainId, ModelPath)>>,
-    handler_props: BTreeSet<String>,
-    props_param_name: Option<String>,
-    props_focus_fields: BTreeMap<String, (DomainId, Option<ModelType>)>,
-    props_handler_fields: BTreeSet<String>,
-    local_vars: BTreeSet<String>,
-    local_fields: Vec<(String, LocalFieldKind)>,
-    reader_ids: Vec<usize>,
-    child_components: BTreeSet<usize>,
-    readers: &'a mut Vec<ReaderSite>,
-}
-
-impl<'a> ViewAnalyzer<'a> {
-    fn add_reader(&mut self, label: String, reads: &[(DomainId, ModelPath)]) {
-        let mut by_dom: BTreeMap<DomainId, BTreeSet<ModelPath>> = BTreeMap::new();
-        for (dom, path) in reads {
-            by_dom.entry(*dom).or_default().insert(path.clone());
-        }
-        for (dom, paths) in by_dom {
-            if !paths.is_empty() {
-                let id = self.readers.len();
-                self.readers.push(ReaderSite {
-                    id,
-                    domain_id: dom,
-                    owner_component: self.comp_id,
-                    label: label.clone(),
-                    paths,
-                });
-                self.reader_ids.push(id);
-            }
-        }
-    }
-
-    fn resolve_focus_chain(
-        &self,
-        expr: &UiExpr,
-    ) -> Option<(DomainId, Vec<String>, Option<ModelType>)> {
-        match expr.peel_parens() {
-            UiExpr::Ident(n, _) => self.focus_vars.get(n).cloned(),
-            UiExpr::Member { object, prop, .. } => {
-                if let UiExpr::Ident(obj_n, _) = object.peel_parens()
-                    && self.props_param_name.as_deref() == Some(obj_n.as_str())
-                    && let Some((dom, mty)) = self.props_focus_fields.get(prop)
-                {
-                    return Some((*dom, Vec::new(), mty.clone()));
-                }
-                let (dom, mut chain, mty) = self.resolve_focus_chain(object)?;
-                if prop == "length" {
-                    return Some((dom, chain, Some(ModelType::Number)));
-                }
-                chain.push(prop.clone());
-                let next_ty = mty.and_then(|t| self.layout.resolve_single_field(&t, prop));
-                Some((dom, chain, next_ty))
-            }
-            UiExpr::Index { object, .. } => {
-                let (dom, chain, mty) = self.resolve_focus_chain(object)?;
-                let elem_ty = match mty {
-                    Some(ModelType::Array(e)) => Some(*e),
-                    _ => None,
-                };
-                Some((dom, chain, elem_ty))
-            }
-            _ => None,
-        }
-    }
-
-    fn is_handler_prop_expr(&self, expr: &UiExpr) -> bool {
-        match expr.peel_parens() {
-            UiExpr::Ident(n, _) => self.handler_props.contains(n),
-            UiExpr::Member { object, prop, .. } => {
-                if let UiExpr::Ident(obj_n, _) = object.peel_parens()
-                    && self.props_param_name.as_deref() == Some(obj_n.as_str())
-                {
-                    return self.props_handler_fields.contains(prop);
-                }
-                false
-            }
-            _ => false,
-        }
-    }
-
-    fn is_non_scalar_focus_expr(&self, expr: &UiExpr) -> bool {
-        if let Some((_, _, mty)) = self.resolve_focus_chain(expr) {
-            mty.is_none_or(|t| t.is_non_scalar_heap())
-        } else {
-            false
-        }
-    }
-
-    fn analyze_stmts(&mut self, stmts: &[UiStmt]) {
-        for stmt in stmts {
-            match stmt {
-                UiStmt::Block(b, _) => self.analyze_stmts(b),
-                UiStmt::Var { decls, .. } => {
-                    for d in decls {
-                        let Some(init) = &d.init else {
-                            continue;
-                        };
-                        // 1. Check `const ui = local({ open: false, text: "" })` (`PUI320`, `PUI312`)
-                        if let UiExpr::Call {
-                            callee, args, span, ..
-                        } = init.peel_parens()
-                            && let Some(ResolvedSymbol::Intrinsic(IntrinsicKind::Local)) =
-                                self.prog.resolve_member_symbol(self.mod_id, callee)
-                        {
-                            if let UiBindingPattern::Ident(lname, _) = &d.pattern {
-                                self.local_vars.insert(lname.clone());
-                            }
-                            self.validate_local_call(args, *span);
-                            continue;
-                        }
-
-                        // 2. Check `const { item, onRemove } = props;`
-                        if let UiBindingPattern::Object(oprops, _) = &d.pattern
-                            && let UiExpr::Ident(rhs_name, _) = init.peel_parens()
-                            && self.props_param_name.as_deref() == Some(rhs_name.as_str())
-                        {
-                            for op in oprops {
-                                if let UiBindingPattern::Ident(bname, _) = &op.target {
-                                    if self.props_handler_fields.contains(&op.key) {
-                                        self.handler_props.insert(bname.clone());
-                                    } else if let Some((dom, mty)) =
-                                        self.props_focus_fields.get(&op.key)
-                                    {
-                                        self.focus_vars
-                                            .insert(bname.clone(), (*dom, Vec::new(), mty.clone()));
-                                    }
-                                }
-                            }
-                            continue;
-                        }
-
-                        // 3. Derived `const` value or Focus slice alias
-                        let mut expr_reads = Vec::new();
-                        self.analyze_view_expr(init, &mut expr_reads, false);
-                        if let UiBindingPattern::Ident(vname, _) = &d.pattern {
-                            if let Some(fc) = self.resolve_focus_chain(init)
-                                && fc.2.as_ref().is_some_and(ModelType::is_non_scalar_heap)
-                            {
-                                self.focus_vars.insert(vname.clone(), fc);
-                            } else {
-                                self.derived_reads.insert(vname.clone(), expr_reads);
-                            }
-                        }
-                    }
-                }
-                UiStmt::Return(Some(e), _) => {
-                    let mut reads = Vec::new();
-                    self.analyze_view_expr(e, &mut reads, false);
-                    if !reads.is_empty() {
-                        self.add_reader(format!("{}:return", self.comp_name), &reads);
-                    }
-                }
-                UiStmt::If {
-                    cond,
-                    then_branch,
-                    else_branch,
-                    ..
-                } => {
-                    let mut creads = Vec::new();
-                    self.analyze_view_expr(cond, &mut creads, false);
-                    self.add_reader(format!("{}:if", self.comp_name), &creads);
-                    self.analyze_stmts(std::slice::from_ref(then_branch));
-                    if let Some(el) = else_branch {
-                        self.analyze_stmts(std::slice::from_ref(el));
-                    }
-                }
-                UiStmt::Switch { disc, cases, .. } => {
-                    let mut dreads = Vec::new();
-                    self.analyze_view_expr(disc, &mut dreads, false);
-                    self.add_reader(format!("{}:switch", self.comp_name), &dreads);
-                    for c in cases {
-                        if let Some(t) = &c.test {
-                            let mut tr = Vec::new();
-                            self.analyze_view_expr(t, &mut tr, false);
-                            self.add_reader(format!("{}:case", self.comp_name), &tr);
-                        }
-                        self.analyze_stmts(&c.stmts);
-                    }
-                }
-                UiStmt::Expr(e, _) => {
-                    let mut reads = Vec::new();
-                    self.analyze_view_expr(e, &mut reads, false);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn validate_local_call(&mut self, args: &[UiCallArg], span: Span) {
-        let Some(UiCallArg::Expr(obj_expr)) = args.first() else {
-            let ui_sp = self.prog.span_of(self.mod_id, span);
-            self.prog.diagnostics.push(UiDiagnostic::error(
-                "PUI320",
-                ui_sp,
-                "`local(...)` expects an object literal of scalar or string fields.",
-                "Write `local({ open: false, text: \"\" })`.",
-            ));
-            return;
-        };
-        let UiExpr::Object(props, _) = obj_expr.peel_parens() else {
-            let ui_sp = self.prog.span_of(self.mod_id, span);
-            self.prog.diagnostics.push(UiDiagnostic::error(
-                "PUI320",
-                ui_sp,
-                "`local(...)` initializer must be a flat object literal of numbers, booleans, or strings.",
-                "Move complex or dynamic objects into `Model`.",
-            ));
-            return;
-        };
-        for p in props {
-            let UiObjProp::KeyVal {
-                key,
-                value,
-                span: psp,
-                ..
-            } = p
-            else {
-                let ui_sp = self.prog.span_of(self.mod_id, span);
-                self.prog.diagnostics.push(UiDiagnostic::error(
-                    "PUI320",
-                    ui_sp,
-                    "Spread and methods are not allowed in `local({ ... })`.",
-                    "List each scalar or string field explicitly.",
-                ));
-                continue;
-            };
-            if self.is_non_scalar_focus_expr(value) {
-                let ui_sp = self.prog.span_of(self.mod_id, *psp);
-                self.prog.diagnostics.push(UiDiagnostic::error(
-                    "PUI312",
-                    ui_sp,
-                    format!(
-                        "Storing model object `{key}` in `local(...)` lets a model reference escape the view borrow."
-                    ),
-                    "Store only the item's scalar key/id or a scalar field in `local(...)`.",
-                ));
-                continue;
-            }
-            match classify_local_init_expr(value) {
-                Some(kind) => self.local_fields.push((key.clone(), kind)),
-                None => {
-                    let ui_sp = self.prog.span_of(self.mod_id, *psp);
-                    self.prog.diagnostics.push(UiDiagnostic::error(
-                        "PUI320",
-                        ui_sp,
-                        format!(
-                            "Invalid `local` field `{key}`: local transient state holds only `number`, `boolean`, or `string`."
-                        ),
-                        "Move structured objects, arrays, or nullable records to `Model`.",
-                    ));
-                }
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn analyze_view_expr(
-        &mut self,
-        expr: &UiExpr,
-        reads: &mut Vec<(DomainId, ModelPath)>,
-        allow_inline_arrow: bool,
-    ) {
-        match expr {
-            UiExpr::Ident(name, _) => {
-                if let Some((dom, chain, _)) = self.focus_vars.get(name) {
-                    reads.push((*dom, ModelPath::Field(chain.clone())));
-                } else if let Some(dr) = self.derived_reads.get(name) {
-                    reads.extend(dr.iter().cloned());
-                } else if let Some(ResolvedSymbol::Buffer(bid)) =
-                    self.prog.resolve_value(self.mod_id, name)
-                {
-                    reads.push((0, ModelPath::Buffer(self.prog.buffers[bid].buffer_id)));
-                }
-            }
-            UiExpr::Member { object, prop, .. } => {
-                if let Some((dom, mut chain, _)) = self.resolve_focus_chain(object) {
-                    if prop == "length" {
-                        reads.push((dom, ModelPath::ArrayStructure(chain)));
-                    } else {
-                        chain.push(prop.clone());
-                        reads.push((dom, ModelPath::Field(chain)));
-                    }
-                } else {
-                    self.analyze_view_expr(object, reads, false);
-                }
-            }
-            UiExpr::Index { object, index, .. } => {
-                if let Some((dom, chain, _)) = self.resolve_focus_chain(object) {
-                    reads.push((dom, ModelPath::ArrayElements(chain.clone())));
-                    reads.push((dom, ModelPath::Field(chain)));
-                } else if let Some(ResolvedSymbol::Buffer(bid)) =
-                    self.prog.resolve_member_symbol(self.mod_id, object)
-                {
-                    reads.push((0, ModelPath::Buffer(self.prog.buffers[bid].buffer_id)));
-                } else {
-                    self.analyze_view_expr(object, reads, false);
-                }
-                self.analyze_view_expr(index, reads, false);
-            }
-            UiExpr::Assign {
-                target,
-                value,
-                span,
-                ..
-            } => {
-                // View body may NOT mutate state (`PUI301`)!
-                let ui_sp = self.prog.span_of(self.mod_id, *span);
-                self.prog.diagnostics.push(UiDiagnostic::error(
-                    "PUI301",
-                    ui_sp,
-                    "Views must be pure and cannot mutate state or local transients during render.",
-                    "Perform state changes inside `tx(...)` transactions or event handlers (`onPress={() => ...}`).",
-                ));
-                self.analyze_view_expr(target, reads, false);
-                self.analyze_view_expr(value, reads, false);
-            }
-            UiExpr::Update {
-                expr: inner, span, ..
-            } => {
-                let ui_sp = self.prog.span_of(self.mod_id, *span);
-                self.prog.diagnostics.push(UiDiagnostic::error(
-                    "PUI301",
-                    ui_sp,
-                    "Views must be pure and cannot increment or decrement state during render.",
-                    "Move mutations into a `tx(...)` transaction.",
-                ));
-                self.analyze_view_expr(inner, reads, false);
-            }
-            UiExpr::Array(elems, _) => {
-                for el in elems {
-                    match el {
-                        UiArrayElem::Spread(sp_expr, sp_span) => {
-                            if self.resolve_focus_chain(sp_expr).is_some() {
-                                let ui_sp = self.prog.span_of(self.mod_id, *sp_span);
-                                self.prog.diagnostics.push(UiDiagnostic::error(
-                                    "PUI310",
-                                    ui_sp,
-                                    "Spreading a model array `[...arr]` in a view materializes a new array of model references, breaking linear tree ownership.",
-                                    "Use `<For each={arr} where={...} order={...}>` or `select(arr, { where, order })`.",
-                                ));
-                            }
-                            self.analyze_view_expr(sp_expr, reads, false);
-                        }
-                        UiArrayElem::Expr(e) => {
-                            if self.is_non_scalar_focus_expr(e) {
-                                let ui_sp = self.prog.span_of(self.mod_id, e.span());
-                                self.prog.diagnostics.push(UiDiagnostic::error(
-                                    "PUI312",
-                                    ui_sp,
-                                    "Storing a model object inside a new array literal in a view lets a model reference escape.",
-                                    "Keep derived values as scalars, strings, or `select(...)` index views.",
-                                ));
-                            }
-                            self.analyze_view_expr(e, reads, false);
-                        }
-                        UiArrayElem::Hole => {}
-                    }
-                }
-            }
-            UiExpr::Arrow {
-                params, body, span, ..
-            } => {
-                if !allow_inline_arrow {
-                    // Check if this arrow captures any `Focus` variable (`PUI312`)!
-                    if self.arrow_captures_focus(params, body) {
-                        let ui_sp = self.prog.span_of(self.mod_id, *span);
-                        self.prog.diagnostics.push(UiDiagnostic::error(
-                            "PUI312",
-                            ui_sp,
-                            "A closure in a view cannot capture a `Focus` / model reference.",
-                            "Pass handlers directly on `on*` event attributes so the compiler hoists them without closures.",
-                        ));
-                    }
-                }
-                match body {
-                    UiArrowBody::Expr(e) => self.analyze_view_expr(e, reads, false),
-                    UiArrowBody::Block(b) => {
-                        for st in b {
-                            if let UiStmt::Return(Some(re), _) | UiStmt::Expr(re, _) = st {
-                                self.analyze_view_expr(re, reads, false);
-                            }
-                        }
-                    }
-                }
-            }
-            UiExpr::Call {
-                callee, args, span, ..
-            } => {
-                // 1. Check `PUI402`: calling a `tx(...)` in a view body!
-                if let Some(ResolvedSymbol::Tx(tid)) =
-                    self.prog.resolve_member_symbol(self.mod_id, callee)
-                {
-                    let tx_name = self.prog.txs[tid].local_name.clone();
-                    let ui_sp = self.prog.span_of(self.mod_id, *span);
-                    self.prog.diagnostics.push(UiDiagnostic::error(
-                        "PUI402",
-                        ui_sp,
-                        format!(
-                            "Transaction `{tx_name}(...)` cannot be dispatched in the body of a view."
-                        ),
-                        format!(
-                            "Wrap the dispatch in an event handler arrow: `() => {tx_name}(...)`."
-                        ),
-                    ));
-                    return;
-                }
-
-                // 2. Check `PUI403`: calling a handler prop in a view body!
-                if self.is_handler_prop_expr(callee) {
-                    let ui_sp = self.prog.span_of(self.mod_id, *span);
-                    self.prog.diagnostics.push(UiDiagnostic::error(
-                        "PUI403",
-                        ui_sp,
-                        "Handler prop cannot be called directly in the body of a view.",
-                        "Pass the handler prop to an event attribute (`onPress={props.onAction}`) or call it inside an event handler arrow (`onPress={() => props.onAction()}`).",
-                    ));
-                    return;
-                }
-
-                // 3. Check `PUI301`: impure global call (`Date.now()`, `Math.random()`, `ui.*`, etc.)
-                if let Some(reason) = is_impure_global_call(self.prog, self.mod_id, callee) {
-                    let ui_sp = self.prog.span_of(self.mod_id, *span);
-                    self.prog.diagnostics.push(UiDiagnostic::error(
-                        "PUI301",
-                        ui_sp,
-                        format!("View is not pure: {reason}."),
-                        "Compute outside results in ports/subscriptions and store the data in `Model`.",
-                    ));
-                }
-
-                // 4. Check array methods on a model array (`PUI310`, `PUI311`, or valid borrow combinators!)
-                if let UiExpr::Member { object, prop, .. } = callee.peel_parens()
-                    && let Some((dom, arr_chain, _)) = self.resolve_focus_chain(object)
-                {
-                    if matches!(
-                        prop.as_str(),
-                        "map" | "filter" | "slice" | "concat" | "flat" | "flatMap"
-                    ) {
-                        let ui_sp = self.prog.span_of(self.mod_id, *span);
-                        self.prog.diagnostics.push(UiDiagnostic::error(
-                            "PUI310",
-                            ui_sp,
-                            format!(
-                                "`arr.{prop}(...)` materializes a new array of model elements, breaking unique tree ownership."
-                            ),
-                            "Use `<For each={arr} where={...} order={...}>`, `select(arr, { where, order })`, or `count(arr, ...)`.",
-                        ));
-                        return;
-                    }
-                    if matches!(
-                        prop.as_str(),
-                        "sort" | "reverse" | "toSorted" | "toReversed"
-                    ) {
-                        let ui_sp = self.prog.span_of(self.mod_id, *span);
-                        self.prog.diagnostics.push(UiDiagnostic::error(
-                            "PUI311",
-                            ui_sp,
-                            format!("`arr.{prop}(...)` is not allowed on a borrowed model array in a view."),
-                            "Use `<For each={arr} order={(a, b) => ...}>` or `select(arr, { order: (a, b) => ... })`.",
-                        ));
-                        return;
-                    }
-                    if matches!(
-                        prop.as_str(),
-                        "push" | "pop" | "shift" | "unshift" | "splice" | "fill" | "copyWithin"
-                    ) {
-                        let ui_sp = self.prog.span_of(self.mod_id, *span);
-                        self.prog.diagnostics.push(UiDiagnostic::error(
-                            "PUI301",
-                            ui_sp,
-                            format!("View cannot call mutating array method `arr.{prop}(...)`."),
-                            "Perform model array mutations inside a `tx(...)` transaction.",
-                        ));
-                        return;
-                    }
-                    // Valid borrow-only array combinator (`some`, `every`, `includes`, `indexOf`, `find`, `findIndex`, `reduce`)!
-                    if matches!(
-                        prop.as_str(),
-                        "some" | "every" | "includes" | "indexOf" | "find" | "findIndex" | "reduce"
-                    ) {
-                        reads.push((dom, ModelPath::ArrayStructure(arr_chain.clone())));
-                        reads.push((dom, ModelPath::ArrayElements(arr_chain)));
-                        for a in args {
-                            if let UiCallArg::Expr(e) = a {
-                                self.analyze_combinator_callback(e, dom, reads);
-                            }
-                        }
-                        return;
-                    }
-                }
-
-                // 5. Built-in prelude array combinators (`count`, `sum`, `min`, `max`, `select`)
-                if let Some(ResolvedSymbol::Intrinsic(intr)) =
-                    self.prog.resolve_member_symbol(self.mod_id, callee)
-                    && matches!(
-                        intr,
-                        IntrinsicKind::Count
-                            | IntrinsicKind::Sum
-                            | IntrinsicKind::Min
-                            | IntrinsicKind::Max
-                            | IntrinsicKind::Select
-                    )
-                {
-                    if let Some(UiCallArg::Expr(arr_arg)) = args.first() {
-                        if let Some((dom, arr_chain, _)) = self.resolve_focus_chain(arr_arg) {
-                            reads.push((dom, ModelPath::ArrayStructure(arr_chain.clone())));
-                            reads.push((dom, ModelPath::ArrayElements(arr_chain)));
-                            for a in args.iter().skip(1) {
-                                if let UiCallArg::Expr(e) = a {
-                                    self.analyze_combinator_callback(e, dom, reads);
-                                }
-                            }
-                            return;
-                        }
-                        self.analyze_view_expr(arr_arg, reads, false);
-                    }
-                    for a in args.iter().skip(1) {
-                        if let UiCallArg::Expr(e) = a {
-                            self.analyze_view_expr(e, reads, true);
-                        }
-                    }
-                    return;
-                }
-
-                // 6. Helper function call: check call-graph purity (`PUI301`) and inherit parameter read sets!
-                if let Some(ResolvedSymbol::Helper(hid)) =
-                    self.prog.resolve_member_symbol(self.mod_id, callee)
-                {
-                    if !self.helpers[hid].is_pure {
-                        let ui_sp = self.prog.span_of(self.mod_id, *span);
-                        let hname = self.prog.helpers[hid].local_name.clone();
-                        let mut diag = UiDiagnostic::error(
-                            "PUI301",
-                            ui_sp,
-                            format!(
-                                "View calls impure helper `{hname}(...)`, violating view purity."
-                            ),
-                            "Ensure helpers called from views only read parameters and compute pure values.",
-                        );
-                        if let Some((imp_mod, imp_sp, ref reason)) = self.helpers[hid].impure_site {
-                            let rel_sp = self.prog.span_of(imp_mod, imp_sp);
-                            diag = diag.with_related(
-                                rel_sp,
-                                format!("`{hname}` is impure here ({reason})"),
-                            );
-                        }
-                        self.prog.diagnostics.push(diag);
-                    }
-                    for &bid in &self.helpers[hid].buffer_reads {
-                        reads.push((0, ModelPath::Buffer(bid)));
-                    }
-                    for (idx, a) in args.iter().enumerate() {
-                        if let UiCallArg::Expr(e) = a {
-                            if let Some((dom, prefix, _)) = self.resolve_focus_chain(e)
-                                && let Some(p_reads) = self.helpers[hid].param_reads.get(idx)
-                            {
-                                for pr in p_reads {
-                                    reads.push((dom, prefix_model_path(&prefix, pr)));
-                                }
-                            } else {
-                                self.analyze_view_expr(e, reads, false);
-                            }
-                        }
-                    }
-                    return;
-                }
-
-                self.analyze_view_expr(callee, reads, false);
-                for a in args {
-                    {
-                        let (UiCallArg::Expr(e) | UiCallArg::Spread(e, _)) = a;
-                        self.analyze_view_expr(e, reads, false);
-                    }
-                }
-            }
-            UiExpr::Jsx(j) => self.analyze_jsx(j),
-            UiExpr::Paren(e, _)
-            | UiExpr::NonNull(e, _)
-            | UiExpr::TypeAs { expr: e, .. }
-            | UiExpr::Unary { expr: e, .. } => self.analyze_view_expr(e, reads, allow_inline_arrow),
-            UiExpr::Binary { left, right, .. } => {
-                self.analyze_view_expr(left, reads, false);
-                self.analyze_view_expr(right, reads, false);
-            }
-            UiExpr::Cond {
-                cond,
-                then_expr,
-                else_expr,
-                ..
-            } => {
-                self.analyze_view_expr(cond, reads, false);
-                self.analyze_view_expr(then_expr, reads, false);
-                self.analyze_view_expr(else_expr, reads, false);
-            }
-            UiExpr::Object(props, _) => {
-                for p in props {
-                    if let UiObjProp::KeyVal { value, .. } | UiObjProp::Spread { expr: value, .. } =
-                        p
-                    {
-                        self.analyze_view_expr(value, reads, allow_inline_arrow);
-                    }
-                }
-            }
-            UiExpr::Template { parts, .. } => {
-                for (e, _) in parts {
-                    self.analyze_view_expr(e, reads, false);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn analyze_combinator_callback(
-        &mut self,
-        expr: &UiExpr,
-        arr_dom: DomainId,
-        reads: &mut Vec<(DomainId, ModelPath)>,
-    ) {
-        match expr.peel_parens() {
-            UiExpr::Arrow { params, body, .. } => {
-                let saved = self.focus_vars.clone();
-                if let Some(p0) = params.first()
-                    && let Some(pn) = p0.ident_name()
-                {
-                    self.focus_vars
-                        .insert(pn.to_owned(), (arr_dom, Vec::new(), None));
-                }
-                match body {
-                    UiArrowBody::Expr(e) => self.analyze_view_expr(e, reads, false),
-                    UiArrowBody::Block(b) => {
-                        for st in b {
-                            if let UiStmt::Return(Some(re), _) | UiStmt::Expr(re, _) = st {
-                                self.analyze_view_expr(re, reads, false);
-                            }
-                        }
-                    }
-                }
-                self.focus_vars = saved;
-            }
-            UiExpr::Object(props, _) => {
-                for p in props {
-                    if let UiObjProp::KeyVal { value, .. } = p {
-                        self.analyze_combinator_callback(value, arr_dom, reads);
-                    }
-                }
-            }
-            other => self.analyze_view_expr(other, reads, false),
-        }
-    }
-
-    fn arrow_captures_focus(&self, params: &[UiParam], body: &UiArrowBody) -> bool {
-        let shadowed: BTreeSet<String> = params
-            .iter()
-            .filter_map(|p| p.ident_name().map(str::to_owned))
-            .collect();
-        match body {
-            UiArrowBody::Expr(e) => self.expr_mentions_unshadowed_focus(e, &shadowed),
-            UiArrowBody::Block(b) => b
-                .iter()
-                .any(|s| self.stmt_mentions_unshadowed_focus(s, &shadowed)),
-        }
-    }
-
-    fn stmt_mentions_unshadowed_focus(&self, stmt: &UiStmt, shadowed: &BTreeSet<String>) -> bool {
-        match stmt {
-            UiStmt::Block(b, _) => b
-                .iter()
-                .any(|s| self.stmt_mentions_unshadowed_focus(s, shadowed)),
-            UiStmt::Expr(e, _) | UiStmt::Return(Some(e), _) => {
-                self.expr_mentions_unshadowed_focus(e, shadowed)
-            }
-            UiStmt::Var { decls, .. } => decls.iter().any(|d| {
-                d.init
-                    .as_ref()
-                    .is_some_and(|e| self.expr_mentions_unshadowed_focus(e, shadowed))
-            }),
-            UiStmt::If {
-                cond,
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                self.expr_mentions_unshadowed_focus(cond, shadowed)
-                    || self.stmt_mentions_unshadowed_focus(then_branch, shadowed)
-                    || else_branch
-                        .as_deref()
-                        .is_some_and(|el| self.stmt_mentions_unshadowed_focus(el, shadowed))
-            }
-            _ => false,
-        }
-    }
-
-    fn expr_mentions_unshadowed_focus(&self, expr: &UiExpr, shadowed: &BTreeSet<String>) -> bool {
-        match expr.peel_parens() {
-            UiExpr::Ident(n, _) => !shadowed.contains(n) && self.focus_vars.contains_key(n),
-            UiExpr::Member { object, .. }
-            | UiExpr::Unary { expr: object, .. }
-            | UiExpr::Update { expr: object, .. } => {
-                self.expr_mentions_unshadowed_focus(object, shadowed)
-            }
-            UiExpr::Index { object, index, .. } => {
-                self.expr_mentions_unshadowed_focus(object, shadowed)
-                    || self.expr_mentions_unshadowed_focus(index, shadowed)
-            }
-            UiExpr::Binary { left, right, .. }
-            | UiExpr::Assign {
-                target: left,
-                value: right,
-                ..
-            } => {
-                self.expr_mentions_unshadowed_focus(left, shadowed)
-                    || self.expr_mentions_unshadowed_focus(right, shadowed)
-            }
-            UiExpr::Call { callee, args, .. } => {
-                self.expr_mentions_unshadowed_focus(callee, shadowed)
-                    || args.iter().any(|a| match a {
-                        UiCallArg::Expr(e) | UiCallArg::Spread(e, _) => {
-                            self.expr_mentions_unshadowed_focus(e, shadowed)
-                        }
-                    })
-            }
-            _ => false,
-        }
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn analyze_jsx(&mut self, node: &UiJsxNode) {
-        let tag_sym = node
-            .tag
-            .as_deref()
-            .and_then(|t| self.prog.resolve_value(self.mod_id, t));
-
-        if let Some(ResolvedSymbol::Component(child_cid)) = tag_sym {
-            self.child_components.insert(child_cid);
-        }
-
-        // Handle `<For each={...} key={...} where={...} order={...}>{(item, idx) => ...}</For>`
-        // and `<Index each={...}>{(val, idx) => ...}</Index>` specially so row parameter `item` enters its element domain!
-        if matches!(
-            tag_sym,
-            Some(ResolvedSymbol::Intrinsic(
-                IntrinsicKind::RegionFor
-                    | IntrinsicKind::RegionIndex
-                    | IntrinsicKind::RegionVirtualList
-            ))
-        ) {
-            let mut each_elem_dom: Option<(DomainId, Option<ModelType>)> = None;
-            for attr in &node.attrs {
-                match attr {
-                    UiJsxAttr::Named {
-                        name,
-                        value: UiJsxAttrValue::Expr(e, _),
-                        ..
-                    } => {
-                        if name == "each" {
-                            let mut er = Vec::new();
-                            if let Some((dom, chain, mty)) = self.resolve_focus_chain(e) {
-                                er.push((dom, ModelPath::ArrayStructure(chain.clone())));
-                                er.push((dom, ModelPath::ArrayElements(chain)));
-                                if let Some(ModelType::Array(elem)) = mty {
-                                    let edom = self
-                                        .layout
-                                        .elem_type_to_domain
-                                        .get(elem.as_ref())
-                                        .copied()
-                                        .unwrap_or(dom);
-                                    each_elem_dom = Some((edom, Some(*elem)));
-                                }
-                            } else {
-                                self.analyze_view_expr(e, &mut er, false);
-                            }
-                            self.add_reader(format!("{}:For.each", self.comp_name), &er);
-                        } else if matches!(name.as_str(), "key" | "where" | "order") {
-                            let mut ar = Vec::new();
-                            let edom = each_elem_dom.as_ref().map_or(0, |(d, _)| *d);
-                            self.analyze_combinator_callback(e, edom, &mut ar);
-                            self.add_reader(format!("{}:For.{name}", self.comp_name), &ar);
-                        } else if !name.starts_with("on") {
-                            let mut ar = Vec::new();
-                            self.analyze_view_expr(e, &mut ar, false);
-                            self.add_reader(format!("{}:For.{name}", self.comp_name), &ar);
-                        }
-                    }
-                    UiJsxAttr::Spread { span, .. } => {
-                        let ui_sp = self.prog.span_of(self.mod_id, *span);
-                        self.prog.diagnostics.push(UiDiagnostic::error(
-                            "SYNTAX",
-                            ui_sp,
-                            "JSX spread attributes (`{...props}`) are not supported in Perceus-UI.",
-                            "Pass explicit named props so props can be flattened into registers and slots at compile time.",
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-
-            // Row function child `{(item, index) => <Row ... />}`
-            for ch in &node.children {
-                match ch {
-                    UiJsxChild::Element(el) => self.analyze_jsx(el),
-                    UiJsxChild::Expr { expr, .. } => {
-                        if let UiExpr::Arrow { params, body, .. } = expr.peel_parens() {
-                            let saved = self.focus_vars.clone();
-                            if let Some(p0) = params.first()
-                                && let Some(iname) = p0.ident_name()
-                                && let Some((edom, ref ety)) = each_elem_dom
-                            {
-                                self.focus_vars
-                                    .insert(iname.to_owned(), (edom, Vec::new(), ety.clone()));
-                            }
-                            match body {
-                                UiArrowBody::Expr(be) => {
-                                    let mut r = Vec::new();
-                                    self.analyze_view_expr(be, &mut r, false);
-                                    self.add_reader(format!("{}:row", self.comp_name), &r);
-                                }
-                                UiArrowBody::Block(bs) => self.analyze_stmts(bs),
-                            }
-                            self.focus_vars = saved;
-                        } else {
-                            let mut r = Vec::new();
-                            self.analyze_view_expr(expr, &mut r, false);
-                            self.add_reader(format!("{}:child", self.comp_name), &r);
-                        }
-                    }
-                    UiJsxChild::Text(..) => {}
-                }
-            }
-            return;
-        }
-
-        // Standard element, component, or control-flow region (`Show`, `Switch`, `Match`, `Portal`, `Defer`, `ErrorBoundary`)
-        let is_show = matches!(
-            tag_sym,
-            Some(ResolvedSymbol::Intrinsic(IntrinsicKind::RegionShow))
-        );
-        let mut show_narrowed: Option<(DomainId, Vec<String>, Option<ModelType>)> = None;
-
-        for attr in &node.attrs {
-            match attr {
-                UiJsxAttr::Named {
-                    name,
-                    value: UiJsxAttrValue::Expr(e, _),
-                    ..
-                } => {
-                    if is_show
-                        && name == "when"
-                        && let Some((dom, chain, mty)) = self.resolve_focus_chain(e)
-                    {
-                        let non_null = match mty {
-                            Some(ModelType::Nullable(inner)) => Some(*inner),
-                            other => other,
-                        };
-                        show_narrowed = Some((dom, chain, non_null));
-                    }
-                    if is_event_attr_name(name) {
-                        // Event handlers `onPress={...}`: check `PUI402` if a `tx(...)` was CALLED directly `onPress={toggle(item)}`!
-                        if let UiExpr::Call { callee, span, .. } = e.peel_parens() {
-                            if let Some(ResolvedSymbol::Tx(tid)) =
-                                self.prog.resolve_member_symbol(self.mod_id, callee)
-                            {
-                                let tx_name = self.prog.txs[tid].local_name.clone();
-                                let ui_sp = self.prog.span_of(self.mod_id, *span);
-                                self.prog.diagnostics.push(UiDiagnostic::error(
-                                    "PUI402",
-                                    ui_sp,
-                                    format!(
-                                        "`{name}={{{tx_name}(...)}}` invokes `{tx_name}` during view rendering instead of on `{name}`."
-                                    ),
-                                    format!("Pass an arrow handler: `{name}={{() => {tx_name}(...)}}`."),
-                                ));
-                            } else if self.is_handler_prop_expr(callee) {
-                                let ui_sp = self.prog.span_of(self.mod_id, *span);
-                                self.prog.diagnostics.push(UiDiagnostic::error(
-                                    "PUI403",
-                                    ui_sp,
-                                    format!(
-                                        "`{name}={{props.handler()}}` calls the handler prop during view rendering."
-                                    ),
-                                    "Pass `props.handler` directly or wrap in `() => props.handler(...)`.",
-                                ));
-                            }
-                        }
-                        // Capture slots in hoisted handlers read any referenced Focus scalars!
-                        if let UiExpr::Arrow { params, body, .. } = e.peel_parens() {
-                            let mut cap_reads = Vec::new();
-                            self.collect_handler_capture_reads(params, body, &mut cap_reads);
-                            self.add_reader(
-                                format!("{}:handler:{name}", self.comp_name),
-                                &cap_reads,
-                            );
-                        }
-                    } else {
-                        let mut ar = Vec::new();
-                        self.analyze_view_expr(e, &mut ar, false);
-                        self.add_reader(
-                            format!(
-                                "{}:{}.{name}",
-                                self.comp_name,
-                                node.tag.as_deref().unwrap_or("frag")
-                            ),
-                            &ar,
-                        );
-                    }
-                }
-                UiJsxAttr::Named {
-                    value: UiJsxAttrValue::Jsx(j),
-                    ..
-                } => self.analyze_jsx(j),
-                UiJsxAttr::Spread { span, .. } => {
-                    let ui_sp = self.prog.span_of(self.mod_id, *span);
-                    self.prog.diagnostics.push(UiDiagnostic::error(
-                        "SYNTAX",
-                        ui_sp,
-                        "JSX spread attributes (`{...props}`) are not supported in Perceus-UI.",
-                        "Pass explicit named props.",
-                    ));
-                }
-                _ => {}
-            }
-        }
-
-        for ch in &node.children {
-            match ch {
-                UiJsxChild::Element(el) => self.analyze_jsx(el),
-                UiJsxChild::Expr {
-                    is_spread,
-                    expr,
-                    span,
-                } => {
-                    if *is_spread {
-                        let ui_sp = self.prog.span_of(self.mod_id, *span);
-                        self.prog.diagnostics.push(UiDiagnostic::error(
-                            "PUI310",
-                            ui_sp,
-                            "JSX child spread `{...children}` is not supported in Perceus-UI.",
-                            "Render lists with `<For each={...}>` or pass a `Slot`.",
-                        ));
-                        continue;
-                    }
-                    // Parameterized slot / `<Show when={m.user}>{(user) => ...}</Show>` function child!
-                    if let UiExpr::Arrow { params, body, .. } = expr.peel_parens() {
-                        let saved = self.focus_vars.clone();
-                        if let Some(p0) = params.first()
-                            && let Some(pname) = p0.ident_name()
-                        {
-                            if let Some(ref narrowed) = show_narrowed {
-                                self.focus_vars.insert(pname.to_owned(), narrowed.clone());
-                            } else {
-                                self.focus_vars
-                                    .insert(pname.to_owned(), (0, Vec::new(), None));
-                            }
-                        }
-                        match body {
-                            UiArrowBody::Expr(be) => {
-                                let mut r = Vec::new();
-                                self.analyze_view_expr(be, &mut r, false);
-                                self.add_reader(format!("{}:slot", self.comp_name), &r);
-                            }
-                            UiArrowBody::Block(bs) => self.analyze_stmts(bs),
-                        }
-                        self.focus_vars = saved;
-                    } else {
-                        let mut cr = Vec::new();
-                        self.analyze_view_expr(expr, &mut cr, false);
-                        self.add_reader(format!("{}:text_or_expr", self.comp_name), &cr);
-                    }
-                }
-                UiJsxChild::Text(..) => {}
-            }
-        }
-    }
-
-    fn collect_handler_capture_reads(
-        &mut self,
-        params: &[UiParam],
-        body: &UiArrowBody,
-        reads: &mut Vec<(DomainId, ModelPath)>,
-    ) {
-        let shadowed: BTreeSet<String> = params
-            .iter()
-            .filter_map(|p| p.ident_name().map(str::to_owned))
-            .collect();
-        match body {
-            UiArrowBody::Expr(e) => self.collect_handler_expr_reads(e, &shadowed, reads),
-            UiArrowBody::Block(b) => {
-                for s in b {
-                    self.collect_handler_stmt_reads(s, &shadowed, reads);
-                }
-            }
-        }
-    }
-
-    fn collect_handler_stmt_reads(
-        &mut self,
-        stmt: &UiStmt,
-        shadowed: &BTreeSet<String>,
-        reads: &mut Vec<(DomainId, ModelPath)>,
-    ) {
-        match stmt {
-            UiStmt::Block(b, _) => {
-                for s in b {
-                    self.collect_handler_stmt_reads(s, shadowed, reads);
-                }
-            }
-            UiStmt::Var { decls, .. } => {
-                for d in decls {
-                    if let Some(e) = &d.init {
-                        self.collect_handler_expr_reads(e, shadowed, reads);
-                    }
-                }
-            }
-            UiStmt::Expr(e, _) | UiStmt::Return(Some(e), _) => {
-                self.collect_handler_expr_reads(e, shadowed, reads);
-            }
-            UiStmt::If {
-                cond,
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                self.collect_handler_expr_reads(cond, shadowed, reads);
-                self.collect_handler_stmt_reads(then_branch, shadowed, reads);
-                if let Some(el) = else_branch {
-                    self.collect_handler_stmt_reads(el, shadowed, reads);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn collect_handler_expr_reads(
-        &mut self,
-        expr: &UiExpr,
-        shadowed: &BTreeSet<String>,
-        reads: &mut Vec<(DomainId, ModelPath)>,
-    ) {
-        match expr.peel_parens() {
-            UiExpr::Call { callee, args, .. } => {
-                let is_tx = matches!(
-                    self.prog.resolve_member_symbol(self.mod_id, callee),
-                    Some(ResolvedSymbol::Tx(_))
-                );
-                for (i, a) in args.iter().enumerate() {
-                    // First argument of a `tx` dispatch is the lens target, not a scalar capture read!
-                    if is_tx && i == 0 {
-                        continue;
-                    }
-                    {
-                        let (UiCallArg::Expr(e) | UiCallArg::Spread(e, _)) = a;
-                        self.collect_handler_expr_reads(e, shadowed, reads);
-                    }
-                }
-            }
-            UiExpr::Member { object, prop, .. } => {
-                if let Some((dom, mut chain, _)) = self.resolve_focus_chain(object) {
-                    if let UiExpr::Ident(root_n, _) = object.peel_parens()
-                        && shadowed.contains(root_n)
-                    {
-                        return;
-                    }
-                    chain.push(prop.clone());
-                    reads.push((dom, ModelPath::Field(chain)));
-                } else {
-                    self.collect_handler_expr_reads(object, shadowed, reads);
-                }
-            }
-            UiExpr::Ident(n, _) => {
-                if !shadowed.contains(n)
-                    && let Some(dr) = self.derived_reads.get(n)
-                {
-                    reads.extend(dr.iter().cloned());
-                }
-            }
-            UiExpr::Binary { left, right, .. }
-            | UiExpr::Assign {
-                target: left,
-                value: right,
-                ..
-            } => {
-                self.collect_handler_expr_reads(left, shadowed, reads);
-                self.collect_handler_expr_reads(right, shadowed, reads);
-            }
-            UiExpr::Unary { expr: inner, .. } => {
-                self.collect_handler_expr_reads(inner, shadowed, reads);
-            }
-            UiExpr::Cond {
-                cond,
-                then_expr,
-                else_expr,
-                ..
-            } => {
-                self.collect_handler_expr_reads(cond, shadowed, reads);
-                self.collect_handler_expr_reads(then_expr, shadowed, reads);
-                self.collect_handler_expr_reads(else_expr, shadowed, reads);
-            }
-            UiExpr::Template { parts, .. } => {
-                for (e, _) in parts {
-                    self.collect_handler_expr_reads(e, shadowed, reads);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn collect_sub_stmts(&mut self, stmts: &[UiStmt], out: &mut BTreeSet<ModelPath>) {
-        let mut r = Vec::new();
-        for s in stmts {
-            match s {
-                UiStmt::Block(b, _) => self.collect_sub_stmts(b, out),
-                UiStmt::If {
-                    cond,
-                    then_branch,
-                    else_branch,
-                    ..
-                } => {
-                    self.analyze_view_expr(cond, &mut r, false);
-                    self.collect_sub_stmts(std::slice::from_ref(then_branch), out);
-                    if let Some(el) = else_branch {
-                        self.collect_sub_stmts(std::slice::from_ref(el), out);
-                    }
-                }
-                UiStmt::Expr(e, _) => {
-                    // Check `sub.every(ms, cb, opts)` / `sub.task(Port.req(...), cb, opts)` — don't flag handler arrow or task descriptor!
-                    if let UiExpr::Call { callee, args, .. } = e.peel_parens()
-                        && let UiExpr::Member { object, prop, .. } = callee.peel_parens()
-                        && matches!(object.peel_parens(), UiExpr::Ident(..))
-                        && !self.focus_vars.contains_key(match object.peel_parens() {
-                            UiExpr::Ident(n, _) => n.as_str(),
-                            _ => "",
-                        })
-                    {
-                        for (ai, a) in args.iter().enumerate() {
-                            if let UiCallArg::Expr(ae) = a {
-                                if let UiExpr::Arrow { params, body, .. } = ae.peel_parens() {
-                                    self.collect_handler_capture_reads(params, body, &mut r);
-                                } else if prop == "task"
-                                    && ai == 0
-                                    && let UiExpr::Call { args: p_args, .. } = ae.peel_parens()
-                                {
-                                    for pa in p_args {
-                                        if let UiCallArg::Expr(pae) = pa {
-                                            self.analyze_view_expr(pae, &mut r, true);
-                                        }
-                                    }
-                                } else {
-                                    self.analyze_view_expr(ae, &mut r, true);
-                                }
-                            }
-                        }
-                    } else {
-                        self.analyze_view_expr(e, &mut r, true);
-                    }
-                }
-                UiStmt::Var { decls, .. } => {
-                    for d in decls {
-                        if let Some(init) = &d.init {
-                            self.analyze_view_expr(init, &mut r, true);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        for (dom, p) in r {
-            if dom == 0 {
-                out.insert(p);
-            }
-        }
-    }
-}
-
-fn classify_local_init_expr(expr: &UiExpr) -> Option<LocalFieldKind> {
-    match expr.peel_parens() {
-        UiExpr::Number(..) => Some(LocalFieldKind::Number),
-        UiExpr::Bool(..) => Some(LocalFieldKind::Boolean),
-        UiExpr::String(..) | UiExpr::Template { .. } => Some(LocalFieldKind::String),
-        UiExpr::Unary {
-            op, expr: inner, ..
-        } => match op {
-            UnaryOp::Plus | UnaryOp::Minus => (classify_local_init_expr(inner)
-                == Some(LocalFieldKind::Number))
-            .then_some(LocalFieldKind::Number),
-            UnaryOp::Not => Some(LocalFieldKind::Boolean),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 #[must_use]
-pub fn is_event_attr_name(name: &str) -> bool {
-    name.len() >= 3 && name.starts_with("on") && name.as_bytes()[2].is_ascii_uppercase()
+pub fn is_on_handler_name(name: &str) -> bool {
+    name.len() >= 3
+        && name.starts_with("on")
+        && name.as_bytes()[2].is_ascii_uppercase()
 }

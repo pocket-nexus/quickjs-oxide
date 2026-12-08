@@ -7,7 +7,7 @@
  * and `OnScreenKeyboard` strictly in the Perceus-UI dialect (zero module-level mutable state).
  */
 
-import { cx, select } from "./kernel/codecs";
+import { count, cx, select } from "./kernel/codecs";
 import {
   __pui_allocFocusScopeId,
   __pui_backspaceActiveInput,
@@ -446,7 +446,7 @@ export interface DialogProps {
 export function Dialog(props: DialogProps): PuiElement {
   return (
     <View
-      class={cx("p-4 rounded-2xl bg-[#0f172a] flex-col gap-3", props.class)}
+      class={cx("p-4 rounded-[16px] bg-[#0f172a] flex-col gap-3", props.class)}
       debugName={props.debugName ?? "dialog"}
     >
       {props.header !== undefined ? (
@@ -506,7 +506,7 @@ export function Modal(props: ModalProps): PuiElement {
             debugName={props.debugName ?? "modal-backdrop"}
           >
             <View
-              class={cx("p-4 rounded-2xl bg-[#0f172a] flex-col gap-3", props.class)}
+              class={cx("p-4 rounded-[16px] bg-[#0f172a] flex-col gap-3", props.class)}
               debugName={props.debugName ? `${props.debugName}-panel` : "modal-panel"}
             >
               {props.title !== undefined || props.onClose !== undefined ? (
@@ -633,10 +633,13 @@ export function ActionBar(props: ActionBarProps): PuiElement {
 export interface VirtualListProps<T> {
   readonly each: ArraySource<T>;
   readonly key: (item: Focus<T>, index: number) => number | string;
-  readonly rowHeight: number;
+  readonly rowHeight?: number;
+  readonly itemHeight?: number;
+  readonly estimateHeight?: number;
   readonly viewportHeight: number;
   readonly overscan?: number;
   readonly initialOffset?: number;
+  readonly scrollTop?: number;
   readonly onScroll?: (offset: number) => void;
   readonly onEndReached?: (offset: number) => void;
   readonly class?: string;
@@ -646,22 +649,18 @@ export interface VirtualListProps<T> {
 }
 
 export function VirtualList<T>(props: VirtualListProps<T>): PuiElement {
+  void select;
   const ui = local({ offset: props.initialOffset ?? 0 });
-  const rowH = Math.max(1, props.rowHeight);
+  const rowH = Math.max(1, props.rowHeight ?? props.itemHeight ?? props.estimateHeight ?? 24);
   const viewH = Math.max(rowH, props.viewportHeight);
   const overscan = Math.max(0, props.overscan ?? 2);
+  const activeOffset = props.scrollTop ?? ui.offset;
 
-  // Compute total length via non-materializing index view
-  const allIndices = select(props.each);
-  const totalRows = allIndices.count;
+  const totalRows = count(props.each, () => true);
   const totalHeight = totalRows * rowH;
 
-  const startIdx = Math.max(0, Math.floor(ui.offset / rowH) - overscan);
-  const endIdx = Math.min(totalRows, Math.ceil((ui.offset + viewH) / rowH) + overscan);
-
-  const visibleSlice = select(props.each, {
-    where: (_item, idx) => idx >= startIdx && idx < endIdx,
-  });
+  const startIdx = Math.max(0, Math.floor(activeOffset / rowH) - overscan);
+  const endIdx = Math.min(totalRows, Math.ceil((activeOffset + viewH) / rowH) + overscan);
 
   return (
     <Scroll
@@ -679,7 +678,11 @@ export function VirtualList<T>(props: VirtualListProps<T>): PuiElement {
     >
       <Show when={totalRows > 0} fallback={props.fallback}>
         <View style={{ height: totalHeight, translateY: startIdx * rowH }}>
-          <For each={visibleSlice} key={(item, idx) => props.key(item, startIdx + idx)}>
+          <For
+            each={props.each}
+            key={(item, idx) => props.key(item, idx)}
+            where={(_item, idx) => idx >= startIdx && idx < endIdx}
+          >
             {(item, idx) => (
               <View style={{ height: rowH }}>
                 {props.children(item, startIdx + idx)}
@@ -761,7 +764,7 @@ export function OnScreenKeyboard(props: OnScreenKeyboardProps): PuiElement {
   return (
     <Show when={isOpen}>
       <View
-        class={cx("p-2 rounded-2xl bg-[#0f172a] flex-col gap-1.5", props.class)}
+        class={cx("p-2 rounded-[16px] bg-[#0f172a] flex-col gap-1.5", props.class)}
         debugName={props.debugName ?? "on-screen-keyboard"}
       >
         <For each={rows} key={(_row, idx) => idx}>
