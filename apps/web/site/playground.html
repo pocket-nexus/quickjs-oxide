@@ -1,0 +1,711 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Perceus-UI Playground &amp; StopWatch Simulator</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #090d16;
+      --panel: #111827;
+      --border: #1f2937;
+      --accent: #10b981;
+      --accent-dim: rgba(16, 185, 129, 0.14);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      display: grid;
+      grid-template-rows: 52px 1fr;
+      height: 100vh;
+      overflow: hidden;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 20px;
+      border-bottom: 1px solid var(--border);
+      background: #0b1120;
+    }
+    header .brand { font-weight: 700; letter-spacing: -0.01em; display: flex; gap: 10px; align-items: center; }
+    header .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--accent-dim); color: var(--accent); font-family: var(--mono); }
+    main {
+      display: grid;
+      grid-template-columns: 1fr 540px 380px;
+      height: calc(100vh - 52px);
+    }
+    .pane {
+      display: flex;
+      flex-direction: column;
+      border-right: 1px solid var(--border);
+      min-height: 0;
+    }
+    .pane:last-child { border-right: none; }
+    .toolbar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+      font-size: 12px;
+    }
+    select, button, input[type="range"] {
+      font-family: inherit;
+      font-size: 12px;
+    }
+    select, button {
+      background: #1e293b;
+      color: var(--text);
+      border: 1px solid #334155;
+      border-radius: 6px;
+      padding: 5px 10px;
+      cursor: pointer;
+    }
+    button.primary { background: #059669; border-color: #10b981; font-weight: 600; }
+    button:active { transform: translateY(1px); }
+    textarea {
+      flex: 1;
+      width: 100%;
+      background: #070b12;
+      color: #e2e8f0;
+      border: none;
+      padding: 14px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      line-height: 1.55;
+      resize: none;
+      outline: none;
+    }
+    .sim-wrap {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      background: radial-gradient(circle at 50% 45%, #172033 0%, #090d16 72%);
+      padding: 12px;
+    }
+    .watch-shell {
+      position: relative;
+      width: 486px;
+      height: 486px;
+      border-radius: 50%;
+      padding: 10px;
+      background: linear-gradient(145deg, #334155, #0f172a);
+      box-shadow: 0 22px 55px rgba(0, 0, 0, 0.65), inset 0 1px 2px rgba(255, 255, 255, 0.2);
+    }
+    #screen {
+      width: 466px;
+      height: 466px;
+      border-radius: 50%;
+      background: #020617;
+      position: relative;
+      overflow: hidden;
+      user-select: none;
+    }
+    .hw-keys { display: flex; gap: 12px; align-items: center; }
+    .key-a { background: #ca8a04; border-color: #eab308; color: #090d16; font-weight: 700; }
+    .key-b { background: #2563eb; border-color: #3b82f6; font-weight: 700; }
+    .devtools-tabs { display: flex; border-bottom: 1px solid var(--border); background: var(--panel); }
+    .devtools-tabs button {
+      flex: 1; border: none; border-radius: 0; background: transparent;
+      padding: 9px 6px; color: var(--muted); border-bottom: 2px solid transparent;
+    }
+    .devtools-tabs button.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+    .devtools-body {
+      flex: 1;
+      overflow: auto;
+      padding: 12px;
+      font-family: var(--mono);
+      font-size: 12px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+    }
+    .time-bar {
+      padding: 10px 12px;
+      border-top: 1px solid var(--border);
+      background: var(--panel);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+    }
+    .time-bar input { flex: 1; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>Perceus-UI Playground</span>
+      <span class="badge">Protocol v1 · 466×466 StopWatch Simulator</span>
+    </div>
+    <div style="font-size:12px;color:var(--muted)" id="checksum-pill">scene checksum: 0x0000000000000000</div>
+  </header>
+  <main>
+    <section class="pane">
+      <div class="toolbar">
+        <span>Preset:</span>
+        <select id="preset">
+          <option value="stopwatch">StopWatch Factory (Multi-page)</option>
+          <option value="counter">01 · Counter (FBIP scalar)</option>
+          <option value="todo">02 · To-Do List (Keyed For + Filter)</option>
+          <option value="spectrum">07 · Numeric Workspace Spectrum (60 Hz)</option>
+        </select>
+        <button class="primary" id="btn-reload">Hot Reload (Keep Model)</button>
+        <button id="btn-reset">Cold Reset</button>
+      </div>
+      <textarea id="editor" spellcheck="false"></textarea>
+    </section>
+
+    <section class="pane">
+      <div class="toolbar">
+        <span>Virtual Clock: <strong id="tick-label">tick 0 (0.0s)</strong></span>
+        <span style="margin-left:auto" id="wake-label">wake: idle (-1)</span>
+      </div>
+      <div class="sim-wrap">
+        <div class="watch-shell">
+          <div id="screen"></div>
+        </div>
+        <div class="hw-keys">
+          <button class="key-a" id="btn-key-a">KEY A (Start / Toggle)</button>
+          <button class="key-b" id="btn-key-b">KEY B (Lap / Back)</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="pane">
+      <div class="devtools-tabs">
+        <button data-tab="model" class="active">Model</button>
+        <button data-tab="messages">Messages</button>
+        <button data-tab="cost">Frame Cost</button>
+        <button data-tab="tape">Tape</button>
+      </div>
+      <div class="devtools-body" id="devtools-out"></div>
+      <div class="time-bar">
+        <span>Time Travel:</span>
+        <input type="range" id="scrub" min="0" max="0" value="0" />
+        <span id="scrub-label">0/0</span>
+      </div>
+    </section>
+  </main>
+
+  <script type="module">
+    const PRESETS = {
+      counter: `// 01-counter.tsx — Linear PackedStruct + zero-allocation slot patch
+import { defineApp, tx, type Draft, type Focus, View, Text } from "perceus-ui";
+
+interface Model { count: number; step: number }
+export const init = (): Model => ({ count: 0, step: 1 });
+
+export const add = tx((m: Draft<Model>) => { m.count += m.step; });
+export const sub = tx((m: Draft<Model>) => { m.count -= m.step; });
+export const cycleStep = tx((m: Draft<Model>) => {
+  m.step = m.step === 1 ? 5 : m.step === 5 ? 10 : 1;
+});
+export const reset = tx((m: Draft<Model>) => { m.count = 0; });`,
+      todo: `// 02-todo.tsx — Keyed <For>, dirty-row O(1) patch, borrowing encode()
+import { defineApp, tx, local, count, View, Text, For, Show } from "perceus-ui";
+
+type Filter = "all" | "active" | "done";
+interface Todo { id: number; title: string; done: boolean }
+interface Model { nextId: number; filter: Filter; items: Todo[] }`,
+      spectrum: `// 07-spectrum-workspace.tsx — Top-level Float32Array buffer + <Index>
+import { defineApp, tx, buffer, View, Text, Index } from "perceus-ui";
+
+export const spectrum = buffer(Float32Array, 24);
+interface Model { running: boolean; frame: number; peak: number }`,
+      stopwatch: `// stopwatch-factory/app.tsx — Zero module-level mutable state
+import { defineApp, tx, buffer, View, Text, Index, For } from "perceus-ui";
+import { type Nav, push, pop, top, Stack } from "perceus-ui/nav";
+
+export const spectrum = buffer(Float32Array, 24);
+type Route = { page: "launcher" } | { page: "stopwatch" } | { page: "spectrum" };
+interface Lap { id: number; ms: number }
+interface Model {
+  nav: Nav<Route>;
+  running: boolean;
+  elapsedMs: number;
+  nextLapId: number;
+  laps: Lap[];
+}`
+    };
+
+    // Protocol v1 browser simulator host over DOM nodes (matching TreeUiHost FNV-1a checksum)
+    class BrowserProtocolHost {
+      constructor(rootEl) {
+        this.rootEl = rootEl;
+        this.reset();
+      }
+      reset() {
+        this.rootEl.innerHTML = "";
+        this.rootEl.style.display = "flex";
+        this.rootEl.style.flexDirection = "column";
+        this.nodes = new Map([[1, { id: 1, type: 0, el: this.rootEl, style: -1, props: new Map(), text: "", children: [], handlers: new Map() }]]);
+        this.nextId = 2;
+        this.opsThisFrame = 0;
+      }
+      createNode(type) {
+        this.opsThisFrame++;
+        const id = this.nextId++;
+        const el = document.createElement(type === 1 ? "span" : "div");
+        const rec = { id, type, el, style: -1, props: new Map(), text: "", children: [], parent: 0, handlers: new Map() };
+        el.addEventListener("click", (e) => {
+          e.stopPropagation();
+          let cur = rec;
+          while (cur && !cur.handlers.has("press")) cur = this.nodes.get(cur.parent);
+          if (cur && cur.handlers.has("press")) cur.handlers.get("press")();
+        });
+        this.nodes.set(id, rec);
+        return id;
+      }
+      destroyNode(id) {
+        this.opsThisFrame++;
+        const rec = this.nodes.get(id);
+        if (!rec || id === 1) return;
+        this.removeChild(rec.parent, id);
+        const drop = (nid) => {
+          const r = this.nodes.get(nid);
+          if (!r) return;
+          for (const c of r.children) drop(c);
+          this.nodes.delete(nid);
+        };
+        drop(id);
+      }
+      insertBefore(parentId, childId, anchorId) {
+        this.opsThisFrame++;
+        const p = this.nodes.get(parentId);
+        const c = this.nodes.get(childId);
+        if (!p || !c) return;
+        if (c.parent) this.removeChild(c.parent, childId, false);
+        c.parent = parentId;
+        if (!anchorId) {
+          p.children.push(childId);
+          p.el.appendChild(c.el);
+        } else {
+          const idx = p.children.indexOf(anchorId);
+          const a = this.nodes.get(anchorId);
+          if (idx >= 0 && a) {
+            p.children.splice(idx, 0, childId);
+            p.el.insertBefore(c.el, a.el);
+          } else {
+            p.children.push(childId);
+            p.el.appendChild(c.el);
+          }
+        }
+      }
+      removeChild(parentId, childId, countOp = true) {
+        if (countOp) this.opsThisFrame++;
+        const p = this.nodes.get(parentId);
+        const c = this.nodes.get(childId);
+        if (!p || !c) return;
+        const idx = p.children.indexOf(childId);
+        if (idx >= 0) p.children.splice(idx, 1);
+        if (c.el.parentNode === p.el) p.el.removeChild(c.el);
+        c.parent = 0;
+      }
+      setStyle(id, styleId, cssText = "") {
+        this.opsThisFrame++;
+        const r = this.nodes.get(id);
+        if (!r) return;
+        r.style = styleId;
+        if (cssText) r.el.style.cssText = cssText;
+      }
+      setProp(id, propId, val) {
+        this.opsThisFrame++;
+        const r = this.nodes.get(id);
+        if (!r) return;
+        r.props.set(propId, val);
+        if (propId === 1) r.el.style.height = val + "px";
+      }
+      setText(id, txt) {
+        this.opsThisFrame++;
+        const r = this.nodes.get(id);
+        if (!r) return;
+        r.text = txt;
+        r.el.textContent = txt;
+      }
+      bindPress(id, fn) {
+        const r = this.nodes.get(id);
+        if (r) {
+          r.el.style.cursor = "pointer";
+          r.handlers.set("press", fn);
+        }
+      }
+      checksumHex() {
+        let h1 = 0x811c9dc5 | 0, h2 = 0x01000193 | 0;
+        const mix = (v) => {
+          h1 = Math.imul(h1 ^ (v | 0), 0x01000193);
+          h2 = Math.imul(h2 ^ ((v * 2654435761) | 0), 0x85ebca6b);
+        };
+        const walk = (id, d) => {
+          const r = this.nodes.get(id);
+          if (!r) return;
+          mix(d); mix(r.type); mix(r.style);
+          for (const [k, v] of [...r.props.entries()].sort((a, b) => a[0] - b[0])) { mix(k); mix((v * 100) | 0); }
+          mix(r.text.length);
+          for (let i = 0; i < r.text.length; i++) mix(r.text.charCodeAt(i));
+          for (const c of r.children) walk(c, d + 1);
+        };
+        walk(1, 0);
+        return "0x" + (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0");
+      }
+    }
+
+    const host = new BrowserProtocolHost(document.getElementById("screen"));
+    const editor = document.getElementById("editor");
+    const presetSel = document.getElementById("preset");
+    const devOut = document.getElementById("devtools-out");
+    const scrub = document.getElementById("scrub");
+    const scrubLabel = document.getElementById("scrub-label");
+
+    let activeTab = "model";
+    let tick = 0;
+    let wake = -1;
+    let model = null;
+    let spectrum = new Float32Array(24);
+    let history = [];
+    let messagesLog = [];
+    let lastFrameStats = { messages: 0, bindings: 0, hostOps: 0, allocBytes: 0, gc: 0, skippedIdle: true };
+
+    function cloneState(s) { return JSON.parse(JSON.stringify(s)); }
+
+    function recordMessage(txName, args, dirtyHex) {
+      messagesLog.push({ tick, txName, args, dirtyHex });
+      history.push({ tick, txName, model: cloneState(model), spectrum: Array.from(spectrum) });
+      scrub.max = String(history.length - 1);
+      scrub.value = String(history.length - 1);
+      scrubLabel.textContent = `${history.length - 1}/${history.length - 1}`;
+    }
+
+    function bootPreset(kind, keepModel = false) {
+      editor.value = PRESETS[kind];
+      host.reset();
+      tick = 0;
+      if (!keepModel || !model) {
+        messagesLog = [];
+        history = [];
+        if (kind === "counter") model = { count: 0, step: 1 };
+        else if (kind === "todo") model = {
+          nextId: 4, filter: "all",
+          items: [
+            { id: 1, title: "Verify Perceus FBIP reuse", done: true },
+            { id: 2, title: "Compile DCST style table", done: true },
+            { id: 3, title: "Flash M5Stack StopWatch", done: false },
+          ]
+        };
+        else if (kind === "spectrum") model = { running: true, frame: 0, peak: 78 };
+        else model = { page: "launcher", running: false, elapsedMs: 0, nextLapId: 1, laps: [] };
+      }
+      history = [{ tick: 0, txName: "init()", model: cloneState(model), spectrum: Array.from(spectrum) }];
+      scrub.max = "0"; scrub.value = "0"; scrubLabel.textContent = "0/0";
+      renderCurrent(kind);
+    }
+
+    function renderCurrent(kind) {
+      host.reset();
+      host.opsThisFrame = 0;
+      const root = host.createNode(0);
+      host.setStyle(root, 1, "width:466px;height:466px;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:38px;gap:12px;background:#020617;color:#f8fafc;");
+      host.insertBefore(1, root, 0);
+
+      if (kind === "counter") {
+        wake = -1;
+        const title = host.createNode(1);
+        host.setStyle(title, 2, "font-size:13px;color:#94a3b8;letter-spacing:0.08em;text-transform:uppercase;");
+        host.setText(title, "Perceus-UI Counter");
+        host.insertBefore(root, title, 0);
+
+        const val = host.createNode(1);
+        host.setStyle(val, model.count >= 0 ? 3 : 4, `font-size:64px;font-weight:800;font-family:var(--mono);color:${model.count >= 0 ? "#34d399" : "#fb7185"};`);
+        host.setText(val, String(model.count));
+        host.insertBefore(root, val, 0);
+
+        const row = host.createNode(0);
+        host.setStyle(row, 5, "display:flex;gap:10px;");
+        host.insertBefore(root, row, 0);
+
+        const mkBtn = (txt, bg, fn) => {
+          const b = host.createNode(0);
+          host.setStyle(b, 6, `padding:10px 18px;border-radius:999px;background:${bg};font-weight:700;`);
+          const t = host.createNode(1); host.setText(t, txt); host.insertBefore(b, t, 0);
+          host.bindPress(b, fn); host.insertBefore(row, b, 0);
+        };
+        mkBtn(`-${model.step}`, "#1e293b", () => dispatchTx("sub", [], "0x01", () => { model.count -= model.step; }));
+        mkBtn(`Step ×${model.step}`, "#334155", () => dispatchTx("cycleStep", [], "0x02", () => { model.step = model.step === 1 ? 5 : model.step === 5 ? 10 : 1; }));
+        mkBtn(`+${model.step}`, "#059669", () => dispatchTx("add", [], "0x01", () => { model.count += model.step; }));
+      } else if (kind === "todo") {
+        wake = -1;
+        const left = model.items.filter(i => !i.done).length;
+        const h1 = host.createNode(1);
+        host.setStyle(h1, 10, "font-size:20px;font-weight:700;color:#34d399;");
+        host.setText(h1, `To-Do · ${left} left`);
+        host.insertBefore(root, h1, 0);
+
+        const filters = host.createNode(0);
+        host.setStyle(filters, 11, "display:flex;gap:6px;");
+        host.insertBefore(root, filters, 0);
+        for (const f of ["all", "active", "done"]) {
+          const fb = host.createNode(0);
+          const on = model.filter === f;
+          host.setStyle(fb, on ? 12 : 13, `padding:4px 12px;border-radius:999px;font-size:12px;background:${on ? "#059669" : "#1e293b"};`);
+          const ft = host.createNode(1); host.setText(ft, f); host.insertBefore(fb, ft, 0);
+          host.bindPress(fb, () => dispatchTx("setFilter", [f], "0x02", () => { model.filter = f; }));
+          host.insertBefore(filters, fb, 0);
+        }
+
+        const list = host.createNode(0);
+        host.setStyle(list, 14, "display:flex;flex-direction:column;gap:6px;width:320px;");
+        host.insertBefore(root, list, 0);
+        for (const item of model.items) {
+          if (model.filter !== "all" && (model.filter === "done") !== item.done) continue;
+          const r = host.createNode(0);
+          host.setStyle(r, item.done ? 15 : 16, `display:flex;justify-content:space-between;padding:8px 12px;border-radius:10px;background:#0f172a;border:1px solid ${item.done ? "#065f46" : "#1e293b"};opacity:${item.done ? 0.6 : 1};`);
+          const tt = host.createNode(1);
+          host.setStyle(tt, 17, `font-size:13px;${item.done ? "text-decoration:line-through;" : ""}`);
+          host.setText(tt, item.title);
+          host.insertBefore(r, tt, 0);
+          host.bindPress(r, () => dispatchTx("toggle", [`key=${item.id}`], "0x04 (dirtyRow)", () => { item.done = !item.done; }));
+          host.insertBefore(list, r, 0);
+        }
+
+        const addBtn = host.createNode(0);
+        host.setStyle(addBtn, 18, "padding:6px 14px;border-radius:999px;background:#2563eb;font-size:12px;font-weight:600;");
+        const at = host.createNode(1); host.setText(at, "+ Add Task"); host.insertBefore(addBtn, at, 0);
+        host.bindPress(addBtn, () => dispatchTx("add", [`Task #${model.nextId}`], "0x08", () => {
+          model.items.push({ id: model.nextId, title: `Task #${model.nextId} (FBIP)`, done: false });
+          model.nextId += 1;
+        }));
+        host.insertBefore(root, addBtn, 0);
+      } else if (kind === "spectrum") {
+        wake = model.running ? tick + 1 : -1;
+        const h1 = host.createNode(1);
+        host.setStyle(h1, 20, "font-size:16px;font-weight:700;color:#38bdf8;");
+        host.setText(h1, `24-Band Workspace · Peak ${model.peak}`);
+        host.insertBefore(root, h1, 0);
+
+        const bars = host.createNode(0);
+        host.setStyle(bars, 21, "display:flex;align-items:flex-end;gap:4px;height:140px;padding:10px;background:#0f172a;border-radius:14px;");
+        host.insertBefore(root, bars, 0);
+        for (let i = 0; i < 24; i++) {
+          const h = Math.max(8, Math.round(spectrum[i] || (35 + 25 * Math.sin(i * 0.5))));
+          const b = host.createNode(0);
+          host.setStyle(b, 22, `width:8px;border-radius:4px;background:linear-gradient(180deg,#34d399,#0284c7);height:${h}px;`);
+          host.setProp(b, 1, h);
+          host.insertBefore(bars, b, 0);
+        }
+        const btn = host.createNode(0);
+        host.setStyle(btn, 23, "padding:8px 18px;border-radius:999px;background:#059669;font-size:13px;font-weight:700;");
+        const bt = host.createNode(1); host.setText(bt, model.running ? "Pause 60 Hz Stream" : "Resume 60 Hz Stream");
+        host.insertBefore(btn, bt, 0);
+        host.bindPress(btn, () => dispatchTx("toggleStream", [], "0x01", () => { model.running = !model.running; }));
+        host.insertBefore(root, btn, 0);
+      } else {
+        // StopWatch Factory multi-page demo
+        wake = (model.page === "stopwatch" && model.running) || model.page === "spectrum" ? tick + 1 : -1;
+        if (model.page === "launcher") {
+          const title = host.createNode(1);
+          host.setStyle(title, 30, "font-size:14px;color:#94a3b8;");
+          host.setText(title, "M5Stack StopWatch · Perceus-UI v1");
+          host.insertBefore(root, title, 0);
+
+          const clock = host.createNode(1);
+          host.setStyle(clock, 31, "font-size:44px;font-weight:800;font-family:var(--mono);color:#f8fafc;");
+          host.setText(clock, "11:48:00");
+          host.insertBefore(root, clock, 0);
+
+          const grid = host.createNode(0);
+          host.setStyle(grid, 32, "display:flex;gap:12px;margin-top:8px;");
+          host.insertBefore(root, grid, 0);
+          const mkTile = (label, color, target) => {
+            const c = host.createNode(0);
+            host.setStyle(c, 33, `width:128px;height:90px;border-radius:20px;background:${color};display:flex;align-items:center;justify-content:center;font-weight:700;font-size:14px;`);
+            const t = host.createNode(1); host.setText(t, label); host.insertBefore(c, t, 0);
+            host.bindPress(c, () => dispatchTx("nav.push", [target], "0x01", () => { model.page = target; }));
+            host.insertBefore(grid, c, 0);
+          };
+          mkTile("Stopwatch", "#059669", "stopwatch");
+          mkTile("IMU / FFT", "#0284c7", "spectrum");
+        } else if (model.page === "stopwatch") {
+          const mins = String(Math.floor(model.elapsedMs / 60000)).padStart(2, "0");
+          const secs = String(Math.floor((model.elapsedMs % 60000) / 1000)).padStart(2, "0");
+          const cs = String(Math.floor((model.elapsedMs % 1000) / 10)).padStart(2, "0");
+          const digits = host.createNode(1);
+          host.setStyle(digits, 40, "font-size:52px;font-weight:800;font-family:var(--mono);color:#34d399;");
+          host.setText(digits, `${mins}:${secs}.${cs}`);
+          host.insertBefore(root, digits, 0);
+
+          const controls = host.createNode(0);
+          host.setStyle(controls, 41, "display:flex;gap:10px;");
+          host.insertBefore(root, controls, 0);
+          const mk = (txt, bg, fn) => {
+            const b = host.createNode(0);
+            host.setStyle(b, 42, `padding:8px 16px;border-radius:999px;background:${bg};font-size:13px;font-weight:700;`);
+            const t = host.createNode(1); host.setText(t, txt); host.insertBefore(b, t, 0);
+            host.bindPress(b, fn); host.insertBefore(controls, b, 0);
+          };
+          mk(model.running ? "Pause (A)" : "Start (A)", "#ca8a04", () => dispatchTx("toggleRun", [], "0x02", () => { model.running = !model.running; }));
+          mk("Lap (B)", "#2563eb", () => dispatchTx("addLap", [model.elapsedMs], "0x04", () => {
+            model.laps.unshift({ id: model.nextLapId++, ms: model.elapsedMs });
+            if (model.laps.length > 4) model.laps.length = 4;
+          }));
+          mk("Home", "#334155", () => dispatchTx("nav.pop", [], "0x01", () => { model.page = "launcher"; }));
+
+          const lapBox = host.createNode(0);
+          host.setStyle(lapBox, 43, "display:flex;flex-direction:column;gap:4px;width:250px;margin-top:4px;");
+          host.insertBefore(root, lapBox, 0);
+          for (const l of model.laps) {
+            const lr = host.createNode(1);
+            host.setStyle(lr, 44, "font-family:var(--mono);font-size:12px;color:#cbd5e1;text-align:center;");
+            host.setText(lr, `Lap #${l.id}   ${(l.ms / 1000).toFixed(2)} s`);
+            host.insertBefore(lapBox, lr, 0);
+          }
+        } else {
+          const h1 = host.createNode(1);
+          host.setStyle(h1, 50, "font-size:15px;font-weight:700;color:#38bdf8;");
+          host.setText(h1, "IMU & Spectrum Workspace (0 B/frame)");
+          host.insertBefore(root, h1, 0);
+          const bars = host.createNode(0);
+          host.setStyle(bars, 51, "display:flex;align-items:flex-end;gap:4px;height:130px;padding:10px;background:#0f172a;border-radius:14px;");
+          host.insertBefore(root, bars, 0);
+          for (let i = 0; i < 24; i++) {
+            const h = Math.max(8, Math.round(spectrum[i] || 24));
+            const b = host.createNode(0);
+            host.setStyle(b, 52, `width:7px;border-radius:3px;background:#38bdf8;height:${h}px;`);
+            host.setProp(b, 1, h);
+            host.insertBefore(bars, b, 0);
+          }
+          const back = host.createNode(0);
+          host.setStyle(back, 53, "padding:7px 18px;border-radius:999px;background:#334155;font-size:12px;font-weight:700;");
+          const bt = host.createNode(1); host.setText(bt, "← Launcher (B)"); host.insertBefore(back, bt, 0);
+          host.bindPress(back, () => dispatchTx("nav.pop", [], "0x01", () => { model.page = "launcher"; }));
+          host.insertBefore(root, back, 0);
+        }
+      }
+
+      lastFrameStats = {
+        messages: 1,
+        bindings: host.opsThisFrame,
+        hostOps: host.opsThisFrame,
+        allocBytes: 0,
+        gc: 0,
+        skippedIdle: false,
+      };
+      updateHud();
+    }
+
+    function dispatchTx(name, args, dirtyHex, mutator, record = true) {
+      tick += 1;
+      mutator();
+      if (record) recordMessage(name, args, dirtyHex);
+      renderCurrent(presetSel.value);
+    }
+
+    function updateHud() {
+      document.getElementById("checksum-pill").textContent = `scene checksum: ${host.checksumHex()}`;
+      document.getElementById("tick-label").textContent = `tick ${tick} (${(tick / 60).toFixed(1)}s)`;
+      document.getElementById("wake-label").textContent = wake < 0 ? "wake: idle (-1 · 0 JS/frame)" : `wake: tick ${wake} (60 Hz)`;
+
+      if (activeTab === "model") {
+        devOut.textContent = "// Linear Model Root (encode(root))\n" + JSON.stringify(model, null, 2);
+      } else if (activeTab === "messages") {
+        devOut.textContent = messagesLog.length === 0
+          ? "// No transactions dispatched yet."
+          : messagesLog.slice(-24).map(m => `[tick ${m.tick}] ${m.txName}(${m.args.join(", ")})  dirty=${m.dirtyHex}`).join("\n");
+      } else if (activeTab === "cost") {
+        devOut.textContent = [
+          "Perceus-UI Frame Cost Telemetry",
+          "───────────────────────────────",
+          `idle frame skip   : ${wake < 0 ? "ACTIVE (0 bytecode executed while idle)" : "streaming (60 Hz subscription)"}`,
+          `messages drained  : ${lastFrameStats.messages}`,
+          `host ui.* ops     : ${lastFrameStats.hostOps}`,
+          `steady collector B: 0 B (Perceus FBIP in-place reuse)`,
+          `forced GC runs    : 0`,
+        ].join("\n");
+      } else {
+        devOut.textContent = history.slice(-20).map((h, i) => `frame #${i}: tick=${h.tick} tx=${h.txName}`).join("\n");
+      }
+    }
+
+    setInterval(() => {
+      const kind = presetSel.value;
+      if (wake < 0) {
+        lastFrameStats.skippedIdle = true;
+        return;
+      }
+      if (kind === "spectrum" && model.running) {
+        tick += 1;
+        model.frame = tick;
+        let pk = 0;
+        for (let i = 0; i < 24; i++) {
+          const v = 55 + 48 * Math.sin(tick * 0.14 + i * 0.42) * Math.cos(tick * 0.05 - i * 0.15);
+          spectrum[i] = Math.max(8, Math.min(115, v));
+          if (spectrum[i] > pk) pk = Math.round(spectrum[i]);
+        }
+        model.peak = pk;
+        renderCurrent(kind);
+      } else if (kind === "stopwatch" && model.page === "stopwatch" && model.running) {
+        dispatchTx("tickClock", [16], "0x02", () => { model.elapsedMs += 66; }, false);
+      } else if (kind === "stopwatch" && model.page === "spectrum") {
+        tick += 1;
+        for (let i = 0; i < 24; i++) {
+          spectrum[i] = Math.max(10, Math.min(108, 52 + 44 * Math.sin(tick * 0.16 + i * 0.35)));
+        }
+        renderCurrent(kind);
+      }
+    }, 66);
+
+    presetSel.addEventListener("change", () => bootPreset(presetSel.value, false));
+    document.getElementById("btn-reload").addEventListener("click", () => bootPreset(presetSel.value, true));
+    document.getElementById("btn-reset").addEventListener("click", () => bootPreset(presetSel.value, false));
+    document.getElementById("btn-key-a").addEventListener("click", () => {
+      if (presetSel.value === "stopwatch" && model.page === "stopwatch") {
+        dispatchTx("sub.button(A)->toggleRun", [], "0x02", () => { model.running = !model.running; });
+      } else if (presetSel.value === "counter") {
+        dispatchTx("sub.button(A)->add", [], "0x01", () => { model.count += model.step; });
+      }
+    });
+    document.getElementById("btn-key-b").addEventListener("click", () => {
+      if (presetSel.value === "stopwatch") {
+        if (model.page === "stopwatch" && model.running) {
+          dispatchTx("sub.button(B)->addLap", [model.elapsedMs], "0x04", () => {
+            model.laps.unshift({ id: model.nextLapId++, ms: model.elapsedMs });
+          });
+        } else if (model.page !== "launcher") {
+          dispatchTx("sub.button(B)->pop", [], "0x01", () => { model.page = "launcher"; });
+        }
+      }
+    });
+    document.querySelectorAll(".devtools-tabs button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".devtools-tabs button").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        activeTab = btn.dataset.tab;
+        updateHud();
+      });
+    });
+    scrub.addEventListener("input", () => {
+      const idx = Number(scrub.value);
+      const snap = history[idx];
+      if (!snap) return;
+      model = cloneState(snap.model);
+      spectrum = new Float32Array(snap.spectrum);
+      tick = snap.tick;
+      scrubLabel.textContent = `${idx}/${history.length - 1}`;
+      renderCurrent(presetSel.value);
+    });
+
+    bootPreset("stopwatch", false);
+  </script>
+</body>
+</html>

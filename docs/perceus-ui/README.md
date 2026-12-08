@@ -26,6 +26,11 @@ The Elm-architecture UI framework of PocketJS on quickjs-oxide: the full design 
 | [Protocol](protocol.md) | the exact contract between an application and its host: operations, registration, the order of calls | host and kernel implementers |
 | [Engine extension: tree reads and shallow updates](engine-tree-reads.md) | what the planner's limit is, why it can be removed, in which layers; the record of the experiments | engine implementers |
 | [Quality and tooling](quality-and-tooling.md) | the toolchain, test layers, benchmark and comparison method, release gates | implementers, reviewers |
+| [Tutorials](tutorials.md) | graded walkthroughs from a counter to numeric workspaces and the StopWatch factory application | application developers |
+| [Diagnostics manual](diagnostics.md) | every `PUI1xx`–`PUI8xx` rule, cause, rejected example and replacement | application developers, tools |
+| [Migration guide](migration-guide.md) | concept mapping and idiomatic rewrites from React, Solid and Svelte 5 | application developers |
+| [Host integration](host-integration.md) | driving an application from `oxide_core::ui_host` or a native host | embedders |
+| [Single-file LLM reference](llm-reference.md) | one-file dialect, API and CLI specification for code-generating models | tools, AI agents |
 | [Plan](plan.md) | workstreams, stages and exit criteria, dependencies, work in other repositories, risks | whoever carries out the work |
 | [Prototype audit](prototype-audit.md) | what the prototype branch exposed. Background only | anyone curious where a decision comes from |
 

@@ -18,6 +18,7 @@ export const DOC_NAV = [
       { slug: "jobs", title: "Promises and jobs" },
       { slug: "limits", title: "Errors and limits" },
       { slug: "webassembly", title: "WebAssembly" },
+      { slug: "perceus-ui", title: "Perceus-UI framework" },
     ],
   },
   {

@@ -18,6 +18,7 @@ COMMANDS = {
         ("build", "build", "release qjs from a clean worktree, with a provenance receipt"),
         ("suite", "suite", "the 37 V8 v7/Octane/AWFY programs (build) and their table (table)"),
         ("ts-suite", "ts_suite", "orthogonal TypeScript vs stripped-JS groups (build) and grouped table/gates (table)"),
+        ("ui", "ui", "Perceus-UI framework comparison, operations, and ablations (build, table, sweep)"),
         ("fixed-matrix", "fixed_matrix", "regenerate or --check the 20 fixed VM diagnostics"),
     ],
     "Measure": [

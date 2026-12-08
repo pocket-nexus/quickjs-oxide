@@ -140,6 +140,27 @@ geometric means relative to `--reference`, and optionally evaluates `--gate
 zero-tax` (exiting 1 if any `zero-tax` or `polymorphic` workload exceeds
 `--max-instr-ratio`, default `1.02`).
 
+## ui
+
+```sh
+python3 scripts/benchmark/bench.py ui build --output target/ui-bench
+python3 scripts/benchmark/bench.py ui sweep --qjs target/release/qjs \
+  --qjsc target/release/qjsc --output /tmp/oxide-ui-sweep --gate release
+python3 scripts/benchmark/bench.py ui table /tmp/oxide-ui-sweep/results.json --gate release
+```
+
+Generates and runs the Perceus-UI framework comparison (`perceus-ui`, `signals`,
+`vapor`, `vdom`) over one shared integer-handle `ui.*` scene harness across the
+applications group (`hero`, `stats`, `music`), the operations group (`create-100`,
+`create-1000`, `update-10th`, `select-row`, `swap-rows`, `remove-row`,
+`append-100`, `clear-rows`), and the deciding architecture ablations
+(`host-encoding`, `scalar-write`, `dynamic-text`, `dirty-bits`). Every variant of
+a shared workload is verified against an independent oracle to produce the exact
+same 64-bit scene checksum before any sample is timed. `ui sweep` records
+retired instructions (Linux `perf` or macOS `/usr/bin/time -l`), wall time,
+shipped `.oxc` image sizes (with `--qjsc`), and steady-state collector runs, and
+evaluates `--gate release`.
+
 ## fixed-matrix
 
 ```sh
