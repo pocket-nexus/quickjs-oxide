@@ -106,7 +106,12 @@ impl<'source> Parser<'source> {
                 IdentifierContext::Variable,
             )?;
             self.advance()?;
-            Some((self.intern_identifier(&identifier), span))
+            let name_id = self.intern_identifier(&identifier);
+            #[cfg(feature = "ui")]
+            if !expression {
+                self.record_ui_class(name_id, span);
+            }
+            Some((name_id, span))
         } else {
             None
         };

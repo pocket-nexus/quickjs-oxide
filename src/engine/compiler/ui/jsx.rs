@@ -9,9 +9,10 @@
 use crate::engine::api::error::Error;
 use crate::engine::code::bytecode::Instruction;
 use crate::engine::compiler::lexer::{LexicalGoal, Position, Punctuator, Span, TokenKind};
-use crate::engine::compiler::model::ir::FunctionId;
+use crate::engine::compiler::model::ir::{FunctionId, IrOp};
 use crate::engine::compiler::parser::context::Parser;
 use crate::engine::compiler::parser::diagnostics::lex_error;
+use crate::engine::compiler::ui::front_end::{UiMarkKind, UiTypeExpr};
 use std::ops::Range;
 
 /// Whether `filename` carries a `.tsx` extension (case-insensitive).
@@ -29,6 +30,7 @@ pub struct FrontEndJsxNode {
     /// `None` for a JSX Fragment `<>...</>`, `Some("View")` / `Some("UI.Card")` for an element.
     pub tag: Option<String>,
     pub type_args_raw: Option<String>,
+    pub(in crate::engine::compiler) type_args: Vec<UiTypeExpr>,
     pub attributes: Vec<FrontEndJsxAttr>,
     pub children: Vec<FrontEndJsxChild>,
     pub self_closing: bool,
@@ -46,6 +48,7 @@ pub enum FrontEndJsxAttr {
     Spread {
         expr_span: Span,
         ir_ops: Range<usize>,
+        mark_expr_id: Option<u32>,
         span: Span,
     },
 }
@@ -60,6 +63,7 @@ pub enum FrontEndJsxAttrValue {
     Expr {
         expr_span: Span,
         ir_ops: Range<usize>,
+        mark_expr_id: Option<u32>,
         child_functions: Range<usize>,
     },
     /// Nested JSX element/fragment directly on an attribute `<Show fallback=<Empty />>`.
@@ -78,6 +82,7 @@ pub enum FrontEndJsxChild {
         is_spread: bool,
         expr_span: Span,
         ir_ops: Range<usize>,
+        mark_expr_id: Option<u32>,
         child_functions: Range<usize>,
         span: Span,
     },
@@ -324,9 +329,9 @@ impl<'source> Parser<'source> {
     /// placeholder value onto the `FunctionBuilder` operand stack so all nested `{expr}`
     /// bindings, arrow closures, and scopes undergo the engine's full `resolve_identifiers` pass.
     pub(in crate::engine::compiler) fn parse_jsx_primary(&mut self) -> Result<(), Error> {
-        let (_node_id, end_pos) = self.parse_jsx_node_inner()?;
+        let (node_id, end_pos) = self.parse_jsx_node_inner()?;
         self.seek_and_scan_div(end_pos)?;
-        self.emit_instruction(Instruction::Null)?;
+        self.emit(IrOp::UiJsx(node_id as u32))?;
         self.anonymous_function_definition = None;
         Ok(())
     }
@@ -365,6 +370,7 @@ impl<'source> Parser<'source> {
                 owner_function,
                 tag: None,
                 type_args_raw: None,
+                type_args: Vec::new(),
                 attributes: Vec::new(),
                 children,
                 self_closing: false,
@@ -377,15 +383,23 @@ impl<'source> Parser<'source> {
         let (tag_name, _) = self.parse_jsx_element_name()?;
 
         // Optional TypeScript generic type arguments `<Stack<Route> ...>`
-        let type_args_raw = if self.is_punctuator(Punctuator::Less) {
+        let (type_args_raw, type_args) = if self.is_punctuator(Punctuator::Less) {
             let ta_start = self.current().span.start.byte_offset;
             self.parse_ts_type_arguments()?;
             let ta_end = self
                 .previous_end
                 .unwrap_or(self.current().span.start.byte_offset);
-            Some(self.lexer.source()[ta_start..ta_end].to_owned())
+            let captured = if self.ui_mode {
+                core::mem::take(&mut self.ui_meta.last_type_args)
+            } else {
+                Vec::new()
+            };
+            (
+                Some(self.lexer.source()[ta_start..ta_end].to_owned()),
+                captured,
+            )
         } else {
-            None
+            (None, Vec::new())
         };
 
         // 3. Attributes
@@ -401,10 +415,22 @@ impl<'source> Parser<'source> {
                     return Err(self.syntax_here("expecting '...' in JSX spread attribute"));
                 }
                 let expr_start = self.current().span.start;
+                let mark_expr_id = if self.ui_mode {
+                    let eid = self.ui_meta.alloc_jsx_expr_id();
+                    let mid = self.ui_meta.push_mark(UiMarkKind::JsxExprStart(eid));
+                    self.emit(IrOp::UiMark(mid))?;
+                    Some(eid)
+                } else {
+                    None
+                };
                 let op_start = self.current_ir().ops.len();
                 self.parse_assignment_allow_in()?;
                 self.emit_instruction(Instruction::Drop)?;
                 let op_end = self.current_ir().ops.len();
+                if let Some(eid) = mark_expr_id {
+                    let mid = self.ui_meta.push_mark(UiMarkKind::JsxExprEnd(eid));
+                    self.emit(IrOp::UiMark(mid))?;
+                }
                 let expr_end = self.current().span.start;
                 if !self.is_punctuator(Punctuator::RightBrace) {
                     return Err(self.syntax_here("expecting '}' after JSX spread attribute"));
@@ -414,6 +440,7 @@ impl<'source> Parser<'source> {
                 attributes.push(FrontEndJsxAttr::Spread {
                     expr_span: Span::new(expr_start, expr_end),
                     ir_ops: op_start..op_end,
+                    mark_expr_id,
                     span: Span::new(attr_start, attr_end),
                 });
                 continue;
@@ -450,12 +477,24 @@ impl<'source> Parser<'source> {
                         );
                     }
                     let expr_start = self.current().span.start;
+                    let mark_expr_id = if self.ui_mode {
+                        let eid = self.ui_meta.alloc_jsx_expr_id();
+                        let mid = self.ui_meta.push_mark(UiMarkKind::JsxExprStart(eid));
+                        self.emit(IrOp::UiMark(mid))?;
+                        Some(eid)
+                    } else {
+                        None
+                    };
                     let op_start = self.current_ir().ops.len();
                     let fn_start = self.functions.len();
                     self.parse_assignment_allow_in()?;
                     self.emit_instruction(Instruction::Drop)?;
                     let op_end = self.current_ir().ops.len();
                     let fn_end = self.functions.len();
+                    if let Some(eid) = mark_expr_id {
+                        let mid = self.ui_meta.push_mark(UiMarkKind::JsxExprEnd(eid));
+                        self.emit(IrOp::UiMark(mid))?;
+                    }
                     let expr_end = self.current().span.start;
                     if !self.is_punctuator(Punctuator::RightBrace) {
                         return Err(
@@ -470,6 +509,7 @@ impl<'source> Parser<'source> {
                         value: FrontEndJsxAttrValue::Expr {
                             expr_span: Span::new(expr_start, expr_end),
                             ir_ops: op_start..op_end,
+                            mark_expr_id,
                             child_functions: fn_start..fn_end,
                         },
                         span: Span::new(name_span.start, attr_end),
@@ -511,6 +551,7 @@ impl<'source> Parser<'source> {
                 owner_function,
                 tag: Some(tag_name),
                 type_args_raw,
+                type_args,
                 attributes,
                 children: Vec::new(),
                 self_closing: true,
@@ -530,6 +571,7 @@ impl<'source> Parser<'source> {
             owner_function,
             tag: Some(tag_name),
             type_args_raw,
+            type_args,
             attributes,
             children,
             self_closing: false,
@@ -647,6 +689,14 @@ impl<'source> Parser<'source> {
                 }
                 let is_spread = self.consume_punctuator(Punctuator::Ellipsis)?;
                 let expr_start = self.current().span.start;
+                let mark_expr_id = if self.ui_mode {
+                    let eid = self.ui_meta.alloc_jsx_expr_id();
+                    let mid = self.ui_meta.push_mark(UiMarkKind::JsxExprStart(eid));
+                    self.emit(IrOp::UiMark(mid))?;
+                    Some(eid)
+                } else {
+                    None
+                };
                 let op_start = self.current_ir().ops.len();
                 let fn_start = self.functions.len();
                 if is_spread {
@@ -657,6 +707,10 @@ impl<'source> Parser<'source> {
                 self.emit_instruction(Instruction::Drop)?;
                 let op_end = self.current_ir().ops.len();
                 let fn_end = self.functions.len();
+                if let Some(eid) = mark_expr_id {
+                    let mid = self.ui_meta.push_mark(UiMarkKind::JsxExprEnd(eid));
+                    self.emit(IrOp::UiMark(mid))?;
+                }
                 let expr_end = self.current().span.start;
                 if !self.is_punctuator(Punctuator::RightBrace) {
                     return Err(self.syntax_here("expecting '}' after JSX child expression"));
@@ -666,6 +720,7 @@ impl<'source> Parser<'source> {
                     is_spread,
                     expr_span: Span::new(expr_start, expr_end),
                     ir_ops: op_start..op_end,
+                    mark_expr_id,
                     child_functions: fn_start..fn_end,
                     span: Span::new(brace_start, brace_end),
                 });

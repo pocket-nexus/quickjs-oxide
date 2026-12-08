@@ -624,7 +624,12 @@ impl<'source> Parser<'source> {
                 if self.typescript && !is_rest {
                     let _ = self.consume_punctuator(Punctuator::Question)?;
                 }
+                let param_idx = self.functions[child].parameters.len() as u16;
                 let param_hint = self.maybe_parse_ts_type_annotation()?;
+                #[cfg(feature = "ui")]
+                self.record_ui_param_type(child, param_idx);
+                #[cfg(not(feature = "ui"))]
+                let _ = param_idx;
                 self.functions[child].ts_param_hints.push(param_hint);
                 if is_rest {
                     self.register_rest_identifier_parameter(parameter, token.span)?;
@@ -670,6 +675,8 @@ impl<'source> Parser<'source> {
             ));
         }
         let return_hint = self.maybe_parse_ts_type_annotation()?;
+        #[cfg(feature = "ui")]
+        self.record_ui_return_type(child);
         self.functions[child].ts_return_hint = return_hint;
         self.expect_punctuator(Punctuator::LeftBrace)?;
 

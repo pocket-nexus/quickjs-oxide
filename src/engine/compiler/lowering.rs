@@ -273,6 +273,8 @@ pub(super) fn lower_unlinked_tree(
         ts_oversized_interfaces,
         #[cfg(feature = "ui")]
             jsx_views: _,
+        #[cfg(feature = "ui")]
+            ui_meta: _,
     } = tree;
     let shared_ts_schemas: Option<
         std::rc::Rc<[crate::engine::code::function::metadata::TsStructSchema]>,
@@ -1304,6 +1306,8 @@ fn lower_ops(
                     data.fallback_readonly,
                 )?
             }
+            #[cfg(feature = "ui")]
+            IrOp::UiMark(_) => 0,
             _ => 1,
         };
         code_len = code_len
@@ -1475,6 +1479,13 @@ fn lower_ops(
                     &mut pc_sites,
                 )?;
             }
+            #[cfg(feature = "ui")]
+            IrOp::UiJsx(_) => {
+                code.push(Instruction::Null);
+                pc_sites.push(pc_site);
+            }
+            #[cfg(feature = "ui")]
+            IrOp::UiMark(_) => {}
             IrOp::Identifier { .. }
             | IrOp::IdentifierReference { .. }
             | IrOp::ImportMeta { .. }

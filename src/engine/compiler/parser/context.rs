@@ -305,10 +305,17 @@ pub(in crate::engine::compiler) struct Parser<'source> {
     /// Whether `.tsx` JSX primary-expression parsing is active (`feature = "ui"`).
     #[cfg(feature = "ui")]
     pub(in crate::engine::compiler) tsx: bool,
+    /// Whether Perceus-UI single-frontend metadata & IR marks are active (`feature = "ui"`).
+    #[cfg(feature = "ui")]
+    pub(in crate::engine::compiler) ui_mode: bool,
     /// Recorded JSX View Description tree nodes (`feature = "ui"`).
     #[cfg(feature = "ui")]
     pub(in crate::engine::compiler) jsx_views:
         Vec<crate::engine::compiler::ui::jsx::FrontEndJsxNode>,
+    /// Recorded UI dialect & TypeScript metadata (`feature = "ui"`).
+    #[cfg(feature = "ui")]
+    pub(in crate::engine::compiler) ui_meta:
+        crate::engine::compiler::ui::front_end::UiModuleMeta,
 }
 
 pub(in crate::engine::compiler) enum RootCompileContext {

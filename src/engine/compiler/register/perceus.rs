@@ -1533,12 +1533,15 @@ fn scan_spread_reuse_literal(
             }
         }
 
-        let parent_slot_hint = cand_schema
+        let (parent_slot_hint, parent_is_shared) = cand_schema
             .and_then(|sid| schema_field_slot(function.ts_schemas(), sid, function, outer_key))
-            .map_or(0xffu8, |(slot, _)| slot);
+            .map_or((0xffu8, false), |(slot, fty)| {
+                (slot, matches!(fty, TsFieldType::Shared))
+            });
+        let allow_nested_field = allow_nested && !parent_is_shared;
 
         // Try Nested Pattern 1: `outer_key: { ...cand.outer_key, ik0: ie0, ... }` (or `{ ...alias, ... }`)
-        if allow_nested
+        if allow_nested_field
             && matches!(code[expr_start], Instruction::Object)
             && analysis.depth[expr_start] == Some(base + 1)
             && fusible(expr_start + 1)
@@ -1620,7 +1623,7 @@ fn scan_spread_reuse_literal(
         }
 
         // Try Nested Pattern 1b: `outer_key: [...cand.outer_key, v]` / `.slice(0, ...)` / `.toSpliced(...)` / `.with(i, ...).with(j, ...)` (`E4`)
-        if allow_nested && field_pc >= expr_start + 4 && fusible(field_pc) {
+        if allow_nested_field && field_pc >= expr_start + 4 && fusible(field_pc) {
             let proj_probe_pc = if matches!(code[expr_start], Instruction::ArrayFrom(0)) {
                 expr_start + 2
             } else {
@@ -1664,7 +1667,7 @@ fn scan_spread_reuse_literal(
         }
 
         // Try Nested Pattern 2: `outer_key: cand.outer_key.with(idx, ...)`
-        if allow_nested
+        if allow_nested_field
             && field_pc >= expr_start + 4
             && fusible(field_pc)
             && matches!(code[field_pc - 1], Instruction::CallMethod(2))
@@ -1700,7 +1703,7 @@ fn scan_spread_reuse_literal(
         }
 
         // Try Nested Pattern 3: `outer_key: helper(cand.outer_key, arg1, ...)`
-        if allow_nested
+        if allow_nested_field
             && field_pc >= expr_start + 2
             && fusible(field_pc)
             && let Instruction::Call(argc) = code[field_pc - 1]
@@ -3844,19 +3847,19 @@ struct TreeReadChainPlan {
     outcome: TreeReadOutcome,
 }
 
-/// Resolves `(is_guaranteed_safe_scalar, is_non_object_prim, next_sym)` for
-/// `Instruction::GetField(fk)` on `cur_sym` across typed, nullable, union, and
-/// untyped (`Any`) receivers (`E13` Layer 3.3).
+/// Resolves `(is_guaranteed_safe_scalar, is_non_object_prim, is_shared_island, next_sym)`
+/// for `Instruction::GetField(fk)` on `cur_sym` across typed, nullable, union, and
+/// untyped (`Any`) receivers (`E13` Layer 3.3, `D18` `Shared<T>`).
 fn resolve_tree_field_step(
     function: &UnlinkedFunction,
     cur_sym: Option<SymType>,
     fk: u32,
-) -> (bool, bool, Option<SymType>) {
+) -> (bool, bool, bool, Option<SymType>) {
     let schemas = function.ts_schemas();
     if matches!(cur_sym, Some(SymType::StructArray(_) | SymType::Array))
         && const_string(function, fk).is_some_and(|s| js_str_eq_str(s, "length"))
     {
-        return (true, true, None);
+        return (true, true, false, None);
     }
     if let Some(sid) = cur_sym.and_then(SymType::as_struct_or_nullable) {
         if let Some((_, fty)) = schema_field_slot(schemas, sid, function, fk) {
@@ -3864,21 +3867,29 @@ fn resolve_tree_field_step(
             return (
                 safe_scalar,
                 fty.is_non_object_primitive(),
+                matches!(fty, TsFieldType::Shared),
                 SymType::from_field_type(fty),
             );
         }
-        return (false, false, None);
+        return (false, false, false, None);
     }
     // Union or untyped (`Any`, e.g. `T | null` or discriminated union in TS):
     // inspect all candidate schemas that declare `fk`.
     let mut matched_any = false;
     let mut all_non_obj_prim = true;
+    let mut all_shared_or_prim = true;
+    let mut saw_shared = false;
     let mut common_next: Option<Option<SymType>> = None;
     let mut check_sid = |cand_sid: u16| {
         if let Some((_, fty)) = schema_field_slot(schemas, cand_sid, function, fk) {
             matched_any = true;
             if !fty.is_non_object_primitive() {
                 all_non_obj_prim = false;
+                if matches!(fty, TsFieldType::Shared) {
+                    saw_shared = true;
+                } else {
+                    all_shared_or_prim = false;
+                }
             }
             let ns = SymType::from_field_type(fty);
             match common_next {
@@ -3898,9 +3909,14 @@ fn resolve_tree_field_step(
         }
     }
     if matched_any {
-        (false, all_non_obj_prim, common_next.flatten())
+        (
+            false,
+            all_non_obj_prim,
+            saw_shared && all_shared_or_prim,
+            common_next.flatten(),
+        )
     } else {
-        (false, false, None)
+        (false, false, false, None)
     }
 }
 
@@ -3925,30 +3941,69 @@ fn plan_tree_read_chain(
     let mut step_pc = start_use_pc;
 
     for _ in 0..16 {
-        let (safe_scalar, is_non_obj_prim, next_sym, field_key) = match code[step_pc] {
-            Instruction::GetField(fk) => {
-                let (s, nop, ns) = resolve_tree_field_step(function, cur_sym, fk);
-                (s, nop, ns, Some(fk))
-            }
-            Instruction::GetArrayEl => {
-                let ns = match cur_sym {
-                    Some(SymType::StructArray(esid)) => Some(SymType::Struct(esid)),
-                    _ => None,
-                };
-                (false, false, ns, None)
-            }
-            _ => {
-                return TreeReadChainPlan {
-                    clear_drops,
-                    outcome: TreeReadOutcome::ZeroEscape,
-                };
-            }
-        };
+        let (safe_scalar, is_non_obj_prim, is_shared_island, next_sym, field_key) =
+            match code[step_pc] {
+                Instruction::GetField(fk) => {
+                    let (s, nop, shared, ns) = resolve_tree_field_step(function, cur_sym, fk);
+                    (s, nop, shared, ns, Some(fk))
+                }
+                Instruction::GetArrayEl => {
+                    let ns = match cur_sym {
+                        Some(SymType::StructArray(esid)) => Some(SymType::Struct(esid)),
+                        _ => None,
+                    };
+                    (false, false, false, ns, None)
+                }
+                _ => {
+                    return TreeReadChainPlan {
+                        clear_drops,
+                        outcome: TreeReadOutcome::ZeroEscape,
+                    };
+                }
+            };
 
         if safe_scalar && !analysis.label[step_pc] {
             return TreeReadChainPlan {
                 clear_drops,
                 outcome: TreeReadOutcome::ZeroEscape,
+            };
+        }
+
+        // `D18` `Shared<T>` island: the slot value is already permanently shared (`rc == 255`).
+        // Unless directly inspected/dropped right here, transition the read register to
+        // `STATE_SAFE` immediately via `EscapeReg` with `may_be_object: false` (`0` `SubtreeEscape`),
+        // so arbitrary downstream JS (`.map()`, `JSON.stringify`, closures, `.plain.ts`) runs freely
+        // while keeping the parent's `tree=true` grant intact.
+        if is_shared_island {
+            if fusible(step_pc + 1) {
+                match code[step_pc + 1] {
+                    Instruction::IsUndefinedOrNull
+                    | Instruction::TypeOf
+                    | Instruction::Not
+                    | Instruction::IfTrue(_)
+                    | Instruction::IfFalse(_) => {
+                        return TreeReadChainPlan {
+                            clear_drops,
+                            outcome: TreeReadOutcome::ZeroEscape,
+                        };
+                    }
+                    Instruction::Drop => {
+                        clear_drops.push(step_pc + 1);
+                        return TreeReadChainPlan {
+                            clear_drops,
+                            outcome: TreeReadOutcome::ZeroEscape,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            return TreeReadChainPlan {
+                clear_drops,
+                outcome: TreeReadOutcome::EscapeAfterRead {
+                    term_pc: step_pc,
+                    field_key,
+                    may_be_object: false,
+                },
             };
         }
 

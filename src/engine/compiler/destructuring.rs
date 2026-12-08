@@ -1096,6 +1096,15 @@ impl<'source> Parser<'source> {
             if self.typescript {
                 let _ = self.consume_punctuator(Punctuator::Question)?;
                 let _ = self.maybe_parse_ts_type_annotation()?;
+                #[cfg(feature = "ui")]
+                {
+                    let fn_id = self.current_function;
+                    let param_idx = self.functions[fn_id]
+                        .parameters
+                        .len()
+                        .saturating_sub(1) as u16;
+                    self.record_ui_param_type(fn_id, param_idx);
+                }
             }
             return Ok(false);
         }
@@ -1117,6 +1126,15 @@ impl<'source> Parser<'source> {
         if self.typescript {
             let _ = self.consume_punctuator(Punctuator::Question)?;
             let _ = self.maybe_parse_ts_type_annotation()?;
+            #[cfg(feature = "ui")]
+            {
+                let fn_id = self.current_function;
+                let param_idx = self.functions[fn_id]
+                    .parameters
+                    .len()
+                    .saturating_sub(1) as u16;
+                self.record_ui_param_type(fn_id, param_idx);
+            }
         }
         self.expect_punctuator(Punctuator::Equal)?;
 

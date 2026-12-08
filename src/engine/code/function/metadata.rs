@@ -178,6 +178,8 @@ pub enum TsFieldType {
     NestedArray(u16),
     /// Non-struct `Array` (`number[]`, `string[]`, `unknown[]`).
     Array,
+    /// `Shared<T>` island holding permanently shared (`rc == 255`) plain data (`D18`).
+    Shared,
     /// Any other JS type (`any`, unknown union, class, etc.).
     Any,
 }
@@ -218,6 +220,7 @@ impl TsFieldType {
             | TsFieldType::Union { .. }
             | TsFieldType::NestedArray(_)
             | TsFieldType::Array
+            | TsFieldType::Shared
             | TsFieldType::Any => oxide_core::PackedFieldType::Any,
         }
     }
@@ -256,6 +259,8 @@ pub enum TsTypeHint {
     StructArray(u16),
     /// Statically annotated non-struct array `number[]`, `string[]`, etc.
     Array,
+    /// Statically annotated `Shared<T>` island (`D18`).
+    Shared,
     /// Statically annotated `Float32Array` view.
     Float32Array,
 }
@@ -281,6 +286,7 @@ impl TsTypeHint {
             TsTypeHint::StructUnion { ids, len } => TsFieldType::Union { ids, len },
             TsTypeHint::StructArray(id) => TsFieldType::NestedArray(id),
             TsTypeHint::Array => TsFieldType::Array,
+            TsTypeHint::Shared => TsFieldType::Shared,
             TsTypeHint::Float32Array | TsTypeHint::Unknown => TsFieldType::Any,
         }
     }

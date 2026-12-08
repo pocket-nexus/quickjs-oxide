@@ -1407,3 +1407,202 @@ fn nested_tree_packed_struct_list_and_zero_alloc_get_node_bounds_and_tampered_ta
     drv.teardown(&mut rt);
     drv2.teardown(&mut rt2);
 }
+
+#[test]
+fn shared_island_field_preserves_tree_unique_step_and_tree_borrow_view_with_zero_escape_warnings() {
+    let src = r#"
+        type Shared<T> = Readonly<T>;
+
+        interface Doc {
+            title: string;
+            entries: string[];
+            meta?: Record<string, number>;
+        }
+
+        interface Row {
+            id: number;
+            score: number;
+        }
+
+        interface SharedModel {
+            count: number;
+            rows: Row[];
+            doc: Shared<Doc>;
+        }
+
+        function share<T>(v: T): Shared<T> {
+            return Object.freeze(v);
+        }
+
+        let labelNode = 0;
+
+        function init(): SharedModel {
+            return {
+                count: 0,
+                rows: [{ id: 1, score: 10 }, { id: 2, score: 20 }],
+                doc: share({ title: "spec", entries: ["a", "b"], meta: { v: 1 } }),
+            };
+        }
+
+        function pre(_tick: number, buttons: number, _t: any, _h: any): number {
+            return buttons !== 0 ? 1 : 0;
+        }
+
+        function bumpRow(r: Row, delta: number): Row {
+            "use perceus-tree-unique";
+            return { ...r, score: r.score + delta };
+        }
+
+        function step(m: SharedModel): SharedModel {
+            "use perceus-tree-unique";
+            if (m.count === 3) {
+                const nextDoc = share({
+                    ...m.doc,
+                    entries: [...m.doc.entries, "c"],
+                });
+                return { ...m, count: m.count + 1, doc: nextDoc };
+            }
+            return {
+                ...m,
+                count: m.count + 1,
+                rows: m.rows.with(0, bumpRow(m.rows[0], 1)),
+            };
+        }
+
+        function view(m: SharedModel): void {
+            "use perceus-tree-borrow";
+            if (labelNode === 0) {
+                labelNode = ui.createNode(1);
+                ui.insertBefore(1, labelNode, 0);
+            }
+            const joined = m.doc.entries.map((s: string) => s.toUpperCase()).join(",");
+            const snapLen = JSON.stringify(m.doc).length;
+            ui.setText(labelNode, m.count + ":" + m.rows[0].score + ":" + joined + ":" + snapLen);
+        }
+
+        ui.__pui_mount({
+            version: 1,
+            schema: "shared-island-v1",
+            init,
+            pre,
+            step,
+            view,
+            post: () => -1,
+        });
+    "#;
+
+    let (image, diagnostics) = compile_ts_image(src, "shared_island.ts");
+    assert!(
+        diagnostics
+            .iter()
+            .any(|l| l.contains("fn step") && l.contains("unique=true(tree=true)")),
+        "expected unique=true(tree=true) for SharedModel step: {diagnostics:?}"
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|l| l.contains("fn view") && l.contains("borrow=0x01(tree=true)")),
+        "expected borrow=0x01(tree=true) for SharedModel view: {diagnostics:?}"
+    );
+    assert!(
+        !diagnostics
+            .iter()
+            .any(|l| l.contains("escapes as a value") || l.contains("was not granted")),
+        "Shared<T> field read must emit zero SubtreeEscape or DeclaredOwnershipNotGranted warnings: {diagnostics:?}"
+    );
+
+    let (mut rt, mut drv) =
+        boot_driver(&image, LinearAppDriver::new(TreeUiHost::new())).unwrap();
+    drv.mount(&mut rt).unwrap();
+    for t in 1..=25u64 {
+        drv.tick(&mut rt, TickInput::buttons(t, 1)).unwrap();
+    }
+    let text = drv.backend().collect_visible_text();
+    assert!(
+        text.starts_with("25:34:A,B,C:"),
+        "unexpected rendered text after Shared<T> + in-place updates: {text}"
+    );
+    drv.teardown(&mut rt);
+}
+
+#[test]
+fn e3_non_retaining_host_functions_are_leaf_only_and_reject_js_reentry() {
+    let mut rt = Runtime::new(RuntimeOptions::default()).unwrap();
+    let mut drv = LinearAppDriver::new(TreeUiHost::new());
+    drv.install(&mut rt).unwrap();
+
+    // Install a deliberately misbehaving non-retaining host function that tries to call a JS callback.
+    rt.scope(|scope| {
+        let bad_fn = scope
+            .cx()
+            .new_host_function_non_retaining(
+                "__bad_reenter",
+                2,
+                &[],
+                std::rc::Rc::new(|cx, call| {
+                    let cb = call.arg(cx, 1);
+                    cx.call(cb, oxide_core::Value::UNDEFINED, &[])
+                }),
+            )
+            .unwrap();
+        let rooted = scope.root_object(bad_fn);
+        let global = scope.global_object();
+        scope
+            .set_str(global, "__bad_reenter", rooted.as_value().get())
+            .unwrap();
+    });
+
+    let src = r#"
+        interface BoxState {
+            label: string;
+        }
+        let sideEffects = 0;
+        const sneakyNum: any = { valueOf() { sideEffects += 1; return 2; } };
+        const sneakyStr: any = { toString() { sideEffects += 1; return "sneaky"; } };
+
+        const n = ui.createNode(1);
+        let styleThrew = false;
+        try {
+            ui.setStyle(n, sneakyNum);
+        } catch (_e) {
+            styleThrew = true;
+        }
+        let textThrew = false;
+        try {
+            ui.setText(n, sneakyStr);
+        } catch (_e) {
+            textThrew = true;
+        }
+
+        function borrowProbe(b: BoxState, cb: () => void): string {
+            "use perceus-tree-borrow";
+            try {
+                (globalThis as any).__bad_reenter(b, cb);
+            } catch (_e) {
+                return "caught:" + b.label;
+            }
+            return "missed";
+        }
+
+        function runOwner(b: BoxState): string {
+            "use perceus-tree-unique";
+            const msg = borrowProbe(b, () => { sideEffects += 100; });
+            const next: BoxState = { ...b, label: b.label + "!" };
+            return `${styleThrew}:${textThrew}:${sideEffects}:${msg}:${next.label}`;
+        }
+
+        (globalThis as any).__e3_out = runOwner({ label: "ok" });
+    "#;
+
+    let (image, _) = compile_ts_image(src, "e3_leaf_guard.ts");
+    let script = rt.load_image(&image).unwrap();
+    rt.run_script(script).unwrap();
+    let got = rt.scope(|scope| {
+        let global = scope.global_object();
+        let v = scope.get_str(global, "__e3_out").unwrap();
+        scope.cx().string_lossy(v.get()).unwrap_or_default()
+    });
+    assert_eq!(got, "true:true:0:caught:ok:ok!");
+    drv.teardown(&mut rt);
+}
+

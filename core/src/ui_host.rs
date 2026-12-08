@@ -3513,10 +3513,20 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
                             let obj = inner
                                 .new_object()
                                 .map_err(|e| heap_err_throw(inner.cx(), e))?;
-                            inner.set_str(obj.get(), "x", Value::int32(x))?;
-                            inner.set_str(obj.get(), "y", Value::int32(y))?;
-                            inner.set_str(obj.get(), "w", Value::int32(w))?;
-                            inner.set_str(obj.get(), "h", Value::int32(h))?;
+                            for (k, v) in [("x", x), ("y", y), ("w", w), ("h", h)] {
+                                inner.define_own_str(
+                                    obj.get(),
+                                    k,
+                                    &crate::PropertyDescriptor {
+                                        value: Some(Value::int32(v)),
+                                        get: None,
+                                        set: None,
+                                        writable: Some(true),
+                                        enumerable: Some(true),
+                                        configurable: Some(true),
+                                    },
+                                )?;
+                            }
                             Ok(obj.as_value().get())
                         })
                     }
@@ -4481,12 +4491,27 @@ fn u32_to_js_val(v: u32) -> Value {
 }
 
 #[inline]
+fn arg_to_f64_leaf(cx: &mut NativeCx<'_>, call: NativeCall, idx: usize) -> Result<f64, Throw> {
+    let arg = call.arg(cx, idx);
+    if let Some(i) = arg.as_int32() {
+        return Ok(f64::from(i));
+    }
+    if arg.is_any_object() || arg.as_symbol().is_some() {
+        return Err(type_err_throw(
+            cx,
+            "UI host operation expects a primitive numeric argument",
+        ));
+    }
+    cx.to_number(arg)
+}
+
+#[inline]
 fn arg_to_i32(cx: &mut NativeCx<'_>, call: NativeCall, idx: usize) -> Result<i32, Throw> {
     let arg = call.arg(cx, idx);
     if let Some(i) = arg.as_int32() {
         return Ok(i);
     }
-    let num = cx.to_number(arg)?;
+    let num = arg_to_f64_leaf(cx, call, idx)?;
     Ok(crate::vm::number::to_int32(num))
 }
 
@@ -4498,17 +4523,13 @@ fn arg_to_u32(cx: &mut NativeCx<'_>, call: NativeCall, idx: usize) -> Result<u32
     {
         return Ok(i as u32);
     }
-    let num = cx.to_number(arg)?;
+    let num = arg_to_f64_leaf(cx, call, idx)?;
     Ok(crate::vm::number::to_uint32(num))
 }
 
 #[inline]
 fn arg_to_f64(cx: &mut NativeCx<'_>, call: NativeCall, idx: usize) -> Result<f64, Throw> {
-    let arg = call.arg(cx, idx);
-    if let Some(i) = arg.as_int32() {
-        return Ok(f64::from(i));
-    }
-    cx.to_number(arg)
+    arg_to_f64_leaf(cx, call, idx)
 }
 
 fn arg_to_rust_string(
@@ -4519,6 +4540,12 @@ fn arg_to_rust_string(
     let arg = call.arg(cx, idx);
     if let Some(s) = cx.string_lossy(arg) {
         return Ok(s);
+    }
+    if arg.is_any_object() || arg.as_symbol().is_some() {
+        return Err(type_err_throw(
+            cx,
+            "UI host operation expects a primitive string argument",
+        ));
     }
     let str_val = cx.to_string(arg)?;
     Ok(cx.string_lossy(str_val).unwrap_or_default())

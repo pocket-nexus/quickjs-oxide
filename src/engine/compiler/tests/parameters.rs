@@ -504,7 +504,11 @@ fn parameter_assignment_prescan_retains_quickjs_bits_at_the_depth_bound() {
         #[cfg(feature = "ui")]
         tsx: false,
         #[cfg(feature = "ui")]
+        ui_mode: false,
+        #[cfg(feature = "ui")]
         jsx_views: Vec::new(),
+        #[cfg(feature = "ui")]
+        ui_meta: Default::default(),
     };
 
     assert_eq!(parser.parenthesized_parameter_has_assignment(), Some(true));
@@ -569,7 +573,11 @@ fn lookahead_test_parser(source: &str) -> Parser<'_> {
         #[cfg(feature = "ui")]
         tsx: false,
         #[cfg(feature = "ui")]
+        ui_mode: false,
+        #[cfg(feature = "ui")]
         jsx_views: Vec::new(),
+        #[cfg(feature = "ui")]
+        ui_meta: Default::default(),
     }
 }
 

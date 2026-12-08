@@ -184,6 +184,8 @@ pub struct VmStack {
     pub(crate) interrupted: bool,
     /// Cumulative bytecode instructions executed by the dispatch loop (`E9`).
     pub(crate) executed_instructions: u64,
+    /// Active `new_host_function_non_retaining` calls (`E3` leaf-only guard).
+    pub(crate) non_retaining_depth: u32,
 }
 
 /// Back-edges and calls between two interrupt polls. QuickJS's
@@ -214,6 +216,7 @@ impl Default for VmStack {
             poll: INTERRUPT_INTERVAL,
             interrupted: false,
             executed_instructions: 0,
+            non_retaining_depth: 0,
         }
     }
 }

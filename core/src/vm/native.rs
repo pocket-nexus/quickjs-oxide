@@ -236,7 +236,13 @@ pub(crate) fn host_call(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw>
     if !cx.heap.vm.enter_native() {
         return Err(super::error::stack_overflow(cx));
     }
+    if non_retaining {
+        cx.heap.vm.non_retaining_depth += 1;
+    }
     let result = body(&mut NativeCx::from_cx(cx), NativeCall(site));
+    if non_retaining {
+        cx.heap.vm.non_retaining_depth -= 1;
+    }
     cx.heap.vm.leave_native();
     if non_retaining && cx.heap.has_unique() {
         match &result {

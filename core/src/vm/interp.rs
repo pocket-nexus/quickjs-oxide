@@ -947,6 +947,12 @@ pub(super) fn call_from_rust(
     base: usize,
     argc: usize,
 ) -> Result<Value, Throw> {
+    if cx.heap.vm.non_retaining_depth != 0 {
+        return Err(error::type_error(
+            cx,
+            "non-retaining host function must not re-enter JavaScript",
+        ));
+    }
     match callee(cx.heap, function) {
         Callee::Bytecode(object, bytecode) => {
             cx.heap.vm.frameless_native = false;
@@ -997,6 +1003,17 @@ pub(super) fn call_linear_from_rust(
     base: usize,
     argc: usize,
 ) -> Result<Value, Throw> {
+    if cx.heap.vm.non_retaining_depth != 0 {
+        if argc >= 1 {
+            let leftover = cx.heap.vm.registers[base + 1];
+            cx.heap.vm.registers[base + 1] = Value::UNDEFINED;
+            cx.heap.drop_perceus_value(leftover);
+        }
+        return Err(error::type_error(
+            cx,
+            "non-retaining host function must not re-enter JavaScript",
+        ));
+    }
     match callee(cx.heap, function) {
         Callee::Bytecode(object, bytecode) => {
             cx.heap.vm.frameless_native = false;
@@ -1066,6 +1083,15 @@ pub(super) fn call_borrow_from_rust(
     base: usize,
     argc: usize,
 ) -> Result<Value, Throw> {
+    if cx.heap.vm.non_retaining_depth != 0 {
+        if argc >= 1 {
+            cx.heap.vm.registers[base + 1] = Value::UNDEFINED;
+        }
+        return Err(error::type_error(
+            cx,
+            "non-retaining host function must not re-enter JavaScript",
+        ));
+    }
     match callee(cx.heap, function) {
         Callee::Bytecode(object, bytecode) => {
             cx.heap.vm.frameless_native = false;
@@ -1196,6 +1222,12 @@ pub(super) fn construct_from_rust(
     argc: usize,
     new_target: Value,
 ) -> Result<Value, Throw> {
+    if cx.heap.vm.non_retaining_depth != 0 {
+        return Err(error::type_error(
+            cx,
+            "non-retaining host function must not re-enter JavaScript",
+        ));
+    }
     match callee(cx.heap, function) {
         Callee::Bytecode(object, bytecode) => {
             let unit_id = cx.heap.bytecode_unit(bytecode);

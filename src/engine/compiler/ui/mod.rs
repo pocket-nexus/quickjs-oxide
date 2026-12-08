@@ -14,6 +14,7 @@ pub(crate) mod ast;
 pub(crate) mod codegen;
 pub(crate) mod diag;
 pub(crate) mod dirty;
+pub(in crate::engine::compiler) mod front_end;
 pub(crate) mod jsx;
 pub(crate) mod model;
 pub(crate) mod module_graph;

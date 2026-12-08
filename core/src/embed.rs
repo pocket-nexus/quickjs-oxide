@@ -483,6 +483,10 @@ impl<'a> NativeCx<'a> {
 
     /// Holds `value` for the embedder until [`NativeCx::release`].
     pub fn hold(&mut self, value: Value) -> crate::Handle {
+        assert_eq!(
+            self.heap.vm.non_retaining_depth, 0,
+            "non-retaining host function must not retain a Handle"
+        );
         self.heap.saturate_value_rc(value);
         self.heap.handles().create(value)
     }
