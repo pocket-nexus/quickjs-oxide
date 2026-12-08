@@ -16,6 +16,7 @@ use core::any::Any;
 use crate::bytecode::CodeStore;
 use crate::heap::atom::{KeyKind, PropertyKey};
 use crate::heap::object::{InternalData, InternalTag, flags};
+pub use crate::heap::report::TelemetrySnapshot;
 use crate::heap::string::StringRepr;
 use crate::runtime::{Realm, Runtime, WellKnown};
 use crate::value::{Kind, ObjectId, Value};
@@ -106,22 +107,29 @@ impl Runtime {
 
 /// [`NativeCx::new_host_function`] over the heap and the realm alone (a
 /// module loader's compile-time view makes them too).
-pub(crate) fn host_function(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn host_function_with_options(
     heap: &mut Heap,
     realm: &Realm,
     name: &str,
     length: u32,
     constructor: bool,
+    non_retaining: bool,
     data: &[Value],
     body: Rc<HostFn>,
 ) -> Result<ObjectId, HeapError> {
+    if heap.has_unique() {
+        for &val in data {
+            heap.saturate_value_rc(val);
+        }
+    }
     let record = heap.alloc_internal(
         ObjectKind::Builtin,
         InternalTag::NativeData,
         None,
         0,
         data,
-        InternalData::HostFn(HostBody(body)),
+        InternalData::HostFn(HostBody::new(body, !constructor && non_retaining)),
         0,
     )?;
     let mark = heap.roots().mark();
@@ -150,6 +158,18 @@ pub(crate) fn host_function(
     })();
     heap.roots().truncate(mark);
     result
+}
+
+pub(crate) fn host_function(
+    heap: &mut Heap,
+    realm: &Realm,
+    name: &str,
+    length: u32,
+    constructor: bool,
+    data: &[Value],
+    body: Rc<HostFn>,
+) -> Result<ObjectId, HeapError> {
+    host_function_with_options(heap, realm, name, length, constructor, false, data, body)
 }
 
 /// [`NativeCx::new_host_object`] over the heap alone.
@@ -344,13 +364,58 @@ impl<'a> NativeCx<'a> {
         }
     }
 
-    /// Deep-clones any clean `PackedStruct` / plain dense `Array` tree in `value`
-    /// into fresh unaliased `rc == 1` (`RC_UNIQUE_LEAF` / `RC_UNIQUE_PARENT`)
-    /// slots and installs the result as the runtime's single-owner linear state root.
+    /// Deep-clones any clean `PackedStruct` / plain `Ordinary` object / plain
+    /// dense `Array` / non-atom `String` tree in `value` into fresh unaliased
+    /// `rc == 1` (`RC_UNIQUE_LEAF` / `RC_UNIQUE_PARENT`) slots and installs the
+    /// result as the runtime's single-owner linear state root.
     pub fn set_linear_state_cloned(&mut self, value: Value) -> Result<(), HeapError> {
+        let object_proto = self.realm.intrinsic(crate::Intrinsic::ObjectPrototype);
         let array_proto = self.realm.intrinsic(crate::Intrinsic::ArrayPrototype);
-        let cloned = self.heap.clone_unique_packed_tree(value, array_proto)?;
+        let cloned = self
+            .heap
+            .clone_unique_packed_tree(value, object_proto, array_proto)?;
         self.set_linear_state(cloned);
+        Ok(())
+    }
+
+    /// Installs `value` directly as the runtime's single-owner linear state root
+    /// when `value` is already unaliased unique (or primitive), or deep-clones
+    /// it into an unaliased unique tree if shared (`E2`).
+    pub fn set_linear_state_unique(&mut self, value: Value) -> Result<(), HeapError> {
+        if !value.is_heap() || self.heap.is_unique_value(value) {
+            self.set_linear_state(value);
+            Ok(())
+        } else {
+            self.set_linear_state_cloned(value)
+        }
+    }
+
+    /// Advances the runtime's linear state root in place via `PERCEUS_CALL`.
+    /// If `step` throws, the consumed linear root is cleared (`has_linear_state() == false`)
+    /// with zero broken RC invariants so the host can invoke `recover()` (`E2`).
+    pub fn step_linear(&mut self, step: Value, rest_args: &[Value]) -> Result<(), Throw> {
+        let state = self.take_linear_state();
+        let next = self.call_linear(step, Value::UNDEFINED, state, rest_args)?;
+        self.set_linear_state(next);
+        Ok(())
+    }
+
+    /// Atomically advances the runtime's linear state root by deep-cloning the
+    /// current linear root into an unaliased unique tree first and running
+    /// `step` on the clone (`E2`). If `step` throws, the original linear root
+    /// remains completely untouched in `Roots::linear` and `Err(Throw)` is returned.
+    pub fn step_linear_atomic(&mut self, step: Value, rest_args: &[Value]) -> Result<(), Throw> {
+        let object_proto = self.realm.intrinsic(crate::Intrinsic::ObjectPrototype);
+        let array_proto = self.realm.intrinsic(crate::Intrinsic::ArrayPrototype);
+        let cloned_state = match self.heap.roots.linear {
+            Some(orig) => self
+                .heap
+                .clone_unique_packed_tree_preserving_src(orig, object_proto, array_proto)
+                .map_err(|err| crate::vm::error::heap_error(&self.cx(), err))?,
+            None => Value::UNDEFINED,
+        };
+        let next = self.call_linear(step, Value::UNDEFINED, cloned_state, rest_args)?;
+        self.set_linear_state(next);
         Ok(())
     }
 
@@ -475,6 +540,22 @@ impl<'a> NativeCx<'a> {
         body: Rc<HostFn>,
     ) -> Result<ObjectId, HeapError> {
         host_function(self.heap, self.realm, name, length, constructor, data, body)
+    }
+
+    /// Like [`NativeCx::new_host_function`], declaring that `body` only reads
+    /// its arguments during the call and retains none of them in the heap or
+    /// host state. Calling a non-retaining host function does not saturate the
+    /// Perceus reference counts of borrowed arguments.
+    pub fn new_host_function_non_retaining(
+        &mut self,
+        name: &str,
+        length: u32,
+        data: &[Value],
+        body: Rc<HostFn>,
+    ) -> Result<ObjectId, HeapError> {
+        host_function_with_options(
+            self.heap, self.realm, name, length, false, true, data, body,
+        )
     }
 
     /// An object inheriting from `prototype` (`None` for null) that holds
@@ -1202,6 +1283,26 @@ impl<'a> NativeCx<'a> {
     pub fn run_gc(&mut self) {
         self.heap.collect();
     }
+
+    /// Always-on allocation, GC, Perceus, and VM instruction telemetry (`E7`, `E9`).
+    pub fn telemetry(&self) -> TelemetrySnapshot {
+        self.heap.telemetry()
+    }
+
+    /// Resets cumulative allocation, saturation, GC delta, and instruction counters to zero.
+    pub fn reset_telemetry(&mut self) {
+        self.heap.reset_telemetry();
+    }
+
+    /// Cumulative bytecode instructions executed by the VM (`E9`).
+    pub fn executed_instructions(&self) -> u64 {
+        self.heap.vm.executed_instructions
+    }
+
+    /// Resets the cumulative executed bytecode instruction counter to zero (`E9`).
+    pub fn reset_executed_instructions(&mut self) {
+        self.heap.vm.executed_instructions = 0;
+    }
 }
 
 impl Runtime {
@@ -1431,6 +1532,31 @@ impl Runtime {
         prototype: Option<ObjectId>,
     ) -> Result<ObjectId, HeapError> {
         self.native_cx().new_object_with_prototype(prototype)
+    }
+
+    /// [`NativeCx::new_host_function`].
+    pub fn new_host_function(
+        &mut self,
+        name: &str,
+        length: u32,
+        constructor: bool,
+        data: &[Value],
+        body: Rc<HostFn>,
+    ) -> Result<ObjectId, HeapError> {
+        self.native_cx()
+            .new_host_function(name, length, constructor, data, body)
+    }
+
+    /// [`NativeCx::new_host_function_non_retaining`].
+    pub fn new_host_function_non_retaining(
+        &mut self,
+        name: &str,
+        length: u32,
+        data: &[Value],
+        body: Rc<HostFn>,
+    ) -> Result<ObjectId, HeapError> {
+        self.native_cx()
+            .new_host_function_non_retaining(name, length, data, body)
     }
 
     /// [`NativeCx::new_array_from`].
@@ -1915,6 +2041,18 @@ impl<'a, 'id> RootScope<'_, 'a, 'id> {
 
     pub fn set_linear_state_cloned(&mut self, value: Value) -> Result<(), HeapError> {
         self.cx.set_linear_state_cloned(value)
+    }
+
+    pub fn set_linear_state_unique(&mut self, value: Value) -> Result<(), HeapError> {
+        self.cx.set_linear_state_unique(value)
+    }
+
+    pub fn step_linear(&mut self, step: Value, rest_args: &[Value]) -> Result<(), Throw> {
+        self.cx.step_linear(step, rest_args)
+    }
+
+    pub fn step_linear_atomic(&mut self, step: Value, rest_args: &[Value]) -> Result<(), Throw> {
+        self.cx.step_linear_atomic(step, rest_args)
     }
 
     pub fn linear_state(&self) -> Value {

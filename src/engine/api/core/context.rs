@@ -24,6 +24,8 @@ pub struct EvalOptions {
     pub perceus_warn: bool,
     /// Emit per-function Perceus / `PackedStruct` summary report (`--perceus-report`).
     pub perceus_report: bool,
+    /// Per-function declared parameter-0 ownership contracts (`(function_name, ownership)`).
+    pub declared_ownership: Vec<(String, crate::engine::code::function::metadata::DeclaredOwnership)>,
 }
 
 #[cfg(feature = "compiler")]
@@ -38,6 +40,7 @@ impl EvalOptions {
             perceus: true,
             perceus_warn: false,
             perceus_report: false,
+            declared_ownership: Vec::new(),
         }
     }
 
@@ -73,6 +76,18 @@ impl EvalOptions {
     #[must_use]
     pub fn perceus_report(mut self) -> Self {
         self.perceus_report = true;
+        self
+    }
+
+    /// Declare an expected parameter-0 ownership contract for `function_name` (`E1`).
+    #[must_use]
+    pub fn declare_ownership(
+        mut self,
+        function_name: impl Into<String>,
+        ownership: crate::engine::code::function::metadata::DeclaredOwnership,
+    ) -> Self {
+        self.declared_ownership
+            .push((function_name.into(), ownership));
         self
     }
 }

@@ -953,6 +953,18 @@ impl Runtime {
         self.native_cx().set_linear_state_cloned(value)
     }
 
+    pub fn set_linear_state_unique(&mut self, value: Value) -> Result<(), HeapError> {
+        self.native_cx().set_linear_state_unique(value)
+    }
+
+    pub fn step_linear(&mut self, step: Value, rest_args: &[Value]) -> Result<(), Throw> {
+        self.native_cx().step_linear(step, rest_args)
+    }
+
+    pub fn step_linear_atomic(&mut self, step: Value, rest_args: &[Value]) -> Result<(), Throw> {
+        self.native_cx().step_linear_atomic(step, rest_args)
+    }
+
     pub fn linear_state(&self) -> Value {
         self.heap.roots.linear.unwrap_or(Value::UNDEFINED)
     }
@@ -1296,6 +1308,26 @@ impl Runtime {
         {
             self.heap.perceus_stats = crate::heap::report::PerceusStats::default();
         }
+    }
+
+    /// Always-on allocation, GC, Perceus, and VM instruction telemetry (`E7`, `E9`).
+    pub fn telemetry(&self) -> crate::heap::report::TelemetrySnapshot {
+        self.heap.telemetry()
+    }
+
+    /// Resets cumulative allocation, saturation, GC delta, and instruction counters to zero (`E7`).
+    pub fn reset_telemetry(&mut self) {
+        self.heap.reset_telemetry();
+    }
+
+    /// Cumulative bytecode instructions executed by the VM (`E9`).
+    pub fn executed_instructions(&self) -> u64 {
+        self.heap.vm.executed_instructions
+    }
+
+    /// Resets the cumulative executed bytecode instruction counter to zero (`E9`).
+    pub fn reset_executed_instructions(&mut self) {
+        self.heap.vm.executed_instructions = 0;
     }
 
     /// Holds `value` for the embedder until [`Runtime::release`].

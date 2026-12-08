@@ -23,7 +23,7 @@ use core::fmt;
 pub use self::builder::CodeBuilder;
 #[cfg(feature = "disasm")]
 pub use self::disasm::disassemble;
-pub use self::opcode::{Format, Opcode, f32_binary, f32_cmp, f32_unary};
+pub use self::opcode::{Format, Opcode, array_op, f32_binary, f32_cmp, f32_unary};
 pub use self::validate::{ValidateError, ValidateErrorKind};
 use crate::heap::atom::PropertyKey;
 
@@ -195,6 +195,18 @@ pub mod perceus_call {
     pub const BORROW_ONLY: u32 = 1 << 8;
     /// Bit 9 of `CallPerceus::imm`: return value may be a `UniqueParent` tree.
     pub const TREE_RETURN: u32 = 1 << 9;
+    /// Bit 10 of `CallPerceus::imm`: method call layout (`b` = `this`, `b + 1` =
+    /// callee, `b + 2 ..` = arguments; only valid with `BORROW_ONLY`).
+    pub const METHOD: u32 = 1 << 10;
+    /// Bit 11 of `CallPerceus::imm`: fresh unique return on `BORROW_ONLY`
+    /// intrinsic `String.prototype.concat` (template literal); `dst` becomes
+    /// `MaybeUnique`.
+    pub const UNIQUE_RETURN: u32 = 1 << 11;
+    /// Bits 16..24 of `CallPerceus::imm`: bit `k` is set when borrowed argument
+    /// `k` is a fresh `MaybeUnique` temporary owned solely by this `BORROW_ONLY`
+    /// call site and eagerly dropped upon non-retaining synchronous return.
+    pub const DROP_SHIFT: u32 = 16;
+    pub const DROP_MASK: u32 = 0x00ff_0000;
 }
 
 /// Extra Perceus unit flags stored in `CodeUnit::perceus_flags`.

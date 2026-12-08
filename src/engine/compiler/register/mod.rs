@@ -52,17 +52,17 @@ use self::liveness::{
     CoalescedLocals, Liveness, LivenessScratch, compute_into as compute_liveness,
 };
 use self::perceus::{
-    ArrayElemUpdate, NestedFieldUpdate, PerceusCallSite, PerceusPlan, PerceusSource,
-    ReuseArrayWithPlan, ReuseCandidate, ReuseSpreadPlan, collect_perceus_diagnostics,
-    plan_function, preview_borrow_args,
+    ArrayElemUpdate, LinearArrayOpKind, NestedFieldUpdate, PerceusCallSite, PerceusPlan,
+    PerceusSource, ReuseArrayOpPlan, ReuseArrayWithPlan, ReuseCandidate, ReuseSpreadPlan,
+    collect_perceus_diagnostics, plan_function, preview_borrow_args,
 };
 use crate::engine::code::bytecode::{
     ApplyKind, ArgumentsKind, DefineMethodKind, Instruction, IteratorCallKind, PrivateNameSource,
 };
 use crate::engine::code::function::UnlinkedFunction;
 use crate::engine::code::function::metadata::{
-    ClosureSource, ClosureVariableKind, ClosureVariableName, ConstructorKind, EvalKind,
-    FunctionKind, TsTypeHint,
+    ClosureSource, ClosureVariableKind, ClosureVariableName, ConstructorKind, DeclaredOwnership,
+    EvalKind, FunctionKind, PerceusFunctionReport, TsTypeHint,
 };
 use crate::engine::value::{JsString, PrimitiveValue};
 
@@ -118,6 +118,8 @@ pub(crate) struct LoweredScript {
     pub(crate) function: ObjectId,
     /// Perceus/PackedStruct diagnostics emitted when `--perceus-warn` or `--perceus-report` is active.
     pub(crate) diagnostics: Vec<String>,
+    /// Structured per-function Perceus planning reports (`E1`).
+    pub(crate) reports: Vec<PerceusFunctionReport>,
 }
 
 /// Lowers a compiled script and every function in it, publishes the units
@@ -151,10 +153,32 @@ pub(crate) fn lower_owned_script_into_with_perceus(
 /// [`lower_owned_script_into`] with explicit Perceus toggle and diagnostic flags.
 pub(crate) fn lower_owned_script_into_with_diagnostics(
     runtime: &mut Compiler<'_>,
+    script: UnlinkedFunction,
+    perceus: bool,
+    emit_perceus_warn: bool,
+    emit_perceus_report: bool,
+) -> Result<LoweredScript, LowerError> {
+    lower_owned_script_into_with_reports(
+        runtime,
+        script,
+        perceus,
+        emit_perceus_warn,
+        emit_perceus_report,
+        false,
+        &[],
+    )
+}
+
+/// [`lower_owned_script_into`] with explicit Perceus toggle, diagnostic flags,
+/// structured report collection (`E1`), and declared function ownership contracts.
+pub(crate) fn lower_owned_script_into_with_reports(
+    runtime: &mut Compiler<'_>,
     mut script: UnlinkedFunction,
     perceus: bool,
     emit_perceus_warn: bool,
     emit_perceus_report: bool,
+    collect_perceus_reports: bool,
+    declared_ownership: &[(String, DeclaredOwnership)],
 ) -> Result<LoweredScript, LowerError> {
     let mut sources = Vec::new();
     script.take_sources(&mut sources);
@@ -163,6 +187,8 @@ pub(crate) fn lower_owned_script_into_with_diagnostics(
         disable_perceus: !perceus,
         emit_perceus_warn,
         emit_perceus_report,
+        collect_perceus_reports: collect_perceus_reports || !declared_ownership.is_empty(),
+        declared_ownership: declared_ownership.to_vec(),
         ..TreeCache::default()
     };
     lower_script_with(runtime, &script, tree)
@@ -277,6 +303,7 @@ fn lower_script_with(
             root,
             function,
             diagnostics: std::mem::take(&mut tree.perceus_diagnostics),
+            reports: std::mem::take(&mut tree.perceus_reports),
         })
     })();
     runtime.heap_mut().roots().truncate(mark);
@@ -285,18 +312,22 @@ fn lower_script_with(
 
 /// Lowers a compiled module's function tree into `runtime` and describes
 /// its bindings, requests, imports and exports for the core's module
-/// records; also returns the root unit and any Perceus diagnostics.
-pub(crate) fn lower_module_tree_into_with_diagnostics(
+/// records; also returns the root unit, any Perceus diagnostics, and structured reports (`E1`).
+#[allow(clippy::type_complexity)]
+pub(crate) fn lower_module_tree_into_with_reports(
     runtime: &mut Compiler<'_>,
     module: &crate::engine::code::module::UnlinkedModule,
     perceus: bool,
     emit_perceus_warn: bool,
     emit_perceus_report: bool,
+    collect_perceus_reports: bool,
+    declared_ownership: &[(String, DeclaredOwnership)],
 ) -> Result<
     (
         oxide_core::vm::module::ModuleSource,
         CodeUnitId,
         Vec<String>,
+        Vec<PerceusFunctionReport>,
     ),
     LowerError,
 > {
@@ -317,6 +348,8 @@ pub(crate) fn lower_module_tree_into_with_diagnostics(
         module_link_functions,
         emit_perceus_warn,
         emit_perceus_report,
+        collect_perceus_reports: collect_perceus_reports || !declared_ownership.is_empty(),
+        declared_ownership: declared_ownership.to_vec(),
         ..TreeCache::default()
     };
     let lowered = lower_script_with(runtime, module.function(), tree)?;
@@ -420,7 +453,7 @@ pub(crate) fn lower_module_tree_into_with_diagnostics(
         },
         import_meta: Vec::new(),
     };
-    Ok((source, lowered.root, lowered.diagnostics))
+    Ok((source, lowered.root, lowered.diagnostics, lowered.reports))
 }
 
 /// Whether a unit of the tree under `root` has an `import()` call.
@@ -832,15 +865,19 @@ fn lower_function_with_liveness(
         liveness,
         layout,
         is_script,
+        inferred,
         &child_borrow_args,
         parent_borrows,
     )?;
     lowerer.inferred_name = inferred.cloned();
     lowerer.named_children = named;
     if !lowerer.tree.disable_perceus
-        && (lowerer.tree.emit_perceus_warn || lowerer.tree.emit_perceus_report)
+        && (lowerer.tree.emit_perceus_warn
+            || lowerer.tree.emit_perceus_report
+            || lowerer.tree.collect_perceus_reports
+            || lowerer.perceus.declared_ownership != DeclaredOwnership::Inferred)
     {
-        collect_perceus_diagnostics(
+        let report = collect_perceus_diagnostics(
             lowerer.function,
             inferred,
             parent.is_none(),
@@ -853,6 +890,7 @@ fn lower_function_with_liveness(
             lowerer.tree.emit_perceus_report,
             &mut lowerer.tree.perceus_diagnostics,
         );
+        lowerer.tree.perceus_reports.push(report);
     }
     lowerer.prologue()?;
     lowerer.body()?;
@@ -885,7 +923,10 @@ struct TreeCache {
     disable_perceus: bool,
     emit_perceus_warn: bool,
     emit_perceus_report: bool,
+    collect_perceus_reports: bool,
+    declared_ownership: Vec<(String, DeclaredOwnership)>,
     perceus_diagnostics: Vec<String>,
+    perceus_reports: Vec<PerceusFunctionReport>,
     /// True when any function in this tree carries TypeScript `: f32` / `: Float32Array` hints.
     tree_has_ts_f32: bool,
     /// Top-level `const` bindings initialized with `new Float32Array(...)` in an `f32`-annotated TS script.
@@ -1399,6 +1440,14 @@ struct Lowerer<'a, 'c> {
     perceus: PerceusPlan,
     /// Temporary registers currently holding a `MaybeUnique` (`rc == 1`) value.
     unique_temps: FxHashSet<u32>,
+    /// Temporary registers currently holding a `BorrowedLocal` / `BorrowedTree` value.
+    borrowed_temps: FxHashSet<u32>,
+    /// Temporary registers copied via `BorrowReg` from a `BorrowedParam` (`1..=8`).
+    param_borrowed_temps: FxHashSet<u32>,
+    /// Incoming `borrowed_temps` propagated along jumps targeting a stack `pc`.
+    label_borrowed_temps: FxHashMap<usize, FxHashSet<u32>>,
+    /// Incoming `param_borrowed_temps` propagated along jumps targeting a stack `pc`.
+    label_param_borrowed_temps: FxHashMap<usize, FxHashSet<u32>>,
     /// Global `ts_schemas` indices referenced by this unit's `NewPackedStruct` /
     /// `ReusePackedStruct` instructions, deduplicated into compact per-unit indices.
     packed_schemas_used: Vec<u16>,
@@ -1426,6 +1475,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         liveness: Liveness,
         layout: Layout,
         is_script: bool,
+        inferred: Option<&JsString>,
         child_borrow_args: &[u8],
         parent_borrows: (&FxHashMap<u16, u8>, &FxHashMap<u16, u8>),
     ) -> Result<Self, LowerError> {
@@ -1456,6 +1506,8 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         } else {
             plan_function(
                 function,
+                inferred,
+                &tree.declared_ownership,
                 &analysis,
                 &liveness,
                 &captured_locals,
@@ -1600,6 +1652,10 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             liveness,
             perceus,
             unique_temps: FxHashSet::default(),
+            borrowed_temps: FxHashSet::default(),
+            param_borrowed_temps: FxHashSet::default(),
+            label_borrowed_temps: FxHashMap::default(),
+            label_param_borrowed_temps: FxHashMap::default(),
             packed_schemas_used: Vec::new(),
             has_ts_f32,
             f32_regs,
@@ -1755,8 +1811,53 @@ impl<'a, 'c> Lowerer<'a, 'c> {
     }
 
     fn emit_jump(&mut self, build: impl FnOnce(&mut CodeBuilder) -> u32, target: usize) {
+        if !self.borrowed_temps.is_empty() {
+            self.label_borrowed_temps
+                .entry(target)
+                .or_default()
+                .extend(self.borrowed_temps.iter().copied());
+        }
+        if !self.param_borrowed_temps.is_empty() {
+            self.label_param_borrowed_temps
+                .entry(target)
+                .or_default()
+                .extend(self.param_borrowed_temps.iter().copied());
+        }
         let pc = self.emit(build);
         self.fixups.push((pc, target));
+    }
+
+    fn merge_borrowed_temps_at_label(&mut self, pc: usize, depth: u32) {
+        let can_fallthrough = pc > 0
+            && self.analysis.depth[pc - 1].is_some()
+            && !matches!(
+                self.code[pc - 1],
+                Instruction::Goto(_)
+                    | Instruction::Return
+                    | Instruction::ReturnDerived(_)
+                    | Instruction::Throw
+                    | Instruction::ThrowDeleteSuper
+                    | Instruction::ThrowReadOnly(_)
+                    | Instruction::ThrowIteratorMissingThrow
+            );
+        if !can_fallthrough {
+            self.borrowed_temps.clear();
+            self.param_borrowed_temps.clear();
+        }
+        if let Some(inc) = self.label_borrowed_temps.remove(&pc) {
+            self.borrowed_temps.extend(inc);
+        }
+        if let Some(inc) = self.label_param_borrowed_temps.remove(&pc) {
+            self.param_borrowed_temps.extend(inc);
+        }
+        let max_live_temp = if self.spilled(depth as usize) {
+            self.temp_base + self.layout.temp_registers
+        } else {
+            self.temp(depth as usize)
+        };
+        self.borrowed_temps.retain(|&t| t < max_live_temp);
+        self.param_borrowed_temps
+            .retain(|&t| t < max_live_temp && !self.borrowed_temps.contains(&t));
     }
 
     /// A jump that writes `register` for the depth just above the stack on
@@ -1816,15 +1917,33 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         }
         match (Self::is_wide(dst), Self::is_wide(src)) {
             (false, false) => {
-                let (dst, src) = (Self::r8(dst)?, Self::r8(src)?);
-                self.emit(|b| b.ab(Opcode::Mov, dst, src));
+                let (d8, s8) = (Self::r8(dst)?, Self::r8(src)?);
+                if dst >= self.temp_base && self.param_borrowed_temps.contains(&src) {
+                    self.emit(|b| b.ab(Opcode::BorrowReg, d8, s8));
+                    self.borrowed_temps.remove(&dst);
+                    self.param_borrowed_temps.insert(dst);
+                } else if dst >= self.temp_base && self.borrowed_temps.contains(&src) {
+                    self.emit(|b| b.ab(Opcode::BorrowReg, d8, s8));
+                    self.param_borrowed_temps.remove(&dst);
+                    self.borrowed_temps.insert(dst);
+                } else {
+                    self.borrowed_temps.remove(&dst);
+                    self.param_borrowed_temps.remove(&dst);
+                    self.emit(|b| b.ab(Opcode::Mov, d8, s8));
+                }
             }
             (false, true) => {
+                self.borrowed_temps.remove(&dst);
+                self.param_borrowed_temps.remove(&dst);
                 let dst = Self::r8(dst)?;
                 let (spill, slot) = self.spill_slot(src)?;
                 self.emit(|b| b.ab_int(Opcode::LoadSlot, dst, spill, slot));
             }
             (true, false) => {
+                if self.unique_temps.remove(&src) || self.borrowed_temps.remove(&src) {
+                    let sr = Self::r8(src)?;
+                    self.emit(|b| b.a(Opcode::EscapeReg, sr));
+                }
                 let src = Self::r8(src)?;
                 let (spill, slot) = self.spill_slot(dst)?;
                 self.emit(|b| b.ab_int(Opcode::StoreSlot, src, spill, slot));
@@ -1852,6 +1971,24 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         }
         let [ra, rb] = registers;
         self.emit(|builder| builder.ab(Opcode::Swap, ra, rb));
+        if !Self::is_wide(a) && !Self::is_wide(b) {
+            let swap_set = |set: &mut FxHashSet<u32>| {
+                let ha = set.contains(&a);
+                let hb = set.contains(&b);
+                if ha != hb {
+                    if ha {
+                        set.remove(&a);
+                        set.insert(b);
+                    } else {
+                        set.remove(&b);
+                        set.insert(a);
+                    }
+                }
+            };
+            swap_set(&mut self.unique_temps);
+            swap_set(&mut self.borrowed_temps);
+            swap_set(&mut self.param_borrowed_temps);
+        }
         self.mov(a, u32::from(ra))?;
         self.mov(b, u32::from(rb))
     }
@@ -1859,6 +1996,24 @@ impl<'a, 'c> Lowerer<'a, 'c> {
     /// Loads a non-register entry into `dst` (always as a standard boxed JS `Value`).
     fn load(&mut self, dst: u32, entry: Entry) -> Result<(), LowerError> {
         if let Entry::Reg(src) = entry {
+            if !Self::is_wide(dst) && !Self::is_wide(src) {
+                if self.is_borrowed_param_reg(src) {
+                    let (d, s) = (Self::r8(dst)?, Self::r8(src)?);
+                    self.emit(|b| b.ab(Opcode::BorrowReg, d, s));
+                    if dst >= self.temp_base {
+                        self.param_borrowed_temps.insert(dst);
+                    }
+                    return Ok(());
+                }
+                if self.is_borrowed_or_unique_reg(src) {
+                    let (d, s) = (Self::r8(dst)?, Self::r8(src)?);
+                    self.emit(|b| b.ab(Opcode::BorrowReg, d, s));
+                    if dst >= self.temp_base {
+                        self.borrowed_temps.insert(dst);
+                    }
+                    return Ok(());
+                }
+            }
             return self.mov(dst, src);
         }
         if Self::is_wide(dst) && !matches!(entry, Entry::Canon | Entry::CanonF32 | Entry::Marker) {
@@ -1925,6 +2080,111 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             }
         }
         Ok(())
+    }
+
+    #[inline]
+    fn is_temp_borrowed(&self, temp: u32) -> bool {
+        self.borrowed_temps.contains(&temp) || self.param_borrowed_temps.contains(&temp)
+    }
+
+    #[inline]
+    fn is_borrowed_param_reg(&self, reg: u32) -> bool {
+        ((1..=8).contains(&reg) && (self.perceus.unit_borrow_args & (1u8 << (reg - 1))) != 0)
+            || self.param_borrowed_temps.contains(&reg)
+    }
+
+    #[inline]
+    fn is_borrowed_or_unique_reg(&self, reg: u32) -> bool {
+        if reg >= 256 {
+            return false;
+        }
+        if reg == 1
+            && self.perceus.unit_perceus_unique
+            && self.perceus.move_param0_to_local.is_none()
+        {
+            return true;
+        }
+        if self.borrowed_temps.contains(&reg) || self.unique_temps.contains(&reg) {
+            return true;
+        }
+        self.perceus
+            .tracked_locals
+            .iter()
+            .any(|&l| self.local_register(l) == reg)
+    }
+
+    /// True if reading a non-primitive field/element from `reg` can yield
+    /// `STATE_BORROWED_TREE` or `STATE_BORROWED_LOCAL` in `validate.rs`.
+    #[inline]
+    fn reg_produces_borrowed_field(&self, reg: u32) -> bool {
+        if reg >= 256 {
+            return false;
+        }
+        if reg == 1
+            && self.perceus.unit_perceus_unique
+            && (self.perceus.unit_perceus_flags
+                & oxide_core::bytecode::perceus_flags::TREE_PARAM0)
+                != 0
+        {
+            return true;
+        }
+        if self.is_borrowed_param_reg(reg)
+            && (self.perceus.unit_perceus_flags
+                & oxide_core::bytecode::perceus_flags::TREE_BORROW)
+                != 0
+        {
+            return true;
+        }
+        if self.borrowed_temps.contains(&reg) {
+            return true;
+        }
+        self.perceus
+            .tracked_locals
+            .iter()
+            .any(|&l| self.local_register(l) == reg)
+    }
+
+    /// Emits `LoadUndefined` for any borrowed stack temporaries strictly above
+    /// the current `self.stack.len()` so popped temporaries never hold a stale
+    /// `STATE_BORROWED_TREE` / `STATE_BORROWED_LOCAL` / `STATE_BORROWED_PARAM`.
+    fn clear_popped_borrowed_above(&mut self) -> Result<(), LowerError> {
+        if self.borrowed_temps.is_empty() && self.param_borrowed_temps.is_empty() {
+            return Ok(());
+        }
+        let cutoff = if self.spilled(self.stack.len()) {
+            return Ok(());
+        } else {
+            self.temp(self.stack.len())
+        };
+        let mut to_clear: Vec<u32> = self
+            .borrowed_temps
+            .iter()
+            .chain(self.param_borrowed_temps.iter())
+            .copied()
+            .filter(|&r| r >= cutoff)
+            .collect();
+        if to_clear.is_empty() {
+            return Ok(());
+        }
+        to_clear.sort_unstable();
+        to_clear.dedup();
+        for r in to_clear {
+            self.borrowed_temps.remove(&r);
+            self.param_borrowed_temps.remove(&r);
+            let r8 = Self::r8(r)?;
+            self.emit(|b| b.a(Opcode::LoadUndefined, r8));
+        }
+        self.last_dest = None;
+        Ok(())
+    }
+
+    fn clear_clobbered_borrowed_from(&mut self, first_reg: u32) {
+        if !self.borrowed_temps.is_empty() {
+            self.borrowed_temps.retain(|&r| r < first_reg);
+        }
+        if !self.param_borrowed_temps.is_empty() {
+            self.param_borrowed_temps.retain(|&r| r < first_reg);
+        }
     }
 
     #[inline]
@@ -2069,6 +2329,8 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             self.f32_array_depths &= !(1u64 << depth);
         }
         let temp = self.temp(depth);
+        self.borrowed_temps.remove(&temp);
+        self.param_borrowed_temps.remove(&temp);
         if self.spilled(depth) {
             let scratch = self.result_scratch;
             self.emit(|b| {
@@ -2147,12 +2409,13 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             self.materialize(depth)?;
             if !self.spilled(depth) {
                 let t = self.temp(depth);
-                if self.unique_temps.remove(&t) {
+                if self.unique_temps.remove(&t) || self.borrowed_temps.remove(&t) {
                     let tr = Self::r8(t)?;
                     self.emit(|b| b.a(Opcode::EscapeReg, tr));
                 }
             }
         }
+        self.clear_popped_borrowed_above()?;
         Ok(())
     }
 
@@ -2341,6 +2604,8 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             self.f32_array_depths &= !(1u64 << depth);
         }
         let temp = self.temp(depth);
+        self.borrowed_temps.remove(&temp);
+        self.param_borrowed_temps.remove(&temp);
         if self.spilled(depth) {
             self.written(depth, self.result_scratch)?;
             self.stack.push(Entry::Canon);
@@ -2473,6 +2738,8 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             Entry::Canon => {
                 let temp = self.temp(depth);
                 let is_unique = self.unique_temps.remove(&temp);
+                let is_borrowed =
+                    self.borrowed_temps.remove(&temp) || self.param_borrowed_temps.remove(&temp);
                 match producer {
                     Some((pc, written)) if written == temp && !spilled => {
                         self.builder.retarget(pc, Self::r8(register)?);
@@ -2481,6 +2748,13 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                     _ if is_unique && !Self::is_wide(register) && !Self::is_wide(temp) => {
                         let (dst, src) = (Self::r8(register)?, Self::r8(temp)?);
                         self.emit(|b| b.ab(Opcode::MoveUnique, dst, src));
+                    }
+                    _ if is_borrowed && !Self::is_wide(register) && !Self::is_wide(temp) => {
+                        let (dst, src) = (Self::r8(register)?, Self::r8(temp)?);
+                        self.emit(|b| b.ab(Opcode::BorrowReg, dst, src));
+                        if dst != src {
+                            self.emit(|b| b.a(Opcode::LoadUndefined, src));
+                        }
                     }
                     _ => self.mov(register, temp)?,
                 }
@@ -2812,6 +3086,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             self.next_scratch = 0;
             if self.analysis.label[pc] {
                 self.materialize_all()?;
+                self.merge_borrowed_temps_at_label(pc, depth);
                 self.f32_array_depths = 0;
                 self.labels[pc] = Some(self.builder.pc());
                 self.last_dest = None;
@@ -2909,6 +3184,15 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             if op == Opcode::IsUndefinedOrNull
                 && self.fusible(pc + 1)
                 && let I::IfTrue(target) = self.code[pc + 1]
+                && !self
+                    .stack
+                    .len()
+                    .checked_sub(1)
+                    .is_some_and(|top| {
+                        self.stack[top] == Entry::Canon
+                            && !self.spilled(top)
+                            && self.is_temp_borrowed(self.temp(top))
+                    })
             {
                 let (_, [value]) = self.pop_operands::<1>()?;
                 self.materialize_all()?;
@@ -2922,6 +3206,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             let dst = self.result_register()?;
             let at = self.emit(|b| b.ab(op, dst, value));
             self.push_result(at)?;
+            self.clear_popped_borrowed_above()?;
             self.emit_drop_after_use(pc)?;
             return Ok(1);
         }
@@ -3008,6 +3293,11 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 }
             }
             I::ArrayFrom(count) => {
+                if count == 0
+                    && let Some(aop) = self.perceus.reuse_array_ops.remove(&pc)
+                {
+                    return self.lower_reuse_array_op(pc, aop);
+                }
                 let count = usize::from(count);
                 let base = self
                     .stack
@@ -3074,6 +3364,15 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                     self.stack.push(Entry::Reg(u32::from(sroa_reg)));
                     return Ok(2);
                 }
+                if let Some(aop) = self.perceus.reuse_array_ops.remove(&pc) {
+                    let check = matches!(instruction, I::GetLocalCheck(_));
+                    if check {
+                        let reg = self.local_register(local);
+                        let name = self.local_key(local)?;
+                        self.check_init(reg, name)?;
+                    }
+                    return self.lower_reuse_array_op(pc, aop);
+                }
                 if let Some(aw) = self.perceus.reuse_array_withs.remove(&pc) {
                     let check = matches!(instruction, I::GetLocalCheck(_));
                     if check {
@@ -3101,6 +3400,20 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                         self.check_init(reg, name)?;
                     }
                     self.emit_eager_move_or_borrow(src, false)?;
+                    return Ok(1);
+                }
+                if self.perceus.clear_borrowed_before_return.contains(&local) {
+                    let check = matches!(instruction, I::GetLocalCheck(_));
+                    if check {
+                        let reg = self.local_register(local);
+                        let name = self.local_key(local)?;
+                        self.check_init(reg, name)?;
+                    }
+                    let depth = self.stack.len();
+                    self.emit_eager_move_or_borrow(PerceusSource::Local(local), false)?;
+                    if !self.spilled(depth) {
+                        self.borrowed_temps.insert(self.temp(depth));
+                    }
                     return Ok(1);
                 }
                 let check = matches!(instruction, I::GetLocalCheck(_));
@@ -3153,6 +3466,9 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                     self.emit(|b| b.ab(Opcode::MoveUnique, dst_reg, 1));
                     self.checked.insert(reg);
                     return Ok(put_pc - pc + 1);
+                }
+                if let Some(aop) = self.perceus.reuse_array_ops.remove(&pc) {
+                    return self.lower_reuse_array_op(pc, aop);
                 }
                 if let Some(aw) = self.perceus.reuse_array_withs.remove(&pc) {
                     return self.lower_reuse_array_with(pc, aw);
@@ -3231,10 +3547,13 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             // ---- properties ----
             I::GetField(name) => {
                 let key = self.name_key(name)?;
-                let (_, [object]) = self.pop_operands::<1>()?;
+                let (base_depth, [object]) = self.pop_operands::<1>()?;
+                let obj_produces_borrow = self.reg_produces_borrowed_field(u32::from(object));
                 let dst = self.result_register()?;
+                let mut is_prim_slot = false;
                 let at = if let Some(&(slot_idx, is_prim)) = self.perceus.packed_get_slots.get(&pc)
                 {
+                    is_prim_slot = is_prim;
                     let c = slot_idx | if is_prim { 0x80 } else { 0 };
                     self.emit(|b| {
                         b.raw(oxide_core::Insn::new(
@@ -3249,14 +3568,24 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                     self.emit(|b| b.ab_key(Opcode::GetField, dst, object, key))
                 };
                 self.push_result(at)?;
+                if self.perceus.escape_after_read_pcs.contains(&pc) {
+                    self.emit(|b| b.a(Opcode::EscapeReg, dst));
+                    self.last_dest = None;
+                } else if obj_produces_borrow && !is_prim_slot && !self.spilled(base_depth) {
+                    self.borrowed_temps.insert(self.temp(base_depth));
+                }
                 self.emit_drop_after_use(pc)?;
             }
             I::GetField2(name) => {
                 let key = self.name_key(name)?;
                 let object = self.operand(self.stack.len() - 1)?;
+                let obj_produces_borrow = self.reg_produces_borrowed_field(u32::from(object));
+                let out_depth = self.stack.len();
                 let dst = self.result_register()?;
+                let mut is_prim_slot = false;
                 let at = if let Some(&(slot_idx, is_prim)) = self.perceus.packed_get_slots.get(&pc)
                 {
+                    is_prim_slot = is_prim;
                     let c = slot_idx | if is_prim { 0x80 } else { 0 };
                     self.emit(|b| {
                         b.raw(oxide_core::Insn::new(
@@ -3271,6 +3600,12 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                     self.emit(|b| b.ab_key(Opcode::GetField, dst, object, key))
                 };
                 self.push_result(at)?;
+                if self.perceus.escape_after_read_pcs.contains(&pc) {
+                    self.emit(|b| b.a(Opcode::EscapeReg, dst));
+                    self.last_dest = None;
+                } else if obj_produces_borrow && !is_prim_slot && !self.spilled(out_depth) {
+                    self.borrowed_temps.insert(self.temp(out_depth));
+                }
             }
             I::GetArrayEl => {
                 #[cfg(feature = "f32")]
@@ -3281,17 +3616,26 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                         let dst = self.result_register()?;
                         let at = self.emit(|b| b.abc(Opcode::GetF32Elem, dst, object, key));
                         self.push_result_f32(at)?;
+                        self.clear_popped_borrowed_above()?;
                         self.emit_drop_after_use(pc)?;
                         return Ok(1);
                     }
                 }
-                let (_, [object, key]) = self.pop_operands::<2>()?;
+                let (base_depth, [object, key]) = self.pop_operands::<2>()?;
+                let obj_produces_borrow = self.reg_produces_borrowed_field(u32::from(object));
                 let dst = self.result_register()?;
                 let at = self.emit(|b| b.abc(Opcode::GetElem, dst, object, key));
                 if self.fusible(pc) {
                     self.builder.hint_increment_element();
                 }
                 self.push_result(at)?;
+                self.clear_popped_borrowed_above()?;
+                if self.perceus.escape_after_read_pcs.contains(&pc) {
+                    self.emit(|b| b.a(Opcode::EscapeReg, dst));
+                    self.last_dest = None;
+                } else if obj_produces_borrow && !self.spilled(base_depth) {
+                    self.borrowed_temps.insert(self.temp(base_depth));
+                }
                 self.emit_drop_after_use(pc)?;
             }
             I::GetArrayEl2 => {
@@ -3352,7 +3696,10 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                         return Ok(1);
                     }
                 }
-                let (_, [object, key, value]) = self.pop_operands::<3>()?;
+                let (base, [object, key, value]) = self.pop_operands::<3>()?;
+                if !self.spilled(base + 2) && self.unique_temps.remove(&self.temp(base + 2)) {
+                    self.emit(|b| b.a(Opcode::EscapeReg, value));
+                }
                 self.emit(|b| b.abc(Opcode::SetElem, object, key, value));
                 self.emit_drop_after_use(pc)?;
             }
@@ -3549,7 +3896,17 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                             let atom_val = self.atom_value(s)?;
                             self.pool.push(atom_val);
                         }
-                        let packed = (pool_start & REUSE_POOL_MASK) | ((count as u32) << 24);
+                        let tree_bit = if rp.candidate == ReuseCandidate::Param0
+                            && (self.perceus.unit_perceus_flags
+                                & oxide_core::bytecode::perceus_flags::TREE_PARAM0)
+                                != 0
+                        {
+                            REUSE_TREE_FLAG
+                        } else {
+                            0
+                        };
+                        let packed =
+                            (pool_start & REUSE_POOL_MASK) | tree_bit | ((count as u32) << 24);
                         self.emit(|b| {
                             b.ab_int(
                                 Opcode::ReuseObjectLit,
@@ -3599,7 +3956,10 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 }
             }
             I::DefineArrayEl => {
-                let (_, [value]) = self.pop_operands::<1>()?;
+                let (val_depth, [value]) = self.pop_operands::<1>()?;
+                if !self.spilled(val_depth) && self.unique_temps.remove(&self.temp(val_depth)) {
+                    self.emit(|b| b.a(Opcode::EscapeReg, value));
+                }
                 let index = self.operand(self.stack.len() - 1)?;
                 let object = self.operand(self.stack.len() - 2)?;
                 self.emit(|b| b.abc(Opcode::DefineElem, object, index, value));
@@ -3704,12 +4064,17 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             // ---- stack shuffles ----
             I::Drop => {
                 let (depth, entry) = self.pop()?;
-                if self.perceus.clear_temp_at_drop.contains(&pc)
-                    && entry == Entry::Canon
-                    && !self.spilled(depth)
-                {
-                    let r = Self::r8(self.temp(depth))?;
-                    self.emit(|b| b.a(Opcode::LoadUndefined, r));
+                if entry == Entry::Canon && !self.spilled(depth) {
+                    let t = self.temp(depth);
+                    let was_borrowed =
+                        self.borrowed_temps.remove(&t) || self.param_borrowed_temps.remove(&t);
+                    if self.unique_temps.remove(&t) {
+                        let r = Self::r8(t)?;
+                        self.emit(|b| b.a(Opcode::DropReg, r));
+                    } else if was_borrowed || self.perceus.clear_temp_at_drop.contains(&pc) {
+                        let r = Self::r8(t)?;
+                        self.emit(|b| b.a(Opcode::LoadUndefined, r));
+                    }
                 }
                 self.emit_drop_after_use(pc)?;
             }
@@ -3764,12 +4129,26 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 }
             }
             I::IfFalse(target) | I::IfTrue(target) => {
-                let op = if matches!(instruction, I::IfTrue(_)) {
+                let mut op = if matches!(instruction, I::IfTrue(_)) {
                     Opcode::JTrue
                 } else {
                     Opcode::JFalse
                 };
-                let (_, [condition]) = self.pop_operands::<1>()?;
+                let (cond_depth, [condition]) = self.pop_operands::<1>()?;
+                if !self.spilled(cond_depth) {
+                    let cond_temp = self.temp(cond_depth);
+                    if u32::from(condition) == cond_temp
+                        && (self.borrowed_temps.remove(&cond_temp)
+                            || self.param_borrowed_temps.remove(&cond_temp))
+                    {
+                        self.emit(|b| b.ab(Opcode::Not, condition, condition));
+                        op = if op == Opcode::JTrue {
+                            Opcode::JFalse
+                        } else {
+                            Opcode::JTrue
+                        };
+                    }
+                }
                 self.materialize_all()?;
                 self.emit_jump(|b| b.a_jump(op, condition, 0), target as usize);
             }
@@ -4375,14 +4754,19 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             I::Call(argc) => {
                 if let Some(site) = self.perceus.perceus_calls.get(&pc).cloned() {
                     let tree_return = self.perceus.tree_return_calls.contains(&pc);
-                    self.call_perceus(argc, &site, tree_return)?;
+                    self.call_perceus(argc, false, &site, tree_return)?;
                     self.emit_drop_after_use(pc)?;
                 } else {
                     self.call(Opcode::Call, argc, 1)?;
                 }
             }
             I::CallMethod(argc) => {
-                self.call(Opcode::CallMethod, argc, 2)?;
+                if let Some(site) = self.perceus.perceus_method_calls.get(&pc).cloned() {
+                    self.call_perceus(argc, true, &site, false)?;
+                    self.emit_drop_after_use(pc)?;
+                } else {
+                    self.call(Opcode::CallMethod, argc, 2)?;
+                }
             }
             I::Construct(argc) => {
                 let count = 2 + usize::from(argc);
@@ -4420,7 +4804,17 @@ impl<'a, 'c> Lowerer<'a, 'c> {
     }
 
     fn compare(&mut self, compare: Compare, pc: usize) -> Result<usize, LowerError> {
-        let branch = if self.fusible(pc + 1) && !self.perceus.drop_after_use.contains_key(&pc) {
+        let top = self.stack.len();
+        let has_borrowed_temp_op = top >= 2
+            && [top - 2, top - 1].into_iter().any(|d| {
+                self.stack[d] == Entry::Canon
+                    && !self.spilled(d)
+                    && self.is_temp_borrowed(self.temp(d))
+            });
+        let branch = if !has_borrowed_temp_op
+            && self.fusible(pc + 1)
+            && !self.perceus.drop_after_use.contains_key(&pc)
+        {
             match self.code[pc + 1] {
                 Instruction::IfTrue(target) => Some((true, target as usize)),
                 Instruction::IfFalse(target) => Some((false, target as usize)),
@@ -4429,7 +4823,6 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         } else {
             None
         };
-        let top = self.stack.len();
         #[cfg(feature = "f32")]
         if self.has_ts_f32 && top >= 2 && !self.spilled(top - 1) {
             let (l_ent, r_ent) = (self.stack[top - 2], self.stack[top - 1]);
@@ -4461,6 +4854,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             let dst = self.result_register()?;
             let at = self.emit(|b| b.abc(compare.value(), dst, left, right));
             self.push_result(at)?;
+            self.clear_popped_borrowed_above()?;
             self.emit_drop_after_use(pc)?;
             return Ok(1);
         };
@@ -4515,7 +4909,9 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             Entry::Const(slot) => self.pool[slot as usize].as_string().is_some(),
             _ => false,
         };
-        if top < 2 || !(string(self.stack[top - 2]) || string(self.stack[top - 1])) {
+        if top < 2
+            || (!tracked && !(string(self.stack[top - 2]) || string(self.stack[top - 1])))
+        {
             return 0;
         }
         let plain = |instruction: &Instruction| match *instruction {
@@ -4572,6 +4968,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             ))
         });
         self.push_result(at)?;
+        self.clear_popped_borrowed_above()?;
         if tracked {
             self.unique_temps.insert(self.temp(base));
         }
@@ -4629,12 +5026,14 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             let dst = self.result_register()?;
             let at = self.emit(|b| b.ab_int(immediate, dst, left, value));
             self.push_result(at)?;
+            self.clear_popped_borrowed_above()?;
             return Ok(());
         }
         let (_, [left, right]) = self.pop_operands::<2>()?;
         let dst = self.result_register()?;
         let at = self.emit(|b| b.abc(op, dst, left, right));
         self.push_result(at)?;
+        self.clear_popped_borrowed_above()?;
         Ok(())
     }
 
@@ -4856,10 +5255,17 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         // in their own temporaries; entries below the call are untouched.
         for depth in base..self.stack.len() {
             self.materialize(depth)?;
+            let t = self.temp(depth);
+            if self.unique_temps.remove(&t) || self.borrowed_temps.remove(&t) {
+                let tr = Self::r8(t)?;
+                self.emit(|b| b.a(Opcode::EscapeReg, tr));
+            }
         }
         self.stack.truncate(base);
-        let callee = Self::r8(self.temp(base))?;
+        let callee_temp = self.temp(base);
+        let callee = Self::r8(callee_temp)?;
         let at = self.emit(|b| b.call(op, callee, callee, argc));
+        self.clear_clobbered_borrowed_from(callee_temp);
         self.push_result(at)?;
         Ok(at)
     }
@@ -4897,10 +5303,12 @@ impl<'a, 'c> Lowerer<'a, 'c> {
     fn call_perceus(
         &mut self,
         argc: u16,
+        is_method: bool,
         site: &PerceusCallSite,
         tree_return: bool,
     ) -> Result<u32, LowerError> {
-        let count = 1 + usize::from(argc);
+        let fixed = if is_method { 2usize } else { 1usize };
+        let count = fixed + usize::from(argc);
         let base = self
             .stack
             .len()
@@ -4909,17 +5317,29 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         if self.spilled(base + count - 1) {
             if let Some(src) = site.linear_arg0 {
                 let r = if src == PerceusSource::PreMaterialized {
-                    Self::r8(self.temp(base + 1))?
+                    Self::r8(self.temp(base + fixed))?
                 } else {
                     self.perceus_source_reg(src)?
                 };
                 self.emit(|b| b.a(Opcode::EscapeReg, r));
             }
-            return self.call_from_slots(Opcode::Call, argc, 1, base);
+            let op = if is_method {
+                Opcode::CallMethod
+            } else {
+                Opcode::Call
+            };
+            return self.call_from_slots(op, argc, fixed, base);
         }
         let argc_u8 = u8::try_from(argc)
             .map_err(|_| LowerError::unsupported("calls with more than 255 arguments"))?;
-        self.materialize(base)?;
+        for d in base..(base + fixed) {
+            self.materialize(d)?;
+            let t = self.temp(d);
+            if self.unique_temps.remove(&t) || self.borrowed_temps.remove(&t) {
+                let tr = Self::r8(t)?;
+                self.emit(|b| b.a(Opcode::EscapeReg, tr));
+            }
+        }
 
         // Materialize all regular (non-linear, non-borrowed) arguments first.
         let mut borrow_mask = 0u8;
@@ -4927,15 +5347,15 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             borrow_mask |= 1u8 << k;
         }
         for k in 0..usize::from(argc) {
-            let is_linear = k == 0 && site.linear_arg0.is_some();
+            let is_linear = !is_method && k == 0 && site.linear_arg0.is_some();
             let is_borrowed = k < 8 && (borrow_mask & (1u8 << k)) != 0;
             if is_linear || is_borrowed {
                 continue;
             }
-            let depth = base + 1 + k;
+            let depth = base + fixed + k;
             self.materialize(depth)?;
             let t = self.temp(depth);
-            if self.unique_temps.remove(&t) {
+            if self.unique_temps.remove(&t) || self.borrowed_temps.remove(&t) {
                 let tr = Self::r8(t)?;
                 self.emit(|b| b.a(Opcode::EscapeReg, tr));
             }
@@ -4945,22 +5365,30 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         // exists when moving the unique argument 0.
         if let Some(src) = site.linear_arg0 {
             if src == PerceusSource::PreMaterialized {
-                self.materialize(base + 1)?;
+                self.materialize(base + fixed)?;
             } else {
                 let arg0_src = self.perceus_source_reg(src)?;
-                let arg0_dst = Self::r8(self.temp(base + 1))?;
-                self.max_scratch = self.max_scratch.max((base + 2) as u32);
+                let arg0_dst = Self::r8(self.temp(base + fixed))?;
+                self.max_scratch = self.max_scratch.max((base + fixed + 1) as u32);
                 self.emit(|b| b.ab(Opcode::MoveUnique, arg0_dst, arg0_src));
-                self.stack[base + 1] = Entry::Canon;
+                self.stack[base + fixed] = Entry::Canon;
             }
         }
 
         // Emit `BorrowReg` for each read-only borrowed argument.
         for &(k, src) in &site.borrowed_args {
-            let depth = base + 1 + usize::from(k);
+            let depth = base + fixed + usize::from(k);
             if src == PerceusSource::PreMaterialized {
                 self.materialize(depth)?;
-                let _ = self.unique_temps.remove(&self.temp(depth));
+                let t = self.temp(depth);
+                if (site.drop_temp_mask & (1u8 << k)) != 0 {
+                    let _ = self.unique_temps.remove(&t);
+                } else if self.unique_temps.remove(&t) {
+                    let tr = Self::r8(t)?;
+                    self.emit(|b| b.a(Opcode::EscapeReg, tr));
+                }
+                let _ = self.borrowed_temps.remove(&t);
+                let _ = self.param_borrowed_temps.remove(&t);
             } else {
                 let arg_src = self.perceus_source_reg(src)?;
                 let arg_dst = Self::r8(self.temp(depth))?;
@@ -4971,8 +5399,16 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         }
 
         self.stack.truncate(base);
-        let callee = Self::r8(self.temp(base))?;
-        let mut imm = u32::from(borrow_mask);
+        let base_temp = self.temp(base);
+        let callee = Self::r8(base_temp)?;
+        let mut imm = u32::from(borrow_mask)
+            | (u32::from(site.drop_temp_mask & borrow_mask) << perceus_call::DROP_SHIFT);
+        if is_method {
+            imm |= perceus_call::METHOD;
+        }
+        if site.unique_return {
+            imm |= perceus_call::UNIQUE_RETURN;
+        }
         if site.linear_arg0.is_none() {
             imm |= perceus_call::BORROW_ONLY;
         } else if tree_return {
@@ -4987,9 +5423,10 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 imm,
             ))
         });
+        self.clear_clobbered_borrowed_from(base_temp);
         self.push_result(at)?;
-        if site.linear_arg0.is_some() {
-            self.unique_temps.insert(self.temp(base));
+        if site.linear_arg0.is_some() || site.unique_return {
+            self.unique_temps.insert(base_temp);
         }
         Ok(at)
     }
@@ -5014,6 +5451,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                     saved_labels.push((sub_pc, self.labels[sub_pc]));
                 }
                 self.materialize_all()?;
+                self.merge_borrowed_temps_at_label(sub_pc, depth);
                 self.f32_array_depths = 0;
                 self.labels[sub_pc] = Some(self.builder.pc());
                 self.last_dest = None;
@@ -5091,11 +5529,20 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         Ok(())
     }
 
-    fn pop_into_park(&mut self, dst_temp: u32) -> Result<(), LowerError> {
+    fn pop_into_park(&mut self, dst_temp: u32, keep_unique: bool) -> Result<(), LowerError> {
         let (val_depth, entry) = self.pop()?;
         if entry == Entry::Canon {
             let src_temp = self.temp(val_depth);
+            if self.borrowed_temps.remove(&src_temp) {
+                let sr = Self::r8(src_temp)?;
+                self.emit(|b| b.a(Opcode::EscapeReg, sr));
+            }
             if self.unique_temps.remove(&src_temp) {
+                if keep_unique {
+                    let (dr, sr) = (Self::r8(dst_temp)?, Self::r8(src_temp)?);
+                    self.emit(|b| b.ab(Opcode::MoveUnique, dr, sr));
+                    return Ok(());
+                }
                 let sr = Self::r8(src_temp)?;
                 self.emit(|b| b.a(Opcode::EscapeReg, sr));
             }
@@ -5167,7 +5614,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 self.stack.push(Entry::Undefined);
                 self.stack.push(Entry::Undefined);
                 self.lower_subrange(idx_start, idx_end_pc + 1)?;
-                self.pop_into_park(scratch_idx)?;
+                self.pop_into_park(scratch_idx, false)?;
                 self.stack.truncate(arr_base);
 
                 // 2. Guard `arr[idx]` with `IsUniqueSpread` before evaluating `ie0..`!
@@ -5204,7 +5651,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 for (j, &inner_fpc) in inner_field_pcs.iter().enumerate() {
                     self.lower_subrange(inner_start, inner_fpc)?;
                     self.pc = inner_fpc;
-                    self.pop_into_park(inner_vals_base + j as u32)?;
+                    self.pop_into_park(inner_vals_base + j as u32, false)?;
                     inner_start = inner_fpc + 1;
                 }
                 self.stack.truncate(arr_base);
@@ -5270,7 +5717,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 self.stack.push(Entry::Undefined);
                 self.stack.push(Entry::Undefined);
                 self.lower_subrange(idx_start, idx_end_pc + 1)?;
-                self.pop_into_park(scratch_idx)?;
+                self.pop_into_park(scratch_idx, false)?;
                 self.stack.truncate(arr_base);
 
                 // 2. Evaluate `callee` + `TakeUniqueElem` + `arg1..` at depth `arr_base + 3`.
@@ -5348,14 +5795,14 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 self.stack.push(Entry::Undefined);
                 self.stack.push(Entry::Undefined);
                 self.lower_subrange(idx_start, idx_end_pc + 1)?;
-                self.pop_into_park(scratch_idx)?;
+                self.pop_into_park(scratch_idx, false)?;
                 self.stack.truncate(arr_base);
 
                 for _ in 0..3 {
                     self.stack.push(Entry::Undefined);
                 }
                 self.lower_subrange(val_start, call_pc)?;
-                self.pop_into_park(scratch_val)?;
+                self.pop_into_park(scratch_val, true)?;
                 self.stack.truncate(arr_base);
 
                 if let Some((slot_hint, pk_const, alias_local)) = parent_slot {
@@ -5439,6 +5886,166 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         Ok(aw.call_pc - cand_get_pc + 1)
     }
 
+    /// Lowers an E4 linear in-place array operation (`PUSH`, `POP`, `INSERT`,
+    /// `REMOVE_AT`, `SWAP`, `TRUNCATE`), either standalone on `cand_reg` or
+    /// nested on a parent slot `(parent_slot_hint, parent_key, alias_local)`.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_array_op_core(
+        &mut self,
+        arr_base: usize,
+        kind: &LinearArrayOpKind,
+        cand_reg: u8,
+        parent_slot: Option<(u8, u32, Option<u16>)>,
+        park_scratch_base: u32,
+        dst_reg: u8,
+    ) -> Result<(), LowerError> {
+        use oxide_core::bytecode::array_op;
+        let scratch_idx = park_scratch_base;
+        let scratch_val = park_scratch_base + 1;
+        let scratch_arr = park_scratch_base + 2;
+        let idx_reg = Self::r8(scratch_idx)?;
+        let val_reg = Self::r8(scratch_val)?;
+        let arr_reg = if parent_slot.is_some() {
+            Self::r8(scratch_arr)?
+        } else {
+            cand_reg
+        };
+
+        let pad_to_pc = |this: &mut Self, sub_pc: usize| {
+            let target = this.analysis.depth[sub_pc].unwrap_or(arr_base as u32) as usize;
+            while this.stack.len() < target {
+                this.stack.push(Entry::Undefined);
+            }
+        };
+
+        let (op_c, op_imm, end_pc) = match *kind {
+            LinearArrayOpKind::Push {
+                val_start_pc,
+                val_end_pc,
+                end_pc,
+            } => {
+                pad_to_pc(self, val_start_pc);
+                self.lower_subrange(val_start_pc, val_end_pc + 1)?;
+                self.pop_into_park(scratch_val, true)?;
+                self.stack.truncate(arr_base);
+                (0u8, array_op::PUSH, end_pc)
+            }
+            LinearArrayOpKind::Pop { end_pc } => {
+                self.emit(|b| b.a(Opcode::LoadUndefined, val_reg));
+                (0u8, array_op::POP, end_pc)
+            }
+            LinearArrayOpKind::Insert {
+                idx_start_pc,
+                idx_end_pc,
+                val_start_pc,
+                end_pc,
+            } => {
+                pad_to_pc(self, idx_start_pc);
+                self.lower_subrange(idx_start_pc, idx_end_pc + 1)?;
+                self.pop_into_park(scratch_idx, false)?;
+                self.stack.truncate(arr_base);
+
+                pad_to_pc(self, val_start_pc);
+                self.lower_subrange(val_start_pc, end_pc)?;
+                self.pop_into_park(scratch_val, true)?;
+                self.stack.truncate(arr_base);
+                (idx_reg, array_op::INSERT, end_pc)
+            }
+            LinearArrayOpKind::RemoveAt {
+                idx_start_pc,
+                idx_end_pc,
+                end_pc,
+            } => {
+                pad_to_pc(self, idx_start_pc);
+                self.lower_subrange(idx_start_pc, idx_end_pc + 1)?;
+                self.pop_into_park(scratch_idx, false)?;
+                self.stack.truncate(arr_base);
+                self.emit(|b| b.a(Opcode::LoadUndefined, val_reg));
+                (idx_reg, array_op::REMOVE_AT, end_pc)
+            }
+            LinearArrayOpKind::Swap {
+                idx_i_pc,
+                idx_j_pc,
+                end_pc,
+            } => {
+                pad_to_pc(self, idx_i_pc);
+                self.lower_subrange(idx_i_pc, idx_i_pc + 1)?;
+                self.pop_into_park(scratch_val, false)?;
+                self.stack.truncate(arr_base);
+
+                pad_to_pc(self, idx_j_pc);
+                self.lower_subrange(idx_j_pc, idx_j_pc + 1)?;
+                self.pop_into_park(scratch_idx, false)?;
+                self.stack.truncate(arr_base);
+                (idx_reg, array_op::SWAP, end_pc)
+            }
+            LinearArrayOpKind::Truncate {
+                len_start_pc,
+                end_pc,
+            } => {
+                pad_to_pc(self, len_start_pc);
+                self.lower_subrange(len_start_pc, end_pc)?;
+                self.pop_into_park(scratch_idx, false)?;
+                self.stack.truncate(arr_base);
+                self.emit(|b| b.a(Opcode::LoadUndefined, val_reg));
+                (idx_reg, array_op::TRUNCATE, end_pc)
+            }
+        };
+
+        if let Some((slot_hint, pk_const, alias_local)) = parent_slot {
+            if let Some(al) = alias_local {
+                let r_al = Self::r8(self.local_register(al))?;
+                self.emit(|b| b.a(Opcode::LoadUndefined, r_al));
+            }
+            let pk = self.name_key(pk_const)?;
+            self.emit(|b| {
+                b.raw(oxide_core::Insn::new(
+                    Opcode::TakeUniqueSlot,
+                    arr_reg,
+                    cand_reg,
+                    slot_hint,
+                    pk.raw(),
+                ))
+            });
+        }
+        self.pc = end_pc;
+        self.emit(|b| {
+            b.raw(oxide_core::Insn::new(
+                Opcode::ReuseArrayOp,
+                val_reg,
+                arr_reg,
+                op_c,
+                op_imm,
+            ))
+        });
+        if dst_reg != val_reg {
+            self.emit(|b| b.ab(Opcode::MoveUnique, dst_reg, val_reg));
+        }
+        Ok(())
+    }
+
+    /// Lowers a standalone [`ReuseArrayOpPlan`] starting at `start_pc`.
+    fn lower_reuse_array_op(
+        &mut self,
+        start_pc: usize,
+        aop: ReuseArrayOpPlan,
+    ) -> Result<usize, LowerError> {
+        let base = self.stack.len();
+        self.materialize_all()?;
+        let out_reg = Self::r8(self.temp(base))?;
+        self.max_scratch = self.max_scratch.max((base + 5) as u32);
+        let cand_reg = match aop.candidate {
+            ReuseCandidate::Param0 => 1u8,
+            ReuseCandidate::Local(l) => Self::r8(self.local_register(l))?,
+        };
+        let park_base = self.reuse_park_base();
+        self.lower_array_op_core(base, &aop.kind, cand_reg, None, park_base, out_reg)?;
+        self.stack.push(Entry::Canon);
+        self.unique_temps.insert(self.temp(base));
+        self.last_dest = None;
+        Ok(aop.end_pc() - start_pc + 1)
+    }
+
     /// Lowers `{ ...cand, k0: e0, ..., k_{K-1}: e_{K-1} }` at `obj_pc` (`Instruction::Object`)
     /// with runtime `IsUniqueSpread` / `IsUniqueFieldSpread` guards, supporting internal
     /// ternaries, local field aliases, and multiple nested child updates.
@@ -5494,6 +6101,16 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         // ---- Fast path: evaluate overrides left-to-right, then ReuseSpreadLit ----
         let count = sp.keys.len();
         let has_nested = !sp.nested.is_empty();
+        let keep_unique_fields = sp.tree_mode
+            && !sp.nested.iter().any(|n| {
+                matches!(
+                    n,
+                    NestedFieldUpdate::ArrayWith {
+                        elem_update: Some(ArrayElemUpdate::InlineSpread { .. }),
+                        ..
+                    }
+                )
+            });
         self.stack.push(Entry::Undefined);
         let park_base = self.reuse_park_base();
         let inner_park = park_base + count as u32;
@@ -5519,7 +6136,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                         for (j, &inner_fpc) in inner_field_pcs.iter().enumerate() {
                             self.lower_subrange(inner_start, inner_fpc)?;
                             self.pc = inner_fpc;
-                            self.pop_into_park(inner_park + j as u32)?;
+                            self.pop_into_park(inner_park + j as u32, false)?;
                             inner_start = inner_fpc + 1;
                         }
                         let _ = self.stack.pop();
@@ -5659,6 +6276,27 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                             self.emit(|b| b.a(Opcode::LoadUndefined, r_al));
                         }
                     }
+                    NestedFieldUpdate::ArrayOp {
+                        parent_key,
+                        parent_slot_hint,
+                        alias_local,
+                        kind,
+                        ..
+                    } => {
+                        self.max_scratch = self.max_scratch.max((base + 6) as u32);
+                        self.lower_array_op_core(
+                            base + 1,
+                            kind,
+                            cand_reg,
+                            Some((*parent_slot_hint, *parent_key, *alias_local)),
+                            inner_park,
+                            outer_slot_reg,
+                        )?;
+                        for &al in &alias_locals {
+                            let r_al = Self::r8(self.local_register(al))?;
+                            self.emit(|b| b.a(Opcode::LoadUndefined, r_al));
+                        }
+                    }
                 }
                 expr_start = field_pc + 1;
                 continue;
@@ -5671,7 +6309,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             } else {
                 park_base + i as u32
             };
-            self.pop_into_park(dst_temp)?;
+            self.pop_into_park(dst_temp, keep_unique_fields)?;
             expr_start = field_pc + 1;
         }
 
@@ -5901,6 +6539,11 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             let d = start + i;
             if d < 64 {
                 self.f32_array_depths &= !(1u64 << d);
+            }
+            if !self.spilled(d) {
+                let t = self.temp(d);
+                self.borrowed_temps.remove(&t);
+                self.param_borrowed_temps.remove(&t);
             }
             self.stack.push(Entry::Canon);
         }

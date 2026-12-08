@@ -515,6 +515,7 @@ fn rare_op(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn) -> Result<(), Throw> {
         | Opcode::TakeUniqueSlot
         | Opcode::TakeUniqueElem
         | Opcode::ReuseArrayWith
+        | Opcode::ReuseArrayOp
         | Opcode::IsUniqueFieldSpread => {
             return super::packed_op::packed_op(cx, frame, unit, insn);
         }
@@ -1106,6 +1107,15 @@ pub(super) fn call_borrow_from_rust(
             };
             cx.heap.vm.leave_native();
             result
+        }
+        Callee::Native(Native::HostFunction)
+            if native::is_non_retaining_host_fn(cx.heap, function) =>
+        {
+            let res = call_from_rust(cx, function, base, argc);
+            if argc >= 1 {
+                cx.heap.vm.registers[base + 1] = Value::UNDEFINED;
+            }
+            res
         }
         _ => {
             if argc >= 1 {
@@ -2110,6 +2120,9 @@ fn clear_dynamic_unit(held: &mut Option<Rc<CodeUnit>>) {
 /// Starts a resumed entry frame by throwing `thrown` at the instruction before
 /// `pc`: its handler takes it, or the frame is popped and the throw returned.
 pub(super) fn run_throwing(cx: &mut Cx<'_>, pc: usize, thrown: Value) -> Result<Value, Throw> {
+    if cx.heap.has_unique() {
+        cx.heap.saturate_value_rc(thrown);
+    }
     let frame = *cx.heap.vm.frames.last().expect("an entry frame");
     let unit = cx.unit(frame.unit);
     let at = pc.saturating_sub(1);
@@ -2292,10 +2305,19 @@ fn special_call<'a>(
             )
         }
         Opcode::CallPerceus => {
-            let function = cx.heap.vm.registers[base + b];
+            let method = (insn.imm & perceus_call::METHOD) != 0;
+            let at = b + usize::from(method);
+            let this = if method {
+                cx.heap.vm.registers[base + b]
+            } else {
+                Value::UNDEFINED
+            };
+            let function = cx.heap.vm.registers[base + at];
             let target = callee(cx.heap, function);
             let argc = insn.c as usize;
             let borrow_mask = (insn.imm & perceus_call::BORROW_MASK) as u8;
+            let drop_mask =
+                ((insn.imm & perceus_call::DROP_MASK) >> perceus_call::DROP_SHIFT) as u8;
             let borrow_only = (insn.imm & perceus_call::BORROW_ONLY) != 0;
             if let Callee::Bytecode(object, bytecode) = target {
                 let id = cx.heap.bytecode_unit(bytecode);
@@ -2312,11 +2334,10 @@ fn special_call<'a>(
                             && matches!(plan, crate::bytecode::call_plan::CallPlan::None)
                             && !cx
                                 .heap
-                                .is_unique_parent_value(cx.heap.vm.registers[base + b + 1])
+                                .is_unique_parent_value(cx.heap.vm.registers[base + at + 1])
                         {
-                            let next_base = base + b;
-                            match prepare_frame(cx, next, next_base, argc, Value::UNDEFINED, object)
-                            {
+                            let next_base = base + at;
+                            match prepare_frame(cx, next, next_base, argc, this, object) {
                                 Ok(end) => {
                                     let next_frame = Frame {
                                         unit: id,
@@ -2349,7 +2370,7 @@ fn special_call<'a>(
                         }
                     } else if borrow_only {
                         let (next, plan) = cx.static_code.call_entry(id);
-                        let next_base = base + b;
+                        let next_base = base + at;
                         let mut any_unique_borrow = false;
                         if cx.heap.has_unique() && borrow_mask != 0 {
                             let unsatisfied = borrow_mask & !next.borrow_args;
@@ -2359,7 +2380,7 @@ fn special_call<'a>(
                             for k in 0..argc.min(8) {
                                 if (borrow_mask & (1 << k)) != 0 {
                                     let arg = cx.heap.vm.registers[next_base + 1 + k];
-                                    if (unsatisfied & (1 << k)) != 0
+                                    if ((unsatisfied | drop_mask) & (1 << k)) != 0
                                         || (!callee_tree && cx.heap.is_unique_parent_value(arg))
                                     {
                                         cx.heap.saturate_value_rc(arg);
@@ -2370,15 +2391,8 @@ fn special_call<'a>(
                             }
                         }
                         if !matches!(plan, crate::bytecode::call_plan::CallPlan::None) {
-                            let value = call_plan::value(
-                                cx,
-                                next,
-                                plan,
-                                next_base,
-                                argc,
-                                Value::UNDEFINED,
-                                object,
-                            );
+                            let value =
+                                call_plan::value(cx, next, plan, next_base, argc, this, object);
                             if !value.is_empty() {
                                 if any_unique_borrow {
                                     for k in 0..argc {
@@ -2393,14 +2407,7 @@ fn special_call<'a>(
                         } else {
                             0
                         };
-                        return match prepare_frame(
-                            cx,
-                            next,
-                            next_base,
-                            argc,
-                            Value::UNDEFINED,
-                            object,
-                        ) {
+                        return match prepare_frame(cx, next, next_base, argc, this, object) {
                             Ok(end) => {
                                 let next_frame = Frame {
                                     unit: id,
@@ -2439,6 +2446,14 @@ fn special_call<'a>(
                     let u = cx.unit(cx.heap.bytecode_unit(bytecode));
                     (u.has(flags::PERCEUS_UNIQUE), u.borrow_args, u.perceus_flags)
                 }
+                Callee::Native(Native::StringConcat) => {
+                    (false, u8::MAX, crate::bytecode::perceus_flags::TREE_BORROW)
+                }
+                Callee::Native(Native::HostFunction)
+                    if native::is_non_retaining_host_fn(cx.heap, function) =>
+                {
+                    (false, u8::MAX, crate::bytecode::perceus_flags::TREE_BORROW)
+                }
                 _ => (false, 0u8, 0u8),
             };
             let callee_tree_param0 =
@@ -2452,17 +2467,19 @@ fn special_call<'a>(
                 && perceus_unique
                 && (!callee_tree_param0 || tree_return);
             if linear_arg0 && cx.heap.has_unique() {
-                let arg0 = cx.heap.vm.registers[base + b + 1];
+                let arg0 = cx.heap.vm.registers[base + at + 1];
                 if !linear_ok || (!callee_tree_param0 && cx.heap.is_unique_parent_value(arg0)) {
                     cx.heap.saturate_value_rc(arg0);
                 }
             }
             let mut active_borrows = false;
+            let is_bytecode_callee = matches!(target, Callee::Bytecode(..));
             if cx.heap.has_unique() && borrow_mask != 0 {
-                let unsatisfied_borrows = borrow_mask & !callee_borrow;
+                let unsatisfied_borrows =
+                    (borrow_mask & !callee_borrow) | if is_bytecode_callee { drop_mask } else { 0 };
                 for k in 0..argc.min(8) {
                     if (borrow_mask & (1 << k)) != 0 {
-                        let arg = cx.heap.vm.registers[base + b + 1 + k];
+                        let arg = cx.heap.vm.registers[base + at + 1 + k];
                         if (unsatisfied_borrows & (1 << k)) != 0
                             || (!callee_tree_borrow && cx.heap.is_unique_parent_value(arg))
                         {
@@ -2473,19 +2490,29 @@ fn special_call<'a>(
                     }
                 }
             }
-            let called = invoke::<false, false>(
-                cx,
-                frame,
-                unit,
-                function,
-                target,
-                b,
-                Value::UNDEFINED,
-                argc,
-                pc,
-                insn.a,
-                None,
-            );
+            let is_string_concat = matches!(target, Callee::Native(Native::StringConcat));
+            let unique_ret = (insn.imm & perceus_call::UNIQUE_RETURN) != 0;
+            let mut fast_concat_fresh = true;
+            let called = if is_string_concat
+                && let Some(first_sid) = this.as_string()
+            {
+                let res = ops::string_method_concat_fast(
+                    cx,
+                    first_sid,
+                    base + at + 1,
+                    argc,
+                    unique_ret,
+                )
+                .map(|(v, fresh)| {
+                    fast_concat_fresh = fresh;
+                    v
+                });
+                complete_call(cx, frame_end(frame, unit), res, false)
+            } else {
+                invoke::<false, false>(
+                    cx, frame, unit, function, target, at, this, argc, pc, insn.a, None,
+                )
+            };
             match called {
                 Called::Entered(_) => {
                     let mut extra_flags = 0u8;
@@ -2503,14 +2530,41 @@ fn special_call<'a>(
                     }
                 }
                 _ => {
+                    if unique_ret
+                        && is_string_concat
+                        && fast_concat_fresh
+                        && let Called::Value(val) = called
+                        && let Some(sid) = val.as_string()
+                        && !cx.heap.strings.get(sid.0).is_atom
+                    {
+                        let keep_u = !unit.has(flags::PERCEUS_UNIQUE)
+                            || frame.flags & frame_flags::PERCEUS_CALL != 0;
+                        if keep_u {
+                            cx.heap.strings.set_unique_rc(sid.0);
+                        }
+                    }
                     if linear_ok {
-                        let leftover = cx.heap.vm.registers[base + b + 1];
-                        cx.heap.vm.registers[base + b + 1] = Value::UNDEFINED;
+                        let leftover = cx.heap.vm.registers[base + at + 1];
+                        cx.heap.vm.registers[base + at + 1] = Value::UNDEFINED;
                         cx.heap.drop_perceus_value(leftover);
+                    }
+                    if drop_mask != 0 && cx.heap.has_unique() {
+                        for k in 0..argc.min(8) {
+                            if (drop_mask & (1 << k)) != 0 {
+                                let slot = base + at + 1 + k;
+                                let v = cx.heap.vm.registers[slot];
+                                cx.heap.vm.registers[slot] = Value::UNDEFINED;
+                                if !matches!(called, Called::Value(ret) if ret == v)
+                                    && !matches!(called, Called::Threw(Throw(th)) if th == v)
+                                {
+                                    cx.heap.drop_perceus_value(v);
+                                }
+                            }
+                        }
                     }
                     if linear_ok || active_borrows {
                         for k in 0..argc {
-                            cx.heap.vm.registers[base + b + 1 + k] = Value::UNDEFINED;
+                            cx.heap.vm.registers[base + at + 1 + k] = Value::UNDEFINED;
                         }
                     }
                 }
@@ -2601,6 +2655,16 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
     let mut base = entry.base as usize;
     let mut ic_base = unit.ic_base as usize;
     let mut pc = start;
+    let mut pc_mark = start;
+
+    macro_rules! jump_pc {
+        ($next:expr) => {{
+            let next_pc: usize = $next;
+            cx.heap.vm.executed_instructions += (pc - pc_mark) as u64;
+            pc = next_pc;
+            pc_mark = next_pc;
+        }};
+    }
 
     macro_rules! window {
         () => {
@@ -2679,11 +2743,11 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     if let Err(throw) = error::poll_interrupts(cx) {
                         break $failure Err(throw);
                     }
-                    pc = target;
+                    jump_pc!(target);
                     break $failure Ok(());
                 }
             }
-            pc = target;
+            jump_pc!(target);
         }};
     }
 
@@ -2704,13 +2768,16 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     code = &unit.code;
                     base = $next_frame.base as usize;
                     ic_base = unit.ic_base as usize;
-                    pc = 0;
+                    jump_pc!(0);
                     regs = window!();
                     continue $dispatch;
                 }
                 Called::Value(value) => set!($dispatch, $insn.a, value),
                 Called::Threw(throw) => Err(throw),
-                Called::Exit(value) => return Ok(value),
+                Called::Exit(value) => {
+                    cx.heap.vm.executed_instructions += (pc - pc_mark) as u64;
+                    return Ok(value);
+                }
                 Called::Resume(resume) => break $restore resume,
             }
         }};
@@ -3054,7 +3121,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
 
                     // ---- control ----
                     Opcode::Jmp => {
-                        pc = insn.imm as usize;
+                        jump_pc!(insn.imm as usize);
                         continue 'dispatch;
                     }
                     Opcode::JmpBack => {
@@ -3064,10 +3131,10 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             if let Err(throw) = error::poll_interrupts(cx) {
                                 break 'op Err(throw);
                             }
-                            pc = insn.imm as usize;
+                            jump_pc!(insn.imm as usize);
                             break 'op Ok(());
                         }
-                        pc = insn.imm as usize;
+                        jump_pc!(insn.imm as usize);
                         continue 'dispatch;
                     }
                     Opcode::JTrue | Opcode::JFalse => {
@@ -3094,11 +3161,13 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     }
                     Opcode::Gosub => {
                         reg!(insn.a) = Value::int32(pc as i32);
-                        pc = insn.imm as usize;
+                        jump_pc!(insn.imm as usize);
                         continue 'dispatch;
                     }
                     Opcode::Ret => {
-                        pc = reg!(insn.a).as_int32().expect("a gosub return index") as usize;
+                        let next_pc =
+                            reg!(insn.a).as_int32().expect("a gosub return index") as usize;
+                        jump_pc!(next_pc);
                         continue 'dispatch;
                     }
                     Opcode::JLt
@@ -3488,6 +3557,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     | Opcode::TakeUniqueSlot
                     | Opcode::TakeUniqueElem
                     | Opcode::ReuseArrayWith
+                    | Opcode::ReuseArrayOp
                     | Opcode::IsUniqueFieldSpread => rare_op(cx, unit, *insn),
                     Opcode::IterStart
                     | Opcode::IterNext
@@ -3538,7 +3608,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         let iterator = reg!(insn.b);
                         match property::for_in_next(cx, iterator) {
                             Ok(Some(key)) => {
-                                pc = insn.imm as usize;
+                                jump_pc!(insn.imm as usize);
                                 set!('dispatch, insn.a, key)
                             }
                             Ok(None) => Ok(()),
@@ -3637,7 +3707,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                                                 code = &unit.code;
                                                 base = next_base;
                                                 ic_base = unit.ic_base as usize;
-                                                pc = 0;
+                                                jump_pc!(0);
                                                 regs = window!();
                                                 continue 'dispatch;
                                             }
@@ -3700,7 +3770,10 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             };
                         }
                         match finish_popped_return(cx, frame, value) {
-                            Returned::Exit(value) => return Ok(value),
+                            Returned::Exit(value) => {
+                                cx.heap.vm.executed_instructions += (pc - pc_mark) as u64;
+                                return Ok(value);
+                            }
                             Returned::Resume(resume) => break 'restore resume,
                         }
                     }
@@ -3712,7 +3785,10 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     | Opcode::Yield
                     | Opcode::YieldStar
                     | Opcode::Await => match suspend_op(cx, unit, *insn, pc) {
-                        Ok(Returned::Exit(value)) => return Ok(value),
+                        Ok(Returned::Exit(value)) => {
+                            cx.heap.vm.executed_instructions += (pc - pc_mark) as u64;
+                            return Ok(value);
+                        }
                         Ok(Returned::Resume(resume)) => break 'restore resume,
                         Err(throw) => Err(throw),
                     },
@@ -3724,6 +3800,8 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                 regs = window!();
                 continue 'dispatch;
             };
+            cx.heap.vm.executed_instructions += (pc - pc_mark) as u64;
+            pc_mark = pc;
             // Place the fault before unwinding removes any backtrace frames.
             error::place_frame(cx, thrown, unit, (pc - 1) as u32);
             if cx.heap.vm.interrupted {
@@ -3733,7 +3811,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
         };
         load_frame!();
         cx.heap.vm.registers[resume.dst as usize] = resume.value;
-        pc = resume.pc as usize;
+        jump_pc!(resume.pc as usize);
         regs = window!();
     }
 }
@@ -3743,6 +3821,9 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
 #[cold]
 #[inline(never)]
 fn unwind_catchable(cx: &mut Cx<'_>, thrown: Value, mut at: usize) -> Result<Resume, Throw> {
+    if cx.heap.has_unique() {
+        cx.heap.saturate_value_rc(thrown);
+    }
     loop {
         let frame = top_frame(&cx.heap.vm.frames);
         let unit = cx.unit(frame.unit);
@@ -3799,6 +3880,9 @@ fn unwind_catchable(cx: &mut Cx<'_>, thrown: Value, mut at: usize) -> Result<Res
 #[cold]
 #[inline(never)]
 fn unwind_uncatchable(cx: &mut Cx<'_>, thrown: Value) -> Throw {
+    if cx.heap.has_unique() {
+        cx.heap.saturate_value_rc(thrown);
+    }
     while let Some(done) = cx.heap.vm.pop_frame() {
         if done.flags & frame_flags::PERCEUS_CALL != 0 {
             let slot = done.base as usize + 1;
