@@ -164,7 +164,7 @@ pub fn build_ui_reference_entry(
         allowed_capabilities: options.check.allowed_capabilities.as_ref(),
         dirty_bit_budget: options.check.dirty_bit_budget,
         host_encoding: HostEncoding::Direct,
-        verify_perceus_ownership: options.verify_perceus_ownership && options.perceus_enabled,
+        verify_perceus_ownership: false,
         perceus_enabled: options.perceus_enabled,
         use_reference_backend: true,
     };

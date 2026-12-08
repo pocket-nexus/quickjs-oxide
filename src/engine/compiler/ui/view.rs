@@ -7262,11 +7262,9 @@ impl<'a> ViewCompiler<'a> {
         match expr.peel_parens() {
             UiExpr::Ident(n, _) => match env.get(n)? {
                 ViewBinding::RowSlice { ty, .. } => Some(ty.clone()),
-                ViewBinding::ScalarExpr { is_string, .. } => Some(if *is_string {
-                    ModelType::String
-                } else {
-                    ModelType::Number
-                }),
+                ViewBinding::ScalarExpr {
+                    is_string: true, ..
+                } => Some(ModelType::String),
                 _ => None,
             },
             UiExpr::Member {
@@ -7294,10 +7292,13 @@ impl<'a> ViewCompiler<'a> {
         ) {
             return true;
         }
-        matches!(
-            self.infer_view_model_type(mod_id, env, expr),
-            Some(ModelType::String | ModelType::StringEnum(_))
-        )
+        match self.infer_view_model_type(mod_id, env, expr) {
+            Some(ModelType::String | ModelType::StringEnum(_)) => true,
+            Some(ModelType::Nullable(inner)) => {
+                matches!(*inner, ModelType::String | ModelType::StringEnum(_))
+            }
+            _ => false,
+        }
     }
 
     fn emit_inline_arrow_1_or_2(
@@ -8860,7 +8861,10 @@ fn extract_numeric_only_format(
     match expr.peel_parens() {
         UiExpr::Template { head, parts, .. } if parts.len() == 1 => {
             let (pe, tail) = &parts[0];
-            if !vc.infer_expr_is_string(mod_id, env, pe) {
+            if matches!(
+                vc.infer_view_model_type(mod_id, env, pe),
+                Some(ModelType::Number)
+            ) {
                 return Some((head.clone(), vec![pe.clone()], vec![tail.clone()]));
             }
             None

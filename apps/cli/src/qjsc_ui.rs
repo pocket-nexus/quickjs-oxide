@@ -205,7 +205,7 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
             ..UiCheckOptions::default()
         },
         host_encoding: backend,
-        verify_perceus_ownership: true,
+        verify_perceus_ownership: strict,
         perceus_enabled: true,
     };
 

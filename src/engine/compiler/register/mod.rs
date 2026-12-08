@@ -77,7 +77,7 @@ pub(crate) enum LowerError {
     Internal(String),
     Heap(HeapError),
     /// The publication validator rejected a lowered unit.
-    Invalid(ValidateError),
+    Invalid(ValidateError, Option<String>),
 }
 
 impl LowerError {
@@ -93,7 +93,8 @@ impl fmt::Display for LowerError {
             LowerError::Syntax(message) => write!(f, "SyntaxError: {message}"),
             LowerError::Internal(message) => write!(f, "internal lowering error: {message}"),
             LowerError::Heap(error) => write!(f, "{error}"),
-            LowerError::Invalid(error) => write!(f, "{error}"),
+            LowerError::Invalid(error, Some(ctx)) => write!(f, "{error} ({ctx})"),
+            LowerError::Invalid(error, None) => write!(f, "{error}"),
         }
     }
 }
@@ -106,7 +107,7 @@ impl From<HeapError> for LowerError {
 
 impl From<ValidateError> for LowerError {
     fn from(error: ValidateError) -> Self {
-        LowerError::Invalid(error)
+        LowerError::Invalid(error, None)
     }
 }
 
@@ -731,7 +732,16 @@ fn lower_tree(
         parent_borrows,
     )?;
     let borrow_args = unit.borrow_args;
-    let id = runtime.publish(unit)?;
+    let id = match runtime.publish(unit) {
+        Ok(id) => id,
+        Err(err) => {
+            let fn_label = function
+                .func_name()
+                .or(inferred)
+                .map_or_else(|| "<anon>".to_owned(), |s| s.to_utf8_lossy());
+            return Err(LowerError::Invalid(err, Some(format!("fn {fn_label}"))));
+        }
+    };
     if borrow_args != 0
         && let Some(fn_name) = function.func_name().or(inferred)
         && !fn_name.is_empty()
