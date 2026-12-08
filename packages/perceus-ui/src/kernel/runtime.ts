@@ -90,6 +90,7 @@ import {
   __pui_createNodeOnly,
   __pui_destroy,
   __pui_flushOps,
+  __pui_getFrameCost,
   __pui_image,
   __pui_insert,
   __pui_prop,
@@ -131,9 +132,11 @@ import {
 import {
   type DequeuedMessage,
   type LensPath,
+  __pui_clearDevMessages,
   __pui_compactQueueIfEmpty,
   __pui_configureQueue,
   __pui_dispatch,
+  __pui_getDevMessages,
   __pui_getTxName,
   __pui_popMessage,
   __pui_queueSize,
@@ -2785,9 +2788,78 @@ export function createMountedProtocolApp<M>(appDef: AppDefinition<M>): PuiMounte
     decode(text: string): M {
       return deepFreezePlain(decode<M>(text) as M);
     },
+
+    ...(typeof cfg.migrate === "function"
+      ? {
+          migrate(oldSchema: string, encodedText: string): M {
+            const raw = JSON.parse(encodedText);
+            const migrated = cfg.migrate!(parseOldVersionFromSchema(oldSchema), raw);
+            assertPlainData(migrated, "Model");
+            return deepFreezePlain(migrated);
+          },
+        }
+      : {}),
+
+    __pui_devtoolsSnapshot(): string {
+      return buildDevtoolsSnapshotJson();
+    },
   };
 
   return mounted;
+}
+
+function parseOldVersionFromSchema(oldSchema: string): number | string {
+  const colon = oldSchema.indexOf(":");
+  const prefix = colon >= 0 ? oldSchema.slice(0, colon) : oldSchema;
+  if (/^-?\d+$/.test(prefix)) {
+    return Number(prefix);
+  }
+  return prefix;
+}
+
+function formatLensPath(lens: LensPath): string {
+  if (lens.length === 0) return "$";
+  let out = "$";
+  for (let i = 0; i < lens.length; i++) {
+    const seg = lens[i]!;
+    if (seg.kind === "field") {
+      out += `.${seg.prop}`;
+    } else if (seg.kind === "index") {
+      out += `[${seg.index}]`;
+    } else {
+      out += `[key=${String(seg.key)}]`;
+    }
+  }
+  return out;
+}
+
+function buildDevtoolsSnapshotJson(): string {
+  const fc = __pui_getFrameCost();
+  const rawMsgs = __pui_getDevMessages();
+  const messages = new Array(rawMsgs.length);
+  for (let i = 0; i < rawMsgs.length; i++) {
+    const m = rawMsgs[i]!;
+    messages[i] = {
+      seq: m.seq,
+      tick: m.tick,
+      tx: m.txName,
+      path: formatLensPath(m.lens),
+      args: m.args,
+      dirtyBits: m.dirtyBits ?? "0x0",
+    };
+  }
+  __pui_clearDevMessages();
+  return JSON.stringify({
+    frameCost: {
+      messages: fc.messages,
+      bindingsEvaluated: fc.bindingsEvaluated,
+      hostOps: fc.hostOps,
+      nodesCreated: fc.nodesCreated,
+      nodesDestroyed: fc.nodesDestroyed,
+      droppedRowMessages: fc.droppedRowMessages,
+    },
+    messages,
+  });
 }
 
 /**
@@ -3051,6 +3123,21 @@ export function __pui_boot<M>(spec: AotBootSpec<M>): PuiMountedApp<M> {
     encode: encodeFn,
 
     decode: decodeFn,
+
+    ...(typeof savedAppCfg?.migrate === "function"
+      ? {
+          migrate(oldSchema: string, encodedText: string): M {
+            const raw = JSON.parse(encodedText);
+            const migrated = savedAppCfg.migrate!(parseOldVersionFromSchema(oldSchema), raw);
+            assertPlainData(migrated, "Model");
+            return decodeFn(encode(migrated));
+          },
+        }
+      : {}),
+
+    __pui_devtoolsSnapshot(): string {
+      return buildDevtoolsSnapshotJson();
+    },
   };
 
   const host = globalThis.ui as (typeof globalThis.ui & { __pui_testHarness?: boolean }) | undefined;

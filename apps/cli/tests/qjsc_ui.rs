@@ -207,3 +207,460 @@ fn qjsc_ui_compiles_and_verifies_counter_tutorial() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn qjsc_ui_d17_permissive_vs_strict_defaults_and_pack_guard() {
+    let dir = temp_dir("d17-modes");
+    let entry = dir.join("app.tsx");
+    // Uses `m.items.map(...)` in view -> `PUI310` (`UiRuleClass::Speed`):
+    // valid on Reference Backend in permissive mode (`check`, `test`, `dev`, `build --no-strict`),
+    // rejected in strict mode (`check --strict`, `build`, `test --strict`), and refused by `pack` without `--dev`.
+    std::fs::write(
+        &entry,
+        r#"
+import { defineApp, tx, type Draft, type Focus, View, Text } from "perceus-ui";
+
+interface Model {
+  items: number[];
+}
+
+export const init = (): Model => ({ items: [1, 2, 3] });
+
+export const pushNext = tx((m: Draft<Model>) => {
+  m.items.push(m.items.length + 1);
+});
+
+function App(m: Focus<Model>) {
+  const labels = m.items.map((n) => `#${n}`);
+  return (
+    <View class="flex flex-col p-4 bg-slate-950 gap-2" onPress={() => pushNext(m)}>
+      <Text class="text-emerald-400">{labels.join(",")}</Text>
+    </View>
+  );
+}
+
+export default defineApp({ init, view: App });
+"#,
+    )
+    .unwrap();
+
+    // 1. `qjsc ui check` is permissive by default -> exit 0, reports speed finding
+    let check_perm = Command::new(qjsc_bin())
+        .args(["ui", "check"])
+        .arg(&entry)
+        .output()
+        .expect("run permissive qjsc ui check");
+    assert!(
+        check_perm.status.success(),
+        "permissive check should succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&check_perm.stdout),
+        String::from_utf8_lossy(&check_perm.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&check_perm.stdout).contains("mode=permissive"),
+        "expected mode=permissive banner: {}",
+        String::from_utf8_lossy(&check_perm.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&check_perm.stderr).contains("PUI310"),
+        "expected PUI310 speed finding: {}",
+        String::from_utf8_lossy(&check_perm.stderr)
+    );
+
+    // 2. `qjsc ui check --strict` -> exit 1
+    let check_strict = Command::new(qjsc_bin())
+        .args(["ui", "check", "--strict"])
+        .arg(&entry)
+        .output()
+        .expect("run strict qjsc ui check");
+    assert!(
+        !check_strict.status.success(),
+        "strict check must fail on speed finding"
+    );
+
+    // 3. `qjsc ui build` is strict by default -> exit 1
+    let dist_strict = dir.join("dist-strict");
+    let build_strict = Command::new(qjsc_bin())
+        .args(["ui", "build", "-o"])
+        .arg(&dist_strict)
+        .arg(&entry)
+        .output()
+        .expect("run default strict qjsc ui build");
+    assert!(
+        !build_strict.status.success(),
+        "default strict build must fail on speed finding"
+    );
+
+    // 4. `qjsc ui build --no-strict` -> exit 0, compiles with Reference Backend
+    let dist_dev = dir.join("dist-dev");
+    let build_dev = Command::new(qjsc_bin())
+        .args(["ui", "build", "--no-strict", "-o"])
+        .arg(&dist_dev)
+        .arg(&entry)
+        .output()
+        .expect("run permissive qjsc ui build --no-strict");
+    assert!(
+        build_dev.status.success(),
+        "permissive build --no-strict failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&build_dev.stdout),
+        String::from_utf8_lossy(&build_dev.stderr)
+    );
+    let build_dev_stdout = String::from_utf8_lossy(&build_dev.stdout);
+    assert!(
+        build_dev_stdout.contains("mode=permissive")
+            && build_dev_stdout.contains("backend=reference"),
+        "unexpected build banner: {build_dev_stdout}"
+    );
+
+    // 5. `qjsc ui pack` refuses a permissive build without `--dev`, and succeeds with `--dev`
+    let dev_pkb = dir.join("dev.pkb");
+    let pack_refused = Command::new(qjsc_bin())
+        .args(["ui", "pack", "-o"])
+        .arg(&dev_pkb)
+        .arg(&dist_dev)
+        .output()
+        .expect("run qjsc ui pack without --dev");
+    assert!(
+        !pack_refused.status.success(),
+        "pack without --dev must refuse permissive build"
+    );
+    assert!(
+        String::from_utf8_lossy(&pack_refused.stderr).contains("without `--dev`"),
+        "expected `--dev` refusal message: {}",
+        String::from_utf8_lossy(&pack_refused.stderr)
+    );
+
+    let pack_allowed = Command::new(qjsc_bin())
+        .args(["ui", "pack", "--dev", "-o"])
+        .arg(&dev_pkb)
+        .arg(&dist_dev)
+        .output()
+        .expect("run qjsc ui pack --dev");
+    assert!(
+        pack_allowed.status.success(),
+        "pack --dev failed: {}",
+        String::from_utf8_lossy(&pack_allowed.stderr)
+    );
+    assert!(dev_pkb.is_file());
+
+    // 6. `qjsc ui test` is permissive by default (succeeds), while `--strict` fails
+    let test_perm = Command::new(qjsc_bin())
+        .args(["ui", "test", "--frames", "6"])
+        .arg(&entry)
+        .output()
+        .expect("run permissive qjsc ui test");
+    assert!(
+        test_perm.status.success(),
+        "permissive ui test failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&test_perm.stdout),
+        String::from_utf8_lossy(&test_perm.stderr)
+    );
+
+    let test_strict = Command::new(qjsc_bin())
+        .args(["ui", "test", "--strict", "--frames", "6"])
+        .arg(&entry)
+        .output()
+        .expect("run strict qjsc ui test");
+    assert!(
+        !test_strict.status.success(),
+        "strict ui test must fail on speed finding"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn qjsc_ui_print_ir_and_layer7_impure_plain_helper_failure_tape() {
+    let dir = temp_dir("ir-and-layer7");
+    let root = repo_root();
+    let counter = root.join("examples/perceus-ui/tutorials/01-counter.tsx");
+
+    // 1. `qjsc ui build --print-ir` outputs direct IR + Perceus ownership summary
+    let ir_dist = dir.join("ir-dist");
+    let ir_out = Command::new(qjsc_bin())
+        .args(["ui", "build", "--print-ir", "-o"])
+        .arg(&ir_dist)
+        .arg(&counter)
+        .output()
+        .expect("run qjsc ui build --print-ir");
+    assert!(
+        ir_out.status.success(),
+        "build --print-ir failed: {}",
+        String::from_utf8_lossy(&ir_out.stderr)
+    );
+    let ir_stdout = String::from_utf8_lossy(&ir_out.stdout);
+    assert!(
+        ir_stdout.contains("Perceus-UI v1 Direct IR Bundle") && ir_stdout.contains("backend: optimized"),
+        "missing IR header in --print-ir output: {ir_stdout}"
+    );
+
+    // 2. Impure `*.plain.ts` helper calling `Math.random()` is caught by automatic Layer 7 replay
+    //    and writes a `<stem>.fail.tape` reproduction artifact!
+    let plain_helper = dir.join("rng.plain.ts");
+    std::fs::write(
+        &plain_helper,
+        r#"
+export function badEntropy(): number {
+  return Math.floor(Math.random() * 1000000);
+}
+"#,
+    )
+    .unwrap();
+    let impure_entry = dir.join("impure.tsx");
+    std::fs::write(
+        &impure_entry,
+        r#"
+import { defineApp, pack, type Focus, View, Text } from "perceus-ui";
+import { badEntropy } from "./rng.plain";
+
+interface Model {
+  token: number;
+}
+
+export const init = (): Model => ({ token: pack<number>(badEntropy()) });
+
+function App(m: Focus<Model>) {
+  return (
+    <View class="p-4 bg-slate-950">
+      <Text class="text-white">{`${m.token}`}</Text>
+    </View>
+  );
+}
+
+export default defineApp({ init, view: App });
+"#,
+    )
+    .unwrap();
+
+    let tapes_dir = dir.join("fail-tapes");
+    let impure_test = Command::new(qjsc_bin())
+        .args(["ui", "test", "--strict", "--frames", "4", "--save-tape"])
+        .arg(&tapes_dir)
+        .arg(&impure_entry)
+        .output()
+        .expect("run qjsc ui test on impure.tsx");
+    assert!(
+        !impure_test.status.success(),
+        "impure *.plain.ts helper must fail Layer 7 self-replay"
+    );
+    let impure_stderr = String::from_utf8_lossy(&impure_test.stderr);
+    assert!(
+        impure_stderr.contains("failure tape:"),
+        "expected failure tape path in stderr: {impure_stderr}"
+    );
+    let fail_tape = tapes_dir.join("impure.fail.tape");
+    assert!(fail_tape.is_file(), "missing {}", fail_tape.display());
+    let fail_tape_txt = std::fs::read_to_string(&fail_tape).unwrap();
+    assert!(fail_tape_txt.starts_with("PUI_TAPE v1"), "{fail_tape_txt}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn qjsc_ui_dev_devtools_channels_time_travel_push_and_schema_migrate() {
+    use quickjs_oxide::engine::api::ui::{
+        UiBuildOptions, build_ui_entry, dev_reload_cycle_detailed, ui_host,
+    };
+
+    let dir = temp_dir("dev-migrate");
+    let v1_entry = dir.join("app.tsx");
+    std::fs::write(
+        &v1_entry,
+        r#"
+import { defineApp, tx, type Draft, type Focus, type Sub, View, Text } from "perceus-ui";
+
+interface Model {
+  count: number;
+}
+
+export const init = (): Model => ({ count: 0 });
+
+export const bump = tx((m: Draft<Model>) => {
+  m.count += 1;
+});
+
+function subscriptions(m: Focus<Model>, sub: Sub) {
+  sub.button("A", () => bump(m));
+}
+
+function App(m: Focus<Model>) {
+  return (
+    <View class="p-4 bg-slate-950">
+      <Text class="text-emerald-400">{`${m.count}`}</Text>
+    </View>
+  );
+}
+
+export default defineApp({ schema: 1, init, view: App, subscriptions });
+"#,
+    )
+    .unwrap();
+
+    // 1. CLI `qjsc ui dev --once --frames 4 --devtools-jsonl ... --time-travel 2 --push sim:...`
+    let jsonl_path = dir.join("devtools.jsonl");
+    let sim_dir = dir.join("sim-out");
+    let dev_out = Command::new(qjsc_bin())
+        .args(["ui", "dev", "--once", "--frames", "4", "--devtools-jsonl"])
+        .arg(&jsonl_path)
+        .args(["--time-travel", "2", "--push"])
+        .arg(format!("sim:{}", sim_dir.display()))
+        .arg(&v1_entry)
+        .output()
+        .expect("run qjsc ui dev with devtools, time-travel, and push");
+    assert!(
+        dev_out.status.success(),
+        "ui dev failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&dev_out.stdout),
+        String::from_utf8_lossy(&dev_out.stderr)
+    );
+    let dev_stdout = String::from_utf8_lossy(&dev_out.stdout);
+    assert!(dev_stdout.contains("reload=fresh_init"), "{dev_stdout}");
+    assert!(
+        dev_stdout.contains("reload=decoded_same_schema, restored_model=true"),
+        "{dev_stdout}"
+    );
+    assert!(
+        dev_stdout.contains("qjsc ui dev [time-travel]: frame=#2"),
+        "{dev_stdout}"
+    );
+    assert!(
+        dev_stdout.contains("qjsc ui dev [push]: sim:"),
+        "{dev_stdout}"
+    );
+
+    assert!(sim_dir.join("app.pkb").is_file());
+    assert!(sim_dir.join("app.oxc").is_file());
+    assert!(sim_dir.join("styles.bin").is_file());
+    assert!(sim_dir.join("hot-reload.json").is_file());
+
+    let jsonl = std::fs::read_to_string(&jsonl_path).expect("read devtools.jsonl");
+    assert!(jsonl.contains("\"channel\":\"messages\""), "{jsonl}");
+    assert!(jsonl.contains("\"dirtyBits\":"), "{jsonl}");
+    assert!(jsonl.contains("\"channel\":\"frame_cost\""), "{jsonl}");
+    assert!(jsonl.contains("\"instructions\":"), "{jsonl}");
+    assert!(jsonl.contains("\"channel\":\"model\""), "{jsonl}");
+    assert!(jsonl.contains("\"channel\":\"time_travel\""), "{jsonl}");
+
+    // 2. Schema evolution across hot-reload:
+    //    (a) `v1` (`schema: 1`) -> `v2` (`schema: 2`) WITH `migrate`: migrates old data cleanly!
+    //    (b) `v1` (`schema: 1`) -> `v2` (`schema: 2`) WITHOUT `migrate`: falls back to `init()` cleanly!
+    let v1_built = build_ui_entry(&v1_entry, &UiBuildOptions::default()).expect("compile v1");
+    let c1 = dev_reload_cycle_detailed(
+        &v1_built.oxc_bytes,
+        Some(&v1_built.styles_bin),
+        None,
+        None,
+        3,
+        false,
+    )
+    .expect("run v1 cycle");
+    assert_eq!(c1.disposition, ui_host::ReloadDisposition::FreshInit);
+    assert_eq!(c1.encoded_model, "{\"count\":1}");
+
+    let v2_migrate_entry = dir.join("app_v2_migrate.tsx");
+    std::fs::write(
+        &v2_migrate_entry,
+        r#"
+import { defineApp, tx, type Draft, type Focus, type Sub, View, Text } from "perceus-ui";
+
+interface Model {
+  total: number;
+  tag: string;
+}
+
+export const init = (): Model => ({ total: 0, tag: "fresh" });
+
+export const bump = tx((m: Draft<Model>) => {
+  m.total += 5;
+});
+
+function subscriptions(m: Focus<Model>, sub: Sub) {
+  sub.button("A", () => bump(m));
+}
+
+function App(m: Focus<Model>) {
+  return (
+    <View class="p-4 bg-slate-950">
+      <Text class="text-emerald-400">{`${m.tag}:${m.total}`}</Text>
+    </View>
+  );
+}
+
+export default defineApp({
+  schema: 2,
+  init,
+  view: App,
+  subscriptions,
+  migrate: (oldVer, old: any): Model => ({
+    total: Number(old.count) * 100 + Number(oldVer),
+    tag: "migrated",
+  }),
+});
+"#,
+    )
+    .unwrap();
+    let v2_mig_built =
+        build_ui_entry(&v2_migrate_entry, &UiBuildOptions::default()).expect("compile v2 migrate");
+    let c2_mig = dev_reload_cycle_detailed(
+        &v2_mig_built.oxc_bytes,
+        Some(&v2_mig_built.styles_bin),
+        Some(&c1.schema),
+        Some(&c1.encoded_model),
+        3,
+        true,
+    )
+    .expect("run v2 migrated cycle");
+    assert_eq!(
+        c2_mig.disposition,
+        ui_host::ReloadDisposition::MigratedFromOldSchema
+    );
+    // Migrated `total` = `1 * 100 + 1 = 101`, then tick 1 button A adds `+ 5` -> `106`!
+    assert_eq!(
+        c2_mig.encoded_model,
+        "{\"tag\":\"migrated\",\"total\":106}"
+    );
+
+    let v2_nomig_entry = dir.join("app_v2_nomigrate.tsx");
+    std::fs::write(
+        &v2_nomig_entry,
+        r#"
+import { defineApp, type Focus, View, Text } from "perceus-ui";
+
+interface Model {
+  total: number;
+  tag: string;
+}
+
+export const init = (): Model => ({ total: 42, tag: "fresh" });
+
+function App(m: Focus<Model>) {
+  return (
+    <View class="p-4 bg-slate-950">
+      <Text class="text-emerald-400">{`${m.tag}:${m.total}`}</Text>
+    </View>
+  );
+}
+
+export default defineApp({ schema: 2, init, view: App });
+"#,
+    )
+    .unwrap();
+    let v2_nomig_built =
+        build_ui_entry(&v2_nomig_entry, &UiBuildOptions::default()).expect("compile v2 nomigrate");
+    let c2_nomig = dev_reload_cycle_detailed(
+        &v2_nomig_built.oxc_bytes,
+        Some(&v2_nomig_built.styles_bin),
+        Some(&c1.schema),
+        Some(&c1.encoded_model),
+        2,
+        false,
+    )
+    .expect("run v2 fallback cycle");
+    assert_eq!(
+        c2_nomig.disposition,
+        ui_host::ReloadDisposition::FallbackInitNoMigrate
+    );
+    assert_eq!(c2_nomig.encoded_model, "{\"tag\":\"fresh\",\"total\":42}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

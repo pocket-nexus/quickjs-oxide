@@ -188,6 +188,7 @@ export {
   __pui_readArgBool,
   __pui_readArgNum,
   __pui_readArgStr,
+  __pui_registerTxDirtyBits,
   __pui_registerTxName,
   __pui_setDevMessageLog,
   __pui_setQueueLogTick,

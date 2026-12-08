@@ -599,6 +599,46 @@ fn emit_protocol_boot_tail(
         linker.bundle.emit(Instruction::PutLocal(app_init_loc));
     }
 
+    // 1b. `__pui_app_decode(text: string): Model` (resets mount state, records checkpoint, tail-returns `Unique` decoded `Model`)
+    let app_dec_loc = linker.bundle.alloc_local(
+        Some("__pui_app_decode"),
+        false,
+        false,
+        TsTypeHint::Unknown,
+    )?;
+    {
+        let mut db = StackFnBuilder::new(Some("__pui_app_decode"));
+        db.add_param("text", TsTypeHint::Primitive)?;
+        db.set_return_hint(root_hint);
+        let mo_cv =
+            db.capture_parent_local(mounted_once_loc, "__pui_mounted_once", false, false)?;
+        let ct_cv = db.capture_parent_local(ckpt_text_loc, "__pui_ckpt_text", false, false)?;
+        let sw_cv =
+            db.capture_parent_local(snap_ws_loc, "__pui_snapshotWorkspaces", false, false)?;
+        let cw_cv = db.capture_parent_local(ckpt_ws_loc, "__pui_ckpt_ws", false, false)?;
+        let dec_cv = db.capture_parent_local(root_dec_loc, &root_dec_name, false, false)?;
+
+        db.push_bool(false);
+        db.emit(Instruction::PutVarRef(mo_cv));
+        dirty_slots.emit_mark_all_words_dirty(dirty, &mut db)?;
+
+        db.emit(Instruction::GetArg(0));
+        db.emit(Instruction::PutVarRef(ct_cv));
+
+        db.emit(Instruction::GetVarRef(sw_cv));
+        db.emit(Instruction::Call(0));
+        db.emit(Instruction::PutVarRef(cw_cv));
+
+        db.emit(Instruction::GetVarRef(dec_cv));
+        db.emit(Instruction::GetArg(0));
+        db.emit(Instruction::Call(1));
+        db.emit(Instruction::Return);
+        let duf = db.finish("__pui_boot.ts", schemas.clone())?;
+        let dc = linker.bundle.add_child(duf)?;
+        linker.bundle.emit(Instruction::FClosure(dc));
+        linker.bundle.emit(Instruction::PutLocal(app_dec_loc));
+    }
+
     // 2. `__pui_app_view(m: Model): void` (`TreeBorrow`!)
     let app_view_loc = linker.bundle.alloc_local(
         Some("__pui_app_view"),
@@ -870,7 +910,7 @@ fn emit_protocol_boot_tail(
     linker.bundle.emit(Instruction::GetLocal(root_enc_loc));
     linker.bundle.define_field("encode")?;
 
-    linker.bundle.emit(Instruction::GetLocal(root_dec_loc));
+    linker.bundle.emit(Instruction::GetLocal(app_dec_loc));
     linker.bundle.define_field("decode")?;
 
     linker.bundle.push_str(match host_encoding {
@@ -892,10 +932,13 @@ fn emit_protocol_boot_tail(
     linker.bundle.emit(Instruction::Call(1));
     linker.bundle.emit(Instruction::Drop);
 
-    // Stamp compiler-assigned `tx_id` (`1..=N`) and DevTools `txName` onto every authored `tx(...)`
+    // Stamp compiler-assigned `tx_id` (`1..=N`), `txName`, and `dirtyBits` onto every authored `tx(...)`
     // callable across all modules AFTER `__pui_boot` resets kernel state!
+    let reg_dirty_loc_opt = links
+        .lookup_framework_export(prog, "__pui_registerTxDirtyBits")
+        .ok();
     if let Ok(set_tx_id_loc) = links.lookup_framework_export(prog, "__pui_setCompiledTxId") {
-        for tx in &prog.txs {
+        for (tx_idx, tx) in prog.txs.iter().enumerate() {
             let m = &prog.modules[tx.module_id];
             if let Some(ir_mod) = m.tree.module.as_ref()
                 && let Some(bid) = ir_mod
@@ -910,6 +953,29 @@ fn emit_protocol_boot_tail(
                 linker.bundle.push_str(&tx.local_name)?;
                 linker.bundle.emit(Instruction::Call(3));
                 linker.bundle.emit(Instruction::Drop);
+
+                if let Some(reg_dirty_loc) = reg_dirty_loc_opt {
+                    let combined_mask = dirty
+                        .tx_all_masks
+                        .get(tx_idx)
+                        .cloned()
+                        .unwrap_or_default();
+                    let mask_hex = if combined_mask.words.is_empty() {
+                        "0x0".to_owned()
+                    } else {
+                        let parts: Vec<String> = combined_mask
+                            .words
+                            .iter()
+                            .map(|w| format!("0x{w:08x}"))
+                            .collect();
+                        parts.join("|")
+                    };
+                    linker.bundle.emit(Instruction::GetLocal(reg_dirty_loc));
+                    linker.bundle.push_i32(i32::from(tx.tx_id));
+                    linker.bundle.push_str(&mask_hex)?;
+                    linker.bundle.emit(Instruction::Call(2));
+                    linker.bundle.emit(Instruction::Drop);
+                }
             }
         }
     }

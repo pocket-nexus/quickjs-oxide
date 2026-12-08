@@ -25,6 +25,7 @@ pub use crate::engine::compiler::ui::view::HostEncoding;
 pub use oxide_core::ui_host;
 use oxide_core::ui_host::UiBackend;
 
+use crate::engine::compiler::ui::diag::push_json_escaped;
 use crate::engine::compiler::ui::{
     DEFAULT_DIRTY_BIT_BUDGET, PipelineConfig, inspect_artifacts, run_check_pipeline,
     run_full_pipeline,
@@ -302,8 +303,8 @@ pub fn run_headless_oxc_smoke(
     for step in 1..=frames {
         let tick = step as u64;
         let buttons = match step % 10 {
-            3 => 1,
-            7 => 2,
+            3 => 0x0100, // PocketJS BTN.LTRIGGER ("A" / StopWatch KEYA)
+            7 => 0x0200, // PocketJS BTN.RTRIGGER ("B" / StopWatch KEYB)
             _ => 0,
         };
         let input = if buttons != 0 {
@@ -547,45 +548,253 @@ pub fn replay_headless_oxc_tape(
     Ok((frame_checksums, encoded))
 }
 
+/// Detailed result of one `qjsc ui dev` reload & execution cycle (`Quality & Tooling §3–§4`).
+#[derive(Clone, Debug)]
+pub struct DevReloadOutcome {
+    pub schema: String,
+    pub disposition: ui_host::ReloadDisposition,
+    pub scene_checksum: u64,
+    pub checkpoint_encoded_model: String,
+    pub encoded_model: String,
+    pub tape_text: String,
+    pub devtools_jsonl: Vec<String>,
+}
+
+fn enable_runtime_devtools_flag(runtime: &mut oxide_core::Runtime) -> Result<(), String> {
+    let flag_oxc = crate::engine::api::image::compile_script_image(
+        b"globalThis.__pui_devtools_enabled = true;",
+        "__pui_devtools_enable.js",
+    )
+    .map_err(|e| format!("failed to compile devtools flag script: {e}"))?;
+    let _ = runtime
+        .run_image(&flag_oxc)
+        .map_err(|e| format!("failed to set devtools flag: {e}"))?;
+    Ok(())
+}
+
+/// Execute one state-preserving `qjsc ui dev` cycle (`encode` -> `schema` -> `decode` / `migrate` / `init`),
+/// recording a checkpoint + input tape for stateless time-travel and emitting the 4 DevTools JSON-lines
+/// channels (`model`, `messages`, `frame_cost` with `E9` instructions, and `time_travel`).
+pub fn dev_reload_cycle_detailed(
+    oxc_bytes: &[u8],
+    styles_bin: Option<&[u8]>,
+    previous_schema: Option<&str>,
+    previous_encoded_model: Option<&str>,
+    ticks: usize,
+    collect_devtools: bool,
+) -> Result<DevReloadOutcome, String> {
+    let viewport = (ui_host::DEFAULT_VIEWPORT_W, ui_host::DEFAULT_VIEWPORT_H);
+    let tick_hz = ui_host::DEFAULT_TICK_HZ;
+    let mut rt = oxide_core::Runtime::new(oxide_core::RuntimeOptions::default())
+        .map_err(|e| format!("failed to create core runtime: {e:?}"))?;
+    if collect_devtools {
+        enable_runtime_devtools_flag(&mut rt)?;
+    }
+    let host = ui_host::TreeUiHost::with_viewport(viewport.0, viewport.1);
+    let mut drv = ui_host::LinearAppDriver::with_config(host, viewport, tick_hz);
+    drv.set_dev_atomic_mode(true);
+    drv.install(&mut rt)
+        .map_err(|e| format!("failed to install globalThis.ui: {e}"))?;
+    if let Some(dcst) = styles_bin {
+        drv.backend_mut()
+            .load_styles(dcst)
+            .map_err(|e| format!("failed to load DCST styles: {e}"))?;
+    }
+    match rt.run_image(oxc_bytes) {
+        Ok(Ok(_)) => {}
+        Ok(Err(_)) => {
+            return Err(
+                "application image threw an uncaught exception during evaluation".to_owned(),
+            );
+        }
+        Err(e) => return Err(format!("failed to decode OXBC image: {e}")),
+    }
+    rt.run_jobs()
+        .map_err(|_| "promise job failed after evaluating application image".to_owned())?;
+    drv.start_recording();
+
+    let disposition = match (previous_schema, previous_encoded_model) {
+        (Some(prev_s), Some(prev_m)) if !prev_m.is_empty() => drv
+            .mount_with_reload(&mut rt, prev_s, prev_m)
+            .map_err(|e| format!("mount_with_reload failed: {e}"))?,
+        _ => {
+            drv.mount(&mut rt)
+                .map_err(|e| format!("Protocol v1 mount failed: {e}"))?;
+            ui_host::ReloadDisposition::FreshInit
+        }
+    };
+
+    let checkpoint_encoded_model = drv
+        .encode_model(&mut rt)
+        .map_err(|e| format!("dev checkpoint encode_model failed: {e}"))?;
+    if collect_devtools {
+        let _ = drv.devtools_snapshot(&mut rt);
+    }
+
+    let mut devtools_jsonl = Vec::new();
+    for step in 1..=ticks {
+        let tick = step as u64;
+        let input = if step == 1 {
+            ui_host::TickInput::buttons(tick, 0x0100) // PocketJS BTN.LTRIGGER ("A" / StopWatch KEYA)
+        } else {
+            ui_host::TickInput::idle(tick)
+        };
+        let tel_before = rt.telemetry();
+        let insns_before = rt.executed_instructions();
+        let host_ops_before = drv.host_op_count();
+
+        let out = drv
+            .tick(&mut rt, input)
+            .map_err(|e| format!("dev tick {step} failed: {e}"))?;
+
+        if collect_devtools {
+            let tel_after = rt.telemetry();
+            let insns_after = rt.executed_instructions();
+            let host_ops_delta = drv.host_op_count().saturating_sub(host_ops_before);
+            let bytes_delta = tel_after.alloc_bytes.saturating_sub(tel_before.alloc_bytes);
+            let gc_delta = tel_after
+                .gc_collections
+                .saturating_sub(tel_before.gc_collections);
+            let insns_delta = insns_after.saturating_sub(insns_before);
+            let kernel_snap = drv
+                .devtools_snapshot(&mut rt)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "{\"frameCost\":{\"messages\":0,\"bindingsEvaluated\":0,\"hostOps\":0},\"messages\":[]}".to_owned());
+
+            devtools_jsonl.push(format!(
+                "{{\"channel\":\"messages\",\"frame\":{step},\"tick\":{tick},\"snapshot\":{kernel_snap}}}"
+            ));
+            devtools_jsonl.push(format!(
+                "{{\"channel\":\"frame_cost\",\"frame\":{step},\"tick\":{tick},\"skippedIdle\":{},\"hostOps\":{host_ops_delta},\"bytesAllocated\":{bytes_delta},\"collections\":{gc_delta},\"instructions\":{insns_delta},\"kernel\":{kernel_snap}}}",
+                if out.skipped_idle { "true" } else { "false" }
+            ));
+        }
+    }
+
+    let scene_checksum = drv.scene_checksum();
+    let schema = drv.schema().to_owned();
+    let encoded_model = drv
+        .encode_model(&mut rt)
+        .map_err(|e| format!("dev encode_model failed: {e}"))?;
+    let tape_text = drv
+        .take_tape()
+        .map(|t| t.encode())
+        .unwrap_or_default();
+    drv.teardown(&mut rt);
+
+    if collect_devtools {
+        let disp_str = match disposition {
+            ui_host::ReloadDisposition::FreshInit => "fresh_init",
+            ui_host::ReloadDisposition::DecodedSameSchema => "decoded_same_schema",
+            ui_host::ReloadDisposition::MigratedFromOldSchema => "migrated",
+            ui_host::ReloadDisposition::FallbackInitNoMigrate => "fallback_init_no_migrate",
+        };
+        let mut model_line = String::from("{\"channel\":\"model\",\"schema\":\"");
+        push_json_escaped(&mut model_line, &schema);
+        model_line.push_str("\",\"disposition\":\"");
+        model_line.push_str(disp_str);
+        model_line.push_str("\",\"structure\":");
+        if encoded_model.starts_with('{') || encoded_model.starts_with('[') {
+            model_line.push_str(&encoded_model);
+        } else {
+            model_line.push('"');
+            push_json_escaped(&mut model_line, &encoded_model);
+            model_line.push('"');
+        }
+        model_line.push_str(",\"encoded\":\"");
+        push_json_escaped(&mut model_line, &encoded_model);
+        model_line.push_str("\"}");
+        devtools_jsonl.push(model_line);
+
+        let mut tt_line = format!(
+            "{{\"channel\":\"time_travel\",\"frames\":{ticks},\"finalChecksum\":\"0x{scene_checksum:016x}\",\"checkpoint\":\""
+        );
+        push_json_escaped(&mut tt_line, &checkpoint_encoded_model);
+        tt_line.push_str("\"}");
+        devtools_jsonl.push(tt_line);
+    }
+
+    Ok(DevReloadOutcome {
+        schema,
+        disposition,
+        scene_checksum,
+        checkpoint_encoded_model,
+        encoded_model,
+        tape_text,
+        devtools_jsonl,
+    })
+}
+
+/// Stateless DevTools Time Travel (`Quality & Tooling §4`): replays from `checkpoint_encoded_model`
+/// plus `tape_text` to `target_frame` without retaining any historical model references,
+/// returning `(replayed_frames, scene_checksum, encoded_model_at_frame)`.
+pub fn time_travel_from_checkpoint(
+    oxc_bytes: &[u8],
+    styles_bin: Option<&[u8]>,
+    checkpoint_encoded_model: &str,
+    tape_text: &str,
+    target_frame: usize,
+) -> Result<(usize, u64, String), String> {
+    let tape = ui_host::Tape::decode(tape_text).map_err(|e| format!("invalid tape: {e}"))?;
+    let (mut rt, mut drv) = boot_oxc_driver(
+        oxc_bytes,
+        styles_bin,
+        tape.viewport,
+        tape.tick_hz,
+        false,
+        Some(checkpoint_encoded_model),
+    )?;
+    drv.stop_recording();
+    let limit = target_frame.min(tape.frames.len());
+    for (idx, frame) in tape.frames.iter().take(limit).enumerate() {
+        for d in &frame.deliveries {
+            drv.queue_delivery(d.request_id, d.ok, d.value.clone());
+        }
+        let input = ui_host::TickInput {
+            tick: frame.tick,
+            buttons: frame.buttons,
+            touches: frame.touches.clone(),
+            hits: frame.hits.clone(),
+        };
+        drv.tick(&mut rt, input).map_err(|e| {
+            format!(
+                "time-travel frame #{idx} (tick {}) failed: {e}",
+                frame.tick
+            )
+        })?;
+    }
+    let checksum = drv.scene_checksum();
+    let encoded = drv
+        .encode_model(&mut rt)
+        .map_err(|e| format!("time-travel encode_model failed: {e}"))?;
+    drv.teardown(&mut rt);
+    Ok((limit, checksum, encoded))
+}
+
 /// Execute one hot-reload state-preservation step (`qjsc ui dev`): boots `oxc_bytes`
-/// restoring `previous_encoded_model` when `previous_schema` matches, advances `ticks`,
-/// and returns `(schema, scene_checksum, next_encoded_model, restored_previous)`.
+/// restoring `previous_encoded_model` when `previous_schema` matches (or migrating via
+/// `app.migrate`), advances `ticks`, and returns `(schema, scene_checksum, next_encoded_model, restored_previous)`.
 pub fn dev_reload_cycle(
     oxc_bytes: &[u8],
     styles_bin: Option<&[u8]>,
-    new_schema: &str,
+    _new_schema: &str,
     previous_schema: Option<&str>,
     previous_encoded_model: Option<&str>,
     ticks: usize,
 ) -> Result<(String, u64, String, bool), String> {
-    let can_restore = matches!(
-        (previous_schema, previous_encoded_model),
-        (Some(prev_s), Some(prev_m)) if prev_s == new_schema && !prev_m.is_empty()
-    );
-    let restore_arg = if can_restore {
-        previous_encoded_model
-    } else {
-        None
-    };
-    let (mut rt, mut drv) = boot_oxc_driver(
+    let out = dev_reload_cycle_detailed(
         oxc_bytes,
         styles_bin,
-        (ui_host::DEFAULT_VIEWPORT_W, ui_host::DEFAULT_VIEWPORT_H),
-        ui_host::DEFAULT_TICK_HZ,
-        true,
-        restore_arg,
+        previous_schema,
+        previous_encoded_model,
+        ticks,
+        false,
     )?;
-    drv.stop_recording();
-    for step in 1..=ticks {
-        let _ = drv
-            .tick(&mut rt, ui_host::TickInput::idle(step as u64))
-            .map_err(|e| format!("dev tick {step} failed: {e}"))?;
-    }
-    let checksum = drv.scene_checksum();
-    let schema = drv.schema().to_owned();
-    let encoded = drv
-        .encode_model(&mut rt)
-        .map_err(|e| format!("dev encode_model failed: {e}"))?;
-    drv.teardown(&mut rt);
-    Ok((schema, checksum, encoded, can_restore))
+    let restored = matches!(
+        out.disposition,
+        ui_host::ReloadDisposition::DecodedSameSchema
+            | ui_host::ReloadDisposition::MigratedFromOldSchema
+    );
+    Ok((out.schema, out.scene_checksum, out.encoded_model, restored))
 }

@@ -33,6 +33,7 @@ export interface RecordedMessage {
   readonly txName: string;
   readonly lens: LensPath;
   readonly args: readonly unknown[];
+  readonly dirtyBits?: string;
 }
 
 const ARG_NUMBER = 0;
@@ -74,6 +75,7 @@ let messageSeq = 0;
 let devLoggingEnabled = true;
 const devMessageLog: RecordedMessage[] = [];
 const txNameRegistry = new Map<number, string>();
+const txDirtyRegistry = new Map<number, string>();
 
 export function __pui_registerTxName(txId: number, name: string): void {
   txNameRegistry.set(txId, name);
@@ -81,6 +83,14 @@ export function __pui_registerTxName(txId: number, name: string): void {
 
 export function __pui_getTxName(txId: number): string {
   return txNameRegistry.get(txId) ?? `tx#${txId}`;
+}
+
+export function __pui_registerTxDirtyBits(txId: number, dirtyHex: string): void {
+  txDirtyRegistry.set(txId, dirtyHex);
+}
+
+export function __pui_getTxDirtyBits(txId: number): string {
+  return txDirtyRegistry.get(txId) ?? "0x0";
 }
 
 export function __pui_configureQueue(
@@ -406,6 +416,7 @@ export function __pui_dispatch(
       txName: __pui_getTxName(txId),
       lens,
       args: snapArgs,
+      dirtyBits: __pui_getTxDirtyBits(txId),
     });
   }
 
@@ -492,6 +503,26 @@ export function __pui_commitAotMessage(
   msgArgStart[slot] = argStart;
   msgArgCount[slot] = argCount;
   msgCount += 1;
+
+  if (globalThis.__pui_devtools_enabled === true) {
+    const lens: LensPath =
+      lensId === 0
+        ? []
+        : rowKeyStr.length > 0
+          ? [{ kind: "key", key: rowKeyStr, indexHint: lensId }]
+          : Number.isFinite(rowKeyNum) && rowKeyNum !== 0
+            ? [{ kind: "key", key: rowKeyNum, indexHint: lensId }]
+            : [{ kind: "index", index: lensId }];
+    devMessageLog.push({
+      seq: ++messageSeq,
+      tick: currentTickForLog,
+      txId,
+      txName: __pui_getTxName(txId),
+      lens,
+      args: __pui_unflattenMessageArgs(argStart, argCount),
+      dirtyBits: __pui_getTxDirtyBits(txId),
+    });
+  }
 }
 
 export function __pui_popMessageSlot(): number {

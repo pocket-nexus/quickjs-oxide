@@ -719,6 +719,8 @@ export interface PuiMountedApp<M = unknown> {
   deliver(request: number, ok: boolean, value: unknown): void;
   encode(model: M): string;
   decode(text: string): M;
+  migrate?(oldSchema: string, encodedText: string): M;
+  __pui_devtoolsSnapshot?(): string;
 }
 
 export interface PuiHostUi {
@@ -758,4 +760,6 @@ declare global {
   var __pui_compiled_schema: string | undefined;
   // eslint-disable-next-line no-var
   var __pui_aot_compiled: boolean | undefined;
+  // eslint-disable-next-line no-var
+  var __pui_devtools_enabled: boolean | undefined;
 }

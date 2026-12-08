@@ -2319,6 +2319,19 @@ pub struct TickOutcome {
     pub jobs_executed: u32,
 }
 
+/// How [`LinearAppDriver::mount_with_reload`] hydrated the initial model (`Quality & Tooling §3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReloadDisposition {
+    /// No previous state was supplied (`init()` called).
+    FreshInit,
+    /// Structure hash matched (`decode(previous_encoded)` called).
+    DecodedSameSchema,
+    /// Structure hash changed and `app.migrate(previous_schema, previous_encoded)` succeeded.
+    MigratedFromOldSchema,
+    /// Structure hash changed without `app.migrate` (`init()` called with a notice).
+    FallbackInitNoMigrate,
+}
+
 /// Value payload delivered to `app.deliver(request, ok, value)` between ticks
 /// and recorded in deterministic [`Tape`]s.
 #[derive(Clone, Debug, PartialEq)]
@@ -3020,6 +3033,8 @@ pub struct LinearAppDriver<B: UiBackend> {
     fn_deliver: Option<Handle>,
     fn_encode: Option<Handle>,
     fn_decode: Option<Handle>,
+    fn_migrate: Option<Handle>,
+    fn_devtools: Option<Handle>,
     touch_cache: [Option<CachedTouchArrays>; MAX_CACHED_TOUCH_ARITY],
 
     // Pre-install native ports and inter-tick port completions.
@@ -3073,6 +3088,8 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
             fn_deliver: None,
             fn_encode: None,
             fn_decode: None,
+            fn_migrate: None,
+            fn_devtools: None,
             touch_cache: [None; MAX_CACHED_TOUCH_ARITY],
             queued_ports: Vec::new(),
             pending_deliveries: VecDeque::new(),
@@ -3794,7 +3811,7 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
     /// 5. Calls `wake = app.post()`.
     /// 6. Drains pending promise microtask jobs.
     pub fn mount(&mut self, runtime: &mut Runtime) -> Result<(), DriverError> {
-        self.mount_inner(runtime, None)
+        self.mount_inner(runtime, None, None).map(|_| ())
     }
 
     /// Hot-reload mount variant: decodes `encoded_model` via `app.decode(text)`
@@ -3805,14 +3822,29 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
         runtime: &mut Runtime,
         encoded_model: &str,
     ) -> Result<(), DriverError> {
-        self.mount_inner(runtime, Some(encoded_model))
+        self.mount_inner(runtime, None, Some(encoded_model))
+            .map(|_| ())
+    }
+
+    /// State-preserving reload mount (`Quality & Tooling §3`):
+    /// - if `app.schema == previous_schema`, decodes `previous_encoded` via `app.decode`;
+    /// - else if `app.migrate` is present, migrates via `app.migrate(previous_schema, previous_encoded)`;
+    /// - else starts fresh from `app.init()` and reports [`ReloadDisposition::FallbackInitNoMigrate`].
+    pub fn mount_with_reload(
+        &mut self,
+        runtime: &mut Runtime,
+        previous_schema: &str,
+        previous_encoded: &str,
+    ) -> Result<ReloadDisposition, DriverError> {
+        self.mount_inner(runtime, Some(previous_schema), Some(previous_encoded))
     }
 
     fn mount_inner(
         &mut self,
         runtime: &mut Runtime,
+        previous_schema: Option<&str>,
         initial_encoded: Option<&str>,
-    ) -> Result<(), DriverError> {
+    ) -> Result<ReloadDisposition, DriverError> {
         if !self.installed {
             return Err(DriverError::NotInstalled);
         }
@@ -3832,7 +3864,7 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
         let app_handle = app_handle.ok_or(DriverError::NotRegistered)?;
 
         // Inspect and bind `app` members inside a GC-safe lexical RootScope.
-        runtime.scope(|scope| -> Result<(), DriverError> {
+        let disposition = runtime.scope(|scope| -> Result<ReloadDisposition, DriverError> {
             let app_val = scope.cx().held(app_handle);
             let app_obj = scope
                 .cx()
@@ -3884,23 +3916,54 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
             self.fn_deliver = extract_optional_method(scope, rooted_app.get(), "deliver")?;
             self.fn_encode = extract_optional_method(scope, rooted_app.get(), "encode")?;
             self.fn_decode = extract_optional_method(scope, rooted_app.get(), "decode")?;
+            self.fn_migrate = extract_optional_method(scope, rooted_app.get(), "migrate")?;
+            self.fn_devtools =
+                extract_optional_method(scope, rooted_app.get(), "__pui_devtoolsSnapshot")?;
 
-            // Step 2: build initial model (`init()` or `decode(encoded)`),
+            // Step 2: build initial model (`init()`, `decode(encoded)`, or `migrate(prev_schema, encoded)`),
             // root it across `set_linear_state_cloned`, and install as linear root.
-            let init_model = match initial_encoded {
-                None => {
+            let (init_model, disp) = match (previous_schema, initial_encoded) {
+                (_, None) => {
                     let init_fn = scope.cx().held(self.fn_init.expect("checked"));
-                    scope
+                    let m = scope
                         .call(init_fn, app_val, &[])
-                        .map_err(|t| throw_to_driver_error_cx(scope.cx(), "init", t))?
+                        .map_err(|t| throw_to_driver_error_cx(scope.cx(), "init", t))?;
+                    (m, ReloadDisposition::FreshInit)
                 }
-                Some(encoded) => {
+                (None, Some(encoded)) => {
                     let decode_h = self.fn_decode.ok_or(DriverError::MissingMethod("decode"))?;
                     let decode_fn = scope.cx().held(decode_h);
                     let enc_str = scope.new_string(encoded)?;
-                    scope
+                    let m = scope
                         .call(decode_fn, app_val, &[enc_str.get()])
-                        .map_err(|t| throw_to_driver_error_cx(scope.cx(), "decode", t))?
+                        .map_err(|t| throw_to_driver_error_cx(scope.cx(), "decode", t))?;
+                    (m, ReloadDisposition::DecodedSameSchema)
+                }
+                (Some(prev_s), Some(encoded)) if prev_s == self.schema => {
+                    let decode_h = self.fn_decode.ok_or(DriverError::MissingMethod("decode"))?;
+                    let decode_fn = scope.cx().held(decode_h);
+                    let enc_str = scope.new_string(encoded)?;
+                    let m = scope
+                        .call(decode_fn, app_val, &[enc_str.get()])
+                        .map_err(|t| throw_to_driver_error_cx(scope.cx(), "decode", t))?;
+                    (m, ReloadDisposition::DecodedSameSchema)
+                }
+                (Some(prev_s), Some(encoded)) => {
+                    if let Some(mig_h) = self.fn_migrate {
+                        let mig_fn = scope.cx().held(mig_h);
+                        let prev_str = scope.new_string(prev_s)?;
+                        let enc_str = scope.new_string(encoded)?;
+                        let m = scope
+                            .call(mig_fn, app_val, &[prev_str.get(), enc_str.get()])
+                            .map_err(|t| throw_to_driver_error_cx(scope.cx(), "migrate", t))?;
+                        (m, ReloadDisposition::MigratedFromOldSchema)
+                    } else {
+                        let init_fn = scope.cx().held(self.fn_init.expect("checked"));
+                        let m = scope
+                            .call(init_fn, app_val, &[])
+                            .map_err(|t| throw_to_driver_error_cx(scope.cx(), "init", t))?;
+                        (m, ReloadDisposition::FallbackInitNoMigrate)
+                    }
                 }
             };
             scope.set_linear_state_cloned(init_model.get())?;
@@ -3928,7 +3991,7 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
                 .map_err(|t| throw_to_driver_error_cx(scope.cx(), "mount.post", t))?;
             self.next_wake = value_to_wake_i64(scope.cx(), wake_val.get())
                 .map_err(|t| throw_to_driver_error_cx(scope.cx(), "mount.post", t))?;
-            Ok(())
+            Ok(disp)
         })?;
 
         // Step 6: drain pending promise jobs.
@@ -3940,7 +4003,7 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
             tape.initial_checksum = Some(self.scene_checksum());
             self.tape = Some(tape);
         }
-        Ok(())
+        Ok(disposition)
     }
 
     /// Executes one Protocol v1 frame tick `t`.
@@ -4357,6 +4420,37 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
         Ok(checksums)
     }
 
+    /// Drains the current frame's DevTools `frameCost` and `messages` JSON snapshot
+    /// (`app.__pui_devtoolsSnapshot()`) when available.
+    pub fn devtools_snapshot(
+        &mut self,
+        runtime: &mut Runtime,
+    ) -> Result<Option<String>, DriverError> {
+        if !self.mounted {
+            return Err(DriverError::NotMounted);
+        }
+        let Some(dt_h) = self.fn_devtools else {
+            return Ok(None);
+        };
+        let app_h = self
+            .shared
+            .borrow()
+            .app_handle
+            .ok_or(DriverError::NotRegistered)?;
+        runtime.scope(|scope| {
+            let dt_fn = scope.cx().held(dt_h);
+            let app_val = scope.cx().held(app_h);
+            let raw = scope
+                .call(dt_fn, app_val, &[])
+                .map_err(|t| throw_to_driver_error_cx(scope.cx(), "devtools", t))?;
+            let s = scope
+                .cx()
+                .to_string(raw.get())
+                .map_err(|t| throw_to_driver_error_cx(scope.cx(), "devtools", t))?;
+            Ok(Some(scope.cx().string_lossy(s).unwrap_or_default()))
+        })
+    }
+
     /// Releases all runtime handles and linear root state owned by this driver.
     pub fn teardown(&mut self, runtime: &mut Runtime) {
         for slot in [
@@ -4372,6 +4466,8 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
             &mut self.fn_deliver,
             &mut self.fn_encode,
             &mut self.fn_decode,
+            &mut self.fn_migrate,
+            &mut self.fn_devtools,
         ] {
             if let Some(h) = slot.take() {
                 runtime.release(h);

@@ -2,37 +2,38 @@
 //! `inspect`, `pack`, `new`, `dev`).
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
 use quickjs_oxide::engine::api::ui::{
-    HostEncoding, UiBuildOptions, UiCheckOptions, UiDiagnostic, UiSeverity, build_ui_entry,
-    build_ui_reference_entry, check_ui_entry, dev_reload_cycle, diagnostics_to_json,
-    inspect_style_table, inspect_ui_products, pak, pkb, replay_headless_oxc_tape,
-    run_headless_oxc_smoke,
+    HostEncoding, UiBuildOptions, UiCheckOptions, UiDiagnostic, UiRuleClass, UiSeverity,
+    build_ui_entry, build_ui_reference_entry, check_ui_entry, dev_reload_cycle_detailed,
+    diagnostics_to_json, inspect_style_table, inspect_ui_products, pak, pkb,
+    replay_headless_oxc_tape, run_headless_oxc_smoke, time_travel_from_checkpoint, ui_host,
 };
 
 pub const UI_USAGE: &str = "\
 usage: qjsc ui <subcommand> [options]
 
 subcommands:
-  check [--json] [--no-strict] <entry.tsx>
-      parse, link, and run all static dialect, style, and Perceus ownership checks
-  build <entry.tsx> -o <dir> [--backend direct|cmdbuf] [--reference] [--emit-ts]
-      compile an application into app.oxc, styles.bin (DCST), manifest.json, and build-report
-  test [entry.tsx|dir] [--frames N] [--save-tape DIR]
-      run headless Protocol v1 smoke + Layer 3 reference differential checks
+  check [--json] [--strict|--no-strict] <entry.tsx>
+      parse, link, and run all static dialect, style, and Perceus ownership checks (permissive by default)
+  build <entry.tsx> -o <dir> [--strict|--no-strict] [--backend direct|cmdbuf] [--reference] [--print-ir] [--emit-ts]
+      compile an application into app.oxc, styles.bin (DCST), manifest.json, and build-report (strict by default)
+  test [entry.tsx|dir] [--strict|--no-strict] [--frames N] [--save-tape DIR]
+      run headless Protocol v1 smoke, Layer 3 differential, and automatic Layer 7 tape self-replay (permissive by default)
   replay <tape> --app <entry.tsx|build-dir|app.oxc> [--frame N] [--export-model OUT]
       deterministically replay an input tape frame by frame and verify scene checksums
   inspect <build-dir|app.oxc|styles.bin|app.pkb> [--json]
       summarize bytecode image, DCST style table, capabilities, and .pkb sections
-  pack <build-dir> [-o <out.pkb>] [--pak <assets.pak>] [--base-pkb <base.pkb>]
-      pack compiled code and DCST styles into an installable PocketJS .pkb bundle
+  pack <build-dir> [-o <out.pkb>] [--dev] [--pak <assets.pak>] [--base-pkb <base.pkb>]
+      pack compiled code and DCST styles into a PocketJS .pkb bundle (strict by default; --dev packs permissive builds)
   new <dir> [--template blank|stopwatch]
       scaffold a Perceus-UI v1 project from a built-in template
-  dev <entry.tsx> [--once] [--poll-ms N] [--frames N]
-      watch source files, rebuild on change, and hot-reload while preserving encoded Model";
+  dev <entry.tsx> [--strict|--no-strict] [--once] [--poll-ms N] [--frames N] [--devtools] [--devtools-jsonl FILE|-] [--time-travel FRAME] [--push TARGET]
+      watch source files, rebuild incrementally, push to simulator/device, and hot-reload preserving/migrating Model";
 
 pub fn run_ui_subcommand(args: &[String]) -> Result<ExitCode, String> {
     let Some((sub, rest)) = args.split_first() else {
@@ -90,15 +91,24 @@ fn has_errors(diags: &[UiDiagnostic]) -> bool {
     diags.iter().any(|d| d.severity == UiSeverity::Error)
 }
 
+fn count_speed_findings(diags: &[UiDiagnostic]) -> usize {
+    diags
+        .iter()
+        .filter(|d| d.rule_class == UiRuleClass::Speed)
+        .count()
+}
+
 fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
+    // `D17` / `Quality & Tooling §1`: `check` is permissive by default; `--strict` makes speed findings errors.
     let mut json = false;
-    let mut strict = true;
+    let mut strict = false;
     let mut packages_root: Option<PathBuf> = None;
     let mut entry: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => json = true,
+            "--strict" => strict = true,
             "--no-strict" => strict = false,
             "--packages-root" => {
                 i += 1;
@@ -132,9 +142,20 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
     if json {
         println!("{}", diagnostics_to_json(&diags));
     } else if diags.is_empty() {
-        println!("qjsc ui check: {} OK (0 diagnostics)", entry.display());
+        println!(
+            "qjsc ui check: {} OK (mode={}, 0 diagnostics)",
+            entry.display(),
+            if strict { "strict" } else { "permissive" }
+        );
     } else {
         eprint!("{}", format_human_diagnostics(&diags));
+        if !failed {
+            println!(
+                "qjsc ui check: {} OK (mode=permissive, {} speed finding(s))",
+                entry.display(),
+                count_speed_findings(&diags)
+            );
+        }
     }
     Ok(if failed {
         ExitCode::from(1)
@@ -144,10 +165,12 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
 }
 
 fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
+    // `D17` / `Quality & Tooling §1`: `build` is strict by default; `--no-strict` makes a development build.
     let mut out_dir: Option<PathBuf> = None;
     let mut backend = HostEncoding::Direct;
     let mut reference = false;
     let mut emit_ts = false;
+    let mut print_ir = false;
     let mut strict = true;
     let mut packages_root: Option<PathBuf> = None;
     let mut entry: Option<PathBuf> = None;
@@ -174,6 +197,8 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
             }
             "--reference" => reference = true,
             "--emit-ts" => emit_ts = true,
+            "--print-ir" => print_ir = true,
+            "--strict" => strict = true,
             "--no-strict" => strict = false,
             "--packages-root" => {
                 i += 1;
@@ -205,7 +230,7 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
             ..UiCheckOptions::default()
         },
         host_encoding: backend,
-        verify_perceus_ownership: strict,
+        verify_perceus_ownership: true,
         perceus_enabled: true,
     };
 
@@ -247,16 +272,22 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
         .map_err(|e| format!("{}: {e}", report_json_path.display()))?;
     std::fs::write(&report_txt_path, products.build_report.to_human_string())
         .map_err(|e| format!("{}: {e}", report_txt_path.display()))?;
-    if emit_ts {
+    if emit_ts || print_ir {
         let ts_path = out_dir.join("generated.debug.ts");
         std::fs::write(&ts_path, &products.generated_ts_debug)
             .map_err(|e| format!("{}: {e}", ts_path.display()))?;
     }
+    if print_ir {
+        println!("{}", products.generated_ts_debug);
+    }
 
     println!(
-        "qjsc ui build: {} -> {} (schema={}, app.oxc={} B, styles.bin={} B, perceus_fns={})",
+        "qjsc ui build: {} -> {} (mode={}, backend={}, findings={}, schema={}, app.oxc={} B, styles.bin={} B, perceus_fns={})",
         entry.display(),
         out_dir.display(),
+        if strict { "strict" } else { "permissive" },
+        products.build_report.backend,
+        products.build_report.finding_count,
         products.build_report.schema_hash,
         products.oxc_bytes.len(),
         products.styles_bin.len(),
@@ -302,12 +333,16 @@ fn discover_app_entries(target: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 fn cmd_test(args: &[String]) -> Result<ExitCode, String> {
+    // `D17` / `Quality & Tooling §1`: `test` is permissive by default; `--strict` builds as a release does.
     let mut frames: usize = 30;
+    let mut strict = false;
     let mut save_tape_dir: Option<PathBuf> = None;
     let mut target: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--strict" => strict = true,
+            "--no-strict" => strict = false,
             "--frames" => {
                 i += 1;
                 let n = args.get(i).ok_or("--frames requires a positive integer")?;
@@ -348,13 +383,14 @@ fn cmd_test(args: &[String]) -> Result<ExitCode, String> {
             std::fs::write(dir.join("app.tape"), &outcome.tape_text).map_err(|e| e.to_string())?;
         }
         println!(
-            "PASS {} (mount=0x{:016x}, final=0x{:016x}, frames={}, skipped_idle={}, gc={})",
+            "PASS {} (mount=0x{:016x}, final=0x{:016x}, frames={}, skipped_idle={}, gc={}, layer7_replay={})",
             target.display(),
             outcome.mount_checksum,
             outcome.final_checksum,
             outcome.frames_run,
             outcome.idle_frames_skipped,
             outcome.gc_collections,
+            outcome.self_replay_verified,
         );
         return Ok(ExitCode::SUCCESS);
     }
@@ -375,8 +411,10 @@ fn cmd_test(args: &[String]) -> Result<ExitCode, String> {
         let opts = UiBuildOptions {
             check: UiCheckOptions {
                 packages_root: auto_packages_root(entry),
+                strict_mode: strict,
                 ..UiCheckOptions::default()
             },
+            verify_perceus_ownership: true,
             ..UiBuildOptions::default()
         };
         let opt_build = match build_ui_entry(entry, &opts) {
@@ -388,33 +426,42 @@ fn cmd_test(args: &[String]) -> Result<ExitCode, String> {
                 continue;
             }
         };
-        let ref_build = match build_ui_reference_entry(entry, &opts) {
-            Ok(p) => p,
-            Err(diags) => {
-                eprintln!("FAIL {} (reference backend compile error):", entry.display());
-                eprint!("{}", format_human_diagnostics(&diags));
-                failed += 1;
-                continue;
+
+        let ref_oxc_opt = if opt_build.build_report.backend == "optimized" {
+            match build_ui_reference_entry(entry, &opts) {
+                Ok(p) => Some(p.oxc_bytes),
+                Err(diags) => {
+                    eprintln!("FAIL {} (reference backend compile error):", entry.display());
+                    eprint!("{}", format_human_diagnostics(&diags));
+                    failed += 1;
+                    continue;
+                }
             }
+        } else {
+            None
         };
+
+        let stem = entry
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("app");
 
         match run_headless_oxc_smoke(
             &opt_build.oxc_bytes,
             Some(&opt_build.styles_bin),
-            Some(&ref_build.oxc_bytes),
+            ref_oxc_opt.as_deref(),
             frames,
         ) {
             Ok(outcome) => {
                 if let Some(dir) = &save_tape_dir {
-                    let stem = entry
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("app");
                     let _ = std::fs::write(dir.join(format!("{stem}.tape")), &outcome.tape_text);
                 }
                 println!(
-                    "PASS {} (differential OK, final=0x{:016x}, frames={}, skipped_idle={}, gc={})",
+                    "PASS {} (backend={}, findings={}, layer7_replay={}, final=0x{:016x}, frames={}, skipped_idle={}, gc={})",
                     entry.display(),
+                    opt_build.build_report.backend,
+                    opt_build.build_report.finding_count,
+                    outcome.self_replay_verified,
                     outcome.final_checksum,
                     outcome.frames_run,
                     outcome.idle_frames_skipped,
@@ -422,7 +469,27 @@ fn cmd_test(args: &[String]) -> Result<ExitCode, String> {
                 );
             }
             Err(err) => {
-                eprintln!("FAIL {}: {err}", entry.display());
+                // Record a failure reproduction tape (`Quality & Tooling §1`: "results; a tape on failure")
+                let fail_tape_dir = save_tape_dir
+                    .clone()
+                    .unwrap_or_else(std::env::temp_dir);
+                let _ = std::fs::create_dir_all(&fail_tape_dir);
+                let fail_tape_path = fail_tape_dir.join(format!("{stem}.fail.tape"));
+                if let Ok(fallback) =
+                    run_headless_oxc_smoke(&opt_build.oxc_bytes, Some(&opt_build.styles_bin), None, frames.min(5))
+                {
+                    let _ = std::fs::write(&fail_tape_path, &fallback.tape_text);
+                } else {
+                    let _ = std::fs::write(
+                        &fail_tape_path,
+                        format!("PUI_TAPE v1\n# failure reproduction for {}: {err}\n", entry.display()),
+                    );
+                }
+                eprintln!(
+                    "FAIL {}: {err} (failure tape: {})",
+                    entry.display(),
+                    fail_tape_path.display()
+                );
                 failed += 1;
             }
         }
@@ -436,8 +503,9 @@ fn cmd_test(args: &[String]) -> Result<ExitCode, String> {
         Ok(ExitCode::from(1))
     } else {
         println!(
-            "qjsc ui test: all {} application(s) passed",
-            entries.len()
+            "qjsc ui test: all {} application(s) passed (mode={})",
+            entries.len(),
+            if strict { "strict" } else { "permissive" }
         );
         Ok(ExitCode::SUCCESS)
     }
@@ -465,6 +533,7 @@ fn load_or_build_oxc_and_styles(app_path: &Path) -> Result<(Vec<u8>, Option<Vec<
     let opts = UiBuildOptions {
         check: UiCheckOptions {
             packages_root: auto_packages_root(app_path),
+            strict_mode: false,
             ..UiCheckOptions::default()
         },
         ..UiBuildOptions::default()
@@ -488,7 +557,7 @@ fn cmd_replay(args: &[String]) -> Result<ExitCode, String> {
                     .ok_or("--app requires <entry.tsx|build-dir|app.oxc>")?;
                 app_path = Some(PathBuf::from(p));
             }
-            "--frame" => {
+            "--frame" | "--until" => {
                 i += 1;
                 let n = args.get(i).ok_or("--frame requires a frame count")?;
                 stop_frame = Some(
@@ -657,14 +726,98 @@ fn cmd_inspect(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn manifest_is_permissive(build_dir: &Path) -> bool {
+    for fname in ["manifest.json", "build-report.json"] {
+        if let Ok(txt) = std::fs::read_to_string(build_dir.join(fname)) {
+            let compact: String = txt.chars().filter(|c| !c.is_whitespace()).collect();
+            if compact.contains("\"strict\":false")
+                || compact.contains("\"backend\":\"reference\"")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn assemble_pkb_bundle_bytes(
+    oxc_bytes: &[u8],
+    styles_bin: &[u8],
+    pak_path: Option<&Path>,
+    base_pkb_path: Option<&Path>,
+    dev_bundle: bool,
+) -> Result<Vec<u8>, String> {
+    if let Some(base_path) = base_pkb_path {
+        let raw_pkb =
+            std::fs::read(base_path).map_err(|e| format!("{}: {e}", base_path.display()))?;
+        return pkb::repack_pkb_for_oxide(&raw_pkb, oxc_bytes, Some(styles_bin), None, false)
+            .map_err(|e| e.to_string());
+    }
+    let pak_bytes = if let Some(in_pak) = pak_path {
+        let raw_pak = std::fs::read(in_pak).map_err(|e| format!("{}: {e}", in_pak.display()))?;
+        pak::patch_pak_with_dcst(&raw_pak, styles_bin).map_err(|e| e.to_string())?
+    } else {
+        let blobs = vec![pak::PakBlob {
+            key: pak::KEY_STYLES.to_owned(),
+            dtype: pak::dtype::U8,
+            data: styles_bin.to_vec(),
+        }];
+        pak::pack_pak(&blobs).map_err(|e| e.to_string())?
+    };
+    let identity = pkb::encode_identity(&pkb::PkbIdentity {
+        output: if dev_bundle {
+            "app.dev.pkb".to_owned()
+        } else {
+            "app.pkb".to_owned()
+        },
+        id: if dev_bundle {
+            "nexus.pocket.perceus-ui-dev".to_owned()
+        } else {
+            "nexus.pocket.perceus-ui-app".to_owned()
+        },
+        title: if dev_bundle {
+            "Perceus-UI Development Application".to_owned()
+        } else {
+            "Perceus-UI Application".to_owned()
+        },
+    })
+    .map_err(|e| e.to_string())?;
+    let engine_abi = pkb::default_oxide_engine_abi();
+    let qjbc = pkb::encode_qjbc_envelope(&engine_abi, oxc_bytes).map_err(|e| e.to_string())?;
+    let bundle = pkb::PkbBundle {
+        host_abi: 1,
+        profile_hash: [0u8; 32],
+        sections: vec![
+            pkb::PkbSection {
+                kind: pkb::section::IDENTITY,
+                bytes: identity,
+            },
+            pkb::PkbSection {
+                kind: pkb::section::PAK,
+                bytes: pak_bytes,
+            },
+            pkb::PkbSection {
+                kind: pkb::section::BYTECODE,
+                bytes: qjbc,
+            },
+        ],
+    };
+    pkb::pack_pkb(&bundle).map_err(|e| e.to_string())
+}
+
 fn cmd_pack(args: &[String]) -> Result<ExitCode, String> {
+    // `D17` / `Quality & Tooling §1`: `pack` takes a strict build by default; a permissive build
+    // is packed ONLY when `--dev` (`--no-strict`) is explicitly supplied.
     let mut build_dir: Option<PathBuf> = None;
     let mut pak_path: Option<PathBuf> = None;
     let mut base_pkb_path: Option<PathBuf> = None;
     let mut out_pkb: Option<PathBuf> = None;
+    let mut allow_dev = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--dev" | "--no-strict" => allow_dev = true,
+            "--strict" => allow_dev = false,
             "--pak" => {
                 i += 1;
                 let p = args.get(i).ok_or("--pak requires an input .pak file")?;
@@ -698,58 +851,27 @@ fn cmd_pack(args: &[String]) -> Result<ExitCode, String> {
     }
 
     let build_dir = build_dir.ok_or("ui pack: missing <build-dir>")?;
+    let is_permissive = manifest_is_permissive(&build_dir);
+    if is_permissive && !allow_dev {
+        return Err(format!(
+            "ui pack: refusing to pack permissive/development build in {} without `--dev` (rebuild strict with `qjsc ui build` or pass `qjsc ui pack --dev`)",
+            build_dir.display()
+        ));
+    }
+
     let oxc_bytes = std::fs::read(build_dir.join("app.oxc"))
         .map_err(|e| format!("{}: {e}", build_dir.join("app.oxc").display()))?;
     let styles_bin = std::fs::read(build_dir.join("styles.bin"))
         .map_err(|e| format!("{}: {e}", build_dir.join("styles.bin").display()))?;
     let out_pkb = out_pkb.unwrap_or_else(|| build_dir.join("app.pkb"));
 
-    let pkb_bytes = if let Some(base_path) = base_pkb_path {
-        let raw_pkb =
-            std::fs::read(&base_path).map_err(|e| format!("{}: {e}", base_path.display()))?;
-        pkb::repack_pkb_for_oxide(&raw_pkb, &oxc_bytes, Some(&styles_bin), None, false)
-            .map_err(|e| e.to_string())?
-    } else {
-        let pak_bytes = if let Some(in_pak) = pak_path {
-            let raw_pak =
-                std::fs::read(&in_pak).map_err(|e| format!("{}: {e}", in_pak.display()))?;
-            pak::patch_pak_with_dcst(&raw_pak, &styles_bin).map_err(|e| e.to_string())?
-        } else {
-            let blobs = vec![pak::PakBlob {
-                key: pak::KEY_STYLES.to_owned(),
-                dtype: pak::dtype::U8,
-                data: styles_bin.clone(),
-            }];
-            pak::pack_pak(&blobs).map_err(|e| e.to_string())?
-        };
-        let identity = pkb::encode_identity(&pkb::PkbIdentity {
-            output: "app.pkb".to_owned(),
-            id: "nexus.pocket.perceus-ui-app".to_owned(),
-            title: "Perceus-UI Application".to_owned(),
-        })
-        .map_err(|e| e.to_string())?;
-        let engine_abi = pkb::default_oxide_engine_abi();
-        let qjbc = pkb::encode_qjbc_envelope(&engine_abi, &oxc_bytes).map_err(|e| e.to_string())?;
-        let bundle = pkb::PkbBundle {
-            host_abi: 1,
-            profile_hash: [0u8; 32],
-            sections: vec![
-                pkb::PkbSection {
-                    kind: pkb::section::IDENTITY,
-                    bytes: identity,
-                },
-                pkb::PkbSection {
-                    kind: pkb::section::PAK,
-                    bytes: pak_bytes,
-                },
-                pkb::PkbSection {
-                    kind: pkb::section::BYTECODE,
-                    bytes: qjbc,
-                },
-            ],
-        };
-        pkb::pack_pkb(&bundle).map_err(|e| e.to_string())?
-    };
+    let pkb_bytes = assemble_pkb_bundle_bytes(
+        &oxc_bytes,
+        &styles_bin,
+        pak_path.as_deref(),
+        base_pkb_path.as_deref(),
+        is_permissive || allow_dev,
+    )?;
 
     if let Some(parent) = out_pkb.parent()
         && !parent.as_os_str().is_empty()
@@ -758,9 +880,14 @@ fn cmd_pack(args: &[String]) -> Result<ExitCode, String> {
     }
     std::fs::write(&out_pkb, &pkb_bytes).map_err(|e| format!("{}: {e}", out_pkb.display()))?;
     println!(
-        "qjsc ui pack: wrote {} ({} B, oxbc={} B, styles={} B)",
+        "qjsc ui pack: wrote {} ({} B, mode={}, oxbc={} B, styles={} B)",
         out_pkb.display(),
         pkb_bytes.len(),
+        if is_permissive || allow_dev {
+            "dev"
+        } else {
+            "release"
+        },
         oxc_bytes.len(),
         styles_bin.len()
     );
@@ -921,7 +1048,7 @@ fn snapshot_tree_mtimes(root: &Path, out: &mut BTreeMap<PathBuf, SystemTime>) {
             snapshot_tree_mtimes(&p, out);
         } else if matches!(
             p.extension().and_then(|s| s.to_str()),
-            Some("ts" | "tsx")
+            Some("ts" | "tsx" | "js" | "jsx")
         ) && let Ok(meta) = entry.metadata()
             && let Ok(mtime) = meta.modified()
         {
@@ -930,15 +1057,150 @@ fn snapshot_tree_mtimes(root: &Path, out: &mut BTreeMap<PathBuf, SystemTime>) {
     }
 }
 
+fn diff_changed_paths(
+    prev: &BTreeMap<PathBuf, SystemTime>,
+    next: &BTreeMap<PathBuf, SystemTime>,
+) -> Vec<PathBuf> {
+    let mut changed = Vec::new();
+    for (p, mt) in next {
+        if prev.get(p) != Some(mt) {
+            changed.push(p.clone());
+        }
+    }
+    for p in prev.keys() {
+        if !next.contains_key(p) {
+            changed.push(p.clone());
+        }
+    }
+    changed
+}
+
+fn push_dev_bundle_to_target(
+    target: &str,
+    oxc_bytes: &[u8],
+    styles_bin: &[u8],
+    backend: &str,
+    finding_count: usize,
+    schema: &str,
+    encoded_model: &str,
+) -> Result<String, String> {
+    let pkb_bytes = assemble_pkb_bundle_bytes(oxc_bytes, styles_bin, None, None, true)?;
+    let (is_device, raw_path) = if let Some(rest) = target.strip_prefix("device:") {
+        (true, Path::new(rest))
+    } else if let Some(rest) = target.strip_prefix("sim:") {
+        (false, Path::new(rest))
+    } else if target.starts_with("/dev/") {
+        (true, Path::new(target))
+    } else {
+        (false, Path::new(target))
+    };
+
+    if is_device {
+        // Frame PocketJS hot-push packet (`PKPS` v1 + u32 pkb_len + u32 model_len + pkb + model_utf8)
+        let model_bytes = encoded_model.as_bytes();
+        let mut frame = Vec::with_capacity(16 + pkb_bytes.len() + model_bytes.len());
+        frame.extend_from_slice(b"PKPS");
+        frame.extend_from_slice(&1u32.to_le_bytes());
+        frame.extend_from_slice(&(pkb_bytes.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&(model_bytes.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&pkb_bytes);
+        frame.extend_from_slice(model_bytes);
+
+        let mut port = std::fs::OpenOptions::new()
+            .write(true)
+            .open(raw_path)
+            .map_err(|e| format!("device push target {}: {e}", raw_path.display()))?;
+        port.write_all(&frame)
+            .and_then(|()| port.flush())
+            .map_err(|e| format!("device push write {}: {e}", raw_path.display()))?;
+        Ok(format!(
+            "device:{} ({} B PKPS packet)",
+            raw_path.display(),
+            frame.len()
+        ))
+    } else {
+        std::fs::create_dir_all(raw_path)
+            .map_err(|e| format!("simulator push dir {}: {e}", raw_path.display()))?;
+        std::fs::write(raw_path.join("app.pkb"), &pkb_bytes)
+            .map_err(|e| format!("{}/app.pkb: {e}", raw_path.display()))?;
+        std::fs::write(raw_path.join("app.oxc"), oxc_bytes)
+            .map_err(|e| format!("{}/app.oxc: {e}", raw_path.display()))?;
+        std::fs::write(raw_path.join("styles.bin"), styles_bin)
+            .map_err(|e| format!("{}/styles.bin: {e}", raw_path.display()))?;
+        let mut esc_schema = String::new();
+        for ch in schema.chars() {
+            if ch == '"' || ch == '\\' {
+                esc_schema.push('\\');
+            }
+            esc_schema.push(ch);
+        }
+        let reload_meta = format!(
+            "{{\"schema\":\"{esc_schema}\",\"backend\":\"{backend}\",\"findingCount\":{finding_count},\"pkbBytes\":{},\"model\":{}}}\n",
+            pkb_bytes.len(),
+            if encoded_model.starts_with('{') || encoded_model.starts_with('[') {
+                encoded_model.to_owned()
+            } else {
+                format!("{encoded_model:?}")
+            }
+        );
+        std::fs::write(raw_path.join("hot-reload.json"), reload_meta)
+            .map_err(|e| format!("{}/hot-reload.json: {e}", raw_path.display()))?;
+        Ok(format!(
+            "sim:{} (app.pkb={} B)",
+            raw_path.display(),
+            pkb_bytes.len()
+        ))
+    }
+}
+
 fn cmd_dev(args: &[String]) -> Result<ExitCode, String> {
+    // `D17` / `Quality & Tooling §1, §3–§4`: permissive by default (`--strict` override),
+    // incremental rebuild reporting finding count & active backend, `encode` -> `schema` -> `decode`/`migrate`,
+    // 4-channel DevTools JSON-lines stream, stateless checkpoint+tape time travel, and simulator/device push.
     let mut once = false;
+    let mut strict = false;
     let mut poll_ms: u64 = 250;
     let mut frames: usize = 5;
+    let mut devtools_stdout = false;
+    let mut devtools_file: Option<PathBuf> = None;
+    let mut time_travel_frame: Option<usize> = None;
+    let mut push_target: Option<String> = None;
     let mut entry: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--once" => once = true,
+            "--strict" => strict = true,
+            "--no-strict" => strict = false,
+            "--devtools" => devtools_stdout = true,
+            "--devtools-jsonl" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--devtools-jsonl requires a file path or `-`")?;
+                if v == "-" {
+                    devtools_stdout = true;
+                } else {
+                    devtools_file = Some(PathBuf::from(v));
+                }
+            }
+            "--time-travel" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--time-travel requires a target frame index")?;
+                time_travel_frame = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| format!("invalid --time-travel frame: {v}"))?,
+                );
+            }
+            "--push" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--push requires a simulator directory or device path")?;
+                push_target = Some(v.clone());
+            }
             "--poll-ms" => {
                 i += 1;
                 let v = args.get(i).ok_or("--poll-ms requires milliseconds")?;
@@ -979,36 +1241,139 @@ fn cmd_dev(args: &[String]) -> Result<ExitCode, String> {
     let opts = UiBuildOptions {
         check: UiCheckOptions {
             packages_root: auto_packages_root(&entry),
+            strict_mode: strict,
             ..UiCheckOptions::default()
         },
+        verify_perceus_ownership: true,
         ..UiBuildOptions::default()
     };
+
+    let collect_devtools = devtools_stdout || devtools_file.is_some();
+    if let Some(ref fpath) = devtools_file {
+        if let Some(par) = fpath.parent()
+            && !par.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(par).map_err(|e| e.to_string())?;
+        }
+        let _ = std::fs::remove_file(fpath);
+    }
 
     let mut prev_schema: Option<String> = None;
     let mut prev_model: Option<String> = None;
 
-    let run_cycle = |prev_s: &mut Option<String>, prev_m: &mut Option<String>| -> bool {
+    let run_cycle = |prev_s: &mut Option<String>,
+                     prev_m: &mut Option<String>,
+                     changed_files: &[PathBuf]|
+     -> bool {
+        if !changed_files.is_empty() {
+            let names: Vec<String> = changed_files
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            println!("qjsc ui dev: rebuilding changed module(s): {}", names.join(", "));
+        }
         match build_ui_entry(&entry, &opts) {
             Ok(built) => {
-                let new_schema = &built.build_report.schema_hash;
-                match dev_reload_cycle(
+                if !built.diagnostics.is_empty() {
+                    eprint!("{}", format_human_diagnostics(&built.diagnostics));
+                }
+                let backend = &built.build_report.backend;
+                let findings = built.build_report.finding_count;
+                match dev_reload_cycle_detailed(
                     &built.oxc_bytes,
                     Some(&built.styles_bin),
-                    new_schema,
                     prev_s.as_deref(),
                     prev_m.as_deref(),
                     frames,
+                    collect_devtools,
                 ) {
-                    Ok((schema, ck, encoded, restored)) => {
-                        println!(
-                            "qjsc ui dev: mounted {} (schema={}, restored_model={}, checksum=0x{ck:016x}, model={})",
-                            entry.display(),
-                            schema,
-                            restored,
-                            encoded
+                    Ok(outcome) => {
+                        let restored = matches!(
+                            outcome.disposition,
+                            ui_host::ReloadDisposition::DecodedSameSchema
+                                | ui_host::ReloadDisposition::MigratedFromOldSchema
                         );
-                        *prev_s = Some(schema);
-                        *prev_m = Some(encoded);
+                        let disp_label = match outcome.disposition {
+                            ui_host::ReloadDisposition::FreshInit => "fresh_init",
+                            ui_host::ReloadDisposition::DecodedSameSchema => "decoded_same_schema",
+                            ui_host::ReloadDisposition::MigratedFromOldSchema => "migrated",
+                            ui_host::ReloadDisposition::FallbackInitNoMigrate => {
+                                println!(
+                                    "qjsc ui dev [notice]: schema changed ({} -> {}) with no `migrate` defined; restarted from `init()`",
+                                    prev_s.as_deref().unwrap_or("<none>"),
+                                    outcome.schema
+                                );
+                                "fallback_init_no_migrate"
+                            }
+                        };
+                        println!(
+                            "qjsc ui dev: mounted {} (backend={backend}, findings={findings}, schema={}, reload={disp_label}, restored_model={restored}, checksum=0x{:016x}, model={})",
+                            entry.display(),
+                            outcome.schema,
+                            outcome.scene_checksum,
+                            outcome.encoded_model
+                        );
+
+                        if collect_devtools {
+                            if devtools_stdout {
+                                for line in &outcome.devtools_jsonl {
+                                    println!("{line}");
+                                }
+                            }
+                            if let Some(ref fpath) = devtools_file
+                                && let Ok(mut fh) = std::fs::OpenOptions::new()
+                                    .create(true)
+                                    .append(true)
+                                    .open(fpath)
+                            {
+                                for line in &outcome.devtools_jsonl {
+                                    let _ = writeln!(fh, "{line}");
+                                }
+                            }
+                        }
+
+                        if let Some(tt_frame) = time_travel_frame {
+                            match time_travel_from_checkpoint(
+                                &built.oxc_bytes,
+                                Some(&built.styles_bin),
+                                &outcome.checkpoint_encoded_model,
+                                &outcome.tape_text,
+                                tt_frame,
+                            ) {
+                                Ok((replayed, tt_ck, tt_model)) => {
+                                    println!(
+                                        "qjsc ui dev [time-travel]: frame=#{replayed} checksum=0x{tt_ck:016x} model={tt_model}"
+                                    );
+                                }
+                                Err(err) => {
+                                    eprintln!("qjsc ui dev [time-travel] error: {err}");
+                                    return false;
+                                }
+                            }
+                        }
+
+                        if let Some(ref target) = push_target {
+                            match push_dev_bundle_to_target(
+                                target,
+                                &built.oxc_bytes,
+                                &built.styles_bin,
+                                backend,
+                                findings,
+                                &outcome.schema,
+                                &outcome.encoded_model,
+                            ) {
+                                Ok(desc) => println!("qjsc ui dev [push]: {desc}"),
+                                Err(err) => {
+                                    eprintln!("qjsc ui dev [push] warning: {err}");
+                                    if once {
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+
+                        *prev_s = Some(outcome.schema);
+                        *prev_m = Some(outcome.encoded_model);
                         true
                     }
                     Err(err) => {
@@ -1024,9 +1389,9 @@ fn cmd_dev(args: &[String]) -> Result<ExitCode, String> {
         }
     };
 
-    let first_ok = run_cycle(&mut prev_schema, &mut prev_model);
+    let first_ok = run_cycle(&mut prev_schema, &mut prev_model, &[]);
     if once {
-        let second_ok = run_cycle(&mut prev_schema, &mut prev_model);
+        let second_ok = run_cycle(&mut prev_schema, &mut prev_model, &[]);
         return Ok(if first_ok && second_ok {
             ExitCode::SUCCESS
         } else {
@@ -1045,8 +1410,9 @@ fn cmd_dev(args: &[String]) -> Result<ExitCode, String> {
         let mut next_mtimes = BTreeMap::new();
         snapshot_tree_mtimes(&watch_dir, &mut next_mtimes);
         if next_mtimes != last_mtimes {
+            let changed = diff_changed_paths(&last_mtimes, &next_mtimes);
             last_mtimes = next_mtimes;
-            let _ = run_cycle(&mut prev_schema, &mut prev_model);
+            let _ = run_cycle(&mut prev_schema, &mut prev_model, &changed);
         }
     }
 }
