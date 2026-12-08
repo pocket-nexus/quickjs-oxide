@@ -1,0 +1,495 @@
+# Perceus-UI implementation
+
+This page says how the forms of the [Programming model](programming-model.md) are compiled and run: the compiler's stages, the dirty-path system, slot layout, the runtime kernel, the host contract, the integration with PocketJS, and the changes needed in quickjs-oxide. The constraints come from [Design, section 8](design.md#8-constraints-the-engine-imposes); their numbers (C1 to C14) are used here directly.
+
+A code fragment marked as an illustration shows a shape, not literal output. Where something is "the implementer's choice", the design states only the property it must have.
+
+## 1. Code layout
+
+| Place | Content |
+| --- | --- |
+| The engine's front end, `src/engine/compiler/` | TSX parsing, the view description, per-function summaries and the link step are added here ([Design D9](design.md#d9-one-front-end-the-existing-one)). Model layout, transaction and view compilation, dirty-bit allocation, the style compiler and the diagnostics sit beside them behind a new feature `ui` of the root crate. File layout is the implementer's choice and must pass `scripts/checks/check-source-layout.py` |
+| `apps/cli/src/qjsc.rs` | the `qjsc ui` subcommands |
+| `packages/perceus-ui/` | the runtime kernel, the type declarations, `nav`, `kit`, `test`; all written in the dialect itself or in its host-module subset |
+| Host driver | Rust code that implements the [linear application protocol](#7-the-linear-application-protocol-and-the-host-contract). It depends only on `quickjs-oxide-core` (`no_std` with `alloc`) so that an embedded host uses it directly |
+| `tests/ui/`, `packages/perceus-ui/tests/` | snapshot and differential tests of the compiler; runtime tests |
+| `scripts/benchmark/oxbench/` | the commands of `bench.py ui` |
+
+## 2. Compiler
+
+### 2.1 Stages
+
+A Perceus-UI application goes through the same pipeline as any program. The stages in bold are what the framework adds; the rest exist today.
+
+| Stage | Input | Output | Diagnostics |
+| --- | --- | --- | --- |
+| Parse | source files | linear IR per function; **a view description for each component; marks on transactions, handlers and model reads** | syntax errors |
+| Resolve | linear IR | names bound to declarations | undefined names and the like |
+| **Link** | all modules of the application | one unit with one type environment; imports bound to exports | `PUI7xx` |
+| **Model layout** | type declarations | struct table, path table, codecs, structure hash | `PUI1xx` |
+| **Summaries** | resolved code of the marked constructs | per function: paths read through each parameter, paths written, purity | `PUI2xx`, `PUI3xx` |
+| **Dirty-bit allocation** | read sets and write sets | bit assignment per mask domain; a mask constant per transaction and per binding | `PUI810` |
+| **Style compilation** | class-name literals and the theme | style records, integer ids, the `DCST` table | `PUI5xx` |
+| **Emission of generated functions** | view descriptions, summaries, masks | mount, patch and step functions, written through the ordinary function builder | `PUI4xx`, `PUI6xx` |
+| Stack code and register lowering | all functions | register code, with in-place updates planned by Perceus | `PUI801`: a declared ownership could not be granted; `PUI802` |
+| Validation | the image | accepted or rejected | the bytecode validator, the last line of defence |
+
+### 2.2 The front end
+
+There is one front end, the engine's. The framework adds to it; it does not sit beside it.
+
+**Parsing.** The parser learns JSX. It also recognizes the framework's constructs by their resolved import: a call to `tx`, a component (a function whose body returns JSX), a handler arrow in an event attribute, `defineApp`. It parses their bodies with the ordinary statement and expression parser, in a mode that marks what the later stages need: each member chain that starts at a `Focus` or `Draft` binding, each assignment whose target is a draft path, each dispatch.
+
+**The view description.** For a component the parser does not emit code for the JSX directly. It records a small tree — elements, attributes, children, regions — in which every dynamic attribute or child holds its expression as ordinarily compiled code. This is the only tree the framework introduces, and it describes views, not programs.
+
+**After resolution.** Summaries are computed on the resolved code of the marked ranges, so the answer to "what does this name refer to" is the engine's own: hoisting, shadowing and imports are not reimplemented. Source positions stay on the code as they do for any construct, so run-time errors, ownership diagnostics and the disassembly point at the user's `.tsx` with no remapping.
+
+**Ordinary code.** A helper that no view or transaction calls is compiled as any TypeScript function. A helper that a view or a transaction does call gets two extra checks: purity, and that it only reads the model it is given.
+
+**Behaviour of existing programs.** None of this may change how a JavaScript or TypeScript program without these constructs compiles. Test262, the position cases and the Sweep gate the additions.
+
+### 2.3 The module graph
+
+- The compiler receives every module reachable from the entry point; a circular import is an error (`PUI710`).
+- The link step compiles them into one unit: each module's top-level bindings keep their own scope, and an import refers to the exporting binding directly.
+- One type environment spans the unit, so a model literal in one module packs against a layout declared in another (C5).
+- **Reachability**: a top-level declaration not referenced from the entry point is left out of the image. The same holds for the runtime kernel, so a capability the application does not use (virtual lists, text input, a kind of gesture) takes no space.
+- A host module is compiled as usual and marked as not requiring in-place update.
+
+### 2.4 Model layout
+
+- **Struct table.** For every model struct, the order of its fields and the storage class of each. A generic model type is expanded per type argument into a concrete declaration; each variant of a union is its own struct. A literal's keys are reordered to declaration order so that the engine recognizes it as a `PackedStruct`. A union of string literals may be folded to a small integer in a number slot, as an optional optimization.
+- **Path table.** One number for each static path from the root through struct fields. An array is one path node; its element type starts a separate **mask domain** whose paths are relative to the element.
+- **Codecs.** An encode and a decode function for every type that appears in an `encode` or `decode` call, in checkpoints or in developer tools. An encode function borrows the model read-only; it reads fields and concatenates strings, and calls no native function that would mark its arguments (C1, C6). The wire format is compact text of the implementer's choice, provided it carries the structure hash, can be decoded as a stream, and is deterministic for a given model.
+- **Structure hash.** A hash of the normalized description of the model type, written into the manifest and used by hot reload and persistence to decide whether `migrate` is needed.
+
+### 2.5 Transactions
+
+**Analysis.** For each transaction:
+
+- **the write set** W: the paths written, with unconditional writes kept apart from writes inside a branch; for an array path, "an element changed" is kept apart from "the structure changed";
+- **ownership rules**: every non-scalar right-hand side is a new value, a moved value or the result of `clone` (`PUI110`); a draft cursor does not escape (`PUI212`);
+- **commands**: the uses of `fx`. `fx.send(P.op(a, b))` becomes a write of (port number, operation number, arguments) to the command queue, with no command object; the callback of `fx.request` is hoisted as a handler.
+
+**Emission.** A draft write is emitted as code in one of a fixed set of shapes, each of which the Perceus planner plans as an in-place update. The table gives the meaning of each in source terms:
+
+| Source | Emitted as |
+| --- | --- |
+| `d.k = v` | `{ ...d, k: v }` |
+| `d.a.b = v` | `{ ...d, a: { ...d.a, b: v } }` |
+| `d.items[i].f = v` | `{ ...d, items: d.items.with(i, helper(d.items[i], v)) }`, with the element update in a helper |
+| several fields | merged along the path tree, each node taken and put back once |
+| branches and loops | the draft threaded through control flow as a linear variable |
+| a call to a sub-transaction | `{ ...d, k: sub(d.k, args) }` |
+| a linear array operation | the engine's linear array operation; until it exists, a copying implementation in the kernel |
+
+The planner recognizes shapes, and a semantically equal form written differently may fall back to copying ([record](engine-tree-reads.md#4-a-second-gap-found-in-the-same-experiments-shallow-updates-on-a-tree)). The catalogue of emitted shapes is therefore exact, each shape has a qualification test in the engine, and a shape is added only after the planner and the validator support it. Because the front end emits code, not text, the shapes are reproduced exactly every time.
+
+**Declared ownership.** A step function and every transaction function declare that parameter 0 enters as a unique tree and leaves as one. The planner takes the declaration as its starting state and must keep it; if it cannot, the build fails (2.8).
+
+**Splitting.** A transaction that would exceed a limit of C3 is split at statement boundaries into a chain of functions that pass the state along linearly; if it cannot be split the error is `PUI802`.
+
+**Step dispatch.** The compiler generates one step function. It dispatches densely on a message's transaction number, follows the lens to the target slice, calls the transaction function and puts the result back. Lens kinds are known at compile time. A message for a list row carries an index hint and the key; the step checks the key at that index first, searches by key if it differs, and drops and counts the message if the row is gone.
+
+**An instruction sequence still to be chosen.** For a scalar field of the unique root, a direct slot write may replace a spread with a reuse check. It may be clearly cheaper, but the validator must then accept a direct slot write to a tree-unique value. Stage A counts both sequences on the same transactions before deciding; the source language is unaffected.
+
+### 2.6 Views
+
+**Binding time.** Each expression in a view is static (it depends only on constants) or dynamic (it depends on props, a `Focus`, a local transient or a derived value). The decision comes from the summary of the expression's resolved code, not from naming conventions. A static attribute goes into the mount code and is written once; a dynamic one becomes a binding.
+
+**Read sets.** For each binding, the set R of paths it reads. A helper's result depends on the read sets of all its arguments, and its purity is checked along the call graph. A derived value's read set is that of its initializer, and a binding that uses it inherits it.
+
+**Slot allocation.** A numeric binding gets a number slot; a text binding gets a number slot for each number it depends on and caches no string (section 4); a node gets a node slot; each captured value of each handler gets a capture slot; each `local` field gets a local slot. The slot counts of a component are compile-time constants and form its **instance layout**.
+
+**Handlers.** A handler arrow is hoisted to a module-level function and given a handler number. The scalars and strings it uses are written to capture slots at patch time, and only when their read set is dirty; a `Focus` it uses is encoded as a lens number, with the row instance if it is inside a list.
+
+**Component calls.** A use of a child component is compiled to **static** calls of its mount and patch functions. A generic component is generated once per type argument. Props are flattened: a `Focus` prop and the first scalar props are register parameters, within the limit of C3, and the rest travel in slots at the call site. The call site compares dynamic props with their last values and passes "props changed" as a flag, which the child combines with its own dirty bits to decide whether to skip.
+
+**Slots.** Slot content is compiled at the use site into a mount function and a patch function; the receiver calls them through a number fixed at compile time. When a component is used in several places with different content the call dispatches on that number to static calls. A slot with parameters passes its arguments to the pair of functions, a `Focus` argument as a borrow. The row function of `For` uses the same mechanism.
+
+**Regions.** `Show`, `Switch`, `For`, `Index`, `VirtualList`, `Portal`, `Defer` and `ErrorBoundary` each become a region with an anchor node and its own range of instances. A region's content is compiled to separate functions, which is also the natural place to split for function size.
+
+**The subscription function** is analysed by the same rules: it borrows the model read-only, its read set decides when it must be reconciled again, and each `sub.*` call site gets a number that is the subscription's identity.
+
+### 2.7 Code generation and backends
+
+Generated functions go through the same stack code and register lowering as everything else. They satisfy:
+
+- every function that receives the model or a slice of it is planned by Perceus as an in-place update or as a read-only borrow, as it declares (C2);
+- the register count stays inside the window of C3 and the stack-instruction count inside the planner's limit, by splitting at region or statement boundaries;
+- no closure captures the model and no native method is called on it (C1, C8);
+- host operations are emitted through a thin layer whose form is set by the [encoding backend](#73-encoding-host-operations).
+
+**A later optimization**, admitted only on measured benefit and not required for 1.0: a fused instruction for the hot path of a patch, for example "compare with the slot, and if different store and emit the host operation" in one step.
+
+### 2.8 Ownership check
+
+Each step, transaction, view, subscription and codec function declares how it receives the model. The planner reports, per function, whether it granted the declaration:
+
+- when a step cannot be planned as an in-place update, or a view as a read-only borrow, the build fails (`PUI801`). The diagnostic points at the source construct responsible and gives the planner's reason: where a value escapes, which read created an alias, which call keeps an argument;
+- the **build report** also lists: array operations done by copying, merged dirty bits, split functions. It is a build product, for people and tools.
+
+This turns I8 from a convention into a mechanism: once an application builds, its state is known to be updated in place. The bytecode validator checks again when the image is loaded, as a second line of defence independent of the compiler.
+
+### 2.9 Styles
+
+- Each class name of the Tailwind subset is interpreted into a list of (property number, value). All class names of one literal are merged into one style record with base, `focus` and `active` variants and optional transition and keyframe blocks.
+- The semantics are those of PocketJS's `framework/compiler/tailwind.ts`, and the output is a `DCST` version 2 table identical to its output byte for byte. That implementation is the reference of a differential test run in PocketJS's CI; it is not a dependency of this toolchain.
+- Class names are sorted into a canonical order before deduplication, so `"a b"` and `"b a"` give the same record.
+- Conditional class names are enumerated at compile time into a finite set of ids; the binding's value is an id, and no string appears at run time.
+- Colour literals are folded to the host's ABGR integer.
+- The theme file is evaluated at compile time by the engine itself; no outside runtime is needed.
+
+### 2.10 Diagnostics
+
+A diagnostic is a structured value: a code, a severity, a main range, related ranges, a cause, and a suggested change as text edits a machine can apply. The compiler does not stop at the first error; each module collects its own. `qjsc ui check --json` prints the machine-readable form for editor integration and for code-generating tools.
+
+## 3. Dirty paths
+
+### 3.1 Definitions
+
+- A **path** is a sequence of fields from the root of a mask domain. Two paths are **related** when one is a prefix of the other, equality included.
+- The **write set** W(t) of a transaction t and the **read set** R(b) of a binding b are sets of paths.
+- Each mask domain has some dirty bits. The allocation maps every path that is read or written to a non-empty set of bits.
+
+### 3.2 The correctness condition
+
+For any transaction t and binding b: if some p in W(t) and q in R(b) are related, the bits t sets and the bits b tests intersect.
+
+In words: any write that may affect a binding causes that binding to be re-evaluated. The converse is not required. After re-evaluation, the slot comparison decides whether the host is called, so a spurious bit costs the instructions of an evaluation, never a spurious host operation, and never an error.
+
+### 3.3 Allocation
+
+1. Only paths **read by some binding, derived value or subscription** get bits. A path that is written and never read needs none.
+2. Paths read by exactly the same set of bindings form a class; a class gets one bit.
+3. The bits a path tests are the bit of its own class and the bits of the classes of all its ancestors and descendants. Writes likewise.
+4. A 32-bit word offers 31 bits. With at most 31 bits the dirty word is one local variable of the patch function; with at most 62, two; beyond that the words live in an integer array of the session and each component reads the words it uses.
+5. Past the configured budget, the deepest classes with the fewest readers are merged into the class of their parent path, and `PUI810` reports it.
+
+### 3.4 Levels
+
+- **The root domain**: paths of the model root.
+- **Element domains**: one per array element type. A row's dirty bits are relative to the row and stored with the row instance.
+- **Instances**: each component instance has a local word that records changes of its `local` fields and its "props changed" flag.
+
+A component's **subtree mask** is the union of the bits tested by its own bindings and all its descendants', computed at compile time. The first statement of a patch function uses it to skip the whole subtree.
+
+### 3.5 Arrays
+
+An array path has two bits: **structure** (length or order changed) and **elements** (something inside some elements changed).
+
+- Only the elements bit set: the list region reads the **dirty-row buffer**, a fixed-capacity table of row indices, and patches those rows alone. If the buffer overflowed, all rows are patched.
+- The structure bit set: a keyed reconcile runs, then newly mounted and dirty rows are patched.
+
+### 3.6 The writing side
+
+A transaction's unconditional writes are merged into one constant, set once when the transaction is dispatched; a write inside a branch sets its bits in the branch. A transaction on a row writes the row index into the dirty-row buffer.
+
+## 4. Slots and instance layout
+
+A session owns the following stores. All are typed arrays or ordinary arrays held only by the runtime, and none contains a model object.
+
+| Store | Element | Content |
+| --- | --- | --- |
+| node slots | 32-bit integers | host node handles |
+| number slots | 64-bit floats | the last value of a numeric binding; a style id; a number a text binding depends on. Initialized to NaN so that the first comparison differs |
+| capture slots | one set of numbers, one of strings | values a handler uses |
+| local slots | one set of numbers, one of strings | `local` fields |
+
+**A text binding caches no string.** Storing a string in any container that is not unique marks it shared, after which only a full collection frees it. So: for text formatted from numbers the cache holds those numbers, and only when one changes is the text rebuilt and handed to the host, the temporary string being dropped after use; text that shows a string field of the model is not compared at all and follows its dirty bit. In the second case a spurious bit sends one extra text operation to the host, a deliberate trade.
+
+The remaining stores:
+
+| Store | Element | Content |
+| --- | --- | --- |
+| instance table | several parallel integer arrays | component number, parent instance, base of each kind of slot, local dirty word, lens |
+| region table | several parallel integer arrays | anchor, current branch, row range, last keys, dirty-row buffer |
+| hit table | 32-bit integers | node slot to handler number and instance, for assigning a touch |
+
+- Each store grows by doubling. When an instance or a row unmounts, its slot ranges return to a free list per component type and serve the next instance of that type; a store does not grow without bound under repeated mounting.
+- At mount time each node writes "itself, or the nearest ancestor with a handler" into the hit table, so assigning a touch is one lookup.
+- Destroying a session destroys its root nodes one by one and clears every table.
+
+## 5. The shape of generated code
+
+Take `Row` and `toggle` from [the example in the programming model](programming-model.md#1-a-complete-example). The compiler emits code through its function builder, not source text; the TypeScript below states the same logic, as an illustration.
+
+```ts
+// Mount: straight-line code, run once when the row is created
+function __pui_Row_mount(inst: number, parent: number, anchor: number): void {
+  const n = __pui_nodeBase(inst);
+  const root  = __pui_create(VIEW, parent, anchor, STYLE_ROW);
+  const title = __pui_create(TEXT, root, 0, STYLE_ROW_TITLE);
+  const del   = __pui_create(VIEW, root, 0, STYLE_ROW_DEL);
+  const label = __pui_create(TEXT, del, 0, -1);
+  __pui_text(label, "Delete");
+  NODES[n] = root; NODES[n + 1] = title; NODES[n + 2] = del;
+  __pui_bindPress(root, H_ROW_TOGGLE, inst);
+}
+
+// Patch: item is a read-only borrow, d holds this row's dirty bits
+function __pui_Row_patch(item: Todo, inst: number, d: number, removeH: number, removeC: number): void {
+  const n = __pui_nodeBase(inst), q = __pui_numBase(inst);
+  if (d & D_TODO_DONE) {
+    const v = item.done ? STYLE_ROW_DONE : STYLE_ROW;
+    if (NUMS[q] !== v) { NUMS[q] = v; __pui_style(NODES[n], v); }
+  }
+  if (d & D_TODO_TITLE) {
+    __pui_text(NODES[n + 1], item.title);        // no string is cached; the dirty bit decides
+  }
+  __pui_bindPressHandler(NODES[n + 2], removeH, removeC);
+}
+
+// Transaction: unique in, unique out
+function __pui_tx_toggle(t: Todo): Todo {
+  return { ...t, done: !t.done };
+}
+
+// The branch of the step dispatch for this message:
+//   m = { ...m, items: m.items.with(i, __pui_tx_toggle(m.items[i])) };
+```
+
+Points to note: the patch function allocates no object, creates no closure and calls no native method on `item`; `item` is only read field by field. Reading the string field `item.title` without ending in-place update depends on engine item E13. The whole cost of "toggle one row" is one queued message, one dispatch, one in-place reuse three levels deep, one dirty-row index, two bit tests and one slot comparison in that row's patch, and one host operation.
+
+## 6. Runtime kernel
+
+### 6.1 Modules
+
+| Module | Responsibility |
+| --- | --- |
+| Queue | a ring of messages: integer arrays hold transaction number, lens, row key and index hint, argument position; number arguments and string arguments each have a parallel store. A flat-record argument is split into scalars on entry, so the queue holds no object. A string argument is managed by the collector once queued; such arguments come with user input or port deliveries, not with frames |
+| Scheduler | the frame pipeline, the drain policy, the next wake-up time |
+| Regions | mounting, hiding and `keepAlive` for `Show`, `Switch`, `Portal`, `Defer`, `ErrorBoundary` |
+| Lists | keyed reconcile (trim common prefix and suffix, match keys, longest increasing subsequence), dirty-row buffer, row pool, index views, the window of a virtual list. Number keys are matched with open addressing over typed arrays; string keys with a map owned by the session, cleared and reused |
+| Subscriptions | reconcile by call-site number; timers in a min-heap over typed arrays |
+| Ports | command queue, request numbers, delivery queue, starting and stopping streams |
+| Input | key edges, touch to gesture, focus navigation |
+| Text input and scrolling | the client of the input-method contract; inertia and overscroll |
+| Checkpoint | calls the codecs to save and restore |
+| Development hooks | message log, counters; present only in development builds |
+
+The kernel is written in the host-module subset of the dialect and is compiled and tree-shaken with the application. It never holds the model: the model passes through JavaScript only while the host is calling the step or the view.
+
+### 6.2 The frame pipeline
+
+The host enters JavaScript at most four times per tick:
+
+1. `pre(input)`: advance the virtual clock; detect key edges and fire key subscriptions; feed the contacts to gesture recognition and fire handlers; fire due timers; accept port deliveries. All of this only writes messages to the queue or values to local slots. It returns a bit set: whether a step is needed, whether a view is needed.
+2. If a step is needed, the host calls the step function with the root, owned. The step drains the queue, accumulates dirty bits and puts commands in the command queue.
+3. If a view is needed, the host calls the view entry with the root, borrowed. It patches the interface; if the subscription function's read set intersects the dirty bits it reconciles subscriptions; it clears the dirty bits.
+4. `post()`: run the command queue; return the next tick at which the application must be woken, or "none".
+
+**Drain policy.** The step phase handles the messages that were in the queue when the phase began; messages produced during step and view wait for the next frame. The work of a frame is therefore bounded. When the queue exceeds its configured length, `onError` is called and, by configuration, the oldest messages are dropped or the application is stopped; never silently.
+
+**Idle.** The return values of `pre` and `post` let the host stay out of JavaScript entirely when there is no input, no timer due and no per-frame subscription.
+
+### 6.3 First mount
+
+The host calls `init` and makes the result the linear root, then calls the view entry once with everything dirty. A `Defer` region creates only its anchor in this frame; its content is mounted in later frames within a budget.
+
+### 6.4 Errors and recovery
+
+Three kinds of error, three treatments:
+
+| Error | Treatment |
+| --- | --- |
+| **A transaction throws** | The model cannot be used any more (C4). A new model is decoded from the checkpoint and made the root, the numeric workspaces are restored, everything is repainted, and `onError` is called. The checkpoint is refreshed after the first mount, after every navigation, and in idle frames at a configured interval |
+| **A view function throws** | The model is untouched. The nearest `ErrorBoundary` shows its `fallback`; with none, the application-level error screen is shown. `onError` is called |
+| **A port implementation throws** | It becomes the error of the request's `Result`, or an error event on the stream |
+
+**The atomic mode of development builds**: before each step the host clones the root. If a transaction throws, the rewritten copy is discarded and the original kept, so the model is exactly as before the failure and `onError` receives the transaction's name, arguments and source position. The clone costs in proportion to the model's size, so it is used only in development builds and in the test host.
+
+This requires the engine to change what `step_linear` does on an exception from "lose the state" to something recoverable ([E2](#9-engine-work-items)).
+
+### 6.5 Size
+
+The kernel is part of the application image and subject to tree-shaking. Its size has a budget and is one of the [release gates](quality-and-tooling.md#8-release-gates): in an application that uses only what a counter needs, the kernel's share of the image should be far smaller than the runtime of any framework it is compared with.
+
+## 7. The linear application protocol and the host contract
+
+### 7.1 Protocol
+
+When the application script is evaluated it registers one application description with the host: `init`, the step function, the view entry, `pre`, `post`, the encode and decode functions, the protocol version, the structure hash and the capabilities it needs. The host's obligations:
+
+1. hold the model root and hand it to no JavaScript code except through the calls below;
+2. enter the step function only through an owning call (the engine's `step_linear`), and the view entry and the encode function only through a borrowing call (`borrow_linear`);
+3. drive each tick in the order of 6.2, at most one turn per tick;
+4. drain the promise job queue at the frame boundary;
+5. supply input to `pre`, implementations to ports, and the virtual clock.
+
+The protocol has a version number. The guest on the PocketJS fork already implements an early form, `ui.__mountLinear(init, steps, views, pre, post)`; how it differs from this section is listed in [8.2](#82-gaps-between-the-guest-and-the-protocol).
+
+### 7.2 Host operations
+
+The kernel and generated code use a subset of PocketJS's operation table:
+
+| Operations | Use |
+| --- | --- |
+| `createNode`, `destroyNode`, `insertBefore`, `removeChild` | tree structure |
+| `setStyle`, `setProp` | a style id; a single property |
+| `setText` / `replaceText`, `setImage` | content |
+| `setFocus`, `setActive` | switch the native `focus` and `active` variants |
+| `hitTest`, `hitTestBounds` | a fallback for hit queries |
+| `measureText`, `wrapText` | text measurement |
+| `animate`, `cancelAnim` | only for scroll physics and style transitions |
+| `loadStyles` | load the style table |
+
+**Operations proposed for PocketJS to add.** The operation table only grows, and these are additions:
+
+| Operation | Reason |
+| --- | --- |
+| query a node's bounding box | sliders and drags need "the ratio within the hit node"; today an application can only hard-code a `hitRect` |
+| set text from a byte buffer | lets "digits in a fixed format" reach the screen without a JavaScript string; see [section 10](#10-memory). Not needed once E3 exists |
+| flush a general command buffer | one call for a frame's host operations; see 7.3 |
+
+### 7.3 Encoding host operations
+
+Generated code emits host operations through thin functions such as `__pui_create`, `__pui_style`, `__pui_prop` and `__pui_text`. The backend decides what they are:
+
+| Encoding | How | Expected trade |
+| --- | --- | --- |
+| direct call | one host function call per operation | simplest; about 560 instructions each (C11) |
+| command buffer | write the operation code and arguments into a typed array, flush with one call in `post` | one call per frame; each operation becomes a few array writes; text still needs separate handling |
+| dedicated opcode | the engine adds an instruction that calls a host function by index with arguments straight from registers | lowest cost; needs an engine change |
+
+The default is chosen by the Stage A measurement. The headless test host always supports all three, to verify that they produce the same scene.
+
+### 7.4 Input
+
+The input of `pre` is what PocketJS's `frame` function receives today: a 16-bit button mask, the analog stick, one packed word per touch contact (with a cancel flag), and the node each contact hit, resolved by the host at the down edge. The kernel does not need the host to recognize gestures. A host that implements the input extension may deliver semantic events directly, and the kernel then skips its own recognition.
+
+### 7.5 Hosts
+
+| Host | Use |
+| --- | --- |
+| Tree headless host | a full node tree with properties and text; strict checking of handles and anchors; for tests and developer tools |
+| Flat buffer host | typed arrays, no allocation; for benchmarks and long steady-state tests |
+| PocketJS simulator host | PocketJS's wasm core with scripted input; a framebuffer hash per frame |
+| PocketJS desktop host | a preview in a window on the development machine, the default target of `qjsc ui dev`; one runtime per window |
+| PocketJS Oxide guest | the device; exists in early form, see section 8 |
+
+The first two are written in Rust, for `qjsc ui test` and for the benchmarks, so that the host's own cost does not enter a measurement.
+
+### 7.6 Host conformance suite
+
+A set of applications and input tapes run on every host and with every encoding backend, comparing the checksum of the scene tree frame by frame. A new host is accepted when it passes this suite.
+
+## 8. PocketJS integration
+
+Work on the PocketJS and firmware side happens on the requester's forks: branch `feat/guest-oxide-perceus` of `Eric-Song-Nop/pocketjs`, and branch `feat/oxide-perceus-ui` of `Eric-Song-Nop/m5stack-firmware`. "Today" below means those two branches as of 2026-12-07.
+
+### 8.1 What exists
+
+| Part | Where | Today |
+| --- | --- | --- |
+| Oxide guest | PocketJS `engine/guest-oxide` | runs on `quickjs-oxide-core` and accepts only precompiled bytecode. Each of 28 `ui` operations is bound as a Rust host closure that calls the UI core directly, with no C table. Pinned to engine commit `9406dfd9` |
+| C interface | PocketJS `platforms/esp-idf/pocket_runtime` | create, attach, statistics (29 fields: heap, collections, Perceus reuse counters and more), fetch the error, destroy; and a device bridge, `m5.sync` and `m5.request` |
+| Linear frame hooks | the same guest | `ui.__mountLinear(init, steps, views, pre, post)` and `ui.__setLinearMask(mask)`. Each frame: `pre(input)`, then an owning call of each step whose mask bit is set, then a borrowing call of each view, then `post()`, then the job queue is drained |
+| The firmware's OXIDE mode | firmware `platforms/esp-idf/m5_pocket_app` | a Kconfig choice, the boot path in `app_oxide.c`, statistics logged every 5 seconds. The StopWatch and the Tab5 each have an `sdkconfig.oxide` |
+| Packing | firmware `tools/pack_oxide_pkb.py` | compiles with a host `qjs` or `qjsc --ui` and writes the image into the bytecode section of the `.pkb` |
+| Styles | firmware `tools/compile_oxide_styles.ts` | reads a map from class string to id, calls PocketJS's TypeScript Tailwind implementation to produce the style table, and replaces `ui:styles` in the pak. Needs Bun or Node |
+| Memory settings | guest defaults | 128 KiB minimum heap, growth 0.5, compaction above 25% fragmentation; on the StopWatch the limits of JS mode are reused (a 6 MiB guest heap) |
+
+What does not exist: any device measurement in OXIDE mode; tests; timers (the kernel provides them from the virtual clock and needs none from the host); a Perceus-UI application in the firmware repository.
+
+### 8.2 Gaps between the guest and the protocol
+
+| Matter | Today | Target (section 7) |
+| --- | --- | --- |
+| A step throws | the state has been taken; after the early return the root is empty and the application's state is lost | keep or hand back the state and go through [recovery](#64-errors-and-recovery) (E2) |
+| How steps are organized | several step functions and a 64-bit mask; the two-argument form of the mask expands "window bits" into four step bits, a shape made for one application | one step function generated by the compiler; the message queue is in the kernel and the host knows nothing of the application's structure |
+| Whether to step and to view | a non-zero mask means step; every view is called every frame | `pre` returns a bit set and the host decides from it |
+| Idle frames | JavaScript is entered every frame | `post` returns the next wake-up tick; an idle frame runs no JavaScript |
+| Input | only the first contact: buttons, touch state, contact id, coordinates, hit node | the full input of PocketJS's `frame` |
+| Image check | the envelope is parsed but its engine identifier is not compared; only the image magic is checked. The engine's own decoder has a separate fingerprint check | compare the engine fingerprint before loading; refuse and report on a mismatch |
+| Host calls | ordinary host closures; a call marks its arguments shared | host calls that do not mark their arguments (E3); a choice of encoding (7.3) |
+| Collection | triggered automatically by heap growth | manual, in idle frames and at page changes |
+
+All of these converge in the guest's Rust code and do not touch PocketJS's three existing framework adapters.
+
+### 8.3 Bundle format
+
+The current application bundle is `.pkb` (magic `PKBD`, version 1): a 64-byte header, a section table of 16-byte entries, payloads aligned to 16 bytes, an FNV checksum. Section kinds include identity, plan, JS, pak, icon, bytecode and host inputs. The bytecode section holds an envelope with an engine identifier; in OXIDE mode the envelope contains an OXBC image. The style table is in the pak section under the key `ui:styles`; textures and font atlases come from PocketJS's asset pipeline.
+
+`qjsc ui pack` gathers into one command the three steps now spread over `pocket compile` (Bun), `pack_oxide_pkb.py` (Python) and `compile_oxide_styles.ts` (Bun or Node): compile the image, generate the style table, and write the bytecode section and the pak's style entry with the checksums recomputed.
+
+### 8.4 Distribution and the engine fingerprint
+
+An image belongs to one engine build (C9). The distribution side keeps each application's **source** and compiles and caches an image per engine fingerprint reported by a device. A device refuses an image whose fingerprint does not match. After a firmware upgrade the first request for an application triggers one recompilation. This part belongs to the PocketJS platform.
+
+### 8.5 Asset baking (my call)
+
+Turning fonts into atlases and pictures into textures is done today by PocketJS's own tools, written in TypeScript and run with Bun, as part of `pocket compile`. This design leaves that as it is: `qjsc` compiles the application's code and styles and packs them together with the assets those tools produced. Rewriting the asset tools in Rust is not part of 1.0. "No Node.js" (G6) therefore covers the code path — source to image to bundle — and not the preparation of fonts and pictures.
+
+### 8.6 Device ports
+
+The StopWatch's peripherals — buzzer and audio, IMU, real-time clock, vibration, power — reach JavaScript today through the `m5.sync` and `m5.request` bridge. In v1 they become typed [ports](programming-model.md#10-effects-ports-and-commands): the bridge's implementation stays in the firmware, and the port declarations and host modules are maintained with the application.
+
+## 9. Engine work items
+
+These are the changes Perceus-UI needs in quickjs-oxide. Each falls on a path the [agent guide](../../AGENTS.md) names, so each runs the performance Sweep; those marked "full suite" also run the complete local verification for Perceus and `PackedStruct`.
+
+| | Change | Solves | Verification | Needed by | Required for 1.0 |
+| --- | --- | --- | --- | --- | --- |
+| E5 | **Front end**: JSX parsing; the view description; per-function summaries; the link step that compiles a module graph as one unit with one type environment | [D9](design.md#d9-one-front-end-the-existing-one), C5, C9 | Test262 vector, position cases, Sweep, compile benchmarks: ordinary programs must be unaffected | Stage B | yes |
+| E13 | **Reads of non-numeric fields on tree state**, carried all the way: inspect-only reads; reads used as values; navigation through union and nullable fields; borrowed strings passed directly to non-retaining calls and to concatenation, so that a replaced string is freed at once ([analysis and experiment](engine-tree-reads.md#3-the-extension)) | C14 | full suite; validator rules and the Lean proof extended in step | Stage B onward, layer by layer | yes |
+| E14 | An update that changes only a top-level scalar field is planned in place when the state has children | the second half of C14: today the most common transaction copies every time | full suite | Stage B | yes |
+| E1 | Declared ownership and a structured report: a function can declare "parameter 0 is a unique tree in and out" or "is a borrowed tree"; the planner reports its conclusion and its reason with source positions; a build can require the grant | the ownership check (2.8) | Sweep, compile benchmarks | Stage B | yes |
+| E2 | `step_linear` keeps or hands back the state when the step function throws; an entry that clones before stepping | recovery (6.4), C4 | full suite | Stage D | yes |
+| E3 | Host calls that do not retain: a host can declare that a native function keeps none of its arguments, and calling it does not mark them shared | no garbage from dynamic text, C1 | full suite | Stage D | yes |
+| E4 | Linear array operations: append, pop, insert, remove, swap, truncate, in place when the array is unique | C7 | full suite, and `scaling` | Stage C | yes |
+| E6 | The Lean proof of the ownership lattice brought from 8 states to the 11 in code, with the step and borrow protocol of the linear root and the rules E13 adds | C13: the tree states the view borrow relies on have no machine-checked proof today | Lean check | with E13 | yes |
+| E7 | Perceus and allocation counters readable through the root API and `qjs` without disturbing the fast path | the test gates for "no garbage, no fallback to copying" | Sweep | Stage C | yes |
+| E9 | An instruction counter available in development builds | the frame-cost panel and budget warnings | Sweep | Stage G | yes |
+| E10 | An image compatibility policy: narrow the fingerprint from "every source file of the core" to "what affects an image's meaning", or give images an explicit format version | C9 | Sweep | Stage H | yes |
+| E8 | A fast path or a dedicated opcode for host calls | C11; only if Stage A shows direct calls to be the bottleneck | full suite | by measurement | by measurement |
+| E11 | Optional fields and more compact number storage classes for `PackedStruct` | usability and memory of model types | full suite, `memory` | after 1.0 | no |
+| E12 | Running an image in place | C12 | full suite | after 1.0 | no |
+
+Notes:
+
+- **E13 and E14 block everything, and they are planner work.** The limit comes from the planner's caution; the validator's lattice already allows these reads. The first layer of E13 (inspect-only reads) has a trial change of about ten lines as evidence of feasibility: the tree borrow was granted, 36 collections became none, and the heap invariants held under frequent collection. The other layers and E14 have not been tried.
+- **E3 and E4 set the reach of "steady state leaves no garbage".** Without E3, every formatted text handed to the host leaves a string that only a full collection frees; without E4, every list insertion or removal copies the whole array.
+- **This table may be incomplete.** C14's two gaps were confirmed only while this design was reviewed and tested. [Stage A](plan.md#31-stage-a-foundations) includes a qualification survey: the examples of the [programming model](programming-model.md), written as the TypeScript equivalent of their generated code, are compiled with the current engine and every construct the planner refuses is recorded.
+- A new opcode must stay out of the interpreter's hot loop: the repository gates the size of `run_at`, and little room is left.
+
+## 10. Memory
+
+**What is promised.** "Steady state leaves no garbage" means: updates that recur with frames or timers — changing number and boolean fields, text formatted from numbers, changing a field of a list row — produce no object that needs a full collection to be freed. Things that happen with user actions — typing text, adding or removing a list item, changing page, receiving the result of a request — may produce a small number of objects managed by the collector.
+
+**When collection runs.** The collection policy is manual (8.2); the kernel triggers it in idle frames and at page changes. In tests and release gates, "no collection" means that during the tape no collection was forced by heap growth.
+
+| Operation | Frequency | Leaves garbage | Notes |
+| --- | --- | --- | --- |
+| change a number or boolean field and update the interface | per frame | no | a slot is written in place; the host operation's arguments are numbers |
+| text formatted from numbers changes | per frame | no (needs E3) | the temporary string is freed as soon as the non-retaining host call returns; without E3 each change leaves one string. Setting text from a byte buffer avoids the string altogether |
+| change a field of a list row | per frame | no | the dirty-row buffer and the row patch work on typed arrays |
+| dispatch a message, fire a timer, reconcile subscriptions | per frame | no | the queue and the subscription table are typed arrays; with number arguments no object is involved |
+| change a string field of the model | with actions | the old string | freed at once if nothing else ever referred to it (E13's last layer), otherwise left to the collector |
+| text input, a message with a string argument | with actions | yes | a string that enters a local slot or the queue is managed by the collector |
+| append to or remove from a list | with actions | no with E4; otherwise the old array | |
+| reorder a list | with actions | no | the reconcile works in typed arrays owned by the session |
+| mount a page or a row | with actions | no in the JavaScript heap; the host creates nodes | slots come from a free list or from growing a store |
+| emit a command, receive a request result | with actions | strings in the result | |
+| checkpoint | rare | one encoded text | |
+
+Resident memory has five parts: the decoded code (C12), the model's struct slabs, the numeric workspaces, the session's slot stores, and the kernel's queues and tables. Each is visible in `MemoryReport` and appears in the memory column of the [benchmarks](quality-and-tooling.md#7-benchmarks-and-comparisons).
+
+## 11. Safety and resource limits
+
+- **Code.** An image passes the engine's publication validator unit by unit when loaded; an image contains no `eval`, and the runtime contains no compiler.
+- **Capabilities.** An application reaches the outside world only through the ports it declares; an undeclared capability is refused at installation.
+- **Memory.** The host sets the heap limit; exceeding it gives a catchable out-of-memory error, which follows the recovery path of 6.4.
+- **Time.** The host's interrupt ends the current call when a frame overruns; the message queue is bounded.
+- **Isolation.** One application per runtime (C10); applications share no heap.
+
+## 12. Versions and compatibility
+
+| Version | Governs | Rule of change |
+| --- | --- | --- |
+| the semantic version of the `perceus-ui` package | the public API and the dialect's rules | after 1.0, breaking changes only in a major version |
+| the linear application protocol version | the calling convention between application and host | a host declares the range it supports |
+| the PocketJS operation table | host operations | additions only |
+| the `DCST` version | the style table format | follows PocketJS |
+| the OXBC version and the engine fingerprint | images | see 8.4 and E10 |
+| the model's `schema` | an application's own state structure | the application provides `migrate` |
