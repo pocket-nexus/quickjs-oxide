@@ -1,0 +1,410 @@
+/**
+ * Bounded ring message queue with flat-record scalar/string splitting
+ * (docs/perceus-ui/implementation.md Section 6.1 & 6.2).
+ *
+ * The queue holds zero object references: flat-record arguments (such as `Result<T>`
+ * or `{ ax, ay, az }`) are decomposed into scalar/string arena slots on entry (`PUI220`).
+ */
+
+export type LensSegment =
+  | { readonly kind: "field"; readonly prop: string }
+  | { readonly kind: "index"; readonly index: number }
+  | {
+      readonly kind: "key";
+      readonly key: number | string;
+      readonly indexHint: number;
+      readonly keyFn?: (item: any, idx: number) => number | string;
+    };
+
+export type LensPath = readonly LensSegment[];
+
+export interface RecordedMessage {
+  readonly seq: number;
+  readonly tick: number;
+  readonly txId: number;
+  readonly txName: string;
+  readonly lens: LensPath;
+  readonly args: readonly unknown[];
+}
+
+const ARG_NUMBER = 0;
+const ARG_BOOLEAN = 1;
+const ARG_STRING = 2;
+const ARG_NULL = 3;
+const ARG_UNDEFINED = 4;
+const ARG_FLAT_RECORD = 5;
+
+let maxQueueCapacity = 1024;
+let overflowPolicy: "drop-oldest" | "stop" = "drop-oldest";
+
+// Parallel ring buffer arrays
+let msgCap = 256;
+let msgHead = 0;
+let msgCount = 0;
+let msgTxId = new Int32Array(msgCap);
+let msgLensSlot = new Int32Array(msgCap);
+let msgArgStart = new Int32Array(msgCap);
+let msgArgCount = new Int32Array(msgCap);
+
+// Lens table (pure path descriptors, zero model object references!)
+const lensStore: LensPath[] = [[]];
+
+// Scalar & string argument arena (reset whenever queue empties!)
+let argCap = 512;
+let argTop = 0;
+let argKind = new Uint8Array(argCap);
+let argNum = new Float64Array(argCap);
+let argStrIdx = new Int32Array(argCap);
+const argStrings: string[] = [];
+
+// DevTools message log channel
+let messageSeq = 0;
+let devLoggingEnabled = true;
+const devMessageLog: RecordedMessage[] = [];
+const txNameRegistry = new Map<number, string>();
+
+export function __pui_registerTxName(txId: number, name: string): void {
+  txNameRegistry.set(txId, name);
+}
+
+export function __pui_getTxName(txId: number): string {
+  return txNameRegistry.get(txId) ?? `tx#${txId}`;
+}
+
+export function __pui_configureQueue(
+  maxSize: number,
+  policy: "drop-oldest" | "stop" = "drop-oldest",
+): void {
+  maxQueueCapacity = Math.max(8, maxSize);
+  overflowPolicy = policy;
+}
+
+export function __pui_setDevMessageLog(enabled: boolean): void {
+  devLoggingEnabled = enabled;
+}
+
+export function __pui_getDevMessages(): readonly RecordedMessage[] {
+  return devMessageLog;
+}
+
+export function __pui_clearDevMessages(): void {
+  devMessageLog.length = 0;
+}
+
+function growMsgRing(): void {
+  const newCap = msgCap * 2;
+  const nextTx = new Int32Array(newCap);
+  const nextLens = new Int32Array(newCap);
+  const nextArgS = new Int32Array(newCap);
+  const nextArgC = new Int32Array(newCap);
+
+  for (let i = 0; i < msgCount; i++) {
+    const idx = (msgHead + i) % msgCap;
+    nextTx[i] = msgTxId[idx]!;
+    nextLens[i] = msgLensSlot[idx]!;
+    nextArgS[i] = msgArgStart[idx]!;
+    nextArgC[i] = msgArgCount[idx]!;
+  }
+
+  msgTxId = nextTx;
+  msgLensSlot = nextLens;
+  msgArgStart = nextArgS;
+  msgArgCount = nextArgC;
+  msgHead = 0;
+  msgCap = newCap;
+}
+
+function ensureArgArena(extra: number): void {
+  if (argTop + extra <= argCap) return;
+  let c = argCap;
+  while (c < argTop + extra) c *= 2;
+  const nk = new Uint8Array(c);
+  nk.set(argKind);
+  argKind = nk;
+  const nn = new Float64Array(c);
+  nn.set(argNum);
+  argNum = nn;
+  const ns = new Int32Array(c);
+  ns.set(argStrIdx);
+  argStrIdx = ns;
+  argCap = c;
+}
+
+function pushStringSlot(s: string): number {
+  const idx = argStrings.length;
+  argStrings.push(s);
+  return idx;
+}
+
+function isScalarOrNull(v: unknown): boolean {
+  const t = typeof v;
+  return t === "number" || t === "boolean" || t === "string" || v === null || v === undefined;
+}
+
+function isFlatScalarRecord(v: unknown): boolean {
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
+  const rec = v as Record<string, unknown>;
+  const keys = Object.keys(rec);
+  for (let i = 0; i < keys.length; i++) {
+    if (!isScalarOrNull(rec[keys[i]!])) return false;
+  }
+  return true;
+}
+
+/**
+ * Flatten one transaction argument into scalar/string slots.
+ * Supports scalars, strings, flat records of scalars, and `Result<FlatRecord>` wrappers,
+ * while rejecting arrays, functions, or arbitrary nested trees (`PUI220`).
+ */
+function writeFlatArg(value: unknown, allowResultEnvelope = true): void {
+  const t = typeof value;
+  if (t === "number") {
+    ensureArgArena(1);
+    argKind[argTop] = ARG_NUMBER;
+    argNum[argTop] = value as number;
+    argTop += 1;
+    return;
+  }
+  if (t === "boolean") {
+    ensureArgArena(1);
+    argKind[argTop] = ARG_BOOLEAN;
+    argNum[argTop] = (value as boolean) ? 1 : 0;
+    argTop += 1;
+    return;
+  }
+  if (t === "string") {
+    ensureArgArena(1);
+    argKind[argTop] = ARG_STRING;
+    argStrIdx[argTop] = pushStringSlot(value as string);
+    argTop += 1;
+    return;
+  }
+  if (value === null) {
+    ensureArgArena(1);
+    argKind[argTop] = ARG_NULL;
+    argTop += 1;
+    return;
+  }
+  if (value === undefined) {
+    ensureArgArena(1);
+    argKind[argTop] = ARG_UNDEFINED;
+    argTop += 1;
+    return;
+  }
+  if (t === "object" && !Array.isArray(value)) {
+    const rec = value as Record<string, unknown>;
+    const keys = Object.keys(rec);
+    const isResultWrapper =
+      allowResultEnvelope &&
+      keys.length === 2 &&
+      typeof rec.ok === "boolean" &&
+      ("value" in rec || "error" in rec);
+
+    // Validate flat record rule (`PUI220`): every field must be scalar/string/null
+    // (or the flat-record payload of a `Result<FlatRecord>` port delivery).
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!;
+      const fv = rec[k];
+      if (!isScalarOrNull(fv)) {
+        if (isResultWrapper && (k === "value" || k === "error") && isFlatScalarRecord(fv)) {
+          continue;
+        }
+        throw new Error(
+          `PUI220: Transaction argument field "${k}" must be a scalar, string, or null; pass nested structures via encode()/decode()`,
+        );
+      }
+    }
+    ensureArgArena(1 + keys.length * 2);
+    argKind[argTop] = ARG_FLAT_RECORD;
+    argNum[argTop] = keys.length;
+    argTop += 1;
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!;
+      ensureArgArena(1);
+      argKind[argTop] = ARG_STRING;
+      argStrIdx[argTop] = pushStringSlot(k);
+      argTop += 1;
+      writeFlatArg(rec[k], false);
+    }
+    return;
+  }
+  throw new Error(
+    "PUI220: Transaction argument must be a number, boolean, string, or flat record of scalars; pass arrays or nested objects via encode()/decode()",
+  );
+}
+
+function readFlatArg(cursor: { pos: number }): unknown {
+  const pos = cursor.pos++;
+  const kind = argKind[pos]!;
+  switch (kind) {
+    case ARG_NUMBER:
+      return argNum[pos]!;
+    case ARG_BOOLEAN:
+      return argNum[pos]! !== 0;
+    case ARG_STRING:
+      return argStrings[argStrIdx[pos]!] ?? "";
+    case ARG_NULL:
+      return null;
+    case ARG_UNDEFINED:
+      return undefined;
+    case ARG_FLAT_RECORD: {
+      const fieldCount = argNum[pos]!;
+      const obj: Record<string, unknown> = {};
+      for (let i = 0; i < fieldCount; i++) {
+        const keyPos = cursor.pos++;
+        const key = argStrings[argStrIdx[keyPos]!] ?? "";
+        obj[key] = readFlatArg(cursor);
+      }
+      return obj;
+    }
+    default:
+      return undefined;
+  }
+}
+
+export interface QueueOverflowHandler {
+  (policy: "drop-oldest" | "stop", maxCap: number): void;
+}
+
+let onOverflowCallback: QueueOverflowHandler | null = null;
+let currentTickForLog = 0;
+
+export function __pui_setQueueOverflowHandler(fn: QueueOverflowHandler | null): void {
+  onOverflowCallback = fn;
+}
+
+export function __pui_setQueueLogTick(tick: number): void {
+  currentTickForLog = tick;
+}
+
+/**
+ * Enqueue a transaction message into the typed-array ring queue.
+ */
+export function __pui_dispatch(
+  txId: number,
+  lens: LensPath = [],
+  args: readonly unknown[] = [],
+): boolean {
+  if (msgCount >= maxQueueCapacity) {
+    onOverflowCallback?.(overflowPolicy, maxQueueCapacity);
+    if (overflowPolicy === "stop") {
+      throw new Error(`Perceus-UI: message queue exceeded maximum capacity (${maxQueueCapacity})`);
+    }
+    // drop-oldest: advance head by 1
+    msgHead = (msgHead + 1) % msgCap;
+    msgCount -= 1;
+  }
+
+  // Validate and flatten arguments before mutating ring metadata so a PUI220 error is atomic
+  const startOffset = argTop;
+  try {
+    for (let i = 0; i < args.length; i++) {
+      writeFlatArg(args[i]);
+    }
+  } catch (err) {
+    argTop = startOffset;
+    throw err;
+  }
+
+  if (msgCount >= msgCap) {
+    growMsgRing();
+  }
+
+  const slot = (msgHead + msgCount) % msgCap;
+  const lensId = lens.length === 0 ? 0 : lensStore.push(lens) - 1;
+
+  msgTxId[slot] = txId;
+  msgLensSlot[slot] = lensId;
+  msgArgStart[slot] = startOffset;
+  msgArgCount[slot] = args.length;
+  msgCount += 1;
+
+  if (devLoggingEnabled) {
+    // Reconstruct scalar snapshot from arena so no input object reference is retained
+    const cursor = { pos: startOffset };
+    const snapArgs: unknown[] = [];
+    for (let i = 0; i < args.length; i++) {
+      snapArgs.push(readFlatArg(cursor));
+    }
+    devMessageLog.push({
+      seq: ++messageSeq,
+      tick: currentTickForLog,
+      txId,
+      txName: __pui_getTxName(txId),
+      lens,
+      args: snapArgs,
+    });
+  }
+
+  return true;
+}
+
+export function __pui_queueSize(): number {
+  return msgCount;
+}
+
+export interface DequeuedMessage {
+  readonly txId: number;
+  readonly lens: LensPath;
+  readonly argStart: number;
+  readonly argCount: number;
+}
+
+export function __pui_popMessage(): DequeuedMessage | null {
+  if (msgCount === 0) return null;
+  const slot = msgHead;
+  msgHead = (msgHead + 1) % msgCap;
+  msgCount -= 1;
+
+  const txId = msgTxId[slot]!;
+  const lensId = msgLensSlot[slot]!;
+  const lens = lensStore[lensId] ?? [];
+  const argStart = msgArgStart[slot]!;
+  const argCount = msgArgCount[slot]!;
+
+  return { txId, lens, argStart, argCount };
+}
+
+export function __pui_readArgNum(argOffset: number): number {
+  return argNum[argOffset]!;
+}
+
+export function __pui_readArgBool(argOffset: number): boolean {
+  return argNum[argOffset]! !== 0;
+}
+
+export function __pui_readArgStr(argOffset: number): string {
+  return argStrings[argStrIdx[argOffset]!] ?? "";
+}
+
+export function __pui_unflattenMessageArgs(argStart: number, argCount: number): unknown[] {
+  if (argCount === 0) return [];
+  const cursor = { pos: argStart };
+  const out = new Array<unknown>(argCount);
+  for (let i = 0; i < argCount; i++) {
+    out[i] = readFlatArg(cursor);
+  }
+  return out;
+}
+
+/**
+ * Reclaim argument arena and lens table storage once all messages in the queue have drained.
+ */
+export function __pui_compactQueueIfEmpty(): void {
+  if (msgCount === 0) {
+    msgHead = 0;
+    argTop = 0;
+    argStrings.length = 0;
+    lensStore.length = 1;
+  }
+}
+
+export function __pui_resetQueue(): void {
+  msgHead = 0;
+  msgCount = 0;
+  argTop = 0;
+  argStrings.length = 0;
+  lensStore.length = 1;
+  devMessageLog.length = 0;
+  messageSeq = 0;
+}
