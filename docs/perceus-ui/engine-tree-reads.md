@@ -75,7 +75,7 @@ The changed units passed the validator; they could not have been published and r
 **Cost.**
 
 - A string that has been read as a value is managed by the collector from then on; it is no longer freed at the moment it is replaced. For strings in a model (titles, names) this is acceptable until 3.4 removes it; they change at the pace of user actions.
-- Passing a child object out as a value (to a native function, say) ends in-place update for that subtree. Today this happens silently. With the extension the planner warns at every such insertion, and the UI compiler treats the warning as an error ([invariant I8](design.md#5-invariants)).
+- Passing a child object out as a value (to a native function, say) ends in-place update for that subtree. Today this happens silently. With the extension the planner warns at every such insertion, and the UI compiler turns the warning into a finding, which is an error in a strict build ([invariant I8](design.md#5-invariants)). One case is expected and is no finding: a field declared `Shared<T>` holds a child that is shared already, and reading it as a value changes nothing about its parent.
 
 **Scope of the change.** The planner, and the place in register lowering where the instruction is scheduled. The validator and the interpreter already support `EscapeReg` on a register in a borrowed state.
 
@@ -137,6 +137,7 @@ These changes are on the Perceus trigger paths of the [agent guide](../../AGENTS
 
 - **Model types need no rewriting at compile time.** Unions, nullable types and unions of string literals are expressed as TypeScript writes them: each variant is its own struct, and a nullable field holds a struct or `null`.
 - **Recursive types can be written directly.** A field such as `next: Node | null` is simply a tree in its natural layout.
+- **A shared island rests on what is already there.** A `Shared<T>` field is a general value slot whose content is permanently shared; the heap invariants allow a unique parent to point at a shared child (section 2), and reading that child as a value is layer 3.2. Whether the planner keeps the parent's grant in that case is checked in the qualification survey.
 - **A union of string literals may still be folded to a small integer at compile time**, as an optimization: an integer comparison is cheaper than a string comparison and the value sits in a number slot. Measurement decides.
 - **All four layers and E14 are to be done.** 3.1 and E14 keep in-place update for an application whose model has string and union fields and whose transactions change scalars; 3.2 lets strings be shown; 3.3 lets union and nullable fields be traversed; 3.4 frees a replaced string at once.
 

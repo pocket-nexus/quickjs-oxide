@@ -11,8 +11,9 @@ Perceus-UI uses standard TypeScript, TSX, and Tailwind utility classes, so your 
 | Persistent app state | `useReducer` / Zustand / Redux | `createStore` | `$state` in module | One root `interface Model` + `tx(...)` transactions |
 | Ephemeral UI state (open, draft, scroll) | `useState` | `createSignal` | `$state` in component | `const ui = local({ open: false })` (scalars & strings only) |
 | High-rate numeric buffers (FFT, IMU, particles) | `useRef(new Float32Array)` | mutable ref | plain typed array | `export const bins = buffer(Float32Array, 64)` |
-| Derived values | `useMemo` | `createMemo` | `$derived` | Plain `const left = count(m.items, ...)` in component body |
+| Derived values | `useMemo` | `createMemo` | `$derived` | Plain `const left = count(m.items, ...)` in component body; any value, including the result of an ordinary function |
 | Side effects & I/O | `useEffect` | `createEffect` / `createResource` | `$effect` | Typed `port(...)` (`fx.send`, `fx.request`) + `subscriptions(m, sub)` |
+| Existing libraries and pure computation | import and call | import and call | import and call | Import and call, from views and transactions; data they must hold lives in a `Shared<T>` field; `share(x)` and `pack<T>(x)` cross between the model's linear tree and ordinary values |
 | Timers & listeners | `useEffect` + cleanup | `onCleanup` | `$effect` teardown | Declarative `sub.every`, `sub.after`, `sub.button`, `sub.listen` |
 | Conditional rendering | `{cond && <A/>}` / ternary | `<Show>`, `<Switch>` | `{#if}` | `<Show keepAlive?>`, `<Switch><Match>`, `{cond ? <A/> : <B/>}`, early-return `switch` |
 | Keyed lists | `{items.map(x => <Row key={x.id}/>)}` | `<For each={items}>` | `{#each items as x (x.id)}` | `<For each={m.items} key={x => x.id} where={...} order={...}>` |
@@ -24,9 +25,11 @@ Perceus-UI uses standard TypeScript, TSX, and Tailwind utility classes, so your 
 
 ## 2. Five rewrites to remember
 
+None of these rewrites is needed to get a program running. Rewrites 1, 2 and the `JSON.stringify` part of 4 concern **rules of speed**: without them the code is correct, `qjsc ui dev` runs it on the reference backend and lists it as a finding, and `qjsc ui build`, which is strict, rejects it. Rewrites 3, 5 and the rest of 4 concern **rules of meaning** and are errors in every build.
+
 ### Rewrite 1: Replace `items.filter(...).map(...)` with `<For where order>`
 
-Materializing intermediate arrays in a view creates extra references to model objects (`PUI310`), disabling Perceus in-place reuse.
+A standard array method on a model array is the builtin and is never rewritten by the compiler. It creates extra references to model objects (`PUI310`), disabling Perceus in-place reuse for them. The operations that only borrow are `<For where order>` and the functions `some`, `find`, `count`, `select` and the rest.
 
 ```tsx
 // React — allocates 2 arrays + N VNodes every render:

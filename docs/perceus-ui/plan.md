@@ -42,7 +42,7 @@ Stages are named by letter and express dependency, not dates. This page gives no
    - compile the existing Solid factory application to bytecode, run it in OXIDE mode, and compare frame times with the same application in JS mode. This gives the gap between the two engines on the target chip and is the first device number for the OXIDE path;
    - run a few fixed programs and record interpretation speed, the collection pause at several live-heap sizes, and the difference between PSRAM and internal RAM;
    - run the hand-written target-shape code (item 3) on the device through the linear frame hooks, for the first frame times of this architecture on real hardware, beside JS mode and AOT mode.
-5. **A qualification survey**: the examples of the [programming model](programming-model.md), written as the TypeScript equivalent of their generated code, are compiled with the current engine in Perceus report mode, and every construct the planner refuses is recorded. To be able to use models with string and union fields at all, the [inspect-only reads](engine-tree-reads.md#31-inspect-only-reads) step is made in the planner first. Output: the list of constructs the planner extension must cover, and the final form of the [engine work items](implementation.md#9-engine-work-items) table.
+5. **A qualification survey**: the examples of the [programming model](programming-model.md), written as the TypeScript equivalent of their generated code, are compiled with the current engine in Perceus report mode, and every construct the planner refuses is recorded. One of them has a `Shared<T>` field, to confirm that a unique parent with a shared child that is read as a value keeps its grant. To be able to use models with string and union fields at all, the [inspect-only reads](engine-tree-reads.md#31-inspect-only-reads) step is made in the planner first. Output: the list of constructs the planner extension must cover, and the final form of the [engine work items](implementation.md#9-engine-work-items) table.
 6. **Three deciding experiments**, each ending in a one-page conclusion:
    - the encoding of host operations: direct calls against a command buffer ([7.3](implementation.md#73-encoding-host-operations));
    - the instruction sequence for a transaction's scalar write: a spread with a reuse check against a direct slot write ([2.5](implementation.md#25-transactions));
@@ -73,19 +73,21 @@ That the present path (Solid on QuickJS-NG) does not meet the frame budget on th
 
 **Deliverables, framework side.**
 
-5. Model layout: struct table, path table, reordering of literal keys, generated codecs, structure hash;
+5. Model layout: struct table, path table, reordering of literal keys, generated codecs, structure hash; shared fields, `share` and `pack`;
 6. Transaction compilation: write sets, ownership rules, the catalogue of emitted shapes with a qualification test for each, splitting, step dispatch;
-7. The diagnostics infrastructure and `PUI1xx`, `PUI2xx`, `PUI7xx`;
-8. `qjsc ui check` and `qjsc ui build`; the `run(tx, model, …)` test entry.
+7. The diagnostics infrastructure with the two classes of rule and the strict switch, and `PUI1xx`, `PUI2xx`, `PUI7xx`;
+8. `qjsc ui check` and `qjsc ui build`; the `run(tx, model, …)` test entry;
+9. The reference implementation of transactions: copy-on-write drafts on a frozen model, revoked when the transaction ends. It comes before the compiled path it is compared with.
 
 **Exit criteria.**
 
 - ordinary programs are unaffected by the front-end additions: the Test262 vector, the position cases and the Sweep pass;
-- every construct the qualification survey found refused is now either accepted by the planner or reported as an error at its source position;
+- every construct the qualification survey found refused is now either accepted by the planner or reported as a finding at its source position;
 - a representative set of transactions compiles, and each transaction and step function is granted in-place update: the counter, to-do and timer of the tutorials, and several written to the needs of the StopWatch factory application — with string and union fields, with list insertion and removal, changing only a top-level scalar, and the largest one;
 - every implemented diagnostic code has an accepted and a rejected example and points at the original source;
 - codecs round-trip randomly generated models;
-- the transaction corpus produces the same model encoding with Perceus on and off.
+- the transaction corpus produces the same model encoding with Perceus on and off, and on the reference implementation;
+- every rule of speed implemented so far has an example that a strict build rejects and that runs on the reference implementation with the result of its plain JavaScript reading.
 
 ### 3.3 Stage C: view compilation
 
@@ -93,14 +95,14 @@ That the present path (Solid on QuickJS-NG) does not meet the frame budget on th
 
 **Deliverables.**
 
-1. **The reference backend and the semantic differential**, with the random application generator. It is finished before the items below;
+1. **The reference backend and the semantic differential**, with the random application generator. It is finished before the items below, and it is also what a permissive build runs when an application has findings;
 2. JSX parsing and the view description; view analysis: binding time, read sets, slot allocation, handler hoisting and captures, component calls and prop flattening, slots;
 3. The dirty-path system: bit allocation, levels, the two bits of an array and the dirty-row buffer;
-4. Regions: `Show`, `Switch`, `For`, `Index`; `local`; derived values; the borrow-only rewriting of array combinators;
+4. Regions: `Show`, `Switch`, `For`, `Index`; `local`; derived values of any type and their value slots; the borrow-only array functions (`some`, `count`, `select` and the rest); calls to ordinary functions from views; `For` over a shared or derived array;
 5. The corresponding parts of the kernel: queue, regions, list reconcile, row pool;
 6. The style compiler and `DCST` output, with a byte-for-byte differential against PocketJS's implementation;
 7. Engine items E4 (linear array operations) and E7 (counters), and [navigation through untyped children](engine-tree-reads.md#33-navigation-through-untyped-children);
-8. `PUI3xx`, `PUI4xx`, `PUI5xx`, `PUI8xx`; the build report.
+8. `PUI3xx`, `PUI4xx`, `PUI5xx`, `PUI8xx`; the build report with its list of findings.
 
 **Exit criteria.**
 
@@ -108,7 +110,7 @@ That the present path (Solid on QuickJS-NG) does not meet the frame budget on th
 - the semantic differential passes on the fixed corpus, and random generation has run for the agreed duration with nothing new found;
 - the linearity and allocation gates pass on the operations group: no reuse miss, no inflation, no shared mark on the model;
 - the style table equals PocketJS's implementation byte for byte on its test corpus;
-- a rehearsal of the dialect: two pages of the StopWatch factory application are written with what exists so far, and whatever the rules cannot express or make awkward is recorded ([risk R4](#7-risk-register));
+- a rehearsal of the dialect: two pages of the StopWatch factory application are written with what exists so far, first as a permissive build and then brought to a strict one. Whatever the rules cannot express or make awkward is recorded, and so are every finding that was hard to remove and whether the reference backend was fast enough to develop against ([risks R4 and R15](#7-risk-register));
 - **the performance checkpoint**: with hero and stats ported, steady-frame instructions are compared with Stage A's framework-comparison baseline. If the final gate is met, continue; if not but the ablations show a clear way to it, adjust and continue; otherwise stop and reassess ([risk R1](#7-risk-register)).
 
 ### 3.4 Stage D: kernel and host
@@ -124,7 +126,7 @@ That the present path (Solid on QuickJS-NG) does not meet the frame budget on th
 5. Input: key edges, touch and gestures, the hit table;
 6. Error recovery: checkpoints, the atomic mode of development builds, `ErrorBoundary`, `onError`;
 7. Engine items E2 (the state survives a throwing step), E3 (non-retaining host calls) and, with E3, [borrowed strings](engine-tree-reads.md#34-borrowed-strings-a-replaced-string-is-freed-at-once) with their validator rule and proof;
-8. `perceus-ui/test`, `qjsc ui test`, tapes and `qjsc ui replay`;
+8. `perceus-ui/test`, `qjsc ui test`, tapes and `qjsc ui replay`; the replay check on every tape a test records;
 9. The host conformance suite; the adapter for the PocketJS simulator host;
 10. `PUI6xx`.
 
@@ -174,7 +176,7 @@ That the present path (Solid on QuickJS-NG) does not meet the frame budget on th
 **Exit criteria.**
 
 - every required row except the tooling rows is done; every item of PocketJS's existing framework layer has a counterpart;
-- the StopWatch factory application passes its smoke tapes on the device, and its build report holds no warning other than operations done by copying;
+- the StopWatch factory application is a strict build with no finding and passes its smoke tapes on the device;
 - the application's largest view function, after automatic splitting, passes the ownership check.
 
 ### 3.7 Stage G: tools and documentation
@@ -265,7 +267,7 @@ The engine version the guest pins moves forward as engine items land, and every 
 | R1 | The performance advantage does not show up, or is small | Stage A's baseline shows the controls already fast enough on this engine; or Stage C's checkpoint misses the gate | ablations locate the cost; the candidate improvements, in order, are the direct slot write, the command buffer, a fused patch instruction, a fast path for host calls. If the gate is still missed after all of them, stop and review the premises of the architecture |
 | R2 | An engine item is harder than expected, or causes a performance regression | an item fails the Sweep or the gate on the size of the interpreter loop | each item lands alone; a new opcode goes on the cold path, out of the hot loop; E8 is done only if measurement shows it necessary |
 | R3 | Landing on the device is blocked | OXIDE mode does not come up on the StopWatch, or interpretation in PSRAM is clearly too slow | the toolchain and the guest exist in early form; the device probes are at the very front of Stage A, where such problems show |
-| R4 | The dialect's rules are too strict and developers go around the architecture | writing the StopWatch factory application meets a need the rules cannot express; the usability trial fails | every rule has an alternative form and an automatic rewrite; two pages of the application are rehearsed at the end of Stage C |
+| R4 | The dialect's rules are too strict and developers go around the architecture | writing the StopWatch factory application meets a need the rules cannot express; the usability trial fails | rules of speed do not block development and each names the form to write instead; ordinary JavaScript is called directly and its data has a home in the model; two pages of the application are rehearsed at the end of Stage C |
 | R5 | The front-end additions change the behaviour of ordinary programs, or regress a performance gate | Test262, the position cases or the Sweep fail after an addition | the additions are gated by those checks from the first commit; each addition lands alone; the constructs are recognized only by their resolved import from `perceus-ui`, so a program that does not import it takes none of the new paths |
 | R6 | A soundness defect in incremental update (a missed dirty bit, a stale cache, a wrong reconcile) | any failure of the semantic differential | the reference backend comes first; the random generator runs for long periods; a failing case is reduced and joins the fixed corpus |
 | R7 | A generated function exceeds the register window or the planner's limits | a large component fails the ownership check or code generation | automatic splitting at region boundaries; verified early with the largest page of the factory application |
@@ -275,6 +277,8 @@ The engine version the guest pins moves forward as engine items land, and every 
 | R11 | A Stage A experiment overturns an assumption of the design | the experiment's conclusion | every experiment has an alternative in the design: three encodings of host operations; two instruction sequences for a scalar write; text can go through the byte-buffer operation |
 | R12 | The planner has more gaps than are known. C14's two gaps were confirmed only during review and experiment, which shows the list of "the engine as it is" may be incomplete | the qualification survey finds a refused construct that is in no table | the survey is in Stage A; the first choice is to extend the planner to accept what the validator already allows, as the first layer of E13 does; an item that needs a new validator rule or an addition to the proof is planned on its own |
 | R13 | On the target chip the engine interprets more slowly than the engine the device uses today | the engine speed ratio from the device probes | the framework comparison still holds, but the whole-stack comparison does not; speeding up the engine is planned separately and is not part of this plan |
+| R14 | An ordinary function that is not pure | a replay differs from its recording | the replay check runs on every tape a test records and names the first frame and path that differ; the known impure builtins are rejected in application modules; ordinary modules are marked by name, so the unanalysed part of an application can be listed |
+| R15 | The permissive path hides the cost until a release is built, or the reference backend is too slow to develop against on the device | the acceptance application reaches Stage F with many findings; the rehearsal at the end of Stage C cannot be used on the device in a permissive build | the count of findings is shown at every build and tracked weekly; a strict check runs in continuous integration; if the reference backend is too slow, the two backends are mixed within one application, compiled code for the clean functions |
 
 ## 8. Measures to track
 
@@ -285,6 +289,7 @@ Recorded and published every week:
 - image size, and the kernel's share of it;
 - the number of diagnostic codes covered by the corpus; how long the semantic differential has run with nothing new found;
 - the number of required rows of the completeness table that are done;
+- the number of findings left in the acceptance application and in each example application; it reaches zero before a release;
 - on the device, the 95th percentile and the worst frame time.
 
 ## 9. First steps

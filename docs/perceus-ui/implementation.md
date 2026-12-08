@@ -11,6 +11,7 @@ A code fragment marked as an illustration shows a shape, not literal output. Whe
 | The engine's front end, `src/engine/compiler/` | TSX parsing, the view description, per-function summaries and the link step are added here ([Design D9](design.md#d9-one-front-end-the-existing-one)). Model layout, transaction and view compilation, dirty-bit allocation, the style compiler and the diagnostics sit beside them behind a new feature `ui` of the root crate. File layout is the implementer's choice and must pass `scripts/checks/check-source-layout.py` |
 | `apps/cli/src/qjsc.rs` | the `qjsc ui` subcommands |
 | `packages/perceus-ui/` | the runtime kernel, the type declarations, `nav`, `kit`, `test`; all written in the dialect itself or in its host-module subset |
+| The reference backend | the plain implementation of what a program means ([2.11](#211-the-reference-backend)): copy-on-write drafts and a view rendered whole. It is the other side of the semantic differential and what a permissive build with findings runs. Where its parts live is the implementer's choice |
 | Host driver | Rust code that implements the [linear application protocol](#7-the-linear-application-protocol-and-the-host-contract). It depends only on `quickjs-oxide-core` (`no_std` with `alloc`) so that an embedded host uses it directly |
 | `tests/ui/`, `packages/perceus-ui/tests/` | snapshot and differential tests of the compiler; runtime tests |
 | `scripts/benchmark/oxbench/` | the commands of `bench.py ui` |
@@ -19,7 +20,7 @@ A code fragment marked as an illustration shows a shape, not literal output. Whe
 
 ### 2.1 Stages
 
-A Perceus-UI application goes through the same pipeline as any program. The stages in bold are what the framework adds; the rest exist today.
+A Perceus-UI application goes through the same pipeline as any program. The stages in bold are what the framework adds; the rest exist today. A diagnostic's code decides its class, and the class together with the strict switch decides whether it is an error or a finding (2.8); the stages are the same in either case.
 
 | Stage | Input | Output | Diagnostics |
 | --- | --- | --- | --- |
@@ -44,7 +45,7 @@ There is one front end, the engine's. The framework adds to it; it does not sit 
 
 **After resolution.** Summaries are computed on the resolved code of the marked ranges, so the answer to "what does this name refer to" is the engine's own: hoisting, shadowing and imports are not reimplemented. Source positions stay on the code as they do for any construct, so run-time errors, ownership diagnostics and the disassembly point at the user's `.tsx` with no remapping.
 
-**Ordinary code.** A helper that no view or transaction calls is compiled as any TypeScript function. A helper that a view or a transaction does call gets two extra checks: purity, and that it only reads the model it is given.
+**Helpers and ordinary code.** A function of an application module that no view or transaction calls is compiled as any TypeScript function. One that a view or a transaction does call is an **analysed helper**: it gets a summary and two extra checks, purity, and that it only reads the model it is given. A function of an **ordinary module** gets neither. It is compiled as any program is and its summary is "unknown": a call to it is taken to read the whole of every argument and to keep every argument. That one assumption is why an object of the linear tree handed to it is a finding (`PUI111`), and why nothing else about it needs checking.
 
 **Behaviour of existing programs.** None of this may change how a JavaScript or TypeScript program without these constructs compiles. Test262, the position cases and the Sweep gate the additions.
 
@@ -54,13 +55,15 @@ There is one front end, the engine's. The framework adds to it; it does not sit 
 - The link step compiles them into one unit: each module's top-level bindings keep their own scope, and an import refers to the exporting binding directly.
 - One type environment spans the unit, so a model literal in one module packs against a layout declared in another (C5).
 - **Reachability**: a top-level declaration not referenced from the entry point is left out of the image. The same holds for the runtime kernel, so a capability the application does not use (virtual lists, text input, a kind of gesture) takes no space.
-- A host module is compiled as usual and marked as not requiring in-place update.
+- A host module is compiled as usual and marked as not requiring in-place update. So is an ordinary module; the rule against module-level mutable bindings does not apply inside either.
 
 ### 2.4 Model layout
 
 - **Struct table.** For every model struct, the order of its fields and the storage class of each. A generic model type is expanded per type argument into a concrete declaration; each variant of a union is its own struct. A literal's keys are reordered to declaration order so that the engine recognizes it as a `PackedStruct`. A union of string literals may be folded to a small integer in a number slot, as an optional optimization.
 - **Path table.** One number for each static path from the root through struct fields. An array is one path node; its element type starts a separate **mask domain** whose paths are relative to the element.
 - **Codecs.** An encode and a decode function for every type that appears in an `encode` or `decode` call, in checkpoints or in developer tools. An encode function borrows the model read-only; it reads fields and concatenates strings, and calls no native function that would mark its arguments (C1, C6). The wire format is compact text of the implementer's choice, provided it carries the structure hash, can be decoded as a stream, and is deterministic for a given model.
+- **Shared fields.** A field of type `Shared<T>` is one general value slot in its parent's layout and one node in the path table. Nothing below it has a layout, a path or a mask domain. The value in the slot is an ordinary object, permanently marked shared; a unique parent may point at a shared child ([Tree reads, section 2](engine-tree-reads.md#2-why-the-limit-is-in-the-planner-and-not-in-the-ownership-model)), so an island does not disturb the planning of the tree around it. Its codec is generated from `T`, and is the general plain-data codec for `Json`.
+- **Crossing functions.** `share` and `pack<T>` are generated per type, as the codecs are. `pack<T>` reads an ordinary value field by field and builds packed literals; `share` of a linear slice builds ordinary objects from a borrow; `share` of an ordinary value returns it, and in a development build checks that it is plain data and freezes it. None of them calls a native function on a linear object.
 - **Structure hash.** A hash of the normalized description of the model type, written into the manifest and used by hot reload and persistence to decide whether `migrate` is needed.
 
 ### 2.5 Transactions
@@ -68,7 +71,8 @@ There is one front end, the engine's. The framework adds to it; it does not sit 
 **Analysis.** For each transaction:
 
 - **the write set** W: the paths written, with unconditional writes kept apart from writes inside a branch; for an array path, "an element changed" is kept apart from "the structure changed";
-- **ownership rules**: every non-scalar right-hand side is a new value, a moved value or the result of `clone` (`PUI110`); a draft cursor does not escape (`PUI212`);
+- **ownership rules**: every non-scalar right-hand side stored in the linear tree is a new value, a moved value or the result of `clone` or `pack` (`PUI110`); a draft cursor does not escape (`PUI212`, `PUI215`); a draft slice is not an argument of an ordinary function (`PUI111`);
+- **writes through a shared field**: emitted in the same spread shapes, expected to copy and not to be planned in place, and recorded as a write of the field as a whole;
 - **commands**: the uses of `fx`. `fx.send(P.op(a, b))` becomes a write of (port number, operation number, arguments) to the command queue, with no command object; the callback of `fx.request` is hoisted as a handler.
 
 **Emission.** A draft write is emitted as code in one of a fixed set of shapes, each of which the Perceus planner plans as an in-place update. The table gives the meaning of each in source terms:
@@ -85,7 +89,7 @@ There is one front end, the engine's. The framework adds to it; it does not sit 
 
 The planner recognizes shapes, and a semantically equal form written differently may fall back to copying ([record](engine-tree-reads.md#4-a-second-gap-found-in-the-same-experiments-shallow-updates-on-a-tree)). The catalogue of emitted shapes is therefore exact, each shape has a qualification test in the engine, and a shape is added only after the planner and the validator support it. Because the front end emits code, not text, the shapes are reproduced exactly every time.
 
-**Declared ownership.** A step function and every transaction function declare that parameter 0 enters as a unique tree and leaves as one. The planner takes the declaration as its starting state and must keep it; if it cannot, the build fails (2.8).
+**Declared ownership.** A step function and every transaction function declare that parameter 0 enters as a unique tree and leaves as one. The planner takes the declaration as its starting state and must keep it; if it cannot, that is `PUI801` (2.8).
 
 **Splitting.** A transaction that would exceed a limit of C3 is split at statement boundaries into a chain of functions that pass the state along linearly; if it cannot be split the error is `PUI802`.
 
@@ -97,9 +101,9 @@ The planner recognizes shapes, and a semantically equal form written differently
 
 **Binding time.** Each expression in a view is static (it depends only on constants) or dynamic (it depends on props, a `Focus`, a local transient or a derived value). The decision comes from the summary of the expression's resolved code, not from naming conventions. A static attribute goes into the mount code and is written once; a dynamic one becomes a binding.
 
-**Read sets.** For each binding, the set R of paths it reads. A helper's result depends on the read sets of all its arguments, and its purity is checked along the call graph. A derived value's read set is that of its initializer, and a binding that uses it inherits it.
+**Read sets.** For each binding, the set R of paths it reads. A helper's result depends on the read sets of all its arguments, and its purity is checked along the call graph. A call to an ordinary function reads the whole of each argument. A read of any part of a shared field reads the field. A derived value's read set is that of its initializer, and a binding that uses it inherits it.
 
-**Slot allocation.** A numeric binding gets a number slot; a text binding gets a number slot for each number it depends on and caches no string (section 4); a node gets a node slot; each captured value of each handler gets a capture slot; each `local` field gets a local slot. The slot counts of a component are compile-time constants and form its **instance layout**.
+**Slot allocation.** A numeric binding gets a number slot; a text binding gets a number slot for each number it depends on and caches no string (section 4); a node gets a node slot; each captured value of each handler gets a capture slot; each `local` field gets a local slot; a derived value that is not a number gets a value slot. The slot counts of a component are compile-time constants and form its **instance layout**.
 
 **Handlers.** A handler arrow is hoisted to a module-level function and given a handler number. The scalars and strings it uses are written to capture slots at patch time, and only when their read set is dirty; a `Focus` it uses is encoded as a lens number, with the row instance if it is inside a list.
 
@@ -124,12 +128,23 @@ Generated functions go through the same stack code and register lowering as ever
 
 ### 2.8 Ownership check
 
-Each step, transaction, view, subscription and codec function declares how it receives the model. The planner reports, per function, whether it granted the declaration:
+Each step, transaction, view, subscription and codec function declares how it receives the model, and the planner reports, per function, whether it granted the declaration. A refusal is `PUI801`. The diagnostic points at the source construct responsible and gives the planner's reason: where a value escapes, which read created an alias, which call keeps an argument.
 
-- when a step cannot be planned as an in-place update, or a view as a read-only borrow, the build fails (`PUI801`). The diagnostic points at the source construct responsible and gives the planner's reason: where a value escapes, which read created an alias, which call keeps an argument;
-- the **build report** also lists: array operations done by copying, merged dirty bits, split functions. It is a build product, for people and tools.
+`PUI801` is the last of the rules of speed and the net under the others. The summaries catch most causes earlier and name them better (`PUI110`, `PUI111`, `PUI213`, `PUI310`); what they miss, the planner still refuses.
 
-This turns I8 from a convention into a mechanism: once an application builds, its state is known to be updated in place. The bytecode validator checks again when the image is loaded, as a second line of defence independent of the compiler.
+**One path for every diagnostic.** The pipeline has one setting, strict or permissive ([Design 5.3](design.md#53-two-classes-of-rule-one-switch)). It changes the severity of the rules of speed and, through that, the backend. It changes nothing about analysis: both kinds of build compute the same findings.
+
+| | Permissive build | Strict build |
+| --- | --- | --- |
+| a rule of meaning is broken | error | error |
+| a rule of speed is broken | finding (a warning) | error |
+| what runs | compiled code when there is no finding; otherwise the whole application on the reference backend (2.11) | compiled code |
+
+**The build report** names the backend the build runs on and lists every finding with its position, what is lost — which subtree stops being updated in place, which call allocates — and the form to write instead. It also lists what is not a finding and still costs: array operations done by copying, crossings through `share` and `pack`, calls to ordinary functions with the paths they depend on, merged dirty bits, split functions. It is a build product, for people and tools.
+
+The manifest fragment records whether the build was strict; `qjsc ui pack` makes a release bundle only from a strict build.
+
+This turns I8 from a convention into a mechanism: once an application passes a strict build, its state is known to be updated in place, and until then the report says exactly where it is not. The bytecode validator checks again when the image is loaded, as a second line of defence independent of the compiler.
 
 ### 2.9 Styles
 
@@ -142,7 +157,19 @@ This turns I8 from a convention into a mechanism: once an application builds, it
 
 ### 2.10 Diagnostics
 
-A diagnostic is a structured value: a code, a severity, a main range, related ranges, a cause, and a suggested change as text edits a machine can apply. The compiler does not stop at the first error; each module collects its own. `qjsc ui check --json` prints the machine-readable form for editor integration and for code-generating tools.
+A diagnostic is a structured value: a code, a class (meaning or speed), a severity that follows from the class and the strict switch, a main range, related ranges, a cause, and a suggested change as text edits a machine can apply. The compiler does not stop at the first error; each module collects its own. `qjsc ui check --json` prints the machine-readable form for editor integration and for code-generating tools.
+
+### 2.11 The reference backend
+
+The reference backend is the meaning of [Design 5.1](design.md#51-what-a-program-means) made executable. It has two uses: it is the other side of the semantic differential ([test layer 3](quality-and-tooling.md#5-test-layers)), and it runs an application that has findings in a permissive build. It has to be correct and plain. Its speed is not a goal.
+
+- **The model** is an ordinary JavaScript value with no packed layout. It is deeply frozen, so a write outside a transaction throws at the statement that makes it.
+- **A draft** is copy-on-write. A transaction receives a draft of its slice; a write copies the objects on the path from the root to the written field, once per transaction, and leaves the model it started from untouched. Every standard JavaScript form works on a draft with its ordinary meaning: `try`, closures, native methods. When the transaction returns, the draft becomes the next model and is revoked, and a later use throws (`PUI215`). When it throws, the draft is dropped, so every transaction is atomic. Whether copy-on-write is done with a proxy or with a private copy of the slice is the implementer's choice.
+- **A view** runs from the start after every commit and produces a complete description of the scene; the difference from the previous description is applied to the host. There are no dirty bits, no slots and no hoisting: a handler is an ordinary closure, a class string is resolved as the program runs through `ui.__styleId` ([Protocol](protocol.md)), and a local transient or a derived value may hold anything.
+- **The kernel contract is the same.** Messages, the queue, subscriptions, ports, checkpoints and the frame pipeline are those of section 6, and the host sees the same protocol. A tape recorded on one backend replays on the other.
+- **The front end is the same.** The reference backend takes the same parsed program. The rules of meaning are checked identically, and the analysis behind the rules of speed still runs, so the report is complete.
+
+Agreement between the two backends is required for every program a strict build accepts, and is what layer 3 tests. For a program with findings only the reference backend runs, so there is nothing to agree with; its behaviour there is the definition.
 
 ## 3. Dirty paths
 
@@ -187,7 +214,7 @@ A transaction's unconditional writes are merged into one constant, set once when
 
 ## 4. Slots and instance layout
 
-A session owns the following stores. All are typed arrays or ordinary arrays held only by the runtime, and none contains a model object.
+A session owns the following stores. All are typed arrays or ordinary arrays held only by the runtime, and none contains an object of the linear tree.
 
 | Store | Element | Content |
 | --- | --- | --- |
@@ -195,6 +222,7 @@ A session owns the following stores. All are typed arrays or ordinary arrays hel
 | number slots | 64-bit floats | the last value of a numeric binding; a style id; a number a text binding depends on. Initialized to NaN so that the first comparison differs |
 | capture slots | one set of numbers, one of strings | values a handler uses |
 | local slots | one set of numbers, one of strings | `local` fields |
+| value slots | an ordinary array | a derived value that is not a number: an index view, or an ordinary value computed from scalars, shared islands or copies |
 
 **A text binding caches no string.** Storing a string in any container that is not unique marks it shared, after which only a full collection frees it. So: for text formatted from numbers the cache holds those numbers, and only when one changes is the text rebuilt and handed to the host, the temporary string being dropped after use; text that shows a string field of the model is not compared at all and follows its dirty bit. In the second case a spurious bit sends one extra text operation to the host, a deliberate trade.
 
@@ -436,7 +464,7 @@ These are the changes Perceus-UI needs in quickjs-oxide. Each falls on a path th
 | E14 | An update that changes only a top-level scalar field is planned in place when the state has children | the second half of C14: today the most common transaction copies every time | full suite | Stage B | yes |
 | E1 | Declared ownership and a structured report: a function can declare "parameter 0 is a unique tree in and out" or "is a borrowed tree"; the planner reports its conclusion and its reason with source positions; a build can require the grant | the ownership check (2.8) | Sweep, compile benchmarks | Stage B | yes |
 | E2 | `step_linear` keeps or hands back the state when the step function throws; an entry that clones before stepping | recovery (6.4), C4 | full suite | Stage D | yes |
-| E3 | Host calls that do not retain: a host can declare that a native function keeps none of its arguments, and calling it does not mark them shared | no garbage from dynamic text, C1 | full suite | Stage D | yes |
+| E3 | Host calls that do not retain: a host can declare that a native function keeps none of its arguments, and calling it does not mark them shared. The declaration is accepted only for a leaf operation, one that takes numbers, booleans and strings and never calls back into JavaScript. It is not offered for builtins that can re-enter, such as `JSON.stringify` and the array iteration methods | no garbage from dynamic text, C1 | full suite | Stage D | yes |
 | E4 | Linear array operations: append, pop, insert, remove, swap, truncate, in place when the array is unique | C7 | full suite, and `scaling` | Stage C | yes |
 | E6 | The Lean proof of the ownership lattice brought from 8 states to the 11 in code, with the step and borrow protocol of the linear root and the rules E13 adds | C13: the tree states the view borrow relies on have no machine-checked proof today | Lean check | with E13 | yes |
 | E7 | Perceus and allocation counters readable through the root API and `qjs` without disturbing the fast path | the test gates for "no garbage, no fallback to copying" | Sweep | Stage C | yes |
@@ -451,11 +479,12 @@ Notes:
 - **E13 and E14 block everything, and they are planner work.** The limit comes from the planner's caution; the validator's lattice already allows these reads. The first layer of E13 (inspect-only reads) has a trial change of about ten lines as evidence of feasibility: the tree borrow was granted, 36 collections became none, and the heap invariants held under frequent collection. The other layers and E14 have not been tried.
 - **E3 and E4 set the reach of "steady state leaves no garbage".** Without E3, every formatted text handed to the host leaves a string that only a full collection frees; without E4, every list insertion or removal copies the whole array.
 - **This table may be incomplete.** C14's two gaps were confirmed only while this design was reviewed and tested. [Stage A](plan.md#31-stage-a-foundations) includes a qualification survey: the examples of the [programming model](programming-model.md), written as the TypeScript equivalent of their generated code, are compiled with the current engine and every construct the planner refuses is recorded.
+- **Shared islands need no engine item of their own, as far as is known.** A `Shared<T>` field is a general value slot whose content is permanently shared. The heap invariants already allow a unique parent to point at a shared child, and reading such a child as a value is the second layer of E13. The qualification survey of Stage A confirms this with a model that has a shared field, and adds an item if it does not hold.
 - A new opcode must stay out of the interpreter's hot loop: the repository gates the size of `run_at`, and little room is left.
 
 ## 10. Memory
 
-**What is promised.** "Steady state leaves no garbage" means: updates that recur with frames or timers — changing number and boolean fields, text formatted from numbers, changing a field of a list row — produce no object that needs a full collection to be freed. Things that happen with user actions — typing text, adding or removing a list item, changing page, receiving the result of a request — may produce a small number of objects managed by the collector.
+**What is promised.** The promise is made for a strict build. "Steady state leaves no garbage" means: updates that recur with frames or timers — changing number and boolean fields, text formatted from numbers, changing a field of a list row — produce no object that needs a full collection to be freed. Things that happen with user actions — typing text, adding or removing a list item, changing page, receiving the result of a request — may produce a small number of objects managed by the collector.
 
 **When collection runs.** The collection policy is manual (8.2); the kernel triggers it in idle frames and at page changes. In tests and release gates, "no collection" means that during the tape no collection was forced by heap growth.
 
@@ -471,9 +500,12 @@ Notes:
 | reorder a list | with actions | no | the reconcile works in typed arrays owned by the session |
 | mount a page or a row | with actions | no in the JavaScript heap; the host creates nodes | slots come from a free list or from growing a store |
 | emit a command, receive a request result | with actions | strings in the result | |
+| read a shared island; call an ordinary function | when a path it depends on changes | whatever the function allocates | ordinary values, managed by the collector; a derived value is computed again only when dirty |
+| `share` of a linear slice; `pack<T>` | with actions | one copy; for `pack`, the ordinary value it was built from | counted in the build report |
+| write inside a shared island | with actions | the old objects along the changed path | an immutable update in the ordinary sense |
 | checkpoint | rare | one encoded text | |
 
-Resident memory has five parts: the decoded code (C12), the model's struct slabs, the numeric workspaces, the session's slot stores, and the kernel's queues and tables. Each is visible in `MemoryReport` and appears in the memory column of the [benchmarks](quality-and-tooling.md#7-benchmarks-and-comparisons).
+Resident memory has six parts: the decoded code (C12), the model's struct slabs, the shared islands and cached derived values (ordinary objects), the numeric workspaces, the session's slot stores, and the kernel's queues and tables. Each is visible in `MemoryReport` and appears in the memory column of the [benchmarks](quality-and-tooling.md#7-benchmarks-and-comparisons).
 
 ## 11. Safety and resource limits
 

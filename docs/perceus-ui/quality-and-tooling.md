@@ -8,24 +8,26 @@ Everything is in the one binary `qjsc`, under the subcommand group `qjsc ui`. Co
 
 | Command | Does | Main output |
 | --- | --- | --- |
-| `qjsc ui check <entry>` | parsing and all static analysis, no image. `--json` prints structured diagnostics | diagnostics |
-| `qjsc ui build <entry> -o <dir>` | a full build | code image, a position table for debugging, style table, manifest fragment, build report |
-| `qjsc ui dev <entry>` | watches the source, rebuilds incrementally, pushes the new image to a simulator or a connected device and keeps the model | a running application |
-| `qjsc ui test [dir]` | runs test files on the Rust headless host | results; a tape on failure |
+| `qjsc ui check <entry>` | parsing and all static analysis, no image. Permissive by default: rules of speed are listed as findings; `--strict` makes them errors. `--json` prints structured diagnostics | diagnostics |
+| `qjsc ui build <entry> -o <dir>` | a full build. Strict by default; `--no-strict` makes a development build | code image, a position table for debugging, style table, manifest fragment, build report |
+| `qjsc ui dev <entry>` | watches the source, rebuilds incrementally, pushes the new image to a simulator or a connected device and keeps the model. Permissive; shows the count of findings and the backend in use at every rebuild | a running application |
+| `qjsc ui test [dir]` | runs test files on the Rust headless host and replays every tape a test records. Permissive by default; `--strict` builds as a release does | results; a tape on failure |
 | `qjsc ui replay <tape>` | replays a tape, printing a checksum per frame, or stops at a given frame and exports the model | checksums, model text |
 | `qjsc ui inspect <image or dir>` | size breakdown, each generated function against its limits, dirty-bit allocation, style-table statistics | a report |
-| `qjsc ui pack <dir> --pak <assets>` | merges the code products with the assets and writes a `.pkb` bundle | `.pkb` |
+| `qjsc ui pack <dir> --pak <assets>` | merges the code products with the assets and writes a `.pkb` bundle. Takes a strict build; a permissive one is packed only with `--dev`, as a development bundle | `.pkb` |
 | `qjsc ui new <name>` | creates a project from a template | a project skeleton |
 
 `build` can print the intermediate forms of a compilation — the view description, the summaries, the generated functions' code — for investigation and for snapshot tests.
 
-**The build report** is a fixed product of `build`. It lists each transaction's write set and emitted shapes, array operations done by copying, split functions, the allocation and merging of dirty bits, each component's slot counts, and the bytes of each part of the image. It answers questions like "why does my application still produce garbage" without anyone reading generated code.
+**Strict and permissive.** There is one switch ([Design 5.3](design.md#53-two-classes-of-rule-one-switch)). A rule of meaning is an error whatever its position. A rule of speed is a finding in a permissive build and an error in a strict one. The defaults put the switch off while developing and on for a release: `check`, `dev` and `test` are permissive, `build` and `pack` are strict, and `--strict` or `--no-strict` overrides either. A permissive build of an application with no finding is the same compiled code a strict build gives; with findings, the application runs on the [reference backend](implementation.md#211-the-reference-backend), and its frame times mean nothing.
+
+**The build report** is a fixed product of `build`. It names the backend the build runs on and lists every finding with its position, what is lost and what to write instead. It also lists each transaction's write set and emitted shapes, array operations done by copying, crossings through `share` and `pack`, calls to ordinary functions, split functions, the allocation and merging of dirty bits, each component's slot counts, and the bytes of each part of the image. It answers questions like "why does my application still produce garbage" and "what stands between this build and a release" without anyone reading generated code.
 
 ## 2. Diagnostics
 
 The shape of a diagnostic is in [Implementation](implementation.md#210-diagnostics) and the list of codes in [Programming model](programming-model.md#16-dialect-rules-and-diagnostic-codes). The requirements on quality:
 
-- every rule has at least one rejected and one accepted example in the test corpus;
+- every rule has at least one rejected and one accepted example in the test corpus. For a rule of speed, "rejected" means rejected by a strict build, and the same example must also run on the reference backend with the result its plain JavaScript reading gives;
 - every diagnostic points at a line and column range of the **original source**;
 - wherever the dialect is stricter than standard TypeScript, the diagnostic says what to write instead, and offers an edit that can be applied when the rewrite is mechanical;
 - engine-side errors (the stack of a run-time exception, an ownership diagnostic) use the same position information as the framework's own diagnostics and point straight at the `.tsx`.
@@ -36,7 +38,7 @@ Type checking has two layers. Type errors in an editor come from the standard Ty
 
 One iteration of `qjsc ui dev`:
 
-1. a source change is seen; the affected modules are re-analysed and the image rebuilt;
+1. a source change is seen; the affected modules are re-analysed and the image rebuilt. The findings are shown with the reload: how many, where, and whether the application is running compiled or on the reference backend;
 2. the running application encodes its model to text with its codec;
 3. the new image is loaded in a new runtime;
 4. if the structure hash is the same the model is decoded and restored; if not, `migrate` is called, and without `migrate` the application starts from `init` with a notice;
@@ -67,13 +69,17 @@ Time travel keeps no reference to past models. It is "the latest checkpoint plus
 | 2 Front end unchanged | the additions to the front end leave ordinary programs alone | the Test262 vector, the position cases and the engine's own front-end tests, as today | every commit |
 | 3 Semantic differential | optimized incremental update equals "render everything from scratch each time" | comparison with a reference backend, below | every commit (fixed corpus); nightly (random generation) |
 | 4 Perceus on/off differential | in-place update changes no observable behaviour | the same tape with Perceus off produces the same scenes and the same model encoding | every commit |
-| 5 Linearity and allocation gates | the state really is updated in place, and periodic updates really leave no garbage | on each example application's steady-state tape: no reuse miss, no inflation, no shared mark on the model, no collection forced by heap growth, and new collector-managed bytes within budget ([what is promised](implementation.md#10-memory)); also run under `gc-stress` | every commit |
+| 5 Linearity and allocation gates | the state really is updated in place, and periodic updates really leave no garbage | on each example application's steady-state tape, built strict: no reuse miss, no inflation, no shared mark on the linear tree, no collection forced by heap growth, and new collector-managed bytes within budget ([what is promised](implementation.md#10-memory)); also run under `gc-stress` | every commit |
 | 6 Host conformance | every host and every encoding backend produces the same scene | the [conformance suite](implementation.md#76-host-conformance-suite) | every commit |
-| 7 Replay determinism | a tape reproduces frame by frame on any host | record on one host, replay on another, compare checksums per frame; a chaos mode with reordered and delayed deliveries | nightly |
+| 7 Replay determinism | a tape reproduces frame by frame, on the host that recorded it and on any other | every test that records a tape replays it and compares the model and the scene per frame; record on one host, replay on another, compare checksums per frame; a chaos mode with reordered and delayed deliveries | every commit (a test's own tape); nightly (across hosts, chaos) |
 | 8 Device | correct and stable on the device | smoke tapes; a 24-hour soak (the heap does not grow, no frame overruns); performance receipts | before a release and weekly |
 | 9 Formal | the ownership rules themselves hold | the Lean proof ([E6](implementation.md#9-engine-work-items)) | when the ownership rules change |
 
 **Layer 3 is the most important defence of this architecture.** All the risk of incremental update sits in three places: a missed dirty bit, a slot cache out of step with the host's state, and a wrong list reconcile. The reference backend is deliberately naive: after every commit it runs the whole view from the start and builds the complete scene on a new headless host. The optimized backend is compared with it after every message, scene tree against scene tree. Input comes from two sources: the hand-written example applications and their tapes; and a random generator that produces random model types, random transactions, random views (with nested `Show`, `For`, components and slots) and random message sequences. A mismatch is reduced automatically to a minimal reproduction and added to the fixed corpus.
+
+The reference backend is more than a test device. It is the executable form of what a program means ([Design 5.1](design.md#51-what-a-program-means)) and what a permissive build runs when an application has findings. The random generator therefore also produces programs that break rules of speed — a standard method on a model array, a closure over a draft, a model object handed to an ordinary function — and checks two things about each: a strict build rejects it with the expected code, and the reference backend gives the result of its plain JavaScript reading.
+
+**The replay check of layer 7 is what stands behind "pure by promise".** An ordinary function called from a view or a transaction is not analysed. If it reads a clock, keeps a counter or depends on anything but its arguments, the replay of the tape that exercised it differs, and the test fails naming the first frame and the first model path or scene node that differs.
 
 Layers 4 and 5 are the [agent guide](../../AGENTS.md)'s existing requirements for changes to Perceus and `PackedStruct`, extended to the level of the framework.
 
@@ -159,6 +165,7 @@ To know where an advantage comes from, each group also runs with: Perceus off; d
 ### 8.2 Correctness
 
 - all nine layers of section 5 pass; the random semantic differential has run for the agreed duration with nothing new found;
+- everything released is a strict build with no finding: the StopWatch factory application, the applications group and every tutorial;
 - no known defect makes the interface disagree with the model;
 - the StopWatch factory application passes every smoke tape on the device.
 
