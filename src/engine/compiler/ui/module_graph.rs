@@ -500,7 +500,11 @@ impl LinkedProgram {
                 span.end.byte_offset,
             )
         } else {
-            UiSpan::point("<unknown>", span.start.line.max(1), span.start.column.max(1))
+            UiSpan::point(
+                "<unknown>",
+                span.start.line.max(1),
+                span.start.column.max(1),
+            )
         }
     }
 
@@ -525,7 +529,12 @@ impl LinkedProgram {
     ) -> Option<ResolvedSymbol> {
         let m = self.modules.get(mod_id)?;
         while fn_id != 0 {
-            let cv = m.tree.functions.get(fn_id)?.closure_variables.get(usize::from(cv_idx))?;
+            let cv = m
+                .tree
+                .functions
+                .get(fn_id)?
+                .closure_variables
+                .get(usize::from(cv_idx))?;
             match cv.source {
                 ClosureSource::ParentClosure(parent_cv) => {
                     fn_id = m.tree.functions[fn_id].parent?.function;
@@ -790,7 +799,12 @@ impl<'a> GraphBuilder<'a> {
             .map(|im| {
                 im.requested_modules
                     .iter()
-                    .map(|r| (r.specifier.to_utf8_lossy(), dummy_span_at_start(&raw_source, &r.specifier.to_utf8_lossy())))
+                    .map(|r| {
+                        (
+                            r.specifier.to_utf8_lossy(),
+                            dummy_span_at_start(&raw_source, &r.specifier.to_utf8_lossy()),
+                        )
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -974,8 +988,8 @@ impl<'a> GraphBuilder<'a> {
         {
             return Ok((content.clone(), role));
         }
-        let content = std::fs::read_to_string(norm_path)
-            .map_err(|e| format!("Failed to read `{s}`: {e}"))?;
+        let content =
+            std::fs::read_to_string(norm_path).map_err(|e| format!("Failed to read `{s}`: {e}"))?;
         Ok((content, role))
     }
 }
@@ -1244,7 +1258,7 @@ fn link_type_environments(prog: &mut LinkedProgram) {
                 .map(|im| {
                     im.imports
                         .iter()
-                        .filter_map(|imp| {
+                        .map(|imp| {
                             let target_mod = prog.modules[mod_id]
                                 .resolved_requests
                                 .get(imp.request.0 as usize)
@@ -1257,10 +1271,10 @@ fn link_type_environments(prog: &mut LinkedProgram) {
                                 .to_owned();
                             match &imp.import_name {
                                 ModuleImportName::Name(n) => {
-                                    Some((target_mod, n.to_utf8_lossy(), local_name, false))
+                                    (target_mod, n.to_utf8_lossy(), local_name, false)
                                 }
                                 ModuleImportName::Namespace => {
-                                    Some((target_mod, "*".to_owned(), local_name, true))
+                                    (target_mod, "*".to_owned(), local_name, true)
                                 }
                             }
                         })
@@ -1340,7 +1354,8 @@ fn link_type_environments(prog: &mut LinkedProgram) {
                                     changed = true;
                                 }
                             }
-                        } else if let Some(&r) = prog.modules[target_mod].type_exports.get(&te.local)
+                        } else if let Some(&r) =
+                            prog.modules[target_mod].type_exports.get(&te.local)
                             && prog.modules[mod_id]
                                 .type_exports
                                 .insert(te.exported.clone(), r)
@@ -1382,7 +1397,11 @@ fn link_type_environments(prog: &mut LinkedProgram) {
                         .iter()
                         .map(|le| {
                             (
-                                prog.modules[mod_id].tree.names.name(le.local_name).to_owned(),
+                                prog.modules[mod_id]
+                                    .tree
+                                    .names
+                                    .name(le.local_name)
+                                    .to_owned(),
                                 le.export_name.to_utf8_lossy(),
                             )
                         })
@@ -1418,10 +1437,7 @@ fn find_loaded_module_by_spec(
         "perceus-ui/kernel" => Some("/__perceus_ui__/kernel/index.ts"),
         _ => None,
     } {
-        return prog
-            .modules
-            .iter()
-            .position(|m| m.logical_path == embedded);
+        return prog.modules.iter().position(|m| m.logical_path == embedded);
     }
     if spec.starts_with("./") || spec.starts_with("../") {
         let parent = from_module.parent().unwrap_or_else(|| Path::new("/"));
@@ -1437,10 +1453,7 @@ fn find_loaded_module_by_spec(
             "/index.ts",
             "/index.tsx",
         ] {
-            let cand = normalize_path(&PathBuf::from(format!(
-                "{}{ext}",
-                joined.to_string_lossy()
-            )));
+            let cand = normalize_path(&PathBuf::from(format!("{}{ext}", joined.to_string_lossy())));
             if let Some(id) = prog.modules.iter().position(|m| m.path == cand) {
                 return Some(id);
             }
@@ -1566,16 +1579,16 @@ fn classify_and_link_value_symbols(prog: &mut LinkedProgram, strict_mode: bool) 
                         request: req_idx,
                         import_name,
                     } => {
-                        if let Some(Some(tmod)) =
-                            prog.modules[mod_id].resolved_requests.get(req_idx.0 as usize)
+                        if let Some(Some(tmod)) = prog.modules[mod_id]
+                            .resolved_requests
+                            .get(req_idx.0 as usize)
+                            && let ModuleImportName::Name(n) = import_name
                         {
-                            if let ModuleImportName::Name(n) = import_name {
-                                let ns = n.to_utf8_lossy();
-                                if let Some(&canon) = export_canonical[*tmod].get(&ns)
-                                    && export_canonical[mod_id].insert(ename, canon) != Some(canon)
-                                {
-                                    changed = true;
-                                }
+                            let ns = n.to_utf8_lossy();
+                            if let Some(&canon) = export_canonical[*tmod].get(&ns)
+                                && export_canonical[mod_id].insert(ename, canon) != Some(canon)
+                            {
+                                changed = true;
                             }
                         }
                     }
@@ -1588,8 +1601,10 @@ fn classify_and_link_value_symbols(prog: &mut LinkedProgram, strict_mode: bool) 
                     .map(|(k, v)| (k.clone(), *v))
                     .collect();
                 for (k, v) in entries {
-                    if !export_canonical[mod_id].contains_key(&k) {
-                        export_canonical[mod_id].insert(k, v);
+                    if let std::collections::btree_map::Entry::Vacant(e) =
+                        export_canonical[mod_id].entry(k)
+                    {
+                        e.insert(v);
                         changed = true;
                     }
                 }
@@ -1640,9 +1655,13 @@ fn classify_and_link_value_symbols(prog: &mut LinkedProgram, strict_mode: bool) 
         for idx in 0..prog.modules[mod_id].tree.ui_meta.enums.len() {
             let ename = prog.modules[mod_id].tree.ui_meta.enums[idx].name.clone();
             let sym = ResolvedSymbol::Enum(mod_id, idx);
-            prog.modules[mod_id].value_symbols.insert(ename.clone(), sym);
+            prog.modules[mod_id]
+                .value_symbols
+                .insert(ename.clone(), sym);
             if prog.modules[mod_id].tree.ui_meta.enums[idx].exported {
-                prog.modules[mod_id].value_exports.insert(ename.clone(), sym);
+                prog.modules[mod_id]
+                    .value_exports
+                    .insert(ename.clone(), sym);
             }
             if let Some(im) = prog.modules[mod_id].tree.module.as_ref()
                 && let Some((bid, b)) = im
@@ -1680,8 +1699,9 @@ fn classify_and_link_value_symbols(prog: &mut LinkedProgram, strict_mode: bool) 
                 if let Some(im) = prog.modules[mod_id].tree.module.as_ref()
                     && let Some(imp) = im.imports.iter().find(|i| i.binding.0 == bid)
                     && matches!(imp.import_name, ModuleImportName::Namespace)
-                    && let Some(Some(tmod)) =
-                        prog.modules[mod_id].resolved_requests.get(imp.request.0 as usize)
+                    && let Some(Some(tmod)) = prog.modules[mod_id]
+                        .resolved_requests
+                        .get(imp.request.0 as usize)
                 {
                     let sym = ResolvedSymbol::Namespace(*tmod);
                     prog.modules[mod_id].value_symbols.insert(bname, sym);
@@ -1721,9 +1741,7 @@ fn classify_and_link_value_symbols(prog: &mut LinkedProgram, strict_mode: bool) 
 
             // 2. Top-level `function Foo(...) {}` declaration
             if let ModuleDeclarationOrigin::Function { constant, .. } = decl {
-                let child_fn_id = match prog.modules[mod_id]
-                    .tree
-                    .functions[0]
+                let child_fn_id = match prog.modules[mod_id].tree.functions[0]
                     .constants
                     .get(constant as usize)
                 {
@@ -1731,7 +1749,8 @@ fn classify_and_link_value_symbols(prog: &mut LinkedProgram, strict_mode: bool) 
                     _ => continue,
                 };
                 let fn_span = prog.modules[mod_id].tree.functions[child_fn_id].source.span;
-                let is_comp = function_is_jsx_component(&prog.modules[mod_id].tree, child_fn_id, &bname);
+                let is_comp =
+                    function_is_jsx_component(&prog.modules[mod_id].tree, child_fn_id, &bname);
                 let mangled = mangle_symbol_name(mod_id, &bname);
                 let sym = if is_comp {
                     let cid = prog.components.len();
@@ -1770,10 +1789,7 @@ fn classify_and_link_value_symbols(prog: &mut LinkedProgram, strict_mode: bool) 
 
             // 3. Top-level `const x = <init>;` / `let` / `var`
             let init_range = cv_opt.and_then(|cv| init_slices.get(&cv).cloned());
-            let is_const_decl = matches!(
-                decl,
-                ModuleDeclarationOrigin::Lexical { is_const: true }
-            );
+            let is_const_decl = matches!(decl, ModuleDeclarationOrigin::Lexical { is_const: true });
             let sym = classify_top_level_initializer(
                 prog,
                 mod_id,
@@ -1856,11 +1872,7 @@ pub fn mangle_symbol_name(mod_id: ModuleId, local_name: &str) -> String {
     clean
 }
 
-fn function_is_jsx_component(
-    tree: &FunctionTree<'_>,
-    fn_id: FunctionId,
-    local_name: &str,
-) -> bool {
+fn function_is_jsx_component(tree: &FunctionTree<'_>, fn_id: FunctionId, local_name: &str) -> bool {
     // 1. Directly owns a `FrontEndJsxNode`!
     if tree.jsx_views.iter().any(|n| n.owner_function == fn_id) {
         return true;
@@ -2023,8 +2035,7 @@ fn classify_top_level_initializer(
                     if let Some(cap) =
                         extract_string_literal(&prog.modules[mod_id].tree, &arg_ranges[0])
                     {
-                        let members =
-                            extract_port_members(prog, mod_id, &arg_ranges[1], call_span);
+                        let members = extract_port_members(prog, mod_id, &arg_ranges[1], call_span);
                         let port_id = prog.ports.len() as u16;
                         let idx = prog.ports.len();
                         prog.ports.push(LinkedPort {
@@ -2043,8 +2054,8 @@ fn classify_top_level_initializer(
                 ResolvedSymbol::Intrinsic(IntrinsicKind::Buffer) if argc >= 2 => {
                     let ctor_name =
                         extract_global_ident(prog, mod_id, &arg_ranges[0]).unwrap_or_default();
-                    let elem_kind =
-                        BufferElemKind::from_ctor_name(&ctor_name).unwrap_or(BufferElemKind::Float64);
+                    let elem_kind = BufferElemKind::from_ctor_name(&ctor_name)
+                        .unwrap_or(BufferElemKind::Float64);
                     let len = extract_usize_literal(&prog.modules[mod_id].tree, &arg_ranges[1])
                         .unwrap_or(0);
                     let buffer_id = prog.buffers.len() as u16;
@@ -2225,8 +2236,8 @@ fn extract_top_level_call(
     let mut sub_ranges: Vec<Range<usize>> = Vec::with_capacity(argc + 1);
     let mut depth: isize = 0;
     let mut seg_start = range.start;
-    for idx in range.start..call_idx {
-        let (popped, pushed) = ops[idx].op.stack_effect();
+    for (idx, sop) in ops.iter().enumerate().take(call_idx).skip(range.start) {
+        let (popped, pushed) = sop.op.stack_effect();
         if popped == 0 && pushed == 0 {
             continue;
         }
@@ -2355,9 +2366,9 @@ fn extract_object_literal_fields(
     let mut fields = Vec::new();
     let mut depth: isize = 1; // object on stack
     let mut prop_start = start + 1;
-    for idx in (start + 1)..range.end {
+    for (idx, sop) in ops.iter().enumerate().take(range.end).skip(start + 1) {
         if depth == 2
-            && let IrOp::Bytecode(Instruction::DefineField(key_c)) = ops[idx].op
+            && let IrOp::Bytecode(Instruction::DefineField(key_c)) = sop.op
         {
             if let Some(k) = ir_const_string(&tree.functions[0], key_c) {
                 fields.push((k, prop_start..idx));
@@ -2366,7 +2377,7 @@ fn extract_object_literal_fields(
             prop_start = idx + 1;
             continue;
         }
-        let (popped, pushed) = ops[idx].op.stack_effect();
+        let (popped, pushed) = sop.op.stack_effect();
         depth = (depth - popped as isize) + pushed as isize;
     }
     fields
@@ -2387,7 +2398,8 @@ fn extract_port_members(
             let tree = &prog.modules[mod_id].tree;
             for sop in &tree.functions[0].ops[val_range.clone()] {
                 if let IrOp::UiMark(mid) = sop.op
-                    && let Some(UiMarkKind::CallTypeArgs(ta_idx)) = tree.ui_meta.marks.get(mid as usize)
+                    && let Some(UiMarkKind::CallTypeArgs(ta_idx)) =
+                        tree.ui_meta.marks.get(mid as usize)
                     && let Some((tas, _)) = tree.ui_meta.call_type_args.get(*ta_idx as usize)
                 {
                     type_args = tas.clone();
@@ -2452,18 +2464,35 @@ fn extract_define_app(
     for (key, val_range) in fields {
         match key.as_str() {
             "init" => {
-                init_sym = resolve_or_register_app_callback(prog, mod_id, &val_range, "__pui_init", false);
+                init_sym =
+                    resolve_or_register_app_callback(prog, mod_id, &val_range, "__pui_init", false);
             }
             "view" => {
-                view_sym = resolve_or_register_app_callback(prog, mod_id, &val_range, "__pui_root_view", true);
+                view_sym = resolve_or_register_app_callback(
+                    prog,
+                    mod_id,
+                    &val_range,
+                    "__pui_root_view",
+                    true,
+                );
             }
             "subscriptions" => {
-                subscriptions_sym =
-                    resolve_or_register_app_callback(prog, mod_id, &val_range, "__pui_subs_fn", false);
+                subscriptions_sym = resolve_or_register_app_callback(
+                    prog,
+                    mod_id,
+                    &val_range,
+                    "__pui_subs_fn",
+                    false,
+                );
             }
             "onError" => {
-                on_error_sym =
-                    resolve_or_register_app_callback(prog, mod_id, &val_range, "__pui_on_error", false);
+                on_error_sym = resolve_or_register_app_callback(
+                    prog,
+                    mod_id,
+                    &val_range,
+                    "__pui_on_error",
+                    false,
+                );
             }
             "schema" => {
                 schema_override = extract_string_literal(&prog.modules[mod_id].tree, &val_range)
@@ -2501,9 +2530,7 @@ fn resolve_or_register_app_callback(
     if let Some(sym) = extract_symbol_ref(prog, mod_id, val_range) {
         // If `view: RootView` was classified as `Helper` (e.g., delegates to `<Child/>` via a helper or has no direct JSX),
         // promote it to `Component` when `prefer_component` is true!
-        if prefer_component
-            && let ResolvedSymbol::Helper(hid) = sym
-        {
+        if prefer_component && let ResolvedSymbol::Helper(hid) = sym {
             let h = prog.helpers[hid].clone();
             let cid = prog.components.len();
             prog.components.push(LinkedComponent {
@@ -2590,7 +2617,9 @@ fn check_pui201_non_toplevel_tx(prog: &mut LinkedProgram, strict_mode: bool) {
             {
                 let func = &prog.modules[mod_id].tree.functions[fn_id];
                 for (idx, sop) in func.ops.iter().enumerate() {
-                    if let IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) = sop.op
+                    if let IrOp::Bytecode(
+                        Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv),
+                    ) = sop.op
                         && prog.resolve_fn_closure_symbol(mod_id, fn_id, cv)
                             == Some(ResolvedSymbol::Intrinsic(IntrinsicKind::Tx))
                     {
@@ -2625,28 +2654,27 @@ fn check_pui201_non_toplevel_tx(prog: &mut LinkedProgram, strict_mode: bool) {
 fn compute_reachability(prog: &mut LinkedProgram) {
     let mut fn_queue: Vec<(ModuleId, FunctionId)> = Vec::new();
 
-    let enqueue_sym = |sym: ResolvedSymbol,
-                       prog: &mut LinkedProgram,
-                       q: &mut Vec<(ModuleId, FunctionId)>| {
-        match sym {
-            ResolvedSymbol::Helper(hid) => {
-                if prog.reachable_helpers.insert(hid) {
-                    q.push((prog.helpers[hid].module_id, prog.helpers[hid].fn_id));
+    let enqueue_sym =
+        |sym: ResolvedSymbol, prog: &mut LinkedProgram, q: &mut Vec<(ModuleId, FunctionId)>| {
+            match sym {
+                ResolvedSymbol::Helper(hid) => {
+                    if prog.reachable_helpers.insert(hid) {
+                        q.push((prog.helpers[hid].module_id, prog.helpers[hid].fn_id));
+                    }
                 }
-            }
-            ResolvedSymbol::Component(cid) => {
-                if prog.reachable_components.insert(cid) {
-                    q.push((prog.components[cid].module_id, prog.components[cid].fn_id));
+                ResolvedSymbol::Component(cid) => {
+                    if prog.reachable_components.insert(cid) {
+                        q.push((prog.components[cid].module_id, prog.components[cid].fn_id));
+                    }
                 }
-            }
-            ResolvedSymbol::Tx(tid) => {
-                if prog.reachable_txs.insert(tid) {
-                    q.push((prog.txs[tid].module_id, prog.txs[tid].body_fn_id));
+                ResolvedSymbol::Tx(tid) => {
+                    if prog.reachable_txs.insert(tid) {
+                        q.push((prog.txs[tid].module_id, prog.txs[tid].body_fn_id));
+                    }
                 }
+                _ => {}
             }
-            _ => {}
-        }
-    };
+        };
 
     if let Some(app) = prog.app.clone() {
         for sym in [
@@ -2697,7 +2725,9 @@ fn compute_reachability(prog: &mut LinkedProgram) {
                             cfns.push(*cid);
                         }
                     }
-                    IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) => {
+                    IrOp::Bytecode(
+                        Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv),
+                    ) => {
                         if let Some(sym) = prog.resolve_fn_closure_symbol(mod_id, fn_id, cv) {
                             syms.push(sym);
                         }

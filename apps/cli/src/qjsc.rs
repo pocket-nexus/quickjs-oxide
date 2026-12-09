@@ -91,19 +91,21 @@ fn parse_and_run(args: &[String]) -> Result<ExitCode, String> {
         #[cfg(feature = "ui")]
         {
             let tail = args[1..].to_vec();
-            return Ok(run_on_compile_stack(move || {
-                match qjsc_ui::run_ui_subcommand(&tail) {
+            return Ok(run_on_compile_stack(
+                move || match qjsc_ui::run_ui_subcommand(&tail) {
                     Ok(code) => code,
                     Err(message) => {
                         eprintln!("qjsc: {message}");
                         ExitCode::from(2)
                     }
-                }
-            }));
+                },
+            ));
         }
         #[cfg(not(feature = "ui"))]
         {
-            return Err("`qjsc ui` requires building quickjs-oxide-cli with `--features ui`".into());
+            return Err(
+                "`qjsc ui` requires building quickjs-oxide-cli with `--features ui`".into(),
+            );
         }
     }
 

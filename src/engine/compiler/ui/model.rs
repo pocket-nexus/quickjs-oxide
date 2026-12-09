@@ -214,9 +214,10 @@ impl ModelLayout {
                 ModelType::Struct(sid) => self.structs[*sid]
                     .ts_schema_id
                     .map_or(TsFieldType::Any, TsFieldType::Nullable),
-                ModelType::Number | ModelType::Boolean | ModelType::String | ModelType::StringEnum(_) => {
-                    TsFieldType::Primitive
-                }
+                ModelType::Number
+                | ModelType::Boolean
+                | ModelType::String
+                | ModelType::StringEnum(_) => TsFieldType::Primitive,
                 ModelType::Shared => TsFieldType::Shared,
                 _ => TsFieldType::Any,
             },
@@ -270,9 +271,10 @@ impl ModelLayout {
                 ModelType::Struct(sid) => self.structs[*sid]
                     .ts_schema_id
                     .map_or(TsTypeHint::Unknown, TsTypeHint::NullableStruct),
-                ModelType::Number | ModelType::Boolean | ModelType::String | ModelType::StringEnum(_) => {
-                    TsTypeHint::Primitive
-                }
+                ModelType::Number
+                | ModelType::Boolean
+                | ModelType::String
+                | ModelType::StringEnum(_) => TsTypeHint::Primitive,
                 ModelType::Shared => TsTypeHint::Shared,
                 _ => TsTypeHint::Unknown,
             },
@@ -324,7 +326,10 @@ impl ModelLayout {
 pub(crate) fn unwrap_focus_or_draft(ty: &UiTypeExpr) -> (&UiTypeExpr, Option<&str>) {
     if let UiTypeExpr::Ref { name, args, .. } = ty
         && args.len() == 1
-        && matches!(name.as_str(), "Focus" | "Draft" | "Owned" | "Readonly" | "NoInfer")
+        && matches!(
+            name.as_str(),
+            "Focus" | "Draft" | "Owned" | "Readonly" | "NoInfer"
+        )
     {
         let (inner, inner_kind) = unwrap_focus_or_draft(&args[0]);
         return (inner, inner_kind.or(Some(name.as_str())));
@@ -435,7 +440,12 @@ pub(crate) fn analyze_model(prog: &mut LinkedProgram, strict_mode: bool) -> Mode
             let fields: Vec<(Box<str>, TsFieldType)> = s
                 .fields
                 .iter()
-                .map(|f| (f.name.clone().into_boxed_str(), layout.ts_field_type_for(&f.ty)))
+                .map(|f| {
+                    (
+                        f.name.clone().into_boxed_str(),
+                        layout.ts_field_type_for(&f.ty),
+                    )
+                })
                 .collect();
             built_schemas.push(TsStructSchema {
                 fields: fields.into_boxed_slice(),
@@ -505,7 +515,13 @@ fn find_root_model_type_expr(prog: &LinkedProgram) -> Option<(ModuleId, UiTypeEx
 
     // 3. Fallback: `interface Model` or `type Model = ...` in entry module (or first `tx` param 0)
     let em = &prog.modules[prog.entry_module];
-    if let Some(iface) = em.tree.ui_meta.interfaces.iter().find(|i| i.name == "Model") {
+    if let Some(iface) = em
+        .tree
+        .ui_meta
+        .interfaces
+        .iter()
+        .find(|i| i.name == "Model")
+    {
         return Some((
             prog.entry_module,
             UiTypeExpr::Ref {
@@ -515,7 +531,13 @@ fn find_root_model_type_expr(prog: &LinkedProgram) -> Option<(ModuleId, UiTypeEx
             },
         ));
     }
-    if let Some(alias) = em.tree.ui_meta.type_aliases.iter().find(|a| a.name == "Model") {
+    if let Some(alias) = em
+        .tree
+        .ui_meta
+        .type_aliases
+        .iter()
+        .find(|a| a.name == "Model")
+    {
         return Some((prog.entry_module, alias.ty.clone()));
     }
     if let Some(first_tx) = prog.txs.first()
@@ -694,9 +716,15 @@ impl<'a> ModelAnalyzer<'a> {
                 Some(ModelType::Array(Box::new(inner)))
             }
             UiTypeExpr::Object { members, span } => {
-                let key = format!("anon_{mod_id}_{}_{}", span.start.byte_offset, subst_sig(subst));
+                let key = format!(
+                    "anon_{mod_id}_{}_{}",
+                    span.start.byte_offset,
+                    subst_sig(subst)
+                );
                 let name = format!("__Anon_{mod_id}_{}", span.start.byte_offset);
-                self.build_struct_from_members(mod_id, &key, &name, members, subst, *span, emit_diags)
+                self.build_struct_from_members(
+                    mod_id, &key, &name, members, subst, *span, emit_diags,
+                )
             }
             UiTypeExpr::Union(arms, span) => {
                 self.resolve_union_type(mod_id, arms, subst, *span, emit_diags)
@@ -708,7 +736,9 @@ impl<'a> ModelAnalyzer<'a> {
                 }
                 let key = format!("inter_{mod_id}_{}", span.start.byte_offset);
                 let name = format!("__Inter_{mod_id}_{}", span.start.byte_offset);
-                self.build_struct_from_members(mod_id, &key, &name, &merged, subst, *span, emit_diags)
+                self.build_struct_from_members(
+                    mod_id, &key, &name, &merged, subst, *span, emit_diags,
+                )
             }
             UiTypeExpr::Ref { name, args, span } => {
                 // 0. Generic type parameter substitution?
@@ -721,7 +751,13 @@ impl<'a> ModelAnalyzer<'a> {
                 // 1. `Shared<T>` or `Json` (`D18`)
                 if name == "Shared" {
                     if let Some(inner) = args.first() {
-                        self.validate_shared_plain_data(mod_id, inner, subst, &mut BTreeSet::new(), emit_diags);
+                        self.validate_shared_plain_data(
+                            mod_id,
+                            inner,
+                            subst,
+                            &mut BTreeSet::new(),
+                            emit_diags,
+                        );
                     }
                     return Some(ModelType::Shared);
                 }
@@ -847,7 +883,9 @@ impl<'a> ModelAnalyzer<'a> {
                             .any(|(_, v)| {
                                 matches!(
                                     v,
-                                    crate::engine::compiler::ui::front_end::UiEnumMemberVal::String(_)
+                                    crate::engine::compiler::ui::front_end::UiEnumMemberVal::String(
+                                        _
+                                    )
                                 )
                             });
                         Some(if is_string_enum {
@@ -869,7 +907,8 @@ impl<'a> ModelAnalyzer<'a> {
                             return Some(ModelType::PermissivePlain);
                         }
                         let child_subst = bind_type_params(&tparams, args, mod_id, subst, amod);
-                        let res = self.resolve_model_type(amod, &target_ty, &child_subst, emit_diags);
+                        let res =
+                            self.resolve_model_type(amod, &target_ty, &child_subst, emit_diags);
                         self.visiting.remove(&cyc_key);
                         res
                     }
@@ -885,8 +924,7 @@ impl<'a> ModelAnalyzer<'a> {
                             )
                         };
                         let child_subst = bind_type_params(&tparams, args, mod_id, subst, imod);
-                        let cache_key =
-                            format!("iface:{imod}:{iidx}:{}", subst_sig(&child_subst));
+                        let cache_key = format!("iface:{imod}:{iidx}:{}", subst_sig(&child_subst));
                         if let Some(&sid) = self.iface_cache.get(&cache_key) {
                             return Some(ModelType::Struct(sid));
                         }
@@ -913,9 +951,7 @@ impl<'a> ModelAnalyzer<'a> {
                     ResolvedTypeRef::Namespace(_) => Some(ModelType::PermissivePlain),
                 }
             }
-            UiTypeExpr::Other { span, .. }
-            | UiTypeExpr::Void(span)
-            | UiTypeExpr::Never(span) => {
+            UiTypeExpr::Other { span, .. } | UiTypeExpr::Void(span) | UiTypeExpr::Never(span) => {
                 if emit_diags {
                     let usp = self.prog.span_of(mod_id, *span);
                     self.prog.diagnostics.push(UiDiagnostic::for_code(
@@ -964,9 +1000,7 @@ impl<'a> ModelAnalyzer<'a> {
                     "Replace `Shared<any>` / `Shared<unknown>` with `Shared<Json>`.",
                 ));
             }
-            UiTypeExpr::BigInt(sp)
-            | UiTypeExpr::Symbol(sp)
-            | UiTypeExpr::Function { span: sp } => {
+            UiTypeExpr::BigInt(sp) | UiTypeExpr::Symbol(sp) | UiTypeExpr::Function { span: sp } => {
                 let usp = self.prog.span_of(mod_id, *sp);
                 self.prog.diagnostics.push(UiDiagnostic::for_code(
                     "PUI103",
@@ -1057,7 +1091,9 @@ impl<'a> ModelAnalyzer<'a> {
                                 (a.type_params.clone(), a.ty.clone())
                             };
                             let csubst = bind_type_params(&tparams, args, mod_id, subst, amod);
-                            self.validate_shared_plain_data(amod, &target_ty, &csubst, seen, emit_diags);
+                            self.validate_shared_plain_data(
+                                amod, &target_ty, &csubst, seen, emit_diags,
+                            );
                         }
                         ResolvedTypeRef::Interface(imod, iidx) => {
                             let (tparams, members) = {
@@ -1069,7 +1105,9 @@ impl<'a> ModelAnalyzer<'a> {
                                 if let UiObjectMember::Property { ty: pty, .. }
                                 | UiObjectMember::IndexSignature { val_ty: pty, .. } = m
                                 {
-                                    self.validate_shared_plain_data(imod, pty, &csubst, seen, emit_diags);
+                                    self.validate_shared_plain_data(
+                                        imod, pty, &csubst, seen, emit_diags,
+                                    );
                                 }
                             }
                         }
@@ -1197,7 +1235,10 @@ impl<'a> ModelAnalyzer<'a> {
                         });
                     }
                 }
-                UiObjectMember::IndexSignature { val_ty, span: ispan } => {
+                UiObjectMember::IndexSignature {
+                    val_ty,
+                    span: ispan,
+                } => {
                     let _ = self.resolve_model_type(mod_id, val_ty, subst, emit_diags);
                     if emit_diags {
                         let usp = self.prog.span_of(mod_id, *ispan);
@@ -1369,7 +1410,11 @@ fn bind_type_params(
     let mut out = BTreeMap::new();
     for (i, tp) in tparams.iter().enumerate() {
         if let Some(arg) = args.get(i) {
-            if let UiTypeExpr::Ref { name, args: inner_args, .. } = arg
+            if let UiTypeExpr::Ref {
+                name,
+                args: inner_args,
+                ..
+            } = arg
                 && inner_args.is_empty()
                 && let Some(bound) = caller_subst.get(name)
             {
@@ -1404,7 +1449,13 @@ fn args_sig(args: &[UiTypeExpr]) -> String {
 
 fn sanitize_type_ident(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -1439,12 +1490,10 @@ pub(crate) fn classify_tx_arg_type(
         UiTypeExpr::Symbol(_) | UiTypeExpr::BigInt(_) => {
             TxArgClassification::NotPlainData("symbol/bigint".to_owned())
         }
-        UiTypeExpr::Array { elem, .. } => {
-            match classify_tx_arg_type(prog, mod_id, elem, subst) {
-                TxArgClassification::NotPlainData(why) => TxArgClassification::NotPlainData(why),
-                _ => TxArgClassification::NonFlatPlain,
-            }
-        }
+        UiTypeExpr::Array { elem, .. } => match classify_tx_arg_type(prog, mod_id, elem, subst) {
+            TxArgClassification::NotPlainData(why) => TxArgClassification::NotPlainData(why),
+            _ => TxArgClassification::NonFlatPlain,
+        },
         UiTypeExpr::Tuple { elems, .. } => {
             for e in elems {
                 if let TxArgClassification::NotPlainData(why) =
@@ -1489,7 +1538,9 @@ pub(crate) fn classify_tx_arg_type(
             }
             TxArgClassification::NonFlatPlain
         }
-        UiTypeExpr::Object { members, .. } => classify_record_members_as_flat(prog, mod_id, members, subst),
+        UiTypeExpr::Object { members, .. } => {
+            classify_record_members_as_flat(prog, mod_id, members, subst)
+        }
         UiTypeExpr::Ref { name, args, .. } => {
             if args.is_empty()
                 && let Some((amod, aty)) = subst.get(name)
@@ -1498,7 +1549,15 @@ pub(crate) fn classify_tx_arg_type(
             }
             if matches!(
                 name.as_str(),
-                "Function" | "Map" | "Set" | "WeakMap" | "WeakSet" | "Date" | "RegExp" | "Promise" | "Error"
+                "Function"
+                    | "Map"
+                    | "Set"
+                    | "WeakMap"
+                    | "WeakSet"
+                    | "Date"
+                    | "RegExp"
+                    | "Promise"
+                    | "Error"
             ) {
                 return TxArgClassification::NotPlainData(format!("`{name}`"));
             }
@@ -1511,7 +1570,10 @@ pub(crate) fn classify_tx_arg_type(
             {
                 return TxArgClassification::NotPlainData(format!("class `{name}`"));
             }
-            if matches!(name.as_str(), "Shared" | "Json" | "Array" | "ReadonlyArray" | "Record") {
+            if matches!(
+                name.as_str(),
+                "Shared" | "Json" | "Array" | "ReadonlyArray" | "Record"
+            ) {
                 for a in args {
                     if let TxArgClassification::NotPlainData(why) =
                         classify_tx_arg_type(prog, mod_id, a, subst)
@@ -1562,7 +1624,9 @@ pub(crate) fn classify_tx_arg_type(
                             .any(|(_, v)| {
                                 matches!(
                                     v,
-                                    crate::engine::compiler::ui::front_end::UiEnumMemberVal::String(_)
+                                    crate::engine::compiler::ui::front_end::UiEnumMemberVal::String(
+                                        _
+                                    )
                                 )
                             });
                         return TxArgClassification::Flat(FlatArgShape::Scalar(if is_str {
@@ -1578,8 +1642,14 @@ pub(crate) fn classify_tx_arg_type(
                     }
                     ResolvedTypeRef::Interface(imod, iidx) => {
                         let iface = &prog.modules[imod].tree.ui_meta.interfaces[iidx];
-                        let csubst = bind_type_params(&iface.type_params, args, mod_id, subst, imod);
-                        return classify_record_members_as_flat(prog, imod, &iface.members, &csubst);
+                        let csubst =
+                            bind_type_params(&iface.type_params, args, mod_id, subst, imod);
+                        return classify_record_members_as_flat(
+                            prog,
+                            imod,
+                            &iface.members,
+                            &csubst,
+                        );
                     }
                     ResolvedTypeRef::Namespace(_) => {}
                 }
@@ -1600,10 +1670,7 @@ fn classify_record_members_as_flat(
     for m in members {
         match m {
             UiObjectMember::Property {
-                name,
-                ty,
-                optional,
-                ..
+                name, ty, optional, ..
             } => {
                 if *optional {
                     return TxArgClassification::NonFlatPlain;
@@ -1742,7 +1809,8 @@ fn promote_readonly_default_env_params_in_tree(
         }
 
         let ops = &mut tree.functions[fn_idx].ops;
-        let count_local_writes = |ops: &[crate::engine::compiler::model::ir::SpannedIrOp], l: u16| {
+        let count_local_writes = |ops: &[crate::engine::compiler::model::ir::SpannedIrOp],
+                                  l: u16| {
             ops.iter()
                 .filter(|s| {
                     matches!(
@@ -1758,7 +1826,8 @@ fn promote_readonly_default_env_params_in_tree(
                 })
                 .count()
         };
-        let count_local_reads = |ops: &[crate::engine::compiler::model::ir::SpannedIrOp], l: u16| {
+        let count_local_reads = |ops: &[crate::engine::compiler::model::ir::SpannedIrOp],
+                                 l: u16| {
             ops.iter()
                 .filter(|s| {
                     matches!(
@@ -1793,7 +1862,8 @@ fn promote_readonly_default_env_params_in_tree(
             })
         };
 
-        let mut candidates: Vec<(usize, u16, u16, Option<(usize, u16)>)> = Vec::new();
+        type ParamCandidate = (usize, u16, u16, Option<(usize, u16)>);
+        let mut candidates: Vec<ParamCandidate> = Vec::new();
         let mut p = 0usize;
         while p + 1 < pe_idx {
             if let (
@@ -2121,18 +2191,16 @@ pub fn synthesize_model_codecs(
                 | ModelType::Nullable(_)
         ) {
             let enc_name = format!("$E{cid}");
-            let enc_loc =
-                linker
-                    .bundle
-                    .alloc_local(None, false, false, TsTypeHint::Unknown)?;
+            let enc_loc = linker
+                .bundle
+                .alloc_local(None, false, false, TsTypeHint::Unknown)?;
             out.encode_locals
                 .insert(ty.clone(), (enc_name.clone(), enc_loc));
 
             let cln_name = format!("$C{cid}");
-            let cln_loc =
-                linker
-                    .bundle
-                    .alloc_local(None, false, false, TsTypeHint::Unknown)?;
+            let cln_loc = linker
+                .bundle
+                .alloc_local(None, false, false, TsTypeHint::Unknown)?;
             out.clone_locals
                 .insert(ty.clone(), (cln_name.clone(), cln_loc));
 
@@ -2142,18 +2210,16 @@ pub fn synthesize_model_codecs(
             }
         }
         let dec_v_name = format!("$V{cid}");
-        let dec_v_loc =
-            linker
-                .bundle
-                .alloc_local(None, false, false, TsTypeHint::Unknown)?;
+        let dec_v_loc = linker
+            .bundle
+            .alloc_local(None, false, false, TsTypeHint::Unknown)?;
         out.decode_val_locals
             .insert(ty.clone(), (dec_v_name, dec_v_loc));
 
         let dec_t_name = format!("$T{cid}");
-        let dec_t_loc =
-            linker
-                .bundle
-                .alloc_local(None, false, false, TsTypeHint::Unknown)?;
+        let dec_t_loc = linker
+            .bundle
+            .alloc_local(None, false, false, TsTypeHint::Unknown)?;
         out.decode_text_locals
             .insert(ty.clone(), (dec_t_name, dec_t_loc));
     }
@@ -2179,8 +2245,7 @@ pub fn synthesize_model_codecs(
             inits.push((enc_loc, c_idx));
         }
         if let Some((cln_name, cln_loc)) = out.clone_locals.get(ty).cloned() {
-            let fn_unlinked =
-                build_clone_fn(ty, &cln_name, layout, &out, shared_schemas.clone())?;
+            let fn_unlinked = build_clone_fn(ty, &cln_name, layout, &out, shared_schemas.clone())?;
             let c_idx = linker.bundle.add_child(fn_unlinked)?;
             inits.push((cln_loc, c_idx));
         }
@@ -2269,7 +2334,10 @@ fn emit_encode_value_expr(
             emit_val(b)?;
             b.emit(Instruction::Add);
         }
-        ModelType::String | ModelType::StringEnum(_) | ModelType::Shared | ModelType::PermissivePlain => {
+        ModelType::String
+        | ModelType::StringEnum(_)
+        | ModelType::Shared
+        | ModelType::PermissivePlain => {
             let j_cv = b.capture_parent_global(json_parent_gcv, "JSON")?;
             b.emit(Instruction::GetVar(j_cv));
             b.get_field2("stringify")?;

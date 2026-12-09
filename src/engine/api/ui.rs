@@ -283,8 +283,7 @@ pub fn run_headless_oxc_smoke(
 ) -> Result<HeadlessSmokeOutcome, String> {
     let viewport = (ui_host::DEFAULT_VIEWPORT_W, ui_host::DEFAULT_VIEWPORT_H);
     let tick_hz = ui_host::DEFAULT_TICK_HZ;
-    let (mut rt, mut drv) =
-        boot_oxc_driver(oxc_bytes, styles_bin, viewport, tick_hz, true, None)?;
+    let (mut rt, mut drv) = boot_oxc_driver(oxc_bytes, styles_bin, viewport, tick_hz, true, None)?;
     let mut ref_pair = match reference_oxc {
         Some(ref_bytes) => Some(boot_oxc_driver(
             ref_bytes, styles_bin, viewport, tick_hz, true, None,
@@ -336,7 +335,10 @@ pub fn run_headless_oxc_smoke(
             let opt_ck = drv.scene_checksum();
             let ref_ck = rdrv.scene_checksum();
             if opt_ck != ref_ck {
-                let opt_m = &per_frame_models.last().map(|(_, m)| m.as_str()).unwrap_or("");
+                let opt_m = &per_frame_models
+                    .last()
+                    .map(|(_, m)| m.as_str())
+                    .unwrap_or("");
                 let ref_m = rdrv.encode_model(rrt).unwrap_or_default();
                 return Err(format!(
                     "Layer 3 differential mismatch at tick {tick}: optimized=0x{opt_ck:016x} vs reference=0x{ref_ck:016x}\nopt_model={opt_m}\nref_model={ref_m}\n--- OPTIMIZED ---\n{}--- REFERENCE ---\n{}",
@@ -526,7 +528,9 @@ pub fn replay_headless_oxc_tape(
         }
     }
 
-    let limit = max_frames.unwrap_or(tape.frames.len()).min(tape.frames.len());
+    let limit = max_frames
+        .unwrap_or(tape.frames.len())
+        .min(tape.frames.len());
     let mut frame_checksums = Vec::with_capacity(limit);
     for (idx, frame) in tape.frames.iter().take(limit).enumerate() {
         for d in &frame.deliveries {
@@ -686,10 +690,7 @@ pub fn dev_reload_cycle_detailed(
     let encoded_model = drv
         .encode_model(&mut rt)
         .map_err(|e| format!("dev encode_model failed: {e}"))?;
-    let tape_text = drv
-        .take_tape()
-        .map(|t| t.encode())
-        .unwrap_or_default();
+    let tape_text = drv.take_tape().map(|t| t.encode()).unwrap_or_default();
     drv.teardown(&mut rt);
 
     if collect_devtools {
@@ -766,12 +767,8 @@ pub fn time_travel_from_checkpoint(
             touches: frame.touches.clone(),
             hits: frame.hits.clone(),
         };
-        drv.tick(&mut rt, input).map_err(|e| {
-            format!(
-                "time-travel frame #{idx} (tick {}) failed: {e}",
-                frame.tick
-            )
-        })?;
+        drv.tick(&mut rt, input)
+            .map_err(|e| format!("time-travel frame #{idx} (tick {}) failed: {e}", frame.tick))?;
     }
     let checksum = drv.scene_checksum();
     let encoded = drv

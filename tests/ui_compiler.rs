@@ -1730,11 +1730,9 @@ export default defineApp({ init, view: V });
         "expected closest suggestion `flex`, got: {}",
         d503.suggestion
     );
-    assert!(
-        d503.fix.as_ref().is_some_and(|f| {
-            f.replacement == "flex" && &bad_503[f.span.start_byte..f.span.end_byte] == "flxe"
-        })
-    );
+    assert!(d503.fix.as_ref().is_some_and(|f| {
+        f.replacement == "flex" && &bad_503[f.span.start_byte..f.span.end_byte] == "flxe"
+    }));
 
     // PUI601: `fx.run(...)` rejected in `strict_mode: true`, allowed in `strict_mode: false`
     let src_601 = r#"
@@ -2216,7 +2214,8 @@ export default defineApp({ init, view: AppView });
 "#;
 
     // 1. Strict build (`strict_mode: true`) rejects speed findings as errors
-    let strict_err = build_virtual_single(speed_app).expect_err("strict mode must reject PUI310/PUI320");
+    let strict_err =
+        build_virtual_single(speed_app).expect_err("strict mode must reject PUI310/PUI320");
     let d310 = assert_has_diag_code(&strict_err, "PUI310");
     assert_eq!(d310.rule_class, UiRuleClass::Speed);
     assert_eq!(d310.severity, UiSeverity::Error);
@@ -2228,13 +2227,27 @@ export default defineApp({ init, view: AppView });
     //    the entire application onto the True Reference Backend (`Implementation §2.11`)!
     let mut perm_opts = UiBuildOptions::default();
     perm_opts.check.strict_mode = false;
-    let perm_prod = build_virtual_files("/app/speed.tsx", &[("/app/speed.tsx", speed_app)], perm_opts.clone())
-        .expect("permissive mode must compile onto Reference Backend");
+    let perm_prod = build_virtual_files(
+        "/app/speed.tsx",
+        &[("/app/speed.tsx", speed_app)],
+        perm_opts.clone(),
+    )
+    .expect("permissive mode must compile onto Reference Backend");
     assert_eq!(perm_prod.build_report.backend, "reference");
     assert!(!perm_prod.build_report.strict);
     assert!(perm_prod.build_report.finding_count >= 2);
-    assert!(perm_prod.diagnostics.iter().any(|d| d.code == "PUI310" && d.severity == UiSeverity::Warning));
-    assert!(perm_prod.diagnostics.iter().any(|d| d.code == "PUI320" && d.severity == UiSeverity::Warning));
+    assert!(
+        perm_prod
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "PUI310" && d.severity == UiSeverity::Warning)
+    );
+    assert!(
+        perm_prod
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "PUI320" && d.severity == UiSeverity::Warning)
+    );
 
     // Verify standard `.filter(...)` executes with exact builtin JS semantics (`D19`)!
     let mut host = HeadlessProtocolHost::mount(&perm_prod.oxc_bytes, None);
@@ -2254,8 +2267,12 @@ export default defineApp({
   view: (m: Focus<Model>) => <Text>{`n=${m.n}`}</Text>,
 });
 "#;
-    let clean_perm = build_virtual_files("/app/clean.tsx", &[("/app/clean.tsx", clean_app)], perm_opts)
-        .expect("permissive clean build");
+    let clean_perm = build_virtual_files(
+        "/app/clean.tsx",
+        &[("/app/clean.tsx", clean_app)],
+        perm_opts,
+    )
+    .expect("permissive clean build");
     assert_eq!(clean_perm.build_report.backend, "optimized");
     assert_eq!(clean_perm.build_report.finding_count, 0);
 }
@@ -2281,7 +2298,10 @@ export default defineApp({
     let mut ref_opts = UiBuildOptions::default();
     ref_opts.check.strict_mode = false;
     let mut vfiles = BTreeMap::new();
-    vfiles.insert(PathBuf::from("/app/sneak.plain.ts"), helper_plain.to_owned());
+    vfiles.insert(
+        PathBuf::from("/app/sneak.plain.ts"),
+        helper_plain.to_owned(),
+    );
     vfiles.insert(PathBuf::from("/app/app.tsx"), freeze_app.to_owned());
     ref_opts.check.virtual_files = Some(vfiles);
     let freeze_prod = build_ui_reference_entry(Path::new("/app/app.tsx"), &ref_opts)
@@ -2291,7 +2311,10 @@ export default defineApp({
     let res = std::panic::catch_unwind(|| {
         let _ = HeadlessProtocolHost::mount(&freeze_prod.oxc_bytes, None);
     });
-    assert!(res.is_err(), "Focus mutation in view must throw PUI311 on Reference Backend");
+    assert!(
+        res.is_err(),
+        "Focus mutation in view must throw PUI311 on Reference Backend"
+    );
 
     // 2. Revocable COW draft (`PUI215` after tx ends + atomic rollback when tx throws!)
     let stash_plain = r#"
@@ -2433,7 +2456,10 @@ export default defineApp({ init, view: AppView });
 
     let prod = build_virtual_files(
         "/app/outlets.tsx",
-        &[("/app/geo.plain.ts", plain_ts), ("/app/outlets.tsx", app_tsx)],
+        &[
+            ("/app/geo.plain.ts", plain_ts),
+            ("/app/outlets.tsx", app_tsx),
+        ],
         UiBuildOptions::default(),
     )
     .expect("D18 three outlets must compile cleanly in strict mode on Optimized Backend");
@@ -2576,7 +2602,11 @@ export default defineApp({ init, view: V });
     let mut h_opt = HeadlessProtocolHost::mount(&opt.oxc_bytes, None);
     let mut h_ref = HeadlessProtocolHost::mount(&rf.oxc_bytes, None);
     assert_eq!(h_opt.visible_text(), h_ref.visible_text());
-    assert!(h_opt.visible_text().contains("c=2 s=40 big=true pos=true h8=true i15=2 fi=1 fv=25 p=6 lo=5 hi=25"));
+    assert!(
+        h_opt
+            .visible_text()
+            .contains("c=2 s=40 big=true pos=true h8=true i15=2 fi=1 fv=25 p=6 lo=5 hi=25")
+    );
     h_opt.press_debug_name("bump");
     h_ref.press_debug_name("bump");
     assert_eq!(h_opt.visible_text(), h_ref.visible_text());
@@ -2584,7 +2614,8 @@ export default defineApp({ init, view: V });
 
     // `PUI111` (rule of speed): handing a linear `Focus` / `Draft` object directly to an
     // ordinary `*.plain.ts` function without `share(...)` (`diagnostics.md` PUI111)!
-    let inspect_plain = "export function inspectPlain(obj: any): number { return Number(obj?.x ?? 0); }\n";
+    let inspect_plain =
+        "export function inspectPlain(obj: any): number { return Number(obj?.x ?? 0); }\n";
     let bad_111 = r#"
 import { defineApp, Text, type Focus } from "perceus-ui";
 import { inspectPlain } from "./inspect.plain";
@@ -2622,7 +2653,10 @@ export default defineApp({
 "#;
     let d221 = check_virtual_single(bad_221);
     assert!(
-        d221.iter().any(|d| matches!(d.code.as_str(), "PUI221" | "PUI311" | "PUI301") && d.rule_class == UiRuleClass::Meaning),
+        d221.iter().any(
+            |d| matches!(d.code.as_str(), "PUI221" | "PUI311" | "PUI301")
+                && d.rule_class == UiRuleClass::Meaning
+        ),
         "expected PUI221/PUI311 meaning error, got: {d221:#?}"
     );
 
@@ -2680,7 +2714,9 @@ fn all_workspace_tutorials_benchmarks_and_stopwatch_factory_compile_and_execute_
         let prod = match build_ui_entry(&entry, &opts) {
             Ok(p) => p,
             Err(diags) => {
-                failures.push(format!("strict Optimized build failed for `{rel}`:\n{diags:#?}"));
+                failures.push(format!(
+                    "strict Optimized build failed for `{rel}`:\n{diags:#?}"
+                ));
                 continue;
             }
         };
@@ -2705,7 +2741,10 @@ fn all_workspace_tutorials_benchmarks_and_stopwatch_factory_compile_and_execute_
             6,
         ) {
             Ok(smoke) => {
-                assert!(smoke.self_replay_verified, "`{rel}` Layer 7 self-replay must pass");
+                assert!(
+                    smoke.self_replay_verified,
+                    "`{rel}` Layer 7 self-replay must pass"
+                );
             }
             Err(err) => {
                 failures.push(format!("Layer 3/7 failed for `{rel}`:\n{err}"));
@@ -2719,4 +2758,3 @@ fn all_workspace_tutorials_benchmarks_and_stopwatch_factory_compile_and_execute_
         failures.join("\n========================================\n")
     );
 }
-

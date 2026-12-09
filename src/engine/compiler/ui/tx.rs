@@ -62,9 +62,7 @@ pub enum LensKind {
         is_string_key: bool,
     },
     /// Positional `<Index>` row lens (`tx(item, ...)` inside `<Index each={m.a.items}>`).
-    ArrayRowByIndex {
-        arr_chain: Vec<String>,
-    },
+    ArrayRowByIndex { arr_chain: Vec<String> },
 }
 
 #[derive(Clone, Debug)]
@@ -328,6 +326,7 @@ struct UpdaterCache<'a> {
     /// `(root_type, arr_chain, op_tag) -> (fn_name, bundle_local)` for nested array ops on `root.a.b`
     nested_array_ops: BTreeMap<(ModelType, Vec<String>, String), (String, u16)>,
     /// `(root_type, arr_chain, elem_field_chain) -> (fn_name, bundle_local)` for `(root, idx, val) => root`
+    #[allow(clippy::type_complexity)]
     array_elem_field_setters: BTreeMap<(ModelType, Vec<String>, Vec<String>), (String, u16)>,
     next_uid: usize,
 }
@@ -391,7 +390,8 @@ impl<'a> UpdaterCache<'a> {
         self.next_uid += 1;
         let fn_name = format!("$s{uid}");
         let base_hint = self.layout.ts_hint_for(base_ty);
-        let fast_packed_field_hint = if matches!(base_ty, ModelType::Struct(sid) if self.layout.structs[*sid].ts_schema_id.is_some()) {
+        let fast_packed_field_hint = if matches!(base_ty, ModelType::Struct(sid) if self.layout.structs[*sid].ts_schema_id.is_some())
+        {
             self.layout
                 .resolve_single_field(base_ty, field)
                 .filter(|fty| {
@@ -926,7 +926,8 @@ impl<'a> UpdaterCache<'a> {
         )?;
         ab.emit(Instruction::Return);
         let arr_uf = ab.finish("__pui_tx.ts", self.schemas.clone())?;
-        let (arr_fn_name, arr_fn_loc) = self.register_fn(arr_with_name, arr_uf, mod_id, span, true)?;
+        let (arr_fn_name, arr_fn_loc) =
+            self.register_fn(arr_with_name, arr_uf, mod_id, span, true)?;
 
         let pair = self.wrap_updater_along_struct_chain(
             root_ty,
@@ -971,12 +972,11 @@ pub(crate) fn compile_transactions(
     let mut tx_fn_locals = Vec::with_capacity(prog.txs.len());
     for (tx_idx, tx) in prog.txs.iter().enumerate() {
         let cname = format!("__pui_tx_{}_{}", tx.tx_id, sanitize_ident(&tx.local_name));
-        let loc = cache.linker.bundle.alloc_local(
-            Some(&cname),
-            false,
-            false,
-            TsTypeHint::Unknown,
-        )?;
+        let loc =
+            cache
+                .linker
+                .bundle
+                .alloc_local(Some(&cname), false, false, TsTypeHint::Unknown)?;
         tx_fn_locals.push((cname, loc));
         by_tx_id.insert(tx.tx_id, tx_idx);
     }
@@ -1016,12 +1016,9 @@ pub(crate) fn compile_transactions(
         )?;
 
         if prog.reachable_txs.contains(&tx_idx) && slice_ty.is_linear_heap() {
-            cache.obligations.push((
-                compiled_fn_name.clone(),
-                tx.module_id,
-                tx.span,
-                true,
-            ));
+            cache
+                .obligations
+                .push((compiled_fn_name.clone(), tx.module_id, tx.span, true));
         }
 
         txs_meta.push(CompiledTxMeta {
@@ -1817,8 +1814,7 @@ fn try_rewrite_nav_tx_mutation_at(
     let mut rep = Vec::new();
     match nav_mut_name.as_str() {
         "pop" => {
-            let can_pop_tmp =
-                alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+            let can_pop_tmp = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
             rep.push(SpannedIrOp {
                 op: IrOp::Bytecode(Instruction::GetArg(0)),
                 pc_site: None,
@@ -1911,11 +1907,9 @@ fn try_rewrite_nav_tx_mutation_at(
             shapes_emitted.push(format!("nav-pop:{pop_name}"));
         }
         "push" | "replace" | "resetTo" => {
-            let route_tmp =
-                alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+            let route_tmp = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
             let key_tmp = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
-            let entry_tmp =
-                alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+            let entry_tmp = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
 
             push_relocated_slice(
                 &mut rep,
@@ -2033,8 +2027,13 @@ fn try_rewrite_nav_tx_mutation_at(
             });
 
             if nav_mut_name == "resetTo" {
-                let (clr_name, clr_loc) =
-                    cache.ensure_nested_array_op(slice_ty, &entries_chain, "clear", mod_id, span)?;
+                let (clr_name, clr_loc) = cache.ensure_nested_array_op(
+                    slice_ty,
+                    &entries_chain,
+                    "clear",
+                    mod_id,
+                    span,
+                )?;
                 let clr_cv = bind_bundle_local_in_module_fn(
                     prog,
                     extra_closures,
@@ -2300,8 +2299,7 @@ fn inline_linear_slice_local_aliases(
                     while k < ops.len() && matches!(ops[k].op, IrOp::UiMark(_)) {
                         k += 1;
                     }
-                    if k < ops.len()
-                        && matches!(ops[k].op, IrOp::Bytecode(Instruction::GetArrayEl))
+                    if k < ops.len() && matches!(ops[k].op, IrOp::Bytecode(Instruction::GetArrayEl))
                     {
                         let mut m = k + 1;
                         while m < ops.len() && matches!(ops[m].op, IrOp::UiMark(_)) {
@@ -2668,7 +2666,8 @@ pub(crate) fn decouple_tx_fx_callbacks_from_param0(
 
         if !pre_capture_ops.is_empty() {
             let added = pre_capture_ops.len();
-            let mc_op = clone_spanned_ir_op(&prog.modules[mod_id].tree.functions[fn_id].ops[cursor]);
+            let mc_op =
+                clone_spanned_ir_op(&prog.modules[mod_id].tree.functions[fn_id].ops[cursor]);
             pre_capture_ops.push(mc_op);
             splice_ir_ops_with_relocation(
                 &mut prog.modules[mod_id].tree.functions[fn_id],
@@ -2730,7 +2729,10 @@ fn rewrite_codec_intrinsics_in_fn(
                 && let IrOp::UiMark(mid) = ops[cursor + 1].op
                 && let Some(UiMarkKind::CallTypeArgs(ta_idx)) = tree.ui_meta.marks.get(mid as usize)
             {
-                layout.call_site_codec_types.get(&(mod_id, *ta_idx)).cloned()
+                layout
+                    .call_site_codec_types
+                    .get(&(mod_id, *ta_idx))
+                    .cloned()
             } else {
                 None
             }
@@ -2749,8 +2751,7 @@ fn rewrite_codec_intrinsics_in_fn(
                     let func = &prog.modules[mod_id].tree.functions[fn_id];
                     let ops = &func.ops;
                     let arg_end = find_n_values_end_until(ops, cursor + 1, ops.len(), 1, |ae| {
-                        ae < ops.len()
-                            && matches!(ops[ae].op, IrOp::Bytecode(Instruction::Call(1)))
+                        ae < ops.len() && matches!(ops[ae].op, IrOp::Bytecode(Instruction::Call(1)))
                     })?;
                     let mut p = cursor + 1;
                     while p < arg_end && matches!(ops[p].op, IrOp::UiMark(_)) {
@@ -2854,7 +2855,13 @@ fn find_compound_modify_end(
                 reach.insert(idx + 1, nh);
             }
             IrOp::Bytecode(insn) => {
-                if matches!(insn, Instruction::Insert2 | Instruction::Insert3 | Instruction::Perm3 | Instruction::Perm4) {
+                if matches!(
+                    insn,
+                    Instruction::Insert2
+                        | Instruction::Insert3
+                        | Instruction::Perm3
+                        | Instruction::Perm4
+                ) {
                     return None;
                 }
                 let (delta, jt) = simple_insn_stack_delta(insn)?;
@@ -3061,7 +3068,10 @@ fn try_rewrite_sub_tx_call_at(
         }
         if p == r0.end {
             (chain, None)
-        } else if matches!(func.ops[r0.end - 1].op, IrOp::Bytecode(Instruction::GetArrayEl)) {
+        } else if matches!(
+            func.ops[r0.end - 1].op,
+            IrOp::Bytecode(Instruction::GetArrayEl)
+        ) {
             (chain, Some(p..(r0.end - 1)))
         } else {
             return Ok(None);
@@ -3116,8 +3126,7 @@ fn try_rewrite_sub_tx_call_at(
         )?;
         ab.emit(Instruction::Return);
         let aw_uf = ab.finish("__pui_tx.ts", cache.schemas.clone())?;
-        let (aw_reg_name, aw_reg_loc) =
-            cache.register_fn(aw_name, aw_uf, mod_id, tx_span, true)?;
+        let (aw_reg_name, aw_reg_loc) = cache.register_fn(aw_name, aw_uf, mod_id, tx_span, true)?;
 
         let mut hints_with_idx = vec![TsTypeHint::Number];
         hints_with_idx.extend(total_extra_hints);
@@ -3607,27 +3616,25 @@ fn try_rewrite_draft_mutation_at(
                 | "removeAt"
                 | "removeWhere"
                 | "swap"
-        ) {
-            if let Some(next_c) = try_rewrite_draft_array_method(
-                prog,
-                layout,
-                dirty,
-                dirty_slots,
-                cache,
-                extra_closures,
-                mod_id,
-                fn_id,
-                dom_id,
-                slice_ty,
-                cursor,
-                after_prefix,
-                &prefix_keys,
-                &prefix_names,
-                &last_name,
-                shapes_emitted,
-            )? {
-                return Ok(Some(next_c));
-            }
+        ) && let Some(next_c) = try_rewrite_draft_array_method(
+            prog,
+            layout,
+            dirty,
+            dirty_slots,
+            cache,
+            extra_closures,
+            mod_id,
+            fn_id,
+            dom_id,
+            slice_ty,
+            cursor,
+            after_prefix,
+            &prefix_keys,
+            &prefix_names,
+            &last_name,
+            shapes_emitted,
+        )? {
+            return Ok(Some(next_c));
         }
     }
 
@@ -3637,7 +3644,10 @@ fn try_rewrite_draft_mutation_at(
         find_n_values_end_until(&func.ops, after_prefix, func.ops.len(), 1, |re| {
             re + 1 < func.ops.len()
                 && matches!(func.ops[re].op, IrOp::Bytecode(Instruction::Insert2))
-                && matches!(func.ops[re + 1].op, IrOp::Bytecode(Instruction::PutField(_)))
+                && matches!(
+                    func.ops[re + 1].op,
+                    IrOp::Bytecode(Instruction::PutField(_))
+                )
         })
         .and_then(|rhs_end| {
             if let IrOp::Bytecode(Instruction::PutField(kc)) = func.ops[rhs_end + 1].op
@@ -3736,8 +3746,8 @@ fn try_rewrite_draft_mutation_at(
 
     // ---- Case C: Indexed array element / element-field mutation `d.f0...a[idx]...` ----
     let arr_ty_opt = layout.resolve_field_chain(slice_ty, &prefix_names);
-    if matches!(arr_ty_opt, Some(ModelType::Array(_))) {
-        if let Some(next_c) = try_rewrite_array_index_mutation(
+    if matches!(arr_ty_opt, Some(ModelType::Array(_)))
+        && let Some(next_c) = try_rewrite_array_index_mutation(
             prog,
             layout,
             dirty,
@@ -3753,9 +3763,9 @@ fn try_rewrite_draft_mutation_at(
             &prefix_keys,
             &prefix_names,
             shapes_emitted,
-        )? {
-            return Ok(Some(next_c));
-        }
+        )?
+    {
+        return Ok(Some(next_c));
     }
 
     Ok(None)
@@ -4241,8 +4251,13 @@ fn try_rewrite_draft_array_method(
             }
             if arg_tmps.len() == 1 {
                 // `arr.splice(start)` == `arr.truncate(start)`!
-                let (upd_name, upd_loc) =
-                    cache.ensure_nested_array_op(slice_ty, prefix_names, "truncate", mod_id, span)?;
+                let (upd_name, upd_loc) = cache.ensure_nested_array_op(
+                    slice_ty,
+                    prefix_names,
+                    "truncate",
+                    mod_id,
+                    span,
+                )?;
                 let upd_cv = bind_bundle_local_in_module_fn(
                     prog,
                     extra_closures,
@@ -4274,8 +4289,13 @@ fn try_rewrite_draft_array_method(
                 shapes_emitted.push(format!("array-splice-trunc:{upd_name}"));
             } else {
                 // `arr.splice(start, delCount, ...items)` -> loop `delCount` times calling `removeAt(start)`, then `insert(start + k, item_k)`
-                let (rem_name, rem_loc) =
-                    cache.ensure_nested_array_op(slice_ty, prefix_names, "removeAt", mod_id, span)?;
+                let (rem_name, rem_loc) = cache.ensure_nested_array_op(
+                    slice_ty,
+                    prefix_names,
+                    "removeAt",
+                    mod_id,
+                    span,
+                )?;
                 let rem_cv = bind_bundle_local_in_module_fn(
                     prog,
                     extra_closures,
@@ -4542,7 +4562,9 @@ fn inline_remove_where_predicate_ops(
             },
             IrConstant::Child(cfid) => IrConstant::Child(*cfid),
             IrConstant::TemplateObject(_) => {
-                return Err("unsupported template object constant in removeWhere predicate".to_owned());
+                return Err(
+                    "unsupported template object constant in removeWhere predicate".to_owned(),
+                );
             }
         };
         let func = &mut prog_mut.modules[mod_id].tree.functions[fn_id];
@@ -4606,14 +4628,10 @@ fn inline_remove_where_predicate_ops(
                     op: IrOp::Bytecode(Instruction::GetLocal(i_tmp)),
                     pc_site: None,
                 }),
-                Instruction::GetLocal(l) | Instruction::GetLocalCheck(l)
-                    if Some(l) == p0_local =>
-                {
+                Instruction::GetLocal(l) | Instruction::GetLocalCheck(l) if Some(l) == p0_local => {
                     emit_elem_read(rep);
                 }
-                Instruction::GetLocal(l) | Instruction::GetLocalCheck(l)
-                    if Some(l) == p1_local =>
-                {
+                Instruction::GetLocal(l) | Instruction::GetLocalCheck(l) if Some(l) == p1_local => {
                     rep.push(SpannedIrOp {
                         op: IrOp::Bytecode(Instruction::GetLocal(i_tmp)),
                         pc_site: None,
@@ -4648,7 +4666,11 @@ fn inline_remove_where_predicate_ops(
                         ClosureSource::ParentLocal(pl) => Instruction::GetLocal(pl),
                         ClosureSource::ParentArgument(pa) => Instruction::GetArg(pa),
                         ClosureSource::ParentClosure(pcv) => Instruction::GetVarRef(pcv),
-                        _ => return Err("unsupported closure source in removeWhere predicate".to_owned()),
+                        _ => {
+                            return Err(
+                                "unsupported closure source in removeWhere predicate".to_owned()
+                            );
+                        }
                     };
                     rep.push(SpannedIrOp {
                         op: IrOp::Bytecode(mapped_insn),
@@ -4788,9 +4810,21 @@ fn try_rewrite_array_index_mutation(
     //    or compound `d.a[idx] += val;` (`<idx>; GetArrayEl3; <modify>; Insert3; PutArrayEl; [Drop]`)
     //    or postfix `d.a[idx]++;` (`<idx>; GetArrayEl3; PostInc|PostDec; Perm4; PutArrayEl; [Drop]`)
     enum ElemWriteMode {
-        Direct { val_range: Range<usize>, stmt_end: usize, has_drop: bool },
-        Compound { mod_range: Range<usize>, stmt_end: usize, has_drop: bool },
-        Postfix { inc_op: Instruction, stmt_end: usize, has_drop: bool },
+        Direct {
+            val_range: Range<usize>,
+            stmt_end: usize,
+            has_drop: bool,
+        },
+        Compound {
+            mod_range: Range<usize>,
+            stmt_end: usize,
+            has_drop: bool,
+        },
+        Postfix {
+            inc_op: Instruction,
+            stmt_end: usize,
+            has_drop: bool,
+        },
         FieldDirect {
             elem_keys: Vec<u32>,
             elem_names: Vec<String>,
@@ -4935,8 +4969,8 @@ fn try_rewrite_array_index_mutation(
                     ve + 1 < ops.len()
                         && matches!(ops[ve].op, IrOp::Bytecode(Instruction::Insert2))
                         && matches!(ops[ve + 1].op, IrOp::Bytecode(Instruction::PutField(_)))
-                })
-                    && let IrOp::Bytecode(Instruction::PutField(last_kc)) = ops[vend + 1].op
+                }) && let IrOp::Bytecode(Instruction::PutField(last_kc)) =
+                    ops[vend + 1].op
                     && let Some(last_gn) = ir_const_string(func, last_kc)
                 {
                     let mut full_enames = e_names.clone();
@@ -5199,14 +5233,8 @@ fn try_rewrite_array_index_mutation(
         mod_id,
         span,
     )?;
-    let upd_cv = bind_bundle_local_in_module_fn(
-        prog,
-        extra_closures,
-        mod_id,
-        fn_id,
-        upd_loc,
-        &upd_name,
-    )?;
+    let upd_cv =
+        bind_bundle_local_in_module_fn(prog, extra_closures, mod_id, fn_id, upd_loc, &upd_name)?;
 
     rep.push(SpannedIrOp {
         op: IrOp::Bytecode(Instruction::GetVarRef(upd_cv)),
@@ -5386,7 +5414,10 @@ fn install_tx_export_in_module_root(
     // Insert right before the trailing `Undefined; Return` of `functions[0]`
     let insert_at = if root_ops.len() >= 2
         && matches!(
-            (&root_ops[root_ops.len() - 2].op, &root_ops[root_ops.len() - 1].op),
+            (
+                &root_ops[root_ops.len() - 2].op,
+                &root_ops[root_ops.len() - 1].op
+            ),
             (
                 IrOp::Bytecode(Instruction::Undefined),
                 IrOp::Bytecode(Instruction::Return)
@@ -5460,9 +5491,9 @@ fn clone_non_child_ir_constants(src: &[IrConstant]) -> Vec<IrConstant> {
 
 fn insn_local_slot(insn: &Instruction) -> Option<(u16, bool)> {
     match *insn {
-        Instruction::GetLocal(l) | Instruction::GetLocalCheck(l) | Instruction::ReturnDerived(l) => {
-            Some((l, false))
-        }
+        Instruction::GetLocal(l)
+        | Instruction::GetLocalCheck(l)
+        | Instruction::ReturnDerived(l) => Some((l, false)),
         Instruction::PutLocal(l)
         | Instruction::PutLocalCheck(l)
         | Instruction::SetLocal(l)
@@ -5535,7 +5566,8 @@ fn try_auto_split_oversized_tx(
             return Ok(());
         }
         let mut b_end = ops.len() - 2;
-        while b_end > b_start && matches!(ops[b_end - 1].op, IrOp::LeaveScope(_) | IrOp::UiMark(_)) {
+        while b_end > b_start && matches!(ops[b_end - 1].op, IrOp::LeaveScope(_) | IrOp::UiMark(_))
+        {
             b_end -= 1;
         }
         if b_end <= b_start + 2 {
@@ -5561,8 +5593,8 @@ fn try_auto_split_oversized_tx(
         let mut body_written_locals = std::collections::BTreeSet::new();
         let mut local_intervals: BTreeMap<u16, (usize, usize)> = BTreeMap::new();
 
-        for idx in b_start..b_end {
-            match &ops[idx].op {
+        for (idx, sop) in ops.iter().enumerate().take(b_end).skip(b_start) {
+            match &sop.op {
                 IrOp::UiMark(_) => {}
                 IrOp::EnterScope(_) => scope_d += 1,
                 IrOp::LeaveScope(_) => scope_d -= 1,
@@ -5581,11 +5613,17 @@ fn try_auto_split_oversized_tx(
                     }
                     if let Some((l, is_write)) = insn_local_slot(insn) {
                         if is_write
-                            && !matches!(insn, Instruction::SetLocalUninitialized(_) | Instruction::CloseLocal(_))
+                            && !matches!(
+                                insn,
+                                Instruction::SetLocalUninitialized(_) | Instruction::CloseLocal(_)
+                            )
                         {
                             body_written_locals.insert(l);
                         }
-                        if !matches!(insn, Instruction::SetLocalUninitialized(_) | Instruction::CloseLocal(_)) {
+                        if !matches!(
+                            insn,
+                            Instruction::SetLocalUninitialized(_) | Instruction::CloseLocal(_)
+                        ) {
                             let entry = local_intervals.entry(l).or_insert((idx, idx));
                             entry.0 = entry.0.min(idx);
                             entry.1 = entry.1.max(idx);
@@ -5680,12 +5718,17 @@ fn try_auto_split_oversized_tx(
         } else {
             let want_bc = start_bc + ideal_step;
             let mut best = cur_bi + 1;
-            for cand in (cur_bi + 1)..safe_bounds.len() {
-                if cum_bc[cand] - start_bc > 560 {
+            for (cand, &bc) in cum_bc
+                .iter()
+                .enumerate()
+                .take(safe_bounds.len())
+                .skip(cur_bi + 1)
+            {
+                if bc - start_bc > 560 {
                     break;
                 }
                 best = cand;
-                if cum_bc[cand] >= want_bc && cand + 1 < safe_bounds.len() {
+                if bc >= want_bc && cand + 1 < safe_bounds.len() {
                     break;
                 }
             }
@@ -5818,7 +5861,9 @@ fn try_auto_split_oversized_tx(
             for sop in &src_ops[c_start..c_end] {
                 if matches!(
                     sop.op,
-                    IrOp::Bytecode(Instruction::SetLocalUninitialized(_) | Instruction::CloseLocal(_))
+                    IrOp::Bytecode(
+                        Instruction::SetLocalUninitialized(_) | Instruction::CloseLocal(_)
+                    )
                 ) {
                     // Omit TDZ/close markers for locals from other chunks; keep jump indices exact via Nop!
                     p_ops.push(SpannedIrOp {
@@ -5857,12 +5902,11 @@ fn try_auto_split_oversized_tx(
             .constants
             .push(IrConstant::Child(part_fid));
 
-        let part_bundle_loc = cache.linker.bundle.alloc_local(
-            Some(&part_name),
-            false,
-            false,
-            TsTypeHint::Unknown,
-        )?;
+        let part_bundle_loc =
+            cache
+                .linker
+                .bundle
+                .alloc_local(Some(&part_name), false, false, TsTypeHint::Unknown)?;
         let out_root_cv = bind_bundle_local_in_module_fn(
             prog,
             extra_closures,
@@ -5914,14 +5958,8 @@ fn try_auto_split_oversized_tx(
     // Replace `body_start..body_end` in `fn_id` with sequential `TreeUniqueInOut` `CallLinear` calls!
     let mut seq_ops = Vec::with_capacity(part_bundle_refs.len() * (param_cnt + 3));
     for (p_name, p_loc) in &part_bundle_refs {
-        let p_cv = bind_bundle_local_in_module_fn(
-            prog,
-            extra_closures,
-            mod_id,
-            fn_id,
-            *p_loc,
-            p_name,
-        )?;
+        let p_cv =
+            bind_bundle_local_in_module_fn(prog, extra_closures, mod_id, fn_id, *p_loc, p_name)?;
         seq_ops.push(SpannedIrOp {
             op: IrOp::Bytecode(Instruction::GetVarRef(p_cv)),
             pc_site: None,
@@ -5992,8 +6030,11 @@ fn try_auto_split_oversized_tx(
 // Synthesize `__pui_step_one` and `__pui_app_step` (`TreeUniqueInOut`)
 // ============================================================================
 
+type SynthesizedStepPipeline = (u16, Vec<(u16, u32)>, Vec<OwnershipObligation>);
+
 /// Synthesize lens dispatch wrappers, `__pui_step_one(model, slot)` (`TreeUniqueInOut`),
 /// and `__pui_app_step(model)` (`TreeUniqueInOut`) after `view.rs` has populated `LensRegistry`!
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn synthesize_step_pipeline(
     prog: &LinkedProgram,
     layout: &ModelLayout,
@@ -6003,7 +6044,7 @@ pub(crate) fn synthesize_step_pipeline(
     lenses: &LensRegistry,
     linker: &mut ModuleIrLinker,
     links: &BundleModuleLinks,
-) -> Result<(u16, Vec<(u16, u32)>, Vec<OwnershipObligation>), String> {
+) -> Result<SynthesizedStepPipeline, String> {
     let schemas = layout.shared_ts_schemas();
     let root_ty = layout
         .root_type
@@ -6013,10 +6054,7 @@ pub(crate) fn synthesize_step_pipeline(
     let mut fn_inits = Vec::new();
     let mut obligations = Vec::new();
     let entry_mod = prog.entry_module;
-    let entry_span = prog
-        .app
-        .as_ref()
-        .map_or_else(Span::default, |a| a.span);
+    let entry_span = prog.app.as_ref().map_or_else(Span::default, |a| a.span);
 
     let mut cache = UpdaterCache::new(layout, schemas.clone(), linker);
 
@@ -6025,7 +6063,8 @@ pub(crate) fn synthesize_step_pipeline(
     let pop_fast_root0_loc = links.lookup_framework_export(prog, "__pui_popFastRoot0")?;
     let cost_loc = links.lookup_framework_export(prog, "__pui_COST")?;
     let record_msgs_loc = links.lookup_framework_export(prog, "__pui_recordMessages")?;
-    let record_dropped_loc = links.lookup_framework_export(prog, "__pui_recordDroppedRowMessage")?;
+    let record_dropped_loc =
+        links.lookup_framework_export(prog, "__pui_recordDroppedRowMessage")?;
     let pop_slot_loc = links.lookup_framework_export(prog, "__pui_popMessageSlot")?;
     let slot_tx_loc = links.lookup_framework_export(prog, "__pui_slotTxId")?;
     let slot_lens_loc = links.lookup_framework_export(prog, "__pui_slotLensId")?;
@@ -6182,7 +6221,8 @@ pub(crate) fn synthesize_step_pipeline(
                         .unwrap_or_default();
                     for (w_i, &bits) in d0_mask.words.iter().enumerate() {
                         if bits != 0
-                            && let Some(&w_loc) = dirty_slots.domain_words.first().and_then(|v| v.get(w_i))
+                            && let Some(&w_loc) =
+                                dirty_slots.domain_words.first().and_then(|v| v.get(w_i))
                         {
                             let wname = format!("__pui_d0_w{w_i}");
                             let wcv = rb.capture_parent_local(w_loc, &wname, false, false)?;
@@ -6276,7 +6316,8 @@ pub(crate) fn synthesize_step_pipeline(
                         .unwrap_or_default();
                     for (w_i, &bits) in d0_mask.words.iter().enumerate() {
                         if bits != 0
-                            && let Some(&w_loc) = dirty_slots.domain_words.first().and_then(|v| v.get(w_i))
+                            && let Some(&w_loc) =
+                                dirty_slots.domain_words.first().and_then(|v| v.get(w_i))
                         {
                             let wname = format!("__pui_d0_w{w_i}");
                             let wcv = rb.capture_parent_local(w_loc, &wname, false, false)?;
@@ -6343,12 +6384,10 @@ pub(crate) fn synthesize_step_pipeline(
     obligations.extend(cache.obligations);
 
     // ---- Build `__pui_step_one(model, slot)` (`TreeUniqueInOut`) ----
-    let step_one_loc = linker.bundle.alloc_local(
-        Some("__pui_step_one"),
-        false,
-        false,
-        TsTypeHint::Unknown,
-    )?;
+    let step_one_loc =
+        linker
+            .bundle
+            .alloc_local(Some("__pui_step_one"), false, false, TsTypeHint::Unknown)?;
     let mut sb = StackFnBuilder::new(Some("__pui_step_one"));
     sb.add_param("m", root_hint)?;
     sb.add_param("slot", TsTypeHint::Number)?;
@@ -6510,12 +6549,8 @@ pub(crate) fn synthesize_step_pipeline(
                 }
                 LensKind::ArrayRowByIndex { .. } => {
                     let t = sb.alloc_local(None, false, false, TsTypeHint::Number)?;
-                    let cv = sb.capture_parent_local(
-                        slot_rkn_loc,
-                        "__pui_slotRowKeyNum",
-                        false,
-                        false,
-                    )?;
+                    let cv =
+                        sb.capture_parent_local(slot_rkn_loc, "__pui_slotRowKeyNum", false, false)?;
                     sb.emit(Instruction::GetVarRef(cv));
                     sb.emit(Instruction::GetArg(1));
                     sb.emit(Instruction::Call(1));
@@ -6563,8 +6598,7 @@ pub(crate) fn synthesize_step_pipeline(
                 argc += 1;
             }
             if txm.has_fx_param {
-                let fx_cv =
-                    sb.capture_parent_local(fx_outlet_loc, "kernelFxOutlet", true, true)?;
+                let fx_cv = sb.capture_parent_local(fx_outlet_loc, "kernelFxOutlet", true, true)?;
                 sb.emit(Instruction::GetVarRef(fx_cv));
                 argc += 1;
             }
@@ -6590,8 +6624,7 @@ pub(crate) fn synthesize_step_pipeline(
                 argc += 1;
             }
             if txm.has_fx_param {
-                let fx_cv =
-                    sb.capture_parent_local(fx_outlet_loc, "kernelFxOutlet", true, true)?;
+                let fx_cv = sb.capture_parent_local(fx_outlet_loc, "kernelFxOutlet", true, true)?;
                 sb.emit(Instruction::GetVarRef(fx_cv));
                 argc += 1;
             }
@@ -6608,21 +6641,14 @@ pub(crate) fn synthesize_step_pipeline(
     let step_one_c = linker.bundle.add_child(step_one_uf)?;
     fn_inits.push((step_one_loc, step_one_c));
     if root_ty.is_linear_heap() {
-        obligations.push((
-            "__pui_step_one".to_owned(),
-            entry_mod,
-            entry_span,
-            true,
-        ));
+        obligations.push(("__pui_step_one".to_owned(), entry_mod, entry_span, true));
     }
 
     // ---- Build `__pui_app_step(model)` (`TreeUniqueInOut` — ZERO `try/catch`!) ----
-    let app_step_loc = linker.bundle.alloc_local(
-        Some("__pui_app_step"),
-        false,
-        false,
-        TsTypeHint::Unknown,
-    )?;
+    let app_step_loc =
+        linker
+            .bundle
+            .alloc_local(Some("__pui_app_step"), false, false, TsTypeHint::Unknown)?;
     let mut ab = StackFnBuilder::new(Some("__pui_app_step"));
     ab.add_param("m", root_hint)?;
     ab.set_return_hint(root_hint);
@@ -6779,12 +6805,7 @@ pub(crate) fn synthesize_step_pipeline(
     let app_step_c = linker.bundle.add_child(app_step_uf)?;
     fn_inits.push((app_step_loc, app_step_c));
     if root_ty.is_linear_heap() {
-        obligations.push((
-            "__pui_app_step".to_owned(),
-            entry_mod,
-            entry_span,
-            true,
-        ));
+        obligations.push(("__pui_app_step".to_owned(), entry_mod, entry_span, true));
     }
 
     Ok((app_step_loc, fn_inits, obligations))

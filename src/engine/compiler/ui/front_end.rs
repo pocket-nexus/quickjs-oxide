@@ -254,7 +254,11 @@ impl UiModuleMeta {
     /// Locate the post-resolution [`SpannedIrOp`] slice for `jsx_expr_id` inside `ops`
     /// (excluding the `JsxExprStart`/`JsxExprEnd` markers and trailing placeholder `Drop`).
     #[must_use]
-    pub(crate) fn locate_jsx_expr_ops(&self, ops: &[SpannedIrOp], jsx_expr_id: u32) -> Option<Range<usize>> {
+    pub(crate) fn locate_jsx_expr_ops(
+        &self,
+        ops: &[SpannedIrOp],
+        jsx_expr_id: u32,
+    ) -> Option<Range<usize>> {
         let mut start_idx = None;
         let mut end_idx = None;
         for (i, sop) in ops.iter().enumerate() {
@@ -357,11 +361,7 @@ impl<'source> Parser<'source> {
         }
     }
 
-    pub(in crate::engine::compiler) fn record_ui_binding_type(
-        &mut self,
-        name: NameId,
-        span: Span,
-    ) {
+    pub(in crate::engine::compiler) fn record_ui_binding_type(&mut self, name: NameId, span: Span) {
         if self.ui_mode
             && let Some(ty) = self.ui_meta.last_parsed_type.take()
         {
@@ -382,7 +382,9 @@ impl<'source> Parser<'source> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::compiler::ui::jsx::{FrontEndJsxAttr, FrontEndJsxAttrValue, FrontEndJsxChild};
+    use crate::engine::compiler::ui::jsx::{
+        FrontEndJsxAttr, FrontEndJsxAttrValue, FrontEndJsxChild,
+    };
 
     #[test]
     fn single_frontend_parses_and_resolves_tsx_types_imports_marks_and_jsx_views() {
@@ -611,5 +613,3 @@ mod tests {
         );
     }
 }
-
-

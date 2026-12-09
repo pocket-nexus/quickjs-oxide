@@ -303,8 +303,9 @@ impl<'source> Parser<'source> {
             let end_pos = self.current().span.start;
             let exported = self.module_declaration_export
                 != crate::engine::compiler::parser::context::ModuleDeclarationExport::None;
-            self.ui_meta.interfaces.push(
-                crate::engine::compiler::ui::front_end::UiInterfaceDecl {
+            self.ui_meta
+                .interfaces
+                .push(crate::engine::compiler::ui::front_end::UiInterfaceDecl {
                     name: iface_name_str,
                     name_id: iface_name,
                     type_params: ui_type_params,
@@ -312,8 +313,7 @@ impl<'source> Parser<'source> {
                     members,
                     exported,
                     span: crate::engine::compiler::lexer::Span::new(iface_start, end_pos),
-                },
-            );
+                });
         }
         let overflow_count = self.ts_env.last_overflow_field_count;
         if let (Some(mut fields), Some(body)) = (combined_fields, body_fields) {
@@ -378,11 +378,9 @@ impl<'source> Parser<'source> {
         if self.ui_mode {
             let end_pos = self.current().span.start;
             let sp = crate::engine::compiler::lexer::Span::new(alias_start, end_pos);
-            let ty = self
-                .ui_meta
-                .last_parsed_type
-                .take()
-                .unwrap_or(crate::engine::compiler::ui::front_end::UiTypeExpr::Unknown(sp));
+            let ty = self.ui_meta.last_parsed_type.take().unwrap_or(
+                crate::engine::compiler::ui::front_end::UiTypeExpr::Unknown(sp),
+            );
             let exported = self.module_declaration_export
                 != crate::engine::compiler::parser::context::ModuleDeclarationExport::None;
             self.ui_meta.type_aliases.push(
@@ -474,16 +472,16 @@ impl<'source> Parser<'source> {
             if self.ui_mode {
                 let exported = self.module_declaration_export
                     != crate::engine::compiler::parser::context::ModuleDeclarationExport::None;
-                self.ui_meta.enums.push(
-                    crate::engine::compiler::ui::front_end::UiEnumDecl {
+                self.ui_meta
+                    .enums
+                    .push(crate::engine::compiler::ui::front_end::UiEnumDecl {
                         name: self.names.name(enum_name).to_owned(),
                         name_id: enum_name,
                         is_const: true,
                         members: ui_members,
                         exported,
                         span: crate::engine::compiler::lexer::Span::new(enum_span.start, end_pos),
-                    },
-                );
+                    });
             }
             #[cfg(not(feature = "ui"))]
             let _ = end_pos;
@@ -527,7 +525,9 @@ impl<'source> Parser<'source> {
                             if self.ui_mode {
                                 ui_members.push((
                                     member_name.clone(),
-                                    crate::engine::compiler::ui::front_end::UiEnumMemberVal::Float(f),
+                                    crate::engine::compiler::ui::front_end::UiEnumMemberVal::Float(
+                                        f,
+                                    ),
                                 ));
                             }
                             let c = self.add_constant(IrConstant::Primitive(Value::Float(f)))?;
@@ -583,16 +583,16 @@ impl<'source> Parser<'source> {
         if self.ui_mode {
             let exported = self.module_declaration_export
                 != crate::engine::compiler::parser::context::ModuleDeclarationExport::None;
-            self.ui_meta.enums.push(
-                crate::engine::compiler::ui::front_end::UiEnumDecl {
+            self.ui_meta
+                .enums
+                .push(crate::engine::compiler::ui::front_end::UiEnumDecl {
                     name: self.names.name(enum_name).to_owned(),
                     name_id: enum_name,
                     is_const: false,
                     members: ui_members,
                     exported,
                     span: crate::engine::compiler::lexer::Span::new(enum_span.start, end_pos),
-                },
-            );
+                });
         }
         #[cfg(not(feature = "ui"))]
         let _ = end_pos;
@@ -859,11 +859,9 @@ impl<'source> Parser<'source> {
             if self.ui_mode {
                 let end_pos = self.current().span.start;
                 let sp = crate::engine::compiler::lexer::Span::new(arg_start, end_pos);
-                let ty = self
-                    .ui_meta
-                    .last_parsed_type
-                    .take()
-                    .unwrap_or(crate::engine::compiler::ui::front_end::UiTypeExpr::Unknown(sp));
+                let ty = self.ui_meta.last_parsed_type.take().unwrap_or(
+                    crate::engine::compiler::ui::front_end::UiTypeExpr::Unknown(sp),
+                );
                 ui_args.push(ty);
             }
             #[cfg(not(feature = "ui"))]
@@ -928,8 +926,9 @@ impl<'source> Parser<'source> {
                     type_start,
                     self.current().span.start,
                 );
-                self.ui_meta.last_parsed_type =
-                    Some(crate::engine::compiler::ui::front_end::UiTypeExpr::Boolean(sp));
+                self.ui_meta.last_parsed_type = Some(
+                    crate::engine::compiler::ui::front_end::UiTypeExpr::Boolean(sp),
+                );
             }
             return Ok(TsTypeHint::Primitive);
         }
@@ -950,7 +949,10 @@ impl<'source> Parser<'source> {
                     .trim()
                     .to_owned();
                 self.ui_meta.last_parsed_type =
-                    Some(crate::engine::compiler::ui::front_end::UiTypeExpr::Other { raw, span: sp });
+                    Some(crate::engine::compiler::ui::front_end::UiTypeExpr::Other {
+                        raw,
+                        span: sp,
+                    });
             }
             return Ok(Self::merge_ts_hints(t_true, t_false));
         }
@@ -1340,12 +1342,11 @@ impl<'source> Parser<'source> {
                 #[cfg(feature = "ui")]
                 if self.ui_mode {
                     let sp = crate::engine::compiler::lexer::Span::new(prim_start, end_pos);
-                    self.ui_meta.last_parsed_type = Some(
-                        crate::engine::compiler::ui::front_end::UiTypeExpr::Tuple {
+                    self.ui_meta.last_parsed_type =
+                        Some(crate::engine::compiler::ui::front_end::UiTypeExpr::Tuple {
                             elems,
                             span: sp,
-                        },
-                    );
+                        });
                 }
                 #[cfg(not(feature = "ui"))]
                 let _ = end_pos;
@@ -1385,7 +1386,9 @@ impl<'source> Parser<'source> {
                 Ok(TsTypeHint::Unknown)
             }
             // Keyword primitive/literal types: `void`, `null`, `true`, `false`, `this`, `const`
-            TokenKind::Keyword(kw @ (Keyword::Void | Keyword::Null | Keyword::True | Keyword::False)) => {
+            TokenKind::Keyword(
+                kw @ (Keyword::Void | Keyword::Null | Keyword::True | Keyword::False),
+            ) => {
                 let kw = *kw;
                 let sp = self.current().span;
                 self.advance()?;
@@ -1409,8 +1412,8 @@ impl<'source> Parser<'source> {
                 self.advance()?;
                 #[cfg(feature = "ui")]
                 if self.ui_mode {
-                    let raw = self.lexer.source()[sp.start.byte_offset..sp.end.byte_offset]
-                        .to_owned();
+                    let raw =
+                        self.lexer.source()[sp.start.byte_offset..sp.end.byte_offset].to_owned();
                     self.ui_meta.last_parsed_type =
                         Some(crate::engine::compiler::ui::front_end::UiTypeExpr::Other {
                             raw,
@@ -1460,7 +1463,8 @@ impl<'source> Parser<'source> {
                     let num_sp = self.current().span;
                     #[cfg(feature = "ui")]
                     if self.ui_mode {
-                        let parsed = parse_number(&num).map_err(|msg| Error::syntax(msg, num_sp))?;
+                        let parsed =
+                            parse_number(&num).map_err(|msg| Error::syntax(msg, num_sp))?;
                         let mut n = match parsed {
                             Value::Int(i) => f64::from(i),
                             Value::Float(f) => f,
@@ -1514,8 +1518,9 @@ impl<'source> Parser<'source> {
                 if self.ui_mode {
                     let end = self.current().span.start;
                     let sp = crate::engine::compiler::lexer::Span::new(prim_start, end);
-                    self.ui_meta.last_parsed_type =
-                        Some(crate::engine::compiler::ui::front_end::UiTypeExpr::String(sp));
+                    self.ui_meta.last_parsed_type = Some(
+                        crate::engine::compiler::ui::front_end::UiTypeExpr::String(sp),
+                    );
                 }
                 Ok(TsTypeHint::Primitive)
             }
@@ -1576,35 +1581,36 @@ impl<'source> Parser<'source> {
                     use crate::engine::compiler::ui::front_end::UiTypeExpr;
                     let end = self.current().span.start;
                     let sp = crate::engine::compiler::lexer::Span::new(prim_start, end);
-                    self.ui_meta.last_parsed_type = Some(if !qualified && !has_escape && !has_type_args {
-                        match raw {
-                            "number" | "f32" | "float32" => UiTypeExpr::Number(sp),
-                            "boolean" => UiTypeExpr::Boolean(sp),
-                            "string" => UiTypeExpr::String(sp),
-                            "bigint" => UiTypeExpr::BigInt(sp),
-                            "symbol" => UiTypeExpr::Symbol(sp),
-                            "undefined" => UiTypeExpr::Undefined(sp),
-                            "never" => UiTypeExpr::Never(sp),
-                            "any" => UiTypeExpr::Any(sp),
-                            "unknown" => UiTypeExpr::Unknown(sp),
-                            "object" => UiTypeExpr::Ref {
-                                name: "object".to_owned(),
-                                args: Vec::new(),
-                                span: sp,
-                            },
-                            _ => UiTypeExpr::Ref {
+                    self.ui_meta.last_parsed_type =
+                        Some(if !qualified && !has_escape && !has_type_args {
+                            match raw {
+                                "number" | "f32" | "float32" => UiTypeExpr::Number(sp),
+                                "boolean" => UiTypeExpr::Boolean(sp),
+                                "string" => UiTypeExpr::String(sp),
+                                "bigint" => UiTypeExpr::BigInt(sp),
+                                "symbol" => UiTypeExpr::Symbol(sp),
+                                "undefined" => UiTypeExpr::Undefined(sp),
+                                "never" => UiTypeExpr::Never(sp),
+                                "any" => UiTypeExpr::Any(sp),
+                                "unknown" => UiTypeExpr::Unknown(sp),
+                                "object" => UiTypeExpr::Ref {
+                                    name: "object".to_owned(),
+                                    args: Vec::new(),
+                                    span: sp,
+                                },
+                                _ => UiTypeExpr::Ref {
+                                    name: full_name,
+                                    args: Vec::new(),
+                                    span: sp,
+                                },
+                            }
+                        } else {
+                            UiTypeExpr::Ref {
                                 name: full_name,
-                                args: Vec::new(),
+                                args: ui_args,
                                 span: sp,
-                            },
-                        }
-                    } else {
-                        UiTypeExpr::Ref {
-                            name: full_name,
-                            args: ui_args,
-                            span: sp,
-                        }
-                    });
+                            }
+                        });
                 }
                 #[cfg(not(feature = "ui"))]
                 let _ = prim_start;
@@ -1754,10 +1760,13 @@ impl<'source> Parser<'source> {
         #[cfg(feature = "ui")]
         if self.ui_mode {
             let members = core::mem::take(&mut self.ui_meta.last_object_members);
-            let sp = crate::engine::compiler::lexer::Span::new(obj_start, self.current().span.start);
-            self.ui_meta.last_parsed_type = Some(
-                crate::engine::compiler::ui::front_end::UiTypeExpr::Object { members, span: sp },
-            );
+            let sp =
+                crate::engine::compiler::lexer::Span::new(obj_start, self.current().span.start);
+            self.ui_meta.last_parsed_type =
+                Some(crate::engine::compiler::ui::front_end::UiTypeExpr::Object {
+                    members,
+                    span: sp,
+                });
         }
         #[cfg(not(feature = "ui"))]
         let _ = obj_start;
@@ -1979,9 +1988,11 @@ impl<'source> Parser<'source> {
                         member_start,
                         self.current().span.start,
                     );
-                    let fty = self.ui_meta.last_parsed_type.take().unwrap_or(
-                        crate::engine::compiler::ui::front_end::UiTypeExpr::Any(sp),
-                    );
+                    let fty = self
+                        .ui_meta
+                        .last_parsed_type
+                        .take()
+                        .unwrap_or(crate::engine::compiler::ui::front_end::UiTypeExpr::Any(sp));
                     if is_accessor || field_name.is_none() {
                         ui_members.push(
                             crate::engine::compiler::ui::front_end::UiObjectMember::NonPlain {
@@ -2069,7 +2080,8 @@ impl<'source> Parser<'source> {
         #[cfg(feature = "ui")]
         if self.ui_mode {
             let args = core::mem::take(&mut self.ui_meta.last_type_args);
-            let sp = crate::engine::compiler::lexer::Span::new(start_pos, self.current().span.start);
+            let sp =
+                crate::engine::compiler::lexer::Span::new(start_pos, self.current().span.start);
             let call_arg_id = self.ui_meta.call_type_args.len() as u32;
             self.ui_meta.call_type_args.push((args, sp));
             let mark_id = self.ui_meta.push_mark(

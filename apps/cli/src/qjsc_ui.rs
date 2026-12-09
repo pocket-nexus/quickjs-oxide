@@ -328,8 +328,7 @@ fn discover_app_entries(target: &Path) -> Result<Vec<PathBuf>, String> {
         return Ok(vec![target.join("app.tsx")]);
     }
     let mut entries = Vec::new();
-    let read_dir =
-        std::fs::read_dir(target).map_err(|e| format!("{}: {e}", target.display()))?;
+    let read_dir = std::fs::read_dir(target).map_err(|e| format!("{}: {e}", target.display()))?;
     for item in read_dir {
         let item = item.map_err(|e| e.to_string())?;
         let p = item.path();
@@ -452,7 +451,10 @@ fn cmd_test(args: &[String]) -> Result<ExitCode, String> {
             match build_ui_reference_entry(entry, &opts) {
                 Ok(p) => Some(p.oxc_bytes),
                 Err(diags) => {
-                    eprintln!("FAIL {} (reference backend compile error):", entry.display());
+                    eprintln!(
+                        "FAIL {} (reference backend compile error):",
+                        entry.display()
+                    );
                     eprint!("{}", format_human_diagnostics(&diags));
                     failed += 1;
                     continue;
@@ -462,10 +464,7 @@ fn cmd_test(args: &[String]) -> Result<ExitCode, String> {
             None
         };
 
-        let stem = entry
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("app");
+        let stem = entry.file_stem().and_then(|s| s.to_str()).unwrap_or("app");
 
         match run_headless_oxc_smoke(
             &opt_build.oxc_bytes,
@@ -491,19 +490,23 @@ fn cmd_test(args: &[String]) -> Result<ExitCode, String> {
             }
             Err(err) => {
                 // Record a failure reproduction tape (`Quality & Tooling §1`: "results; a tape on failure")
-                let fail_tape_dir = save_tape_dir
-                    .clone()
-                    .unwrap_or_else(std::env::temp_dir);
+                let fail_tape_dir = save_tape_dir.clone().unwrap_or_else(std::env::temp_dir);
                 let _ = std::fs::create_dir_all(&fail_tape_dir);
                 let fail_tape_path = fail_tape_dir.join(format!("{stem}.fail.tape"));
-                if let Ok(fallback) =
-                    run_headless_oxc_smoke(&opt_build.oxc_bytes, Some(&opt_build.styles_bin), None, frames.min(5))
-                {
+                if let Ok(fallback) = run_headless_oxc_smoke(
+                    &opt_build.oxc_bytes,
+                    Some(&opt_build.styles_bin),
+                    None,
+                    frames.min(5),
+                ) {
                     let _ = std::fs::write(&fail_tape_path, &fallback.tape_text);
                 } else {
                     let _ = std::fs::write(
                         &fail_tape_path,
-                        format!("PUI_TAPE v1\n# failure reproduction for {}: {err}\n", entry.display()),
+                        format!(
+                            "PUI_TAPE v1\n# failure reproduction for {}: {err}\n",
+                            entry.display()
+                        ),
                     );
                 }
                 eprintln!(
@@ -536,7 +539,8 @@ fn load_or_build_oxc_and_styles(app_path: &Path) -> Result<(Vec<u8>, Option<Vec<
     if app_path.is_dir() {
         let oxc_file = app_path.join("app.oxc");
         if oxc_file.is_file() {
-            let oxc = std::fs::read(&oxc_file).map_err(|e| format!("{}: {e}", oxc_file.display()))?;
+            let oxc =
+                std::fs::read(&oxc_file).map_err(|e| format!("{}: {e}", oxc_file.display()))?;
             let styles = std::fs::read(app_path.join("styles.bin")).ok();
             return Ok((oxc, styles));
         }
@@ -559,7 +563,8 @@ fn load_or_build_oxc_and_styles(app_path: &Path) -> Result<(Vec<u8>, Option<Vec<
         },
         ..UiBuildOptions::default()
     };
-    let built = build_ui_entry(app_path, &opts).map_err(|diags| format_human_diagnostics(&diags))?;
+    let built =
+        build_ui_entry(app_path, &opts).map_err(|diags| format_human_diagnostics(&diags))?;
     Ok((built.oxc_bytes, Some(built.styles_bin)))
 }
 
@@ -588,7 +593,9 @@ fn cmd_replay(args: &[String]) -> Result<ExitCode, String> {
             }
             "--export-model" => {
                 i += 1;
-                let p = args.get(i).ok_or("--export-model requires an output file")?;
+                let p = args
+                    .get(i)
+                    .ok_or("--export-model requires an output file")?;
                 export_model = Some(PathBuf::from(p));
             }
             "-h" | "--help" => {
@@ -736,8 +743,8 @@ fn cmd_inspect(args: &[String]) -> Result<ExitCode, String> {
     }
 
     // Standalone .oxc image
-    let empty_dcst = quickjs_oxide::engine::api::ui::encode_style_table(&[], &[])
-        .map_err(|e| e.to_string())?;
+    let empty_dcst =
+        quickjs_oxide::engine::api::ui::encode_style_table(&[], &[]).map_err(|e| e.to_string())?;
     let report = inspect_ui_products(&bytes, &empty_dcst, None)?;
     if json {
         println!("{}", report.to_json());
@@ -751,8 +758,7 @@ fn manifest_is_permissive(build_dir: &Path) -> bool {
     for fname in ["manifest.json", "build-report.json"] {
         if let Ok(txt) = std::fs::read_to_string(build_dir.join(fname)) {
             let compact: String = txt.chars().filter(|c| !c.is_whitespace()).collect();
-            if compact.contains("\"strict\":false")
-                || compact.contains("\"backend\":\"reference\"")
+            if compact.contains("\"strict\":false") || compact.contains("\"backend\":\"reference\"")
             {
                 return true;
             }
@@ -851,7 +857,9 @@ fn cmd_pack(args: &[String]) -> Result<ExitCode, String> {
             }
             "-o" | "--output" => {
                 i += 1;
-                let p = args.get(i).ok_or("-o/--output requires an output .pkb path")?;
+                let p = args
+                    .get(i)
+                    .ok_or("-o/--output requires an output .pkb path")?;
                 out_pkb = Some(PathBuf::from(p));
             }
             "-h" | "--help" => {
@@ -1291,7 +1299,10 @@ fn cmd_dev(args: &[String]) -> Result<ExitCode, String> {
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect();
-            println!("qjsc ui dev: rebuilding changed module(s): {}", names.join(", "));
+            println!(
+                "qjsc ui dev: rebuilding changed module(s): {}",
+                names.join(", ")
+            );
         }
         match build_ui_entry(&entry, &opts) {
             Ok(built) => {

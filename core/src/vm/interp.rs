@@ -2525,20 +2525,13 @@ fn special_call<'a>(
             let is_string_concat = matches!(target, Callee::Native(Native::StringConcat));
             let unique_ret = (insn.imm & perceus_call::UNIQUE_RETURN) != 0;
             let mut fast_concat_fresh = true;
-            let called = if is_string_concat
-                && let Some(first_sid) = this.as_string()
-            {
-                let res = ops::string_method_concat_fast(
-                    cx,
-                    first_sid,
-                    base + at + 1,
-                    argc,
-                    unique_ret,
-                )
-                .map(|(v, fresh)| {
-                    fast_concat_fresh = fresh;
-                    v
-                });
+            let called = if is_string_concat && let Some(first_sid) = this.as_string() {
+                let res =
+                    ops::string_method_concat_fast(cx, first_sid, base + at + 1, argc, unique_ret)
+                        .map(|(v, fresh)| {
+                            fast_concat_fresh = fresh;
+                            v
+                        });
                 complete_call(cx, frame_end(frame, unit), res, false)
             } else {
                 invoke::<false, false>(

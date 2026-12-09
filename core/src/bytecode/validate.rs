@@ -369,9 +369,7 @@ pub fn validate<'a>(
             );
             let c_conflicts_a = matches!(
                 insn.imm,
-                super::array_op::INSERT
-                    | super::array_op::REMOVE_AT
-                    | super::array_op::TRUNCATE
+                super::array_op::INSERT | super::array_op::REMOVE_AT | super::array_op::TRUNCATE
             );
             if insn.a == insn.b
                 || (uses_c && insn.b == insn.c)

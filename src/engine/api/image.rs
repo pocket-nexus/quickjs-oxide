@@ -70,6 +70,10 @@ pub fn compile_script_image_with_diagnostics(
 
 /// Compile an image with optional direct TypeScript parsing, Perceus diagnostics,
 /// declared parameter-0 ownership contracts, and structured Perceus function reports (`E1`).
+/// Compiled `.oxc` script image plus Perceus warnings and structured function reports.
+#[cfg(feature = "compiler")]
+pub type CompiledScriptImageWithReports = (Vec<u8>, Vec<String>, Vec<PerceusFunctionReport>);
+
 #[cfg(feature = "compiler")]
 pub fn compile_script_image_with_reports(
     source: &[u8],
@@ -79,7 +83,7 @@ pub fn compile_script_image_with_reports(
     perceus_warn: bool,
     perceus_report: bool,
     declared_ownership: &[(String, DeclaredOwnership)],
-) -> Result<(Vec<u8>, Vec<String>, Vec<PerceusFunctionReport>), String> {
+) -> Result<CompiledScriptImageWithReports, String> {
     use crate::engine::api::core::compile::ScriptCompileError;
     let mut runtime = oxide_core::Runtime::new(oxide_core::RuntimeOptions::default())
         .map_err(|e| e.to_string())?;

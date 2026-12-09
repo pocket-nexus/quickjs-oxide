@@ -326,10 +326,10 @@ impl<'source> Parser<'source> {
                     return self.consume_statement_terminator();
                 }
                 if matches!(next.kind, TokenKind::Identifier(_)) {
-                    return self.with_module_declaration_export(
-                        ModuleDeclarationExport::Named,
-                        |p| p.parse_ts_type_alias_declaration(),
-                    );
+                    return self
+                        .with_module_declaration_export(ModuleDeclarationExport::Named, |p| {
+                            p.parse_ts_type_alias_declaration()
+                        });
                 }
             }
             // `export const enum Name { ... }`

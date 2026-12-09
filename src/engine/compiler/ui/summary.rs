@@ -226,23 +226,23 @@ const STANDARD_ARRAY_READ_OR_COPY_METHODS: &[&str] = &[
 
 #[must_use]
 pub fn is_impure_global_call(global_name: &str, method: Option<&str>) -> bool {
-    match (global_name, method) {
-        ("Date", Some("now") | None) => true,
-        ("Math", Some("random")) => true,
-        ("performance", Some("now")) => true,
-        ("console" | "ui", _) => true,
-        (
-            "fetch"
-            | "setTimeout"
-            | "setInterval"
-            | "clearTimeout"
-            | "clearInterval"
-            | "queueMicrotask"
-            | "requestAnimationFrame",
-            _,
-        ) => true,
-        _ => false,
-    }
+    matches!(
+        (global_name, method),
+        ("Date", Some("now") | None)
+            | ("Math", Some("random"))
+            | ("performance", Some("now"))
+            | ("console" | "ui", _)
+            | (
+                "fetch"
+                    | "setTimeout"
+                    | "setInterval"
+                    | "clearTimeout"
+                    | "clearInterval"
+                    | "queueMicrotask"
+                    | "requestAnimationFrame",
+                _,
+            )
+    )
 }
 
 /// Symbolic value tracked on the abstract operand stack while scanning `FunctionIr::ops`.
@@ -356,7 +356,8 @@ pub(crate) fn compute_summaries(
     if let Some(ResolvedSymbol::Helper(sub_hid)) =
         ctx.prog.app.as_ref().and_then(|a| a.subscriptions_sym)
     {
-        subscription_reader_id = Some(ctx.analyze_subscriptions_fn(&helpers, sub_hid, &mut readers));
+        subscription_reader_id =
+            Some(ctx.analyze_subscriptions_fn(&helpers, sub_hid, &mut readers));
     }
 
     ProgramSummaries {
@@ -549,9 +550,12 @@ impl<'a> SummaryAnalyzer<'a> {
             {
                 let func = &self.prog.modules[h.module_id].tree.functions[h.fn_id];
                 for sop in &func.ops {
-                    if let IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) = sop.op
-                        && let Some(ResolvedSymbol::Helper(target_hid)) =
-                            self.prog.resolve_fn_closure_symbol(h.module_id, h.fn_id, cv)
+                    if let IrOp::Bytecode(
+                        Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv),
+                    ) = sop.op
+                        && let Some(ResolvedSymbol::Helper(target_hid)) = self
+                            .prog
+                            .resolve_fn_closure_symbol(h.module_id, h.fn_id, cv)
                     {
                         helper_callees[hid].insert(target_hid);
                     }
@@ -605,6 +609,7 @@ impl<'a> SummaryAnalyzer<'a> {
         let mut summaries = Vec::with_capacity(tx_count);
         let mut sub_tx_calls: Vec<Vec<(usize, Vec<String>)>> = vec![Vec::new(); tx_count];
 
+        #[allow(clippy::needless_range_loop)]
         for tid in 0..tx_count {
             let tx = self.prog.txs[tid].clone();
             let (dom_id, slice_ty) = resolve_tx_slice_type(self.prog, self.layout, tid);
@@ -734,10 +739,12 @@ impl<'a> SummaryAnalyzer<'a> {
         // Propagate sub-transaction writes across `otherTx(d.sub, ...)`
         for _ in 0..tx_count + 1 {
             let mut changed = false;
+            #[allow(clippy::needless_range_loop)]
             for tid in 0..tx_count {
                 let edges = sub_tx_calls[tid].clone();
                 for (sub_tid, prefix) in edges {
-                    let sub_w: Vec<ModelPath> = summaries[sub_tid].all_writes().into_iter().collect();
+                    let sub_w: Vec<ModelPath> =
+                        summaries[sub_tid].all_writes().into_iter().collect();
                     for wp in sub_w {
                         let prefixed = prefix_model_path(&prefix, &wp);
                         if summaries[tid].conditional_writes.insert(prefixed) {
@@ -761,11 +768,7 @@ impl<'a> SummaryAnalyzer<'a> {
         readers: &mut Vec<ReaderSite>,
     ) -> ComponentSummary {
         let comp = self.prog.components[comp_id].clone();
-        let is_root_view = self
-            .prog
-            .app
-            .as_ref()
-            .and_then(|a| a.view_sym)
+        let is_root_view = self.prog.app.as_ref().and_then(|a| a.view_sym)
             == Some(ResolvedSymbol::Component(comp_id));
         let root_slice = if is_root_view {
             self.layout.root_type.clone()
@@ -790,7 +793,10 @@ impl<'a> SummaryAnalyzer<'a> {
                     "PUI301",
                     self.strict_mode,
                     sp,
-                    format!("View component `{}` must be a synchronous pure function.", comp.local_name),
+                    format!(
+                        "View component `{}` must be a synchronous pure function.",
+                        comp.local_name
+                    ),
                     "Remove `async` / generator modifiers from view components.",
                 ));
             }
@@ -1049,7 +1055,8 @@ impl<'a> SummaryAnalyzer<'a> {
                 arg_syms[0] = SymVal::Scalar;
             } else if matches!(role, ScanRole::View { .. }) && param0_ty.is_none() {
                 if self.closure_env_stack.is_empty() {
-                    arg_syms[0] = self.build_component_props_sym(mod_id, fn_id, &handler_prop_names);
+                    arg_syms[0] =
+                        self.build_component_props_sym(mod_id, fn_id, &handler_prop_names);
                 } else {
                     arg_syms[0] = SymVal::Unknown;
                 }
@@ -1158,9 +1165,7 @@ impl<'a> SummaryAnalyzer<'a> {
                 IrOp::PushConstant(_) => stack.push(SymVal::Scalar),
 
                 IrOp::MakeClosure(c_idx) => {
-                    let child_fid = match self.prog.modules[mod_id]
-                        .tree
-                        .functions[fn_id]
+                    let child_fid = match self.prog.modules[mod_id].tree.functions[fn_id]
                         .constants
                         .get(c_idx as usize)
                     {
@@ -1274,7 +1279,13 @@ impl<'a> SummaryAnalyzer<'a> {
                     Instruction::ArrayFrom(cnt) => {
                         for _ in 0..cnt {
                             let elem = stack.pop().unwrap_or(SymVal::Unknown);
-                            self.record_value_stored_in_container(&elem, role, mod_id, pc_off, &mut alloc_store_count);
+                            self.record_value_stored_in_container(
+                                &elem,
+                                role,
+                                mod_id,
+                                pc_off,
+                                &mut alloc_store_count,
+                            );
                         }
                         let aid = next_alloc_id;
                         next_alloc_id += 1;
@@ -1320,11 +1331,23 @@ impl<'a> SummaryAnalyzer<'a> {
 
                     Instruction::DefineField(_key_c) => {
                         let val = stack.pop().unwrap_or(SymVal::Unknown);
-                        self.record_value_stored_in_container(&val, role, mod_id, pc_off, &mut alloc_store_count);
+                        self.record_value_stored_in_container(
+                            &val,
+                            role,
+                            mod_id,
+                            pc_off,
+                            &mut alloc_store_count,
+                        );
                     }
                     Instruction::DefineArrayEl => {
                         let val = stack.pop().unwrap_or(SymVal::Unknown);
-                        self.record_value_stored_in_container(&val, role, mod_id, pc_off, &mut alloc_store_count);
+                        self.record_value_stored_in_container(
+                            &val,
+                            role,
+                            mod_id,
+                            pc_off,
+                            &mut alloc_store_count,
+                        );
                     }
 
                     Instruction::GetField(key_c) => {
@@ -1334,12 +1357,8 @@ impl<'a> SummaryAnalyzer<'a> {
                             key_c,
                         )
                         .unwrap_or_default();
-                        let next_sym = self.step_get_field(
-                            base,
-                            &fname,
-                            &handler_prop_names,
-                            param_reads,
-                        );
+                        let next_sym =
+                            self.step_get_field(base, &fname, &handler_prop_names, param_reads);
                         stack.push(next_sym);
                     }
 
@@ -1384,12 +1403,9 @@ impl<'a> SummaryAnalyzer<'a> {
                                 port_idx: *pidx,
                                 member_name: fname,
                             },
-                            _ => self.step_get_field(
-                                base,
-                                &fname,
-                                &handler_prop_names,
-                                param_reads,
-                            ),
+                            _ => {
+                                self.step_get_field(base, &fname, &handler_prop_names, param_reads)
+                            }
                         };
                         stack.push(method_sym);
                     }
@@ -1436,9 +1452,7 @@ impl<'a> SummaryAnalyzer<'a> {
                         let _idx = stack.pop().unwrap_or(SymVal::Unknown);
                         let base = stack.last().cloned().unwrap_or(SymVal::Unknown);
                         if let SymVal::ModelSlice {
-                            param_idx,
-                            fields,
-                            ..
+                            param_idx, fields, ..
                         } = &base
                             && usize::from(*param_idx) < param_reads.len()
                         {
@@ -1479,8 +1493,11 @@ impl<'a> SummaryAnalyzer<'a> {
                             && matches!(role, ScanRole::View { .. })
                             && impure_site.is_none()
                         {
-                            *impure_site =
-                                Some((mod_id, pc_off, "mutating numeric `buffer` workspace".to_owned()));
+                            *impure_site = Some((
+                                mod_id,
+                                pc_off,
+                                "mutating numeric `buffer` workspace".to_owned(),
+                            ));
                         }
                         self.handle_property_write(
                             mod_id,
@@ -1782,14 +1799,19 @@ impl<'a> SummaryAnalyzer<'a> {
                             ty: pty,
                             ..
                         } = m
-                            && (matches!(pty, UiTypeExpr::Function { .. }) || is_on_handler_name(name))
+                            && (matches!(pty, UiTypeExpr::Function { .. })
+                                || is_on_handler_name(name))
                         {
                             names.insert(name.clone());
                         }
                     }
                 } else if let UiTypeExpr::Ref { name: rname, .. } = ty
-                    && let Some( crate::engine::compiler::ui::module_graph::ResolvedTypeRef::Interface(imod, iidx)) =
-                        self.prog.resolve_type_name(mod_id, rname)
+                    && let Some(
+                        crate::engine::compiler::ui::module_graph::ResolvedTypeRef::Interface(
+                            imod,
+                            iidx,
+                        ),
+                    ) = self.prog.resolve_type_name(mod_id, rname)
                 {
                     for m in &self.prog.modules[imod].tree.ui_meta.interfaces[iidx].members {
                         if let crate::engine::compiler::ui::front_end::UiObjectMember::Property {
@@ -1797,7 +1819,8 @@ impl<'a> SummaryAnalyzer<'a> {
                             ty: pty,
                             ..
                         } = m
-                            && (matches!(pty, UiTypeExpr::Function { .. }) || is_on_handler_name(name))
+                            && (matches!(pty, UiTypeExpr::Function { .. })
+                                || is_on_handler_name(name))
                         {
                             names.insert(name.clone());
                         }
@@ -1920,10 +1943,12 @@ impl<'a> SummaryAnalyzer<'a> {
             }
             UiTypeExpr::Ref { name: rname, .. } => {
                 match self.prog.resolve_type_name(mod_id, rname) {
-                    Some(crate::engine::compiler::ui::module_graph::ResolvedTypeRef::Interface(
-                        imod,
-                        iidx,
-                    )) => {
+                    Some(
+                        crate::engine::compiler::ui::module_graph::ResolvedTypeRef::Interface(
+                            imod,
+                            iidx,
+                        ),
+                    ) => {
                         for m in &self.prog.modules[imod].tree.ui_meta.interfaces[iidx].members {
                             if let crate::engine::compiler::ui::front_end::UiObjectMember::Property {
                                 name,
@@ -1935,10 +1960,12 @@ impl<'a> SummaryAnalyzer<'a> {
                             }
                         }
                     }
-                    Some(crate::engine::compiler::ui::module_graph::ResolvedTypeRef::TypeAlias(
-                        amod,
-                        aidx,
-                    )) => {
+                    Some(
+                        crate::engine::compiler::ui::module_graph::ResolvedTypeRef::TypeAlias(
+                            amod,
+                            aidx,
+                        ),
+                    ) => {
                         let rhs = self.prog.modules[amod].tree.ui_meta.type_aliases[aidx]
                             .ty
                             .clone();
@@ -2003,12 +2030,7 @@ impl<'a> SummaryAnalyzer<'a> {
                 IrOp::Bytecode(Instruction::GetField(kc)) if cur.is_some() => {
                     let fname = ir_const_string(func, kc).unwrap_or_default();
                     let base = cur.take().unwrap_or(SymVal::Unknown);
-                    cur = Some(self.step_get_field(
-                        base,
-                        &fname,
-                        handler_prop_names,
-                        param_reads,
-                    ));
+                    cur = Some(self.step_get_field(base, &fname, handler_prop_names, param_reads));
                 }
                 IrOp::Bytecode(Instruction::ToObject) => {}
                 _ => return SymVal::Unknown,
@@ -2222,7 +2244,13 @@ impl<'a> SummaryAnalyzer<'a> {
                     return;
                 }
                 if matches!(role, ScanRole::Tx { .. }) {
-                    self.record_value_stored_in_container(val, role, mod_id, pc_off, alloc_store_count);
+                    self.record_value_stored_in_container(
+                        val,
+                        role,
+                        mod_id,
+                        pc_off,
+                        alloc_store_count,
+                    );
                     let mut wpath = fields.clone();
                     if *is_array_elem {
                         let mp = ModelPath::ArrayElements(wpath.clone());
@@ -2280,6 +2308,7 @@ impl<'a> SummaryAnalyzer<'a> {
         }
     }
 
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn handle_direct_call(
         &mut self,
         mod_id: ModuleId,
@@ -2368,7 +2397,13 @@ impl<'a> SummaryAnalyzer<'a> {
                     // Check `PUI111` (speed): handing a linear model object (`is_linear_heap()`) to ordinary code!
                     let mut dep_paths = Vec::new();
                     for arg in args {
-                        if let SymVal::ModelSlice { ty, fields, param_idx, .. } = arg {
+                        if let SymVal::ModelSlice {
+                            ty,
+                            fields,
+                            param_idx,
+                            ..
+                        } = arg
+                        {
                             let mp = ModelPath::Field(fields.clone());
                             dep_paths.push(mp.display_name());
                             if usize::from(*param_idx) < param_reads.len() {
@@ -2779,7 +2814,13 @@ impl<'a> SummaryAnalyzer<'a> {
                 ScanRole::Tx { .. } => {
                     if is_array && DRAFT_LINEAR_ARRAY_METHODS.contains(&mname.as_str()) {
                         for a in args {
-                            self.record_value_stored_in_container(a, role, mod_id, pc_off, alloc_store_count);
+                            self.record_value_stored_in_container(
+                                a,
+                                role,
+                                mod_id,
+                                pc_off,
+                                alloc_store_count,
+                            );
                         }
                         let s_mp = ModelPath::ArrayStructure(fields.clone());
                         let also_elems = mname == "set";
@@ -2794,7 +2835,10 @@ impl<'a> SummaryAnalyzer<'a> {
                                 tx_writes.0.insert(ModelPath::ArrayElements(fields.clone()));
                             }
                         }
-                        if matches!(mname.as_str(), "splice" | "unshift" | "shift" | "insert" | "removeAt" | "removeWhere") {
+                        if matches!(
+                            mname.as_str(),
+                            "splice" | "unshift" | "shift" | "insert" | "removeAt" | "removeWhere"
+                        ) {
                             let sp = self.prog.span_at_offset(mod_id, pc_off);
                             self.copying_array_ops.push(CopyingArrayOpRecord {
                                 tx_name: caller_name.to_owned(),
@@ -2887,8 +2931,10 @@ impl<'a> SummaryAnalyzer<'a> {
                 // Look back for `GetField2("request" | "run" | "removeWhere")`
                 let is_exempt = ops[..idx].iter().rev().take(12).any(|prev| {
                     if let IrOp::Bytecode(Instruction::GetField2(kc)) = prev.op
-                        && let Some(mn) =
-                            ir_const_string(&self.prog.modules[mod_id].tree.functions[parent_fn_id], kc)
+                        && let Some(mn) = ir_const_string(
+                            &self.prog.modules[mod_id].tree.functions[parent_fn_id],
+                            kc,
+                        )
                     {
                         matches!(mn.as_str(), "request" | "run" | "removeWhere")
                     } else {
@@ -3206,7 +3252,13 @@ impl<'a> SummaryAnalyzer<'a> {
                 IrOp::Bytecode(Instruction::GetField(kc)) => {
                     if let Some(ResolvedSymbol::Namespace(ns_mod)) = sym {
                         let fname = ir_const_string(&tree.functions[fn_id], kc)?;
-                        sym = self.prog.modules.get(ns_mod)?.value_exports.get(&fname).copied();
+                        sym = self
+                            .prog
+                            .modules
+                            .get(ns_mod)?
+                            .value_exports
+                            .get(&fname)
+                            .copied();
                     }
                 }
                 _ => {}
@@ -3233,10 +3285,11 @@ impl<'a> SummaryAnalyzer<'a> {
         impure_site: &mut Option<(ModuleId, usize, String)>,
         child_components: &mut BTreeSet<usize>,
     ) {
-        let Some(range): Option<Range<usize>> = self.prog.modules[mod_id]
-            .tree
-            .ui_meta
-            .locate_jsx_expr_ops(&self.prog.modules[mod_id].tree.functions[fn_id].ops, expr_id)
+        let Some(range): Option<Range<usize>> =
+            self.prog.modules[mod_id].tree.ui_meta.locate_jsx_expr_ops(
+                &self.prog.modules[mod_id].tree.functions[fn_id].ops,
+                expr_id,
+            )
         else {
             return;
         };
@@ -3290,7 +3343,8 @@ impl<'a> SummaryAnalyzer<'a> {
                 let mut h_c = BTreeSet::new();
                 let mut h_l = Vec::new();
                 let mut h_v = 0usize;
-                let h_env = self.derive_child_closure_syms(mod_id, handler_fid, arg_syms, local_syms);
+                let h_env =
+                    self.derive_child_closure_syms(mod_id, handler_fid, arg_syms, local_syms);
                 self.closure_env_stack.push(h_env);
                 self.scan_function_ir(
                     mod_id,
@@ -3353,9 +3407,7 @@ impl<'a> SummaryAnalyzer<'a> {
                     stack.push(SymVal::Unknown);
                 }
                 IrOp::MakeClosure(c_idx) => {
-                    let cfid = match self.prog.modules[mod_id]
-                        .tree
-                        .functions[fn_id]
+                    let cfid = match self.prog.modules[mod_id].tree.functions[fn_id]
                         .constants
                         .get(c_idx as usize)
                     {
@@ -3451,22 +3503,18 @@ impl<'a> SummaryAnalyzer<'a> {
                     }
                     Instruction::GetField(kc) => {
                         let base = stack.pop().unwrap_or(SymVal::Unknown);
-                        let fname = ir_const_string(
-                            &self.prog.modules[mod_id].tree.functions[fn_id],
-                            kc,
-                        )
-                        .unwrap_or_default();
+                        let fname =
+                            ir_const_string(&self.prog.modules[mod_id].tree.functions[fn_id], kc)
+                                .unwrap_or_default();
                         let next =
                             self.step_get_field(base, &fname, &handler_prop_names, param_reads);
                         stack.push(next);
                     }
                     Instruction::GetField2(kc) => {
                         let base = stack.last().cloned().unwrap_or(SymVal::Unknown);
-                        let fname = ir_const_string(
-                            &self.prog.modules[mod_id].tree.functions[fn_id],
-                            kc,
-                        )
-                        .unwrap_or_default();
+                        let fname =
+                            ir_const_string(&self.prog.modules[mod_id].tree.functions[fn_id], kc)
+                                .unwrap_or_default();
                         let m = match &base {
                             SymVal::Global(g) => SymVal::GlobalMethod {
                                 global: g.clone(),
@@ -3481,7 +3529,9 @@ impl<'a> SummaryAnalyzer<'a> {
                                 slice: Box::new(base),
                                 method: fname,
                             },
-                            _ => self.step_get_field(base, &fname, &handler_prop_names, param_reads),
+                            _ => {
+                                self.step_get_field(base, &fname, &handler_prop_names, param_reads)
+                            }
                         };
                         stack.push(m);
                     }
@@ -3622,9 +3672,7 @@ fn prefix_model_path(prefix: &[String], rel: &ModelPath) -> ModelPath {
 
 #[must_use]
 pub fn is_on_handler_name(name: &str) -> bool {
-    name.len() >= 3
-        && name.starts_with("on")
-        && name.as_bytes()[2].is_ascii_uppercase()
+    name.len() >= 3 && name.starts_with("on") && name.as_bytes()[2].is_ascii_uppercase()
 }
 
 fn find_root_chains_for_model_type(
@@ -3676,14 +3724,7 @@ fn find_root_chains_for_model_type(
             ModelType::Array(elem) => {
                 let next_arr = Some(under_array.unwrap_or_else(|| prefix.clone()));
                 walk(
-                    layout,
-                    elem,
-                    target,
-                    prefix,
-                    next_arr,
-                    visited,
-                    fields_out,
-                    arrays_out,
+                    layout, elem, target, prefix, next_arr, visited, fields_out, arrays_out,
                 );
             }
             ModelType::Nullable(inner) => {

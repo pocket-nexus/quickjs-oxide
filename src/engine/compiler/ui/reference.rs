@@ -108,10 +108,7 @@ pub struct ProgramStyles {
 
 /// Compile every static and conditional `class` attribute across the linked program through
 /// the single `StyleCompiler::with_theme(prog.theme.clone())` (`Implementation §2.9`).
-pub(crate) fn compile_program_styles(
-    prog: &mut LinkedProgram,
-    strict_mode: bool,
-) -> ProgramStyles {
+pub(crate) fn compile_program_styles(prog: &mut LinkedProgram, strict_mode: bool) -> ProgramStyles {
     let mut compiler = match StyleCompiler::with_theme(prog.theme.clone()) {
         Ok(c) => c,
         Err(msg) => {
@@ -279,8 +276,7 @@ pub(crate) fn compile_program_styles(
                     } => match compiler.compile_class_literal(lit) {
                         Ok(sid) => {
                             record_style_mapping(&mut extra_style_map, lit, sid);
-                            node_classes
-                                .insert((mod_id, jsx_idx), CompiledClassAttr::Static(sid));
+                            node_classes.insert((mod_id, jsx_idx), CompiledClassAttr::Static(sid));
                         }
                         Err(sdiags) => {
                             for sd in sdiags {
@@ -307,10 +303,8 @@ pub(crate) fn compile_program_styles(
                         let Some(eid) = *mark_expr_id else {
                             continue;
                         };
-                        let Some(expr_range) = prog.modules[mod_id]
-                            .tree
-                            .ui_meta
-                            .locate_jsx_expr_ops(
+                        let Some(expr_range) =
+                            prog.modules[mod_id].tree.ui_meta.locate_jsx_expr_ops(
                                 &prog.modules[mod_id].tree.functions[node.owner_function].ops,
                                 eid,
                             )
@@ -348,7 +342,9 @@ pub(crate) fn compile_program_styles(
 
     let mut ordered_representatives = vec![String::new(); record_count];
     for (lit, &sid) in &extra_style_map {
-        if sid >= 0 && (sid as usize) < record_count && ordered_representatives[sid as usize].is_empty()
+        if sid >= 0
+            && (sid as usize) < record_count
+            && ordered_representatives[sid as usize].is_empty()
         {
             ordered_representatives[sid as usize] = canonicalize_class_tokens(lit);
         }
@@ -433,13 +429,12 @@ fn push_style_diagnostic(
     } else {
         outer_span.start.byte_offset
     };
-    let (s_byte, e_byte) = if sd.span.start < sd.span.end
-        && base_off + sd.span.end <= outer_span.end.byte_offset
-    {
-        (base_off + sd.span.start, base_off + sd.span.end)
-    } else {
-        (outer_span.start.byte_offset, outer_span.end.byte_offset)
-    };
+    let (s_byte, e_byte) =
+        if sd.span.start < sd.span.end && base_off + sd.span.end <= outer_span.end.byte_offset {
+            (base_off + sd.span.start, base_off + sd.span.end)
+        } else {
+            (outer_span.start.byte_offset, outer_span.end.byte_offset)
+        };
     let ui_span = UiSpan::from_bytes(logical, raw, s_byte, e_byte);
     let suggestion_text = sd.suggestion.as_ref().map_or_else(
         || "Use supported PocketJS Tailwind utilities (`docs/perceus-ui/programming-model.md#13-styles`).".to_owned(),
@@ -487,8 +482,7 @@ fn unwrap_const_local_init_range(
             break;
         };
         let is_const = func.bindings.iter().any(|b| {
-            b.storage
-                == crate::engine::compiler::model::bindings::BindingStorage::Local(loc)
+            b.storage == crate::engine::compiler::model::bindings::BindingStorage::Local(loc)
                 && matches!(
                     b.kind,
                     crate::engine::compiler::model::bindings::BindingKind::Lexical {
@@ -793,12 +787,9 @@ fn precompile_string_literals_in_slice(
                 approx_segments.push(seg);
             } else {
                 let forwards_prop = slice_forwards_class_prop(prog, mod_id, owner_fn, ar.clone());
-                let mut cands =
-                    collect_pushed_string_literals_in_slice(prog, mod_id, owner_fn, ar);
-                if cands.is_empty() || forwards_prop {
-                    if !cands.iter().any(String::is_empty) {
-                        cands.insert(0, String::new());
-                    }
+                let mut cands = collect_pushed_string_literals_in_slice(prog, mod_id, owner_fn, ar);
+                if (cands.is_empty() || forwards_prop) && !cands.iter().any(String::is_empty) {
+                    cands.insert(0, String::new());
                 }
                 if forwards_prop {
                     for pc in prop_class_candidates {
@@ -923,9 +914,9 @@ fn match_single_string_const(
         IrOp::PushConstant(c) | IrOp::Bytecode(Instruction::PushConst(c)) => {
             ir_const_string(func, c)
         }
-        IrOp::Bytecode(
-            Instruction::PushFalse | Instruction::Null | Instruction::Undefined,
-        ) => Some(String::new()),
+        IrOp::Bytecode(Instruction::PushFalse | Instruction::Null | Instruction::Undefined) => {
+            Some(String::new())
+        }
         IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) => {
             if let Some(ResolvedSymbol::Const(cidx)) =
                 prog.resolve_fn_closure_symbol(mod_id, owner_fn, cv)
@@ -965,7 +956,8 @@ fn classify_class_segment(
             && let IrOp::Bytecode(Instruction::IfFalse(t)) = ops[idx + 1].op
             && (t as usize) == r.end
             && matches!(ops[idx + 2].op, IrOp::Bytecode(Instruction::Drop))
-            && let Some(rhs_str) = match_single_string_const(prog, mod_id, owner_fn, (idx + 3)..r.end)
+            && let Some(rhs_str) =
+                match_single_string_const(prog, mod_id, owner_fn, (idx + 3)..r.end)
         {
             let cond_range = r.start..idx;
             if !cond_range.is_empty() {
@@ -1165,8 +1157,13 @@ pub(in crate::engine::compiler) fn split_balanced_arg_slices(
     for k in 1..=argc {
         let target_h = k as i32;
         let mut found_end_rel = None;
-        for rel in arg_start_rel..len {
-            furthest_jump_abs = furthest_jump_abs.max(max_jump_end_from[rel]);
+        for (rel, &jump_end) in max_jump_end_from
+            .iter()
+            .enumerate()
+            .take(len)
+            .skip(arg_start_rel)
+        {
+            furthest_jump_abs = furthest_jump_abs.max(jump_end);
             let end_rel = rel + 1;
             let end_abs = slice.start + end_rel;
             if heights[end_rel] == Some(target_h)
@@ -1203,12 +1200,12 @@ pub(in crate::engine::compiler) fn find_n_values_end_until(
     let mut reach: BTreeMap<usize, i32> = BTreeMap::new();
     reach.insert(start_idx, 0);
 
-    for idx in start_idx..end_limit {
+    for (idx, sop) in ops.iter().enumerate().take(end_limit).skip(start_idx) {
         let Some(&h) = reach.get(&idx) else {
             continue;
         };
         let next_idx = idx + 1;
-        match &ops[idx].op {
+        match &sop.op {
             IrOp::UiMark(_)
             | IrOp::EnterScope(_)
             | IrOp::LeaveScope(_)
@@ -1437,7 +1434,11 @@ fn live_root_closures_and_jsx_for_module(
 
     let resolve_to_root_cv = |mut fid: usize, mut cv_idx: u16| -> Option<u16> {
         while fid != 0 {
-            let cv = tree.functions.get(fid)?.closure_variables.get(usize::from(cv_idx))?;
+            let cv = tree
+                .functions
+                .get(fid)?
+                .closure_variables
+                .get(usize::from(cv_idx))?;
             let p_fid = tree.functions[fid].parent?.function;
             match cv.source {
                 ClosureSource::ParentClosure(p_cv) => {
@@ -1473,10 +1474,15 @@ fn live_root_closures_and_jsx_for_module(
     (live_root_cvs, has_live_jsx)
 }
 
+type AotModulePlan = (
+    BTreeSet<ModuleId>,
+    BTreeMap<(ModuleId, usize), (ModuleId, usize)>,
+);
+
 fn compute_aot_module_plan(
     prog: &LinkedProgram,
     aot_ctx: Option<(&ModelLayout, &ProgramStyles, bool)>,
-) -> (BTreeSet<ModuleId>, BTreeMap<(ModuleId, usize), (ModuleId, usize)>) {
+) -> AotModulePlan {
     let mut stripped_fns = BTreeSet::new();
     for c in &prog.components {
         if matches!(c.role, ModuleRole::App | ModuleRole::Framework) {
@@ -1510,13 +1516,9 @@ fn compute_aot_module_plan(
     });
 
     let mut redirects = BTreeMap::new();
-    if !uses_test_pkg
-        && let Some(rt_idx) = prog.runtime_index_module
-    {
+    if !uses_test_pkg && let Some(rt_idx) = prog.runtime_index_module {
         let exp = &prog.modules[rt_idx].export_to_canonical_binding;
-        if let (Some(&orig), Some(&aot)) =
-            (exp.get("defineApp"), exp.get("__pui_defineAppAot"))
-        {
+        if let (Some(&orig), Some(&aot)) = (exp.get("defineApp"), exp.get("__pui_defineAppAot")) {
             redirects.insert(orig, aot);
         }
         let tx_target_name = if all_txs_zero_extra_args {
@@ -1648,13 +1650,12 @@ fn compute_aot_module_plan(
             || (needs_node_tree && lpath == "/__perceus_ui__/kernel/node_tree.ts")
             || (needs_cmd_buf && lpath == "/__perceus_ui__/kernel/cmd_buf.ts")
             || (needs_codecs && lpath == "/__perceus_ui__/kernel/codecs.ts");
-        if m.role != ModuleRole::Framework
+        if (m.role != ModuleRole::Framework
             || AOT_CORE_KERNEL_MODULES.contains(&lpath)
-            || force_opt
+            || force_opt)
+            && included.insert(mid)
         {
-            if included.insert(mid) {
-                worklist.push(mid);
-            }
+            worklist.push(mid);
         }
     }
     for &cid in &prog.reachable_components {
@@ -1676,11 +1677,12 @@ fn compute_aot_module_plan(
             worklist.push(jsx_mid);
         }
         for cv in live_cvs {
-            if let Some(mut canon) = prog.modules[mid].closure_to_canonical_binding.get(&cv).copied()
+            if let Some(mut canon) = prog.modules[mid]
+                .closure_to_canonical_binding
+                .get(&cv)
+                .copied()
             {
-                if is_app
-                    && let Some(&redir) = redirects.get(&canon)
-                {
+                if is_app && let Some(&redir) = redirects.get(&canon) {
                     canon = redir;
                 }
                 let tmid = canon.0;
@@ -1722,9 +1724,8 @@ pub(crate) fn allocate_canonical_module_locals_for_mode(
     } else {
         (None, BTreeMap::new())
     };
-    let is_mod_linked = |mid: ModuleId| -> bool {
-        aot_included.as_ref().is_none_or(|inc| inc.contains(&mid))
-    };
+    let is_mod_linked =
+        |mid: ModuleId| -> bool { aot_included.as_ref().is_none_or(|inc| inc.contains(&mid)) };
 
     let mut all_modules = Vec::with_capacity(prog.topo_order.len());
     let mut ordered_modules = Vec::with_capacity(prog.topo_order.len());
@@ -1832,8 +1833,8 @@ pub(crate) fn allocate_canonical_module_locals_for_mode(
                 .unwrap_or((mid, cv_i));
             let target_linked = is_mod_linked(key.0);
             if let std::collections::btree_map::Entry::Vacant(e) = canonical_locals.entry(key) {
-                let cname = closure_name_string(root_fn, cv.name)
-                    .unwrap_or_else(|| format!("cv{cv_i}"));
+                let cname =
+                    closure_name_string(root_fn, cv.name).unwrap_or_else(|| format!("cv{cv_i}"));
                 let dbg_name = format!("__m{}_{cname}", key.0);
                 let is_lex = cv.is_lexical && target_linked;
                 let loc = linker.bundle.alloc_local(
@@ -1851,9 +1852,7 @@ pub(crate) fn allocate_canonical_module_locals_for_mode(
     }
 
     for loc in lexical_to_init {
-        linker
-            .bundle
-            .emit(Instruction::SetLocalUninitialized(loc));
+        linker.bundle.emit(Instruction::SetLocalUninitialized(loc));
     }
 
     Ok(BundleModuleLinks {
@@ -1905,27 +1904,28 @@ pub(crate) fn emit_bundle_global_preseed(
     // Pre-seed `if (globalThis.ui && typeof globalThis.ui.__styleId === "function") { ui.__styleId(repr_0); ... }`
     if !styles.ordered_representatives.is_empty() {
         let skip_preseed = linker.bundle.new_label();
-        let ui_loc = linker
-            .bundle
-            .alloc_local(Some("__ui_pre"), false, false, TsTypeHint::Unknown)?;
+        let ui_loc =
+            linker
+                .bundle
+                .alloc_local(Some("__ui_pre"), false, false, TsTypeHint::Unknown)?;
         linker.bundle.emit(Instruction::GetVar(gt_cv));
         linker.bundle.get_field("ui")?;
         linker.bundle.emit(Instruction::SetLocal(ui_loc));
-        linker
-            .bundle
-            .emit(Instruction::IsUndefinedOrNull);
-        linker
-            .bundle
-            .emit_jump(crate::engine::compiler::ui::emitter::JumpOp::IfTrue, skip_preseed);
+        linker.bundle.emit(Instruction::IsUndefinedOrNull);
+        linker.bundle.emit_jump(
+            crate::engine::compiler::ui::emitter::JumpOp::IfTrue,
+            skip_preseed,
+        );
 
         linker.bundle.emit(Instruction::GetLocal(ui_loc));
         linker.bundle.get_field("__styleId")?;
         linker.bundle.emit(Instruction::TypeOf);
         linker.bundle.push_str("function")?;
         linker.bundle.emit(Instruction::StrictEq);
-        linker
-            .bundle
-            .emit_jump(crate::engine::compiler::ui::emitter::JumpOp::IfFalse, skip_preseed);
+        linker.bundle.emit_jump(
+            crate::engine::compiler::ui::emitter::JumpOp::IfFalse,
+            skip_preseed,
+        );
 
         for repr in &styles.ordered_representatives {
             if repr.is_empty() {
@@ -1970,7 +1970,8 @@ pub(crate) fn expand_jsx_and_prepare_modules(
 
         // In Optimized AOT mode, strip dead VNode JSX bodies of compiled `App` and `Framework`
         // components so zero Reference VNode creation code or dead child render closures are emitted!
-        if links.strip_compiled_components && matches!(role, ModuleRole::App | ModuleRole::Framework)
+        if links.strip_compiled_components
+            && matches!(role, ModuleRole::App | ModuleRole::Framework)
         {
             let mut stripped_fids = BTreeSet::new();
             for c in &prog.components {
@@ -2014,9 +2015,8 @@ pub(crate) fn expand_jsx_and_prepare_modules(
             }
         }
 
-        let mut closure_targets: Vec<ModuleClosureTarget> = Vec::with_capacity(
-            tree.functions[0].closure_variables.len() + 1,
-        );
+        let mut closure_targets: Vec<ModuleClosureTarget> =
+            Vec::with_capacity(tree.functions[0].closure_variables.len() + 1);
         for (cv_i, cv) in tree.functions[0].closure_variables.iter().enumerate() {
             if !reparse_from_raw
                 && let Some(mod_extra) = extra_closures.and_then(|ec| ec.get(&mid))

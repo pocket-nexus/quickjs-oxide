@@ -314,8 +314,7 @@ pub(in crate::engine::compiler) struct Parser<'source> {
         Vec<crate::engine::compiler::ui::jsx::FrontEndJsxNode>,
     /// Recorded UI dialect & TypeScript metadata (`feature = "ui"`).
     #[cfg(feature = "ui")]
-    pub(in crate::engine::compiler) ui_meta:
-        crate::engine::compiler::ui::front_end::UiModuleMeta,
+    pub(in crate::engine::compiler) ui_meta: crate::engine::compiler::ui::front_end::UiModuleMeta,
 }
 
 pub(in crate::engine::compiler) enum RootCompileContext {

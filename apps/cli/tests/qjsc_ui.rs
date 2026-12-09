@@ -390,7 +390,8 @@ fn qjsc_ui_print_ir_and_layer7_impure_plain_helper_failure_tape() {
     );
     let ir_stdout = String::from_utf8_lossy(&ir_out.stdout);
     assert!(
-        ir_stdout.contains("Perceus-UI v1 Direct IR Bundle") && ir_stdout.contains("backend: optimized"),
+        ir_stdout.contains("Perceus-UI v1 Direct IR Bundle")
+            && ir_stdout.contains("backend: optimized"),
         "missing IR header in --print-ir output: {ir_stdout}"
     );
 
@@ -615,10 +616,7 @@ export default defineApp({
         ui_host::ReloadDisposition::MigratedFromOldSchema
     );
     // Migrated `total` = `1 * 100 + 1 = 101`, then tick 1 button A adds `+ 5` -> `106`!
-    assert_eq!(
-        c2_mig.encoded_model,
-        "{\"tag\":\"migrated\",\"total\":106}"
-    );
+    assert_eq!(c2_mig.encoded_model, "{\"tag\":\"migrated\",\"total\":106}");
 
     let v2_nomig_entry = dir.join("app_v2_nomigrate.tsx");
     std::fs::write(

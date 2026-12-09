@@ -74,10 +74,7 @@ pub fn assemble_and_compile_oxc(
         .map_or("__pui_bundle.tsx", |m| m.logical_path.as_str())
         .to_owned();
     let entry_mod = prog.entry_module;
-    let entry_span = prog
-        .app
-        .as_ref()
-        .map_or_else(Span::default, |a| a.span);
+    let entry_span = prog.app.as_ref().map_or_else(Span::default, |a| a.span);
 
     let report_internal_err = |prog: &mut LinkedProgram, err_msg: String| {
         let sp = prog
@@ -138,29 +135,24 @@ pub fn assemble_and_compile_oxc(
             return None;
         }
     };
-    let (codecs, codec_inits) =
-        match synthesize_model_codecs(layout, &mut linker, Some(share_loc)) {
-            Ok(c) => c,
-            Err(e) => {
-                report_internal_err(prog, e);
-                return None;
-            }
-        };
-
-    let schemas = layout.shared_ts_schemas();
-    let (mut dirty_slots, dirty_inits) = match DirtyRuntimeSlots::allocate(
-        dirty,
-        &mut linker,
-        &links,
-        prog,
-        schemas.clone(),
-    ) {
-        Ok(d) => d,
+    let (codecs, codec_inits) = match synthesize_model_codecs(layout, &mut linker, Some(share_loc))
+    {
+        Ok(c) => c,
         Err(e) => {
             report_internal_err(prog, e);
             return None;
         }
     };
+
+    let schemas = layout.shared_ts_schemas();
+    let (mut dirty_slots, dirty_inits) =
+        match DirtyRuntimeSlots::allocate(dirty, &mut linker, &links, prog, schemas.clone()) {
+            Ok(d) => d,
+            Err(e) => {
+                report_internal_err(prog, e);
+                return None;
+            }
+        };
 
     let tx_out = match compile_transactions(
         prog,
@@ -207,8 +199,7 @@ pub fn assemble_and_compile_oxc(
     // - in permissive mode (`UiRuleClass::Speed`), return `None` so `mod.rs` falls back cleanly
     //   to the Reference Backend (`D17`).
     if prog.diagnostics.iter().any(|d| {
-        d.severity == UiSeverity::Error
-            || (!strict_mode && d.rule_class == UiRuleClass::Speed)
+        d.severity == UiSeverity::Error || (!strict_mode && d.rule_class == UiRuleClass::Speed)
     }) {
         return None;
     }
@@ -366,23 +357,23 @@ pub fn assemble_and_compile_oxc(
         }
 
         for (fn_name, orig_mod, orig_span, expect_unique) in &all_obligations {
-            if let Some(rep) = reports_by_name.get(fn_name.as_str()) {
-                if !rep.declared_granted() {
-                    let first_issue = rep
-                        .issues
-                        .first()
-                        .map(|i| i.message.clone())
-                        .unwrap_or_else(|| {
-                            if *expect_unique {
-                                "Perceus planner could not prove unique in-place tree reuse"
-                                    .to_owned()
-                            } else {
-                                "model/focus parameter escaped tree-borrow analysis".to_owned()
-                            }
-                        });
-                    let sp = prog.span_of(*orig_mod, *orig_span);
-                    if *expect_unique {
-                        prog.diagnostics.push(UiDiagnostic::for_code(
+            if let Some(rep) = reports_by_name.get(fn_name.as_str())
+                && !rep.declared_granted()
+            {
+                let first_issue = rep
+                    .issues
+                    .first()
+                    .map(|i| i.message.clone())
+                    .unwrap_or_else(|| {
+                        if *expect_unique {
+                            "Perceus planner could not prove unique in-place tree reuse".to_owned()
+                        } else {
+                            "model/focus parameter escaped tree-borrow analysis".to_owned()
+                        }
+                    });
+                let sp = prog.span_of(*orig_mod, *orig_span);
+                if *expect_unique {
+                    prog.diagnostics.push(UiDiagnostic::for_code(
                             "PUI801",
                             strict_mode,
                             sp,
@@ -394,8 +385,8 @@ pub fn assemble_and_compile_oxc(
                             ),
                             "Ensure every path mutates or returns the draft linearly without sharing non-scalar references or falling back to whole-object copies.",
                         ));
-                    } else {
-                        prog.diagnostics.push(UiDiagnostic::for_code(
+                } else {
+                    prog.diagnostics.push(UiDiagnostic::for_code(
                             "PUI801",
                             strict_mode,
                             sp,
@@ -407,15 +398,13 @@ pub fn assemble_and_compile_oxc(
                             ),
                             "Ensure the function only reads fields of `Focus<T>` (or `Shared<T>` islands) and never stores, destructures, or captures linear model subtrees.",
                         ));
-                    }
                 }
             }
         }
     }
 
     if prog.diagnostics.iter().any(|d| {
-        d.severity == UiSeverity::Error
-            || (!strict_mode && d.rule_class == UiRuleClass::Speed)
+        d.severity == UiSeverity::Error || (!strict_mode && d.rule_class == UiRuleClass::Speed)
     }) {
         return None;
     }
@@ -557,17 +546,15 @@ fn emit_protocol_boot_tail(
     };
 
     // Lifecycle state locals on `bundle_fn`
-    let mounted_once_loc =
-        linker
-            .bundle
-            .alloc_local(None, false, false, TsTypeHint::Bool)?;
+    let mounted_once_loc = linker
+        .bundle
+        .alloc_local(None, false, false, TsTypeHint::Bool)?;
     linker.bundle.push_bool(false);
     linker.bundle.emit(Instruction::PutLocal(mounted_once_loc));
 
-    let ckpt_text_loc =
-        linker
-            .bundle
-            .alloc_local(None, false, false, TsTypeHint::Primitive)?;
+    let ckpt_text_loc = linker
+        .bundle
+        .alloc_local(None, false, false, TsTypeHint::Primitive)?;
     linker.bundle.push_str("")?;
     linker.bundle.emit(Instruction::PutLocal(ckpt_text_loc));
 
@@ -583,10 +570,9 @@ fn emit_protocol_boot_tail(
     };
 
     // 1. `$bi(): Model` (encodes initial checkpoint and tail-returns `rc == 1` `Unique` decoded `PackedStruct` tree!)
-    let app_init_loc =
-        linker
-            .bundle
-            .alloc_local(None, false, false, TsTypeHint::Unknown)?;
+    let app_init_loc = linker
+        .bundle
+        .alloc_local(None, false, false, TsTypeHint::Unknown)?;
     {
         let mut ib = StackFnBuilder::new(Some("$bi"));
         ib.set_return_hint(root_hint);
@@ -635,10 +621,9 @@ fn emit_protocol_boot_tail(
     }
 
     // 1b. `$bd(text: string): Model` (resets mount state, records checkpoint, tail-returns `Unique` decoded `Model`)
-    let app_dec_loc =
-        linker
-            .bundle
-            .alloc_local(None, false, false, TsTypeHint::Unknown)?;
+    let app_dec_loc = linker
+        .bundle
+        .alloc_local(None, false, false, TsTypeHint::Unknown)?;
     {
         let mut db = StackFnBuilder::new(Some("$bd"));
         db.add_param("t", TsTypeHint::Primitive)?;
@@ -675,10 +660,9 @@ fn emit_protocol_boot_tail(
     }
 
     // 2. `$bv(m: Model): void` (`TreeBorrow`!)
-    let app_view_loc =
-        linker
-            .bundle
-            .alloc_local(None, false, false, TsTypeHint::Unknown)?;
+    let app_view_loc = linker
+        .bundle
+        .alloc_local(None, false, false, TsTypeHint::Unknown)?;
     {
         let mut vb = StackFnBuilder::new(Some("$bv"));
         vb.add_param("m", root_hint)?;
@@ -706,8 +690,7 @@ fn emit_protocol_boot_tail(
         vb.emit(Instruction::Call(0));
         vb.emit(Instruction::Drop);
         if let Some(sub_loc) = view_out.subs_fn_local {
-            let sub_cv =
-                vb.capture_parent_local(sub_loc, "__pui_reconcile_subs", false, false)?;
+            let sub_cv = vb.capture_parent_local(sub_loc, "__pui_reconcile_subs", false, false)?;
             vb.emit(Instruction::GetVarRef(sub_cv));
             vb.emit(Instruction::GetArg(0));
             vb.emit(Instruction::Call(1));
@@ -722,12 +705,8 @@ fn emit_protocol_boot_tail(
         vb.bind_label(patch_branch)?;
         if let Some((ref rp_name, rp_loc)) = view_out.root_direct_patch {
             let rp_cv = vb.capture_parent_local(rp_loc, rp_name, false, false)?;
-            let ri_cv = vb.capture_parent_local(
-                view_out.root_inst_local,
-                "__pui_root_inst",
-                false,
-                false,
-            )?;
+            let ri_cv =
+                vb.capture_parent_local(view_out.root_inst_local, "__pui_root_inst", false, false)?;
             vb.emit(Instruction::GetVarRef(rp_cv));
             vb.emit(Instruction::GetArg(0));
             vb.emit(Instruction::GetVarRef(ri_cv));
@@ -782,8 +761,7 @@ fn emit_protocol_boot_tail(
             .iter()
             .any(|c| c.loc_num_slots > 0 || c.loc_str_slots > 0);
         if has_any_local_state {
-            let cfld_loc =
-                links.lookup_framework_export(prog, "__pui_clearFrameLocalDirty")?;
+            let cfld_loc = links.lookup_framework_export(prog, "__pui_clearFrameLocalDirty")?;
             let cfld_cv =
                 vb.capture_parent_local(cfld_loc, "__pui_clearFrameLocalDirty", false, false)?;
             vb.emit(Instruction::GetVarRef(cfld_cv));
@@ -805,10 +783,9 @@ fn emit_protocol_boot_tail(
     }
 
     // 3. `$bk(m: Model): void` (`TreeBorrow`!)
-    let app_ckpt_loc =
-        linker
-            .bundle
-            .alloc_local(None, false, false, TsTypeHint::Unknown)?;
+    let app_ckpt_loc = linker
+        .bundle
+        .alloc_local(None, false, false, TsTypeHint::Unknown)?;
     {
         let mut cb = StackFnBuilder::new(Some("$bk"));
         cb.add_param("m", root_hint)?;
@@ -843,10 +820,9 @@ fn emit_protocol_boot_tail(
     }
 
     // 4. `$br(msg: string): Model`
-    let app_rec_loc =
-        linker
-            .bundle
-            .alloc_local(None, false, false, TsTypeHint::Unknown)?;
+    let app_rec_loc = linker
+        .bundle
+        .alloc_local(None, false, false, TsTypeHint::Unknown)?;
     {
         let mut rb = StackFnBuilder::new(Some("$br"));
         rb.add_param("m", TsTypeHint::Primitive)?;
@@ -855,12 +831,8 @@ fn emit_protocol_boot_tail(
             rb.capture_parent_local(notify_rec_loc, "__pui_notifyRecoverError", false, false)?;
         let mo_cv =
             rb.capture_parent_local(mounted_once_loc, "__pui_mounted_once", false, false)?;
-        let ri_cv = rb.capture_parent_local(
-            view_out.root_inst_local,
-            "__pui_root_inst",
-            false,
-            false,
-        )?;
+        let ri_cv =
+            rb.capture_parent_local(view_out.root_inst_local, "__pui_root_inst", false, false)?;
         let ct_cv = rb.capture_parent_local(ckpt_text_loc, "__pui_ckpt_text", false, false)?;
         let enc_cv = rb.capture_parent_local(root_enc_loc, &root_enc_name, false, false)?;
         let dec_cv = rb.capture_parent_local(root_dec_loc, &root_dec_name, false, false)?;
@@ -1016,11 +988,7 @@ fn emit_protocol_boot_tail(
                 linker.bundle.emit(Instruction::Drop);
 
                 if let Some(reg_dirty_loc) = reg_dirty_loc_opt {
-                    let combined_mask = dirty
-                        .tx_all_masks
-                        .get(tx_idx)
-                        .cloned()
-                        .unwrap_or_default();
+                    let combined_mask = dirty.tx_all_masks.get(tx_idx).cloned().unwrap_or_default();
                     let mask_hex = if combined_mask.words.is_empty() {
                         "0x0".to_owned()
                     } else {

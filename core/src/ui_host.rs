@@ -4250,12 +4250,9 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
                         runtime.scope(|scope| -> Result<(), DriverError> {
                             let recover_fn = scope.cx().held(recover_h);
                             let msg_val = scope.new_string(&err_msg)?;
-                            let _ =
-                                scope
-                                    .call(recover_fn, app_val, &[msg_val.get()])
-                                    .map_err(|t| {
-                                        throw_to_driver_error_cx(scope.cx(), "recover", t)
-                                    })?;
+                            let _ = scope
+                                .call(recover_fn, app_val, &[msg_val.get()])
+                                .map_err(|t| throw_to_driver_error_cx(scope.cx(), "recover", t))?;
                             Ok(())
                         })?;
                     }

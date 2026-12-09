@@ -481,6 +481,12 @@ impl<'a> NativeCx<'a> {
         out
     }
 
+    /// Whether execution is currently inside a [`NativeCx::new_host_function_non_retaining`] call.
+    #[inline]
+    pub fn is_non_retaining(&self) -> bool {
+        self.heap.vm.non_retaining_depth != 0
+    }
+
     /// Holds `value` for the embedder until [`NativeCx::release`].
     pub fn hold(&mut self, value: Value) -> crate::Handle {
         assert_eq!(
@@ -557,9 +563,7 @@ impl<'a> NativeCx<'a> {
         data: &[Value],
         body: Rc<HostFn>,
     ) -> Result<ObjectId, HeapError> {
-        host_function_with_options(
-            self.heap, self.realm, name, length, false, true, data, body,
-        )
+        host_function_with_options(self.heap, self.realm, name, length, false, true, data, body)
     }
 
     /// An object inheriting from `prototype` (`None` for null) that holds

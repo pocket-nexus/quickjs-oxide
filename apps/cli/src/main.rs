@@ -606,8 +606,7 @@ fn evaluate(request: &EvaluationRequest) -> ExitCode {
                 } else {
                     None
                 };
-                ui_flat_drv =
-                    Some(context.install_flat_buffer_ui_host(styles_opt.as_deref())?);
+                ui_flat_drv = Some(context.install_flat_buffer_ui_host(styles_opt.as_deref())?);
             }
         }
         Ok(())

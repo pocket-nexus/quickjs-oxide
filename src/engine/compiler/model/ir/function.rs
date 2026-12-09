@@ -809,6 +809,5 @@ pub(in crate::engine::compiler) struct FunctionTree<'source> {
     /// Recorded UI dialect & TypeScript metadata when `Parser::ui_mode` is active (`feature = "ui"`).
     #[cfg(feature = "ui")]
     #[allow(dead_code)]
-    pub(in crate::engine::compiler) ui_meta:
-        crate::engine::compiler::ui::front_end::UiModuleMeta,
+    pub(in crate::engine::compiler) ui_meta: crate::engine::compiler::ui::front_end::UiModuleMeta,
 }

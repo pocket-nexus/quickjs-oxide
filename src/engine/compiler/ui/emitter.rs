@@ -134,9 +134,10 @@ impl StackFnBuilder {
             return Ok(idx);
         }
         let js = JsString::try_from_utf8(value).map_err(|e| e.to_string())?;
-        let c = UnlinkedConstant::primitive(PrimitiveValue::String(js))
-            .map_err(|e| e.to_string())?;
-        let idx = u32::try_from(self.constants.len()).map_err(|_| "constant pool overflow".to_owned())?;
+        let c =
+            UnlinkedConstant::primitive(PrimitiveValue::String(js)).map_err(|e| e.to_string())?;
+        let idx =
+            u32::try_from(self.constants.len()).map_err(|_| "constant pool overflow".to_owned())?;
         self.constants.push(c);
         self.string_pool.insert(value.to_owned(), idx);
         Ok(idx)
@@ -148,28 +149,32 @@ impl StackFnBuilder {
         }
         let js = JsString::try_from_utf8(value).map_err(|e| e.to_string())?;
         let c = UnlinkedConstant::atom_string(js);
-        let idx = u32::try_from(self.constants.len()).map_err(|_| "constant pool overflow".to_owned())?;
+        let idx =
+            u32::try_from(self.constants.len()).map_err(|_| "constant pool overflow".to_owned())?;
         self.constants.push(c);
         self.atom_pool.insert(value.to_owned(), idx);
         Ok(idx)
     }
 
     pub fn number_const(&mut self, value: f64) -> Result<u32, String> {
-        let c = UnlinkedConstant::primitive(PrimitiveValue::Float(value))
-            .map_err(|e| e.to_string())?;
-        let idx = u32::try_from(self.constants.len()).map_err(|_| "constant pool overflow".to_owned())?;
+        let c =
+            UnlinkedConstant::primitive(PrimitiveValue::Float(value)).map_err(|e| e.to_string())?;
+        let idx =
+            u32::try_from(self.constants.len()).map_err(|_| "constant pool overflow".to_owned())?;
         self.constants.push(c);
         Ok(idx)
     }
 
     pub fn add_child(&mut self, child: UnlinkedFunction) -> Result<u32, String> {
-        let idx = u32::try_from(self.constants.len()).map_err(|_| "constant pool overflow".to_owned())?;
+        let idx =
+            u32::try_from(self.constants.len()).map_err(|_| "constant pool overflow".to_owned())?;
         self.constants.push(UnlinkedConstant::child(child));
         Ok(idx)
     }
 
     pub fn add_raw_constant(&mut self, constant: UnlinkedConstant) -> Result<u32, String> {
-        let idx = u32::try_from(self.constants.len()).map_err(|_| "constant pool overflow".to_owned())?;
+        let idx =
+            u32::try_from(self.constants.len()).map_err(|_| "constant pool overflow".to_owned())?;
         self.constants.push(constant);
         Ok(idx)
     }
@@ -288,7 +293,11 @@ impl StackFnBuilder {
     }
 
     pub fn push_f64(&mut self, val: f64) -> Result<(), String> {
-        if val.fract() == 0.0 && (val != 0.0 || !val.is_sign_negative()) && val >= f64::from(i32::MIN) && val <= f64::from(i32::MAX) {
+        if val.fract() == 0.0
+            && (val != 0.0 || !val.is_sign_negative())
+            && val >= f64::from(i32::MIN)
+            && val <= f64::from(i32::MAX)
+        {
             self.code.push(Instruction::PushI32(val as i32));
         } else {
             let c = self.number_const(val)?;
@@ -738,8 +747,9 @@ impl StackFnBuilder {
         for (c_i, keep) in still_referenced.into_iter().enumerate() {
             if !keep
                 && self.constants[c_i].as_child().is_some()
-                && let Ok(zero_c) =
-                    crate::engine::code::function::UnlinkedConstant::primitive(PrimitiveValue::Int(0))
+                && let Ok(zero_c) = crate::engine::code::function::UnlinkedConstant::primitive(
+                    PrimitiveValue::Int(0),
+                )
             {
                 self.constants[c_i] = zero_c;
             }
@@ -762,9 +772,8 @@ impl StackFnBuilder {
                 JumpOp::Catch => Instruction::Catch(target),
             };
         }
-        let max_stack = lowered_max_stack(&self.code).map_err(|e| {
-            format!("bytecode stack verification failed in {:?}: {e}", self.name)
-        })?;
+        let max_stack = lowered_max_stack(&self.code)
+            .map_err(|e| format!("bytecode stack verification failed in {:?}: {e}", self.name))?;
         let arg_count =
             u16::try_from(self.args.len()).map_err(|_| "too many arguments".to_owned())?;
         let local_count =
@@ -919,9 +928,7 @@ fn relocate_module_instruction(
         Instruction::GetLocal(l) => Instruction::GetLocal(map_local(l)?),
         Instruction::PutLocal(l) => Instruction::PutLocal(map_local(l)?),
         Instruction::SetLocal(l) => Instruction::SetLocal(map_local(l)?),
-        Instruction::SetLocalUninitialized(l) => {
-            Instruction::SetLocalUninitialized(map_local(l)?)
-        }
+        Instruction::SetLocalUninitialized(l) => Instruction::SetLocalUninitialized(map_local(l)?),
         Instruction::GetLocalCheck(l) => Instruction::GetLocalCheck(map_local(l)?),
         Instruction::InitializeLocal(l) => Instruction::InitializeLocal(map_local(l)?),
         Instruction::InitializeDerivedLocal(l) => {
@@ -930,9 +937,7 @@ fn relocate_module_instruction(
         Instruction::PutLocalCheck(l) => Instruction::PutLocalCheck(map_local(l)?),
         Instruction::SetLocalCheck(l) => Instruction::SetLocalCheck(map_local(l)?),
         Instruction::CloseLocal(l) => Instruction::CloseLocal(map_local(l)?),
-        Instruction::InitializePrivateName(l) => {
-            Instruction::InitializePrivateName(map_local(l)?)
-        }
+        Instruction::InitializePrivateName(l) => Instruction::InitializePrivateName(map_local(l)?),
         Instruction::InitializePrivateMethod(l) => {
             Instruction::InitializePrivateMethod(map_local(l)?)
         }
@@ -970,11 +975,12 @@ fn relocate_module_instruction(
             ClosureMapping::BundleLocal { local, .. } => Instruction::PutLocalCheck(local),
             ClosureMapping::BundleGlobal(g) => Instruction::PutVar(g),
         },
-        Instruction::InitializeVarRef(cv)
-        | Instruction::InitializeModuleImportCollision(cv) => match map_closure(cv)? {
-            ClosureMapping::BundleLocal { local, .. } => Instruction::InitializeLocal(local),
-            ClosureMapping::BundleGlobal(g) => Instruction::PutVarInit(g),
-        },
+        Instruction::InitializeVarRef(cv) | Instruction::InitializeModuleImportCollision(cv) => {
+            match map_closure(cv)? {
+                ClosureMapping::BundleLocal { local, .. } => Instruction::InitializeLocal(local),
+                ClosureMapping::BundleGlobal(g) => Instruction::PutVarInit(g),
+            }
+        }
         Instruction::GetVar(cv) => match map_closure(cv)? {
             ClosureMapping::BundleGlobal(g) => Instruction::GetVar(g),
             ClosureMapping::BundleLocal { local, .. } => Instruction::GetLocal(local),
@@ -1046,6 +1052,10 @@ pub fn attach_schemas_recursively(
 /// Wrap a finalized strict IIFE `bundle_fn` inside an outer script `UnlinkedFunction`
 /// (`(() => { ... })()`), lower directly through `lower_owned_script_into_with_reports`,
 /// and serialize to `.oxc` bytecode bytes!
+/// Compiled `.oxc` bundle bytes, Perceus warnings, and structured reports.
+pub type CompiledBundleOxc = (Vec<u8>, Vec<String>, Vec<PerceusFunctionReport>);
+
+#[allow(clippy::too_many_arguments)]
 pub fn compile_bundle_fn_to_oxc(
     mut bundle_fn: UnlinkedFunction,
     global_names: &[String],
@@ -1055,7 +1065,7 @@ pub fn compile_bundle_fn_to_oxc(
     perceus_warn: bool,
     perceus_report: bool,
     declared_ownership: &[(String, DeclaredOwnership)],
-) -> Result<(Vec<u8>, Vec<String>, Vec<PerceusFunctionReport>), String> {
+) -> Result<CompiledBundleOxc, String> {
     let js_filename = JsString::try_from_utf8(filename).map_err(|e| e.to_string())?;
     attach_schemas_recursively(&mut bundle_fn, &js_filename, &ts_schemas);
 
@@ -1074,8 +1084,8 @@ pub fn compile_bundle_fn_to_oxc(
     outer.emit(Instruction::Return);
     let outer_fn = outer.finish(filename, ts_schemas)?;
 
-    let mut runtime =
-        oxide_core::Runtime::new(oxide_core::RuntimeOptions::default()).map_err(|e| e.to_string())?;
+    let mut runtime = oxide_core::Runtime::new(oxide_core::RuntimeOptions::default())
+        .map_err(|e| e.to_string())?;
     let lowered = lower_owned_script_into_with_reports(
         &mut runtime.compiler(),
         outer_fn,
@@ -1086,8 +1096,8 @@ pub fn compile_bundle_fn_to_oxc(
         declared_ownership,
     )
     .map_err(|e| e.to_string())?;
-    let bytes =
-        oxide_core::bytecode::image::encode_script(&runtime, lowered.function).map_err(|e| e.to_string())?;
+    let bytes = oxide_core::bytecode::image::encode_script(&runtime, lowered.function)
+        .map_err(|e| e.to_string())?;
     Ok((bytes, lowered.diagnostics, lowered.reports))
 }
 
@@ -1425,10 +1435,9 @@ pub(in crate::engine::compiler) fn expand_jsx_to_runtime_calls_in_tree(
             "__pui_jsx",
         )?;
 
-        let first_op_idx =
-            find_min_mark_start_in_jsx_subtree(tree, owner_fn, node_id, &jsx_nodes)
-                .unwrap_or(ui_jsx_op_idx)
-                .min(ui_jsx_op_idx);
+        let first_op_idx = find_min_mark_start_in_jsx_subtree(tree, owner_fn, node_id, &jsx_nodes)
+            .unwrap_or(ui_jsx_op_idx)
+            .min(ui_jsx_op_idx);
 
         let mut replacement = Vec::new();
         build_jsx_node_ir_ops(
@@ -1473,11 +1482,7 @@ fn find_min_mark_start_in_jsx_subtree(
     min_idx
 }
 
-fn collect_direct_jsx_expr_ids(
-    node_id: usize,
-    all_nodes: &[FrontEndJsxNode],
-    out: &mut Vec<u32>,
-) {
+fn collect_direct_jsx_expr_ids(node_id: usize, all_nodes: &[FrontEndJsxNode], out: &mut Vec<u32>) {
     let node = &all_nodes[node_id];
     if let Some(eid) = node.tag_mark_expr_id {
         out.push(eid);
@@ -1623,10 +1628,15 @@ fn build_jsx_node_ir_ops(
     }
 
     if !node.children.is_empty() {
-        let has_spread_child = node
-            .children
-            .iter()
-            .any(|c| matches!(c, FrontEndJsxChild::Expr { is_spread: true, .. }));
+        let has_spread_child = node.children.iter().any(|c| {
+            matches!(
+                c,
+                FrontEndJsxChild::Expr {
+                    is_spread: true,
+                    ..
+                }
+            )
+        });
         if node.children.len() == 1 && !has_spread_child {
             emit_jsx_child_ops(tree, owner_fn, &node.children[0], all_nodes, jsx_cv, out)?;
         } else if !has_spread_child {
@@ -1772,8 +1782,8 @@ fn emit_jsx_child_ops(
             build_jsx_node_ir_ops(tree, owner_fn, *cid, all_nodes, jsx_cv, out)?;
         }
         FrontEndJsxChild::Expr { mark_expr_id, .. } => {
-            let eid =
-                mark_expr_id.ok_or_else(|| Error::internal("JSX child expression missing mark id"))?;
+            let eid = mark_expr_id
+                .ok_or_else(|| Error::internal("JSX child expression missing mark id"))?;
             let range = tree
                 .ui_meta
                 .locate_jsx_expr_ops(&tree.functions[owner_fn].ops, eid)
@@ -1805,7 +1815,8 @@ pub(in crate::engine::compiler) fn splice_ir_ops_with_relocation(
                 .start
                 .checked_add(*target as usize)
                 .ok_or_else(|| Error::internal("IR splice target overflow"))?;
-            *target = u32::try_from(abs).map_err(|_| Error::internal("IR splice target u32 overflow"))?;
+            *target =
+                u32::try_from(abs).map_err(|_| Error::internal("IR splice target u32 overflow"))?;
         }
     }
 
@@ -2003,12 +2014,7 @@ mod tests {
         let mut linker = ModuleIrLinker::new();
         let fn_local = linker
             .bundle
-            .alloc_local(
-                Some("__pui_tx_test"),
-                true,
-                true,
-                TsTypeHint::Unknown,
-            )
+            .alloc_local(Some("__pui_tx_test"), true, true, TsTypeHint::Unknown)
             .unwrap();
         let fn_const = linker.bundle.add_child(step_unlinked).unwrap();
         linker.bundle.emit(Instruction::FClosure(fn_const));
@@ -2022,7 +2028,10 @@ mod tests {
             .finish("test.tsx", Some(schemas.clone()))
             .unwrap();
 
-        let contracts = vec![("__pui_tx_test".to_owned(), DeclaredOwnership::TreeUniqueInOut)];
+        let contracts = vec![(
+            "__pui_tx_test".to_owned(),
+            DeclaredOwnership::TreeUniqueInOut,
+        )];
         let (oxc, _diags, reports) = compile_bundle_fn_to_oxc(
             bundle_fn,
             &gnames,
@@ -2041,7 +2050,10 @@ mod tests {
             .find(|r| r.function_name == "__pui_tx_test")
             .expect("PerceusFunctionReport for __pui_tx_test");
         assert!(rep.granted_unique, "expected granted_unique: {rep:?}");
-        assert!(rep.granted_tree_unique, "expected granted_tree_unique: {rep:?}");
+        assert!(
+            rep.granted_tree_unique,
+            "expected granted_tree_unique: {rep:?}"
+        );
         assert_eq!(rep.subtree_object_escapes, 0, "expected 0 escapes: {rep:?}");
         assert!(rep.array_ops >= 1, "expected E4 array_ops >= 1: {rep:?}");
     }
@@ -2076,13 +2088,15 @@ mod tests {
             ensure_ir_string_const(&mut app_tree.functions[0], JsString::from_static("jsx"))
                 .unwrap();
         let app_jsx_cv = app_tree.functions[0].closure_variables.len() as u16;
-        app_tree.functions[0].closure_variables.push(ClosureVariable {
-            source: ClosureSource::ModuleImport,
-            name: ClosureVariableName::Constant(jsx_name_c),
-            is_lexical: true,
-            is_const: true,
-            kind: ClosureVariableKind::Normal,
-        });
+        app_tree.functions[0]
+            .closure_variables
+            .push(ClosureVariable {
+                source: ClosureSource::ModuleImport,
+                name: ClosureVariableName::Constant(jsx_name_c),
+                is_lexical: true,
+                is_const: true,
+                kind: ClosureVariableKind::Normal,
+            });
         expand_jsx_to_runtime_calls_in_tree(&mut app_tree, app_jsx_cv).unwrap();
 
         let mut linker = ModuleIrLinker::new();

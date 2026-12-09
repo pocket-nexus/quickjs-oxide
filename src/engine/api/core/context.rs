@@ -25,7 +25,10 @@ pub struct EvalOptions {
     /// Emit per-function Perceus / `PackedStruct` summary report (`--perceus-report`).
     pub perceus_report: bool,
     /// Per-function declared parameter-0 ownership contracts (`(function_name, ownership)`).
-    pub declared_ownership: Vec<(String, crate::engine::code::function::metadata::DeclaredOwnership)>,
+    pub declared_ownership: Vec<(
+        String,
+        crate::engine::code::function::metadata::DeclaredOwnership,
+    )>,
 }
 
 #[cfg(feature = "compiler")]

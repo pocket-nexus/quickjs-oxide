@@ -1511,8 +1511,7 @@ fn shared_island_field_preserves_tree_unique_step_and_tree_borrow_view_with_zero
         "Shared<T> field read must emit zero SubtreeEscape or DeclaredOwnershipNotGranted warnings: {diagnostics:?}"
     );
 
-    let (mut rt, mut drv) =
-        boot_driver(&image, LinearAppDriver::new(TreeUiHost::new())).unwrap();
+    let (mut rt, mut drv) = boot_driver(&image, LinearAppDriver::new(TreeUiHost::new())).unwrap();
     drv.mount(&mut rt).unwrap();
     for t in 1..=25u64 {
         drv.tick(&mut rt, TickInput::buttons(t, 1)).unwrap();
@@ -1605,4 +1604,3 @@ fn e3_non_retaining_host_functions_are_leaf_only_and_reject_js_reentry() {
     assert_eq!(got, "true:true:0:caught:ok:ok!");
     drv.teardown(&mut rt);
 }
-

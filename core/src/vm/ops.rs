@@ -399,9 +399,11 @@ pub(crate) fn string_method_concat_fast(
                 Kind::String => Piece::String(operand.as_string().unwrap()),
                 Kind::Int32 => Piece::Digits(operand.as_int32().unwrap().to_string()),
                 Kind::Number => Piece::Digits(number::to_string(operand.as_f64().unwrap())),
-                Kind::Bool => {
-                    Piece::Static(if operand.as_bool().unwrap() { "true" } else { "false" })
-                }
+                Kind::Bool => Piece::Static(if operand.as_bool().unwrap() {
+                    "true"
+                } else {
+                    "false"
+                }),
                 Kind::Undefined => Piece::Static("undefined"),
                 Kind::Null => Piece::Static("null"),
                 _ => {

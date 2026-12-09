@@ -1059,10 +1059,7 @@ fn call_method_fallback(
         cx.heap.roots().push(arg);
     }
     let res = (|| -> Result<Value, Throw> {
-        let atom = cx
-            .heap
-            .intern(name)
-            .map_err(|e| error::heap_error(cx, e))?;
+        let atom = cx.heap.intern(name).map_err(|e| error::heap_error(cx, e))?;
         let method = property::get(cx, receiver, crate::PropertyKey::atom(atom))?;
         cx.heap.roots().push(method);
         let out = super::call(cx, method, receiver, args)?;
@@ -1077,7 +1074,12 @@ fn call_method_fallback(
 fn clean_plain_array(
     cx: &mut Cx<'_>,
     candidate: Value,
-) -> Option<(crate::value::ObjectId, crate::value::ObjectId, u32, crate::heap::values::Range)> {
+) -> Option<(
+    crate::value::ObjectId,
+    crate::value::ObjectId,
+    u32,
+    crate::heap::values::Range,
+)> {
     let arr_id = candidate.as_object()?;
     let array_proto = cx.realm.intrinsic(Intrinsic::ArrayPrototype);
     let array_root_shape = cx.heap.root_shape(Some(array_proto), ObjectKind::Array);
@@ -1442,8 +1444,7 @@ fn reuse_array_op(
             let i_val = c_val;
             let j_val = a_val;
             if let Some((arr_id, array_proto, len, elements)) = clean_plain_array(cx, candidate)
-                && let (Some(raw_i), Some(raw_j)) =
-                    (exact_i32_index(i_val), exact_i32_index(j_val))
+                && let (Some(raw_i), Some(raw_j)) = (exact_i32_index(i_val), exact_i32_index(j_val))
                 && raw_i >= 0
                 && raw_j >= 0
                 && (raw_i as u32) < len

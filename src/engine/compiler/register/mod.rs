@@ -568,10 +568,7 @@ fn lower_tree(
                 let c_layout = Layout::of_with_liveness(child, &c_analysis, &c_liveness)?;
                 if !tree.disable_perceus {
                     let c_inferred = names.get(index).copied().flatten();
-                    let c_name = child
-                        .func_name()
-                        .filter(|n| !n.is_empty())
-                        .or(c_inferred);
+                    let c_name = child.func_name().filter(|n| !n.is_empty()).or(c_inferred);
                     let (c_cap_args, _) = captured_bindings(child)?;
                     let preview_mask = preview_borrow_args(
                         child,
@@ -2141,15 +2138,13 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         }
         if reg == 1
             && self.perceus.unit_perceus_unique
-            && (self.perceus.unit_perceus_flags
-                & oxide_core::bytecode::perceus_flags::TREE_PARAM0)
+            && (self.perceus.unit_perceus_flags & oxide_core::bytecode::perceus_flags::TREE_PARAM0)
                 != 0
         {
             return true;
         }
         if self.is_borrowed_param_reg(reg)
-            && (self.perceus.unit_perceus_flags
-                & oxide_core::bytecode::perceus_flags::TREE_BORROW)
+            && (self.perceus.unit_perceus_flags & oxide_core::bytecode::perceus_flags::TREE_BORROW)
                 != 0
         {
             return true;
@@ -3237,15 +3232,11 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             if op == Opcode::IsUndefinedOrNull
                 && self.fusible(pc + 1)
                 && let I::IfTrue(target) = self.code[pc + 1]
-                && !self
-                    .stack
-                    .len()
-                    .checked_sub(1)
-                    .is_some_and(|top| {
-                        self.stack[top] == Entry::Canon
-                            && !self.spilled(top)
-                            && self.is_temp_borrowed(self.temp(top))
-                    })
+                && !self.stack.len().checked_sub(1).is_some_and(|top| {
+                    self.stack[top] == Entry::Canon
+                        && !self.spilled(top)
+                        && self.is_temp_borrowed(self.temp(top))
+                })
             {
                 let (_, [value]) = self.pop_operands::<1>()?;
                 self.materialize_all()?;
@@ -4962,9 +4953,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             Entry::Const(slot) => self.pool[slot as usize].as_string().is_some(),
             _ => false,
         };
-        if top < 2
-            || (!tracked && !(string(self.stack[top - 2]) || string(self.stack[top - 1])))
-        {
+        if top < 2 || (!tracked && !(string(self.stack[top - 2]) || string(self.stack[top - 1]))) {
             return 0;
         }
         let plain = |instruction: &Instruction| match *instruction {

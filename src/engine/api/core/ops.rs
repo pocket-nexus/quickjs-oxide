@@ -84,6 +84,7 @@ impl View<'_> {
                 match len {
                     Some(len) => {
                         let core_slot = (len > oxide_core::heap::string::INLINE_ONE_BYTE_MAX
+                            && !self.core.is_non_retaining()
                             && !self.core.heap().is_unique_value(value))
                         .then(|| slot(self.shared, self.core.hold(value), value));
                         let slice = self.core.string_repr(value).expect("a string").as_slice();

@@ -1902,7 +1902,13 @@ fn validator_checks_perceus_ui_v1_array_ops_borrow_concat_and_poison_unfreeze() 
     // REMOVE_AT(1) -> [20, 10] in r1
     b_arr_ops.a_int(Opcode::LoadInt, 3, 1);
     b_arr_ops.a(Opcode::LoadUndefined, 1);
-    b_arr_ops.raw(Insn::new(Opcode::ReuseArrayOp, 1, 2, 3, array_op::REMOVE_AT));
+    b_arr_ops.raw(Insn::new(
+        Opcode::ReuseArrayOp,
+        1,
+        2,
+        3,
+        array_op::REMOVE_AT,
+    ));
     // POP -> [20] in r2
     b_arr_ops.a(Opcode::LoadUndefined, 2);
     b_arr_ops.raw(Insn::new(Opcode::ReuseArrayOp, 2, 1, 0, array_op::POP));
@@ -1926,7 +1932,9 @@ fn validator_checks_perceus_ui_v1_array_ops_borrow_concat_and_poison_unfreeze() 
     let uid_arr = rt.compiler().publish(unit_arr_ops).unwrap();
     let fn_arr = rt.compiler().instantiate(uid_arr, &[&[]]).unwrap();
     let h_arr = rt.hold(Value::object(fn_arr));
-    let res_arr = rt.call(Value::object(fn_arr), Value::UNDEFINED, &[]).unwrap();
+    let res_arr = rt
+        .call(Value::object(fn_arr), Value::UNDEFINED, &[])
+        .unwrap();
     assert_eq!(res_arr.as_int32(), Some(20));
     rt.release(h_arr);
 

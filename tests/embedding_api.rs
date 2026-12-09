@@ -4194,9 +4194,7 @@ mod typescript_direct {
             .find(|r| r.function_name == "stepApp")
             .expect("stepApp report");
         assert!(
-            step_rep.granted_unique
-                && step_rep.granted_tree_unique
-                && step_rep.declared_granted(),
+            step_rep.granted_unique && step_rep.granted_tree_unique && step_rep.declared_granted(),
             "stepApp should satisfy TreeUniqueInOut: {step_rep:?}"
         );
         let render_rep = reports
@@ -4649,7 +4647,9 @@ mod typescript_direct {
                 return out;
             }
         "#;
-        let disasm = runtime.disassemble(ts_src.as_bytes(), "queue_e4.ts").unwrap();
+        let disasm = runtime
+            .disassemble(ts_src.as_bytes(), "queue_e4.ts")
+            .unwrap();
         assert!(
             disasm.contains("ReuseArrayOp"),
             "expected E4 patterns to lower to ReuseArrayOp:\n{disasm}"
@@ -4869,7 +4869,10 @@ mod typescript_direct {
 
         // 2. E10: 32-byte `.oxc` semantic format fingerprint + `peek_image_fingerprint`
         let fp = image_engine_fingerprint();
-        assert_ne!(fp, [0u8; 32], "32-byte fingerprint must be non-zero SHA-256");
+        assert_ne!(
+            fp, [0u8; 32],
+            "32-byte fingerprint must be non-zero SHA-256"
+        );
 
         let (bytes, _diags, _reports) = compile_script_image_with_reports(
             b"interface S { n: number; }\nfunction inc(s: S): S { return { n: s.n + 1 }; }\ninc({ n: 41 }).n;",

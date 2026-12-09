@@ -1099,10 +1099,7 @@ impl<'source> Parser<'source> {
                 #[cfg(feature = "ui")]
                 {
                     let fn_id = self.current_function;
-                    let param_idx = self.functions[fn_id]
-                        .parameters
-                        .len()
-                        .saturating_sub(1) as u16;
+                    let param_idx = self.functions[fn_id].parameters.len().saturating_sub(1) as u16;
                     self.record_ui_param_type(fn_id, param_idx);
                 }
             }
@@ -1129,10 +1126,7 @@ impl<'source> Parser<'source> {
             #[cfg(feature = "ui")]
             {
                 let fn_id = self.current_function;
-                let param_idx = self.functions[fn_id]
-                    .parameters
-                    .len()
-                    .saturating_sub(1) as u16;
+                let param_idx = self.functions[fn_id].parameters.len().saturating_sub(1) as u16;
                 self.record_ui_param_type(fn_id, param_idx);
             }
         }
