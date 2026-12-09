@@ -1337,7 +1337,7 @@ impl<'a> ModelAnalyzer<'a> {
         let mut non_null_arms = Vec::new();
         for arm in arms {
             let (u, _) = unwrap_focus_or_draft(arm);
-            if matches!(u, UiTypeExpr::Null(_) | UiTypeExpr::Undefined(_)) {
+            if is_pure_nullish_type(self.prog, mod_id, u, subst, 0) {
                 has_null = true;
             } else {
                 non_null_arms.push(u.clone());
@@ -1346,17 +1346,38 @@ impl<'a> ModelAnalyzer<'a> {
         if non_null_arms.is_empty() {
             return Some(ModelType::Nullable(Box::new(ModelType::String)));
         }
-        let core = if non_null_arms.len() == 1 {
-            self.resolve_model_type(mod_id, &non_null_arms[0], subst, emit_diags)?
-        } else if non_null_arms
+
+        let mut resolved = Vec::with_capacity(non_null_arms.len());
+        for a in &non_null_arms {
+            if let Some(mut t) = self.resolve_model_type(mod_id, a, subst, emit_diags) {
+                while let ModelType::Nullable(inner) = t {
+                    has_null = true;
+                    t = *inner;
+                }
+                resolved.push(t);
+            }
+        }
+        if resolved.is_empty() {
+            return Some(ModelType::PermissivePlain);
+        }
+
+        let core = if resolved.len() == 1 {
+            resolved.into_iter().next().unwrap()
+        } else if resolved
             .iter()
-            .all(|a| matches!(a, UiTypeExpr::StringLit(_, _) | UiTypeExpr::String(_)))
+            .all(|t| matches!(t, ModelType::StringEnum(_) | ModelType::String))
         {
             let mut lits = Vec::new();
             let mut any_wide_str = false;
-            for a in &non_null_arms {
-                match a {
-                    UiTypeExpr::StringLit(s, _) => lits.push(s.clone()),
+            for t in resolved {
+                match t {
+                    ModelType::StringEnum(vs) => {
+                        for s in vs {
+                            if !lits.contains(&s) {
+                                lits.push(s);
+                            }
+                        }
+                    }
                     _ => any_wide_str = true,
                 }
             }
@@ -1365,30 +1386,27 @@ impl<'a> ModelAnalyzer<'a> {
             } else {
                 ModelType::StringEnum(lits)
             }
-        } else if non_null_arms
-            .iter()
-            .all(|a| matches!(a, UiTypeExpr::BoolLit(_, _) | UiTypeExpr::Boolean(_)))
-        {
+        } else if resolved.iter().all(|t| matches!(t, ModelType::Boolean)) {
             ModelType::Boolean
-        } else if non_null_arms
-            .iter()
-            .all(|a| matches!(a, UiTypeExpr::NumberLit(_, _) | UiTypeExpr::Number(_)))
-        {
+        } else if resolved.iter().all(|t| matches!(t, ModelType::Number)) {
             ModelType::Number
-        } else {
+        } else if resolved.iter().all(|t| {
+            matches!(
+                t,
+                ModelType::Struct(_) | ModelType::DiscriminatedUnion { .. }
+            )
+        }) {
             // Resolve each arm as a struct variant of a discriminated union!
             let mut resolved_arms = Vec::new();
-            for a in &non_null_arms {
-                if let Some(t) = self.resolve_model_type(mod_id, a, subst, emit_diags) {
-                    match t {
-                        ModelType::Struct(sid) => resolved_arms.push(sid),
-                        ModelType::DiscriminatedUnion { variants, .. } => {
-                            for (_, sid) in variants {
-                                resolved_arms.push(sid);
-                            }
+            for t in resolved {
+                match t {
+                    ModelType::Struct(sid) => resolved_arms.push(sid),
+                    ModelType::DiscriminatedUnion { variants, .. } => {
+                        for (_, sid) in variants {
+                            resolved_arms.push(sid);
                         }
-                        _ => return Some(ModelType::PermissivePlain),
                     }
+                    _ => unreachable!(),
                 }
             }
             if resolved_arms.is_empty() {
@@ -1412,13 +1430,53 @@ impl<'a> ModelAnalyzer<'a> {
                 tag_field,
                 variants,
             }
+        } else {
+            ModelType::PermissivePlain
         };
 
-        Some(if has_null {
+        Some(if has_null && !matches!(core, ModelType::Nullable(_)) {
             ModelType::Nullable(Box::new(core))
         } else {
             core
         })
+    }
+}
+
+fn is_pure_nullish_type(
+    prog: &LinkedProgram,
+    mod_id: ModuleId,
+    ty: &UiTypeExpr,
+    subst: &BTreeMap<String, (ModuleId, UiTypeExpr)>,
+    depth: u8,
+) -> bool {
+    if depth >= 16 {
+        return false;
+    }
+    let (u, _) = unwrap_focus_or_draft(ty);
+    match u {
+        UiTypeExpr::Null(_) | UiTypeExpr::Undefined(_) => true,
+        UiTypeExpr::Union(arms, _) => {
+            !arms.is_empty()
+                && arms
+                    .iter()
+                    .all(|a| is_pure_nullish_type(prog, mod_id, a, subst, depth + 1))
+        }
+        UiTypeExpr::Ref { name, args, .. } => {
+            if args.is_empty()
+                && let Some((amod, aty)) = subst.get(name)
+            {
+                return is_pure_nullish_type(prog, *amod, aty, &BTreeMap::new(), depth + 1);
+            }
+            if let Some(ResolvedTypeRef::TypeAlias(amod, aidx)) =
+                prog.resolve_type_name(mod_id, name)
+            {
+                let a = &prog.modules[amod].tree.ui_meta.type_aliases[aidx];
+                let csubst = bind_type_params(&a.type_params, args, mod_id, subst, amod);
+                return is_pure_nullish_type(prog, amod, &a.ty, &csubst, depth + 1);
+            }
+            false
+        }
+        _ => false,
     }
 }
 
@@ -1527,36 +1585,37 @@ pub(crate) fn classify_tx_arg_type(
             TxArgClassification::NonFlatPlain
         }
         UiTypeExpr::Union(arms, _) => {
-            let mut non_null = Vec::new();
+            let mut uniform_scalar: Option<FlatScalarKind> = None;
+            let mut all_same_scalar = true;
+            let mut non_null_count = 0usize;
             for a in arms {
-                if !matches!(a, UiTypeExpr::Null(_) | UiTypeExpr::Undefined(_)) {
-                    non_null.push(a);
+                if is_pure_nullish_type(prog, mod_id, a, subst, 0) {
+                    continue;
+                }
+                non_null_count += 1;
+                match classify_tx_arg_type(prog, mod_id, a, subst) {
+                    TxArgClassification::NotPlainData(why) => {
+                        return TxArgClassification::NotPlainData(why);
+                    }
+                    TxArgClassification::Flat(FlatArgShape::Scalar(sc)) => {
+                        if let Some(prev) = uniform_scalar {
+                            if prev != sc {
+                                all_same_scalar = false;
+                            }
+                        } else {
+                            uniform_scalar = Some(sc);
+                        }
+                    }
+                    _ => {
+                        all_same_scalar = false;
+                    }
                 }
             }
-            if non_null
-                .iter()
-                .all(|a| matches!(a, UiTypeExpr::StringLit(_, _) | UiTypeExpr::String(_)))
+            if non_null_count > 0
+                && all_same_scalar
+                && let Some(sc) = uniform_scalar
             {
-                return TxArgClassification::Flat(FlatArgShape::Scalar(FlatScalarKind::String));
-            }
-            if non_null
-                .iter()
-                .all(|a| matches!(a, UiTypeExpr::NumberLit(_, _) | UiTypeExpr::Number(_)))
-            {
-                return TxArgClassification::Flat(FlatArgShape::Scalar(FlatScalarKind::Number));
-            }
-            if non_null
-                .iter()
-                .all(|a| matches!(a, UiTypeExpr::BoolLit(_, _) | UiTypeExpr::Boolean(_)))
-            {
-                return TxArgClassification::Flat(FlatArgShape::Scalar(FlatScalarKind::Boolean));
-            }
-            for a in &non_null {
-                if let TxArgClassification::NotPlainData(why) =
-                    classify_tx_arg_type(prog, mod_id, a, subst)
-                {
-                    return TxArgClassification::NotPlainData(why);
-                }
+                return TxArgClassification::Flat(FlatArgShape::Scalar(sc));
             }
             TxArgClassification::NonFlatPlain
         }

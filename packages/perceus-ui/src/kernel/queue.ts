@@ -576,6 +576,31 @@ export function __pui_commitAotMessage(
   }
 }
 
+/**
+ * Direct AOT lens enqueue (`__pui_enqueueAotLens(txId, lensId, ...args)`):
+ * used by compiled subscription callbacks dispatching root or slice transactions
+ * without allocating a Focus proxy or holding a Model reference.
+ */
+export function __pui_enqueueAotLens(txId: number, lensId: number): void {
+  const start = argTop;
+  const argCount = arguments.length - 2;
+  if (argCount > 0) {
+    const startStrLen = argStrings.length;
+    const startValLen = argValues.length;
+    try {
+      for (let i = 2; i < arguments.length; i++) {
+        writeFlatArg(arguments[i]);
+      }
+    } catch (err) {
+      argTop = start;
+      argStrings.length = startStrLen;
+      argValues.length = startValLen;
+      throw err;
+    }
+  }
+  __pui_commitAotMessage(txId, lensId, 0, "", start, argCount);
+}
+
 export function __pui_popMessageSlot(): number {
   if (msgCount === 0) return -1;
   const slot = msgHead;

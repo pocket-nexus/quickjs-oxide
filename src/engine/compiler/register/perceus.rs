@@ -475,6 +475,8 @@ pub(super) struct PerceusPlan {
     pub(super) eager_move_arg_pcs: FxHashMap<usize, PerceusSource>,
     /// Map from `GetLocal`/`GetArg` PC to `PerceusSource` eagerly borrowed to `Entry::Canon` via `BorrowReg`.
     pub(super) eager_borrow_arg_pcs: FxHashMap<usize, PerceusSource>,
+    /// Stack PC intervals `(e_pc + 1)..call_pc` where an eager `BorrowReg` of a unique/tree value is live.
+    pub(super) eager_borrow_ranges: Vec<std::ops::Range<usize>>,
     /// Map from stack PC to local registers to clear via `LoadUndefined` right before executing `pc`.
     pub(super) clear_locals_before_pc: FxHashMap<usize, Vec<u16>>,
     /// Map from `ReuseSpreadPlan` `obj_pc` to local field-alias registers cleared on fast/slow paths.
@@ -2050,6 +2052,50 @@ fn find_stack_consumer_allowing_arg_branches(
     None
 }
 
+/// Verifies that `(start..end)` between an eager `BorrowReg` of a unique/tree value
+/// and its consuming `CallPerceus` contains only pure, non-escaping, non-mutating ops
+/// (e.g., ternaries `cond ? a : b`, `&&`, `||`, `??`, comparisons, scalar/field reads),
+/// so no `MoveUnique`/`DropReg`/`Reuse*`/`EscapeReg` can conflict with the live borrow.
+fn is_safe_eager_borrow_arg_range(code: &[Instruction], start: usize, end: usize) -> bool {
+    if start >= end || end > code.len() {
+        return false;
+    }
+    code[start..end].iter().all(|insn| {
+        !matches!(
+            insn,
+            Instruction::Call(_)
+                | Instruction::CallMethod(_)
+                | Instruction::Construct(_)
+                | Instruction::ConstructSuper(_)
+                | Instruction::ApplySuper
+                | Instruction::Object
+                | Instruction::ArrayFrom(_)
+                | Instruction::PutLocal(_)
+                | Instruction::InitializeLocal(_)
+                | Instruction::PutLocalCheck(_)
+                | Instruction::SetLocal(_)
+                | Instruction::SetLocalCheck(_)
+                | Instruction::SetLocalUninitialized(_)
+                | Instruction::CloseLocal(_)
+                | Instruction::InitializeDerivedLocal(_)
+                | Instruction::PutArg(_)
+                | Instruction::SetArg(_)
+                | Instruction::PutVar(_)
+                | Instruction::PutVarInit(_)
+                | Instruction::PutVarRef(_)
+                | Instruction::SetVarRef(_)
+                | Instruction::PutVarRefCheck(_)
+                | Instruction::PutField(_)
+                | Instruction::PutArrayEl
+                | Instruction::Delete
+                | Instruction::Throw
+                | Instruction::ThrowReadOnly(_)
+                | Instruction::ThrowRedeclaration(_)
+                | Instruction::ThrowDeleteSuper
+        )
+    })
+}
+
 /// Checks whether any instruction in `start..end` is a label or triggers
 /// `Lowerer::materialize_all()`, which would copy a `Entry::Reg(r)` via `Mov`.
 fn range_has_materialize(
@@ -2336,7 +2382,7 @@ fn classify_non_escaping_use(
     let has_mat = range_has_materialize(code, analysis, get_pc + 1, use_pc);
     if has_mat
         && !(matches!(code[use_pc], Instruction::Call(_))
-            && matches!(source, PerceusSource::Param(_)))
+            && matches!(source, PerceusSource::Param(_) | PerceusSource::Local(_)))
     {
         return None;
     }
@@ -4758,7 +4804,7 @@ fn try_plan_perceus_unique_param0(
     let mut escape_gets = FxHashSet::default();
     let mut clear_drops = Vec::new();
     let mut borrow_gotos = Vec::new();
-    let mut borrow_calls: Vec<(usize, u8, PerceusSource)> = Vec::new();
+    let mut borrow_calls: Vec<(usize, u8, PerceusSource, Option<usize>)> = Vec::new();
     let mut method_borrow_calls: Vec<(usize, u8, PerceusSource)> = Vec::new();
     let mut escape_after_reads: Vec<(usize, Option<u32>, bool)> = Vec::new();
     let mut tree_reads_ok = true;
@@ -4861,12 +4907,13 @@ fn try_plan_perceus_unique_param0(
                                             )
                                             && !borrow_calls
                                                 .iter()
-                                                .any(|&(c, k, _)| c == call_pc && k == arg_idx)
+                                                .any(|&(c, k, _, _)| c == call_pc && k == arg_idx)
                                         {
                                             borrow_calls.push((
                                                 call_pc,
                                                 arg_idx,
                                                 PerceusSource::PreMaterialized,
+                                                None,
                                             ));
                                         } else if is_method
                                             && can_merge_method_borrow_call(plan, call_pc, arg_idx)
@@ -4936,20 +4983,29 @@ fn try_plan_perceus_unique_param0(
                     } => {
                         if in_reuse_lit
                             || !no_spilled_temps
-                            || eager_get_pc.is_some()
                             || linear_calls.iter().any(|&(c, _)| c == call_pc)
                         {
                             return false;
                         }
-                        if !can_merge_borrow_call(plan, call_pc, arg_idx, PerceusSource::Param(0))
+                        if let Some(e_pc) = eager_get_pc
+                            && !is_safe_eager_borrow_arg_range(code, e_pc + 1, call_pc)
+                        {
+                            return false;
+                        }
+                        let merge_src = if eager_get_pc.is_some() {
+                            PerceusSource::PreMaterialized
+                        } else {
+                            PerceusSource::Param(0)
+                        };
+                        if !can_merge_borrow_call(plan, call_pc, arg_idx, merge_src)
                             || borrow_calls
                                 .iter()
-                                .any(|&(c, k, _)| c == call_pc && k == arg_idx)
+                                .any(|&(c, k, _, _)| c == call_pc && k == arg_idx)
                         {
                             return false;
                         }
                         saw_object_read = true;
-                        borrow_calls.push((call_pc, arg_idx, PerceusSource::Param(0)));
+                        borrow_calls.push((call_pc, arg_idx, merge_src, eager_get_pc));
                         continue;
                     }
                     NonEscapeUse::BorrowMethodCall { call_pc, arg_idx } => {
@@ -4973,6 +5029,16 @@ fn try_plan_perceus_unique_param0(
             }
             escape_gets.insert(pc);
         }
+    }
+
+    if borrow_calls.iter().any(|&(call_pc, _, _, eager_pc)| {
+        eager_pc.is_some_and(|e_pc| {
+            let r = (e_pc + 1)..call_pc;
+            escape_gets.iter().any(|ep| r.contains(ep))
+                || linear_calls.iter().any(|&(c, _)| r.contains(&c))
+        })
+    }) {
+        return false;
     }
 
     if needs_tree_param0 && !tree_reads_ok {
@@ -5062,8 +5128,15 @@ fn try_plan_perceus_unique_param0(
         plan.borrow_temp_at_goto
             .insert(g_pc, PerceusSource::Param(0));
     }
-    for (call_pc, arg_idx, src) in borrow_calls {
-        merge_borrow_call(plan, call_pc, arg_idx, src);
+    for (call_pc, arg_idx, src, eager_get_pc) in borrow_calls {
+        if let Some(e_pc) = eager_get_pc {
+            plan.eager_borrow_arg_pcs
+                .insert(e_pc, PerceusSource::Param(0));
+            plan.eager_borrow_ranges.push((e_pc + 1)..call_pc);
+            merge_borrow_call(plan, call_pc, arg_idx, PerceusSource::PreMaterialized);
+        } else {
+            merge_borrow_call(plan, call_pc, arg_idx, src);
+        }
     }
     for (call_pc, arg_idx, src) in method_borrow_calls {
         merge_method_borrow_call(plan, call_pc, arg_idx, src);
@@ -6052,7 +6125,7 @@ fn try_plan_state_reuse_local(
     let mut linear_return_gets = FxHashSet::default();
     let mut clear_drops = Vec::new();
     let mut borrow_gotos = Vec::new();
-    let mut borrow_calls: Vec<(usize, u8, PerceusSource)> = Vec::new();
+    let mut borrow_calls: Vec<(usize, u8, PerceusSource, Option<usize>)> = Vec::new();
     let mut method_borrow_calls: Vec<(usize, u8, PerceusSource)> = Vec::new();
     let mut escape_after_reads: Vec<(usize, Option<u32>, bool)> = Vec::new();
     let mut tree_reads_ok = wants_tree_local;
@@ -6129,12 +6202,13 @@ fn try_plan_state_reuse_local(
                                         )
                                         && !borrow_calls
                                             .iter()
-                                            .any(|&(c, k, _)| c == call_pc && k == arg_idx)
+                                            .any(|&(c, k, _, _)| c == call_pc && k == arg_idx)
                                     {
                                         borrow_calls.push((
                                             call_pc,
                                             arg_idx,
                                             PerceusSource::PreMaterialized,
+                                            None,
                                         ));
                                     } else if is_method
                                         && can_merge_method_borrow_call(plan, call_pc, arg_idx)
@@ -6197,19 +6271,27 @@ fn try_plan_state_reuse_local(
                         arg_idx,
                         eager_get_pc,
                     } => {
+                        let eager_ok = eager_get_pc.is_none_or(|e_pc| {
+                            is_safe_eager_borrow_arg_range(code, e_pc + 1, call_pc)
+                        });
+                        let merge_src = if eager_get_pc.is_some() {
+                            PerceusSource::PreMaterialized
+                        } else {
+                            source
+                        };
                         if in_own_spread
                             || in_other_spread
-                            || eager_get_pc.is_some()
+                            || !eager_ok
                             || !no_spilled_temps
                             || linear_calls.iter().any(|&(c, _)| c == call_pc)
-                            || !can_merge_borrow_call(plan, call_pc, arg_idx, source)
+                            || !can_merge_borrow_call(plan, call_pc, arg_idx, merge_src)
                             || borrow_calls
                                 .iter()
-                                .any(|&(c, k, _)| c == call_pc && k == arg_idx)
+                                .any(|&(c, k, _, _)| c == call_pc && k == arg_idx)
                         {
                             // Fall through to escape check if dead-after.
                         } else {
-                            borrow_calls.push((call_pc, arg_idx, source));
+                            borrow_calls.push((call_pc, arg_idx, merge_src, eager_get_pc));
                             continue;
                         }
                     }
@@ -6236,6 +6318,25 @@ fn try_plan_state_reuse_local(
                 return false;
             }
         }
+    }
+
+    if escape_gets
+        .iter()
+        .any(|ep| plan.eager_borrow_ranges.iter().any(|r| r.contains(ep)))
+        || borrow_calls.iter().any(|&(call_pc, _, _, eager_pc)| {
+            eager_pc.is_some_and(|e_pc| {
+                let r = (e_pc + 1)..call_pc;
+                escape_gets.iter().any(|ep| r.contains(ep))
+                    || linear_calls.iter().any(|&(c, _)| r.contains(&c))
+                    || plan
+                        .escape_param0_at_get_arg
+                        .iter()
+                        .any(|ep| r.contains(ep))
+                    || plan.escape_local_at_get.iter().any(|ep| r.contains(ep))
+            })
+        })
+    {
+        return false;
     }
 
     if has_nested_spread && !tree_reads_ok {
@@ -6322,8 +6423,14 @@ fn try_plan_state_reuse_local(
             }
         }
     }
-    for (call_pc, arg_idx, src) in borrow_calls {
-        merge_borrow_call(plan, call_pc, arg_idx, src);
+    for (call_pc, arg_idx, src, eager_get_pc) in borrow_calls {
+        if let Some(e_pc) = eager_get_pc {
+            plan.eager_borrow_arg_pcs.insert(e_pc, source);
+            plan.eager_borrow_ranges.push((e_pc + 1)..call_pc);
+            merge_borrow_call(plan, call_pc, arg_idx, PerceusSource::PreMaterialized);
+        } else {
+            merge_borrow_call(plan, call_pc, arg_idx, src);
+        }
     }
     for (call_pc, arg_idx, src) in method_borrow_calls {
         merge_method_borrow_call(plan, call_pc, arg_idx, src);

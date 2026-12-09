@@ -1061,12 +1061,121 @@ impl<'a> SummaryAnalyzer<'a> {
                 .collect()
         };
 
+        // Pre-map `for (const x of model.arr)` assignment targets so linear scan sees the element slice!
+        let mut for_of_assign_elem: BTreeMap<usize, SymVal> = BTreeMap::new();
+        {
+            let func = &self.prog.modules[mod_id].tree.functions[fn_id];
+            let ops = &func.ops;
+            for expr_jump in 0..ops.len() {
+                let IrOp::Bytecode(Instruction::Goto(et_u32)) = ops[expr_jump].op else {
+                    continue;
+                };
+                let assign_target = expr_jump + 1;
+                let expr_target = et_u32 as usize;
+                if expr_target <= assign_target || expr_target >= ops.len() {
+                    continue;
+                }
+                if !matches!(
+                    ops[expr_target - 1].op,
+                    IrOp::Bytecode(Instruction::Goto(_))
+                ) {
+                    continue;
+                }
+                let Some(for_of_pc) = (expr_target..ops.len())
+                    .find(|&p| matches!(ops[p].op, IrOp::Bytecode(Instruction::ForOfStart)))
+                else {
+                    continue;
+                };
+                if for_of_pc + 1 >= ops.len() {
+                    continue;
+                }
+                let IrOp::Bytecode(Instruction::Goto(nt_u32)) = ops[for_of_pc + 1].op else {
+                    continue;
+                };
+                let next_target = nt_u32 as usize;
+                if next_target + 1 >= ops.len()
+                    || !matches!(
+                        ops[next_target].op,
+                        IrOp::Bytecode(Instruction::ForOfNext(0))
+                    )
+                    || !matches!(
+                        ops[next_target + 1].op,
+                        IrOp::Bytecode(Instruction::IfFalse(at)) if at as usize == assign_target
+                    )
+                {
+                    continue;
+                }
+                let mut p = expr_target;
+                while p < for_of_pc && matches!(ops[p].op, IrOp::UiMark(_)) {
+                    p += 1;
+                }
+                let Some(IrOp::Bytecode(Instruction::GetArg(a))) = ops.get(p).map(|s| &s.op) else {
+                    continue;
+                };
+                let Some(SymVal::ModelSlice {
+                    param_idx,
+                    domain_id: slice_dom,
+                    mut fields,
+                    ty,
+                    ..
+                }) = arg_syms.get(usize::from(*a)).cloned()
+                else {
+                    continue;
+                };
+                p += 1;
+                let mut cur_ty = ty;
+                let mut ok = true;
+                while p < for_of_pc {
+                    match ops[p].op {
+                        IrOp::UiMark(_)
+                        | IrOp::LeaveScope(_)
+                        | IrOp::EnterScope(_)
+                        | IrOp::Bytecode(Instruction::CloseLocal(_)) => {
+                            p += 1;
+                        }
+                        IrOp::Bytecode(Instruction::GetField(kc)) => {
+                            if let Some(fname) = ir_const_string(func, kc) {
+                                fields.push(fname.clone());
+                                cur_ty = cur_ty.as_ref().and_then(|t| {
+                                    self.layout
+                                        .resolve_field_chain(t, std::slice::from_ref(&fname))
+                                });
+                                p += 1;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && let Some(ModelType::Array(elem_ty)) = cur_ty {
+                    for_of_assign_elem.insert(
+                        assign_target,
+                        SymVal::ModelSlice {
+                            param_idx,
+                            domain_id: slice_dom,
+                            fields,
+                            is_array_elem: true,
+                            ty: Some(*elem_ty),
+                        },
+                    );
+                }
+            }
+        }
+
         let mut stack: Vec<SymVal> = Vec::with_capacity(32);
         let mut skip_ranges_destr: Vec<Range<usize>> = Vec::new();
 
         for op_idx in 0..ops_len {
             if skip_ranges_destr.iter().any(|r| r.contains(&op_idx)) {
                 continue;
+            }
+            if let Some(elem_sym) = for_of_assign_elem.get(&op_idx) {
+                stack.push(elem_sym.clone());
             }
             let (op_clone, pc_off) = {
                 let func = &self.prog.modules[mod_id].tree.functions[fn_id];
@@ -1532,6 +1641,37 @@ impl<'a> SummaryAnalyzer<'a> {
                             ));
                         }
                         stack.push(SymVal::Scalar);
+                    }
+
+                    Instruction::ForOfStart => {
+                        let target = stack.pop().unwrap_or(SymVal::Unknown);
+                        if let SymVal::ModelSlice {
+                            param_idx, fields, ..
+                        } = &target
+                            && usize::from(*param_idx) < param_reads.len()
+                        {
+                            param_reads[usize::from(*param_idx)]
+                                .insert(ModelPath::ArrayElements(fields.clone()));
+                        }
+                        stack.push(SymVal::Unknown);
+                        stack.push(SymVal::Unknown);
+                        stack.push(SymVal::Unknown);
+                    }
+                    Instruction::ForOfNext(_) => {
+                        stack.push(SymVal::Unknown);
+                        stack.push(SymVal::Scalar);
+                    }
+                    Instruction::IteratorClose => {
+                        for _ in 0..3 {
+                            let _ = stack.pop();
+                        }
+                    }
+                    Instruction::IteratorClosePreserve => {
+                        let ret = stack.pop().unwrap_or(SymVal::Unknown);
+                        for _ in 0..3 {
+                            let _ = stack.pop();
+                        }
+                        stack.push(ret);
                     }
 
                     Instruction::ForInStart => {

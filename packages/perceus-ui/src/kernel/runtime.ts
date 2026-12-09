@@ -508,7 +508,41 @@ function createFocusArrayProxy<T>(
   }) as unknown as FocusArray<T>;
 }
 
-function createDispatchLensOnlyProxy(lens: LensPath): unknown {
+type CapturedScalarNode =
+  | number
+  | boolean
+  | string
+  | null
+  | { [k: string]: CapturedScalarNode };
+
+function snapshotScalarTree(
+  obj: Record<string, unknown>,
+  depth: number,
+): Record<string, CapturedScalarNode> {
+  const out: Record<string, CapturedScalarNode> = {};
+  const keys = Object.keys(obj);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i]!;
+    const v = obj[k];
+    if (typeof v === "number" || typeof v === "boolean" || typeof v === "string" || v === null) {
+      out[k] = v;
+    } else if (
+      depth > 0 &&
+      v !== undefined &&
+      typeof v === "object" &&
+      !Array.isArray(v) &&
+      !ArrayBuffer.isView(v)
+    ) {
+      out[k] = snapshotScalarTree(unwrapModelValue(v) as Record<string, unknown>, depth - 1);
+    }
+  }
+  return out;
+}
+
+function createDispatchLensOnlyProxy(
+  lens: LensPath,
+  captured?: Record<string, CapturedScalarNode>,
+): unknown {
   return new Proxy({} as Record<string, unknown>, {
     get(_t, prop) {
       if (prop === LENS_PATH_SYMBOL) return lens;
@@ -516,6 +550,16 @@ function createDispatchLensOnlyProxy(lens: LensPath): unknown {
         throw new Error("PUI312: Borrowed Focus<T> reference escaped view/subscription scope");
       }
       if (typeof prop === "string") {
+        if (captured && Object.prototype.hasOwnProperty.call(captured, prop)) {
+          const val = captured[prop];
+          if (val === null || typeof val !== "object") {
+            return val;
+          }
+          return createDispatchLensOnlyProxy(
+            [...lens, { kind: "field", prop }],
+            val as Record<string, CapturedScalarNode>,
+          );
+        }
         return createDispatchLensOnlyProxy([...lens, { kind: "field", prop }]);
       }
       return undefined;
@@ -547,22 +591,10 @@ export function createFocusProxy<T>(
   }
 
   let holder: Record<string, unknown> | null = unwrapped as Record<string, unknown>;
-  // Snapshot own scalar/string primitives into capture slots (mirrors AOT `__pui_CAP_NUMS`/`__pui_CAP_STRS`)
-  // while releasing `holder` as soon as `view`/`subs` finishes so zero model objects are retained (I1)!
-  const capturedScalars: Record<string, number | boolean | string | null> = {};
-  const srcKeys = Object.keys(holder);
-  for (let i = 0; i < srcKeys.length; i++) {
-    const k = srcKeys[i]!;
-    const v = holder[k];
-    if (
-      typeof v === "number" ||
-      typeof v === "boolean" ||
-      typeof v === "string" ||
-      v === null
-    ) {
-      capturedScalars[k] = v;
-    }
-  }
+  // Snapshot scalar/string primitives (including nested struct fields) into plain capture slots
+  // (mirrors AOT `__pui_CAP_NUMS`/`__pui_CAP_STRS`/`__pui_subcap_*`) while releasing `holder`
+  // as soon as `view`/`subs` finishes so zero live model objects are retained (I1)!
+  const capturedScalars = snapshotScalarTree(holder, 6);
 
   return new Proxy({} as Record<string, unknown>, {
     get(_target, prop) {
@@ -571,7 +603,14 @@ export function createFocusProxy<T>(
         holder = null;
         if (currentPhase === "dispatch" && typeof prop === "string") {
           if (Object.prototype.hasOwnProperty.call(capturedScalars, prop)) {
-            return capturedScalars[prop];
+            const val = capturedScalars[prop];
+            if (val === null || typeof val !== "object") {
+              return val;
+            }
+            return createDispatchLensOnlyProxy(
+              [...lens, { kind: "field", prop }],
+              val as Record<string, CapturedScalarNode>,
+            );
           }
           return createDispatchLensOnlyProxy([...lens, { kind: "field", prop }]);
         }

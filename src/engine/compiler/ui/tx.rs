@@ -1487,6 +1487,9 @@ fn rewrite_authored_tx_ir_in_place(
     // and specialize `encode`/`clone`/`decode<T>`/`pack<T>` to `TreeBorrow`/`PackedStruct` codecs!
     inline_nav_read_helpers_in_fn(prog, mod_id, fn_id)?;
     inline_linear_slice_local_aliases(prog, layout, mod_id, fn_id, slice_ty)?;
+    if lower_for_of_model_arrays_in_fn(prog, layout, mod_id, fn_id, slice_ty)? {
+        inline_linear_slice_local_aliases(prog, layout, mod_id, fn_id, slice_ty)?;
+    }
     decouple_tx_fx_callbacks_from_param0(
         prog,
         extra_closures,
@@ -2402,6 +2405,405 @@ fn try_rewrite_nav_tx_mutation_at(
 
 /// Inline `const s = d.a.b;` linear-heap local aliases inside `fn_id` so no local variable holds
 /// a second reference to a linear sub-object across `CallLinear` updates on `Arg(0)`.
+/// Lower `for (const/let x of d[.f0...fk]) { ... }` over linear model arrays into a straight-line
+/// index loop `for (let i = 0; i < d[.f0...fk].length; i++) { const x = d[.f0...fk][i]; ... }`
+/// so `ForOfStart` never creates a retaining JS iterator object (`Programming Model §3.2`).
+/// Returns `true` if at least one `for...of` loop was lowered.
+pub(crate) fn lower_for_of_model_arrays_in_fn(
+    prog: &mut LinkedProgram,
+    layout: &ModelLayout,
+    mod_id: ModuleId,
+    fn_id: FunctionId,
+    slice_ty: &ModelType,
+) -> Result<bool, String> {
+    struct ForOfMatch {
+        expr_jump: usize,
+        assign_target: usize,
+        body_jump: usize,
+        body_target: usize,
+        next_target: usize,
+        break_target: usize,
+        key_consts: Vec<u32>,
+        trailing_closes: Vec<SpannedIrOp>,
+    }
+
+    let mut lowered_any = false;
+    loop {
+        // Find one matching `for...of` over `Arg(0)[.f0...fk]` whose type is `ModelType::Array(_)`.
+        // Prefer innermost matches (smallest span) so nested `for...of` loops unwind cleanly.
+        let found = {
+            let func = &prog.modules[mod_id].tree.functions[fn_id];
+            let ops = &func.ops;
+            let mut best: Option<ForOfMatch> = None;
+            for expr_jump in 0..ops.len() {
+                let IrOp::Bytecode(Instruction::Goto(et_u32)) = ops[expr_jump].op else {
+                    continue;
+                };
+                let assign_target = expr_jump + 1;
+                let expr_target = et_u32 as usize;
+                if expr_target <= assign_target || expr_target >= ops.len() {
+                    continue;
+                }
+                let body_jump = expr_target - 1;
+                let IrOp::Bytecode(Instruction::Goto(bt_u32)) = ops[body_jump].op else {
+                    continue;
+                };
+                let body_target = bt_u32 as usize;
+                if body_target <= expr_target || body_target >= ops.len() {
+                    continue;
+                }
+                let Some(for_of_pc) = (expr_target..body_target)
+                    .find(|&p| matches!(ops[p].op, IrOp::Bytecode(Instruction::ForOfStart)))
+                else {
+                    continue;
+                };
+                if for_of_pc + 2 != body_target {
+                    continue;
+                }
+                let IrOp::Bytecode(Instruction::Goto(nt_u32)) = ops[for_of_pc + 1].op else {
+                    continue;
+                };
+                let next_target = nt_u32 as usize;
+                if next_target < body_target || next_target + 3 >= ops.len() {
+                    continue;
+                }
+                let break_target = next_target + 3;
+                if !matches!(
+                    ops[next_target].op,
+                    IrOp::Bytecode(Instruction::ForOfNext(0))
+                ) || !matches!(
+                    ops[next_target + 1].op,
+                    IrOp::Bytecode(Instruction::IfFalse(at)) if at as usize == assign_target
+                ) || !matches!(ops[next_target + 2].op, IrOp::Bytecode(Instruction::Drop))
+                    || !matches!(
+                        ops[break_target].op,
+                        IrOp::Bytecode(Instruction::IteratorClose)
+                    )
+                {
+                    continue;
+                }
+
+                // Parse `expr_target..for_of_pc`: `[UiMark*]; GetArg(0); (GetField(kc)|UiMark)*; (CloseLocal|UiMark)*`
+                let mut p = expr_target;
+                while p < for_of_pc && matches!(ops[p].op, IrOp::UiMark(_)) {
+                    p += 1;
+                }
+                if p >= for_of_pc || !matches!(ops[p].op, IrOp::Bytecode(Instruction::GetArg(0))) {
+                    continue;
+                }
+                p += 1;
+                let mut key_consts = Vec::new();
+                let mut field_names = Vec::new();
+                let mut trailing_closes = Vec::new();
+                let mut in_trailing = false;
+                let mut ok = true;
+                while p < for_of_pc {
+                    match ops[p].op {
+                        IrOp::UiMark(_) => p += 1,
+                        IrOp::LeaveScope(_)
+                        | IrOp::EnterScope(_)
+                        | IrOp::Bytecode(Instruction::CloseLocal(_)) => {
+                            in_trailing = true;
+                            trailing_closes.push(clone_spanned_ir_op(&ops[p]));
+                            p += 1;
+                        }
+                        IrOp::Bytecode(Instruction::GetField(kc)) if !in_trailing => {
+                            if let Some(fname) = ir_const_string(func, kc) {
+                                key_consts.push(kc);
+                                field_names.push(fname);
+                                p += 1;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                let resolved_ty = if field_names.is_empty() {
+                    Some(slice_ty.clone())
+                } else {
+                    layout.resolve_field_chain(slice_ty, &field_names)
+                };
+                if !matches!(resolved_ty, Some(ModelType::Array(_))) {
+                    continue;
+                }
+
+                let span_len = break_target - expr_jump;
+                if best
+                    .as_ref()
+                    .is_none_or(|b| span_len < (b.break_target - b.expr_jump))
+                {
+                    best = Some(ForOfMatch {
+                        expr_jump,
+                        assign_target,
+                        body_jump,
+                        body_target,
+                        next_target,
+                        break_target,
+                        key_consts,
+                        trailing_closes,
+                    });
+                }
+            }
+            best
+        };
+
+        let Some(ForOfMatch {
+            expr_jump,
+            assign_target,
+            body_jump,
+            body_target,
+            next_target,
+            break_target,
+            key_consts,
+            trailing_closes,
+        }) = found
+        else {
+            break;
+        };
+
+        let old_end = break_target + 1;
+        let idx_loc = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+        let length_c = ensure_ir_string_const(
+            &mut prog.modules[mod_id].tree.functions[fn_id],
+            JsString::from_static("length"),
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Identify abrupt-exit `IteratorClose` / `IteratorClosePreserve` inside `body_target..next_target`
+        // belonging to THIS loop (one per `Return`, one per `Goto` exiting `expr_jump..=break_target`).
+        let mut skip_pcs: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        {
+            let ops = &prog.modules[mod_id].tree.functions[fn_id].ops;
+            for p in body_target..next_target {
+                match ops[p].op {
+                    IrOp::Bytecode(Instruction::Return) => {
+                        let mut q = p;
+                        while q > body_target {
+                            q -= 1;
+                            if skip_pcs.contains(&q) {
+                                continue;
+                            }
+                            match ops[q].op {
+                                IrOp::Bytecode(Instruction::IteratorClosePreserve) => {
+                                    skip_pcs.insert(q);
+                                    break;
+                                }
+                                IrOp::UiMark(_)
+                                | IrOp::LeaveScope(_)
+                                | IrOp::Bytecode(Instruction::CloseLocal(_)) => {}
+                                _ => break,
+                            }
+                        }
+                    }
+                    IrOp::Bytecode(Instruction::Goto(t_u32)) => {
+                        let t = t_u32 as usize;
+                        if t < expr_jump || t > break_target {
+                            let mut q = p;
+                            while q > body_target {
+                                q -= 1;
+                                if skip_pcs.contains(&q) {
+                                    continue;
+                                }
+                                match ops[q].op {
+                                    IrOp::Bytecode(Instruction::IteratorClose) => {
+                                        skip_pcs.insert(q);
+                                        break;
+                                    }
+                                    IrOp::UiMark(_)
+                                    | IrOp::LeaveScope(_)
+                                    | IrOp::Bytecode(Instruction::CloseLocal(_)) => {}
+                                    _ => break,
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Assemble replacement IR for `expr_jump..old_end`:
+        //   [trailing_closes]
+        //   PushI32(0); PutLocal(idx_loc); Goto(loop_cond)
+        // loop_body:
+        //   GetArg(0); GetField(k0)...; GetLocal(idx_loc); GetArrayEl
+        //   <assign_ops (straight-line, zero intervening label!)>
+        //   <body_ops (with abrupt IteratorClose* removed)>
+        // loop_step:
+        //   GetLocal(idx_loc); PushI32(1); Add; PutLocal(idx_loc)
+        // loop_cond:
+        //   GetLocal(idx_loc); GetArg(0); GetField(k0)...; GetField("length"); Lt; IfTrue(loop_body)
+        // loop_end (= expr_jump + rep.len())
+        let mut rep: Vec<SpannedIrOp> = Vec::new();
+        rep.extend(trailing_closes);
+        rep.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::PushI32(0)),
+            pc_site: None,
+        });
+        rep.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::PutLocal(idx_loc)),
+            pc_site: None,
+        });
+        let goto_cond_pos = rep.len();
+        rep.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::Goto(0)),
+            pc_site: None,
+        });
+
+        let loop_body_rel = rep.len();
+        rep.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::GetArg(0)),
+            pc_site: None,
+        });
+        for &kc in &key_consts {
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetField(kc)),
+                pc_site: None,
+            });
+        }
+        rep.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::GetLocal(idx_loc)),
+            pc_site: None,
+        });
+        rep.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::GetArrayEl),
+            pc_site: None,
+        });
+
+        let mut old_to_new: BTreeMap<usize, usize> = BTreeMap::new();
+        let copy_start_rel = rep.len();
+        {
+            let ops = &prog.modules[mod_id].tree.functions[fn_id].ops;
+            for (old_pc, op) in ops.iter().enumerate().take(body_jump).skip(assign_target) {
+                old_to_new.insert(old_pc, rep.len());
+                rep.push(clone_spanned_ir_op(op));
+            }
+            old_to_new.insert(body_jump, rep.len());
+            for (old_pc, op) in ops.iter().enumerate().take(next_target).skip(body_target) {
+                old_to_new.insert(old_pc, rep.len());
+                if !skip_pcs.contains(&old_pc) {
+                    rep.push(clone_spanned_ir_op(op));
+                }
+            }
+        }
+        let copy_end_rel = rep.len();
+
+        let loop_step_rel = rep.len();
+        rep.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::GetLocal(idx_loc)),
+            pc_site: None,
+        });
+        rep.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::PushI32(1)),
+            pc_site: None,
+        });
+        rep.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::Add),
+            pc_site: None,
+        });
+        rep.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::PutLocal(idx_loc)),
+            pc_site: None,
+        });
+
+        let loop_cond_rel = rep.len();
+        rep.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::GetLocal(idx_loc)),
+            pc_site: None,
+        });
+        rep.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::GetArg(0)),
+            pc_site: None,
+        });
+        for &kc in &key_consts {
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetField(kc)),
+                pc_site: None,
+            });
+        }
+        rep.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::GetField(length_c)),
+            pc_site: None,
+        });
+        rep.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::Lt),
+            pc_site: None,
+        });
+        let loop_end_rel = rep.len() + 1;
+        rep.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::IfTrue(
+                u32::try_from(expr_jump + loop_body_rel)
+                    .map_err(|_| "IR loop body target overflow".to_owned())?,
+            )),
+            pc_site: None,
+        });
+        rep[goto_cond_pos].op = IrOp::Bytecode(Instruction::Goto(
+            u32::try_from(expr_jump + loop_cond_rel)
+                .map_err(|_| "IR loop cond target overflow".to_owned())?,
+        ));
+
+        let delta = (rep.len() as isize) - ((old_end - expr_jump) as isize);
+
+        // Relocate jumps inside the copied `assign_ops` and `body_ops` to final absolute PCs
+        for sop in &mut rep[copy_start_rel..copy_end_rel] {
+            if let IrOp::Bytecode(ref mut insn) = sop.op
+                && let Some(target) = instruction_jump_target_mut(insn)
+                && *target != u32::MAX
+            {
+                let old_t = *target as usize;
+                let new_abs = if old_t == next_target {
+                    expr_jump + loop_step_rel
+                } else if old_t == break_target || old_t == old_end {
+                    expr_jump + loop_end_rel
+                } else if let Some(&new_rel) = old_to_new.get(&old_t) {
+                    expr_jump + new_rel
+                } else if old_t < expr_jump {
+                    old_t
+                } else {
+                    ((old_t as isize) + delta) as usize
+                };
+                *target = u32::try_from(new_abs)
+                    .map_err(|_| "IR for-of jump target overflow".to_owned())?;
+            }
+        }
+
+        // Relocate external jumps outside `expr_jump..old_end` and splice directly
+        let func = &mut prog.modules[mod_id].tree.functions[fn_id];
+        for (idx, sop) in func.ops.iter_mut().enumerate() {
+            if idx >= expr_jump && idx < old_end {
+                continue;
+            }
+            if let IrOp::Bytecode(ref mut insn) = sop.op
+                && let Some(target) = instruction_jump_target_mut(insn)
+                && *target != u32::MAX
+            {
+                let t = *target as usize;
+                if t >= old_end {
+                    let shifted = (t as isize) + delta;
+                    *target = u32::try_from(shifted)
+                        .map_err(|_| "IR external jump shift overflow".to_owned())?;
+                }
+            }
+        }
+        for scoped in &mut func.scoped_functions {
+            if scoped.authored_closure >= old_end {
+                scoped.authored_closure = ((scoped.authored_closure as isize) + delta) as usize;
+            }
+        }
+        func.ops.splice(expr_jump..old_end, rep);
+        lowered_any = true;
+    }
+    Ok(lowered_any)
+}
+
 fn inline_linear_slice_local_aliases(
     prog: &mut LinkedProgram,
     layout: &ModelLayout,
@@ -2413,7 +2815,7 @@ fn inline_linear_slice_local_aliases(
         .bindings
         .iter()
         .filter_map(|b| match (b.kind, b.storage) {
-            (BindingKind::Lexical { is_const: true }, BindingStorage::Local(l)) => Some(l),
+            (BindingKind::Lexical { .. }, BindingStorage::Local(l)) => Some(l),
             _ => None,
         })
         .collect();

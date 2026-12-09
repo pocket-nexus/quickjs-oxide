@@ -137,7 +137,15 @@ impl DiffPair {
     fn build_and_mount(src: &str, strict: bool, encoding: HostEncoding) -> Self {
         let entry = PathBuf::from("/virtual/app.tsx");
         let mut vfs = BTreeMap::new();
-        vfs.insert(entry.clone(), src.to_owned());
+        vfs.insert(entry, src.to_owned());
+        Self::build_and_mount_vfs(vfs, strict, encoding)
+    }
+
+    fn build_and_mount_vfs(
+        vfs: BTreeMap<PathBuf, String>,
+        strict: bool,
+        encoding: HostEncoding,
+    ) -> Self {
         let opts = UiBuildOptions {
             check: UiCheckOptions {
                 virtual_files: Some(vfs),
@@ -148,9 +156,9 @@ impl DiffPair {
             ..UiBuildOptions::default()
         };
         let opt_prod = build_ui_entry(Path::new("/virtual/app.tsx"), &opts)
-            .unwrap_or_else(|e| panic!("Optimized build failed (strict={strict}):\n{e:#?}\n{src}"));
+            .unwrap_or_else(|e| panic!("Optimized build failed (strict={strict}):\n{e:#?}"));
         let ref_prod = build_ui_reference_entry(Path::new("/virtual/app.tsx"), &opts)
-            .unwrap_or_else(|e| panic!("Reference build failed (strict={strict}):\n{e:#?}\n{src}"));
+            .unwrap_or_else(|e| panic!("Reference build failed (strict={strict}):\n{e:#?}"));
         let mut pair = Self {
             opt: DiffHost::mount(&opt_prod.oxc_bytes),
             ref_: DiffHost::mount(&ref_prod.oxc_bytes),
@@ -1737,5 +1745,402 @@ fn grammar_fuzzer_100_recursive_random_jsx_apps_differential() {
                 dp.tick(0, &format!("seed{seed}-step{step}-idle\nSRC:\n{src}"));
             }
         }
+    }
+}
+
+/// Matrix 7: Regression & strict-mode differential test for the 5 idiomatic TS/framework
+/// patterns surfaced while rewriting `examples/perceus-ui/stopwatch-factory`:
+///   1. Split subscriptions across per-page / nested / cross-module helper functions
+///      (taking `(m, sub)`, `(slice, sub)`, and swapped `(sub, m)`).
+///   2. Transactions called from subscriptions directly on a model slice
+///      (`tickClock(m.clock)`, `stepStopwatch(sw, dt)`, `stepTimer(m.timer, m.settings.rate, dt)`).
+///   3. `for...of` over draft/model arrays (read + `break`, `continue` + early `return`,
+///      in-place element mutation `item.hits += 1`, scalar `number[]` sum, and `for...of` in subs).
+///   4. Ternary & short-circuit expressions passed directly as arguments to read-only borrow
+///      helpers inside `TreeUniqueInOut` transactions (`recordKey(m, delta < 0 ? "A" : "B", ...)`).
+///   5. Union types built from another type alias (`type PageId = "launcher" | AppId`,
+///      `type MaybePageId = PageId | null`, `type FullMode = BaseMode | "paused"`), used both
+///      in `Model` fields and as flat scalar `tx` parameters.
+#[test]
+fn adversarial_matrix_7_split_subs_slice_tx_for_of_ternary_args_and_union_aliases() {
+    let model_ts = r#"
+import { tx, type Draft, type Focus } from "perceus-ui";
+
+export type Key = "A" | "B";
+export type AppId = "stopwatch" | "alarm" | "timer";
+export type PageId = "launcher" | AppId;
+export type MaybePageId = PageId | null;
+export type BaseMode = "idle" | "running";
+export type FullMode = BaseMode | "paused";
+
+export interface ClockSlice {
+  ticks: number;
+  hour: number;
+  minute: number;
+}
+
+export interface StopwatchSlice {
+  status: FullMode;
+  elapsedMs: number;
+  toggles: number;
+}
+
+export interface AlarmItem {
+  id: number;
+  hour: number;
+  minute: number;
+  enabled: boolean;
+  hits: number;
+}
+
+export interface AlarmSlice {
+  items: AlarmItem[];
+  ringingId: number | null;
+  checkedCount: number;
+}
+
+export interface TimerSlice {
+  remainingMs: number;
+  running: boolean;
+}
+
+export interface SettingsSlice {
+  sfx: boolean;
+  rate: number;
+  label: string;
+}
+
+export interface Model {
+  page: PageId;
+  lastPage: MaybePageId;
+  clock: ClockSlice;
+  stopwatch: StopwatchSlice;
+  alarm: AlarmSlice;
+  timer: TimerSlice;
+  settings: SettingsSlice;
+  scores: number[];
+  scoreSum: number;
+  lastKeyLog: string;
+}
+
+export function init(): Model {
+  return {
+    page: "launcher",
+    lastPage: null,
+    clock: { ticks: 0, hour: 7, minute: 30 },
+    stopwatch: { status: "idle", elapsedMs: 0, toggles: 0 },
+    alarm: {
+      items: [
+        { id: 1, hour: 6, minute: 0, enabled: false, hits: 0 },
+        { id: 2, hour: 7, minute: 30, enabled: true, hits: 0 },
+        { id: 3, hour: 8, minute: 15, enabled: true, hits: 0 },
+      ],
+      ringingId: null,
+      checkedCount: 0,
+    },
+    timer: { remainingMs: 500, running: false },
+    settings: { sfx: true, rate: 2, label: "ok" },
+    scores: [10, 20, 30],
+    scoreSum: 0,
+    lastKeyLog: "none",
+  };
+}
+
+/** Read-only borrow helper taking `Draft<Model>` and scalar args (Bug 4 target). */
+export function formatKeyLog(m: Draft<Model>, key: Key, tag: string): string {
+  const sfxTag = m.settings.sfx ? "on" : "off";
+  return `${key}:${tag}:${sfxTag}:${m.page}`;
+}
+
+/** Navigate using union-of-alias parameter `PageId` (Bug 5 target). */
+export const navigate = tx((m: Draft<Model>, target: PageId) => {
+  m.lastPage = m.page;
+  m.page = target;
+});
+
+/** Direct ternary & short-circuit args passed to a borrow helper (Bug 4 target). */
+export const cycleWithTernary = tx((m: Draft<Model>, delta: number) => {
+  const msg = formatKeyLog(
+    m,
+    delta < 0 ? "A" : "B",
+    m.page === "launcher" ? "home" : m.settings.label || "app",
+  );
+  m.lastKeyLog = msg;
+  m.settings.sfx = !m.settings.sfx;
+});
+
+/** `for...of` over draft struct array with `break`, `continue`, element mutation & scalar array (Bug 3 target). */
+export const scanAndBumpAlarms = tx((m: Draft<Model>) => {
+  // 1. Read + break (stopwatch-factory/system.ts pattern)
+  let matched: number | null = null;
+  for (const alarm of m.alarm.items) {
+    if (!alarm.enabled) continue;
+    if (alarm.hour === m.clock.hour && alarm.minute === m.clock.minute) {
+      matched = alarm.id;
+      break;
+    }
+  }
+  m.alarm.ringingId = matched;
+
+  // 2. Mutate elements through `for...of` loop variable
+  for (const item of m.alarm.items) {
+    if (!item.enabled) continue;
+    item.hits = item.hits + 1;
+  }
+
+  // 3. `for...of` over scalar `number[]`
+  let total = 0;
+  for (const sc of m.scores) {
+    total = total + sc;
+  }
+  m.scoreSum = total;
+  m.alarm.checkedCount = m.alarm.checkedCount + 1;
+});
+
+/** `for...of` with early `return` inside the loop body (Bug 3 abrupt exit target). */
+export const findFirstEnabled = tx((m: Draft<Model>, targetHour: number) => {
+  for (const alarm of m.alarm.items) {
+    if (alarm.enabled && alarm.hour === targetHour) {
+      m.alarm.ringingId = alarm.id;
+      return;
+    }
+  }
+  m.alarm.ringingId = null;
+});
+
+/** Slice transactions called from subscriptions (Bug 2 targets). */
+export const tickClock = tx((c: Draft<ClockSlice>) => {
+  c.ticks = c.ticks + 1;
+});
+
+export const stepStopwatch = tx((sw: Draft<StopwatchSlice>, dt: number) => {
+  sw.elapsedMs = sw.elapsedMs + Math.round(dt);
+});
+
+export const toggleStopwatch = tx((sw: Draft<StopwatchSlice>) => {
+  sw.toggles = sw.toggles + 1;
+  sw.status = sw.status === "running" ? "paused" : "running";
+});
+
+export const stepTimer = tx((t: Draft<TimerSlice>, rate: number, dt: number) => {
+  const next = t.remainingMs - Math.round(dt) * rate;
+  if (next <= 0) {
+    t.remainingMs = 0;
+    t.running = false;
+  } else {
+    t.remainingMs = next;
+  }
+});
+
+export const startTimer = tx((t: Draft<TimerSlice>) => {
+  t.running = true;
+});
+"#;
+
+    let subs_clock_ts = r#"
+import type { Focus, Sub } from "perceus-ui";
+import { tickClock, scanAndBumpAlarms, type Model } from "./model";
+
+function nestedAlarmSub(m: Focus<Model>, sub: Sub) {
+  let hasEnabled = false;
+  for (const a of m.alarm.items) {
+    if (a.enabled) {
+      hasEnabled = true;
+      break;
+    }
+  }
+  if (hasEnabled && m.page === "alarm") {
+    sub.every(50, () => scanAndBumpAlarms(m), { key: "alarm-poll" });
+  }
+}
+
+export function clockSubs(m: Focus<Model>, sub: Sub) {
+  sub.every(50, () => tickClock(m.clock), { key: "clock-tick" });
+  nestedAlarmSub(m, sub);
+}
+"#;
+
+    let subs_stopwatch_ts = r#"
+import type { Focus, Sub } from "perceus-ui";
+import { stepStopwatch, toggleStopwatch, type StopwatchSlice } from "./model";
+
+export function stopwatchSubs(sw: Focus<StopwatchSlice>, sub: Sub) {
+  sub.button("A", () => toggleStopwatch(sw), { key: "sw-btn-a" });
+  if (sw.status === "running") {
+    sub.frame((dt) => stepStopwatch(sw, dt), { key: "sw-frame" });
+  }
+}
+"#;
+
+    let subs_alarm_ts = r#"
+import type { Focus, Sub } from "perceus-ui";
+import { findFirstEnabled, type Model } from "./model";
+
+/** Swapped parameter order `(sub, m)` + scalar pre-capture `m.clock.hour`. */
+export function alarmKeySubs(sub: Sub, m: Focus<Model>) {
+  sub.button("B", () => findFirstEnabled(m, m.clock.hour), { key: "alarm-btn-b" });
+}
+"#;
+
+    let app_tsx = r#"
+import { defineApp, View, Text, For, type Focus, type Sub } from "perceus-ui";
+import {
+  init,
+  navigate,
+  cycleWithTernary,
+  scanAndBumpAlarms,
+  startTimer,
+  stepTimer,
+  type Model,
+} from "./model";
+import { clockSubs } from "./subs_clock";
+import { stopwatchSubs } from "./subs_stopwatch";
+import { alarmKeySubs } from "./subs_alarm";
+
+function subscriptions(m: Focus<Model>, sub: Sub) {
+  clockSubs(m, sub);
+  if (m.page === "stopwatch") {
+    stopwatchSubs(m.stopwatch, sub);
+  }
+  if (m.page === "alarm") {
+    alarmKeySubs(sub, m);
+  }
+  if (m.page === "timer" && m.timer.running) {
+    sub.frame((dt) => stepTimer(m.timer, m.settings.rate, dt), { key: "timer-frame" });
+  }
+}
+
+function App(m: Focus<Model>) {
+  return (
+    <View class="flex-col">
+      <Text class="text-xs text-white">
+        {`p=${m.page} lp=${m.lastPage ?? "none"} ck=${m.clock.ticks} sw=${m.stopwatch.status}:${m.stopwatch.elapsedMs}:${m.stopwatch.toggles}`}
+      </Text>
+      <Text class="text-xs text-white">
+        {`al=${m.alarm.ringingId ?? -1}:${m.alarm.checkedCount} tm=${m.timer.remainingMs}:${m.timer.running ? 1 : 0} sc=${m.scoreSum} kl=${m.lastKeyLog}`}
+      </Text>
+      <For each={m.alarm.items} key={(it) => it.id}>
+        {(it) => <Text class="text-xs text-white">{`a${it.id}:${it.hits}`}</Text>}
+      </For>
+      <View debugName="go-sw" onPress={() => navigate(m, "stopwatch")} />
+      <View debugName="go-al" onPress={() => navigate(m, "alarm")} />
+      <View debugName="go-tm" onPress={() => navigate(m, "timer")} />
+      <View debugName="go-home" onPress={() => navigate(m, "launcher")} />
+      <View debugName="cyc-neg" onPress={() => cycleWithTernary(m, -1)} />
+      <View debugName="cyc-pos" onPress={() => cycleWithTernary(m, 1)} />
+      <View debugName="scan-al" onPress={() => scanAndBumpAlarms(m)} />
+      <View debugName="start-tm" onPress={() => startTimer(m.timer)} />
+    </View>
+  );
+}
+
+export default defineApp({ init, view: App, subscriptions });
+"#;
+
+    let make_vfs = || {
+        let mut vfs = BTreeMap::new();
+        vfs.insert(PathBuf::from("/virtual/model.ts"), model_ts.to_owned());
+        vfs.insert(
+            PathBuf::from("/virtual/subs_clock.ts"),
+            subs_clock_ts.to_owned(),
+        );
+        vfs.insert(
+            PathBuf::from("/virtual/subs_stopwatch.ts"),
+            subs_stopwatch_ts.to_owned(),
+        );
+        vfs.insert(
+            PathBuf::from("/virtual/subs_alarm.ts"),
+            subs_alarm_ts.to_owned(),
+        );
+        vfs.insert(PathBuf::from("/virtual/app.tsx"), app_tsx.to_owned());
+        vfs
+    };
+
+    for encoding in [HostEncoding::Direct, HostEncoding::CommandBuffer] {
+        // Strict mode = true -> MUST compile with 0 errors and 0 findings!
+        let mut dp = DiffPair::build_and_mount_vfs(make_vfs(), true, encoding);
+
+        // 1. Test Bug 4 (ternary & short-circuit args passed to borrow helper)
+        dp.press("cyc-neg");
+        assert!(
+            dp.opt.visible_text().contains("kl=A:home:on:launcher"),
+            "expected ternary borrow helper result, got: {}",
+            dp.opt.visible_text()
+        );
+        dp.press("cyc-pos");
+        assert!(dp.opt.visible_text().contains("kl=B:home:off:launcher"));
+
+        // 2. Test Bug 3 (`for...of` read+break, element mutation, scalar array)
+        dp.press("scan-al");
+        let txt = dp.opt.visible_text();
+        assert!(txt.contains("al=2:1"), "expected ringingId=2: {txt}");
+        assert!(txt.contains("sc=60"), "expected scoreSum=60: {txt}");
+        assert!(
+            txt.contains("a1:0") && txt.contains("a2:1") && txt.contains("a3:1"),
+            "expected enabled items bumped via for...of: {txt}"
+        );
+
+        // 3. Test Bug 1 & 2 (split `clockSubs` firing `tickClock(m.clock)` every 50ms)
+        for i in 0..4 {
+            dp.tick(0, &format!("clock-every-{encoding:?}-{i}"));
+        }
+        assert!(
+            !dp.opt.visible_text().contains("ck=0"),
+            "expected split clockSubs to tick m.clock: {}",
+            dp.opt.visible_text()
+        );
+
+        // 4. Test Bug 5 (`navigate(m, "stopwatch")` union alias) + Bug 1 & 2 (slice helper `stopwatchSubs(m.stopwatch, sub)`)
+        dp.press("go-sw");
+        assert!(dp.opt.visible_text().contains("p=stopwatch lp=launcher"));
+        // Press physical button A (`0x0100`) -> triggers `toggleStopwatch(sw)` inside `stopwatchSubs`!
+        dp.tick(0x0100, "sw-btn-a-down");
+        dp.tick(0, "sw-btn-a-up");
+        assert!(
+            dp.opt.visible_text().contains("sw=running:"),
+            "expected stopwatchSubs button A to start stopwatch: {}",
+            dp.opt.visible_text()
+        );
+        // Advance 3 frames -> triggers `sub.frame((dt) => stepStopwatch(sw, dt))`!
+        for i in 0..3 {
+            dp.tick(0, &format!("sw-frame-{encoding:?}-{i}"));
+        }
+        assert!(
+            !dp.opt.visible_text().contains("sw=running:0:"),
+            "expected stepStopwatch(sw, dt) to advance elapsedMs: {}",
+            dp.opt.visible_text()
+        );
+        // Ternary borrow helper on non-launcher page (`m.settings.label || "app"`)
+        dp.press("cyc-neg");
+        assert!(dp.opt.visible_text().contains("kl=A:ok:on:stopwatch"));
+
+        // 5. Switch to alarm page -> tests swapped `(sub, m)` helper + `for...of` early return + nested sub helper
+        dp.press("go-al");
+        dp.tick(0x0200, "alarm-btn-b-down");
+        dp.tick(0, "alarm-btn-b-up");
+        for i in 0..4 {
+            dp.tick(0, &format!("alarm-poll-{encoding:?}-{i}"));
+        }
+        assert!(
+            !dp.opt.visible_text().contains("a2:1"),
+            "expected nestedAlarmSub to fire scanAndBumpAlarms: {}",
+            dp.opt.visible_text()
+        );
+
+        // 6. Switch to timer page -> inline slice tx with pre-captured scalar `stepTimer(m.timer, m.settings.rate, dt)`
+        dp.press("go-tm");
+        dp.press("start-tm");
+        for i in 0..3 {
+            dp.tick(0, &format!("timer-frame-{encoding:?}-{i}"));
+        }
+        assert!(
+            !dp.opt.visible_text().contains("tm=500:"),
+            "expected stepTimer(m.timer, m.settings.rate, dt) to decrement remainingMs: {}",
+            dp.opt.visible_text()
+        );
+
+        // 7. Return home -> zero leaks & exact sync
+        dp.press("go-home");
+        dp.tick(0, "home-idle");
     }
 }

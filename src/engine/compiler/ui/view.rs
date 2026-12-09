@@ -39,7 +39,7 @@ use crate::engine::compiler::ui::summary::{ModelPath, ProgramSummaries};
 use crate::engine::compiler::ui::tx::{
     CompiledTransactions, DirtyRuntimeSlots, LensKind, LensRegistry, OwnershipObligation,
     bind_bundle_local_in_module_fn, decouple_tx_fx_callbacks_from_param0,
-    inline_nav_read_helpers_in_fn,
+    inline_nav_read_helpers_in_fn, lower_for_of_model_arrays_in_fn,
 };
 use crate::engine::value::{JsString, PrimitiveValue};
 
@@ -200,6 +200,7 @@ struct KernelLocals {
     push_arg_str: u16,
     commit_aot_msg: u16,
     enqueue0: u16,
+    enqueue_aot_lens: u16,
     dispatch_generic: u16,
     sub_every: u16,
     sub_after: u16,
@@ -320,6 +321,7 @@ impl KernelLocals {
             push_arg_str: g("__pui_pushArgStr")?,
             commit_aot_msg: g("__pui_commitAotMessage")?,
             enqueue0: g("__pui_enqueue0")?,
+            enqueue_aot_lens: g("__pui_enqueueAotLens")?,
             dispatch_generic: g("__pui_dispatch")?,
             sub_every: g("__pui_subEvery")?,
             sub_after: g("__pui_subAfter")?,
@@ -13545,37 +13547,22 @@ impl<'a> ViewCompiler<'a> {
         let mod_id = sub_helper.module_id;
         let fn_id = sub_helper.fn_id;
 
-        // Attach `ts_param_hints[0] = root_hint` and name `__pui_reconcile_subs`!
-        {
-            let tree = &mut self.prog.modules[mod_id].tree;
-            let nid = tree.names.intern("__pui_reconcile_subs");
-            tree.functions[fn_id].function_name = Some(nid);
-            tree.functions[fn_id].ts_param_hints[0] = self.root_hint;
-        }
-
-        // Rewrite every `sub.<method>(...)` call in `functions[fn_id].ops` so callback closures
-        // NEVER capture `Arg(0)` (`m`) and instead dispatch transactions directly via `bundle_fn` handlers!
+        // Rewrite `subscriptions(m, sub)` AND any per-page / slice subscription helper functions
+        // it delegates to (passing `sub`), decoupling callbacks from `m` and compiling root/slice
+        // transaction dispatches directly into `__pui_enqueue0` / `__pui_enqueueAotLens`!
         let mut site_counter = 1i32;
-        let mut cursor = 0usize;
-        while cursor < self.prog.modules[mod_id].tree.functions[fn_id].ops.len() {
-            if let Some(next_c) =
-                self.try_rewrite_sub_call_in_place(mod_id, fn_id, cursor, &mut site_counter)?
-            {
-                cursor = next_c;
-                continue;
-            }
-            cursor += 1;
-        }
-
-        // Decouple any remaining child closures inside `functions[fn_id]` (e.g. `sub.task(id, key, run, (r) => rx(m, r))`
-        // delivery callbacks) from `fn_id`'s `Arg(0)` (`m`) so `subscriptions` has zero closure capture of `Arg(0)`!
-        decouple_tx_fx_callbacks_from_param0(
-            self.prog,
-            &mut self.extra_closures,
-            self.linker,
-            &mut self.next_unit_id,
+        let mut visited: BTreeSet<(ModuleId, FunctionId)> = BTreeSet::new();
+        visited.insert((mod_id, fn_id));
+        self.compile_sub_fn(
             mod_id,
             fn_id,
+            sub_helper.span,
+            Some("__pui_reconcile_subs"),
+            Some(0),
+            1,
+            &[],
+            &mut site_counter,
+            &mut visited,
         )?;
 
         // Export `MakeClosure(sub_child_c)` into `subs_fn_local` on `bundle_fn`!
@@ -13600,25 +13587,8 @@ impl<'a> ViewCompiler<'a> {
             subs_fn_local,
             "__pui_reconcile_subs",
         )?;
-        let root_ops = &mut self.prog.modules[mod_id].tree.functions[0].ops;
-        let insert_at = if root_ops.len() >= 2
-            && matches!(
-                (
-                    &root_ops[root_ops.len() - 2].op,
-                    &root_ops[root_ops.len() - 1].op
-                ),
-                (
-                    IrOp::Bytecode(Instruction::Undefined),
-                    IrOp::Bytecode(Instruction::Return)
-                )
-            ) {
-            root_ops.len() - 2
-        } else {
-            root_ops.len()
-        };
-        splice_ir_ops_with_relocation(
+        Self::insert_into_module_root_body(
             &mut self.prog.modules[mod_id].tree.functions[0],
-            insert_at..insert_at,
             vec![
                 crate::engine::compiler::model::ir::SpannedIrOp {
                     op: IrOp::MakeClosure(child_c_idx),
@@ -13629,28 +13599,337 @@ impl<'a> ViewCompiler<'a> {
                     pc_site: None,
                 },
             ],
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
 
-        if self.root_ty.is_linear_heap() {
-            self.obligations.push((
-                "__pui_reconcile_subs".to_owned(),
-                mod_id,
-                sub_helper.span,
-                false,
-            ));
-        }
         Ok(Some(subs_fn_local))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn compile_sub_fn(
+        &mut self,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+        span: Span,
+        fn_name_override: Option<&str>,
+        model_param_idx: Option<u16>,
+        sub_param_idx: u16,
+        prefix_chain: &[String],
+        site_counter: &mut i32,
+        visited: &mut BTreeSet<(ModuleId, FunctionId)>,
+    ) -> Result<(), String> {
+        let slice_ty_opt = model_param_idx.and_then(|_| {
+            if prefix_chain.is_empty() {
+                Some(self.root_ty.clone())
+            } else {
+                self.layout.resolve_field_chain(&self.root_ty, prefix_chain)
+            }
+        });
+
+        let registered_name = {
+            let tree = &mut self.prog.modules[mod_id].tree;
+            let name = if let Some(ov) = fn_name_override {
+                let nid = tree.names.intern(ov);
+                tree.functions[fn_id].function_name = Some(nid);
+                ov.to_owned()
+            } else if let Some(existing) = tree.functions[fn_id].function_name {
+                tree.names.name(existing).to_owned()
+            } else {
+                let synth = format!("__pui_subh_{mod_id}_{fn_id}");
+                let nid = tree.names.intern(&synth);
+                tree.functions[fn_id].function_name = Some(nid);
+                synth
+            };
+            if let (Some(mp), Some(sty)) = (model_param_idx, &slice_ty_opt)
+                && usize::from(mp) < tree.functions[fn_id].ts_param_hints.len()
+            {
+                tree.functions[fn_id].ts_param_hints[usize::from(mp)] =
+                    self.layout.ts_hint_for(sty);
+            }
+            name
+        };
+
+        if let (Some(0), Some(sty)) = (model_param_idx, &slice_ty_opt) {
+            let _ = lower_for_of_model_arrays_in_fn(self.prog, self.layout, mod_id, fn_id, sty)?;
+        }
+
+        // Rewrite every `sub.<method>(...)` call AND recursively compile any helper function called with `sub`!
+        let mut cursor = 0usize;
+        while cursor < self.prog.modules[mod_id].tree.functions[fn_id].ops.len() {
+            if let Some(next_c) = self.try_rewrite_sub_call_in_place(
+                mod_id,
+                fn_id,
+                cursor,
+                model_param_idx,
+                sub_param_idx,
+                prefix_chain,
+                site_counter,
+            )? {
+                cursor = next_c;
+                continue;
+            }
+            if let Some(next_c) = self.try_rewrite_sub_helper_call_in_place(
+                mod_id,
+                fn_id,
+                cursor,
+                model_param_idx,
+                sub_param_idx,
+                prefix_chain,
+                site_counter,
+                visited,
+            )? {
+                cursor = next_c;
+                continue;
+            }
+            cursor += 1;
+        }
+
+        // Decouple any remaining child closures inside `functions[fn_id]` from `Arg(0)` (`m`)!
+        if model_param_idx == Some(0) {
+            decouple_tx_fx_callbacks_from_param0(
+                self.prog,
+                &mut self.extra_closures,
+                self.linker,
+                &mut self.next_unit_id,
+                mod_id,
+                fn_id,
+            )?;
+            if slice_ty_opt.as_ref().is_some_and(ModelType::is_linear_heap) {
+                self.obligations
+                    .push((registered_name, mod_id, span, false));
+            }
+        }
+        Ok(())
+    }
+
+    fn insert_into_module_root_body(
+        root_fn: &mut crate::engine::compiler::model::ir::function::FunctionIr,
+        ops_to_insert: Vec<crate::engine::compiler::model::ir::SpannedIrOp>,
+    ) -> Result<(), String> {
+        let orig_body_pc = match (
+            root_fn.ops.first().map(|s| &s.op),
+            root_fn.ops.get(1).map(|s| &s.op),
+        ) {
+            (
+                Some(IrOp::Bytecode(Instruction::PushThis)),
+                Some(IrOp::Bytecode(Instruction::IfFalse(t))),
+            ) => Some(*t as usize),
+            _ => None,
+        };
+        let insert_at = Self::module_root_body_insert_pos(&root_fn.ops);
+        splice_ir_ops_with_relocation(root_fn, insert_at..insert_at, ops_to_insert)
+            .map_err(|e| e.to_string())?;
+        // If the module had an empty body (`insert_at == orig_body_pc`), `splice_ir_ops_with_relocation`
+        // shifted `IfFalse(orig_body_pc)` past our inserted ops, which would misplace the hoist's
+        // `[Undefined, Return]` inside Phase A! Keep `body_pc` anchored at `orig_body_pc` so our
+        // inserted ops run in Phase B (module body).
+        if let Some(bp) = orig_body_pc
+            && insert_at == bp
+            && let Some(op1) = root_fn.ops.get_mut(1)
+        {
+            op1.op = IrOp::Bytecode(Instruction::IfFalse(bp as u32));
+        }
+        Ok(())
+    }
+
+    fn module_root_body_insert_pos(
+        ops: &[crate::engine::compiler::model::ir::SpannedIrOp],
+    ) -> usize {
+        let mut end = ops.len();
+        while end > 0
+            && matches!(
+                ops[end - 1].op,
+                IrOp::LeaveScope(_) | IrOp::EnterScope(_) | IrOp::UiMark(_)
+            )
+        {
+            end -= 1;
+        }
+        if end >= 1 && matches!(ops[end - 1].op, IrOp::Bytecode(Instruction::Return)) {
+            let mut before_ret = end - 1;
+            while before_ret > 0
+                && matches!(
+                    ops[before_ret - 1].op,
+                    IrOp::LeaveScope(_) | IrOp::EnterScope(_) | IrOp::UiMark(_)
+                )
+            {
+                before_ret -= 1;
+            }
+            if before_ret >= 1
+                && matches!(
+                    ops[before_ret - 1].op,
+                    IrOp::Bytecode(Instruction::Undefined)
+                )
+            {
+                return before_ret - 1;
+            }
+            return end - 1;
+        }
+        end
+    }
+
+    fn is_param_read_op(
+        tree: &crate::engine::compiler::FunctionTree<'_>,
+        fn_id: FunctionId,
+        op: &IrOp,
+        param_idx: u16,
+    ) -> bool {
+        let func = &tree.functions[fn_id];
+        match *op {
+            IrOp::Bytecode(Instruction::GetArg(a)) if a == param_idx => true,
+            IrOp::Bytecode(Instruction::GetLocal(l) | Instruction::GetLocalCheck(l)) => {
+                let p_name = func
+                    .parameters
+                    .get(usize::from(param_idx))
+                    .and_then(|n| *n)
+                    .map(|nid| tree.names.name(nid));
+                p_name.is_some_and(|pn| {
+                    func.bindings.iter().any(|b| {
+                        b.storage == BindingStorage::Local(l) && tree.names.name(b.name) == pn
+                    })
+                })
+            }
+            _ => false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_rewrite_sub_helper_call_in_place(
+        &mut self,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+        cursor: usize,
+        model_param_idx: Option<u16>,
+        sub_param_idx: u16,
+        prefix_chain: &[String],
+        site_counter: &mut i32,
+        visited: &mut BTreeSet<(ModuleId, FunctionId)>,
+    ) -> Result<Option<usize>, String> {
+        let Some(hid) = ({
+            let ops = &self.prog.modules[mod_id].tree.functions[fn_id].ops;
+            match ops[cursor].op {
+                IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) => {
+                    match self.prog.resolve_fn_closure_symbol(mod_id, fn_id, cv) {
+                        Some(ResolvedSymbol::Helper(h)) => Some(h),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }) else {
+            return Ok(None);
+        };
+
+        let (call_pc, arg_slices) = {
+            let ops = &self.prog.modules[mod_id].tree.functions[fn_id].ops;
+            let mut found = None;
+            for cand in (cursor + 1)..ops.len() {
+                if let IrOp::Bytecode(Instruction::Call(ac_u16)) = ops[cand].op
+                    && ac_u16 >= 1
+                    && let Some(slices) =
+                        split_balanced_arg_slices(ops, (cursor + 1)..cand, usize::from(ac_u16))
+                {
+                    found = Some((cand, slices));
+                    break;
+                }
+            }
+            let Some(f) = found else {
+                return Ok(None);
+            };
+            f
+        };
+
+        // Check whether any argument passes `sub` (`Arg(sub_param_idx)`).
+        let mut child_sub_param: Option<u16> = None;
+        let mut child_model_param: Option<u16> = None;
+        let mut child_prefix: Vec<String> = prefix_chain.to_vec();
+        {
+            let tree = &self.prog.modules[mod_id].tree;
+            let func = &tree.functions[fn_id];
+            for (ai, slice) in arg_slices.iter().enumerate() {
+                let mut trimmed = slice.clone();
+                while trimmed.start < trimmed.end
+                    && matches!(func.ops[trimmed.start].op, IrOp::UiMark(_))
+                {
+                    trimmed.start += 1;
+                }
+                while trimmed.end > trimmed.start
+                    && matches!(func.ops[trimmed.end - 1].op, IrOp::UiMark(_))
+                {
+                    trimmed.end -= 1;
+                }
+                if trimmed.len() == 1
+                    && Self::is_param_read_op(
+                        tree,
+                        fn_id,
+                        &func.ops[trimmed.start].op,
+                        sub_param_idx,
+                    )
+                {
+                    child_sub_param = Some(ai as u16);
+                } else if let Some(mp) = model_param_idx
+                    && !trimmed.is_empty()
+                    && Self::is_param_read_op(tree, fn_id, &func.ops[trimmed.start].op, mp)
+                {
+                    let mut chain = Vec::new();
+                    let mut ok = true;
+                    for p in (trimmed.start + 1)..trimmed.end {
+                        match func.ops[p].op {
+                            IrOp::UiMark(_) => {}
+                            IrOp::Bytecode(Instruction::GetField(kc)) => {
+                                if let Some(fnm) = ir_const_string(func, kc) {
+                                    chain.push(fnm);
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok && child_model_param.is_none() {
+                        child_model_param = Some(ai as u16);
+                        child_prefix = prefix_chain.to_vec();
+                        child_prefix.extend(chain);
+                    }
+                }
+            }
+        }
+
+        let Some(c_sub_idx) = child_sub_param else {
+            return Ok(None);
+        };
+
+        let h = self.prog.helpers[hid].clone();
+        if visited.insert((h.module_id, h.fn_id)) {
+            self.compile_sub_fn(
+                h.module_id,
+                h.fn_id,
+                h.span,
+                None,
+                child_model_param,
+                c_sub_idx,
+                &child_prefix,
+                site_counter,
+                visited,
+            )?;
+        }
+        Ok(Some(call_pc + 1))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn try_rewrite_sub_call_in_place(
         &mut self,
         mod_id: ModuleId,
         fn_id: FunctionId,
         cursor: usize,
+        model_param_idx: Option<u16>,
+        sub_param_idx: u16,
+        prefix_chain: &[String],
         site_counter: &mut i32,
     ) -> Result<Option<usize>, String> {
-        // Match `GetArg(1)|GetLocal(sub_loc); GetField2(method_c); <args>; CallMethod(argc)`
+        // Match `GetArg(sub_param_idx)|GetLocal(sub_loc); GetField2(method_c); <args>; CallMethod(argc)`
         let sub_method = {
             let tree = &self.prog.modules[mod_id].tree;
             let func = &tree.functions[fn_id];
@@ -13658,23 +13937,7 @@ impl<'a> ViewCompiler<'a> {
             if cursor + 2 >= ops.len() {
                 return Ok(None);
             }
-            let is_sub_recv = match ops[cursor].op {
-                IrOp::Bytecode(Instruction::GetArg(1)) => true,
-                IrOp::Bytecode(Instruction::GetLocal(l) | Instruction::GetLocalCheck(l)) => {
-                    let p1_name = func
-                        .parameters
-                        .get(1)
-                        .and_then(|n| *n)
-                        .map(|nid| tree.names.name(nid));
-                    p1_name.is_some_and(|pn| {
-                        func.bindings.iter().any(|b| {
-                            b.storage == BindingStorage::Local(l) && tree.names.name(b.name) == pn
-                        })
-                    })
-                }
-                _ => false,
-            };
-            if !is_sub_recv {
+            if !Self::is_param_read_op(tree, fn_id, &ops[cursor].op, sub_param_idx) {
                 return Ok(None);
             }
             let IrOp::Bytecode(Instruction::GetField2(kc)) = ops[cursor + 1].op else {
@@ -13744,12 +14007,16 @@ impl<'a> ViewCompiler<'a> {
                 }
             };
             if let Some(cb_fid) = cb_fid_opt {
-                self.decouple_sub_callback_from_param0(
-                    mod_id,
-                    fn_id,
-                    cb_fid,
-                    &mut pre_capture_ops,
-                )?;
+                if let Some(mp) = model_param_idx {
+                    self.decouple_sub_callback_from_param(
+                        mod_id,
+                        fn_id,
+                        cb_fid,
+                        mp,
+                        prefix_chain,
+                        &mut pre_capture_ops,
+                    )?;
+                }
                 hoisted_cb_cv =
                     self.try_hoist_capture_free_sub_callback(mod_id, fn_id, cb_fid, site_id)?;
             }
@@ -13927,25 +14194,29 @@ impl<'a> ViewCompiler<'a> {
         Ok(Some(cursor + new_len))
     }
 
-    /// Remove any capture of `subscriptions`'s `Arg(0)` (`m`) from `cb_fid` so `__pui_reconcile_subs(m)`
-    /// has ZERO closures capturing `Arg(0)` (`TreeBorrow` `unit_borrow_args & 1 != 0`)!
-    fn decouple_sub_callback_from_param0(
+    /// Remove any capture of `sub_fn_id`'s model parameter `model_param_idx` (`m` or slice `sw`)
+    /// from `cb_fid` so `sub_fn_id` has ZERO closures capturing `Arg(model_param_idx)` (`TreeBorrow`)!
+    /// Also compiles root & slice transaction calls (`tx(m[.f0...], ...args)`) directly into
+    /// `__pui_enqueue0` / `__pui_enqueueAotLens` with registered `LensKind::StructPath` lenses.
+    fn decouple_sub_callback_from_param(
         &mut self,
         mod_id: ModuleId,
         sub_fn_id: FunctionId,
         cb_fid: FunctionId,
+        model_param_idx: u16,
+        prefix_chain: &[String],
         pre_capture_ops: &mut Vec<crate::engine::compiler::model::ir::SpannedIrOp>,
     ) -> Result<(), String> {
-        // Identify which local/arg of `sub_fn_id` is parameter 0 (`m`)
-        let p0_local_in_sub = {
+        // Identify which local/arg of `sub_fn_id` is parameter `model_param_idx`
+        let mp_local_in_sub = {
             let tree = &self.prog.modules[mod_id].tree;
             let sfunc = &tree.functions[sub_fn_id];
-            let p0_name = sfunc
+            let mp_name = sfunc
                 .parameters
-                .first()
+                .get(usize::from(model_param_idx))
                 .and_then(|n| *n)
                 .map(|nid| tree.names.name(nid));
-            p0_name.and_then(|pn| {
+            mp_name.and_then(|pn| {
                 sfunc.bindings.iter().find_map(|b| match b.storage {
                     BindingStorage::Local(l) if tree.names.name(b.name) == pn => Some(l),
                     _ => None,
@@ -13953,13 +14224,13 @@ impl<'a> ViewCompiler<'a> {
             })
         };
 
-        // Find closure variable index `m_cv` on `cb_fid` that captures `ParentArgument(0)` or `ParentLocal(p0_local)`!
+        // Find closure variable index `m_cv` on `cb_fid` that captures `ParentArgument(mp)` or `ParentLocal(mp_local)`!
         let m_cv_opt = self.prog.modules[mod_id].tree.functions[cb_fid]
             .closure_variables
             .iter()
             .position(|cv| match cv.source {
-                ClosureSource::ParentArgument(0) => true,
-                ClosureSource::ParentLocal(l) => Some(l) == p0_local_in_sub,
+                ClosureSource::ParentArgument(a) if a == model_param_idx => true,
+                ClosureSource::ParentLocal(l) => Some(l) == mp_local_in_sub,
                 _ => false,
             })
             .map(|i| i as u16);
@@ -13968,8 +14239,188 @@ impl<'a> ViewCompiler<'a> {
             return Ok(());
         };
 
-        // Replace `GetVarRef(m_cv); GetField(f0); ...` inside `cb_fid` with a pre-captured `bundle_fn` scalar local,
-        // and standalone `GetVarRef(m_cv)` (passed as `target` arg 0 to `tx(m, ...)`) with `Null`!
+        // Pass 1: Rewrite every `myTx(m[.f0...fk], ...args)` inside `cb_fid` into direct AOT
+        // `__pui_enqueue0(tx_id)` or `__pui_enqueueAotLens(tx_id, lens_id, ...args)`!
+        // This handles BOTH root txs and slice txs (e.g., `stepStopwatch(m.stopwatch, dt)` or
+        // `stepStopwatch(sw, dt)` inside a slice subscription helper), with zero `Model` escape!
+        let mut c = 0usize;
+        while c < self.prog.modules[mod_id].tree.functions[cb_fid].ops.len() {
+            let tx_idx_opt = {
+                let ops = &self.prog.modules[mod_id].tree.functions[cb_fid].ops;
+                match ops[c].op {
+                    IrOp::Bytecode(
+                        Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv),
+                    ) => match self.prog.resolve_fn_closure_symbol(mod_id, cb_fid, cv) {
+                        Some(ResolvedSymbol::Tx(tid)) => Some(tid),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            };
+            let Some(tx_idx) = tx_idx_opt else {
+                c += 1;
+                continue;
+            };
+
+            let call_match = {
+                let func = &self.prog.modules[mod_id].tree.functions[cb_fid];
+                let ops = &func.ops;
+                let mut found = None;
+                for cand in (c + 1)..ops.len() {
+                    if let IrOp::Bytecode(Instruction::Call(ac_u16)) = ops[cand].op
+                        && ac_u16 >= 1
+                        && let Some(slices) =
+                            split_balanced_arg_slices(ops, (c + 1)..cand, usize::from(ac_u16))
+                    {
+                        found = Some((cand, usize::from(ac_u16), slices));
+                        break;
+                    }
+                }
+                found
+            };
+            let Some((call_pc, argc, arg_slices)) = call_match else {
+                c += 1;
+                continue;
+            };
+
+            // Verify `arg_slices[0]` is `GetVarRef(m_cv); GetField(f0)...`
+            let target_fields_opt = {
+                let func = &self.prog.modules[mod_id].tree.functions[cb_fid];
+                let mut r0 = arg_slices[0].clone();
+                while r0.start < r0.end && matches!(func.ops[r0.start].op, IrOp::UiMark(_)) {
+                    r0.start += 1;
+                }
+                while r0.end > r0.start && matches!(func.ops[r0.end - 1].op, IrOp::UiMark(_)) {
+                    r0.end -= 1;
+                }
+                if !r0.is_empty()
+                    && matches!(
+                        func.ops[r0.start].op,
+                        IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv))
+                            if cv == m_cv
+                    )
+                {
+                    let mut fields = Vec::new();
+                    let mut ok = true;
+                    for p in (r0.start + 1)..r0.end {
+                        match func.ops[p].op {
+                            IrOp::UiMark(_) => {}
+                            IrOp::Bytecode(Instruction::GetField(kc)) => {
+                                if let Some(fnm) = ir_const_string(func, kc) {
+                                    fields.push(fnm);
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    ok.then_some(fields)
+                } else {
+                    None
+                }
+            };
+            let Some(target_fields) = target_fields_opt else {
+                c += 1;
+                continue;
+            };
+
+            let mut full_chain = prefix_chain.to_vec();
+            full_chain.extend(target_fields);
+            let lens_id: u16 = if full_chain.is_empty() {
+                0
+            } else {
+                let slice_ty = self
+                    .layout
+                    .resolve_field_chain(&self.root_ty, &full_chain)
+                    .unwrap_or_else(|| self.root_ty.clone());
+                self.lenses
+                    .intern(LensKind::StructPath(full_chain), slice_ty)
+            };
+            let tx_id = self.prog.txs[tx_idx].tx_id;
+
+            let mut rep = Vec::new();
+            if argc == 1 && lens_id == 0 {
+                let eq0_cv = bind_bundle_local_in_module_fn(
+                    self.prog,
+                    &mut self.extra_closures,
+                    mod_id,
+                    cb_fid,
+                    self.k.enqueue0,
+                    "__pui_enqueue0",
+                )?;
+                rep.push(crate::engine::compiler::model::ir::SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetVarRef(eq0_cv)),
+                    pc_site: None,
+                });
+                rep.push(crate::engine::compiler::model::ir::SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PushI32(i32::from(tx_id))),
+                    pc_site: None,
+                });
+                rep.push(crate::engine::compiler::model::ir::SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Call(1)),
+                    pc_site: None,
+                });
+            } else {
+                let eql_cv = bind_bundle_local_in_module_fn(
+                    self.prog,
+                    &mut self.extra_closures,
+                    mod_id,
+                    cb_fid,
+                    self.k.enqueue_aot_lens,
+                    "__pui_enqueueAotLens",
+                )?;
+                rep.push(crate::engine::compiler::model::ir::SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetVarRef(eql_cv)),
+                    pc_site: None,
+                });
+                rep.push(crate::engine::compiler::model::ir::SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PushI32(i32::from(tx_id))),
+                    pc_site: None,
+                });
+                rep.push(crate::engine::compiler::model::ir::SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PushI32(i32::from(lens_id))),
+                    pc_site: None,
+                });
+                for arg_slice in arg_slices.iter().skip(1) {
+                    let base = rep.len();
+                    for p in arg_slice.clone() {
+                        let mut op_c = crate::engine::compiler::ui::emitter::clone_spanned_ir_op(
+                            &self.prog.modules[mod_id].tree.functions[cb_fid].ops[p],
+                        );
+                        if let IrOp::Bytecode(ref mut insn) = op_c.op
+                            && let Some(t) = instruction_jump_target_mut(insn)
+                        {
+                            let old_t = *t as usize;
+                            if old_t >= arg_slice.start && old_t <= arg_slice.end {
+                                *t = (base + (old_t - arg_slice.start)) as u32;
+                            }
+                        }
+                        rep.push(op_c);
+                    }
+                }
+                rep.push(crate::engine::compiler::model::ir::SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Call((argc + 1) as u16)),
+                    pc_site: None,
+                });
+            }
+
+            let new_len = rep.len();
+            splice_ir_ops_with_relocation(
+                &mut self.prog.modules[mod_id].tree.functions[cb_fid],
+                c..(call_pc + 1),
+                rep,
+            )
+            .map_err(|e| e.to_string())?;
+            c += new_len;
+        }
+
+        // Pass 2: Replace any remaining `GetVarRef(m_cv); GetField(f0); ...` scalar reads inside `cb_fid`
+        // with a pre-captured `bundle_fn` scalar local, and any standalone `GetVarRef(m_cv)` with `Null`!
         let mut idx = 0usize;
         while idx < self.prog.modules[mod_id].tree.functions[cb_fid].ops.len() {
             let is_m_read = matches!(
@@ -13998,7 +14449,7 @@ impl<'a> ViewCompiler<'a> {
             }
 
             if field_names.is_empty() {
-                // Standalone `m` passed to `tx(m, ...)` -> replace with `Null`!
+                // Standalone `m` -> replace with `Null`!
                 self.prog.modules[mod_id].tree.functions[cb_fid].ops[idx].op =
                     IrOp::Bytecode(Instruction::Null);
                 idx += 1;
@@ -14030,7 +14481,7 @@ impl<'a> ViewCompiler<'a> {
                 )?;
 
                 pre_capture_ops.push(crate::engine::compiler::model::ir::SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::GetArg(0)),
+                    op: IrOp::Bytecode(Instruction::GetArg(model_param_idx)),
                     pc_site: None,
                 });
                 for fnm in &field_names {
@@ -14062,8 +14513,8 @@ impl<'a> ViewCompiler<'a> {
             }
         }
 
-        // Finally, redirect `cb_fid.closure_variables[m_cv]` away from `Arg(0)` of `sub_fn_id` to a dummy `bundle_fn` local
-        // so `lower_unlinked_tree` / `register/perceus.rs` sees ZERO closure capture of `sub_fn_id`'s `Arg(0)`!
+        // Finally, redirect `cb_fid.closure_variables[m_cv]` away from `Arg(model_param_idx)` of `sub_fn_id`
+        // to a dummy `bundle_fn` local so `register/perceus.rs` sees ZERO closure capture of `sub_fn_id`'s model param!
         let dummy_loc = self.last_mounted_inst_local;
         let root_dummy_cv = {
             let entries = self.extra_closures.entry(mod_id).or_default();
@@ -14114,7 +14565,7 @@ impl<'a> ViewCompiler<'a> {
             .map_err(|e| e.to_string())?;
         self.prog.modules[mod_id].tree.functions[cb_fid].closure_variables[usize::from(m_cv)]
             .source = ClosureSource::ParentClosure(sub_relay_cv);
-        let _ = p0_local_in_sub;
+        let _ = mp_local_in_sub;
 
         Ok(())
     }
@@ -14296,30 +14747,8 @@ impl<'a> ViewCompiler<'a> {
         tree.functions[0].constants.push(IrConstant::Child(cb_fid));
 
         // Insert `[MakeClosure(root_mc), PutVarRef(root_cb_cv)]` right before the trailing `[Undefined, Return]` of `functions[0]`
-        let rlen = tree.functions[0].ops.len();
-        let insert_at = if rlen >= 2
-            && matches!(
-                tree.functions[0].ops[rlen - 2].op,
-                IrOp::Bytecode(Instruction::Undefined)
-            )
-            && matches!(
-                tree.functions[0].ops[rlen - 1].op,
-                IrOp::Bytecode(Instruction::Return)
-            ) {
-            rlen - 2
-        } else if rlen >= 1
-            && matches!(
-                tree.functions[0].ops[rlen - 1].op,
-                IrOp::Bytecode(Instruction::Return)
-            )
-        {
-            rlen - 1
-        } else {
-            rlen
-        };
-        splice_ir_ops_with_relocation(
+        Self::insert_into_module_root_body(
             &mut tree.functions[0],
-            insert_at..insert_at,
             vec![
                 crate::engine::compiler::model::ir::SpannedIrOp {
                     op: IrOp::MakeClosure(root_mc),
@@ -14330,8 +14759,7 @@ impl<'a> ViewCompiler<'a> {
                     pc_site: None,
                 },
             ],
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
 
         Ok(Some(sub_cb_cv))
     }

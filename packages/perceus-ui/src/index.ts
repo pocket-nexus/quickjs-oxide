@@ -221,6 +221,7 @@ export {
   __pui_configureQueue,
   __pui_dispatch,
   __pui_enqueue0,
+  __pui_enqueueAotLens,
   __pui_getDevMessages,
   __pui_popFastRoot0,
   __pui_popMessageSlot,
