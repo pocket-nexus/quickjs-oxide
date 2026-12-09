@@ -76,6 +76,8 @@ const keylessSeenGen = new Int32Array(KEYLESS_CAP);
 let reconcileGen = 0;
 let callSiteAutoCounter = 0;
 let activeFrameSubCount = 0;
+let activeButtonSlots = new Int32Array(32);
+let activeButtonCount = 0;
 
 export { activeFrameSubCount as __pui_ACTIVE_FRAME_SUBS, heapSize as __pui_TIMER_HEAP_SIZE };
 
@@ -301,6 +303,7 @@ export function __pui_setSubClockMs(nowMs: number): void {
 export function __pui_subBegin(): void {
   reconcileGen += 1;
   callSiteAutoCounter = 0;
+  activeButtonCount = 0;
   if (seenIdentitiesInPass.size > 0) {
     seenIdentitiesInPass.clear();
   }
@@ -490,6 +493,12 @@ export function __pui_subButton(
   subWords[(slot << 3) + 4] = mask;
   subButtonTriggers[slot] = on;
   subHandlers[slot] = handler;
+  if (activeButtonCount >= activeButtonSlots.length) {
+    const next = new Int32Array(activeButtonSlots.length * 2);
+    next.set(activeButtonSlots);
+    activeButtonSlots = next;
+  }
+  activeButtonSlots[activeButtonCount++] = slot;
 }
 
 export function __pui_subListen<Event>(
@@ -683,7 +692,8 @@ export function __pui_fireButtonSubs(
 ): boolean {
   if (changedMask === 0) return false;
   let handled = false;
-  for (let slot = 1; slot < subTop; slot++) {
+  for (let i = 0; i < activeButtonCount; i++) {
+    const slot = activeButtonSlots[i]!;
     const sb = slot << 3;
     if (subWords[sb + 1] === 1 && subWords[sb] === SUB_BUTTON && subButtonTriggers[slot] === trigger) {
       const targetMask = subWords[sb + 4]!;
@@ -739,6 +749,7 @@ export function __pui_resetTimersAndSubs(): void {
   reconcileGen = 0;
   callSiteAutoCounter = 0;
   activeFrameSubCount = 0;
+  activeButtonCount = 0;
   currentClockMs = 0;
   lastFrameClockMs = 0;
   if (subIdentityToSlot.size > 0) subIdentityToSlot.clear();

@@ -3452,6 +3452,7 @@ impl<'a> SummaryAnalyzer<'a> {
         let mut dummy_l = Vec::new();
         let mut dummy_composed = Vec::new();
 
+        let mut nested_expr_depth = 0usize;
         for idx in range {
             let (op_clone, pc_off) = {
                 let func = &self.prog.modules[mod_id].tree.functions[fn_id];
@@ -3462,6 +3463,31 @@ impl<'a> SummaryAnalyzer<'a> {
                         .map_or(func.source.span.start.byte_offset, |s| s.as_usize()),
                 )
             };
+            if let IrOp::UiMark(mid) = op_clone {
+                match self.prog.modules[mod_id]
+                    .tree
+                    .ui_meta
+                    .marks
+                    .get(mid as usize)
+                {
+                    Some(crate::engine::compiler::ui::front_end::UiMarkKind::JsxExprStart(
+                        inner_eid,
+                    )) if *inner_eid != expr_id => {
+                        nested_expr_depth += 1;
+                        continue;
+                    }
+                    Some(crate::engine::compiler::ui::front_end::UiMarkKind::JsxExprEnd(
+                        inner_eid,
+                    )) if *inner_eid != expr_id => {
+                        nested_expr_depth = nested_expr_depth.saturating_sub(1);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if nested_expr_depth > 0 {
+                continue;
+            }
             match op_clone {
                 IrOp::UiJsx(nested_jid) => {
                     self.scan_jsx_subtree(

@@ -38,6 +38,19 @@ fn scope_arg_i32(
     }
 }
 
+fn scope_arg_f64(
+    scope: &mut Scope<'_>,
+    idx: usize,
+) -> quickjs_oxide::engine::api::core::JsResult<f64> {
+    let a = scope.arg(idx);
+    match a {
+        Value::Int(n) => Ok(f64::from(n)),
+        Value::Float(f) => Ok(f),
+        Value::Undefined | Value::Null => Ok(0.0),
+        other => scope.to_number(&other),
+    }
+}
+
 fn scope_arg_str(scope: &mut Scope<'_>, idx: usize) -> String {
     match scope.arg(idx) {
         Value::String(s) => s.to_utf8_lossy(),
@@ -56,7 +69,7 @@ struct SceneNode {
     node_type: i32,
     parent: i32,
     style_id: i32,
-    props: BTreeMap<i32, i32>,
+    props: BTreeMap<i32, u64>,
     text: String,
     image: i32,
     active: i32,
@@ -223,13 +236,14 @@ impl RetainedSceneState {
         self.counters.style_calls += 1;
     }
 
-    fn set_prop(&mut self, id: i32, prop_id: i32, val: i32) {
+    fn set_prop(&mut self, id: i32, prop_id: i32, val: f64) {
         let n = self
             .nodes
             .get_mut(&id)
             .filter(|n| n.alive)
             .unwrap_or_else(|| panic!("setProp on dead/unknown node {id}"));
-        n.props.insert(prop_id, val);
+        let bits = quickjs_oxide::engine::api::ui::ui_host::canonical_f64_bits(val);
+        n.props.insert(prop_id, bits);
         self.counters.prop_calls += 1;
     }
 
@@ -306,12 +320,28 @@ impl RetainedSceneState {
         out
     }
 
+    fn live_node_count(&self) -> usize {
+        self.nodes.values().filter(|n| n.alive).count()
+    }
+
+    fn detached_live_node_count(&self) -> usize {
+        self.nodes
+            .iter()
+            .filter(|&(&id, n)| id > 1 && n.alive && n.parent == 0)
+            .count()
+    }
+
     fn dump_rec(&self, id: i32, depth: usize, out: &mut String) {
         let pad = "  ".repeat(depth);
         let n = &self.nodes[&id];
+        let props_f64: BTreeMap<i32, f64> = n
+            .props
+            .iter()
+            .map(|(&k, &bits)| (k, f64::from_bits(bits)))
+            .collect();
         out.push_str(&format!(
             "{pad}[type={} style={} props={:?} img={} text={:?}]\n",
-            n.node_type, n.style_id, n.props, n.image, n.text
+            n.node_type, n.style_id, props_f64, n.image, n.text
         ));
         for &ch in &n.children {
             self.dump_rec(ch, depth + 1, out);
@@ -420,7 +450,7 @@ impl HeadlessProtocolHost {
                 .define_function(&ui_obj, "setProp", 3, move |scope: &mut Scope<'_>| {
                     let id = scope_arg_i32(scope, 0)?;
                     let pid = scope_arg_i32(scope, 1)?;
-                    let val = scope_arg_i32(scope, 2)?;
+                    let val = scope_arg_f64(scope, 2)?;
                     sc.borrow_mut().set_prop(id, pid, val);
                     Ok(Value::Undefined)
                 })
@@ -585,6 +615,14 @@ impl HeadlessProtocolHost {
 
     fn scene_checksum(&self) -> u64 {
         self.scene.borrow().scene_checksum()
+    }
+
+    fn live_node_count(&self) -> usize {
+        self.scene.borrow().live_node_count()
+    }
+
+    fn detached_live_node_count(&self) -> usize {
+        self.scene.borrow().detached_live_node_count()
     }
 
     fn dump_tree(&self) -> String {
@@ -2003,6 +2041,13 @@ fn semantic_differential_30_random_apps_match_reference_backend_every_frame() {
             h_opt.dump_tree(),
             h_ref.dump_tree()
         );
+        assert_eq!(
+            h_opt.live_node_count(),
+            h_ref.live_node_count(),
+            "seed {seed} initial live node count mismatch (opt={} vs ref={})",
+            h_opt.live_node_count(),
+            h_ref.live_node_count()
+        );
         assert_eq!(h_opt.encode_model(), h_ref.encode_model());
 
         for (step_idx, step) in case.steps.iter().enumerate() {
@@ -2034,6 +2079,22 @@ fn semantic_differential_30_random_apps_match_reference_backend_every_frame() {
                 "seed {seed} step {step_idx} ({step:?}) scene tree divergence!\nOPT:\n{}\nREF:\n{}",
                 h_opt.dump_tree(),
                 h_ref.dump_tree()
+            );
+            assert_eq!(
+                h_opt.live_node_count(),
+                h_ref.live_node_count(),
+                "seed {seed} step {step_idx} ({step:?}) live node leak/divergence (opt={} vs ref={})!\nOPT:\n{}\nREF:\n{}",
+                h_opt.live_node_count(),
+                h_ref.live_node_count(),
+                h_opt.dump_tree(),
+                h_ref.dump_tree()
+            );
+            assert_eq!(
+                h_opt.detached_live_node_count(),
+                h_ref.detached_live_node_count(),
+                "seed {seed} step {step_idx} ({step:?}) detached node divergence (opt={} vs ref={})!",
+                h_opt.detached_live_node_count(),
+                h_ref.detached_live_node_count()
             );
         }
     }
@@ -2712,4 +2773,881 @@ fn all_workspace_tutorials_benchmarks_and_stopwatch_factory_compile_and_execute_
         failures.len(),
         failures.join("\n========================================\n")
     );
+}
+
+#[test]
+fn jsx_structural_matrix_unmount_keepalive_portal_template_class_and_origin_differential() {
+    // Exhaustive deterministic structural matrix covering every real-world UI compiler edge case:
+    // - Multi-child `<Show>` (3 children + nested multi-child `<Show>`) + multi-child Fragment `fallback`
+    // - Multi-child `<Show keepAlive>` & `<Switch keepAlive>` + parent unmount cleanup
+    // - Multi-child `<Match>` arms inside `<Switch>`
+    // - Multi-root `<Fragment>` (`<>...</>`) returned by child component AND `<For>` row renderer
+    // - `<Portal>` inside `<Show>` AND inside `<View>` inside `<Show>` (zero overlay residue on close)
+    // - `originX` / `originY` / `rotate` / `arcStart` / `arcSweep` / `arcWidth` / `skewX` (`f64` precision)
+    // - Enumerable template-literal `` class={`flex ... ${cond ? "a" : "b"}`} `` & `` class={`bg-${cond ? "emerald" : "red"}-700`} ``
+    // - Enter subpage -> mutate -> return to home with EXACT `scene_checksum()` & `live_node_count()` restoration!
+    let src = r#"
+import {
+  defineApp, tx, View, Text, Show, Switch, Match, For, Portal,
+  type Draft, type Focus,
+} from "perceus-ui";
+
+interface Row { id: number; name: string; on: boolean; }
+interface Model {
+  page: "home" | "sub";
+  showMulti: boolean;
+  showKeep: boolean;
+  nested: boolean;
+  tab: "a" | "b" | "c";
+  portalA: boolean;
+  portalB: boolean;
+  angle: number;
+  rows: Row[];
+  nextId: number;
+}
+
+function init(): Model {
+  return {
+    page: "home",
+    showMulti: false,
+    showKeep: true,
+    nested: false,
+    tab: "a",
+    portalA: false,
+    portalB: false,
+    angle: 30,
+    rows: [
+      { id: 1, name: "r1", on: true },
+      { id: 2, name: "r2", on: false },
+      { id: 3, name: "r3", on: true },
+    ],
+    nextId: 4,
+  };
+}
+
+const togglePage = tx((d: Draft<Model>) => { d.page = d.page === "home" ? "sub" : "home"; });
+const toggleShowMulti = tx((d: Draft<Model>) => { d.showMulti = !d.showMulti; });
+const toggleShowKeep = tx((d: Draft<Model>) => { d.showKeep = !d.showKeep; });
+const toggleNested = tx((d: Draft<Model>) => { d.nested = !d.nested; });
+const cycleTab = tx((d: Draft<Model>) => {
+  d.tab = d.tab === "a" ? "b" : d.tab === "b" ? "c" : "a";
+});
+const togglePortalA = tx((d: Draft<Model>) => { d.portalA = !d.portalA; });
+const togglePortalB = tx((d: Draft<Model>) => { d.portalB = !d.portalB; });
+const bumpAngle = tx((d: Draft<Model>) => { d.angle = (d.angle + 45) % 360; });
+const reverseRows = tx((d: Draft<Model>) => {
+  const n = d.rows.length;
+  for (let i = 0; i < (n >> 1); i++) d.rows.swap(i, n - 1 - i);
+});
+const addRow = tx((d: Draft<Model>) => {
+  const id = d.nextId;
+  d.rows.push({ id, name: "r" + id, on: (id % 2) === 0 });
+  d.nextId = id + 1;
+});
+const popRow = tx((d: Draft<Model>) => {
+  if (d.rows.length > 0) d.rows.pop();
+});
+const toggleRow = tx((r: Draft<Row>) => { r.on = !r.on; });
+
+function MultiBadge(props: { tag: string; active: boolean }) {
+  return (
+    <>
+      <View
+        class={`p-1 rounded ${props.active ? "bg-emerald-700" : "bg-slate-700"}`}
+        style={{ originX: -0.5, originY: 0.5, skewX: props.active ? 8 : 0 }}
+      >
+        <Text class="text-xs text-white">{props.tag}</Text>
+      </View>
+      <Text class={`bg-${props.active ? "emerald" : "red"}-700 text-xs text-white`}>
+        {props.active ? "ON" : "OFF"}
+      </Text>
+    </>
+  );
+}
+
+function ModalBody(props: { label: string }) {
+  return (
+    <View class="p-2 bg-slate-950 rounded">
+      <Text class="text-sm text-amber-300">{props.label}</Text>
+    </View>
+  );
+}
+
+function AppView(m: Focus<Model>) {
+  return (
+    <View class="flex flex-col p-2 gap-2 bg-slate-900">
+      <View class="flex flex-row gap-1">
+        <View debugName="btn-page" onPress={() => togglePage(m)}><Text>page</Text></View>
+        <View debugName="btn-multi" onPress={() => toggleShowMulti(m)}><Text>multi</Text></View>
+        <View debugName="btn-keep" onPress={() => toggleShowKeep(m)}><Text>keep</Text></View>
+        <View debugName="btn-nested" onPress={() => toggleNested(m)}><Text>nested</Text></View>
+        <View debugName="btn-tab" onPress={() => cycleTab(m)}><Text>tab</Text></View>
+        <View debugName="btn-pa" onPress={() => togglePortalA(m)}><Text>pa</Text></View>
+        <View debugName="btn-pb" onPress={() => togglePortalB(m)}><Text>pb</Text></View>
+        <View debugName="btn-angle" onPress={() => bumpAngle(m)}><Text>angle</Text></View>
+        <View debugName="btn-rev" onPress={() => reverseRows(m)}><Text>rev</Text></View>
+        <View debugName="btn-add" onPress={() => addRow(m)}><Text>add</Text></View>
+        <View debugName="btn-pop" onPress={() => popRow(m)}><Text>pop</Text></View>
+      </View>
+
+      <Show when={m.page === "home"} fallback={
+        <>
+          <View class="p-2 bg-indigo-900" debugName="sub-header">
+            <Text class="text-base text-white">SubPage</Text>
+            <MultiBadge tag="sub" active={m.nested} />
+          </View>
+          <View
+            class="w-4 h-12 bg-cyan-400"
+            debugName="sub-hand"
+            style={{
+              rotate: m.angle,
+              originX: 0,
+              originY: 0.5,
+              arcStart: 0,
+              arcSweep: m.angle,
+              arcWidth: 4,
+            }}
+          />
+          <Show when={m.showKeep} keepAlive fallback={<><Text>sub-keep-off-1</Text><Text>sub-keep-off-2</Text></>}>
+            <View class="p-1 bg-slate-800"><Text>sub-keep-on-1</Text></View>
+            <MultiBadge tag="kept" active={m.showMulti} />
+          </Show>
+          <View debugName="btn-sub-back" onPress={() => togglePage(m)}><Text>back</Text></View>
+        </>
+      }>
+        <Show
+          when={m.showMulti}
+          fallback={
+            <>
+              <Text class="text-xs text-slate-400">fb-1</Text>
+              <Text class="text-xs text-slate-500">fb-2</Text>
+            </>
+          }
+        >
+          <View class="p-1 bg-slate-800"><Text>multi-1</Text></View>
+          <Text class="text-xs text-cyan-300">multi-2</Text>
+          <Show when={m.nested}>
+            <Text class="text-xs text-amber-300">nested-1</Text>
+            <View class="p-1 bg-amber-900"><Text>nested-2</Text></View>
+          </Show>
+        </Show>
+
+        <Switch keepAlive>
+          <Match when={m.tab === "a"}>
+            <Text class="text-xs text-cyan-300">TAB-A1</Text>
+            <Text class="text-xs text-cyan-200">TAB-A2</Text>
+          </Match>
+          <Match when={m.tab === "b"}>
+            <View class="p-1 bg-purple-800"><Text>TAB-B1</Text></View>
+            <MultiBadge tag="tab-b" active={m.showMulti} />
+          </Match>
+          <Match when={m.tab === "c"}>
+            <Text class="text-xs text-amber-300">TAB-C1</Text>
+            <Text class="text-xs text-amber-200">TAB-C2</Text>
+            <Text class="text-xs text-amber-100">TAB-C3</Text>
+          </Match>
+        </Switch>
+
+        <For each={m.rows} key={(r) => r.id} fallback={<Text>no-rows</Text>}>
+          {(row, idx) => (
+            <>
+              <View
+                debugName="row-item"
+                class={`flex flex-row p-1 ${row.on ? "bg-emerald-700" : "bg-slate-700"}`}
+                style={{ originX: -0.5, originY: -0.5, translateX: idx * 4 }}
+                onPress={() => toggleRow(row)}
+              >
+                <Text>{row.name}</Text>
+              </View>
+              <Text class="text-xs text-slate-500">{`tail-${row.id}`}</Text>
+            </>
+          )}
+        </For>
+      </Show>
+
+      <Show when={m.portalA}>
+        <Portal>
+          <View class="p-2 bg-slate-950" debugName="portal-a-1"><Text>PA1</Text></View>
+          <View class="p-2 bg-slate-900" debugName="portal-a-2"><Text>PA2</Text></View>
+        </Portal>
+      </Show>
+
+      <Show when={m.portalB}>
+        <View class="p-1 bg-slate-800">
+          <Text>portal-wrapper</Text>
+          <Portal>
+            <ModalBody label="PB-Component" />
+          </Portal>
+        </View>
+      </Show>
+    </View>
+  );
+}
+
+export default defineApp({ init, view: AppView });
+"#;
+
+    let opt = build_virtual_single(src).expect("structural matrix Optimized build must succeed");
+    let reference = build_virtual_reference_single(src)
+        .expect("structural matrix Reference build must succeed");
+
+    // Verify template-literal classes produced numbered entries in `styles.json`!
+    assert!(
+        opt.styles_json.contains("bg-emerald-700") && opt.styles_json.contains("bg-red-700"),
+        "enumerable template-literal classes must be entered into styles.json:\n{}",
+        opt.styles_json
+    );
+
+    let mut h_opt = HeadlessProtocolHost::mount(&opt.oxc_bytes, None);
+    let mut h_ref = HeadlessProtocolHost::mount(&reference.oxc_bytes, None);
+
+    let assert_sync = |label: &str, a: &mut HeadlessProtocolHost, b: &mut HeadlessProtocolHost| {
+        assert_eq!(
+            a.encode_model(),
+            b.encode_model(),
+            "{label}: model mismatch"
+        );
+        assert_eq!(
+            a.scene_checksum(),
+            b.scene_checksum(),
+            "{label}: scene checksum mismatch!\nOPT:\n{}\nREF:\n{}",
+            a.dump_tree(),
+            b.dump_tree()
+        );
+        assert_eq!(
+            a.live_node_count(),
+            b.live_node_count(),
+            "{label}: live node count mismatch (opt={} vs ref={})!\nOPT:\n{}\nREF:\n{}",
+            a.live_node_count(),
+            b.live_node_count(),
+            a.dump_tree(),
+            b.dump_tree()
+        );
+        assert_eq!(
+            a.detached_live_node_count(),
+            b.detached_live_node_count(),
+            "{label}: detached live node count mismatch (opt={} vs ref={})",
+            a.detached_live_node_count(),
+            b.detached_live_node_count()
+        );
+    };
+
+    assert_sync("initial", &mut h_opt, &mut h_ref);
+    let initial_home_checksum = h_opt.scene_checksum();
+    let initial_home_live = h_opt.live_node_count();
+    assert_eq!(h_opt.detached_live_node_count(), 0);
+
+    // 1. Multi-child `<Show>` toggle ON -> nested ON -> nested OFF -> multi OFF -> exact initial restore!
+    for btn in ["btn-multi", "btn-nested", "btn-nested", "btn-multi"] {
+        h_opt.press_debug_name(btn);
+        h_ref.press_debug_name(btn);
+        assert_sync(&format!("show-multi:{btn}"), &mut h_opt, &mut h_ref);
+    }
+    assert_eq!(
+        h_opt.scene_checksum(),
+        initial_home_checksum,
+        "multi-child <Show> toggle round-trip must restore exact checksum!"
+    );
+    assert_eq!(
+        h_opt.live_node_count(),
+        initial_home_live,
+        "multi-child <Show> toggle round-trip must leak zero nodes!"
+    );
+
+    // 2. `<Portal>` open & close (both direct multi-child Portal AND Portal-inside-View wrapping a component)
+    for btn in ["btn-pa", "btn-pb", "btn-pa", "btn-pb"] {
+        h_opt.press_debug_name(btn);
+        h_ref.press_debug_name(btn);
+        assert_sync(&format!("portal:{btn}"), &mut h_opt, &mut h_ref);
+    }
+    assert_eq!(
+        h_opt.live_node_count(),
+        initial_home_live + 1, // lazy overlay_root itself persists on root, but ZERO portal children remain!
+        "closing both Portals must leave zero overlay child nodes!"
+    );
+    let post_portal_checksum = h_opt.scene_checksum();
+    let post_portal_live = h_opt.live_node_count();
+
+    // 3. Enter SubPage (with multi-child keepAlive Show + originX/originY/arc hand), toggle keepAlive & angle, then return!
+    for btn in [
+        "btn-page",
+        "btn-keep",
+        "btn-angle",
+        "btn-keep",
+        "btn-sub-back",
+    ] {
+        h_opt.press_debug_name(btn);
+        h_ref.press_debug_name(btn);
+        assert_sync(&format!("subpage-roundtrip:{btn}"), &mut h_opt, &mut h_ref);
+    }
+    assert_eq!(
+        h_opt.scene_checksum(),
+        post_portal_checksum,
+        "returning from SubPage must restore exact Home checksum (zero leaked nodes)!"
+    );
+    assert_eq!(
+        h_opt.live_node_count(),
+        post_portal_live,
+        "returning from SubPage (including unmounting its keepAlive Show) must leak zero nodes!"
+    );
+    assert_eq!(h_opt.detached_live_node_count(), 0);
+
+    // 4. Multi-child `<Switch keepAlive>` cycle through A -> B -> C -> A, plus multi-root `<For>` reorder/add/pop/toggle!
+    for btn in [
+        "btn-tab", "btn-tab", "btn-tab", "btn-rev", "btn-add", "btn-rev", "btn-pop", "btn-pop",
+        "btn-pop", "btn-pop", "btn-add",
+    ] {
+        h_opt.press_debug_name(btn);
+        h_ref.press_debug_name(btn);
+        assert_sync(&format!("switch-for:{btn}"), &mut h_opt, &mut h_ref);
+    }
+    assert!(h_opt.press_nth_debug_name("row-item", 0));
+    assert!(h_ref.press_nth_debug_name("row-item", 0));
+    assert_sync("row-toggle-after-reorder", &mut h_opt, &mut h_ref);
+
+    // 5. Enter SubPage and come back after `<Switch keepAlive>` had cached branches B & C -> verify ZERO detached leaks!
+    h_opt.press_debug_name("btn-page");
+    h_ref.press_debug_name("btn-page");
+    assert_sync("unmount-home-with-keepalive-tabs", &mut h_opt, &mut h_ref);
+    assert_eq!(
+        h_opt.detached_live_node_count(),
+        0,
+        "unmounting Home must destroy ALL detached keepAlive Switch branches!"
+    );
+    h_opt.press_debug_name("btn-sub-back");
+    h_ref.press_debug_name("btn-sub-back");
+    assert_sync("return-to-home-final", &mut h_opt, &mut h_ref);
+}
+
+#[test]
+fn stopwatch_factory_full_navigation_roundtrip_differential() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let entry = manifest_dir.join("examples/perceus-ui/stopwatch-factory/app.tsx");
+    let mut opts = UiBuildOptions::default();
+    opts.check.packages_root = Some(manifest_dir.join("packages"));
+    opts.check.strict_mode = true;
+
+    let opt = build_ui_entry(&entry, &opts).expect("StopWatch Optimized build");
+    let reference = build_ui_reference_entry(&entry, &opts).expect("StopWatch Reference build");
+
+    let mut h_opt = HeadlessProtocolHost::mount(&opt.oxc_bytes, None);
+    let mut h_ref = HeadlessProtocolHost::mount(&reference.oxc_bytes, None);
+
+    let assert_match = |step: &str, a: &mut HeadlessProtocolHost, b: &mut HeadlessProtocolHost| {
+        assert_eq!(a.encode_model(), b.encode_model(), "{step}: model mismatch");
+        assert_eq!(
+            a.scene_checksum(),
+            b.scene_checksum(),
+            "{step}: scene checksum mismatch!\nOPT:\n{}\nREF:\n{}",
+            a.dump_tree(),
+            b.dump_tree()
+        );
+        assert_eq!(
+            a.live_node_count(),
+            b.live_node_count(),
+            "{step}: live node count mismatch (opt={} vs ref={})!",
+            a.live_node_count(),
+            b.live_node_count()
+        );
+    };
+
+    let press_both = |name: &str, a: &mut HeadlessProtocolHost, b: &mut HeadlessProtocolHost| {
+        a.press_debug_name(name);
+        b.press_debug_name(name);
+        assert_match(&format!("press({name})"), a, b);
+    };
+
+    assert_match("initial-launcher", &mut h_opt, &mut h_ref);
+
+    // 1. Clean read-only WatchFace round-trip: entering & immediately returning MUST restore exact checksum & node count!
+    let pre_wf_checksum = h_opt.scene_checksum();
+    let pre_wf_live = h_opt.live_node_count();
+    press_both("btn-open-focused-app", &mut h_opt, &mut h_ref);
+    assert!(h_opt.visible_text().contains("CLASSIC") || h_opt.visible_text().contains(":"));
+    press_both("btn-face-back", &mut h_opt, &mut h_ref);
+    assert_eq!(
+        h_opt.scene_checksum(),
+        pre_wf_checksum,
+        "Launcher -> WatchFace -> Back must restore exact scene checksum!"
+    );
+    assert_eq!(
+        h_opt.live_node_count(),
+        pre_wf_live,
+        "Launcher -> WatchFace -> Back must leak zero nodes!"
+    );
+
+    // 2. WatchFace interactive mutations (mode x3, palette, ticks) -> Back
+    press_both("btn-open-focused-app", &mut h_opt, &mut h_ref);
+    for btn in [
+        "btn-face-mode",
+        "btn-face-mode",
+        "btn-face-mode",
+        "btn-face-palette",
+    ] {
+        press_both(btn, &mut h_opt, &mut h_ref);
+    }
+    for _ in 0..3 {
+        h_opt.run_tick(0, None);
+        h_ref.run_tick(0, None);
+        assert_match("watchface-tick", &mut h_opt, &mut h_ref);
+    }
+    press_both("btn-face-back", &mut h_opt, &mut h_ref);
+
+    // 3. StopWatch page: start -> tick -> lap -> lap -> stop -> reset -> Back
+    press_both("carousel-next", &mut h_opt, &mut h_ref);
+    press_both("btn-open-focused-app", &mut h_opt, &mut h_ref);
+    press_both("btn-sw-toggle", &mut h_opt, &mut h_ref);
+    for _ in 0..3 {
+        h_opt.run_tick(0, None);
+        h_ref.run_tick(0, None);
+        assert_match("stopwatch-tick", &mut h_opt, &mut h_ref);
+    }
+    press_both("btn-sw-lap-reset", &mut h_opt, &mut h_ref);
+    press_both("btn-sw-lap-reset", &mut h_opt, &mut h_ref);
+    press_both("btn-sw-toggle", &mut h_opt, &mut h_ref);
+    press_both("btn-sw-lap-reset", &mut h_opt, &mut h_ref);
+    press_both("btn-sw-back", &mut h_opt, &mut h_ref);
+
+    // 4. Timer & Alarm page: preset -> toggle -> add alarm -> Back
+    press_both("carousel-next", &mut h_opt, &mut h_ref);
+    press_both("btn-open-focused-app", &mut h_opt, &mut h_ref);
+    press_both("preset-5m", &mut h_opt, &mut h_ref);
+    press_both("btn-cd-toggle", &mut h_opt, &mut h_ref);
+    press_both("btn-cd-toggle", &mut h_opt, &mut h_ref);
+    press_both("btn-ta-back", &mut h_opt, &mut h_ref);
+
+    // 5. Sensors page: freeze -> zero -> Back
+    press_both("carousel-next", &mut h_opt, &mut h_ref);
+    press_both("btn-open-focused-app", &mut h_opt, &mut h_ref);
+    press_both("btn-imu-freeze", &mut h_opt, &mut h_ref);
+    press_both("btn-imu-zero", &mut h_opt, &mut h_ref);
+    press_both("btn-imu-back", &mut h_opt, &mut h_ref);
+
+    // 6. Settings page: toggle haptics/sfx -> RTC inc/dec -> Home
+    press_both("carousel-next", &mut h_opt, &mut h_ref);
+    press_both("btn-open-focused-app", &mut h_opt, &mut h_ref);
+    press_both("settings-haptics", &mut h_opt, &mut h_ref);
+    press_both("settings-sfx", &mut h_opt, &mut h_ref);
+    press_both("rtc-hour-inc", &mut h_opt, &mut h_ref);
+    press_both("rtc-hour-dec", &mut h_opt, &mut h_ref);
+    press_both("btn-settings-home", &mut h_opt, &mut h_ref);
+
+    // 7. Status drawer overlay open -> close round-trip (must restore exact node count & checksum!)
+    press_both("launcher-status-pill", &mut h_opt, &mut h_ref);
+    press_both("btn-close-drawer", &mut h_opt, &mut h_ref);
+    let after_drawer_checksum = h_opt.scene_checksum();
+    let after_drawer_live = h_opt.live_node_count();
+    press_both("launcher-status-pill", &mut h_opt, &mut h_ref);
+    press_both("btn-close-drawer", &mut h_opt, &mut h_ref);
+    assert_eq!(
+        h_opt.scene_checksum(),
+        after_drawer_checksum,
+        "status drawer open/close round-trip must restore exact scene checksum!"
+    );
+    assert_eq!(
+        h_opt.live_node_count(),
+        after_drawer_live,
+        "status drawer open/close round-trip must leak zero nodes!"
+    );
+}
+
+#[test]
+fn multi_child_show_nested_watchface_pattern_unmount_zero_residue_differential() {
+    // Directly targets the exact real-device WatchFace multi-child `<Show>` unmount bug:
+    // - 4 sibling `<Show when={face === 0..3}>` with NO fallback
+    // - `face === 0` has 6 direct roots: 3 nested multi-child `<Show>`s (1, 4, and 3 `<View>` children)
+    //   + 3 `<View><Image/></View>` clock hands
+    // - Render-prop `<Show when={m.banner}>{(txt) => <><View/><Text/></>}</Show>`
+    // Asserts:
+    //   1. Optimized == Reference (`encode_model`, `scene_checksum`, `live_node_count`, `detached_live_node_count`)
+    //   2. Turning `<Show>` OFF leaves ZERO sibling residue (`live_node_count` drops by ALL N siblings!)
+    //   3. Cycling `mode` (0->1->2->0), `face` (0->1->2->3->0), and `page` (launcher->watch->launcher)
+    //      restores BIT-FOR-BIT IDENTICAL `scene_checksum()` and `live_node_count()`!
+    let src = r#"
+import {
+  defineApp, tx, Image, Show, Text, View,
+  type Draft, type Focus,
+} from "perceus-ui";
+
+interface Model {
+  page: "launcher" | "watch";
+  face: number;
+  mode: number;
+  angle: number;
+  banner: string;
+}
+
+function init(): Model {
+  return {
+    page: "launcher",
+    face: 0,
+    mode: 0,
+    angle: 0,
+    banner: "",
+  };
+}
+
+const openWatch = tx((d: Draft<Model>) => { d.page = "watch"; });
+const goHome = tx((d: Draft<Model>) => { d.page = "launcher"; });
+const nextFace = tx((d: Draft<Model>) => { d.face = (d.face + 1) % 4; });
+const nextMode = tx((d: Draft<Model>) => { d.mode = (d.mode + 1) % 3; });
+const toggleBanner = tx((d: Draft<Model>) => { d.banner = d.banner === "" ? "SYNC" : ""; });
+
+function WatchFaceSim(props: { m: Focus<Model> }) {
+  const { m } = props;
+  return (
+    <View class="w-[466px] h-[466px] bg-black overflow-hidden" debugName="wf-root">
+      <View debugName="btn-face" onPress={() => nextFace(m)}><Text>face</Text></View>
+      <View debugName="btn-mode" onPress={() => nextMode(m)}><Text>mode</Text></View>
+      <View debugName="btn-banner" onPress={() => toggleBanner(m)}><Text>banner</Text></View>
+      <View debugName="btn-home" onPress={() => goHome(m)}><Text>home</Text></View>
+
+      <Show when={m.face === 0}>
+        <Show when={m.mode === 0}>
+          <View class="w-[358px] h-[358px] rounded-full bg-[#1B1B1B]" />
+        </Show>
+
+        <Show when={m.mode < 2}>
+          <View class="w-[4px] h-[28px] bg-[#6E6E6E]" />
+          <View class="w-[4px] h-[28px] bg-[#6E6E6E]" />
+          <View class="w-[28px] h-[4px] bg-[#6E6E6E]" />
+          <View class="w-[28px] h-[4px] bg-[#6E6E6E]" />
+        </Show>
+
+        <Show when={m.mode === 0}>
+          <View class="w-[466px] h-[34px]"><Text class="text-2xl text-white">12:00:00</Text></View>
+          <View class="w-[466px] h-[28px]"><Text class="text-xl text-[#717171]">WED</Text></View>
+          <View class="w-[48px] h-[34px]"><Text class="text-xl text-[#8B8B8B]">09</Text></View>
+        </Show>
+
+        <View style={{ rotate: m.angle, originX: -0.5, originY: 0 }}>
+          <Image src="images/hour.png" />
+        </View>
+        <View style={{ rotate: m.angle * 2, originX: -0.5, originY: 0 }}>
+          <Image src="images/min.png" />
+        </View>
+        <View style={{ rotate: m.angle * 3, originX: -0.5, originY: 0 }}>
+          <Image src="images/sec.png" />
+        </View>
+      </Show>
+
+      <Show when={m.face === 1}>
+        <View class="w-[100px] h-[132px]"><Text>12</Text></View>
+        <View class="w-[100px] h-[132px]"><Text>00</Text></View>
+        <View class="w-[100px] h-[132px]"><Text>00</Text></View>
+        <Text class="text-xs text-white">2026-12-09</Text>
+      </Show>
+
+      <Show when={m.face === 2}>
+        <Text class="text-5xl text-white">12</Text>
+        <Text class="text-5xl text-cyan-400">00</Text>
+      </Show>
+
+      <Show when={m.face === 3}>
+        <Text class="text-4xl text-white">SIMPLE</Text>
+      </Show>
+
+      <Show when={m.banner}>
+        {(txt) => (
+          <>
+            <View class="p-1 bg-slate-800"><Text>{txt}</Text></View>
+            <Text class="text-xs text-cyan-300">badge-2</Text>
+            <Text class="text-xs text-cyan-200">badge-3</Text>
+          </>
+        )}
+      </Show>
+    </View>
+  );
+}
+
+function App(m: Focus<Model>) {
+  return (
+    <View class="w-[466px] h-[466px] bg-black">
+      <Show when={m.page === "launcher"}>
+        <View class="flex flex-col items-center gap-2" debugName="launcher-page">
+          <Text class="text-xl text-white">Launcher</Text>
+          <View debugName="btn-open-watch" onPress={() => openWatch(m)}><Text>Watch</Text></View>
+        </View>
+      </Show>
+      <Show when={m.page === "watch"}>
+        <WatchFaceSim m={m} />
+      </Show>
+    </View>
+  );
+}
+
+export default defineApp({ init, view: App });
+"#;
+
+    let opt = build_virtual_single(src).expect("watchface pattern Optimized build");
+    let reference = build_virtual_reference_single(src).expect("watchface pattern Reference build");
+
+    let mut h_opt = HeadlessProtocolHost::mount(&opt.oxc_bytes, None);
+    let mut h_ref = HeadlessProtocolHost::mount(&reference.oxc_bytes, None);
+
+    let assert_sync = |step: &str, a: &mut HeadlessProtocolHost, b: &mut HeadlessProtocolHost| {
+        assert_eq!(a.encode_model(), b.encode_model(), "{step}: model mismatch");
+        assert_eq!(
+            a.scene_checksum(),
+            b.scene_checksum(),
+            "{step}: scene checksum mismatch!\nOPT:\n{}\nREF:\n{}",
+            a.dump_tree(),
+            b.dump_tree()
+        );
+        assert_eq!(
+            a.live_node_count(),
+            b.live_node_count(),
+            "{step}: live node count mismatch (opt={} vs ref={})!\nOPT:\n{}\nREF:\n{}",
+            a.live_node_count(),
+            b.live_node_count(),
+            a.dump_tree(),
+            b.dump_tree()
+        );
+        assert_eq!(
+            a.detached_live_node_count(),
+            0,
+            "{step}: unexpected detached live nodes!"
+        );
+    };
+
+    assert_sync("init-launcher", &mut h_opt, &mut h_ref);
+    let launcher_checksum = h_opt.scene_checksum();
+    let launcher_live = h_opt.live_node_count();
+
+    // Enter WatchFace (face=0, mode=0: 1 dial + 4 markers + 3*(View+Text) + 3*(View+Image) = 17 face-0 nodes!)
+    h_opt.press_debug_name("btn-open-watch");
+    h_ref.press_debug_name("btn-open-watch");
+    assert_sync("enter-watch-face0-mode0", &mut h_opt, &mut h_ref);
+    let face0_mode0_checksum = h_opt.scene_checksum();
+    let face0_mode0_live = h_opt.live_node_count();
+
+    // Toggle render-prop multi-child `<Show>` (adds 4 nodes, then MUST destroy ALL 4!)
+    h_opt.press_debug_name("btn-banner");
+    h_ref.press_debug_name("btn-banner");
+    assert_sync("banner-on", &mut h_opt, &mut h_ref);
+    assert_eq!(h_opt.live_node_count(), face0_mode0_live + 4);
+    h_opt.press_debug_name("btn-banner");
+    h_ref.press_debug_name("btn-banner");
+    assert_sync("banner-off", &mut h_opt, &mut h_ref);
+    assert_eq!(h_opt.scene_checksum(), face0_mode0_checksum);
+    assert_eq!(h_opt.live_node_count(), face0_mode0_live);
+
+    // Cycle `mode` 0 -> 1 -> 2 -> 0: unmounts 3-child `<Show>` + 1-child `<Show>`, then 4-child `<Show>`, then restores all!
+    for step in ["mode-1", "mode-2", "mode-0"] {
+        h_opt.press_debug_name("btn-mode");
+        h_ref.press_debug_name("btn-mode");
+        assert_sync(step, &mut h_opt, &mut h_ref);
+        if step == "mode-2" {
+            // Only the 3 hand (View+Image) pairs remain from face=0: 11 fewer nodes than mode=0!
+            assert_eq!(
+                h_opt.live_node_count(),
+                face0_mode0_live - 11,
+                "mode=2 must destroy ALL 11 dial/marker/label nodes with zero residue!"
+            );
+        }
+    }
+    assert_eq!(h_opt.scene_checksum(), face0_mode0_checksum);
+    assert_eq!(h_opt.live_node_count(), face0_mode0_live);
+
+    // Cycle `face` 0 -> 1 -> 2 -> 3 -> 0: each transition MUST destroy EVERY sibling of the previous face!
+    for step in ["face-1", "face-2", "face-3", "face-0"] {
+        h_opt.press_debug_name("btn-face");
+        h_ref.press_debug_name("btn-face");
+        assert_sync(step, &mut h_opt, &mut h_ref);
+        if step == "face-3" {
+            // face=3 has only 1 Text node (vs 17 nodes in face=0): MUST be 16 fewer nodes!
+            assert_eq!(
+                h_opt.live_node_count(),
+                face0_mode0_live - 16,
+                "switching face 0->1->2->3 must leave ZERO sibling nodes from earlier faces!"
+            );
+        }
+    }
+    assert_eq!(h_opt.scene_checksum(), face0_mode0_checksum);
+    assert_eq!(h_opt.live_node_count(), face0_mode0_live);
+
+    // Return to Launcher: MUST destroy entire WatchFace (all 17+ nodes) and restore exact initial Launcher!
+    h_opt.press_debug_name("btn-home");
+    h_ref.press_debug_name("btn-home");
+    assert_sync("return-launcher", &mut h_opt, &mut h_ref);
+    assert_eq!(
+        h_opt.scene_checksum(),
+        launcher_checksum,
+        "WatchFace -> Home must restore exact initial Launcher checksum!"
+    );
+    assert_eq!(
+        h_opt.live_node_count(),
+        launcher_live,
+        "WatchFace -> Home must leak zero nodes!"
+    );
+}
+
+#[test]
+fn real_hardware_stopwatch_perceus_full_9page_differential() {
+    let entry =
+        PathBuf::from("/Users/eric/projects/m5stack-firmware/apps/stopwatch-perceus/app.tsx");
+    if !entry.exists() {
+        return;
+    }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut opts = UiBuildOptions::default();
+    opts.check.packages_root = Some(manifest_dir.join("packages"));
+    opts.check.strict_mode = false;
+
+    let opt = build_ui_entry(&entry, &opts)
+        .unwrap_or_else(|e| panic!("real StopWatch Optimized build failed:\n{e:#?}"));
+    let reference = build_ui_reference_entry(&entry, &opts)
+        .unwrap_or_else(|e| panic!("real StopWatch Reference build failed:\n{e:#?}"));
+
+    // Deterministic mock `globalThis.m5` bridge delivering realistic clock, battery, IMU, and FFT data
+    let mock_m5_js = r#"
+        (function() {
+            var tick = 0;
+            globalThis.m5 = {
+                mode: "js",
+                sync: function(onNum, onText, onArr) {
+                    tick++;
+                    onNum("year", 2026);
+                    onNum("month", 12);
+                    onNum("day", 9);
+                    onNum("weekday", 3);
+                    onNum("hour", 10);
+                    onNum("minute", 8);
+                    onNum("second", (tick >> 2) % 60);
+                    onNum("battery", 87);
+                    onNum("charging", 0);
+                    onNum("ax", 0.12);
+                    onNum("ay", -0.08);
+                    onNum("az", 0.99);
+                    onArr("fft", [10, 20, 30, 40, 50, 60, 70, 80, 70, 60, 50, 40, 30, 20, 10, 5]);
+                    return 12;
+                },
+                request: function() { return true; },
+                textures: function() { return 0; }
+            };
+        })();
+    "#;
+
+    let mut h_opt = HeadlessProtocolHost::mount(&opt.oxc_bytes, Some(mock_m5_js));
+    let mut h_ref = HeadlessProtocolHost::mount(&reference.oxc_bytes, Some(mock_m5_js));
+
+    const BTN_A: i32 = 0x0100; // LTRIGGER
+    const BTN_B: i32 = 0x0200; // RTRIGGER
+    const BTN_AB: i32 = BTN_A | BTN_B;
+
+    let assert_sync = |step: &str, a: &mut HeadlessProtocolHost, b: &mut HeadlessProtocolHost| {
+        assert_eq!(a.encode_model(), b.encode_model(), "{step}: model mismatch");
+        assert_eq!(
+            a.scene_checksum(),
+            b.scene_checksum(),
+            "{step}: scene checksum mismatch!\nOPT:\n{}\nREF:\n{}",
+            a.dump_tree(),
+            b.dump_tree()
+        );
+        assert_eq!(
+            a.live_node_count(),
+            b.live_node_count(),
+            "{step}: live node count mismatch (opt={} vs ref={})!\nOPT:\n{}\nREF:\n{}",
+            a.live_node_count(),
+            b.live_node_count(),
+            a.dump_tree(),
+            b.dump_tree()
+        );
+        assert_eq!(
+            a.detached_live_node_count(),
+            b.detached_live_node_count(),
+            "{step}: detached live node mismatch (opt={} vs ref={})!",
+            a.detached_live_node_count(),
+            b.detached_live_node_count()
+        );
+    };
+
+    let press_btn =
+        |label: &str, btn: i32, a: &mut HeadlessProtocolHost, b: &mut HeadlessProtocolHost| {
+            a.run_tick(btn, None);
+            b.run_tick(btn, None);
+            assert_sync(&format!("{label}:down"), a, b);
+            a.run_tick(0, None);
+            b.run_tick(0, None);
+            assert_sync(&format!("{label}:up"), a, b);
+        };
+
+    assert_sync("initial-launcher", &mut h_opt, &mut h_ref);
+    assert!(
+        h_opt.encode_model().contains("\"page\":\"launcher\""),
+        "real StopWatch starts on launcher"
+    );
+    // Let StatusBar 2s auto-hide settle OR record stable launcher node count (dismiss StatusBar by advancing 3s = 180 ticks? Even faster: just verify live node count matches statusVisible state!)
+    let launcher_live_visible = h_opt.live_node_count();
+
+    // Cycle through ALL 9 factory apps on Launcher: open -> exercise frames/keys -> return Home (A+B)!
+    for app_idx in 0..9 {
+        assert!(
+            h_opt.encode_model().contains("\"page\":\"launcher\""),
+            "expected launcher before app{app_idx}, got: {}",
+            h_opt.encode_model()
+        );
+        let pre_enter_live = h_opt.live_node_count();
+        let pre_enter_checksum = h_opt.scene_checksum();
+        let pre_enter_status_visible = h_opt.encode_model().contains("\"statusVisible\":true");
+
+        // Open focused app via center icon tap (or BTN_B)
+        press_btn(&format!("app{app_idx}-open"), BTN_B, &mut h_opt, &mut h_ref);
+        assert!(
+            !h_opt.encode_model().contains("\"page\":\"launcher\""),
+            "app{app_idx} failed to leave launcher: {}",
+            h_opt.encode_model()
+        );
+
+        // Exercise interactive keys & frames inside each page (e.g. WatchFace 4 faces + ticks, Stopwatch, IMU, FFT, Fluid, Wheel, Alarm, Badge, Setup)
+        for k in 0..4 {
+            press_btn(
+                &format!("app{app_idx}-keyB-{k}"),
+                BTN_B,
+                &mut h_opt,
+                &mut h_ref,
+            );
+            h_opt.run_tick(0, None);
+            h_ref.run_tick(0, None);
+            assert_sync(&format!("app{app_idx}-tick-{k}"), &mut h_opt, &mut h_ref);
+        }
+
+        // Return Home via A+B chord (`goHome(m)` sets `page = "launcher"` and `statusVisible = false`)
+        if !h_opt.encode_model().contains("\"page\":\"launcher\"") {
+            press_btn(
+                &format!("app{app_idx}-home"),
+                BTN_AB,
+                &mut h_opt,
+                &mut h_ref,
+            );
+        }
+        assert!(
+            h_opt.encode_model().contains("\"page\":\"launcher\""),
+            "app{app_idx} failed to return to launcher: {}",
+            h_opt.encode_model()
+        );
+        let post_status_visible = h_opt.encode_model().contains("\"statusVisible\":true");
+        if pre_enter_status_visible == post_status_visible {
+            assert_eq!(
+                h_opt.live_node_count(),
+                pre_enter_live,
+                "app{app_idx} leaked nodes after returning to Launcher (before={pre_enter_live}, after={})!",
+                h_opt.live_node_count()
+            );
+            assert_eq!(
+                h_opt.scene_checksum(),
+                pre_enter_checksum,
+                "app{app_idx} altered Launcher scene checksum after round-trip!\nOPT:\n{}",
+                h_opt.dump_tree()
+            );
+        } else {
+            assert!(
+                h_opt.live_node_count() < launcher_live_visible,
+                "app{app_idx}: dismissing StatusBar must reduce live node count!"
+            );
+        }
+
+        // Advance Launcher carousel to the next app
+        press_btn(&format!("app{app_idx}-next"), BTN_A, &mut h_opt, &mut h_ref);
+    }
 }

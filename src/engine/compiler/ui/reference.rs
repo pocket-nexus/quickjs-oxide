@@ -251,6 +251,22 @@ pub(crate) fn compile_program_styles(
                     image_ids.insert(src_str.clone(), id);
                 }
 
+                if name == "style" {
+                    let is_host_tag = matches!(
+                        node.tag.as_deref().unwrap_or(""),
+                        "View" | "Text" | "Image" | "Sprite" | "Surface" | "TextInput" | "Scroll"
+                    );
+                    validate_style_attr(
+                        prog,
+                        mod_id,
+                        node.owner_function,
+                        is_host_tag,
+                        attr_val,
+                        *attr_span,
+                    );
+                    continue;
+                }
+
                 if name != "class" {
                     continue;
                 }
@@ -626,6 +642,23 @@ fn compile_class_expr_slice(
         };
     }
 
+    // 4. Statically enumerable untagged template literal or `+` string concatenation
+    // (e.g. `` class={`flex items-center ${active ? "bg-cyan-500" : "bg-slate-800"}`} ``
+    // or `` class={`bg-${ok ? "emerald" : "red"}-600`} ``).
+    if let Some(compiled_tpl) = compile_enumerable_template_class_expr(
+        prog,
+        mod_id,
+        owner_fn,
+        expr_range.clone(),
+        expr_span,
+        loc.clone(),
+        compiler,
+        extra_style_map,
+        strict_mode,
+    ) {
+        return compiled_tpl;
+    }
+
     // Pre-number any static string literal fallbacks and `cx(...)` combinations inside dynamic
     // prop-forwarded class expressions (e.g. `Button`, `Badge`, `Card`, `Stack`, `Tabs`).
     precompile_string_literals_in_slice(
@@ -641,18 +674,478 @@ fn compile_class_expr_slice(
 
     if !is_allowed_prop_class_forward(prog, mod_id, owner_fn, expr_range.clone()) {
         let ui_span = prog.span_of(mod_id, expr_span);
-        prog.diagnostics.push(UiDiagnostic::for_code(
+        // Hard compile error in BOTH permissive and strict modes: unenumerable `class={...}`
+        // cannot be entered into `styles.json` and would otherwise silently drop at runtime (`-1`).
+        prog.diagnostics.push(UiDiagnostic::error(
             "PUI502",
-            strict_mode,
             ui_span,
             "Dynamic `class={...}` expression cannot be statically enumerated into a finite set of style IDs.".to_owned(),
-            "Use string literals, ternary branches (`cond ? \"a\" : \"b\"`), or `cx(\"base\", cond && \"active\")`; use `style={{ ... }}` for numeric runtime properties.".to_owned(),
+            "Use string literals, ternary branches (`cond ? \"a\" : \"b\"`), `cx(\"base\", cond && \"active\")`, or a template literal whose interpolations are string ternaries; use `style={{ ... }}` for numeric runtime properties.".to_owned(),
         ));
     }
 
     CompiledClassAttr::DynamicExpr {
         owner_fn,
         expr_range,
+    }
+}
+
+/// Validate `style={...}` attributes at compile time so unknown PocketJS property keys
+/// (e.g. typos or unsupported CSS names) and unsupported non-object `style` expressions
+/// produce a hard `PUI504` compile error instead of being silently dropped.
+fn validate_style_attr(
+    prog: &mut LinkedProgram,
+    mod_id: ModuleId,
+    owner_fn: FunctionId,
+    is_host_tag: bool,
+    attr_val: &FrontEndJsxAttrValue,
+    attr_span: Span,
+) {
+    match attr_val {
+        FrontEndJsxAttrValue::BoolShorthand
+        | FrontEndJsxAttrValue::String { .. }
+        | FrontEndJsxAttrValue::Jsx(_) => {
+            if is_host_tag {
+                let sp = prog.span_of(mod_id, attr_span);
+                prog.diagnostics.push(UiDiagnostic::error(
+                    "PUI504",
+                    sp,
+                    "`style` attribute on a host element must be an inline object literal `style={{ ... }}`.",
+                    "Pass PocketJS style properties as an object literal, e.g. `style={{ opacity: 0.8, rotate: angle, originX: 0 }}`.",
+                ));
+            }
+        }
+        FrontEndJsxAttrValue::Expr {
+            mark_expr_id,
+            expr_span,
+            ..
+        } => {
+            let Some(eid) = *mark_expr_id else {
+                return;
+            };
+            let Some(raw) = prog.modules[mod_id]
+                .tree
+                .ui_meta
+                .locate_jsx_expr_ops(&prog.modules[mod_id].tree.functions[owner_fn].ops, eid)
+            else {
+                return;
+            };
+            let r = trim_noop_marks(
+                prog,
+                mod_id,
+                owner_fn,
+                unwrap_const_local_init_range(prog, mod_id, owner_fn, raw),
+            );
+            if r.is_empty() {
+                return;
+            }
+            let func = &prog.modules[mod_id].tree.functions[owner_fn];
+            let ops = &func.ops;
+
+            // Allow explicit `undefined` / `null`
+            if r.len() == 1
+                && matches!(
+                    ops[r.start].op,
+                    IrOp::Bytecode(Instruction::Undefined | Instruction::Null)
+                )
+            {
+                return;
+            }
+
+            if matches!(ops[r.start].op, IrOp::Bytecode(Instruction::Object)) {
+                let mut p = r.start + 1;
+                let mut bad_keys: Vec<(String, Span)> = Vec::new();
+                let mut malformed_object = false;
+                while p < r.end {
+                    let Some(ve) = find_n_values_end_until(ops, p, r.end, 1, |ve| {
+                        ve < r.end
+                            && matches!(ops[ve].op, IrOp::Bytecode(Instruction::DefineField(_)))
+                    }) else {
+                        malformed_object = true;
+                        break;
+                    };
+                    if let IrOp::Bytecode(Instruction::DefineField(kc)) = ops[ve].op
+                        && let Some(kname) = ir_const_string(func, kc)
+                    {
+                        if oxide_core::ui_host::host_style_prop_id(&kname).is_none() {
+                            bad_keys.push((kname, *expr_span));
+                        }
+                        p = ve + 1;
+                    } else {
+                        malformed_object = true;
+                        break;
+                    }
+                }
+                if malformed_object && is_host_tag {
+                    let sp = prog.span_of(mod_id, *expr_span);
+                    prog.diagnostics.push(UiDiagnostic::error(
+                        "PUI504",
+                        sp,
+                        "`style={{ ... }}` must contain only statically named PocketJS property entries (no spreads or computed keys).",
+                        "List each dynamic property directly in the object literal, e.g. `style={{ translateX: x, opacity: a }}`.",
+                    ));
+                }
+                for (kname, kspan) in bad_keys {
+                    let sp = prog.span_of(mod_id, kspan);
+                    let suggestion = oxide_core::ui_host::nearest_host_style_prop(&kname)
+                        .map_or_else(
+                            || {
+                                "Use a valid PocketJS `StyleProps` key (e.g. `width`, `height`, `bgColor`, `opacity`, `translateX`, `rotate`, `originX`, `originY`).".to_owned()
+                            },
+                            |sug| format!("Replace unknown style key `{kname}` with `{sug}`."),
+                        );
+                    prog.diagnostics.push(UiDiagnostic::error(
+                        "PUI504",
+                        sp,
+                        format!("Unknown PocketJS `style` property `{kname}`."),
+                        suggestion,
+                    ));
+                }
+                return;
+            }
+
+            if !is_host_tag {
+                return;
+            }
+
+            // On a host element, allow `style={props.style}` forwarding inside non-root components.
+            let forwards_style_prop = !is_root_or_focus_component(prog, mod_id, owner_fn)
+                && ops[r.clone()].iter().any(|sop| {
+                    matches!(sop.op, IrOp::Bytecode(Instruction::GetField(kc))
+                        if ir_const_string(func, kc).as_deref() == Some("style"))
+                })
+                && !ops[r.clone()].iter().any(|sop| {
+                    matches!(
+                        sop.op,
+                        IrOp::Bytecode(
+                            Instruction::Call(_)
+                                | Instruction::CallMethod(_)
+                                | Instruction::Construct(_)
+                        ) | IrOp::TemplateCall { .. }
+                    )
+                });
+            if !forwards_style_prop {
+                let sp = prog.span_of(mod_id, *expr_span);
+                prog.diagnostics.push(UiDiagnostic::error(
+                    "PUI504",
+                    sp,
+                    "Unsupported `style={...}` expression on a host element cannot be lowered to PocketJS `setProp` calls.",
+                    "Write an inline object literal `style={{ prop: value }}` or forward `style={props.style}` from a child component.",
+                ));
+            }
+        }
+    }
+}
+
+fn is_root_or_focus_component(
+    prog: &LinkedProgram,
+    mod_id: ModuleId,
+    owner_fn: FunctionId,
+) -> bool {
+    if prog.modules[mod_id].role != ModuleRole::App {
+        return false;
+    }
+    if let Some(app) = &prog.app
+        && let Some(ResolvedSymbol::Component(root_cid)) = app.view_sym
+        && prog.components[root_cid].module_id == mod_id
+        && prog.components[root_cid].fn_id == owner_fn
+    {
+        return true;
+    }
+    prog.modules[mod_id]
+        .tree
+        .ui_meta
+        .param_types
+        .iter()
+        .any(|(fid, pidx, ty)| {
+            *fid == owner_fn
+                && *pidx == 0
+                && matches!(
+                    ty,
+                    crate::engine::compiler::ui::front_end::UiTypeExpr::Ref { name, .. }
+                        if name == "Focus"
+                )
+        })
+}
+
+/// Decompose an untagged template literal (`PushConstant(prefix); GetField2("concat"); ...; TemplateCall`)
+/// or `+` string concatenation into statically enumerable parts (static strings + string-valued ternaries).
+fn decompose_template_class_parts(
+    prog: &LinkedProgram,
+    mod_id: ModuleId,
+    owner_fn: FunctionId,
+    raw_range: Range<usize>,
+    depth: usize,
+    out_choices: &mut Vec<Vec<String>>,
+    out_inputs: &mut Vec<CondClassInput>,
+) -> bool {
+    if depth >= 6 {
+        return false;
+    }
+    let range = unwrap_const_local_init_range(prog, mod_id, owner_fn, raw_range);
+    let r = trim_noop_marks(prog, mod_id, owner_fn, range);
+    if r.is_empty() {
+        return false;
+    }
+    let func = &prog.modules[mod_id].tree.functions[owner_fn];
+    let ops = &func.ops;
+
+    // 1. Single static string literal (do NOT treat `false`/`null`/`undefined` as empty because
+    //    template stringification turns them into `"false"`/`"null"`/`"undefined"`!)
+    if r.len() == 1
+        && let IrOp::PushConstant(c) | IrOp::Bytecode(Instruction::PushConst(c)) = ops[r.start].op
+        && let Some(s) = ir_const_string(func, c)
+    {
+        if !s.is_empty() {
+            out_choices.push(vec![s]);
+        }
+        return true;
+    }
+
+    // 2. Untagged template literal: `PushConstant(prefix); GetField2("concat"); <args...>; TemplateCall { argument_count, method: true }`
+    if r.len() >= 3
+        && let IrOp::TemplateCall {
+            argument_count,
+            method: true,
+        } = ops[r.end - 1].op
+        && let IrOp::PushConstant(pc) | IrOp::Bytecode(Instruction::PushConst(pc)) = ops[r.start].op
+        && let Some(prefix_s) = ir_const_string(func, pc)
+        && let IrOp::Bytecode(Instruction::GetField2(mc)) = ops[r.start + 1].op
+        && ir_const_string(func, mc).as_deref() == Some("concat")
+        && let Some(arg_slices) =
+            split_balanced_arg_slices(ops, (r.start + 2)..(r.end - 1), argument_count as usize)
+    {
+        if !prefix_s.is_empty() {
+            out_choices.push(vec![prefix_s]);
+        }
+        for ar in arg_slices {
+            if !decompose_template_class_parts(
+                prog,
+                mod_id,
+                owner_fn,
+                ar,
+                depth + 1,
+                out_choices,
+                out_inputs,
+            ) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 3. String `+` concatenation
+    if r.len() >= 3
+        && matches!(ops[r.end - 1].op, IrOp::Bytecode(Instruction::Add))
+        && let Some(pair) = split_balanced_arg_slices(ops, r.start..(r.end - 1), 2)
+    {
+        return decompose_template_class_parts(
+            prog,
+            mod_id,
+            owner_fn,
+            pair[0].clone(),
+            depth + 1,
+            out_choices,
+            out_inputs,
+        ) && decompose_template_class_parts(
+            prog,
+            mod_id,
+            owner_fn,
+            pair[1].clone(),
+            depth + 1,
+            out_choices,
+            out_inputs,
+        );
+    }
+
+    // 4. Pure string-valued ternary chain `c0 ? "s0" : c1 ? "s1" : "sK"` (every arm MUST be a string!)
+    if let Some((branches, inp)) = match_strict_string_ternary(prog, mod_id, owner_fn, r) {
+        out_choices.push(branches);
+        out_inputs.push(inp);
+        return true;
+    }
+
+    false
+}
+
+fn match_strict_string_const(
+    prog: &LinkedProgram,
+    mod_id: ModuleId,
+    owner_fn: FunctionId,
+    range: Range<usize>,
+) -> Option<String> {
+    let unwrapped = unwrap_const_local_init_range(prog, mod_id, owner_fn, range);
+    let r = trim_noop_marks(prog, mod_id, owner_fn, unwrapped);
+    if r.len() != 1 {
+        return None;
+    }
+    let func = &prog.modules[mod_id].tree.functions[owner_fn];
+    match func.ops[r.start].op {
+        IrOp::PushConstant(c) | IrOp::Bytecode(Instruction::PushConst(c)) => {
+            ir_const_string(func, c)
+        }
+        IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) => {
+            if let Some(ResolvedSymbol::Const(cidx)) =
+                prog.resolve_fn_closure_symbol(mod_id, owner_fn, cv)
+                && let Some(lc) = prog.consts.get(cidx)
+                && let Some(init_r) = lc.init_ops.clone()
+                && (lc.module_id != mod_id || owner_fn != 0 || init_r != r)
+            {
+                return match_strict_string_const(prog, lc.module_id, 0, init_r);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn match_strict_string_ternary(
+    prog: &LinkedProgram,
+    mod_id: ModuleId,
+    owner_fn: FunctionId,
+    r: Range<usize>,
+) -> Option<(Vec<String>, CondClassInput)> {
+    let ops = &prog.modules[mod_id].tree.functions[owner_fn].ops;
+    let mut cond_ranges = Vec::new();
+    let mut branch_strings = Vec::new();
+    let mut cur = r;
+    loop {
+        if let Some(tail_s) = match_strict_string_const(prog, mod_id, owner_fn, cur.clone()) {
+            branch_strings.push(tail_s);
+            break;
+        }
+        let mut matched_arm = None;
+        for idx in cur.start..cur.end {
+            if let IrOp::Bytecode(Instruction::IfFalse(else_t)) = ops[idx].op {
+                let else_pc = else_t as usize;
+                if else_pc > idx + 1
+                    && else_pc < cur.end
+                    && let IrOp::Bytecode(Instruction::Goto(end_t)) = ops[else_pc - 1].op
+                    && (end_t as usize) == cur.end
+                    && let Some(then_s) =
+                        match_strict_string_const(prog, mod_id, owner_fn, (idx + 1)..(else_pc - 1))
+                {
+                    matched_arm = Some((cur.start..idx, then_s, else_pc..cur.end));
+                    break;
+                }
+            }
+        }
+        let (c_range, then_s, rest) = matched_arm?;
+        if c_range.is_empty() {
+            return None;
+        }
+        cond_ranges.push(c_range);
+        branch_strings.push(then_s);
+        cur = trim_noop_marks(prog, mod_id, owner_fn, rest);
+    }
+
+    if cond_ranges.len() == 1 && branch_strings.len() == 2 {
+        Some((
+            branch_strings,
+            CondClassInput::Bool {
+                cond_range: cond_ranges.remove(0),
+                true_choice: 0,
+                false_choice: 1,
+            },
+        ))
+    } else if !cond_ranges.is_empty() {
+        let choice_count = branch_strings.len();
+        Some((
+            branch_strings,
+            CondClassInput::MultiBranch {
+                cond_ranges,
+                choice_count,
+            },
+        ))
+    } else {
+        None
+    }
+}
+
+fn compile_enumerable_template_class_expr(
+    prog: &mut LinkedProgram,
+    mod_id: ModuleId,
+    owner_fn: FunctionId,
+    expr_range: Range<usize>,
+    expr_span: Span,
+    loc: StyleLocation,
+    compiler: &mut StyleNumberer,
+    extra_style_map: &mut BTreeMap<String, i32>,
+    strict_mode: bool,
+) -> Option<CompiledClassAttr> {
+    let mut part_choices: Vec<Vec<String>> = Vec::new();
+    let mut inputs: Vec<CondClassInput> = Vec::new();
+    if !decompose_template_class_parts(
+        prog,
+        mod_id,
+        owner_fn,
+        expr_range,
+        0,
+        &mut part_choices,
+        &mut inputs,
+    ) {
+        return None;
+    }
+
+    let mut total_combos = 1usize;
+    for ch in &part_choices {
+        total_combos = total_combos.saturating_mul(ch.len().max(1));
+        if total_combos > crate::engine::compiler::ui::style::MAX_CONDITIONAL_COMBINATIONS {
+            let ui_span = prog.span_of(mod_id, expr_span);
+            prog.diagnostics.push(UiDiagnostic::for_code(
+                "PUI502",
+                strict_mode,
+                ui_span,
+                format!(
+                    "Conditional template `class={{...}}` expands to more than {} style combinations.",
+                    crate::engine::compiler::ui::style::MAX_CONDITIONAL_COMBINATIONS
+                ),
+                "Reduce the number of conditional branches in `class` or move varying numeric properties to `style={{ ... }}`.",
+            ));
+            return Some(CompiledClassAttr::Static(STYLE_ID_NONE));
+        }
+    }
+
+    let mut combined_strings = vec![String::new()];
+    for choices in &part_choices {
+        let mut next = Vec::with_capacity(combined_strings.len() * choices.len());
+        for prefix in &combined_strings {
+            for piece in choices {
+                let mut s = String::with_capacity(prefix.len() + piece.len());
+                s.push_str(prefix);
+                s.push_str(piece);
+                next.push(s);
+            }
+        }
+        combined_strings = next;
+    }
+
+    let mut combo_style_ids = Vec::with_capacity(combined_strings.len());
+    for full_lit in &combined_strings {
+        match compiler.number_class_literal(full_lit, Some(loc.clone())) {
+            Ok(sid) => {
+                record_style_mapping(extra_style_map, full_lit, sid);
+                combo_style_ids.push(sid);
+            }
+            Err(sdiags) => {
+                for sd in sdiags {
+                    push_style_diagnostic(prog, mod_id, expr_span, false, sd, strict_mode);
+                }
+                combo_style_ids.push(STYLE_ID_NONE);
+            }
+        }
+    }
+
+    if inputs.is_empty() {
+        Some(CompiledClassAttr::Static(
+            combo_style_ids.first().copied().unwrap_or(STYLE_ID_NONE),
+        ))
+    } else {
+        Some(CompiledClassAttr::Cartesian {
+            owner_fn,
+            inputs,
+            combo_style_ids,
+        })
     }
 }
 
@@ -814,16 +1307,17 @@ fn is_allowed_prop_class_forward(
         });
     }
 
-    // Reject template literals / concatenation (`Add`), method calls, or arbitrary function calls.
+    // Reject template literals (`TemplateCall`), concatenation (`Add`), method calls, or arbitrary function calls.
     for sop in &tree.functions[owner_fn].ops[range] {
         if matches!(
             sop.op,
-            IrOp::Bytecode(
-                Instruction::Add
-                    | Instruction::Call(_)
-                    | Instruction::CallMethod(_)
-                    | Instruction::Construct(_)
-            )
+            IrOp::TemplateCall { .. }
+                | IrOp::Bytecode(
+                    Instruction::Add
+                        | Instruction::Call(_)
+                        | Instruction::CallMethod(_)
+                        | Instruction::Construct(_)
+                )
         ) {
             return false;
         }
@@ -2419,9 +2913,16 @@ impl SplitMix64 {
 }
 
 /// Generate a deterministic strict-dialect Perceus-UI `.tsx` program and multi-frame input tape
-/// exercising structs, nested slices, keyed `<For>`, `<Show>`, `<Switch>`, child components,
-/// derived `count`/`sum` combinators, conditional Tailwind `cx(...)`, dynamic `style={{ ... }}`,
-/// row-level transactions (O(1) dirty-row patches), appends, removals, and list `swap` reorders.
+/// fuzzing BOTH data AND JSX structural grammar:
+/// - multi-child `<Show>` (1–3 children, with/without multi-child `fallback`, with/without `keepAlive`),
+/// - multi-child `<Match>` inside `<Switch>` (with/without `keepAlive`),
+/// - multi-root `<Fragment>` (`<>...</>`) inside `<Show>`, child components, and `<For>` rows,
+/// - nested control flow (`<Show>` inside `<Show>`, `<For>` inside `<Show>`, `<Show>` inside `<For>`),
+/// - `<Portal>` overlays inside `<Show>` (verifying zero overlay residue on close),
+/// - multi-page enter -> mutate -> back round-trips (verifying zero leaked nodes),
+/// - `originX`/`originY`/`rotate`/`arcStart` dynamic `style={{ ... }}` properties,
+/// - enumerable template-literal `` class={`... ${cond ? "a" : "b"}`} `` alongside `cx(...)`,
+/// - keyed `<For>` inserts, removals, O(1) row patches, and `swap` reorders.
 #[must_use]
 pub fn generate_random_ui_case(seed: u64) -> RandomUiCase {
     let mut rng = SplitMix64::new(seed);
@@ -2431,8 +2932,20 @@ pub fn generate_random_ui_case(seed: u64) -> RandomUiCase {
     let init_flag = rng.next_bool();
     let init_level = (rng.range(10) + 1) as i32;
     let n_items = rng.range(4) + 1;
+
+    // Structural grammar choices varied per seed
     let use_filter_where = rng.next_bool();
     let use_child_badge = rng.next_bool();
+    let badge_fragment = rng.next_bool();
+    let show_child_count = rng.range(3) + 1; // 1, 2, or 3 children inside `<Show>`
+    let show_keep_alive = rng.next_bool();
+    let show_fragment_fallback = rng.next_bool();
+    let switch_multi_child = rng.next_bool();
+    let switch_keep_alive = rng.next_bool();
+    let for_fragment_row = rng.next_bool();
+    let use_portal_modal = rng.next_bool();
+    let use_template_class = rng.next_bool();
+    let use_origin_style = rng.next_bool();
 
     let mut items_lit = Vec::with_capacity(n_items);
     for i in 0..n_items {
@@ -2453,7 +2966,11 @@ pub fn generate_random_ui_case(seed: u64) -> RandomUiCase {
     };
 
     let badge_decl = if use_child_badge {
-        "function Badge(props: { label: string; n: number; onBump: () => void }) {\n  return (\n    <View class=\"flex flex-row items-center gap-1 p-1 rounded bg-slate-800\" debugName=\"btn-badge\" onPress={props.onBump}>\n      <Text class=\"text-xs text-white\">{`${props.label}:${props.n}`}</Text>\n    </View>\n  );\n}\n"
+        if badge_fragment {
+            "function Badge(props: { label: string; n: number; onBump: () => void }) {\n  return (\n    <>\n      <View class=\"flex flex-row items-center gap-1 p-1 rounded bg-slate-800\" debugName=\"btn-badge\" onPress={props.onBump}>\n        <Text class=\"text-xs text-white\">{`${props.label}:${props.n}`}</Text>\n      </View>\n      <Text class=\"text-xs text-cyan-400\">{`#${props.n}`}</Text>\n    </>\n  );\n}\n"
+        } else {
+            "function Badge(props: { label: string; n: number; onBump: () => void }) {\n  return (\n    <View class=\"flex flex-row items-center gap-1 p-1 rounded bg-slate-800\" debugName=\"btn-badge\" onPress={props.onBump}>\n      <Text class=\"text-xs text-white\">{`${props.label}:${props.n}`}</Text>\n    </View>\n  );\n}\n"
+        }
     } else {
         ""
     };
@@ -2464,10 +2981,106 @@ pub fn generate_random_ui_case(seed: u64) -> RandomUiCase {
         "<Text class=\"text-sm text-slate-200\">{`${m.title}:${m.sub.level}`}</Text>"
     };
 
+    let row_class_expr = if use_template_class {
+        "`flex flex-row items-center justify-between p-2 rounded ${props.item.active ? \"bg-emerald-700\" : \"bg-slate-700\"}`"
+    } else {
+        "cx(\"flex flex-row items-center justify-between p-2 rounded\", props.item.active ? \"bg-emerald-700\" : \"bg-slate-700\")"
+    };
+
+    let row_style_expr = if use_origin_style {
+        "{ opacity: props.item.active ? 1 : 0.75, translateX: props.rank * 2, originX: -0.5, originY: 0.5, rotate: props.item.active ? 0 : 15 }"
+    } else {
+        "{ opacity: props.item.active ? 100 : 75, translateX: props.rank * 2 }"
+    };
+
+    let row_body = if for_fragment_row {
+        format!(
+            r#"    <>
+      <View
+        debugName="row-item"
+        class={{{row_class_expr}}}
+        style={{{row_style_expr}}}
+        onPress={{() => toggleItem(props.item)}}
+      >
+        <Text class="text-sm font-bold text-white">{{`${{props.item.label}}#${{props.item.score}}`}}</Text>
+        <Show when={{props.item.active}} fallback={{<Text class="text-xs text-slate-300">idle</Text>}}>
+          <Text class="text-xs font-bold text-white">on</Text>
+          <Text class="text-xs text-emerald-200">{{`+${{props.rank}}`}}</Text>
+        </Show>
+      </View>
+      <Text class="text-xs text-slate-500">{{`row-sep-${{props.item.id}}`}}</Text>
+    </>"#
+        )
+    } else {
+        format!(
+            r#"    <View
+      debugName="row-item"
+      class={{{row_class_expr}}}
+      style={{{row_style_expr}}}
+      onPress={{() => toggleItem(props.item)}}
+    >
+      <Text class="text-sm font-bold text-white">{{`${{props.item.label}}#${{props.item.score}}`}}</Text>
+      <Show when={{props.item.active}} fallback={{<Text class="text-xs text-slate-300">idle</Text>}}>
+        <Text class="text-xs font-bold text-white">on</Text>
+      </Show>
+    </View>"#
+        )
+    };
+
+    let show_keep_attr = if show_keep_alive { " keepAlive" } else { "" };
+    let show_fb_expr = if show_fragment_fallback {
+        "<><Text class=\"text-xs text-slate-400\">sub-off</Text><Text class=\"text-xs text-slate-500\">muted</Text></>"
+    } else {
+        "<Text class=\"text-xs text-slate-400\">sub-off</Text>"
+    };
+    let show_children = match show_child_count {
+        1 => "<Text class=\"text-xs text-emerald-300\">{`sub-on-${m.sub.level}`}</Text>",
+        2 => {
+            "<Text class=\"text-xs text-emerald-300\">{`sub-on-${m.sub.level}`}</Text>\n        <View class=\"p-1 bg-slate-800\"><Text class=\"text-xs text-white\">{`lvl:${m.sub.level}`}</Text></View>"
+        }
+        _ => {
+            "<Text class=\"text-xs text-emerald-300\">{`sub-on-${m.sub.level}`}</Text>\n        <View class=\"p-1 bg-slate-800\"><Text class=\"text-xs text-white\">{`lvl:${m.sub.level}`}</Text></View>\n        <Show when={(m.sub.level % 2) === 0}><Text class=\"text-xs text-cyan-300\">even</Text><Text class=\"text-xs text-cyan-200\">pair</Text></Show>"
+        }
+    };
+
+    let switch_keep_attr = if switch_keep_alive { " keepAlive" } else { "" };
+    let switch_body = if switch_multi_child {
+        r#"        <Match when={m.mode === "alpha"}>
+          <Text class="text-xs text-cyan-300">ALPHA</Text>
+          <View class="p-1 bg-cyan-900"><Text class="text-xs text-white">{`a:${m.count}`}</Text></View>
+        </Match>
+        <Match when={m.mode === "beta"}>
+          <View class="p-1 bg-purple-800"><Text class="text-xs text-white">BETA</Text></View>
+          <Text class="text-xs text-purple-300">BETA-2</Text>
+          <Text class="text-xs text-purple-200">{`b:${m.sub.level}`}</Text>
+        </Match>
+        <Match when={m.mode === "gamma"}>
+          <Text class="text-xs text-amber-300">GAMMA</Text>
+          <Text class="text-xs text-amber-200">GAMMA-2</Text>
+        </Match>"#
+    } else {
+        r#"        <Match when={m.mode === "alpha"}><Text class="text-xs text-cyan-300">ALPHA</Text></Match>
+        <Match when={m.mode === "beta"}><View class="p-1 bg-purple-800"><Text class="text-xs text-white">BETA</Text></View></Match>
+        <Match when={m.mode === "gamma"}><Text class="text-xs text-amber-300">GAMMA</Text></Match>"#
+    };
+
+    let portal_block = if use_portal_modal {
+        r#"      <Show when={m.modalOpen}>
+        <Portal>
+          <View class="p-2 rounded bg-slate-950" debugName="portal-modal" onPress={() => toggleModal(m)}>
+            <Text class="text-sm font-bold text-amber-300">{`modal:${m.count}`}</Text>
+            <Text class="text-xs text-slate-300">tap-close</Text>
+          </View>
+        </Portal>
+      </Show>"#
+    } else {
+        ""
+    };
+
     let source_tsx = format!(
         r#"import {{
   defineApp, tx, cx, count, sum,
-  View, Text, Show, Switch, Match, For,
+  View, Text, Show, Switch, Match, For, Portal,
   type Draft, type Focus
 }} from "perceus-ui";
 
@@ -2487,6 +3100,8 @@ interface Model {{
   count: number;
   title: string;
   mode: "alpha" | "beta" | "gamma";
+  page: "main" | "detail";
+  modalOpen: boolean;
   sub: SubState;
   items: Item[];
   nextId: number;
@@ -2497,6 +3112,8 @@ function init(): Model {{
     count: {init_count},
     title: "seed-{seed}",
     mode: {init_mode},
+    page: "main",
+    modalOpen: false,
     sub: {{ flag: {init_flag}, level: {init_level} }},
     items: [{items}],
     nextId: {next_id},
@@ -2515,6 +3132,14 @@ const cycleMode = tx((d: Draft<Model>) => {{
   }} else {{
     d.mode = "alpha";
   }}
+}});
+
+const togglePage = tx((d: Draft<Model>) => {{
+  d.page = d.page === "main" ? "detail" : "main";
+}});
+
+const toggleModal = tx((d: Draft<Model>) => {{
+  d.modalOpen = !d.modalOpen;
 }});
 
 const flipSub = tx((s: Draft<SubState>) => {{
@@ -2555,17 +3180,7 @@ const reorderItems = tx((d: Draft<Model>) => {{
 {badge_decl}
 function ItemRow(props: {{ item: Focus<Item>; rank: number; onRemoveAll: () => void }}) {{
   return (
-    <View
-      debugName="row-item"
-      class={{cx("flex flex-row items-center justify-between p-2 rounded", props.item.active ? "bg-emerald-700" : "bg-slate-700")}}
-      style={{{{ opacity: props.item.active ? 100 : 75, translateX: props.rank * 2 }}}}
-      onPress={{() => toggleItem(props.item)}}
-    >
-      <Text class="text-sm font-bold text-white">{{`${{props.item.label}}#${{props.item.score}}`}}</Text>
-      <Show when={{props.item.active}} fallback={{<Text class="text-xs text-slate-300">idle</Text>}}>
-        <Text class="text-xs font-bold text-white">on</Text>
-      </Show>
-    </View>
+{row_body}
   );
 }}
 
@@ -2585,20 +3200,32 @@ function AppView(m: Focus<Model>) {{
         <View class="p-2 rounded bg-green-600" debugName="btn-add" onPress={{() => addItem(m)}}><Text>add</Text></View>
         <View class="p-2 rounded bg-red-600" debugName="btn-rem" onPress={{() => pruneFirstInactive(m)}}><Text>rem</Text></View>
         <View class="p-2 rounded bg-amber-600" debugName="btn-rev" onPress={{() => reorderItems(m)}}><Text>rev</Text></View>
+        <View class="p-2 rounded bg-cyan-700" debugName="btn-page" onPress={{() => togglePage(m)}}><Text>page</Text></View>
+        <View class="p-2 rounded bg-slate-700" debugName="btn-modal" onPress={{() => toggleModal(m)}}><Text>modal</Text></View>
       </View>
-      <Switch>
-        <Match when={{m.mode === "alpha"}}><Text class="text-xs text-cyan-300">ALPHA</Text></Match>
-        <Match when={{m.mode === "beta"}}><View class="p-1 bg-purple-800"><Text class="text-xs text-white">BETA</Text></View></Match>
-        <Match when={{m.mode === "gamma"}}><Text class="text-xs text-amber-300">GAMMA</Text></Match>
-      </Switch>
-      <Show when={{m.sub.flag}} fallback={{<Text class="text-xs text-slate-400">sub-off</Text>}}>
-        <Text class="text-xs text-emerald-300">{{`sub-on-${{m.sub.level}}`}}</Text>
+      <Show when={{m.page === "main"}} fallback={{
+        <>
+          <View class="p-2 rounded bg-slate-800" debugName="detail-panel">
+            <Text class="text-sm font-bold text-cyan-300">{{`detail:${{m.title}}`}}</Text>
+          </View>
+          <View class="p-1 bg-slate-700" debugName="btn-back" onPress={{() => togglePage(m)}}>
+            <Text class="text-xs text-white">back</Text>
+          </View>
+        </>
+      }}>
+        <Switch{switch_keep_attr}>
+{switch_body}
+        </Switch>
+        <Show when={{m.sub.flag}}{show_keep_attr} fallback={{{show_fb_expr}}}>
+          {show_children}
+        </Show>
+        <Show when={{m.items.length > 0}} fallback={{<Text class="text-sm text-slate-500">empty</Text>}}>
+          <For each={{m.items}} key={{(it) => it.id}}{where_attr}>
+            {{(item, idx) => <ItemRow item={{item}} rank={{idx}} onRemoveAll={{() => pruneFirstInactive(m)}} />}}
+          </For>
+        </Show>
       </Show>
-      <Show when={{m.items.length > 0}} fallback={{<Text class="text-sm text-slate-500">empty</Text>}}>
-        <For each={{m.items}} key={{(it) => it.id}}{where_attr}>
-          {{(item, idx) => <ItemRow item={{item}} rank={{idx}} onRemoveAll={{() => pruneFirstInactive(m)}} />}}
-        </For>
-      </Show>
+{portal_block}
     </View>
   );
 }}
@@ -2612,10 +3239,17 @@ export default defineApp({{
     );
 
     let button_names = [
-        "btn-inc", "btn-mode", "btn-sub", "btn-add", "btn-rem", "btn-rev",
+        "btn-inc",
+        "btn-mode",
+        "btn-sub",
+        "btn-add",
+        "btn-rem",
+        "btn-rev",
+        "btn-page",
+        "btn-modal",
     ];
-    let n_steps = rng.range(9) + 8;
-    let mut steps = Vec::with_capacity(n_steps);
+    let n_steps = rng.range(8) + 10;
+    let mut steps = Vec::with_capacity(n_steps + 2);
     for _ in 0..n_steps {
         let pick = rng.range(10);
         if pick < 6 {
@@ -2627,6 +3261,9 @@ export default defineApp({{
             steps.push(RandomUiStep::AdvanceTicks((rng.range(3) + 1) as u32));
         }
     }
+    // Always exercise an explicit page round-trip at the end!
+    steps.push(RandomUiStep::PressDebugName("btn-page".to_owned()));
+    steps.push(RandomUiStep::PressDebugName("btn-page".to_owned()));
 
     RandomUiCase {
         seed,

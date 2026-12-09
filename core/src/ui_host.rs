@@ -90,6 +90,146 @@ pub const CMD_SET_NODE_BOUNDS: i32 = 12;
 /// `[CMD_SET_TEXT_UTF8, id, byte_len, ...packed_le_words]` (`3 + ceil(byte_len / 4)` words).
 pub const CMD_SET_TEXT_UTF8: i32 = 13;
 
+/// Canonical PocketJS `PROP` ID table (`contracts/spec/spec.ts` / `engine/spec/src/lib.rs::prop`, 1:1).
+///
+/// Single source of truth shared by the Perceus-UI compiler (`view::host_style_prop_id`),
+/// front-end validator (`PUI504`), and protocol contract tests against `packages/perceus-ui`
+/// and PocketJS's `spec::prop` enum.
+pub const HOST_STYLE_PROPS: &[(&str, i32)] = &[
+    // Layout (1..63)
+    ("width", 1),
+    ("height", 2),
+    ("minW", 3),
+    ("minH", 4),
+    ("maxW", 5),
+    ("maxH", 6),
+    ("paddingT", 8),
+    ("paddingR", 9),
+    ("paddingB", 10),
+    ("paddingL", 11),
+    ("marginT", 12),
+    ("marginR", 13),
+    ("marginB", 14),
+    ("marginL", 15),
+    ("gap", 16),
+    ("flexDir", 17),
+    ("justify", 18),
+    ("align", 19),
+    ("grow", 20),
+    ("shrink", 21),
+    ("basis", 22),
+    ("flexWrap", 23),
+    ("posType", 24),
+    ("insetT", 25),
+    ("insetR", 26),
+    ("insetB", 27),
+    ("insetL", 28),
+    ("display", 29),
+    ("overflow", 30),
+    ("zIndex", 31),
+    ("hitPass", 32),
+    ("contain", 33),
+    // Visual (64..95)
+    ("bgColor", 64),
+    ("gradFrom", 65),
+    ("gradTo", 66),
+    ("gradDir", 67),
+    ("radius", 68),
+    ("opacity", 69),
+    ("borderColor", 70),
+    ("borderWidth", 71),
+    ("shadow", 72),
+    ("bevelOuterLight", 77),
+    ("bevelOuterDark", 78),
+    ("bevelInnerLight", 79),
+    ("bevelInnerDark", 80),
+    ("bevelWidth", 81),
+    ("gradVia", 82),
+    ("gradViaPos", 83),
+    ("cursor", 84),
+    // Text (96..127)
+    ("textColor", 96),
+    ("fontSlot", 97),
+    ("textAlign", 98),
+    ("lineHeight", 99),
+    ("tracking", 100),
+    ("textWrap", 101),
+    // Transform & Arc (128..159)
+    ("translateX", 128),
+    ("translateY", 129),
+    ("scale", 130),
+    ("rotate", 131),
+    ("scaleX", 132),
+    ("scaleY", 133),
+    ("originX", 134),
+    ("originY", 135),
+    ("rotateX", 136),
+    ("rotateY", 137),
+    ("translateZ", 138),
+    ("perspective", 139),
+    ("arcStart", 140),
+    ("arcSweep", 141),
+    ("arcWidth", 142),
+    ("skewX", 143),
+];
+
+/// Look up the PocketJS `PROP` ID for a dynamic `style={{ ... }}` key.
+#[must_use]
+pub fn host_style_prop_id(name: &str) -> Option<i32> {
+    HOST_STYLE_PROPS
+        .iter()
+        .find_map(|&(k, id)| (k == name).then_some(id))
+}
+
+/// Suggest the closest valid PocketJS `style` property name (if within edit distance 3 or common CSS alias).
+#[must_use]
+pub fn nearest_host_style_prop(name: &str) -> Option<&'static str> {
+    match name {
+        "backgroundColor" | "background" => return Some("bgColor"),
+        "color" => return Some("textColor"),
+        "borderRadius" => return Some("radius"),
+        "top" => return Some("insetT"),
+        "right" => return Some("insetR"),
+        "bottom" => return Some("insetB"),
+        "left" => return Some("insetL"),
+        "flexDirection" => return Some("flexDir"),
+        "justifyContent" => return Some("justify"),
+        "alignItems" => return Some("align"),
+        "flexGrow" => return Some("grow"),
+        "flexShrink" => return Some("shrink"),
+        "flexBasis" => return Some("basis"),
+        "position" => return Some("posType"),
+        "transformOriginX" => return Some("originX"),
+        "transformOriginY" => return Some("originY"),
+        _ => {}
+    }
+    let a: Vec<char> = name.chars().collect();
+    let mut best: Option<(&'static str, usize)> = None;
+    for &(cand, _) in HOST_STYLE_PROPS {
+        let b: Vec<char> = cand.chars().collect();
+        let m = a.len();
+        let n = b.len();
+        if m.abs_diff(n) > 3 {
+            continue;
+        }
+        let mut prev: Vec<usize> = (0..=n).collect();
+        let mut curr = vec![0usize; n + 1];
+        for i in 1..=m {
+            curr[0] = i;
+            for j in 1..=n {
+                let cost = usize::from(!a[i - 1].eq_ignore_ascii_case(&b[j - 1]));
+                curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+            }
+            core::mem::swap(&mut prev, &mut curr);
+        }
+        let dist = prev[n];
+        if dist <= 3 && best.is_none_or(|(_, bd)| dist < bd) {
+            best = Some((cand, dist));
+        }
+    }
+    best.map(|(s, _)| s)
+}
+
 // Handle packing: 11-bit generation (bits 20..30) | 20-bit slot index (bits 0..19).
 // Fits strictly in positive `i32` (`1..=0x7FFF_FFFF`), with generation 0 giving
 // plain sequential IDs `1, 2, 3, ...` on initial allocation.

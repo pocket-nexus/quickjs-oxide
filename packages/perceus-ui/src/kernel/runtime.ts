@@ -1580,6 +1580,7 @@ function destroyVInst(v: VNodeInstance, destroyHostRoot = true): void {
     }
     v.branchMap.clear();
     v.branchMap = null;
+    v.children.length = 0;
   }
 
   if (v.keyedRows) {
@@ -2316,7 +2317,7 @@ function reconcileNode(
 
     let chosenIdx = -1;
     let chosenContent: PuiNode = null;
-    let keepAlive = false;
+    let keepAlive = Boolean(props.keepAlive);
 
     for (let i = 0; i < flatMatches.length; i++) {
       const m = flatMatches[i] as PuiElement;

@@ -178,11 +178,10 @@ impl UiDiagnostic {
         suggestion: impl Into<String>,
     ) -> Self {
         let code = code.into();
-        let kind = diagnostic_kind_for_code(&code);
         let doc_url = doc_url_for_code(&code).to_owned();
         Self {
             code,
-            kind,
+            kind: UiDiagnosticKind::Error,
             severity: UiSeverity::Error,
             span,
             message: message.into(),

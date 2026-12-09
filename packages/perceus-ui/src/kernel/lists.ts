@@ -1655,8 +1655,10 @@ export function __pui_branchBegin(
     const prevInst = r.branchInsts[prev] ?? 0;
     const prevNode = r.branchNodes[prev] ?? 0;
     if (prevInst > 0 || prevNode !== 0) {
-      if (keepAlive && prevNode !== 0) {
-        removeHandle(r.parentNode, prevNode);
+      if (keepAlive) {
+        if (prevNode !== 0) {
+          removeHandle(r.parentNode, prevNode);
+        }
       } else {
         r.pendingUnmountBranch = prev;
         r.pendingUnmountInst = prevInst;

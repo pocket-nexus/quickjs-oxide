@@ -494,6 +494,14 @@ export interface StyleProps {
   readonly borderColor?: number;
   readonly borderWidth?: number;
   readonly shadow?: number;
+  readonly bevelOuterLight?: number;
+  readonly bevelOuterDark?: number;
+  readonly bevelInnerLight?: number;
+  readonly bevelInnerDark?: number;
+  readonly bevelWidth?: number;
+  readonly gradVia?: number;
+  readonly gradViaPos?: number;
+  readonly cursor?: number;
   readonly textColor?: number;
   readonly fontSlot?: number;
   readonly textAlign?: number;

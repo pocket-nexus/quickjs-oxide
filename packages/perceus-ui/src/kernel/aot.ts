@@ -488,7 +488,6 @@ export function __pui_bootAot<M>(spec: AotCompiledBootSpec<M>): PuiMountedApp<M>
   }
 
   let hz = host?.__tickHz !== undefined && host.__tickHz > 0 ? host.__tickHz : 60;
-  let invHzMs = 1000 / hz;
 
   const protocolApp: PuiMountedApp<M> = {
     version: 1,
@@ -507,13 +506,12 @@ export function __pui_bootAot<M>(spec: AotCompiledBootSpec<M>): PuiMountedApp<M>
         const h = globalThis.ui?.__tickHz;
         if (h !== undefined && h > 0 && h !== hz) {
           hz = h;
-          invHzMs = 1000 / h;
         }
       }
       if (devtoolsOn) {
         __pui_setQueueLogTick(tick);
       }
-      const nowMs = tick * invHzMs;
+      const nowMs = (tick * 1000) / hz;
 
       if (bh.hasPendingDeliveries === undefined && bh.processInput === undefined) {
         if (__pui_ACTIVE_FRAME_SUBS > 0 || __pui_TIMER_HEAP_SIZE > 0) {
@@ -579,11 +577,11 @@ export function __pui_bootAot<M>(spec: AotCompiledBootSpec<M>): PuiMountedApp<M>
       ) {
         return nextTick;
       }
-      const nextFrameMs = nextTick * invHzMs;
+      const nextFrameMs = (nextTick * 1000) / hz;
       const subWake = __pui_TIMER_HEAP_SIZE > 0 ? __pui_nextSubWakeMs(nextFrameMs) : null;
       const inputWake =
         bh.nextInputWakeMs !== undefined
-          ? bh.nextInputWakeMs(__pui_session.currentTick * invHzMs, nextFrameMs)
+          ? bh.nextInputWakeMs((__pui_session.currentTick * 1000) / hz, nextFrameMs)
           : null;
       let earliestMs = subWake;
       if (inputWake !== null && (earliestMs === null || inputWake < earliestMs)) {
