@@ -8,6 +8,7 @@
     ".": "./src/index.ts",
     "./nav": "./src/nav.tsx",
     "./kit": "./src/kit.tsx",
+    "./browser": "./src/browser.ts",
     "./test": "./src/test.ts",
     "./kernel": "./src/kernel/index.ts",
     "./jsx-runtime": "./src/jsx-runtime.ts",
