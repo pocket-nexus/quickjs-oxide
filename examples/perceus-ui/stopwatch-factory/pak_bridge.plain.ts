@@ -27,6 +27,7 @@ interface HostM5Api {
   sync?: (
     setValue: (name: string, val: unknown) => void,
     onEvent?: (name: string, val: unknown) => void,
+    onArray?: (name: string, val: unknown) => void,
   ) => void;
   request?: (cmd: string) => void;
   textures?: (bind: (name: string, handle: number) => void) => void;

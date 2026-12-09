@@ -114,8 +114,10 @@ Demonstrates `export const spectrum = buffer(Float32Array, 32)` paired with `<In
 ## 8. Complete acceptance app: M5Stack StopWatch factory (`stopwatch-factory/`)
 
 Located at `examples/perceus-ui/stopwatch-factory/`, built for the 466×466 round AMOLED StopWatch:
-- **No module-level mutable state and no `fx.run`.**
-- Pages: Launcher, Classic/Digital Watch Face, 60 Hz Stopwatch with split laps, Countdown Timer & Alarms with buzzer/vibration ports, Live IMU & 24-band Spectrum Visualizer (`buffer(Float32Array, 24)` + `<Index>`), and System Settings.
+- Apps: Launcher with status bar, FluidBox, Alarm Clock, four Watch Faces, 60 Hz Stopwatch with split laps, Badge, IMU, FFT spectrum, Lucky Wheel and Setup.
+- `model.ts` declares one slice per concern (`clock`, `settings`, `stopwatch`, `alarm`, ...), with string-literal unions for every finite state and `T | null` for optional values.
+- `system.ts` holds the app-wide transactions (going home, the 1 Hz tick, the alarm screen); each file in `apps/` holds one app's transactions and view; `app.tsx` routes pages with a `switch` and declares the per-page keys and frame steps in `subscriptions`.
+- Particles and spectrum bars live in `buffer(Float32Array, n)` workspaces (`workspaces.ts`) drawn with `<Index>`; hardware is reached through the plain `pak_bridge.plain.ts` module.
 - Build, test, and pack in three commands:
   ```sh
   qjsc ui check examples/perceus-ui/stopwatch-factory/app.tsx

@@ -1,99 +1,85 @@
 /** @jsxImportSource perceus-ui */
 /**
- * M5Stack StopWatch Factory — Complete Perceus-UI v1 Entry (`apps/stopwatch-perceus/app.tsx`)
+ * M5Stack StopWatch Factory — Perceus-UI entry.
  *
- * Faithful replica of all 9 factory apps (`apps/stopwatch-factory/`):
- *   Launcher + StatusBar -> FluidBox, Alarm Clock, Watch Face (x4), Stopwatch,
- *   Badge, IMU, FFT, Lucky Wheel, Setup (+ V0.5 BSOD Easter egg).
+ * Replica of the nine factory apps (`apps/stopwatch-factory/`): the launcher
+ * and status bar, FluidBox, Alarm Clock, Watch Face (x4), Stopwatch, Badge,
+ * IMU, FFT, Lucky Wheel and Setup (with the V0.5 BSOD Easter egg).
  *
  * Controls:
- *   - Touch: tap/swipe directly on the 466x466 round AMOLED
- *   - KEYA (left/yellow) & KEYB (right/blue): contextual per app
- *   - Go Home: swipe up / long-press / tap Home / press KEYA+KEYB
+ *   - Touch: tap and swipe on the 466x466 round AMOLED
+ *   - KEYA (left/yellow) and KEYB (right/blue): per app, see `subscriptions`
+ *   - Home: swipe up, long-press, the Home button, or KEYA+KEYB together
+ *
+ * Layout: `model.ts` declares the state, `system.ts` the app-wide transactions,
+ * each file in `apps/` owns one app's transactions and view, and this file
+ * routes pages and keys.
  */
 
 import { Image, Show, Text, View, defineApp, type Focus, type Sub } from "perceus-ui";
-import {
-  alarmDismissRinging,
-  goHome,
-  init,
-  launcherOpenCurrent,
-  launcherStep,
-  onSecondTick,
-  stepFftFrame,
-  stepFluidFrame,
-  stepImuFrame,
-  stepStopwatchFrame,
-  stepWheelFrame,
-  stopwatchLeftAction,
-  stopwatchRightAction,
-  watchCycleFace,
-  wheelSpin,
-  type StopwatchFactoryModel,
-} from "./model";
-import { AlarmClockPage } from "./pages/alarm";
-import { BadgePage } from "./pages/badge";
-import { FftPage } from "./pages/fft";
-import { FluidPage } from "./pages/fluid";
-import { ImuPage } from "./pages/imu";
-import { LauncherPage } from "./pages/launcher";
-import { SetupPage } from "./pages/setup";
-import { StopwatchPage } from "./pages/stopwatch";
-import { WatchFacePage } from "./pages/watchface";
-import { WheelPage } from "./pages/wheel";
+import { AlarmPage } from "./apps/alarm";
+import { BadgePage } from "./apps/badge";
+import { FftPage, sampleSpectrum } from "./apps/fft";
+import { FluidPage, stepFluid } from "./apps/fluid";
+import { ImuPage, sampleImu } from "./apps/imu";
+import { LauncherPage, openSelectedApp, stepLauncher } from "./apps/launcher";
+import { SetupPage } from "./apps/setup";
+import { StopwatchPage, advanceStopwatch, lapOrReset, toggleRunning } from "./apps/stopwatch";
+import { WatchFacePage, cycleFace } from "./apps/watchface";
+import { WheelPage, spinWheel, stepWheel } from "./apps/wheel";
+import { formatClock } from "./format";
+import { init, type Model } from "./model";
+import { dismissAlarm, goHome, onSecondTick } from "./system";
 
-function subscriptions(m: Focus<StopwatchFactoryModel>, sub: Sub) {
-  // 1. Always-on 1 Hz RTC, PMIC battery, StatusBar auto-hide & alarm supervisor
+function subscriptions(m: Focus<Model>, sub: Sub) {
   sub.every(1000, () => onSecondTick(m));
-
-  // 2. Global Go Home chord (`KEYA + KEYB`)
   sub.button("A+B", () => goHome(m));
 
-  // 3. Alarm ringing intercepts both physical keys
-  if (m.alarmRinging) {
-    sub.button("A", () => alarmDismissRinging(m));
-    sub.button("B", () => alarmDismissRinging(m));
+  // A ringing alarm takes over both keys.
+  if (m.alarm.ringing !== null) {
+    sub.button("A", () => dismissAlarm(m));
+    sub.button("B", () => dismissAlarm(m));
     return;
   }
 
-  // 4. Contextual KEYA (left) & KEYB (right) + on-demand 60 Hz frame subscriptions
+  // Per-page keys, and frame steps only while a page animates.
   switch (m.page) {
     case "launcher":
-      sub.button("A", () => launcherStep(m, 1));
-      sub.button("B", () => launcherOpenCurrent(m));
+      sub.button("A", () => stepLauncher(m, 1));
+      sub.button("B", () => openSelectedApp(m));
       break;
     case "watch":
-      sub.button("A", () => watchCycleFace(m, -1));
-      sub.button("B", () => watchCycleFace(m, 1));
+      sub.button("A", () => cycleFace(m, -1));
+      sub.button("B", () => cycleFace(m, 1));
       break;
     case "stopwatch":
-      sub.button("A", () => stopwatchLeftAction(m));
-      sub.button("B", () => stopwatchRightAction(m));
-      if (m.swState === 1) {
-        sub.frame(() => stepStopwatchFrame(m));
+      sub.button("A", () => lapOrReset(m));
+      sub.button("B", () => toggleRunning(m));
+      if (m.stopwatch.status === "running") {
+        sub.frame((_now, dt) => advanceStopwatch(m, dt));
+      }
+      break;
+    case "wheel":
+      sub.button("A", () => goHome(m));
+      sub.button("B", () => spinWheel(m));
+      if (m.wheel.velocity > 0) {
+        sub.frame(() => stepWheel(m));
       }
       break;
     case "fluid":
       sub.button("A", () => goHome(m));
       sub.button("B", () => goHome(m));
-      sub.frame(() => stepFluidFrame(m));
+      sub.frame(() => stepFluid(m));
       break;
     case "imu":
       sub.button("A", () => goHome(m));
       sub.button("B", () => goHome(m));
-      sub.frame(() => stepImuFrame(m));
+      sub.frame(() => sampleImu(m));
       break;
     case "fft":
       sub.button("A", () => goHome(m));
       sub.button("B", () => goHome(m));
-      sub.frame(() => stepFftFrame(m));
-      break;
-    case "wheel":
-      sub.button("A", () => goHome(m));
-      sub.button("B", () => wheelSpin(m));
-      if (m.wheelVel > 0) {
-        sub.frame(() => stepWheelFrame(m));
-      }
+      sub.frame(() => sampleSpectrum(m));
       break;
     case "alarm":
     case "badge":
@@ -103,61 +89,67 @@ function subscriptions(m: Focus<StopwatchFactoryModel>, sub: Sub) {
   }
 }
 
-function StopwatchFactoryView(m: Focus<StopwatchFactoryModel>) {
+function CurrentPage(props: { m: Focus<Model> }) {
+  const { m } = props;
+  switch (m.page) {
+    case "launcher":
+      return <LauncherPage m={m} />;
+    case "fluid":
+      return <FluidPage m={m} />;
+    case "alarm":
+      return <AlarmPage m={m} />;
+    case "watch":
+      return <WatchFacePage m={m} />;
+    case "stopwatch":
+      return <StopwatchPage m={m} />;
+    case "badge":
+      return <BadgePage m={m} />;
+    case "imu":
+      return <ImuPage m={m} />;
+    case "fft":
+      return <FftPage m={m} />;
+    case "wheel":
+      return <WheelPage m={m} />;
+    case "setup":
+      return <SetupPage m={m} />;
+  }
+}
+
+function AlarmRinging(props: { label: string; onDismiss: () => void }) {
+  return (
+    <View
+      class="absolute left-0 top-0 w-[466px] h-[466px] bg-[#1E1B4B] flex flex-col items-center justify-center gap-5"
+      focusable
+      onPress={props.onDismiss}
+    >
+      <Image class="w-[96px] h-[96px]" src="images/alarm_icon.png" />
+      <Text class="text-4xl text-white">{props.label}</Text>
+      <View class="w-[220px] h-[64px] rounded-[32px] bg-[#EA5858] flex items-center justify-center">
+        <Text class="text-2xl font-bold text-white">Dismiss</Text>
+      </View>
+    </View>
+  );
+}
+
+function StopwatchFactory(m: Focus<Model>) {
   return (
     <View class="w-[466px] h-[466px] bg-black overflow-hidden">
-      <Show when={m.page === "launcher"}>
-        <LauncherPage m={m} />
-      </Show>
-      <Show when={m.page === "fluid"}>
-        <FluidPage m={m} />
-      </Show>
-      <Show when={m.page === "alarm"}>
-        <AlarmClockPage m={m} />
-      </Show>
-      <Show when={m.page === "watch"}>
-        <WatchFacePage m={m} />
-      </Show>
-      <Show when={m.page === "stopwatch"}>
-        <StopwatchPage m={m} />
-      </Show>
-      <Show when={m.page === "badge"}>
-        <BadgePage m={m} />
-      </Show>
-      <Show when={m.page === "imu"}>
-        <ImuPage m={m} />
-      </Show>
-      <Show when={m.page === "fft"}>
-        <FftPage m={m} />
-      </Show>
-      <Show when={m.page === "wheel"}>
-        <WheelPage m={m} />
-      </Show>
-      <Show when={m.page === "setup"}>
-        <SetupPage m={m} />
-      </Show>
-
-      {/* Global Factory Alarm Ringing Screen */}
-      <Show when={m.alarmRinging}>
-        <View
-          class="absolute left-0 top-0 w-[466px] h-[466px] bg-[#1E1B4B] flex flex-col items-center justify-center gap-5"
-          focusable
-          onPress={() => alarmDismissRinging(m)}
-        >
-          <Image class="w-[96px] h-[96px]" src="images/alarm_icon.png" />
-          <Text class="text-4xl text-white">{m.alarmRingingLabel}</Text>
-          <View class="w-[220px] h-[64px] rounded-[32px] bg-[#EA5858] flex items-center justify-center">
-            <Text class="text-2xl font-bold text-white">Dismiss</Text>
-          </View>
-        </View>
+      <CurrentPage m={m} />
+      <Show when={m.alarm.ringing}>
+        {(alarm) => (
+          <AlarmRinging
+            label={formatClock(alarm.hour, alarm.minute)}
+            onDismiss={() => dismissAlarm(m)}
+          />
+        )}
       </Show>
     </View>
   );
 }
 
 export default defineApp({
-  schema: 1,
+  schema: 2,
   init,
-  view: StopwatchFactoryView,
+  view: StopwatchFactory,
   subscriptions,
 });

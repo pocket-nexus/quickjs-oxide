@@ -245,16 +245,16 @@ describe("perceus-ui/browser — Tailwind Mapper & ABGR Colors", () => {
     const files = [
       join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/app.tsx"),
       join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/widgets.tsx"),
-      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/pages/launcher.tsx"),
-      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/pages/watchface.tsx"),
-      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/pages/stopwatch.tsx"),
-      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/pages/fluid.tsx"),
-      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/pages/fft.tsx"),
-      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/pages/alarm.tsx"),
-      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/pages/setup.tsx"),
-      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/pages/imu.tsx"),
-      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/pages/wheel.tsx"),
-      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/pages/badge.tsx"),
+      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/apps/launcher.tsx"),
+      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/apps/watchface.tsx"),
+      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/apps/stopwatch.tsx"),
+      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/apps/fluid.tsx"),
+      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/apps/fft.tsx"),
+      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/apps/alarm.tsx"),
+      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/apps/setup.tsx"),
+      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/apps/imu.tsx"),
+      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/apps/wheel.tsx"),
+      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/apps/badge.tsx"),
       join(REPO_ROOT, "packages/perceus-ui/src/kit.tsx"),
       join(REPO_ROOT, "packages/perceus-ui/src/nav.tsx"),
     ];
@@ -596,25 +596,25 @@ describe("perceus-ui/browser — StopWatch Factory Full App Integration", () => 
       app.pulseButton("B", 1);
       app.stepOnce();
       app.stepOnce();
-      expect(app.getModel().swState).toBe(1);
+      expect(app.getModel().stopwatch.status).toBe("running");
 
-      const beforeMs = app.getModel().swElapsedMs;
+      const beforeMs = app.getModel().stopwatch.elapsedMs;
       for (let i = 0; i < 15; i++) {
         const f = app.stepOnce();
         expect(f.skippedIdle).toBe(false);
       }
-      expect(app.getModel().swElapsedMs).toBeGreaterThan(beforeMs + 150);
+      expect(app.getModel().stopwatch.elapsedMs).toBeGreaterThan(beforeMs + 150);
 
       // Record a lap via KEYA, pause via KEYB
       app.pulseButton("A", 1);
       app.stepOnce();
       app.stepOnce();
-      expect(app.getModel().swLaps.length).toBe(1);
+      expect(app.getModel().stopwatch.laps.length).toBe(1);
 
       app.pulseButton("B", 1);
       app.stepOnce();
       app.stepOnce();
-      expect(app.getModel().swState).toBe(2);
+      expect(app.getModel().stopwatch.status).toBe("paused");
 
       // Encode model & inspect DevTools snapshot
       const encoded = app.encodeModel();

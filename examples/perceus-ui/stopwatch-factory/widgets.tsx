@@ -1,23 +1,19 @@
 /** @jsxImportSource perceus-ui */
 /**
- * Shared Factory Widgets for StopWatch (466x466 round AMOLED).
+ * Shared factory widgets for the 466x466 round AMOLED.
  *
- * Pixel-faithful colors and dimensions from `apps/stopwatch-factory/`:
- *   - StatusBar: `#EDF4FF` pill (158x65, rounded-27), tap to dismiss immediately
- *   - Dialog: 404x202 `#2B2B2B` rounded-58 with solid `#EA5858` / `#4AD78C` / `#515151` buttons
- *   - OkButton: 374x130 `#4AD78C` green confirm pill
+ * Colours and dimensions follow `apps/stopwatch-factory/`:
+ *   - StatusBar: `#EDF4FF` pill (158x65, rounded-27), tap to dismiss
+ *   - FactoryDialog: 404x202 `#2B2B2B` card with `#EA5858` / `#4AD78C` / `#515151` buttons
+ *   - OkButton: 374x130 `#4AD78C` confirm pill
  *   - FactoryToggle: 80x44 `#53BD65` / `#3A3A3A` switch
- *   - MenuItem: 374x119 `#4C4C4C` rounded-60 pill
- *   - TopClock: centered HH:MM readout at top of circular panel
+ *   - Stepper: 150x180 `#343434` column with +/- keys around a value
+ *   - TopClock: centred `HH:MM` at the top of the dial
  */
 
 import { Image, Show, Text, View } from "perceus-ui";
 
-export function StatusBar(props: {
-  level: number;
-  charging: boolean;
-  onTap: () => void;
-}) {
+export function StatusBar(props: { level: number; charging: boolean; onTap: () => void }) {
   const fillW = Math.max(0, Math.min(26, Math.floor((props.level * 26) / 100)));
   return (
     <View
@@ -51,25 +47,15 @@ export function StatusBar(props: {
   );
 }
 
-export function TopClock(props: {
-  timeText: string;
-  tintBlue: boolean;
-  onTap?: () => void;
-}) {
+export function TopClock(props: { text: string; tone: "white" | "blue"; onTap: () => void }) {
   return (
     <View
       class="absolute left-[163px] top-[8px] w-[140px] h-[34px] flex items-center justify-center"
-      focusable={props.onTap !== undefined}
+      focusable
       onPress={props.onTap}
     >
-      <Text
-        class={
-          props.tintBlue
-            ? "text-xl text-[#93C5FD]"
-            : "text-xl text-white"
-        }
-      >
-        {props.timeText}
+      <Text class={props.tone === "blue" ? "text-xl text-[#93C5FD]" : "text-xl text-white"}>
+        {props.text}
       </Text>
     </View>
   );
@@ -77,8 +63,8 @@ export function TopClock(props: {
 
 export function FactoryDialog(props: {
   question: string;
-  confirm: string;
-  danger: boolean;
+  confirmLabel: string;
+  tone: "danger" | "confirm";
   onConfirm: () => void;
   onCancel: () => void;
 }) {
@@ -90,21 +76,15 @@ export function FactoryDialog(props: {
         </Text>
         <View
           class={
-            props.danger
+            props.tone === "danger"
               ? "absolute left-[36px] top-[106px] w-[148px] h-[63px] rounded-[32px] bg-[#EA5858] items-center justify-center"
               : "absolute left-[36px] top-[106px] w-[148px] h-[63px] rounded-[32px] bg-[#4AD78C] items-center justify-center"
           }
           focusable
           onPress={props.onConfirm}
         >
-          <Text
-            class={
-              props.danger
-                ? "text-2xl text-white"
-                : "text-2xl text-[#0F5831]"
-            }
-          >
-            {props.confirm}
+          <Text class={props.tone === "danger" ? "text-2xl text-white" : "text-2xl text-[#0F5831]"}>
+            {props.confirmLabel}
           </Text>
         </View>
         <View
@@ -119,14 +99,14 @@ export function FactoryDialog(props: {
   );
 }
 
-export function OkButton(props: { label: string; onPress: () => void }) {
+export function OkButton(props: { onPress: () => void }) {
   return (
     <View
       class="absolute left-[46px] top-[343px] w-[374px] h-[130px] rounded-[77px] bg-[#4AD78C] flex items-center justify-center"
       focusable
       onPress={props.onPress}
     >
-      <Text class="text-2xl font-bold text-[#0F5831]">{props.label}</Text>
+      <Text class="text-2xl font-bold text-[#0F5831]">OK</Text>
     </View>
   );
 }
@@ -159,19 +139,68 @@ export function FactoryToggle(props: {
   );
 }
 
-export function MenuItem(props: {
+/** A labelled on/off row, 374x100, as used by the Setup screens. */
+export function ToggleRow(props: {
   top: number;
   label: string;
-  onPress: () => void;
+  on: boolean;
+  onToggle: () => void;
 }) {
   return (
     <View
-      class="absolute left-[46px] top-0 w-[374px] h-[86px] rounded-[43px] bg-[#4C4C4C] flex items-center justify-center"
+      class="absolute left-[46px] top-0 w-[374px] h-[100px]"
       style={{ translateY: props.top }}
-      focusable
-      onPress={props.onPress}
     >
-      <Text class="text-2xl text-white">{props.label}</Text>
+      <Text class="absolute left-[24px] top-[34px] w-[220px] h-[32px] text-2xl text-white">
+        {props.label}
+      </Text>
+      <FactoryToggle left={262} top={28} on={props.on} onToggle={props.onToggle} />
+    </View>
+  );
+}
+
+/** One of the two +/- value columns of the time pickers. */
+export function Stepper(props: {
+  column: "left" | "right";
+  value: string;
+  onIncrement: () => void;
+  onDecrement: () => void;
+}) {
+  return (
+    <View
+      class={
+        props.column === "left"
+          ? "absolute left-[66px] top-[128px] w-[150px] h-[180px] rounded-[40px] bg-[#343434] flex flex-col items-center justify-between py-3"
+          : "absolute left-[250px] top-[128px] w-[150px] h-[180px] rounded-[40px] bg-[#343434] flex flex-col items-center justify-between py-3"
+      }
+    >
+      <View
+        class="w-[110px] h-[44px] rounded-[22px] bg-[#515151] flex items-center justify-center"
+        focusable
+        onPress={props.onIncrement}
+      >
+        <Text class="text-2xl font-bold text-white">+</Text>
+      </View>
+      <Text class="text-4xl text-white">{props.value}</Text>
+      <View
+        class="w-[110px] h-[44px] rounded-[22px] bg-[#515151] flex items-center justify-center"
+        focusable
+        onPress={props.onDecrement}
+      >
+        <Text class="text-2xl font-bold text-white">-</Text>
+      </View>
+    </View>
+  );
+}
+
+/** Centred screen title, 34 px tall, at a given distance from the top. */
+export function ScreenTitle(props: { top: number; text: string }) {
+  return (
+    <View
+      class="absolute left-0 top-0 w-[466px] h-[34px] flex items-center justify-center"
+      style={{ translateY: props.top }}
+    >
+      <Text class="text-2xl font-bold text-white">{props.text}</Text>
     </View>
   );
 }
