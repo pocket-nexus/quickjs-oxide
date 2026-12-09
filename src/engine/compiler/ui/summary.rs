@@ -1569,6 +1569,8 @@ impl<'a> SummaryAnalyzer<'a> {
                             role,
                             callee,
                             &args,
+                            &arg_syms,
+                            &local_syms,
                             helpers,
                             param_reads,
                             buffer_reads,
@@ -2318,6 +2320,8 @@ impl<'a> SummaryAnalyzer<'a> {
         role: ScanRole,
         callee: SymVal,
         args: &[SymVal],
+        arg_syms: &[SymVal],
+        local_syms: &[SymVal],
         helpers: &[HelperSummary],
         param_reads: &mut [BTreeSet<ModelPath>],
         buffer_reads: &mut BTreeSet<u16>,
@@ -2616,12 +2620,15 @@ impl<'a> SummaryAnalyzer<'a> {
                         };
                         for cb_arg in args.iter().skip(1) {
                             if let SymVal::Closure(cb_fid) = cb_arg {
-                                let mut cb_reads = vec![BTreeSet::new(); 1];
+                                let mut cb_reads = vec![BTreeSet::new(); param_reads.len().max(1)];
                                 let mut cb_w = (BTreeSet::new(), BTreeSet::new(), Vec::new());
                                 let mut cb_c = BTreeSet::new();
                                 let mut cb_l = Vec::new();
                                 let mut cb_v = 0usize;
-                                self.closure_env_stack.push(BTreeMap::new());
+                                let c_env = self.derive_child_closure_syms(
+                                    mod_id, *cb_fid, arg_syms, local_syms,
+                                );
+                                self.closure_env_stack.push(c_env);
                                 self.scan_function_ir(
                                     mod_id,
                                     *cb_fid,
@@ -2639,6 +2646,11 @@ impl<'a> SummaryAnalyzer<'a> {
                                     &mut cb_v,
                                 );
                                 self.closure_env_stack.pop();
+                                for (pi, creads) in cb_reads.into_iter().enumerate() {
+                                    if let Some(dst) = param_reads.get_mut(pi) {
+                                        dst.extend(creads);
+                                    }
+                                }
                             }
                         }
                         if ik == IntrinsicKind::Find
@@ -3707,6 +3719,8 @@ impl<'a> SummaryAnalyzer<'a> {
                             role,
                             callee,
                             &args,
+                            arg_syms,
+                            local_syms,
                             helpers,
                             param_reads,
                             buffer_reads,

@@ -48,6 +48,14 @@ use crate::engine::value::JsString;
 /// `(function_name, module_id, span, expect_tree_unique)` registered for `PUI801` verification.
 pub type OwnershipObligation = (String, ModuleId, Span, bool);
 
+/// Single array traversal segment inside a nested `<For>` / `<Index>` row lens.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ArrayLensStep {
+    pub arr_chain: Vec<String>,
+    /// `Some((key_field, is_string_key))` for `<For>`, `None` for positional `<Index>`.
+    pub key: Option<(String, bool)>,
+}
+
 /// Lens kind targeting a sub-slice of `Model` when a transaction is dispatched (`Implementation §2.5`).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LensKind {
@@ -63,6 +71,12 @@ pub enum LensKind {
     },
     /// Positional `<Index>` row lens (`tx(item, ...)` inside `<Index each={m.a.items}>`).
     ArrayRowByIndex { arr_chain: Vec<String> },
+    /// Multi-level nested `<For>` / `<Index>` row lens (e.g. `m.groups[g.id].members[mb.code]`)
+    /// or row sub-field slice (`m.items[it.id].sub`).
+    NestedArrayPath {
+        levels: Vec<ArrayLensStep>,
+        tail_fields: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -559,7 +573,7 @@ impl<'a> UpdaterCache<'a> {
             "pop" | "shift" | "clear" => vec![],
             "truncate" | "removeAt" => vec![TsTypeHint::Number],
             "insert" | "set" => vec![TsTypeHint::Number, TsTypeHint::Unknown],
-            "swap" => vec![TsTypeHint::Number, TsTypeHint::Number],
+            "swap" | "move" => vec![TsTypeHint::Number, TsTypeHint::Number],
             "removeWhere" => vec![TsTypeHint::Unknown],
             _ => return Err(format!("unsupported 1-step linear array op `{op}`")),
         };
@@ -572,6 +586,12 @@ impl<'a> UpdaterCache<'a> {
         // If `removeWhere`, ensure `removeAt` exists first so `removeWhere` can call it via `CallLinear`!
         let remove_at_dep = if op == "removeWhere" {
             Some(self.ensure_1step_array_op(arr_ty, "removeAt", mod_id, span)?)
+        } else {
+            None
+        };
+        // If `move`, ensure `swap` exists first so `move` shifts via linear adjacent swaps!
+        let swap_dep = if op == "move" {
+            Some(self.ensure_1step_array_op(arr_ty, "swap", mod_id, span)?)
         } else {
             None
         };
@@ -782,6 +802,102 @@ impl<'a> UpdaterCache<'a> {
                 b.emit(Instruction::GetArg(0));
                 b.emit(Instruction::Return);
             }
+            "move" => {
+                let (swap_name, swap_loc, _) = swap_dep.expect("swap synthesized");
+                let swap_cv = b.capture_parent_local(swap_loc, &swap_name, false, false)?;
+                let len_loc = b.alloc_local(Some("len"), false, false, TsTypeHint::Number)?;
+                let k_loc = b.alloc_local(Some("k"), false, false, TsTypeHint::Number)?;
+
+                let done = b.new_label();
+                let fwd_top = b.new_label();
+                let bwd_top = b.new_label();
+
+                b.emit(Instruction::GetArg(0));
+                b.get_field("length")?;
+                b.emit(Instruction::PutLocal(len_loc));
+
+                // Guard `from === to || from < 0 || from >= len || to < 0 || to >= len`
+                b.emit(Instruction::GetArg(1));
+                b.emit(Instruction::GetArg(2));
+                b.emit(Instruction::StrictEq);
+                b.emit_jump(JumpOp::IfTrue, done);
+
+                b.emit(Instruction::GetArg(1));
+                b.push_i32(0);
+                b.emit(Instruction::Lt);
+                b.emit_jump(JumpOp::IfTrue, done);
+
+                b.emit(Instruction::GetArg(1));
+                b.emit(Instruction::GetLocal(len_loc));
+                b.emit(Instruction::Gte);
+                b.emit_jump(JumpOp::IfTrue, done);
+
+                b.emit(Instruction::GetArg(2));
+                b.push_i32(0);
+                b.emit(Instruction::Lt);
+                b.emit_jump(JumpOp::IfTrue, done);
+
+                b.emit(Instruction::GetArg(2));
+                b.emit(Instruction::GetLocal(len_loc));
+                b.emit(Instruction::Gte);
+                b.emit_jump(JumpOp::IfTrue, done);
+
+                b.emit(Instruction::GetArg(1));
+                b.emit(Instruction::PutLocal(k_loc));
+
+                b.emit(Instruction::GetArg(1));
+                b.emit(Instruction::GetArg(2));
+                b.emit(Instruction::Lt);
+                b.emit_jump(JumpOp::IfFalse, bwd_top);
+
+                // Forward shift: from < to -> swap(k, k + 1) while k < to
+                b.bind_label(fwd_top)?;
+                b.emit(Instruction::GetLocal(k_loc));
+                b.emit(Instruction::GetArg(2));
+                b.emit(Instruction::Lt);
+                b.emit_jump(JumpOp::IfFalse, done);
+
+                b.emit(Instruction::GetVarRef(swap_cv));
+                b.emit(Instruction::GetArg(0));
+                b.emit(Instruction::GetLocal(k_loc));
+                b.emit(Instruction::GetLocal(k_loc));
+                b.push_i32(1);
+                b.emit(Instruction::Add);
+                b.emit(Instruction::Call(3));
+                b.emit(Instruction::PutArg(0));
+
+                b.emit(Instruction::GetLocal(k_loc));
+                b.push_i32(1);
+                b.emit(Instruction::Add);
+                b.emit(Instruction::PutLocal(k_loc));
+                b.emit_jump(JumpOp::Goto, fwd_top);
+
+                // Backward shift: from > to -> swap(k, k - 1) while k > to
+                b.bind_label(bwd_top)?;
+                b.emit(Instruction::GetLocal(k_loc));
+                b.emit(Instruction::GetArg(2));
+                b.emit(Instruction::Gt);
+                b.emit_jump(JumpOp::IfFalse, done);
+
+                b.emit(Instruction::GetVarRef(swap_cv));
+                b.emit(Instruction::GetArg(0));
+                b.emit(Instruction::GetLocal(k_loc));
+                b.emit(Instruction::GetLocal(k_loc));
+                b.push_i32(1);
+                b.emit(Instruction::Sub);
+                b.emit(Instruction::Call(3));
+                b.emit(Instruction::PutArg(0));
+
+                b.emit(Instruction::GetLocal(k_loc));
+                b.push_i32(1);
+                b.emit(Instruction::Sub);
+                b.emit(Instruction::PutLocal(k_loc));
+                b.emit_jump(JumpOp::Goto, bwd_top);
+
+                b.bind_label(done)?;
+                b.emit(Instruction::GetArg(0));
+                b.emit(Instruction::Return);
+            }
             "removeWhere" => {
                 let (rem_name, rem_loc, _) = remove_at_dep.expect("removeAt synthesized");
                 let rem_cv = b.capture_parent_local(rem_loc, &rem_name, false, false)?;
@@ -959,6 +1075,39 @@ pub(crate) fn compile_transactions(
     links: &BundleModuleLinks,
     strict_mode: bool,
 ) -> Result<CompiledTransactions, String> {
+    // Detach promoted inline `update(target, (d) => ...)` functions from their handler arrows
+    // and attach them to `functions[0].constants` (Optimized-only so Reference stays untouched!).
+    let inline_sites: Vec<(
+        ModuleId,
+        crate::engine::compiler::ui::module_graph::InlineUpdateSite,
+    )> = prog
+        .inline_update_txs
+        .iter()
+        .map(|(&(m, _, _), &s)| (m, s))
+        .collect();
+    for (mod_id, site) in inline_sites {
+        let tree = &mut prog.modules[mod_id].tree;
+        if let Some(slot) = tree.functions[site.owner_fn]
+            .constants
+            .get_mut(site.const_idx as usize)
+        {
+            *slot = IrConstant::Primitive(crate::engine::value::PrimitiveValue::Int(0));
+        }
+        if let Some(op) = tree.functions[site.owner_fn].ops.get_mut(site.make_op_idx) {
+            op.op = IrOp::Bytecode(Instruction::Undefined);
+        }
+        if let Some(parent_link) = tree.functions[site.inline_fn].parent.as_mut() {
+            parent_link.function = 0;
+        }
+        let root_consts = &mut tree.functions[0].constants;
+        if !root_consts
+            .iter()
+            .any(|c| matches!(c, IrConstant::Child(fid) if *fid == site.inline_fn))
+        {
+            root_consts.push(IrConstant::Child(site.inline_fn));
+        }
+    }
+
     let schemas = layout.shared_ts_schemas();
     let mut cache = UpdaterCache::new(layout, schemas.clone(), linker);
     let mut extra_module_closures: BTreeMap<ModuleId, Vec<(u16, ModuleClosureTarget)>> =
@@ -3665,6 +3814,7 @@ fn try_rewrite_draft_mutation_at(
                 | "removeAt"
                 | "removeWhere"
                 | "swap"
+                | "move"
         ) && let Some(next_c) = try_rewrite_draft_array_method(
             prog,
             layout,
@@ -4254,7 +4404,7 @@ fn try_rewrite_draft_array_method(
             });
             shapes_emitted.push(format!("array-{method_name}:{upd_name}"));
         }
-        "insert" | "swap" => {
+        "insert" | "swap" | "move" => {
             if arg_tmps.len() < 2 {
                 return Ok(None);
             }
@@ -6425,6 +6575,243 @@ pub(crate) fn synthesize_step_pipeline(
                     )?;
                     lens_tx_wrappers.insert((txm.tx_idx, lens.lens_id), (wn, wl));
                 }
+                LensKind::NestedArrayPath {
+                    levels,
+                    tail_fields,
+                } => {
+                    // Resolve types at every nesting level from `root_ty` downward
+                    let mut parent_tys: Vec<ModelType> = Vec::with_capacity(levels.len());
+                    let mut arr_tys: Vec<ModelType> = Vec::with_capacity(levels.len());
+                    let mut elem_tys: Vec<ModelType> = Vec::with_capacity(levels.len());
+                    let mut cur_ty = root_ty.clone();
+                    for lvl in levels {
+                        parent_tys.push(cur_ty.clone());
+                        let arr_ty = layout
+                            .resolve_field_chain(&cur_ty, &lvl.arr_chain)
+                            .unwrap_or_else(|| {
+                                ModelType::Array(Box::new(ModelType::PermissivePlain))
+                            });
+                        let elem_ty = match &arr_ty {
+                            ModelType::Array(inner) => (**inner).clone(),
+                            _ => ModelType::PermissivePlain,
+                        };
+                        arr_tys.push(arr_ty);
+                        elem_tys.push(elem_ty.clone());
+                        cur_ty = elem_ty;
+                    }
+
+                    let mut cur_name = txm.compiled_fn_name.clone();
+                    let mut cur_loc = txm.compiled_fn_local;
+                    let mut cur_hints: Vec<TsTypeHint> = extra_hints.clone();
+
+                    if !tail_fields.is_empty() {
+                        let inner_elem_ty = elem_tys
+                            .last()
+                            .cloned()
+                            .unwrap_or_else(|| lens.slice_type.clone());
+                        let (wn, wl) = cache.wrap_updater_along_struct_chain(
+                            &inner_elem_ty,
+                            tail_fields,
+                            &cur_name,
+                            cur_loc,
+                            &cur_hints,
+                            entry_mod,
+                            entry_span,
+                        )?;
+                        cur_name = wn;
+                        cur_loc = wl;
+                    }
+
+                    for lvl_idx in (0..levels.len()).rev() {
+                        let lvl = &levels[lvl_idx];
+                        let arr_ty = &arr_tys[lvl_idx];
+                        let parent_ty = &parent_tys[lvl_idx];
+                        let arr_hint = layout.ts_hint_for(arr_ty);
+                        let inner_extra = cur_hints.len();
+                        let uid = cache.next_uid;
+                        cache.next_uid += 1;
+                        let step_name = format!("__pui_nrow_{uid}_l{lvl_idx}_tx{}", txm.tx_id);
+                        let mut rb = StackFnBuilder::new(Some(&step_name));
+                        rb.add_param("arr", arr_hint)?;
+                        let key_hint = match &lvl.key {
+                            Some((_, true)) => TsTypeHint::Primitive,
+                            _ => TsTypeHint::Number,
+                        };
+                        rb.add_param("k", key_hint)?;
+                        for (ei, &eh) in cur_hints.iter().enumerate() {
+                            rb.add_param(&format!("a{ei}"), eh)?;
+                        }
+                        rb.set_return_hint(arr_hint);
+
+                        let matched_loc =
+                            rb.alloc_local(Some("mIdx"), false, false, TsTypeHint::Number)?;
+                        let has_match = rb.new_label();
+
+                        if let Some((key_field, _)) = &lvl.key {
+                            let i_loc =
+                                rb.alloc_local(Some("i"), false, false, TsTypeHint::Number)?;
+                            let n_loc =
+                                rb.alloc_local(Some("n"), false, false, TsTypeHint::Number)?;
+                            rb.push_i32(-1);
+                            rb.emit(Instruction::PutLocal(matched_loc));
+                            rb.push_i32(0);
+                            rb.emit(Instruction::PutLocal(i_loc));
+                            rb.emit(Instruction::GetArg(0));
+                            rb.get_field("length")?;
+                            rb.emit(Instruction::PutLocal(n_loc));
+
+                            let top = rb.new_label();
+                            let found_lbl = rb.new_label();
+                            let done_scan = rb.new_label();
+                            rb.bind_label(top)?;
+                            rb.emit(Instruction::GetLocal(i_loc));
+                            rb.emit(Instruction::GetLocal(n_loc));
+                            rb.emit(Instruction::Lt);
+                            rb.emit_jump(JumpOp::IfFalse, done_scan);
+
+                            rb.emit(Instruction::GetArg(0));
+                            rb.emit(Instruction::GetLocal(i_loc));
+                            rb.emit(Instruction::GetArrayEl);
+                            rb.get_field(key_field)?;
+                            rb.emit(Instruction::GetArg(1));
+                            rb.emit(Instruction::StrictEq);
+                            rb.emit_jump(JumpOp::IfTrue, found_lbl);
+
+                            rb.emit(Instruction::GetLocal(i_loc));
+                            rb.push_i32(1);
+                            rb.emit(Instruction::Add);
+                            rb.emit(Instruction::PutLocal(i_loc));
+                            rb.emit_jump(JumpOp::Goto, top);
+
+                            rb.bind_label(found_lbl)?;
+                            rb.emit(Instruction::GetLocal(i_loc));
+                            rb.emit(Instruction::PutLocal(matched_loc));
+
+                            rb.bind_label(done_scan)?;
+                            rb.emit(Instruction::GetLocal(matched_loc));
+                            rb.push_i32(0);
+                            rb.emit(Instruction::Gte);
+                            rb.emit_jump(JumpOp::IfTrue, has_match);
+
+                            let drop_cv = rb.capture_parent_local(
+                                record_dropped_loc,
+                                "__pui_recordDroppedRowMessage",
+                                false,
+                                false,
+                            )?;
+                            rb.emit(Instruction::GetVarRef(drop_cv));
+                            rb.emit(Instruction::Call(0));
+                            rb.emit(Instruction::Drop);
+                            rb.emit(Instruction::GetArg(0));
+                            rb.emit(Instruction::Return);
+                        } else {
+                            let oob = rb.new_label();
+                            rb.emit(Instruction::GetArg(1));
+                            rb.emit(Instruction::PutLocal(matched_loc));
+                            rb.emit(Instruction::GetLocal(matched_loc));
+                            rb.push_i32(0);
+                            rb.emit(Instruction::Lt);
+                            rb.emit_jump(JumpOp::IfTrue, oob);
+                            rb.emit(Instruction::GetLocal(matched_loc));
+                            rb.emit(Instruction::GetArg(0));
+                            rb.get_field("length")?;
+                            rb.emit(Instruction::Gte);
+                            rb.emit_jump(JumpOp::IfFalse, has_match);
+                            rb.bind_label(oob)?;
+                            rb.emit(Instruction::GetArg(0));
+                            rb.emit(Instruction::Return);
+                        }
+
+                        rb.bind_label(has_match)?;
+                        if lvl_idx == 0 {
+                            if lvl.key.is_some() {
+                                let (_, regs_loc) = dirty_slots
+                                    .ensure_array_path_regions(&lvl.arr_chain, cache.linker)?;
+                                let notify_cv = rb.capture_parent_local(
+                                    dirty_slots.notify_dirty_row_local,
+                                    "__pui_notify_dirty_row",
+                                    false,
+                                    false,
+                                )?;
+                                let regs_cv = rb.capture_parent_local(
+                                    regs_loc,
+                                    "__pui_arr_regs",
+                                    false,
+                                    false,
+                                )?;
+                                rb.emit(Instruction::GetVarRef(notify_cv));
+                                rb.emit(Instruction::GetVarRef(regs_cv));
+                                rb.emit(Instruction::GetLocal(matched_loc));
+                                rb.emit(Instruction::Call(2));
+                                rb.emit(Instruction::Drop);
+                            }
+                            let epath = ModelPath::ArrayElements(lvl.arr_chain.clone());
+                            let d0_mask = dirty
+                                .domains
+                                .first()
+                                .map(|d| d.write_mask_for([&epath]))
+                                .unwrap_or_default();
+                            for (w_i, &bits) in d0_mask.words.iter().enumerate() {
+                                if bits != 0
+                                    && let Some(&w_loc) =
+                                        dirty_slots.domain_words.first().and_then(|v| v.get(w_i))
+                                {
+                                    let wname = format!("__pui_d0_w{w_i}");
+                                    let wcv =
+                                        rb.capture_parent_local(w_loc, &wname, false, false)?;
+                                    rb.emit(Instruction::GetVarRef(wcv));
+                                    rb.push_i32(bits as i32);
+                                    rb.emit(Instruction::BitOr);
+                                    rb.emit(Instruction::PutVarRef(wcv));
+                                }
+                            }
+                        }
+
+                        let inner_cv = rb.capture_parent_local(cur_loc, &cur_name, false, false)?;
+                        rb.emit_reuse_array_with(
+                            |b2| {
+                                b2.emit(Instruction::GetArg(0));
+                                Ok(())
+                            },
+                            |b2| {
+                                b2.emit(Instruction::GetLocal(matched_loc));
+                                Ok(())
+                            },
+                            |b2| {
+                                b2.emit(Instruction::GetVarRef(inner_cv));
+                                b2.emit(Instruction::GetArg(0));
+                                b2.emit(Instruction::GetLocal(matched_loc));
+                                b2.emit(Instruction::GetArrayEl);
+                                for ei in 0..inner_extra {
+                                    b2.emit(Instruction::GetArg((2 + ei) as u16));
+                                }
+                                b2.emit(Instruction::Call((1 + inner_extra) as u16));
+                                Ok(())
+                            },
+                        )?;
+                        rb.emit(Instruction::Return);
+                        let step_uf = rb.finish("__pui_tx.ts", schemas.clone())?;
+                        let (step_reg_name, step_reg_loc) =
+                            cache.register_fn(step_name, step_uf, entry_mod, entry_span, true)?;
+
+                        let mut next_hints = Vec::with_capacity(1 + cur_hints.len());
+                        next_hints.push(key_hint);
+                        next_hints.extend(cur_hints);
+                        let (wn, wl) = cache.wrap_updater_along_struct_chain(
+                            parent_ty,
+                            &lvl.arr_chain,
+                            &step_reg_name,
+                            step_reg_loc,
+                            &next_hints,
+                            entry_mod,
+                            entry_span,
+                        )?;
+                        cur_name = wn;
+                        cur_loc = wl;
+                        cur_hints = next_hints;
+                    }
+                    lens_tx_wrappers.insert((txm.tx_idx, lens.lens_id), (cur_name, cur_loc));
+                }
             }
         }
     }
@@ -6443,10 +6830,15 @@ pub(crate) fn synthesize_step_pipeline(
     sb.set_return_hint(root_hint);
 
     let has_non_root_lenses = lenses.lenses.iter().any(|l| l.lens_id != 0);
-    let any_tx_has_args = tx_out
-        .txs
+    let any_nested_lens_keys = lenses
+        .lenses
         .iter()
-        .any(|t| prog.reachable_txs.contains(&t.tx_idx) && !t.user_arg_shapes.is_empty());
+        .any(|l| matches!(&l.kind, LensKind::NestedArrayPath { levels, .. } if levels.len() > 1));
+    let any_tx_has_args = any_nested_lens_keys
+        || tx_out
+            .txs
+            .iter()
+            .any(|t| prog.reachable_txs.contains(&t.tx_idx) && !t.user_arg_shapes.is_empty());
     let any_tx_has_non_scalar_args = tx_out.txs.iter().any(|t| {
         prog.reachable_txs.contains(&t.tx_idx)
             && !t.user_arg_shapes.is_empty()
@@ -6571,6 +6963,7 @@ pub(crate) fn synthesize_step_pipeline(
             sb.emit(Instruction::StrictEq);
             sb.emit_jump(JumpOp::IfFalse, next_lens_lbl);
 
+            let mut extra_key_locs: Vec<u16> = Vec::new();
             let rk_tmp = match &lens.kind {
                 LensKind::ArrayRowByKey { is_string_key, .. } => {
                     let t = sb.alloc_local(None, false, false, TsTypeHint::Unknown)?;
@@ -6600,6 +6993,44 @@ pub(crate) fn synthesize_step_pipeline(
                     let t = sb.alloc_local(None, false, false, TsTypeHint::Number)?;
                     let cv =
                         sb.capture_parent_local(slot_rkn_loc, "__pui_slotRowKeyNum", false, false)?;
+                    sb.emit(Instruction::GetVarRef(cv));
+                    sb.emit(Instruction::GetArg(1));
+                    sb.emit(Instruction::Call(1));
+                    sb.emit(Instruction::PutLocal(t));
+                    Some(t)
+                }
+                LensKind::NestedArrayPath { levels, .. } => {
+                    // Outer keys `0..levels.len()-1` live after `user_argc` in flat arg ring!
+                    for (k_i, lvl) in levels[..levels.len().saturating_sub(1)].iter().enumerate() {
+                        let is_str = matches!(lvl.key, Some((_, true)));
+                        let kl = sb.alloc_local(None, false, false, TsTypeHint::Unknown)?;
+                        let (rname, rloc) = if is_str {
+                            ("__pui_readArgStr", read_str_loc)
+                        } else {
+                            ("__pui_readArgNum", read_num_loc)
+                        };
+                        let rcv = sb.capture_parent_local(rloc, rname, false, false)?;
+                        sb.emit(Instruction::GetVarRef(rcv));
+                        sb.emit(Instruction::GetLocal(arg_s_loc));
+                        let off = user_argc + k_i;
+                        if off > 0 {
+                            sb.push_i32(off as i32);
+                            sb.emit(Instruction::Add);
+                        }
+                        sb.emit(Instruction::Call(1));
+                        sb.emit(Instruction::PutLocal(kl));
+                        extra_key_locs.push(kl);
+                    }
+                    // Innermost key lives in `slotRowKeyStr` / `slotRowKeyNum`!
+                    let inner_is_str = levels
+                        .last()
+                        .is_some_and(|l| matches!(l.key, Some((_, true))));
+                    let t = sb.alloc_local(None, false, false, TsTypeHint::Unknown)?;
+                    let cv = if inner_is_str {
+                        sb.capture_parent_local(slot_rks_loc, "__pui_slotRowKeyStr", false, false)?
+                    } else {
+                        sb.capture_parent_local(slot_rkn_loc, "__pui_slotRowKeyNum", false, false)?
+                    };
                     sb.emit(Instruction::GetVarRef(cv));
                     sb.emit(Instruction::GetArg(1));
                     sb.emit(Instruction::Call(1));
@@ -6638,6 +7069,10 @@ pub(crate) fn synthesize_step_pipeline(
             sb.emit(Instruction::GetVarRef(wcv));
             sb.emit(Instruction::GetArg(0));
             let mut argc = 1u16;
+            for &ekl in &extra_key_locs {
+                sb.emit(Instruction::GetLocal(ekl));
+                argc += 1;
+            }
             if let Some(rkt) = rk_tmp {
                 sb.emit(Instruction::GetLocal(rkt));
                 argc += 1;

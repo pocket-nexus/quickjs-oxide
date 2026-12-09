@@ -1771,10 +1771,15 @@ function reconcileChildList(
   endAnchor: number,
   focusCtx: FocusInherited,
 ): VNodeInstance[] {
-  const flat: PuiNode[] = [];
-  flattenChildNodes(rawChildren, flat);
+  // Preserve positional child slots (`null`/`false`/`undefined` as `"empty"` and `Fragment` as `"fragment"`)
+  // so toggling `{cond && <A/>}` never shifts or destroys following sibling `keepAlive` / `local(...)` subtrees!
+  const items: readonly PuiNode[] = Array.isArray(rawChildren)
+    ? rawChildren
+    : rawChildren === undefined
+      ? []
+      : [rawChildren];
 
-  const newLen = flat.length;
+  const newLen = items.length;
   const oldLen = oldChildren.length;
 
   // Trim excess old children from the end first
@@ -1789,7 +1794,7 @@ function reconcileChildList(
   let cursorAnchor = endAnchor;
   for (let i = newLen - 1; i >= 0; i--) {
     const prev = i < oldLen ? oldChildren[i]! : null;
-    const updated = reconcileNode(parentNode, prev, flat[i], cursorAnchor, focusCtx);
+    const updated = reconcileNode(parentNode, prev, items[i], cursorAnchor, focusCtx);
     next[i] = updated;
     const firstNode = getFirstHostNode(updated);
     if (firstNode > 0) {
@@ -2090,8 +2095,21 @@ function reconcileNode(
     intrinsicTag === "__pui_surface"
   ) {
     let inst: VNodeInstance;
-    if (oldV && oldV.kind === "host" && oldV.tag === intrinsicTag) {
-      inst = oldV;
+    let canReuseHost =
+      oldV !== null && oldV.kind === "host" && oldV.tag === intrinsicTag;
+    if (canReuseHost && oldV!.lastStyleProps) {
+      const nextStyle = props.style as StyleProps | undefined;
+      const prevKeys = Object.keys(oldV!.lastStyleProps) as Array<keyof StyleProps>;
+      for (let i = 0; i < prevKeys.length; i++) {
+        const k = prevKeys[i]!;
+        if (!nextStyle || typeof nextStyle[k] !== "number") {
+          canReuseHost = false;
+          break;
+        }
+      }
+    }
+    if (canReuseHost) {
+      inst = oldV!;
     } else {
       if (oldV) destroyVInst(oldV, true);
       inst = createEmptyVInst("host", intrinsicTag);

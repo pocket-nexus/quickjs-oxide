@@ -808,12 +808,17 @@ fn validate_style_attr(
                 return;
             }
 
-            // On a host element, allow `style={props.style}` forwarding inside non-root components.
+            // On a host element, allow `style={props.style}` or destructured `style={style}`
+            // forwarding inside non-root components.
             let forwards_style_prop = !is_root_or_focus_component(prog, mod_id, owner_fn)
-                && ops[r.clone()].iter().any(|sop| {
+                && (ops[r.clone()].iter().any(|sop| {
                     matches!(sop.op, IrOp::Bytecode(Instruction::GetField(kc))
                         if ir_const_string(func, kc).as_deref() == Some("style"))
-                })
+                }) || is_destructured_style_local(
+                    &prog.modules[mod_id].tree,
+                    owner_fn,
+                    r.clone(),
+                ))
                 && !ops[r.clone()].iter().any(|sop| {
                     matches!(
                         sop.op,
@@ -835,6 +840,60 @@ fn validate_style_attr(
             }
         }
     }
+}
+
+fn is_destructured_style_local(
+    tree: &crate::engine::compiler::FunctionTree,
+    owner_fn: FunctionId,
+    range: Range<usize>,
+) -> bool {
+    let func = &tree.functions[owner_fn];
+    if range.len() != 1 {
+        return false;
+    }
+    let IrOp::Bytecode(Instruction::GetLocal(target_loc) | Instruction::GetLocalCheck(target_loc)) =
+        func.ops[range.start].op
+    else {
+        return false;
+    };
+    let mut saw_style_get = false;
+    let mut any_style_get = false;
+    for (idx, sop) in func.ops.iter().enumerate() {
+        if idx >= range.start {
+            break;
+        }
+        match sop.op {
+            IrOp::Bytecode(Instruction::GetField(kc) | Instruction::GetField2(kc))
+                if ir_const_string(func, kc).as_deref() == Some("style") =>
+            {
+                saw_style_get = true;
+                any_style_get = true;
+            }
+            IrOp::Bytecode(
+                Instruction::InitializeLocal(dst)
+                | Instruction::PutLocal(dst)
+                | Instruction::PutLocalCheck(dst)
+                | Instruction::SetLocal(dst)
+                | Instruction::SetLocalCheck(dst),
+            ) => {
+                if dst == target_loc && saw_style_get {
+                    return true;
+                }
+                saw_style_get = false;
+            }
+            _ => {}
+        }
+    }
+    if any_style_get {
+        let is_named_style = func.bindings.iter().any(|b| {
+            b.storage == crate::engine::compiler::model::bindings::BindingStorage::Local(target_loc)
+                && tree.names.name(b.name) == "style"
+        });
+        if is_named_style {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_root_or_focus_component(
@@ -2472,7 +2531,8 @@ pub(crate) fn expand_jsx_and_prepare_modules(
             for c in &prog.components {
                 if c.module_id == mid && c.fn_id < tree.functions.len() {
                     stripped_fids.insert(c.fn_id);
-                    tree.functions[c.fn_id].ops = vec![
+                    let f = &mut tree.functions[c.fn_id];
+                    f.ops = vec![
                         crate::engine::compiler::model::ir::SpannedIrOp {
                             op: IrOp::Bytecode(Instruction::Undefined),
                             pc_site: None,
@@ -2482,9 +2542,16 @@ pub(crate) fn expand_jsx_and_prepare_modules(
                             pc_site: None,
                         },
                     ];
-                    tree.functions[c.fn_id].constants.clear();
-                    tree.functions[c.fn_id].string_constants.clear();
-                    tree.functions[c.fn_id].closure_variables.clear();
+                    f.constants.clear();
+                    f.string_constants.clear();
+                    f.closure_variables.clear();
+                    f.parameter_scope = None;
+                    f.parameter_argument_locals.clear();
+                    f.parameter_pattern_bindings.clear();
+                    f.pattern_parameter_initialization = false;
+                    f.parameter_default_sources.clear();
+                    f.synthetic_parameter_arguments_local = None;
+                    f.arg_eval_variable_object_local = None;
                 }
             }
             if !stripped_fids.is_empty() && !tree.jsx_views.is_empty() {

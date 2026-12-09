@@ -467,6 +467,16 @@ pub(crate) struct LinkedModule {
     pub type_exports: BTreeMap<String, ResolvedTypeRef>,
 }
 
+/// Metadata for an inline `update(target, (d) => { ... })` call promoted to a `LinkedTx`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InlineUpdateSite {
+    pub tx_idx: usize,
+    pub owner_fn: FunctionId,
+    pub make_op_idx: usize,
+    pub const_idx: u32,
+    pub inline_fn: FunctionId,
+}
+
 /// Complete multi-module linked Perceus-UI program (`Implementation §2.3`).
 pub(crate) struct LinkedProgram {
     pub entry_module: ModuleId,
@@ -478,6 +488,8 @@ pub(crate) struct LinkedProgram {
     pub has_theme_module: bool,
     pub app: Option<LinkedApp>,
     pub txs: Vec<LinkedTx>,
+    /// Map `(module_id, caller_fn_id, call_cursor_op_idx) -> InlineUpdateSite` for inline `update(target, (d) => ...)` calls.
+    pub inline_update_txs: BTreeMap<(ModuleId, FunctionId, usize), InlineUpdateSite>,
     pub ports: Vec<LinkedPort>,
     pub buffers: Vec<LinkedBuffer>,
     pub helpers: Vec<LinkedHelper>,
@@ -651,6 +663,7 @@ pub(crate) fn link_module_graph(
         has_theme_module: false,
         app: None,
         txs: Vec::new(),
+        inline_update_txs: BTreeMap::new(),
         ports: Vec::new(),
         buffers: Vec::new(),
         helpers: Vec::new(),
@@ -1907,6 +1920,139 @@ fn classify_and_link_value_symbols(prog: &mut LinkedProgram, strict_mode: bool) 
             }
         }
     }
+
+    collect_inline_update_txs(prog);
+}
+
+/// Register inline `update(target, (d) => { ... })` arrows inside `App` modules as anonymous
+/// `LinkedTx` entries so `tx.rs` compiles them through the full Perceus linear pipeline and
+/// `view.rs` hoists `onPress={() => update(m, (d) => ...)}` handlers cleanly.
+fn collect_inline_update_txs(prog: &mut LinkedProgram) {
+    for mod_id in 0..prog.modules.len() {
+        if prog.modules[mod_id].role != ModuleRole::App {
+            continue;
+        }
+        let fn_count = prog.modules[mod_id].tree.functions.len();
+        let mut found_inlines: Vec<(FunctionId, usize, usize, u32, FunctionId, Span)> = Vec::new();
+        for fn_id in 1..fn_count {
+            let ops_len = prog.modules[mod_id].tree.functions[fn_id].ops.len();
+            let mut cursor = 0usize;
+            while cursor + 2 < ops_len {
+                let is_update = {
+                    let ops = &prog.modules[mod_id].tree.functions[fn_id].ops;
+                    if let IrOp::Bytecode(
+                        Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv),
+                    ) = ops[cursor].op
+                    {
+                        matches!(
+                            prog.resolve_fn_closure_symbol(mod_id, fn_id, cv),
+                            Some(ResolvedSymbol::Intrinsic(IntrinsicKind::Update))
+                        )
+                    } else {
+                        false
+                    }
+                };
+                if is_update {
+                    let matched = {
+                        let func = &prog.modules[mod_id].tree.functions[fn_id];
+                        let ops = &func.ops;
+                        let mut hit = None;
+                        for cand in (cursor + 2)..ops_len {
+                            if let IrOp::Bytecode(Instruction::Call(2)) = ops[cand].op
+                                && let Some(slices) = crate::engine::compiler::ui::reference::split_balanced_arg_slices(
+                                    ops,
+                                    (cursor + 1)..cand,
+                                    2,
+                                )
+                            {
+                                let mut s1 = slices[1].clone();
+                                while s1.start < s1.end
+                                    && matches!(
+                                        ops[s1.start].op,
+                                        IrOp::UiMark(_)
+                                            | IrOp::EnterScope(_)
+                                            | IrOp::LeaveScope(_)
+                                    )
+                                {
+                                    s1.start += 1;
+                                }
+                                while s1.end > s1.start
+                                    && matches!(
+                                        ops[s1.end - 1].op,
+                                        IrOp::UiMark(_)
+                                            | IrOp::EnterScope(_)
+                                            | IrOp::LeaveScope(_)
+                                    )
+                                {
+                                    s1.end -= 1;
+                                }
+                                if s1.len() == 1
+                                    && let IrOp::MakeClosure(mc) = ops[s1.start].op
+                                    && let Some(IrConstant::Child(inline_fid)) =
+                                        func.constants.get(mc as usize)
+                                {
+                                    hit = Some((cand + 1, s1.start, mc, *inline_fid));
+                                }
+                                break;
+                            }
+                        }
+                        hit
+                    };
+                    if let Some((next_c, make_op_idx, mc, inline_fid)) = matched {
+                        let inline_fn = &prog.modules[mod_id].tree.functions[inline_fid];
+                        if inline_fn.closure_variables.is_empty()
+                            && !prog
+                                .txs
+                                .iter()
+                                .any(|t| t.module_id == mod_id && t.body_fn_id == inline_fid)
+                            && !found_inlines
+                                .iter()
+                                .any(|&(_, _, _, _, f, _)| f == inline_fid)
+                        {
+                            found_inlines.push((
+                                fn_id,
+                                cursor,
+                                make_op_idx,
+                                mc,
+                                inline_fid,
+                                inline_fn.source.span,
+                            ));
+                        }
+                        cursor = next_c;
+                        continue;
+                    }
+                }
+                cursor += 1;
+            }
+        }
+        for (owner_fid, call_cursor, make_op_idx, mc, inline_fid, span) in found_inlines {
+            let tx_idx = prog.txs.len();
+            let tx_id = tx_idx as u16;
+            let local_name = format!("__inline_update_{tx_id}");
+            let mangled_name = mangle_symbol_name(mod_id, &local_name);
+            let stable_key = format!("{}::{local_name}", prog.modules[mod_id].logical_path);
+            prog.txs.push(LinkedTx {
+                tx_id,
+                stable_key,
+                module_id: mod_id,
+                binding_id: usize::MAX,
+                body_fn_id: inline_fid,
+                local_name,
+                mangled_name,
+                span,
+            });
+            prog.inline_update_txs.insert(
+                (mod_id, owner_fid, call_cursor),
+                InlineUpdateSite {
+                    tx_idx,
+                    owner_fn: owner_fid,
+                    make_op_idx,
+                    const_idx: mc,
+                    inline_fn: inline_fid,
+                },
+            );
+        }
+    }
 }
 
 #[must_use]
@@ -2724,6 +2870,15 @@ fn compute_reachability(prog: &mut LinkedProgram) {
         }
         for sym in ref_syms {
             enqueue_sym(sym, prog, &mut fn_queue);
+        }
+        // Mark any inline `update(target, (d) => ...)` inside this reachable function as a reachable `tx`!
+        let inline_tids: Vec<usize> = prog
+            .inline_update_txs
+            .iter()
+            .filter_map(|(&(m, f, _), site)| (m == mod_id && f == fn_id).then_some(site.tx_idx))
+            .collect();
+        for tid in inline_tids {
+            enqueue_sym(ResolvedSymbol::Tx(tid), prog, &mut fn_queue);
         }
     }
 }

@@ -8,6 +8,7 @@
  * Increasing Subsequence (LIS) over pre-allocated typed-array workspaces.
  */
 
+import { __pui_bootHooks } from "./constants";
 import { __pui_insert, __pui_remove } from "./host_ops";
 
 // ---------------------------------------------------------------------------
@@ -972,19 +973,30 @@ function resolveSliceAnchor(
  * Resolve a concrete host anchor (`>= 0`) from a direct node ID (`> 0`), `0` (append),
  * or a negative sibling region chain (`-nextRegionId < 0`).
  */
+const TAIL_ANCHOR_BIAS = 0x1000000;
+
 export function __pui_resolveAnchor(anchor: number): number {
   let cur = anchor;
   let guard = 0;
   while (cur < 0 && guard++ < 1024) {
-    const regId = -cur;
-    const first = firstMountedNodeOfRegion(regId);
-    if (first > 0) return first;
-    const r = regions[regId];
-    if (!r) return 0;
-    cur = r.endAnchor;
+    if (cur <= -TAIL_ANCHOR_BIAS) {
+      const regId = -cur - TAIL_ANCHOR_BIAS;
+      const r = regions[regId];
+      if (!r) return 0;
+      cur = r.endAnchor;
+    } else {
+      const regId = -cur;
+      const first = firstMountedNodeOfRegion(regId);
+      if (first > 0) return first;
+      const r = regions[regId];
+      if (!r) return 0;
+      cur = r.endAnchor;
+    }
   }
   return cur > 0 ? cur : 0;
 }
+
+__pui_bootHooks.resolveAnchor = __pui_resolveAnchor;
 
 export function __pui_setRegionAnchor(regionId: number, endAnchor: number): void {
   const r = __pui_getRegion(regionId);
@@ -1001,7 +1013,7 @@ export function __pui_regionParent(regionId: number): number {
 }
 
 export function __pui_regionAnchor(regionId: number): number {
-  return __pui_resolveAnchor(__pui_getRegion(regionId).endAnchor);
+  return -(regionId + TAIL_ANCHOR_BIAS);
 }
 
 export function __pui_regionCount(regionId: number): number {
@@ -1022,6 +1034,27 @@ export function __pui_regionSetCount(regionId: number, len: number): void {
   r.count = len;
 }
 
+function syncRowRegionAnchor(rowNode: number, nextAnchor: number): void {
+  if (rowNode < 0 && rowNode > -TAIL_ANCHOR_BIAS) {
+    const rr = regions[-rowNode];
+    if (rr) {
+      rr.endAnchor = nextAnchor;
+      rr.cursorAnchor = nextAnchor;
+    }
+  }
+}
+
+function syncAllRowRegionAnchors(r: ListRegionState): void {
+  const tail = -(r.id + TAIL_ANCHOR_BIAS);
+  for (let i = r.count - 1; i >= 0; i--) {
+    const h = r.rootNodes[i]!;
+    if (h < 0 && h > -TAIL_ANCHOR_BIAS) {
+      const next = i + 1 < r.count ? r.rootNodes[i + 1]! : tail;
+      syncRowRegionAnchor(h, next !== 0 ? next : tail);
+    }
+  }
+}
+
 export function __pui_regionSetSlot(
   regionId: number,
   idx: number,
@@ -1033,6 +1066,14 @@ export function __pui_regionSetSlot(
   r.instIds[idx] = instId;
   r.rootNodes[idx] = rootNodeId;
   r.origIndices[idx] = idx;
+  if (instId > 0 && r.kind !== "branch") {
+    const tail = -(regionId + TAIL_ANCHOR_BIAS);
+    const next = idx + 1 < r.count ? r.rootNodes[idx + 1]! : tail;
+    syncRowRegionAnchor(rootNodeId, next !== 0 ? next : tail);
+    if (idx > 0 && rootNodeId !== 0) {
+      syncRowRegionAnchor(r.rootNodes[idx - 1]!, rootNodeId);
+    }
+  }
 }
 
 export function __pui_forStageReset(regionId: number): void {
@@ -1304,6 +1345,7 @@ export function __pui_forBuildPlanNum(regionId: number, patchSurviving = true): 
     r.origIndices[i] = newOrig[i]!;
   }
   r.count = newLen;
+  syncAllRowRegionAnchors(r);
   r.dirtyCount = 0;
   r.dirtyOverflow = false;
   return publishRegionFastViews(r);
@@ -1521,6 +1563,7 @@ export function __pui_forBuildPlanStr(regionId: number, patchSurviving = true): 
     r.origIndices[i] = newOrig[i]!;
   }
   r.count = newLen;
+  syncAllRowRegionAnchors(r);
   r.dirtyCount = 0;
   r.dirtyOverflow = false;
   return publishRegionFastViews(r);
@@ -1580,7 +1623,11 @@ export function __pui_forPlanC(regionId: number, step: number): number {
 }
 
 export function __pui_forCursorAnchor(regionId: number): number {
-  return __pui_resolveAnchor(__pui_getRegion(regionId).cursorAnchor);
+  const r = __pui_getRegion(regionId);
+  if (r.cursorAnchor === r.endAnchor) {
+    return -(regionId + TAIL_ANCHOR_BIAS);
+  }
+  return r.cursorAnchor;
 }
 
 export function __pui_forRecordMount(
@@ -1592,6 +1639,12 @@ export function __pui_forRecordMount(
   const r = __pui_getRegion(regionId);
   r.instIds[newPos] = instId;
   r.rootNodes[newPos] = rootNodeId;
+  const tail = -(regionId + TAIL_ANCHOR_BIAS);
+  const next = newPos + 1 < r.count ? r.rootNodes[newPos + 1]! : tail;
+  syncRowRegionAnchor(rootNodeId, next !== 0 ? next : tail);
+  if (newPos > 0 && rootNodeId !== 0) {
+    syncRowRegionAnchor(r.rootNodes[newPos - 1]!, rootNodeId);
+  }
 }
 
 export function __pui_forRecordMountCursor(
@@ -1603,6 +1656,12 @@ export function __pui_forRecordMountCursor(
   const r = __pui_getRegion(regionId);
   r.instIds[newPos] = instId;
   r.rootNodes[newPos] = rootNodeId;
+  const tail = -(regionId + TAIL_ANCHOR_BIAS);
+  const next = newPos + 1 < r.count ? r.rootNodes[newPos + 1]! : tail;
+  syncRowRegionAnchor(rootNodeId, next !== 0 ? next : tail);
+  if (newPos > 0 && rootNodeId !== 0) {
+    syncRowRegionAnchor(r.rootNodes[newPos - 1]!, rootNodeId);
+  }
   const n = firstMountedNodeOfHandle(rootNodeId);
   if (n > 0) r.cursorAnchor = n;
 }
@@ -1611,13 +1670,20 @@ export function __pui_forApplyMoveCursor(regionId: number, newPos: number): void
   const r = __pui_getRegion(regionId);
   const rowNode = r.rootNodes[newPos]!;
   moveHandleBefore(r.parentNode, rowNode, __pui_resolveAnchor(r.cursorAnchor));
+  const tail = -(regionId + TAIL_ANCHOR_BIAS);
+  const next = newPos + 1 < r.count ? r.rootNodes[newPos + 1]! : tail;
+  syncRowRegionAnchor(rowNode, next !== 0 ? next : tail);
   const n = firstMountedNodeOfHandle(rowNode);
   if (n > 0) r.cursorAnchor = n;
 }
 
 export function __pui_forApplyKeepCursor(regionId: number, newPos: number): void {
   const r = __pui_getRegion(regionId);
-  const n = firstMountedNodeOfHandle(r.rootNodes[newPos]!);
+  const rowNode = r.rootNodes[newPos]!;
+  const tail = -(regionId + TAIL_ANCHOR_BIAS);
+  const next = newPos + 1 < r.count ? r.rootNodes[newPos + 1]! : tail;
+  syncRowRegionAnchor(rowNode, next !== 0 ? next : tail);
+  const n = firstMountedNodeOfHandle(rowNode);
   if (n > 0) r.cursorAnchor = n;
 }
 
@@ -1682,7 +1748,9 @@ export function __pui_branchBegin(
     if (existingNode !== 0) {
       moveHandleBefore(r.parentNode, existingNode, __pui_resolveAnchor(r.endAnchor));
     }
-    return needCallerUnmount ? 4 : 1;
+    // `5` signals a re-attached `keepAlive` branch so AOT `patch` force-syncs any
+    // model mutations that occurred while this branch was detached.
+    return needCallerUnmount ? 4 : 5;
   }
 
   return needCallerUnmount ? 3 : 2;

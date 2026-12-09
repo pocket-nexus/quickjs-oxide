@@ -159,6 +159,7 @@ export interface PuiOptionalBootHooks {
   onNodeInsert?: (parent: number, child: number, anchor: number) => void;
   onNodeRemove?: (child: number) => void;
   onNodeDestroy?: (id: number) => void;
+  resolveAnchor?: (anchor: number) => number;
   setNodeParent?: (child: number, parent: number) => void;
   installHostDriver?: (withDispatch?: <R>(fn: () => R) => R) => void;
   setAotEventDispatcher?: (

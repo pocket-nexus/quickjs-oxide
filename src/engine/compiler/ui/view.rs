@@ -494,8 +494,11 @@ enum BoundValue {
 #[derive(Clone, Debug)]
 enum ModelAccessStep {
     Field(String),
-    /// Dynamic index stored in `UnitArg(arg_idx)`!
-    ArrayIndexArg(u16),
+    /// Dynamic index stored in `UnitArg(arg_idx)` with optional `<For>` key metadata `(key_field, is_string_key)`!
+    ArrayIndexArg {
+        arg_idx: u16,
+        key_field: Option<(String, bool)>,
+    },
     /// Last element `arr[arr.length - 1]` (e.g. `top(m.nav)` / `nav.entries[len - 1]`).
     ArrayLast,
 }
@@ -1197,6 +1200,28 @@ impl<'a> ViewCompiler<'a> {
                     }
                 }
                 unit.mount.emit(Instruction::Call(4));
+                unit.mount.emit(Instruction::Drop);
+            }
+            // If the last root in this multi-root fragment is a dynamic region, redirect its
+            // `endAnchor` to `-(frag_reg + 0x1000000)` so moving/reordering this fragment inside
+            // a `<For>` or `<Index>` automatically updates nested regions' live anchor!
+            if let Some(MountRoot::RegionSlot(last_rs)) = roots.last().copied() {
+                let sra_cv = unit.mount.capture_parent_local(
+                    self.k.set_region_anchor,
+                    "__pui_setRegionAnchor",
+                    false,
+                    false,
+                )?;
+                unit.mount.emit(Instruction::GetVarRef(sra_cv));
+                Self::emit_read_nums_slot(&mut unit.mount, self.k.nums, m_qb, last_rs)?;
+                unit.mount.push_i32(0);
+                unit.mount.emit(Instruction::BitOr);
+                unit.mount.push_i32(0);
+                unit.mount.emit(Instruction::GetLocal(reg_tmp));
+                unit.mount.push_i32(0x1000000);
+                unit.mount.emit(Instruction::Add);
+                unit.mount.emit(Instruction::Sub);
+                unit.mount.emit(Instruction::Call(2));
                 unit.mount.emit(Instruction::Drop);
             }
             unit.cleanups.push(UnmountCleanup::FreeRegion {
@@ -2369,6 +2394,16 @@ impl<'a> ViewCompiler<'a> {
             }
             i += 1;
         }
+        // When a function has parameter defaults (`({ label, tone = "default", style })`),
+        // QuickJS allocates separate parameter-scope locals and copies them into body-scope locals
+        // (`parameter_pattern_bindings`). Mirror each bound prop onto its body local!
+        for pb in &func.parameter_pattern_bindings {
+            if let Some(body_loc) = pb.body_local
+                && let Some(bv) = env.locals.get(&pb.parameter_local).cloned()
+            {
+                env.locals.insert(body_loc, bv);
+            }
+        }
     }
 
     /// Lower a component or render-prop arrow body `(mod_id, fn_id)` into `unit` under `(parent, anchor)`.
@@ -2741,6 +2776,31 @@ impl<'a> ViewCompiler<'a> {
                 b.emit(Instruction::PutLocal(out_choice_local));
                 b.emit_jump(JumpOp::Goto, done_lbl);
                 i += 2;
+                continue;
+            }
+
+            let step_limit = return_sites
+                .iter()
+                .filter_map(|&(s, _, _)| (s > i).then_some(s))
+                .min()
+                .unwrap_or(ops_len);
+
+            if let Some(next_i) = self.try_emit_inline_borrow_array_op(
+                unit, is_patch, mod_id, fn_id, i, step_limit, env,
+            )? {
+                i = next_i;
+                continue;
+            }
+            if let Some(next_i) = self
+                .try_emit_props_callback_call(unit, is_patch, mod_id, fn_id, i, step_limit, env)?
+            {
+                i = next_i;
+                continue;
+            }
+            if let Some(next_i) = self.try_emit_special_field_read(
+                unit, is_patch, mod_id, fn_id, i, step_limit, env, &op_labels,
+            )? {
+                i = next_i;
                 continue;
             }
 
@@ -4017,7 +4077,7 @@ impl<'a> ViewCompiler<'a> {
         for attr in &node.attributes {
             if let FrontEndJsxAttr::Named { name, value, .. } = attr {
                 match name.as_str() {
-                    "frames" => frames_attr = Some(value.clone()),
+                    "delayFrames" | "frames" => frames_attr = Some(value.clone()),
                     "fallback" => fallback_attr = Some(value.clone()),
                     _ => {}
                 }
@@ -4439,6 +4499,10 @@ impl<'a> ViewCompiler<'a> {
         b.push_i32(3);
         b.emit(Instruction::Lt);
         b.emit_jump(JumpOp::IfTrue, after_unmount_lbl);
+        b.emit(Instruction::GetLocal(act_loc));
+        b.push_i32(5);
+        b.emit(Instruction::StrictEq);
+        b.emit_jump(JumpOp::IfTrue, after_unmount_lbl);
 
         let pb_cv = b.capture_parent_local(
             self.k.branch_pend_branch,
@@ -4500,6 +4564,8 @@ impl<'a> ViewCompiler<'a> {
         b.emit_jump(JumpOp::IfTrue, do_mount_lbl);
 
         // Patch active branch: `branchPatch(m, [ctx..], __pui_branchInst(reg, choice))`
+        // If `keep_alive && act === 5` (re-attached branch after being detached), temporarily mark
+        // all Domain-0 dirty words `-1` so every stale binding inside the re-attached subtree syncs!
         let bi_cv = b.capture_parent_local(self.k.branch_inst, "__pui_branchInst", false, false)?;
         let active_inst_loc = b.alloc_local(None, false, false, TsTypeHint::Number)?;
         b.emit(Instruction::GetVarRef(bi_cv));
@@ -4507,6 +4573,42 @@ impl<'a> ViewCompiler<'a> {
         b.emit(Instruction::GetLocal(choice_local));
         b.emit(Instruction::Call(2));
         b.emit(Instruction::PutLocal(active_inst_loc));
+
+        let d0_words: Vec<(u16, String)> = if keep_alive {
+            self.dirty_slots
+                .domain_words
+                .first()
+                .map(|ws| {
+                    ws.iter()
+                        .enumerate()
+                        .map(|(wi, &wloc)| (wloc, format!("__pui_d0_w{wi}")))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut saved_word_locs: Vec<(u16, u16)> = Vec::with_capacity(d0_words.len());
+        let after_patch_lbl = b.new_label();
+        if !d0_words.is_empty() {
+            let skip_force = b.new_label();
+            for (wloc, wname) in &d0_words {
+                let wcv = b.capture_parent_local(*wloc, wname, false, false)?;
+                let sloc = b.alloc_local(None, false, false, TsTypeHint::Number)?;
+                b.emit(Instruction::GetVarRef(wcv));
+                b.emit(Instruction::PutLocal(sloc));
+                saved_word_locs.push((wcv, sloc));
+            }
+            b.emit(Instruction::GetLocal(act_loc));
+            b.push_i32(5);
+            b.emit(Instruction::StrictEq);
+            b.emit_jump(JumpOp::IfFalse, skip_force);
+            for &(wcv, _) in &saved_word_locs {
+                b.push_i32(-1);
+                b.emit(Instruction::PutVarRef(wcv));
+            }
+            b.bind_label(skip_force)?;
+        }
 
         for (b_idx, (_, (p_name, p_loc), _)) in branch_units.iter().enumerate() {
             if p_name.is_empty() {
@@ -4526,8 +4628,21 @@ impl<'a> ViewCompiler<'a> {
             b.emit(Instruction::GetLocal(active_inst_loc));
             b.emit(Instruction::Call(2 + ctx_argc));
             b.emit(Instruction::Drop);
-            b.emit_jump(JumpOp::Goto, end_lbl);
+            b.emit_jump(JumpOp::Goto, after_patch_lbl);
             b.bind_label(skip_p)?;
+        }
+        b.bind_label(after_patch_lbl)?;
+        if !saved_word_locs.is_empty() {
+            let skip_restore = b.new_label();
+            b.emit(Instruction::GetLocal(act_loc));
+            b.push_i32(5);
+            b.emit(Instruction::StrictEq);
+            b.emit_jump(JumpOp::IfFalse, skip_restore);
+            for &(wcv, sloc) in &saved_word_locs {
+                b.emit(Instruction::GetLocal(sloc));
+                b.emit(Instruction::PutVarRef(wcv));
+            }
+            b.bind_label(skip_restore)?;
         }
         b.emit_jump(JumpOp::Goto, end_lbl);
 
@@ -4740,7 +4855,10 @@ impl<'a> ViewCompiler<'a> {
         }) = &each_bv
         {
             let mut row_steps = steps.clone();
-            row_steps.push(ModelAccessStep::ArrayIndexArg(orig_idx_arg));
+            row_steps.push(ModelAccessStep::ArrayIndexArg {
+                arg_idx: orig_idx_arg,
+                key_field: key_field_info.clone(),
+            });
             let item_bv = BoundValue::ModelPath {
                 steps: row_steps,
                 ty: elem_ty_opt.clone(),
@@ -5059,9 +5177,16 @@ impl<'a> ViewCompiler<'a> {
                     let null_src = b.new_label();
                     let len_done = b.new_label();
                     b.emit_jump(JumpOp::IfTrue, null_src);
+                    // Detect `IndexView` (`select(...)` returns `{ [INDEX_VIEW_SYMBOL]: true, source, indices, count }`):
+                    // check `sal.indices !== undefined && typeof sal.count === "number"`!
                     b.emit(Instruction::GetLocal(sal));
-                    b.get_field("__indexView")?;
-                    b.push_bool(true);
+                    b.get_field("indices")?;
+                    b.emit(Instruction::IsUndefinedOrNull);
+                    b.emit_jump(JumpOp::IfTrue, not_iv);
+                    b.emit(Instruction::GetLocal(sal));
+                    b.get_field("count")?;
+                    b.emit(Instruction::TypeOf);
+                    b.push_str("number")?;
                     b.emit(Instruction::StrictEq);
                     b.emit_jump(JumpOp::IfFalse, not_iv);
                     // Unwrap `IndexView` into a materialized array of matching elements so `srcArr[origIdx]` works uniformly!
@@ -5822,7 +5947,10 @@ impl<'a> ViewCompiler<'a> {
                 _ => None,
             };
             let mut rsteps = steps.clone();
-            rsteps.push(ModelAccessStep::ArrayIndexArg(idx_arg));
+            rsteps.push(ModelAccessStep::ArrayIndexArg {
+                arg_idx: idx_arg,
+                key_field: None,
+            });
             BoundValue::ModelPath {
                 steps: rsteps,
                 ty: elem_t,
@@ -7569,10 +7697,12 @@ impl<'a> ViewCompiler<'a> {
                 }
             }
             let same_lbl = b.new_label();
-            Self::emit_read_nums_slot(b, self.k.nums, qb_loc, style_num_slot)?;
-            b.emit(Instruction::GetLocal(sid_loc));
-            b.emit(Instruction::StrictEq);
-            b.emit_jump(JumpOp::IfTrue, same_lbl);
+            if is_patch {
+                Self::emit_read_nums_slot(b, self.k.nums, qb_loc, style_num_slot)?;
+                b.emit(Instruction::GetLocal(sid_loc));
+                b.emit(Instruction::StrictEq);
+                b.emit_jump(JumpOp::IfTrue, same_lbl);
+            }
 
             Self::emit_write_nums_slot(b, self.k.nums, qb_loc, style_num_slot, |b2| {
                 b2.emit(Instruction::GetLocal(sid_loc));
@@ -7633,8 +7763,12 @@ impl<'a> ViewCompiler<'a> {
         let mut eff_fn = owner_fn;
         let mut eff_env = env.clone();
 
-        // Follow `style={props.style}` specialization if forwarded from a parent component!
-        if let Some(bv) = self.resolve_bound_value_of_slice(mod_id, owner_fn, r.clone(), env) {
+        // Follow `style={props.style}` / destructured `style={style}` specialization (including multi-hop forwarding)!
+        for _ in 0..8 {
+            let Some(bv) = self.resolve_bound_value_of_slice(eff_mod, eff_fn, r.clone(), &eff_env)
+            else {
+                break;
+            };
             match bv {
                 BoundValue::ConstUndefined => return Ok(()),
                 BoundValue::CallerExpr {
@@ -7648,7 +7782,7 @@ impl<'a> ViewCompiler<'a> {
                     r = self.trim_ir_range(cm, cf, cr);
                     eff_env = *cenv;
                 }
-                _ => {}
+                _ => break,
             }
         }
 
@@ -7733,10 +7867,12 @@ impl<'a> ViewCompiler<'a> {
                 b.emit(Instruction::StrictEq);
                 b.emit_jump(JumpOp::IfFalse, same_lbl);
 
-                Self::emit_read_nums_slot(b, self.k.nums, qb_loc, num_slot)?;
-                b.emit(Instruction::GetLocal(v_loc));
-                b.emit(Instruction::StrictEq);
-                b.emit_jump(JumpOp::IfTrue, same_lbl);
+                if is_patch {
+                    Self::emit_read_nums_slot(b, self.k.nums, qb_loc, num_slot)?;
+                    b.emit(Instruction::GetLocal(v_loc));
+                    b.emit(Instruction::StrictEq);
+                    b.emit_jump(JumpOp::IfTrue, same_lbl);
+                }
 
                 Self::emit_write_nums_slot(b, self.k.nums, qb_loc, num_slot, |b2| {
                     b2.emit(Instruction::GetLocal(v_loc));
@@ -7791,10 +7927,12 @@ impl<'a> ViewCompiler<'a> {
             b.emit(Instruction::StrictEq);
             b.emit_jump(JumpOp::IfFalse, skip_lbl);
 
-            Self::emit_read_nums_slot(b, self.k.nums, qb_loc, num_slot)?;
-            b.emit(Instruction::GetLocal(v_loc));
-            b.emit(Instruction::StrictEq);
-            b.emit_jump(JumpOp::IfTrue, skip_lbl);
+            if is_patch {
+                Self::emit_read_nums_slot(b, self.k.nums, qb_loc, num_slot)?;
+                b.emit(Instruction::GetLocal(v_loc));
+                b.emit(Instruction::StrictEq);
+                b.emit_jump(JumpOp::IfTrue, skip_lbl);
+            }
 
             Self::emit_write_nums_slot(b, self.k.nums, qb_loc, num_slot, |b2| {
                 b2.emit(Instruction::GetLocal(v_loc));
@@ -7956,10 +8094,12 @@ impl<'a> ViewCompiler<'a> {
             b.emit(Instruction::PutLocal(tex_t));
 
             let same_lbl = b.new_label();
-            Self::emit_read_nums_slot(b, self.k.nums, qb_loc, tex_slot)?;
-            b.emit(Instruction::GetLocal(tex_t));
-            b.emit(Instruction::StrictEq);
-            b.emit_jump(JumpOp::IfTrue, same_lbl);
+            if is_patch {
+                Self::emit_read_nums_slot(b, self.k.nums, qb_loc, tex_slot)?;
+                b.emit(Instruction::GetLocal(tex_t));
+                b.emit(Instruction::StrictEq);
+                b.emit_jump(JumpOp::IfTrue, same_lbl);
+            }
 
             Self::emit_write_nums_slot(b, self.k.nums, qb_loc, tex_slot, |b2| {
                 b2.emit(Instruction::GetLocal(tex_t));
@@ -7976,6 +8116,23 @@ impl<'a> ViewCompiler<'a> {
         Ok(())
     }
 
+    fn flatten_text_children(
+        &self,
+        mod_id: ModuleId,
+        children: &[FrontEndJsxChild],
+        out: &mut Vec<FrontEndJsxChild>,
+    ) {
+        for ch in children {
+            match ch {
+                FrontEndJsxChild::Element(cid) => {
+                    let nested = self.prog.modules[mod_id].tree.jsx_views[*cid].clone();
+                    self.flatten_text_children(mod_id, &nested.children, out);
+                }
+                other => out.push(other.clone()),
+            }
+        }
+    }
+
     fn emit_text_element_content(
         &mut self,
         unit: &mut UnitBuilders,
@@ -7985,6 +8142,9 @@ impl<'a> ViewCompiler<'a> {
         children: &[FrontEndJsxChild],
         env: &mut ViewEnv,
     ) -> Result<(), String> {
+        let mut flat_children = Vec::with_capacity(children.len());
+        self.flatten_text_children(mod_id, children, &mut flat_children);
+        let children = &flat_children;
         if children.is_empty() {
             return Ok(());
         }
@@ -8152,10 +8312,12 @@ impl<'a> ViewCompiler<'a> {
             }
 
             let same_lbl = b.new_label();
-            Self::emit_read_vals_slot(b, self.k.vals, vb_loc, txt_val_slot)?;
-            b.emit(Instruction::GetLocal(acc_loc));
-            b.emit(Instruction::StrictEq);
-            b.emit_jump(JumpOp::IfTrue, same_lbl);
+            if is_patch {
+                Self::emit_read_vals_slot(b, self.k.vals, vb_loc, txt_val_slot)?;
+                b.emit(Instruction::GetLocal(acc_loc));
+                b.emit(Instruction::StrictEq);
+                b.emit_jump(JumpOp::IfTrue, same_lbl);
+            }
 
             Self::emit_write_vals_slot(b, self.k.vals, vb_loc, txt_val_slot, |b2| {
                 b2.emit(Instruction::GetLocal(acc_loc));
@@ -8818,10 +8980,12 @@ impl<'a> ViewCompiler<'a> {
             b.bind_label(disp_ready)?;
 
             let same_lbl = b.new_label();
-            Self::emit_read_vals_slot(b, self.k.vals, vb_loc, disp_val_slot)?;
-            b.emit(Instruction::GetLocal(disp_loc));
-            b.emit(Instruction::StrictEq);
-            b.emit_jump(JumpOp::IfTrue, same_lbl);
+            if is_patch {
+                Self::emit_read_vals_slot(b, self.k.vals, vb_loc, disp_val_slot)?;
+                b.emit(Instruction::GetLocal(disp_loc));
+                b.emit(Instruction::StrictEq);
+                b.emit_jump(JumpOp::IfTrue, same_lbl);
+            }
             Self::emit_write_vals_slot(b, self.k.vals, vb_loc, disp_val_slot, |b2| {
                 b2.emit(Instruction::GetLocal(disp_loc));
                 Ok(())
@@ -9442,6 +9606,7 @@ impl<'a> ViewCompiler<'a> {
             .bundle
             .emit(Instruction::PutLocal(relay_idx_bundle_loc));
 
+        let before_reads = unit.read_paths_d0.clone();
         for is_patch in [false, true] {
             let emitted = self.try_emit_inline_borrow_array_op_inner(
                 unit,
@@ -9469,6 +9634,11 @@ impl<'a> ViewCompiler<'a> {
             b.emit(Instruction::PutVarRef(rcv));
         }
 
+        let deps_d0: BTreeSet<ModelPath> = unit
+            .read_paths_d0
+            .difference(&before_reads)
+            .cloned()
+            .collect();
         let snap_env = env.clone();
         env.locals.insert(
             dst,
@@ -9481,7 +9651,7 @@ impl<'a> ViewCompiler<'a> {
                 mount_idx_loc,
                 patch_idx_loc,
                 relay_idx_bundle_loc,
-                deps_d0: BTreeSet::new(),
+                deps_d0,
             },
         );
         Ok(Some(stmt_end))
@@ -9766,7 +9936,7 @@ impl<'a> ViewCompiler<'a> {
                 for st in steps {
                     match st {
                         ModelAccessStep::Field(f) => chain.push(f.clone()),
-                        ModelAccessStep::ArrayIndexArg(_) => {
+                        ModelAccessStep::ArrayIndexArg { .. } => {
                             unit.read_paths_d0
                                 .insert(ModelPath::ArrayElements(chain.clone()));
                             break;
@@ -9970,7 +10140,7 @@ impl<'a> ViewCompiler<'a> {
         for (i, st) in steps.iter().enumerate() {
             match st {
                 ModelAccessStep::Field(f) => b.get_field(f)?,
-                ModelAccessStep::ArrayIndexArg(a) => {
+                ModelAccessStep::ArrayIndexArg { arg_idx: a, .. } => {
                     b.emit(Instruction::GetArg(*a));
                     b.emit(Instruction::GetArrayEl);
                 }
@@ -11978,22 +12148,25 @@ impl<'a> ViewCompiler<'a> {
         cursor: usize,
         h_env: &mut ViewEnv,
     ) -> Result<Option<(usize, HandlerStmt)>, String> {
-        let tx_idx = {
+        enum CallKind {
+            Tx(usize),
+            InlineUpdate,
+        }
+        let call_kind = {
             let ops = &self.prog.modules[mod_id].tree.functions[fn_id].ops;
             let IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) =
                 ops[cursor].op
             else {
                 return Ok(None);
             };
-            let Some(ResolvedSymbol::Tx(tidx)) =
-                self.prog.resolve_fn_closure_symbol(mod_id, fn_id, cv)
-            else {
-                return Ok(None);
-            };
-            tidx
+            match self.prog.resolve_fn_closure_symbol(mod_id, fn_id, cv) {
+                Some(ResolvedSymbol::Tx(tidx)) => CallKind::Tx(tidx),
+                Some(ResolvedSymbol::Intrinsic(IntrinsicKind::Update)) => CallKind::InlineUpdate,
+                _ => return Ok(None),
+            }
         };
 
-        let (call_pc, argc, arg_slices) = {
+        let (call_pc, mut argc, arg_slices) = {
             let ops = &self.prog.modules[mod_id].tree.functions[fn_id].ops;
             let mut found = None;
             for cand in (cursor + 2)..ops.len() {
@@ -12012,18 +12185,32 @@ impl<'a> ViewCompiler<'a> {
             f
         };
 
+        let tx_idx = match call_kind {
+            CallKind::Tx(tidx) => tidx,
+            CallKind::InlineUpdate => {
+                if argc != 2 {
+                    return Ok(None);
+                }
+                let Some(site) = self.prog.inline_update_txs.get(&(mod_id, fn_id, cursor)) else {
+                    return Ok(None);
+                };
+                argc = 1;
+                site.tx_idx
+            }
+        };
+
         let txm = self.tx_out.txs[tx_idx].clone();
 
-        // Resolve target slice (`arg_slices[0]`) -> `LensKind` + optional captured row key!
+        // Resolve target slice (`arg_slices[0]`) -> `LensKind` + optional captured row key(s)!
         let target_bv =
             self.resolve_bound_value_of_slice(mod_id, fn_id, arg_slices[0].clone(), h_env);
-        let (lens_id, row_key) =
+        let (lens_id, row_key, extra_outer_keys) =
             self.resolve_handler_target_lens(unit, target_bv.as_ref(), &txm.slice_type)?;
 
         // Extract scalar payload arguments `arg_slices[1..argc]`!
-        let mut scalar_args = Vec::with_capacity(argc - 1);
+        let mut scalar_args = Vec::with_capacity((argc - 1) + extra_outer_keys.len());
         let mut all_scalar = true;
-        for (ai, ar) in arg_slices.iter().skip(1).enumerate() {
+        for (ai, ar) in arg_slices[1..argc].iter().enumerate() {
             let sk = match txm.user_arg_shapes.get(ai).and_then(|s| s.as_ref()) {
                 Some(FlatArgShape::Scalar(k)) => *k,
                 None => self.infer_handler_arg_scalar_kind(mod_id, fn_id, ar.clone(), h_env),
@@ -12043,6 +12230,7 @@ impl<'a> ViewCompiler<'a> {
         }
 
         if all_scalar {
+            scalar_args.extend(extra_outer_keys);
             return Ok(Some((
                 call_pc + 1,
                 HandlerStmt::DispatchTx {
@@ -12071,23 +12259,24 @@ impl<'a> ViewCompiler<'a> {
         )))
     }
 
+    #[allow(clippy::type_complexity)]
     fn resolve_handler_target_lens(
         &mut self,
         unit: &mut UnitBuilders,
         target_bv: Option<&BoundValue>,
         fallback_slice_ty: &ModelType,
-    ) -> Result<(u16, HandlerRowKey), String> {
+    ) -> Result<(u16, HandlerRowKey, Vec<(FlatScalarKind, HandlerScalarExpr)>), String> {
         let Some(BoundValue::ModelPath {
             steps,
             ty,
             key_field,
         }) = target_bv
         else {
-            return Ok((0, HandlerRowKey::None));
+            return Ok((0, HandlerRowKey::None, Vec::new()));
         };
         let slice_ty = ty.clone().unwrap_or_else(|| fallback_slice_ty.clone());
         if steps.is_empty() {
-            return Ok((0, HandlerRowKey::None));
+            return Ok((0, HandlerRowKey::None, Vec::new()));
         }
         if steps.iter().all(|s| matches!(s, ModelAccessStep::Field(_))) {
             let chain: Vec<String> = steps
@@ -12098,24 +12287,52 @@ impl<'a> ViewCompiler<'a> {
                 })
                 .collect();
             let lid = self.lenses.intern(LensKind::StructPath(chain), slice_ty);
-            return Ok((lid, HandlerRowKey::None));
+            return Ok((lid, HandlerRowKey::None, Vec::new()));
         }
 
-        // Row slice: `[Field(f0), ..., ArrayIndexArg(idx_arg)]`!
-        if let Some(ModelAccessStep::ArrayIndexArg(idx_arg)) = steps.last()
-            && steps[..steps.len() - 1]
-                .iter()
-                .all(|s| matches!(s, ModelAccessStep::Field(_)))
+        // Split `steps` into array traversal levels (`Field* + ArrayIndexArg`) + trailing `Field*`!
+        if steps
+            .iter()
+            .any(|s| matches!(s, ModelAccessStep::ArrayLast))
         {
-            let arr_chain: Vec<String> = steps[..steps.len() - 1]
-                .iter()
-                .filter_map(|s| match s {
-                    ModelAccessStep::Field(f) => Some(f.clone()),
-                    _ => None,
-                })
-                .collect();
+            return Ok((0, HandlerRowKey::None, Vec::new()));
+        }
+        let mut levels: Vec<(
+            Vec<String>,
+            u16,
+            Option<(String, bool)>,
+            Vec<ModelAccessStep>,
+        )> = Vec::new();
+        let mut cur_fields: Vec<String> = Vec::new();
+        let mut prefix_steps: Vec<ModelAccessStep> = Vec::new();
+        for st in steps {
+            match st {
+                ModelAccessStep::Field(f) => {
+                    cur_fields.push(f.clone());
+                    prefix_steps.push(st.clone());
+                }
+                ModelAccessStep::ArrayIndexArg {
+                    arg_idx,
+                    key_field: step_kf,
+                } => {
+                    prefix_steps.push(st.clone());
+                    levels.push((
+                        std::mem::take(&mut cur_fields),
+                        *arg_idx,
+                        step_kf.clone(),
+                        prefix_steps.clone(),
+                    ));
+                }
+                ModelAccessStep::ArrayLast => unreachable!(),
+            }
+        }
+        let tail_fields = cur_fields;
 
-            if let Some((kfield, is_str)) = key_field {
+        // Fast path: 1-level row slice `[Field*, ArrayIndexArg]` with no trailing fields
+        if levels.len() == 1 && tail_fields.is_empty() {
+            let (arr_chain, idx_arg, step_kf, _) = levels.into_iter().next().unwrap();
+            let eff_kf = step_kf.as_ref().or(key_field.as_ref());
+            if let Some((kfield, is_str)) = eff_kf {
                 let lid = self.lenses.intern(
                     LensKind::ArrayRowByKey {
                         arr_chain: arr_chain.clone(),
@@ -12126,24 +12343,144 @@ impl<'a> ViewCompiler<'a> {
                 );
                 if *is_str {
                     let cap_off = unit.alloc_cap_str_slot();
-                    self.emit_capture_row_key_str(unit, &arr_chain, *idx_arg, kfield, cap_off)?;
-                    return Ok((lid, HandlerRowKey::CapStr(cap_off)));
+                    self.emit_capture_row_key_str(unit, &arr_chain, idx_arg, kfield, cap_off)?;
+                    return Ok((lid, HandlerRowKey::CapStr(cap_off), Vec::new()));
                 }
                 let cap_off = unit.alloc_cap_num_slot();
-                self.emit_capture_row_key_num(unit, &arr_chain, *idx_arg, kfield, cap_off)?;
-                return Ok((lid, HandlerRowKey::CapNum(cap_off)));
+                self.emit_capture_row_key_num(unit, &arr_chain, idx_arg, kfield, cap_off)?;
+                return Ok((lid, HandlerRowKey::CapNum(cap_off), Vec::new()));
             }
-
-            // Positional `<Index>` row lens
             let lid = self
                 .lenses
                 .intern(LensKind::ArrayRowByIndex { arr_chain }, slice_ty);
             let cap_off = unit.alloc_cap_num_slot();
-            self.emit_capture_unit_arg_num(unit, *idx_arg, cap_off)?;
-            return Ok((lid, HandlerRowKey::CapNum(cap_off)));
+            self.emit_capture_unit_arg_num(unit, idx_arg, cap_off)?;
+            return Ok((lid, HandlerRowKey::CapNum(cap_off), Vec::new()));
         }
 
-        Ok((0, HandlerRowKey::None))
+        // General multi-level nested `<For>` / `<Index>` row lens (2D/3D+ or row sub-field slice)!
+        if !levels.is_empty() {
+            let lens_levels: Vec<crate::engine::compiler::ui::tx::ArrayLensStep> = levels
+                .iter()
+                .map(
+                    |(chain, _, kf, _)| crate::engine::compiler::ui::tx::ArrayLensStep {
+                        arr_chain: chain.clone(),
+                        key: kf.clone(),
+                    },
+                )
+                .collect();
+            let lid = self.lenses.intern(
+                LensKind::NestedArrayPath {
+                    levels: lens_levels,
+                    tail_fields,
+                },
+                slice_ty,
+            );
+            let mut extra_outer_keys: Vec<(FlatScalarKind, HandlerScalarExpr)> =
+                Vec::with_capacity(levels.len().saturating_sub(1));
+            let mut inner_row_key = HandlerRowKey::None;
+            let last_k = levels.len() - 1;
+            for (k_i, (_, idx_arg, kf, psteps)) in levels.iter().enumerate() {
+                let is_last = k_i == last_k;
+                if let Some((kfield, is_str)) = kf {
+                    if *is_str {
+                        let cap_off = unit.alloc_cap_str_slot();
+                        self.emit_capture_steps_key_str(unit, psteps, kfield, cap_off)?;
+                        if is_last {
+                            inner_row_key = HandlerRowKey::CapStr(cap_off);
+                        } else {
+                            extra_outer_keys.push((
+                                FlatScalarKind::String,
+                                HandlerScalarExpr::CapturedStr(cap_off),
+                            ));
+                        }
+                    } else {
+                        let cap_off = unit.alloc_cap_num_slot();
+                        self.emit_capture_steps_key_num(unit, psteps, kfield, cap_off)?;
+                        if is_last {
+                            inner_row_key = HandlerRowKey::CapNum(cap_off);
+                        } else {
+                            extra_outer_keys.push((
+                                FlatScalarKind::Number,
+                                HandlerScalarExpr::CapturedNum(cap_off),
+                            ));
+                        }
+                    }
+                } else {
+                    let cap_off = unit.alloc_cap_num_slot();
+                    self.emit_capture_unit_arg_num(unit, *idx_arg, cap_off)?;
+                    if is_last {
+                        inner_row_key = HandlerRowKey::CapNum(cap_off);
+                    } else {
+                        extra_outer_keys.push((
+                            FlatScalarKind::Number,
+                            HandlerScalarExpr::CapturedNum(cap_off),
+                        ));
+                    }
+                }
+            }
+            return Ok((lid, inner_row_key, extra_outer_keys));
+        }
+
+        Ok((0, HandlerRowKey::None, Vec::new()))
+    }
+
+    fn emit_capture_steps_key_num(
+        &self,
+        unit: &mut UnitBuilders,
+        steps: &[ModelAccessStep],
+        key_field: &str,
+        cap_off: usize,
+    ) -> Result<(), String> {
+        for is_patch in [false, true] {
+            let b = if is_patch {
+                &mut unit.patch
+            } else {
+                &mut unit.mount
+            };
+            let cnb = if is_patch { unit.p_cnb } else { unit.m_cnb };
+            let cn_cv = b.capture_parent_local(self.k.cap_nums, "__pui_CAP_NUMS", true, false)?;
+            b.emit(Instruction::GetVarRef(cn_cv));
+            b.emit(Instruction::GetLocal(cnb));
+            if cap_off > 0 {
+                b.push_i32(cap_off as i32);
+                b.emit(Instruction::Add);
+            }
+            Self::emit_model_access_steps(b, steps)?;
+            b.get_field(key_field)?;
+            b.emit(Instruction::PutArrayEl);
+        }
+        Ok(())
+    }
+
+    fn emit_capture_steps_key_str(
+        &self,
+        unit: &mut UnitBuilders,
+        steps: &[ModelAccessStep],
+        key_field: &str,
+        cap_off: usize,
+    ) -> Result<(), String> {
+        for is_patch in [false, true] {
+            let b = if is_patch {
+                &mut unit.patch
+            } else {
+                &mut unit.mount
+            };
+            let csb = if is_patch { unit.p_csb } else { unit.m_csb };
+            let cs_cv = b.capture_parent_local(self.k.cap_strs, "__pui_CAP_STRS", true, true)?;
+            b.emit(Instruction::GetVarRef(cs_cv));
+            b.emit(Instruction::GetLocal(csb));
+            if cap_off > 0 {
+                b.push_i32(cap_off as i32);
+                b.emit(Instruction::Add);
+            }
+            Self::emit_model_access_steps(b, steps)?;
+            b.get_field(key_field)?;
+            b.push_str("")?;
+            b.emit(Instruction::Add);
+            b.emit(Instruction::PutArrayEl);
+        }
+        Ok(())
     }
 
     fn emit_capture_row_key_num(

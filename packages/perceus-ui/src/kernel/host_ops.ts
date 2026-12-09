@@ -159,6 +159,10 @@ export function __pui_create(
   anchor: number,
   styleId: number,
 ): number {
+  if (anchor < 0) {
+    const res = __pui_bootHooks.resolveAnchor;
+    anchor = res !== undefined ? res(anchor) : 0;
+  }
   const host = globalThis.ui ?? getHostUi();
   const id = host.createNode(type);
   let ops = 1;
@@ -204,6 +208,10 @@ export function __pui_destroy(id: number): void {
 
 export function __pui_insert(parent: number, child: number, anchor: number): void {
   if (parent <= 0 || child <= 0) return;
+  if (anchor < 0) {
+    const res = __pui_bootHooks.resolveAnchor;
+    anchor = res !== undefined ? res(anchor) : 0;
+  }
   const onIns = __pui_bootHooks.onNodeInsert;
   if (onIns !== undefined) onIns(parent, child, anchor);
   __pui_COST[2] = (__pui_COST[2]! + 1) | 0;
