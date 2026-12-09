@@ -26,7 +26,7 @@ const COMPILE_STACK_SIZE: usize = 32 * 1024 * 1024;
 const USAGE: &str = "\
 usage: qjsc [options] [-o OUT] <input.js|input.ts>
        qjsc --snapshot [options] -o <out.oxs> [preload.js|preload.ts|preload.oxc]
-       qjsc ui <check|build|test|replay|inspect|pack|new|dev> [options]
+       qjsc ui <check|build|test|inspect|new|dev> [options]
 
   -o, --output OUT     output file path (default: <input>.oxc for script mode)
       --snapshot       export a quiescent .oxs heap snapshot instead of .oxc

@@ -12,7 +12,7 @@ use crate::engine::api::image::{DeclaredOwnership, PerceusFunctionReport};
 use crate::engine::code::bytecode::Instruction;
 use crate::engine::code::function::metadata::TsTypeHint;
 use crate::engine::compiler::lexer::Span;
-use crate::engine::compiler::ui::diag::{UiDiagnostic, UiRuleClass, UiSeverity, UiSpan};
+use crate::engine::compiler::ui::diag::{UiDiagnostic, UiDiagnosticKind, UiSeverity, UiSpan};
 use crate::engine::compiler::ui::dirty::DirtyAllocation;
 use crate::engine::compiler::ui::emitter::{
     JumpOp, ModuleClosureTarget, ModuleIrLinker, StackFnBuilder, compile_bundle_fn_to_oxc,
@@ -21,7 +21,7 @@ use crate::engine::compiler::ui::model::{ModelLayout, ModelType, synthesize_mode
 use crate::engine::compiler::ui::module_graph::{LinkedProgram, ModuleId};
 use crate::engine::compiler::ui::reference::{
     ProgramStyles, allocate_canonical_module_locals_for_mode, build_app_manifest_json,
-    emit_bundle_global_preseed, expand_jsx_and_prepare_modules,
+    emit_bundle_global_preseed, expand_jsx_and_prepare_modules, populate_namespace_objects,
 };
 use crate::engine::compiler::ui::report::{
     DirtyClassReport, DirtyDomainReport, TxReportEntry, UiBuildReport,
@@ -38,8 +38,7 @@ use crate::engine::compiler::ui::view::{CompiledViews, HostEncoding, compile_vie
 pub struct AssembledUiArtifact {
     pub oxc_bytes: Vec<u8>,
     pub generated_ts_debug: String,
-    pub styles_bin: Vec<u8>,
-    pub style_manifest_json: String,
+    pub styles_json: String,
     pub app_manifest_json: String,
     pub build_report: UiBuildReport,
     pub perceus_reports: Vec<String>,
@@ -110,10 +109,16 @@ pub fn assemble_and_compile_oxc(
                     .contains_key(&crate::engine::value::JsString::from_static("migrate"))
             })
     });
+    let needs_copy_fallback = !strict_mode && !summaries.tx_copy_fallback.is_empty();
     let mut linker = ModuleIrLinker::new();
     let links = match allocate_canonical_module_locals_for_mode(
         prog,
-        Some((layout, styles, host_encoding == HostEncoding::CommandBuffer)),
+        Some((
+            layout,
+            styles,
+            host_encoding == HostEncoding::CommandBuffer,
+            needs_copy_fallback,
+        )),
         &mut linker,
         true,
     ) {
@@ -194,13 +199,13 @@ pub fn assemble_and_compile_oxc(
         }
     };
 
-    // If `PUI802` or any other diagnostic was emitted during `tx`/`view` lowering:
-    // - in strict mode (`UiSeverity::Error`), abort;
-    // - in permissive mode (`UiRuleClass::Speed`), return `None` so `mod.rs` falls back cleanly
-    //   to the Reference Backend (`D17`).
-    if prog.diagnostics.iter().any(|d| {
-        d.severity == UiSeverity::Error || (!strict_mode && d.rule_class == UiRuleClass::Speed)
-    }) {
+    // Abort only if an actual error occurred (`D17`: findings fail strict builds via `UiSeverity::Error`,
+    // and are listed without aborting in permissive builds).
+    if prog
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == UiSeverity::Error)
+    {
         return None;
     }
 
@@ -239,6 +244,10 @@ pub fn assemble_and_compile_oxc(
         }
     };
     if let Err(e) = linker.link_modules(prepared) {
+        report_internal_err(prog, e);
+        return None;
+    }
+    if let Err(e) = populate_namespace_objects(prog, &links, &mut linker) {
         report_internal_err(prog, e);
         return None;
     }
@@ -403,9 +412,11 @@ pub fn assemble_and_compile_oxc(
         }
     }
 
-    if prog.diagnostics.iter().any(|d| {
-        d.severity == UiSeverity::Error || (!strict_mode && d.rule_class == UiRuleClass::Speed)
-    }) {
+    if prog
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == UiSeverity::Error)
+    {
         return None;
     }
 
@@ -443,8 +454,7 @@ pub fn assemble_and_compile_oxc(
     Some(AssembledUiArtifact {
         oxc_bytes,
         generated_ts_debug: ir_summary,
-        styles_bin: styles.dcst_bytes.clone(),
-        style_manifest_json: styles.style_manifest_json.clone(),
+        styles_json: styles.styles_json.clone(),
         app_manifest_json,
         build_report,
         perceus_reports: raw_diags,
@@ -1026,7 +1036,7 @@ fn build_optimized_report(
     let finding_count = prog
         .diagnostics
         .iter()
-        .filter(|d| d.rule_class == UiRuleClass::Speed)
+        .filter(|d| d.kind == UiDiagnosticKind::Finding)
         .count();
 
     let transactions: Vec<TxReportEntry> = tx_out
@@ -1090,7 +1100,7 @@ fn build_optimized_report(
         subscription_sites: usize::from(view_out.subs_fn_local.is_some()),
         required_capabilities: summaries.required_capabilities.iter().cloned().collect(),
         oxc_bytes: oxc_bytes_len,
-        styles_bytes: styles.dcst_bytes.len(),
+        styles_bytes: styles.styles_json.len(),
         perceus_qualified_functions: qualified_count,
     }
 }
@@ -1110,11 +1120,11 @@ fn format_ir_debug_summary(
     ));
     out.push_str(&format!("// schema: {}\n", layout.schema_hash));
     out.push_str(&format!(
-        "// modules linked: {}, PackedStruct schemas: {}, DCST styles: {} ({} bytes)\n",
+        "// modules linked: {}, PackedStruct schemas: {}, numbered styles: {} ({} bytes styles.json)\n",
         ordered_modules.len(),
         layout.structs.len(),
         styles.record_count,
-        styles.dcst_bytes.len(),
+        styles.styles_json.len(),
     ));
     out.push_str("//\n// --- PackedStruct Schemas ---\n");
     for s in &layout.structs {

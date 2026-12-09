@@ -19,10 +19,7 @@ use crate::engine::compiler::ui::front_end::UiTypeExpr;
 use crate::engine::compiler::ui::jsx::{
     FrontEndJsxAttr, FrontEndJsxAttrValue, FrontEndJsxChild, FrontEndJsxNode,
 };
-use crate::engine::compiler::ui::model::{
-    DomainId, ModelLayout, ModelType, TxArgClassification, classify_tx_arg_type,
-    resolve_type_for_hint,
-};
+use crate::engine::compiler::ui::model::{DomainId, ModelLayout, ModelType, resolve_type_for_hint};
 use crate::engine::compiler::ui::module_graph::{
     IntrinsicKind, LinkedProgram, ModuleId, ModuleRole, ResolvedSymbol, ir_const_string,
 };
@@ -167,6 +164,9 @@ pub struct ProgramSummaries {
     pub copying_array_ops: Vec<CopyingArrayOpRecord>,
     pub share_pack_crossings: Vec<CrossingReportEntry>,
     pub ordinary_calls: Vec<OrdinaryCallReportEntry>,
+    /// Transaction indices (`0..prog.txs.len()`) that emitted a finding preventing in-place
+    /// lowering and therefore run on a copy-on-write revocable draft (`Implementation §2.5`).
+    pub tx_copy_fallback: BTreeSet<usize>,
 }
 
 const MUTATING_ARRAY_METHODS: &[&str] = &[
@@ -298,6 +298,10 @@ enum SymVal {
         props: BTreeMap<String, (SymVal, Vec<ModelPath>)>,
         has_type_annot: bool,
     },
+    /// JSX element node (`PUI330`: elements are not runtime values).
+    JsxElement(usize),
+    /// Named method on an arbitrary non-slice receiver (used to detect `.map(jsxCb)` / `.push(jsx)` `PUI330`).
+    NamedMethod(String),
 }
 
 /// Compute all summaries and run static `D17`–`D19` dialect checks across the linked program.
@@ -330,8 +334,8 @@ pub(crate) fn compute_summaries(
     // 1. Helper summaries & call-graph purity (exempting `ModuleRole::Ordinary` from `PUI301`!)
     let helpers = ctx.compute_helper_summaries();
 
-    // 2. Transaction write/read summaries & `PUI2xx` / `PUI601` checks
-    let txs = ctx.compute_tx_summaries(&helpers);
+    // 2. Transaction write/read summaries & `PUI2xx` checks (`tx_copy_fallback` for `Implementation §2.5`)
+    let (txs, tx_copy_fallback) = ctx.compute_tx_summaries(&helpers);
 
     // 3. Component view summaries & `PUI3xx` / `PUI4xx` / `PUI620` checks
     let mut readers = Vec::new();
@@ -370,6 +374,7 @@ pub(crate) fn compute_summaries(
         copying_array_ops: ctx.copying_array_ops,
         share_pack_crossings: ctx.share_pack_crossings,
         ordinary_calls: ctx.ordinary_calls,
+        tx_copy_fallback,
     }
 }
 
@@ -604,10 +609,14 @@ impl<'a> SummaryAnalyzer<'a> {
         summaries
     }
 
-    fn compute_tx_summaries(&mut self, helpers: &[HelperSummary]) -> Vec<TxWriteSummary> {
+    fn compute_tx_summaries(
+        &mut self,
+        helpers: &[HelperSummary],
+    ) -> (Vec<TxWriteSummary>, BTreeSet<usize>) {
         let tx_count = self.prog.txs.len();
         let mut summaries = Vec::with_capacity(tx_count);
         let mut sub_tx_calls: Vec<Vec<(usize, Vec<String>)>> = vec![Vec::new(); tx_count];
+        let mut copy_fallback = BTreeSet::new();
 
         #[allow(clippy::needless_range_loop)]
         for tid in 0..tx_count {
@@ -632,49 +641,8 @@ impl<'a> SummaryAnalyzer<'a> {
             }
 
             // Check `PUI220` / `PUI221` on formal parameters `1..` (excluding `: Fx`)
-            let param_types: Vec<(u16, UiTypeExpr)> = self.prog.modules[tx.module_id]
-                .tree
-                .ui_meta
-                .param_types
-                .iter()
-                .filter(|(fid, pidx, _)| *fid == tx.body_fn_id && *pidx >= 1)
-                .map(|(_, pidx, ty)| (*pidx, ty.clone()))
-                .collect();
-
-            for (_pidx, pty) in param_types {
-                if matches!(&pty, UiTypeExpr::Ref { name, .. } if name == "Fx") {
-                    continue;
-                }
-                match classify_tx_arg_type(self.prog, tx.module_id, &pty, &BTreeMap::new()) {
-                    TxArgClassification::Flat(_) => {}
-                    TxArgClassification::NonFlatPlain => {
-                        let sp = self.prog.span_of(tx.module_id, pty.span());
-                        self.prog.diagnostics.push(UiDiagnostic::for_code(
-                            "PUI220",
-                            self.strict_mode,
-                            sp,
-                            format!(
-                                "Non-flat object or array parameter in transaction `{}` cannot be flattened into scalar queue slots.",
-                                tx.local_name
-                            ),
-                            "Pass scalars, strings, flat scalar records, or encoded JSON text decoded via `decode<T>(raw)`.",
-                        ));
-                    }
-                    TxArgClassification::NotPlainData(why) => {
-                        let sp = self.prog.span_of(tx.module_id, pty.span());
-                        self.prog.diagnostics.push(UiDiagnostic::for_code(
-                            "PUI221",
-                            self.strict_mode,
-                            sp,
-                            format!(
-                                "Transaction `{}` parameter is not plain serializable message data ({why}).",
-                                tx.local_name
-                            ),
-                            "Pass plain data values (`number`, `boolean`, `string`, or flat scalar record) instead of callbacks or object handles.",
-                        ));
-                    }
-                }
-            }
+            // `PUI220` / `PUI221` withdrawn (`D20`): transaction arguments may be any value.
+            let _ = &tx.body_fn_id;
 
             let mut preads = vec![BTreeSet::new(); 1];
             let mut bufs = BTreeSet::new();
@@ -684,6 +652,7 @@ impl<'a> SummaryAnalyzer<'a> {
             let mut dummy_l = Vec::new();
             let mut dummy_v = 0usize;
 
+            let diag_start = self.prog.diagnostics.len();
             let composed = self.scan_function_ir(
                 tx.module_id,
                 tx.body_fn_id,
@@ -702,19 +671,21 @@ impl<'a> SummaryAnalyzer<'a> {
             );
             sub_tx_calls[tid] = composed;
 
-            if let Some((imod, ioff, reason)) = impure {
-                let sp = self.prog.span_at_offset(imod, ioff);
-                self.prog.diagnostics.push(UiDiagnostic::for_code(
-                    "PUI214",
-                    self.strict_mode,
-                    sp,
-                    format!(
-                        "Non-deterministic or direct host call ({reason}) inside transaction `{}`.",
-                        tx.local_name
-                    ),
-                    "Pass virtual clock time from `subscriptions`, use `nextRandom(d)`, and stage host effects through `fx.send(...)`.",
-                ));
+            // `Implementation §2.5`: if any finding preventing in-place lowering was emitted
+            // for this transaction (`PUI210`, `PUI212`, `PUI213`, `PUI110`, `PUI111`, `PUI120`),
+            // mark it for per-transaction copy-on-write fallback in permissive builds.
+            if self.prog.diagnostics[diag_start..].iter().any(|d| {
+                d.kind == crate::engine::compiler::ui::diag::UiDiagnosticKind::Finding
+                    && matches!(
+                        d.code.as_str(),
+                        "PUI210" | "PUI212" | "PUI213" | "PUI110" | "PUI111" | "PUI120"
+                    )
+            }) {
+                copy_fallback.insert(tid);
             }
+
+            // `PUI214` withdrawn (`D8`/`D20`): effects, `Date.now()`, and `Math.random()` are allowed in transactions.
+            let _ = impure;
 
             let mut reads = preads.into_iter().next().unwrap_or_default();
             for b in bufs {
@@ -758,7 +729,7 @@ impl<'a> SummaryAnalyzer<'a> {
             }
         }
 
-        summaries
+        (summaries, copy_fallback)
     }
 
     fn analyze_component_view(
@@ -823,15 +794,14 @@ impl<'a> SummaryAnalyzer<'a> {
             && let Some((imod, ioff, reason)) = impure
         {
             let sp = self.prog.span_at_offset(imod, ioff);
-            self.prog.diagnostics.push(UiDiagnostic::for_code(
+            self.prog.diagnostics.push(UiDiagnostic::note(
                 "PUI301",
-                self.strict_mode,
                 sp,
                 format!(
-                    "View `{}` is not pure (reaches impure operation `{reason}`).",
+                    "View `{}` reads state the framework does not track ({reason}); this part of the interface will not update when it changes.",
                     comp.local_name
                 ),
-                "Keep views pure functions of `Focus<Model>` and `local(...)`; move effects to transactions or ordinary `*.plain.ts` helpers.",
+                "Keep state the interface follows in `Model`, `local(...)`, or `buffer(...)`, or connect external sources via `sub.listen(...)`.",
             ));
         }
 
@@ -1008,43 +978,17 @@ impl<'a> SummaryAnalyzer<'a> {
             )
         };
 
-        // Check `PUI210` (`try`/`catch` in `tx`) and `PUI401` (loops or `try`/`catch` in event handler)
-        if let Some(coff) = has_catch {
-            if matches!(role, ScanRole::Tx { .. }) {
-                let sp = self.prog.span_at_offset(mod_id, coff);
-                self.prog.diagnostics.push(UiDiagnostic::for_code(
-                    "PUI210",
-                    self.strict_mode,
-                    sp,
-                    "`try` / `catch` / `finally` inside a transaction body blocks Perceus in-place reuse.",
-                    "Validate preconditions with `if` checks before mutating the draft, or handle fallible I/O via `fx.request(...)`.",
-                ));
-            } else if matches!(role, ScanRole::EventHandler { .. }) {
-                let sp = self.prog.span_at_offset(mod_id, coff);
-                self.prog.diagnostics.push(UiDiagnostic::for_code(
-                    "PUI401",
-                    self.strict_mode,
-                    sp,
-                    "`try` / `catch` inside an inline event handler prevents static handler hoisting.",
-                    "Move complex logic into a top-level `tx(...)` and keep the handler a simple dispatch.",
-                ));
-            }
-        }
-        if matches!(role, ScanRole::EventHandler { .. })
-            && let Some(first_loop) = loop_ranges.first()
+        // Check `PUI210` (`try`/`catch` in `tx`). `PUI401` withdrawn (`D3`: handler bodies are any JavaScript).
+        if let Some(coff) = has_catch
+            && matches!(role, ScanRole::Tx { .. })
         {
-            let loff = self.prog.modules[mod_id].tree.functions[fn_id]
-                .ops
-                .get(*first_loop.start())
-                .and_then(|s| s.pc_site)
-                .map_or(fn_start_off, |s| s.as_usize());
-            let sp = self.prog.span_at_offset(mod_id, loff);
+            let sp = self.prog.span_at_offset(mod_id, coff);
             self.prog.diagnostics.push(UiDiagnostic::for_code(
-                "PUI401",
+                "PUI210",
                 self.strict_mode,
                 sp,
-                "Loops inside an inline event handler prevent static handler hoisting.",
-                "Dispatch a top-level `tx(...)` from the event handler and put the loop inside the transaction.",
+                "`try` / `catch` / `finally` inside a transaction body blocks Perceus in-place reuse.",
+                "Validate preconditions with `if` checks before mutating the draft, or handle fallible I/O via `fx.request(...)`.",
             ));
         }
 
@@ -1159,7 +1103,7 @@ impl<'a> SummaryAnalyzer<'a> {
                         impure_site,
                         child_components,
                     );
-                    stack.push(SymVal::Unknown);
+                    stack.push(SymVal::JsxElement(jsx_id as usize));
                 }
 
                 IrOp::PushConstant(_) => stack.push(SymVal::Scalar),
@@ -1220,6 +1164,18 @@ impl<'a> SummaryAnalyzer<'a> {
                     | Instruction::PutLocalCheck(l)
                     | Instruction::InitializeLocal(l) => {
                         let v = stack.pop().unwrap_or(SymVal::Unknown);
+                        if matches!(v, SymVal::JsxElement(_))
+                            && self.prog.modules[mod_id].role == ModuleRole::App
+                            && self.is_user_named_local(mod_id, fn_id, l)
+                        {
+                            let sp = self.prog.span_at_offset(mod_id, pc_off);
+                            self.prog.diagnostics.push(UiDiagnostic::error(
+                                "PUI330",
+                                sp,
+                                "JSX elements are not runtime values and cannot be stored in a variable.",
+                                "Return JSX directly from a component or place it inside `<For>`, `<Show>`, or `<Switch>`.",
+                            ));
+                        }
                         if matches!(role, ScanRole::View { .. })
                             && const_locals.contains(&l)
                             && !matches!(v, SymVal::Scalar | SymVal::LocalTransient)
@@ -1232,12 +1188,35 @@ impl<'a> SummaryAnalyzer<'a> {
                     }
                     Instruction::SetLocal(l) | Instruction::SetLocalCheck(l) => {
                         let v = stack.last().cloned().unwrap_or(SymVal::Unknown);
+                        if matches!(v, SymVal::JsxElement(_))
+                            && self.prog.modules[mod_id].role == ModuleRole::App
+                            && self.is_user_named_local(mod_id, fn_id, l)
+                        {
+                            let sp = self.prog.span_at_offset(mod_id, pc_off);
+                            self.prog.diagnostics.push(UiDiagnostic::error(
+                                "PUI330",
+                                sp,
+                                "JSX elements are not runtime values and cannot be assigned to a variable.",
+                                "Return JSX directly from a component or place it inside `<For>`, `<Show>`, or `<Switch>`.",
+                            ));
+                        }
                         if let Some(slot) = local_syms.get_mut(usize::from(l)) {
                             *slot = v;
                         }
                     }
 
                     Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv) => {
+                        // `PUI301` note (`D20`): check if a view reads a module-level mutable (`let`/`var`) binding.
+                        if matches!(role, ScanRole::View { .. } | ScanRole::Helper)
+                            && impure_site.is_none()
+                            && let Some(bname) = self.mutable_module_binding_name(mod_id, fn_id, cv)
+                        {
+                            *impure_site = Some((
+                                mod_id,
+                                pc_off,
+                                format!("module-level mutable variable `{bname}`"),
+                            ));
+                        }
                         if let Some(captured) = self
                             .closure_env_stack
                             .last()
@@ -1279,6 +1258,17 @@ impl<'a> SummaryAnalyzer<'a> {
                     Instruction::ArrayFrom(cnt) => {
                         for _ in 0..cnt {
                             let elem = stack.pop().unwrap_or(SymVal::Unknown);
+                            if matches!(elem, SymVal::JsxElement(_))
+                                && self.prog.modules[mod_id].role == ModuleRole::App
+                            {
+                                let sp = self.prog.span_at_offset(mod_id, pc_off);
+                                self.prog.diagnostics.push(UiDiagnostic::error(
+                                    "PUI330",
+                                    sp,
+                                    "JSX elements cannot be collected in an array; elements are not runtime values.",
+                                    "Use `<For>`, `<Show>`, or `<Switch>` to describe dynamic lists and branches.",
+                                ));
+                            }
                             self.record_value_stored_in_container(
                                 &elem,
                                 role,
@@ -1404,7 +1394,16 @@ impl<'a> SummaryAnalyzer<'a> {
                                 member_name: fname,
                             },
                             _ => {
-                                self.step_get_field(base, &fname, &handler_prop_names, param_reads)
+                                if !is_destr_get && matches!(fname.as_str(), "map" | "push") {
+                                    SymVal::NamedMethod(fname)
+                                } else {
+                                    self.step_get_field(
+                                        base,
+                                        &fname,
+                                        &handler_prop_names,
+                                        param_reads,
+                                    )
+                                }
                             }
                         };
                         stack.push(method_sym);
@@ -2369,26 +2368,29 @@ impl<'a> SummaryAnalyzer<'a> {
                         format!("Wrap the call in an event handler (`onPress={{() => {tx_name}(m)}}`)."),
                     ));
                 }
-                // Check `PUI221` if any message argument `args[1..]` is a closure or `ModelSlice`!
-                for arg in args.iter().skip(1) {
-                    if matches!(arg, SymVal::Closure(_)) {
-                        let sp = self.prog.span_at_offset(mod_id, pc_off);
-                        self.prog.diagnostics.push(UiDiagnostic::for_code(
-                            "PUI221",
-                            self.strict_mode,
-                            sp,
-                            "Cannot pass a function closure as a transaction message argument.",
-                            "Pass plain data scalars or records instead of a callback.",
-                        ));
-                    }
-                }
-                // Record synchronous sub-transaction composition inside `tx`
+                // Record synchronous sub-transaction composition inside `tx` (`PUI221` withdrawn)
                 if matches!(role, ScanRole::Tx { .. })
                     && let Some(SymVal::ModelSlice { fields, .. }) = args.first()
                 {
                     composed_sub_txs.push((target_tid, fields.clone()));
                 }
                 SymVal::Scalar
+            }
+            SymVal::Symbol(ResolvedSymbol::Component(cid)) => {
+                // `PUI330`: calling a component directly as a function instead of JSX (`<Comp />`)
+                if self.prog.modules[mod_id].role == ModuleRole::App {
+                    let sp = self.prog.span_at_offset(mod_id, pc_off);
+                    let cname = self.prog.components[cid].local_name.clone();
+                    self.prog.diagnostics.push(UiDiagnostic::error(
+                        "PUI330",
+                        sp,
+                        format!(
+                            "Component `{cname}` cannot be called as an ordinary function; elements are not runtime values."
+                        ),
+                        format!("Render `<{cname} ... />` in JSX instead."),
+                    ));
+                }
+                SymVal::Unknown
             }
             SymVal::Symbol(ResolvedSymbol::Helper(hid)) => {
                 let h = self.prog.helpers[hid].clone();
@@ -2523,6 +2525,18 @@ impl<'a> SummaryAnalyzer<'a> {
                 SymVal::Unknown
             }
             SymVal::Symbol(ResolvedSymbol::Intrinsic(ik)) => match ik {
+                IntrinsicKind::Update => {
+                    if matches!(role, ScanRole::View { .. }) {
+                        let sp = self.prog.span_at_offset(mod_id, pc_off);
+                        self.prog.diagnostics.push(UiDiagnostic::error(
+                            "PUI402",
+                            sp,
+                            "Inline `update(...)` cannot be dispatched directly during view rendering.",
+                            "Wrap the `update(...)` call inside an event handler (`onPress={() => update(m, ...)}`).",
+                        ));
+                    }
+                    SymVal::Scalar
+                }
                 IntrinsicKind::Share | IntrinsicKind::Pack => {
                     let kind_str = if ik == IntrinsicKind::Share {
                         "share"
@@ -2726,17 +2740,9 @@ impl<'a> SummaryAnalyzer<'a> {
             return SymVal::Scalar;
         }
 
-        // 2. `fx.send(...)` / `fx.request(...)` / `fx.run(...)`
+        // 2. `fx.send(...)` / `fx.request(...)` / `fx.run(...)` (`PUI601` withdrawn: `fx.run` is allowed)
         if let SymVal::FxMethod(mname) = &method {
             if mname == "run" {
-                let sp = self.prog.span_at_offset(mod_id, pc_off);
-                self.prog.diagnostics.push(UiDiagnostic::for_code(
-                    "PUI601",
-                    self.strict_mode,
-                    sp,
-                    "`fx.run(...)` executes an arbitrary closure that cannot be recorded or suppressed during tape replay.",
-                    "Declare a typed `port(...)` command and dispatch `fx.send(MyPort.op(...))`.",
-                ));
                 // Check `PUI215` if the closure passed to `fx.run(cb)` captures the transaction's `Draft`!
                 if let Some(SymVal::Closure(cb_fid)) = args.first()
                     && self.closure_captures_param0(mod_id, *cb_fid)
@@ -2782,18 +2788,49 @@ impl<'a> SummaryAnalyzer<'a> {
                     && self.call_site_has_key_option(mod_id, fn_id, op_idx);
                 if !has_opts {
                     let sp = self.prog.span_at_offset(mod_id, pc_off);
-                    self.prog.diagnostics.push(UiDiagnostic::for_code(
+                    self.prog.diagnostics.push(UiDiagnostic::note(
                         "PUI610",
-                        self.strict_mode,
                         sp,
                         format!(
-                            "`sub.{mname}(...)` inside a loop requires an explicit `{{ key }}` option."
+                            "`sub.{mname}(...)` in a loop has no `{{ key }}`; subscriptions are told apart by loop position and restart if the list is reordered."
                         ),
-                        format!("Pass `{{ key: uniqueId }}` as the options argument to `sub.{mname}(...)`."),
+                        format!("Pass `{{ key: uniqueId }}` to keep each `sub.{mname}(...)` alive across reorders."),
                     ));
                 }
             }
             return SymVal::Scalar;
+        }
+
+        // 3b. `PUI330`: `.map((it) => <Row />)` or `.push(<Row />)` on ANY array builds interface as values!
+        if self.prog.modules[mod_id].role == ModuleRole::App {
+            let mname_any = match &method {
+                SymVal::SliceMethod { method, .. } | SymVal::NamedMethod(method) => {
+                    Some(method.as_str())
+                }
+                _ => None,
+            };
+            if mname_any == Some("map")
+                && let Some(SymVal::Closure(cb_fid)) = args.first()
+                && self.prog.modules[mod_id]
+                    .tree
+                    .jsx_views
+                    .iter()
+                    .any(|n| n.owner_function == *cb_fid)
+            {
+                self.emit_pui330_map_jsx_error(mod_id, *cb_fid, pc_off);
+                return SymVal::Unknown;
+            }
+            if mname_any == Some("push") && args.iter().any(|a| matches!(a, SymVal::JsxElement(_)))
+            {
+                let sp = self.prog.span_at_offset(mod_id, pc_off);
+                self.prog.diagnostics.push(UiDiagnostic::error(
+                    "PUI330",
+                    sp,
+                    "JSX elements cannot be pushed into an array; elements are not runtime values.",
+                    "Use `<For>`, `<Show>`, or `<Switch>` to describe dynamic lists and branches.",
+                ));
+                return SymVal::Unknown;
+            }
         }
 
         // 4. Method call on a `ModelSlice` (`Draft` or `Focus`)!
@@ -2912,6 +2949,69 @@ impl<'a> SummaryAnalyzer<'a> {
         SymVal::Unknown
     }
 
+    fn is_user_named_local(&self, mod_id: ModuleId, fn_id: FunctionId, local_slot: u16) -> bool {
+        let tree = &self.prog.modules[mod_id].tree;
+        let func = &tree.functions[fn_id];
+        func.bindings.iter().any(|b| {
+            b.storage == BindingStorage::Local(local_slot) && {
+                let n = tree.names.name(b.name);
+                !n.is_empty() && !n.starts_with('<') && !n.starts_with("__")
+            }
+        })
+    }
+
+    fn mutable_module_binding_name(
+        &self,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+        cv: u16,
+    ) -> Option<String> {
+        let tree = &self.prog.modules[mod_id].tree;
+        let func = &tree.functions[fn_id];
+        let cvar = func.closure_variables.get(usize::from(cv))?;
+        let name = crate::engine::compiler::ui::module_graph::closure_name_string(func, cvar.name)?;
+        if self
+            .prog
+            .mutable_module_bindings
+            .contains(&(mod_id, name.clone()))
+        {
+            Some(name)
+        } else {
+            None
+        }
+    }
+
+    fn emit_pui330_map_jsx_error(&mut self, mod_id: ModuleId, cb_fid: FunctionId, pc_off: usize) {
+        let raw = &self.prog.modules[mod_id].raw_source;
+        let logical = &self.prog.modules[mod_id].logical_path;
+        let sp = self.prog.span_at_offset(mod_id, pc_off);
+
+        // Extract first parameter name of the `.map((it) => <Row />)` callback if available.
+        let param_name = self.prog.modules[mod_id].tree.functions[cb_fid]
+            .parameters
+            .first()
+            .and_then(|p| *p)
+            .map(|nid| self.prog.modules[mod_id].tree.names.name(nid).to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "item".to_owned());
+
+        // Attempt mechanical rewrite `recv.map(cb)` -> `<For each={recv} key={(p) => p.id}>{cb}</For>`
+        let fix = build_map_to_for_fix(logical, raw, pc_off, &param_name);
+
+        let mut diag = UiDiagnostic::error(
+            "PUI330",
+            sp,
+            "JSX elements returned from `.map(...)` build the interface as values; no runtime element renderer exists.",
+            format!(
+                "Replace with `<For each={{...}} key={{({param_name}) => {param_name}.id}}>{{({param_name}) => ...}}</For>`."
+            ),
+        );
+        if let Some(edit) = fix {
+            diag = diag.with_fix(edit);
+        }
+        self.prog.diagnostics.push(diag);
+    }
+
     fn check_tx_closure_capture(
         &mut self,
         mod_id: ModuleId,
@@ -3000,7 +3100,7 @@ impl<'a> SummaryAnalyzer<'a> {
         mod_id: ModuleId,
         fn_id: FunctionId,
         call_op_idx: usize,
-        pc_off: usize,
+        _pc_off: usize,
         local_fields: &mut Vec<(String, LocalFieldKind)>,
     ) {
         let func = &self.prog.modules[mod_id].tree.functions[fn_id];
@@ -3043,17 +3143,8 @@ impl<'a> SummaryAnalyzer<'a> {
                     }
                 }
                 if is_bad_non_scalar {
+                    // `PUI320` withdrawn (`D7`): non-scalar `local(...)` fields live in value slots (`__pui_VALS`).
                     kind = LocalFieldKind::AnyVal;
-                    let sp = self.prog.span_at_offset(mod_id, pc_off);
-                    self.prog.diagnostics.push(UiDiagnostic::for_code(
-                        "PUI320",
-                        self.strict_mode,
-                        sp,
-                        format!(
-                            "`local(...)` field `{fname}` holds a non-scalar object or array, which cannot pack into typed scalar/string slots."
-                        ),
-                        "Keep only `number`, `boolean`, or `string` fields in `local({ ... })`; move structured state into `Model`.",
-                    ));
                 }
                 if !local_fields.iter().any(|(n, _)| n == &fname) {
                     local_fields.push((fname, kind));
@@ -3319,23 +3410,8 @@ impl<'a> SummaryAnalyzer<'a> {
                     ScanRole::View { comp_id } | ScanRole::EventHandler { comp_id } => comp_id,
                     _ => 0,
                 };
-                let exec_kind =
-                    self.prog.modules[mod_id].tree.functions[handler_fid].execution_kind;
-                if exec_kind != BytecodeFunctionKind::Normal {
-                    let sp = self.prog.span_of(
-                        mod_id,
-                        self.prog.modules[mod_id].tree.functions[handler_fid]
-                            .source
-                            .span,
-                    );
-                    self.prog.diagnostics.push(UiDiagnostic::for_code(
-                        "PUI401",
-                        self.strict_mode,
-                        sp,
-                        "Event handler cannot be `async` or a generator.",
-                        "Dispatch a synchronous `tx(...)` and use `fx.request(...)` for async I/O.",
-                    ));
-                }
+                // `PUI401` withdrawn (`D3`): event handler bodies may be any JavaScript, including `async`.
+                let _ = self.prog.modules[mod_id].tree.functions[handler_fid].execution_kind;
                 let mut h_reads = vec![BTreeSet::new(); 1];
                 let mut h_bufs = BTreeSet::new();
                 let mut h_impure = None;
@@ -3404,7 +3480,7 @@ impl<'a> SummaryAnalyzer<'a> {
                         impure_site,
                         child_components,
                     );
-                    stack.push(SymVal::Unknown);
+                    stack.push(SymVal::JsxElement(nested_jid as usize));
                 }
                 IrOp::MakeClosure(c_idx) => {
                     let cfid = match self.prog.modules[mod_id].tree.functions[fn_id]
@@ -3473,6 +3549,17 @@ impl<'a> SummaryAnalyzer<'a> {
                             .unwrap_or(SymVal::Unknown),
                     ),
                     Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv) => {
+                        // `PUI301` note (`D20`): check if a view reads a module-level mutable (`let`/`var`) binding.
+                        if matches!(role, ScanRole::View { .. } | ScanRole::Helper)
+                            && impure_site.is_none()
+                            && let Some(bname) = self.mutable_module_binding_name(mod_id, fn_id, cv)
+                        {
+                            *impure_site = Some((
+                                mod_id,
+                                pc_off,
+                                format!("module-level mutable variable `{bname}`"),
+                            ));
+                        }
                         if let Some(captured) = self
                             .closure_env_stack
                             .last()
@@ -3530,7 +3617,16 @@ impl<'a> SummaryAnalyzer<'a> {
                                 method: fname,
                             },
                             _ => {
-                                self.step_get_field(base, &fname, &handler_prop_names, param_reads)
+                                if matches!(fname.as_str(), "map" | "push") {
+                                    SymVal::NamedMethod(fname)
+                                } else {
+                                    self.step_get_field(
+                                        base,
+                                        &fname,
+                                        &handler_prop_names,
+                                        param_reads,
+                                    )
+                                }
                             }
                         };
                         stack.push(m);
@@ -3774,4 +3870,126 @@ fn find_root_chains_for_model_type(
         );
     }
     (fields_out, arrays_out)
+}
+
+/// Mechanical rewrite for `PUI330`: rewrites `expr.map((it) => <Row />)` (and surrounding
+/// `{...}` if inside a JSX expression child) into
+/// `<For each={expr} key={(it) => it.id}>{(it) => <Row />}</For>`.
+fn build_map_to_for_fix(
+    file: &str,
+    source: &str,
+    pc_off: usize,
+    param_name: &str,
+) -> Option<crate::engine::compiler::ui::diag::UiFixEdit> {
+    let bytes = source.as_bytes();
+    let clamped = pc_off.min(bytes.len());
+    // Locate `.map(` near `pc_off` (either right before or right after `pc_off`)
+    let search_start = clamped.saturating_sub(64);
+    let search_end = (clamped + 64).min(bytes.len());
+    let window = source.get(search_start..search_end)?;
+    let rel_map = window.find(".map(")?;
+    let dot_pos = search_start + rel_map;
+    let open_paren = dot_pos + 4; // index of '('
+
+    // Scan backward from `dot_pos` to capture receiver expression (identifiers, `.`, `[...]`, `(...)`)
+    let mut recv_start = dot_pos;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    while recv_start > 0 {
+        let b = bytes[recv_start - 1];
+        match b {
+            b')' => {
+                paren_depth += 1;
+                recv_start -= 1;
+            }
+            b'(' => {
+                if paren_depth == 0 {
+                    break;
+                }
+                paren_depth -= 1;
+                recv_start -= 1;
+            }
+            b']' => {
+                bracket_depth += 1;
+                recv_start -= 1;
+            }
+            b'[' => {
+                if bracket_depth == 0 {
+                    break;
+                }
+                bracket_depth -= 1;
+                recv_start -= 1;
+            }
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'$' | b'.' => {
+                recv_start -= 1;
+            }
+            _ if paren_depth > 0 || bracket_depth > 0 => {
+                recv_start -= 1;
+            }
+            _ => break,
+        }
+    }
+    let recv = source.get(recv_start..dot_pos)?.trim();
+    if recv.is_empty() {
+        return None;
+    }
+
+    // Scan forward from `open_paren` to find matching `)`
+    let mut depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut esc = false;
+    let mut close_paren = None;
+    for (i, &b) in bytes.iter().enumerate().skip(open_paren) {
+        if let Some(q) = in_quote {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => in_quote = Some(b),
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close_paren = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close_paren = close_paren?;
+    let callback_src = source.get((open_paren + 1)..close_paren)?.trim();
+    if callback_src.is_empty() {
+        return None;
+    }
+
+    // If surrounded by JSX child braces `{ recv.map(...) }`, replace the braces too!
+    let mut replace_start = recv_start;
+    let mut replace_end = close_paren + 1;
+    let before = source[..recv_start].trim_end();
+    let after = source[replace_end..].trim_start();
+    if before.ends_with('{') && after.starts_with('}') {
+        replace_start = before.len() - 1;
+        replace_end = source.len() - after.len() + 1;
+    }
+
+    let replacement = format!(
+        "<For each={{{recv}}} key={{({param_name}) => {param_name}.id}}>{{{callback_src}}}</For>"
+    );
+    Some(crate::engine::compiler::ui::diag::UiFixEdit {
+        description: "Rewrite `.map(...)` returning JSX to `<For>`".to_owned(),
+        span: crate::engine::compiler::ui::diag::UiSpan::from_bytes(
+            file,
+            source,
+            replace_start,
+            replace_end,
+        ),
+        replacement,
+    })
 }

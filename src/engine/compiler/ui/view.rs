@@ -9204,6 +9204,16 @@ impl<'a> ViewCompiler<'a> {
                 _ => {}
             }
         }
+        if r.start < r.end
+            && matches!(
+                ops[r.end - 1].op,
+                IrOp::Bytecode(
+                    Instruction::Object | Instruction::ArrayFrom(_) | Instruction::DefineField(_),
+                )
+            )
+        {
+            return 3;
+        }
         0
     }
 
@@ -11247,6 +11257,35 @@ impl<'a> ViewCompiler<'a> {
                     {
                         cb.get_field2(&fnm)?;
                     }
+                }
+                IrOp::Bytecode(Instruction::PutField(kc)) => {
+                    if let Some(fnm) =
+                        ir_const_string(&self.prog.modules[mod_id].tree.functions[child_fid], kc)
+                    {
+                        cb.put_field(&fnm)?;
+                    }
+                }
+                IrOp::Bytecode(Instruction::DefineField(kc)) => {
+                    if let Some(fnm) =
+                        ir_const_string(&self.prog.modules[mod_id].tree.functions[child_fid], kc)
+                    {
+                        cb.define_field(&fnm)?;
+                    }
+                }
+                IrOp::Bytecode(Instruction::GetVar(cv) | Instruction::GetVarUndef(cv)) => {
+                    if let Some(gname) = self.prog.resolve_fn_global_name(mod_id, child_fid, cv) {
+                        let g_cv = self.linker.ensure_global(&gname)?;
+                        let mg = cb.capture_parent_global(g_cv, &gname)?;
+                        cb.emit(Instruction::GetVar(mg));
+                    } else {
+                        cb.emit(Instruction::Undefined);
+                    }
+                }
+                IrOp::TemplateCall {
+                    argument_count,
+                    method: _,
+                } => {
+                    cb.emit(Instruction::CallMethod(argument_count as u16));
                 }
                 IrOp::Bytecode(Instruction::IfFalse(t)) => {
                     if let Some(&lbl) = op_labels.get(&(t as usize)) {

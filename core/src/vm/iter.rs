@@ -397,8 +397,15 @@ fn record_next(cx: &mut Cx<'_>, record: usize) -> Result<(Value, bool), Throw> {
         registers[record + 2],
     );
     if mark.is_empty() {
-        let array = first.as_object().expect("an array");
-        let index = state.as_int32().unwrap_or(i32::MAX) as u32;
+        let Some(array) = first
+            .as_object()
+            .filter(|&id| cx.heap.object_kind(id) == ObjectKind::Array)
+        else {
+            return Err(error::type_error(cx, "invalid array iterator record"));
+        };
+        let Some(index) = state.as_int32().and_then(|i| u32::try_from(i).ok()) else {
+            return Ok((Value::UNDEFINED, true));
+        };
         let length = cx.heap.array_length(array);
         if index >= length {
             cx.heap.vm.registers[record + 2] = Value::int32(i32::MAX);
@@ -411,7 +418,8 @@ fn record_next(cx: &mut Cx<'_>, record: usize) -> Result<(Value, bool), Throw> {
         } else {
             value
         };
-        cx.heap.vm.registers[record + 2] = Value::int32(index as i32 + 1);
+        let next_idx = index.saturating_add(1).min(i32::MAX as u32) as i32;
+        cx.heap.vm.registers[record + 2] = Value::int32(next_idx);
         return Ok((value, false));
     }
     if state == Value::TRUE {

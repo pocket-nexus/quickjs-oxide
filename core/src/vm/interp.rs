@@ -321,16 +321,19 @@ fn rare_op(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn) -> Result<(), Throw> {
     let (register, value) = match insn.op {
         Opcode::NewSpill => (insn.a, new_spill(cx, insn.imm)?),
         Opcode::ClearCell => {
-            let cell = cell(reg(cx, insn.a));
+            let cell = checked_scope(cx, reg(cx, insn.a), 0)?;
             cx.heap.scope_set(cell, 0, 0, Value::EMPTY);
             return Ok(());
         }
         Opcode::LoadSlot => {
-            let spill = cell(reg(cx, insn.b));
+            let spill = checked_scope(cx, reg(cx, insn.b), insn.imm)?;
             (insn.a, cx.heap.scope_get(spill, 0, insn.imm))
         }
         Opcode::StoreSlot => {
-            let (value, spill) = (reg(cx, insn.a), cell(reg(cx, insn.b)));
+            let (value, spill) = (
+                reg(cx, insn.a),
+                checked_scope(cx, reg(cx, insn.b), insn.imm)?,
+            );
             cx.heap.scope_set(spill, 0, insn.imm, value);
             return Ok(());
         }
@@ -370,7 +373,9 @@ fn rare_op(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn) -> Result<(), Throw> {
         Opcode::InitField => {
             let object = reg(cx, insn.a);
             let value = reg(cx, insn.b);
-            let id = object.as_object().expect("a literal object");
+            let Some(id) = object.as_object() else {
+                return Err(invalid_bytecode_operand(cx, "expected a literal object"));
+            };
             if cx.heap.is_unique_value(value) {
                 if crate::heap::arena::is_unique_rc(cx.heap.objects.rc(id.0)) {
                     cx.heap.objects.mark_unique_parent(id.0);
@@ -388,7 +393,9 @@ fn rare_op(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn) -> Result<(), Throw> {
         }
         Opcode::FinishObjectLit => {
             let value = reg(cx, insn.a);
-            let object = value.as_object().expect("a literal object");
+            let Some(object) = value.as_object() else {
+                return Err(invalid_bytecode_operand(cx, "expected a literal object"));
+            };
             let creator = unit.code[insn.imm as usize];
             let site = unit.ic_base as usize + creator.c as usize;
             let shape = cx.heap.shape_of(object).index();
@@ -435,7 +442,9 @@ fn rare_op(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn) -> Result<(), Throw> {
         }
         Opcode::SetProto => {
             let (object, prototype) = (reg(cx, insn.a), reg(cx, insn.b));
-            let object = object.as_object().expect("an object");
+            let Some(object) = object.as_object() else {
+                return Err(invalid_bytecode_operand(cx, "expected an object"));
+            };
             if prototype.is_any_object() || prototype.is_null() {
                 super::object::ordinary_set_prototype_of(cx, object, prototype)?;
             }
@@ -443,12 +452,16 @@ fn rare_op(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn) -> Result<(), Throw> {
         }
         Opcode::DefineMethod => {
             let (object, function) = (reg(cx, insn.a), reg(cx, insn.b));
-            let object = object.as_object().expect("an object");
+            let Some(object) = object.as_object() else {
+                return Err(invalid_bytecode_operand(cx, "expected an object"));
+            };
             return define_method(cx, object, insn.key(), function, u32::from(insn.c));
         }
         Opcode::DefineMethodComputed => {
             let (object, key, function) = (reg(cx, insn.a), reg(cx, insn.b), reg(cx, insn.c));
-            let object = object.as_object().expect("an object");
+            let Some(object) = object.as_object() else {
+                return Err(invalid_bytecode_operand(cx, "expected an object"));
+            };
             let key = ops::to_property_key(cx, key)?;
             return define_method(cx, object, key, function, insn.imm);
         }
@@ -536,7 +549,9 @@ pub(super) fn define_method(
     method_flags: u32,
 ) -> Result<(), Throw> {
     use crate::bytecode::opcode::method;
-    let function_object = function.as_object().expect("a method closure");
+    let Some(function_object) = function.as_object() else {
+        return Err(invalid_bytecode_operand(cx, "expected a method closure"));
+    };
     if cx.heap.object_kind(function_object) == ObjectKind::Function {
         cx.heap.function_record_mut(function_object).home_object = object.index();
     }
@@ -1379,26 +1394,61 @@ fn new_spill(cx: &mut Cx<'_>, slots: u32) -> Result<Value, Throw> {
     Ok(Value::object(spill.object()))
 }
 
+#[cold]
+#[inline(never)]
+fn invalid_bytecode_operand(cx: &mut Cx<'_>, message: &str) -> Throw {
+    error::type_error(cx, message)
+}
+
 #[inline]
-fn cell(value: Value) -> ScopeId {
-    ScopeId(value.as_object().expect("a cell").index())
+fn try_scope_slot(
+    objects: &Arena<ObjectHeader>,
+    value: Value,
+    slot: u32,
+) -> Option<crate::heap::values::Range> {
+    let obj = value.as_object()?;
+    let header = objects.get(obj.index());
+    if header.kind == ObjectKind::Scope {
+        let slots = header.slots();
+        if slot < slots.len {
+            return Some(slots);
+        }
+    }
+    None
+}
+
+fn checked_scope(cx: &mut Cx<'_>, value: Value, slot: u32) -> Result<ScopeId, Throw> {
+    if let Some(obj) = value.as_object() {
+        let header = cx.heap.objects.get(obj.index());
+        if header.kind == ObjectKind::Scope && slot < header.slots().len {
+            return Ok(ScopeId(obj.index()));
+        }
+    }
+    Err(invalid_bytecode_operand(cx, "invalid scope cell"))
 }
 
 /// The cell of capture `index` of the running function.
 #[inline(always)]
-fn captured_cell(
+fn try_captured_cell_slots(
     objects: &Arena<ObjectHeader>,
     functions: &Arena<FunctionRecord>,
     values: &ValueHeap,
     function: ObjectId,
     index: u32,
-) -> ScopeId {
+) -> Option<crate::heap::values::Range> {
     let function = objects.get(function.index());
-    debug_assert_eq!(function.kind, ObjectKind::Function);
+    if function.kind != ObjectKind::Function {
+        return None;
+    }
     let captures = functions.get(function.payload).scope;
-    debug_assert_ne!(captures, NONE, "a closure with captures");
+    if captures == NONE {
+        return None;
+    }
     let captures = objects.get(captures).slots();
-    cell(values.get(captures, index))
+    if index >= captures.len {
+        return None;
+    }
+    try_scope_slot(objects, values.get(captures, index), 0)
 }
 
 /// `MakeClosure`: a function over child `index` of the running unit, with the
@@ -1426,12 +1476,17 @@ fn make_closure(cx: &mut Cx<'_>, unit: &CodeUnit, index: u32) -> Result<Value, T
                         cx.heap.vm.registers[frame.base as usize + register as usize]
                     }
                     Capture::Slot(slot) => {
-                        let spill = cx.heap.vm.registers
+                        let spill_val = cx.heap.vm.registers
                             [frame.base as usize + unit.spill_register as usize];
-                        cx.heap.scope_get(cell(spill), 0, u32::from(slot))
+                        let spill = checked_scope(cx, spill_val, u32::from(slot))?;
+                        cx.heap.scope_get(spill, 0, u32::from(slot))
                     }
                     Capture::Outer(outer) => {
-                        let captures = cx.heap.function_scope(frame.function).expect("captures");
+                        let Some(captures) = cx.heap.function_scope(frame.function) else {
+                            return Err(invalid_bytecode_operand(cx, "missing closure scope"));
+                        };
+                        let captures =
+                            checked_scope(cx, Value::object(captures.object()), u32::from(outer))?;
                         cx.heap.scope_get(captures, 0, u32::from(outer))
                     }
                 };
@@ -3190,10 +3245,15 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         continue 'dispatch;
                     }
                     Opcode::Ret => {
-                        let next_pc =
-                            reg!(insn.a).as_int32().expect("a gosub return index") as usize;
-                        jump_pc!(next_pc);
-                        continue 'dispatch;
+                        if let Some(next_pc) = reg!(insn.a)
+                            .as_int32()
+                            .and_then(|idx| usize::try_from(idx).ok())
+                            .filter(|&idx| idx < code.len())
+                        {
+                            jump_pc!(next_pc);
+                            continue 'dispatch;
+                        }
+                        Err(invalid_bytecode_operand(cx, "invalid return target"))
                     }
                     Opcode::JLt
                     | Opcode::JLte
@@ -3300,8 +3360,11 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     }
                     Opcode::DefineField => {
                         let (object, value) = (reg!(insn.a), reg!(insn.b));
-                        let object = object.as_object().expect("an object");
-                        property::define(cx, object, insn.key(), value)
+                        if let Some(object) = object.as_object() {
+                            property::define(cx, object, insn.key(), value)
+                        } else {
+                            Err(invalid_bytecode_operand(cx, "expected an object"))
+                        }
                     }
                     Opcode::GetElem => {
                         let insn = *insn;
@@ -3381,9 +3444,12 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     }
                     Opcode::DefineElem => {
                         let (object, key, value) = (reg!(insn.a), reg!(insn.b), reg!(insn.c));
-                        let object = object.as_object().expect("an object");
-                        ops::to_property_key(cx, key)
-                            .and_then(|key| property::define(cx, object, key, value))
+                        if let Some(object) = object.as_object() {
+                            ops::to_property_key(cx, key)
+                                .and_then(|key| property::define(cx, object, key, value))
+                        } else {
+                            Err(invalid_bytecode_operand(cx, "expected an object"))
+                        }
                     }
                     Opcode::DeleteElem => {
                         let (object, key) = (reg!(insn.b), reg!(insn.c));
@@ -3441,54 +3507,63 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     }
                     Opcode::NewCellEmpty => write!('dispatch, insn.a, new_cell(cx, Value::EMPTY)),
                     Opcode::CloseCell => {
-                        let old = cell(reg!(insn.a));
-                        let value = cx.heap.scope_get(old, 0, 0);
-                        write!('dispatch, insn.a, new_cell(cx, value))
+                        if let Some(slots) = try_scope_slot(&cx.heap.objects, reg!(insn.a), 0) {
+                            let value = cx.heap.values.get(slots, 0);
+                            write!('dispatch, insn.a, new_cell(cx, value))
+                        } else {
+                            Err(invalid_bytecode_operand(cx, "invalid scope cell"))
+                        }
                     }
                     Opcode::LoadCell => {
-                        let cell = cell(reg!(insn.b));
-                        let slots = cx.heap.objects.get(cell.index()).slots();
-                        reg!(insn.a) = cx.heap.values.get(slots, 0);
-                        continue 'dispatch;
-                    }
-                    Opcode::StoreCell => {
-                        let (cell, value) = (cell(reg!(insn.a)), reg!(insn.b));
-                        let slots = cx.heap.objects.get(cell.index()).slots();
-                        cx.heap.values.set(slots, 0, value);
-                        continue 'dispatch;
-                    }
-                    Opcode::CheckCellInit => {
-                        let cell = cell(reg!(insn.a));
-                        let slots = cx.heap.objects.get(cell.index()).slots();
-                        if !cx.heap.values.get(slots, 0).is_empty() {
+                        if let Some(slots) = try_scope_slot(&cx.heap.objects, reg!(insn.b), 0) {
+                            reg!(insn.a) = cx.heap.values.get(slots, 0);
                             continue 'dispatch;
                         }
-                        Err(local_binding_error(cx, *insn))
+                        Err(invalid_bytecode_operand(cx, "invalid scope cell"))
+                    }
+                    Opcode::StoreCell => {
+                        if let Some(slots) = try_scope_slot(&cx.heap.objects, reg!(insn.a), 0) {
+                            cx.heap.values.set(slots, 0, reg!(insn.b));
+                            continue 'dispatch;
+                        }
+                        Err(invalid_bytecode_operand(cx, "invalid scope cell"))
+                    }
+                    Opcode::CheckCellInit => {
+                        if let Some(slots) = try_scope_slot(&cx.heap.objects, reg!(insn.a), 0) {
+                            if !cx.heap.values.get(slots, 0).is_empty() {
+                                continue 'dispatch;
+                            }
+                            Err(local_binding_error(cx, *insn))
+                        } else {
+                            Err(invalid_bytecode_operand(cx, "invalid scope cell"))
+                        }
                     }
                     Opcode::LoadCaptured => {
-                        let cell = captured_cell(
+                        if let Some(slots) = try_captured_cell_slots(
                             &cx.heap.objects,
                             &cx.heap.payloads.functions,
                             &cx.heap.values,
                             current_frame!().function,
                             insn.imm,
-                        );
-                        let slots = cx.heap.objects.get(cell.index()).slots();
-                        reg!(insn.a) = cx.heap.values.get(slots, 0);
-                        continue 'dispatch;
+                        ) {
+                            reg!(insn.a) = cx.heap.values.get(slots, 0);
+                            continue 'dispatch;
+                        }
+                        Err(invalid_bytecode_operand(cx, "invalid captured cell"))
                     }
                     Opcode::StoreCaptured => {
                         let value = reg!(insn.a);
-                        let cell = captured_cell(
+                        if let Some(slots) = try_captured_cell_slots(
                             &cx.heap.objects,
                             &cx.heap.payloads.functions,
                             &cx.heap.values,
                             current_frame!().function,
                             insn.imm,
-                        );
-                        let slots = cx.heap.objects.get(cell.index()).slots();
-                        cx.heap.values.set(slots, 0, value);
-                        continue 'dispatch;
+                        ) {
+                            cx.heap.values.set(slots, 0, value);
+                            continue 'dispatch;
+                        }
+                        Err(invalid_bytecode_operand(cx, "invalid captured cell"))
                     }
 
                     Opcode::GetPackedSlot => {
@@ -4990,7 +5065,12 @@ fn suspend_op(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn, pc: usize) -> Result
             }))
         }
         Opcode::Yield | Opcode::YieldStar => {
-            let record = *cx.heap.vm.active.last().expect("a running generator");
+            let Some(&record) = cx.heap.vm.active.last() else {
+                return Err(invalid_bytecode_operand(
+                    cx,
+                    "yield outside active generator",
+                ));
+            };
             let value = cx.heap.vm.registers[frame.base as usize + insn.a as usize];
             suspend::save_frame(cx, frame, unit, pc as u32, record, suspend::YIELD);
             Ok(finish_return(cx, value))
@@ -4998,12 +5078,12 @@ fn suspend_op(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn, pc: usize) -> Result
         _ => {
             let value = cx.heap.vm.registers[frame.base as usize + insn.a as usize];
             suspend::await_value(cx, value)?;
-            let record = *cx
-                .heap
-                .vm
-                .active
-                .last()
-                .expect("a running async activation");
+            let Some(&record) = cx.heap.vm.active.last() else {
+                return Err(invalid_bytecode_operand(
+                    cx,
+                    "await outside active async frame",
+                ));
+            };
             suspend::save_frame(cx, frame, unit, pc as u32, record, suspend::AWAIT);
             Ok(finish_return(cx, Value::UNDEFINED))
         }

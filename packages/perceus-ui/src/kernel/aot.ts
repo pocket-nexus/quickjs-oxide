@@ -75,6 +75,7 @@ import {
   __pui_ACTIVE_FRAME_SUBS,
   __pui_TIMER_HEAP_SIZE,
   __pui_fireDueTimersAndFrameSubs,
+  __pui_installTimerGlobals,
   __pui_nextSubWakeMs,
   __pui_resetTimersAndSubs,
   __pui_setSubClockMs,
@@ -453,6 +454,7 @@ export function __pui_bootAot<M>(spec: AotCompiledBootSpec<M>): PuiMountedApp<M>
     }
   }
   __pui_session.appConfig = savedAppCfg;
+  __pui_installTimerGlobals();
   const devtoolsOn =
     (globalThis as { __pui_devtools_enabled?: boolean }).__pui_devtools_enabled === true;
   __pui_setDuplicateKeyCheck(devtoolsOn || Boolean(host?.__pui_testHarness));
@@ -599,6 +601,25 @@ export function __pui_bootAot<M>(spec: AotCompiledBootSpec<M>): PuiMountedApp<M>
     encode: spec.encode,
     decode: spec.decode,
 
+    ...(bh.snapshotWorkspaces
+      ? {
+          snapshotWorkspaces(): string {
+            return JSON.stringify(bh.snapshotWorkspaces!());
+          },
+        }
+      : {}),
+
+    ...(bh.restoreWorkspaces
+      ? {
+          restoreWorkspaces(rawJson: string): void {
+            const parsed = JSON.parse(rawJson);
+            if (Array.isArray(parsed)) {
+              bh.restoreWorkspaces!(parsed);
+            }
+          },
+        }
+      : {}),
+
     ...(devtoolsOn || Boolean(host?.__pui_testHarness)
       ? {
           __pui_devtoolsSnapshot: drainDevtoolsJson,
@@ -638,6 +659,7 @@ export function __pui_boot<M>(spec: AotBootSpec<M>): PuiMountedApp<M> {
     }
   }
   __pui_session.appConfig = savedAppCfg;
+  __pui_installTimerGlobals();
   const devtoolsOn =
     (globalThis as { __pui_devtools_enabled?: boolean }).__pui_devtools_enabled === true;
   __pui_setDuplicateKeyCheck(devtoolsOn || Boolean(host?.__pui_testHarness));
@@ -839,6 +861,25 @@ export function __pui_boot<M>(spec: AotBootSpec<M>): PuiMountedApp<M> {
     encode: encodeFn,
 
     decode: decodeFn,
+
+    ...(snapWsFn
+      ? {
+          snapshotWorkspaces(): string {
+            return JSON.stringify(snapWsFn());
+          },
+        }
+      : {}),
+
+    ...(restWsFn
+      ? {
+          restoreWorkspaces(rawJson: string): void {
+            const parsed = JSON.parse(rawJson);
+            if (Array.isArray(parsed)) {
+              restWsFn(parsed);
+            }
+          },
+        }
+      : {}),
 
     ...(typeof savedAppCfg?.migrate === "function"
       ? {

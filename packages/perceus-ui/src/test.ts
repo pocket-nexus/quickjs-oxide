@@ -1,5 +1,5 @@
 /**
- * Perceus-UI v1 Testing, Headless Tree Host & Deterministic Tape Replay (`perceus-ui/test`).
+ * Perceus-UI v1 Testing & Headless Tree Host (`perceus-ui/test`).
  *
  * Matches docs/perceus-ui/programming-model.md Section 15 and
  * docs/perceus-ui/protocol.md (Linear Application Protocol v1).
@@ -10,9 +10,7 @@ import {
   __pui_snapshotWorkspaces,
   assertPlainData,
   clone,
-  decode,
   deepFreezePlain,
-  encode,
   fnv1a32,
 } from "./kernel/codecs";
 import {
@@ -583,53 +581,8 @@ export function createHeadlessTreeHost(options?: {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Deterministic Input Tape & `mountTest(app, options?)` / `replay(app, tape)`
+// 3. Headless App Harness (`mountTest(app, options?)`)
 // ---------------------------------------------------------------------------
-
-export type TapeAction =
-  | {
-      readonly kind: "tick";
-      readonly tick: number;
-      readonly buttons: number;
-      readonly touches: readonly number[] | null;
-      readonly hits: readonly number[] | null;
-    }
-  | {
-      readonly kind: "ime";
-      readonly op: "type" | "replace" | "backspace" | "submit";
-      readonly text?: string;
-    }
-  | {
-      readonly kind: "deliver";
-      readonly requestId: number;
-      readonly ok: boolean;
-      readonly value: unknown;
-    }
-  | {
-      readonly kind: "stream";
-      readonly port: string;
-      readonly op: string;
-      readonly payload: unknown;
-    };
-
-export interface FrameChecksumEntry {
-  readonly tick: number;
-  readonly checksum: number;
-  readonly modelEncoded?: string;
-}
-
-export interface ReplayTape {
-  readonly version: 1;
-  readonly schema: string;
-  readonly viewport: { readonly w: number; readonly h: number };
-  readonly tickHz: number;
-  readonly initialChecksum: number;
-  readonly initialModelEncoded?: string;
-  readonly actions: readonly TapeAction[];
-  readonly frameChecksums: readonly FrameChecksumEntry[];
-  readonly finalChecksum: number;
-  readonly finalModelEncoded: string;
-}
 
 export interface MountTestOptions {
   readonly ports?: Record<string, PortImplementation>;
@@ -639,7 +592,6 @@ export interface MountTestOptions {
   readonly textures?: Record<string, number>;
   readonly encoding?: HostOpEncoding;
   readonly suppressPorts?: boolean;
-  readonly autoVerifyReplay?: boolean;
 }
 
 export interface SceneInspector {
@@ -691,46 +643,12 @@ export interface TestApp<M> {
   currentTick(): number;
   nextWakeTick(): number;
   scene(): SceneInspector;
-  tape(): ReplayTape;
-  verifyReplay(): ReplayResult<M>;
-}
-
-const pendingTestVerifications: Array<() => void> = [];
-let beforeExitHookInstalled = false;
-
-/**
- * Drain and execute automatic Layer 7 tape self-replays for all active `mountTest`
- * harnesses (`programming-model.md` Section 15). Invoked automatically when a test
- * finishes (`qjsc ui test`, `beforeExit`, or before the next `mountTest`).
- */
-export function __pui_verifyMountedTests(): void {
-  const queue = pendingTestVerifications.splice(0, pendingTestVerifications.length);
-  for (let i = 0; i < queue.length; i++) {
-    queue[i]!();
-  }
-}
-
-function ensureAutoVerifyExitHook(): void {
-  if (beforeExitHookInstalled) return;
-  const proc = (globalThis as { process?: { on?: (ev: string, cb: () => void) => void } }).process;
-  if (proc && typeof proc.on === "function") {
-    beforeExitHookInstalled = true;
-    proc.on("beforeExit", () => {
-      __pui_verifyMountedTests();
-    });
-  }
 }
 
 export function mountTest<M>(
   app: AppDefinition<M> | PuiMountedApp<M>,
   options: MountTestOptions = {},
 ): TestApp<M> {
-  // Verify any completed previous test's `mountTest` session before resetting kernel state!
-  if (pendingTestVerifications.length > 0) {
-    __pui_verifyMountedTests();
-  }
-  ensureAutoVerifyExitHook();
-
   const host = createHeadlessTreeHost({
     viewport: options.viewport,
     tickHz: options.tickHz,
@@ -750,8 +668,6 @@ export function mountTest<M>(
   __pui_setReplaySuppressPorts(Boolean(options.suppressPorts));
   __pui_clearCommandHistory();
 
-  const tapeActions: TapeAction[] = [];
-  const frameChecksums: FrameChecksumEntry[] = [];
   let pendingAsyncActivity = false;
 
   const mounted: PuiMountedApp<M> =
@@ -759,19 +675,16 @@ export function mountTest<M>(
       ? createMountedProtocolApp(app as AppDefinition<M>)
       : (app as PuiMountedApp<M>);
 
-  // Hook deliveries & stream events so async port responses are captured onto the tape!
   __pui_setPortHooks(
     (app as AppDefinition<M>).__puiApp === true
       ? ((err) =>
           (app as AppDefinition<M>).config.onError?.(err, { phase: "port", recovered: true }))
       : null,
-    (reqId, ok, val) => {
+    () => {
       pendingAsyncActivity = true;
-      tapeActions.push({ kind: "deliver", requestId: reqId, ok, value: val });
     },
-    (portName, op, payload) => {
+    () => {
       pendingAsyncActivity = true;
-      tapeActions.push({ kind: "stream", port: portName, op, payload });
     },
   );
 
@@ -784,15 +697,9 @@ export function mountTest<M>(
   mounted.checkpoint(linearRoot);
   let wakeTick = mounted.post();
 
-  const canonicalModelEncoded = (): string =>
-    encode(mounted.decode(mounted.encode(linearRoot)));
-
-  const initialChecksum = host.checksum();
-  const initialModelEncoded = canonicalModelEncoded();
   let tickCursor = 0;
   let heldButtonsMask = 0;
   let skippedIdleFrames = 0;
-  let selfReplayVerified = false;
 
   const runSingleTick = (
     buttons: number,
@@ -800,7 +707,6 @@ export function mountTest<M>(
     hits: Int32Array | null,
     forceEnter = false,
   ): void => {
-    selfReplayVerified = false;
     tickCursor += 1;
     const t = tickCursor;
 
@@ -815,29 +721,10 @@ export function mountTest<M>(
     // "If there is no input and `t` is before `wake`, the host does nothing."
     if (!hasInput && (wakeTick === -1 || t < wakeTick)) {
       skippedIdleFrames += 1;
-      tapeActions.push({
-        kind: "tick",
-        tick: t,
-        buttons,
-        touches: null,
-        hits: null,
-      });
-      frameChecksums.push({
-        tick: t,
-        checksum: host.checksum(),
-        modelEncoded: canonicalModelEncoded(),
-      });
       return;
     }
 
     pendingAsyncActivity = false;
-    tapeActions.push({
-      kind: "tick",
-      tick: t,
-      buttons,
-      touches: touches ? Array.from(touches) : null,
-      hits: hits ? Array.from(hits) : null,
-    });
 
     const flags = mounted.pre(t, buttons, touches, hits);
     if ((flags & PRE_FLAG_STEP) !== 0) {
@@ -856,11 +743,6 @@ export function mountTest<M>(
       mounted.checkpoint(linearRoot);
     }
     wakeTick = mounted.post();
-    frameChecksums.push({
-      tick: t,
-      checksum: host.checksum(),
-      modelEncoded: canonicalModelEncoded(),
-    });
   };
 
   const resolveTargetNodeId = (
@@ -957,7 +839,6 @@ export function mountTest<M>(
 
     type(text, opts) {
       const replace = Boolean(opts?.replace);
-      tapeActions.push({ kind: "ime", op: replace ? "replace" : "type", text });
       __pui_withDispatchPhase(() => {
         if (replace) {
           __pui_setActiveInputText(text);
@@ -971,7 +852,6 @@ export function mountTest<M>(
 
     backspace(count = 1) {
       for (let i = 0; i < count; i++) {
-        tapeActions.push({ kind: "ime", op: "backspace" });
         __pui_withDispatchPhase(() => {
           __pui_backspaceActiveInput();
         });
@@ -981,7 +861,6 @@ export function mountTest<M>(
     },
 
     submit() {
-      tapeActions.push({ kind: "ime", op: "submit" });
       __pui_withDispatchPhase(() => {
         __pui_submitActiveInput();
       });
@@ -1113,228 +992,7 @@ export function mountTest<M>(
         dump: () => host.dumpTree(),
       };
     },
-
-    tape(): ReplayTape {
-      return {
-        version: 1,
-        schema: mounted.schema,
-        viewport: host.ui.__viewport,
-        tickHz: host.ui.__tickHz,
-        initialChecksum,
-        initialModelEncoded,
-        actions: tapeActions.slice(),
-        frameChecksums: frameChecksums.slice(),
-        finalChecksum: host.checksum(),
-        finalModelEncoded: canonicalModelEncoded(),
-      };
-    },
-
-    verifyReplay(): ReplayResult<M> {
-      selfReplayVerified = true;
-      return replay(app, harness.tape(), {
-        encoding: options.encoding,
-        strictChecksums: true,
-      });
-    },
   };
-
-  if ((app as AppDefinition<M>).__puiApp === true && options.autoVerifyReplay !== false) {
-    pendingTestVerifications.push(() => {
-      if (!selfReplayVerified) {
-        harness.verifyReplay();
-      }
-    });
-  }
 
   return harness;
-}
-
-// ---------------------------------------------------------------------------
-// 4. Deterministic Frame-by-Frame Tape Replay (`replay(app, tape, options?)`)
-// ---------------------------------------------------------------------------
-
-export interface ReplayResult<M> {
-  readonly app: TestApp<M>;
-  readonly frameChecksums: readonly FrameChecksumEntry[];
-  readonly finalChecksum: number;
-  readonly finalModel: M;
-  readonly matchedAllFrames: boolean;
-}
-
-/**
- * Replay a recorded `ReplayTape` frame by frame with all ports suppressed
- * (`programming-model.md` Section 10.3 & `quality-and-tooling.md` Section 5 Layer 7).
- */
-export function replay<M>(
-  app: AppDefinition<M> | PuiMountedApp<M>,
-  tape: ReplayTape,
-  options?: { readonly encoding?: HostOpEncoding; readonly strictChecksums?: boolean },
-): ReplayResult<M> {
-  const host = createHeadlessTreeHost({
-    viewport: tape.viewport,
-    tickHz: tape.tickHz,
-  });
-
-  globalThis.ui = host.ui;
-  __pui_enableTreeTracking();
-  __pui_setDuplicateKeyCheck(true);
-  __pui_resetAllKernelState();
-  __pui_setOpEncoding(options?.encoding ?? "direct");
-  __pui_setReplaySuppressPorts(true);
-  __pui_setPortHooks(null, null, null);
-  __pui_clearCommandHistory();
-
-  const mounted: PuiMountedApp<M> =
-    (app as AppDefinition<M>).__puiApp === true
-      ? createMountedProtocolApp(app as AppDefinition<M>)
-      : (app as PuiMountedApp<M>);
-
-  host.ui.__pui_mount(mounted);
-
-  let root: M = mounted.init();
-  mounted.view(root);
-  mounted.checkpoint(root);
-  let wakeTick = mounted.post();
-
-  const encodeRootCanonical = (): string =>
-    encode(mounted.decode(mounted.encode(root)));
-
-  const strict = options?.strictChecksums !== false;
-  const initCs = host.checksum();
-  const initModEnc = encodeRootCanonical();
-  if (strict && initCs !== tape.initialChecksum) {
-    throw new Error(
-      `Replay initial checksum mismatch: expected 0x${tape.initialChecksum.toString(16)}, got 0x${initCs.toString(16)}`,
-    );
-  }
-  if (
-    strict &&
-    tape.initialModelEncoded !== undefined &&
-    initModEnc !== tape.initialModelEncoded
-  ) {
-    throw new Error(
-      `Replay initial model mismatch: expected ${tape.initialModelEncoded}, got ${initModEnc}`,
-    );
-  }
-
-  const replayedChecksums: FrameChecksumEntry[] = [];
-  let matchedAll =
-    initCs === tape.initialChecksum &&
-    (tape.initialModelEncoded === undefined || initModEnc === tape.initialModelEncoded);
-  let pendingInjection = false;
-  let frameIdx = 0;
-
-  for (let i = 0; i < tape.actions.length; i++) {
-    const act = tape.actions[i]!;
-    if (act.kind === "deliver") {
-      pendingInjection = true;
-      mounted.deliver(act.requestId, act.ok, act.value);
-    } else if (act.kind === "stream") {
-      pendingInjection = true;
-      __pui_injectStreamEvent(act.port, act.op, act.payload);
-    } else if (act.kind === "ime") {
-      pendingInjection = true;
-      __pui_withDispatchPhase(() => {
-        if (act.op === "type") __pui_typeIntoActiveInput(act.text ?? "");
-        else if (act.op === "replace") __pui_setActiveInputText(act.text ?? "");
-        else if (act.op === "backspace") __pui_backspaceActiveInput();
-        else if (act.op === "submit") __pui_submitActiveInput();
-      });
-    } else if (act.kind === "tick") {
-      const touches = act.touches ? new Uint32Array(act.touches) : null;
-      const hits = act.hits ? new Int32Array(act.hits) : null;
-      const hasInput =
-        act.buttons !== 0 ||
-        (touches !== null && touches.length > 0) ||
-        pendingInjection;
-
-      if (!hasInput && (wakeTick === -1 || act.tick < wakeTick)) {
-        // Skip idle tick identically to recording host
-      } else {
-        pendingInjection = false;
-        const flags = mounted.pre(act.tick, act.buttons, touches, hits);
-        if ((flags & PRE_FLAG_STEP) !== 0) {
-          try {
-            root = mounted.step(root);
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            root = mounted.recover(msg);
-            mounted.view(root);
-          }
-        }
-        if ((flags & (PRE_FLAG_STEP | PRE_FLAG_VIEW)) !== 0) {
-          mounted.view(root);
-        }
-        if ((flags & PRE_FLAG_CHECKPOINT) !== 0) {
-          mounted.checkpoint(root);
-        }
-        wakeTick = mounted.post();
-      }
-
-      const cs = host.checksum();
-      const modEnc = encodeRootCanonical();
-      replayedChecksums.push({ tick: act.tick, checksum: cs, modelEncoded: modEnc });
-      const expected = tape.frameChecksums[frameIdx];
-      if (expected) {
-        if (expected.checksum !== cs) {
-          matchedAll = false;
-          if (strict) {
-            throw new Error(
-              `Replay checksum mismatch at tick ${act.tick}: expected 0x${expected.checksum.toString(16)}, got 0x${cs.toString(16)}`,
-            );
-          }
-        }
-        if (expected.modelEncoded !== undefined && expected.modelEncoded !== modEnc) {
-          matchedAll = false;
-          if (strict) {
-            throw new Error(
-              `Replay model mismatch at tick ${act.tick}: expected ${expected.modelEncoded}, got ${modEnc}`,
-            );
-          }
-        }
-      }
-      frameIdx += 1;
-    }
-  }
-
-  const finalChecksum = host.checksum();
-  const finalEncoded = encode(mounted.decode(mounted.encode(root)));
-  if (finalChecksum !== tape.finalChecksum || finalEncoded !== tape.finalModelEncoded) {
-    matchedAll = false;
-    if (strict) {
-      throw new Error(
-        `Replay final state mismatch: checksum 0x${finalChecksum.toString(16)} vs 0x${tape.finalChecksum.toString(16)}`,
-      );
-    }
-  }
-
-  const finalModel = decode<M>(finalEncoded) as M;
-  // Wrap final state into a read-only TestApp view
-  const dummyApp = {
-    text: () => host.collectVisibleText(),
-    find: (q: string) => {
-      const id = host.findNodeId(q);
-      return id > 0 ? host.snapshotNode(id) : null;
-    },
-    findAll: (q: string) =>
-      host
-        .findAllNodeIds(q)
-        .map((id) => host.snapshotNode(id)!)
-        .filter(Boolean),
-    model: () => decode<M>(finalEncoded) as M,
-    scene: () => ({
-      root: () => host.snapshotNode(ROOT_NODE_ID),
-      nodeCount: () => host.liveNodeCount(),
-      checksum: () => host.checksum(),
-      dump: () => host.dumpTree(),
-    }),
-  } as unknown as TestApp<M>;
-
-  return {
-    app: dummyApp,
-    frameChecksums: replayedChecksums,
-    finalChecksum,
-    finalModel,
-    matchedAllFrames: matchedAll,
-  };
 }

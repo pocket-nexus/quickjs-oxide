@@ -19,7 +19,6 @@ use crate::engine::compiler::ui::diag::{UiDiagnostic, UiSpan};
 use crate::engine::compiler::ui::front_end::{
     UiMarkKind, UiTypeExpr, parse_and_resolve_ui_module_owned,
 };
-use crate::engine::compiler::ui::style::ThemeConfig;
 use crate::engine::value::PrimitiveValue;
 
 pub type ModuleId = usize;
@@ -134,6 +133,7 @@ pub enum IntrinsicKind {
     // App & State
     DefineApp,
     Tx,
+    Update,
     Local,
     Port,
     Command,
@@ -194,6 +194,7 @@ impl IntrinsicKind {
         Some(match name {
             "defineApp" => Self::DefineApp,
             "tx" => Self::Tx,
+            "update" => Self::Update,
             "local" => Self::Local,
             "port" => Self::Port,
             "command" => Self::Command,
@@ -474,7 +475,6 @@ pub(crate) struct LinkedProgram {
     pub modules: Vec<LinkedModule>,
     /// Topological execution order of modules (`0..modules.len()`).
     pub topo_order: Vec<ModuleId>,
-    pub theme: ThemeConfig,
     pub has_theme_module: bool,
     pub app: Option<LinkedApp>,
     pub txs: Vec<LinkedTx>,
@@ -486,6 +486,8 @@ pub(crate) struct LinkedProgram {
     pub reachable_helpers: BTreeSet<usize>,
     pub reachable_components: BTreeSet<usize>,
     pub reachable_txs: BTreeSet<usize>,
+    /// Module-level mutable (`let` / `var`) binding names recorded so views reading them emit `PUI301` notes (`D20`).
+    pub mutable_module_bindings: BTreeSet<(ModuleId, String)>,
     pub diagnostics: Vec<UiDiagnostic>,
 }
 
@@ -646,7 +648,6 @@ pub(crate) fn link_module_graph(
         runtime_index_module: rt_idx_id,
         modules: loader.modules,
         topo_order: loader.topo_order,
-        theme: ThemeConfig::default(),
         has_theme_module: false,
         app: None,
         txs: Vec::new(),
@@ -658,6 +659,7 @@ pub(crate) fn link_module_graph(
         reachable_helpers: BTreeSet::new(),
         reachable_components: BTreeSet::new(),
         reachable_txs: BTreeSet::new(),
+        mutable_module_bindings: BTreeSet::new(),
         diagnostics: loader.diagnostics,
     };
 
@@ -704,33 +706,8 @@ impl<'a> GraphBuilder<'a> {
     ) -> Option<ModuleId> {
         let norm = normalize_path(target_path);
 
-        // Cycle check (`PUI710` — rule of meaning)
+        // Cyclic imports (`D21`, `diagnostics.md §PUI710`): allowed with standard ESM live-binding semantics!
         if self.visiting_stack.contains(&norm) {
-            let cycle_chain = self
-                .visiting_stack
-                .iter()
-                .chain(std::iter::once(&norm))
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join(" -> ");
-            let sp = if let Some((req_mod, req_span, _)) = requester {
-                let m = &self.modules[req_mod];
-                UiSpan::from_bytes(
-                    &m.logical_path,
-                    &m.raw_source,
-                    req_span.start.byte_offset,
-                    req_span.end.byte_offset,
-                )
-            } else {
-                UiSpan::point(norm.to_string_lossy(), 1, 1)
-            };
-            self.diagnostics.push(UiDiagnostic::for_code(
-                "PUI710",
-                self.strict_mode,
-                sp,
-                format!("Circular module import detected: {cycle_chain}."),
-                "Extract shared types, constants, or transactions into a leaf module imported by both.",
-            ));
             return self.path_to_id.get(&norm).copied();
         }
 
@@ -738,7 +715,7 @@ impl<'a> GraphBuilder<'a> {
             return Some(existing);
         }
 
-        let (raw_source, role) = match self.read_module_source(&norm) {
+        let (orig_source, role) = match self.read_module_source(&norm) {
             Ok(pair) => pair,
             Err(err_msg) => {
                 let sp = if let Some((req_mod, req_span, _)) = requester {
@@ -752,18 +729,34 @@ impl<'a> GraphBuilder<'a> {
                 } else {
                     UiSpan::point(norm.to_string_lossy(), 1, 1)
                 };
+                let code = if requester.is_some() {
+                    "PUI710"
+                } else {
+                    "SYNTAX"
+                };
                 self.diagnostics.push(UiDiagnostic::error(
-                    "SYNTAX",
+                    code,
                     sp,
                     err_msg,
-                    "Verify the import path and file extension (`.ts`, `.tsx`, `.plain.ts`, `.host.ts`).",
+                    "Install the package or verify the relative import path.",
                 ));
                 return None;
             }
         };
 
         let logical_path = norm.to_string_lossy().into_owned();
-        let tree = match parse_and_resolve_ui_module_owned(&raw_source, &logical_path) {
+        // `D21` CommonJS interop + literal `import("./spec")` static lowering
+        let parse_source =
+            if role == ModuleRole::Ordinary && looks_like_commonjs(&logical_path, &orig_source) {
+                wrap_commonjs_as_esm(&orig_source)
+            } else if role != ModuleRole::Framework {
+                rewrite_static_literal_dynamic_imports(&orig_source)
+            } else {
+                orig_source.clone()
+            };
+        let raw_source = orig_source;
+
+        let tree = match parse_and_resolve_ui_module_owned(&parse_source, &logical_path) {
             Ok(t) => t,
             Err(err) => {
                 let sp = if let Some(err_span) = err.span() {
@@ -850,10 +843,10 @@ impl<'a> GraphBuilder<'a> {
             } else {
                 let diag_sp = self.module_span(mod_id, *sp);
                 self.diagnostics.push(UiDiagnostic::error(
-                    "SYNTAX",
+                    "PUI710",
                     diag_sp,
                     format!("Cannot resolve imported module `{spec}`."),
-                    "Check the relative path or package specifier (`\"perceus-ui\"`, `\"perceus-ui/nav\"`, `\"perceus-ui/kit\"`).",
+                    "Install the package in `node_modules` or correct the relative path / `package.json` `exports`.",
                 ));
             }
         }
@@ -902,49 +895,107 @@ impl<'a> GraphBuilder<'a> {
         // 2. Relative imports (`./foo`, `../bar`)
         if spec.starts_with("./") || spec.starts_with("../") {
             let parent = from_module.parent().unwrap_or_else(|| Path::new("/"));
-            let joined = normalize_path(&parent.join(spec));
-            if self.module_file_exists(&joined) {
-                return Some(joined);
-            }
-            for ext in [
-                ".ts",
-                ".tsx",
-                ".plain.ts",
-                ".plain.js",
-                ".host.ts",
-                ".js",
-                "/index.ts",
-                "/index.tsx",
-            ] {
-                let cand = PathBuf::from(format!("{}{ext}", joined.to_string_lossy()));
-                let norm_cand = normalize_path(&cand);
-                if self.module_file_exists(&norm_cand) {
-                    return Some(norm_cand);
-                }
-            }
-            return None;
+            return self.probe_module_file(&parent.join(spec));
         }
 
-        // 3. External package under `packages_root` or `node_modules`
-        if let Some(pkg_root) = self.packages_root {
-            for suffix in ["src/index.ts", "index.ts", "index.js"] {
-                let cand = normalize_path(&pkg_root.join(spec).join(suffix));
-                if self.module_file_exists(&cand) {
-                    return Some(cand);
-                }
-            }
+        // 3. Bare package specifier (`pkg`, `pkg/sub`, `@scope/pkg`, `@scope/pkg/sub`)
+        let (pkg_name, subpath) = split_bare_package_specifier(spec);
+        if let Some(pkg_root) = self.packages_root
+            && let Some(resolved) = self.resolve_in_package_dir(&pkg_root.join(pkg_name), &subpath)
+        {
+            return Some(resolved);
         }
         let mut dir_opt = from_module.parent();
         while let Some(dir) = dir_opt {
-            for suffix in ["index.ts", "index.js", "src/index.ts"] {
-                let cand = normalize_path(&dir.join("node_modules").join(spec).join(suffix));
-                if self.module_file_exists(&cand) {
-                    return Some(cand);
-                }
+            let pkg_dir = dir.join("node_modules").join(pkg_name);
+            if let Some(resolved) = self.resolve_in_package_dir(&pkg_dir, &subpath) {
+                return Some(resolved);
             }
             dir_opt = dir.parent();
         }
         None
+    }
+
+    fn probe_module_file(&self, base: &Path) -> Option<PathBuf> {
+        let joined = normalize_path(base);
+        if self.module_file_exists(&joined) {
+            return Some(joined);
+        }
+        for ext in [
+            ".ts",
+            ".tsx",
+            ".plain.ts",
+            ".plain.js",
+            ".host.ts",
+            ".mjs",
+            ".js",
+            ".cjs",
+            "/index.ts",
+            "/index.tsx",
+            "/index.mjs",
+            "/index.js",
+            "/index.cjs",
+        ] {
+            let cand = PathBuf::from(format!("{}{ext}", joined.to_string_lossy()));
+            let norm_cand = normalize_path(&cand);
+            if self.module_file_exists(&norm_cand) {
+                return Some(norm_cand);
+            }
+        }
+        None
+    }
+
+    fn read_text_file(&self, path: &Path) -> Option<String> {
+        let norm = normalize_path(path);
+        if let Some(vf) = self.virtual_files
+            && let Some(content) = vf.get(&norm)
+        {
+            return Some(content.clone());
+        }
+        std::fs::read_to_string(&norm).ok()
+    }
+
+    fn resolve_in_package_dir(&self, pkg_dir: &Path, subpath: &str) -> Option<PathBuf> {
+        let pkg_json_path = normalize_path(&pkg_dir.join("package.json"));
+        if let Some(pkg_json) = self.read_text_file(&pkg_json_path) {
+            // 1. `exports` field takes precedence and is strictly enforced (`diagnostics.md §PUI710`)
+            if let Some(exports_val) = extract_pkg_json_field(&pkg_json, "exports") {
+                if let Some(target) = resolve_pkg_exports(&exports_val, subpath) {
+                    return self.probe_module_file(&pkg_dir.join(target));
+                }
+                // `exports` exists and did not match `subpath` -> refuse fallback!
+                return None;
+            }
+            // 2. Root import fallback: `module` -> `main`
+            if subpath == "." {
+                for field in ["module", "main"] {
+                    if let Some(val) = extract_pkg_json_string(&pkg_json, field)
+                        && let Some(found) = self.probe_module_file(&pkg_dir.join(val))
+                    {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        // 3. Direct file/subpath probe (or `src/index.ts` for workspace packages)
+        if subpath == "." {
+            for suffix in [
+                "src/index.ts",
+                "index.mjs",
+                "index.js",
+                "index.cjs",
+                "index.ts",
+            ] {
+                let cand = normalize_path(&pkg_dir.join(suffix));
+                if self.module_file_exists(&cand) {
+                    return Some(cand);
+                }
+            }
+            None
+        } else {
+            let rel = subpath.trim_start_matches("./");
+            self.probe_module_file(&pkg_dir.join(rel))
+        }
     }
 
     fn module_file_exists(&self, norm_path: &Path) -> bool {
@@ -1013,6 +1064,8 @@ fn classify_path_role(path_str: &str, packages_root: Option<&Path>) -> ModuleRol
     if path_str.ends_with(".plain.ts")
         || path_str.ends_with(".plain.js")
         || path_str.ends_with(".plain.tsx")
+        || path_str.ends_with(".cjs")
+        || path_str.ends_with(".mjs")
         || path_str.contains("/node_modules/")
     {
         return ModuleRole::Ordinary;
@@ -1080,10 +1133,13 @@ fn check_module_level_rules(prog: &mut LinkedProgram, strict_mode: bool) {
             continue;
         }
 
-        // 1. `PUI720`: dynamic `import(...)`, `eval(...)`, `Function(...)`, `require(...)`
+        // 1. `PUI720` (error): non-literal dynamic `import(expr)`.
+        //    `PUI730` (note): `eval`, `Function` constructor, or free globals not provided by the device.
         let fn_count = prog.modules[mod_id].tree.functions.len();
+        let mut noted_globals: BTreeSet<String> = BTreeSet::new();
         for fn_id in 0..fn_count {
             let mut pui720_offsets: Vec<(usize, &'static str)> = Vec::new();
+            let mut pui730_entries: Vec<(usize, String)> = Vec::new();
             {
                 let func = &prog.modules[mod_id].tree.functions[fn_id];
                 for (op_idx, sop) in func.ops.iter().enumerate() {
@@ -1092,16 +1148,17 @@ fn check_module_level_rules(prog: &mut LinkedProgram, strict_mode: bool) {
                         .map_or(func.source.span.start.byte_offset, |s| s.as_usize());
                     match &sop.op {
                         IrOp::Bytecode(Instruction::Import) => {
-                            pui720_offsets.push((off, "Dynamic `import()`"));
+                            pui720_offsets
+                                .push((off, "Dynamic `import()` with a non-literal specifier"));
                         }
                         IrOp::EvalCall { .. } => {
-                            pui720_offsets.push((off, "Dynamic `eval()`"));
+                            if noted_globals.insert("eval".to_owned()) {
+                                pui730_entries.push((off, "eval".to_owned()));
+                            }
                         }
-                        IrOp::Bytecode(Instruction::GetVar(cv)) => {
+                        IrOp::Bytecode(Instruction::GetVar(cv) | Instruction::GetVarUndef(cv)) => {
                             if let Some(gname) = prog.resolve_fn_global_name(mod_id, fn_id, *cv) {
-                                if matches!(gname.as_str(), "eval" | "require") {
-                                    pui720_offsets.push((off, "Dynamic `eval`/`require`"));
-                                } else if gname == "Function"
+                                let is_func_ctor = gname == "Function"
                                     && func.ops.get(op_idx + 1).is_some_and(|next| {
                                         matches!(
                                             next.op,
@@ -1111,9 +1168,13 @@ fn check_module_level_rules(prog: &mut LinkedProgram, strict_mode: bool) {
                                                     | Instruction::Dup
                                             )
                                         )
-                                    })
+                                    });
+                                if (gname == "eval"
+                                    || is_func_ctor
+                                    || !is_device_provided_global(&gname))
+                                    && noted_globals.insert(gname.clone())
                                 {
-                                    pui720_offsets.push((off, "Dynamic `Function` constructor"));
+                                    pui730_entries.push((off, gname));
                                 }
                             }
                         }
@@ -1127,64 +1188,56 @@ fn check_module_level_rules(prog: &mut LinkedProgram, strict_mode: bool) {
                     "PUI720",
                     strict_mode,
                     sp,
-                    format!("{label} is forbidden in Perceus-UI precompiled bytecode images."),
-                    "Use static `import` declarations at module top level.",
+                    format!("{label} cannot be compiled into a single precompiled image."),
+                    "Import each module statically or use `import(\"./literal\")` with a string literal specifier.",
+                ));
+            }
+            for (off, gname) in pui730_entries {
+                let sp = prog.span_at_offset(mod_id, off);
+                let msg = if gname == "eval" || gname == "Function" {
+                    format!(
+                        "`{gname}` is not available on devices without an on-device compiler and will throw if reached."
+                    )
+                } else {
+                    format!(
+                        "Global `{gname}` is not provided by the engine, kernel, or default device profile and will fail if reached."
+                    )
+                };
+                prog.diagnostics.push(UiDiagnostic::note(
+                    "PUI730",
+                    sp,
+                    msg,
+                    "Use a package that does not require this global, or run on a target host that provides it.",
                 ));
             }
         }
 
-        // 2. `PUI701`: in `ModuleRole::App` ONLY, reject module-level `let` / `var` bindings (and `class` declarations)
+        // 2. Record module-level mutable (`let` / `var`) bindings so views reading them emit
+        //    a `PUI301` note (`D20`: `PUI701` and module-level `class` bans are withdrawn).
         if role == ModuleRole::App {
-            let mut bad_bindings: Vec<(String, usize)> = Vec::new();
+            let mut mutables: Vec<String> = Vec::new();
             if let Some(im) = prog.modules[mod_id].tree.module.as_ref() {
                 for b in &im.bindings {
                     if b.import.is_some() || b.is_import_meta {
                         continue;
                     }
-                    let bname = prog.modules[mod_id].tree.names.name(b.name).to_owned();
+                    let bname = prog.modules[mod_id].tree.names.name(b.name);
                     if bname == crate::engine::code::module::MODULE_DEFAULT_BINDING_NAME
                         || bname.starts_with('<')
                     {
                         continue;
                     }
-                    match b.declaration {
-                        Some(ModuleDeclarationOrigin::Var) => {
-                            let off = find_decl_offset(&prog.modules[mod_id].raw_source, &bname);
-                            bad_bindings.push((bname, off));
-                        }
-                        Some(ModuleDeclarationOrigin::Lexical { is_const: false }) => {
-                            let off = find_decl_offset(&prog.modules[mod_id].raw_source, &bname);
-                            bad_bindings.push((bname, off));
-                        }
-                        _ => {}
+                    if matches!(
+                        b.declaration,
+                        Some(ModuleDeclarationOrigin::Var)
+                            | Some(ModuleDeclarationOrigin::Lexical { is_const: false })
+                    ) {
+                        mutables.push(bname.to_owned());
                     }
                 }
             }
-            for (bname, off) in bad_bindings {
-                let sp = prog.span_at_offset(mod_id, off);
-                prog.diagnostics.push(UiDiagnostic::for_code(
-                    "PUI701",
-                    strict_mode,
-                    sp,
-                    format!(
-                        "Module-level mutable binding `{bname}` is forbidden in application modules."
-                    ),
-                    "Move persistent state into `Model`, presentation state into `local(...)`, numeric workspaces into `buffer(...)`, or pure helpers into `*.plain.ts`.",
-                ));
-            }
-            // Classes declared in `ModuleRole::App`
-            let classes = prog.modules[mod_id].tree.ui_meta.classes.clone();
-            for (cname, _, cspan) in classes {
-                let sp = prog.span_of(mod_id, cspan);
-                prog.diagnostics.push(UiDiagnostic::for_code(
-                    "PUI103",
-                    strict_mode,
-                    sp,
-                    format!(
-                        "`class {cname}` is not plain data and cannot reside in an application module."
-                    ),
-                    "Use `interface` plain data in `Model`, or move non-model helper classes to `*.plain.ts` / `*.host.ts`.",
-                ));
+            for bname in mutables {
+                prog.mutable_module_bindings.insert((mod_id, bname));
             }
         }
     }
@@ -1950,7 +2003,7 @@ fn classify_top_level_initializer(
     role: ModuleRole,
     is_const_decl: bool,
     init_range: Option<Range<usize>>,
-    strict_mode: bool,
+    _strict_mode: bool,
 ) -> ResolvedSymbol {
     let mangled = mangle_symbol_name(mod_id, bname);
     let default_span = {
@@ -1998,18 +2051,8 @@ fn classify_top_level_initializer(
         {
             match callee_sym {
                 ResolvedSymbol::Intrinsic(IntrinsicKind::Tx) if argc >= 1 => {
-                    if !is_const_decl && role == ModuleRole::App {
-                        let sp = prog.span_of(mod_id, call_span);
-                        prog.diagnostics.push(UiDiagnostic::for_code(
-                            "PUI201",
-                            strict_mode,
-                            sp,
-                            format!(
-                                "Transaction `{bname}` must be declared at module top level with `const`."
-                            ),
-                            format!("Change the declaration to `const {bname} = tx(...);`."),
-                        ));
-                    }
+                    // `PUI201` withdrawn (`D1`/`D20`): non-const / inline transactions are allowed.
+                    let _ = is_const_decl;
                     if let Some(body_fn_id) =
                         extract_single_closure_expr(&prog.modules[mod_id].tree, &arg_ranges[0])
                     {
@@ -2079,7 +2122,7 @@ fn classify_top_level_initializer(
                 }
                 ResolvedSymbol::Intrinsic(IntrinsicKind::DefineTheme) if argc >= 1 => {
                     if role != ModuleRole::Framework {
-                        evaluate_module_theme(prog, mod_id, call_span);
+                        prog.has_theme_module = true;
                     }
                 }
                 _ => {}
@@ -2154,32 +2197,11 @@ fn inspect_standalone_top_level_calls(
                     }
                 }
                 ResolvedSymbol::Intrinsic(IntrinsicKind::DefineTheme) if argc >= 1 => {
-                    evaluate_module_theme(prog, mod_id, call_span);
+                    // `D11`: PocketJS's tools evaluate `theme.ts` when generating the style table.
+                    prog.has_theme_module = true;
                 }
                 _ => {}
             }
-        }
-    }
-}
-
-fn evaluate_module_theme(prog: &mut LinkedProgram, mod_id: ModuleId, span: Span) {
-    if prog.has_theme_module {
-        return;
-    }
-    let raw = prog.modules[mod_id].raw_source.clone();
-    match ThemeConfig::from_theme_ts(&raw) {
-        Ok(theme) => {
-            prog.theme = theme;
-            prog.has_theme_module = true;
-        }
-        Err(err) => {
-            let sp = prog.span_of(mod_id, span);
-            prog.diagnostics.push(UiDiagnostic::error(
-                "PUI503",
-                sp,
-                format!("Invalid `defineTheme` configuration: {err}"),
-                "Verify theme color, spacing, fontSlot, keyframe, and tickHz definitions.",
-            ));
         }
     }
 }
@@ -2606,49 +2628,8 @@ fn dummy_span_from_offset(source: &str, byte_offset: usize) -> Span {
 // ============================================================================
 
 fn check_pui201_non_toplevel_tx(prog: &mut LinkedProgram, strict_mode: bool) {
-    let mod_count = prog.modules.len();
-    for mod_id in 0..mod_count {
-        if prog.modules[mod_id].role != ModuleRole::App {
-            continue;
-        }
-        let fn_count = prog.modules[mod_id].tree.functions.len();
-        for fn_id in 1..fn_count {
-            let mut tx_call_offsets = Vec::new();
-            {
-                let func = &prog.modules[mod_id].tree.functions[fn_id];
-                for (idx, sop) in func.ops.iter().enumerate() {
-                    if let IrOp::Bytecode(
-                        Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv),
-                    ) = sop.op
-                        && prog.resolve_fn_closure_symbol(mod_id, fn_id, cv)
-                            == Some(ResolvedSymbol::Intrinsic(IntrinsicKind::Tx))
-                    {
-                        // Confirm it is actually invoked (next non-closure op is `MakeClosure; Call(1)`)
-                        let invoked = func.ops[idx + 1..]
-                            .iter()
-                            .take(6)
-                            .any(|n| matches!(n.op, IrOp::Bytecode(Instruction::Call(_))));
-                        if invoked {
-                            let off = sop
-                                .pc_site
-                                .map_or(func.source.span.start.byte_offset, |s| s.as_usize());
-                            tx_call_offsets.push(off);
-                        }
-                    }
-                }
-            }
-            for off in tx_call_offsets {
-                let sp = prog.span_at_offset(mod_id, off);
-                prog.diagnostics.push(UiDiagnostic::for_code(
-                    "PUI201",
-                    strict_mode,
-                    sp,
-                    "`tx(...)` must be declared at module top level with `const`, not inside a function.",
-                    "Hoist `export const myTx = tx((d: Draft<Model>, ...) => { ... });` to module top level.",
-                ));
-            }
-        }
-    }
+    // `PUI201` withdrawn (`D1`/`D20`): nested `tx(...)` and inline `update(...)` are allowed.
+    let _ = (prog, strict_mode);
 }
 
 fn compute_reachability(prog: &mut LinkedProgram) {
@@ -2745,4 +2726,555 @@ fn compute_reachability(prog: &mut LinkedProgram) {
             enqueue_sym(sym, prog, &mut fn_queue);
         }
     }
+}
+
+// ============================================================================
+// D21: npm Package Resolution (`exports`/`module`/`main`), CommonJS Interop,
+// Static Literal `import("./spec")`, and Device Global Check (`PUI730`)
+// ============================================================================
+
+/// Split a bare npm specifier into `(package_name, subpath)` where `subpath` is `"."` or `"./..."`.
+fn split_bare_package_specifier(spec: &str) -> (&str, String) {
+    if let Some(rest) = spec.strip_prefix('@') {
+        let mut parts = rest.splitn(3, '/');
+        if let (Some(scope), Some(name)) = (parts.next(), parts.next()) {
+            let pkg_len = 1 + scope.len() + 1 + name.len();
+            let pkg_name = &spec[..pkg_len];
+            let sub = parts
+                .next()
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| ".".to_owned(), |s| format!("./{s}"));
+            return (pkg_name, sub);
+        }
+    }
+    if let Some(slash) = spec.find('/') {
+        let pkg = &spec[..slash];
+        let rest = &spec[slash + 1..];
+        let sub = if rest.is_empty() {
+            ".".to_owned()
+        } else {
+            format!("./{rest}")
+        };
+        (pkg, sub)
+    } else {
+        (spec, ".".to_owned())
+    }
+}
+
+#[derive(Clone, Debug)]
+enum MiniJson {
+    Null,
+    Bool(bool),
+    Str(String),
+    Arr(Vec<MiniJson>),
+    Obj(Vec<(String, MiniJson)>),
+}
+
+fn parse_mini_json(src: &str) -> Option<MiniJson> {
+    let bytes = src.as_bytes();
+    let mut pos = 0usize;
+    parse_mini_json_val(bytes, &mut pos, 0)
+}
+
+fn skip_ws(b: &[u8], pos: &mut usize) {
+    while *pos < b.len() && b[*pos].is_ascii_whitespace() {
+        *pos += 1;
+    }
+}
+
+fn parse_mini_json_str(b: &[u8], pos: &mut usize) -> Option<String> {
+    skip_ws(b, pos);
+    if b.get(*pos) != Some(&b'"') {
+        return None;
+    }
+    *pos += 1;
+    let mut out = String::new();
+    while *pos < b.len() {
+        let ch = b[*pos];
+        *pos += 1;
+        if ch == b'"' {
+            return Some(out);
+        }
+        if ch == b'\\' {
+            let esc = *b.get(*pos)?;
+            *pos += 1;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                other => out.push(other as char),
+            }
+        } else {
+            out.push(ch as char);
+        }
+    }
+    None
+}
+
+fn parse_mini_json_val(b: &[u8], pos: &mut usize, depth: usize) -> Option<MiniJson> {
+    if depth > 32 {
+        return None;
+    }
+    skip_ws(b, pos);
+    let ch = *b.get(*pos)?;
+    match ch {
+        b'"' => Some(MiniJson::Str(parse_mini_json_str(b, pos)?)),
+        b'{' => {
+            *pos += 1;
+            let mut entries = Vec::new();
+            loop {
+                skip_ws(b, pos);
+                if b.get(*pos) == Some(&b'}') {
+                    *pos += 1;
+                    return Some(MiniJson::Obj(entries));
+                }
+                let key = parse_mini_json_str(b, pos)?;
+                skip_ws(b, pos);
+                if b.get(*pos) != Some(&b':') {
+                    return None;
+                }
+                *pos += 1;
+                let val = parse_mini_json_val(b, pos, depth + 1)?;
+                entries.push((key, val));
+                skip_ws(b, pos);
+                if b.get(*pos) == Some(&b',') {
+                    *pos += 1;
+                } else if b.get(*pos) == Some(&b'}') {
+                    *pos += 1;
+                    return Some(MiniJson::Obj(entries));
+                } else {
+                    return None;
+                }
+            }
+        }
+        b'[' => {
+            *pos += 1;
+            let mut elems = Vec::new();
+            loop {
+                skip_ws(b, pos);
+                if b.get(*pos) == Some(&b']') {
+                    *pos += 1;
+                    return Some(MiniJson::Arr(elems));
+                }
+                let val = parse_mini_json_val(b, pos, depth + 1)?;
+                elems.push(val);
+                skip_ws(b, pos);
+                if b.get(*pos) == Some(&b',') {
+                    *pos += 1;
+                } else if b.get(*pos) == Some(&b']') {
+                    *pos += 1;
+                    return Some(MiniJson::Arr(elems));
+                } else {
+                    return None;
+                }
+            }
+        }
+        b't' if b.get(*pos..*pos + 4) == Some(b"true") => {
+            *pos += 4;
+            Some(MiniJson::Bool(true))
+        }
+        b'f' if b.get(*pos..*pos + 5) == Some(b"false") => {
+            *pos += 5;
+            Some(MiniJson::Bool(false))
+        }
+        b'n' if b.get(*pos..*pos + 4) == Some(b"null") => {
+            *pos += 4;
+            Some(MiniJson::Null)
+        }
+        b'-' | b'0'..=b'9' => {
+            while *pos < b.len()
+                && matches!(b[*pos], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+            {
+                *pos += 1;
+            }
+            Some(MiniJson::Null)
+        }
+        _ => None,
+    }
+}
+
+fn extract_pkg_json_field(pkg_json: &str, key: &str) -> Option<MiniJson> {
+    let MiniJson::Obj(entries) = parse_mini_json(pkg_json)? else {
+        return None;
+    };
+    entries
+        .into_iter()
+        .find_map(|(k, v)| (k == key).then_some(v))
+}
+
+fn extract_pkg_json_string(pkg_json: &str, key: &str) -> Option<String> {
+    match extract_pkg_json_field(pkg_json, key)? {
+        MiniJson::Str(s) if !s.is_empty() => Some(s),
+        _ => None,
+    }
+}
+
+/// Resolve a Node/ESM `package.json` `"exports"` target for `subpath` (`"."` or `"./..."`).
+fn resolve_pkg_exports(exports: &MiniJson, subpath: &str) -> Option<String> {
+    match exports {
+        MiniJson::Str(s) => (subpath == ".").then(|| s.clone()),
+        MiniJson::Arr(list) => list
+            .iter()
+            .find_map(|item| resolve_pkg_exports(item, subpath)),
+        MiniJson::Obj(entries) => {
+            let is_subpath_map = entries.iter().any(|(k, _)| k.starts_with('.'));
+            if is_subpath_map {
+                // 1. Exact subpath key match
+                if let Some((_, val)) = entries.iter().find(|(k, _)| k == subpath) {
+                    return resolve_export_condition(val);
+                }
+                // 2. Wildcard pattern match (`"./*": "./dist/*.js"`)
+                for (pat, val) in entries {
+                    if let Some(star) = pat.find('*') {
+                        let prefix = &pat[..star];
+                        let suffix = &pat[star + 1..];
+                        if subpath.starts_with(prefix)
+                            && subpath.ends_with(suffix)
+                            && subpath.len() >= prefix.len() + suffix.len()
+                        {
+                            let matched = &subpath[prefix.len()..subpath.len() - suffix.len()];
+                            if let Some(target) = resolve_export_condition(val) {
+                                return Some(target.replace('*', matched));
+                            }
+                        }
+                    }
+                }
+                None
+            } else if subpath == "." {
+                resolve_export_condition(exports)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn resolve_export_condition(val: &MiniJson) -> Option<String> {
+    match val {
+        MiniJson::Str(s) => Some(s.clone()),
+        MiniJson::Arr(list) => list.iter().find_map(resolve_export_condition),
+        MiniJson::Obj(entries) => {
+            for cond in ["import", "module", "default", "require"] {
+                if let Some((_, target)) = entries.iter().find(|(k, _)| k == cond)
+                    && let Some(resolved) = resolve_export_condition(target)
+                {
+                    return Some(resolved);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Detect whether an ordinary JS/package file is CommonJS (`module.exports` / `exports.` / `require(`).
+fn looks_like_commonjs(logical_path: &str, src: &str) -> bool {
+    if logical_path.ends_with(".cjs") {
+        return true;
+    }
+    if logical_path.ends_with(".mjs")
+        || logical_path.ends_with(".ts")
+        || logical_path.ends_with(".tsx")
+    {
+        return false;
+    }
+    let has_esm = src.lines().any(|line| {
+        let t = line.trim_start();
+        t.starts_with("import ")
+            || t.starts_with("import{")
+            || t.starts_with("export ")
+            || t.starts_with("export{")
+    });
+    if has_esm {
+        return false;
+    }
+    src.contains("module.exports") || src.contains("exports.") || src.contains("require(")
+}
+
+/// Wrap a CommonJS module as ESM with static `require("...")` imports bound at link time and
+/// named + default interop exports (`D21`, `Implementation §2.3`).
+fn wrap_commonjs_as_esm(src: &str) -> String {
+    // 1. Collect static `require("spec")` / `require('spec')` string literals
+    let mut deps: Vec<String> = Vec::new();
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    while i + 9 < bytes.len() {
+        if bytes[i..].starts_with(b"require(")
+            && (i == 0
+                || !matches!(
+                    bytes[i - 1],
+                    b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'$' | b'.'
+                ))
+        {
+            let mut j = i + 8;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if let Some(&q) = bytes.get(j)
+                && (q == b'"' || q == b'\'')
+            {
+                let start = j + 1;
+                j = start;
+                while j < bytes.len() && bytes[j] != q && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&q) {
+                    let mut k = j + 1;
+                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if bytes.get(k) == Some(&b')') {
+                        let spec = &src[start..j];
+                        if !spec.is_empty() && !deps.iter().any(|d| d == spec) {
+                            deps.push(spec.to_owned());
+                        }
+                        i = k + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // 2. Collect statically recognizable named exports (`exports.foo =`, `module.exports.foo =`,
+    //    or top-level `module.exports = { foo, bar }`).
+    let mut named_exports: BTreeSet<String> = BTreeSet::new();
+    for pat in ["module.exports.", "exports."] {
+        let mut cursor = 0usize;
+        while let Some(rel) = src[cursor..].find(pat) {
+            let start = cursor + rel + pat.len();
+            let rest = &src[start..];
+            let id_len = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$')
+                .count();
+            if id_len > 0 {
+                let ident = &rest[..id_len];
+                let after = rest[id_len..].trim_start();
+                if after.starts_with('=')
+                    && !after.starts_with("==")
+                    && ident != "default"
+                    && ident != "__esModule"
+                    && is_valid_js_ident(ident)
+                {
+                    named_exports.insert(ident.to_owned());
+                }
+            }
+            cursor = start;
+        }
+    }
+    if let Some(pos) = src.find("module.exports") {
+        let after = src[pos + "module.exports".len()..].trim_start();
+        if let Some(after_eq) = after.strip_prefix('=')
+            && !after_eq.starts_with('=')
+        {
+            let obj = after_eq.trim_start();
+            if let Some(inner) = obj.strip_prefix('{')
+                && let Some(close) = inner.find('}')
+            {
+                for part in inner[..close].split(',') {
+                    let key = part.split(':').next().unwrap_or("").trim();
+                    if is_valid_js_ident(key) && key != "default" {
+                        named_exports.insert(key.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = String::with_capacity(src.len() + 256);
+    for (idx, dep) in deps.iter().enumerate() {
+        out.push_str(&format!("import __pui_cjs_dep_{idx} from \"{dep}\";\n"));
+    }
+    out.push_str("const __pui_cjs_module = { exports: {} };\n");
+    out.push_str("const __pui_cjs_exports = __pui_cjs_module.exports;\n");
+    out.push_str("function __pui_cjs_require(id) {\n");
+    for (idx, dep) in deps.iter().enumerate() {
+        out.push_str(&format!(
+            "  if (id === \"{dep}\") return __pui_cjs_dep_{idx};\n"
+        ));
+    }
+    out.push_str("  throw new Error(\"Cannot require module: \" + id);\n}\n");
+    out.push_str("(function(module, exports, require) {\n");
+    out.push_str(src);
+    out.push_str("\n})(__pui_cjs_module, __pui_cjs_exports, __pui_cjs_require);\n");
+    out.push_str("export default __pui_cjs_module.exports;\n");
+    for name in named_exports {
+        out.push_str(&format!(
+            "export const {name} = __pui_cjs_module.exports.{name};\n"
+        ));
+    }
+    out
+}
+
+fn is_valid_js_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+/// Rewrite static-literal `import("./foo")` calls into top-level namespace imports +
+/// `Promise.resolve(__pui_dyn_N)` so they compile into the single image and resolve immediately
+/// (`diagnostics.md §PUI720`, `implementation.md §2.3`).
+/// Non-literal `import(expr)` calls are left untouched and caught as `PUI720` errors!
+fn rewrite_static_literal_dynamic_imports(src: &str) -> String {
+    if !src.contains("import(") {
+        return src.to_owned();
+    }
+    let bytes = src.as_bytes();
+    let mut imports_header = String::new();
+    let mut body = String::with_capacity(src.len());
+    let mut seen_specs: BTreeMap<String, usize> = BTreeMap::new();
+    let mut i = 0usize;
+    let mut last_copy = 0usize;
+    while i + 8 < bytes.len() {
+        if bytes[i..].starts_with(b"import(")
+            && (i == 0
+                || !matches!(
+                    bytes[i - 1],
+                    b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'$' | b'.'
+                ))
+        {
+            let mut j = i + 7;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if let Some(&q) = bytes.get(j)
+                && (q == b'"' || q == b'\'')
+            {
+                let start = j + 1;
+                j = start;
+                while j < bytes.len() && bytes[j] != q && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&q) {
+                    let mut k = j + 1;
+                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if bytes.get(k) == Some(&b')') {
+                        let spec = &src[start..j];
+                        let idx = if let Some(&existing) = seen_specs.get(spec) {
+                            existing
+                        } else {
+                            let next = seen_specs.len();
+                            seen_specs.insert(spec.to_owned(), next);
+                            imports_header.push_str(&format!(
+                                "import * as __pui_dyn_{next} from \"{spec}\";\n"
+                            ));
+                            next
+                        };
+                        body.push_str(&src[last_copy..i]);
+                        body.push_str(&format!("Promise.resolve(__pui_dyn_{idx})"));
+                        i = k + 1;
+                        last_copy = i;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    if imports_header.is_empty() {
+        return src.to_owned();
+    }
+    body.push_str(&src[last_copy..]);
+    format!("{imports_header}{body}")
+}
+
+/// Globals provided by quickjs-oxide, the Perceus-UI kernel (timers/microtasks/console),
+/// and the PocketJS host (`ui`). References to anything else emit a `PUI730` note (`D21`).
+fn is_device_provided_global(name: &str) -> bool {
+    matches!(
+        name,
+        "Object"
+            | "Array"
+            | "String"
+            | "Number"
+            | "Boolean"
+            | "Symbol"
+            | "BigInt"
+            | "Math"
+            | "Date"
+            | "RegExp"
+            | "JSON"
+            | "Map"
+            | "Set"
+            | "WeakMap"
+            | "WeakSet"
+            | "WeakRef"
+            | "FinalizationRegistry"
+            | "Promise"
+            | "Error"
+            | "TypeError"
+            | "RangeError"
+            | "SyntaxError"
+            | "ReferenceError"
+            | "URIError"
+            | "EvalError"
+            | "AggregateError"
+            | "Proxy"
+            | "Reflect"
+            | "ArrayBuffer"
+            | "SharedArrayBuffer"
+            | "DataView"
+            | "Int8Array"
+            | "Uint8Array"
+            | "Uint8ClampedArray"
+            | "Int16Array"
+            | "Uint16Array"
+            | "Int32Array"
+            | "Uint32Array"
+            | "Float32Array"
+            | "Float64Array"
+            | "BigInt64Array"
+            | "BigUint64Array"
+            | "NaN"
+            | "Infinity"
+            | "undefined"
+            | "isNaN"
+            | "isFinite"
+            | "parseInt"
+            | "parseFloat"
+            | "encodeURI"
+            | "decodeURI"
+            | "encodeURIComponent"
+            | "decodeURIComponent"
+            | "escape"
+            | "unescape"
+            | "globalThis"
+            | "Intl"
+            | "console"
+            | "setTimeout"
+            | "clearTimeout"
+            | "setInterval"
+            | "clearInterval"
+            | "queueMicrotask"
+            | "ui"
+            | "arguments"
+            // Perceus-UI built-in JSX intrinsic tags (valid without explicit value import in TSX).
+            | "View"
+            | "Text"
+            | "Image"
+            | "Surface"
+            | "TextInput"
+            | "ScrollView"
+            | "VirtualList"
+            | "For"
+            | "Show"
+            | "Switch"
+            | "Match"
+            | "Canvas"
+            | "Sprite"
+    )
 }

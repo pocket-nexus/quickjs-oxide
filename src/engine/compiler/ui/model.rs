@@ -674,11 +674,11 @@ impl<'a> ModelAnalyzer<'a> {
                         "PUI103",
                         self.strict_mode,
                         usp,
-                        "`any` and `unknown` are not plain encodable model data.",
-                        "Declare a concrete `interface` or use `Shared<Json>` for untyped plain JSON islands.",
+                        "`any` and `unknown` have no packed layout outside `Shared<T>`.",
+                        "Declare a concrete `interface` or wrap the field in `Shared<T>`.",
                     ));
                 }
-                None
+                Some(ModelType::PermissivePlain)
             }
             UiTypeExpr::BigInt(sp) | UiTypeExpr::Symbol(sp) | UiTypeExpr::Function { span: sp } => {
                 if emit_diags {
@@ -686,12 +686,18 @@ impl<'a> ModelAnalyzer<'a> {
                     self.prog.diagnostics.push(UiDiagnostic::for_code(
                         "PUI103",
                         self.strict_mode,
+                        usp.clone(),
+                        "Functions, symbols, and bigints have no packed layout outside `Shared<T>`.",
+                        "Wrap the field in `Shared<T>` or keep plain data in `Model`.",
+                    ));
+                    self.prog.diagnostics.push(UiDiagnostic::note(
+                        "PUI130",
                         usp,
-                        "Functions, symbols, and bigints are not plain encodable model data.",
-                        "Store plain data (`number`, `boolean`, `string`, `interface`, `T[]`, or `Shared<T>`) in `Model`.",
+                        "This value cannot be saved by the model codec; on restore, reload, or recovery it receives its `init` value.",
+                        "Keep plain data in the model if this value should survive a restore.",
                     ));
                 }
-                None
+                Some(ModelType::PermissivePlain)
             }
             UiTypeExpr::Tuple { elems, span } => {
                 for e in elems {
@@ -842,12 +848,18 @@ impl<'a> ModelAnalyzer<'a> {
                         self.prog.diagnostics.push(UiDiagnostic::for_code(
                             "PUI103",
                             self.strict_mode,
+                            usp.clone(),
+                            format!("`{name}` has no packed layout outside `Shared<T>`."),
+                            format!("Wrap in `Shared<{name}>` or use plain interfaces/arrays in `Model`."),
+                        ));
+                        self.prog.diagnostics.push(UiDiagnostic::note(
+                            "PUI130",
                             usp,
-                            format!("`{name}` is not plain encodable data."),
-                            "Replace with plain arrays/interfaces in `Model` (or `Shared<Record<string, V>>` for lookup maps).",
+                            format!("`{name}` cannot be saved by the model codec; on restore, reload, or recovery it receives its `init` value."),
+                            "Keep plain data in the model and rebuild the object from it if it should survive a restore.",
                         ));
                     }
-                    return None;
+                    return Some(ModelType::PermissivePlain);
                 }
 
                 // 6. Resolve named `interface`, `type` alias, or `enum` across the linked module graph!
@@ -865,12 +877,18 @@ impl<'a> ModelAnalyzer<'a> {
                             self.prog.diagnostics.push(UiDiagnostic::for_code(
                                 "PUI103",
                                 self.strict_mode,
+                                usp.clone(),
+                                format!("Class `{name}` instance has no packed layout outside `Shared<T>`."),
+                                format!("Wrap in `Shared<{name}>` or use a plain `interface`."),
+                            ));
+                            self.prog.diagnostics.push(UiDiagnostic::note(
+                                "PUI130",
                                 usp,
-                                format!("Class `{name}` instance is not plain data."),
-                                "Use a plain `interface` instead of a `class`.",
+                                format!("Class `{name}` instance cannot be saved by the model codec; on restore, reload, or recovery it receives its `init` value."),
+                                "Keep plain data in the model and rebuild the class instance from it if it should survive a restore.",
                             ));
                         }
-                        return None;
+                        return Some(ModelType::PermissivePlain);
                     }
                     return Some(ModelType::PermissivePlain);
                 };
@@ -990,24 +1008,16 @@ impl<'a> ModelAnalyzer<'a> {
             | UiTypeExpr::StringLit(_, _)
             | UiTypeExpr::NumberLit(_, _)
             | UiTypeExpr::BoolLit(_, _) => {}
-            UiTypeExpr::Any(sp) | UiTypeExpr::Unknown(sp) => {
-                let usp = self.prog.span_of(mod_id, *sp);
-                self.prog.diagnostics.push(UiDiagnostic::for_code(
-                    "PUI103",
-                    self.strict_mode,
-                    usp,
-                    "`any` and `unknown` inside `Shared<T>` are not guaranteed plain data; use `Shared<Json>` instead.",
-                    "Replace `Shared<any>` / `Shared<unknown>` with `Shared<Json>`.",
-                ));
+            UiTypeExpr::Any(_) | UiTypeExpr::Unknown(_) => {
+                // `D18` revised: `Shared<T>` may hold any type without a finding.
             }
             UiTypeExpr::BigInt(sp) | UiTypeExpr::Symbol(sp) | UiTypeExpr::Function { span: sp } => {
                 let usp = self.prog.span_of(mod_id, *sp);
-                self.prog.diagnostics.push(UiDiagnostic::for_code(
-                    "PUI103",
-                    self.strict_mode,
+                self.prog.diagnostics.push(UiDiagnostic::note(
+                    "PUI130",
                     usp,
-                    "Functions, symbols, and bigints inside `Shared<T>` are not plain encodable data.",
-                    "Keep only plain JSON-serializable values inside `Shared<T>`.",
+                    "Functions, symbols, and bigints inside `Shared<T>` cannot be saved; on restore, reload, or recovery the field receives its `init` value.",
+                    "Keep plain data in the model if this value should survive a restore.",
                 ));
             }
             UiTypeExpr::Array { elem, .. } => {
@@ -1029,12 +1039,11 @@ impl<'a> ModelAnalyzer<'a> {
                         }
                         UiObjectMember::NonPlain { desc, span } => {
                             let usp = self.prog.span_of(mod_id, *span);
-                            self.prog.diagnostics.push(UiDiagnostic::for_code(
-                                "PUI103",
-                                self.strict_mode,
+                            self.prog.diagnostics.push(UiDiagnostic::note(
+                                "PUI130",
                                 usp,
-                                format!("Non-plain `{desc}` member inside `Shared<T>`."),
-                                "Remove methods/accessors from plain data interfaces.",
+                                format!("Non-plain `{desc}` member inside `Shared<T>` cannot be saved; on restore it receives its `init` value."),
+                                "Keep plain data in the model if this value should survive a restore.",
                             ));
                         }
                         UiObjectMember::MappedType { .. } => {}
@@ -1065,14 +1074,19 @@ impl<'a> ModelAnalyzer<'a> {
                         | "Promise"
                         | "Error"
                         | "Function"
-                ) {
+                ) || self.prog.modules[mod_id]
+                    .tree
+                    .ui_meta
+                    .classes
+                    .iter()
+                    .any(|(cn, _, _)| cn == name)
+                {
                     let usp = self.prog.span_of(mod_id, *span);
-                    self.prog.diagnostics.push(UiDiagnostic::for_code(
-                        "PUI103",
-                        self.strict_mode,
+                    self.prog.diagnostics.push(UiDiagnostic::note(
+                        "PUI130",
                         usp,
-                        format!("`{name}` inside `Shared<T>` is not plain encodable data."),
-                        "Use plain objects (`Record<string, V>`), arrays, numbers, booleans, or strings inside `Shared<T>`.",
+                        format!("`{name}` inside `Shared<T>` cannot be saved; on restore, reload, or recovery the field receives its `init` value."),
+                        "Keep plain data in the model and rebuild this object from it if it should survive a restore.",
                     ));
                     return;
                 }
@@ -1273,11 +1287,19 @@ impl<'a> ModelAnalyzer<'a> {
                         self.prog.diagnostics.push(UiDiagnostic::for_code(
                             "PUI103",
                             self.strict_mode,
+                            usp.clone(),
+                            format!(
+                                "Method or accessor `{desc}` in `{display_name}` has no packed layout outside `Shared<T>`."
+                            ),
+                            "Move helper behavior to standalone functions, or wrap the field in `Shared<T>`.",
+                        ));
+                        self.prog.diagnostics.push(UiDiagnostic::note(
+                            "PUI130",
                             usp,
                             format!(
-                                "Method or accessor `{desc}` in `{display_name}` is not plain model data."
+                                "Method or accessor `{desc}` in `{display_name}` cannot be saved by the model codec."
                             ),
-                            "Move helper behavior to standalone functions; keep only data fields in `Model`.",
+                            "Keep plain data in the model if it should survive a restore.",
                         ));
                     }
                 }

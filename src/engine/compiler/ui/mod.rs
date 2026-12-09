@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 
 use crate::engine::api::image::is_script_image;
 use crate::engine::compiler::ui::codegen::{AssembledUiArtifact, assemble_and_compile_oxc};
-use crate::engine::compiler::ui::diag::{UiDiagnostic, UiRuleClass, UiSeverity};
+use crate::engine::compiler::ui::diag::{UiDiagnostic, UiSeverity};
 use crate::engine::compiler::ui::dirty::allocate_dirty_bits;
 use crate::engine::compiler::ui::model::analyze_model;
 use crate::engine::compiler::ui::module_graph::link_module_graph;
@@ -44,6 +44,7 @@ use crate::engine::compiler::ui::reference::{
     check_allowed_capabilities, compile_program_styles, compile_reference_bundle,
 };
 use crate::engine::compiler::ui::report::UiInspectReport;
+use crate::engine::compiler::ui::style::StyleVocabulary;
 use crate::engine::compiler::ui::summary::compute_summaries;
 use crate::engine::compiler::ui::view::HostEncoding;
 
@@ -57,6 +58,7 @@ pub(crate) struct PipelineConfig<'a> {
     pub virtual_files: Option<&'a BTreeMap<PathBuf, String>>,
     pub strict_mode: bool,
     pub allowed_capabilities: Option<&'a BTreeSet<String>>,
+    pub style_vocabulary: Option<&'a StyleVocabulary>,
     pub dirty_bit_budget: usize,
     pub host_encoding: HostEncoding,
     pub verify_perceus_ownership: bool,
@@ -107,7 +109,7 @@ pub(crate) fn run_full_pipeline(
         cfg.dirty_bit_budget
     };
     let dirty = allocate_dirty_bits(&mut prog, &layout, &summaries, budget);
-    let styles = compile_program_styles(&mut prog, cfg.strict_mode);
+    let styles = compile_program_styles(&mut prog, cfg.strict_mode, cfg.style_vocabulary);
 
     if has_errors(&prog.diagnostics) {
         let mut d = prog.diagnostics;
@@ -115,17 +117,12 @@ pub(crate) fn run_full_pipeline(
         return (None, d);
     }
 
-    // `D17` Backend Selection:
-    // - Explicit Reference Backend (`build_ui_reference_entry`), OR
-    // - Permissive mode (`!cfg.strict_mode`) with `>= 1` `UiRuleClass::Speed` finding:
-    //   run the whole application on the Reference Backend (`Implementation §2.11`) while
-    //   reporting every speed finding.
-    let has_speed_findings = prog
-        .diagnostics
-        .iter()
-        .any(|d| d.rule_class == UiRuleClass::Speed);
-
-    let artifact = if cfg.use_reference_backend || (!cfg.strict_mode && has_speed_findings) {
+    // `D17` Single Compiled Backend (`Design §5.3`, `Implementation §2.8 & §2.11`):
+    // - Both strict and permissive builds compile through the same compiled pipeline
+    //   (`assemble_and_compile_oxc`); findings fail a strict build and are listed in a permissive build.
+    // - The Reference Backend (`compile_reference_bundle`) is used ONLY when explicitly requested
+    //   for Layer 3 semantic differential testing (`cfg.use_reference_backend`).
+    let artifact = if cfg.use_reference_backend {
         compile_reference_bundle(
             &mut prog,
             &layout,
@@ -136,7 +133,7 @@ pub(crate) fn run_full_pipeline(
             false,
         )
     } else {
-        let opt = assemble_and_compile_oxc(
+        assemble_and_compile_oxc(
             &mut prog,
             &layout,
             &summaries,
@@ -147,23 +144,7 @@ pub(crate) fn run_full_pipeline(
             cfg.verify_perceus_ownership,
             cfg.perceus_enabled,
             cfg.dirty_bits_enabled,
-        );
-        // In permissive mode, if `PUI801` or `PUI802` emitted a `Speed` finding during AOT
-        // lowering/verification (without any `Meaning` error), fall back cleanly to the
-        // Reference Backend by re-parsing from `raw_source`!
-        if opt.is_none() && !cfg.strict_mode && !has_errors(&prog.diagnostics) {
-            compile_reference_bundle(
-                &mut prog,
-                &layout,
-                &summaries,
-                &dirty,
-                &styles,
-                cfg.strict_mode,
-                true,
-            )
-        } else {
-            opt
-        }
+        )
     };
 
     let mut diags = prog.diagnostics;
@@ -195,20 +176,24 @@ fn dedup_and_sort_diagnostics(diags: &mut Vec<UiDiagnostic>) {
     });
 }
 
-/// Inspect compiled `.oxc` and `DCST` (`styles.bin`) bundle artifacts (`qjsc ui inspect`).
+/// Inspect compiled `.oxc` and `styles.json` artifacts (`qjsc ui inspect`).
 pub(crate) fn inspect_artifacts(
     oxc_bytes: &[u8],
-    styles_bin: &[u8],
+    styles_json: Option<&str>,
     app_manifest_json: Option<&str>,
 ) -> Result<UiInspectReport, String> {
     let oxc_valid = is_script_image(oxc_bytes);
     if !oxc_valid {
         return Err("Invalid `.oxc` bytecode image: missing OXBC magic header".to_owned());
     }
-    let dcst_summary = style::inspect_style_table(styles_bin)
-        .map_err(|err| format!("Invalid `styles.bin`: {err}"))?;
-    let dcst_version = dcst_summary.version;
-    let style_record_count = dcst_summary.record_count as u32;
+    let (styles_bytes, styles_json_valid, styles_json_version, style_record_count) =
+        match styles_json {
+            Some(raw) => {
+                let summary = style::inspect_styles_json(raw)?;
+                (summary.bytes, true, summary.version, summary.entry_count)
+            }
+            None => (0, true, 1, 0),
+        };
 
     let mut schema_hash = String::new();
     let mut required_capabilities = Vec::new();
@@ -236,9 +221,9 @@ pub(crate) fn inspect_artifacts(
         schema_hash,
         oxc_bytes: oxc_bytes.len(),
         oxc_valid,
-        styles_bytes: styles_bin.len(),
-        dcst_valid: true,
-        dcst_version,
+        styles_bytes,
+        styles_json_valid,
+        styles_json_version,
         style_record_count,
         required_capabilities,
         transaction_count,

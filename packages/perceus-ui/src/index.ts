@@ -90,10 +90,12 @@ export {
   Text,
   TextInput,
   View,
+  __pui_runCopyTx,
   createMountedProtocolApp,
   defineApp,
   local,
   tx,
+  update,
 } from "./kernel/runtime";
 
 export {

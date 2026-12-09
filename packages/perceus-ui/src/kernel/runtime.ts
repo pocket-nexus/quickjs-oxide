@@ -82,6 +82,7 @@ import {
   PRE_FLAG_VIEW,
   ROOT_NODE_ID,
   STYLE_NONE,
+  __pui_clonePlainOrBasic,
 } from "./constants";
 import { __pui_flushOps } from "./cmd_buf";
 import {
@@ -1103,6 +1104,40 @@ export function tx<D, Rest extends unknown[]>(
 
   txRegistry.set(assignedTxId, callable);
   return callable;
+}
+
+/**
+ * Inline transaction helper (`D1`, `programming-model.md` Section 4.1):
+ * `update(item, (d) => { d.done = !d.done; })`.
+ */
+export function update<S>(target: TxTarget<S>, fn: (draft: Draft<S>) => void): void {
+  const inlineTx = tx(fn);
+  (inlineTx as any)(target);
+}
+
+/**
+ * Per-transaction copy-on-write fallback (`Implementation §2.5`):
+ * clones `slice`, runs `body` on a revocable copy-on-write draft, revokes the draft on exit
+ * (so late use throws `PUI215`), and returns the updated slice.
+ */
+export function __pui_runCopyTx<S>(
+  slice: S,
+  body: (draft: Draft<S>, ...args: unknown[]) => void,
+  args: unknown[],
+): S {
+  const copy = __pui_clonePlainOrBasic(unwrapModelValue(slice));
+  const carrier: RootCarrier = { active: true, value: copy };
+  const draft = createDraftProxy(copy as S, [], carrier);
+  try {
+    if (body.length > args.length + 1) {
+      body(draft, ...args, kernelFxOutlet as unknown as never);
+    } else {
+      body(draft, ...args);
+    }
+    return carrier.value as S;
+  } finally {
+    carrier.active = false;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2873,6 +2908,17 @@ export function createMountedProtocolApp<M>(appDef: AppDefinition<M>): PuiMounte
 
     decode(text: string): M {
       return deepFreezePlain(decode<M>(text) as M);
+    },
+
+    snapshotWorkspaces(): string {
+      return JSON.stringify(__pui_snapshotWorkspaces());
+    },
+
+    restoreWorkspaces(rawJson: string): void {
+      const parsed = JSON.parse(rawJson);
+      if (Array.isArray(parsed)) {
+        __pui_restoreWorkspaces(parsed);
+      }
     },
 
     ...(typeof cfg.migrate === "function"

@@ -95,6 +95,11 @@ pub fn validate<'a>(
     if unit.temp_base() > registers {
         return fail(None, E::LayoutOverflow);
     }
+    if unit.spill_register != NO_SPILL
+        && (u32::from(unit.spill_register) >= registers || unit.spill_slots == 0)
+    {
+        return fail(None, E::Spill);
+    }
     if unit.has(flags::ARROW) && unit.has(flags::CONSTRUCTOR) {
         return fail(None, E::Flags);
     }
@@ -239,6 +244,42 @@ pub fn validate<'a>(
                 register(insn.b)?;
                 target(insn.imm)?;
             }
+        }
+        // Multi-register operands beyond the single-register format checks.
+        match insn.op {
+            Opcode::IterStart
+            | Opcode::IterStartAsync
+            | Opcode::IterClose
+            | Opcode::IterCloseThrow => {
+                if u32::from(insn.a) + 3 > registers {
+                    return fail(at, E::RegisterRange);
+                }
+            }
+            Opcode::IterNext
+            | Opcode::IterResult
+            | Opcode::IterCallNext
+            | Opcode::IterNextRaw
+            | Opcode::GetSuperValue => {
+                if u32::from(insn.b) + 3 > registers {
+                    return fail(at, E::RegisterRange);
+                }
+            }
+            Opcode::IterCall => {
+                if u32::from(insn.a) + 2 > registers || u32::from(insn.b) + 3 > registers {
+                    return fail(at, E::RegisterRange);
+                }
+            }
+            Opcode::PutSuperValue => {
+                if u32::from(insn.a) + 4 > registers {
+                    return fail(at, E::RegisterRange);
+                }
+            }
+            Opcode::Yield | Opcode::YieldStar => {
+                if u32::from(insn.a) + 2 > registers {
+                    return fail(at, E::RegisterRange);
+                }
+            }
+            _ => {}
         }
         if insn.op == Opcode::FinishObjectLit
             && !unit
@@ -597,10 +638,23 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
         return Ok(());
     }
 
+    const MAX_OWNERSHIP_CELLS: usize = 16 * 1024 * 1024;
+    const MAX_RET_CELLS: usize = 2 * 1024 * 1024;
+
     let len = unit.code.len();
     let regs = unit.register_count as usize;
+    let Some(cells) = len.checked_mul(regs) else {
+        return fail(None, ValidateErrorKind::LayoutOverflow);
+    };
+    if cells > MAX_OWNERSHIP_CELLS {
+        return fail(None, ValidateErrorKind::LayoutOverflow);
+    }
+    let has_ret = unit.code.iter().any(|insn| insn.op == Opcode::Ret);
+    if has_ret && cells > MAX_RET_CELLS {
+        return fail(None, ValidateErrorKind::LayoutOverflow);
+    }
     let mut visited = vec![false; len];
-    let mut states = vec![STATE_PRIMITIVE; len * regs];
+    let mut states = vec![STATE_PRIMITIVE; cells];
     let mut current = vec![STATE_PRIMITIVE; regs];
 
     // Entry state at PC 0: `this` and formal parameters start `Safe`, refined by:
@@ -633,7 +687,6 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
     // Pre-collect Gosub sites (`pc -> gosub_index`, `gosub_index -> pc + 1`) so `Ret`
     // propagates abstract states along exact return-address registers (and soundly falls
     // back to all PCs if an arbitrary `int32` ever reaches `Ret`).
-    let has_ret = unit.code.iter().any(|insn| insn.op == Opcode::Ret);
     let mut gosub_returns: Vec<usize> = Vec::new();
     let mut gosub_index_at: Vec<u32> = if has_ret {
         vec![u32::MAX; len]
@@ -648,11 +701,7 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
             }
         }
     }
-    let mut ret_states: Vec<u64> = if has_ret {
-        vec![0; len * regs]
-    } else {
-        Vec::new()
-    };
+    let mut ret_states: Vec<u64> = if has_ret { vec![0; cells] } else { Vec::new() };
     let mut spill_ret_states: Vec<u64> = if has_ret { vec![0; len] } else { Vec::new() };
     let mut current_ret: Vec<u64> = if has_ret { vec![0; regs] } else { Vec::new() };
     if has_ret {

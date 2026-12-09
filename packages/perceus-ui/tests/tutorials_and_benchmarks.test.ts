@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { encode } from "perceus-ui";
-import { mountTest, replay, run } from "perceus-ui/test";
+import { mountTest, run } from "perceus-ui/test";
 
 import counterApp, {
   decrement,
@@ -32,7 +32,7 @@ import musicBenchApp, {
 } from "../../../examples/perceus-ui/benchmarks/music";
 
 describe("Graded Tutorials (01..07)", () => {
-  test("01-counter: pure tx run, conditional styles, step multiplier, and deterministic replay", () => {
+  test("01-counter: pure tx run, conditional styles, and step multiplier", () => {
     const pure = run(increment, initCounter());
     expect(pure.model.count).toBe(1);
     const pure2 = run(decrement, pure.model);
@@ -44,14 +44,9 @@ describe("Graded Tutorials (01..07)", () => {
     expect(app.model().count).toBe(1);
     app.press("btn-inc");
     expect(app.text()).toContain("Count: 6");
-
-    const tape = app.tape();
-    const rep = replay(counterApp, tape);
-    expect(rep.matchedAllFrames).toBe(true);
-    expect(rep.finalModel.count).toBe(6);
   });
 
-  test("02-todo: TextInput draft, For key/where filters, Kv port put/get, and tape replay", () => {
+  test("02-todo: TextInput draft, For key/where filters, and Kv port put/get", () => {
     // Pure transaction check (`programming-model.md` Section 15)
     const pure = run(addTodo, initTodo(), "buy milk");
     expect(pure.model.items.length).toBe(1);
@@ -90,11 +85,6 @@ describe("Graded Tutorials (01..07)", () => {
     app.press("btn-clear-done");
     expect(app.model().items.length).toBe(1);
     expect(kvStore.has("todos")).toBe(true);
-
-    // Replay suppresses live Kv port and reproduces exact scene checksums
-    const tape = app.tape();
-    const rep = replay(todoApp, tape);
-    expect(rep.matchedAllFrames).toBe(true);
   });
 
   test("03-tabs-dialog: Tabs keepAlive preserves Accordion local state & Modal Portal overlay", () => {
@@ -148,9 +138,6 @@ describe("Graded Tutorials (01..07)", () => {
     app.button("B");
     expect(app.model().elapsedMs).toBe(0);
     expect(app.model().laps.length).toBe(0);
-
-    const rep = replay(timerSubsApp, app.tape());
-    expect(rep.matchedAllFrames).toBe(true);
   });
 
   test("05-async-ports: sub.task cancels stale requests on query change & ErrorBoundary recovers", () => {
@@ -190,10 +177,6 @@ describe("Graded Tutorials (01..07)", () => {
     app.tick(1);
     expect(app.text()).toContain("quickjs-oxide");
     expect(app.text()).toContain("1 hits");
-
-    // Replay deterministic tape
-    const rep = replay(asyncPortsApp, app.tape());
-    expect(rep.matchedAllFrames).toBe(true);
   });
 
   test("06-navigation: Stack keepAlive={2} preserves Home local filter across Detail push/pop & Back key", () => {
@@ -216,7 +199,7 @@ describe("Graded Tutorials (01..07)", () => {
     expect(app.text()).not.toContain("Interval Trainer");
   });
 
-  test("07-spectrum-workspace: 60Hz Float32Array workspace updates & replays deterministically", () => {
+  test("07-spectrum-workspace: 60Hz Float32Array workspace updates", () => {
     const app = mountTest(spectrumApp);
     app.advance(100);
     expect(app.model().frameCount).toBeGreaterThanOrEqual(5);
@@ -224,13 +207,9 @@ describe("Graded Tutorials (01..07)", () => {
 
     app.press("btn-impulse");
     expect(app.model().peakDb).toBe(120);
-
-    const tape = app.tape();
-    const rep = replay(spectrumApp, tape);
-    expect(rep.matchedAllFrames).toBe(true);
   });
 
-  test("08-shared-outlets: Shared<T> & Json islands, *.plain.ts helper, share/pack crossings, derived <For>, and Layer 7 self-replay", () => {
+  test("08-shared-outlets: Shared<T> & Json islands, *.plain.ts helper, share/pack crossings, and derived <For>", () => {
     const app = mountTest(sharedOutletsApp);
     expect(app.text()).toContain("3 matches");
     expect(app.text()).toContain("Selected: Ada Lovelace [ir, perceus]");
@@ -248,11 +227,6 @@ describe("Graded Tutorials (01..07)", () => {
     expect(app.model().directory.length).toBe(4);
     expect(app.model().notes.length).toBe(3);
     expect(app.text()).toContain("SOME PINNED");
-
-    // Verify deterministic Layer 7 tape self-replay
-    const rep = app.verifyReplay();
-    expect(rep.matchedAllFrames).toBe(true);
-    expect(rep.finalModel.directory.length).toBe(4);
   });
 });
 
@@ -299,9 +273,6 @@ describe("Cross-Framework Benchmark Workloads (operations, hero, stats, music)",
     expect(app.model().powerMode).toBe("turbo");
     expect(app.model().highContrast).toBe(true);
     expect(app.model().services[3]!.online).toBe(true);
-
-    const rep = replay(heroBenchApp, app.tape());
-    expect(rep.matchedAllFrames).toBe(true);
   });
 
   test("stats benchmark: numeric workspace bar chart, ring event truncation, and severity filter", () => {
@@ -328,8 +299,5 @@ describe("Cross-Framework Benchmark Workloads (operations, hero, stats, music)",
 
     app.press("music-shuffle").press("music-next");
     expect(app.model().positionSec).toBe(0);
-
-    const rep = replay(musicBenchApp, app.tape());
-    expect(rep.matchedAllFrames).toBe(true);
   });
 });

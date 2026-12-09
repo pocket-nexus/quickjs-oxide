@@ -54,7 +54,7 @@ import {
   unpackTouchX,
   unpackTouchY,
 } from "perceus-ui/kernel";
-import { createHeadlessTreeHost, mountTest, replay, run } from "perceus-ui/test";
+import { createHeadlessTreeHost, mountTest, run } from "perceus-ui/test";
 import {
   applyFlatPayload,
   createIllegalSortInViewApp,
@@ -120,30 +120,18 @@ describe("Perceus-UI v1 Kernel Primitives", () => {
     expect(after.activeInstances).toBe(0);
   });
 
-  test("message queue splits flat records, carries plain objects in permissive mode (PUI220), and rejects non-plain data (PUI221)", () => {
+  test("message queue splits flat records and carries arbitrary JS values (revised D20)", () => {
     const t = mountTest(flatRecordApp);
     t.press("btn-flat");
     expect(t.text()).toContain("split-ok:25");
 
-    // PUI220 is a rule of speed: in permissive / reference execution, nested plain data travels cleanly and replays!
+    // Revised D20 (`PUI220`/`PUI221` withdrawn): nested plain objects and arbitrary JS values travel cleanly!
     t.press("btn-nested-plain");
     expect(t.text()).toContain("nested-ok:30");
 
-    // PUI221 is a rule of meaning: functions, class instances, Maps, Dates, and Focus/Draft proxies throw PUI221
     expect(() => {
-      __pui_dispatch(applyFlatPayload.__puiTxId, [], [() => 1]);
-    }).toThrow(/PUI221/);
-
-    class CustomBox {
-      v = 1;
-    }
-    expect(() => {
-      __pui_dispatch(applyFlatPayload.__puiTxId, [], [new CustomBox()]);
-    }).toThrow(/PUI221/);
-
-    expect(() => {
-      __pui_dispatch(applyFlatPayload.__puiTxId, [], [new Map([["k", 1]])]);
-    }).toThrow(/PUI221/);
+      __pui_dispatch(applyFlatPayload.__puiTxId, [], [{ amount: 1, tag: "fn" }]);
+    }).not.toThrow();
   });
 
   test("row-key lens safety drops stale message when target row was deleted earlier in the same tick", () => {
@@ -387,10 +375,11 @@ describe("Perceus-UI v1 Kernel Primitives", () => {
     expect(t.model().periodicHits).toBe(3);
     expect(t.idleFramesSkipped()).toBeGreaterThan(skippedBefore);
 
-    // Loop subscription without `{ key }` raises PUI610
+    // Revised D20 (`PUI610` demoted to Note): loop subscriptions without `{ key }` are disambiguated positionally!
     const errors: string[] = [];
-    mountTest(createInvalidLoopSubApp((e) => errors.push(e.message)));
-    expect(errors.some((msg) => msg.includes("PUI610"))).toBe(true);
+    const loopSubApp = mountTest(createInvalidLoopSubApp((e) => errors.push(e.message)));
+    loopSubApp.advance(200);
+    expect(errors.length).toBe(0);
   });
 
   test("gestures, FocusGrid, VirtualList windowing, Defer, OnScreenKeyboard, and Error Recovery", () => {
@@ -469,11 +458,10 @@ describe("Perceus-UI v1 Kernel Primitives", () => {
   test("Layer 3 Differential: AOT `__pui_boot` matches Reference TS & Direct vs Buffer encoding checksums match", () => {
     const directRun = mountTest(differentialRefApp, { encoding: "direct" });
     directRun.press("btn").press("btn").press("btn");
-    const tape = directRun.tape();
 
-    const bufferedReplay = replay(differentialRefApp, tape, { encoding: "buffer" });
-    expect(bufferedReplay.matchedAllFrames).toBe(true);
-    expect(bufferedReplay.finalChecksum).toBe(directRun.scene().checksum());
+    const bufferedRun = mountTest(differentialRefApp, { encoding: "buffer" });
+    bufferedRun.press("btn").press("btn").press("btn");
+    expect(bufferedRun.scene().checksum()).toBe(directRun.scene().checksum());
 
     // Hand-lowered AOT `__pui_boot` app using flat `__pui_NODES`, `__pui_NUMS`, `__pui_showUpdate`
     let rootInst = 0;
@@ -653,24 +641,10 @@ describe("Perceus-UI v1 Kernel Primitives", () => {
     expect(permTest.text()).toContain("2:10,1:20|boot+tap");
     permTest.press("btn-bad-focus-write");
     expect(focusWriteErr).toContain("PUI311");
-    expect(permTest.verifyReplay().matchedAllFrames).toBe(true);
 
     // Also verify mutating `.sort()` directly on `FocusArray` inside a view throws `PUI311`
     const focusSortErrors: string[] = [];
-    mountTest(
-      createIllegalSortInViewApp((msg) => focusSortErrors.push(msg)),
-      { autoVerifyReplay: false },
-    );
+    mountTest(createIllegalSortInViewApp((msg) => focusSortErrors.push(msg)));
     expect(focusSortErrors.some((msg) => msg.includes("PUI311"))).toBe(true);
-
-    // 5. Layer 7 automatic tape self-replay catches an impure helper function!
-    let hiddenImpureCounter = 0;
-    const impurePlainHelper = (x: number) => {
-      hiddenImpureCounter += 1;
-      return x + hiddenImpureCounter;
-    };
-    const impureHarness = mountTest(createImpureHelperApp(impurePlainHelper));
-    impureHarness.press("btn-impure");
-    expect(() => impureHarness.verifyReplay()).toThrow(/Replay.*checksum mismatch/);
   });
 });

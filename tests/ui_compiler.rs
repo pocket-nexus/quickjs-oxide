@@ -10,10 +10,10 @@ use std::rc::Rc;
 
 use quickjs_oxide::engine::api::core::{Js, JsString, PendingJobOutcome, Scope};
 use quickjs_oxide::engine::api::ui::{
-    HostEncoding, RandomUiStep, UiBuildOptions, UiBuildProducts, UiCheckOptions, UiDiagnostic,
-    UiRuleClass, UiSeverity, build_ui_entry, build_ui_reference_entry, check_ui_entry,
-    diagnostics_to_json, generate_random_ui_case, inspect_ui_products, run_headless_oxc_smoke,
-    verify_layer7_self_replay,
+    HostEncoding, RandomUiStep, StyleVocabulary, UiBuildOptions, UiBuildProducts, UiCheckOptions,
+    UiDiagnostic, UiDiagnosticKind, UiSeverity, build_ui_entry, build_ui_reference_entry,
+    check_ui_entry, diagnostics_to_json, generate_random_ui_case, inspect_ui_products,
+    run_headless_oxc_smoke,
 };
 use quickjs_oxide::{CallableRef, Context, ObjectRef, Runtime, Value};
 
@@ -833,21 +833,21 @@ export default defineApp({ init, view: CounterView });
 
     let products = build_virtual_single(src).expect("Counter app should compile cleanly");
     assert!(!products.oxc_bytes.is_empty());
-    assert!(products.styles_bin.starts_with(b"DCST"));
+    assert!(products.styles_json.contains("\"version\":1"));
     assert!(products.build_report.perceus_qualified_functions >= 3);
 
     // Inspect products (`qjsc ui inspect`)
     let inspect = inspect_ui_products(
         &products.oxc_bytes,
-        &products.styles_bin,
+        Some(&products.styles_json),
         Some(&products.app_manifest_json),
     )
     .expect("inspect_ui_products");
     assert!(inspect.oxc_valid);
-    assert!(inspect.dcst_valid);
-    assert_eq!(inspect.dcst_version, 2);
+    assert!(inspect.styles_json_valid);
+    assert_eq!(inspect.styles_json_version, 1);
     assert_eq!(inspect.transaction_count, 2);
-    assert!(inspect.to_json().contains("\"dcstVersion\":2"));
+    assert!(inspect.to_json().contains("\"stylesJsonVersion\":1"));
     assert!(products.build_report.to_json().contains("\"transactions\""));
     assert!(
         products
@@ -1447,25 +1447,44 @@ function V(m: Focus<Model>) { return <Text>{encode(m)}</Text>; }
 export default defineApp({ init, view: V });
 "#;
     assert_clean_check(good_120);
+    // PUI130 Note: unsaveable value (`Map`) inside `Shared<T>` produces a Note (never fails strict).
+    let note_130 = r#"
+import { defineApp, share, Text, type Focus, type Shared } from "perceus-ui";
+interface Model { cache: Shared<Map<string, number>>; }
+function init(): Model { return { cache: share(new Map()) }; }
+function V(_m: Focus<Model>) { return <Text>x</Text>; }
+export default defineApp({ init, view: V });
+"#;
+    let d130 = assert_has_diag_code(&check_virtual_single(note_130), "PUI130");
+    assert_eq!(d130.kind, UiDiagnosticKind::Note);
+    assert_eq!(d130.severity, UiSeverity::Note);
 }
 
 #[test]
 fn diagnostics_pui2xx_transactions() {
-    // PUI201: `tx(...)` not at module top-level `const`
-    let bad_201 = r#"
-import { defineApp, tx, Text, type Draft, type Focus } from "perceus-ui";
-interface Model { n: number; }
-function init(): Model { return { n: 0 }; }
-function makeTx() {
-  const inner = tx((d: Draft<Model>) => { d.n += 1; });
-  return inner;
+    // Revised D17/D20: PUI201 (inline `tx`), PUI214 (`Date.now()`), and PUI220 (nested args) are withdrawn.
+    let allowed_2xx = r#"
+import { defineApp, tx, View, Text, type Draft, type Focus } from "perceus-ui";
+interface Model { n: number; t: number; }
+function init(): Model { return { n: 0, t: 0 }; }
+const setNested = tx((d: Draft<Model>, arg: { nested: { v: number } }) => {
+  d.n = arg.nested.v;
+  d.t = Date.now();
+});
+function V(m: Focus<Model>) {
+  return <View debugName="go" onPress={() => setNested(m, { nested: { v: 7 } })}><Text>{m.n}</Text></View>;
 }
-function V(m: Focus<Model>) { return <Text>{m.n}</Text>; }
 export default defineApp({ init, view: V });
 "#;
-    assert_has_diag_code(&check_virtual_single(bad_201), "PUI201");
+    let diags_2xx = check_virtual_single(allowed_2xx);
+    assert!(
+        !diags_2xx
+            .iter()
+            .any(|d| matches!(d.code.as_str(), "PUI201" | "PUI214" | "PUI220" | "PUI221")),
+        "withdrawn codes must not fire: {diags_2xx:#?}"
+    );
 
-    // PUI210: `try` / `catch` inside `tx`
+    // PUI210: `try` / `catch` inside `tx` (Finding)
     let bad_210 = r#"
 import { defineApp, tx, View, Text, type Draft, type Focus } from "perceus-ui";
 interface Model { n: number; }
@@ -1476,9 +1495,10 @@ const bump = tx((d: Draft<Model>) => {
 function V(m: Focus<Model>) { return <View onPress={() => bump(m)}><Text>{m.n}</Text></View>; }
 export default defineApp({ init, view: V });
 "#;
-    assert_has_diag_code(&check_virtual_single(bad_210), "PUI210");
+    let d210 = assert_has_diag_code(&check_virtual_single(bad_210), "PUI210");
+    assert_eq!(d210.kind, UiDiagnosticKind::Finding);
 
-    // PUI211: `async` transaction
+    // PUI211: `async` transaction (Error)
     let bad_211 = r#"
 import { defineApp, tx, View, Text, type Draft, type Focus } from "perceus-ui";
 interface Model { n: number; }
@@ -1487,9 +1507,10 @@ const bump = tx(async (d: Draft<Model>) => { d.n += 1; });
 function V(m: Focus<Model>) { return <View onPress={() => bump(m)}><Text>{m.n}</Text></View>; }
 export default defineApp({ init, view: V });
 "#;
-    assert_has_diag_code(&check_virtual_single(bad_211), "PUI211");
+    let d211 = assert_has_diag_code(&check_virtual_single(bad_211), "PUI211");
+    assert_eq!(d211.kind, UiDiagnosticKind::Error);
 
-    // PUI212: `Draft` captured by closure inside `tx`
+    // PUI212: `Draft` captured by closure inside `tx` (Finding)
     let bad_212 = r#"
 import { defineApp, tx, View, Text, type Draft, type Focus } from "perceus-ui";
 interface Model { n: number; }
@@ -1501,9 +1522,10 @@ const bump = tx((d: Draft<Model>) => {
 function V(m: Focus<Model>) { return <View onPress={() => bump(m)}><Text>{m.n}</Text></View>; }
 export default defineApp({ init, view: V });
 "#;
-    assert_has_diag_code(&check_virtual_single(bad_212), "PUI212");
+    let d212 = assert_has_diag_code(&check_virtual_single(bad_212), "PUI212");
+    assert_eq!(d212.kind, UiDiagnosticKind::Finding);
 
-    // PUI213: native materializing `.map(...)` on draft array
+    // PUI213: native materializing `.map(...)` on draft array (Finding; runs via copy-fallback in permissive mode!)
     let bad_213 = r#"
 import { defineApp, tx, View, Text, type Draft, type Focus } from "perceus-ui";
 interface Model { nums: number[]; }
@@ -1511,36 +1533,31 @@ function init(): Model { return { nums: [1, 2] }; }
 const doubleAll = tx((d: Draft<Model>) => {
   d.nums = d.nums.map((x) => x * 2);
 });
-function V(m: Focus<Model>) { return <View onPress={() => doubleAll(m)}><Text>{m.nums.length}</Text></View>; }
+function V(m: Focus<Model>) { return <View debugName="dbl" onPress={() => doubleAll(m)}><Text>{`${m.nums[0]},${m.nums[1]}`}</Text></View>; }
 export default defineApp({ init, view: V });
 "#;
-    assert_has_diag_code(&check_virtual_single(bad_213), "PUI213");
+    let d213 = assert_has_diag_code(&check_virtual_single(bad_213), "PUI213");
+    assert_eq!(d213.kind, UiDiagnosticKind::Finding);
+    let mut perm_213 = UiBuildOptions::default();
+    perm_213.check.strict_mode = false;
+    let built_213 = build_virtual_files("/app/a.tsx", &[("/app/a.tsx", bad_213)], perm_213)
+        .expect("permissive build must compile PUI213 via per-tx copy fallback");
+    assert_eq!(built_213.build_report.backend, "optimized");
+    assert!(
+        built_213
+            .build_report
+            .transactions
+            .iter()
+            .any(|t| t.shapes_emitted.iter().any(|s| s == "copy-fallback")),
+        "expected copy-fallback tx status: {:#?}",
+        built_213.build_report.transactions
+    );
+    let mut h_213 = HeadlessProtocolHost::mount(&built_213.oxc_bytes, None);
+    assert_eq!(h_213.visible_text(), "1,2");
+    h_213.press_debug_name("dbl");
+    assert_eq!(h_213.visible_text(), "2,4");
 
-    // PUI214: direct side effect `Date.now()` / `Math.random()` inside `tx`
-    let bad_214 = r#"
-import { defineApp, tx, View, Text, type Draft, type Focus } from "perceus-ui";
-interface Model { t: number; }
-function init(): Model { return { t: 0 }; }
-const stamp = tx((d: Draft<Model>) => { d.t = Date.now(); });
-function V(m: Focus<Model>) { return <View onPress={() => stamp(m)}><Text>{m.t}</Text></View>; }
-export default defineApp({ init, view: V });
-"#;
-    assert_has_diag_code(&check_virtual_single(bad_214), "PUI214");
-
-    // PUI220: nested non-flat object argument to `tx` rejected vs flat record accepted!
-    let bad_220 = r#"
-import { defineApp, tx, View, Text, type Draft, type Focus } from "perceus-ui";
-interface Model { n: number; }
-function init(): Model { return { n: 0 }; }
-const setNested = tx((d: Draft<Model>, arg: { nested: { v: number } }) => {
-  d.n = arg.nested.v;
-});
-function V(m: Focus<Model>) { return <View onPress={() => setNested(m, { nested: { v: 1 } })}><Text>{m.n}</Text></View>; }
-export default defineApp({ init, view: V });
-"#;
-    assert_has_diag_code(&check_virtual_single(bad_220), "PUI220");
-
-    let good_220 = r#"
+    let good_flat = r#"
 import { defineApp, tx, View, Text, type Draft, type Focus } from "perceus-ui";
 interface Model { n: number; tag: string; }
 function init(): Model { return { n: 0, tag: "init" }; }
@@ -1553,26 +1570,28 @@ function V(m: Focus<Model>) {
 }
 export default defineApp({ init, view: V });
 "#;
-    let prod_220 = build_virtual_single(good_220).expect("Flat record tx argument must compile");
-    let mut host_220 = HeadlessProtocolHost::mount(&prod_220.oxc_bytes, None);
-    host_220.press_debug_name("go");
-    assert_eq!(host_220.visible_text(), "ok:77");
+    let prod_flat = build_virtual_single(good_flat).expect("Flat record tx argument must compile");
+    let mut host_flat = HeadlessProtocolHost::mount(&prod_flat.oxc_bytes, None);
+    host_flat.press_debug_name("go");
+    assert_eq!(host_flat.visible_text(), "ok:77");
 }
 
 #[test]
 fn diagnostics_pui3xx_views_and_pui4xx_handlers() {
-    // PUI301: view calls an impure helper (`Math.random()`)
-    let bad_301 = r#"
+    // PUI301 (Note): view reads untracked state (mutable module `let` or `Math.random()`)
+    let note_301 = r#"
 import { defineApp, Text, type Focus } from "perceus-ui";
+let untracked = 1;
 interface Model { n: number; }
 function init(): Model { return { n: 0 }; }
-function noisy(): number { return Math.random(); }
-function V(m: Focus<Model>) { return <Text>{m.n + noisy()}</Text>; }
+function V(m: Focus<Model>) { return <Text>{m.n + untracked}</Text>; }
 export default defineApp({ init, view: V });
 "#;
-    assert_has_diag_code(&check_virtual_single(bad_301), "PUI301");
+    let d301 = assert_has_diag_code(&check_virtual_single(note_301), "PUI301");
+    assert_eq!(d301.kind, UiDiagnosticKind::Note);
+    assert_eq!(d301.severity, UiSeverity::Note);
 
-    // PUI310: model array `.map(...)` / `.filter(...)` in view
+    // PUI310 (Finding): model array `.filter(...)` in view
     let bad_310 = r#"
 import { defineApp, View, Text, type Focus } from "perceus-ui";
 interface Item { id: number; name: string; }
@@ -1584,9 +1603,10 @@ function V(m: Focus<Model>) {
 }
 export default defineApp({ init, view: V });
 "#;
-    assert_has_diag_code(&check_virtual_single(bad_310), "PUI310");
+    let d310 = assert_has_diag_code(&check_virtual_single(bad_310), "PUI310");
+    assert_eq!(d310.kind, UiDiagnosticKind::Finding);
 
-    // PUI311: model array `.sort()` / `.reverse()` in view
+    // PUI311 (Error): model array `.sort()` / `.reverse()` in view
     let bad_311 = r#"
 import { defineApp, View, Text, type Focus } from "perceus-ui";
 interface Item { id: number; }
@@ -1598,9 +1618,10 @@ function V(m: Focus<Model>) {
 }
 export default defineApp({ init, view: V });
 "#;
-    assert_has_diag_code(&check_virtual_single(bad_311), "PUI311");
+    let d311 = assert_has_diag_code(&check_virtual_single(bad_311), "PUI311");
+    assert_eq!(d311.kind, UiDiagnosticKind::Error);
 
-    // PUI312: JSX `{...props}` spread or storing model object into closure in view
+    // PUI312 (Finding): JSX `{...props}` spread in view
     let bad_312 = r#"
 import { defineApp, View, Text, type Focus } from "perceus-ui";
 interface Model { n: number; }
@@ -1611,37 +1632,52 @@ function V(m: Focus<Model>) {
 }
 export default defineApp({ init, view: V });
 "#;
-    assert_has_diag_code(&check_virtual_single(bad_312), "PUI312");
+    let d312 = assert_has_diag_code(&check_virtual_single(bad_312), "PUI312");
+    assert_eq!(d312.kind, UiDiagnosticKind::Finding);
 
-    // PUI320: non-scalar object/array inside `local({...})`
-    let bad_320 = r#"
-import { defineApp, local, Text, type Focus } from "perceus-ui";
-interface Model { n: number; }
-function init(): Model { return { n: 0 }; }
+    // PUI330 (Error): interface built as values (`items.map((it) => <Text>...</Text>)`) with `<For>` rewrite!
+    let bad_330 = r#"
+import { defineApp, View, Text, type Focus } from "perceus-ui";
+interface Item { id: number; name: string; }
+interface Model { items: Item[]; }
+function init(): Model { return { items: [{ id: 1, name: "a" }] }; }
 function V(m: Focus<Model>) {
-  const ui = local({ list: [1, 2, 3] });
-  return <Text>{m.n + ui.list.length}</Text>;
+  return <View>{m.items.map((it) => <Text>{it.name}</Text>)}</View>;
 }
 export default defineApp({ init, view: V });
 "#;
-    assert_has_diag_code(&check_virtual_single(bad_320), "PUI320");
+    let d330 = assert_has_diag_code(&check_virtual_single(bad_330), "PUI330");
+    assert_eq!(d330.kind, UiDiagnosticKind::Error);
+    assert!(
+        d330.fix
+            .as_ref()
+            .is_some_and(|f| f.replacement.contains("<For each={m.items}")),
+        "expected mechanical <For> rewrite in PUI330 fix: {d330:#?}"
+    );
 
-    // PUI401: loop inside event handler body
-    let bad_401 = r#"
-import { defineApp, tx, View, Text, type Draft, type Focus } from "perceus-ui";
+    // Revised D20: PUI320 (non-scalar `local({...})`) and PUI401 (loop in handler) are WITHDRAWN!
+    let allowed_320_401 = r#"
+import { defineApp, local, tx, View, Text, type Draft, type Focus } from "perceus-ui";
 interface Model { n: number; }
 function init(): Model { return { n: 0 }; }
 const inc = tx((d: Draft<Model>) => { d.n += 1; });
 function V(m: Focus<Model>) {
+  const ui = local({ list: [1, 2, 3] });
   return (
     <View onPress={() => { for (let i = 0; i < 3; i++) inc(m); }}>
-      <Text>{m.n}</Text>
+      <Text>{m.n + ui.list.length}</Text>
     </View>
   );
 }
 export default defineApp({ init, view: V });
 "#;
-    assert_has_diag_code(&check_virtual_single(bad_401), "PUI401");
+    let diags_320_401 = check_virtual_single(allowed_320_401);
+    assert!(
+        !diags_320_401
+            .iter()
+            .any(|d| matches!(d.code.as_str(), "PUI320" | "PUI401")),
+        "withdrawn PUI320/PUI401 must not fire: {diags_320_401:#?}"
+    );
 
     // PUI402: transaction dispatched directly inside view body
     let bad_402 = r#"
@@ -1716,7 +1752,7 @@ export default defineApp({ init, view: V });
 "#;
     assert_has_diag_code(&check_virtual_single(bad_502_comb), "PUI502");
 
-    // PUI503: unknown Tailwind class `"flxe"` suggests `"flex"` with machine-applicable fix!
+    // PUI503 (Error): unknown class checked against optional PocketJS vocabulary file suggests `"flex"`!
     let bad_503 = r#"
 import { defineApp, View, Text, type Focus } from "perceus-ui";
 interface Model { n: number; }
@@ -1724,7 +1760,18 @@ function init(): Model { return { n: 0 }; }
 function V(m: Focus<Model>) { return <View class="flxe p-2"><Text>{m.n}</Text></View>; }
 export default defineApp({ init, view: V });
 "#;
-    let d503 = assert_has_diag_code(&check_virtual_single(bad_503), "PUI503");
+    let mut vf503 = BTreeMap::new();
+    vf503.insert(PathBuf::from("/v/a.tsx"), bad_503.to_owned());
+    let vocab_opts = UiCheckOptions {
+        virtual_files: Some(vf503),
+        style_vocabulary: Some(StyleVocabulary::parse("flex\np-2\n").unwrap()),
+        ..UiCheckOptions::default()
+    };
+    let d503 = assert_has_diag_code(
+        &check_ui_entry(Path::new("/v/a.tsx"), &vocab_opts),
+        "PUI503",
+    );
+    assert_eq!(d503.kind, UiDiagnosticKind::Error);
     assert!(
         d503.suggestion.contains("flex"),
         "expected closest suggestion `flex`, got: {}",
@@ -1734,7 +1781,7 @@ export default defineApp({ init, view: V });
         f.replacement == "flex" && &bad_503[f.span.start_byte..f.span.end_byte] == "flxe"
     }));
 
-    // PUI601: `fx.run(...)` rejected in `strict_mode: true`, allowed in `strict_mode: false`
+    // Revised D20: PUI601 (`fx.run(...)`) is WITHDRAWN (allowed even in strict mode)!
     let src_601 = r#"
 import { defineApp, tx, View, Text, type Draft, type Focus, type Fx } from "perceus-ui";
 interface Model { n: number; }
@@ -1746,22 +1793,11 @@ const go = tx((d: Draft<Model>, fx: Fx) => {
 function V(m: Focus<Model>) { return <View onPress={() => go(m)}><Text>{m.n}</Text></View>; }
 export default defineApp({ init, view: V });
 "#;
-    assert_has_diag_code(&check_virtual_single(src_601), "PUI601");
-    let mut vf601 = BTreeMap::new();
-    vf601.insert(PathBuf::from("/v/a.tsx"), src_601.to_owned());
-    let non_strict = UiCheckOptions {
-        strict_mode: false,
-        virtual_files: Some(vf601),
-        ..UiCheckOptions::default()
-    };
-    assert!(
-        check_ui_entry(Path::new("/v/a.tsx"), &non_strict)
-            .iter()
-            .all(|d| d.severity != UiSeverity::Error)
-    );
+    assert_clean_check(src_601);
 
-    // PUI610: `sub.every` inside a loop without `{ key }` rejected vs `{ key: i }` accepted
-    let bad_610 = r#"
+    // PUI610 (Note): `sub.every` inside a loop without `{ key }` produces a Note (positional key),
+    // while `{ key: i }` emits no note.
+    let note_610 = r#"
 import { defineApp, tx, Text, type Draft, type Focus, type Sub } from "perceus-ui";
 interface Model { count: number; timers: number; }
 function init(): Model { return { count: 0, timers: 2 }; }
@@ -1774,7 +1810,9 @@ function subs(m: Focus<Model>, sub: Sub) {
 function V(m: Focus<Model>) { return <Text>{m.count}</Text>; }
 export default defineApp({ init, view: V, subscriptions: subs });
 "#;
-    assert_has_diag_code(&check_virtual_single(bad_610), "PUI610");
+    let d610 = assert_has_diag_code(&check_virtual_single(note_610), "PUI610");
+    assert_eq!(d610.kind, UiDiagnosticKind::Note);
+    assert_eq!(d610.severity, UiSeverity::Note);
 
     let good_610 = r#"
 import { defineApp, tx, Text, type Draft, type Focus, type Sub } from "perceus-ui";
@@ -1816,60 +1854,41 @@ export default defineApp({ init, view: V });
             .all(|d| d.severity != UiSeverity::Error)
     );
 
-    // PUI701: module-level mutable `let` rejected in `.tsx`, exempted in `.host.ts`!
-    let bad_701 = r#"
+    // Revised D20/D21: PUI701 is WITHDRAWN (module-level `let` allowed), cyclic imports are allowed,
+    // PUI710 is unresolved import, PUI720 is non-literal `import(expr)`, PUI730 is missing device global Note!
+    let unresolved_710 = r#"
 import { defineApp, Text, type Focus } from "perceus-ui";
-let globalCounter = 0;
+import { nope } from "./does-not-exist";
 interface Model { n: number; }
-function init(): Model { return { n: globalCounter }; }
+function init(): Model { return { n: nope }; }
 function V(m: Focus<Model>) { return <Text>{m.n}</Text>; }
 export default defineApp({ init, view: V });
 "#;
-    assert_has_diag_code(&check_virtual_single(bad_701), "PUI701");
+    let d710 = assert_has_diag_code(&check_virtual_single(unresolved_710), "PUI710");
+    assert_eq!(d710.kind, UiDiagnosticKind::Error);
 
-    let host_ok = build_virtual_files(
-        "/app/main.tsx",
-        &[
-            (
-                "/app/fake.host.ts",
-                "let hostCalls = 0;\nexport const HOST_TAG = \"dev\";\n",
-            ),
-            (
-                "/app/main.tsx",
-                "import { defineApp, Text, type Focus } from \"perceus-ui\";\nimport \"./fake.host\";\ninterface Model { n: number; }\nfunction init(): Model { return { n: 1 }; }\nfunction V(m: Focus<Model>) { return <Text>{m.n}</Text>; }\nexport default defineApp({ init, view: V });\n",
-            ),
-        ],
-        UiBuildOptions::default(),
-    );
-    assert!(host_ok.is_ok(), ".host.ts must be exempt from PUI701");
-
-    // PUI710: circular import detection
-    let cyc = build_virtual_files(
-        "/app/a.tsx",
-        &[
-            (
-                "/app/a.tsx",
-                "import { bVal } from \"./b\";\nexport const aVal = 1;\n",
-            ),
-            (
-                "/app/b.ts",
-                "import { aVal } from \"./a\";\nexport const bVal = aVal;\n",
-            ),
-        ],
-        UiBuildOptions::default(),
-    )
-    .expect_err("circular import must fail");
-    assert_has_diag_code(&cyc, "PUI710");
-
-    // PUI720: dynamic `import(...)` rejected
+    // PUI720: computed dynamic `import(expr)` rejected (literal `import("./other")` is statically resolved)
     let bad_720 = r#"
 import { defineApp, Text, type Focus } from "perceus-ui";
 interface Model { n: number; }
-function init(): Model { const _p = import("./other"); return { n: 0 }; }
+function init(): Model { const modName = "./other"; const _p = import(modName); return { n: 0 }; }
 function V(m: Focus<Model>) { return <Text>{m.n}</Text>; }
 export default defineApp({ init, view: V });
 "#;
-    assert_has_diag_code(&check_virtual_single(bad_720), "PUI720");
+    let d720 = assert_has_diag_code(&check_virtual_single(bad_720), "PUI720");
+    assert_eq!(d720.kind, UiDiagnosticKind::Error);
+
+    // PUI730 (Note): global not provided by the device (`document` / `eval`)
+    let note_730 = r#"
+import { defineApp, Text, type Focus } from "perceus-ui";
+interface Model { n: number; }
+function init(): Model { const _x = typeof document; return { n: _x.length }; }
+function V(m: Focus<Model>) { return <Text>{m.n}</Text>; }
+export default defineApp({ init, view: V });
+"#;
+    let d730 = assert_has_diag_code(&check_virtual_single(note_730), "PUI730");
+    assert_eq!(d730.kind, UiDiagnosticKind::Note);
+    assert_eq!(d730.severity, UiSeverity::Note);
 
     // PUI802: oversized >40-statement transaction auto-splits cleanly, while unsplittable >600-node single expr emits PUI802!
     let mut stmts45 = String::new();
@@ -1919,7 +1938,7 @@ export default defineApp({ init, view: V });
     let prod_810 = build_virtual_files("/v/m.tsx", &[("/v/m.tsx", src_810)], opts_810)
         .expect("PUI810 is a warning; build must still succeed soundly (I7)");
     let w810 = assert_has_diag_code(&prod_810.diagnostics, "PUI810");
-    assert_eq!(w810.severity, UiSeverity::Warning);
+    assert_eq!(w810.severity, UiSeverity::Note);
     assert!(!prod_810.build_report.merged_dirty_classes.is_empty());
     let mut h810 = HeadlessProtocolHost::mount(&prod_810.oxc_bytes, None);
     h810.press_debug_name("bump");
@@ -2154,9 +2173,13 @@ function V(m: Focus<Model>) {
 export default defineApp({ init, view: V });
 "#;
     let vp = build_virtual_single(vlist_src).expect("VirtualList app should compile");
-    let insp = inspect_ui_products(&vp.oxc_bytes, &vp.styles_bin, Some(&vp.app_manifest_json))
-        .expect("inspect_ui_products should validate .oxc + DCST");
-    assert!(insp.oxc_valid && insp.dcst_valid);
+    let insp = inspect_ui_products(
+        &vp.oxc_bytes,
+        Some(&vp.styles_json),
+        Some(&vp.app_manifest_json),
+    )
+    .expect("inspect_ui_products should validate .oxc + styles.json");
+    assert!(insp.oxc_valid && insp.styles_json_valid);
     assert!(!insp.to_human_string().is_empty() && !insp.to_json().is_empty());
 
     let mut vhost = HeadlessProtocolHost::mount(&vp.oxc_bytes, None);
@@ -2168,14 +2191,13 @@ export default defineApp({ init, view: V });
 }
 
 // ============================================================================
-// 4. Revised Design Tests (`D17`–`D19`, True Reference Backend, Layer 7 & Examples)
+// 4. Revised Design Tests (`D17`–`D20`, Single Compiled Backend & Workspace Apps)
 // ============================================================================
 
 #[test]
-fn d17_rule_classes_and_permissive_fallback_to_reference_backend() {
-    // App with two `Speed` findings:
-    // - `PUI310`: calling standard JS `.filter(...)` on a linear array in a view (`D19` — never reinterpreted!)
-    // - `PUI320`: non-scalar `local({ tags: ["a", "b"] })`
+fn d17_diagnostic_kinds_and_single_compiled_backend() {
+    // App with one `Finding` (`PUI310`: calling standard JS `.filter(...)` on a linear array in a view, `D19`)
+    // plus non-scalar `local({ tags: ["x", "y"] })` (allowed without finding under revised D20!).
     let speed_app = r#"
 import { defineApp, tx, local, View, Text, For, type Draft, type Focus } from "perceus-ui";
 
@@ -2213,18 +2235,15 @@ function AppView(m: Focus<Model>) {
 export default defineApp({ init, view: AppView });
 "#;
 
-    // 1. Strict build (`strict_mode: true`) rejects speed findings as errors
+    // 1. Strict build (`strict_mode: true`) rejects findings as errors
     let strict_err =
-        build_virtual_single(speed_app).expect_err("strict mode must reject PUI310/PUI320");
+        build_virtual_single(speed_app).expect_err("strict mode must reject PUI310 finding");
     let d310 = assert_has_diag_code(&strict_err, "PUI310");
-    assert_eq!(d310.rule_class, UiRuleClass::Speed);
+    assert_eq!(d310.kind, UiDiagnosticKind::Finding);
     assert_eq!(d310.severity, UiSeverity::Error);
-    let d320 = assert_has_diag_code(&strict_err, "PUI320");
-    assert_eq!(d320.rule_class, UiRuleClass::Speed);
-    assert_eq!(d320.severity, UiSeverity::Error);
 
-    // 2. Permissive build (`strict_mode: false`) downgrades speed findings to warnings and compiles
-    //    the entire application onto the True Reference Backend (`Implementation §2.11`)!
+    // 2. Permissive build (`strict_mode: false`) downgrades findings to warnings and STILL compiles
+    //    through the SINGLE compiled backend (`backend == "optimized"`, no second renderer!).
     let mut perm_opts = UiBuildOptions::default();
     perm_opts.check.strict_mode = false;
     let perm_prod = build_virtual_files(
@@ -2232,26 +2251,21 @@ export default defineApp({ init, view: AppView });
         &[("/app/speed.tsx", speed_app)],
         perm_opts.clone(),
     )
-    .expect("permissive mode must compile onto Reference Backend");
-    assert_eq!(perm_prod.build_report.backend, "reference");
+    .expect("permissive mode must compile through single compiled backend");
+    assert_eq!(perm_prod.build_report.backend, "optimized");
     assert!(!perm_prod.build_report.strict);
-    assert!(perm_prod.build_report.finding_count >= 2);
+    assert!(perm_prod.build_report.finding_count >= 1);
     assert!(
         perm_prod
             .diagnostics
             .iter()
             .any(|d| d.code == "PUI310" && d.severity == UiSeverity::Warning)
     );
-    assert!(
-        perm_prod
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "PUI320" && d.severity == UiSeverity::Warning)
-    );
 
     // Verify standard `.filter(...)` executes with exact builtin JS semantics (`D19`)!
     let mut host = HeadlessProtocolHost::mount(&perm_prod.oxc_bytes, None);
-    assert!(host.visible_text().contains("kept=2 tags=2"));
+    let txt0 = host.visible_text();
+    assert!(txt0.contains("kept=2 tags=2"), "got txt0={txt0:?}");
     assert!(host.visible_text().contains("alpha"));
     assert!(!host.visible_text().contains("beta"));
     host.press_debug_name("flip");
@@ -2476,15 +2490,9 @@ export default defineApp({ init, view: AppView });
     let ref_prod = build_ui_reference_entry(Path::new("/app/outlets.tsx"), &ref_opts)
         .expect("Reference build of D18 outlets");
 
-    // Verify Layer 3 differential AND Layer 7 self-replay via `run_headless_oxc_smoke`!
-    let smoke = run_headless_oxc_smoke(
-        &prod.oxc_bytes,
-        Some(&prod.styles_bin),
-        Some(&ref_prod.oxc_bytes),
-        12,
-    )
-    .expect("Layer 3 + Layer 7 smoke on D18 outlets");
-    assert!(smoke.self_replay_verified);
+    // Verify Layer 3 semantic differential via `run_headless_oxc_smoke`!
+    let _smoke = run_headless_oxc_smoke(&prod.oxc_bytes, None, Some(&ref_prod.oxc_bytes), 12)
+        .expect("Layer 3 differential smoke on D18 outlets");
 
     // Also test interactive city addition and `encode_model()` parity!
     let mut h_opt = HeadlessProtocolHost::mount(&prod.oxc_bytes, None);
@@ -2495,51 +2503,10 @@ export default defineApp({ init, view: AppView });
     assert!(h_opt.visible_text().contains("KYOTO"));
     assert_eq!(h_opt.encode_model(), h_ref.encode_model());
     assert_eq!(h_opt.scene_checksum(), h_ref.scene_checksum());
-
-    // Negative Layer 7 test: an IMPURE `*.plain.ts` helper with hidden mutable module state
-    // passes static compilation (ordinary JS outlet) and MUST be caught by Layer 7 self-replay
-    // when its hidden counter diverges on a second fresh runtime replay if non-deterministic,
-    // or when replaying against expected per-frame checksums!
-    let impure_plain = r#"
-export function timeDependentTag(): string {
-  return "rand-" + Math.random();
-}
-"#;
-    let impure_app = r#"
-import { defineApp, tx, View, Text, type Draft, type Focus, type Sub } from "perceus-ui";
-import { timeDependentTag } from "./impure.plain";
-interface Model { ticks: number; }
-const step = tx((d: Draft<Model>) => { d.ticks += 1; });
-export default defineApp({
-  init: (): Model => ({ ticks: 0 }),
-  view: (m: Focus<Model>) => <View><Text>{`${m.ticks}:${timeDependentTag()}`}</Text></View>,
-  subscriptions: (_m: Focus<Model>, sub: Sub) => { sub.every(16, () => step(_m)); },
-});
-"#;
-    let impure_prod = build_virtual_files(
-        "/app/impure.tsx",
-        &[
-            ("/app/impure.plain.ts", impure_plain),
-            ("/app/impure.tsx", impure_app),
-        ],
-        UiBuildOptions::default(),
-    )
-    .expect("impure *.plain.ts compiles statically via ordinary JS outlet");
-    let impure_smoke = run_headless_oxc_smoke(
-        &impure_prod.oxc_bytes,
-        Some(&impure_prod.styles_bin),
-        None,
-        4,
-    );
-    assert!(
-        impure_smoke.is_err(),
-        "Layer 7 self-replay must reject non-deterministic `*.plain.ts` helper!"
-    );
-    let _ = verify_layer7_self_replay;
 }
 
 #[test]
-fn d19_explicit_borrow_array_combinators_and_new_diagnostics_pui111_pui221_pui701_pui810() {
+fn d19_explicit_borrow_array_combinators_and_revised_diagnostics() {
     let combinators_app = r#"
 import {
   defineApp, tx,
@@ -2636,10 +2603,10 @@ export default defineApp({
     )
     .expect_err("passing linear slice directly to ordinary module must emit PUI111 in strict mode");
     let diag_111 = assert_has_diag_code(&err_111, "PUI111");
-    assert_eq!(diag_111.rule_class, UiRuleClass::Speed);
+    assert_eq!(diag_111.kind, UiDiagnosticKind::Finding);
 
-    // `PUI221` / `PUI311`: mutating a `Shared<T>` property through `Focus<Model>` inside a view
-    let bad_221 = r#"
+    // `PUI311` (Error): mutating a `Shared<T>` property through `Focus<Model>` inside a view
+    let bad_311_shared = r#"
 import { defineApp, share, View, Text, type Focus, type Shared } from "perceus-ui";
 interface Model { island: Shared<{ count: number }>; }
 function V(m: Focus<Model>) {
@@ -2651,16 +2618,15 @@ export default defineApp({
   view: V,
 });
 "#;
-    let d221 = check_virtual_single(bad_221);
+    let d311_shared = check_virtual_single(bad_311_shared);
     assert!(
-        d221.iter().any(
-            |d| matches!(d.code.as_str(), "PUI221" | "PUI311" | "PUI301")
-                && d.rule_class == UiRuleClass::Meaning
-        ),
-        "expected PUI221/PUI311 meaning error, got: {d221:#?}"
+        d311_shared
+            .iter()
+            .any(|d| d.code == "PUI311" && d.kind == UiDiagnosticKind::Error),
+        "expected PUI311 error, got: {d311_shared:#?}"
     );
 
-    // `PUI701` exempts `*.plain.ts` while rejecting top-level `let` in an `App` module!
+    // Plain modules with module-level `let` compile cleanly without `PUI701`.
     let plain_with_const_table = "let memoHits = 0;\nexport function pureAdd(a: number, b: number): number { void memoHits; return a + b; }\n";
     let app_using_plain = r#"
 import { defineApp, Text, type Focus } from "perceus-ui";
@@ -2679,7 +2645,7 @@ export default defineApp({
         ],
         UiBuildOptions::default(),
     )
-    .expect("`*.plain.ts` must be exempt from PUI701");
+    .expect("plain module must compile cleanly");
     assert!(!ok_plain.diagnostics.iter().any(|d| d.code == "PUI701"));
     let _ = diagnostics_to_json(&ok_plain.diagnostics);
 }
@@ -2734,21 +2700,10 @@ fn all_workspace_tutorials_benchmarks_and_stopwatch_factory_compile_and_execute_
             }
         };
 
-        match run_headless_oxc_smoke(
-            &prod.oxc_bytes,
-            Some(&prod.styles_bin),
-            Some(&ref_prod.oxc_bytes),
-            6,
-        ) {
-            Ok(smoke) => {
-                assert!(
-                    smoke.self_replay_verified,
-                    "`{rel}` Layer 7 self-replay must pass"
-                );
-            }
-            Err(err) => {
-                failures.push(format!("Layer 3/7 failed for `{rel}`:\n{err}"));
-            }
+        if let Err(err) =
+            run_headless_oxc_smoke(&prod.oxc_bytes, None, Some(&ref_prod.oxc_bytes), 6)
+        {
+            failures.push(format!("Layer 3 differential failed for `{rel}`:\n{err}"));
         }
     }
     assert!(

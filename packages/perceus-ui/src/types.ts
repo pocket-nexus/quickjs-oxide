@@ -293,7 +293,7 @@ export interface Fx {
     req: PortRequest<Res, Err, Args>,
     onResult: (result: Result<Res, Err>) => void,
   ): void;
-  /** Permissive non-replayable closure effect (`PUI601` finding in permissive mode; error in strict mode). */
+  /** Run an effect closure after the transaction commits (`fx.run(() => ...)`). */
   run(effect: () => void): void;
 }
 
@@ -326,9 +326,11 @@ export interface Sub {
     handler: () => void,
     options?: { readonly on?: ButtonTrigger; readonly key?: number | string },
   ): void;
-  /** Port stream subscription; host starts source on first listener and stops on last. */
-  listen<Event>(
-    stream: PortStream<Event>,
+  /**
+   * Subscribe to a port stream OR any ordinary `(notify) => unsubscribe` external source (`D21`).
+   */
+  listen<Event = void>(
+    source: PortStream<Event> | ((notify: (event: Event) => void) => (() => void) | void),
     handler: (event: Event) => void,
     options?: { readonly key?: number | string },
   ): void;

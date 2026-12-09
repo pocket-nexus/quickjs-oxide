@@ -33,7 +33,8 @@ use crate::engine::compiler::ui::report::{
     DirtyClassReport, DirtyDomainReport, TxReportEntry, UiBuildReport,
 };
 use crate::engine::compiler::ui::style::{
-    ClassSegment, STYLE_ID_NONE, StyleCompiler, StyleDiagnostic, canonicalize_class_tokens,
+    ClassSegment, STYLE_ID_NONE, StyleDiagnostic, StyleLocation, StyleNumberer, StyleVocabulary,
+    canonicalize_class_tokens,
 };
 use crate::engine::compiler::ui::summary::ProgramSummaries;
 use crate::engine::value::JsString;
@@ -89,46 +90,43 @@ pub enum CompiledClassAttr {
     },
 }
 
-/// Program-wide `DCST` v2 style table, node `class` map, and static image manifest.
+/// Program-wide numbered class-name list (`styles.json`), node `class` map, and static image list (`D11`).
 #[derive(Clone, Debug)]
 pub struct ProgramStyles {
-    pub dcst_bytes: Vec<u8>,
+    pub styles_json: String,
     pub record_count: usize,
     /// Representative canonical class string per `style_id` `0..record_count` in exact `0..N` order.
     pub ordered_representatives: Vec<String>,
-    /// All canonical/raw class strings mapped to their `DCST` `style_id` (`0..record_count`).
+    /// All canonical/raw class strings mapped to their integer `style_id` (`0..record_count`).
     pub style_map_entries: Vec<(String, i32)>,
     /// Pre-compiled `class` attribute per `(ModuleId, jsx_node_id)`.
     pub node_classes: BTreeMap<(ModuleId, usize), CompiledClassAttr>,
     /// Interned static `<Image src="...">` asset paths (`0..K`).
     pub image_paths: Vec<String>,
     pub image_ids: BTreeMap<String, i32>,
-    pub style_manifest_json: String,
 }
 
-/// Compile every static and conditional `class` attribute across the linked program through
-/// the single `StyleCompiler::with_theme(prog.theme.clone())` (`Implementation §2.9`).
-pub(crate) fn compile_program_styles(prog: &mut LinkedProgram, strict_mode: bool) -> ProgramStyles {
-    let mut compiler = match StyleCompiler::with_theme(prog.theme.clone()) {
-        Ok(c) => c,
-        Err(msg) => {
-            let sp = UiSpan::point(
-                prog.modules
-                    .get(prog.entry_module)
-                    .map_or("<app>", |m| m.logical_path.as_str()),
-                1,
-                1,
-            );
-            prog.diagnostics.push(UiDiagnostic::for_code(
-                "PUI503",
-                strict_mode,
-                sp,
-                format!("Invalid `defineTheme` configuration: {msg}"),
-                "Check `theme.ts` token values and keyframe property types.",
-            ));
-            StyleCompiler::new()
-        }
-    };
+fn style_location_of(prog: &LinkedProgram, mod_id: ModuleId, span: Span) -> StyleLocation {
+    let sp = prog.span_of(mod_id, span);
+    StyleLocation {
+        file: sp.file,
+        line: sp.start_line,
+        column: sp.start_col,
+        end_line: sp.end_line,
+        end_column: sp.end_col,
+    }
+}
+
+/// Number every static and conditional `class` attribute across the linked program (`D11`, `Implementation §2.9`).
+///
+/// When `style_vocabulary` is provided, checks class-name membership (`PUI503`); otherwise records
+/// exact source positions in `styles.json` for PocketJS's tools to validate and translate.
+pub(crate) fn compile_program_styles(
+    prog: &mut LinkedProgram,
+    strict_mode: bool,
+    style_vocabulary: Option<&StyleVocabulary>,
+) -> ProgramStyles {
+    let mut compiler = StyleNumberer::with_vocabulary(style_vocabulary.cloned());
 
     let mut node_classes: BTreeMap<(ModuleId, usize), CompiledClassAttr> = BTreeMap::new();
     let mut extra_style_map: BTreeMap<String, i32> = BTreeMap::new();
@@ -273,28 +271,32 @@ pub(crate) fn compile_program_styles(prog: &mut LinkedProgram, strict_mode: bool
                     FrontEndJsxAttrValue::String {
                         value: lit,
                         span: lit_span,
-                    } => match compiler.compile_class_literal(lit) {
-                        Ok(sid) => {
-                            record_style_mapping(&mut extra_style_map, lit, sid);
-                            node_classes.insert((mod_id, jsx_idx), CompiledClassAttr::Static(sid));
-                        }
-                        Err(sdiags) => {
-                            for sd in sdiags {
-                                push_style_diagnostic(
-                                    prog,
-                                    mod_id,
-                                    *lit_span,
-                                    true,
-                                    sd,
-                                    strict_mode,
+                    } => {
+                        let loc = style_location_of(prog, mod_id, *lit_span);
+                        match compiler.number_class_literal(lit, Some(loc)) {
+                            Ok(sid) => {
+                                record_style_mapping(&mut extra_style_map, lit, sid);
+                                node_classes
+                                    .insert((mod_id, jsx_idx), CompiledClassAttr::Static(sid));
+                            }
+                            Err(sdiags) => {
+                                for sd in sdiags {
+                                    push_style_diagnostic(
+                                        prog,
+                                        mod_id,
+                                        *lit_span,
+                                        true,
+                                        sd,
+                                        strict_mode,
+                                    );
+                                }
+                                node_classes.insert(
+                                    (mod_id, jsx_idx),
+                                    CompiledClassAttr::Static(STYLE_ID_NONE),
                                 );
                             }
-                            node_classes.insert(
-                                (mod_id, jsx_idx),
-                                CompiledClassAttr::Static(STYLE_ID_NONE),
-                            );
                         }
-                    },
+                    }
                     FrontEndJsxAttrValue::Expr {
                         mark_expr_id,
                         expr_span,
@@ -329,74 +331,28 @@ pub(crate) fn compile_program_styles(prog: &mut LinkedProgram, strict_mode: bool
         }
     }
 
-    let finished = compiler.finish().unwrap_or_else(|_| {
-        StyleCompiler::new()
-            .finish()
-            .expect("empty StyleCompiler finishes cleanly")
-    });
-
-    let record_count = finished.records.len();
+    let finished = compiler.finish(&image_paths);
+    let record_count = finished.entries.len();
     for (lit, &sid_u16) in &finished.ids {
         record_style_mapping(&mut extra_style_map, lit, i32::from(sid_u16));
     }
 
-    let mut ordered_representatives = vec![String::new(); record_count];
-    for (lit, &sid) in &extra_style_map {
-        if sid >= 0
-            && (sid as usize) < record_count
-            && ordered_representatives[sid as usize].is_empty()
-        {
-            ordered_representatives[sid as usize] = canonicalize_class_tokens(lit);
-        }
-    }
+    let ordered_representatives: Vec<String> = finished
+        .entries
+        .iter()
+        .map(|entry| entry.classes.clone())
+        .collect();
 
     let style_map_entries: Vec<(String, i32)> = extra_style_map.into_iter().collect();
 
-    // Build deterministic `style-manifest.json`
-    let mut manifest = String::with_capacity(256 + image_paths.len() * 32);
-    manifest.push_str("{\"version\":2,\"recordCount\":");
-    manifest.push_str(&record_count.to_string());
-    manifest.push_str(",\"dcstBytes\":");
-    manifest.push_str(&finished.bin.len().to_string());
-    manifest.push_str(",\"usedFontSlots\":[");
-    for (i, slot) in finished.used_font_slots.iter().enumerate() {
-        if i > 0 {
-            manifest.push(',');
-        }
-        manifest.push_str(&slot.to_string());
-    }
-    manifest.push_str("],\"images\":[");
-    for (i, img) in image_paths.iter().enumerate() {
-        if i > 0 {
-            manifest.push(',');
-        }
-        manifest.push_str("{\"id\":");
-        manifest.push_str(&i.to_string());
-        manifest.push_str(",\"src\":\"");
-        push_json_escaped(&mut manifest, img);
-        manifest.push_str("\"}");
-    }
-    manifest.push_str("],\"styleMap\":{");
-    for (i, (cls, sid)) in style_map_entries.iter().enumerate() {
-        if i > 0 {
-            manifest.push(',');
-        }
-        manifest.push('"');
-        push_json_escaped(&mut manifest, cls);
-        manifest.push_str("\":");
-        manifest.push_str(&sid.to_string());
-    }
-    manifest.push_str("}}");
-
     ProgramStyles {
-        dcst_bytes: finished.bin,
+        styles_json: finished.styles_json,
         record_count,
         ordered_representatives,
         style_map_entries,
         node_classes,
         image_paths,
         image_ids,
-        style_manifest_json: manifest,
     }
 }
 
@@ -568,15 +524,16 @@ fn compile_class_expr_slice(
     raw_expr_range: Range<usize>,
     expr_span: Span,
     prop_class_candidates: &[String],
-    compiler: &mut StyleCompiler,
+    compiler: &mut StyleNumberer,
     extra_style_map: &mut BTreeMap<String, i32>,
     strict_mode: bool,
 ) -> CompiledClassAttr {
     let expr_range = unwrap_const_local_init_range(prog, mod_id, owner_fn, raw_expr_range);
+    let loc = style_location_of(prog, mod_id, expr_span);
 
     // 1. Single string literal `{ "flex p-2" }`
     if let Some(lit) = match_single_string_const(prog, mod_id, owner_fn, expr_range.clone()) {
-        return match compiler.compile_class_literal(&lit) {
+        return match compiler.number_class_literal(&lit, Some(loc)) {
             Ok(sid) => {
                 record_style_mapping(extra_style_map, &lit, sid);
                 CompiledClassAttr::Static(sid)
@@ -613,7 +570,7 @@ fn compile_class_expr_slice(
         }
 
         if all_enumerable {
-            return match compiler.enumerate_conditional_segments(&segments) {
+            return match compiler.enumerate_conditional_segments(&segments, Some(loc)) {
                 Ok(combos) => {
                     let mut ids = Vec::with_capacity(combos.len());
                     for c in combos {
@@ -643,7 +600,7 @@ fn compile_class_expr_slice(
     // 3. Standalone ternary or logical-AND (`cond ? "a" : "b"` or `cond && "a"`)
     if let Some((seg, inp_opt)) = classify_class_segment(prog, mod_id, owner_fn, expr_range.clone())
     {
-        return match compiler.enumerate_conditional_segments(&[seg]) {
+        return match compiler.enumerate_conditional_segments(&[seg], Some(loc)) {
             Ok(combos) => {
                 let mut ids = Vec::with_capacity(combos.len());
                 for c in combos {
@@ -669,7 +626,7 @@ fn compile_class_expr_slice(
         };
     }
 
-    // Pre-compile any static string literal fallbacks and `cx(...)` combinations inside dynamic
+    // Pre-number any static string literal fallbacks and `cx(...)` combinations inside dynamic
     // prop-forwarded class expressions (e.g. `Button`, `Badge`, `Card`, `Stack`, `Tabs`).
     precompile_string_literals_in_slice(
         prog,
@@ -677,6 +634,7 @@ fn compile_class_expr_slice(
         owner_fn,
         expr_range.clone(),
         prop_class_candidates,
+        Some(loc),
         compiler,
         extra_style_map,
     );
@@ -687,7 +645,7 @@ fn compile_class_expr_slice(
             "PUI502",
             strict_mode,
             ui_span,
-            "Dynamic `class={...}` expression cannot be statically enumerated into a finite set of `DCST` style IDs.".to_owned(),
+            "Dynamic `class={...}` expression cannot be statically enumerated into a finite set of style IDs.".to_owned(),
             "Use string literals, ternary branches (`cond ? \"a\" : \"b\"`), or `cx(\"base\", cond && \"active\")`; use `style={{ ... }}` for numeric runtime properties.".to_owned(),
         ));
     }
@@ -763,11 +721,12 @@ fn precompile_string_literals_in_slice(
     owner_fn: FunctionId,
     range: Range<usize>,
     prop_class_candidates: &[String],
-    compiler: &mut StyleCompiler,
+    loc: Option<StyleLocation>,
+    compiler: &mut StyleNumberer,
     extra_style_map: &mut BTreeMap<String, i32>,
 ) {
     for lit in collect_pushed_string_literals_in_slice(prog, mod_id, owner_fn, range.clone()) {
-        if let Ok(sid) = compiler.compile_class_literal(&lit) {
+        if let Ok(sid) = compiler.number_class_literal(&lit, loc.clone()) {
             record_style_mapping(extra_style_map, &lit, sid);
         }
     }
@@ -805,7 +764,7 @@ fn precompile_string_literals_in_slice(
             }
         }
         if total_combos <= 1024
-            && let Ok(combos) = compiler.enumerate_conditional_segments(&approx_segments)
+            && let Ok(combos) = compiler.enumerate_conditional_segments(&approx_segments, loc)
         {
             for c in combos {
                 record_style_mapping(extra_style_map, &c.combined_literal, c.style_id);
@@ -1327,6 +1286,8 @@ pub(crate) struct BundleModuleLinks {
     /// Optional AOT canonical binding redirects (e.g. `defineApp` -> `__pui_defineAppAot`, `tx` -> `__pui_txAot`).
     pub aot_redirects: BTreeMap<(ModuleId, usize), (ModuleId, usize)>,
     pub strip_compiled_components: bool,
+    /// Namespace import bindings `(bundle_local_slot, target_module_id)` populated after module execution.
+    pub namespace_inits: Vec<(u16, ModuleId)>,
 }
 
 impl BundleModuleLinks {
@@ -1481,7 +1442,7 @@ type AotModulePlan = (
 
 fn compute_aot_module_plan(
     prog: &LinkedProgram,
-    aot_ctx: Option<(&ModelLayout, &ProgramStyles, bool)>,
+    aot_ctx: Option<(&ModelLayout, &ProgramStyles, bool, bool)>,
 ) -> AotModulePlan {
     let mut stripped_fns = BTreeSet::new();
     for c in &prog.components {
@@ -1545,7 +1506,8 @@ fn compute_aot_module_plan(
                     .contains_key(&JsString::from_static("migrate"))
             })
     });
-    let needs_cmd_buf = uses_test_pkg || aot_ctx.is_some_and(|(_, _, cb)| cb);
+    let needs_cmd_buf = uses_test_pkg || aot_ctx.is_some_and(|(_, _, cb, _)| cb);
+    let needs_copy_fallback = aot_ctx.is_some_and(|(_, _, _, cf)| cf);
     let mut needs_ports = uses_test_pkg
         || !prog.ports.is_empty()
         || prog
@@ -1556,7 +1518,8 @@ fn compute_aot_module_plan(
     let mut needs_codecs = uses_test_pkg
         || !prog.buffers.is_empty()
         || has_migrate
-        || aot_ctx.is_some_and(|(lay, sty, _)| {
+        || needs_copy_fallback
+        || aot_ctx.is_some_and(|(lay, sty, _, _)| {
             layout_uses_shared(lay)
                 || sty
                     .node_classes
@@ -1649,7 +1612,8 @@ fn compute_aot_module_plan(
             || (needs_input && lpath == "/__perceus_ui__/kernel/input.ts")
             || (needs_node_tree && lpath == "/__perceus_ui__/kernel/node_tree.ts")
             || (needs_cmd_buf && lpath == "/__perceus_ui__/kernel/cmd_buf.ts")
-            || (needs_codecs && lpath == "/__perceus_ui__/kernel/codecs.ts");
+            || (needs_codecs && lpath == "/__perceus_ui__/kernel/codecs.ts")
+            || (needs_copy_fallback && lpath == "/__perceus_ui__/kernel/runtime.ts");
         if (m.role != ModuleRole::Framework
             || AOT_CORE_KERNEL_MODULES.contains(&lpath)
             || force_opt)
@@ -1714,7 +1678,7 @@ pub(crate) fn allocate_canonical_module_locals(
 
 pub(crate) fn allocate_canonical_module_locals_for_mode(
     prog: &LinkedProgram,
-    aot_ctx: Option<(&ModelLayout, &ProgramStyles, bool)>,
+    aot_ctx: Option<(&ModelLayout, &ProgramStyles, bool, bool)>,
     linker: &mut ModuleIrLinker,
     is_aot: bool,
 ) -> Result<BundleModuleLinks, String> {
@@ -1759,6 +1723,7 @@ pub(crate) fn allocate_canonical_module_locals_for_mode(
 
     let mut canonical_locals: BTreeMap<(ModuleId, usize), (u16, bool)> = BTreeMap::new();
     let mut lexical_to_init: Vec<u16> = Vec::new();
+    let mut namespace_inits: Vec<(u16, ModuleId)> = Vec::new();
     let mut unlinked_dummy_loc: Option<u16> = None;
 
     // Allocate one `bundle_fn` local for every declared binding of linked modules, and share a single
@@ -1831,20 +1796,29 @@ pub(crate) fn allocate_canonical_module_locals_for_mode(
                 .get(&(cv_i as u16))
                 .copied()
                 .unwrap_or((mid, cv_i));
+            let ns_target = match m.closure_to_symbol.get(&(cv_i as u16)) {
+                Some(crate::engine::compiler::ui::module_graph::ResolvedSymbol::Namespace(
+                    tmod,
+                )) => Some(*tmod),
+                _ => None,
+            };
             let target_linked = is_mod_linked(key.0);
             if let std::collections::btree_map::Entry::Vacant(e) = canonical_locals.entry(key) {
                 let cname =
                     closure_name_string(root_fn, cv.name).unwrap_or_else(|| format!("cv{cv_i}"));
                 let dbg_name = format!("__m{}_{cname}", key.0);
-                let is_lex = cv.is_lexical && target_linked;
+                let is_lex = cv.is_lexical && target_linked && ns_target.is_none();
                 let loc = linker.bundle.alloc_local(
                     if is_aot { None } else { Some(&dbg_name) },
                     is_lex,
-                    cv.is_const,
+                    cv.is_const && ns_target.is_none(),
                     TsTypeHint::Unknown,
                 )?;
                 if is_lex {
                     lexical_to_init.push(loc);
+                }
+                if let Some(tmod) = ns_target {
+                    namespace_inits.push((loc, tmod));
                 }
                 e.insert((loc, is_lex));
             }
@@ -1854,13 +1828,40 @@ pub(crate) fn allocate_canonical_module_locals_for_mode(
     for loc in lexical_to_init {
         linker.bundle.emit(Instruction::SetLocalUninitialized(loc));
     }
+    for &(ns_loc, _) in &namespace_inits {
+        linker.bundle.emit(Instruction::Object);
+        linker.bundle.emit(Instruction::PutLocal(ns_loc));
+    }
 
     Ok(BundleModuleLinks {
         ordered_modules,
         canonical_locals,
         aot_redirects,
         strip_compiled_components: is_aot,
+        namespace_inits,
     })
+}
+
+/// Populate namespace import objects (`import * as ns from "..."` and rewritten literal `import("...")`)
+/// with each target module's canonical exported bindings after module bodies have initialized.
+pub(crate) fn populate_namespace_objects(
+    prog: &LinkedProgram,
+    links: &BundleModuleLinks,
+    linker: &mut ModuleIrLinker,
+) -> Result<(), String> {
+    for &(ns_loc, tmod) in &links.namespace_inits {
+        let Some(target) = prog.modules.get(tmod) else {
+            continue;
+        };
+        for (exp_name, &canon) in &target.export_to_canonical_binding {
+            if let Some(&(exp_loc, _)) = links.canonical_locals.get(&canon) {
+                linker.bundle.emit(Instruction::GetLocal(ns_loc));
+                linker.bundle.emit(Instruction::GetLocal(exp_loc));
+                linker.bundle.put_field(exp_name)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Emit `globalThis.__pui_compiled_schema`, `globalThis.__pui_aot_compiled`,
@@ -2246,6 +2247,7 @@ pub(crate) fn compile_reference_bundle(
     emit_bundle_global_preseed(&mut linker, &layout.schema_hash, false, styles).ok()?;
     let prepared = expand_jsx_and_prepare_modules(prog, &links, reparse_from_raw, None).ok()?;
     linker.link_modules(prepared).ok()?;
+    populate_namespace_objects(prog, &links, &mut linker).ok()?;
     linker.bundle.emit(Instruction::Undefined);
     linker.bundle.emit(Instruction::Return);
 
@@ -2271,7 +2273,7 @@ pub(crate) fn compile_reference_bundle(
     let finding_count = prog
         .diagnostics
         .iter()
-        .filter(|d| d.rule_class == crate::engine::compiler::ui::diag::UiRuleClass::Speed)
+        .filter(|d| d.kind == crate::engine::compiler::ui::diag::UiDiagnosticKind::Finding)
         .count();
 
     let app_manifest_json =
@@ -2323,11 +2325,11 @@ pub(crate) fn compile_reference_bundle(
         .collect();
 
     let ir_summary = format!(
-        "// Perceus-UI v1 Direct IR Bundle (backend: reference, strict: {strict_mode}, findings: {finding_count})\n// schema: {}\n// modules linked: {}\n// styles: {} DCST records ({} bytes)\n",
+        "// Perceus-UI v1 Direct IR Bundle (backend: reference, strict: {strict_mode}, findings: {finding_count})\n// schema: {}\n// modules linked: {}\n// styles: {} numbered entries ({} bytes styles.json)\n",
         layout.schema_hash,
         links.ordered_modules.len(),
         styles.record_count,
-        styles.dcst_bytes.len(),
+        styles.styles_json.len(),
     );
 
     let build_report = UiBuildReport {
@@ -2347,15 +2349,14 @@ pub(crate) fn compile_reference_bundle(
         subscription_sites: usize::from(summaries.subscription_reader_id.is_some()),
         required_capabilities: summaries.required_capabilities.iter().cloned().collect(),
         oxc_bytes: oxc_bytes.len(),
-        styles_bytes: styles.dcst_bytes.len(),
+        styles_bytes: styles.styles_json.len(),
         perceus_qualified_functions: 0,
     };
 
     Some(AssembledUiArtifact {
         oxc_bytes,
         generated_ts_debug: ir_summary,
-        styles_bin: styles.dcst_bytes.clone(),
-        style_manifest_json: styles.style_manifest_json.clone(),
+        styles_json: styles.styles_json.clone(),
         app_manifest_json,
         build_report,
         perceus_reports: Vec::new(),

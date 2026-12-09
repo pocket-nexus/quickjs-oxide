@@ -60,16 +60,19 @@ fn class_op_rooted(
             if let crate::KeyKind::String(name) = key.kind()
                 && cx.heap.string_len(name) != 0
             {
-                super::interp::set_function_name(cx, function(closure), key, "", false)?;
+                let func = checked_function(cx, closure)?;
+                super::interp::set_function_name(cx, func, key, "", false)?;
             }
             set_reg(cx, frame, insn.a, closure);
             set_reg(cx, frame, insn.b, Value::object(prototype));
         }
         Opcode::InstallFields => {
-            let constructor = function(reg(cx, frame, insn.a));
+            let constructor = checked_function(cx, reg(cx, frame, insn.a))?;
             let home = reg(cx, frame, insn.b);
-            let initializer = function(reg(cx, frame, insn.c));
-            let home = home.as_object().expect("a home object");
+            let initializer = checked_function(cx, reg(cx, frame, insn.c))?;
+            let Some(home) = home.as_object() else {
+                return Err(error::type_error(cx, "expected a home object"));
+            };
             cx.heap.function_record_mut(constructor).fields = initializer.index();
             cx.heap.function_record_mut(initializer).home_object = home.index();
             // The class body has ended: QuickJS's `OP_add_brand` gives the
@@ -89,7 +92,7 @@ fn class_op_rooted(
         }
         Opcode::InitFields => {
             let receiver = reg(cx, frame, insn.a);
-            let constructor = function(reg(cx, frame, insn.b));
+            let constructor = checked_function(cx, reg(cx, frame, insn.b))?;
             let fields = cx.heap.function_record(constructor).fields;
             if fields != NONE {
                 run_initializer(cx, ObjectId(fields), receiver)?;
@@ -97,13 +100,15 @@ fn class_op_rooted(
         }
         Opcode::RunStaticInit => {
             let constructor = reg(cx, frame, insn.a);
-            let initializer = function(reg(cx, frame, insn.b));
-            cx.heap.function_record_mut(initializer).home_object =
-                constructor.as_object().expect("a constructor").index();
+            let initializer = checked_function(cx, reg(cx, frame, insn.b))?;
+            let Some(ctor_obj) = constructor.as_object() else {
+                return Err(error::type_error(cx, "expected a constructor"));
+            };
+            cx.heap.function_record_mut(initializer).home_object = ctor_obj.index();
             run_initializer(cx, initializer, constructor)?;
         }
         Opcode::CallStaticBlock => {
-            let block = function(reg(cx, frame, insn.a));
+            let block = checked_function(cx, reg(cx, frame, insn.a))?;
             let home = cx.heap.function_record(frame.function).home_object;
             cx.heap.function_record_mut(block).home_object = home;
             let this = reg(cx, frame, 0);
@@ -173,7 +178,7 @@ fn class_op_rooted(
             set_reg(cx, frame, insn.a, value);
         }
         Opcode::InitThisCell => {
-            let cell = cell(reg(cx, frame, insn.a));
+            let cell = checked_cell(cx, reg(cx, frame, insn.a))?;
             if !cx.heap.scope_get(cell, 0, 0).is_empty() {
                 return Err(this_bound(cx));
             }
@@ -181,11 +186,14 @@ fn class_op_rooted(
             cx.heap.scope_set(cell, 0, 0, value);
         }
         Opcode::InitThisCaptured => {
-            let captures = cx
-                .heap
-                .function_scope(frame.function)
-                .expect("a closure with captures");
-            let cell = cell(cx.heap.scope_get(captures, 0, insn.imm));
+            let Some(captures) = cx.heap.function_scope(frame.function) else {
+                return Err(error::type_error(cx, "missing closure scope"));
+            };
+            let slots = cx.heap.objects.get(captures.object().index()).slots();
+            if insn.imm >= slots.len {
+                return Err(error::type_error(cx, "invalid captured cell"));
+            }
+            let cell = checked_cell(cx, cx.heap.scope_get(captures, 0, insn.imm))?;
             if !cx.heap.scope_get(cell, 0, 0).is_empty() {
                 return Err(this_bound(cx));
             }
@@ -225,12 +233,14 @@ fn class_op_rooted(
             set_reg(cx, frame, insn.a, Value::symbol(symbol));
         }
         Opcode::SetHomeObject => {
-            let method = function(reg(cx, frame, insn.a));
-            let home = reg(cx, frame, insn.b).as_object().expect("a home object");
+            let method = checked_function(cx, reg(cx, frame, insn.a))?;
+            let Some(home) = reg(cx, frame, insn.b).as_object() else {
+                return Err(error::type_error(cx, "expected a home object"));
+            };
             cx.heap.function_record_mut(method).home_object = home.index();
         }
         Opcode::NamePrivateMethod => {
-            let method = function(reg(cx, frame, insn.a));
+            let method = checked_function(cx, reg(cx, frame, insn.a))?;
             let prefix = match insn.c {
                 1 => "get ",
                 2 => "set ",
@@ -323,16 +333,18 @@ fn class_op_rooted(
             set_reg(cx, frame, insn.a, Value::bool(has));
         }
         Opcode::CopyData => {
-            let target = reg(cx, frame, insn.a)
-                .as_object()
-                .expect("a literal object");
+            let Some(target) = reg(cx, frame, insn.a).as_object() else {
+                return Err(error::type_error(cx, "expected a literal object"));
+            };
             // A primitive source is converted (`{..."ab"}` copies 0 and 1;
             // QuickJS spreads nothing from a primitive).
             let source = reg(cx, frame, insn.b);
             object::copy_data_properties(cx, target, source, &[])?;
         }
         Opcode::CopyDataExcluded => {
-            let target = reg(cx, frame, insn.a).as_object().expect("a rest object");
+            let Some(target) = reg(cx, frame, insn.a).as_object() else {
+                return Err(error::type_error(cx, "expected a rest object"));
+            };
             let source = reg(cx, frame, insn.b);
             let excluded = reg(cx, frame, insn.c);
             let excluded = match excluded.as_object() {
@@ -414,13 +426,24 @@ fn class_op_rooted(
 }
 
 #[inline]
-fn function(value: Value) -> ObjectId {
-    value.as_object().expect("a function")
+fn checked_function(cx: &mut Cx<'_>, value: Value) -> Result<ObjectId, Throw> {
+    if let Some(obj) = value.as_object()
+        && cx.heap.object_kind(obj) == ObjectKind::Function
+    {
+        return Ok(obj);
+    }
+    Err(error::type_error(cx, "expected a function"))
 }
 
 #[inline]
-fn cell(value: Value) -> ScopeId {
-    ScopeId(value.as_object().expect("a cell").index())
+fn checked_cell(cx: &mut Cx<'_>, value: Value) -> Result<ScopeId, Throw> {
+    if let Some(obj) = value.as_object() {
+        let header = cx.heap.objects.get(obj.index());
+        if header.kind == ObjectKind::Scope && header.slots().len > 0 {
+            return Ok(ScopeId(obj.index()));
+        }
+    }
+    Err(error::type_error(cx, "expected a scope cell"))
 }
 
 fn private_key(name: Value) -> PropertyKey {
@@ -490,7 +513,7 @@ fn make_class(
     closure: Value,
     heritage: bool,
 ) -> Result<ObjectId, Throw> {
-    let constructor = function(closure);
+    let constructor = checked_function(cx, closure)?;
     let (prototype_parent, constructor_parent) = if heritage {
         if parent.is_null() {
             (None, cx.realm.intrinsic(Intrinsic::FunctionPrototype))

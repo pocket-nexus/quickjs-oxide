@@ -253,49 +253,53 @@ function writeFlatArg(value: unknown, allowResultEnvelope = true): void {
     argTop += 1;
     return;
   }
-  assertTxPlainArgument(value);
+  // `PUI220` / `PUI221` withdrawn (`D20`): transaction arguments may be any value.
+  // Scalars, strings, and flat scalar records travel in zero-allocation typed slots;
+  // any other value (nested objects, arrays, functions, class instances) travels directly in `argValues`.
   if (t === "object" && !Array.isArray(value)) {
     const rec = value as Record<string, unknown>;
-    const keys = Object.keys(rec);
-    const isResultWrapper =
-      allowResultEnvelope &&
-      keys.length === 2 &&
-      typeof rec.ok === "boolean" &&
-      ("value" in rec || "error" in rec);
+    const proto = Object.getPrototypeOf(rec);
+    if (proto === Object.prototype || proto === null) {
+      const keys = Object.keys(rec);
+      const isResultWrapper =
+        allowResultEnvelope &&
+        keys.length === 2 &&
+        typeof rec.ok === "boolean" &&
+        ("value" in rec || "error" in rec);
 
-    let canFlatten = true;
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i]!;
-      const fv = rec[k];
-      if (!isScalarOrNull(fv)) {
-        if (isResultWrapper && (k === "value" || k === "error") && isFlatScalarRecord(fv)) {
-          continue;
-        }
-        canFlatten = false;
-        break;
-      }
-    }
-    if (canFlatten) {
-      ensureArgArena(1 + keys.length * 2);
-      argKind[argTop] = ARG_FLAT_RECORD;
-      argNum[argTop] = keys.length;
-      argTop += 1;
+      let canFlatten = true;
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i]!;
-        ensureArgArena(1);
-        argKind[argTop] = ARG_STRING;
-        argStrIdx[argTop] = pushStringSlot(k);
-        argTop += 1;
-        writeFlatArg(rec[k], false);
+        const fv = rec[k];
+        if (!isScalarOrNull(fv)) {
+          if (isResultWrapper && (k === "value" || k === "error") && isFlatScalarRecord(fv)) {
+            continue;
+          }
+          canFlatten = false;
+          break;
+        }
       }
-      return;
+      if (canFlatten) {
+        ensureArgArena(1 + keys.length * 2);
+        argKind[argTop] = ARG_FLAT_RECORD;
+        argNum[argTop] = keys.length;
+        argTop += 1;
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i]!;
+          ensureArgArena(1);
+          argKind[argTop] = ARG_STRING;
+          argStrIdx[argTop] = pushStringSlot(k);
+          argTop += 1;
+          writeFlatArg(rec[k], false);
+        }
+        return;
+      }
     }
   }
-  // Permissive plain-data argument (`PUI220` speed rule): carry snapshot as plain data
   ensureArgArena(1);
   argKind[argTop] = ARG_PLAIN_VALUE;
   const valIdx = argValues.length;
-  argValues.push(__pui_freezePlainOrBasic(__pui_clonePlainOrBasic(value)));
+  argValues.push(value);
   argStrIdx[argTop] = valIdx;
   argTop += 1;
 }

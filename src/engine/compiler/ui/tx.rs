@@ -996,26 +996,75 @@ pub(crate) fn compile_transactions(
         let (has_fx_param, user_arg_shapes, flat_arg_slots) =
             classify_tx_parameters(prog, layout, &tx);
 
-        // Transform `prog.modules[tx.module_id].tree.functions[tx.body_fn_id]` in place!
-        let shapes_emitted = rewrite_authored_tx_ir_in_place(
-            prog,
-            layout,
-            summaries,
-            dirty,
-            codecs,
-            dirty_slots,
-            &mut cache,
-            &mut extra_module_closures,
-            &tx_fn_locals,
-            tx_idx,
-            &slice_ty,
-            dom_id,
-            &compiled_fn_name,
-            strict_mode,
-            &mut split_functions,
-        )?;
+        // `Implementation §2.5`: per-transaction copy-on-write fallback when a transaction
+        // has findings preventing in-place lowering (`PUI210`/`PUI212`/`PUI213`/`PUI111` etc.).
+        let is_copy_fallback = !strict_mode && summaries.tx_copy_fallback.contains(&tx_idx);
+        let shapes_emitted = if is_copy_fallback {
+            let raw_name = format!("__pui_tx_raw_{tx_idx}");
+            let raw_body_loc = cache.linker.bundle.alloc_local(
+                Some(&raw_name),
+                false,
+                false,
+                TsTypeHint::Unknown,
+            )?;
+            install_tx_export_in_module_root(
+                prog,
+                &mut extra_module_closures,
+                tx.module_id,
+                tx.body_fn_id,
+                &tx,
+                raw_body_loc,
+                &raw_name,
+            )?;
+            let run_copy_loc = links.lookup_framework_export(prog, "__pui_runCopyTx")?;
+            let user_arg_count = user_arg_shapes.len();
+            let mut wb = StackFnBuilder::new(Some(&compiled_fn_name));
+            wb.add_param("slice", TsTypeHint::Unknown)?;
+            for ai in 0..user_arg_count {
+                wb.add_param(&format!("a{ai}"), TsTypeHint::Unknown)?;
+            }
+            let res_loc = wb.alloc_local(Some("nextSlice"), false, false, TsTypeHint::Unknown)?;
+            let run_cv = wb.capture_parent_local(run_copy_loc, "__pui_runCopyTx", false, false)?;
+            let raw_cv = wb.capture_parent_local(raw_body_loc, &raw_name, false, false)?;
+            wb.emit(Instruction::GetVarRef(run_cv));
+            wb.emit(Instruction::GetArg(0));
+            wb.emit(Instruction::GetVarRef(raw_cv));
+            for ai in 0..user_arg_count {
+                wb.emit(Instruction::GetArg((ai + 1) as u16));
+            }
+            wb.emit(Instruction::ArrayFrom(user_arg_count as u16));
+            wb.emit(Instruction::Call(3));
+            wb.emit(Instruction::PutLocal(res_loc));
+            // Conservatively mark all dirty bits so views refresh every binding touched by the copy tx
+            dirty_slots.emit_mark_all_words_dirty(dirty, &mut wb)?;
+            wb.emit(Instruction::GetLocal(res_loc));
+            wb.emit(Instruction::Return);
+            let copy_fn = wb.finish("__pui_tx.ts", None)?;
+            let child_idx = cache.linker.bundle.add_child(copy_fn)?;
+            cache.fn_inits.push((compiled_fn_local, child_idx));
+            vec!["copy-fallback".to_owned()]
+        } else {
+            // Transform `prog.modules[tx.module_id].tree.functions[tx.body_fn_id]` in place!
+            rewrite_authored_tx_ir_in_place(
+                prog,
+                layout,
+                summaries,
+                dirty,
+                codecs,
+                dirty_slots,
+                &mut cache,
+                &mut extra_module_closures,
+                &tx_fn_locals,
+                tx_idx,
+                &slice_ty,
+                dom_id,
+                &compiled_fn_name,
+                strict_mode,
+                &mut split_functions,
+            )?
+        };
 
-        if prog.reachable_txs.contains(&tx_idx) && slice_ty.is_linear_heap() {
+        if !is_copy_fallback && prog.reachable_txs.contains(&tx_idx) && slice_ty.is_linear_heap() {
             cache
                 .obligations
                 .push((compiled_fn_name.clone(), tx.module_id, tx.span, true));

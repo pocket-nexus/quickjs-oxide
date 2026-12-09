@@ -5,37 +5,39 @@
 
 use std::fmt;
 
-/// Dialect rule class (`docs/perceus-ui/design.md#53-two-classes-of-rule-one-switch`).
+/// Diagnostic kind (`docs/perceus-ui/design.md#53-errors-findings-and-notes`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum UiRuleClass {
-    /// A rule of meaning: an error in every build (both permissive and strict).
-    Meaning,
-    /// A rule of speed: a finding (`Warning`) in a permissive build, and an `Error` in a strict build.
-    Speed,
-    /// An informational report note (e.g. `PUI810` merged dirty bits): never an error and never triggers fallback.
+pub enum UiDiagnosticKind {
+    /// An error: the construct has no meaning; fails both permissive and strict builds.
+    Error,
+    /// A finding: the program is correct and runs, paying in copying/allocation/collection;
+    /// listed as a warning in permissive builds and fails strict builds.
+    Finding,
+    /// A note: the program runs and something may behave unexpectedly (e.g. `PUI130`, `PUI301`,
+    /// `PUI610`, `PUI730`, `PUI810`); never an error.
     Note,
 }
 
-impl UiRuleClass {
+impl UiDiagnosticKind {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Meaning => "meaning",
-            Self::Speed => "speed",
+            Self::Error => "error",
+            Self::Finding => "finding",
             Self::Note => "note",
         }
     }
 }
 
-/// Canonical rule classification table (`docs/perceus-ui/programming-model.md#16-dialect-rules-and-diagnostic-codes`).
+/// Canonical diagnostic kind table (`docs/perceus-ui/programming-model.md#16-diagnostic-codes`).
 #[must_use]
-pub fn rule_class_for_code(code: &str) -> UiRuleClass {
+pub fn diagnostic_kind_for_code(code: &str) -> UiDiagnosticKind {
     match code {
-        "PUI810" => UiRuleClass::Note,
-        "PUI101" | "PUI102" | "PUI104" | "PUI105" | "PUI107" | "PUI110" | "PUI111" | "PUI120"
-        | "PUI210" | "PUI212" | "PUI213" | "PUI220" | "PUI310" | "PUI312" | "PUI320" | "PUI401"
-        | "PUI502" | "PUI601" | "PUI801" | "PUI802" => UiRuleClass::Speed,
-        _ => UiRuleClass::Meaning,
+        "PUI130" | "PUI301" | "PUI610" | "PUI730" | "PUI810" => UiDiagnosticKind::Note,
+        "PUI101" | "PUI102" | "PUI103" | "PUI104" | "PUI105" | "PUI107" | "PUI110" | "PUI111"
+        | "PUI120" | "PUI210" | "PUI212" | "PUI213" | "PUI310" | "PUI312" | "PUI502" | "PUI801"
+        | "PUI802" => UiDiagnosticKind::Finding,
+        _ => UiDiagnosticKind::Error,
     }
 }
 
@@ -44,6 +46,7 @@ pub fn rule_class_for_code(code: &str) -> UiRuleClass {
 pub enum UiSeverity {
     Error,
     Warning,
+    Note,
 }
 
 impl UiSeverity {
@@ -52,6 +55,7 @@ impl UiSeverity {
         match self {
             Self::Error => "error",
             Self::Warning => "warning",
+            Self::Note => "note",
         }
     }
 }
@@ -119,7 +123,7 @@ pub struct UiRelatedSpan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiDiagnostic {
     pub code: String,
-    pub rule_class: UiRuleClass,
+    pub kind: UiDiagnosticKind,
     pub severity: UiSeverity,
     pub span: UiSpan,
     pub message: String,
@@ -130,7 +134,7 @@ pub struct UiDiagnostic {
 }
 
 impl UiDiagnostic {
-    /// Construct a diagnostic whose `rule_class` and `severity` follow `strict_mode` (`D17`).
+    /// Construct a diagnostic whose `kind` and `severity` follow `strict_mode` (`D17`).
     #[must_use]
     pub fn for_code(
         code: impl Into<String>,
@@ -140,22 +144,22 @@ impl UiDiagnostic {
         suggestion: impl Into<String>,
     ) -> Self {
         let code = code.into();
-        let rule_class = rule_class_for_code(&code);
-        let severity = match rule_class {
-            UiRuleClass::Meaning => UiSeverity::Error,
-            UiRuleClass::Speed => {
+        let kind = diagnostic_kind_for_code(&code);
+        let severity = match kind {
+            UiDiagnosticKind::Error => UiSeverity::Error,
+            UiDiagnosticKind::Finding => {
                 if strict_mode {
                     UiSeverity::Error
                 } else {
                     UiSeverity::Warning
                 }
             }
-            UiRuleClass::Note => UiSeverity::Warning,
+            UiDiagnosticKind::Note => UiSeverity::Note,
         };
         let doc_url = doc_url_for_code(&code).to_owned();
         Self {
             code,
-            rule_class,
+            kind,
             severity,
             span,
             message: message.into(),
@@ -174,11 +178,11 @@ impl UiDiagnostic {
         suggestion: impl Into<String>,
     ) -> Self {
         let code = code.into();
-        let rule_class = rule_class_for_code(&code);
+        let kind = diagnostic_kind_for_code(&code);
         let doc_url = doc_url_for_code(&code).to_owned();
         Self {
             code,
-            rule_class,
+            kind,
             severity: UiSeverity::Error,
             span,
             message: message.into(),
@@ -197,12 +201,39 @@ impl UiDiagnostic {
         suggestion: impl Into<String>,
     ) -> Self {
         let code = code.into();
-        let rule_class = rule_class_for_code(&code);
+        let kind = diagnostic_kind_for_code(&code);
+        let severity = if kind == UiDiagnosticKind::Note {
+            UiSeverity::Note
+        } else {
+            UiSeverity::Warning
+        };
         let doc_url = doc_url_for_code(&code).to_owned();
         Self {
             code,
-            rule_class,
-            severity: UiSeverity::Warning,
+            kind,
+            severity,
+            span,
+            message: message.into(),
+            suggestion: suggestion.into(),
+            fix: None,
+            related: Vec::new(),
+            doc_url,
+        }
+    }
+
+    #[must_use]
+    pub fn note(
+        code: impl Into<String>,
+        span: UiSpan,
+        message: impl Into<String>,
+        suggestion: impl Into<String>,
+    ) -> Self {
+        let code = code.into();
+        let doc_url = doc_url_for_code(&code).to_owned();
+        Self {
+            code,
+            kind: UiDiagnosticKind::Note,
+            severity: UiSeverity::Note,
             span,
             message: message.into(),
             suggestion: suggestion.into(),
@@ -233,8 +264,8 @@ impl UiDiagnostic {
         let mut out = String::with_capacity(256);
         out.push_str("{\"code\":\"");
         push_json_escaped(&mut out, &self.code);
-        out.push_str("\",\"class\":\"");
-        out.push_str(self.rule_class.as_str());
+        out.push_str("\",\"kind\":\"");
+        out.push_str(self.kind.as_str());
         out.push_str("\",\"severity\":\"");
         out.push_str(self.severity.as_str());
         out.push_str("\",\"span\":");
@@ -427,7 +458,7 @@ pub fn doc_url_for_code(code: &str) -> &'static str {
     } else if code.starts_with("PUI8") {
         "docs/perceus-ui/implementation.md#28-ownership-check"
     } else {
-        "docs/perceus-ui/programming-model.md#16-dialect-rules-and-diagnostic-codes"
+        "docs/perceus-ui/programming-model.md#16-diagnostic-codes"
     }
 }
 
@@ -484,16 +515,16 @@ pub fn has_errors(diagnostics: &[UiDiagnostic]) -> bool {
 }
 
 #[must_use]
-pub fn speed_finding_count(diagnostics: &[UiDiagnostic]) -> usize {
+pub fn finding_count(diagnostics: &[UiDiagnostic]) -> usize {
     diagnostics
         .iter()
-        .filter(|d| d.rule_class == UiRuleClass::Speed)
+        .filter(|d| d.kind == UiDiagnosticKind::Finding)
         .count()
 }
 
 #[must_use]
-pub fn has_speed_findings(diagnostics: &[UiDiagnostic]) -> bool {
+pub fn has_findings(diagnostics: &[UiDiagnostic]) -> bool {
     diagnostics
         .iter()
-        .any(|d| d.rule_class == UiRuleClass::Speed)
+        .any(|d| d.kind == UiDiagnosticKind::Finding)
 }

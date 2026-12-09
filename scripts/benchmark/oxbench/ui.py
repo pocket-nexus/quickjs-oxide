@@ -753,11 +753,17 @@ def _compile_perceus_ui_case(
             f"qjsc ui build failed for {out_oxc.name} (exit {res.returncode}):\n{res.stderr}\n{res.stdout}"
         )
     shutil.copyfile(dist_dir / "app.oxc", out_oxc)
-    styles_bin = dist_dir / "styles.bin"
-    sidecar_styles = out_oxc.with_suffix(".styles.bin")
-    shutil.copyfile(styles_bin, sidecar_styles)
-    style_manifest = json.loads((dist_dir / "style-manifest.json").read_text())
-    return style_manifest.get("styleMap", {}), styles_bin.stat().st_size
+    styles_json_path = dist_dir / "styles.json"
+    sidecar_styles = out_oxc.with_suffix(".styles.json")
+    shutil.copyfile(styles_json_path, sidecar_styles)
+    styles_doc = json.loads(styles_json_path.read_text())
+    style_entries = styles_doc.get("styles", styles_doc.get("entries", []))
+    style_map = {
+        entry["classes"]: int(entry["id"])
+        for entry in style_entries
+        if "classes" in entry and "id" in entry
+    }
+    return style_map, styles_json_path.stat().st_size
 
 
 def _compile_control_case(
@@ -1186,7 +1192,7 @@ def evaluate_and_format_table(
             lines += [
                 "## Shipped image sizes (`hero` application)",
                 "",
-                "| Framework | Minified JS source | `.oxc` image | `styles.bin` | Total shipped image |",
+                "| Framework | Minified JS source | `.oxc` image | `styles.json` | Total shipped image |",
                 "| --- | ---: | ---: | ---: | ---: |",
             ]
             ctrl_shipped: list[int] = []

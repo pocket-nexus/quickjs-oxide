@@ -2360,7 +2360,8 @@ pub struct TickOutcome {
     pub jobs_executed: u32,
 }
 
-/// How [`LinearAppDriver::mount_with_reload`] hydrated the initial model (`Quality & Tooling §3`).
+/// How [`LinearAppDriver::mount_with_reload`] or [`LinearAppDriver::mount_from_replacement_snapshot`]
+/// hydrated the initial model (`Design D22`, `Implementation §13`, `Quality & Tooling §3`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReloadDisposition {
     /// No previous state was supplied (`init()` called).
@@ -2371,6 +2372,19 @@ pub enum ReloadDisposition {
     MigratedFromOldSchema,
     /// Structure hash changed without `app.migrate` (`init()` called with a notice).
     FallbackInitNoMigrate,
+}
+
+/// Host-held state snapshot captured at a frame boundary before replacing a running application
+/// underneath its live state (`Design D22`, `Implementation §13`).
+///
+/// Carries the model's structure hash (`schema`), its encoded text, and any registered numeric
+/// workspaces (`buffer(...)`). Local transient state, pending timers, and unfinished async work
+/// belong to the dropped runtime and are intentionally excluded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppReplacementSnapshot {
+    pub schema: String,
+    pub encoded_model: String,
+    pub workspaces_json: Option<String>,
 }
 
 /// Value payload delivered to `app.deliver(request, ok, value)` between ticks
@@ -3075,6 +3089,8 @@ pub struct LinearAppDriver<B: UiBackend> {
     fn_encode: Option<Handle>,
     fn_decode: Option<Handle>,
     fn_migrate: Option<Handle>,
+    fn_snapshot_workspaces: Option<Handle>,
+    fn_restore_workspaces: Option<Handle>,
     fn_devtools: Option<Handle>,
     touch_cache: [Option<CachedTouchArrays>; MAX_CACHED_TOUCH_ARITY],
 
@@ -3130,6 +3146,8 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
             fn_encode: None,
             fn_decode: None,
             fn_migrate: None,
+            fn_snapshot_workspaces: None,
+            fn_restore_workspaces: None,
             fn_devtools: None,
             touch_cache: [None; MAX_CACHED_TOUCH_ARITY],
             queued_ports: Vec::new(),
@@ -3894,7 +3912,7 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
     /// 5. Calls `wake = app.post()`.
     /// 6. Drains pending promise microtask jobs.
     pub fn mount(&mut self, runtime: &mut Runtime) -> Result<(), DriverError> {
-        self.mount_inner(runtime, None, None).map(|_| ())
+        self.mount_inner(runtime, None, None, None).map(|_| ())
     }
 
     /// Hot-reload mount variant: decodes `encoded_model` via `app.decode(text)`
@@ -3905,7 +3923,7 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
         runtime: &mut Runtime,
         encoded_model: &str,
     ) -> Result<(), DriverError> {
-        self.mount_inner(runtime, None, Some(encoded_model))
+        self.mount_inner(runtime, None, Some(encoded_model), None)
             .map(|_| ())
     }
 
@@ -3919,7 +3937,63 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
         previous_schema: &str,
         previous_encoded: &str,
     ) -> Result<ReloadDisposition, DriverError> {
-        self.mount_inner(runtime, Some(previous_schema), Some(previous_encoded))
+        self.mount_inner(runtime, Some(previous_schema), Some(previous_encoded), None)
+    }
+
+    /// Capture an [`AppReplacementSnapshot`] at a frame boundary before replacing the application
+    /// underneath its live state (`Design D22`, `Implementation §13` Step 1):
+    /// borrows the linear root to encode the model text and snapshots any numeric workspaces (`buffer(...)`).
+    pub fn capture_replacement_snapshot(
+        &mut self,
+        runtime: &mut Runtime,
+    ) -> Result<AppReplacementSnapshot, DriverError> {
+        let encoded_model = self.encode_model(runtime)?;
+        let workspaces_json = if let Some(snap_h) = self.fn_snapshot_workspaces {
+            let app_h = self
+                .shared
+                .borrow()
+                .app_handle
+                .ok_or(DriverError::NotRegistered)?;
+            runtime.scope(|scope| -> Result<Option<String>, DriverError> {
+                let app_val = scope.cx().held(app_h);
+                let snap_fn = scope.cx().held(snap_h);
+                let res = scope
+                    .call(snap_fn, app_val, &[])
+                    .map_err(|t| throw_to_driver_error_cx(scope.cx(), "snapshotWorkspaces", t))?;
+                if res.get().is_undefined() || res.get().is_null() {
+                    Ok(None)
+                } else {
+                    let s = scope.cx().to_string(res.get()).map_err(|t| {
+                        throw_to_driver_error_cx(scope.cx(), "snapshotWorkspaces", t)
+                    })?;
+                    Ok(Some(scope.cx().string_lossy(s).unwrap_or_default()))
+                }
+            })?
+        } else {
+            None
+        };
+        Ok(AppReplacementSnapshot {
+            schema: self.schema.clone(),
+            encoded_model,
+            workspaces_json,
+        })
+    }
+
+    /// Mount a newly loaded application image into a fresh runtime from an [`AppReplacementSnapshot`]
+    /// (`Design D22`, `Implementation §13` Steps 3–4):
+    /// compares structure hashes, decodes or migrates (or falls back to `init()` with a notice),
+    /// restores preserved numeric workspaces when state was kept, and mounts the full UI + subscriptions.
+    pub fn mount_from_replacement_snapshot(
+        &mut self,
+        runtime: &mut Runtime,
+        snapshot: &AppReplacementSnapshot,
+    ) -> Result<ReloadDisposition, DriverError> {
+        self.mount_inner(
+            runtime,
+            Some(&snapshot.schema),
+            Some(&snapshot.encoded_model),
+            snapshot.workspaces_json.as_deref(),
+        )
     }
 
     fn mount_inner(
@@ -3927,6 +4001,7 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
         runtime: &mut Runtime,
         previous_schema: Option<&str>,
         initial_encoded: Option<&str>,
+        initial_workspaces_json: Option<&str>,
     ) -> Result<ReloadDisposition, DriverError> {
         if !self.installed {
             return Err(DriverError::NotInstalled);
@@ -4000,6 +4075,10 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
             self.fn_encode = extract_optional_method(scope, rooted_app.get(), "encode")?;
             self.fn_decode = extract_optional_method(scope, rooted_app.get(), "decode")?;
             self.fn_migrate = extract_optional_method(scope, rooted_app.get(), "migrate")?;
+            self.fn_snapshot_workspaces =
+                extract_optional_method(scope, rooted_app.get(), "snapshotWorkspaces")?;
+            self.fn_restore_workspaces =
+                extract_optional_method(scope, rooted_app.get(), "restoreWorkspaces")?;
             self.fn_devtools =
                 extract_optional_method(scope, rooted_app.get(), "__pui_devtoolsSnapshot")?;
 
@@ -4050,6 +4129,21 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
                 }
             };
             scope.set_linear_state_cloned(init_model.get())?;
+
+            // Restore preserved numeric workspaces (`D22`, `Implementation §13`) before initial `view`
+            // whenever state was preserved (same schema decode or migration).
+            if let (
+                Some(ws_json),
+                Some(rest_h),
+                ReloadDisposition::DecodedSameSchema | ReloadDisposition::MigratedFromOldSchema,
+            ) = (initial_workspaces_json, self.fn_restore_workspaces, disp)
+            {
+                let rest_fn = scope.cx().held(rest_h);
+                let ws_str = scope.new_string(ws_json)?;
+                scope
+                    .call(rest_fn, app_val, &[ws_str.get()])
+                    .map_err(|t| throw_to_driver_error_cx(scope.cx(), "restoreWorkspaces", t))?;
+            }
 
             // Step 3: `app.view(root)`, borrowing.
             let view_fn = scope.cx().held(self.fn_view.expect("checked"));
@@ -4547,6 +4641,8 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
             &mut self.fn_encode,
             &mut self.fn_decode,
             &mut self.fn_migrate,
+            &mut self.fn_snapshot_workspaces,
+            &mut self.fn_restore_workspaces,
             &mut self.fn_devtools,
         ] {
             if let Some(h) = slot.take() {

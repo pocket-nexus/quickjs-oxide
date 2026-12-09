@@ -474,8 +474,8 @@ pub struct UiInspectReport {
     pub oxc_bytes: usize,
     pub oxc_valid: bool,
     pub styles_bytes: usize,
-    pub dcst_valid: bool,
-    pub dcst_version: u16,
+    pub styles_json_valid: bool,
+    pub styles_json_version: u32,
     pub style_record_count: u32,
     pub required_capabilities: Vec<String>,
     pub transaction_count: usize,
@@ -494,10 +494,14 @@ impl UiInspectReport {
         out.push_str(if self.oxc_valid { "true" } else { "false" });
         out.push_str(",\"stylesBytes\":");
         out.push_str(&self.styles_bytes.to_string());
-        out.push_str(",\"dcstValid\":");
-        out.push_str(if self.dcst_valid { "true" } else { "false" });
-        out.push_str(",\"dcstVersion\":");
-        out.push_str(&self.dcst_version.to_string());
+        out.push_str(",\"stylesJsonValid\":");
+        out.push_str(if self.styles_json_valid {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"stylesJsonVersion\":");
+        out.push_str(&self.styles_json_version.to_string());
         out.push_str(",\"styleRecordCount\":");
         out.push_str(&self.style_record_count.to_string());
         out.push_str(",\"transactionCount\":");
@@ -520,12 +524,12 @@ impl UiInspectReport {
     #[must_use]
     pub fn to_human_string(&self) -> String {
         format!(
-            "Perceus-UI Bundle Inspect: schema={}, oxc={} B (valid={}), styles={} B (DCST v{}, {} records), txs={}, components={}, capabilities=[{}]",
+            "Perceus-UI Inspect: schema={}, oxc={} B (valid={}), styles.json={} B (v{}, {} entries), txs={}, components={}, capabilities=[{}]",
             self.schema_hash,
             self.oxc_bytes,
             self.oxc_valid,
             self.styles_bytes,
-            self.dcst_version,
+            self.styles_json_version,
             self.style_record_count,
             self.transaction_count,
             self.component_count,

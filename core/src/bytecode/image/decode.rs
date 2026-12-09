@@ -94,6 +94,7 @@ impl<'a> ScriptImage<'a> {
                 units.get(id.index() as usize).map(|unit| &unit.code)
             })
             .map_err(ImageError::InvalidCode)?;
+            validate_constant_kinds(&unit)?;
             has_parent.push(false);
             units.push(unit);
         }
@@ -208,6 +209,41 @@ impl Runtime {
         let script = self.load_image(bytes)?;
         Ok(self.run_script(script))
     }
+}
+
+fn validate_constant_kinds(unit: &ImageUnit) -> Result<(), ImageError> {
+    let is_string = |idx: usize| matches!(unit.constants.get(idx), Some(Constant::String(_)));
+    for insn in &unit.code.code {
+        match insn.op {
+            Opcode::NewRegExp => {
+                let idx = insn.imm as usize;
+                if !is_string(idx) || !is_string(idx + 1) {
+                    return Err(ImageError::Malformed);
+                }
+            }
+            Opcode::ReuseObjectLit | Opcode::ReuseSpreadLit => {
+                let count = (insn.imm >> 24) as usize;
+                let pool_start = (insn.imm & crate::bytecode::REUSE_POOL_MASK) as usize;
+                for offset in 0..count {
+                    if !is_string(pool_start + offset) {
+                        return Err(ImageError::Malformed);
+                    }
+                }
+            }
+            Opcode::InitialYield | Opcode::Yield | Opcode::YieldStar => {
+                if !unit.code.has(flags::GENERATOR) {
+                    return Err(ImageError::Malformed);
+                }
+            }
+            Opcode::AsyncStart | Opcode::Await => {
+                if !unit.code.has(flags::ASYNC) {
+                    return Err(ImageError::Malformed);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn read_unit(
