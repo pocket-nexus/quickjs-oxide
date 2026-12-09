@@ -200,17 +200,21 @@ pub fn allocate_dirty_bits(
                 }
             }
         }
-        // IMPORTANT: keep `ArrayStructure(a)` and `ArrayElements(a)` in distinct equivalence
-        // classes even if the same `<For>` component reads both, so O(1) element-only row patches
-        // (`ArrayElements` set, `ArrayStructure` clear!) never trigger a full keyed reconcile!
+        // IMPORTANT:
+        // - When total distinct read paths fit within `budget` (`<= 62` in default mode), give each
+        //   distinct read `ModelPath` its own dirty bit so independent fields read inside a single
+        //   component (`m.ticks`, `m.selectedId`, `m.volume`, `m.rows.$structure`, `m.rows.$elements`)
+        //   never falsely trigger unrelated `<For>` / sub-region updates!
+        // - When `path_readers.len() > budget`, group by real reader sets first (keeping `ArrayStructure`
+        //   and `ArrayElements` distinct) and merge down to `budget` (`PUI810`).
         let mut synthetic_tag = summaries.readers.len() + 10_000;
+        let split_all_paths = path_readers.len() <= budget;
         for path in path_readers.keys().cloned().collect::<Vec<_>>() {
-            if matches!(path, ModelPath::ArrayStructure(_)) {
-                if let Some(rs) = path_readers.get_mut(&path) {
-                    rs.insert(synthetic_tag);
-                    synthetic_tag += 1;
-                }
-            } else if matches!(path, ModelPath::ArrayElements(_))
+            if (split_all_paths
+                || matches!(
+                    path,
+                    ModelPath::ArrayStructure(_) | ModelPath::ArrayElements(_)
+                ))
                 && let Some(rs) = path_readers.get_mut(&path)
             {
                 rs.insert(synthetic_tag);

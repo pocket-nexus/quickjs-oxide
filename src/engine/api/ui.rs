@@ -70,6 +70,9 @@ pub struct UiBuildOptions {
     /// Enable Perceus ownership reuse, SROA, and `PackedStruct` lowering in bytecode emission
     /// (defaults to `true`; set to `false` for Layer 4 Perceus-ON vs Perceus-OFF differential testing).
     pub perceus_enabled: bool,
+    /// Enable dirty-mask early-out guards on `patch` and `<For>` regions (defaults to `true`;
+    /// set to `false` by `qjsc ui build --no-dirty-bits` for ablation benchmarking).
+    pub dirty_bits_enabled: bool,
 }
 
 impl Default for UiBuildOptions {
@@ -79,6 +82,7 @@ impl Default for UiBuildOptions {
             host_encoding: HostEncoding::Direct,
             verify_perceus_ownership: true,
             perceus_enabled: true,
+            dirty_bits_enabled: true,
         }
     }
 }
@@ -115,6 +119,7 @@ pub fn check_ui_entry(entry_path: &Path, options: &UiCheckOptions) -> Vec<UiDiag
         host_encoding: HostEncoding::Direct,
         verify_perceus_ownership: true,
         perceus_enabled: true,
+        dirty_bits_enabled: true,
         use_reference_backend: false,
     };
     run_check_pipeline(entry_path, &cfg)
@@ -138,6 +143,7 @@ pub fn build_ui_entry(
         host_encoding: options.host_encoding,
         verify_perceus_ownership: options.verify_perceus_ownership && options.perceus_enabled,
         perceus_enabled: options.perceus_enabled,
+        dirty_bits_enabled: options.dirty_bits_enabled,
         use_reference_backend: false,
     };
     let (artifact_opt, diags) = run_full_pipeline(entry_path, &cfg);
@@ -171,6 +177,7 @@ pub fn build_ui_reference_entry(
         host_encoding: HostEncoding::Direct,
         verify_perceus_ownership: false,
         perceus_enabled: options.perceus_enabled,
+        dirty_bits_enabled: options.dirty_bits_enabled,
         use_reference_backend: true,
     };
     let (artifact_opt, diags) = run_full_pipeline(entry_path, &cfg);
@@ -329,8 +336,10 @@ pub fn run_headless_oxc_smoke(
             let opt_ck = drv.scene_checksum();
             let ref_ck = rdrv.scene_checksum();
             if opt_ck != ref_ck {
+                let opt_m = &per_frame_models.last().map(|(_, m)| m.as_str()).unwrap_or("");
+                let ref_m = rdrv.encode_model(rrt).unwrap_or_default();
                 return Err(format!(
-                    "Layer 3 differential mismatch at tick {tick}: optimized=0x{opt_ck:016x} vs reference=0x{ref_ck:016x}\n--- OPTIMIZED ---\n{}--- REFERENCE ---\n{}",
+                    "Layer 3 differential mismatch at tick {tick}: optimized=0x{opt_ck:016x} vs reference=0x{ref_ck:016x}\nopt_model={opt_m}\nref_model={ref_m}\n--- OPTIMIZED ---\n{}--- REFERENCE ---\n{}",
                     drv.backend().debug_dump(),
                     rdrv.backend().debug_dump()
                 ));

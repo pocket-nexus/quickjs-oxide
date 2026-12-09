@@ -90,18 +90,26 @@ export {
   Text,
   TextInput,
   View,
-  __pui_boot,
-  __pui_callUserInit,
-  __pui_getOverlayRoot,
-  __pui_resetAllKernelState,
-  __pui_resolveTextureHandle,
-  __pui_setCompiledTxId,
-  __pui_withDispatchPhase,
   createMountedProtocolApp,
   defineApp,
   local,
   tx,
 } from "./kernel/runtime";
+
+export {
+  __pui_boot,
+  __pui_bootAot,
+  __pui_callUserInit,
+  __pui_defineAppAot,
+  __pui_getOverlayRoot,
+  __pui_notifyRecoverError,
+  __pui_resetAllKernelState,
+  __pui_resolveTextureHandle,
+  __pui_setCompiledTxId,
+  __pui_txAot,
+  __pui_txAot0,
+  __pui_withDispatchPhase,
+} from "./kernel/aot";
 
 export { command, port, request, stream } from "./kernel/ports";
 
@@ -133,16 +141,32 @@ export {
 export {
   __pui_CAP_NUMS,
   __pui_CAP_STRS,
+  __pui_FRAME_LOCAL_DIRTY,
+  __pui_INST_CNB,
+  __pui_INST_CSB,
+  __pui_INST_LNB,
+  __pui_INST_LSB,
+  __pui_INST_NB,
+  __pui_INST_QB,
+  __pui_INST_VB,
+  __pui_LOCAL_DIRTY_STATE,
   __pui_LOC_NUMS,
   __pui_LOC_STRS,
   __pui_NODES,
   __pui_NUMS,
   __pui_VALS,
   __pui_allocInst,
-  __pui_bindEvent,
   __pui_capNumBase,
   __pui_capStrBase,
+  __pui_clearFrameLocalDirty,
+  __pui_consumeGlobalLocalDirty,
+  __pui_consumeInstLocalDirty,
+  __pui_deferAdvanceInPre,
+  __pui_deferHasPending,
+  __pui_deferInit,
   __pui_freeInst,
+  __pui_hasFrameLocalDirty,
+  __pui_hasGlobalLocalDirty,
   __pui_locNumBase,
   __pui_locStrBase,
   __pui_markLocalDirty,
@@ -152,11 +176,25 @@ export {
 } from "./kernel/slots";
 
 export {
+  __pui_bindEvent,
+  __pui_findAllNodesByDebugName,
+  __pui_findNodeByDebugName,
+  __pui_installHostDriver,
+  __pui_setAotEventDispatcher,
+  __pui_setNodeDebugName,
+  __pui_setNodeFocusable,
+  __pui_setNodeHitRect,
+  __pui_setNodeParent,
+} from "./kernel/node_tree";
+
+export { __pui_flushOps } from "./kernel/cmd_buf";
+
+export {
+  __pui_COST,
   __pui_active,
   __pui_commitFrameCost,
   __pui_create,
   __pui_destroy,
-  __pui_flushOps,
   __pui_focus,
   __pui_getFrameCost,
   __pui_image,
@@ -174,12 +212,15 @@ export {
 } from "./kernel/host_ops";
 
 export {
+  __pui_Q_COUNT,
   __pui_beginAotMessage,
   __pui_commitAotMessage,
   __pui_compactQueueIfEmpty,
   __pui_configureQueue,
   __pui_dispatch,
+  __pui_enqueue0,
   __pui_getDevMessages,
+  __pui_popFastRoot0,
   __pui_popMessageSlot,
   __pui_pushArgBool,
   __pui_pushArgNum,
@@ -202,6 +243,13 @@ export {
 } from "./kernel/queue";
 
 export {
+  __pui_PLAN_WORDS,
+  __pui_REG_INSTS,
+  __pui_REG_NODES,
+  __pui_REG_PARENT,
+  __pui_STG_NUM,
+  __pui_STG_ORIG,
+  __pui_STG_STR,
   __pui_allocRegion,
   __pui_branchBegin,
   __pui_branchInst,
@@ -225,6 +273,8 @@ export {
   __pui_forReconcileStr,
   __pui_forRecordMount,
   __pui_forRecordMountCursor,
+  __pui_forStageBegin,
+  __pui_forStageEnd,
   __pui_forStageNum,
   __pui_forStageReset,
   __pui_forStageStr,
@@ -247,6 +297,8 @@ export {
 } from "./kernel/lists";
 
 export {
+  __pui_ACTIVE_FRAME_SUBS,
+  __pui_TIMER_HEAP_SIZE,
   __pui_fireDueTimersAndFrameSubs,
   __pui_nextSubWakeMs,
   __pui_setSubClockMs,
@@ -272,25 +324,6 @@ export {
   __pui_hasPendingDeliveries,
   kernelFxOutlet,
 } from "./kernel/ports";
-
-export {
-  __pui_clearFrameLocalDirty,
-  __pui_consumeGlobalLocalDirty,
-  __pui_consumeInstLocalDirty,
-  __pui_deferAdvanceInPre,
-  __pui_deferHasPending,
-  __pui_deferInit,
-  __pui_findAllNodesByDebugName,
-  __pui_findNodeByDebugName,
-  __pui_hasFrameLocalDirty,
-  __pui_hasGlobalLocalDirty,
-  __pui_installHostDriver,
-  __pui_setAotEventDispatcher,
-  __pui_setNodeDebugName,
-  __pui_setNodeFocusable,
-  __pui_setNodeHitRect,
-  __pui_setNodeParent,
-} from "./kernel/slots";
 
 export {
   __pui_nextInputWakeMs,

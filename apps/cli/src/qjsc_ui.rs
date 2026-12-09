@@ -20,7 +20,7 @@ usage: qjsc ui <subcommand> [options]
 subcommands:
   check [--json] [--strict|--no-strict] <entry.tsx>
       parse, link, and run all static dialect, style, and Perceus ownership checks (permissive by default)
-  build <entry.tsx> -o <dir> [--strict|--no-strict] [--backend direct|cmdbuf] [--reference] [--print-ir] [--emit-ts]
+  build <entry.tsx> -o <dir> [--strict|--no-strict] [--backend direct|cmdbuf] [--no-perceus] [--no-dirty-bits] [--reference] [--print-ir] [--emit-ts]
       compile an application into app.oxc, styles.bin (DCST), manifest.json, and build-report (strict by default)
   test [entry.tsx|dir] [--strict|--no-strict] [--frames N] [--save-tape DIR]
       run headless Protocol v1 smoke, Layer 3 differential, and automatic Layer 7 tape self-replay (permissive by default)
@@ -172,6 +172,9 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
     let mut emit_ts = false;
     let mut print_ir = false;
     let mut strict = true;
+    let mut perceus_enabled = true;
+    let mut dirty_bits_enabled = true;
+    let mut dirty_bit_budget: Option<usize> = None;
     let mut packages_root: Option<PathBuf> = None;
     let mut entry: Option<PathBuf> = None;
     let mut i = 0;
@@ -200,6 +203,19 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
             "--print-ir" => print_ir = true,
             "--strict" => strict = true,
             "--no-strict" => strict = false,
+            "--no-perceus" => perceus_enabled = false,
+            "--no-dirty-bits" => dirty_bits_enabled = false,
+            "--dirty-bit-budget" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--dirty-bit-budget requires a positive integer")?;
+                dirty_bit_budget = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| format!("ui build: invalid --dirty-bit-budget `{v}`"))?
+                        .max(1),
+                );
+            }
             "--packages-root" => {
                 i += 1;
                 let p = args.get(i).ok_or("--packages-root requires a directory")?;
@@ -223,15 +239,20 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
     }
     let entry = entry.ok_or("ui build: missing <entry.tsx>")?;
     let out_dir = out_dir.unwrap_or_else(|| entry.with_extension("pui-dist"));
+    let mut check_opts = UiCheckOptions {
+        packages_root: packages_root.or_else(|| auto_packages_root(&entry)),
+        strict_mode: strict,
+        ..UiCheckOptions::default()
+    };
+    if let Some(budget) = dirty_bit_budget {
+        check_opts.dirty_bit_budget = budget;
+    }
     let opts = UiBuildOptions {
-        check: UiCheckOptions {
-            packages_root: packages_root.or_else(|| auto_packages_root(&entry)),
-            strict_mode: strict,
-            ..UiCheckOptions::default()
-        },
+        check: check_opts,
         host_encoding: backend,
-        verify_perceus_ownership: true,
-        perceus_enabled: true,
+        verify_perceus_ownership: perceus_enabled,
+        perceus_enabled,
+        dirty_bits_enabled,
     };
 
     let result = if reference {

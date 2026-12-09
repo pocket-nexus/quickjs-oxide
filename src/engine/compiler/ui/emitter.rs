@@ -113,20 +113,16 @@ impl StackFnBuilder {
 
     pub fn alloc_local(
         &mut self,
-        name: Option<&str>,
+        _name: Option<&str>,
         is_lexical: bool,
         is_const: bool,
         hint: TsTypeHint,
     ) -> Result<u16, String> {
         let idx = u16::try_from(self.locals.len()).map_err(|_| "too many locals".to_owned())?;
-        let js_name = name
-            .map(JsString::try_from_utf8)
-            .transpose()
-            .map_err(|e| e.to_string())?;
         let def = if is_lexical {
-            UnlinkedVariableDefinition::lexical(js_name, is_const).with_ts_hint(hint)
+            UnlinkedVariableDefinition::lexical(None, is_const).with_ts_hint(hint)
         } else {
-            UnlinkedVariableDefinition::ordinary(js_name).with_ts_hint(hint)
+            UnlinkedVariableDefinition::ordinary(None).with_ts_hint(hint)
         };
         self.locals.push(def);
         Ok(idx)
@@ -178,6 +174,17 @@ impl StackFnBuilder {
         Ok(idx)
     }
 
+    /// Return `true` if any emitted instruction in `self.code` reads local slot `local`.
+    #[must_use]
+    pub fn reads_local(&self, local: u16) -> bool {
+        self.code.iter().any(|insn| {
+            matches!(
+                *insn,
+                Instruction::GetLocal(l) | Instruction::GetLocalCheck(l) if l == local
+            )
+        })
+    }
+
     /// Capture a local slot of the immediate parent function (`ClosureSource::ParentLocal`).
     pub fn capture_parent_local(
         &mut self,
@@ -189,11 +196,11 @@ impl StackFnBuilder {
         if let Some(&cv) = self.parent_local_map.get(&parent_local) {
             return Ok(cv);
         }
-        let name_const = self.string_const(name)?;
+        let nc = self.string_const(name)?;
         let cv = u16::try_from(self.closures.len()).map_err(|_| "too many closures".to_owned())?;
         self.closures.push(ClosureVariable {
             source: ClosureSource::ParentLocal(parent_local),
-            name: ClosureVariableName::Constant(name_const),
+            name: ClosureVariableName::Constant(nc),
             is_lexical,
             is_const,
             kind: ClosureVariableKind::Normal,
@@ -213,11 +220,11 @@ impl StackFnBuilder {
         if let Some(&cv) = self.parent_closure_map.get(&parent_closure) {
             return Ok(cv);
         }
-        let name_const = self.string_const(name)?;
+        let nc = self.string_const(name)?;
         let cv = u16::try_from(self.closures.len()).map_err(|_| "too many closures".to_owned())?;
         self.closures.push(ClosureVariable {
             source: ClosureSource::ParentClosure(parent_closure),
-            name: ClosureVariableName::Constant(name_const),
+            name: ClosureVariableName::Constant(nc),
             is_lexical,
             is_const,
             kind: ClosureVariableKind::Normal,
@@ -476,6 +483,269 @@ impl StackFnBuilder {
         Ok(())
     }
 
+    /// Eliminate hoisted or top-level function closures (`[FClosure(c), Put/InitLocal(L)]` or
+    /// `[FClosure(c), SetName(_), Put/InitLocal(L)]`) in `self.code` whose binding `L` is never
+    /// read in `self.code` and never captured (`ClosureSource::ParentLocal(L)`) by any live child
+    /// function. Rewrites instructions in place (zero PC shifts!) and drops dead child `UnlinkedFunction`
+    /// constants so production `.oxc` images pay zero size or cold-start cost for unused exports.
+    pub fn eliminate_dead_hoisted_functions(&mut self) {
+        let code_len = self.code.len();
+        if code_len < 2 || self.locals.is_empty() {
+            return;
+        }
+
+        let mut jump_targets = vec![false; code_len + 1];
+        for &opt_pc in &self.label_pcs {
+            if let Some(t) = opt_pc
+                && (t as usize) <= code_len
+            {
+                jump_targets[t as usize] = true;
+            }
+        }
+        for insn in &self.code {
+            match *insn {
+                Instruction::Goto(t)
+                | Instruction::IfFalse(t)
+                | Instruction::IfTrue(t)
+                | Instruction::Catch(t)
+                | Instruction::Gosub(t) => {
+                    if (t as usize) <= code_len {
+                        jump_targets[t as usize] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let local_touch_slot = |insn: &Instruction| -> Option<u16> {
+            match *insn {
+                Instruction::GetLocal(l)
+                | Instruction::PutLocal(l)
+                | Instruction::SetLocal(l)
+                | Instruction::SetLocalUninitialized(l)
+                | Instruction::GetLocalCheck(l)
+                | Instruction::InitializeLocal(l)
+                | Instruction::InitializeDerivedLocal(l)
+                | Instruction::PutLocalCheck(l)
+                | Instruction::SetLocalCheck(l)
+                | Instruction::CloseLocal(l)
+                | Instruction::InitializePrivateName(l)
+                | Instruction::InitializePrivateMethod(l)
+                | Instruction::InitializePrivateAccessor(l)
+                | Instruction::ReturnDerived(l) => Some(l),
+                _ => None,
+            }
+        };
+
+        let is_store_local = |insn: &Instruction| -> Option<u16> {
+            match *insn {
+                Instruction::PutLocal(l)
+                | Instruction::InitializeLocal(l)
+                | Instruction::PutLocalCheck(l) => Some(l),
+                _ => None,
+            }
+        };
+
+        let num_locals = self.locals.len();
+        // `(pc, span_len, const_idx)`
+        let mut candidate_for_local: Vec<Option<(usize, u8, u32)>> = vec![None; num_locals];
+        let mut disqualified = vec![false; num_locals];
+        let mut is_candidate_fclosure_pc = vec![false; code_len];
+
+        let mut pc = 0usize;
+        while pc < code_len {
+            if let Instruction::FClosure(c_idx) = self.code[pc] {
+                if pc + 1 < code_len
+                    && !jump_targets[pc + 1]
+                    && let Some(l) = is_store_local(&self.code[pc + 1])
+                    && usize::from(l) < num_locals
+                {
+                    let li = usize::from(l);
+                    if candidate_for_local[li].is_none() && !disqualified[li] {
+                        candidate_for_local[li] = Some((pc, 2, c_idx));
+                        is_candidate_fclosure_pc[pc] = true;
+                    } else {
+                        if let Some((old_pc, _, _)) = candidate_for_local[li].take() {
+                            is_candidate_fclosure_pc[old_pc] = false;
+                        }
+                        disqualified[li] = true;
+                    }
+                    pc += 2;
+                    continue;
+                }
+                if pc + 2 < code_len
+                    && !jump_targets[pc + 1]
+                    && !jump_targets[pc + 2]
+                    && matches!(self.code[pc + 1], Instruction::SetName(_))
+                    && let Some(l) = is_store_local(&self.code[pc + 2])
+                    && usize::from(l) < num_locals
+                {
+                    let li = usize::from(l);
+                    if candidate_for_local[li].is_none() && !disqualified[li] {
+                        candidate_for_local[li] = Some((pc, 3, c_idx));
+                        is_candidate_fclosure_pc[pc] = true;
+                    } else {
+                        if let Some((old_pc, _, _)) = candidate_for_local[li].take() {
+                            is_candidate_fclosure_pc[old_pc] = false;
+                        }
+                        disqualified[li] = true;
+                    }
+                    pc += 3;
+                    continue;
+                }
+            }
+
+            if !matches!(
+                self.code[pc],
+                Instruction::SetLocalUninitialized(_) | Instruction::CloseLocal(_)
+            ) && let Some(l) = local_touch_slot(&self.code[pc])
+                && usize::from(l) < num_locals
+            {
+                let li = usize::from(l);
+                if let Some((old_pc, _, _)) = candidate_for_local[li].take() {
+                    is_candidate_fclosure_pc[old_pc] = false;
+                }
+                disqualified[li] = true;
+            }
+            pc += 1;
+        }
+
+        // Seed `live_const` with every `FClosure(c)` in `self.code` that is NOT an active candidate
+        let mut live_const = vec![false; self.constants.len()];
+        for (idx, insn) in self.code.iter().enumerate() {
+            if let Instruction::FClosure(c_idx) = *insn
+                && !is_candidate_fclosure_pc[idx]
+                && (c_idx as usize) < live_const.len()
+            {
+                live_const[c_idx as usize] = true;
+            }
+        }
+
+        // Fixpoint: any `ParentLocal(L)` captured by a live child function marks `L` (and its child constant) live!
+        let mut scanned_const = vec![false; self.constants.len()];
+        loop {
+            let mut progressed = false;
+            for c_i in 0..self.constants.len() {
+                if !live_const[c_i] || scanned_const[c_i] {
+                    continue;
+                }
+                scanned_const[c_i] = true;
+                if let Some(child) = self.constants[c_i].as_child() {
+                    for cv in child.closure_variables() {
+                        if let ClosureSource::ParentLocal(l) = cv.source
+                            && usize::from(l) < num_locals
+                            && let Some((cand_pc, _, cand_c)) =
+                                candidate_for_local[usize::from(l)].take()
+                        {
+                            is_candidate_fclosure_pc[cand_pc] = false;
+                            if (cand_c as usize) < live_const.len() && !live_const[cand_c as usize]
+                            {
+                                live_const[cand_c as usize] = true;
+                                progressed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+
+        // Compact out all remaining dead candidates (plus any TDZ/CloseLocal instructions for those dead locals)
+        // and relocate jump/patch targets so `__pui_bundle` carries zero dead initialization instructions!
+        let mut remove_insn = vec![false; code_len];
+        let mut dead_local = vec![false; num_locals];
+        let mut any_removed = false;
+        for (li, cand_opt) in candidate_for_local.into_iter().enumerate() {
+            if let Some((cand_pc, span_len, _)) = cand_opt {
+                dead_local[li] = true;
+                for k in 0..usize::from(span_len) {
+                    remove_insn[cand_pc + k] = true;
+                    any_removed = true;
+                }
+            }
+        }
+        if any_removed {
+            for (pc, insn) in self.code.iter().enumerate() {
+                if let Instruction::SetLocalUninitialized(l) | Instruction::CloseLocal(l) = *insn
+                    && usize::from(l) < num_locals
+                    && dead_local[usize::from(l)]
+                {
+                    remove_insn[pc] = true;
+                }
+            }
+            let mut old_to_new = vec![0u32; code_len + 1];
+            let mut new_pc = 0u32;
+            for (pc, &rem) in remove_insn.iter().enumerate() {
+                old_to_new[pc] = new_pc;
+                if !rem {
+                    new_pc += 1;
+                }
+            }
+            old_to_new[code_len] = new_pc;
+
+            for opt_pc in &mut self.label_pcs {
+                if let Some(t) = opt_pc
+                    && (*t as usize) <= code_len
+                {
+                    *t = old_to_new[*t as usize];
+                }
+            }
+            for patch in &mut self.patches {
+                if patch.pc <= code_len {
+                    patch.pc = old_to_new[patch.pc] as usize;
+                }
+            }
+
+            let mut compacted = Vec::with_capacity(new_pc as usize);
+            for (pc, insn) in self.code.drain(..).enumerate() {
+                if remove_insn[pc] {
+                    continue;
+                }
+                let mapped = match insn {
+                    Instruction::Goto(t) if (t as usize) <= code_len => {
+                        Instruction::Goto(old_to_new[t as usize])
+                    }
+                    Instruction::IfFalse(t) if (t as usize) <= code_len => {
+                        Instruction::IfFalse(old_to_new[t as usize])
+                    }
+                    Instruction::IfTrue(t) if (t as usize) <= code_len => {
+                        Instruction::IfTrue(old_to_new[t as usize])
+                    }
+                    Instruction::Catch(t) if (t as usize) <= code_len => {
+                        Instruction::Catch(old_to_new[t as usize])
+                    }
+                    Instruction::Gosub(t) if (t as usize) <= code_len => {
+                        Instruction::Gosub(old_to_new[t as usize])
+                    }
+                    other => other,
+                };
+                compacted.push(mapped);
+            }
+            self.code = compacted;
+        }
+
+        // Replace any child `UnlinkedFunction` constant no longer referenced by any `FClosure` in `self.code`
+        let mut still_referenced = vec![false; self.constants.len()];
+        for insn in &self.code {
+            if let Instruction::FClosure(c_idx) = *insn
+                && (c_idx as usize) < still_referenced.len()
+            {
+                still_referenced[c_idx as usize] = true;
+            }
+        }
+        for (c_i, keep) in still_referenced.into_iter().enumerate() {
+            if !keep
+                && self.constants[c_i].as_child().is_some()
+                && let Ok(zero_c) =
+                    crate::engine::code::function::UnlinkedConstant::primitive(PrimitiveValue::Int(0))
+            {
+                self.constants[c_i] = zero_c;
+            }
+        }
+    }
+
     /// Finalize into a verified [`UnlinkedFunction`] with exact `max_stack`.
     pub fn finish(
         mut self,
@@ -518,7 +788,7 @@ impl StackFnBuilder {
             closure_count,
             max_stack,
             strict: true,
-            strip_variable_debug: false,
+            strip_variable_debug: true,
             is_module: false,
             super_call_allowed: false,
             super_allowed: false,
@@ -1663,6 +1933,20 @@ pub(in crate::engine::compiler) fn lower_ui_module_tree(
     tree: FunctionTree<'_>,
 ) -> Result<UnlinkedFunction, Error> {
     lower_unlinked_tree(tree, DebugInfoMode::StripSource)
+}
+
+pub(in crate::engine::compiler) fn lower_ui_module_tree_with_debug(
+    tree: FunctionTree<'_>,
+    strip_all_debug: bool,
+) -> Result<UnlinkedFunction, Error> {
+    lower_unlinked_tree(
+        tree,
+        if strip_all_debug {
+            DebugInfoMode::StripDebug
+        } else {
+            DebugInfoMode::StripSource
+        },
+    )
 }
 
 #[cfg(test)]

@@ -20,7 +20,7 @@ use crate::engine::compiler::ui::emitter::{
 use crate::engine::compiler::ui::model::{ModelLayout, ModelType, synthesize_model_codecs};
 use crate::engine::compiler::ui::module_graph::{LinkedProgram, ModuleId};
 use crate::engine::compiler::ui::reference::{
-    ProgramStyles, allocate_canonical_module_locals, build_app_manifest_json,
+    ProgramStyles, allocate_canonical_module_locals_for_mode, build_app_manifest_json,
     emit_bundle_global_preseed, expand_jsx_and_prepare_modules,
 };
 use crate::engine::compiler::ui::report::{
@@ -58,6 +58,7 @@ pub fn assemble_and_compile_oxc(
     strict_mode: bool,
     verify_perceus_gate: bool,
     perceus_enabled: bool,
+    dirty_bits_enabled: bool,
 ) -> Option<AssembledUiArtifact> {
     if prog
         .diagnostics
@@ -102,8 +103,23 @@ pub fn assemble_and_compile_oxc(
         ));
     };
 
+    let has_migrate = prog.app.as_ref().is_some_and(|a| {
+        prog.modules[a.module_id]
+            .tree
+            .functions
+            .first()
+            .is_some_and(|f| {
+                f.string_constants
+                    .contains_key(&crate::engine::value::JsString::from_static("migrate"))
+            })
+    });
     let mut linker = ModuleIrLinker::new();
-    let links = match allocate_canonical_module_locals(prog, &mut linker) {
+    let links = match allocate_canonical_module_locals_for_mode(
+        prog,
+        Some((layout, styles, host_encoding == HostEncoding::CommandBuffer)),
+        &mut linker,
+        true,
+    ) {
         Ok(l) => l,
         Err(e) => {
             report_internal_err(prog, e);
@@ -176,6 +192,8 @@ pub fn assemble_and_compile_oxc(
         &mut lenses,
         &mut linker,
         &links,
+        host_encoding,
+        dirty_bits_enabled,
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -270,6 +288,7 @@ pub fn assemble_and_compile_oxc(
         &view_out,
         app_step_loc,
         host_encoding,
+        has_migrate,
         entry_mod,
         entry_span,
         &mut linker,
@@ -282,6 +301,7 @@ pub fn assemble_and_compile_oxc(
 
     linker.bundle.emit(Instruction::Undefined);
     linker.bundle.emit(Instruction::Return);
+    linker.bundle.eliminate_dead_hoisted_functions();
 
     let global_names = linker.global_names().to_vec();
     let bundle_fn = match linker.bundle.finish(&entry_filename, schemas.clone()) {
@@ -451,10 +471,11 @@ fn emit_protocol_boot_tail(
     view_out: &CompiledViews,
     app_step_loc: u16,
     host_encoding: HostEncoding,
+    has_migrate: bool,
     entry_mod: ModuleId,
     entry_span: Span,
     linker: &mut ModuleIrLinker,
-    links: & crate::engine::compiler::ui::reference::BundleModuleLinks,
+    links: &crate::engine::compiler::ui::reference::BundleModuleLinks,
     obligations: &mut Vec<OwnershipObligation>,
 ) -> Result<(), String> {
     let schemas = layout.shared_ts_schemas();
@@ -464,10 +485,20 @@ fn emit_protocol_boot_tail(
         .unwrap_or(ModelType::PermissivePlain);
     let root_hint = layout.ts_hint_for(&root_ty);
 
-    let boot_loc = links.lookup_framework_export(prog, "__pui_boot")?;
+    let boot_loc = links.lookup_framework_export(
+        prog,
+        if has_migrate {
+            "__pui_boot"
+        } else {
+            "__pui_bootAot"
+        },
+    )?;
     let call_user_init_loc = links.lookup_framework_export(prog, "__pui_callUserInit")?;
+    let notify_rec_loc = links.lookup_framework_export(prog, "__pui_notifyRecoverError")?;
+    let has_workspaces = !prog.buffers.is_empty();
     let snap_ws_loc = links.lookup_framework_export(prog, "__pui_snapshotWorkspaces")?;
     let rest_ws_loc = links.lookup_framework_export(prog, "__pui_restoreWorkspaces")?;
+    let flush_ops_loc = links.lookup_framework_export(prog, "__pui_flushOps")?;
     let sub_begin_loc = links.lookup_framework_export(prog, "__pui_subBegin")?;
     let sub_end_loc = links.lookup_framework_export(prog, "__pui_subEnd")?;
 
@@ -526,53 +557,47 @@ fn emit_protocol_boot_tail(
     };
 
     // Lifecycle state locals on `bundle_fn`
-    let mounted_once_loc = linker.bundle.alloc_local(
-        Some("__pui_mounted_once"),
-        false,
-        false,
-        TsTypeHint::Bool,
-    )?;
+    let mounted_once_loc =
+        linker
+            .bundle
+            .alloc_local(None, false, false, TsTypeHint::Bool)?;
     linker.bundle.push_bool(false);
     linker.bundle.emit(Instruction::PutLocal(mounted_once_loc));
 
-    let ckpt_text_loc = linker.bundle.alloc_local(
-        Some("__pui_ckpt_text"),
-        false,
-        false,
-        TsTypeHint::Primitive,
-    )?;
+    let ckpt_text_loc =
+        linker
+            .bundle
+            .alloc_local(None, false, false, TsTypeHint::Primitive)?;
     linker.bundle.push_str("")?;
     linker.bundle.emit(Instruction::PutLocal(ckpt_text_loc));
 
-    let ckpt_ws_loc = linker.bundle.alloc_local(
-        Some("__pui_ckpt_ws"),
-        false,
-        false,
-        TsTypeHint::Unknown,
-    )?;
-    linker.bundle.emit(Instruction::ArrayFrom(0));
-    linker.bundle.emit(Instruction::PutLocal(ckpt_ws_loc));
+    let ckpt_ws_loc = if has_workspaces {
+        let l = linker
+            .bundle
+            .alloc_local(None, false, false, TsTypeHint::Unknown)?;
+        linker.bundle.emit(Instruction::ArrayFrom(0));
+        linker.bundle.emit(Instruction::PutLocal(l));
+        Some(l)
+    } else {
+        None
+    };
 
-    // 1. `__pui_app_init(): Model`
-    let app_init_loc = linker.bundle.alloc_local(
-        Some("__pui_app_init"),
-        false,
-        false,
-        TsTypeHint::Unknown,
-    )?;
+    // 1. `$bi(): Model` (encodes initial checkpoint and tail-returns `rc == 1` `Unique` decoded `PackedStruct` tree!)
+    let app_init_loc =
+        linker
+            .bundle
+            .alloc_local(None, false, false, TsTypeHint::Unknown)?;
     {
-        let mut ib = StackFnBuilder::new(Some("__pui_app_init"));
+        let mut ib = StackFnBuilder::new(Some("$bi"));
         ib.set_return_hint(root_hint);
-        let m_loc = ib.alloc_local(Some("m"), false, false, root_hint)?;
+        let m_loc = ib.alloc_local(None, false, false, TsTypeHint::Unknown)?;
         let cui_cv =
             ib.capture_parent_local(call_user_init_loc, "__pui_callUserInit", false, false)?;
         let mo_cv =
             ib.capture_parent_local(mounted_once_loc, "__pui_mounted_once", false, false)?;
         let enc_cv = ib.capture_parent_local(root_enc_loc, &root_enc_name, false, false)?;
+        let dec_cv = ib.capture_parent_local(root_dec_loc, &root_dec_name, false, false)?;
         let ct_cv = ib.capture_parent_local(ckpt_text_loc, "__pui_ckpt_text", false, false)?;
-        let sw_cv =
-            ib.capture_parent_local(snap_ws_loc, "__pui_snapshotWorkspaces", false, false)?;
-        let cw_cv = ib.capture_parent_local(ckpt_ws_loc, "__pui_ckpt_ws", false, false)?;
 
         ib.push_bool(false);
         ib.emit(Instruction::PutVarRef(mo_cv));
@@ -587,11 +612,21 @@ fn emit_protocol_boot_tail(
         ib.emit(Instruction::Call(1));
         ib.emit(Instruction::PutVarRef(ct_cv));
 
-        ib.emit(Instruction::GetVarRef(sw_cv));
-        ib.emit(Instruction::Call(0));
-        ib.emit(Instruction::PutVarRef(cw_cv));
+        ib.emit(Instruction::Undefined);
+        ib.emit(Instruction::PutLocal(m_loc));
 
-        ib.emit(Instruction::GetLocal(m_loc));
+        if let Some(cwl) = ckpt_ws_loc {
+            let sw_cv =
+                ib.capture_parent_local(snap_ws_loc, "__pui_snapshotWorkspaces", false, false)?;
+            let cw_cv = ib.capture_parent_local(cwl, "__pui_ckpt_ws", false, false)?;
+            ib.emit(Instruction::GetVarRef(sw_cv));
+            ib.emit(Instruction::Call(0));
+            ib.emit(Instruction::PutVarRef(cw_cv));
+        }
+
+        ib.emit(Instruction::GetVarRef(dec_cv));
+        ib.emit(Instruction::GetVarRef(ct_cv));
+        ib.emit(Instruction::Call(1));
         ib.emit(Instruction::Return);
         let iuf = ib.finish("__pui_boot.ts", schemas.clone())?;
         let ic = linker.bundle.add_child(iuf)?;
@@ -599,23 +634,18 @@ fn emit_protocol_boot_tail(
         linker.bundle.emit(Instruction::PutLocal(app_init_loc));
     }
 
-    // 1b. `__pui_app_decode(text: string): Model` (resets mount state, records checkpoint, tail-returns `Unique` decoded `Model`)
-    let app_dec_loc = linker.bundle.alloc_local(
-        Some("__pui_app_decode"),
-        false,
-        false,
-        TsTypeHint::Unknown,
-    )?;
+    // 1b. `$bd(text: string): Model` (resets mount state, records checkpoint, tail-returns `Unique` decoded `Model`)
+    let app_dec_loc =
+        linker
+            .bundle
+            .alloc_local(None, false, false, TsTypeHint::Unknown)?;
     {
-        let mut db = StackFnBuilder::new(Some("__pui_app_decode"));
-        db.add_param("text", TsTypeHint::Primitive)?;
+        let mut db = StackFnBuilder::new(Some("$bd"));
+        db.add_param("t", TsTypeHint::Primitive)?;
         db.set_return_hint(root_hint);
         let mo_cv =
             db.capture_parent_local(mounted_once_loc, "__pui_mounted_once", false, false)?;
         let ct_cv = db.capture_parent_local(ckpt_text_loc, "__pui_ckpt_text", false, false)?;
-        let sw_cv =
-            db.capture_parent_local(snap_ws_loc, "__pui_snapshotWorkspaces", false, false)?;
-        let cw_cv = db.capture_parent_local(ckpt_ws_loc, "__pui_ckpt_ws", false, false)?;
         let dec_cv = db.capture_parent_local(root_dec_loc, &root_dec_name, false, false)?;
 
         db.push_bool(false);
@@ -625,9 +655,14 @@ fn emit_protocol_boot_tail(
         db.emit(Instruction::GetArg(0));
         db.emit(Instruction::PutVarRef(ct_cv));
 
-        db.emit(Instruction::GetVarRef(sw_cv));
-        db.emit(Instruction::Call(0));
-        db.emit(Instruction::PutVarRef(cw_cv));
+        if let Some(cwl) = ckpt_ws_loc {
+            let sw_cv =
+                db.capture_parent_local(snap_ws_loc, "__pui_snapshotWorkspaces", false, false)?;
+            let cw_cv = db.capture_parent_local(cwl, "__pui_ckpt_ws", false, false)?;
+            db.emit(Instruction::GetVarRef(sw_cv));
+            db.emit(Instruction::Call(0));
+            db.emit(Instruction::PutVarRef(cw_cv));
+        }
 
         db.emit(Instruction::GetVarRef(dec_cv));
         db.emit(Instruction::GetArg(0));
@@ -639,15 +674,13 @@ fn emit_protocol_boot_tail(
         linker.bundle.emit(Instruction::PutLocal(app_dec_loc));
     }
 
-    // 2. `__pui_app_view(m: Model): void` (`TreeBorrow`!)
-    let app_view_loc = linker.bundle.alloc_local(
-        Some("__pui_app_view"),
-        false,
-        false,
-        TsTypeHint::Unknown,
-    )?;
+    // 2. `$bv(m: Model): void` (`TreeBorrow`!)
+    let app_view_loc =
+        linker
+            .bundle
+            .alloc_local(None, false, false, TsTypeHint::Unknown)?;
     {
-        let mut vb = StackFnBuilder::new(Some("__pui_app_view"));
+        let mut vb = StackFnBuilder::new(Some("$bv"));
         vb.add_param("m", root_hint)?;
         let mo_cv =
             vb.capture_parent_local(mounted_once_loc, "__pui_mounted_once", false, false)?;
@@ -685,13 +718,20 @@ fn emit_protocol_boot_tail(
         vb.emit(Instruction::Drop);
         vb.emit_jump(JumpOp::Goto, after_render);
 
-        // Incremental patch
+        // Incremental patch (inline direct call to root unit `patch(m, __pui_root_inst)`)
         vb.bind_label(patch_branch)?;
-        if let Some(rp_loc) = view_out.root_patch_local {
-            let rp_cv = vb.capture_parent_local(rp_loc, "__pui_view_patch", false, false)?;
+        if let Some((ref rp_name, rp_loc)) = view_out.root_direct_patch {
+            let rp_cv = vb.capture_parent_local(rp_loc, rp_name, false, false)?;
+            let ri_cv = vb.capture_parent_local(
+                view_out.root_inst_local,
+                "__pui_root_inst",
+                false,
+                false,
+            )?;
             vb.emit(Instruction::GetVarRef(rp_cv));
             vb.emit(Instruction::GetArg(0));
-            vb.emit(Instruction::Call(1));
+            vb.emit(Instruction::GetVarRef(ri_cv));
+            vb.emit(Instruction::Call(2));
             vb.emit(Instruction::Drop);
         }
         if let Some(sub_loc) = view_out.subs_fn_local
@@ -737,13 +777,19 @@ fn emit_protocol_boot_tail(
         }
 
         vb.bind_label(after_render)?;
-        let cfld_loc =
-            links.lookup_framework_export(prog, "__pui_clearFrameLocalDirty")?;
-        let cfld_cv =
-            vb.capture_parent_local(cfld_loc, "__pui_clearFrameLocalDirty", false, false)?;
-        vb.emit(Instruction::GetVarRef(cfld_cv));
-        vb.emit(Instruction::Call(0));
-        vb.emit(Instruction::Drop);
+        let has_any_local_state = view_out
+            .component_reports
+            .iter()
+            .any(|c| c.loc_num_slots > 0 || c.loc_str_slots > 0);
+        if has_any_local_state {
+            let cfld_loc =
+                links.lookup_framework_export(prog, "__pui_clearFrameLocalDirty")?;
+            let cfld_cv =
+                vb.capture_parent_local(cfld_loc, "__pui_clearFrameLocalDirty", false, false)?;
+            vb.emit(Instruction::GetVarRef(cfld_cv));
+            vb.emit(Instruction::Call(0));
+            vb.emit(Instruction::Drop);
+        }
         dirty_slots.emit_clear_all_words(&mut vb)?;
         vb.emit(Instruction::Undefined);
         vb.emit(Instruction::Return);
@@ -754,39 +800,34 @@ fn emit_protocol_boot_tail(
         linker.bundle.emit(Instruction::PutLocal(app_view_loc));
 
         if root_ty.is_linear_heap() && view_out.root_mount_local.is_some() {
-            obligations.push((
-                "__pui_app_view".to_owned(),
-                entry_mod,
-                entry_span,
-                false,
-            ));
+            obligations.push(("$bv".to_owned(), entry_mod, entry_span, false));
         }
     }
 
-    // 3. `__pui_app_checkpoint(m: Model): void` (`TreeBorrow`!)
-    let app_ckpt_loc = linker.bundle.alloc_local(
-        Some("__pui_app_checkpoint"),
-        false,
-        false,
-        TsTypeHint::Unknown,
-    )?;
+    // 3. `$bk(m: Model): void` (`TreeBorrow`!)
+    let app_ckpt_loc =
+        linker
+            .bundle
+            .alloc_local(None, false, false, TsTypeHint::Unknown)?;
     {
-        let mut cb = StackFnBuilder::new(Some("__pui_app_checkpoint"));
+        let mut cb = StackFnBuilder::new(Some("$bk"));
         cb.add_param("m", root_hint)?;
         let enc_cv = cb.capture_parent_local(root_enc_loc, &root_enc_name, false, false)?;
         let ct_cv = cb.capture_parent_local(ckpt_text_loc, "__pui_ckpt_text", false, false)?;
-        let sw_cv =
-            cb.capture_parent_local(snap_ws_loc, "__pui_snapshotWorkspaces", false, false)?;
-        let cw_cv = cb.capture_parent_local(ckpt_ws_loc, "__pui_ckpt_ws", false, false)?;
 
         cb.emit(Instruction::GetVarRef(enc_cv));
         cb.emit(Instruction::GetArg(0));
         cb.emit(Instruction::Call(1));
         cb.emit(Instruction::PutVarRef(ct_cv));
 
-        cb.emit(Instruction::GetVarRef(sw_cv));
-        cb.emit(Instruction::Call(0));
-        cb.emit(Instruction::PutVarRef(cw_cv));
+        if let Some(cwl) = ckpt_ws_loc {
+            let sw_cv =
+                cb.capture_parent_local(snap_ws_loc, "__pui_snapshotWorkspaces", false, false)?;
+            let cw_cv = cb.capture_parent_local(cwl, "__pui_ckpt_ws", false, false)?;
+            cb.emit(Instruction::GetVarRef(sw_cv));
+            cb.emit(Instruction::Call(0));
+            cb.emit(Instruction::PutVarRef(cw_cv));
+        }
 
         cb.emit(Instruction::Undefined);
         cb.emit(Instruction::Return);
@@ -797,29 +838,21 @@ fn emit_protocol_boot_tail(
         linker.bundle.emit(Instruction::PutLocal(app_ckpt_loc));
 
         if root_ty.is_linear_heap() {
-            obligations.push((
-                "__pui_app_checkpoint".to_owned(),
-                entry_mod,
-                entry_span,
-                false,
-            ));
+            obligations.push(("$bk".to_owned(), entry_mod, entry_span, false));
         }
     }
 
-    // 4. `__pui_app_recover(msg: string): Model`
-    let app_rec_loc = linker.bundle.alloc_local(
-        Some("__pui_app_recover"),
-        false,
-        false,
-        TsTypeHint::Unknown,
-    )?;
+    // 4. `$br(msg: string): Model`
+    let app_rec_loc =
+        linker
+            .bundle
+            .alloc_local(None, false, false, TsTypeHint::Unknown)?;
     {
-        let mut rb = StackFnBuilder::new(Some("__pui_app_recover"));
-        rb.add_param("msg", TsTypeHint::Primitive)?;
+        let mut rb = StackFnBuilder::new(Some("$br"));
+        rb.add_param("m", TsTypeHint::Primitive)?;
         rb.set_return_hint(root_hint);
-        let rw_cv =
-            rb.capture_parent_local(rest_ws_loc, "__pui_restoreWorkspaces", false, false)?;
-        let cw_cv = rb.capture_parent_local(ckpt_ws_loc, "__pui_ckpt_ws", false, false)?;
+        let nr_cv =
+            rb.capture_parent_local(notify_rec_loc, "__pui_notifyRecoverError", false, false)?;
         let mo_cv =
             rb.capture_parent_local(mounted_once_loc, "__pui_mounted_once", false, false)?;
         let ri_cv = rb.capture_parent_local(
@@ -829,14 +862,20 @@ fn emit_protocol_boot_tail(
             false,
         )?;
         let ct_cv = rb.capture_parent_local(ckpt_text_loc, "__pui_ckpt_text", false, false)?;
+        let enc_cv = rb.capture_parent_local(root_enc_loc, &root_enc_name, false, false)?;
         let dec_cv = rb.capture_parent_local(root_dec_loc, &root_dec_name, false, false)?;
         let cui_cv =
             rb.capture_parent_local(call_user_init_loc, "__pui_callUserInit", false, false)?;
 
-        rb.emit(Instruction::GetVarRef(rw_cv));
-        rb.emit(Instruction::GetVarRef(cw_cv));
-        rb.emit(Instruction::Call(1));
-        rb.emit(Instruction::Drop);
+        if let Some(cwl) = ckpt_ws_loc {
+            let rw_cv =
+                rb.capture_parent_local(rest_ws_loc, "__pui_restoreWorkspaces", false, false)?;
+            let cw_cv = rb.capture_parent_local(cwl, "__pui_ckpt_ws", false, false)?;
+            rb.emit(Instruction::GetVarRef(rw_cv));
+            rb.emit(Instruction::GetVarRef(cw_cv));
+            rb.emit(Instruction::Call(1));
+            rb.emit(Instruction::Drop);
+        }
 
         if let Some(ru_loc) = view_out.root_unmount_local {
             let skip_unmount = rb.new_label();
@@ -862,6 +901,11 @@ fn emit_protocol_boot_tail(
         rb.emit(Instruction::PutVarRef(mo_cv));
         dirty_slots.emit_mark_all_words_dirty(dirty, &mut rb)?;
 
+        rb.emit(Instruction::GetVarRef(nr_cv));
+        rb.emit(Instruction::GetArg(0));
+        rb.emit(Instruction::Call(1));
+        rb.emit(Instruction::Drop);
+
         let fallback_init_lbl = rb.new_label();
         rb.emit(Instruction::GetVarRef(ct_cv));
         rb.get_field("length")?;
@@ -875,8 +919,12 @@ fn emit_protocol_boot_tail(
         rb.emit(Instruction::Return);
 
         rb.bind_label(fallback_init_lbl)?;
+        rb.emit(Instruction::GetVarRef(dec_cv));
+        rb.emit(Instruction::GetVarRef(enc_cv));
         rb.emit(Instruction::GetVarRef(cui_cv));
         rb.emit(Instruction::Call(0));
+        rb.emit(Instruction::Call(1));
+        rb.emit(Instruction::Call(1));
         rb.emit(Instruction::Return);
 
         let ruf = rb.finish("__pui_boot.ts", schemas)?;
@@ -885,7 +933,15 @@ fn emit_protocol_boot_tail(
         linker.bundle.emit(Instruction::PutLocal(app_rec_loc));
     }
 
-    // 5. Call `__pui_boot(spec)` in `linker.bundle`!
+    // 5. Call `__pui_bootAot(spec)` or `__pui_boot(spec)` in `linker.bundle`!
+    if !has_migrate && host_encoding == HostEncoding::CommandBuffer {
+        let set_enc_loc = links.lookup_framework_export(prog, "__pui_setOpEncoding")?;
+        linker.bundle.emit(Instruction::GetLocal(set_enc_loc));
+        linker.bundle.push_str("buffer")?;
+        linker.bundle.emit(Instruction::Call(1));
+        linker.bundle.emit(Instruction::Drop);
+    }
+
     linker.bundle.emit(Instruction::GetLocal(boot_loc));
     linker.bundle.emit(Instruction::Object);
 
@@ -913,16 +969,21 @@ fn emit_protocol_boot_tail(
     linker.bundle.emit(Instruction::GetLocal(app_dec_loc));
     linker.bundle.define_field("decode")?;
 
-    linker.bundle.push_str(match host_encoding {
-        HostEncoding::Direct => "direct",
-        HostEncoding::CommandBuffer => "buffer",
-    })?;
-    linker.bundle.define_field("opEncoding")?;
+    if host_encoding == HostEncoding::CommandBuffer {
+        if has_migrate {
+            linker.bundle.push_str("buffer")?;
+            linker.bundle.define_field("opEncoding")?;
+        }
+        linker.bundle.emit(Instruction::GetLocal(flush_ops_loc));
+        linker.bundle.define_field("flushOps")?;
+    }
 
-    linker
-        .bundle
-        .emit(Instruction::GetLocal(view_out.event_dispatcher_local));
-    linker.bundle.define_field("eventDispatcher")?;
+    if view_out.has_events {
+        linker
+            .bundle
+            .emit(Instruction::GetLocal(view_out.event_dispatcher_local));
+        linker.bundle.define_field("eventDispatcher")?;
+    }
 
     if let Some(qcap) = prog.app.as_ref().and_then(|a| a.queue_capacity) {
         linker.bundle.push_i32(qcap as i32);

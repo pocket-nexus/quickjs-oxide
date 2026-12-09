@@ -80,16 +80,15 @@ import {
   PRE_FLAG_CHECKPOINT,
   PRE_FLAG_STEP,
   PRE_FLAG_VIEW,
-  PROP_ID,
   ROOT_NODE_ID,
   STYLE_NONE,
 } from "./constants";
+import { __pui_flushOps } from "./cmd_buf";
 import {
   __pui_commitFrameCost,
   __pui_create,
   __pui_createNodeOnly,
   __pui_destroy,
-  __pui_flushOps,
   __pui_getFrameCost,
   __pui_image,
   __pui_insert,
@@ -118,6 +117,18 @@ import {
 } from "./input";
 import { __pui_resetRegions } from "./lists";
 import {
+  type BoundNodeHandlers,
+  PROP_ID,
+  __pui_bindJsHandlers,
+  __pui_installHostDriver,
+  __pui_setAotEventDispatcher,
+  __pui_setNodeDebugName,
+  __pui_setNodeFocusable,
+  __pui_setNodeHitRect,
+  __pui_setNodeParent,
+  __pui_unbindNode,
+} from "./node_tree";
+import {
   __pui_deliverRequest,
   __pui_drainDeliveriesInPre,
   __pui_flushPortsInPost,
@@ -132,7 +143,9 @@ import {
 import {
   type DequeuedMessage,
   type LensPath,
+  __pui_beginAotMessage,
   __pui_clearDevMessages,
+  __pui_commitAotMessage,
   __pui_compactQueueIfEmpty,
   __pui_configureQueue,
   __pui_dispatch,
@@ -147,28 +160,19 @@ import {
   __pui_unflattenMessageArgs,
 } from "./queue";
 import {
-  type BoundNodeHandlers,
   __pui_LOC_NUMS,
   __pui_LOC_STRS,
   __pui_VALS,
   __pui_allocInst,
-  __pui_bindJsHandlers,
   __pui_consumeGlobalLocalDirty,
   __pui_deferAdvanceInPre,
   __pui_deferHasPending,
   __pui_freeInst,
   __pui_hasGlobalLocalDirty,
-  __pui_installHostDriver,
   __pui_locNumBase,
   __pui_locStrBase,
   __pui_markLocalDirty,
   __pui_resetSlots,
-  __pui_setAotEventDispatcher,
-  __pui_setNodeDebugName,
-  __pui_setNodeFocusable,
-  __pui_setNodeHitRect,
-  __pui_setNodeParent,
-  __pui_unbindNode,
   __pui_valBase,
 } from "./slots";
 import {
@@ -176,34 +180,160 @@ import {
   __pui_nextSubWakeMs,
   __pui_resetTimersAndSubs,
   __pui_setSubClockMs,
+  __pui_subAfter,
   __pui_subBegin,
+  __pui_subButton,
   __pui_subEnd,
-  referenceSubBuilder,
+  __pui_subEvery,
+  __pui_subFrame,
+  __pui_subListen,
+  __pui_subTask,
 } from "./timers_subs";
 
-// ---------------------------------------------------------------------------
-// Execution Phase & Transaction Registry
-// ---------------------------------------------------------------------------
+import {
+  type AotBootSpec,
+  type AotCompiledBootSpec,
+  type KernelPhase,
+  __pui_allocTxId,
+  __pui_boot,
+  __pui_bootAot,
+  __pui_callUserInit,
+  __pui_defineAppAot,
+  __pui_getOverlayRoot,
+  __pui_getPhase,
+  __pui_getRegisteredTx,
+  __pui_registerReferenceResetHook,
+  __pui_resetAllKernelState,
+  __pui_resolveTextureHandle,
+  __pui_session,
+  __pui_setCompiledTxId,
+  __pui_setPhase,
+  __pui_txAot,
+  __pui_txAot0,
+  __pui_txRegistry as txRegistry,
+  __pui_withDispatchPhase,
+  currentPhase,
+} from "./aot";
 
-type KernelPhase = "idle" | "dispatch" | "step" | "view" | "subs";
+export {
+  type AotBootSpec,
+  type AotCompiledBootSpec,
+  type KernelPhase,
+  __pui_boot,
+  __pui_bootAot,
+  __pui_callUserInit,
+  __pui_defineAppAot,
+  __pui_getOverlayRoot,
+  __pui_getPhase,
+  __pui_getRegisteredTx,
+  __pui_resetAllKernelState,
+  __pui_resolveTextureHandle,
+  __pui_setCompiledTxId,
+  __pui_txAot,
+  __pui_txAot0,
+  __pui_withDispatchPhase,
+};
 
-let currentPhase: KernelPhase = "idle";
-let nextTxId = 1;
-const txRegistry = new Map<number, Tx<any, any>>();
-
-export function __pui_getPhase(): KernelPhase {
-  return currentPhase;
-}
-
-export function __pui_withDispatchPhase<R>(fn: () => R): R {
-  const prev = currentPhase;
-  currentPhase = "dispatch";
-  try {
-    return fn();
-  } finally {
-    currentPhase = prev;
+export function parseOldVersionFromSchema(oldSchema: string): number | string {
+  const colon = oldSchema.indexOf(":");
+  const prefix = colon >= 0 ? oldSchema.slice(0, colon) : oldSchema;
+  if (/^-?\d+$/.test(prefix)) {
+    return Number(prefix);
   }
+  return prefix;
 }
+
+function formatLensPath(lens: LensPath): string {
+  if (lens.length === 0) return "$";
+  let out = "$";
+  for (let i = 0; i < lens.length; i++) {
+    const seg = lens[i]!;
+    if (seg.kind === "field") {
+      out += `.${seg.prop}`;
+    } else if (seg.kind === "index") {
+      out += `[${seg.index}]`;
+    } else {
+      out += `[key=${String(seg.key)}]`;
+    }
+  }
+  return out;
+}
+
+export function buildDevtoolsSnapshotJson(): string {
+  const fc = __pui_getFrameCost();
+  const rawMsgs = __pui_getDevMessages();
+  const messages = new Array(rawMsgs.length);
+  for (let i = 0; i < rawMsgs.length; i++) {
+    const m = rawMsgs[i]!;
+    messages[i] = {
+      seq: m.seq,
+      tick: m.tick,
+      tx: m.txName,
+      path: formatLensPath(m.lens),
+      args: m.args,
+      dirtyBits: m.dirtyBits ?? "0x0",
+    };
+  }
+  __pui_clearDevMessages();
+  return JSON.stringify({
+    frameCost: {
+      messages: fc.messages,
+      bindingsEvaluated: fc.bindingsEvaluated,
+      hostOps: fc.hostOps,
+      nodesCreated: fc.nodesCreated,
+      nodesDestroyed: fc.nodesDestroyed,
+      droppedRowMessages: fc.droppedRowMessages,
+    },
+    messages,
+  });
+}
+
+import type { Sub } from "../types";
+
+const callSiteStrToId = new Map<string, number>();
+let nextCallSiteId = 10000;
+let refCallSiteAutoCounter = 0;
+
+function resolveReferenceCallSiteId(): number {
+  const stack = new Error().stack;
+  if (stack) {
+    const lines = stack.split("\n");
+    const caller = lines[3]?.trim();
+    if (caller) {
+      let id = callSiteStrToId.get(caller);
+      if (id === undefined) {
+        id = nextCallSiteId++;
+        callSiteStrToId.set(caller, id);
+      }
+      return id;
+    }
+  }
+  return ++refCallSiteAutoCounter;
+}
+
+/**
+ * Reference TS `Sub` builder object passed to `subscriptions(m, sub)`.
+ */
+export const referenceSubBuilder: Sub = {
+  every(ms, handler, options) {
+    __pui_subEvery(resolveReferenceCallSiteId(), ms, handler, options?.key);
+  },
+  after(ms, handler, options) {
+    __pui_subAfter(resolveReferenceCallSiteId(), ms, handler, options?.restartOn, options?.key);
+  },
+  frame(handler, options) {
+    __pui_subFrame(resolveReferenceCallSiteId(), handler, options?.key);
+  },
+  button(name, handler, options) {
+    __pui_subButton(resolveReferenceCallSiteId(), name, handler, options?.on ?? "press", options?.key);
+  },
+  listen(stream, handler, options) {
+    __pui_subListen(resolveReferenceCallSiteId(), stream, handler, options?.key);
+  },
+  task(req, handler, options) {
+    __pui_subTask(resolveReferenceCallSiteId(), req, handler, options?.restartOn, options?.key);
+  },
+};
 
 // ---------------------------------------------------------------------------
 // Ephemeral Borrowed `Focus<T>` Proxy (Revoked when `view`/`subs` returns — I1 & I2)
@@ -901,7 +1031,7 @@ export function tx<D, Rest extends unknown[]>(
   type S = UnwrapDraft<D>;
   type CallerArgs = Rest extends [...infer Init, Fx] ? Init : Rest;
 
-  let assignedTxId = nextTxId++;
+  let assignedTxId = __pui_allocTxId();
   const txName = body.name || `tx_${assignedTxId}`;
   __pui_registerTxName(assignedTxId, txName);
 
@@ -914,11 +1044,27 @@ export function tx<D, Rest extends unknown[]>(
     }
   };
 
-  const callable = ((target: TxTarget<S>, ...args: CallerArgs): void => {
+  const callable = function (target: TxTarget<S>): void {
     if (currentPhase === "view" || currentPhase === "subs") {
       throw new Error(
         `PUI402: Transaction "${txName}" cannot be dispatched synchronously inside a view or subscription body`,
       );
+    }
+    const argLen = arguments.length;
+    if (
+      argLen <= 1 &&
+      currentPhase !== "step" &&
+      (target === null ||
+        target === undefined ||
+        typeof target !== "object" ||
+        !(target as any)[LENS_PATH_SYMBOL])
+    ) {
+      __pui_commitAotMessage(assignedTxId, 0, 0, "", __pui_beginAotMessage(), 0);
+      return;
+    }
+    const args: unknown[] = [];
+    for (let i = 1; i < argLen; i++) {
+      args.push(arguments[i]);
     }
     if (currentPhase === "step") {
       // Direct synchronous composition on sub-draft (`Section 4.2`)
@@ -938,7 +1084,7 @@ export function tx<D, Rest extends unknown[]>(
         ? ((target as any)[LENS_PATH_SYMBOL] as LensPath)
         : [];
     __pui_dispatch(assignedTxId, lens, args);
-  }) as Tx<S, CallerArgs>;
+  } as unknown as Tx<S, CallerArgs>;
 
   Object.defineProperties(callable, {
     __puiTxId: {
@@ -957,19 +1103,6 @@ export function tx<D, Rest extends unknown[]>(
 
   txRegistry.set(assignedTxId, callable);
   return callable;
-}
-
-export function __pui_setCompiledTxId(txFn: unknown, id: number, name?: string): void {
-  if ((typeof txFn === "function" || (txFn !== null && typeof txFn === "object")) && id > 0) {
-    (txFn as { __puiTxId?: number }).__puiTxId = id;
-    if (name) {
-      __pui_registerTxName(id, name);
-    }
-  }
-}
-
-export function __pui_getRegisteredTx(txId: number): Tx<any, any> | undefined {
-  return txRegistry.get(txId);
 }
 
 // ---------------------------------------------------------------------------
@@ -1375,35 +1508,22 @@ interface SessionState<M = any> {
   appConfig?: AppConfig<M>;
 }
 
-const session: SessionState = {
-  overlayRootNode: 0,
-  pendingDefers: [],
-  activeCarrier: null,
-  onError: undefined,
-  rootVInst: null,
-  rootCompCtx: { hooks: [], hookCursor: 0 },
-  lastCheckpointText: "",
-  lastWorkspaceSnap: [],
-  currentTick: 0,
-  checkpointRequested: false,
-  appConfig: undefined,
-};
+const session: SessionState = Object.assign(__pui_session, {
+  pendingDefers: [] as VNodeInstance[],
+  activeCarrier: null as RootCarrier | null,
+  rootVInst: null as VNodeInstance | null,
+  rootCompCtx: { hooks: [], hookCursor: 0 } as ComponentExecContext,
+});
 
-export function __pui_getOverlayRoot(): number {
-  if (session.overlayRootNode > 0) return session.overlayRootNode;
-  const id = __pui_createNodeOnly(NODE_VIEW);
-  __pui_prop(id, PROP_ID.posType, 1); // absolute full-screen overlay
-  __pui_prop(id, PROP_ID.insetT, 0);
-  __pui_prop(id, PROP_ID.insetL, 0);
-  __pui_prop(id, PROP_ID.insetR, 0);
-  __pui_prop(id, PROP_ID.insetB, 0);
-  __pui_prop(id, PROP_ID.zIndex, 1000);
-  __pui_prop(id, PROP_ID.hitPass, 1);
-  __pui_insert(ROOT_NODE_ID, id, 0);
-  __pui_setNodeParent(id, ROOT_NODE_ID);
-  session.overlayRootNode = id;
-  return id;
-}
+__pui_registerReferenceResetHook(() => {
+  if (session.rootVInst) {
+    destroyVInst(session.rootVInst, false);
+    session.rootVInst = null;
+  }
+  session.rootCompCtx = { hooks: [], hookCursor: 0 };
+  session.pendingDefers.length = 0;
+  session.activeCarrier = null;
+});
 
 function destroyVInst(v: VNodeInstance, destroyHostRoot = true): void {
   if (v.trappedScopeId > 0) {
@@ -1606,14 +1726,6 @@ function applyElementCommonProps(
   }
 
   __pui_bindJsHandlers(nodeId, mask, mask !== 0 ? handlers : null);
-}
-
-export function __pui_resolveTextureHandle(src: string | number): number {
-  if (typeof src === "number") return src;
-  if (!src) return -1;
-  const custom = globalThis.ui?.__pui_textures?.[src];
-  if (custom !== undefined) return custom;
-  return (fnv1a32(src) & 0x7fff) + 1;
 }
 
 function reconcileChildList(
@@ -2459,34 +2571,8 @@ function advancePendingDefers(): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// Protocol v1 Application Driver (`defineApp` & `__pui_boot`)
+// Protocol v1 Application Driver (`defineApp`)
 // ---------------------------------------------------------------------------
-
-export function __pui_resetAllKernelState(): void {
-  if (session.rootVInst) {
-    destroyVInst(session.rootVInst, false);
-    session.rootVInst = null;
-  }
-  session.rootCompCtx = { hooks: [], hookCursor: 0 };
-  session.overlayRootNode = 0;
-  session.pendingDefers.length = 0;
-  session.activeCarrier = null;
-  session.lastCheckpointText = "";
-  session.lastWorkspaceSnap = [];
-  session.currentTick = 0;
-  session.checkpointRequested = false;
-
-  __pui_resetQueue();
-  __pui_resetTimersAndSubs();
-  __pui_resetPorts();
-  __pui_resetInputState();
-  __pui_resetRegions();
-  __pui_resetSlots();
-  __pui_installHostDriver(__pui_withDispatchPhase);
-  __pui_resetHostOpState();
-  __pui_resetWorkspacesToInitial();
-  currentPhase = "idle";
-}
 
 export function createMountedProtocolApp<M>(appDef: AppDefinition<M>): PuiMountedApp<M> {
   __pui_installHostDriver(__pui_withDispatchPhase);
@@ -2543,15 +2629,17 @@ export function createMountedProtocolApp<M>(appDef: AppDefinition<M>): PuiMounte
       __pui_setSubClockMs(nowMs);
 
       let viewNeeded = false;
-
-      __pui_withDispatchPhase(() => {
+      const prevPhase = __pui_setPhase("dispatch");
+      try {
         if (__pui_hasPendingDeliveries()) {
           __pui_drainDeliveriesInPre();
         }
         __pui_fireDueTimersAndFrameSubs(nowMs);
         const inputDirtiedView = __pui_processFrameInput(nowMs, buttons, touches, hits);
         if (inputDirtiedView) viewNeeded = true;
-      });
+      } finally {
+        __pui_setPhase(prevPhase);
+      }
 
       if (advancePendingDefers()) {
         viewNeeded = true;
@@ -2585,8 +2673,7 @@ export function createMountedProtocolApp<M>(appDef: AppDefinition<M>): PuiMounte
 
       __pui_recordMessages(toDrain);
       const devAtomic = cfg.devAtomic !== false;
-      const prevPhase = currentPhase;
-      currentPhase = "step";
+      const prevPhase = __pui_setPhase("step");
       let curModel: M = model;
 
       try {
@@ -2647,15 +2734,14 @@ export function createMountedProtocolApp<M>(appDef: AppDefinition<M>): PuiMounte
         return curModel;
       } finally {
         activeStepCarrier = null;
-        currentPhase = prevPhase;
+        __pui_setPhase(prevPhase);
       }
     },
 
     view(model: M): void {
       const carrier: RootCarrier = { active: true, value: model };
       session.activeCarrier = carrier;
-      const prevPhase = currentPhase;
-      currentPhase = "view";
+      const prevPhase = __pui_setPhase("view");
 
       try {
         const focusRoot = createFocusProxy(model, [], carrier);
@@ -2678,7 +2764,7 @@ export function createMountedProtocolApp<M>(appDef: AppDefinition<M>): PuiMounte
 
         // Reconcile declarative subscriptions (`Section 11`)
         if (cfg.subscriptions) {
-          currentPhase = "subs";
+          __pui_setPhase("subs");
           __pui_subBegin();
           cfg.subscriptions(focusRoot, referenceSubBuilder);
           __pui_subEnd();
@@ -2707,7 +2793,7 @@ export function createMountedProtocolApp<M>(appDef: AppDefinition<M>): PuiMounte
         carrier.active = false;
         carrier.value = null;
         session.activeCarrier = null;
-        currentPhase = prevPhase;
+        __pui_setPhase(prevPhase);
       }
     },
 
@@ -2808,60 +2894,6 @@ export function createMountedProtocolApp<M>(appDef: AppDefinition<M>): PuiMounte
   return mounted;
 }
 
-function parseOldVersionFromSchema(oldSchema: string): number | string {
-  const colon = oldSchema.indexOf(":");
-  const prefix = colon >= 0 ? oldSchema.slice(0, colon) : oldSchema;
-  if (/^-?\d+$/.test(prefix)) {
-    return Number(prefix);
-  }
-  return prefix;
-}
-
-function formatLensPath(lens: LensPath): string {
-  if (lens.length === 0) return "$";
-  let out = "$";
-  for (let i = 0; i < lens.length; i++) {
-    const seg = lens[i]!;
-    if (seg.kind === "field") {
-      out += `.${seg.prop}`;
-    } else if (seg.kind === "index") {
-      out += `[${seg.index}]`;
-    } else {
-      out += `[key=${String(seg.key)}]`;
-    }
-  }
-  return out;
-}
-
-function buildDevtoolsSnapshotJson(): string {
-  const fc = __pui_getFrameCost();
-  const rawMsgs = __pui_getDevMessages();
-  const messages = new Array(rawMsgs.length);
-  for (let i = 0; i < rawMsgs.length; i++) {
-    const m = rawMsgs[i]!;
-    messages[i] = {
-      seq: m.seq,
-      tick: m.tick,
-      tx: m.txName,
-      path: formatLensPath(m.lens),
-      args: m.args,
-      dirtyBits: m.dirtyBits ?? "0x0",
-    };
-  }
-  __pui_clearDevMessages();
-  return JSON.stringify({
-    frameCost: {
-      messages: fc.messages,
-      bindingsEvaluated: fc.bindingsEvaluated,
-      hostOps: fc.hostOps,
-      nodesCreated: fc.nodesCreated,
-      nodesDestroyed: fc.nodesDestroyed,
-      droppedRowMessages: fc.droppedRowMessages,
-    },
-    messages,
-  });
-}
-
 /**
  * Define a Perceus-UI v1 application (`programming-model.md` Section 2).
  * When evaluated under a live host (`globalThis.ui`), automatically registers via
@@ -2894,255 +2926,4 @@ export function defineApp<M>(config: AppConfig<M>): AppDefinition<M> {
   }
 
   return appDef;
-}
-
-// ---------------------------------------------------------------------------
-// Compiled AOT Mode Kernel Entry (`__pui_boot`)
-// ---------------------------------------------------------------------------
-
-export interface AotBootSpec<M> {
-  readonly schema: string;
-  readonly init: () => M;
-  readonly step?: (
-    model: M,
-    txId: number,
-    lens: LensPath,
-    argStart: number,
-    argCount: number,
-  ) => M;
-  readonly compiledStep?: (model: M) => M;
-  readonly mount?: (model: M) => void;
-  readonly patch?: (model: M) => void;
-  readonly compiledView?: (model: M) => void;
-  readonly compiledCheckpoint?: (model: M) => void;
-  readonly onRecover?: (message: string) => M;
-  readonly subscriptions?: (model: M) => void;
-  readonly encode?: (model: M) => string;
-  readonly decode?: (text: string) => M;
-  readonly onError?: (error: Error, info: ErrorInfo) => void;
-  readonly opEncoding?: "direct" | "buffer";
-  readonly queueCapacity?: number;
-  readonly eventDispatcher?: (
-    groupId: number,
-    armIndex: number,
-    instId: number,
-    arg0?: unknown,
-    arg1?: unknown,
-  ) => void;
-}
-
-export function __pui_callUserInit(): any {
-  if (!session.appConfig) {
-    throw new Error("Perceus-UI: defineApp(...) was not called before init()");
-  }
-  return session.appConfig.init();
-}
-
-/**
- * Boot an AOT-compiled Perceus-UI image directly over the flat typed-array kernel
- * and Linear Application Protocol v1 (`ui.__pui_mount(app)`).
- */
-export function __pui_boot<M>(spec: AotBootSpec<M>): PuiMountedApp<M> {
-  const savedAppCfg = session.appConfig;
-  __pui_resetAllKernelState();
-  session.appConfig = savedAppCfg;
-  const onErrorFn = spec.onError ?? savedAppCfg?.onError;
-  session.onError = onErrorFn;
-  if (spec.opEncoding) {
-    __pui_setOpEncoding(spec.opEncoding);
-  }
-  __pui_configureQueue(
-    spec.queueCapacity ?? savedAppCfg?.maxQueueSize ?? 1024,
-    savedAppCfg?.queueOverflow ?? "drop-oldest",
-  );
-  __pui_setQueueOverflowHandler((policy, maxCap) => {
-    onErrorFn?.(
-      new Error(`Message queue exceeded capacity ${maxCap} (policy: ${policy})`),
-      { phase: "queue", recovered: policy === "drop-oldest" },
-    );
-  });
-  if (spec.eventDispatcher) {
-    __pui_setAotEventDispatcher(spec.eventDispatcher);
-  }
-  __pui_setPortHooks((err) => {
-    onErrorFn?.(err, { phase: "port", recovered: true });
-  });
-
-  const encodeFn = spec.encode ?? ((m: M) => encode(m));
-  const decodeFn = spec.decode ?? ((t: string) => decode<M>(t) as M);
-  let mountedOnce = false;
-
-  const getTickHz = (): number => {
-    const hz = globalThis.ui?.__tickHz ?? 60;
-    return hz > 0 ? hz : 60;
-  };
-  const tickToMs = (tick: number): number => (tick * 1000) / getTickHz();
-  const msToTickCeil = (ms: number): number => Math.ceil((ms * getTickHz()) / 1000 - 1e-9);
-
-  const fallbackStep = (model: M): M => {
-    const toDrain = __pui_queueSize();
-    if (toDrain === 0) return model;
-    __pui_recordMessages(toDrain);
-
-    let cur = model;
-    for (let i = 0; i < toDrain; i++) {
-      const msg = __pui_popMessage();
-      if (!msg) break;
-      __pui_fxBeginTx();
-      try {
-        cur = spec.step ? spec.step(cur, msg.txId, msg.lens, msg.argStart, msg.argCount) : cur;
-        __pui_fxCommitTx();
-      } catch (err) {
-        __pui_fxRollbackTx();
-        throw err;
-      }
-    }
-    __pui_compactQueueIfEmpty();
-    return cur;
-  };
-
-  const fallbackView = (model: M): void => {
-    if (!mountedOnce) {
-      mountedOnce = true;
-      spec.mount?.(model);
-    } else {
-      spec.patch?.(model);
-    }
-    if (spec.subscriptions) {
-      __pui_subBegin();
-      spec.subscriptions(model);
-      __pui_subEnd();
-    }
-  };
-
-  const fallbackCheckpoint = (model: M): void => {
-    session.lastCheckpointText = encodeFn(model);
-    session.lastWorkspaceSnap = __pui_snapshotWorkspaces();
-  };
-
-  const protocolApp: PuiMountedApp<M> = {
-    version: 1,
-    schema: spec.schema,
-
-    init(): M {
-      mountedOnce = false;
-      const m = spec.init();
-      if (!spec.compiledCheckpoint) {
-        session.lastCheckpointText = encodeFn(m);
-        session.lastWorkspaceSnap = __pui_snapshotWorkspaces();
-      }
-      return m;
-    },
-
-    pre(tick, buttons, touches, hits): number {
-      __pui_resetFrameCost();
-      session.currentTick = tick;
-      __pui_setQueueLogTick(tick);
-      const nowMs = tickToMs(tick);
-      __pui_setSubClockMs(nowMs);
-
-      let viewNeeded = false;
-      __pui_withDispatchPhase(() => {
-        if (__pui_hasPendingDeliveries()) {
-          __pui_drainDeliveriesInPre();
-        }
-        __pui_fireDueTimersAndFrameSubs(nowMs);
-        if (__pui_processFrameInput(nowMs, buttons, touches, hits)) {
-          viewNeeded = true;
-        }
-      });
-
-      if (__pui_deferAdvanceInPre()) {
-        viewNeeded = true;
-      }
-
-      if (__pui_consumeGlobalLocalDirty()) {
-        viewNeeded = true;
-      }
-
-      let flags = 0;
-      if (__pui_queueSize() > 0) {
-        flags |= PRE_FLAG_STEP | PRE_FLAG_VIEW;
-      } else if (viewNeeded) {
-        flags |= PRE_FLAG_VIEW;
-      }
-      return flags;
-    },
-
-    step: spec.compiledStep ?? fallbackStep,
-
-    view: spec.compiledView ?? fallbackView,
-
-    checkpoint: spec.compiledCheckpoint ?? fallbackCheckpoint,
-
-    post(): number {
-      __pui_flushOps();
-      __pui_flushPortsInPost();
-      __pui_commitFrameCost();
-
-      const nowMs = tickToMs(session.currentTick);
-      const nextTick = session.currentTick + 1;
-      const nextFrameMs = tickToMs(nextTick);
-
-      if (
-        __pui_queueSize() > 0 ||
-        __pui_hasPendingDeliveries() ||
-        __pui_hasGlobalLocalDirty() ||
-        __pui_deferHasPending()
-      ) {
-        return nextTick;
-      }
-
-      const subWake = __pui_nextSubWakeMs(nextFrameMs);
-      const inputWake = __pui_nextInputWakeMs(nowMs, nextFrameMs);
-      let earliestMs = subWake;
-      if (inputWake !== null && (earliestMs === null || inputWake < earliestMs)) {
-        earliestMs = inputWake;
-      }
-      return earliestMs === null ? -1 : Math.max(nextTick, msToTickCeil(earliestMs));
-    },
-
-    recover(message: string): M {
-      __pui_fxRollbackTx();
-      let restored: M;
-      if (spec.onRecover) {
-        restored = spec.onRecover(message);
-      } else {
-        __pui_restoreWorkspaces(session.lastWorkspaceSnap);
-        mountedOnce = false;
-        restored = decodeFn(session.lastCheckpointText);
-      }
-      onErrorFn?.(new Error(message), { phase: "step", recovered: true });
-      return restored;
-    },
-
-    deliver(reqId, ok, val): void {
-      __pui_deliverRequest(reqId, ok, val);
-    },
-
-    encode: encodeFn,
-
-    decode: decodeFn,
-
-    ...(typeof savedAppCfg?.migrate === "function"
-      ? {
-          migrate(oldSchema: string, encodedText: string): M {
-            const raw = JSON.parse(encodedText);
-            const migrated = savedAppCfg.migrate!(parseOldVersionFromSchema(oldSchema), raw);
-            assertPlainData(migrated, "Model");
-            return decodeFn(encode(migrated));
-          },
-        }
-      : {}),
-
-    __pui_devtoolsSnapshot(): string {
-      return buildDevtoolsSnapshotJson();
-    },
-  };
-
-  const host = globalThis.ui as (typeof globalThis.ui & { __pui_testHarness?: boolean }) | undefined;
-  if (host && typeof host.__pui_mount === "function" && !host.__pui_testHarness) {
-    host.__pui_mount(protocolApp);
-  }
-  return protocolApp;
 }

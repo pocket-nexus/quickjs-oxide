@@ -2632,6 +2632,9 @@ pub(super) fn preview_borrow_args(
         || metadata.eval_kind != EvalKind::None
         || metadata.function_kind != FunctionKind::Normal
         || metadata.constructor_kind == ConstructorKind::Derived
+        || function
+            .func_name()
+            .is_some_and(|n| js_str_eq_str(n, "__pui_bundle"))
         || code
             .iter()
             .any(|i| matches!(i, Instruction::Arguments(_) | Instruction::Rest(_)))
@@ -2819,6 +2822,9 @@ pub(super) fn plan_function(
         || metadata.eval_kind != EvalKind::None
         || metadata.function_kind != FunctionKind::Normal
         || metadata.constructor_kind == ConstructorKind::Derived
+        || function
+            .func_name()
+            .is_some_and(|n| js_str_eq_str(n, "__pui_bundle"))
         || code
             .iter()
             .any(|i| matches!(i, Instruction::Arguments(_) | Instruction::Rest(_)))
@@ -4775,6 +4781,9 @@ fn try_plan_perceus_unique_param0(
     let mut escape_after_reads: Vec<(usize, Option<u32>, bool)> = Vec::new();
     let mut tree_reads_ok = true;
 
+    let param0_packed_sid = param0_type.and_then(SymType::as_struct_or_nullable);
+    let mut saw_tree_get_before_pc = false;
+
     for (pc, insn) in code.iter().enumerate() {
         if analysis.depth[pc].is_none() {
             continue;
@@ -4790,15 +4799,53 @@ fn try_plan_perceus_unique_param0(
                 continue;
             }
             let in_reuse_lit = lit_ranges.iter().any(|r| r.contains(&pc));
-            if let Some(use_kind) =
-                classify_non_escaping_use(code, analysis, pc, PerceusSource::Param(0), false, true)
-            {
+            if let Some(use_kind) = classify_non_escaping_use(
+                code,
+                analysis,
+                pc,
+                PerceusSource::Param(0),
+                param0_packed_sid.is_some(),
+                true,
+            ) {
                 match use_kind {
                     NonEscapeUse::Read { use_pc, .. } => {
+                        if let Instruction::PutField(key_const) = code[use_pc] {
+                            let valid_packed_write = param0_packed_sid
+                                .and_then(|sid| {
+                                    schema_field_slot(ts_schemas, sid, function, key_const)
+                                })
+                                .is_some_and(|(_, fty)| {
+                                    matches!(
+                                        fty,
+                                        TsFieldType::Number
+                                            | TsFieldType::Bool
+                                            | TsFieldType::Primitive
+                                            | TsFieldType::Shared
+                                    )
+                                })
+                                && field_aliases.is_empty()
+                                && !saw_tree_get_before_pc
+                                && ((pc + 1)..use_pc).all(|q| {
+                                    !analysis.label[q]
+                                        && matches!(code[q], Instruction::GetArg(a) if a > 0)
+                                });
+                            if valid_packed_write {
+                                saw_object_read = true;
+                                continue;
+                            }
+                            if in_reuse_lit
+                                || (has_param0_reassignment && liveness.is_arg_live_out(pc, 0))
+                            {
+                                return false;
+                            }
+                            escape_gets.insert(pc);
+                            continue;
+                        }
                         if matches!(
                             code[use_pc],
                             Instruction::GetField(_) | Instruction::GetArrayEl
                         ) {
+                            saw_tree_get_before_pc = true;
                             saw_object_read = true;
                             if needs_tree_param0 {
                                 let chain = plan_tree_read_chain(

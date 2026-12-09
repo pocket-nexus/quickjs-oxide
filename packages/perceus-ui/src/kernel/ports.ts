@@ -17,6 +17,8 @@ import type {
   Result,
   StreamDescriptor,
 } from "../types";
+import { __pui_bootHooks, __pui_registerKernelResetHook } from "./constants";
+import { __pui_registerPortSubHooks } from "./timers_subs";
 
 export interface RecordedPortCommand {
   readonly kind: "command";
@@ -493,3 +495,19 @@ export function __pui_resetPorts(): void {
   nextRequestId = 1;
   replaySuppressPorts = false;
 }
+
+__pui_registerPortSubHooks(
+  __pui_startPortStream,
+  __pui_stopPortStream,
+  __pui_startPortTask,
+  __pui_cancelPortTask,
+);
+__pui_registerKernelResetHook(__pui_resetPorts);
+__pui_bootHooks.hasPendingDeliveries = __pui_hasPendingDeliveries;
+__pui_bootHooks.drainDeliveriesInPre = __pui_drainDeliveriesInPre;
+__pui_bootHooks.flushPortsInPost = __pui_flushPortsInPost;
+__pui_bootHooks.fxBeginTx = __pui_fxBeginTx;
+__pui_bootHooks.fxCommitTx = __pui_fxCommitTx;
+__pui_bootHooks.fxRollbackTx = __pui_fxRollbackTx;
+__pui_bootHooks.deliverRequest = __pui_deliverRequest;
+__pui_bootHooks.setPortHooks = __pui_setPortHooks;

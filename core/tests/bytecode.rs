@@ -2039,4 +2039,43 @@ fn validator_checks_perceus_ui_v1_array_ops_borrow_concat_and_poison_unfreeze() 
         validate(&build_param_local_join(perceus_flags::TREE_BORROW)),
         Err(ValidateErrorKind::UnescapedUnique(4))
     );
+
+    // 6. Positive: distinct `Gosub`/`Ret` subroutines do not cross-pollute each other's
+    //    return PCs with `STATE_CLOBBERED` temporaries from later `Call` windows.
+    let mut b_multi_gosub = CodeBuilder::new();
+    b_multi_gosub.a_jump(Opcode::JFalse, 0, 6); // pc 0 -> pc 6
+    b_multi_gosub.a(Opcode::LoadUndefined, 3); // pc 1: r3 = Safe
+    b_multi_gosub.a_jump(Opcode::Gosub, 4, 5); // pc 2 -> finally_1 at pc 5, returns to pc 3
+    b_multi_gosub.a(Opcode::Throw, 3); // pc 3: reads r3 (must not receive clobber from finally_2!)
+    b_multi_gosub.jump(Opcode::Jmp, 6); // pc 4 -> pc 6
+    b_multi_gosub.a(Opcode::Ret, 4); // pc 5: finally_1 returns via r4
+    b_multi_gosub.call(Opcode::Call, 2, 2, 0); // pc 6: clobbers r2..r5 (`r3 = STATE_CLOBBERED`)
+    b_multi_gosub.a_jump(Opcode::Gosub, 2, 9); // pc 7 -> finally_2 at pc 9, returns to pc 8
+    b_multi_gosub.a(Opcode::Return, 0); // pc 8
+    b_multi_gosub.a(Opcode::Ret, 2); // pc 9: finally_2 returns via r2
+    assert_eq!(
+        validate(&b_multi_gosub.finish(UnitLayout {
+            register_count: 6,
+            parameter_count: 1,
+            borrow_args: 0b1,
+            ..UnitLayout::default()
+        })),
+        Ok(())
+    );
+
+    // 7. Negative soundness check: `LoadInt` + `Ret` without `Gosub` cannot bypass `EscapeReg`.
+    let mut b_forged_ret = CodeBuilder::new();
+    b_forged_ret.raw(Insn::new(Opcode::NewObjectLit, 2, 1, 0, 1)); // pc 0: r2 = MaybeUnique
+    b_forged_ret.a_int(Opcode::LoadInt, 3, 4); // pc 1: forge return PC = 4
+    b_forged_ret.a(Opcode::Ret, 3); // pc 2: jumps to pc 4, skipping EscapeReg at pc 3!
+    b_forged_ret.a(Opcode::EscapeReg, 2); // pc 3
+    b_forged_ret.a_key(Opcode::SetGlobal, 2, key_a); // pc 4: MUST reject UnescapedUnique(2)!
+    b_forged_ret.a(Opcode::Return, 0); // pc 5
+    assert_eq!(
+        validate(&b_forged_ret.finish(UnitLayout {
+            register_count: 5,
+            ..UnitLayout::default()
+        })),
+        Err(ValidateErrorKind::UnescapedUnique(2))
+    );
 }

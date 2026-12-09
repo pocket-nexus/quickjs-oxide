@@ -1049,3 +1049,46 @@ fn perceus_cross_module_import_call_perceus_and_borrowed_params() {
         );
     }
 }
+
+#[test]
+fn multiple_finally_subroutines_at_distinct_depths_with_perceus_validate() {
+    use crate::engine::api::core::{Runtime as ApiRuntime, Value};
+
+    let rt = ApiRuntime::new();
+    let ctx = rt.context();
+    let res = ctx
+        .eval(
+            r#"
+            function renderBranch(mode, tag, items) {
+                if (mode === 1) {
+                    let out = [];
+                    for (let b of items) {
+                        let z;
+                        try {
+                            z = b + 1;
+                        } finally {
+                            out.push(z);
+                        }
+                    }
+                    return out.length;
+                }
+                if (mode === 2) {
+                    let u = items.length;
+                    if (u > 10) {
+                        throw Error(`Renderer ${JSON.stringify(tag)} overflow`);
+                    }
+                    try {
+                        return u + 5;
+                    } catch (e) {
+                        return -1;
+                    }
+                }
+                return 0;
+            }
+            renderBranch(1, { name: "flat" }, [10, 20, 30]) * 100
+                + renderBranch(2, { name: "flat" }, [10, 20])
+            "#,
+        )
+        .unwrap();
+    assert_eq!(res, Value::number(307.0));
+}

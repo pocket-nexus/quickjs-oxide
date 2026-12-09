@@ -61,6 +61,7 @@ pub(crate) struct PipelineConfig<'a> {
     pub host_encoding: HostEncoding,
     pub verify_perceus_ownership: bool,
     pub perceus_enabled: bool,
+    pub dirty_bits_enabled: bool,
     pub use_reference_backend: bool,
 }
 
@@ -145,6 +146,7 @@ pub(crate) fn run_full_pipeline(
             cfg.strict_mode,
             cfg.verify_perceus_ownership,
             cfg.perceus_enabled,
+            cfg.dirty_bits_enabled,
         );
         // In permissive mode, if `PUI801` or `PUI802` emitted a `Speed` finding during AOT
         // lowering/verification (without any `Meaning` error), fall back cleanly to the

@@ -364,7 +364,7 @@ impl<'a> UpdaterCache<'a> {
         let loc = self
             .linker
             .bundle
-            .alloc_local(Some(&name), false, false, TsTypeHint::Unknown)?;
+            .alloc_local(None, false, false, TsTypeHint::Unknown)?;
         let c_idx = self.linker.bundle.add_child(func)?;
         self.fn_inits.push((loc, c_idx));
         if verify_unique {
@@ -373,7 +373,9 @@ impl<'a> UpdaterCache<'a> {
         Ok((name, loc))
     }
 
-    /// 1-step field setter `(s: base_ty, val: field_ty) => { ...s, [field]: val }` (`TreeUniqueInOut`).
+    /// 1-step field setter `(s: base_ty, val: field_ty) => s` (`TreeUniqueInOut`).
+    /// Uses 2-instruction in-place `SetPackedSlot` whenever `base_ty` is a `PackedStruct`
+    /// and `field` is a non-linear scalar/primitive/shared slot!
     fn ensure_1step_field_setter(
         &mut self,
         base_ty: &ModelType,
@@ -385,20 +387,48 @@ impl<'a> UpdaterCache<'a> {
         if let Some(existing) = self.field_setters.get(&key) {
             return Ok(existing.clone());
         }
-        let slug = base_ty.codec_slug(&self.layout.structs);
-        let fn_name = format!("__pui_set_{slug}_{}", sanitize_ident(field));
+        let uid = self.next_uid;
+        self.next_uid += 1;
+        let fn_name = format!("$s{uid}");
         let base_hint = self.layout.ts_hint_for(base_ty);
+        let fast_packed_field_hint = if matches!(base_ty, ModelType::Struct(sid) if self.layout.structs[*sid].ts_schema_id.is_some()) {
+            self.layout
+                .resolve_single_field(base_ty, field)
+                .filter(|fty| {
+                    matches!(
+                        fty,
+                        ModelType::Number
+                            | ModelType::Boolean
+                            | ModelType::String
+                            | ModelType::StringEnum(_)
+                            | ModelType::Shared
+                    )
+                })
+                .map(|fty| self.layout.ts_hint_for(&fty))
+        } else {
+            None
+        };
 
         let mut b = StackFnBuilder::new(Some(&fn_name));
         b.add_param("s", base_hint)?;
-        b.add_param("v", TsTypeHint::Unknown)?;
-        b.set_return_hint(base_hint);
-        b.emit(Instruction::Object);
-        b.emit(Instruction::GetArg(0));
-        b.emit(Instruction::CopyDataProperties);
-        b.emit(Instruction::GetArg(1));
-        b.define_field(field)?;
-        b.emit(Instruction::Return);
+        if let Some(field_hint) = fast_packed_field_hint {
+            b.add_param("v", field_hint)?;
+            b.set_return_hint(base_hint);
+            b.emit(Instruction::GetArg(0));
+            b.emit(Instruction::GetArg(1));
+            b.put_field(field)?;
+            b.emit(Instruction::GetArg(0));
+            b.emit(Instruction::Return);
+        } else {
+            b.add_param("v", TsTypeHint::Unknown)?;
+            b.set_return_hint(base_hint);
+            b.emit(Instruction::Object);
+            b.emit(Instruction::GetArg(0));
+            b.emit(Instruction::CopyDataProperties);
+            b.emit(Instruction::GetArg(1));
+            b.define_field(field)?;
+            b.emit(Instruction::Return);
+        }
         let uf = b.finish("__pui_tx.ts", self.schemas.clone())?;
         let pair = self.register_fn(fn_name, uf, mod_id, span, base_ty.is_linear_heap())?;
         self.field_setters.insert(key, pair.clone());
@@ -430,15 +460,7 @@ impl<'a> UpdaterCache<'a> {
             self.ensure_path_setter(&child_ty, &chain[1..], mod_id, span)?;
         let uid = self.next_uid;
         self.next_uid += 1;
-        let fn_name = format!(
-            "__pui_pset_{uid}_{}_{}",
-            root_ty.codec_slug(&self.layout.structs),
-            chain
-                .iter()
-                .map(|s| sanitize_ident(s))
-                .collect::<Vec<_>>()
-                .join("_")
-        );
+        let fn_name = format!("$p{uid}");
         let root_hint = self.layout.ts_hint_for(root_ty);
 
         let mut b = StackFnBuilder::new(Some(&fn_name));
@@ -494,7 +516,7 @@ impl<'a> UpdaterCache<'a> {
 
         let uid = self.next_uid;
         self.next_uid += 1;
-        let fn_name = format!("__pui_wrap_{uid}_{}", sanitize_ident(head));
+        let fn_name = format!("$w{uid}");
         let root_hint = self.layout.ts_hint_for(root_ty);
         let mut b = StackFnBuilder::new(Some(&fn_name));
         b.add_param("s", root_hint)?;
@@ -554,8 +576,9 @@ impl<'a> UpdaterCache<'a> {
             None
         };
 
-        let slug = elem_ty.codec_slug(&self.layout.structs);
-        let fn_name = format!("__pui_arr_{op}_{slug}");
+        let uid = self.next_uid;
+        self.next_uid += 1;
+        let fn_name = format!("$a{uid}");
         let mut b = StackFnBuilder::new(Some(&fn_name));
         b.add_param("arr", arr_hint)?;
         for (i, &h) in extra_hints.iter().enumerate() {
@@ -875,10 +898,7 @@ impl<'a> UpdaterCache<'a> {
         // 1-step array `with`: `(arr, idx, val) => arr.with(idx, elemSetter(arr[idx], val))`
         let uid = self.next_uid;
         self.next_uid += 1;
-        let arr_with_name = format!(
-            "__pui_arr_elemset_{uid}_{}",
-            elem_ty.codec_slug(&self.layout.structs)
-        );
+        let arr_with_name = format!("$e{uid}");
         let mut ab = StackFnBuilder::new(Some(&arr_with_name));
         ab.add_param("arr", arr_hint)?;
         ab.add_param("idx", TsTypeHint::Number)?;
@@ -1058,18 +1078,16 @@ pub(crate) fn compile_transactions(
     })
 }
 
-fn classify_tx_parameters(
+pub(crate) fn tx_has_fx_param(
     prog: &LinkedProgram,
-    _layout: &ModelLayout,
     tx: &crate::engine::compiler::ui::module_graph::LinkedTx,
-) -> (bool, Vec<Option<FlatArgShape>>, usize) {
+) -> bool {
     let tree = &prog.modules[tx.module_id].tree;
     let func = &tree.functions[tx.body_fn_id];
     let total_params = func.parameters.len();
     if total_params <= 1 {
-        return (false, Vec::new(), 0);
+        return false;
     }
-
     let last_idx = (total_params - 1) as u16;
     let typed_fx = tree.ui_meta.param_types.iter().any(|(fid, pidx, ty)| {
         *fid == tx.body_fn_id
@@ -1081,7 +1099,21 @@ fn classify_tx_parameters(
         .get(last_idx as usize)
         .and_then(|n| *n)
         .is_some_and(|nid| tree.names.name(nid) == "fx");
-    let has_fx = typed_fx || named_fx;
+    typed_fx || named_fx
+}
+
+fn classify_tx_parameters(
+    prog: &LinkedProgram,
+    _layout: &ModelLayout,
+    tx: &crate::engine::compiler::ui::module_graph::LinkedTx,
+) -> (bool, Vec<Option<FlatArgShape>>, usize) {
+    let tree = &prog.modules[tx.module_id].tree;
+    let func = &tree.functions[tx.body_fn_id];
+    let total_params = func.parameters.len();
+    if total_params <= 1 {
+        return (false, Vec::new(), 0);
+    }
+    let has_fx = tx_has_fx_param(prog, tx);
 
     let user_end = if has_fx {
         total_params - 1
@@ -3051,7 +3083,7 @@ fn try_rewrite_sub_tx_call_at(
         let arr_hint = layout.ts_hint_for(&arr_ty);
         let uid = cache.next_uid;
         cache.next_uid += 1;
-        let aw_name = format!("__pui_arr_subtx_{uid}");
+        let aw_name = format!("$x{uid}");
         let mut ab = StackFnBuilder::new(Some(&aw_name));
         ab.add_param("arr", arr_hint)?;
         ab.add_param("idx", TsTypeHint::Number)?;
@@ -4381,13 +4413,21 @@ fn try_rewrite_draft_array_method(
         _ => return Ok(None),
     }
 
-    // Dirty bits for `ArrayStructure(prefix_names)` + `ArrayElements(prefix_names)`
+    // Structure-only array ops (`push`, `pop`, `shift`, `unshift`, `clear`, `truncate`, `insert`,
+    // `removeAt`, `removeWhere`, `swap`, `splice`) dirty `ArrayStructure(prefix_names)` without
+    // falsely marking surviving keyed elements dirty; `.set(idx, val)` dirties both.
     let spath = ModelPath::ArrayStructure(prefix_names.to_vec());
     let epath = ModelPath::ArrayElements(prefix_names.to_vec());
     let mask = dirty
         .domains
         .get(dom_id)
-        .map(|d| d.write_mask_for([&spath, &epath]))
+        .map(|d| {
+            if method_name == "set" {
+                d.write_mask_for([&spath, &epath])
+            } else {
+                d.write_mask_for([&spath])
+            }
+        })
         .unwrap_or_default();
     append_dirty_mask_or_ir(
         prog,
@@ -5982,6 +6022,8 @@ pub(crate) fn synthesize_step_pipeline(
 
     // Framework queue & fx helpers
     let queue_size_loc = links.lookup_framework_export(prog, "__pui_queueSize")?;
+    let pop_fast_root0_loc = links.lookup_framework_export(prog, "__pui_popFastRoot0")?;
+    let cost_loc = links.lookup_framework_export(prog, "__pui_COST")?;
     let record_msgs_loc = links.lookup_framework_export(prog, "__pui_recordMessages")?;
     let record_dropped_loc = links.lookup_framework_export(prog, "__pui_recordDroppedRowMessage")?;
     let pop_slot_loc = links.lookup_framework_export(prog, "__pui_popMessageSlot")?;
@@ -6312,35 +6354,54 @@ pub(crate) fn synthesize_step_pipeline(
     sb.add_param("slot", TsTypeHint::Number)?;
     sb.set_return_hint(root_hint);
 
+    let has_non_root_lenses = lenses.lenses.iter().any(|l| l.lens_id != 0);
+    let any_tx_has_args = tx_out
+        .txs
+        .iter()
+        .any(|t| prog.reachable_txs.contains(&t.tx_idx) && !t.user_arg_shapes.is_empty());
+    let any_tx_has_non_scalar_args = tx_out.txs.iter().any(|t| {
+        prog.reachable_txs.contains(&t.tx_idx)
+            && !t.user_arg_shapes.is_empty()
+            && !t
+                .user_arg_shapes
+                .iter()
+                .all(|s| matches!(s, Some(FlatArgShape::Scalar(_))))
+    });
+
     let tx_id_loc = sb.alloc_local(Some("txId"), false, false, TsTypeHint::Number)?;
     let lens_id_loc = sb.alloc_local(Some("lensId"), false, false, TsTypeHint::Number)?;
     let arg_s_loc = sb.alloc_local(Some("argStart"), false, false, TsTypeHint::Number)?;
     let arg_c_loc = sb.alloc_local(Some("argCount"), false, false, TsTypeHint::Number)?;
 
     let stx_cv = sb.capture_parent_local(slot_tx_loc, "__pui_slotTxId", false, false)?;
-    let sln_cv = sb.capture_parent_local(slot_lens_loc, "__pui_slotLensId", false, false)?;
-    let sas_cv = sb.capture_parent_local(slot_as_loc, "__pui_slotArgStart", false, false)?;
-    let sac_cv = sb.capture_parent_local(slot_ac_loc, "__pui_slotArgCount", false, false)?;
-
     sb.emit(Instruction::GetVarRef(stx_cv));
     sb.emit(Instruction::GetArg(1));
     sb.emit(Instruction::Call(1));
     sb.emit(Instruction::PutLocal(tx_id_loc));
 
-    sb.emit(Instruction::GetVarRef(sln_cv));
-    sb.emit(Instruction::GetArg(1));
-    sb.emit(Instruction::Call(1));
-    sb.emit(Instruction::PutLocal(lens_id_loc));
+    if has_non_root_lenses {
+        let sln_cv = sb.capture_parent_local(slot_lens_loc, "__pui_slotLensId", false, false)?;
+        sb.emit(Instruction::GetVarRef(sln_cv));
+        sb.emit(Instruction::GetArg(1));
+        sb.emit(Instruction::Call(1));
+        sb.emit(Instruction::PutLocal(lens_id_loc));
+    }
 
-    sb.emit(Instruction::GetVarRef(sas_cv));
-    sb.emit(Instruction::GetArg(1));
-    sb.emit(Instruction::Call(1));
-    sb.emit(Instruction::PutLocal(arg_s_loc));
+    if any_tx_has_args {
+        let sas_cv = sb.capture_parent_local(slot_as_loc, "__pui_slotArgStart", false, false)?;
+        sb.emit(Instruction::GetVarRef(sas_cv));
+        sb.emit(Instruction::GetArg(1));
+        sb.emit(Instruction::Call(1));
+        sb.emit(Instruction::PutLocal(arg_s_loc));
+    }
 
-    sb.emit(Instruction::GetVarRef(sac_cv));
-    sb.emit(Instruction::GetArg(1));
-    sb.emit(Instruction::Call(1));
-    sb.emit(Instruction::PutLocal(arg_c_loc));
+    if any_tx_has_non_scalar_args {
+        let sac_cv = sb.capture_parent_local(slot_ac_loc, "__pui_slotArgCount", false, false)?;
+        sb.emit(Instruction::GetVarRef(sac_cv));
+        sb.emit(Instruction::GetArg(1));
+        sb.emit(Instruction::Call(1));
+        sb.emit(Instruction::PutLocal(arg_c_loc));
+    }
 
     for txm in &tx_out.txs {
         if !prog.reachable_txs.contains(&txm.tx_idx) {
@@ -6570,11 +6631,79 @@ pub(crate) fn synthesize_step_pipeline(
     let idx_loc = ab.alloc_local(Some("i"), false, false, TsTypeHint::Number)?;
     let slot_loc = ab.alloc_local(Some("slot"), false, false, TsTypeHint::Number)?;
 
+    let has_ports_or_fx = !prog.ports.is_empty() || tx_out.txs.iter().any(|t| t.has_fx_param);
+    let fast_root0_txs: Vec<_> = if !has_ports_or_fx {
+        tx_out
+            .txs
+            .iter()
+            .filter(|t| {
+                prog.reachable_txs.contains(&t.tx_idx)
+                    && t.slice_type == root_ty
+                    && t.user_arg_shapes.is_empty()
+                    && !t.has_fx_param
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    if !fast_root0_txs.is_empty() {
+        let fast_tx_loc = ab.alloc_local(None, false, false, TsTypeHint::Number)?;
+        let pfr_cv =
+            ab.capture_parent_local(pop_fast_root0_loc, "__pui_popFastRoot0", false, false)?;
+        let cost_cv = ab.capture_parent_local(cost_loc, "__pui_COST", false, false)?;
+        let slow_drain_lbl = ab.new_label();
+
+        ab.emit(Instruction::GetVarRef(pfr_cv));
+        ab.emit(Instruction::Call(0));
+        ab.emit(Instruction::SetLocal(fast_tx_loc));
+        ab.push_i32(0);
+        ab.emit(Instruction::Gte);
+        ab.emit_jump(JumpOp::IfFalse, slow_drain_lbl);
+
+        // `__pui_COST[0] = __pui_COST[0] + 1`
+        ab.emit(Instruction::GetVarRef(cost_cv));
+        ab.push_i32(0);
+        ab.emit(Instruction::GetVarRef(cost_cv));
+        ab.push_i32(0);
+        ab.emit(Instruction::GetArrayEl);
+        ab.push_i32(1);
+        ab.emit(Instruction::Add);
+        ab.emit(Instruction::PutArrayEl);
+
+        for txm in &fast_root0_txs {
+            let next_fast_lbl = ab.new_label();
+            ab.emit(Instruction::GetLocal(fast_tx_loc));
+            ab.push_i32(i32::from(txm.tx_id));
+            ab.emit(Instruction::StrictEq);
+            ab.emit_jump(JumpOp::IfFalse, next_fast_lbl);
+            let txcv = ab.capture_parent_local(
+                txm.compiled_fn_local,
+                &txm.compiled_fn_name,
+                false,
+                false,
+            )?;
+            ab.emit(Instruction::GetVarRef(txcv));
+            ab.emit(Instruction::GetArg(0));
+            ab.emit(Instruction::Call(1));
+            ab.emit(Instruction::Return);
+            ab.bind_label(next_fast_lbl)?;
+        }
+        ab.emit(Instruction::GetArg(0));
+        ab.emit(Instruction::Return);
+        ab.bind_label(slow_drain_lbl)?;
+    }
+
     let qs_cv = ab.capture_parent_local(queue_size_loc, "__pui_queueSize", false, false)?;
     let rm_cv = ab.capture_parent_local(record_msgs_loc, "__pui_recordMessages", false, false)?;
     let ps_cv = ab.capture_parent_local(pop_slot_loc, "__pui_popMessageSlot", false, false)?;
-    let fb_cv = ab.capture_parent_local(fx_begin_loc, "__pui_fxBeginTx", false, false)?;
-    let fc_cv = ab.capture_parent_local(fx_commit_loc, "__pui_fxCommitTx", false, false)?;
+    let fb_fc_cvs = if has_ports_or_fx {
+        let fb = ab.capture_parent_local(fx_begin_loc, "__pui_fxBeginTx", false, false)?;
+        let fc = ab.capture_parent_local(fx_commit_loc, "__pui_fxCommitTx", false, false)?;
+        Some((fb, fc))
+    } else {
+        None
+    };
     let cq_cv =
         ab.capture_parent_local(compact_q_loc, "__pui_compactQueueIfEmpty", false, false)?;
     let so_cv = ab.capture_parent_local(step_one_loc, "__pui_step_one", false, false)?;
@@ -6613,9 +6742,11 @@ pub(crate) fn synthesize_step_pipeline(
     ab.emit(Instruction::Lt);
     ab.emit_jump(JumpOp::IfTrue, loop_done);
 
-    ab.emit(Instruction::GetVarRef(fb_cv));
-    ab.emit(Instruction::Call(0));
-    ab.emit(Instruction::Drop);
+    if let Some((fb_cv, _)) = fb_fc_cvs {
+        ab.emit(Instruction::GetVarRef(fb_cv));
+        ab.emit(Instruction::Call(0));
+        ab.emit(Instruction::Drop);
+    }
 
     // Direct `CallLinear` on `Arg(0)` -> `PutArg(0)`!
     ab.emit(Instruction::GetVarRef(so_cv));
@@ -6624,9 +6755,11 @@ pub(crate) fn synthesize_step_pipeline(
     ab.emit(Instruction::Call(2));
     ab.emit(Instruction::PutArg(0));
 
-    ab.emit(Instruction::GetVarRef(fc_cv));
-    ab.emit(Instruction::Call(0));
-    ab.emit(Instruction::Drop);
+    if let Some((_, fc_cv)) = fb_fc_cvs {
+        ab.emit(Instruction::GetVarRef(fc_cv));
+        ab.emit(Instruction::Call(0));
+        ab.emit(Instruction::Drop);
+    }
 
     ab.emit(Instruction::GetLocal(idx_loc));
     ab.push_i32(1);

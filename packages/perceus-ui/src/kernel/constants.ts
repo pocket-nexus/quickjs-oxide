@@ -1,13 +1,12 @@
 /**
- * Protocol, PocketJS property/button tables, touch packing, and kernel constants.
+ * Core protocol flags, node/event/command integer constants, well-known symbols,
+ * FNV-1a 32-bit hash, and zero-dependency subsystem hook registries.
  */
 
-import type { StyleProps } from "../types";
-
 // Linear Application Protocol v1 `pre` return flags (docs/perceus-ui/protocol.md Section 2)
-export const PRE_FLAG_STEP = 1; // bit 0: step(model) is needed
-export const PRE_FLAG_VIEW = 2; // bit 1: view(model) is needed
-export const PRE_FLAG_CHECKPOINT = 4; // bit 2: checkpoint(model) is wanted after view
+export const PRE_FLAG_STEP = 1;
+export const PRE_FLAG_VIEW = 2;
+export const PRE_FLAG_CHECKPOINT = 4;
 
 // PocketJS node types (`ui.createNode(type)`)
 export const NODE_VIEW = 0;
@@ -43,204 +42,137 @@ export const CMD_SET_IMAGE = 7;
 export const CMD_SET_FOCUS = 8;
 export const CMD_SET_ACTIVE = 9;
 
-// Exact PocketJS `PROP` IDs (matches contracts/spec/spec.ts 1:1)
-export const PROP_ID: Readonly<Record<keyof StyleProps, number>> = {
-  width: 1,
-  height: 2,
-  minW: 3,
-  minH: 4,
-  maxW: 5,
-  maxH: 6,
-  paddingT: 8,
-  paddingR: 9,
-  paddingB: 10,
-  paddingL: 11,
-  marginT: 12,
-  marginR: 13,
-  marginB: 14,
-  marginL: 15,
-  gap: 16,
-  flexDir: 17,
-  justify: 18,
-  align: 19,
-  grow: 20,
-  shrink: 21,
-  basis: 22,
-  flexWrap: 23,
-  posType: 24,
-  insetT: 25,
-  insetR: 26,
-  insetB: 27,
-  insetL: 28,
-  display: 29,
-  overflow: 30,
-  zIndex: 31,
-  hitPass: 32,
-  contain: 33,
-  bgColor: 64,
-  gradFrom: 65,
-  gradTo: 66,
-  gradDir: 67,
-  radius: 68,
-  opacity: 69,
-  borderColor: 70,
-  borderWidth: 71,
-  shadow: 72,
-  textColor: 96,
-  fontSlot: 97,
-  textAlign: 98,
-  lineHeight: 99,
-  tracking: 100,
-  textWrap: 101,
-  translateX: 128,
-  translateY: 129,
-  scale: 130,
-  rotate: 131,
-  scaleX: 132,
-  scaleY: 133,
-  originX: 134,
-  originY: 135,
-  rotateX: 136,
-  rotateY: 137,
-  translateZ: 138,
-  perspective: 139,
-  arcStart: 140,
-  arcSweep: 141,
-  arcWidth: 142,
-  skewX: 143,
-};
+// Shared well-known symbols & deterministic FNV-1a 32-bit hash
+export const RAW_TARGET_SYMBOL = Symbol.for("perceus-ui.rawTarget");
+export const LENS_PATH_SYMBOL = Symbol.for("perceus-ui.lensPath");
+export const INDEX_VIEW_SYMBOL = Symbol.for("perceus-ui.indexView");
 
-// Exact PocketJS `BTN` bitmasks (matches contracts/spec/spec.ts)
-export const BTN = {
-  SELECT: 0x0001,
-  START: 0x0008,
-  UP: 0x0010,
-  RIGHT: 0x0020,
-  DOWN: 0x0040,
-  LEFT: 0x0080,
-  LTRIGGER: 0x0100, // M5Stack StopWatch KEYA
-  RTRIGGER: 0x0200, // M5Stack StopWatch KEYB
-  ZL: 0x0400,
-  ZR: 0x0800,
-  TRIANGLE: 0x1000,
-  CIRCLE: 0x2000, // Confirm
-  CROSS: 0x4000, // Back
-  SQUARE: 0x8000,
-} as const;
-
-export const DEFAULT_BUTTON_MASKS: Readonly<Record<string, number>> = {
-  SELECT: BTN.SELECT,
-  Select: BTN.SELECT,
-  select: BTN.SELECT,
-  START: BTN.START,
-  Start: BTN.START,
-  start: BTN.START,
-  UP: BTN.UP,
-  Up: BTN.UP,
-  up: BTN.UP,
-  ArrowUp: BTN.UP,
-  RIGHT: BTN.RIGHT,
-  Right: BTN.RIGHT,
-  right: BTN.RIGHT,
-  ArrowRight: BTN.RIGHT,
-  DOWN: BTN.DOWN,
-  Down: BTN.DOWN,
-  down: BTN.DOWN,
-  ArrowDown: BTN.DOWN,
-  LEFT: BTN.LEFT,
-  Left: BTN.LEFT,
-  left: BTN.LEFT,
-  ArrowLeft: BTN.LEFT,
-  A: BTN.LTRIGGER,
-  a: BTN.LTRIGGER,
-  KEYA: BTN.LTRIGGER,
-  L: BTN.LTRIGGER,
-  LTRIGGER: BTN.LTRIGGER,
-  LTrigger: BTN.LTRIGGER,
-  B: BTN.RTRIGGER,
-  b: BTN.RTRIGGER,
-  KEYB: BTN.RTRIGGER,
-  R: BTN.RTRIGGER,
-  RTRIGGER: BTN.RTRIGGER,
-  RTrigger: BTN.RTRIGGER,
-  "A+B": BTN.LTRIGGER | BTN.RTRIGGER,
-  AB: BTN.LTRIGGER | BTN.RTRIGGER,
-  Home: BTN.LTRIGGER | BTN.RTRIGGER,
-  HOME: BTN.LTRIGGER | BTN.RTRIGGER,
-  ZL: BTN.ZL,
-  ZR: BTN.ZR,
-  TRIANGLE: BTN.TRIANGLE,
-  Triangle: BTN.TRIANGLE,
-  Action: BTN.TRIANGLE,
-  CIRCLE: BTN.CIRCLE,
-  Circle: BTN.CIRCLE,
-  Confirm: BTN.CIRCLE,
-  Enter: BTN.CIRCLE,
-  OK: BTN.CIRCLE,
-  CROSS: BTN.CROSS,
-  Cross: BTN.CROSS,
-  Back: BTN.CROSS,
-  BACK: BTN.CROSS,
-  Escape: BTN.CROSS,
-  Cancel: BTN.CROSS,
-  SQUARE: BTN.SQUARE,
-  Square: BTN.SQUARE,
-  Option: BTN.SQUARE,
-};
-
-export function resolveButtonMask(name: string, custom?: Readonly<Record<string, number>>): number {
-  if (custom && custom[name] !== undefined) {
-    return custom[name]!;
+export function fnv1a32(text: string, seed = 0x811c9dc5): number {
+  let h = seed >>> 0;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
   }
-  const mask = DEFAULT_BUTTON_MASKS[name];
-  if (mask !== undefined) {
-    return mask;
+  return h >>> 0;
+}
+
+// Decoupled hooks so core AOT images do not statically pull in `codecs.ts` / `input.ts` / `node_tree.ts`
+let gestureConfigHook: ((gestures: any) => void) | null = null;
+let assertPlainHook: ((val: unknown, ctx: string, seen?: Set<object>) => void) | null = null;
+let clonePlainHook: (<T>(val: T) => T) | null = null;
+let freezePlainHook: (<T>(val: T) => T) | null = null;
+
+export function __pui_registerGestureConfigHook(fn: (gestures: any) => void): void {
+  gestureConfigHook = fn;
+}
+
+export function __pui_invokeConfigureGestures(gestures: any): void {
+  gestureConfigHook?.(gestures);
+}
+
+export function __pui_registerPlainDataHooks(
+  assertFn: (val: unknown, ctx: string, seen?: Set<object>) => void,
+  cloneFn: <T>(val: T) => T,
+  freezeFn: <T>(val: T) => T,
+): void {
+  assertPlainHook = assertFn;
+  clonePlainHook = cloneFn;
+  freezePlainHook = freezeFn;
+}
+
+export function __pui_assertPlainDataOrBasic(
+  value: unknown,
+  context: string,
+  seen?: Set<object>,
+): void {
+  if (assertPlainHook) {
+    assertPlainHook(value, context, seen);
+    return;
   }
-  // Support deterministic custom named keys by hashing to an extended high bit (bits 16..29)
-  let h = 2166136261 >>> 0;
-  for (let i = 0; i < name.length; i++) {
-    h ^= name.charCodeAt(i);
-    h = Math.imul(h, 16777619) >>> 0;
+  if (value === null || typeof value !== "object") return;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== null && proto !== Object.prototype && !Array.isArray(value)) {
+    throw new TypeError(`PUI103: ${context} must be a plain object or array`);
   }
-  return 1 << (16 + (h % 14));
 }
 
-// PocketJS packed touch format (`framework/src/touch.ts`)
-export const TOUCH_WIDE_MARKER = 0x80000000;
-export const TOUCH_CANCEL_MARKER = 0x40000000;
-
-export function packTouchWord(id: number, x: number, y: number, cancel = false): number {
-  const xi = Math.max(0, Math.round(x));
-  const yi = Math.max(0, Math.round(y));
-  const cBit = cancel ? TOUCH_CANCEL_MARKER : 0;
-  if (xi > 511 || yi > 511) {
-    return (
-      (TOUCH_WIDE_MARKER |
-        cBit |
-        ((id & 0xff) << 20) |
-        ((yi & 0x3ff) << 10) |
-        (xi & 0x3ff)) >>>
-      0
-    );
+export function __pui_clonePlainOrBasic<T>(value: T): T {
+  if (clonePlainHook) {
+    return clonePlainHook(value);
   }
-  return (cBit | ((id & 0xff) << 18) | ((yi & 0x1ff) << 9) | (xi & 0x1ff)) >>> 0;
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    const out = new Array(value.length);
+    for (let i = 0; i < value.length; i++) out[i] = __pui_clonePlainOrBasic(value[i]);
+    return out as unknown as T;
+  }
+  const src = value as Record<string, unknown>;
+  const keys = Object.keys(src);
+  const dst: Record<string, unknown> = {};
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i]!;
+    dst[k] = __pui_clonePlainOrBasic(src[k]);
+  }
+  return dst as T;
 }
 
-export function isTouchCancelled(word: number): boolean {
-  return (word & TOUCH_CANCEL_MARKER) !== 0;
+export function __pui_freezePlainOrBasic<T>(value: T): T {
+  if (freezePlainHook) {
+    return freezePlainHook(value);
+  }
+  return value !== null && typeof value === "object" ? Object.freeze(value) : value;
 }
 
-export function unpackTouchId(word: number): number {
-  const wide = (word & TOUCH_WIDE_MARKER) !== 0;
-  return (word >>> (wide ? 20 : 18)) & 0xff;
+const kernelResetHooks: Array<() => void> = [];
+
+export function __pui_registerKernelResetHook(fn: () => void): void {
+  kernelResetHooks.push(fn);
 }
 
-export function unpackTouchX(word: number): number {
-  const wide = (word & TOUCH_WIDE_MARKER) !== 0;
-  return word & (wide ? 0x3ff : 0x1ff);
+export function __pui_runKernelResetHooks(): void {
+  for (let i = 0; i < kernelResetHooks.length; i++) {
+    kernelResetHooks[i]!();
+  }
 }
 
-export function unpackTouchY(word: number): number {
-  const wide = (word & TOUCH_WIDE_MARKER) !== 0;
-  return (word >>> (wide ? 10 : 9)) & (wide ? 0x3ff : 0x1ff);
+export interface PuiOptionalBootHooks {
+  flushOps?: () => void;
+  processInput?: (
+    nowMs: number,
+    buttons: number,
+    touches: Uint32Array | null,
+    hits: Int32Array | null,
+  ) => boolean;
+  nextInputWakeMs?: (nowMs: number, nextFrameMs: number) => number | null;
+  hasPendingDeliveries?: () => boolean;
+  drainDeliveriesInPre?: () => void;
+  flushPortsInPost?: () => void;
+  fxBeginTx?: () => void;
+  fxCommitTx?: () => void;
+  fxRollbackTx?: () => void;
+  deliverRequest?: (reqId: number, ok: boolean, val: unknown) => void;
+  setPortHooks?: (onErr: (err: Error) => void) => void;
+  snapshotWorkspaces?: () => number[][];
+  restoreWorkspaces?: (snap: number[][]) => void;
+  encodePlain?: (val: unknown) => string;
+  decodePlain?: (text: string) => any;
+  onNodeInsert?: (parent: number, child: number, anchor: number) => void;
+  onNodeRemove?: (child: number) => void;
+  onNodeDestroy?: (id: number) => void;
+  setNodeParent?: (child: number, parent: number) => void;
+  installHostDriver?: (withDispatch?: <R>(fn: () => R) => R) => void;
+  setAotEventDispatcher?: (
+    fn:
+      | ((
+          handlerId: number,
+          instId: number,
+          eventMask: number,
+          arg0?: unknown,
+          arg1?: unknown,
+        ) => void)
+      | null,
+  ) => void;
+  resolveButtonMask?: (name: string, custom?: Readonly<Record<string, number>>) => number;
 }
+
+export const __pui_bootHooks: PuiOptionalBootHooks = {};

@@ -20,11 +20,11 @@ use crate::engine::compiler::ui::diag::{
 use crate::engine::compiler::ui::dirty::DirtyAllocation;
 use crate::engine::compiler::ui::emitter::{
     ModuleClosureTarget, ModuleIrLinker, PreparedLinkModule, compile_bundle_fn_to_oxc,
-    ensure_ir_string_const, expand_jsx_to_runtime_calls_in_tree, lower_ui_module_tree,
+    ensure_ir_string_const, expand_jsx_to_runtime_calls_in_tree, lower_ui_module_tree_with_debug,
 };
 use crate::engine::compiler::ui::front_end::parse_and_resolve_ui_module_owned;
 use crate::engine::compiler::ui::jsx::{FrontEndJsxAttr, FrontEndJsxAttrValue};
-use crate::engine::compiler::ui::model::ModelLayout;
+use crate::engine::compiler::ui::model::{ModelLayout, ModelType};
 use crate::engine::compiler::ui::module_graph::{
     IntrinsicKind, LinkedProgram, ModuleId, ModuleRole, ResolvedSymbol, closure_name_string,
     ir_const_string,
@@ -380,7 +380,17 @@ pub(crate) fn compile_program_styles(
         push_json_escaped(&mut manifest, img);
         manifest.push_str("\"}");
     }
-    manifest.push_str("]}");
+    manifest.push_str("],\"styleMap\":{");
+    for (i, (cls, sid)) in style_map_entries.iter().enumerate() {
+        if i > 0 {
+            manifest.push(',');
+        }
+        manifest.push('"');
+        push_json_escaped(&mut manifest, cls);
+        manifest.push_str("\":");
+        manifest.push_str(&sid.to_string());
+    }
+    manifest.push_str("}}");
 
     ProgramStyles {
         dcst_bytes: finished.bin,
@@ -1317,6 +1327,9 @@ pub(crate) struct BundleModuleLinks {
     pub ordered_modules: Vec<ModuleId>,
     /// Map `(def_mod_id, def_binding_id) -> (bundle_local_slot, is_lexical)`.
     pub canonical_locals: BTreeMap<(ModuleId, usize), (u16, bool)>,
+    /// Optional AOT canonical binding redirects (e.g. `defineApp` -> `__pui_defineAppAot`, `tx` -> `__pui_txAot`).
+    pub aot_redirects: BTreeMap<(ModuleId, usize), (ModuleId, usize)>,
+    pub strip_compiled_components: bool,
 }
 
 impl BundleModuleLinks {
@@ -1363,19 +1376,372 @@ impl BundleModuleLinks {
     }
 }
 
+const AOT_CORE_KERNEL_MODULES: &[&str] = &[
+    "/__perceus_ui__/kernel/constants.ts",
+    "/__perceus_ui__/kernel/slots.ts",
+    "/__perceus_ui__/kernel/host_ops.ts",
+    "/__perceus_ui__/kernel/queue.ts",
+    "/__perceus_ui__/kernel/lists.ts",
+    "/__perceus_ui__/kernel/timers_subs.ts",
+    "/__perceus_ui__/kernel/aot.ts",
+];
+
+fn model_type_uses_shared(ty: &ModelType) -> bool {
+    match ty {
+        ModelType::Shared => true,
+        ModelType::Array(inner) | ModelType::Nullable(inner) => model_type_uses_shared(inner),
+        _ => false,
+    }
+}
+
+fn layout_uses_shared(layout: &ModelLayout) -> bool {
+    layout
+        .root_type
+        .as_ref()
+        .is_some_and(model_type_uses_shared)
+        || layout
+            .structs
+            .iter()
+            .any(|s| s.fields.iter().any(|f| model_type_uses_shared(&f.ty)))
+}
+
+fn live_root_closures_and_jsx_for_module(
+    prog: &LinkedProgram,
+    mid: ModuleId,
+    stripped_fns: &BTreeSet<(ModuleId, FunctionId)>,
+) -> (BTreeSet<u16>, bool) {
+    let tree = &prog.modules[mid].tree;
+    if tree.functions.is_empty() {
+        return (BTreeSet::new(), false);
+    }
+
+    let mut live_fids = BTreeSet::new();
+    let mut stack = vec![0usize];
+    while let Some(fid) = stack.pop() {
+        if fid >= tree.functions.len() || !live_fids.insert(fid) {
+            continue;
+        }
+        if stripped_fns.contains(&(mid, fid)) {
+            continue;
+        }
+        for c in &tree.functions[fid].constants {
+            if let IrConstant::Child(cfid) = *c {
+                stack.push(cfid);
+            }
+        }
+    }
+
+    let has_live_jsx = tree.jsx_views.iter().any(|n| {
+        live_fids.contains(&n.owner_function) && !stripped_fns.contains(&(mid, n.owner_function))
+    });
+
+    let resolve_to_root_cv = |mut fid: usize, mut cv_idx: u16| -> Option<u16> {
+        while fid != 0 {
+            let cv = tree.functions.get(fid)?.closure_variables.get(usize::from(cv_idx))?;
+            let p_fid = tree.functions[fid].parent?.function;
+            match cv.source {
+                ClosureSource::ParentClosure(p_cv) => {
+                    fid = p_fid;
+                    cv_idx = p_cv;
+                }
+                _ => return None,
+            }
+        }
+        Some(cv_idx)
+    };
+
+    let mut live_root_cvs = BTreeSet::new();
+    for &fid in &live_fids {
+        if stripped_fns.contains(&(mid, fid)) {
+            continue;
+        }
+        for sop in &tree.functions[fid].ops {
+            if let IrOp::Bytecode(
+                Instruction::GetVarRef(c)
+                | Instruction::GetVarRefCheck(c)
+                | Instruction::PutVarRef(c)
+                | Instruction::SetVarRef(c)
+                | Instruction::PutVarRefCheck(c),
+            ) = sop.op
+                && let Some(rcv) = resolve_to_root_cv(fid, c)
+            {
+                live_root_cvs.insert(rcv);
+            }
+        }
+    }
+
+    (live_root_cvs, has_live_jsx)
+}
+
+fn compute_aot_module_plan(
+    prog: &LinkedProgram,
+    aot_ctx: Option<(&ModelLayout, &ProgramStyles, bool)>,
+) -> (BTreeSet<ModuleId>, BTreeMap<(ModuleId, usize), (ModuleId, usize)>) {
+    let mut stripped_fns = BTreeSet::new();
+    for c in &prog.components {
+        if matches!(c.role, ModuleRole::App | ModuleRole::Framework) {
+            stripped_fns.insert((c.module_id, c.fn_id));
+        }
+    }
+
+    // Check whether any non-Framework module imports `/__perceus_ui__/test.ts` (`run` / `mountTest` / `replay`)
+    let mut uses_test_pkg = false;
+    for (mid, m) in prog.modules.iter().enumerate() {
+        if m.role == ModuleRole::Framework {
+            continue;
+        }
+        let (live_cvs, _) = live_root_closures_and_jsx_for_module(prog, mid, &stripped_fns);
+        for cv in live_cvs {
+            if let Some(&(tmid, _)) = m.closure_to_canonical_binding.get(&cv)
+                && prog.modules[tmid].logical_path == "/__perceus_ui__/test.ts"
+            {
+                uses_test_pkg = true;
+                break;
+            }
+        }
+    }
+
+    let all_txs_zero_extra_args = prog.txs.iter().all(|t| {
+        prog.modules[t.module_id]
+            .tree
+            .functions
+            .get(t.body_fn_id)
+            .is_none_or(|f| f.parameters.len() <= 1)
+    });
+
+    let mut redirects = BTreeMap::new();
+    if !uses_test_pkg
+        && let Some(rt_idx) = prog.runtime_index_module
+    {
+        let exp = &prog.modules[rt_idx].export_to_canonical_binding;
+        if let (Some(&orig), Some(&aot)) =
+            (exp.get("defineApp"), exp.get("__pui_defineAppAot"))
+        {
+            redirects.insert(orig, aot);
+        }
+        let tx_target_name = if all_txs_zero_extra_args {
+            "__pui_txAot0"
+        } else {
+            "__pui_txAot"
+        };
+        if let (Some(&orig), Some(&aot)) = (exp.get("tx"), exp.get(tx_target_name)) {
+            redirects.insert(orig, aot);
+        }
+    }
+
+    let has_subs = prog
+        .app
+        .as_ref()
+        .is_some_and(|a| a.subscriptions_sym.is_some());
+    let has_migrate = prog.app.as_ref().is_some_and(|a| {
+        prog.modules[a.module_id]
+            .tree
+            .functions
+            .first()
+            .is_some_and(|f| {
+                f.string_constants
+                    .contains_key(&JsString::from_static("migrate"))
+            })
+    });
+    let needs_cmd_buf = uses_test_pkg || aot_ctx.is_some_and(|(_, _, cb)| cb);
+    let mut needs_ports = uses_test_pkg
+        || !prog.ports.is_empty()
+        || prog
+            .txs
+            .iter()
+            .any(|t| crate::engine::compiler::ui::tx::tx_has_fx_param(prog, t));
+    let mut needs_input = uses_test_pkg || prog.has_theme_module;
+    let mut needs_codecs = uses_test_pkg
+        || !prog.buffers.is_empty()
+        || has_migrate
+        || aot_ctx.is_some_and(|(lay, sty, _)| {
+            layout_uses_shared(lay)
+                || sty
+                    .node_classes
+                    .values()
+                    .any(|c| matches!(c, CompiledClassAttr::DynamicExpr { .. }))
+        });
+    let has_custom_child_components = prog.reachable_components.len() > 1;
+
+    // Inspect non-Framework modules and reachable Framework component modules (`nav.tsx`/`kit.tsx`)
+    // BEFORE stripping component bodies so interactive JSX props, `sub.*` calls, and `codecs.ts`
+    // intrinsics (`select`/`encode`/`clone`/`share`/`pack`) pull in their kernel module on demand!
+    let reachable_comp_mods: BTreeSet<ModuleId> = prog
+        .reachable_components
+        .iter()
+        .filter_map(|&cid| prog.components.get(cid).map(|c| c.module_id))
+        .collect();
+    let empty_stripped = BTreeSet::new();
+    for (mid, m) in prog.modules.iter().enumerate() {
+        if m.role == ModuleRole::Framework && !reachable_comp_mods.contains(&mid) {
+            continue;
+        }
+        for node in &m.tree.jsx_views {
+            if matches!(
+                node.tag.as_deref(),
+                Some("TextInput" | "Scroll" | "FocusScope" | "__pui_FocusRegion")
+            ) {
+                needs_input = true;
+            }
+            for attr in &node.attributes {
+                if let FrontEndJsxAttr::Named { name, .. } = attr
+                    && (name.starts_with("on")
+                        || matches!(
+                            name.as_str(),
+                            "focusable" | "autoFocus" | "hitRect" | "debugName" | "testId"
+                        ))
+                {
+                    needs_input = true;
+                }
+            }
+        }
+        if has_subs && m.role != ModuleRole::Framework {
+            let btn_s = JsString::from_static("button");
+            let lst_s = JsString::from_static("listen");
+            let tsk_s = JsString::from_static("task");
+            for f in &m.tree.functions {
+                if f.string_constants.contains_key(&btn_s) {
+                    needs_input = true;
+                }
+                if f.string_constants.contains_key(&lst_s)
+                    || f.string_constants.contains_key(&tsk_s)
+                {
+                    needs_ports = true;
+                }
+            }
+        }
+        let (all_cvs, _) = live_root_closures_and_jsx_for_module(prog, mid, &empty_stripped);
+        for cv in all_cvs {
+            if let Some(&(tmid, tbid)) = m.closure_to_canonical_binding.get(&cv) {
+                match prog.modules[tmid].logical_path.as_str() {
+                    "/__perceus_ui__/kernel/ports.ts" => needs_ports = true,
+                    "/__perceus_ui__/kernel/input.ts" | "/__perceus_ui__/kernel/node_tree.ts" => {
+                        needs_input = true;
+                    }
+                    "/__perceus_ui__/kernel/codecs.ts" => {
+                        let bname = prog.modules[tmid]
+                            .tree
+                            .module
+                            .as_ref()
+                            .and_then(|im| im.bindings.get(tbid))
+                            .map(|b| prog.modules[tmid].tree.names.name(b.name))
+                            .unwrap_or("");
+                        // Pure `class={cx(...)}` on intrinsic elements is precompiled at build time;
+                        // any other `codecs.ts` helper (or `cx` when custom child components exist) keeps `codecs.ts`.
+                        if bname != "cx" || has_custom_child_components {
+                            needs_codecs = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let needs_node_tree = needs_input || uses_test_pkg;
+    let mut included = BTreeSet::new();
+    let mut worklist = Vec::new();
+    for (mid, m) in prog.modules.iter().enumerate() {
+        let lpath = m.logical_path.as_str();
+        let force_opt = (needs_ports && lpath == "/__perceus_ui__/kernel/ports.ts")
+            || (needs_input && lpath == "/__perceus_ui__/kernel/input.ts")
+            || (needs_node_tree && lpath == "/__perceus_ui__/kernel/node_tree.ts")
+            || (needs_cmd_buf && lpath == "/__perceus_ui__/kernel/cmd_buf.ts")
+            || (needs_codecs && lpath == "/__perceus_ui__/kernel/codecs.ts");
+        if m.role != ModuleRole::Framework
+            || AOT_CORE_KERNEL_MODULES.contains(&lpath)
+            || force_opt
+        {
+            if included.insert(mid) {
+                worklist.push(mid);
+            }
+        }
+    }
+    for &cid in &prog.reachable_components {
+        if let Some(c) = prog.components.get(cid)
+            && included.insert(c.module_id)
+        {
+            worklist.push(c.module_id);
+        }
+    }
+
+    while let Some(mid) = worklist.pop() {
+        let is_app = prog.modules[mid].role == ModuleRole::App;
+        let (live_cvs, has_live_jsx) =
+            live_root_closures_and_jsx_for_module(prog, mid, &stripped_fns);
+        if has_live_jsx
+            && let Some(jsx_mid) = prog.jsx_runtime_module
+            && included.insert(jsx_mid)
+        {
+            worklist.push(jsx_mid);
+        }
+        for cv in live_cvs {
+            if let Some(mut canon) = prog.modules[mid].closure_to_canonical_binding.get(&cv).copied()
+            {
+                if is_app
+                    && let Some(&redir) = redirects.get(&canon)
+                {
+                    canon = redir;
+                }
+                let tmid = canon.0;
+                let tpath = prog.modules[tmid].logical_path.as_str();
+                if prog.modules[tmid].role == ModuleRole::Framework
+                    && !matches!(
+                        tpath,
+                        "/__perceus_ui__/types.ts"
+                            | "/__perceus_ui__/index.ts"
+                            | "/__perceus_ui__/kernel/index.ts"
+                    )
+                    && included.insert(tmid)
+                {
+                    worklist.push(tmid);
+                }
+            }
+        }
+    }
+
+    (included, redirects)
+}
+
 pub(crate) fn allocate_canonical_module_locals(
     prog: &LinkedProgram,
     linker: &mut ModuleIrLinker,
 ) -> Result<BundleModuleLinks, String> {
+    allocate_canonical_module_locals_for_mode(prog, None, linker, false)
+}
+
+pub(crate) fn allocate_canonical_module_locals_for_mode(
+    prog: &LinkedProgram,
+    aot_ctx: Option<(&ModelLayout, &ProgramStyles, bool)>,
+    linker: &mut ModuleIrLinker,
+    is_aot: bool,
+) -> Result<BundleModuleLinks, String> {
+    let (aot_included, aot_redirects) = if is_aot {
+        let (inc, red) = compute_aot_module_plan(prog, aot_ctx);
+        (Some(inc), red)
+    } else {
+        (None, BTreeMap::new())
+    };
+    let is_mod_linked = |mid: ModuleId| -> bool {
+        aot_included.as_ref().is_none_or(|inc| inc.contains(&mid))
+    };
+
+    let mut all_modules = Vec::with_capacity(prog.topo_order.len());
     let mut ordered_modules = Vec::with_capacity(prog.topo_order.len());
     for &mid in &prog.topo_order {
         if prog.modules[mid].role == ModuleRole::Framework {
-            ordered_modules.push(mid);
+            all_modules.push(mid);
+            if is_mod_linked(mid) {
+                ordered_modules.push(mid);
+            }
         }
     }
     for &mid in &prog.topo_order {
         if prog.modules[mid].role == ModuleRole::Host {
-            ordered_modules.push(mid);
+            all_modules.push(mid);
+            if is_mod_linked(mid) {
+                ordered_modules.push(mid);
+            }
         }
     }
     for &mid in &prog.topo_order {
@@ -1383,15 +1749,21 @@ pub(crate) fn allocate_canonical_module_locals(
             prog.modules[mid].role,
             ModuleRole::Framework | ModuleRole::Host
         ) {
-            ordered_modules.push(mid);
+            all_modules.push(mid);
+            if is_mod_linked(mid) {
+                ordered_modules.push(mid);
+            }
         }
     }
 
     let mut canonical_locals: BTreeMap<(ModuleId, usize), (u16, bool)> = BTreeMap::new();
     let mut lexical_to_init: Vec<u16> = Vec::new();
+    let mut unlinked_dummy_loc: Option<u16> = None;
 
-    // Allocate one `bundle_fn` local for every declared module binding and every canonical closure target
-    for &mid in &ordered_modules {
+    // Allocate one `bundle_fn` local for every declared binding of linked modules, and share a single
+    // dummy local across all unlinked `Framework` module bindings so `__pui_bundle` carries zero bloat!
+    for &mid in &all_modules {
+        let linked = is_mod_linked(mid);
         let m = &prog.modules[mid];
         if let Some(ir_mod) = m.tree.module.as_ref() {
             for (bid, b) in ir_mod.bindings.iter().enumerate() {
@@ -1401,16 +1773,36 @@ pub(crate) fn allocate_canonical_module_locals(
                 if canonical_locals.contains_key(&(mid, bid)) {
                     continue;
                 }
-                let (is_lexical, is_const) = match b.declaration {
+                if !linked {
+                    let dummy = match unlinked_dummy_loc {
+                        Some(d) => d,
+                        None => {
+                            let d = linker.bundle.alloc_local(
+                                None,
+                                false,
+                                false,
+                                TsTypeHint::Unknown,
+                            )?;
+                            unlinked_dummy_loc = Some(d);
+                            d
+                        }
+                    };
+                    canonical_locals.insert((mid, bid), (dummy, false));
+                    continue;
+                }
+                let (mut is_lexical, is_const) = match b.declaration {
                     Some(crate::engine::compiler::module::ModuleDeclarationOrigin::Lexical {
                         is_const,
                     }) => (true, is_const),
                     _ => (false, false),
                 };
+                if is_aot && m.role == ModuleRole::Framework {
+                    is_lexical = false;
+                }
                 let bname = m.tree.names.name(b.name);
                 let dbg_name = format!("__m{mid}_{bname}");
                 let loc = linker.bundle.alloc_local(
-                    Some(&dbg_name),
+                    if is_aot { None } else { Some(&dbg_name) },
                     is_lexical,
                     is_const,
                     TsTypeHint::Unknown,
@@ -1423,7 +1815,7 @@ pub(crate) fn allocate_canonical_module_locals(
         }
     }
 
-    for &mid in &ordered_modules {
+    for &mid in &all_modules {
         let m = &prog.modules[mid];
         let root_fn = &m.tree.functions[0];
         for (cv_i, cv) in root_fn.closure_variables.iter().enumerate() {
@@ -1438,20 +1830,22 @@ pub(crate) fn allocate_canonical_module_locals(
                 .get(&(cv_i as u16))
                 .copied()
                 .unwrap_or((mid, cv_i));
+            let target_linked = is_mod_linked(key.0);
             if let std::collections::btree_map::Entry::Vacant(e) = canonical_locals.entry(key) {
                 let cname = closure_name_string(root_fn, cv.name)
                     .unwrap_or_else(|| format!("cv{cv_i}"));
                 let dbg_name = format!("__m{}_{cname}", key.0);
+                let is_lex = cv.is_lexical && target_linked;
                 let loc = linker.bundle.alloc_local(
-                    Some(&dbg_name),
-                    cv.is_lexical,
+                    if is_aot { None } else { Some(&dbg_name) },
+                    is_lex,
                     cv.is_const,
                     TsTypeHint::Unknown,
                 )?;
-                if cv.is_lexical {
+                if is_lex {
                     lexical_to_init.push(loc);
                 }
-                e.insert((loc, cv.is_lexical));
+                e.insert((loc, is_lex));
             }
         }
     }
@@ -1465,6 +1859,8 @@ pub(crate) fn allocate_canonical_module_locals(
     Ok(BundleModuleLinks {
         ordered_modules,
         canonical_locals,
+        aot_redirects,
+        strip_compiled_components: is_aot,
     })
 }
 
@@ -1489,14 +1885,22 @@ pub(crate) fn emit_bundle_global_preseed(
     linker.bundle.push_bool(is_aot);
     linker.bundle.put_field("__pui_aot_compiled")?;
 
-    // `globalThis.__pui_style_map = { ... };`
-    linker.bundle.emit(Instruction::GetVar(gt_cv));
-    linker.bundle.emit(Instruction::Object);
-    for (cls, sid) in &styles.style_map_entries {
-        linker.bundle.push_i32(*sid);
-        linker.bundle.define_field(cls)?;
+    // Only emit `globalThis.__pui_style_map` in Reference mode or when at least one dynamic string
+    // `class={...}` expression requires runtime `__pui_styleId(...)` lookup!
+    let needs_runtime_style_map = !is_aot
+        || styles
+            .node_classes
+            .values()
+            .any(|c| matches!(c, CompiledClassAttr::DynamicExpr { .. }));
+    if needs_runtime_style_map {
+        linker.bundle.emit(Instruction::GetVar(gt_cv));
+        linker.bundle.emit(Instruction::Object);
+        for (cls, sid) in &styles.style_map_entries {
+            linker.bundle.push_i32(*sid);
+            linker.bundle.define_field(cls)?;
+        }
+        linker.bundle.put_field("__pui_style_map")?;
     }
-    linker.bundle.put_field("__pui_style_map")?;
 
     // Pre-seed `if (globalThis.ui && typeof globalThis.ui.__styleId === "function") { ui.__styleId(repr_0); ... }`
     if !styles.ordered_representatives.is_empty() {
@@ -1555,6 +1959,7 @@ pub(crate) fn expand_jsx_and_prepare_modules(
 
     let mut prepared = Vec::with_capacity(links.ordered_modules.len());
     for &mid in &links.ordered_modules {
+        let role = prog.modules[mid].role;
         let logical_path = prog.modules[mid].logical_path.clone();
         let mut tree = if reparse_from_raw {
             parse_and_resolve_ui_module_owned(&prog.modules[mid].raw_source, &logical_path)
@@ -1562,6 +1967,52 @@ pub(crate) fn expand_jsx_and_prepare_modules(
         } else {
             take_or_reparse_module_tree(&mut prog.modules[mid])?
         };
+
+        // In Optimized AOT mode, strip dead VNode JSX bodies of compiled `App` and `Framework`
+        // components so zero Reference VNode creation code or dead child render closures are emitted!
+        if links.strip_compiled_components && matches!(role, ModuleRole::App | ModuleRole::Framework)
+        {
+            let mut stripped_fids = BTreeSet::new();
+            for c in &prog.components {
+                if c.module_id == mid && c.fn_id < tree.functions.len() {
+                    stripped_fids.insert(c.fn_id);
+                    tree.functions[c.fn_id].ops = vec![
+                        crate::engine::compiler::model::ir::SpannedIrOp {
+                            op: IrOp::Bytecode(Instruction::Undefined),
+                            pc_site: None,
+                        },
+                        crate::engine::compiler::model::ir::SpannedIrOp {
+                            op: IrOp::Bytecode(Instruction::Return),
+                            pc_site: None,
+                        },
+                    ];
+                    tree.functions[c.fn_id].constants.clear();
+                    tree.functions[c.fn_id].string_constants.clear();
+                    tree.functions[c.fn_id].closure_variables.clear();
+                }
+            }
+            if !stripped_fids.is_empty() && !tree.jsx_views.is_empty() {
+                let mut live_fids = BTreeSet::new();
+                let mut stack = vec![0usize];
+                while let Some(fid) = stack.pop() {
+                    if fid >= tree.functions.len() || !live_fids.insert(fid) {
+                        continue;
+                    }
+                    for c in &tree.functions[fid].constants {
+                        if let IrConstant::Child(cfid) = *c {
+                            stack.push(cfid);
+                        }
+                    }
+                }
+                let any_live_jsx = tree.jsx_views.iter().any(|n| {
+                    live_fids.contains(&n.owner_function)
+                        && !stripped_fids.contains(&n.owner_function)
+                });
+                if !any_live_jsx {
+                    tree.jsx_views.clear();
+                }
+            }
+        }
 
         let mut closure_targets: Vec<ModuleClosureTarget> = Vec::with_capacity(
             tree.functions[0].closure_variables.len() + 1,
@@ -1580,11 +2031,16 @@ pub(crate) fn expand_jsx_and_prepare_modules(
                     .ok_or_else(|| format!("unnamed global closure in {logical_path}"))?;
                 closure_targets.push(ModuleClosureTarget::Global(gname));
             } else {
-                let key = prog.modules[mid]
+                let mut key = prog.modules[mid]
                     .closure_to_canonical_binding
                     .get(&(cv_i as u16))
                     .copied()
                     .unwrap_or((mid, cv_i));
+                if role == ModuleRole::App
+                    && let Some(&redir) = links.aot_redirects.get(&key)
+                {
+                    key = redir;
+                }
                 let &(loc, is_lex) = links
                     .canonical_locals
                     .get(&key)
@@ -1617,7 +2073,48 @@ pub(crate) fn expand_jsx_and_prepare_modules(
                 .map_err(|e| e.to_string())?;
         }
 
-        let lowered_root = lower_ui_module_tree(tree).map_err(|e| e.to_string())?;
+        let strip_all_debug = links.strip_compiled_components && role == ModuleRole::Framework;
+        if strip_all_debug {
+            for func in &mut tree.functions {
+                func.function_name = None;
+                for cv in &mut func.closure_variables {
+                    if !matches!(
+                        cv.source,
+                        ClosureSource::Global
+                            | ClosureSource::GlobalDeclaration
+                            | ClosureSource::ParentGlobal(_)
+                    ) {
+                        cv.is_lexical = false;
+                        cv.name = ClosureVariableName::None;
+                    }
+                }
+                for sop in &mut func.ops {
+                    sop.op = match sop.op {
+                        IrOp::Bytecode(
+                            Instruction::SetName(_) | Instruction::SetLocalUninitialized(_),
+                        ) => IrOp::UiMark(0),
+                        IrOp::Bytecode(Instruction::GetLocalCheck(l)) => {
+                            IrOp::Bytecode(Instruction::GetLocal(l))
+                        }
+                        IrOp::Bytecode(
+                            Instruction::PutLocalCheck(l) | Instruction::InitializeLocal(l),
+                        ) => IrOp::Bytecode(Instruction::PutLocal(l)),
+                        IrOp::Bytecode(Instruction::SetLocalCheck(l)) => {
+                            IrOp::Bytecode(Instruction::SetLocal(l))
+                        }
+                        IrOp::Bytecode(Instruction::GetVarRefCheck(c)) => {
+                            IrOp::Bytecode(Instruction::GetVarRef(c))
+                        }
+                        IrOp::Bytecode(
+                            Instruction::PutVarRefCheck(c) | Instruction::InitializeVarRef(c),
+                        ) => IrOp::Bytecode(Instruction::PutVarRef(c)),
+                        _ => continue,
+                    };
+                }
+            }
+        }
+        let lowered_root =
+            lower_ui_module_tree_with_debug(tree, strip_all_debug).map_err(|e| e.to_string())?;
         prepared.push(PreparedLinkModule {
             logical_path,
             lowered_root,

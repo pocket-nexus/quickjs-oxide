@@ -3,14 +3,35 @@
  * (docs/perceus-ui/implementation.md Section 6.1 & programming-model.md Section 11).
  */
 
-import type { ButtonTrigger, PortRequest, PortStream, Result, Sub } from "../types";
-import { resolveButtonMask } from "./constants";
-import {
-  __pui_cancelPortTask,
-  __pui_startPortStream,
-  __pui_startPortTask,
-  __pui_stopPortStream,
-} from "./ports";
+import type { ButtonTrigger, PortRequest, PortStream, Result } from "../types";
+import { __pui_bootHooks } from "./constants";
+
+let portStartStreamHook:
+  | (<E>(stream: PortStream<E>, subSlot: number, cb: (ev: E) => void) => void)
+  | null = null;
+let portStopStreamHook: ((stream: PortStream<any>, subSlot: number) => void) | null = null;
+let portStartTaskHook:
+  | (<R, E, A extends readonly unknown[]>(
+      req: PortRequest<R, E, A>,
+      cb: (res: Result<R, E>) => void,
+    ) => number)
+  | null = null;
+let portCancelTaskHook: ((reqId: number) => void) | null = null;
+
+export function __pui_registerPortSubHooks(
+  startStream: <E>(stream: PortStream<E>, subSlot: number, cb: (ev: E) => void) => void,
+  stopStream: (stream: PortStream<any>, subSlot: number) => void,
+  startTask: <R, E, A extends readonly unknown[]>(
+    req: PortRequest<R, E, A>,
+    cb: (res: Result<R, E>) => void,
+  ) => number,
+  cancelTask: (reqId: number) => void,
+): void {
+  portStartStreamHook = startStream;
+  portStopStreamHook = stopStream;
+  portStartTaskHook = startTask;
+  portCancelTaskHook = cancelTask;
+}
 
 const SUB_EVERY = 1;
 const SUB_AFTER = 2;
@@ -28,18 +49,12 @@ let heapSize = 0;
 let heapDueMs = new Float64Array(heapCap);
 let heapSubSlot = new Int32Array(heapCap);
 
-// Subscription table (parallel arrays + handler/key metadata)
+// Subscription table: interleaved 8-word `Int32Array` per slot (`b = slot << 3`):
+// `[b+0]=kind, [b+1]=alive, [b+2]=seenGen, [b+3]=heapIdx, [b+4]=buttonMask, [b+5]=reqId, [b+6]=nextFree, [b+7]=keylessIdx`
 let subCap = 64;
 let subTop = 1; // 0 = unused
-let subKind = new Uint8Array(subCap);
-let subAlive = new Uint8Array(subCap);
-let subSeenGen = new Int32Array(subCap);
-let subHeapIdx = new Int32Array(subCap).fill(-1);
+let subWords = new Int32Array(subCap * 8);
 let subIntervalMs = new Float64Array(subCap);
-let subButtonMask = new Int32Array(subCap);
-let subReqId = new Int32Array(subCap);
-let subFiredOnce = new Uint8Array(subCap);
-let subNextFree = new Int32Array(subCap);
 let freeSubHead = 0;
 
 const subHandlers: Array<((...args: any[]) => void) | null> = [null];
@@ -49,40 +64,30 @@ const subButtonTriggers: ButtonTrigger[] = ["press"];
 const subIdentityToSlot = new Map<string, number>();
 const subSlotToIdentity: string[] = [""];
 
+// Zero-allocation `Int32Array` lookup table for keyless AOT call sites (`key === undefined && 0 <= siteId < 512`)
+const KEYLESS_CAP = 8 * 512;
+const keylessToSlotPlusOne = new Int32Array(KEYLESS_CAP);
+const keylessSeenGen = new Int32Array(KEYLESS_CAP);
+
 let reconcileGen = 0;
 let callSiteAutoCounter = 0;
 let activeFrameSubCount = 0;
+
+export { activeFrameSubCount as __pui_ACTIVE_FRAME_SUBS, heapSize as __pui_TIMER_HEAP_SIZE };
+
+let timerHeapFireHook: ((nowMs: number) => void) | null = null;
+let timerHeapRemoveHook: ((slot: number) => void) | null = null;
 let currentClockMs = 0;
 let lastFrameClockMs = 0;
 
 function growSubArrays(): void {
   const c = subCap * 2;
-  const growU8 = (a: Uint8Array) => {
-    const n = new Uint8Array(c);
-    n.set(a);
-    return n;
-  };
-  const growI32 = (a: Int32Array, fill = 0) => {
-    const n = new Int32Array(c);
-    if (fill !== 0) n.fill(fill);
-    n.set(a);
-    return n;
-  };
-  const growF64 = (a: Float64Array) => {
-    const n = new Float64Array(c);
-    n.set(a);
-    return n;
-  };
-
-  subKind = growU8(subKind);
-  subAlive = growU8(subAlive);
-  subSeenGen = growI32(subSeenGen);
-  subHeapIdx = growI32(subHeapIdx, -1);
-  subIntervalMs = growF64(subIntervalMs);
-  subButtonMask = growI32(subButtonMask);
-  subReqId = growI32(subReqId);
-  subFiredOnce = growU8(subFiredOnce);
-  subNextFree = growI32(subNextFree);
+  const nw = new Int32Array(c * 8);
+  nw.set(subWords);
+  subWords = nw;
+  const ni = new Float64Array(c);
+  ni.set(subIntervalMs);
+  subIntervalMs = ni;
   subCap = c;
 }
 
@@ -105,8 +110,8 @@ function heapSwap(i: number, j: number): void {
   heapSubSlot[i] = heapSubSlot[j]!;
   heapDueMs[j] = tmpDue;
   heapSubSlot[j] = tmpSub;
-  subHeapIdx[heapSubSlot[i]!] = i;
-  subHeapIdx[heapSubSlot[j]!] = j;
+  subWords[(heapSubSlot[i]! << 3) + 3] = i;
+  subWords[(heapSubSlot[j]! << 3) + 3] = j;
 }
 
 function heapSiftUp(idx: number): void {
@@ -158,7 +163,8 @@ function heapSiftDown(idx: number): void {
 }
 
 function heapSchedule(slot: number, dueMs: number): void {
-  const existing = subHeapIdx[slot]!;
+  const hb = (slot << 3) + 3;
+  const existing = subWords[hb]!;
   if (existing >= 0) {
     const oldDue = heapDueMs[existing]!;
     heapDueMs[existing] = dueMs;
@@ -173,80 +179,94 @@ function heapSchedule(slot: number, dueMs: number): void {
   const pos = heapSize++;
   heapDueMs[pos] = dueMs;
   heapSubSlot[pos] = slot;
-  subHeapIdx[slot] = pos;
+  subWords[hb] = pos;
   heapSiftUp(pos);
 }
 
 function heapRemove(slot: number): void {
-  const pos = subHeapIdx[slot]!;
+  const hb = (slot << 3) + 3;
+  const pos = subWords[hb]!;
   if (pos < 0) return;
-  subHeapIdx[slot] = -1;
+  subWords[hb] = -1;
   heapSize -= 1;
   if (pos < heapSize) {
     heapDueMs[pos] = heapDueMs[heapSize]!;
     heapSubSlot[pos] = heapSubSlot[heapSize]!;
-    subHeapIdx[heapSubSlot[pos]!] = pos;
+    subWords[(heapSubSlot[pos]! << 3) + 3] = pos;
     heapSiftUp(pos);
     heapSiftDown(pos);
   }
 }
 
-function allocSubSlot(identity: string, kind: number): number {
+function allocSubSlot(identity: string, kind: number, keylessIdx = -1): number {
   let slot: number;
   if (freeSubHead !== 0) {
     slot = freeSubHead;
-    freeSubHead = subNextFree[slot]!;
-    subNextFree[slot] = 0;
+    const sb = slot << 3;
+    freeSubHead = subWords[sb + 6]!;
+    subWords[sb + 6] = 0;
   } else {
     slot = subTop++;
     if (slot >= subCap) growSubArrays();
   }
-  subKind[slot] = kind;
-  subAlive[slot] = 1;
-  subSeenGen[slot] = reconcileGen;
-  subHeapIdx[slot] = -1;
+  const sb = slot << 3;
+  subWords[sb] = kind;
+  subWords[sb + 1] = 1;
+  subWords[sb + 2] = reconcileGen;
+  subWords[sb + 3] = -1;
+  subWords[sb + 4] = 0;
+  subWords[sb + 5] = 0;
+  subWords[sb + 7] = keylessIdx;
   subIntervalMs[slot] = 0;
-  subButtonMask[slot] = 0;
-  subReqId[slot] = 0;
-  subFiredOnce[slot] = 0;
   subHandlers[slot] = null;
   subRestartKeys[slot] = undefined;
   subStreamRefs[slot] = null;
   subButtonTriggers[slot] = "press";
-  subSlotToIdentity[slot] = identity;
-  subIdentityToSlot.set(identity, slot);
+  if (keylessIdx >= 0) {
+    subSlotToIdentity[slot] = "";
+    keylessToSlotPlusOne[keylessIdx] = slot + 1;
+  } else {
+    subSlotToIdentity[slot] = identity;
+    subIdentityToSlot.set(identity, slot);
+  }
   return slot;
 }
 
 function cancelSubSlot(slot: number): void {
-  if (subAlive[slot] === 0) return;
-  const kind = subKind[slot]!;
+  const sb = slot << 3;
+  if (subWords[sb + 1] === 0) return;
+  const kind = subWords[sb]!;
   if (kind === SUB_EVERY || kind === SUB_AFTER) {
-    heapRemove(slot);
+    timerHeapRemoveHook?.(slot);
   } else if (kind === SUB_FRAME) {
     activeFrameSubCount = Math.max(0, activeFrameSubCount - 1);
   } else if (kind === SUB_LISTEN) {
     const stream = subStreamRefs[slot];
     if (stream) {
-      __pui_stopPortStream(stream, slot);
+      portStopStreamHook?.(stream, slot);
     }
   } else if (kind === SUB_TASK) {
-    if (subReqId[slot]! > 0) {
-      __pui_cancelPortTask(subReqId[slot]!);
-      subReqId[slot] = 0;
+    if (subWords[sb + 5]! > 0) {
+      portCancelTaskHook?.(subWords[sb + 5]!);
+      subWords[sb + 5] = 0;
     }
   }
 
+  const kidx = subWords[sb + 7]!;
+  if (kidx >= 0) {
+    keylessToSlotPlusOne[kidx] = 0;
+    subWords[sb + 7] = -1;
+  }
   const ident = subSlotToIdentity[slot];
-  if (ident !== undefined) {
+  if (ident) {
     subIdentityToSlot.delete(ident);
     subSlotToIdentity[slot] = "";
   }
   subHandlers[slot] = null;
   subRestartKeys[slot] = undefined;
   subStreamRefs[slot] = null;
-  subAlive[slot] = 0;
-  subNextFree[slot] = freeSubHead;
+  subWords[sb + 1] = 0;
+  subWords[sb + 6] = freeSubHead;
   freeSubHead = slot;
 }
 
@@ -267,7 +287,79 @@ export function __pui_setSubClockMs(nowMs: number): void {
 export function __pui_subBegin(): void {
   reconcileGen += 1;
   callSiteAutoCounter = 0;
-  seenIdentitiesInPass.clear();
+  if (seenIdentitiesInPass.size > 0) {
+    seenIdentitiesInPass.clear();
+  }
+}
+
+function fireDueHeapTimers(nowMs: number): void {
+  let guard = 0;
+  const maxFires = Math.max(64, heapSize * 4);
+  while (heapSize > 0 && heapDueMs[0]! <= nowMs + 1e-6 && guard < maxFires) {
+    guard += 1;
+    const slot = heapSubSlot[0]!;
+    const sb = slot << 3;
+    const due = heapDueMs[0]!;
+    if (subWords[sb + 1] === 0) {
+      heapRemove(slot);
+      continue;
+    }
+    const kind = subWords[sb]!;
+    if (kind === SUB_AFTER) {
+      heapRemove(slot);
+      subHandlers[slot]?.();
+    } else if (kind === SUB_EVERY) {
+      const interval = subIntervalMs[slot]!;
+      let nextDue = due + interval;
+      if (nextDue <= nowMs) {
+        const steps = Math.floor((nowMs - due) / interval) + 1;
+        nextDue = due + steps * interval;
+      }
+      heapSchedule(slot, nextDue);
+      subHandlers[slot]?.(nowMs);
+    } else {
+      heapRemove(slot);
+    }
+  }
+}
+
+function enableTimerHeap(): void {
+  if (timerHeapFireHook === null) {
+    timerHeapFireHook = fireDueHeapTimers;
+    timerHeapRemoveHook = heapRemove;
+  }
+}
+
+function throwPui610(): never {
+  throw new Error("PUI610: Duplicate subscription requires `{ key }`");
+}
+
+/**
+ * Reconcile a subscription slot by `(kind, siteId, key)`.
+ * Returns `< 0` (`-existingSlot`) when an active slot already exists (updating `subSeenGen`),
+ * or `> 0` (`newSlot`) when a fresh slot was allocated!
+ */
+function acquireSubSlot(kind: number, siteId: number, key?: number | string): number {
+  if (key === undefined && siteId >= 0 && siteId < 512) {
+    const kidx = (kind << 9) | siteId;
+    if (keylessSeenGen[kidx] === reconcileGen) throwPui610();
+    keylessSeenGen[kidx] = reconcileGen;
+    const existing = keylessToSlotPlusOne[kidx]! - 1;
+    if (existing >= 1 && subWords[(existing << 3) + 1] === 1) {
+      subWords[(existing << 3) + 2] = reconcileGen;
+      return -existing;
+    }
+    return allocSubSlot("", kind, kidx);
+  }
+  const ident = makeSubIdentity(kind, siteId, key);
+  if (seenIdentitiesInPass.has(ident)) throwPui610();
+  seenIdentitiesInPass.add(ident);
+  const existing = subIdentityToSlot.get(ident);
+  if (existing !== undefined) {
+    subWords[(existing << 3) + 2] = reconcileGen;
+    return -existing;
+  }
+  return allocSubSlot(ident, kind);
 }
 
 export function __pui_subEvery(
@@ -276,18 +368,11 @@ export function __pui_subEvery(
   handler: (nowMs: number) => void,
   key?: number | string,
 ): void {
+  enableTimerHeap();
   const interval = Math.max(1, ms);
-  const ident = makeSubIdentity(SUB_EVERY, siteId, key);
-  if (seenIdentitiesInPass.has(ident)) {
-    throw new Error(
-      "PUI610: Multiple subscriptions declared at the same call site in a loop require a unique `{ key }` option",
-    );
-  }
-  seenIdentitiesInPass.add(ident);
-
-  const existing = subIdentityToSlot.get(ident);
-  if (existing !== undefined) {
-    subSeenGen[existing] = reconcileGen;
+  const s = acquireSubSlot(SUB_EVERY, siteId, key);
+  if (s < 0) {
+    const existing = -s;
     subHandlers[existing] = handler;
     if (subIntervalMs[existing] !== interval) {
       subIntervalMs[existing] = interval;
@@ -295,11 +380,9 @@ export function __pui_subEvery(
     }
     return;
   }
-
-  const slot = allocSubSlot(ident, SUB_EVERY);
-  subIntervalMs[slot] = interval;
-  subHandlers[slot] = handler;
-  heapSchedule(slot, currentClockMs + interval);
+  subIntervalMs[s] = interval;
+  subHandlers[s] = handler;
+  heapSchedule(s, currentClockMs + interval);
 }
 
 export function __pui_subAfter(
@@ -309,33 +392,23 @@ export function __pui_subAfter(
   restartOn?: number | string | boolean,
   key?: number | string,
 ): void {
+  enableTimerHeap();
   const delay = Math.max(0, ms);
-  const ident = makeSubIdentity(SUB_AFTER, siteId, key);
-  if (seenIdentitiesInPass.has(ident)) {
-    throw new Error(
-      "PUI610: Multiple subscriptions declared at the same call site in a loop require a unique `{ key }` option",
-    );
-  }
-  seenIdentitiesInPass.add(ident);
-
-  const existing = subIdentityToSlot.get(ident);
-  if (existing !== undefined) {
-    subSeenGen[existing] = reconcileGen;
+  const s = acquireSubSlot(SUB_AFTER, siteId, key);
+  if (s < 0) {
+    const existing = -s;
     subHandlers[existing] = handler;
     if (!Object.is(subRestartKeys[existing], restartOn)) {
       subRestartKeys[existing] = restartOn;
       subIntervalMs[existing] = delay;
-      subFiredOnce[existing] = 0;
       heapSchedule(existing, currentClockMs + delay);
     }
     return;
   }
-
-  const slot = allocSubSlot(ident, SUB_AFTER);
-  subIntervalMs[slot] = delay;
-  subRestartKeys[slot] = restartOn;
-  subHandlers[slot] = handler;
-  heapSchedule(slot, currentClockMs + delay);
+  subIntervalMs[s] = delay;
+  subRestartKeys[s] = restartOn;
+  subHandlers[s] = handler;
+  heapSchedule(s, currentClockMs + delay);
 }
 
 export function __pui_subFrame(
@@ -343,23 +416,12 @@ export function __pui_subFrame(
   handler: (nowMs: number, dtMs: number) => void,
   key?: number | string,
 ): void {
-  const ident = makeSubIdentity(SUB_FRAME, siteId, key);
-  if (seenIdentitiesInPass.has(ident)) {
-    throw new Error(
-      "PUI610: Multiple subscriptions declared at the same call site in a loop require a unique `{ key }` option",
-    );
-  }
-  seenIdentitiesInPass.add(ident);
-
-  const existing = subIdentityToSlot.get(ident);
-  if (existing !== undefined) {
-    subSeenGen[existing] = reconcileGen;
-    subHandlers[existing] = handler;
+  const s = acquireSubSlot(SUB_FRAME, siteId, key);
+  if (s < 0) {
+    subHandlers[-s] = handler;
     return;
   }
-
-  const slot = allocSubSlot(ident, SUB_FRAME);
-  subHandlers[slot] = handler;
+  subHandlers[s] = handler;
   activeFrameSubCount += 1;
 }
 
@@ -370,26 +432,16 @@ export function __pui_subButton(
   on: ButtonTrigger = "press",
   key?: number | string,
 ): void {
-  const ident = makeSubIdentity(SUB_BUTTON, siteId, key !== undefined ? `${name}:${on}:${key}` : `${name}:${on}`);
-  if (seenIdentitiesInPass.has(ident)) {
-    throw new Error(
-      "PUI610: Multiple subscriptions declared at the same call site in a loop require a unique `{ key }` option",
-    );
-  }
-  seenIdentitiesInPass.add(ident);
-
-  const mask = resolveButtonMask(name, globalThis.ui?.__buttons);
-  const existing = subIdentityToSlot.get(ident);
-  if (existing !== undefined) {
-    subSeenGen[existing] = reconcileGen;
-    subButtonMask[existing] = mask;
-    subButtonTriggers[existing] = on;
-    subHandlers[existing] = handler;
-    return;
-  }
-
-  const slot = allocSubSlot(ident, SUB_BUTTON);
-  subButtonMask[slot] = mask;
+  const mask = __pui_bootHooks.resolveButtonMask
+    ? __pui_bootHooks.resolveButtonMask(name, globalThis.ui?.__buttons)
+    : (globalThis.ui?.__buttons?.[name] ?? 0);
+  const s = acquireSubSlot(
+    SUB_BUTTON,
+    siteId,
+    key !== undefined ? `${name}:${on}:${key}` : `${name}:${on}`,
+  );
+  const slot = s < 0 ? -s : s;
+  subWords[(slot << 3) + 4] = mask;
   subButtonTriggers[slot] = on;
   subHandlers[slot] = handler;
 }
@@ -401,27 +453,20 @@ export function __pui_subListen<Event>(
   key?: number | string,
 ): void {
   const baseKey = `${stream.port}.${stream.op}`;
-  const ident = makeSubIdentity(SUB_LISTEN, siteId, key !== undefined ? `${baseKey}:${key}` : baseKey);
-  if (seenIdentitiesInPass.has(ident)) {
-    throw new Error(
-      "PUI610: Multiple subscriptions declared at the same call site in a loop require a unique `{ key }` option",
-    );
-  }
-  seenIdentitiesInPass.add(ident);
-
-  const existing = subIdentityToSlot.get(ident);
-  if (existing !== undefined) {
-    subSeenGen[existing] = reconcileGen;
-    subHandlers[existing] = handler;
+  const s = acquireSubSlot(
+    SUB_LISTEN,
+    siteId,
+    key !== undefined ? `${baseKey}:${key}` : baseKey,
+  );
+  if (s < 0) {
+    subHandlers[-s] = handler;
     return;
   }
-
-  const slot = allocSubSlot(ident, SUB_LISTEN);
-  subStreamRefs[slot] = stream;
-  subHandlers[slot] = handler;
-  __pui_startPortStream(stream, slot, (ev: Event) => {
-    if (subAlive[slot] === 1) {
-      subHandlers[slot]?.(ev);
+  subStreamRefs[s] = stream;
+  subHandlers[s] = handler;
+  portStartStreamHook?.(stream, s, (ev: Event) => {
+    if (subWords[(s << 3) + 1] === 1) {
+      subHandlers[s]?.(ev);
     }
   });
 }
@@ -433,143 +478,70 @@ export function __pui_subTask<Res, Err = string, Args extends readonly unknown[]
   restartOn?: number | string | boolean,
   key?: number | string,
 ): void {
-  const ident = makeSubIdentity(SUB_TASK, siteId, key);
-  if (seenIdentitiesInPass.has(ident)) {
-    throw new Error(
-      "PUI610: Multiple subscriptions declared at the same call site in a loop require a unique `{ key }` option",
-    );
-  }
-  seenIdentitiesInPass.add(ident);
-
   const token = restartOn !== undefined ? restartOn : JSON.stringify([req.port, req.op, req.args]);
-  const existing = subIdentityToSlot.get(ident);
-  if (existing !== undefined) {
-    subSeenGen[existing] = reconcileGen;
+  const s = acquireSubSlot(SUB_TASK, siteId, key);
+  if (s < 0) {
+    const existing = -s;
+    const eb = existing << 3;
     subHandlers[existing] = handler;
     if (!Object.is(subRestartKeys[existing], token)) {
-      if (subReqId[existing]! > 0) {
-        __pui_cancelPortTask(subReqId[existing]!);
+      if (subWords[eb + 5]! > 0) {
+        portCancelTaskHook?.(subWords[eb + 5]!);
       }
       subRestartKeys[existing] = token;
-      subReqId[existing] = __pui_startPortTask(req, (res) => {
-        if (subAlive[existing] === 1) {
-          subHandlers[existing]?.(res);
-        }
-      });
+      subWords[eb + 5] = portStartTaskHook
+        ? portStartTaskHook(req, (res) => {
+            if (subWords[eb + 1] === 1) {
+              subHandlers[existing]?.(res);
+            }
+          })
+        : 0;
     }
     return;
   }
-
-  const slot = allocSubSlot(ident, SUB_TASK);
-  subRestartKeys[slot] = token;
-  subHandlers[slot] = handler;
-  subReqId[slot] = __pui_startPortTask(req, (res) => {
-    if (subAlive[slot] === 1) {
-      subHandlers[slot]?.(res);
-    }
-  });
+  const sb = s << 3;
+  subRestartKeys[s] = token;
+  subHandlers[s] = handler;
+  subWords[sb + 5] = portStartTaskHook
+    ? portStartTaskHook(req, (res) => {
+        if (subWords[sb + 1] === 1) {
+          subHandlers[s]?.(res);
+        }
+      })
+    : 0;
 }
 
 export function __pui_subEnd(): void {
   for (let slot = 1; slot < subTop; slot++) {
-    if (subAlive[slot] === 1 && subSeenGen[slot] !== reconcileGen) {
+    const sb = slot << 3;
+    if (subWords[sb + 1] === 1 && subWords[sb + 2] !== reconcileGen) {
       cancelSubSlot(slot);
     }
   }
-  seenIdentitiesInPass.clear();
-}
-
-const callSiteStrToId = new Map<string, number>();
-let nextCallSiteId = 10000;
-
-function resolveReferenceCallSiteId(): number {
-  const stack = new Error().stack;
-  if (stack) {
-    const lines = stack.split("\n");
-    // lines[0] = "Error", lines[1] = resolveReferenceCallSiteId, lines[2] = referenceSubBuilder.*, lines[3] = user call site!
-    const caller = lines[3]?.trim();
-    if (caller) {
-      let id = callSiteStrToId.get(caller);
-      if (id === undefined) {
-        id = nextCallSiteId++;
-        callSiteStrToId.set(caller, id);
-      }
-      return id;
-    }
+  if (seenIdentitiesInPass.size > 0) {
+    seenIdentitiesInPass.clear();
   }
-  return ++callSiteAutoCounter;
 }
-
-/**
- * Reference TS `Sub` builder object passed to `subscriptions(m, sub)`.
- */
-export const referenceSubBuilder: Sub = {
-  every(ms, handler, options) {
-    __pui_subEvery(resolveReferenceCallSiteId(), ms, handler, options?.key);
-  },
-  after(ms, handler, options) {
-    __pui_subAfter(resolveReferenceCallSiteId(), ms, handler, options?.restartOn, options?.key);
-  },
-  frame(handler, options) {
-    __pui_subFrame(resolveReferenceCallSiteId(), handler, options?.key);
-  },
-  button(name, handler, options) {
-    __pui_subButton(resolveReferenceCallSiteId(), name, handler, options?.on ?? "press", options?.key);
-  },
-  listen(stream, handler, options) {
-    __pui_subListen(resolveReferenceCallSiteId(), stream, handler, options?.key);
-  },
-  task(req, handler, options) {
-    __pui_subTask(resolveReferenceCallSiteId(), req, handler, options?.restartOn, options?.key);
-  },
-};
 
 /**
  * Fire all due timers and per-frame subscriptions at `nowMs`.
  */
 export function __pui_fireDueTimersAndFrameSubs(nowMs: number): void {
-  const dtMs = Math.max(0, nowMs - lastFrameClockMs);
+  const dtMs = nowMs > lastFrameClockMs ? nowMs - lastFrameClockMs : 0;
   lastFrameClockMs = nowMs;
   currentClockMs = nowMs;
 
-  // Fire per-frame subscriptions first in deterministic registration order
   if (activeFrameSubCount > 0) {
     for (let slot = 1; slot < subTop; slot++) {
-      if (subAlive[slot] === 1 && subKind[slot] === SUB_FRAME) {
+      const sb = slot << 3;
+      if (subWords[sb + 1] === 1 && subWords[sb] === SUB_FRAME) {
         subHandlers[slot]?.(nowMs, dtMs);
       }
     }
   }
 
-  // Drain min-heap of all timers due at or before `nowMs` (bounded per tick to avoid infinite 0ms loops)
-  let guard = 0;
-  const maxFires = Math.max(64, heapSize * 4);
-  while (heapSize > 0 && heapDueMs[0]! <= nowMs + 1e-6 && guard < maxFires) {
-    guard += 1;
-    const slot = heapSubSlot[0]!;
-    const due = heapDueMs[0]!;
-    if (subAlive[slot] === 0) {
-      heapRemove(slot);
-      continue;
-    }
-    const kind = subKind[slot]!;
-    if (kind === SUB_AFTER) {
-      heapRemove(slot);
-      subFiredOnce[slot] = 1;
-      subHandlers[slot]?.();
-    } else if (kind === SUB_EVERY) {
-      const interval = subIntervalMs[slot]!;
-      // Advance next deadline deterministically without drift; skip missed intervals if clock jumped far ahead
-      let nextDue = due + interval;
-      if (nextDue <= nowMs) {
-        const steps = Math.floor((nowMs - due) / interval) + 1;
-        nextDue = due + steps * interval;
-      }
-      heapSchedule(slot, nextDue);
-      subHandlers[slot]?.(nowMs);
-    } else {
-      heapRemove(slot);
-    }
+  if (heapSize > 0 && timerHeapFireHook !== null) {
+    timerHeapFireHook(nowMs);
   }
 }
 
@@ -585,8 +557,9 @@ export function __pui_fireButtonSubs(
   if (changedMask === 0) return false;
   let handled = false;
   for (let slot = 1; slot < subTop; slot++) {
-    if (subAlive[slot] === 1 && subKind[slot] === SUB_BUTTON && subButtonTriggers[slot] === trigger) {
-      const targetMask = subButtonMask[slot]!;
+    const sb = slot << 3;
+    if (subWords[sb + 1] === 1 && subWords[sb] === SUB_BUTTON && subButtonTriggers[slot] === trigger) {
+      const targetMask = subWords[sb + 4]!;
       if (targetMask === 0) continue;
       const isChord = (targetMask & (targetMask - 1)) !== 0;
       if (isChord) {
@@ -623,8 +596,13 @@ export function __pui_nextSubWakeMs(nextFrameMs: number): number | null {
 }
 
 export function __pui_resetTimersAndSubs(): void {
+  if (subTop === 1 && reconcileGen === 0) {
+    currentClockMs = 0;
+    lastFrameClockMs = 0;
+    return;
+  }
   for (let slot = 1; slot < subTop; slot++) {
-    if (subAlive[slot] === 1) {
+    if (subWords[(slot << 3) + 1] === 1) {
       cancelSubSlot(slot);
     }
   }
@@ -636,6 +614,8 @@ export function __pui_resetTimersAndSubs(): void {
   activeFrameSubCount = 0;
   currentClockMs = 0;
   lastFrameClockMs = 0;
-  subIdentityToSlot.clear();
-  seenIdentitiesInPass.clear();
+  if (subIdentityToSlot.size > 0) subIdentityToSlot.clear();
+  if (seenIdentitiesInPass.size > 0) seenIdentitiesInPass.clear();
+  keylessToSlotPlusOne.fill(0);
+  keylessSeenGen.fill(0);
 }

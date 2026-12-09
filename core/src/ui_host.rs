@@ -615,6 +615,10 @@ pub trait UiBackend {
 
     /// Resets [`UiBackend::host_op_count`] to `0`.
     fn reset_host_op_count(&mut self);
+
+    /// Resets all allocated scene nodes back to an empty root node `1` while
+    /// retaining pre-allocated arena/table capacity and loaded style tables.
+    fn reset_scene(&mut self);
 }
 
 #[inline]
@@ -1437,6 +1441,15 @@ impl UiBackend for TreeUiHost {
     fn reset_host_op_count(&mut self) {
         self.op_count = 0;
     }
+
+    fn reset_scene(&mut self) {
+        self.nodes.clear();
+        self.nodes.push(TreeNode::dead(0));
+        self.nodes.push(TreeNode::live(0, NODE_VIEW));
+        self.free_slots.clear();
+        self.focused = 0;
+        self.op_count = 0;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2143,6 +2156,34 @@ impl UiBackend for FlatBufferUiHost {
     }
 
     fn reset_host_op_count(&mut self) {
+        self.op_count = 0;
+    }
+
+    fn reset_scene(&mut self) {
+        self.alive.truncate(2);
+        self.generations.truncate(2);
+        self.node_types.truncate(2);
+        self.parents.truncate(2);
+        self.first_child.truncate(2);
+        self.last_child.truncate(2);
+        self.prev_sibling.truncate(2);
+        self.next_sibling.truncate(2);
+        self.style_ids.truncate(2);
+        self.images.truncate(2);
+        self.active_flags.truncate(2);
+        self.has_bounds.truncate(2);
+        self.bounds.truncate(2);
+        self.prop_counts.truncate(2);
+        self.inline_prop_keys.truncate(2);
+        self.inline_prop_vals.truncate(2);
+        self.overflow_props.truncate(2);
+        self.text_arena.clear();
+        self.text_offsets.truncate(2);
+        self.text_lens.truncate(2);
+        self.text_caps.truncate(2);
+        self.free_slots.clear();
+        self.reset_slot_for_live(1, 0, NODE_VIEW);
+        self.focused_slot = 0;
         self.op_count = 0;
     }
 }
@@ -3138,6 +3179,12 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
         self.mounted
     }
 
+    /// True if JS code has called `ui.__pui_mount(app)`.
+    #[inline]
+    pub fn is_app_registered(&self) -> bool {
+        self.shared.borrow().app_handle.is_some()
+    }
+
     /// Borrows the underlying [`UiBackend`].
     #[inline]
     pub fn backend(&self) -> core::cell::Ref<'_, B> {
@@ -3722,6 +3769,42 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
                             state.backend.flush_command_buffer(&state.cmd_scratch)
                         };
                         res.map(u32_to_js_val).map_err(|e| host_err_throw(cx, e))
+                    }
+                })?;
+
+                bind_ui_fn(scope, ui_obj.get(), "setTextRetaining", 2, {
+                    let s = Rc::clone(&shared);
+                    move |cx, call| {
+                        let id = arg_to_u32(cx, call, 0)?;
+                        let text = arg_to_rust_string(cx, call, 1)?;
+                        let res = s.borrow_mut().backend.set_text(id, &text);
+                        res.map(|()| Value::UNDEFINED)
+                            .map_err(|e| host_err_throw(cx, e))
+                    }
+                })?;
+
+                bind_ui_fn(scope, ui_obj.get(), "checksumHex", 0, {
+                    let s = Rc::clone(&shared);
+                    move |cx, _call| {
+                        let ck = s.borrow().backend.scene_checksum();
+                        let hex = alloc::format!("0x{ck:016x}");
+                        cx.new_string(&hex).map_err(|e| heap_err_throw(cx, e))
+                    }
+                })?;
+
+                bind_ui_fn(scope, ui_obj.get(), "ops", 0, {
+                    let s = Rc::clone(&shared);
+                    move |_cx, _call| {
+                        let cnt = s.borrow().backend.host_op_count();
+                        Ok(Value::number(cnt as f64))
+                    }
+                })?;
+
+                bind_ui_fn(scope, ui_obj.get(), "reset", 0, {
+                    let s = Rc::clone(&shared);
+                    move |_cx, _call| {
+                        s.borrow_mut().backend.reset_scene();
+                        Ok(Value::UNDEFINED)
                     }
                 })?;
 
@@ -4569,7 +4652,7 @@ fn bind_ui_fn(
     length: u32,
     body: impl Fn(&mut NativeCx<'_>, NativeCall) -> Result<Value, Throw> + 'static,
 ) -> Result<(), DriverError> {
-    let func = if name == "__pui_mount" {
+    let func = if name == "__pui_mount" || name == "setTextRetaining" {
         scope
             .cx()
             .new_host_function(name, length, false, &[], Rc::new(body))?

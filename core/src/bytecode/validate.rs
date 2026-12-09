@@ -632,13 +632,34 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
         }
     }
 
-    // Pre-collect Gosub return PCs so `Ret` propagates abstract states soundly.
-    let gosub_returns: Vec<usize> = unit
-        .code
-        .iter()
-        .enumerate()
-        .filter_map(|(pc, insn)| (insn.op == Opcode::Gosub && pc + 1 < len).then_some(pc + 1))
-        .collect();
+    // Pre-collect Gosub sites (`pc -> gosub_index`, `gosub_index -> pc + 1`) so `Ret`
+    // propagates abstract states along exact return-address registers (and soundly falls
+    // back to all PCs if an arbitrary `int32` ever reaches `Ret`).
+    let has_ret = unit.code.iter().any(|insn| insn.op == Opcode::Ret);
+    let mut gosub_returns: Vec<usize> = Vec::new();
+    let mut gosub_index_at: Vec<u32> = if has_ret {
+        vec![u32::MAX; len]
+    } else {
+        Vec::new()
+    };
+    if has_ret {
+        for (pc, insn) in unit.code.iter().enumerate() {
+            if insn.op == Opcode::Gosub && pc + 1 < len {
+                gosub_index_at[pc] = gosub_returns.len() as u32;
+                gosub_returns.push(pc + 1);
+            }
+        }
+    }
+    let mut ret_states: Vec<u64> = if has_ret {
+        vec![0; len * regs]
+    } else {
+        Vec::new()
+    };
+    let mut spill_ret_states: Vec<u64> = if has_ret { vec![0; len] } else { Vec::new() };
+    let mut current_ret: Vec<u64> = if has_ret { vec![0; regs] } else { Vec::new() };
+    if has_ret {
+        ret_states[..bound].fill(RET_UNKNOWN);
+    }
 
     let tree_borrow = (unit.perceus_flags & perceus_flags::TREE_BORROW) != 0;
     let mut changed = true;
@@ -650,6 +671,11 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
             }
             let base = pc * regs;
             current.copy_from_slice(&states[base..base + regs]);
+            let mut current_spill_ret = 0u64;
+            if has_ret {
+                current_ret.copy_from_slice(&ret_states[base..base + regs]);
+                current_spill_ret = spill_ret_states[pc];
+            }
 
             // Propagate pre-instruction state along any covering exception handlers
             // (an instruction might throw before completing its destination write).
@@ -672,6 +698,25 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
                             h_changed = true;
                         }
                     }
+                    if has_ret {
+                        for r in 0..regs {
+                            let incoming_ret = if r == handler.register as usize {
+                                RET_UNKNOWN
+                            } else {
+                                current_ret[r]
+                            };
+                            let joined_ret = ret_states[tbase + r] | incoming_ret;
+                            if joined_ret != ret_states[tbase + r] {
+                                ret_states[tbase + r] = joined_ret;
+                                h_changed = true;
+                            }
+                        }
+                        let joined_spill = spill_ret_states[t] | current_spill_ret;
+                        if joined_spill != spill_ret_states[t] {
+                            spill_ret_states[t] = joined_spill;
+                            h_changed = true;
+                        }
+                    }
                     if h_changed && t <= pc {
                         changed = true;
                     }
@@ -679,8 +724,16 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
             }
 
             step_ownership(unit, pc, &unit.code[pc], &mut current)?;
+            if has_ret {
+                step_ret_targets(
+                    &unit.code[pc],
+                    gosub_index_at[pc],
+                    &mut current_ret,
+                    &mut current_spill_ret,
+                );
+            }
 
-            let mut merge = |target: usize, state: &[u8]| {
+            let mut merge = |target: usize, state: &[u8], ret_state: &[u64], spill_ret: u64| {
                 if target >= len {
                     return;
                 }
@@ -694,6 +747,20 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
                         t_changed = true;
                     }
                 }
+                if has_ret {
+                    for r in 0..regs {
+                        let joined_ret = ret_states[tbase + r] | ret_state[r];
+                        if joined_ret != ret_states[tbase + r] {
+                            ret_states[tbase + r] = joined_ret;
+                            t_changed = true;
+                        }
+                    }
+                    let joined_spill = spill_ret_states[target] | spill_ret;
+                    if joined_spill != spill_ret_states[target] {
+                        spill_ret_states[target] = joined_spill;
+                        t_changed = true;
+                    }
+                }
                 if t_changed && target <= pc {
                     changed = true;
                 }
@@ -701,19 +768,38 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
 
             let insn = unit.code[pc];
             match insn.op {
-                Opcode::Jmp | Opcode::JmpBack => merge(insn.imm as usize, &current),
+                Opcode::Jmp | Opcode::JmpBack => {
+                    merge(insn.imm as usize, &current, &current_ret, current_spill_ret)
+                }
                 Opcode::Gosub => {
-                    merge(insn.imm as usize, &current);
+                    merge(insn.imm as usize, &current, &current_ret, current_spill_ret);
                 }
                 Opcode::Ret => {
-                    for &ret_pc in &gosub_returns {
-                        merge(ret_pc, &current);
+                    let mask = current_ret[insn.a as usize];
+                    if (mask & RET_UNKNOWN) != 0 {
+                        for target in 0..len {
+                            merge(target, &current, &current_ret, current_spill_ret);
+                        }
+                    } else {
+                        let mut bits = mask & !(RET_UNKNOWN | RET_OVERFLOW_GOSUB);
+                        while bits != 0 {
+                            let idx = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            if let Some(&ret_pc) = gosub_returns.get(idx) {
+                                merge(ret_pc, &current, &current_ret, current_spill_ret);
+                            }
+                        }
+                        if (mask & RET_OVERFLOW_GOSUB) != 0 {
+                            for &ret_pc in gosub_returns.iter().skip(62) {
+                                merge(ret_pc, &current, &current_ret, current_spill_ret);
+                            }
+                        }
                     }
                 }
                 Opcode::ForInNext => {
                     // Exhausted enumeration falls through without writing `insn.a`.
                     if pc + 1 < len {
-                        merge(pc + 1, &current);
+                        merge(pc + 1, &current, &current_ret, current_spill_ret);
                     }
                     // Non-exhausted enumeration writes the string key to `insn.a` and jumps to `imm`.
                     let mut taken = current.clone();
@@ -729,7 +815,15 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
                             }
                         }
                     }
-                    merge(insn.imm as usize, &taken);
+                    if has_ret {
+                        let mut taken_ret = current_ret.clone();
+                        if dst < taken_ret.len() {
+                            taken_ret[dst] = 0;
+                        }
+                        merge(insn.imm as usize, &taken, &taken_ret, current_spill_ret);
+                    } else {
+                        merge(insn.imm as usize, &taken, &current_ret, current_spill_ret);
+                    }
                 }
                 Opcode::Return
                 | Opcode::Throw
@@ -737,10 +831,10 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
                 | Opcode::ThrowReference => {}
                 _ => {
                     if insn.has_target() {
-                        merge(insn.imm as usize, &current);
+                        merge(insn.imm as usize, &current, &current_ret, current_spill_ret);
                     }
                     if pc + 1 < len {
-                        merge(pc + 1, &current);
+                        merge(pc + 1, &current, &current_ret, current_spill_ret);
                     }
                 }
             }
@@ -758,6 +852,202 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
     }
 
     Ok(())
+}
+
+/// Bit 62: `Gosub` site at index `>= 62` in `gosub_returns`.
+const RET_OVERFLOW_GOSUB: u64 = 1u64 << 62;
+/// Bit 63: register may hold an arbitrary `int32` not originating from `Gosub`.
+const RET_UNKNOWN: u64 = 1u64 << 63;
+
+fn step_ret_targets(insn: &Insn, gosub_idx: u32, ret_mask: &mut [u64], spill_ret: &mut u64) {
+    use Opcode as O;
+    let a = insn.a as usize;
+    let b = insn.b as usize;
+    let c = insn.c as usize;
+    if insn.op.format() == Format::Call {
+        if b < ret_mask.len() {
+            ret_mask[b..].fill(RET_UNKNOWN);
+        }
+        if a < ret_mask.len() {
+            ret_mask[a] = RET_UNKNOWN;
+        }
+        return;
+    }
+    match insn.op {
+        O::Gosub => {
+            if a < ret_mask.len() {
+                ret_mask[a] = if gosub_idx < 62 {
+                    1u64 << gosub_idx
+                } else {
+                    RET_OVERFLOW_GOSUB
+                };
+            }
+        }
+        O::Mov | O::BorrowReg => {
+            if a < ret_mask.len() && b < ret_mask.len() {
+                ret_mask[a] = ret_mask[b];
+            }
+        }
+        O::MoveUnique => {
+            if a < ret_mask.len() && b < ret_mask.len() {
+                let v = ret_mask[b];
+                if a != b {
+                    ret_mask[b] = 0;
+                }
+                ret_mask[a] = v;
+            }
+        }
+        O::Swap => {
+            if a < ret_mask.len() && b < ret_mask.len() {
+                ret_mask.swap(a, b);
+            }
+        }
+        O::StoreSlot => {
+            if a < ret_mask.len() {
+                *spill_ret |= ret_mask[a];
+            }
+        }
+        O::LoadSlot => {
+            if a < ret_mask.len() {
+                ret_mask[a] = *spill_ret;
+            }
+        }
+        O::LoadUndefined
+        | O::LoadNull
+        | O::LoadTrue
+        | O::LoadFalse
+        | O::LoadEmpty
+        | O::DropReg
+        | O::NewObjectLit
+        | O::NewObject
+        | O::NewArray
+        | O::NewArrayK
+        | O::NewPackedStruct
+        | O::NewRegExp
+        | O::MakeClosure
+        | O::ConcatN => {
+            if a < ret_mask.len() {
+                ret_mask[a] = 0;
+            }
+        }
+        O::ReuseObjectLit
+        | O::ReuseSpreadLit
+        | O::ReusePackedStruct
+        | O::ReuseArrayWith
+        | O::ReuseArrayOp => {
+            if b < ret_mask.len() {
+                ret_mask[b] = 0;
+            }
+            if a < ret_mask.len() {
+                ret_mask[a] = 0;
+            }
+        }
+        O::TakeUniqueSlot | O::TakeUniqueElem => {
+            if b < ret_mask.len() {
+                ret_mask[b] = 0;
+            }
+            if a < ret_mask.len() {
+                ret_mask[a] = RET_UNKNOWN;
+            }
+        }
+        O::EscapeReg
+        | O::CheckInit
+        | O::CheckCellInit
+        | O::CheckCtor
+        | O::FinishObjectLit
+        | O::InitField
+        | O::SetPackedSlot
+        | O::Jmp
+        | O::JmpBack
+        | O::InitialYield
+        | O::AsyncStart
+        | O::Return
+        | O::Ret
+        | O::ForInNext
+        | O::SetField
+        | O::DefineField
+        | O::SetElem
+        | O::DefineElem
+        | O::SetGlobal
+        | O::DefineGlobal
+        | O::DeclareGlobal
+        | O::DeclareGlobalLet
+        | O::DeclareGlobalConst
+        | O::CheckGlobalVar
+        | O::CheckGlobalLexical
+        | O::StoreCell
+        | O::StoreCaptured
+        | O::ClearCell
+        | O::SetProto
+        | O::DefineMethod
+        | O::DefineMethodComputed
+        | O::SetFunctionName
+        | O::ThrowType
+        | O::ThrowReference
+        | O::ThrowConstAssign
+        | O::IterClose
+        | O::IterCloseThrow
+        | O::IterCheckObject
+        | O::InstallFields
+        | O::InitFields
+        | O::RunStaticInit
+        | O::CallStaticBlock
+        | O::PutSuperValue
+        | O::InitThisCell
+        | O::InitThisCaptured
+        | O::SetHomeObject
+        | O::NamePrivateMethod
+        | O::PutPrivate
+        | O::DefinePrivate
+        | O::CallPrivateSetter
+        | O::CopyData
+        | O::CopyDataExcluded
+        | O::PutRef
+        | O::Throw => {}
+        #[cfg(feature = "f32")]
+        O::SetF32Elem => {}
+        O::AppendSpread => {
+            if b < ret_mask.len() {
+                ret_mask[b] = RET_UNKNOWN;
+            }
+        }
+        O::IterStart | O::IterStartAsync => {
+            for off in 0..3 {
+                if a + off < ret_mask.len() {
+                    ret_mask[a + off] = 0;
+                }
+            }
+        }
+        O::IterNext | O::IterResult => {
+            if a < ret_mask.len() {
+                ret_mask[a] = RET_UNKNOWN;
+            }
+            if c < ret_mask.len() {
+                ret_mask[c] = 0;
+            }
+        }
+        O::IterCall | O::Yield | O::YieldStar => {
+            if a < ret_mask.len() {
+                ret_mask[a] = RET_UNKNOWN;
+            }
+            if a + 1 < ret_mask.len() {
+                ret_mask[a + 1] = 0;
+            }
+        }
+        O::MakeClass => {
+            if a < ret_mask.len() {
+                ret_mask[a] = 0;
+            }
+            if b < ret_mask.len() {
+                ret_mask[b] = 0;
+            }
+        }
+        _ => {
+            if !insn.has_target() && a < ret_mask.len() {
+                ret_mask[a] = RET_UNKNOWN;
+            }
+        }
+    }
 }
 
 fn step_ownership(

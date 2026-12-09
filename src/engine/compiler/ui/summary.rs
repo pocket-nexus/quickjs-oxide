@@ -292,6 +292,12 @@ enum SymVal {
     },
     /// Top-level `buffer(...)` workspace.
     Workspace(u16),
+    /// Non-root JSX component `props` object (`param 0`), mapping each declared prop name to
+    /// its resolved `SymVal` and any Domain-0 container `ModelPath`s implied by reading it.
+    PropsDict {
+        props: BTreeMap<String, (SymVal, Vec<ModelPath>)>,
+        has_type_annot: bool,
+    },
 }
 
 /// Compute all summaries and run static `D17`–`D19` dialect checks across the linked program.
@@ -310,6 +316,7 @@ pub(crate) fn compute_summaries(
         copying_array_ops: Vec::new(),
         share_pack_crossings: Vec::new(),
         ordinary_calls: Vec::new(),
+        closure_env_stack: Vec::new(),
     };
 
     // Check port capabilities (`PUI620`)
@@ -409,6 +416,7 @@ struct SummaryAnalyzer<'a> {
     copying_array_ops: Vec<CopyingArrayOpRecord>,
     share_pack_crossings: Vec<CrossingReportEntry>,
     ordinary_calls: Vec<OrdinaryCallReportEntry>,
+    closure_env_stack: Vec<BTreeMap<u16, SymVal>>,
 }
 
 impl<'a> SummaryAnalyzer<'a> {
@@ -1037,13 +1045,23 @@ impl<'a> SummaryAnalyzer<'a> {
         // Seed initial argument symbolic values
         let mut arg_syms: Vec<SymVal> = vec![SymVal::Unknown; arg_count.max(4)];
         if arg_count >= 1 {
-            arg_syms[0] = SymVal::ModelSlice {
-                param_idx: 0,
-                domain_id,
-                fields: Vec::new(),
-                ty: param0_ty.clone(),
-                is_array_elem: false,
-            };
+            if matches!(role, ScanRole::EventHandler { .. } | ScanRole::Init) {
+                arg_syms[0] = SymVal::Scalar;
+            } else if matches!(role, ScanRole::View { .. }) && param0_ty.is_none() {
+                if self.closure_env_stack.is_empty() {
+                    arg_syms[0] = self.build_component_props_sym(mod_id, fn_id, &handler_prop_names);
+                } else {
+                    arg_syms[0] = SymVal::Unknown;
+                }
+            } else {
+                arg_syms[0] = SymVal::ModelSlice {
+                    param_idx: 0,
+                    domain_id,
+                    fields: Vec::new(),
+                    ty: param0_ty.clone(),
+                    is_array_elem: false,
+                };
+            }
         }
         if matches!(role, ScanRole::Tx { .. }) && arg_count >= 2 {
             // Check if last parameter is `: Fx` or named `fx`
@@ -1093,8 +1111,12 @@ impl<'a> SummaryAnalyzer<'a> {
         };
 
         let mut stack: Vec<SymVal> = Vec::with_capacity(32);
+        let mut skip_ranges_destr: Vec<Range<usize>> = Vec::new();
 
         for op_idx in 0..ops_len {
+            if skip_ranges_destr.iter().any(|r| r.contains(&op_idx)) {
+                continue;
+            }
             let (op_clone, pc_off) = {
                 let func = &self.prog.modules[mod_id].tree.functions[fn_id];
                 let sop = &func.ops[op_idx];
@@ -1211,7 +1233,16 @@ impl<'a> SummaryAnalyzer<'a> {
                     }
 
                     Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv) => {
-                        if let Some(sym) = self.prog.resolve_fn_closure_symbol(mod_id, fn_id, cv) {
+                        if let Some(captured) = self
+                            .closure_env_stack
+                            .last()
+                            .and_then(|m| m.get(&cv))
+                            .cloned()
+                        {
+                            stack.push(captured);
+                        } else if let Some(sym) =
+                            self.prog.resolve_fn_closure_symbol(mod_id, fn_id, cv)
+                        {
                             if let ResolvedSymbol::Buffer(bidx) = sym {
                                 let bid = self.prog.buffers[bidx].buffer_id;
                                 buffer_reads.insert(bid);
@@ -1319,6 +1350,20 @@ impl<'a> SummaryAnalyzer<'a> {
                             key_c,
                         )
                         .unwrap_or_default();
+                        let is_destr_get = self.prog.modules[mod_id].tree.functions[fn_id]
+                            .ops
+                            .get(op_idx + 1)
+                            .is_some_and(|s| {
+                                matches!(
+                                    s.op,
+                                    IrOp::Bytecode(
+                                        Instruction::InitializeLocal(_)
+                                            | Instruction::PutLocal(_)
+                                            | Instruction::SetLocal(_)
+                                            | Instruction::Dup
+                                    )
+                                )
+                            });
                         let method_sym = match &base {
                             SymVal::Global(g) => SymVal::GlobalMethod {
                                 global: g.clone(),
@@ -1329,7 +1374,7 @@ impl<'a> SummaryAnalyzer<'a> {
                             {
                                 SymVal::HandlerProp(fname)
                             }
-                            SymVal::ModelSlice { .. } => SymVal::SliceMethod {
+                            SymVal::ModelSlice { .. } if !is_destr_get => SymVal::SliceMethod {
                                 slice: Box::new(base),
                                 method: fname,
                             },
@@ -1361,6 +1406,8 @@ impl<'a> SummaryAnalyzer<'a> {
                                 ..
                             } => {
                                 if usize::from(param_idx) < param_reads.len() {
+                                    param_reads[usize::from(param_idx)]
+                                        .insert(ModelPath::ArrayStructure(fields.clone()));
                                     param_reads[usize::from(param_idx)]
                                         .insert(ModelPath::ArrayElements(fields.clone()));
                                 }
@@ -1395,6 +1442,8 @@ impl<'a> SummaryAnalyzer<'a> {
                         } = &base
                             && usize::from(*param_idx) < param_reads.len()
                         {
+                            param_reads[usize::from(*param_idx)]
+                                .insert(ModelPath::ArrayStructure(fields.clone()));
                             param_reads[usize::from(*param_idx)]
                                 .insert(ModelPath::ArrayElements(fields.clone()));
                         }
@@ -1647,6 +1696,50 @@ impl<'a> SummaryAnalyzer<'a> {
                         stack.push(key);
                         stack.push(new_v);
                     }
+                    Instruction::ToObject => {}
+                    Instruction::Goto(init_t_u32) => {
+                        // QuickJS Form-A control-inverted lexical destructuring:
+                        // `op_idx: Goto(init_t); (op_idx+1)..(init_t-1): pattern; (init_t-1): Goto(done_t); init_t..(done_t-1): init_expr; (done_t-1): Goto(op_idx+1)`
+                        let init_t = init_t_u32 as usize;
+                        let matched_destr = {
+                            let func = &self.prog.modules[mod_id].tree.functions[fn_id];
+                            let ops = &func.ops;
+                            if init_t > op_idx + 2
+                                && init_t < ops.len()
+                                && let IrOp::Bytecode(Instruction::Goto(done_t_u32)) =
+                                    ops[init_t - 1].op
+                            {
+                                let done_t = done_t_u32 as usize;
+                                if done_t > init_t + 1
+                                    && done_t <= ops.len()
+                                    && matches!(
+                                        ops[done_t - 1].op,
+                                        IrOp::Bytecode(Instruction::Goto(back_u32))
+                                            if back_u32 as usize == op_idx + 1
+                                    )
+                                {
+                                    Some((init_t, done_t))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((init_t, done_t)) = matched_destr {
+                            let init_sym = self.eval_simple_destr_init_slice(
+                                mod_id,
+                                fn_id,
+                                init_t..(done_t - 1),
+                                &arg_syms,
+                                &local_syms,
+                                &handler_prop_names,
+                                param_reads,
+                            );
+                            stack.push(init_sym);
+                            skip_ranges_destr.push((init_t - 1)..done_t);
+                        }
+                    }
 
                     other => {
                         let (popped, pushed) = other.stack_effect();
@@ -1715,6 +1808,249 @@ impl<'a> SummaryAnalyzer<'a> {
         names
     }
 
+    fn build_component_props_sym(
+        &self,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+        handler_prop_names: &BTreeSet<String>,
+    ) -> SymVal {
+        let mut props = BTreeMap::new();
+        let mut has_type_annot = false;
+        let mut prop_defs: Vec<(ModuleId, String, UiTypeExpr)> = Vec::new();
+        for (fid, pidx, ty) in &self.prog.modules[mod_id].tree.ui_meta.param_types {
+            if *fid == fn_id && *pidx == 0 {
+                has_type_annot = true;
+                self.collect_object_type_properties(mod_id, ty, &mut prop_defs);
+            }
+        }
+        for (type_mod, name, pty) in prop_defs {
+            if handler_prop_names.contains(&name) {
+                props.insert(name.clone(), (SymVal::HandlerProp(name), Vec::new()));
+                continue;
+            }
+            if let Some(prop_mty) = resolve_type_for_hint(self.prog, self.layout, type_mod, &pty) {
+                if prop_mty.is_scalar_or_string() {
+                    props.insert(name, (SymVal::Scalar, Vec::new()));
+                    continue;
+                }
+                if Some(&prop_mty) == self.layout.root_type.as_ref() {
+                    props.insert(
+                        name,
+                        (
+                            SymVal::ModelSlice {
+                                param_idx: 0,
+                                domain_id: 0,
+                                fields: Vec::new(),
+                                ty: Some(prop_mty),
+                                is_array_elem: false,
+                            },
+                            Vec::new(),
+                        ),
+                    );
+                    continue;
+                }
+                let (field_chains, array_elem_chains) =
+                    find_root_chains_for_model_type(self.layout, &prop_mty);
+                if field_chains.len() == 1 && array_elem_chains.is_empty() {
+                    props.insert(
+                        name,
+                        (
+                            SymVal::ModelSlice {
+                                param_idx: 0,
+                                domain_id: 0,
+                                fields: field_chains.into_iter().next().expect("len == 1"),
+                                ty: Some(prop_mty),
+                                is_array_elem: false,
+                            },
+                            Vec::new(),
+                        ),
+                    );
+                } else if !field_chains.is_empty() || !array_elem_chains.is_empty() {
+                    let mut pre_reads = Vec::new();
+                    for fc in field_chains {
+                        pre_reads.push(ModelPath::Field(fc));
+                    }
+                    for ac in array_elem_chains {
+                        pre_reads.push(ModelPath::ArrayElements(ac));
+                    }
+                    props.insert(
+                        name,
+                        (
+                            SymVal::ModelSlice {
+                                param_idx: 0,
+                                domain_id: 0,
+                                fields: Vec::new(),
+                                ty: Some(prop_mty),
+                                is_array_elem: true,
+                            },
+                            pre_reads,
+                        ),
+                    );
+                } else {
+                    props.insert(name, (SymVal::Scalar, Vec::new()));
+                }
+            } else {
+                props.insert(name, (SymVal::Scalar, Vec::new()));
+            }
+        }
+        SymVal::PropsDict {
+            props,
+            has_type_annot,
+        }
+    }
+
+    fn collect_object_type_properties(
+        &self,
+        mod_id: ModuleId,
+        ty: &UiTypeExpr,
+        out: &mut Vec<(ModuleId, String, UiTypeExpr)>,
+    ) {
+        match ty {
+            UiTypeExpr::Object { members, .. } => {
+                for m in members {
+                    if let crate::engine::compiler::ui::front_end::UiObjectMember::Property {
+                        name,
+                        ty: pty,
+                        ..
+                    } = m
+                    {
+                        out.push((mod_id, name.clone(), pty.clone()));
+                    }
+                }
+            }
+            UiTypeExpr::Ref { name: rname, .. } => {
+                match self.prog.resolve_type_name(mod_id, rname) {
+                    Some(crate::engine::compiler::ui::module_graph::ResolvedTypeRef::Interface(
+                        imod,
+                        iidx,
+                    )) => {
+                        for m in &self.prog.modules[imod].tree.ui_meta.interfaces[iidx].members {
+                            if let crate::engine::compiler::ui::front_end::UiObjectMember::Property {
+                                name,
+                                ty: pty,
+                                ..
+                            } = m
+                            {
+                                out.push((imod, name.clone(), pty.clone()));
+                            }
+                        }
+                    }
+                    Some(crate::engine::compiler::ui::module_graph::ResolvedTypeRef::TypeAlias(
+                        amod,
+                        aidx,
+                    )) => {
+                        let rhs = self.prog.modules[amod].tree.ui_meta.type_aliases[aidx]
+                            .ty
+                            .clone();
+                        self.collect_object_type_properties(amod, &rhs, out);
+                    }
+                    _ => {}
+                }
+            }
+            UiTypeExpr::Intersection(parts, _) => {
+                for p in parts {
+                    self.collect_object_type_properties(mod_id, p, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn eval_simple_destr_init_slice(
+        &self,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+        range: Range<usize>,
+        arg_syms: &[SymVal],
+        local_syms: &[SymVal],
+        handler_prop_names: &BTreeSet<String>,
+        param_reads: &mut [BTreeSet<ModelPath>],
+    ) -> SymVal {
+        let func = &self.prog.modules[mod_id].tree.functions[fn_id];
+        let mut cur = None;
+        for sop in &func.ops[range] {
+            match sop.op {
+                IrOp::UiMark(_) | IrOp::EnterScope(_) | IrOp::LeaveScope(_) => {}
+                IrOp::Bytecode(Instruction::GetArg(a)) if cur.is_none() => {
+                    cur = Some(
+                        arg_syms
+                            .get(usize::from(a))
+                            .cloned()
+                            .unwrap_or(SymVal::Unknown),
+                    );
+                }
+                IrOp::Bytecode(Instruction::GetLocal(l) | Instruction::GetLocalCheck(l))
+                    if cur.is_none() =>
+                {
+                    cur = Some(
+                        local_syms
+                            .get(usize::from(l))
+                            .cloned()
+                            .unwrap_or(SymVal::Unknown),
+                    );
+                }
+                IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv))
+                    if cur.is_none() =>
+                {
+                    cur = Some(
+                        self.closure_env_stack
+                            .last()
+                            .and_then(|m| m.get(&cv))
+                            .cloned()
+                            .unwrap_or(SymVal::Unknown),
+                    );
+                }
+                IrOp::Bytecode(Instruction::GetField(kc)) if cur.is_some() => {
+                    let fname = ir_const_string(func, kc).unwrap_or_default();
+                    let base = cur.take().unwrap_or(SymVal::Unknown);
+                    cur = Some(self.step_get_field(
+                        base,
+                        &fname,
+                        handler_prop_names,
+                        param_reads,
+                    ));
+                }
+                IrOp::Bytecode(Instruction::ToObject) => {}
+                _ => return SymVal::Unknown,
+            }
+        }
+        cur.unwrap_or(SymVal::Unknown)
+    }
+
+    fn derive_child_closure_syms(
+        &self,
+        mod_id: ModuleId,
+        child_fn_id: FunctionId,
+        arg_syms: &[SymVal],
+        local_syms: &[SymVal],
+    ) -> BTreeMap<u16, SymVal> {
+        let mut map = BTreeMap::new();
+        let Some(cfunc) = self.prog.modules[mod_id].tree.functions.get(child_fn_id) else {
+            return map;
+        };
+        for (idx, cv) in cfunc.closure_variables.iter().enumerate() {
+            let Ok(cv_u16) = u16::try_from(idx) else {
+                break;
+            };
+            let resolved = match cv.source {
+                ClosureSource::ParentArgument(pa) => arg_syms.get(usize::from(pa)).cloned(),
+                ClosureSource::ParentLocal(pl) => local_syms.get(usize::from(pl)).cloned(),
+                ClosureSource::ParentClosure(pc) => self
+                    .closure_env_stack
+                    .last()
+                    .and_then(|m| m.get(&pc))
+                    .cloned(),
+                _ => None,
+            };
+            if let Some(sv) = resolved
+                && !matches!(sv, SymVal::Unknown)
+            {
+                map.insert(cv_u16, sv);
+            }
+        }
+        map
+    }
+
     fn step_get_field(
         &self,
         base: SymVal,
@@ -1723,6 +2059,29 @@ impl<'a> SummaryAnalyzer<'a> {
         param_reads: &mut [BTreeSet<ModelPath>],
     ) -> SymVal {
         match base {
+            SymVal::PropsDict {
+                props,
+                has_type_annot,
+            } => {
+                if handler_prop_names.contains(fname) {
+                    return SymVal::HandlerProp(fname.to_owned());
+                }
+                if let Some((sv, pre_reads)) = props.get(fname) {
+                    if let Some(r0) = param_reads.first_mut() {
+                        for rp in pre_reads {
+                            r0.insert(rp.clone());
+                        }
+                    }
+                    return sv.clone();
+                }
+                if !has_type_annot {
+                    if let Some(r0) = param_reads.first_mut() {
+                        r0.insert(ModelPath::Field(Vec::new()));
+                    }
+                    return SymVal::Unknown;
+                }
+                SymVal::Scalar
+            }
             SymVal::ModelSlice {
                 param_idx,
                 domain_id,
@@ -1745,7 +2104,15 @@ impl<'a> SummaryAnalyzer<'a> {
                     .and_then(|t| self.layout.resolve_single_field(t, fname));
                 fields.push(fname.to_owned());
                 if usize::from(param_idx) < param_reads.len() && !is_array_elem {
-                    param_reads[usize::from(param_idx)].insert(ModelPath::Field(fields.clone()));
+                    if matches!(next_ty, Some(ModelType::Array(_))) {
+                        param_reads[usize::from(param_idx)]
+                            .insert(ModelPath::ArrayStructure(fields.clone()));
+                        param_reads[usize::from(param_idx)]
+                            .insert(ModelPath::ArrayElements(fields.clone()));
+                    } else {
+                        param_reads[usize::from(param_idx)]
+                            .insert(ModelPath::Field(fields.clone()));
+                    }
                 }
                 if next_ty.as_ref().is_some_and(ModelType::is_scalar_or_string) {
                     SymVal::Scalar
@@ -2205,6 +2572,7 @@ impl<'a> SummaryAnalyzer<'a> {
                                 let mut cb_c = BTreeSet::new();
                                 let mut cb_l = Vec::new();
                                 let mut cb_v = 0usize;
+                                self.closure_env_stack.push(BTreeMap::new());
                                 self.scan_function_ir(
                                     mod_id,
                                     *cb_fid,
@@ -2221,6 +2589,7 @@ impl<'a> SummaryAnalyzer<'a> {
                                     &mut cb_l,
                                     &mut cb_v,
                                 );
+                                self.closure_env_stack.pop();
                             }
                         }
                         if ik == IntrinsicKind::Find
@@ -2413,13 +2782,17 @@ impl<'a> SummaryAnalyzer<'a> {
                             self.record_value_stored_in_container(a, role, mod_id, pc_off, alloc_store_count);
                         }
                         let s_mp = ModelPath::ArrayStructure(fields.clone());
-                        let e_mp = ModelPath::ArrayElements(fields.clone());
+                        let also_elems = mname == "set";
                         if is_conditional {
                             tx_writes.1.insert(s_mp);
-                            tx_writes.1.insert(e_mp);
+                            if also_elems {
+                                tx_writes.1.insert(ModelPath::ArrayElements(fields.clone()));
+                            }
                         } else {
                             tx_writes.0.insert(s_mp);
-                            tx_writes.0.insert(e_mp);
+                            if also_elems {
+                                tx_writes.0.insert(ModelPath::ArrayElements(fields.clone()));
+                            }
                         }
                         if matches!(mname.as_str(), "splice" | "unshift" | "shift" | "insert" | "removeAt" | "removeWhere") {
                             let sp = self.prog.span_at_offset(mod_id, pc_off);
@@ -2917,13 +3290,15 @@ impl<'a> SummaryAnalyzer<'a> {
                 let mut h_c = BTreeSet::new();
                 let mut h_l = Vec::new();
                 let mut h_v = 0usize;
+                let h_env = self.derive_child_closure_syms(mod_id, handler_fid, arg_syms, local_syms);
+                self.closure_env_stack.push(h_env);
                 self.scan_function_ir(
                     mod_id,
                     handler_fid,
                     caller_name,
                     ScanRole::EventHandler { comp_id },
                     domain_id,
-                    param0_ty.cloned(),
+                    None,
                     helpers,
                     &mut h_reads,
                     &mut h_bufs,
@@ -2933,6 +3308,7 @@ impl<'a> SummaryAnalyzer<'a> {
                     &mut h_l,
                     &mut h_v,
                 );
+                self.closure_env_stack.pop();
                 return;
             }
         }
@@ -3001,6 +3377,9 @@ impl<'a> SummaryAnalyzer<'a> {
                         let mut c_w = (BTreeSet::new(), BTreeSet::new(), Vec::new());
                         let mut c_l = Vec::new();
                         let mut c_v = 0usize;
+                        let c_env =
+                            self.derive_child_closure_syms(mod_id, child_fn, arg_syms, local_syms);
+                        self.closure_env_stack.push(c_env);
                         self.scan_function_ir(
                             mod_id,
                             child_fn,
@@ -3017,6 +3396,13 @@ impl<'a> SummaryAnalyzer<'a> {
                             &mut c_l,
                             &mut c_v,
                         );
+                        self.closure_env_stack.pop();
+                        if !is_event_attr
+                            && let Some(r0) = param_reads.first_mut()
+                            && let Some(cr0) = c_reads.into_iter().next()
+                        {
+                            r0.extend(cr0);
+                        }
                     }
                     stack.push(cfid.map_or(SymVal::Unknown, SymVal::Closure));
                 }
@@ -3035,7 +3421,16 @@ impl<'a> SummaryAnalyzer<'a> {
                             .unwrap_or(SymVal::Unknown),
                     ),
                     Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv) => {
-                        if let Some(sym) = self.prog.resolve_fn_closure_symbol(mod_id, fn_id, cv) {
+                        if let Some(captured) = self
+                            .closure_env_stack
+                            .last()
+                            .and_then(|m| m.get(&cv))
+                            .cloned()
+                        {
+                            stack.push(captured);
+                        } else if let Some(sym) =
+                            self.prog.resolve_fn_closure_symbol(mod_id, fn_id, cv)
+                        {
                             if let ResolvedSymbol::Buffer(bidx) = sym {
                                 let bid = self.prog.buffers[bidx].buffer_id;
                                 buffer_reads.insert(bid);
@@ -3230,4 +3625,112 @@ pub fn is_on_handler_name(name: &str) -> bool {
     name.len() >= 3
         && name.starts_with("on")
         && name.as_bytes()[2].is_ascii_uppercase()
+}
+
+fn find_root_chains_for_model_type(
+    layout: &ModelLayout,
+    target: &ModelType,
+) -> (Vec<Vec<String>>, Vec<Vec<String>>) {
+    fn walk(
+        layout: &ModelLayout,
+        cur: &ModelType,
+        target: &ModelType,
+        prefix: Vec<String>,
+        under_array: Option<Vec<String>>,
+        visited: &mut BTreeSet<usize>,
+        fields_out: &mut Vec<Vec<String>>,
+        arrays_out: &mut Vec<Vec<String>>,
+    ) {
+        if cur == target {
+            if let Some(arr_p) = under_array {
+                if !arrays_out.contains(&arr_p) {
+                    arrays_out.push(arr_p);
+                }
+            } else if !fields_out.contains(&prefix) {
+                fields_out.push(prefix);
+            }
+            return;
+        }
+        match cur {
+            ModelType::Struct(sid) => {
+                if visited.insert(*sid) {
+                    if let Some(st) = layout.structs.get(*sid) {
+                        for f in &st.fields {
+                            let mut next_p = prefix.clone();
+                            next_p.push(f.name.clone());
+                            walk(
+                                layout,
+                                &f.ty,
+                                target,
+                                next_p,
+                                under_array.clone(),
+                                visited,
+                                fields_out,
+                                arrays_out,
+                            );
+                        }
+                    }
+                    visited.remove(sid);
+                }
+            }
+            ModelType::Array(elem) => {
+                let next_arr = Some(under_array.unwrap_or_else(|| prefix.clone()));
+                walk(
+                    layout,
+                    elem,
+                    target,
+                    prefix,
+                    next_arr,
+                    visited,
+                    fields_out,
+                    arrays_out,
+                );
+            }
+            ModelType::Nullable(inner) => {
+                walk(
+                    layout,
+                    inner,
+                    target,
+                    prefix,
+                    under_array,
+                    visited,
+                    fields_out,
+                    arrays_out,
+                );
+            }
+            ModelType::DiscriminatedUnion { variants, .. } => {
+                for (_, vsid) in variants {
+                    let vty = ModelType::Struct(*vsid);
+                    walk(
+                        layout,
+                        &vty,
+                        target,
+                        prefix.clone(),
+                        under_array.clone(),
+                        visited,
+                        fields_out,
+                        arrays_out,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut fields_out = Vec::new();
+    let mut arrays_out = Vec::new();
+    if let Some(ref root_ty) = layout.root_type {
+        let mut visited = BTreeSet::new();
+        walk(
+            layout,
+            root_ty,
+            target,
+            Vec::new(),
+            None,
+            &mut visited,
+            &mut fields_out,
+            &mut arrays_out,
+        );
+    }
+    (fields_out, arrays_out)
 }

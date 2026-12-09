@@ -20,11 +20,10 @@ import {
   PRE_FLAG_CHECKPOINT,
   PRE_FLAG_STEP,
   PRE_FLAG_VIEW,
-  PROP_ID,
   ROOT_NODE_ID,
-  packTouchWord,
-  resolveButtonMask,
+  __pui_bootHooks,
 } from "./kernel/constants";
+import { __pui_flushOps } from "./kernel/cmd_buf";
 import {
   type FrameCostMetrics,
   type HostOpEncoding,
@@ -39,6 +38,14 @@ import {
   __pui_typeIntoActiveInput,
 } from "./kernel/input";
 import {
+  PROP_ID,
+  __pui_enableTreeTracking,
+  __pui_findNodeByDebugName,
+  __pui_getNodeDebugName,
+  packTouchWord,
+  resolveButtonMask,
+} from "./kernel/node_tree";
+import {
   type RecordedPortCommand,
   type RecordedPortRequest,
   __pui_clearCommandHistory,
@@ -52,14 +59,18 @@ import {
   __pui_setReplaySuppressPorts,
   kernelFxOutlet,
 } from "./kernel/ports";
-import { type RecordedMessage, __pui_getDevMessages } from "./kernel/queue";
+import {
+  type RecordedMessage,
+  __pui_getDevMessages,
+  __pui_setDevMessageLog,
+} from "./kernel/queue";
 import {
   __pui_resetAllKernelState,
   __pui_withDispatchPhase,
   createDraftProxy,
   createMountedProtocolApp,
 } from "./kernel/runtime";
-import { __pui_findNodeByDebugName, __pui_getNodeDebugName } from "./kernel/slots";
+import { __pui_setDuplicateKeyCheck } from "./kernel/lists";
 import type {
   AppDefinition,
   HitRect,
@@ -729,8 +740,13 @@ export function mountTest<M>(
   });
 
   globalThis.ui = host.ui;
+  __pui_enableTreeTracking();
+  __pui_setDuplicateKeyCheck(true);
   __pui_resetAllKernelState();
-  __pui_setOpEncoding(options.encoding ?? "direct");
+  __pui_setDevMessageLog(true);
+  const encMode = options.encoding ?? "direct";
+  __pui_setOpEncoding(encMode);
+  __pui_bootHooks.flushOps = encMode === "buffer" ? __pui_flushOps : undefined;
   __pui_setReplaySuppressPorts(Boolean(options.suppressPorts));
   __pui_clearCommandHistory();
 
@@ -1160,6 +1176,8 @@ export function replay<M>(
   });
 
   globalThis.ui = host.ui;
+  __pui_enableTreeTracking();
+  __pui_setDuplicateKeyCheck(true);
   __pui_resetAllKernelState();
   __pui_setOpEncoding(options?.encoding ?? "direct");
   __pui_setReplaySuppressPorts(true);

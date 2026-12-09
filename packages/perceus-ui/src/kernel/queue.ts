@@ -9,10 +9,10 @@
 import {
   LENS_PATH_SYMBOL,
   RAW_TARGET_SYMBOL,
-  assertPlainData,
-  clone,
-  deepFreezePlain,
-} from "./codecs";
+  __pui_assertPlainDataOrBasic,
+  __pui_clonePlainOrBasic,
+  __pui_freezePlainOrBasic,
+} from "./constants";
 
 export type LensSegment =
   | { readonly kind: "field"; readonly prop: string }
@@ -47,16 +47,12 @@ const ARG_PLAIN_VALUE = 6;
 let maxQueueCapacity = 1024;
 let overflowPolicy: "drop-oldest" | "stop" = "drop-oldest";
 
-// Parallel ring buffer arrays
+// Interleaved 5-word ring buffer (`[txId, lensSlot, rowKeyStrIdx, argStart, argCount]` per slot) + `msgRowKeyNum`
 let msgCap = 256;
 let msgHead = 0;
 let msgCount = 0;
-let msgTxId = new Int32Array(msgCap);
-let msgLensSlot = new Int32Array(msgCap);
+let msgWords = new Int32Array(msgCap * 5);
 let msgRowKeyNum = new Float64Array(msgCap);
-let msgRowKeyStrIdx = new Int32Array(msgCap);
-let msgArgStart = new Int32Array(msgCap);
-let msgArgCount = new Int32Array(msgCap);
 
 // Lens table (pure path descriptors, zero model object references!)
 const lensStore: LensPath[] = [[]];
@@ -70,9 +66,9 @@ let argStrIdx = new Int32Array(argCap);
 const argStrings: string[] = [];
 const argValues: unknown[] = [];
 
-// DevTools message log channel
+// DevTools message log channel (disabled by default in release; enabled by `test.ts` or `__pui_devtools_enabled`)
 let messageSeq = 0;
-let devLoggingEnabled = true;
+let devLoggingEnabled = false;
 const devMessageLog: RecordedMessage[] = [];
 const txNameRegistry = new Map<number, string>();
 const txDirtyRegistry = new Map<number, string>();
@@ -115,29 +111,23 @@ export function __pui_clearDevMessages(): void {
 
 function growMsgRing(): void {
   const newCap = msgCap * 2;
-  const nextTx = new Int32Array(newCap);
-  const nextLens = new Int32Array(newCap);
+  const nextWords = new Int32Array(newCap * 5);
   const nextKeyN = new Float64Array(newCap);
-  const nextKeyS = new Int32Array(newCap);
-  const nextArgS = new Int32Array(newCap);
-  const nextArgC = new Int32Array(newCap);
 
   for (let i = 0; i < msgCount; i++) {
     const idx = (msgHead + i) % msgCap;
-    nextTx[i] = msgTxId[idx]!;
-    nextLens[i] = msgLensSlot[idx]!;
+    const sb = idx * 5;
+    const db = i * 5;
+    nextWords[db] = msgWords[sb]!;
+    nextWords[db + 1] = msgWords[sb + 1]!;
+    nextWords[db + 2] = msgWords[sb + 2]!;
+    nextWords[db + 3] = msgWords[sb + 3]!;
+    nextWords[db + 4] = msgWords[sb + 4]!;
     nextKeyN[i] = msgRowKeyNum[idx]!;
-    nextKeyS[i] = msgRowKeyStrIdx[idx]!;
-    nextArgS[i] = msgArgStart[idx]!;
-    nextArgC[i] = msgArgCount[idx]!;
   }
 
-  msgTxId = nextTx;
-  msgLensSlot = nextLens;
+  msgWords = nextWords;
   msgRowKeyNum = nextKeyN;
-  msgRowKeyStrIdx = nextKeyS;
-  msgArgStart = nextArgS;
-  msgArgCount = nextArgC;
   msgHead = 0;
   msgCap = newCap;
 }
@@ -204,7 +194,7 @@ function assertTxPlainArgument(value: unknown, seen?: Set<object>): void {
     return;
   }
   try {
-    assertPlainData(value, "Transaction argument", seen);
+    __pui_assertPlainDataOrBasic(value, "Transaction argument", seen);
   } catch (err) {
     const msg = err instanceof Error ? err.message.replace(/^PUI103:/, "PUI221:") : String(err);
     throw new TypeError(msg);
@@ -305,7 +295,7 @@ function writeFlatArg(value: unknown, allowResultEnvelope = true): void {
   ensureArgArena(1);
   argKind[argTop] = ARG_PLAIN_VALUE;
   const valIdx = argValues.length;
-  argValues.push(deepFreezePlain(clone(value)));
+  argValues.push(__pui_freezePlainOrBasic(__pui_clonePlainOrBasic(value)));
   argStrIdx[argTop] = valIdx;
   argTop += 1;
 }
@@ -335,7 +325,7 @@ function readFlatArg(cursor: { pos: number }): unknown {
       return obj;
     }
     case ARG_PLAIN_VALUE:
-      return clone(argValues[argStrIdx[pos]!]);
+      return __pui_clonePlainOrBasic(argValues[argStrIdx[pos]!]);
     default:
       return undefined;
   }
@@ -395,14 +385,15 @@ export function __pui_dispatch(
 
   const slot = (msgHead + msgCount) % msgCap;
   const lensId = lens.length === 0 ? 0 : lensStore.push(lens) - 1;
-
-  msgTxId[slot] = txId;
-  msgLensSlot[slot] = lensId;
-  msgArgStart[slot] = startOffset;
-  msgArgCount[slot] = args.length;
+  const wb = slot * 5;
+  msgWords[wb] = txId;
+  msgWords[wb + 1] = lensId;
+  msgWords[wb + 2] = -1;
+  msgWords[wb + 3] = startOffset;
+  msgWords[wb + 4] = args.length;
   msgCount += 1;
 
-  if (devLoggingEnabled) {
+  if (devLoggingEnabled || globalThis.__pui_devtools_enabled === true) {
     // Reconstruct scalar snapshot from arena so no input object reference is retained
     const cursor = { pos: startOffset };
     const snapArgs: unknown[] = [];
@@ -427,6 +418,62 @@ export function __pui_queueSize(): number {
   return msgCount;
 }
 
+export { msgCount as __pui_Q_COUNT };
+
+/**
+ * Fast 0-arg root-lens enqueue (`__pui_enqueue0`): zero `arguments`, zero Symbol lookup,
+ * zero devtools unflatten allocation when devtools logging is off.
+ */
+export function __pui_enqueue0(txId: number): void {
+  if (msgCount >= maxQueueCapacity) {
+    onOverflowCallback?.(overflowPolicy, maxQueueCapacity);
+    if (overflowPolicy === "stop") {
+      throw new Error(`Perceus-UI: message queue exceeded maximum capacity (${maxQueueCapacity})`);
+    }
+    msgHead = (msgHead + 1) % msgCap;
+    msgCount -= 1;
+  }
+  if (msgCount >= msgCap) {
+    growMsgRing();
+  }
+  const slot = (msgHead + msgCount) % msgCap;
+  const wb = slot * 5;
+  msgWords[wb] = txId;
+  msgWords[wb + 1] = 0;
+  msgWords[wb + 2] = -1;
+  msgWords[wb + 3] = argTop;
+  msgWords[wb + 4] = 0;
+  msgRowKeyNum[slot] = 0;
+  msgCount += 1;
+  if (devLoggingEnabled || globalThis.__pui_devtools_enabled === true) {
+    devMessageLog.push({
+      seq: ++messageSeq,
+      tick: currentTickForLog,
+      txId,
+      txName: __pui_getTxName(txId),
+      lens: [],
+      args: [],
+      dirtyBits: __pui_getTxDirtyBits(txId),
+    });
+  }
+}
+
+/**
+ * Single-message 0-arg root-lens fast pop (`__pui_popFastRoot0`):
+ * If the queue holds exactly 1 message with `lensId === 0 && argCount === 0`,
+ * pops and compacts in O(1) and returns `txId >= 0`; otherwise returns `-1`.
+ */
+export function __pui_popFastRoot0(): number {
+  if (msgCount !== 1) return -1;
+  const wb = msgHead * 5;
+  if (msgWords[wb + 1]! !== 0 || msgWords[wb + 4]! !== 0) return -1;
+  const id = msgWords[wb]!;
+  msgHead = 0;
+  msgCount = 0;
+  argTop = 0;
+  return id;
+}
+
 export interface DequeuedMessage {
   readonly txId: number;
   readonly lens: LensPath;
@@ -436,17 +483,16 @@ export interface DequeuedMessage {
 
 export function __pui_popMessage(): DequeuedMessage | null {
   if (msgCount === 0) return null;
-  const slot = msgHead;
+  const wb = msgHead * 5;
   msgHead = (msgHead + 1) % msgCap;
   msgCount -= 1;
 
-  const txId = msgTxId[slot]!;
-  const lensId = msgLensSlot[slot]!;
-  const lens = lensStore[lensId] ?? [];
-  const argStart = msgArgStart[slot]!;
-  const argCount = msgArgCount[slot]!;
-
-  return { txId, lens, argStart, argCount };
+  return {
+    txId: msgWords[wb]!,
+    lens: lensStore[msgWords[wb + 1]!] ?? [],
+    argStart: msgWords[wb + 3]!,
+    argCount: msgWords[wb + 4]!,
+  };
 }
 
 // ---- Zero-allocation scalar AOT queue entry points (`Implementation §6.2`) ----
@@ -496,12 +542,13 @@ export function __pui_commitAotMessage(
     growMsgRing();
   }
   const slot = (msgHead + msgCount) % msgCap;
-  msgTxId[slot] = txId;
-  msgLensSlot[slot] = lensId;
+  const wb = slot * 5;
+  msgWords[wb] = txId;
+  msgWords[wb + 1] = lensId;
+  msgWords[wb + 2] = rowKeyStr.length > 0 ? argStrings.push(rowKeyStr) - 1 : -1;
+  msgWords[wb + 3] = argStart;
+  msgWords[wb + 4] = argCount;
   msgRowKeyNum[slot] = rowKeyNum;
-  msgRowKeyStrIdx[slot] = rowKeyStr.length > 0 ? argStrings.push(rowKeyStr) - 1 : -1;
-  msgArgStart[slot] = argStart;
-  msgArgCount[slot] = argCount;
   msgCount += 1;
 
   if (globalThis.__pui_devtools_enabled === true) {
@@ -534,11 +581,11 @@ export function __pui_popMessageSlot(): number {
 }
 
 export function __pui_slotTxId(slot: number): number {
-  return msgTxId[slot]!;
+  return msgWords[slot * 5]!;
 }
 
 export function __pui_slotLensId(slot: number): number {
-  return msgLensSlot[slot]!;
+  return msgWords[slot * 5 + 1]!;
 }
 
 export function __pui_slotRowKeyNum(slot: number): number {
@@ -546,16 +593,16 @@ export function __pui_slotRowKeyNum(slot: number): number {
 }
 
 export function __pui_slotRowKeyStr(slot: number): string {
-  const sidx = msgRowKeyStrIdx[slot]!;
+  const sidx = msgWords[slot * 5 + 2]!;
   return sidx >= 0 ? (argStrings[sidx] ?? "") : "";
 }
 
 export function __pui_slotArgStart(slot: number): number {
-  return msgArgStart[slot]!;
+  return msgWords[slot * 5 + 3]!;
 }
 
 export function __pui_slotArgCount(slot: number): number {
-  return msgArgCount[slot]!;
+  return msgWords[slot * 5 + 4]!;
 }
 
 export function __pui_readArgNum(argOffset: number): number {

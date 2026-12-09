@@ -41,7 +41,7 @@ use crate::engine::compiler::ui::summary::{ModelPath, ProgramSummaries};
 use crate::engine::compiler::ui::tx::{
     CompiledTransactions, DirtyRuntimeSlots, LensKind, LensRegistry, OwnershipObligation,
     bind_bundle_local_in_module_fn, decouple_tx_fx_callbacks_from_param0,
-    inline_nav_read_helpers_in_fn, sanitize_ident,
+    inline_nav_read_helpers_in_fn,
 };
 use crate::engine::value::{JsString, PrimitiveValue};
 
@@ -150,10 +150,11 @@ pub fn host_style_prop_id(name: &str) -> Option<i32> {
 /// Complete compiled view, hoisted handler, and subscription artifacts ready for `codegen.rs`.
 pub struct CompiledViews {
     pub root_mount_local: Option<u16>,
-    pub root_patch_local: Option<u16>,
+    pub root_direct_patch: Option<(String, u16)>,
     pub root_unmount_local: Option<u16>,
     pub subs_fn_local: Option<u16>,
     pub event_dispatcher_local: u16,
+    pub has_events: bool,
     pub last_mounted_inst_local: u16,
     pub root_inst_local: u16,
     pub fn_inits: Vec<(u16, u32)>,
@@ -226,6 +227,8 @@ struct KernelLocals {
     branch_pend_branch: u16,
     branch_pend_inst: u16,
     branch_pend_node: u16,
+    for_stage_begin: u16,
+    for_stage_end: u16,
     for_stage_reset: u16,
     for_stage_num: u16,
     for_stage_str: u16,
@@ -241,11 +244,19 @@ struct KernelLocals {
     for_record_mount_cursor: u16,
     for_apply_move_cursor: u16,
     for_apply_keep_cursor: u16,
+    stg_num: u16,
+    stg_str: u16,
+    stg_orig: u16,
+    plan_words: u16,
+    reg_insts: u16,
+    reg_nodes: u16,
+    reg_parent: u16,
     begin_aot_msg: u16,
     push_arg_num: u16,
     push_arg_bool: u16,
     push_arg_str: u16,
     commit_aot_msg: u16,
+    enqueue0: u16,
     dispatch_generic: u16,
     sub_every: u16,
     sub_after: u16,
@@ -253,6 +264,22 @@ struct KernelLocals {
     sub_button: u16,
     sub_listen: u16,
     sub_task: u16,
+    cost: u16,
+    inst_nb: u16,
+    inst_qb: u16,
+    inst_vb: u16,
+    inst_cnb: u16,
+    inst_csb: u16,
+    inst_lnb: u16,
+    inst_lsb: u16,
+    frame_local_dirty: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DirectHostLocals {
+    style: u16,
+    prop: u16,
+    text: u16,
 }
 
 impl KernelLocals {
@@ -320,6 +347,8 @@ impl KernelLocals {
             branch_pend_branch: g("__pui_branchPendingUnmountBranch")?,
             branch_pend_inst: g("__pui_branchPendingUnmountInst")?,
             branch_pend_node: g("__pui_branchPendingUnmountNode")?,
+            for_stage_begin: g("__pui_forStageBegin")?,
+            for_stage_end: g("__pui_forStageEnd")?,
             for_stage_reset: g("__pui_forStageReset")?,
             for_stage_num: g("__pui_forStageNum")?,
             for_stage_str: g("__pui_forStageStr")?,
@@ -335,11 +364,19 @@ impl KernelLocals {
             for_record_mount_cursor: g("__pui_forRecordMountCursor")?,
             for_apply_move_cursor: g("__pui_forApplyMoveCursor")?,
             for_apply_keep_cursor: g("__pui_forApplyKeepCursor")?,
+            stg_num: g("__pui_STG_NUM")?,
+            stg_str: g("__pui_STG_STR")?,
+            stg_orig: g("__pui_STG_ORIG")?,
+            plan_words: g("__pui_PLAN_WORDS")?,
+            reg_insts: g("__pui_REG_INSTS")?,
+            reg_nodes: g("__pui_REG_NODES")?,
+            reg_parent: g("__pui_REG_PARENT")?,
             begin_aot_msg: g("__pui_beginAotMessage")?,
             push_arg_num: g("__pui_pushArgNum")?,
             push_arg_bool: g("__pui_pushArgBool")?,
             push_arg_str: g("__pui_pushArgStr")?,
             commit_aot_msg: g("__pui_commitAotMessage")?,
+            enqueue0: g("__pui_enqueue0")?,
             dispatch_generic: g("__pui_dispatch")?,
             sub_every: g("__pui_subEvery")?,
             sub_after: g("__pui_subAfter")?,
@@ -347,6 +384,15 @@ impl KernelLocals {
             sub_button: g("__pui_subButton")?,
             sub_listen: g("__pui_subListen")?,
             sub_task: g("__pui_subTask")?,
+            cost: g("__pui_COST")?,
+            inst_nb: g("__pui_INST_NB")?,
+            inst_qb: g("__pui_INST_QB")?,
+            inst_vb: g("__pui_INST_VB")?,
+            inst_cnb: g("__pui_INST_CNB")?,
+            inst_csb: g("__pui_INST_CSB")?,
+            inst_lnb: g("__pui_INST_LNB")?,
+            inst_lsb: g("__pui_INST_LSB")?,
+            frame_local_dirty: g("__pui_FRAME_LOCAL_DIRTY")?,
         })
     }
 }
@@ -691,6 +737,9 @@ pub(crate) struct ViewCompiler<'a> {
     root_hint: TsTypeHint,
     last_mounted_inst_local: u16,
     root_inst_local: u16,
+    host_encoding: HostEncoding,
+    direct_host: Option<DirectHostLocals>,
+    dirty_bits_enabled: bool,
     next_unit_id: usize,
     next_group_id: i32,
     event_groups: Vec<HoistedEventGroup>,
@@ -712,8 +761,25 @@ pub(crate) fn compile_views(
     lenses: &mut LensRegistry,
     linker: &mut ModuleIrLinker,
     links: &BundleModuleLinks,
+    host_encoding: HostEncoding,
+    dirty_bits_enabled: bool,
 ) -> Result<CompiledViews, String> {
     let k = KernelLocals::resolve(links, prog)?;
+    let direct_host = if host_encoding == HostEncoding::Direct {
+        Some(DirectHostLocals {
+            style: linker
+                .bundle
+                .alloc_local(None, false, false, TsTypeHint::Unknown)?,
+            prop: linker
+                .bundle
+                .alloc_local(None, false, false, TsTypeHint::Unknown)?,
+            text: linker
+                .bundle
+                .alloc_local(None, false, false, TsTypeHint::Unknown)?,
+        })
+    } else {
+        None
+    };
     let last_mounted_inst_local = linker.bundle.alloc_local(
         Some("__pui_last_mounted_inst"),
         false,
@@ -767,6 +833,9 @@ pub(crate) fn compile_views(
         root_hint,
         last_mounted_inst_local,
         root_inst_local,
+        host_encoding,
+        direct_host,
+        dirty_bits_enabled,
         next_unit_id: 1,
         next_group_id: 1,
         event_groups: Vec::new(),
@@ -778,7 +847,7 @@ pub(crate) fn compile_views(
 
     // 1. Compile root `view` component if present
     let mut root_mount_local = None;
-    let mut root_patch_local = None;
+    let mut root_direct_patch = None;
     let mut root_unmount_local = None;
 
     if let Some(app) = vc.prog.app.clone()
@@ -818,6 +887,43 @@ pub(crate) fn compile_views(
         )?;
         let mut emb = StackFnBuilder::new(Some("__pui_view_mount"));
         emb.add_param("m", vc.root_hint)?;
+        if let Some(dh) = vc.direct_host {
+            // Refresh direct non-retaining host function handles (`ui.setStyle`, `ui.setProp`,
+            // `ui.replaceText ?? ui.setText`) once per mount session (`E3`!).
+            let gt_gcv = vc.linker.ensure_global("globalThis")?;
+            let gt_cv = emb.capture_parent_global(gt_gcv, "globalThis")?;
+            let hs_cv = emb.capture_parent_local(dh.style, "__pui_h_style", false, false)?;
+            let hp_cv = emb.capture_parent_local(dh.prop, "__pui_h_prop", false, false)?;
+            let ht_cv = emb.capture_parent_local(dh.text, "__pui_h_text", false, false)?;
+            let ui_tmp = emb.alloc_local(None, false, false, TsTypeHint::Unknown)?;
+            let rt_tmp = emb.alloc_local(None, false, false, TsTypeHint::Unknown)?;
+            emb.emit(Instruction::GetVar(gt_cv));
+            emb.get_field("ui")?;
+            emb.emit(Instruction::PutLocal(ui_tmp));
+            emb.emit(Instruction::GetLocal(ui_tmp));
+            emb.get_field("setStyle")?;
+            emb.emit(Instruction::PutVarRef(hs_cv));
+            emb.emit(Instruction::GetLocal(ui_tmp));
+            emb.get_field("setProp")?;
+            emb.emit(Instruction::PutVarRef(hp_cv));
+            emb.emit(Instruction::GetLocal(ui_tmp));
+            emb.get_field("replaceText")?;
+            emb.emit(Instruction::SetLocal(rt_tmp));
+            emb.emit(Instruction::TypeOf);
+            emb.push_str("function")?;
+            emb.emit(Instruction::StrictEq);
+            let use_set_text = emb.new_label();
+            let text_done = emb.new_label();
+            emb.emit_jump(JumpOp::IfFalse, use_set_text);
+            emb.emit(Instruction::GetLocal(rt_tmp));
+            emb.emit(Instruction::PutVarRef(ht_cv));
+            emb.emit_jump(JumpOp::Goto, text_done);
+            emb.bind_label(use_set_text)?;
+            emb.emit(Instruction::GetLocal(ui_tmp));
+            emb.get_field("setText")?;
+            emb.emit(Instruction::PutVarRef(ht_cv));
+            emb.bind_label(text_done)?;
+        }
         let m_cv = emb.capture_parent_local(m_loc, &m_name, false, false)?;
         let lmi_cv = emb.capture_parent_local(
             vc.last_mounted_inst_local,
@@ -841,28 +947,6 @@ pub(crate) fn compile_views(
         let emb_c = vc.linker.bundle.add_child(emb_uf)?;
         vc.fn_inits.push((entry_mount_loc, emb_c));
 
-        let entry_patch_loc = vc.linker.bundle.alloc_local(
-            Some("__pui_view_patch"),
-            false,
-            false,
-            TsTypeHint::Unknown,
-        )?;
-        let mut epb = StackFnBuilder::new(Some("__pui_view_patch"));
-        epb.add_param("m", vc.root_hint)?;
-        let p_cv = epb.capture_parent_local(p_loc, &p_name, false, false)?;
-        let ri_cv2 =
-            epb.capture_parent_local(vc.root_inst_local, "__pui_root_inst", false, false)?;
-        epb.emit(Instruction::GetVarRef(p_cv));
-        epb.emit(Instruction::GetArg(0));
-        epb.emit(Instruction::GetVarRef(ri_cv2));
-        epb.emit(Instruction::Call(2));
-        epb.emit(Instruction::Drop);
-        epb.emit(Instruction::Undefined);
-        epb.emit(Instruction::Return);
-        let epb_uf = epb.finish("__pui_view.ts", vc.schemas.clone())?;
-        let epb_c = vc.linker.bundle.add_child(epb_uf)?;
-        vc.fn_inits.push((entry_patch_loc, epb_c));
-
         if vc.root_ty.is_linear_heap() {
             vc.obligations.push((
                 "__pui_view_mount".to_owned(),
@@ -870,16 +954,10 @@ pub(crate) fn compile_views(
                 root_comp.span,
                 false,
             ));
-            vc.obligations.push((
-                "__pui_view_patch".to_owned(),
-                root_comp.module_id,
-                root_comp.span,
-                false,
-            ));
         }
 
         root_mount_local = Some(entry_mount_loc);
-        root_patch_local = Some(entry_patch_loc);
+        root_direct_patch = Some((p_name, p_loc));
         root_unmount_local = Some(u_loc);
     }
 
@@ -887,14 +965,16 @@ pub(crate) fn compile_views(
     let subs_fn_local = vc.compile_subscriptions_fn()?;
 
     // 3. Emit central hoisted event dispatcher `__pui_aot_dispatch_event(hid, inst, evMask, a0, a1)`
+    let has_events = !vc.event_groups.is_empty();
     let event_dispatcher_local = vc.build_central_event_dispatcher()?;
 
     Ok(CompiledViews {
         root_mount_local,
-        root_patch_local,
+        root_direct_patch,
         root_unmount_local,
         subs_fn_local,
         event_dispatcher_local,
+        has_events,
         last_mounted_inst_local,
         root_inst_local,
         fn_inits: vc.fn_inits,
@@ -916,22 +996,42 @@ struct UnitSlotPlaceholders {
     pc_loc_nums: usize,
     pc_loc_strs: usize,
     pc_vals: usize,
+    mount_loads_lbl: crate::engine::compiler::ui::emitter::LabelId,
+    mount_body_lbl: crate::engine::compiler::ui::emitter::LabelId,
+    p_inst_arg: u16,
     patch_guard_lbl: crate::engine::compiler::ui::emitter::LabelId,
     patch_body_lbl: crate::engine::compiler::ui::emitter::LabelId,
 }
 
 impl<'a> ViewCompiler<'a> {
+    fn emit_bump_cost(
+        b: &mut StackFnBuilder,
+        cost_loc: u16,
+        slot_idx: i32,
+        delta: i32,
+    ) -> Result<(), String> {
+        let cv = b.capture_parent_local(cost_loc, "__pui_COST", true, true)?;
+        b.emit(Instruction::GetVarRef(cv));
+        b.push_i32(slot_idx);
+        b.emit(Instruction::GetVarRef(cv));
+        b.push_i32(slot_idx);
+        b.emit(Instruction::GetArrayEl);
+        b.push_i32(delta);
+        b.emit(Instruction::Add);
+        b.emit(Instruction::PutArrayEl);
+        Ok(())
+    }
+
     fn open_unit(
         &mut self,
-        label: &str,
+        _label: &str,
         ctx_arg_hints: &[(String, TsTypeHint)],
     ) -> Result<(UnitBuilders, UnitSlotPlaceholders), String> {
         let uid = self.next_unit_id;
         self.next_unit_id += 1;
-        let clean = sanitize_ident(label);
-        let mount_name = format!("__pui_U{uid}_{clean}_mount");
-        let patch_name = format!("__pui_U{uid}_{clean}_patch");
-        let unmount_name = format!("__pui_U{uid}_{clean}_unmount");
+        let mount_name = format!("$M{uid}");
+        let patch_name = format!("$P{uid}");
+        let unmount_name = format!("$U{uid}");
         let comp_type_id = (100 + uid) as i32;
 
         let mut mb = StackFnBuilder::new(Some(&mount_name));
@@ -939,18 +1039,18 @@ impl<'a> ViewCompiler<'a> {
         for (an, ah) in ctx_arg_hints {
             mb.add_param(an, *ah)?;
         }
-        mb.add_param("parent", TsTypeHint::Number)?;
-        mb.add_param("anchor", TsTypeHint::Number)?;
+        mb.add_param("p", TsTypeHint::Number)?;
+        mb.add_param("a", TsTypeHint::Number)?;
         mb.set_return_hint(TsTypeHint::Number);
 
-        let m_inst = mb.alloc_local(Some("inst"), false, false, TsTypeHint::Number)?;
-        let m_nb = mb.alloc_local(Some("nb"), false, false, TsTypeHint::Number)?;
-        let m_qb = mb.alloc_local(Some("qb"), false, false, TsTypeHint::Number)?;
-        let m_vb = mb.alloc_local(Some("vb"), false, false, TsTypeHint::Number)?;
-        let m_cnb = mb.alloc_local(Some("cnb"), false, false, TsTypeHint::Number)?;
-        let m_csb = mb.alloc_local(Some("csb"), false, false, TsTypeHint::Number)?;
-        let m_lnb = mb.alloc_local(Some("lnb"), false, false, TsTypeHint::Number)?;
-        let m_lsb = mb.alloc_local(Some("lsb"), false, false, TsTypeHint::Number)?;
+        let m_inst = mb.alloc_local(None, false, false, TsTypeHint::Number)?;
+        let m_nb = mb.alloc_local(None, false, false, TsTypeHint::Number)?;
+        let m_qb = mb.alloc_local(None, false, false, TsTypeHint::Number)?;
+        let m_vb = mb.alloc_local(None, false, false, TsTypeHint::Number)?;
+        let m_cnb = mb.alloc_local(None, false, false, TsTypeHint::Number)?;
+        let m_csb = mb.alloc_local(None, false, false, TsTypeHint::Number)?;
+        let m_lnb = mb.alloc_local(None, false, false, TsTypeHint::Number)?;
+        let m_lsb = mb.alloc_local(None, false, false, TsTypeHint::Number)?;
 
         // `inst = __pui_allocInst(compType, 0, nodes, nums, capNums, capStrs, locNums, locStrs, vals)`
         let alloc_cv = mb.capture_parent_local(self.k.alloc_inst, "__pui_allocInst", false, false)?;
@@ -967,21 +1067,10 @@ impl<'a> ViewCompiler<'a> {
         mb.emit(Instruction::Call(9));
         mb.emit(Instruction::PutLocal(m_inst));
 
-        for (base_fn_loc, base_fn_name, dst_loc) in [
-            (self.k.node_base, "__pui_nodeBase", m_nb),
-            (self.k.num_base, "__pui_numBase", m_qb),
-            (self.k.val_base, "__pui_valBase", m_vb),
-            (self.k.cap_num_base, "__pui_capNumBase", m_cnb),
-            (self.k.cap_str_base, "__pui_capStrBase", m_csb),
-            (self.k.loc_num_base, "__pui_locNumBase", m_lnb),
-            (self.k.loc_str_base, "__pui_locStrBase", m_lsb),
-        ] {
-            let cv = mb.capture_parent_local(base_fn_loc, base_fn_name, false, false)?;
-            mb.emit(Instruction::GetVarRef(cv));
-            mb.emit(Instruction::GetLocal(m_inst));
-            mb.emit(Instruction::Call(1));
-            mb.emit(Instruction::PutLocal(dst_loc));
-        }
+        let mount_loads_lbl = mb.new_label();
+        let mount_body_lbl = mb.new_label();
+        mb.emit_jump(JumpOp::Goto, mount_loads_lbl);
+        mb.bind_label(mount_body_lbl)?;
 
         // ---- `patch(m, [ctx..], inst)` ----
         let mut pb = StackFnBuilder::new(Some(&patch_name));
@@ -989,64 +1078,28 @@ impl<'a> ViewCompiler<'a> {
         for (an, ah) in ctx_arg_hints {
             pb.add_param(an, *ah)?;
         }
-        let p_inst_arg = pb.add_param("inst", TsTypeHint::Number)?;
+        let p_inst_arg = pb.add_param("i", TsTypeHint::Number)?;
 
-        let p_nb = pb.alloc_local(Some("nb"), false, false, TsTypeHint::Number)?;
-        let p_qb = pb.alloc_local(Some("qb"), false, false, TsTypeHint::Number)?;
-        let p_vb = pb.alloc_local(Some("vb"), false, false, TsTypeHint::Number)?;
-        let p_cnb = pb.alloc_local(Some("cnb"), false, false, TsTypeHint::Number)?;
-        let p_csb = pb.alloc_local(Some("csb"), false, false, TsTypeHint::Number)?;
-        let p_lnb = pb.alloc_local(Some("lnb"), false, false, TsTypeHint::Number)?;
-        let p_lsb = pb.alloc_local(Some("lsb"), false, false, TsTypeHint::Number)?;
-        let p_loc_dirty = pb.alloc_local(Some("locDirty"), false, false, TsTypeHint::Number)?;
-
-        let cld_cv = pb.capture_parent_local(
-            self.k.consume_inst_local_dirty,
-            "__pui_consumeInstLocalDirty",
-            false,
-            false,
-        )?;
-        let hfld_cv = pb.capture_parent_local(
-            self.k.has_frame_local_dirty,
-            "__pui_hasFrameLocalDirty",
-            false,
-            false,
-        )?;
-        pb.emit(Instruction::GetVarRef(cld_cv));
-        pb.emit(Instruction::GetArg(p_inst_arg));
-        pb.emit(Instruction::Call(1));
-        pb.emit(Instruction::GetVarRef(hfld_cv));
-        pb.emit(Instruction::Call(0));
-        pb.emit(Instruction::BitOr);
-        pb.emit(Instruction::PutLocal(p_loc_dirty));
+        let p_nb = pb.alloc_local(None, false, false, TsTypeHint::Number)?;
+        let p_qb = pb.alloc_local(None, false, false, TsTypeHint::Number)?;
+        let p_vb = pb.alloc_local(None, false, false, TsTypeHint::Number)?;
+        let p_cnb = pb.alloc_local(None, false, false, TsTypeHint::Number)?;
+        let p_csb = pb.alloc_local(None, false, false, TsTypeHint::Number)?;
+        let p_lnb = pb.alloc_local(None, false, false, TsTypeHint::Number)?;
+        let p_lsb = pb.alloc_local(None, false, false, TsTypeHint::Number)?;
+        let p_loc_dirty = pb.alloc_local(None, false, false, TsTypeHint::Number)?;
 
         let patch_guard_lbl = pb.new_label();
         let patch_body_lbl = pb.new_label();
         pb.emit_jump(JumpOp::Goto, patch_guard_lbl);
         pb.bind_label(patch_body_lbl)?;
 
-        for (base_fn_loc, base_fn_name, dst_loc) in [
-            (self.k.node_base, "__pui_nodeBase", p_nb),
-            (self.k.num_base, "__pui_numBase", p_qb),
-            (self.k.val_base, "__pui_valBase", p_vb),
-            (self.k.cap_num_base, "__pui_capNumBase", p_cnb),
-            (self.k.cap_str_base, "__pui_capStrBase", p_csb),
-            (self.k.loc_num_base, "__pui_locNumBase", p_lnb),
-            (self.k.loc_str_base, "__pui_locStrBase", p_lsb),
-        ] {
-            let cv = pb.capture_parent_local(base_fn_loc, base_fn_name, false, false)?;
-            pb.emit(Instruction::GetVarRef(cv));
-            pb.emit(Instruction::GetArg(p_inst_arg));
-            pb.emit(Instruction::Call(1));
-            pb.emit(Instruction::PutLocal(dst_loc));
-        }
-
         // ---- `unmount(inst, destroyRoot)` ----
         let mut ub = StackFnBuilder::new(Some(&unmount_name));
-        ub.add_param("inst", TsTypeHint::Number)?;
-        ub.add_param("destroyRoot", TsTypeHint::Number)?;
-        let u_nb = ub.alloc_local(Some("nb"), false, false, TsTypeHint::Number)?;
-        let u_qb = ub.alloc_local(Some("qb"), false, false, TsTypeHint::Number)?;
+        ub.add_param("i", TsTypeHint::Number)?;
+        ub.add_param("d", TsTypeHint::Number)?;
+        let u_nb = ub.alloc_local(None, false, false, TsTypeHint::Number)?;
+        let u_qb = ub.alloc_local(None, false, false, TsTypeHint::Number)?;
 
         let skip_dead = ub.new_label();
         ub.emit(Instruction::GetArg(0));
@@ -1056,17 +1109,6 @@ impl<'a> ViewCompiler<'a> {
         ub.emit(Instruction::Undefined);
         ub.emit(Instruction::Return);
         ub.bind_label(skip_dead)?;
-
-        for (base_fn_loc, base_fn_name, dst_loc) in [
-            (self.k.node_base, "__pui_nodeBase", u_nb),
-            (self.k.num_base, "__pui_numBase", u_qb),
-        ] {
-            let cv = ub.capture_parent_local(base_fn_loc, base_fn_name, false, false)?;
-            ub.emit(Instruction::GetVarRef(cv));
-            ub.emit(Instruction::GetArg(0));
-            ub.emit(Instruction::Call(1));
-            ub.emit(Instruction::PutLocal(dst_loc));
-        }
 
         let unit = UnitBuilders {
             unit_id: uid,
@@ -1116,6 +1158,9 @@ impl<'a> ViewCompiler<'a> {
             pc_loc_nums,
             pc_loc_strs,
             pc_vals,
+            mount_loads_lbl,
+            mount_body_lbl,
+            p_inst_arg,
             patch_guard_lbl,
             patch_body_lbl,
         };
@@ -1181,6 +1226,27 @@ impl<'a> ViewCompiler<'a> {
         }
         unit.mount.emit(Instruction::Return);
 
+        // Emit `mount` base-array loads ONLY for base locals actually read by `unit.mount`!
+        unit.mount.bind_label(ph.mount_loads_lbl)?;
+        for (arr_loc, arr_name, dst_loc) in [
+            (self.k.inst_nb, "__pui_INST_NB", unit.m_nb),
+            (self.k.inst_qb, "__pui_INST_QB", unit.m_qb),
+            (self.k.inst_vb, "__pui_INST_VB", unit.m_vb),
+            (self.k.inst_cnb, "__pui_INST_CNB", unit.m_cnb),
+            (self.k.inst_csb, "__pui_INST_CSB", unit.m_csb),
+            (self.k.inst_lnb, "__pui_INST_LNB", unit.m_lnb),
+            (self.k.inst_lsb, "__pui_INST_LSB", unit.m_lsb),
+        ] {
+            if unit.mount.reads_local(dst_loc) {
+                let cv = unit.mount.capture_parent_local(arr_loc, arr_name, true, false)?;
+                unit.mount.emit(Instruction::GetVarRef(cv));
+                unit.mount.emit(Instruction::GetLocal(unit.m_inst));
+                unit.mount.emit(Instruction::GetArrayEl);
+                unit.mount.emit(Instruction::PutLocal(dst_loc));
+            }
+        }
+        unit.mount.emit_jump(JumpOp::Goto, ph.mount_body_lbl);
+
         // Finish `patch`: end of body -> `Undefined; Return`, then `patch_guard_lbl` checking subtree dirty mask!
         unit.patch.emit(Instruction::Undefined);
         unit.patch.emit(Instruction::Return);
@@ -1198,23 +1264,78 @@ impl<'a> ViewCompiler<'a> {
             direct_mask
         };
 
+        let patch_loads_lbl = unit.patch.new_label();
         unit.patch.bind_label(ph.patch_guard_lbl)?;
-        if unit.ctx_arg_count > 0 {
+        let fld_cv = unit.patch.capture_parent_local(
+            self.k.frame_local_dirty,
+            "__pui_FRAME_LOCAL_DIRTY",
+            true,
+            false,
+        )?;
+        if unit.has_local_state {
+            let cld_cv = unit.patch.capture_parent_local(
+                self.k.consume_inst_local_dirty,
+                "__pui_consumeInstLocalDirty",
+                false,
+                false,
+            )?;
+            unit.patch.emit(Instruction::GetVarRef(cld_cv));
+            unit.patch.emit(Instruction::GetArg(ph.p_inst_arg));
+            unit.patch.emit(Instruction::Call(1));
+            unit.patch.emit(Instruction::GetVarRef(fld_cv));
+            unit.patch.emit(Instruction::BitOr);
+        } else {
+            unit.patch.emit(Instruction::GetVarRef(fld_cv));
+        }
+        unit.patch.emit(Instruction::PutLocal(unit.p_loc_dirty));
+
+        if !self.dirty_bits_enabled || unit.ctx_arg_count > 0 {
             // Row units inside `<For>` / `<Index>` are already gated by the `<For>` reconciler / O(1) dirty-row plan,
             // so always run when explicitly invoked by the list plan!
-            unit.patch.emit_jump(JumpOp::Goto, ph.patch_body_lbl);
         } else {
             unit.patch.emit(Instruction::GetLocal(unit.p_loc_dirty));
             unit.patch.push_i32(0);
             unit.patch.emit(Instruction::StrictNeq);
-            unit.patch.emit_jump(JumpOp::IfTrue, ph.patch_body_lbl);
+            unit.patch.emit_jump(JumpOp::IfTrue, patch_loads_lbl);
 
-            self.emit_dirty_mask_jump_if_hit(&mut unit.patch, 0, &computed_mask, ph.patch_body_lbl)?;
+            self.emit_dirty_mask_jump_if_hit(&mut unit.patch, 0, &computed_mask, patch_loads_lbl)?;
             unit.patch.emit(Instruction::Undefined);
             unit.patch.emit(Instruction::Return);
         }
 
-        // Finish `unmount`: run cleanups in reverse order, destroy `root_node_slot` if `destroyRoot !== 0`, then `__pui_freeInst(inst)`
+        unit.patch.bind_label(patch_loads_lbl)?;
+        for (arr_loc, arr_name, dst_loc) in [
+            (self.k.inst_nb, "__pui_INST_NB", unit.p_nb),
+            (self.k.inst_qb, "__pui_INST_QB", unit.p_qb),
+            (self.k.inst_vb, "__pui_INST_VB", unit.p_vb),
+            (self.k.inst_cnb, "__pui_INST_CNB", unit.p_cnb),
+            (self.k.inst_csb, "__pui_INST_CSB", unit.p_csb),
+            (self.k.inst_lnb, "__pui_INST_LNB", unit.p_lnb),
+            (self.k.inst_lsb, "__pui_INST_LSB", unit.p_lsb),
+        ] {
+            if unit.patch.reads_local(dst_loc) {
+                let cv = unit.patch.capture_parent_local(arr_loc, arr_name, true, false)?;
+                unit.patch.emit(Instruction::GetVarRef(cv));
+                unit.patch.emit(Instruction::GetArg(ph.p_inst_arg));
+                unit.patch.emit(Instruction::GetArrayEl);
+                unit.patch.emit(Instruction::PutLocal(dst_loc));
+            }
+        }
+        unit.patch.emit_jump(JumpOp::Goto, ph.patch_body_lbl);
+
+        // Finish `unmount`: load non-zero `u_nb` / `u_qb`, run cleanups in reverse order, destroy `root_node_slot` if `destroyRoot !== 0`, then `__pui_freeInst(inst)`
+        for (slots, arr_loc, arr_name, dst_loc) in [
+            (unit.node_slots, self.k.inst_nb, "__pui_INST_NB", unit.u_nb),
+            (unit.num_slots, self.k.inst_qb, "__pui_INST_QB", unit.u_qb),
+        ] {
+            if slots > 0 {
+                let cv = unit.unmount.capture_parent_local(arr_loc, arr_name, true, false)?;
+                unit.unmount.emit(Instruction::GetVarRef(cv));
+                unit.unmount.emit(Instruction::GetArg(0));
+                unit.unmount.emit(Instruction::GetArrayEl);
+                unit.unmount.emit(Instruction::PutLocal(dst_loc));
+            }
+        }
         for cleanup in unit.cleanups.iter().rev() {
             match cleanup {
                 UnmountCleanup::TextInputNode { node_slot } => {
@@ -1513,24 +1634,18 @@ impl<'a> ViewCompiler<'a> {
         let patch_uf = unit.patch.finish("__pui_view.ts", self.schemas.clone())?;
         let unmount_uf = unit.unmount.finish("__pui_view.ts", self.schemas.clone())?;
 
-        let mount_loc = self.linker.bundle.alloc_local(
-            Some(&unit.mount_name),
-            false,
-            false,
-            TsTypeHint::Unknown,
-        )?;
-        let patch_loc = self.linker.bundle.alloc_local(
-            Some(&unit.patch_name),
-            false,
-            false,
-            TsTypeHint::Unknown,
-        )?;
-        let unmount_loc = self.linker.bundle.alloc_local(
-            Some(&unit.unmount_name),
-            false,
-            false,
-            TsTypeHint::Unknown,
-        )?;
+        let mount_loc = self
+            .linker
+            .bundle
+            .alloc_local(None, false, false, TsTypeHint::Unknown)?;
+        let patch_loc = self
+            .linker
+            .bundle
+            .alloc_local(None, false, false, TsTypeHint::Unknown)?;
+        let unmount_loc =
+            self.linker
+                .bundle
+                .alloc_local(None, false, false, TsTypeHint::Unknown)?;
 
         let mc = self.linker.bundle.add_child(mount_uf)?;
         let pc = self.linker.bundle.add_child(patch_uf)?;
@@ -1926,6 +2041,17 @@ enum MountRoot {
     },
     RegionSlot(usize),
     ChildHandleSlot(usize),
+}
+
+#[derive(Clone, Debug)]
+enum DirectTextChunk {
+    Static(String),
+    Expr(Range<usize>),
+    Cond {
+        cond: Range<usize>,
+        then_parts: Vec<DirectTextChunk>,
+        else_parts: Vec<DirectTextChunk>,
+    },
 }
 
 impl<'a> ViewCompiler<'a> {
@@ -4329,6 +4455,10 @@ impl<'a> ViewCompiler<'a> {
         else {
             return Ok(Vec::new());
         };
+        let row_uses_pos_idx = self.prog.modules[row_mod_id].tree.functions[row_fn_id]
+            .parameters
+            .len()
+            >= 2;
 
         // Allocate a `VALS` slot on `unit` when `each` is NOT a direct `BoundValue::ModelPath`
         // (e.g. `Shared<T[]>`, derived `const` array, `props.tabs` static array, or `IndexView`)!
@@ -4569,7 +4699,9 @@ impl<'a> ViewCompiler<'a> {
                 unit.mount.new_label()
             };
 
+            let mut for_patch_surviving_masks: Option<(DirtyMask, DirtyMask)> = None;
             if is_patch
+                && self.dirty_bits_enabled
                 && where_arrow.is_none()
                 && let Some(ref chain) = linear_arr_chain
                 && let Some(d0) = self.dirty.domains.first()
@@ -4583,75 +4715,72 @@ impl<'a> ViewCompiler<'a> {
                     .filter(|p| **p != struct_path && **p != elem_path)
                     .collect();
                 let extra_row_mask = d0.read_mask_for(extra_row_paths);
+                if key_field_info.is_some() && !row_uses_pos_idx {
+                    for_patch_surviving_masks =
+                        Some((elem_mask.clone(), extra_row_mask.clone()));
+                }
 
                 let full_reconcile_lbl = unit.patch.new_label();
+                let force_all_rows_lbl = unit.patch.new_label();
                 let elem_only_lbl = unit.patch.new_label();
-                unit.patch.emit(Instruction::GetLocal(unit.p_loc_dirty));
-                unit.patch.push_i32(0);
-                unit.patch.emit(Instruction::StrictNeq);
-                unit.patch.emit_jump(JumpOp::IfTrue, full_reconcile_lbl);
 
-                self.emit_dirty_mask_jump_if_hit(
-                    &mut unit.patch,
-                    0,
-                    &extra_row_mask,
-                    full_reconcile_lbl,
-                )?;
+                // 1. Structural change (`push`/`pop`/`swap`/`removeAt`/`truncate`/`clear`): run keyed reconcile!
                 self.emit_dirty_mask_jump_if_hit(
                     &mut unit.patch,
                     0,
                     &struct_mask,
                     full_reconcile_lbl,
                 )?;
+
+                // 2. Structure is unchanged, but local transient state or an outer model field read by rows
+                //    (`r.id === m.selectedId`) changed: patch all existing rows in place WITHOUT staging keys or LIS!
+                unit.patch.emit(Instruction::GetLocal(unit.p_loc_dirty));
+                unit.patch.push_i32(0);
+                unit.patch.emit(Instruction::StrictNeq);
+                unit.patch.emit_jump(JumpOp::IfTrue, force_all_rows_lbl);
+                self.emit_dirty_mask_jump_if_hit(
+                    &mut unit.patch,
+                    0,
+                    &extra_row_mask,
+                    force_all_rows_lbl,
+                )?;
+
+                // 3. Only `ArrayElements` changed: O(1) dirty-row plan!
                 self.emit_dirty_mask_jump_if_hit(&mut unit.patch, 0, &elem_mask, elem_only_lbl)?;
                 unit.patch
                     .emit_jump(JumpOp::Goto, skip_for_lbl.expect("is_patch"));
 
-                // Element-only O(1) dirty-row plan!
-                unit.patch.bind_label(elem_only_lbl)?;
                 let bdp_cv = unit.patch.capture_parent_local(
                     self.k.for_build_dirty_plan,
                     "__pui_forBuildDirtyPlan",
                     false,
                     false,
                 )?;
+
+                unit.patch.bind_label(force_all_rows_lbl)?;
                 unit.patch.emit(Instruction::GetVarRef(bdp_cv));
                 unit.patch.emit(Instruction::GetLocal(reg_loc));
                 unit.patch.push_bool(true);
-                unit.patch.emit(Instruction::Call(2));
+                unit.patch.push_bool(true);
+                unit.patch.emit(Instruction::Call(3));
+                unit.patch.emit(Instruction::PutLocal(plan_cnt_loc));
+                unit.patch.emit_jump(JumpOp::Goto, exec_plan_lbl);
+
+                // Element-only O(1) dirty-row plan!
+                unit.patch.bind_label(elem_only_lbl)?;
+                unit.patch.emit(Instruction::GetVarRef(bdp_cv));
+                unit.patch.emit(Instruction::GetLocal(reg_loc));
+                unit.patch.push_bool(true);
+                unit.patch.push_bool(false);
+                unit.patch.emit(Instruction::Call(3));
                 unit.patch.emit(Instruction::PutLocal(plan_cnt_loc));
                 unit.patch.emit_jump(JumpOp::Goto, exec_plan_lbl);
 
                 unit.patch.bind_label(full_reconcile_lbl)?;
             }
 
-            // Full keyed stage + LIS reconcile plan (`__pui_forStageReset` -> loop `0..len` -> `__pui_forBuildPlanNum|Str`)
+            // Full keyed stage + LIS reconcile plan (`__pui_forStageBegin` -> direct array writes `0..len` -> `__pui_forBuildPlanNum|Str`)
             {
-                let fsr_cv = {
-                    let b = if is_patch {
-                        &mut unit.patch
-                    } else {
-                        &mut unit.mount
-                    };
-                    b.capture_parent_local(
-                        self.k.for_stage_reset,
-                        "__pui_forStageReset",
-                        false,
-                        false,
-                    )?
-                };
-                {
-                    let b = if is_patch {
-                        &mut unit.patch
-                    } else {
-                        &mut unit.mount
-                    };
-                    b.emit(Instruction::GetVarRef(fsr_cv));
-                    b.emit(Instruction::GetLocal(reg_loc));
-                    b.emit(Instruction::Call(1));
-                    b.emit(Instruction::Drop);
-                }
-
                 let len_loc = if is_patch {
                     unit.patch
                         .alloc_local(None, false, false, TsTypeHint::Number)?
@@ -4750,11 +4879,48 @@ impl<'a> ViewCompiler<'a> {
                     b.emit(Instruction::PutLocal(len_loc));
                 }
 
-                let (stg_top, stg_next, stg_end) = {
+                let has_where = where_arrow.is_some();
+                let (stgk_loc, stgo_loc, stgc_loc, stg_top, stg_next, stg_end) = {
                     let b = if is_patch {
                         &mut unit.patch
                     } else {
                         &mut unit.mount
+                    };
+                    let fsb_cv = b.capture_parent_local(
+                        self.k.for_stage_begin,
+                        "__pui_forStageBegin",
+                        false,
+                        false,
+                    )?;
+                    let stgk_cv = if is_string_key {
+                        b.capture_parent_local(self.k.stg_str, "__pui_STG_STR", true, false)?
+                    } else {
+                        b.capture_parent_local(self.k.stg_num, "__pui_STG_NUM", true, false)?
+                    };
+                    let sk = b.alloc_local(None, false, false, TsTypeHint::Unknown)?;
+                    b.emit(Instruction::GetVarRef(fsb_cv));
+                    b.emit(Instruction::GetLocal(reg_loc));
+                    b.emit(Instruction::GetLocal(len_loc));
+                    b.emit(Instruction::Call(2));
+                    b.emit(Instruction::Drop);
+                    b.emit(Instruction::GetVarRef(stgk_cv));
+                    b.emit(Instruction::PutLocal(sk));
+                    let (so, sc) = if has_where {
+                        let stgo_cv = b.capture_parent_local(
+                            self.k.stg_orig,
+                            "__pui_STG_ORIG",
+                            true,
+                            false,
+                        )?;
+                        let so_l = b.alloc_local(None, false, false, TsTypeHint::Unknown)?;
+                        let sc_l = b.alloc_local(None, false, false, TsTypeHint::Number)?;
+                        b.emit(Instruction::GetVarRef(stgo_cv));
+                        b.emit(Instruction::PutLocal(so_l));
+                        b.push_i32(0);
+                        b.emit(Instruction::PutLocal(sc_l));
+                        (Some(so_l), sc_l)
+                    } else {
+                        (None, idx_loc)
                     };
                     b.push_i32(0);
                     b.emit(Instruction::PutLocal(idx_loc));
@@ -4766,7 +4932,7 @@ impl<'a> ViewCompiler<'a> {
                     b.emit(Instruction::GetLocal(len_loc));
                     b.emit(Instruction::Lt);
                     b.emit_jump(JumpOp::IfFalse, e);
-                    (t, n, e)
+                    (sk, so, sc, t, n, e)
                 };
 
                 // Build temporary `BoundValue` for `arr[idx_loc]` and `idx_loc` during staging!
@@ -4828,27 +4994,15 @@ impl<'a> ViewCompiler<'a> {
                     b.emit_jump(JumpOp::IfFalse, stg_next);
                 }
 
-                // Stage `(key, idx_loc)` via `__pui_forStageNum` or `__pui_forStageStr`!
-                let stage_fn_loc = if is_string_key {
-                    self.k.for_stage_str
-                } else {
-                    self.k.for_stage_num
-                };
-                let stage_fn_name = if is_string_key {
-                    "__pui_forStageStr"
-                } else {
-                    "__pui_forStageNum"
-                };
+                // Stage `(key, idx_loc)` directly into `stgk_loc` & `stgo_loc` via `PutArrayEl` (0 JS calls inside loop)!
                 {
                     let b = if is_patch {
                         &mut unit.patch
                     } else {
                         &mut unit.mount
                     };
-                    let stg_cv =
-                        b.capture_parent_local(stage_fn_loc, stage_fn_name, false, false)?;
-                    b.emit(Instruction::GetVarRef(stg_cv));
-                    b.emit(Instruction::GetLocal(reg_loc));
+                    b.emit(Instruction::GetLocal(stgk_loc));
+                    b.emit(Instruction::GetLocal(stgc_loc));
                 }
                 if let Some((k_mod, k_fn)) = key_arrow {
                     self.emit_inline_arrow_expr(
@@ -4877,9 +5031,19 @@ impl<'a> ViewCompiler<'a> {
                         b.push_str("")?;
                         b.emit(Instruction::Add);
                     }
-                    b.emit(Instruction::GetLocal(idx_loc));
-                    b.emit(Instruction::Call(3));
-                    b.emit(Instruction::Drop);
+                    b.emit(Instruction::PutArrayEl);
+
+                    if let Some(so_l) = stgo_loc {
+                        b.emit(Instruction::GetLocal(so_l));
+                        b.emit(Instruction::GetLocal(stgc_loc));
+                        b.emit(Instruction::GetLocal(idx_loc));
+                        b.emit(Instruction::PutArrayEl);
+
+                        b.emit(Instruction::GetLocal(stgc_loc));
+                        b.push_i32(1);
+                        b.emit(Instruction::Add);
+                        b.emit(Instruction::PutLocal(stgc_loc));
+                    }
 
                     b.bind_label(stg_next)?;
                     b.emit(Instruction::GetLocal(idx_loc));
@@ -4888,6 +5052,18 @@ impl<'a> ViewCompiler<'a> {
                     b.emit(Instruction::PutLocal(idx_loc));
                     b.emit_jump(JumpOp::Goto, stg_top);
                     b.bind_label(stg_end)?;
+
+                    let fse_cv = b.capture_parent_local(
+                        self.k.for_stage_end,
+                        "__pui_forStageEnd",
+                        false,
+                        false,
+                    )?;
+                    b.emit(Instruction::GetVarRef(fse_cv));
+                    b.emit(Instruction::GetLocal(reg_loc));
+                    b.emit(Instruction::GetLocal(if has_where { stgc_loc } else { len_loc }));
+                    b.emit(Instruction::Call(2));
+                    b.emit(Instruction::Drop);
 
                     let bp_loc = if is_string_key {
                         self.k.for_build_plan_str
@@ -4899,11 +5075,40 @@ impl<'a> ViewCompiler<'a> {
                     } else {
                         "__pui_forBuildPlanNum"
                     };
-                    let bp_cv = b.capture_parent_local(bp_loc, bp_name, false, false)?;
-                    b.emit(Instruction::GetVarRef(bp_cv));
-                    b.emit(Instruction::GetLocal(reg_loc));
-                    b.emit(Instruction::Call(1));
-                    b.emit(Instruction::PutLocal(plan_cnt_loc));
+                    if let Some((elem_m, extra_m)) = for_patch_surviving_masks {
+                        // Compute `ps_loc = (p_loc_dirty != 0) || elem_mask_hit || extra_row_mask_hit`
+                        // so structure-only ops (`swap`, `removeAt`, `push`, `truncate`) skip patching untouched surviving rows!
+                        let mut combined_m = elem_m;
+                        combined_m.union_with(&extra_m);
+                        let ps_loc = b.alloc_local(None, false, false, TsTypeHint::Unknown)?;
+                        let hit_lbl = b.new_label();
+                        let ps_done = b.new_label();
+                        b.emit(Instruction::GetLocal(unit.p_loc_dirty));
+                        b.push_i32(0);
+                        b.emit(Instruction::StrictNeq);
+                        b.emit_jump(JumpOp::IfTrue, hit_lbl);
+                        self.emit_dirty_mask_jump_if_hit(b, 0, &combined_m, hit_lbl)?;
+                        b.push_bool(false);
+                        b.emit(Instruction::PutLocal(ps_loc));
+                        b.emit_jump(JumpOp::Goto, ps_done);
+                        b.bind_label(hit_lbl)?;
+                        b.push_bool(true);
+                        b.emit(Instruction::PutLocal(ps_loc));
+                        b.bind_label(ps_done)?;
+
+                        let bp_cv = b.capture_parent_local(bp_loc, bp_name, false, false)?;
+                        b.emit(Instruction::GetVarRef(bp_cv));
+                        b.emit(Instruction::GetLocal(reg_loc));
+                        b.emit(Instruction::GetLocal(ps_loc));
+                        b.emit(Instruction::Call(2));
+                        b.emit(Instruction::PutLocal(plan_cnt_loc));
+                    } else {
+                        let bp_cv = b.capture_parent_local(bp_loc, bp_name, false, false)?;
+                        b.emit(Instruction::GetVarRef(bp_cv));
+                        b.emit(Instruction::GetLocal(reg_loc));
+                        b.emit(Instruction::Call(1));
+                        b.emit(Instruction::PutLocal(plan_cnt_loc));
+                    }
                 }
             }
 
@@ -5074,28 +5279,38 @@ impl<'a> ViewCompiler<'a> {
         (rp_name, rp_loc): (&str, u16),
         (ru_name, ru_loc): (&str, u16),
     ) -> Result<(), String> {
+        let top = b.new_label();
+        let next_step = b.new_label();
+        let end = b.new_label();
+
+        b.emit(Instruction::GetLocal(plan_cnt_loc));
+        b.push_i32(0);
+        b.emit(Instruction::Lte);
+        b.emit_jump(JumpOp::IfTrue, end);
+
         let step_loc = b.alloc_local(None, false, false, TsTypeHint::Number)?;
+        let wbase_loc = b.alloc_local(None, false, false, TsTypeHint::Number)?;
         let op_loc = b.alloc_local(None, false, false, TsTypeHint::Number)?;
         let a_loc = b.alloc_local(None, false, false, TsTypeHint::Number)?;
         let bb_loc = b.alloc_local(None, false, false, TsTypeHint::Number)?;
         let c_loc = b.alloc_local(None, false, false, TsTypeHint::Number)?;
         let rnode_loc = b.alloc_local(None, false, false, TsTypeHint::Number)?;
+        let pw_loc = b.alloc_local(None, false, false, TsTypeHint::Unknown)?;
+        let rinsts_loc = b.alloc_local(None, false, false, TsTypeHint::Unknown)?;
+        let rnodes_loc = b.alloc_local(None, false, false, TsTypeHint::Unknown)?;
+        let rpar_loc = b.alloc_local(None, false, false, TsTypeHint::Number)?;
 
-        let po_cv = b.capture_parent_local(self.k.for_plan_op, "__pui_forPlanOp", false, false)?;
-        let pa_cv = b.capture_parent_local(self.k.for_plan_a, "__pui_forPlanA", false, false)?;
-        let pb_cv = b.capture_parent_local(self.k.for_plan_b, "__pui_forPlanB", false, false)?;
-        let pc_cv = b.capture_parent_local(self.k.for_plan_c, "__pui_forPlanC", false, false)?;
-        let rpar_cv =
-            b.capture_parent_local(self.k.region_parent, "__pui_regionParent", false, false)?;
+        let pw_cv =
+            b.capture_parent_local(self.k.plan_words, "__pui_PLAN_WORDS", true, false)?;
+        let rinsts_cv =
+            b.capture_parent_local(self.k.reg_insts, "__pui_REG_INSTS", true, false)?;
+        let rnodes_cv =
+            b.capture_parent_local(self.k.reg_nodes, "__pui_REG_NODES", true, false)?;
+        let rpar_var_cv =
+            b.capture_parent_local(self.k.reg_parent, "__pui_REG_PARENT", true, false)?;
         let ca_cv = b.capture_parent_local(
             self.k.for_cursor_anchor,
             "__pui_forCursorAnchor",
-            false,
-            false,
-        )?;
-        let frm_cv = b.capture_parent_local(
-            self.k.for_record_mount,
-            "__pui_forRecordMount",
             false,
             false,
         )?;
@@ -5127,27 +5342,36 @@ impl<'a> ViewCompiler<'a> {
         let rp_cv = b.capture_parent_local(rp_loc, rp_name, false, false)?;
         let ru_cv = b.capture_parent_local(ru_loc, ru_name, false, false)?;
 
+        b.emit(Instruction::GetVarRef(pw_cv));
+        b.emit(Instruction::PutLocal(pw_loc));
+        b.emit(Instruction::GetVarRef(rinsts_cv));
+        b.emit(Instruction::PutLocal(rinsts_loc));
+        b.emit(Instruction::GetVarRef(rnodes_cv));
+        b.emit(Instruction::PutLocal(rnodes_loc));
+        b.emit(Instruction::GetVarRef(rpar_var_cv));
+        b.emit(Instruction::PutLocal(rpar_loc));
+
         b.push_i32(0);
         b.emit(Instruction::PutLocal(step_loc));
-        let top = b.new_label();
-        let next_step = b.new_label();
-        let end = b.new_label();
         b.bind_label(top)?;
         b.emit(Instruction::GetLocal(step_loc));
         b.emit(Instruction::GetLocal(plan_cnt_loc));
         b.emit(Instruction::Lt);
         b.emit_jump(JumpOp::IfFalse, end);
 
-        for (fn_cv, dst) in [
-            (po_cv, op_loc),
-            (pa_cv, a_loc),
-            (pb_cv, bb_loc),
-            (pc_cv, c_loc),
-        ] {
-            b.emit(Instruction::GetVarRef(fn_cv));
-            b.emit(Instruction::GetLocal(reg_loc));
-            b.emit(Instruction::GetLocal(step_loc));
-            b.emit(Instruction::Call(2));
+        b.emit(Instruction::GetLocal(step_loc));
+        b.push_i32(2);
+        b.emit(Instruction::Shl);
+        b.emit(Instruction::PutLocal(wbase_loc));
+
+        for (off, dst) in [(0, op_loc), (1, a_loc), (2, bb_loc), (3, c_loc)] {
+            b.emit(Instruction::GetLocal(pw_loc));
+            b.emit(Instruction::GetLocal(wbase_loc));
+            if off > 0 {
+                b.push_i32(off);
+                b.emit(Instruction::Add);
+            }
+            b.emit(Instruction::GetArrayEl);
             b.emit(Instruction::PutLocal(dst));
         }
 
@@ -5183,19 +5407,18 @@ impl<'a> ViewCompiler<'a> {
         }
         b.emit(Instruction::GetLocal(bb_loc)); // origIdx
         b.emit(Instruction::GetLocal(a_loc)); // posIdx = newPos
-        b.emit(Instruction::GetVarRef(rpar_cv));
-        b.emit(Instruction::GetLocal(reg_loc));
-        b.emit(Instruction::Call(1));
+        b.emit(Instruction::GetLocal(rpar_loc));
         b.emit(Instruction::GetLocal(c_loc)); // anchorNode
         b.emit(Instruction::Call(5 + parent_ctx + extra_src));
         b.emit(Instruction::PutLocal(rnode_loc));
-        b.emit(Instruction::GetVarRef(frm_cv));
-        b.emit(Instruction::GetLocal(reg_loc));
+        b.emit(Instruction::GetLocal(rinsts_loc));
         b.emit(Instruction::GetLocal(a_loc));
         b.emit(Instruction::GetVarRef(lmi_cv));
+        b.emit(Instruction::PutArrayEl);
+        b.emit(Instruction::GetLocal(rnodes_loc));
+        b.emit(Instruction::GetLocal(a_loc));
         b.emit(Instruction::GetLocal(rnode_loc));
-        b.emit(Instruction::Call(4));
-        b.emit(Instruction::Drop);
+        b.emit(Instruction::PutArrayEl);
         b.emit_jump(JumpOp::Goto, next_step);
         b.bind_label(not_2)?;
 
@@ -5215,9 +5438,7 @@ impl<'a> ViewCompiler<'a> {
         }
         b.emit(Instruction::GetLocal(bb_loc));
         b.emit(Instruction::GetLocal(a_loc));
-        b.emit(Instruction::GetVarRef(rpar_cv));
-        b.emit(Instruction::GetLocal(reg_loc));
-        b.emit(Instruction::Call(1));
+        b.emit(Instruction::GetLocal(rpar_loc));
         b.emit(Instruction::GetVarRef(ca_cv));
         b.emit(Instruction::GetLocal(reg_loc));
         b.emit(Instruction::Call(1));
@@ -6947,16 +7168,20 @@ impl<'a> ViewCompiler<'a> {
             let nb_loc = if is_patch { unit.p_nb } else { unit.m_nb };
             let qb_loc = if is_patch { unit.p_qb } else { unit.m_qb };
             if is_patch {
-                let rbe_cv = b.capture_parent_local(
-                    self.k.record_binding_eval,
-                    "__pui_recordBindingEval",
-                    false,
-                    false,
-                )?;
-                b.emit(Instruction::GetVarRef(rbe_cv));
-                b.push_i32(1);
-                b.emit(Instruction::Call(1));
-                b.emit(Instruction::Drop);
+                if self.direct_host.is_some() {
+                    Self::emit_bump_cost(b, self.k.cost, 1, 1)?;
+                } else {
+                    let rbe_cv = b.capture_parent_local(
+                        self.k.record_binding_eval,
+                        "__pui_recordBindingEval",
+                        false,
+                        false,
+                    )?;
+                    b.emit(Instruction::GetVarRef(rbe_cv));
+                    b.push_i32(1);
+                    b.emit(Instruction::Call(1));
+                    b.emit(Instruction::Drop);
+                }
             }
             let same_lbl = b.new_label();
             Self::emit_read_nums_slot(b, self.k.nums, qb_loc, style_num_slot)?;
@@ -6975,12 +7200,22 @@ impl<'a> ViewCompiler<'a> {
                 b.emit(Instruction::Lt);
                 b.emit_jump(JumpOp::IfTrue, same_lbl);
             }
-            let st_cv = b.capture_parent_local(self.k.style, "__pui_style", false, false)?;
-            b.emit(Instruction::GetVarRef(st_cv));
-            Self::emit_read_nodes_slot(b, self.k.nodes, nb_loc, node_slot)?;
-            b.emit(Instruction::GetLocal(sid_loc));
-            b.emit(Instruction::Call(2));
-            b.emit(Instruction::Drop);
+            if let Some(dh) = self.direct_host {
+                Self::emit_bump_cost(b, self.k.cost, 2, 1)?;
+                let st_cv = b.capture_parent_local(dh.style, "__pui_h_style", false, false)?;
+                b.emit(Instruction::GetVarRef(st_cv));
+                Self::emit_read_nodes_slot(b, self.k.nodes, nb_loc, node_slot)?;
+                b.emit(Instruction::GetLocal(sid_loc));
+                b.emit(Instruction::Call(2));
+                b.emit(Instruction::Drop);
+            } else {
+                let st_cv = b.capture_parent_local(self.k.style, "__pui_style", false, false)?;
+                b.emit(Instruction::GetVarRef(st_cv));
+                Self::emit_read_nodes_slot(b, self.k.nodes, nb_loc, node_slot)?;
+                b.emit(Instruction::GetLocal(sid_loc));
+                b.emit(Instruction::Call(2));
+                b.emit(Instruction::Drop);
+            }
             b.bind_label(same_lbl)?;
         }
         Ok(())
@@ -7092,16 +7327,20 @@ impl<'a> ViewCompiler<'a> {
                 b.emit(Instruction::PutLocal(v_loc));
 
                 if is_patch {
-                    let rbe_cv = b.capture_parent_local(
-                        self.k.record_binding_eval,
-                        "__pui_recordBindingEval",
-                        false,
-                        false,
-                    )?;
-                    b.emit(Instruction::GetVarRef(rbe_cv));
-                    b.push_i32(1);
-                    b.emit(Instruction::Call(1));
-                    b.emit(Instruction::Drop);
+                    if self.direct_host.is_some() {
+                        Self::emit_bump_cost(b, self.k.cost, 1, 1)?;
+                    } else {
+                        let rbe_cv = b.capture_parent_local(
+                            self.k.record_binding_eval,
+                            "__pui_recordBindingEval",
+                            false,
+                            false,
+                        )?;
+                        b.emit(Instruction::GetVarRef(rbe_cv));
+                        b.push_i32(1);
+                        b.emit(Instruction::Call(1));
+                        b.emit(Instruction::Drop);
+                    }
                 }
 
                 let same_lbl = b.new_label();
@@ -7120,8 +7359,14 @@ impl<'a> ViewCompiler<'a> {
                     b2.emit(Instruction::GetLocal(v_loc));
                     Ok(())
                 })?;
-                let pr_cv = b.capture_parent_local(self.k.prop, "__pui_prop", false, false)?;
-                b.emit(Instruction::GetVarRef(pr_cv));
+                if let Some(dh) = self.direct_host {
+                    Self::emit_bump_cost(b, self.k.cost, 2, 1)?;
+                    let pr_cv = b.capture_parent_local(dh.prop, "__pui_h_prop", false, false)?;
+                    b.emit(Instruction::GetVarRef(pr_cv));
+                } else {
+                    let pr_cv = b.capture_parent_local(self.k.prop, "__pui_prop", false, false)?;
+                    b.emit(Instruction::GetVarRef(pr_cv));
+                }
                 Self::emit_read_nodes_slot(b, self.k.nodes, nb_loc, node_slot)?;
                 b.push_i32(prop_id);
                 b.emit(Instruction::GetLocal(v_loc));
@@ -7375,15 +7620,58 @@ impl<'a> ViewCompiler<'a> {
 
         if all_static {
             if !static_buf.is_empty() {
-                let tx_cv =
-                    unit.mount
-                        .capture_parent_local(self.k.text, "__pui_text", false, false)?;
-                unit.mount.emit(Instruction::GetVarRef(tx_cv));
-                Self::emit_read_nodes_slot(&mut unit.mount, self.k.nodes, unit.m_nb, node_slot)?;
-                unit.mount.push_str(&static_buf)?;
-                unit.mount.emit(Instruction::Call(2));
-                unit.mount.emit(Instruction::Drop);
+                if let Some(dh) = self.direct_host {
+                    Self::emit_bump_cost(&mut unit.mount, self.k.cost, 2, 1)?;
+                    let nid_loc = unit
+                        .mount
+                        .alloc_local(None, false, false, TsTypeHint::Number)?;
+                    Self::emit_read_nodes_slot(
+                        &mut unit.mount,
+                        self.k.nodes,
+                        unit.m_nb,
+                        node_slot,
+                    )?;
+                    unit.mount.emit(Instruction::PutLocal(nid_loc));
+                    let tx_cv =
+                        unit.mount
+                            .capture_parent_local(dh.text, "__pui_h_text", false, false)?;
+                    unit.mount.emit(Instruction::GetVarRef(tx_cv));
+                    unit.mount.emit(Instruction::GetLocal(nid_loc));
+                    unit.mount.push_str(&static_buf)?;
+                    unit.mount.emit(Instruction::Call(2));
+                    unit.mount.emit(Instruction::Drop);
+                } else {
+                    let tx_cv =
+                        unit.mount
+                            .capture_parent_local(self.k.text, "__pui_text", false, false)?;
+                    unit.mount.emit(Instruction::GetVarRef(tx_cv));
+                    Self::emit_read_nodes_slot(
+                        &mut unit.mount,
+                        self.k.nodes,
+                        unit.m_nb,
+                        node_slot,
+                    )?;
+                    unit.mount.push_str(&static_buf)?;
+                    unit.mount.emit(Instruction::Call(2));
+                    unit.mount.emit(Instruction::Drop);
+                }
             }
+            return Ok(());
+        }
+
+        // Fast `E3` Zero-Allocation Raw-Operand Caching & Fused `ConcatN` -> `CallPerceus(DROP_MASK)` (`HostEncoding::Direct`):
+        // Instead of allocating a formatted string on every `patch` and storing it in `__pui_VALS` (which turns every
+        // previous frame's formatted string into GC garbage), decompose `<Text>` children (including template literals,
+        // `+` string chains, and ternaries of templates/literals) into raw scalar/string operands:
+        // 1. Cache ONLY the raw operand values (`1..=6` `VALS` slots: numbers, booleans, static strings, or model strings).
+        // 2. On `patch`, compare raw operands FIRST (`0` string allocations & `0` host calls when unchanged!).
+        // 3. When changed, push `(ui_setText, nid_loc, <fused Add chain>)` directly onto the operand stack so `perceus.rs`
+        //    lowers it to `Opcode::ConcatN(c = 1)` + `Opcode::CallPerceus(drop_temp_mask = 0b10)`, reclaiming the transient
+        //    `JsString` immediately upon return with `0` surviving heap bytes (`E3`)!
+        if let Some(dh) = self.direct_host
+            && let Some(chunks) = self.try_decompose_direct_text_chunks(mod_id, owner_fn, children)
+        {
+            self.emit_direct_e3_text_chunks(unit, mod_id, owner_fn, node_slot, dh.text, &chunks, env)?;
             return Ok(());
         }
 
@@ -7496,6 +7784,546 @@ impl<'a> ViewCompiler<'a> {
             b.emit(Instruction::GetLocal(acc_loc));
             b.emit(Instruction::Call(2));
             b.emit(Instruction::Drop);
+            b.bind_label(same_lbl)?;
+        }
+        Ok(())
+    }
+
+    fn try_decompose_direct_text_chunks(
+        &self,
+        mod_id: ModuleId,
+        owner_fn: FunctionId,
+        children: &[FrontEndJsxChild],
+    ) -> Option<Vec<DirectTextChunk>> {
+        let mut raw_chunks = Vec::new();
+        for ch in children {
+            match ch {
+                FrontEndJsxChild::Text { value, .. } => {
+                    if !value.is_empty() {
+                        raw_chunks.push(DirectTextChunk::Static(value.clone()));
+                    }
+                }
+                FrontEndJsxChild::Expr {
+                    mark_expr_id: Some(eid),
+                    ..
+                } => {
+                    let raw = self.prog.modules[mod_id]
+                        .tree
+                        .ui_meta
+                        .locate_jsx_expr_ops(
+                            &self.prog.modules[mod_id].tree.functions[owner_fn].ops,
+                            *eid,
+                        )?;
+                    let r = self.trim_ir_range(mod_id, owner_fn, raw);
+                    self.decompose_text_expr_range(mod_id, owner_fn, r, 0, &mut raw_chunks);
+                }
+                _ => return None,
+            }
+        }
+
+        // Merge adjacent `Static` chunks and drop empty `Static("")`
+        let mut merged: Vec<DirectTextChunk> = Vec::with_capacity(raw_chunks.len());
+        for ch in raw_chunks {
+            match ch {
+                DirectTextChunk::Static(s) => {
+                    if s.is_empty() {
+                        continue;
+                    }
+                    if let Some(DirectTextChunk::Static(prev)) = merged.last_mut() {
+                        prev.push_str(&s);
+                    } else {
+                        merged.push(DirectTextChunk::Static(s));
+                    }
+                }
+                other => merged.push(other),
+            }
+        }
+
+        // Count dynamic operand slots and total `ConcatN` operands (`MAX_CONCAT_OPERANDS = 8`)
+        let mut dyn_slots = 0usize;
+        let mut concat_ops = 0usize;
+        for ch in &merged {
+            match ch {
+                DirectTextChunk::Static(_) => concat_ops += 1,
+                DirectTextChunk::Expr(_) => {
+                    dyn_slots += 1;
+                    concat_ops += 1;
+                }
+                DirectTextChunk::Cond {
+                    then_parts,
+                    else_parts,
+                    ..
+                } => {
+                    let k = then_parts.len().max(else_parts.len()).max(1);
+                    dyn_slots += k;
+                    concat_ops += k;
+                }
+            }
+        }
+        if dyn_slots == 0 || dyn_slots > 6 {
+            return None;
+        }
+        // If `concat_ops >= 2` and item 0 is not `Static`, we prepend `Static("")` so `left_is_str == true` in `perceus.rs`!
+        let needs_leading_empty =
+            concat_ops >= 2 && !matches!(merged.first(), Some(DirectTextChunk::Static(_)));
+        let total_ops = concat_ops + usize::from(needs_leading_empty);
+        if total_ops > 8 {
+            return None;
+        }
+        Some(merged)
+    }
+
+    fn decompose_text_expr_range(
+        &self,
+        mod_id: ModuleId,
+        owner_fn: FunctionId,
+        raw_range: Range<usize>,
+        depth: usize,
+        out: &mut Vec<DirectTextChunk>,
+    ) {
+        let r = self.trim_ir_range(mod_id, owner_fn, raw_range);
+        if r.is_empty() {
+            return;
+        }
+        let func = &self.prog.modules[mod_id].tree.functions[owner_fn];
+        let ops = &func.ops;
+
+        // 1. Single string/null/undefined/bool constant
+        if r.len() == 1 {
+            match ops[r.start].op {
+                IrOp::PushConstant(c) | IrOp::Bytecode(Instruction::PushConst(c)) => {
+                    if let Some(s) = ir_const_string(func, c) {
+                        out.push(DirectTextChunk::Static(s));
+                        return;
+                    }
+                }
+                IrOp::Bytecode(
+                    Instruction::Undefined
+                    | Instruction::Null
+                    | Instruction::PushTrue
+                    | Instruction::PushFalse,
+                ) => {
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if depth >= 4 {
+            out.push(DirectTextChunk::Expr(r));
+            return;
+        }
+
+        // 2. Untagged template literal: `PushConstant(prefix); GetField2("concat"); <args...>; TemplateCall { argument_count, method: true }`
+        if r.len() >= 3
+            && let IrOp::TemplateCall {
+                argument_count,
+                method: true,
+            } = ops[r.end - 1].op
+            && let IrOp::PushConstant(pc) | IrOp::Bytecode(Instruction::PushConst(pc)) =
+                ops[r.start].op
+            && let Some(prefix_s) = ir_const_string(func, pc)
+            && let IrOp::Bytecode(Instruction::GetField2(mc)) = ops[r.start + 1].op
+            && ir_const_string(func, mc).as_deref() == Some("concat")
+            && let Some(arg_slices) =
+                split_balanced_arg_slices(ops, (r.start + 2)..(r.end - 1), argument_count as usize)
+        {
+            if !prefix_s.is_empty() {
+                out.push(DirectTextChunk::Static(prefix_s));
+            }
+            for ar in arg_slices {
+                self.decompose_text_expr_range(mod_id, owner_fn, ar, depth + 1, out);
+            }
+            return;
+        }
+
+        // 3. String `+` concatenation where at least one side is a static string literal or template literal
+        if r.len() >= 3
+            && matches!(ops[r.end - 1].op, IrOp::Bytecode(Instruction::Add))
+            && let Some(pair) = split_balanced_arg_slices(ops, r.start..(r.end - 1), 2)
+        {
+            let l_r = self.trim_ir_range(mod_id, owner_fn, pair[0].clone());
+            let r_r = self.trim_ir_range(mod_id, owner_fn, pair[1].clone());
+            let side_is_str = |sr: &Range<usize>| -> bool {
+                !sr.is_empty()
+                    && ((sr.len() == 1
+                        && matches!(
+                            ops[sr.start].op,
+                            IrOp::PushConstant(c) | IrOp::Bytecode(Instruction::PushConst(c))
+                            if ir_const_string(func, c).is_some()
+                        ))
+                        || matches!(ops[sr.end - 1].op, IrOp::TemplateCall { method: true, .. }))
+            };
+            if side_is_str(&l_r) || side_is_str(&r_r) {
+                self.decompose_text_expr_range(mod_id, owner_fn, l_r, depth + 1, out);
+                self.decompose_text_expr_range(mod_id, owner_fn, r_r, depth + 1, out);
+                return;
+            }
+        }
+
+        // 4. Ternary `cond ? then_expr : else_expr` (only at top level `depth == 0` so no nested `Cond`)
+        if depth == 0 {
+            let mut furthest_jump = r.start;
+            for idx in r.start..r.end {
+                if let IrOp::Bytecode(Instruction::IfFalse(else_t)) = ops[idx].op {
+                    let else_pc = else_t as usize;
+                    if furthest_jump <= idx
+                        && else_pc > idx + 1
+                        && else_pc < r.end
+                        && let IrOp::Bytecode(Instruction::Goto(end_t)) = ops[else_pc - 1].op
+                        && (end_t as usize) == r.end
+                    {
+                        let cond_r = self.trim_ir_range(mod_id, owner_fn, r.start..idx);
+                        if !cond_r.is_empty() {
+                            let mut t_parts = Vec::new();
+                            let mut e_parts = Vec::new();
+                            self.decompose_text_expr_range(
+                                mod_id,
+                                owner_fn,
+                                (idx + 1)..(else_pc - 1),
+                                depth + 1,
+                                &mut t_parts,
+                            );
+                            self.decompose_text_expr_range(
+                                mod_id,
+                                owner_fn,
+                                else_pc..r.end,
+                                depth + 1,
+                                &mut e_parts,
+                            );
+                            let flat_only = |ps: &[DirectTextChunk]| {
+                                ps.len() <= 5
+                                    && ps.iter().all(|p| !matches!(p, DirectTextChunk::Cond { .. }))
+                            };
+                            if flat_only(&t_parts) && flat_only(&e_parts) {
+                                out.push(DirectTextChunk::Cond {
+                                    cond: cond_r,
+                                    then_parts: t_parts,
+                                    else_parts: e_parts,
+                                });
+                                return;
+                            }
+                        }
+                    }
+                }
+                if let IrOp::Bytecode(
+                    Instruction::Goto(t)
+                    | Instruction::IfFalse(t)
+                    | Instruction::IfTrue(t)
+                    | Instruction::Catch(t),
+                ) = ops[idx].op
+                {
+                    furthest_jump = furthest_jump.max(t as usize);
+                }
+            }
+        }
+
+        out.push(DirectTextChunk::Expr(r));
+    }
+
+    fn emit_normalize_text_part_in_local(b: &mut StackFnBuilder, loc: u16) -> Result<(), String> {
+        let keep_lbl = b.new_label();
+        let clear_lbl = b.new_label();
+        b.emit(Instruction::GetLocal(loc));
+        b.emit(Instruction::IsUndefinedOrNull);
+        b.emit_jump(JumpOp::IfTrue, clear_lbl);
+        b.emit(Instruction::GetLocal(loc));
+        b.emit(Instruction::TypeOf);
+        b.push_str("boolean")?;
+        b.emit(Instruction::StrictEq);
+        b.emit_jump(JumpOp::IfFalse, keep_lbl);
+        b.bind_label(clear_lbl)?;
+        b.push_str("")?;
+        b.emit(Instruction::PutLocal(loc));
+        b.bind_label(keep_lbl)?;
+        Ok(())
+    }
+
+    fn emit_direct_e3_text_chunks(
+        &mut self,
+        unit: &mut UnitBuilders,
+        mod_id: ModuleId,
+        owner_fn: FunctionId,
+        node_slot: usize,
+        dh_text_loc: u16,
+        chunks: &[DirectTextChunk],
+        env: &mut ViewEnv,
+    ) -> Result<(), String> {
+        let mut dyn_val_slots = Vec::new();
+        for ch in chunks {
+            match ch {
+                DirectTextChunk::Static(_) => {}
+                DirectTextChunk::Expr(_) => dyn_val_slots.push(unit.alloc_val_slot()),
+                DirectTextChunk::Cond {
+                    then_parts,
+                    else_parts,
+                    ..
+                } => {
+                    let k = then_parts.len().max(else_parts.len()).max(1);
+                    for _ in 0..k {
+                        dyn_val_slots.push(unit.alloc_val_slot());
+                    }
+                }
+            }
+        }
+
+        for is_patch in [false, true] {
+            enum ConcatPiece {
+                Static(String),
+                Local(u16),
+            }
+            let mut op_locs: Vec<u16> = Vec::with_capacity(dyn_val_slots.len());
+            let mut pieces: Vec<ConcatPiece> = Vec::new();
+
+            for ch in chunks {
+                match ch {
+                    DirectTextChunk::Static(s) => {
+                        pieces.push(ConcatPiece::Static(s.clone()));
+                    }
+                    DirectTextChunk::Expr(r) => {
+                        self.emit_expr_slice(unit, is_patch, mod_id, owner_fn, r.clone(), env)?;
+                        let b = if is_patch {
+                            &mut unit.patch
+                        } else {
+                            &mut unit.mount
+                        };
+                        let loc = b.alloc_local(None, false, false, TsTypeHint::Primitive)?;
+                        b.emit(Instruction::PutLocal(loc));
+                        Self::emit_normalize_text_part_in_local(b, loc)?;
+                        op_locs.push(loc);
+                        pieces.push(ConcatPiece::Local(loc));
+                    }
+                    DirectTextChunk::Cond {
+                        cond,
+                        then_parts,
+                        else_parts,
+                    } => {
+                        let k = then_parts.len().max(else_parts.len()).max(1);
+                        let mut branch_locs = Vec::with_capacity(k);
+                        {
+                            let b = if is_patch {
+                                &mut unit.patch
+                            } else {
+                                &mut unit.mount
+                            };
+                            for _ in 0..k {
+                                let loc =
+                                    b.alloc_local(None, false, false, TsTypeHint::Primitive)?;
+                                branch_locs.push(loc);
+                                op_locs.push(loc);
+                                pieces.push(ConcatPiece::Local(loc));
+                            }
+                        }
+                        self.emit_expr_slice(unit, is_patch, mod_id, owner_fn, cond.clone(), env)?;
+                        let (else_lbl, end_lbl) = {
+                            let b = if is_patch {
+                                &mut unit.patch
+                            } else {
+                                &mut unit.mount
+                            };
+                            let el = b.new_label();
+                            let dn = b.new_label();
+                            b.emit_jump(JumpOp::IfFalse, el);
+                            (el, dn)
+                        };
+                        for slot_i in 0..k {
+                            match then_parts.get(slot_i) {
+                                Some(DirectTextChunk::Static(s)) => {
+                                    let b = if is_patch {
+                                        &mut unit.patch
+                                    } else {
+                                        &mut unit.mount
+                                    };
+                                    b.push_str(s)?;
+                                    b.emit(Instruction::PutLocal(branch_locs[slot_i]));
+                                }
+                                Some(DirectTextChunk::Expr(r)) => {
+                                    self.emit_expr_slice(
+                                        unit,
+                                        is_patch,
+                                        mod_id,
+                                        owner_fn,
+                                        r.clone(),
+                                        env,
+                                    )?;
+                                    let b = if is_patch {
+                                        &mut unit.patch
+                                    } else {
+                                        &mut unit.mount
+                                    };
+                                    b.emit(Instruction::PutLocal(branch_locs[slot_i]));
+                                    Self::emit_normalize_text_part_in_local(
+                                        b,
+                                        branch_locs[slot_i],
+                                    )?;
+                                }
+                                _ => {
+                                    let b = if is_patch {
+                                        &mut unit.patch
+                                    } else {
+                                        &mut unit.mount
+                                    };
+                                    b.push_str("")?;
+                                    b.emit(Instruction::PutLocal(branch_locs[slot_i]));
+                                }
+                            }
+                        }
+                        {
+                            let b = if is_patch {
+                                &mut unit.patch
+                            } else {
+                                &mut unit.mount
+                            };
+                            b.emit_jump(JumpOp::Goto, end_lbl);
+                            b.bind_label(else_lbl)?;
+                        }
+                        for slot_i in 0..k {
+                            match else_parts.get(slot_i) {
+                                Some(DirectTextChunk::Static(s)) => {
+                                    let b = if is_patch {
+                                        &mut unit.patch
+                                    } else {
+                                        &mut unit.mount
+                                    };
+                                    b.push_str(s)?;
+                                    b.emit(Instruction::PutLocal(branch_locs[slot_i]));
+                                }
+                                Some(DirectTextChunk::Expr(r)) => {
+                                    self.emit_expr_slice(
+                                        unit,
+                                        is_patch,
+                                        mod_id,
+                                        owner_fn,
+                                        r.clone(),
+                                        env,
+                                    )?;
+                                    let b = if is_patch {
+                                        &mut unit.patch
+                                    } else {
+                                        &mut unit.mount
+                                    };
+                                    b.emit(Instruction::PutLocal(branch_locs[slot_i]));
+                                    Self::emit_normalize_text_part_in_local(
+                                        b,
+                                        branch_locs[slot_i],
+                                    )?;
+                                }
+                                _ => {
+                                    let b = if is_patch {
+                                        &mut unit.patch
+                                    } else {
+                                        &mut unit.mount
+                                    };
+                                    b.push_str("")?;
+                                    b.emit(Instruction::PutLocal(branch_locs[slot_i]));
+                                }
+                            }
+                        }
+                        {
+                            let b = if is_patch {
+                                &mut unit.patch
+                            } else {
+                                &mut unit.mount
+                            };
+                            b.bind_label(end_lbl)?;
+                        }
+                    }
+                }
+            }
+
+            let b = if is_patch {
+                &mut unit.patch
+            } else {
+                &mut unit.mount
+            };
+            let nb_loc = if is_patch { unit.p_nb } else { unit.m_nb };
+            let vb_loc = if is_patch { unit.p_vb } else { unit.m_vb };
+
+            let same_lbl = b.new_label();
+            if is_patch {
+                Self::emit_bump_cost(b, self.k.cost, 1, 1)?;
+                let changed_lbl = b.new_label();
+                for (d_idx, &op_loc) in op_locs.iter().enumerate() {
+                    Self::emit_read_vals_slot(b, self.k.vals, vb_loc, dyn_val_slots[d_idx])?;
+                    b.emit(Instruction::GetLocal(op_loc));
+                    b.emit(Instruction::StrictNeq);
+                    b.emit_jump(JumpOp::IfTrue, changed_lbl);
+                }
+                b.emit_jump(JumpOp::Goto, same_lbl);
+                b.bind_label(changed_lbl)?;
+            }
+
+            for (d_idx, &op_loc) in op_locs.iter().enumerate() {
+                Self::emit_write_vals_slot(b, self.k.vals, vb_loc, dyn_val_slots[d_idx], |b2| {
+                    b2.emit(Instruction::GetLocal(op_loc));
+                    Ok(())
+                })?;
+            }
+
+            Self::emit_bump_cost(b, self.k.cost, 2, 1)?;
+            let nid_loc = b.alloc_local(None, false, false, TsTypeHint::Number)?;
+            Self::emit_read_nodes_slot(b, self.k.nodes, nb_loc, node_slot)?;
+            b.emit(Instruction::PutLocal(nid_loc));
+            let tx_cv = b.capture_parent_local(dh_text_loc, "__pui_h_text", false, false)?;
+
+            if pieces.len() == 1
+                && let ConcatPiece::Local(only_loc) = pieces[0]
+            {
+                // Single dynamic value (`<Text>{c.name}</Text>` or `<Text>{m.count}</Text>`):
+                // If already a string, pass directly with 0 allocations; otherwise fuse `"" + only_loc` -> `CallPerceus(DROP_MASK)`!
+                let not_str_lbl = b.new_label();
+                let call_done_lbl = b.new_label();
+                b.emit(Instruction::GetLocal(only_loc));
+                b.emit(Instruction::TypeOf);
+                b.push_str("string")?;
+                b.emit(Instruction::StrictEq);
+                b.emit_jump(JumpOp::IfFalse, not_str_lbl);
+
+                b.emit(Instruction::GetVarRef(tx_cv));
+                b.emit(Instruction::GetLocal(nid_loc));
+                b.emit(Instruction::GetLocal(only_loc));
+                b.emit(Instruction::Call(2));
+                b.emit(Instruction::Drop);
+                b.emit_jump(JumpOp::Goto, call_done_lbl);
+
+                b.bind_label(not_str_lbl)?;
+                b.emit(Instruction::GetVarRef(tx_cv));
+                b.emit(Instruction::GetLocal(nid_loc));
+                b.push_str("")?;
+                b.emit(Instruction::GetLocal(only_loc));
+                b.emit(Instruction::Add);
+                b.emit(Instruction::Call(2));
+                b.emit(Instruction::Drop);
+                b.bind_label(call_done_lbl)?;
+            } else {
+                // Multi-part fused `ConcatN` -> `CallPerceus(drop_temp_mask = 0b10)` (`E3`!)
+                b.emit(Instruction::GetVarRef(tx_cv));
+                b.emit(Instruction::GetLocal(nid_loc));
+                let mut iter = pieces.into_iter();
+                match iter.next() {
+                    Some(ConcatPiece::Static(s0)) => {
+                        b.push_str(&s0)?;
+                    }
+                    Some(ConcatPiece::Local(l0)) => {
+                        b.push_str("")?;
+                        b.emit(Instruction::GetLocal(l0));
+                        b.emit(Instruction::Add);
+                    }
+                    None => {
+                        b.push_str("")?;
+                    }
+                }
+                for piece in iter {
+                    match piece {
+                        ConcatPiece::Static(s) => b.push_str(&s)?,
+                        ConcatPiece::Local(l) => b.emit(Instruction::GetLocal(l)),
+                    }
+                    b.emit(Instruction::Add);
+                }
+                b.emit(Instruction::Call(2));
+                b.emit(Instruction::Drop);
+            }
+
             b.bind_label(same_lbl)?;
         }
         Ok(())
@@ -8534,7 +9362,14 @@ impl<'a> ViewCompiler<'a> {
                 for st in steps {
                     match st {
                         ModelAccessStep::Field(f) => chain.push(f.clone()),
-                        ModelAccessStep::ArrayIndexArg(_) | ModelAccessStep::ArrayLast => {
+                        ModelAccessStep::ArrayIndexArg(_) => {
+                            unit.read_paths_d0
+                                .insert(ModelPath::ArrayElements(chain.clone()));
+                            break;
+                        }
+                        ModelAccessStep::ArrayLast => {
+                            unit.read_paths_d0
+                                .insert(ModelPath::ArrayStructure(chain.clone()));
                             unit.read_paths_d0
                                 .insert(ModelPath::ArrayElements(chain.clone()));
                             break;
@@ -8855,7 +9690,7 @@ impl<'a> ViewCompiler<'a> {
                 continue;
             }
 
-            // 3. Check for `local.field` or `props.field` read (`<local_or_props_1op>; GetField(kc)`)!
+            // 3. Check for `m.field`, `local.field`, or `props.field` read (`<base_1op>; GetField(kc)[; GetField(kc2)...]`)!
             if let Some(next_i) = self.try_emit_special_field_read(
                 unit,
                 is_patch,
@@ -8864,6 +9699,7 @@ impl<'a> ViewCompiler<'a> {
                 i,
                 range.end,
                 env,
+                &op_labels,
             )? {
                 i = next_i;
                 continue;
@@ -8966,8 +9802,9 @@ impl<'a> ViewCompiler<'a> {
         cursor: usize,
         limit: usize,
         env: &mut ViewEnv,
+        op_labels: &BTreeMap<usize, crate::engine::compiler::ui::emitter::LabelId>,
     ) -> Result<Option<usize>, String> {
-        if cursor + 1 >= limit {
+        if cursor + 1 >= limit || op_labels.contains_key(&(cursor + 1)) {
             return Ok(None);
         }
 
@@ -9194,6 +10031,65 @@ impl<'a> ViewCompiler<'a> {
                     None => b.emit(Instruction::Undefined),
                 }
                 Ok(Some(cursor + 2))
+            }
+            BoundValue::ModelPath {
+                mut steps, mut ty, ..
+            } => {
+                // Greedily consume consecutive `.f0.f1...` `GetField` instructions so `m.selectedId`
+                // records `ModelPath::Field(["selectedId"])` (or `m.rows.length` records
+                // `ModelPath::ArrayStructure(["rows"])`) instead of falsely marking the root `ModelPath::Field([])`!
+                let mut fields = vec![fname];
+                let mut next_pc = cursor + 2;
+                {
+                    let func = &self.prog.modules[mod_id].tree.functions[fn_id];
+                    while next_pc < limit && !op_labels.contains_key(&next_pc) {
+                        if let IrOp::Bytecode(Instruction::GetField(kc2)) = func.ops[next_pc].op
+                            && let Some(fnm2) = ir_const_string(func, kc2)
+                        {
+                            fields.push(fnm2);
+                            next_pc += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+
+                for (f_idx, f) in fields.iter().enumerate() {
+                    let is_last = f_idx + 1 == fields.len();
+                    if is_last
+                        && f == "length"
+                        && matches!(ty, Some(ModelType::Array(_)))
+                        && steps.iter().all(|s| matches!(s, ModelAccessStep::Field(_)))
+                    {
+                        let arr_chain: Vec<String> = steps
+                            .iter()
+                            .filter_map(|s| match s {
+                                ModelAccessStep::Field(af) => Some(af.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        unit.read_paths_d0
+                            .insert(ModelPath::ArrayStructure(arr_chain));
+                        let b = if is_patch {
+                            &mut unit.patch
+                        } else {
+                            &mut unit.mount
+                        };
+                        Self::emit_model_access_steps(b, &steps)?;
+                        b.get_field("length")?;
+                        return Ok(Some(next_pc));
+                    }
+                    ty = ty.and_then(|t| self.layout.resolve_single_field(&t, f));
+                    steps.push(ModelAccessStep::Field(f.clone()));
+                }
+
+                let ext_bv = BoundValue::ModelPath {
+                    steps,
+                    ty,
+                    key_field: None,
+                };
+                self.emit_bound_value(unit, is_patch, &ext_bv)?;
+                Ok(Some(next_pc))
             }
             _ => Ok(None),
         }
@@ -12125,6 +13021,9 @@ impl<'a> ViewCompiler<'a> {
         // removes ALL captures of `Arg(0)` from `cb_fn_id` -> `granted_tree_borrow = true`!!
         let cb_range = self.trim_ir_range(mod_id, fn_id, arg_slices[handler_arg_idx].clone());
         let mut pre_capture_ops: Vec<crate::engine::compiler::model::ir::SpannedIrOp> = Vec::new();
+        let site_id = *site_counter;
+        *site_counter += 1;
+        let mut hoisted_cb_cv: Option<u16> = None;
         {
             let cb_fid_opt = {
                 let func = &self.prog.modules[mod_id].tree.functions[fn_id];
@@ -12144,11 +13043,14 @@ impl<'a> ViewCompiler<'a> {
                     cb_fid,
                     &mut pre_capture_ops,
                 )?;
+                hoisted_cb_cv = self.try_hoist_capture_free_sub_callback(
+                    mod_id,
+                    fn_id,
+                    cb_fid,
+                    site_id,
+                )?;
             }
         }
-
-        let site_id = *site_counter;
-        *site_counter += 1;
 
         let (k_loc, k_name) = match sub_method.as_str() {
             "every" => (self.k.sub_every, "__pui_subEvery"),
@@ -12181,6 +13083,15 @@ impl<'a> ViewCompiler<'a> {
         // Push non-options arguments, then unpack optional `options` (`{ key?, restartOn?, on? }`)
         let opts_idx = handler_arg_idx + 1;
         for ai in 0..=handler_arg_idx {
+            if ai == handler_arg_idx
+                && let Some(h_cv) = hoisted_cb_cv
+            {
+                rep.push(crate::engine::compiler::model::ir::SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetVarRef(h_cv)),
+                    pc_site: None,
+                });
+                continue;
+            }
             let base = rep.len();
             for p in arg_slices[ai].clone() {
                 let mut c = crate::engine::compiler::ui::emitter::clone_spanned_ir_op(
@@ -12502,5 +13413,226 @@ impl<'a> ViewCompiler<'a> {
         let _ = p0_local_in_sub;
 
         Ok(())
+    }
+
+    /// Hoist a capture-free `subscriptions` callback (`() => stepApp(m)`) to module initialization
+    /// so `subscriptions(m, sub)` allocates zero `JSFunction` closures on steady-state frames!
+    fn try_hoist_capture_free_sub_callback(
+        &mut self,
+        mod_id: ModuleId,
+        sub_fn_id: FunctionId,
+        cb_fid: FunctionId,
+        site_id: i32,
+    ) -> Result<Option<u16>, String> {
+        let root_parent_link = {
+            let tree = &self.prog.modules[mod_id].tree;
+            let Some(p) = tree.functions[sub_fn_id].parent else {
+                return Ok(None);
+            };
+            if p.function != 0 {
+                return Ok(None);
+            }
+            if tree.functions[cb_fid]
+                .constants
+                .iter()
+                .any(|c| matches!(c, IrConstant::Child(_)))
+            {
+                return Ok(None);
+            }
+            p
+        };
+
+        // Verify every closure variable on `cb_fid` relays purely from module root `0` (zero `sub_fn_id` locals/args!)
+        let mapped_root_cvs: Vec<u16> = {
+            let tree = &self.prog.modules[mod_id].tree;
+            let sub_cvs = &tree.functions[sub_fn_id].closure_variables;
+            let mut out = Vec::with_capacity(tree.functions[cb_fid].closure_variables.len());
+            for cv in &tree.functions[cb_fid].closure_variables {
+                match cv.source {
+                    ClosureSource::ParentClosure(p_cv) => {
+                        let Some(parent_var) = sub_cvs.get(usize::from(p_cv)) else {
+                            return Ok(None);
+                        };
+                        match parent_var.source {
+                            ClosureSource::ParentClosure(root_cv) => out.push(root_cv),
+                            _ => return Ok(None),
+                        }
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            out
+        };
+
+        // Ensure `cb_fid` is referenced at most once in `sub_fn_id.constants`
+        {
+            let sub_fn = &self.prog.modules[mod_id].tree.functions[sub_fn_id];
+            let refs = sub_fn
+                .constants
+                .iter()
+                .filter(|c| matches!(c, IrConstant::Child(cf) if *cf == cb_fid))
+                .count();
+            if refs != 1 {
+                return Ok(None);
+            }
+        }
+
+        let cb_name = format!("__pui_sub_cb_m{mod_id}_s{site_id}");
+        let cb_bundle_loc =
+            self.linker
+                .bundle
+                .alloc_local(None, false, false, TsTypeHint::Unknown)?;
+        let sub_cb_cv = bind_bundle_local_in_module_fn(
+            self.prog,
+            &mut self.extra_closures,
+            mod_id,
+            sub_fn_id,
+            cb_bundle_loc,
+            &cb_name,
+        )?;
+
+        // Fast specialization: if `cb_fid` is a 0-extra-arg root `tx(m)` dispatch `() => stepTx(m)`,
+        // synthesize a 4-instruction `() => __pui_enqueue0(tx_id)` directly on `bundle` so steady-state
+        // `sub.frame` / `sub.every` ticks skip both the arrow wrapper and `__pui_txAot0` phase check!
+        let direct_zero_arg_tx_id: Option<u16> = {
+            let core_ops: Vec<&IrOp> = self.prog.modules[mod_id].tree.functions[cb_fid]
+                .ops
+                .iter()
+                .map(|s| &s.op)
+                .filter(|op| {
+                    !matches!(
+                        op,
+                        IrOp::UiMark(_)
+                            | IrOp::EnterScope(_)
+                            | IrOp::LeaveScope(_)
+                            | IrOp::ParameterInitializationEnd
+                            | IrOp::Bytecode(Instruction::SetLocalUninitialized(_))
+                    )
+                })
+                .collect();
+            let called_cv = match core_ops.as_slice() {
+                [
+                    IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)),
+                    IrOp::Bytecode(Instruction::Undefined),
+                    IrOp::Bytecode(Instruction::Call(1)),
+                    IrOp::Bytecode(Instruction::Return),
+                ]
+                | [
+                    IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)),
+                    IrOp::Bytecode(Instruction::Undefined),
+                    IrOp::Bytecode(Instruction::Call(1)),
+                    IrOp::Bytecode(Instruction::Drop),
+                    IrOp::Bytecode(Instruction::Undefined),
+                    IrOp::Bytecode(Instruction::Return),
+                ] => Some(*cv),
+                _ => None,
+            };
+            if let Some(cv_i) = called_cv
+                && let Some(&root_cv) = mapped_root_cvs.get(usize::from(cv_i))
+                && let Some(ResolvedSymbol::Tx(tx_idx)) =
+                    self.prog.resolve_fn_closure_symbol(mod_id, 0, root_cv)
+                && let Some(ltx) = self.prog.txs.get(tx_idx)
+                && self.prog.modules[ltx.module_id]
+                    .tree
+                    .functions
+                    .get(ltx.body_fn_id)
+                    .is_some_and(|f| f.parameters.len() <= 1)
+            {
+                Some(ltx.tx_id)
+            } else {
+                None
+            }
+        };
+
+        if let Some(tx_id) = direct_zero_arg_tx_id {
+            for c in &mut self.prog.modules[mod_id].tree.functions[sub_fn_id].constants {
+                if matches!(c, IrConstant::Child(cf) if *cf == cb_fid) {
+                    *c = IrConstant::Primitive(PrimitiveValue::Int(0));
+                }
+            }
+            let mut fb = StackFnBuilder::new(Some(&cb_name));
+            let eq_cv =
+                fb.capture_parent_local(self.k.enqueue0, "__pui_enqueue0", false, false)?;
+            fb.emit(Instruction::GetVarRef(eq_cv));
+            fb.push_i32(i32::from(tx_id));
+            fb.emit(Instruction::Call(1));
+            fb.emit(Instruction::Return);
+            let fuf = fb.finish("__pui_subs.ts", None)?;
+            let fc = self.linker.bundle.add_child(fuf)?;
+            self.fn_inits.push((cb_bundle_loc, fc));
+            return Ok(Some(sub_cb_cv));
+        }
+
+        let root_cb_cv = bind_bundle_local_in_module_fn(
+            self.prog,
+            &mut self.extra_closures,
+            mod_id,
+            0,
+            cb_bundle_loc,
+            &cb_name,
+        )?;
+
+        let tree = &mut self.prog.modules[mod_id].tree;
+        for c in &mut tree.functions[sub_fn_id].constants {
+            if matches!(c, IrConstant::Child(cf) if *cf == cb_fid) {
+                *c = IrConstant::Primitive(PrimitiveValue::Int(0));
+            }
+        }
+        for (cv, root_cv) in tree.functions[cb_fid]
+            .closure_variables
+            .iter_mut()
+            .zip(mapped_root_cvs)
+        {
+            cv.source = ClosureSource::ParentClosure(root_cv);
+        }
+        tree.functions[cb_fid].parent = Some(root_parent_link);
+        tree.functions[cb_fid].closure_index = None;
+
+        let root_mc = u32::try_from(tree.functions[0].constants.len())
+            .map_err(|_| "IR constant pool overflow".to_owned())?;
+        tree.functions[0]
+            .constants
+            .push(IrConstant::Child(cb_fid));
+
+        // Insert `[MakeClosure(root_mc), PutVarRef(root_cb_cv)]` right before the trailing `[Undefined, Return]` of `functions[0]`
+        let rlen = tree.functions[0].ops.len();
+        let insert_at = if rlen >= 2
+            && matches!(
+                tree.functions[0].ops[rlen - 2].op,
+                IrOp::Bytecode(Instruction::Undefined)
+            )
+            && matches!(
+                tree.functions[0].ops[rlen - 1].op,
+                IrOp::Bytecode(Instruction::Return)
+            )
+        {
+            rlen - 2
+        } else if rlen >= 1
+            && matches!(
+                tree.functions[0].ops[rlen - 1].op,
+                IrOp::Bytecode(Instruction::Return)
+            )
+        {
+            rlen - 1
+        } else {
+            rlen
+        };
+        splice_ir_ops_with_relocation(
+            &mut tree.functions[0],
+            insert_at..insert_at,
+            vec![
+                crate::engine::compiler::model::ir::SpannedIrOp {
+                    op: IrOp::MakeClosure(root_mc),
+                    pc_site: None,
+                },
+                crate::engine::compiler::model::ir::SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutVarRef(root_cb_cv)),
+                    pc_site: None,
+                },
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok(Some(sub_cb_cv))
     }
 }

@@ -59,7 +59,8 @@ function numHashPut(key: number, val: number): number {
   const mask = numHashCap - 1;
   let slot = hashFloat64(normKey, mask);
   while (numHashGen[slot] === currentHashGen) {
-    if (Object.is(numHashKeys[slot]!, normKey)) {
+    const cur = numHashKeys[slot]!;
+    if (cur === normKey || (normKey !== normKey && cur !== cur)) {
       return numHashVals[slot]!;
     }
     slot = (slot + 1) & mask;
@@ -75,7 +76,8 @@ function numHashGet(key: number): number {
   const mask = numHashCap - 1;
   let slot = hashFloat64(normKey, mask);
   while (numHashGen[slot] === currentHashGen) {
-    if (Object.is(numHashKeys[slot]!, normKey)) {
+    const cur = numHashKeys[slot]!;
+    if (cur === normKey || (normKey !== normKey && cur !== cur)) {
       return numHashVals[slot]!;
     }
     slot = (slot + 1) & mask;
@@ -198,7 +200,7 @@ export interface ListRegionState {
   fallbackNode: number;
 }
 
-const DIRTY_ROW_CAPACITY = 64;
+const DIRTY_ROW_CAPACITY = 256;
 const regions: Array<ListRegionState | null> = [null];
 const freeRegionIds: number[] = [];
 let checkDuplicateKeys = true;
@@ -214,6 +216,8 @@ export function __pui_allocRegion(
 ): number {
   const cap = Math.max(4, initialCap);
   const reused = freeRegionIds.pop();
+  const stagedOrig = new Int32Array(cap);
+  for (let i = 0; i < cap; i++) stagedOrig[i] = i;
   const state: ListRegionState = {
     id: reused ?? regions.length,
     parentNode,
@@ -228,7 +232,7 @@ export function __pui_allocRegion(
     stagedCount: 0,
     stagedNumKeys: new Float64Array(cap),
     stagedStrKeys: [],
-    stagedOrigIndices: new Int32Array(cap),
+    stagedOrigIndices: stagedOrig,
     planWords: new Int32Array(cap * 4),
     planStepCount: 0,
     cursorAnchor: endAnchor,
@@ -833,15 +837,26 @@ export function __pui_resetRegions(): void {
 // 5 = KEEP_CURSOR(a=newPos, b=instId, c=origIdx) -> update `r.cursorAnchor`, patch
 // 6 = PATCH(a=newPos, b=instId, c=origIdx) -> patch in place
 
+function growListI32(arr: Int32Array<ArrayBuffer>, c: number): Int32Array<ArrayBuffer> {
+  const n = new Int32Array(c);
+  n.set(arr);
+  return n;
+}
+
+function growListF64(arr: Float64Array<ArrayBuffer>, c: number): Float64Array<ArrayBuffer> {
+  const n = new Float64Array(c);
+  n.set(arr);
+  return n;
+}
+
 function ensureStagedCap(r: ListRegionState, needed: number): void {
   if (needed <= r.stagedNumKeys.length) return;
+  const oldCap = r.stagedOrigIndices.length;
   let c = r.stagedNumKeys.length;
   while (c < needed) c *= 2;
-  const nk = new Float64Array(c);
-  nk.set(r.stagedNumKeys.subarray(0, r.stagedCount));
-  r.stagedNumKeys = nk;
-  const oi = new Int32Array(c);
-  oi.set(r.stagedOrigIndices.subarray(0, r.stagedCount));
+  r.stagedNumKeys = growListF64(r.stagedNumKeys as Float64Array<ArrayBuffer>, c);
+  const oi = growListI32(r.stagedOrigIndices as Int32Array<ArrayBuffer>, c);
+  for (let i = oldCap; i < c; i++) oi[i] = i;
   r.stagedOrigIndices = oi;
 }
 
@@ -849,18 +864,10 @@ function ensureRegionMountedCap(r: ListRegionState, needed: number): void {
   if (needed <= r.instIds.length) return;
   let c = r.instIds.length;
   while (c < needed) c *= 2;
-  const ni = new Int32Array(c);
-  ni.set(r.instIds);
-  r.instIds = ni;
-  const nn = new Int32Array(c);
-  nn.set(r.rootNodes);
-  r.rootNodes = nn;
-  const no = new Int32Array(c);
-  no.set(r.origIndices);
-  r.origIndices = no;
-  const nk = new Float64Array(c);
-  nk.set(r.numKeys);
-  r.numKeys = nk;
+  r.instIds = growListI32(r.instIds as Int32Array<ArrayBuffer>, c);
+  r.rootNodes = growListI32(r.rootNodes as Int32Array<ArrayBuffer>, c);
+  r.origIndices = growListI32(r.origIndices as Int32Array<ArrayBuffer>, c);
+  r.numKeys = growListF64(r.numKeys as Float64Array<ArrayBuffer>, c);
 }
 
 function pushPlanStep(r: ListRegionState, op: number, a: number, b: number, c: number): void {
@@ -868,9 +875,7 @@ function pushPlanStep(r: ListRegionState, op: number, a: number, b: number, c: n
   if (base + 4 > r.planWords.length) {
     let cap = Math.max(16, r.planWords.length);
     while (cap < base + 4) cap *= 2;
-    const nw = new Int32Array(cap);
-    nw.set(r.planWords.subarray(0, base));
-    r.planWords = nw;
+    r.planWords = growListI32(r.planWords as Int32Array<ArrayBuffer>, cap);
   }
   r.planWords[base] = op;
   r.planWords[base + 1] = a;
@@ -1037,6 +1042,39 @@ export function __pui_forStageReset(regionId: number): void {
   r.planStepCount = 0;
 }
 
+export let __pui_STG_NUM: Float64Array = new Float64Array(64);
+export let __pui_STG_STR: string[] = [];
+export let __pui_STG_ORIG: Int32Array = new Int32Array(64);
+export let __pui_PLAN_WORDS: Int32Array = new Int32Array(64);
+export let __pui_REG_INSTS: Int32Array = new Int32Array(64);
+export let __pui_REG_NODES: Int32Array = new Int32Array(64);
+export let __pui_REG_PARENT = 0;
+
+function publishRegionFastViews(r: ListRegionState): number {
+  __pui_PLAN_WORDS = r.planWords;
+  __pui_REG_INSTS = r.instIds;
+  __pui_REG_NODES = r.rootNodes;
+  __pui_REG_PARENT = r.parentNode;
+  return r.planStepCount;
+}
+
+export function __pui_forStageBegin(regionId: number, maxLen: number): void {
+  const r = __pui_getRegion(regionId);
+  if (maxLen > 0) {
+    ensureStagedCap(r, maxLen);
+  }
+  r.stagedCount = 0;
+  r.stagedStrKeys.length = 0;
+  r.planStepCount = 0;
+  __pui_STG_NUM = r.stagedNumKeys;
+  __pui_STG_STR = r.stagedStrKeys;
+  __pui_STG_ORIG = r.stagedOrigIndices;
+}
+
+export function __pui_forStageEnd(regionId: number, count: number): void {
+  __pui_getRegion(regionId).stagedCount = count;
+}
+
 export function __pui_forStageNum(regionId: number, key: number, origIdx: number): void {
   const r = __pui_getRegion(regionId);
   const pos = r.stagedCount;
@@ -1055,7 +1093,7 @@ export function __pui_forStageStr(regionId: number, key: string, origIdx: number
   r.stagedCount = pos + 1;
 }
 
-export function __pui_forBuildPlanNum(regionId: number): number {
+export function __pui_forBuildPlanNum(regionId: number, patchSurviving = true): number {
   const r = __pui_getRegion(regionId);
   r.kind = "num";
   r.planStepCount = 0;
@@ -1085,7 +1123,7 @@ export function __pui_forBuildPlanNum(regionId: number): number {
   if (oldLen === 0 && newLen === 0) {
     r.dirtyCount = 0;
     r.dirtyOverflow = false;
-    return 0;
+    return publishRegionFastViews(r);
   }
 
   if (oldLen === 0) {
@@ -1098,7 +1136,7 @@ export function __pui_forBuildPlanNum(regionId: number): number {
     r.count = newLen;
     r.dirtyCount = 0;
     r.dirtyOverflow = false;
-    return r.planStepCount;
+    return publishRegionFastViews(r);
   }
 
   if (newLen === 0) {
@@ -1108,26 +1146,29 @@ export function __pui_forBuildPlanNum(regionId: number): number {
     r.count = 0;
     r.dirtyCount = 0;
     r.dirtyOverflow = false;
-    return r.planStepCount;
+    return publishRegionFastViews(r);
   }
 
   let start = 0;
   let oldEnd = oldLen - 1;
   let newEnd = newLen - 1;
 
-  while (start <= oldEnd && start <= newEnd && Object.is(oldKeys[start]!, newKeys[start]!)) {
-    scratchInsts[start] = oldInsts[start]!;
-    scratchNodes[start] = oldNodes[start]!;
-    scratchNumKeys[start] = newKeys[start]!;
-    pushPlanStep(r, 6, start, oldInsts[start]!, newOrig[start]!);
+  while (start <= oldEnd && start <= newEnd && oldKeys[start]! === newKeys[start]!) {
+    const orig = newOrig[start]!;
+    r.origIndices[start] = orig;
+    if (patchSurviving) {
+      pushPlanStep(r, 6, start, oldInsts[start]!, orig);
+    }
     start += 1;
   }
 
-  while (oldEnd >= start && newEnd >= start && Object.is(oldKeys[oldEnd]!, newKeys[newEnd]!)) {
+  while (oldEnd >= start && newEnd >= start && oldKeys[oldEnd]! === newKeys[newEnd]!) {
     scratchInsts[newEnd] = oldInsts[oldEnd]!;
     scratchNodes[newEnd] = oldNodes[oldEnd]!;
     scratchNumKeys[newEnd] = newKeys[newEnd]!;
-    pushPlanStep(r, 6, newEnd, oldInsts[oldEnd]!, newOrig[newEnd]!);
+    if (patchSurviving) {
+      pushPlanStep(r, 6, newEnd, oldInsts[oldEnd]!, newOrig[newEnd]!);
+    }
     oldEnd -= 1;
     newEnd -= 1;
   }
@@ -1138,7 +1179,49 @@ export function __pui_forBuildPlanNum(regionId: number): number {
       : __pui_resolveAnchor(r.endAnchor);
   r.cursorAnchor = initialAnchor;
 
-  if (start > oldEnd && start <= newEnd) {
+  let handledSwap = false;
+  if (
+    start < oldEnd &&
+    oldEnd - start === newEnd - start &&
+    oldKeys[start]! === newKeys[newEnd]! &&
+    oldKeys[oldEnd]! === newKeys[start]!
+  ) {
+    let pureSwap = true;
+    for (let k = start + 1; k < oldEnd; k++) {
+      if (oldKeys[k]! !== newKeys[k]!) {
+        pureSwap = false;
+        break;
+      }
+    }
+    if (pureSwap) {
+      handledSwap = true;
+      scratchInsts[start] = oldInsts[oldEnd]!;
+      scratchNodes[start] = oldNodes[oldEnd]!;
+      scratchNumKeys[start] = newKeys[start]!;
+      scratchInsts[newEnd] = oldInsts[start]!;
+      scratchNodes[newEnd] = oldNodes[start]!;
+      scratchNumKeys[newEnd] = newKeys[newEnd]!;
+      for (let k = start + 1; k < oldEnd; k++) {
+        scratchInsts[k] = oldInsts[k]!;
+        scratchNodes[k] = oldNodes[k]!;
+        scratchNumKeys[k] = newKeys[k]!;
+      }
+      moveHandleBefore(r.parentNode, scratchNodes[newEnd]!, initialAnchor);
+      if (newEnd > start + 1) {
+        const afterStart = resolveSliceAnchor(scratchNodes, start + 1, newLen, r.endAnchor);
+        moveHandleBefore(r.parentNode, scratchNodes[start]!, afterStart);
+      }
+      if (patchSurviving) {
+        for (let k = start; k <= newEnd; k++) {
+          pushPlanStep(r, 6, k, scratchInsts[k]!, newOrig[k]!);
+        }
+      }
+    }
+  }
+
+  if (handledSwap) {
+    // 2-element swap completed in O(N) without hash table or LIS
+  } else if (start > oldEnd && start <= newEnd) {
     for (let i = start; i <= newEnd; i++) {
       scratchInsts[i] = 0;
       scratchNodes[i] = 0;
@@ -1157,6 +1240,7 @@ export function __pui_forBuildPlanNum(regionId: number): number {
       scratchNumKeys[i] = newKeys[i]!;
     }
     ensureLisWorkspace(span);
+    let hasInsert = false;
     for (let i = 0; i < span; i++) {
       oldIdxForNew[i] = -1;
     }
@@ -1174,25 +1258,46 @@ export function __pui_forBuildPlanNum(regionId: number): number {
         else maxNewSoFar = newIdx;
       }
     }
+    for (let i = 0; i < span; i++) {
+      if (oldIdxForNew[i]! === -1) {
+        hasInsert = true;
+        break;
+      }
+    }
     if (moved) {
       markLongestIncreasingSubsequence(span);
     }
-    for (let rel = span - 1; rel >= 0; rel--) {
-      const newIdx = start + rel;
-      const oldIdx = oldIdxForNew[rel]!;
-      if (oldIdx === -1) {
-        scratchInsts[newIdx] = 0;
-        scratchNodes[newIdx] = 0;
-        pushPlanStep(r, 3, newIdx, newOrig[newIdx]!, 0);
-      } else if (moved && lisKeepStamp[rel] !== currentLisGen) {
-        pushPlanStep(r, 4, newIdx, scratchInsts[newIdx]!, newOrig[newIdx]!);
-      } else {
-        pushPlanStep(r, 5, newIdx, scratchInsts[newIdx]!, newOrig[newIdx]!);
+    if (!patchSurviving && !hasInsert) {
+      // Zero new mounts & zero row patches needed: execute minimal LIS moves in place right now!
+      if (moved) {
+        for (let rel = span - 1; rel >= 0; rel--) {
+          const newIdx = start + rel;
+          const rowNode = scratchNodes[newIdx]!;
+          if (lisKeepStamp[rel] !== currentLisGen) {
+            moveHandleBefore(r.parentNode, rowNode, __pui_resolveAnchor(r.cursorAnchor));
+          }
+          const n = firstMountedNodeOfHandle(rowNode);
+          if (n > 0) r.cursorAnchor = n;
+        }
+      }
+    } else {
+      for (let rel = span - 1; rel >= 0; rel--) {
+        const newIdx = start + rel;
+        const oldIdx = oldIdxForNew[rel]!;
+        if (oldIdx === -1) {
+          scratchInsts[newIdx] = 0;
+          scratchNodes[newIdx] = 0;
+          pushPlanStep(r, 3, newIdx, newOrig[newIdx]!, 0);
+        } else if (moved && lisKeepStamp[rel] !== currentLisGen) {
+          pushPlanStep(r, 4, newIdx, scratchInsts[newIdx]!, newOrig[newIdx]!);
+        } else {
+          pushPlanStep(r, 5, newIdx, scratchInsts[newIdx]!, newOrig[newIdx]!);
+        }
       }
     }
   }
 
-  for (let i = 0; i < newLen; i++) {
+  for (let i = start; i < newLen; i++) {
     r.numKeys[i] = scratchNumKeys[i]!;
     r.instIds[i] = scratchInsts[i]!;
     r.rootNodes[i] = scratchNodes[i]!;
@@ -1201,10 +1306,10 @@ export function __pui_forBuildPlanNum(regionId: number): number {
   r.count = newLen;
   r.dirtyCount = 0;
   r.dirtyOverflow = false;
-  return r.planStepCount;
+  return publishRegionFastViews(r);
 }
 
-export function __pui_forBuildPlanStr(regionId: number): number {
+export function __pui_forBuildPlanStr(regionId: number, patchSurviving = true): number {
   const r = __pui_getRegion(regionId);
   r.kind = "str";
   r.planStepCount = 0;
@@ -1238,7 +1343,7 @@ export function __pui_forBuildPlanStr(regionId: number): number {
   if (oldLen === 0 && newLen === 0) {
     r.dirtyCount = 0;
     r.dirtyOverflow = false;
-    return 0;
+    return publishRegionFastViews(r);
   }
 
   if (oldLen === 0) {
@@ -1252,7 +1357,7 @@ export function __pui_forBuildPlanStr(regionId: number): number {
     r.count = newLen;
     r.dirtyCount = 0;
     r.dirtyOverflow = false;
-    return r.planStepCount;
+    return publishRegionFastViews(r);
   }
 
   if (newLen === 0) {
@@ -1263,7 +1368,7 @@ export function __pui_forBuildPlanStr(regionId: number): number {
     r.count = 0;
     r.dirtyCount = 0;
     r.dirtyOverflow = false;
-    return r.planStepCount;
+    return publishRegionFastViews(r);
   }
 
   let start = 0;
@@ -1271,16 +1376,20 @@ export function __pui_forBuildPlanStr(regionId: number): number {
   let newEnd = newLen - 1;
 
   while (start <= oldEnd && start <= newEnd && oldKeys[start] === newKeys[start]) {
-    scratchInsts[start] = oldInsts[start]!;
-    scratchNodes[start] = oldNodes[start]!;
-    pushPlanStep(r, 6, start, oldInsts[start]!, newOrig[start]!);
+    const orig = newOrig[start]!;
+    r.origIndices[start] = orig;
+    if (patchSurviving) {
+      pushPlanStep(r, 6, start, oldInsts[start]!, orig);
+    }
     start += 1;
   }
 
   while (oldEnd >= start && newEnd >= start && oldKeys[oldEnd] === newKeys[newEnd]) {
     scratchInsts[newEnd] = oldInsts[oldEnd]!;
     scratchNodes[newEnd] = oldNodes[oldEnd]!;
-    pushPlanStep(r, 6, newEnd, oldInsts[oldEnd]!, newOrig[newEnd]!);
+    if (patchSurviving) {
+      pushPlanStep(r, 6, newEnd, oldInsts[oldEnd]!, newOrig[newEnd]!);
+    }
     oldEnd -= 1;
     newEnd -= 1;
   }
@@ -1291,7 +1400,46 @@ export function __pui_forBuildPlanStr(regionId: number): number {
       : __pui_resolveAnchor(r.endAnchor);
   r.cursorAnchor = initialAnchor;
 
-  if (start > oldEnd && start <= newEnd) {
+  let handledStrSwap = false;
+  if (
+    start < oldEnd &&
+    oldEnd - start === newEnd - start &&
+    oldKeys[start] === newKeys[newEnd] &&
+    oldKeys[oldEnd] === newKeys[start]
+  ) {
+    let pureSwap = true;
+    for (let k = start + 1; k < oldEnd; k++) {
+      if (oldKeys[k] !== newKeys[k]) {
+        pureSwap = false;
+        break;
+      }
+    }
+    if (pureSwap) {
+      handledStrSwap = true;
+      scratchInsts[start] = oldInsts[oldEnd]!;
+      scratchNodes[start] = oldNodes[oldEnd]!;
+      scratchInsts[newEnd] = oldInsts[start]!;
+      scratchNodes[newEnd] = oldNodes[start]!;
+      for (let k = start + 1; k < oldEnd; k++) {
+        scratchInsts[k] = oldInsts[k]!;
+        scratchNodes[k] = oldNodes[k]!;
+      }
+      moveHandleBefore(r.parentNode, scratchNodes[newEnd]!, initialAnchor);
+      if (newEnd > start + 1) {
+        const afterStart = resolveSliceAnchor(scratchNodes, start + 1, newLen, r.endAnchor);
+        moveHandleBefore(r.parentNode, scratchNodes[start]!, afterStart);
+      }
+      if (patchSurviving) {
+        for (let k = start; k <= newEnd; k++) {
+          pushPlanStep(r, 6, k, scratchInsts[k]!, newOrig[k]!);
+        }
+      }
+    }
+  }
+
+  if (handledStrSwap) {
+    // 2-element swap completed in O(N) without Map or LIS
+  } else if (start > oldEnd && start <= newEnd) {
     for (let i = start; i <= newEnd; i++) {
       scratchInsts[i] = 0;
       scratchNodes[i] = 0;
@@ -1308,6 +1456,7 @@ export function __pui_forBuildPlanStr(regionId: number): number {
       strKeyMap.set(newKeys[i]!, i);
     }
     ensureLisWorkspace(span);
+    let hasInsert = false;
     for (let i = 0; i < span; i++) {
       oldIdxForNew[i] = -1;
     }
@@ -1326,26 +1475,46 @@ export function __pui_forBuildPlanStr(regionId: number): number {
       }
     }
     strKeyMap.clear();
+    for (let i = 0; i < span; i++) {
+      if (oldIdxForNew[i]! === -1) {
+        hasInsert = true;
+        break;
+      }
+    }
     if (moved) {
       markLongestIncreasingSubsequence(span);
     }
-    for (let rel = span - 1; rel >= 0; rel--) {
-      const newIdx = start + rel;
-      const oldIdx = oldIdxForNew[rel]!;
-      if (oldIdx === -1) {
-        scratchInsts[newIdx] = 0;
-        scratchNodes[newIdx] = 0;
-        pushPlanStep(r, 3, newIdx, newOrig[newIdx]!, 0);
-      } else if (moved && lisKeepStamp[rel] !== currentLisGen) {
-        pushPlanStep(r, 4, newIdx, scratchInsts[newIdx]!, newOrig[newIdx]!);
-      } else {
-        pushPlanStep(r, 5, newIdx, scratchInsts[newIdx]!, newOrig[newIdx]!);
+    if (!patchSurviving && !hasInsert) {
+      if (moved) {
+        for (let rel = span - 1; rel >= 0; rel--) {
+          const newIdx = start + rel;
+          const rowNode = scratchNodes[newIdx]!;
+          if (lisKeepStamp[rel] !== currentLisGen) {
+            moveHandleBefore(r.parentNode, rowNode, __pui_resolveAnchor(r.cursorAnchor));
+          }
+          const n = firstMountedNodeOfHandle(rowNode);
+          if (n > 0) r.cursorAnchor = n;
+        }
+      }
+    } else {
+      for (let rel = span - 1; rel >= 0; rel--) {
+        const newIdx = start + rel;
+        const oldIdx = oldIdxForNew[rel]!;
+        if (oldIdx === -1) {
+          scratchInsts[newIdx] = 0;
+          scratchNodes[newIdx] = 0;
+          pushPlanStep(r, 3, newIdx, newOrig[newIdx]!, 0);
+        } else if (moved && lisKeepStamp[rel] !== currentLisGen) {
+          pushPlanStep(r, 4, newIdx, scratchInsts[newIdx]!, newOrig[newIdx]!);
+        } else {
+          pushPlanStep(r, 5, newIdx, scratchInsts[newIdx]!, newOrig[newIdx]!);
+        }
       }
     }
   }
 
   r.strKeys.length = newLen;
-  for (let i = 0; i < newLen; i++) {
+  for (let i = start; i < newLen; i++) {
     r.strKeys[i] = newKeys[i]!;
     r.instIds[i] = scratchInsts[i]!;
     r.rootNodes[i] = scratchNodes[i]!;
@@ -1354,7 +1523,7 @@ export function __pui_forBuildPlanStr(regionId: number): number {
   r.count = newLen;
   r.dirtyCount = 0;
   r.dirtyOverflow = false;
-  return r.planStepCount;
+  return publishRegionFastViews(r);
 }
 
 /**
@@ -1362,10 +1531,14 @@ export function __pui_forBuildPlanStr(regionId: number): number {
  * If `r.dirtyCount === 0 && !r.dirtyOverflow` (e.g. when dirty rows were not individually indexed or a derived
  * closure captured another dirty field), `patchAllIfEmpty` patches all `r.count` rows.
  */
-export function __pui_forBuildDirtyPlan(regionId: number, patchAllIfEmpty: boolean): number {
+export function __pui_forBuildDirtyPlan(
+  regionId: number,
+  patchAllIfEmpty: boolean,
+  forceAll = false,
+): number {
   const r = __pui_getRegion(regionId);
   r.planStepCount = 0;
-  if (r.dirtyOverflow || (r.dirtyCount === 0 && patchAllIfEmpty)) {
+  if (forceAll || r.dirtyOverflow || (r.dirtyCount === 0 && patchAllIfEmpty)) {
     for (let pos = 0; pos < r.count; pos++) {
       pushPlanStep(r, 6, pos, r.instIds[pos]!, r.origIndices[pos]!);
     }
@@ -1387,7 +1560,7 @@ export function __pui_forBuildDirtyPlan(regionId: number, patchAllIfEmpty: boole
   }
   r.dirtyCount = 0;
   r.dirtyOverflow = false;
-  return r.planStepCount;
+  return publishRegionFastViews(r);
 }
 
 export function __pui_forPlanOp(regionId: number, step: number): number {

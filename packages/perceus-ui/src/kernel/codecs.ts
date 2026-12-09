@@ -18,11 +18,18 @@ import type {
   TypedArrayInstance,
   WidenLocalValue,
 } from "../types";
-import { __pui_configureGestures } from "./input";
+import {
+  INDEX_VIEW_SYMBOL,
+  LENS_PATH_SYMBOL,
+  RAW_TARGET_SYMBOL,
+  __pui_bootHooks,
+  __pui_invokeConfigureGestures,
+  __pui_registerKernelResetHook,
+  __pui_registerPlainDataHooks,
+  fnv1a32,
+} from "./constants";
 
-export const RAW_TARGET_SYMBOL = Symbol.for("perceus-ui.rawTarget");
-export const LENS_PATH_SYMBOL = Symbol.for("perceus-ui.lensPath");
-export const INDEX_VIEW_SYMBOL = Symbol.for("perceus-ui.indexView");
+export { INDEX_VIEW_SYMBOL, LENS_PATH_SYMBOL, RAW_TARGET_SYMBOL, fnv1a32 };
 
 export function unwrapModelValue<T>(val: T): T {
   if (val !== null && typeof val === "object") {
@@ -32,19 +39,6 @@ export function unwrapModelValue<T>(val: T): T {
     }
   }
   return val;
-}
-
-// ---------------------------------------------------------------------------
-// FNV-1a 32-bit Deterministic Hash
-// ---------------------------------------------------------------------------
-
-export function fnv1a32(text: string, seed = 0x811c9dc5): number {
-  let h = seed >>> 0;
-  for (let i = 0; i < text.length; i++) {
-    h ^= text.charCodeAt(i);
-    h = Math.imul(h, 0x01000193) >>> 0;
-  }
-  return h >>> 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -612,10 +606,17 @@ let activeTheme: ThemeConfig | null = null;
 
 export function defineTheme<T extends ThemeConfig>(theme: T): Readonly<T> {
   activeTheme = theme;
-  __pui_configureGestures(theme.gestures);
+  __pui_invokeConfigureGestures(theme.gestures);
   return Object.freeze({ ...theme });
 }
 
 export function __pui_getActiveTheme(): ThemeConfig | null {
   return activeTheme;
 }
+
+__pui_registerPlainDataHooks(assertPlainData, clone as <T>(val: T) => T, deepFreezePlain);
+__pui_registerKernelResetHook(__pui_resetWorkspacesToInitial);
+__pui_bootHooks.snapshotWorkspaces = __pui_snapshotWorkspaces;
+__pui_bootHooks.restoreWorkspaces = __pui_restoreWorkspaces;
+__pui_bootHooks.encodePlain = encode;
+__pui_bootHooks.decodePlain = decode;

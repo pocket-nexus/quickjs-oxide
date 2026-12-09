@@ -70,8 +70,16 @@ pub const EMBEDDED_PERCEUS_UI_FILES: &[(&str, &str)] = &[
         include_str!("../../../../packages/perceus-ui/src/kernel/slots.ts"),
     ),
     (
+        "/__perceus_ui__/kernel/node_tree.ts",
+        include_str!("../../../../packages/perceus-ui/src/kernel/node_tree.ts"),
+    ),
+    (
         "/__perceus_ui__/kernel/host_ops.ts",
         include_str!("../../../../packages/perceus-ui/src/kernel/host_ops.ts"),
+    ),
+    (
+        "/__perceus_ui__/kernel/cmd_buf.ts",
+        include_str!("../../../../packages/perceus-ui/src/kernel/cmd_buf.ts"),
     ),
     (
         "/__perceus_ui__/kernel/queue.ts",
@@ -96,6 +104,10 @@ pub const EMBEDDED_PERCEUS_UI_FILES: &[(&str, &str)] = &[
     (
         "/__perceus_ui__/kernel/codecs.ts",
         include_str!("../../../../packages/perceus-ui/src/kernel/codecs.ts"),
+    ),
+    (
+        "/__perceus_ui__/kernel/aot.ts",
+        include_str!("../../../../packages/perceus-ui/src/kernel/aot.ts"),
     ),
     (
         "/__perceus_ui__/kernel/runtime.ts",

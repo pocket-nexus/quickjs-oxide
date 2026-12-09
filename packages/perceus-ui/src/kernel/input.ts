@@ -7,7 +7,6 @@
 
 import type { GestureEvent, GestureThresholds, SwipeDirection } from "../types";
 import {
-  BTN,
   EVT_BLUR,
   EVT_END_REACHED,
   EVT_FOCUS,
@@ -20,21 +19,27 @@ import {
   EVT_SCROLL,
   EVT_SUBMIT,
   EVT_SWIPE,
+  __pui_bootHooks,
+  __pui_registerGestureConfigHook,
+  __pui_registerKernelResetHook,
+} from "./constants";
+import { __pui_active, __pui_focus, __pui_prop } from "./host_ops";
+import {
+  BTN,
   PROP_ID,
+  __pui_enableTreeTracking,
+  __pui_getFocusableNodes,
+  __pui_getNodeFocusMeta,
+  __pui_getNodeHitRect,
+  __pui_getNodeParent as __pui_resolveParentForScroll,
+  __pui_invokeNodeEvent,
+  __pui_isNodeFocusable,
+  __pui_resolveHitTarget,
   isTouchCancelled,
   unpackTouchId,
   unpackTouchX,
   unpackTouchY,
-} from "./constants";
-import { __pui_active, __pui_focus, __pui_prop } from "./host_ops";
-import {
-  __pui_getFocusableNodes,
-  __pui_getNodeFocusMeta,
-  __pui_getNodeHitRect,
-  __pui_invokeNodeEvent,
-  __pui_isNodeFocusable,
-  __pui_resolveHitTarget,
-} from "./slots";
+} from "./node_tree";
 import { __pui_fireButtonSubs } from "./timers_subs";
 
 // ---------------------------------------------------------------------------
@@ -403,8 +408,6 @@ function resolveNearestScrollId(hitNodeId: number): number {
   return 0;
 }
 
-import { __pui_getNodeParent as __pui_resolveParentForScroll } from "./slots";
-
 function applyScrollOffset(rec: ScrollContainerRecord, nextOffset: number): void {
   if (Math.abs(nextOffset - rec.offset) < 0.01) return;
   rec.offset = nextOffset;
@@ -470,6 +473,7 @@ let prevButtonsMask = 0;
 const buttonDownAtMs = new Float64Array(31);
 const buttonHoldFired = new Uint8Array(31);
 let lastInputClockMs = 0;
+let activeContactsMask = 0;
 
 function processButtons(nowMs: number, buttons: number): boolean {
   let viewChanged = false;
@@ -541,17 +545,32 @@ export function __pui_processFrameInput(
   touches: Uint32Array | null,
   hits: Int32Array | null,
 ): boolean {
+  const hasTouches = touches !== null && touches !== undefined && touches.length > 0;
+  if (
+    buttons === 0 &&
+    prevButtonsMask === 0 &&
+    activeContactsMask === 0 &&
+    !hasTouches &&
+    scrollContainers.size === 0
+  ) {
+    lastInputClockMs = nowMs;
+    return false;
+  }
+
   const dtMs = Math.max(0, nowMs - lastInputClockMs);
   lastInputClockMs = nowMs;
 
-  let viewDirty = processButtons(nowMs, buttons);
+  let viewDirty =
+    buttons !== 0 || prevButtonsMask !== 0 ? processButtons(nowMs, buttons) : false;
 
-  contactSeenThisTick.fill(0);
+  if (activeContactsMask !== 0 || hasTouches) {
+    contactSeenThisTick.fill(0);
+  }
 
-  if (touches && touches.length > 0) {
-    const count = Math.min(touches.length, 16);
+  if (hasTouches) {
+    const count = Math.min(touches!.length, 16);
     for (let i = 0; i < count; i++) {
-      const word = touches[i]!;
+      const word = touches![i]!;
       const cid = unpackTouchId(word);
 
       if (isTouchCancelled(word)) {
@@ -565,6 +584,7 @@ export function __pui_processFrameInput(
             if (rec) rec.dragging = false;
           }
           contactActive[slot] = 0;
+          activeContactsMask &= ~(1 << slot);
           viewDirty = true;
         }
         continue;
@@ -586,6 +606,7 @@ export function __pui_processFrameInput(
         }
 
         contactActive[slot] = 1;
+        activeContactsMask |= 1 << slot;
         contactSeenThisTick[slot] = 1;
         contactId[slot] = cid;
         contactHitNode[slot] = hitNode;
@@ -750,6 +771,7 @@ export function __pui_processFrameInput(
       }
 
       contactActive[slot] = 0;
+      activeContactsMask &= ~(1 << slot);
     }
   }
 
@@ -766,13 +788,11 @@ export function __pui_processFrameInput(
  * Earliest future wake timestamp needed by held long-press contacts, held buttons, or scroll inertia.
  */
 export function __pui_nextInputWakeMs(nowMs: number, nextFrameMs: number): number | null {
-  for (let slot = 0; slot < MAX_CONTACTS; slot++) {
-    if (contactActive[slot] === 1) {
-      return nextFrameMs;
-    }
-  }
-  if (prevButtonsMask !== 0) {
+  if (activeContactsMask !== 0 || prevButtonsMask !== 0) {
     return nextFrameMs;
+  }
+  if (scrollContainers.size === 0) {
+    return null;
   }
   for (const rec of scrollContainers.values()) {
     if (!rec.dragging && (Math.abs(rec.velocity) >= 0.02 || rec.offset < 0 || rec.offset > rec.maxScroll)) {
@@ -785,6 +805,7 @@ export function __pui_nextInputWakeMs(nowMs: number, nextFrameMs: number): numbe
 
 export function __pui_resetInputState(): void {
   contactActive.fill(0);
+  activeContactsMask = 0;
   contactSeenThisTick.fill(0);
   focusedNodeId = 0;
   focusScopeStack.length = 0;
@@ -799,3 +820,9 @@ export function __pui_resetInputState(): void {
   buttonHoldFired.fill(0);
   lastInputClockMs = 0;
 }
+
+__pui_registerGestureConfigHook(__pui_configureGestures);
+__pui_registerKernelResetHook(__pui_resetInputState);
+__pui_bootHooks.processInput = __pui_processFrameInput;
+__pui_bootHooks.nextInputWakeMs = __pui_nextInputWakeMs;
+__pui_enableTreeTracking();

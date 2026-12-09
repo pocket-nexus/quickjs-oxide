@@ -2112,7 +2112,7 @@ pub fn synthesize_model_codecs(
         collect_all_nested_codec_types_postorder(t, layout, &mut visited, &mut all_types);
     }
     let mut out = SynthesizedCodecs::default();
-    for ty in &all_types {
+    for (cid, ty) in all_types.iter().enumerate() {
         if matches!(
             ty,
             ModelType::Struct(_)
@@ -2120,20 +2120,19 @@ pub fn synthesize_model_codecs(
                 | ModelType::DiscriminatedUnion { .. }
                 | ModelType::Nullable(_)
         ) {
-            let slug = ty.codec_slug(&layout.structs);
-            let enc_name = format!("__pui_encode_{slug}");
+            let enc_name = format!("$E{cid}");
             let enc_loc =
                 linker
                     .bundle
-                    .alloc_local(Some(&enc_name), false, false, TsTypeHint::Unknown)?;
+                    .alloc_local(None, false, false, TsTypeHint::Unknown)?;
             out.encode_locals
                 .insert(ty.clone(), (enc_name.clone(), enc_loc));
 
-            let cln_name = format!("__pui_clone_{slug}");
+            let cln_name = format!("$C{cid}");
             let cln_loc =
                 linker
                     .bundle
-                    .alloc_local(Some(&cln_name), false, false, TsTypeHint::Unknown)?;
+                    .alloc_local(None, false, false, TsTypeHint::Unknown)?;
             out.clone_locals
                 .insert(ty.clone(), (cln_name.clone(), cln_loc));
 
@@ -2142,20 +2141,19 @@ pub fn synthesize_model_codecs(
                 out.borrow_fn_names.push(cln_name);
             }
         }
-        let slug = ty.codec_slug(&layout.structs);
-        let dec_v_name = format!("__pui_decode_val_{slug}");
+        let dec_v_name = format!("$V{cid}");
         let dec_v_loc =
             linker
                 .bundle
-                .alloc_local(Some(&dec_v_name), false, false, TsTypeHint::Unknown)?;
+                .alloc_local(None, false, false, TsTypeHint::Unknown)?;
         out.decode_val_locals
             .insert(ty.clone(), (dec_v_name, dec_v_loc));
 
-        let dec_t_name = format!("__pui_decode_text_{slug}");
+        let dec_t_name = format!("$T{cid}");
         let dec_t_loc =
             linker
                 .bundle
-                .alloc_local(Some(&dec_t_name), false, false, TsTypeHint::Unknown)?;
+                .alloc_local(None, false, false, TsTypeHint::Unknown)?;
         out.decode_text_locals
             .insert(ty.clone(), (dec_t_name, dec_t_loc));
     }
@@ -2660,7 +2658,7 @@ fn build_decode_val_fn(
             b.push_str("number")?;
             b.emit(Instruction::StrictEq);
             b.emit_jump(JumpOp::IfTrue, ok);
-            emit_throw(&mut b, "PUI106: decode expected number")?;
+            emit_throw(&mut b, "PUI106")?;
             b.bind_label(ok)?;
             b.emit(Instruction::GetArg(0));
             b.emit(Instruction::Return);
@@ -2672,7 +2670,7 @@ fn build_decode_val_fn(
             b.push_str("boolean")?;
             b.emit(Instruction::StrictEq);
             b.emit_jump(JumpOp::IfTrue, ok);
-            emit_throw(&mut b, "PUI106: decode expected boolean")?;
+            emit_throw(&mut b, "PUI106")?;
             b.bind_label(ok)?;
             b.emit(Instruction::GetArg(0));
             b.emit(Instruction::Return);
@@ -2684,7 +2682,7 @@ fn build_decode_val_fn(
             b.push_str("string")?;
             b.emit(Instruction::StrictEq);
             b.emit_jump(JumpOp::IfTrue, ok);
-            emit_throw(&mut b, "PUI106: decode expected string")?;
+            emit_throw(&mut b, "PUI106")?;
             b.bind_label(ok)?;
             b.emit(Instruction::GetArg(0));
             b.emit(Instruction::Return);
@@ -2731,22 +2729,48 @@ fn build_decode_val_fn(
             b.emit(Instruction::StrictEq);
             b.emit_jump(JumpOp::IfTrue, not_null);
             b.bind_label(bad)?;
-            emit_throw(
-                &mut b,
-                &format!("PUI106: decode expected object for `{}`", layout.structs[*sid].original_name),
-            )?;
+            emit_throw(&mut b, "PUI106")?;
             b.bind_label(not_null)?;
+
+            for f in &layout.structs[*sid].fields {
+                let prim_typeof = match f.ty {
+                    ModelType::Number => Some("number"),
+                    ModelType::Boolean => Some("boolean"),
+                    ModelType::String | ModelType::StringEnum(_) => Some("string"),
+                    _ => None,
+                };
+                if let Some(expected_ty) = prim_typeof {
+                    b.emit(Instruction::GetArg(0));
+                    b.get_field(&f.name)?;
+                    b.emit(Instruction::TypeOf);
+                    b.push_str(expected_ty)?;
+                    b.emit(Instruction::StrictNeq);
+                    b.emit_jump(JumpOp::IfTrue, bad);
+                }
+            }
 
             // Build `PackedStruct` in exact `C5` schema field order (`Object; DefineField(f0)...`)!
             b.emit(Instruction::Object);
             for f in &layout.structs[*sid].fields {
-                let (f_dec_name, f_dec_loc) = &codecs.decode_val_locals[&f.ty];
-                let cv = b.capture_parent_local(*f_dec_loc, f_dec_name, false, false)?;
-                b.emit(Instruction::GetVarRef(cv));
-                b.emit(Instruction::GetArg(0));
-                b.get_field(&f.name)?;
-                b.emit(Instruction::Call(1));
-                b.define_field(&f.name)?;
+                if matches!(
+                    f.ty,
+                    ModelType::Number
+                        | ModelType::Boolean
+                        | ModelType::String
+                        | ModelType::StringEnum(_)
+                ) {
+                    b.emit(Instruction::GetArg(0));
+                    b.get_field(&f.name)?;
+                    b.define_field(&f.name)?;
+                } else {
+                    let (f_dec_name, f_dec_loc) = &codecs.decode_val_locals[&f.ty];
+                    let cv = b.capture_parent_local(*f_dec_loc, f_dec_name, false, false)?;
+                    b.emit(Instruction::GetVarRef(cv));
+                    b.emit(Instruction::GetArg(0));
+                    b.get_field(&f.name)?;
+                    b.emit(Instruction::Call(1));
+                    b.define_field(&f.name)?;
+                }
             }
             b.emit(Instruction::Return);
         }
@@ -2758,7 +2782,7 @@ fn build_decode_val_fn(
             b.emit(Instruction::GetArg(0));
             b.emit(Instruction::CallMethod(1));
             b.emit_jump(JumpOp::IfTrue, ok);
-            emit_throw(&mut b, "PUI106: decode expected Array")?;
+            emit_throw(&mut b, "PUI106")?;
             b.bind_label(ok)?;
 
             let out_loc = b.alloc_local(Some("arr"), false, false, hint)?;
