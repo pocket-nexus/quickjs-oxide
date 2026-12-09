@@ -1,49 +1,40 @@
 # Perceus-UI single-file reference (LLM & code-generator guide)
 
-Use this single document when generating, refactoring, or fixing Perceus-UI v1 applications. Pair generation with `qjsc ui check --strict --json <entry.tsx>`: every violation returns a `PUIxxx` code, its class, exact line/column span, and a concrete fix.
+Use this single document when generating, refactoring, or fixing Perceus-UI v1 applications. Pair generation with `qjsc ui check --strict --json <entry.tsx>`: every diagnostic returns a `PUIxxx` code, its kind, exact line/column span, and a concrete fix.
 
-**Two classes of rule.** A rule of *meaning* is an error in every build. A rule of *speed* is a finding in a permissive build — the code runs, with its ordinary JavaScript meaning, on a slow reference backend — and an error in a strict build, which is what `qjsc ui build` makes and what a release is. **Generate code that passes a strict build.** Below, "(meaning)" marks the rules that are always errors; every other `NEVER` is a rule of speed.
+**Three kinds of diagnostic.** An *error* means the construct has no meaning. A *finding* means the code runs and costs speed; `qjsc ui build` is strict by default and refuses findings. A *note* means the code runs and may surprise. **Generate code that passes a strict build.** Ordinary JavaScript is not restricted: any npm package that needs no DOM, `async`, timers, `Date.now()`, module-level variables are all allowed.
 
 ---
 
-## 1. Core architecture & golden rules
+## 1. Core architecture
 
-1. **Single `Model`, mostly a linear tree:** Persistent state lives in one root `interface Model` built from plain data (`number`, `boolean`, `string`, string-literal unions, nested `interface`s with `<= 64` fields, `T[]`, discriminated object unions, and `T | null`). A field of type `Shared<T>` is a shared island: ordinary immutable plain data that any code may read and keep, outside in-place update.
-   - **NEVER** use optional `?` fields in model interfaces (`PUI101`) — always write `field: T | null`.
-   - **NEVER** put `class`, functions, `Map`, `Set`, `Date`, `RegExp`, `any` or `unknown` in `Model`, not even inside `Shared<T>` (`PUI103`, meaning). Index signatures and mapped types (`PUI104`), tuples (`PUI105`) and optional fields are allowed only inside `Shared<T>`; typed arrays (`PUI107`) go in `buffer(...)`. For data of unknown shape use `Shared<Json>`.
-   - **NEVER** call `JSON.stringify`, `Object.keys`, `for...in`, or `delete` on the linear tree (`PUI120`) — use `encode(slice)` and `decode<T>(str)`. On a `Shared<T>` value they are ordinary calls.
-   - **NEVER** assign the same non-scalar object to two model fields without `clone(x)`, or store the result of an ordinary function in the linear tree without `pack<T>(x)` (`PUI110`).
-   - **NEVER** pass an object of the linear tree to a function of an ordinary module (`PUI111`) — pass scalars, a `Shared<T>` value, or `share(x)`.
-2. **Zero module-level mutable bindings (`PUI701`, meaning):**
-   - Application `.ts`/`.tsx` files may ONLY declare `interface`, `type`, `const` literals/frozen tables, pure functions/components, `tx(...)`, `port(...)`, `buffer(TypedArray, len)`, and `export default defineApp(...)`.
-   - No `let` or `var` at module top level!
-3. **Seven homes for state:**
-   - **Persistent state:** `Model` / `Focus<T>` / `Draft<T>`
-   - **Persistent data that ordinary JavaScript reads as objects:** a `Shared<T>` field of `Model`, written with `share(value)` or through a draft path (copies)
-   - **Widget-local ephemeral scalar/string state:** `const ui = local({ open: false, draft: "" })` (`PUI320` if object/array)
-   - **High-rate fixed numeric arrays (FFT, IMU, particles):** `export const bins = buffer(Float32Array, 32)` (mutated in `tx`, rendered via `<Index each={bins}>`)
-   - **Derived values:** `const left = count(m.items, (it) => !it.done)` inside a component body; may be any JavaScript value, including the result of an ordinary function
-   - **External world / hardware:** `port("cap.name", { ... })` + `.host.ts` host modules
-4. **Transactions (`tx`) are the ONLY state mutations:**
-   - Declared with `const` at module top level (`PUI201`):
-     ```ts
-     export const add = tx((m: Draft<Model>, title: string, fx: Fx) => { ... });
-     ```
-   - Synchronous & pure: NO `async`/`await` (`PUI211`, meaning), NO `Date.now()`/`Math.random()`/direct host calls (`PUI214`, meaning), NO draft used after the transaction returns (`PUI215`, meaning); NO `try`/`catch` (`PUI210`), NO closures capturing the draft (`PUI212`), NO standard `map`/`filter`/`sort` on draft arrays (`PUI213`).
-   - May call a function of an ordinary module (`*.plain.ts`, a package) directly with scalars, strings and shared values; store its result with `share(...)` in a `Shared<T>` field or with `pack<T>(...)` in the linear tree.
-   - Arguments must be `number`, `boolean`, `string`, or flat scalar/string records (`PUI220`); pass nested data as `string` and call `decode<T>(raw)` inside `tx`. Never pass a function, a class instance or a draft (`PUI221`, meaning).
+1. **One `Model`, changed by transactions.** Persistent state lives in one root `interface Model`. The part built from plain data (`number`, `boolean`, `string`, string-literal unions, nested `interface`s with `<= 64` fields, `T[]`, discriminated object unions, `T | null`) is the *linear tree*, updated in place. A field of type `Shared<T>` holds any ordinary data that other code may read and keep.
+   - For a strict build, keep these out of the linear tree or wrap them in `Shared<T>`: optional `?` fields (`PUI101`, write `T | null`), `class`/`Map`/`Set`/`Date`/`any` (`PUI103`), index signatures (`PUI104`), tuples (`PUI105`); typed arrays go in `buffer(...)` (`PUI107`).
+   - Do not call `JSON.stringify`, `Object.keys`, `for...in` or `delete` on the linear tree (`PUI120`): use `encode(slice)` / `decode<T>(str)`.
+   - Do not put one object in two places of the model, and copy a value that came from elsewhere into the linear tree with `pack<T>(x)` (`PUI110`).
+   - Do not pass an object of the linear tree to a package or keep it in a closure, a `local` or a module variable (`PUI111`, `PUI312`): pass scalars, a `Shared<T>` value, or `share(x)`.
+2. **Two facts, no bans.**
+   - *The model changes in synchronous transactions.* Code that runs at another time (a handler, a timer callback, after an `await`) changes it by calling a transaction.
+   - *The interface follows tracked state only*: the model, `buffer(...)` workspaces and `local(...)`. A view that reads a module-level variable or the clock is not evaluated again when it changes (`PUI301`, a note).
+3. **Transactions.**
+   ```ts
+   export const add = tx((m: Draft<Model>, title: string, fx: Fx) => { ... });
+   onPress={() => update(item, (d) => { d.done = !d.done; })}   // inline form
+   ```
+   - Never `async` (`PUI211`, error); never use the draft after the transaction returned (`PUI215`, error).
+   - For a strict build: no `try`/`catch` (`PUI210`), no closure capturing the draft (`PUI212`), no standard `map`/`filter`/`sort` on draft arrays (`PUI213`). In a permissive build such a transaction runs on a copy.
+   - Effects are allowed: host APIs, `Date.now()`, `Math.random()`, timers. `fx.send(Port.cmd(...))` defers a command until the transaction commits.
+   - Arguments are any values; scalars, strings and flat records travel without allocation.
    - Draft array methods (`Draft<T[]>`): `push(v)`, `pop()`, `insert(i, v)`, `removeAt(i)`, `removeWhere((it) => ...)`, `swap(i, j)`, `move(from, to)`, `clear()`, `truncate(n)`, `sortBy((it) => it.key)`, `shift()`, `unshift(v)`, `splice(...)`, `reverse()`.
-5. **Views are pure read-only borrows (`Focus<T>`):**
-   - Root view: `function App(m: Focus<Model>) { return <View>...</View>; }`
-   - Child component: `function Row(props: { item: Focus<Todo>; onRemove: () => void }) { ... }` (single `props` object, flattened at compile time).
-   - Component body order: `local(...)` declarations -> `const` derived values -> `if`/`switch` early returns or `return <JSX/>`.
-   - **NEVER** write through a `Focus`: no assignment, no `.sort()`, `.reverse()`, `.push()` on `Focus<T[]>` (`PUI311`, meaning).
-   - **NEVER** call a standard array method on a `Focus<T[]>` of the linear tree in a view — `.map()`, `.filter()`, `.some()`, `.find()`, `.reduce()`, `.slice()`, `.concat()`, `[...arr]` (`PUI310`). A standard method is always the builtin; the compiler never rewrites it. On a `Shared<T>` array or a derived array standard methods are fine.
-   - Borrow-only array functions, imported from `perceus-ui`: `some(a, p)`, `every(a, p)`, `includes(a, v)`, `indexOf(a, v)`, `find(a, p)`, `findIndex(a, p)`, `reduce(a, f, scalarInit)`, `count(a, p)`, `sum(a, f)`, `min(a, f)`, `max(a, f)`, `select(a, { where?, order? })`.
-   - A view may call a function of an ordinary module directly; its result is a derived value. It must be pure (same arguments, same result); the test host checks this by replaying every tape.
-6. **Event handlers:**
-   - Written as inline arrows (`onPress={() => toggle(item)}`). Hoisted at compile time; zero closures at run time.
-   - Body may ONLY dispatch `tx(...)`, call handler props, assign `local` fields (`ui.open = !ui.open`), bind `const` scalars, and branch with `if`/`else` (`PUI401`). Never dispatch `tx` or call handler props in a view body (`PUI402`, `PUI403`, both meaning).
+4. **Views are compiled, and elements are not values.**
+   - Root view: `function App(m: Focus<Model>) { return <View>...</View>; }`. Child component: `function Row(props: { item: Focus<Todo>; onRemove: () => void }) { ... }`.
+   - Component body order: `local(...)` declarations -> `const` derived values (any JavaScript value) -> `if`/`switch` early returns or `return <JSX/>`.
+   - **NEVER** build the interface with ordinary code: no `items.map((it) => <Row />)`, no elements in arrays or variables, no component called as a function (`PUI330`, error). Use `<For>`, `<Index>`, `<Show>`, `<Switch>`/`<Match>`, a ternary or `&&`.
+   - **NEVER** write through a `Focus` or dispatch in a view body (`PUI311`, `PUI402`, `PUI403`, errors).
+   - For a strict build, do not call a standard array method on a `Focus<T[]>` of the linear tree (`PUI310`); a standard method is always the builtin and is never rewritten. Use the borrow-only functions from `perceus-ui`: `some(a, p)`, `every(a, p)`, `includes(a, v)`, `indexOf(a, v)`, `find(a, p)`, `findIndex(a, p)`, `reduce(a, f, scalarInit)`, `count(a, p)`, `sum(a, f)`, `min(a, f)`, `max(a, f)`, `select(a, { where?, order? })`. On a `Shared<T>` array or a derived array standard methods are fine.
+   - Inside the braces of a binding any JavaScript is allowed, including calls into packages.
+5. **Event handlers** are inline arrows (`onPress={() => toggle(item)}`), hoisted at compile time. The body is any JavaScript, including `async`/`await`; it sees the values of the last evaluation of the view, not the live model.
+6. **Subscriptions** state what the application listens to in the current state: `sub.every`, `sub.after`, `sub.frame`, `sub.button`, `sub.task`, and `sub.listen(source, handler)` where `source` is a port stream or any `(notify) => unsubscribe`. There is no component life-cycle hook.
 
 ---
 
@@ -80,7 +71,8 @@ export function defineApp<M>(cfg: {
 }): AppDefinition<M>;
 
 export function tx<S, A extends unknown[]>(fn: (draft: Draft<S>, ...args: A) => void): Transaction<S, A>;
-export function local<T extends Record<string, number | boolean | string>>(init: T): T;
+export function update<S>(target: Focus<S>, fn: (draft: Draft<S>) => void): void;   // an inline transaction, dispatched at once
+export function local<T extends Record<string, unknown>>(init: T): T;   // numbers, booleans and strings live in typed slots
 export function buffer<A extends Float32ArrayConstructor | Float64ArrayConstructor | Int32ArrayConstructor | Uint8ArrayConstructor>(ctor: A, length: number): InstanceType<A>;
 
 export function port<Spec extends Record<string, PortMember>>(capability: string, spec: Spec): Port<Spec>;
@@ -147,7 +139,7 @@ export function Tabs<K extends string>(props: { active: K; keepAlive?: boolean; 
 `Button`, `Toggle`, `Slider`, `Progress`, `ListItem`, `Card`, `Badge`, `Dialog`, `Modal`, `Toast`, `ActionBar`, `VirtualList`, `FocusScope`, `FocusGrid`, `OnScreenKeyboard`.
 
 ### `"perceus-ui/test"`
-`run(tx, model, ...args)`, `mountTest(app, { ports?, viewport?, tickHz? })`, `replay(app, tape)`.
+`run(tx, model, ...args)`, `mountTest(app, { ports?, viewport?, tickHz? })`.
 
 ---
 
@@ -157,8 +149,7 @@ export function Tabs<K extends string>(props: { active: K; keepAlive?: boolean; 
 - **Dynamic numeric styles:** `style={{ translateX: m.x, translateY: m.y, opacity: ui.alpha, width: barW }}`.
 - **CLI workflow:**
   ```sh
-  qjsc ui check --strict --json app.tsx   # structured diagnostics + edits; --strict makes rules of speed errors
-  qjsc ui build app.tsx -o dist/          # strict by default: app.oxc, styles.bin, report.json
+  qjsc ui check --strict --json app.tsx   # structured diagnostics + edits; --strict makes findings errors
+  qjsc ui build app.tsx -o dist/          # strict by default: app.oxc, styles.json, report.json
   qjsc ui test tests/                     # run pure + headless scene tests
-  qjsc ui pack dist/ --pak base.pak -o app.pkb
   ```

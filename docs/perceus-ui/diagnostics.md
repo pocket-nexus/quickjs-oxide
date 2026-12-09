@@ -1,13 +1,14 @@
 # Perceus-UI diagnostics manual
 
-Every dialect rule of [Programming model](programming-model.md) has a stable code (`PUI` followed by three digits). Diagnostics report the file, 1-based line and column range in the original `.ts` or `.tsx` source, one sentence explaining why the construct violates a Perceus-UI invariant, and a concrete replacement. Run `qjsc ui check --json <entry.tsx>` for machine-readable output with text edits.
+Every diagnostic of [Programming model](programming-model.md) has a stable code (`PUI` followed by three digits). Diagnostics report the file, 1-based line and column range in the original `.ts` or `.tsx` source, one sentence explaining why the construct violates a Perceus-UI invariant, and a concrete replacement. Run `qjsc ui check --json <entry.tsx>` for machine-readable output with text edits.
 
-Every rule belongs to one of two classes ([Design 5.3](design.md#53-two-classes-of-rule-one-switch)), and each entry below states its class:
+Every diagnostic is one of three kinds ([Design 5.3](design.md#53-errors-findings-and-notes)), and each entry below states its kind:
 
-- a **rule of meaning** is an error in every build;
-- a **rule of speed** is a finding in a permissive build (the default of `check`, `dev` and `test`) and an error in a strict build (the default of `build` and `pack`).
+- an **error**: the construct has no meaning, and every build fails;
+- a **finding**: the program is correct and runs, and this place costs speed. A permissive build (the default of `check`, `dev` and `test`) lists it; a strict build (the default of `build` and `pack`) fails;
+- a **note**: the program runs, and something will behave in a way its author may not expect. Never an error.
 
-Under a rule of speed, **Rejected** shows what a strict build rejects. The same code is correct: a permissive build runs it with its ordinary JavaScript meaning, on the reference backend, and reports what it costs.
+Under a finding, **Rejected** shows what a strict build rejects. The same code is correct and runs in a permissive build, with the cost the entry describes. Ordinary JavaScript is not restricted: none of the entries below forbids a computation.
 
 ---
 
@@ -15,7 +16,7 @@ Under a rule of speed, **Rejected** shows what a strict build rejects. The same 
 
 ### `PUI101` — Optional field in a model interface
 
-- **Class:** rule of speed. A finding in a permissive build, an error in a strict build.
+- **Kind:** finding. Listed by a permissive build; a strict build fails.
 - **Cause:** `PackedStruct` (`0xFFFF`) requires fixed slot presence; optional `?` properties fall back to ordinary dictionary objects and lose fixed-offset slot reuse.
 - **Rejected:**
   ```ts
@@ -28,29 +29,28 @@ Under a rule of speed, **Rejected** shows what a strict build rejects. The same 
 
 ### `PUI102` — Interface exceeds 64 fields
 
-- **Class:** rule of speed. A finding in a permissive build, an error in a strict build.
+- **Kind:** finding. Listed by a permissive build; a strict build fails.
 - **Cause:** A `PackedStruct` layout encodes field masks in a 64-bit word and holds at most 64 fields.
 - **Rejected:** An `interface` with 65 or more fields.
 - **Write instead:** Group related fields into nested `interface` sub-slices (for example `audio: AudioSettings`, `display: DisplaySettings`).
 
-### `PUI103` — The model is not plain data
+### `PUI103` — A value that is not plain data, outside a `Shared<T>`
 
-- **Class:** rule of meaning. An error in every build.
-- **Cause:** `class` instances, functions, symbols, `Map`, `Set`, `Date`, `RegExp`, `any` and `unknown` cannot be encoded by generated codecs, so a model that holds one cannot be saved, restored or replayed. The rule holds inside a `Shared<T>` island as well.
+- **Kind:** finding. Listed by a permissive build; a strict build fails.
+- **Cause:** `class` instances, functions, `Map`, `Set`, `Date`, `RegExp`, `any` and `unknown` have no packed layout. A field that holds one is an ordinary object in the middle of the linear tree.
 - **Rejected:**
   ```ts
   interface Model { lookup: Map<string, number>; createdAt: Date }
   ```
-- **Write instead:**
+- **Write instead:** Say that the field is ordinary data, `lookup: Shared<Map<string, number>>`, or make it plain data:
   ```ts
   interface Entry { key: string; value: number }
   interface Model { lookup: Entry[]; createdAtMs: number }
   ```
-  For a keyed collection that ordinary code reads, `Shared<Record<string, number>>`; for data of unknown shape, `Shared<Json>`.
 
 ### `PUI104` — Index signature or mapped type in the linear tree
 
-- **Class:** rule of speed. A finding in a permissive build, an error in a strict build.
+- **Kind:** finding. Listed by a permissive build; a strict build fails.
 - **Cause:** The compiler fixes field offsets before execution; a type with an open set of keys has no packed layout, so its values are ordinary objects and every update of them copies. (`any` and `unknown` are `PUI103`.)
 - **Rejected:**
   ```ts
@@ -60,7 +60,7 @@ Under a rule of speed, **Rejected** shows what a strict build rejects. The same 
 
 ### `PUI105` — Tuple type in the model
 
-- **Class:** rule of speed. A finding in a permissive build, an error in a strict build.
+- **Kind:** finding. Listed by a permissive build; a strict build fails.
 - **Cause:** Fixed-length heterogeneous arrays cannot pack into typed `PackedStruct` slots without inflating to untyped `Value` arrays.
 - **Rejected:**
   ```ts
@@ -75,7 +75,7 @@ Under a rule of speed, **Rejected** shows what a strict build rejects. The same 
 
 ### `PUI107` — Typed array inside the linear model tree
 
-- **Class:** rule of speed. A finding in a permissive build, an error in a strict build.
+- **Kind:** finding. Listed by a permissive build; a strict build fails.
 - **Cause:** `Float32Array`, `Int32Array`, and `Uint8Array` views share backing `ArrayBuffer` objects that sit outside `PackedStruct` tree reuse.
 - **Rejected:**
   ```ts
@@ -89,7 +89,7 @@ Under a rule of speed, **Rejected** shows what a strict build rejects. The same 
 
 ### `PUI110` — A value in the linear tree is in two places, or is not known to be new
 
-- **Class:** rule of speed. A finding in a permissive build, an error in a strict build.
+- **Kind:** finding. Listed by a permissive build; a strict build fails.
 - **Cause:** Invariant I1 requires every struct and array in the linear tree to have a single parent (`rc == 1`). Assigning the same non-scalar reference twice, or storing a value that may have another owner (the result of an ordinary function), saturates its reference count and disables in-place reuse for it.
 - **Rejected:**
   ```ts
@@ -110,8 +110,8 @@ Under a rule of speed, **Rejected** shows what a strict build rejects. The same 
 
 ### `PUI111` — An object of the linear tree handed to ordinary code
 
-- **Class:** rule of speed. A finding in a permissive build, an error in a strict build.
-- **Cause:** A function of an ordinary module (`*.plain.ts`, a package) is not analysed, so a call to it is taken to keep every argument. A linear object passed to it gains a second referrer and stops being updated in place.
+- **Kind:** finding. Listed by a permissive build; a strict build fails.
+- **Cause:** A function the compiler has no summary of — one from a package, for instance — is taken to keep every argument. A linear object passed to it gains a second referrer and stops being updated in place.
 - **Rejected:**
   ```tsx
   const hits = fuzzy(m.contacts, ui.query);   // m.contacts is a linear Contact[]
@@ -124,7 +124,7 @@ Under a rule of speed, **Rejected** shows what a strict build rejects. The same 
 
 ### `PUI120` — Layout-destroying reflection or serialization on the model
 
-- **Class:** rule of speed. A finding in a permissive build, an error in a strict build.
+- **Kind:** finding. Listed by a permissive build; a strict build fails.
 - **Cause:** `JSON.stringify`, `Object.keys`, `Object.entries`, `for...in`, `delete`, `Object.freeze`, and `Proxy` inflate a `PackedStruct` into a heap dictionary and mark it shared permanently. On a `Shared<T>` island these are ordinary calls with no finding.
 - **Rejected:**
   ```ts
@@ -139,35 +139,27 @@ Under a rule of speed, **Rejected** shows what a strict build rejects. The same 
   });
   ```
 
+### `PUI130` — A value that cannot be saved
+
+- **Kind:** note. Never an error.
+- **Cause:** A function, a class instance or another value that has no encoding sits in the model, in the linear tree or inside a `Shared<T>`. The model's codec skips it.
+- **Effect:** After a hot reload, an update that keeps state, a restore or a recovery from a failed transaction, the field has the value `init` gives it.
+- **If it should survive:** Keep plain data in the model and rebuild the object from it.
+
 ---
 
 ## Transactions (`PUI2xx`)
 
-### `PUI201` — Transaction not declared at module top level with `const`
-
-- **Class:** rule of meaning. An error in every build.
-- **Cause:** Each transaction receives a deterministic compile-time ID derived from its module path and top-level binding name for message queuing and tape replay.
-- **Rejected:**
-  ```ts
-  function makeAdder(step: number) {
-    return tx((m: Draft<Model>) => { m.count += step; });
-  }
-  ```
-- **Write instead:** Declare the transaction at module top level and pass `step` as a message argument:
-  ```ts
-  export const addBy = tx((m: Draft<Model>, step: number) => { m.count += step; });
-  ```
-
 ### `PUI210` — `try`, `catch`, or `finally` inside a transaction body
 
-- **Class:** rule of speed. A finding in a permissive build, an error in a strict build.
+- **Kind:** finding. Listed by a permissive build; a strict build fails.
 - **Cause:** Exception handlers holding live parameter 0 prevent Perceus in-place reuse.
 - **Rejected:** Wrapping draft writes in `try { ... } catch { ... }`.
 - **Write instead:** Validate preconditions explicitly with `if` checks before mutating the draft, or handle fallible external work via request ports (`Result<T, E>`).
 
 ### `PUI211` — `async`, `await`, or generator syntax in a transaction
 
-- **Class:** rule of meaning. An error in every build.
+- **Kind:** error. Every build fails.
 - **Cause:** Transactions execute synchronously within the `step` turn of a single frame; suspended frames would hold references to the linear model across ticks.
 - **Rejected:**
   ```ts
@@ -183,8 +175,8 @@ Under a rule of speed, **Rejected** shows what a strict build rejects. The same 
 
 ### `PUI212` — A closure captures the draft
 
-- **Class:** rule of speed. A finding in a permissive build, an error in a strict build.
-- **Cause:** A closure that captures `d`, or a draft stored in a variable that is not a cursor, is an alias to the linear root that the planner cannot follow. The code is correct as long as the draft is used only while its transaction runs; a draft used later is `PUI215`.
+- **Kind:** finding. Listed by a permissive build; a strict build fails.
+- **Cause:** A closure that captures `d`, or a draft stored in a variable that is not a cursor, is an alias to the linear root that the planner cannot follow. The code is correct as long as the draft is used only while its transaction runs, and a permissive build runs the transaction on a copy; a draft used later is `PUI215`.
 - **Rejected:**
   ```ts
   const bad = tx((m: Draft<Model>) => {
@@ -201,7 +193,7 @@ Under a rule of speed, **Rejected** shows what a strict build rejects. The same 
 
 ### `PUI213` — Standard native method called on a draft
 
-- **Class:** rule of speed. A finding in a permissive build, an error in a strict build.
+- **Kind:** finding. Listed by a permissive build; a strict build fails.
 - **Cause:** Native methods such as `Array.prototype.map`, `filter`, or `sort` pass the model object into the generic native call boundary, saturating its reference count. The method keeps its standard meaning; the compiler does not rewrite it.
 - **Rejected:**
   ```ts
@@ -216,20 +208,10 @@ Under a rule of speed, **Rejected** shows what a strict build rejects. The same 
   });
   ```
 
-### `PUI214` — Direct host effect, wall clock, or non-deterministic call in a transaction
-
-- **Class:** rule of meaning. An error in every build.
-- **Cause:** Invariants I4 and I9 require `state[n+1] = F(state[n], input[n], deliveries[n])`. Calling `Date.now()`, `Math.random()`, `console.log(m)`, or `ui.*` inside a transaction breaks deterministic replay.
-- **Rejected:**
-  ```ts
-  const stamp = tx((m: Draft<Model>) => { m.updatedAt = Date.now(); });
-  ```
-- **Write instead:** Pass the virtual clock timestamp from a subscription (`sub.every(100, (now) => stamp(m, now))`), advance a deterministic seed with `nextRandom(m)`, and send device side effects through `fx.send(...)`.
-
 ### `PUI215` — A draft used after its transaction has ended
 
-- **Class:** rule of meaning. An error in every build.
-- **Cause:** The model changes only inside a transaction (I3). A draft that is returned, stored outside the body, or captured by a callback that runs later would change it afterwards.
+- **Kind:** error. Every build fails.
+- **Cause:** The model changes in transactions (I3). Once a transaction has ended the model is back with the host, and a draft that was returned, stored outside the body, or captured by a callback that runs later has nothing to write to.
 - **Rejected:**
   ```ts
   const later = tx((m: Draft<Model>, fx: Fx) => {
@@ -237,45 +219,26 @@ Under a rule of speed, **Rejected** shows what a strict build rejects. The same 
   });
   ```
 - **Write instead:** Dispatch a second transaction from the callback (`fx.request(Api.load(), (r) => loaded(m, r))`).
-- **At run time:** Where the escape is not evident in the source, the reference backend revokes every draft when its transaction ends and the late use throws.
-
-### `PUI220` — Non-flat object or array passed as a transaction argument
-
-- **Class:** rule of speed. A finding in a permissive build, an error in a strict build.
-- **Cause:** Messages live in scalar/string ring buffers, and an object that arrives from outside is already shared when it enters the model tree. In a permissive build the object travels in the message as it is.
-- **Rejected:**
-  ```ts
-  const importAll = tx((m: Draft<Model>, items: Todo[]) => { /* ... */ });
-  ```
-- **Write instead:** Pass scalars, strings, or flat scalar/string records; pass structured payloads as encoded text and reconstruct uniquely owned values inside the transaction with `decode<Todo[]>(raw)`:
-  ```ts
-  const importAll = tx((m: Draft<Model>, raw: string) => {
-    const incoming = decode<Todo[]>(raw);
-    for (let i = 0; i < incoming.length; i++) m.items.push(incoming[i]);
-  });
-  ```
-
-### `PUI221` — A transaction argument that is not plain data
-
-- **Class:** rule of meaning. An error in every build.
-- **Cause:** A message is data (I3): it is logged, serialized and replayed. A function, a class instance, a draft or a `Focus` cannot be.
-- **Rejected:** `apply(m, (x) => x + 1)`, passing a callback to a transaction.
-- **Write instead:** Pass the scalar the callback would compute, or a tag that the transaction body branches on.
+- **At run time:** Where the escape is not evident in the source, the late use throws.
 
 ---
 
 ## Views and local state (`PUI3xx`)
 
-### `PUI301` — View or view helper is not pure
+### `PUI301` — A view reads state the framework does not track
 
-- **Class:** rule of meaning. An error in every build.
-- **Cause:** A view is a pure function of the model. Writing state, touching `fx` or ports, or calling impure globals inside a view or any function of an application module reachable from a view breaks that. Functions of ordinary modules are not analysed; their purity is a promise, checked by replay.
-- **Rejected:** Mutating an object or calling a host port while rendering JSX.
-- **Write instead:** Compute derived scalars with pure expressions and trigger state changes from event handlers or subscriptions.
+- **Kind:** note. Never an error.
+- **Cause:** The interface is evaluated again when the model, a numeric workspace or a local transient it reads has been written. Nothing else is watched. A view that reads a module-level variable, the clock, or something inside a package is evaluated with whatever value is there at the time, and not again when that value changes.
+- **Noted:**
+  ```tsx
+  let unread = 0;                                   // changed by a callback somewhere
+  function Badge() { return <Text>{`${unread}`}</Text>; }
+  ```
+- **If the interface should follow it:** Keep the value in the model and change it with a transaction; for a package that changes by itself, connect it with `sub.listen((notify) => source.subscribe(notify), () => sync(m, source.value))`.
 
 ### `PUI310` — Standard array method on an array of the linear tree in a view
 
-- **Class:** rule of speed. A finding in a permissive build, an error in a strict build.
+- **Kind:** finding. Listed by a permissive build; a strict build fails.
 - **Cause:** A standard array method is the builtin, and the compiler never rewrites it. It receives the array through the native call boundary, which marks the array shared; `map`, `filter`, `slice`, `concat` and `[...a]` also allocate a new array whose elements point into the model, giving every element two referrers. This covers the reading methods too: `some`, `every`, `find`, `findIndex`, `includes`, `indexOf`, `reduce`.
 - **Rejected:**
   ```tsx
@@ -288,10 +251,10 @@ Under a rule of speed, **Rejected** shows what a strict build rejects. The same 
   </For>
   ```
 
-### `PUI311` — A write through a `Focus`
+### `PUI311` — A write through a `Focus` in a view body
 
-- **Class:** rule of meaning. An error in every build.
-- **Cause:** The model changes only inside a transaction. An assignment through a `Focus`, or a method that mutates in place (`sort()`, `reverse()`, `push()`, `splice()`), would change it from a view. On the reference backend the model is frozen and the write throws.
+- **Kind:** error. Every build fails.
+- **Cause:** The model changes in transactions. While a view is being evaluated the model is lent read-only, so an assignment through a `Focus`, or a method that mutates in place (`sort()`, `reverse()`, `push()`, `splice()`), has nothing it could do.
 - **Rejected:** `m.items.sort((a, b) => a.rank - b.rank)` in a view. (A copy first, `m.items.slice().sort(…)`, is not a write; it is `PUI310`.)
 - **Write instead:**
   ```tsx
@@ -302,7 +265,7 @@ Under a rule of speed, **Rejected** shows what a strict build rejects. The same 
 
 ### `PUI312` — Model reference stored in local transient state or captured by a closure
 
-- **Class:** rule of speed. A finding in a permissive build, an error in a strict build.
+- **Kind:** finding. Listed by a permissive build; a strict build fails.
 - **Cause:** In a strict build no reference into the linear tree outlives the borrowing `view` call. A reference that does is a reference to an immutable value — out of date at worst — and makes that object shared.
 - **Rejected:**
   ```tsx
@@ -310,31 +273,29 @@ Under a rule of speed, **Rejected** shows what a strict build rejects. The same 
   ```
 - **Write instead:** Store the item's scalar key or ID (`selectedId: -1`) and look it up during view evaluation with `find(m.items, (it) => it.id === ui.selectedId)`.
 
-### `PUI320` — Invalid `local(...)` transient state field type
+### `PUI330` — An interface built as values
 
-- **Class:** rule of speed. A finding in a permissive build, an error in a strict build.
-- **Cause:** Component-local transient state lives in typed scalar/string slot banks per instance, which cannot hold objects or arrays. On the reference backend a local transient may hold any value.
+- **Kind:** error. Every build fails.
+- **Cause:** JSX is compiled to code that creates and patches nodes; no renderer of element objects exists at run time. An element is therefore not a value that ordinary code can build, collect and return.
 - **Rejected:**
   ```tsx
-  const ui = local({ open: false, history: [1, 2, 3] });
+  <View>{m.items.map((it) => <Row item={it} />)}</View>
   ```
-- **Write instead:** Keep only `number`, `boolean`, `string`, or string-literal unions in `local(...)`; move structured or persistent lists into `Model`.
+  and likewise elements pushed into an array, kept in a variable for later, or a component called as a function.
+- **Write instead:** The diagnostic carries this rewrite when the form is a `map` with a JSX callback:
+  ```tsx
+  <View><For each={m.items} key={(it) => it.id}>{(it) => <Row item={it} />}</For></View>
+  ```
+  Conditions are `<Show>`, `<Switch>`, a ternary or `&&`. What goes inside the braces of a binding is unrestricted JavaScript.
 
 ---
 
-## Event handlers (`PUI4xx`)
-
-### `PUI401` — Unsupported statement or capture in an event handler
-
-- **Class:** rule of speed. A finding in a permissive build, an error in a strict build.
-- **Cause:** Event handlers are hoisted to static functions with scalar/string capture slots and lens IDs; a handler with loops, `try`, `async`, or arbitrary object allocations cannot be hoisted. In a permissive build it is an ordinary closure.
-- **Rejected:** Loops or `async` work directly inside `onPress={() => { ... }}`.
-- **Write instead:** Dispatch a named `tx(...)` from the handler (`onPress={() => clearCompleted(m)}`) and place the loop inside the transaction body.
+## Views and dispatch (`PUI4xx`)
 
 ### `PUI402` — Transaction dispatched directly in a view body
 
-- **Class:** rule of meaning. An error in every build.
-- **Cause:** Calling a transaction during view rendering would queue messages on every paint and violate view purity.
+- **Kind:** error. Every build fails.
+- **Cause:** Calling a transaction during view rendering would queue messages every time the view is evaluated, which has no sensible meaning.
 - **Rejected:**
   ```tsx
   function Counter(m: Focus<Model>) {
@@ -349,7 +310,7 @@ Under a rule of speed, **Rejected** shows what a strict build rejects. The same 
 
 ### `PUI403` — Handler prop called directly in a view body
 
-- **Class:** rule of meaning. An error in every build.
+- **Kind:** error. Every build fails.
 - **Cause:** Handler props (`onRemove: () => void`) represent user or gesture actions and may only be passed to event attributes, forwarded to child components, or invoked inside another event handler.
 - **Rejected:** Calling `props.onRemove()` at the top level of `Row`.
 - **Write instead:** `<View onPress={props.onRemove}>` or `<View onPress={() => props.onRemove()}>`.
@@ -360,22 +321,22 @@ Under a rule of speed, **Rejected** shows what a strict build rejects. The same 
 
 ### `PUI501` — Unsupported style variant
 
-- **Class:** rule of meaning. An error in every build.
+- **Kind:** error. Every build fails.
 - **Cause:** PocketJS switches `focus:` and `active:` natively on the retained scene node; browser-only or responsive prefixes (`hover:`, `md:`, `dark:`) have no device meaning.
 - **Rejected:** `<View class="bg-slate-800 hover:bg-slate-700" />`
 - **Write instead:** `<View class="bg-slate-800 focus:bg-slate-700 active:bg-slate-600" />`
 
 ### `PUI502` — Conditional class expression exceeds 256 style combinations
 
-- **Class:** rule of speed. A finding in a permissive build, an error in a strict build.
-- **Cause:** Conditional `class` expressions are enumerated at compile time into pre-baked `DCST` style IDs so zero strings are parsed at run time. The reference backend resolves class strings as the program runs, so the limit does not apply there.
+- **Kind:** finding. Listed by a permissive build; a strict build fails.
+- **Cause:** Conditional `class` expressions are enumerated at compile time into pre-baked `DCST` style IDs so zero strings are parsed at run time. A permissive build resolves the class names as the program runs.
 - **Rejected:** Chaining 9+ independent boolean ternaries into a single `class={...}` (512+ combinations).
 - **Write instead:** Keep discrete structural classes in `class` and move continuous or high-cardinality numeric properties (`opacity`, `translateX`, `backgroundColor`) to `style={{ ... }}`.
 
 ### `PUI503` — Unknown Tailwind utility class
 
-- **Class:** rule of meaning. An error in every build.
-- **Cause:** Silent fallback on a mistyped class name violates Invariant I8 (no silent degradation).
+- **Kind:** error. Every build fails.
+- **Cause:** A class name the host does not know has no style to stand for.
 - **Rejected:** `<View class="flex itms-center p-4" />`
 - **Write instead:** Apply the suggested utility name printed in the diagnostic (`items-center`), or use bracketed arbitrary pixel/hex syntax (`w-[120px]`, `bg-[#112233]`).
 
@@ -383,24 +344,17 @@ Under a rule of speed, **Rejected** shows what a strict build rejects. The same 
 
 ## Effects and subscriptions (`PUI6xx`)
 
-### `PUI601` — `fx.run(...)`
+### `PUI610` — Subscriptions in a loop told apart by position
 
-- **Class:** rule of speed. A finding in a permissive build, an error in a strict build.
-- **Cause:** An arbitrary closure effect cannot be serialized into a tape, inspected, or suppressed during deterministic replay.
-- **Rejected:** `fx.run(() => customSideEffect())` in a strict build. Its class is "speed" by the way it is handled, a finding that a strict build turns into an error; what it costs is the replay of that one effect.
-- **Write instead:** Declare a typed `port("domain.cap", { op: command<[...]>() })` and emit command data via `fx.send(MyPort.op(...))`.
-
-### `PUI610` — Subscription declared inside a loop without `{ key }`
-
-- **Class:** rule of meaning. An error in every build.
-- **Cause:** Subscriptions are reconciled by their static call-site ID; multiple dynamic subscriptions from the same call site collide unless disambiguated by a scalar `{ key }`.
-- **Rejected:**
+- **Kind:** note. Never an error.
+- **Cause:** A subscription's identity is its call site. Several declared from one call site in a loop are told apart by their position in the loop unless each has a `{ key }`, so reordering the list restarts them.
+- **Noted:**
   ```ts
   for (let i = 0; i < m.timers.length; i++) {
     sub.every(m.timers[i].ms, (now) => fire(m.timers[i], now));
   }
   ```
-- **Write instead:**
+- **To keep each one across a reorder:**
   ```ts
   for (let i = 0; i < m.timers.length; i++) {
     const t = m.timers[i];
@@ -410,7 +364,7 @@ Under a rule of speed, **Rejected** shows what a strict build rejects. The same 
 
 ### `PUI620` — Undeclared host capability
 
-- **Class:** rule of meaning. An error in every build.
+- **Kind:** error. Every build fails.
 - **Cause:** The application uses a port or restricted element (`Sprite`, `Surface`) whose capability name is not declared in the target host profile or application manifest.
 - **Rejected:** Using `port("m5.nfc", ...)` against a host manifest that does not provide `m5.nfc`.
 - **Write instead:** Add the capability to `capabilities.requires` in the manifest or guard the target behind a profile that provides it.
@@ -419,30 +373,26 @@ Under a rule of speed, **Rejected** shows what a strict build rejects. The same 
 
 ## Modules (`PUI7xx`)
 
-### `PUI701` — Module-level mutable binding in an application module
+### `PUI710` — An import that cannot be resolved
 
-- **Class:** rule of meaning. An error in every build.
-- **Cause:** Module-level `let`, `var`, or mutable top-level containers bypass the linear model, break snapshot/replay determinism, and leak shared references (see [Prototype audit](prototype-audit.md)).
-- **Rejected:**
-  ```ts
-  let cachedCount = 0;
-  var lastTab = "home";
-  ```
-- **Write instead:** Move persistent state into `Model`, presentation state into `local(...)`, fixed numeric arrays into `buffer(Float32Array, N)`, or host-side state into a `.host.ts` port module. The rule does not apply inside an ordinary module (`*.plain.ts`, a package), whose functions promise to be pure.
+- **Kind:** error. Every build fails.
+- **Cause:** The specifier names no file and no package in `node_modules`, or the package's `exports` do not offer the requested path. Cyclic imports are not an error; they have their standard meaning.
+- **Rejected:** `import { x } from "not-installed";`
+- **Write instead:** Install the package, or correct the path.
 
-### `PUI710` — Circular module import
+### `PUI720` — `import()` with a specifier that is not a literal
 
-- **Class:** rule of meaning. An error in every build.
-- **Cause:** The linker orders modules topologically into one classic-script bytecode image with deterministic initialization order.
-- **Rejected:** `a.tsx` imports `b.tsx` while `b.tsx` imports `a.tsx`.
-- **Write instead:** Extract shared `interface` types, constants, or transactions into a leaf module `model.ts` imported by both.
+- **Kind:** error. Every build fails.
+- **Cause:** An application is compiled as a whole and the device has no compiler or module loader. `import("./settings")` with a literal specifier is compiled into the application and resolves at once; a computed specifier names nothing the compiler could include.
+- **Rejected:** `const page = await import("./pages/" + name);`
+- **Write instead:** Import each module statically and choose among them with ordinary code.
 
-### `PUI720` — Dynamic `import()`, `require()`, or `eval()`
+### `PUI730` — A global the device does not provide
 
-- **Class:** rule of meaning. An error in every build.
-- **Cause:** Device runtimes execute precompiled `.oxc` bytecode images with no on-device JavaScript parser or dynamic module loader.
-- **Rejected:** `const page = await import("./settings.tsx");`
-- **Write instead:** Use static `import` statements and `<Defer>` or `<Stack>` to spread mount work across frames.
+- **Kind:** note. Never an error.
+- **Cause:** A module, usually in a package, refers to a global that neither the engine, the kernel nor the target's host profile provides (`document`, `process`, `Buffer`, `fetch` on a host without it), or calls `eval` or the `Function` constructor, which throw on a device without a compiler.
+- **Effect:** The reference fails when it is reached. Many packages only test for such a global and carry on without it.
+- **If the code path is needed:** Use a package that does not depend on it, or a target whose host provides it.
 
 ---
 
@@ -450,21 +400,37 @@ Under a rule of speed, **Rejected** shows what a strict build rejects. The same 
 
 ### `PUI801` — Perceus ownership declaration could not be granted
 
-- **Class:** rule of speed. A finding in a permissive build, an error in a strict build.
+- **Kind:** finding. Listed by a permissive build; a strict build fails.
 - **Cause:** A generated `step` / transaction function failed to qualify for `tree=true` unique in-place reuse, or a `view` / `encode` / `subscriptions` function failed to qualify for a read-only tree borrow (`tree=true`).
-- **Rejected:** Any form the planner cannot keep in place that no earlier rule caught. `PUI801` is the net under the other rules of speed, which name most causes more precisely (`PUI110`, `PUI111`, `PUI213`, `PUI310`).
+- **Rejected:** Any form the planner cannot keep in place that no earlier rule caught. `PUI801` is the net under the other findings, which name most causes more precisely (`PUI110`, `PUI111`, `PUI213`, `PUI310`).
 - **Write instead:** Follow the planner reason and source position attached to `PUI801` so model slices are only read field-by-field or mutated through supported draft patterns.
 
 ### `PUI802` — Generated function exceeds register or instruction budget and cannot be split
 
-- **Class:** rule of speed. A finding in a permissive build, an error in a strict build.
+- **Kind:** finding. Listed by a permissive build; a strict build fails.
 - **Cause:** A single indivisible expression or statement exceeds the 256-register window or 8,192-instruction Perceus planner limit (constraint C3).
 - **Rejected:** One monolithic expression updating hundreds of fields inline.
 - **Write instead:** Break the view into child components/regions or split the transaction into smaller composed sub-transactions.
 
 ### `PUI810` — Dirty-bit equivalence classes merged (note)
 
-- **Class:** neither. A note in the report of every build, never an error.
+- **Kind:** note. Never an error.
 - **Cause:** The application has more distinct read-equivalence classes than the configured dirty-bit word budget; the deepest low-fanout classes were merged into their parent path's bit.
 - **Effect:** Correctness is unaffected (Invariant I7: slot comparisons still suppress redundant host calls); only a few extra scalar bindings are re-evaluated when the parent path changes.
 - **Optional action:** Group related model fields that always change together into a sub-struct if the build report shows unnecessary re-evaluations.
+
+---
+
+## Withdrawn codes
+
+These codes were defined by earlier versions of the design and no longer exist. Each restricted ordinary JavaScript for the sake of replay, or of a compilation scheme that has since changed ([Design D17, D20](design.md#d17-errors-findings-and-notes-a-strict-build-for-releases)).
+
+| Code | Was | Now |
+| --- | --- | --- |
+| `PUI201` | a transaction not declared at module top level | allowed; `update(target, fn)` writes one in place |
+| `PUI214` | an effect, the clock or a random number in a transaction | allowed |
+| `PUI220`, `PUI221` | the type of a transaction argument | any value; storing an object that arrives from outside in the linear tree is `PUI110` |
+| `PUI320` | a local transient that is not a scalar or a string | allowed; kept in an ordinary array |
+| `PUI401` | statements a handler body could not contain | a handler body is any JavaScript |
+| `PUI601` | `fx.run` in a strict build | allowed |
+| `PUI701` | a module-level mutable binding | allowed; a view that reads one gets `PUI301` |

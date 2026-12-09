@@ -12,8 +12,8 @@ Perceus-UI uses standard TypeScript, TSX, and Tailwind utility classes, so your 
 | Ephemeral UI state (open, draft, scroll) | `useState` | `createSignal` | `$state` in component | `const ui = local({ open: false })` (scalars & strings only) |
 | High-rate numeric buffers (FFT, IMU, particles) | `useRef(new Float32Array)` | mutable ref | plain typed array | `export const bins = buffer(Float32Array, 64)` |
 | Derived values | `useMemo` | `createMemo` | `$derived` | Plain `const left = count(m.items, ...)` in component body; any value, including the result of an ordinary function |
-| Side effects & I/O | `useEffect` | `createEffect` / `createResource` | `$effect` | Typed `port(...)` (`fx.send`, `fx.request`) + `subscriptions(m, sub)` |
-| Existing libraries and pure computation | import and call | import and call | import and call | Import and call, from views and transactions; data they must hold lives in a `Shared<T>` field; `share(x)` and `pack<T>(x)` cross between the model's linear tree and ordinary values |
+| Side effects & I/O | `useEffect` | `createEffect` / `createResource` | `$effect` | Called directly in handlers, callbacks and transactions (`await`, timers, host APIs); typed `port(...)` and `subscriptions(m, sub)` for sources with a lifetime |
+| Existing libraries | import and call | import and call | import and call | Import any npm package that needs no DOM and call it, from views and transactions; data it must hold lives in a `Shared<T>` field; `share(x)` and `pack<T>(x)` cross between the model's linear tree and ordinary values; a library that changes by itself is connected with `sub.listen` |
 | Timers & listeners | `useEffect` + cleanup | `onCleanup` | `$effect` teardown | Declarative `sub.every`, `sub.after`, `sub.button`, `sub.listen` |
 | Conditional rendering | `{cond && <A/>}` / ternary | `<Show>`, `<Switch>` | `{#if}` | `<Show keepAlive?>`, `<Switch><Match>`, `{cond ? <A/> : <B/>}`, early-return `switch` |
 | Keyed lists | `{items.map(x => <Row key={x.id}/>)}` | `<For each={items}>` | `{#each items as x (x.id)}` | `<For each={m.items} key={x => x.id} where={...} order={...}>` |
@@ -25,11 +25,11 @@ Perceus-UI uses standard TypeScript, TSX, and Tailwind utility classes, so your 
 
 ## 2. Five rewrites to remember
 
-None of these rewrites is needed to get a program running. Rewrites 1, 2 and the `JSON.stringify` part of 4 concern **rules of speed**: without them the code is correct, `qjsc ui dev` runs it on the reference backend and lists it as a finding, and `qjsc ui build`, which is strict, rejects it. Rewrites 3, 5 and the rest of 4 concern **rules of meaning** and are errors in every build.
+Rewrite 1 is required: an interface built as values is an error (`PUI330`). Rewrite 2 concerns a **finding**: without it the code is correct, `qjsc ui dev` runs it and lists what it costs, and `qjsc ui build`, which is strict, rejects it. Rewrites 3 to 5 are habits that fit the framework, not rules: timers in components, `Date.now()` and module-level variables are all allowed.
 
 ### Rewrite 1: Replace `items.filter(...).map(...)` with `<For where order>`
 
-A standard array method on a model array is the builtin and is never rewritten by the compiler. It creates extra references to model objects (`PUI310`), disabling Perceus in-place reuse for them. The operations that only borrow are `<For where order>` and the functions `some`, `find`, `count`, `select` and the rest.
+JSX is compiled to code that creates and patches nodes, and no renderer of element objects exists at run time, so a `map` that returns JSX is an error (`PUI330`); the diagnostic carries the rewrite. Separately, a standard array method on a model array is the builtin and is never rewritten by the compiler: it creates extra references to model objects (`PUI310`, a finding), disabling in-place reuse for them. The operations that only borrow are `<For where order>` and the functions `some`, `find`, `count`, `select` and the rest.
 
 ```tsx
 // React — allocates 2 arrays + N VNodes every render:
@@ -68,9 +68,9 @@ function subscriptions(m: Focus<Model>, sub: Sub) {
 
 When `m.stopwatch.running` flips to `false`, the runtime cancels the timer automatically and tells the host it can sleep until the next hardware button press or touch!
 
-### Rewrite 4: Replace direct mutations or `Date.now()` with named `tx(...)` and ports
+### Rewrite 4: Change state in a `tx(...)`
 
-Transactions look like Immer drafts (`d.count += 1`, `d.items.push(...)`), and the compiler lowers them into proven functional-but-in-place (`FBIP`) bytecode. Never call `Date.now()`, `Math.random()`, or `JSON.stringify(d)` inside a `tx`:
+Transactions look like Immer drafts (`d.count += 1`, `d.items.push(...)`), and the compiler lowers them into in-place updates. A transaction is synchronous; asynchronous work is written outside it and calls a transaction with the result. `Date.now()` and `Math.random()` are allowed; for a strict build avoid `JSON.stringify(d)` on the draft and use `encode`:
 
 ```ts
 export const addLap = tx((sw: Draft<StopwatchSlice>, nowMs: number, fx: Fx) => {
@@ -80,10 +80,10 @@ export const addLap = tx((sw: Draft<StopwatchSlice>, nowMs: number, fx: Fx) => {
 });
 ```
 
-### Rewrite 5: Eliminate module-level `let`
+### Rewrite 5: Give state the interface shows a tracked home
 
-If you reach for `let isDragging = false` at module top level (`PUI701`):
+A module-level `let isDragging = false` is allowed, but the interface does not follow it: a view that reads it is not evaluated again when it changes (`PUI301`, a note).
 - If it belongs to one widget's visual interaction, use `const ui = local({ dragging: false })`.
-- If it affects business logic, navigation, or subscriptions, put it in `Model`.
+- If it affects what the application shows, navigation, or subscriptions, put it in `Model`.
 - If it is a 64-float audio/sensor buffer, use `export const wave = buffer(Float32Array, 64)`.
-- If it wraps a native OS/hardware handle, put it in a `.host.ts` port implementation module.
+- If nothing on screen depends on it — a cache, a device handle, a library instance — a module-level variable is the right place.

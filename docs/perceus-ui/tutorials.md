@@ -49,7 +49,7 @@ export default defineApp({ init, view: App });
 
 - `Model` becomes a 1-slot `PackedStruct`.
 - `increment` compiles to an in-place reuse update; no heap object is allocated per press.
-- Both branches of the conditional `class={m.count >= 0 ? ... : ...}` are baked into `DCST` style IDs at compile time; at run time only an integer `styleId` slot is compared and sent via `ui.setStyle`.
+- Both branches of the conditional `class={m.count >= 0 ? ... : ...}` are numbered at compile time; at run time only an integer `styleId` slot is compared and sent via `ui.setStyle`.
 - `{`${m.count}`}` caches `m.count` in a `Float64Array` number slot (`NUMS`), formatting and calling `ui.setText` only when the number actually changes.
 
 ---
@@ -98,7 +98,7 @@ Demonstrates:
 ## 6. Stack navigation (`06-navigation.tsx`)
 
 Demonstrates `Nav<Route>`, `push`, `pop`, `top`, and `<Stack nav={m.nav} keepAlive={2}>` from `perceus-ui/nav`:
-- Navigation history is ordinary data inside `Model`, so time-travel, checkpoints, hot reload (`qjsc ui dev`), and tape replay preserve the exact navigation stack with zero extra router state.
+- Navigation history is ordinary data inside `Model`, so checkpoints and hot reload (`qjsc ui dev`) preserve the exact navigation stack with zero extra router state.
 - `Slot<[route: Focus<Route>]>` passes a read-only borrow of the active route directly into the page switch without creating a closure at run time.
 
 ---
@@ -114,7 +114,7 @@ Demonstrates `export const spectrum = buffer(Float32Array, 32)` paired with `<In
 ## 8. Complete acceptance app: M5Stack StopWatch factory (`stopwatch-factory/`)
 
 Located at `examples/perceus-ui/stopwatch-factory/`, built for the 466×466 round AMOLED StopWatch:
-- **Zero module-level mutable bindings** (`PUI701` verified) and **zero `fx.run`** (`PUI601` verified).
+- **No module-level mutable state and no `fx.run`.**
 - Pages: Launcher, Classic/Digital Watch Face, 60 Hz Stopwatch with split laps, Countdown Timer & Alarms with buzzer/vibration ports, Live IMU & 24-band Spectrum Visualizer (`buffer(Float32Array, 24)` + `<Index>`), and System Settings.
 - Build, test, and pack in three commands:
   ```sh

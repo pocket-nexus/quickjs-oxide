@@ -8,10 +8,10 @@ A code fragment marked as an illustration shows a shape, not literal output. Whe
 
 | Place | Content |
 | --- | --- |
-| The engine's front end, `src/engine/compiler/` | TSX parsing, the view description, per-function summaries and the link step are added here ([Design D9](design.md#d9-one-front-end-the-existing-one)). Model layout, transaction and view compilation, dirty-bit allocation, the style compiler and the diagnostics sit beside them behind a new feature `ui` of the root crate. File layout is the implementer's choice and must pass `scripts/checks/check-source-layout.py` |
+| The engine's front end, `src/engine/compiler/` | TSX parsing, the view description, per-function summaries and the link step are added here ([Design D9](design.md#d9-one-front-end-the-existing-one)). Model layout, transaction and view compilation, dirty-bit allocation, class-name numbering and the diagnostics sit beside them behind a new feature `ui` of the root crate. File layout is the implementer's choice and must pass `scripts/checks/check-source-layout.py` |
 | `apps/cli/src/qjsc.rs` | the `qjsc ui` subcommands |
 | `packages/perceus-ui/` | the runtime kernel, the type declarations, `nav`, `kit`, `test`; all written in the dialect itself or in its host-module subset |
-| The reference backend | the plain implementation of what a program means ([2.11](#211-the-reference-backend)): copy-on-write drafts and a view rendered whole. It is the other side of the semantic differential and what a permissive build with findings runs. Where its parts live is the implementer's choice |
+| The reference backend | the plain implementation of what a program means ([2.11](#211-the-reference-backend)): copy-on-write drafts and a view rendered whole. It is the other side of the semantic differential, and its draft is what a transaction that cannot be kept in place runs on. Where its parts live is the implementer's choice |
 | Host driver | Rust code that implements the [linear application protocol](#7-the-linear-application-protocol-and-the-host-contract). It depends only on `quickjs-oxide-core` (`no_std` with `alloc`) so that an embedded host uses it directly |
 | `tests/ui/`, `packages/perceus-ui/tests/` | snapshot and differential tests of the compiler; runtime tests |
 | `scripts/benchmark/oxbench/` | the commands of `bench.py ui` |
@@ -20,7 +20,7 @@ A code fragment marked as an illustration shows a shape, not literal output. Whe
 
 ### 2.1 Stages
 
-A Perceus-UI application goes through the same pipeline as any program. The stages in bold are what the framework adds; the rest exist today. A diagnostic's code decides its class, and the class together with the strict switch decides whether it is an error or a finding (2.8); the stages are the same in either case.
+A Perceus-UI application goes through the same pipeline as any program. The stages in bold are what the framework adds; the rest exist today. A diagnostic's code decides its kind — error, finding or note — and a finding is an error in a strict build (2.8); the stages are the same in either case.
 
 | Stage | Input | Output | Diagnostics |
 | --- | --- | --- | --- |
@@ -28,9 +28,9 @@ A Perceus-UI application goes through the same pipeline as any program. The stag
 | Resolve | linear IR | names bound to declarations | undefined names and the like |
 | **Link** | all modules of the application | one unit with one type environment; imports bound to exports | `PUI7xx` |
 | **Model layout** | type declarations | struct table, path table, codecs, structure hash | `PUI1xx` |
-| **Summaries** | resolved code of the marked constructs | per function: paths read through each parameter, paths written, purity | `PUI2xx`, `PUI3xx` |
+| **Summaries** | resolved code of the marked constructs | per function: paths read through each parameter, paths written, whether it keeps an argument | `PUI2xx`, `PUI3xx` |
 | **Dirty-bit allocation** | read sets and write sets | bit assignment per mask domain; a mask constant per transaction and per binding | `PUI810` |
-| **Style compilation** | class-name literals and the theme | style records, integer ids, the `DCST` table | `PUI5xx` |
+| **Class-name numbering** | class-name literals | integer ids in the generated code; `styles.json` | `PUI5xx` |
 | **Emission of generated functions** | view descriptions, summaries, masks | mount, patch and step functions, written through the ordinary function builder | `PUI4xx`, `PUI6xx` |
 | Stack code and register lowering | all functions | register code, with in-place updates planned by Perceus | `PUI801`: a declared ownership could not be granted; `PUI802` |
 | Validation | the image | accepted or rejected | the bytecode validator, the last line of defence |
@@ -45,24 +45,25 @@ There is one front end, the engine's. The framework adds to it; it does not sit 
 
 **After resolution.** Summaries are computed on the resolved code of the marked ranges, so the answer to "what does this name refer to" is the engine's own: hoisting, shadowing and imports are not reimplemented. Source positions stay on the code as they do for any construct, so run-time errors, ownership diagnostics and the disassembly point at the user's `.tsx` with no remapping.
 
-**Helpers and ordinary code.** A function of an application module that no view or transaction calls is compiled as any TypeScript function. One that a view or a transaction does call is an **analysed helper**: it gets a summary and two extra checks, purity, and that it only reads the model it is given. A function of an **ordinary module** gets neither. It is compiled as any program is and its summary is "unknown": a call to it is taken to read the whole of every argument and to keep every argument. That one assumption is why an object of the linear tree handed to it is a finding (`PUI111`), and why nothing else about it needs checking.
+**Summaries, and code without one.** Every function is compiled as any TypeScript function is. For a function that a view or a transaction calls, the front end also tries to compute a summary: the model paths it reads through each parameter, the paths it writes, and whether it keeps an argument. When it succeeds the function is an **analysed helper**, and a model slice can be lent to it. When it cannot — the function is in a package, or uses forms the summary does not cover — the function has no summary, and a call to it is taken to read the whole of every argument and to keep every argument. That one assumption is why an object of the linear tree handed to it is a finding (`PUI111`), and why nothing else about it needs checking.
 
 **Behaviour of existing programs.** None of this may change how a JavaScript or TypeScript program without these constructs compiles. Test262, the position cases and the Sweep gate the additions.
 
 ### 2.3 The module graph
 
-- The compiler receives every module reachable from the entry point; a circular import is an error (`PUI710`).
+- The compiler receives every module reachable from the entry point, packages included. A bare specifier is resolved from `node_modules` through the `exports`, `module` and `main` fields of `package.json`; a CommonJS module is wrapped and its `require` calls are bound at link time; cyclic imports have their standard meaning. An import that cannot be resolved is an error (`PUI710`), and so is an `import()` whose specifier is not a literal (`PUI720`); one with a literal specifier is bound like a static import and resolves at once.
 - The link step compiles them into one unit: each module's top-level bindings keep their own scope, and an import refers to the exporting binding directly.
 - One type environment spans the unit, so a model literal in one module packs against a layout declared in another (C5).
 - **Reachability**: a top-level declaration not referenced from the entry point is left out of the image. The same holds for the runtime kernel, so a capability the application does not use (virtual lists, text input, a kind of gesture) takes no space.
-- A host module is compiled as usual and marked as not requiring in-place update. So is an ordinary module; the rule against module-level mutable bindings does not apply inside either.
+- A host module is compiled as usual and marked as not requiring in-place update.
+- **Globals.** The link step collects the free global names of every module. A name that neither the engine, the kernel nor the target's host profile provides is noted (`PUI730`), as are `eval` and the `Function` constructor, which throw on a device without a compiler.
 
 ### 2.4 Model layout
 
 - **Struct table.** For every model struct, the order of its fields and the storage class of each. A generic model type is expanded per type argument into a concrete declaration; each variant of a union is its own struct. A literal's keys are reordered to declaration order so that the engine recognizes it as a `PackedStruct`. A union of string literals may be folded to a small integer in a number slot, as an optional optimization.
 - **Path table.** One number for each static path from the root through struct fields. An array is one path node; its element type starts a separate **mask domain** whose paths are relative to the element.
 - **Codecs.** An encode and a decode function for every type that appears in an `encode` or `decode` call, in checkpoints or in developer tools. An encode function borrows the model read-only; it reads fields and concatenates strings, and calls no native function that would mark its arguments (C1, C6). The wire format is compact text of the implementer's choice, provided it carries the structure hash, can be decoded as a stream, and is deterministic for a given model.
-- **Shared fields.** A field of type `Shared<T>` is one general value slot in its parent's layout and one node in the path table. Nothing below it has a layout, a path or a mask domain. The value in the slot is an ordinary object, permanently marked shared; a unique parent may point at a shared child ([Tree reads, section 2](engine-tree-reads.md#2-why-the-limit-is-in-the-planner-and-not-in-the-ownership-model)), so an island does not disturb the planning of the tree around it. Its codec is generated from `T`, and is the general plain-data codec for `Json`.
+- **Shared fields.** A field of type `Shared<T>` is one general value slot in its parent's layout and one node in the path table. Nothing below it has a layout, a path or a mask domain. The value in the slot is an ordinary object, permanently marked shared; a unique parent may point at a shared child ([Tree reads, section 2](engine-tree-reads.md#2-why-the-limit-is-in-the-planner-and-not-in-the-ownership-model)), so an island does not disturb the planning of the tree around it. Its codec is generated from `T` when `T` is plain data, and is the general codec otherwise: it encodes the plain data it finds and skips what cannot be encoded (`PUI130`), which a restore replaces with the value `init` gives.
 - **Crossing functions.** `share` and `pack<T>` are generated per type, as the codecs are. `pack<T>` reads an ordinary value field by field and builds packed literals; `share` of a linear slice builds ordinary objects from a borrow; `share` of an ordinary value returns it, and in a development build checks that it is plain data and freezes it. None of them calls a native function on a linear object.
 - **Structure hash.** A hash of the normalized description of the model type, written into the manifest and used by hot reload and persistence to decide whether `migrate` is needed.
 
@@ -71,7 +72,7 @@ There is one front end, the engine's. The framework adds to it; it does not sit 
 **Analysis.** For each transaction:
 
 - **the write set** W: the paths written, with unconditional writes kept apart from writes inside a branch; for an array path, "an element changed" is kept apart from "the structure changed";
-- **ownership rules**: every non-scalar right-hand side stored in the linear tree is a new value, a moved value or the result of `clone` or `pack` (`PUI110`); a draft cursor does not escape (`PUI212`, `PUI215`); a draft slice is not an argument of an ordinary function (`PUI111`);
+- **ownership rules**: every non-scalar right-hand side stored in the linear tree is a new value, a moved value or the result of `clone` or `pack` (`PUI110`); a draft cursor does not escape (`PUI212`, `PUI215`); a draft slice is not an argument of a function without a summary (`PUI111`);
 - **writes through a shared field**: emitted in the same spread shapes, expected to copy and not to be planned in place, and recorded as a write of the field as a whole;
 - **commands**: the uses of `fx`. `fx.send(P.op(a, b))` becomes a write of (port number, operation number, arguments) to the command queue, with no command object; the callback of `fx.request` is hoisted as a handler.
 
@@ -89,6 +90,8 @@ There is one front end, the engine's. The framework adds to it; it does not sit 
 
 The planner recognizes shapes, and a semantically equal form written differently may fall back to copying ([record](engine-tree-reads.md#4-a-second-gap-found-in-the-same-experiments-shallow-updates-on-a-tree)). The catalogue of emitted shapes is therefore exact, each shape has a qualification test in the engine, and a shape is added only after the planner and the validator support it. Because the front end emits code, not text, the shapes are reproduced exactly every time.
 
+**A transaction that cannot be kept in place.** When a body captures the draft in a closure, hands it to a function without a summary, or uses a form outside the catalogue, the compiler does not lower it. The step makes an ordinary copy of the transaction's slice (`share`), runs the body as written on a copy-on-write draft over it — the reference backend's draft — and writes the result back (`pack`), setting the dirty bits of the paths the draft recorded as written. This is a finding, and the only fallback in the system: everything else an application contains is compiled one way.
+
 **Declared ownership.** A step function and every transaction function declare that parameter 0 enters as a unique tree and leaves as one. The planner takes the declaration as its starting state and must keep it; if it cannot, that is `PUI801` (2.8).
 
 **Splitting.** A transaction that would exceed a limit of C3 is split at statement boundaries into a chain of functions that pass the state along linearly; if it cannot be split the error is `PUI802`.
@@ -101,15 +104,17 @@ The planner recognizes shapes, and a semantically equal form written differently
 
 **Binding time.** Each expression in a view is static (it depends only on constants) or dynamic (it depends on props, a `Focus`, a local transient or a derived value). The decision comes from the summary of the expression's resolved code, not from naming conventions. A static attribute goes into the mount code and is written once; a dynamic one becomes a binding.
 
-**Read sets.** For each binding, the set R of paths it reads. A helper's result depends on the read sets of all its arguments, and its purity is checked along the call graph. A call to an ordinary function reads the whole of each argument. A read of any part of a shared field reads the field. A derived value's read set is that of its initializer, and a binding that uses it inherits it.
+**Read sets.** For each binding, the set R of paths it reads. A helper's result depends on the read sets of all its arguments, and what it reads is followed along the call graph. A call to a function without a summary reads the whole of each argument. A read of any part of a shared field reads the field. A derived value's read set is that of its initializer, and a binding that uses it inherits it.
 
-**Slot allocation.** A numeric binding gets a number slot; a text binding gets a number slot for each number it depends on and caches no string (section 4); a node gets a node slot; each captured value of each handler gets a capture slot; each `local` field gets a local slot; a derived value that is not a number gets a value slot. The slot counts of a component are compile-time constants and form its **instance layout**.
+**Slot allocation.** A numeric binding gets a number slot; a text binding gets a number slot for each number it depends on and caches no string (section 4); a node gets a node slot; each captured value of each handler gets a capture slot; each `local` field gets a local slot, or a value slot when it is not a number, a boolean or a string; a derived value that is not a number gets a value slot. The slot counts of a component are compile-time constants and form its **instance layout**.
 
-**Handlers.** A handler arrow is hoisted to a module-level function and given a handler number. The scalars and strings it uses are written to capture slots at patch time, and only when their read set is dirty; a `Focus` it uses is encoded as a lens number, with the row instance if it is inside a list.
+**Handlers.** A handler arrow is hoisted to a module-level function and given a handler number. Its body is compiled as ordinary code, whatever it contains; an `async` handler is an `async` function. The scalars and strings it uses are written to capture slots at patch time, and only when their read set is dirty; a `Focus` it uses is encoded as a lens number, with the row instance if it is inside a list.
 
 **Component calls.** A use of a child component is compiled to **static** calls of its mount and patch functions. A generic component is generated once per type argument. Props are flattened: a `Focus` prop and the first scalar props are register parameters, within the limit of C3, and the rest travel in slots at the call site. The call site compares dynamic props with their last values and passes "props changed" as a flag, which the child combines with its own dirty bits to decide whether to skip.
 
 **Slots.** Slot content is compiled at the use site into a mount function and a patch function; the receiver calls them through a number fixed at compile time. When a component is used in several places with different content the call dispatches on that number to static calls. A slot with parameters passes its arguments to the pair of functions, a `Focus` argument as a borrow. The row function of `For` uses the same mechanism.
+
+**Elements are not values.** JSX is accepted where the view description can place it: as the result of a component, as a child, as slot content, in the branches of a ternary or of `&&`. JSX produced by ordinary code — the callback of a `map`, an element pushed into an array, a component called as a function — has no place in the description and is an error (`PUI330`); when the form is a `map` over an array with a JSX callback, the diagnostic carries the rewrite to `<For>`.
 
 **Regions.** `Show`, `Switch`, `For`, `Index`, `VirtualList`, `Portal`, `Defer` and `ErrorBoundary` each become a region with an anchor node and its own range of instances. A region's content is compiled to separate functions, which is also the natural place to split for function size.
 
@@ -130,46 +135,48 @@ Generated functions go through the same stack code and register lowering as ever
 
 Each step, transaction, view, subscription and codec function declares how it receives the model, and the planner reports, per function, whether it granted the declaration. A refusal is `PUI801`. The diagnostic points at the source construct responsible and gives the planner's reason: where a value escapes, which read created an alias, which call keeps an argument.
 
-`PUI801` is the last of the rules of speed and the net under the others. The summaries catch most causes earlier and name them better (`PUI110`, `PUI111`, `PUI213`, `PUI310`); what they miss, the planner still refuses.
+`PUI801` is the last of the findings and the net under the others. The summaries catch most causes earlier and name them better (`PUI110`, `PUI111`, `PUI213`, `PUI310`); what they miss, the planner still refuses.
 
-**One path for every diagnostic.** The pipeline has one setting, strict or permissive ([Design 5.3](design.md#53-two-classes-of-rule-one-switch)). It changes the severity of the rules of speed and, through that, the backend. It changes nothing about analysis: both kinds of build compute the same findings.
+**One path for every diagnostic.** The pipeline has one setting, strict or permissive ([Design 5.3](design.md#53-errors-findings-and-notes)). It changes whether a finding fails the build. It changes nothing else: both kinds of build compute the same diagnostics and emit the same code.
 
 | | Permissive build | Strict build |
 | --- | --- | --- |
-| a rule of meaning is broken | error | error |
-| a rule of speed is broken | finding (a warning) | error |
-| what runs | compiled code when there is no finding; otherwise the whole application on the reference backend (2.11) | compiled code |
+| an error | fails | fails |
+| a finding | listed, severity warning | fails |
+| a note | listed | listed |
+| what runs | compiled code; a transaction with a finding runs on a copy (2.5) | compiled code |
 
-**The build report** names the backend the build runs on and lists every finding with its position, what is lost — which subtree stops being updated in place, which call allocates — and the form to write instead. It also lists what is not a finding and still costs: array operations done by copying, crossings through `share` and `pack`, calls to ordinary functions with the paths they depend on, merged dirty bits, split functions. It is a build product, for people and tools.
+**The build report** lists every finding with its position, what is lost — which subtree stops being updated in place, which transaction runs on a copy — and the form to write instead, and every note. It also lists what is not a finding and still costs: array operations done by copying, crossings through `share` and `pack`, calls to functions without a summary with the paths they depend on, the size of each package, merged dirty bits, split functions. It is a build product, for people and tools.
 
-The manifest fragment records whether the build was strict; `qjsc ui pack` makes a release bundle only from a strict build.
+The manifest fragment records whether the build was strict, so that the tool that writes a release bundle can refuse one that was not.
 
 This turns I8 from a convention into a mechanism: once an application passes a strict build, its state is known to be updated in place, and until then the report says exactly where it is not. The bytecode validator checks again when the image is loaded, as a second line of defence independent of the compiler.
 
 ### 2.9 Styles
 
-- Each class name of the Tailwind subset is interpreted into a list of (property number, value). All class names of one literal are merged into one style record with base, `focus` and `active` variants and optional transition and keyframe blocks.
-- The semantics are those of PocketJS's `framework/compiler/tailwind.ts`, and the output is a `DCST` version 2 table identical to its output byte for byte. That implementation is the reference of a differential test run in PocketJS's CI; it is not a dependency of this toolchain.
-- Class names are sorted into a canonical order before deduplication, so `"a b"` and `"b a"` give the same record.
-- Conditional class names are enumerated at compile time into a finite set of ids; the binding's value is an id, and no string appears at run time.
-- Colour literals are folded to the host's ABGR integer.
-- The theme file is evaluated at compile time by the engine itself; no outside runtime is needed.
+This layer numbers class names; it does not interpret them ([Design D11](design.md#d11-class-names-are-numbered-here-and-translated-by-pocketjs)).
+
+- Every `class` literal is split into names, which are put in a canonical order, so `"a b"` and `"b a"` are one entry. Each distinct entry gets an integer id.
+- Conditional class names are enumerated at compile time into a finite set of entries; the binding's value is an id, and no string appears at run time. Past 256 combinations (`PUI502`) a permissive build resolves the class string as the program runs, through `ui.__styleId`.
+- `styles.json` lists every entry with its id and the source position of each place it was written.
+- PocketJS's tool reads `styles.json` and the theme and writes the style table: the meaning of each name, the `focus` and `active` variants, transitions and keyframes, colours. It reports a name it does not know at the position `styles.json` gives (`PUI503`), and an unsupported variant likewise (`PUI501`).
+- For `qjsc ui check` to report an unknown name without that tool, `qjsc` reads PocketJS's vocabulary as a data file, when one is given. It checks membership and nothing else.
 
 ### 2.10 Diagnostics
 
-A diagnostic is a structured value: a code, a class (meaning or speed), a severity that follows from the class and the strict switch, a main range, related ranges, a cause, and a suggested change as text edits a machine can apply. The compiler does not stop at the first error; each module collects its own. `qjsc ui check --json` prints the machine-readable form for editor integration and for code-generating tools.
+A diagnostic is a structured value: a code, a kind (error, finding or note), a severity that follows from the kind and the strict switch, a main range, related ranges, a cause, and a suggested change as text edits a machine can apply. The compiler does not stop at the first error; each module collects its own. `qjsc ui check --json` prints the machine-readable form for editor integration and for code-generating tools.
 
 ### 2.11 The reference backend
 
-The reference backend is the meaning of [Design 5.1](design.md#51-what-a-program-means) made executable. It has two uses: it is the other side of the semantic differential ([test layer 3](quality-and-tooling.md#5-test-layers)), and it runs an application that has findings in a permissive build. It has to be correct and plain. Its speed is not a goal.
+The reference backend is the meaning of [Design 5.1](design.md#51-what-a-program-means) made executable. Its use is to test the compiler: it is the other side of the semantic differential ([test layer 3](quality-and-tooling.md#5-test-layers)). An application does not run on it. One piece of it does ship: its draft, on which a transaction that cannot be kept in place runs (2.5). It has to be correct and plain. Its speed is not a goal.
 
-- **The model** is an ordinary JavaScript value with no packed layout. It is deeply frozen, so a write outside a transaction throws at the statement that makes it.
-- **A draft** is copy-on-write. A transaction receives a draft of its slice; a write copies the objects on the path from the root to the written field, once per transaction, and leaves the model it started from untouched. Every standard JavaScript form works on a draft with its ordinary meaning: `try`, closures, native methods. When the transaction returns, the draft becomes the next model and is revoked, and a later use throws (`PUI215`). When it throws, the draft is dropped, so every transaction is atomic. Whether copy-on-write is done with a proxy or with a private copy of the slice is the implementer's choice.
-- **A view** runs from the start after every commit and produces a complete description of the scene; the difference from the previous description is applied to the host. There are no dirty bits, no slots and no hoisting: a handler is an ordinary closure, a class string is resolved as the program runs through `ui.__styleId` ([Protocol](protocol.md)), and a local transient or a derived value may hold anything.
-- **The kernel contract is the same.** Messages, the queue, subscriptions, ports, checkpoints and the frame pipeline are those of section 6, and the host sees the same protocol. A tape recorded on one backend replays on the other.
-- **The front end is the same.** The reference backend takes the same parsed program. The rules of meaning are checked identically, and the analysis behind the rules of speed still runs, so the report is complete.
+- **The model** is an ordinary JavaScript value with no packed layout.
+- **A draft** is copy-on-write. A transaction receives a draft of its slice; a write copies the objects on the path from the root to the written field, once per transaction, and leaves the model it started from untouched. Every standard JavaScript form works on a draft with its ordinary meaning: `try`, closures, native methods. When the transaction returns, the draft becomes the next model and is revoked, and a later use throws (`PUI215`). When it throws, the draft is dropped, so the transaction is atomic. Whether copy-on-write is done with a proxy or with a private copy of the slice is the implementer's choice.
+- **A view** runs from the start after every commit and produces a complete description of the scene. There are no dirty bits, no slots and no hoisting. This part exists only on the test host.
+- **The kernel contract is the same.** Messages, the queue, subscriptions, ports, timers, checkpoints and the frame pipeline are those of section 6, and the host sees the same protocol.
+- **The front end is the same.** The reference backend takes the same parsed program, with the same errors.
 
-Agreement between the two backends is required for every program a strict build accepts, and is what layer 3 tests. For a program with findings only the reference backend runs, so there is nothing to agree with; its behaviour there is the definition.
+Agreement between the two is required for every program without an error, findings or not, and is what layer 3 tests. The test host supplies the clock and the random seed to both runs, so a program that reads them is compared on equal terms ([Design D20](design.md#d20-nothing-is-asked-of-an-application-for-the-sake-of-determinism)).
 
 ## 3. Dirty paths
 
@@ -222,7 +229,7 @@ A session owns the following stores. All are typed arrays or ordinary arrays hel
 | number slots | 64-bit floats | the last value of a numeric binding; a style id; a number a text binding depends on. Initialized to NaN so that the first comparison differs |
 | capture slots | one set of numbers, one of strings | values a handler uses |
 | local slots | one set of numbers, one of strings | `local` fields |
-| value slots | an ordinary array | a derived value that is not a number: an index view, or an ordinary value computed from scalars, shared islands or copies |
+| value slots | an ordinary array | a derived value or a local transient that is not a number, a boolean or a string: an index view, or an ordinary value computed from scalars, shared islands or copies |
 
 **A text binding caches no string.** Storing a string in any container that is not unique marks it shared, after which only a full collection frees it. So: for text formatted from numbers the cache holds those numbers, and only when one changes is the text rebuilt and handed to the host, the temporary string being dropped after use; text that shows a string field of the model is not compared at all and follows its dirty bit. In the second case a spurious bit sends one extra text operation to the host, a deliberate trade.
 
@@ -289,7 +296,7 @@ Points to note: the patch function allocates no object, creates no closure and c
 | Scheduler | the frame pipeline, the drain policy, the next wake-up time |
 | Regions | mounting, hiding and `keepAlive` for `Show`, `Switch`, `Portal`, `Defer`, `ErrorBoundary` |
 | Lists | keyed reconcile (trim common prefix and suffix, match keys, longest increasing subsequence), dirty-row buffer, row pool, index views, the window of a virtual list. Number keys are matched with open addressing over typed arrays; string keys with a map owned by the session, cleared and reused |
-| Subscriptions | reconcile by call-site number; timers in a min-heap over typed arrays |
+| Subscriptions and timers | reconcile by call-site number; sources that are ports' streams or ordinary subscribe functions; timers in a min-heap over typed arrays, which also backs `setTimeout`, `setInterval` and their `clear` functions |
 | Ports | command queue, request numbers, delivery queue, starting and stopping streams |
 | Input | key edges, touch to gesture, focus navigation |
 | Text input and scrolling | the client of the input-method contract; inertia and overscroll |
@@ -302,7 +309,7 @@ The kernel is written in the host-module subset of the dialect and is compiled a
 
 The host enters JavaScript at most four times per tick:
 
-1. `pre(input)`: advance the virtual clock; detect key edges and fire key subscriptions; feed the contacts to gesture recognition and fire handlers; fire due timers; accept port deliveries. All of this only writes messages to the queue or values to local slots. It returns a bit set: whether a step is needed, whether a view is needed.
+1. `pre(input)`: advance the virtual clock; detect key edges and fire key subscriptions; feed the contacts to gesture recognition and fire handlers; fire due timers; accept port deliveries. Handlers and callbacks are ordinary code and run here; the transactions they call become messages in the queue. It returns a bit set: whether a step is needed, whether a view is needed.
 2. If a step is needed, the host calls the step function with the root, owned. The step drains the queue, accumulates dirty bits and puts commands in the command queue.
 3. If a view is needed, the host calls the view entry with the root, borrowed. It patches the interface; if the subscription function's read set intersects the dirty bits it reconciles subscriptions; it clears the dirty bits.
 4. `post()`: run the command queue; return the next tick at which the application must be woken, or "none".
@@ -400,7 +407,7 @@ The first two are written in Rust, for `qjsc ui test` and for the benchmarks, so
 
 ### 7.6 Host conformance suite
 
-A set of applications and input tapes run on every host and with every encoding backend, comparing the checksum of the scene tree frame by frame. A new host is accepted when it passes this suite.
+A set of applications and input scripts run on every host and with every encoding backend, comparing the checksum of the scene tree frame by frame. A new host is accepted when it passes this suite.
 
 ## 8. PocketJS integration
 
@@ -439,15 +446,15 @@ All of these converge in the guest's Rust code and do not touch PocketJS's three
 
 The current application bundle is `.pkb` (magic `PKBD`, version 1): a 64-byte header, a section table of 16-byte entries, payloads aligned to 16 bytes, an FNV checksum. Section kinds include identity, plan, JS, pak, icon, bytecode and host inputs. The bytecode section holds an envelope with an engine identifier; in OXIDE mode the envelope contains an OXBC image. The style table is in the pak section under the key `ui:styles`; textures and font atlases come from PocketJS's asset pipeline.
 
-`qjsc ui pack` gathers into one command the three steps now spread over `pocket compile` (Bun), `pack_oxide_pkb.py` (Python) and `compile_oxide_styles.ts` (Bun or Node): compile the image, generate the style table, and write the bytecode section and the pak's style entry with the checksums recomputed.
+Writing the bundle stays with PocketJS's tools. `qjsc ui build` emits what they need: the image, `styles.json` and a manifest fragment. The style table comes from PocketJS's own Tailwind implementation, as it does today in `compile_oxide_styles.ts`.
 
 ### 8.4 Distribution and the engine fingerprint
 
 An image belongs to one engine build (C9). The distribution side keeps each application's **source** and compiles and caches an image per engine fingerprint reported by a device. A device refuses an image whose fingerprint does not match. After a firmware upgrade the first request for an application triggers one recompilation. This part belongs to the PocketJS platform.
 
-### 8.5 Asset baking (my call)
+### 8.5 Styles, assets and bundles
 
-Turning fonts into atlases and pictures into textures is done today by PocketJS's own tools, written in TypeScript and run with Bun, as part of `pocket compile`. This design leaves that as it is: `qjsc` compiles the application's code and styles and packs them together with the assets those tools produced. Rewriting the asset tools in Rust is not part of 1.0. "No Node.js" (G6) therefore covers the code path — source to image to bundle — and not the preparation of fonts and pictures.
+Turning class names into a style table, fonts into atlases and pictures into textures, and writing the bundle, are done by PocketJS's own tools. This design leaves all of it there: `qjsc` compiles the application's code and emits the list of class names, and those tools produce everything else ([Design D11](design.md#d11-class-names-are-numbered-here-and-translated-by-pocketjs)).
 
 ### 8.6 Device ports
 
@@ -469,7 +476,8 @@ These are the changes Perceus-UI needs in quickjs-oxide. Each falls on a path th
 | E6 | The Lean proof of the ownership lattice brought from 8 states to the 11 in code, with the step and borrow protocol of the linear root and the rules E13 adds | C13: the tree states the view borrow relies on have no machine-checked proof today | Lean check | with E13 | yes |
 | E7 | Perceus and allocation counters readable through the root API and `qjs` without disturbing the fast path | the test gates for "no garbage, no fallback to copying" | Sweep | Stage C | yes |
 | E9 | An instruction counter available in development builds | the frame-cost panel and budget warnings | Sweep | Stage G | yes |
-| E10 | An image compatibility policy: narrow the fingerprint from "every source file of the core" to "what affects an image's meaning", or give images an explicit format version | C9 | Sweep | Stage H | yes |
+| E10 | An image compatibility policy: narrow the fingerprint from "every source file of the core" to "what affects an image's meaning", or give images an explicit format version | C9 | Sweep | deferred by the requester's decision until the design is ready to ship | no |
+| E15 | The loader as a trust boundary: the validator holds against images built to defeat it, and a validated image cannot stop the device — it may throw, reach its heap limit or be interrupted | [D23](design.md#d23-the-loader-is-a-trust-boundary) | full suite; fuzzing with hostile images | before any image from a third party is accepted | yes |
 | E8 | A fast path or a dedicated opcode for host calls | C11; only if Stage A shows direct calls to be the bottleneck | full suite | by measurement | by measurement |
 | E11 | Optional fields and more compact number storage classes for `PackedStruct` | usability and memory of model types | full suite, `memory` | after 1.0 | no |
 | E12 | Running an image in place | C12 | full suite | after 1.0 | no |
@@ -486,7 +494,7 @@ Notes:
 
 **What is promised.** The promise is made for a strict build. "Steady state leaves no garbage" means: updates that recur with frames or timers — changing number and boolean fields, text formatted from numbers, changing a field of a list row — produce no object that needs a full collection to be freed. Things that happen with user actions — typing text, adding or removing a list item, changing page, receiving the result of a request — may produce a small number of objects managed by the collector.
 
-**When collection runs.** The collection policy is manual (8.2); the kernel triggers it in idle frames and at page changes. In tests and release gates, "no collection" means that during the tape no collection was forced by heap growth.
+**When collection runs.** The collection policy is manual (8.2); the kernel triggers it in idle frames and at page changes. In tests and release gates, "no collection" means that during the input script no collection was forced by heap growth.
 
 | Operation | Frequency | Leaves garbage | Notes |
 | --- | --- | --- | --- |
@@ -500,7 +508,7 @@ Notes:
 | reorder a list | with actions | no | the reconcile works in typed arrays owned by the session |
 | mount a page or a row | with actions | no in the JavaScript heap; the host creates nodes | slots come from a free list or from growing a store |
 | emit a command, receive a request result | with actions | strings in the result | |
-| read a shared island; call an ordinary function | when a path it depends on changes | whatever the function allocates | ordinary values, managed by the collector; a derived value is computed again only when dirty |
+| read a shared island; call into a package or other code without a summary | when a path it depends on changes | whatever the function allocates | ordinary values, managed by the collector; a derived value is computed again only when dirty |
 | `share` of a linear slice; `pack<T>` | with actions | one copy; for `pack`, the ordinary value it was built from | counted in the build report |
 | write inside a shared island | with actions | the old objects along the changed path | an immutable update in the ordinary sense |
 | checkpoint | rare | one encoded text | |
@@ -509,8 +517,8 @@ Resident memory has six parts: the decoded code (C12), the model's struct slabs,
 
 ## 11. Safety and resource limits
 
-- **Code.** An image passes the engine's publication validator unit by unit when loaded; an image contains no `eval`, and the runtime contains no compiler.
-- **Capabilities.** An application reaches the outside world only through the ports it declares; an undeclared capability is refused at installation.
+- **Code.** An image passes the engine's publication validator unit by unit when loaded; an image contains no `eval`, and the runtime contains no compiler. For an image from a third party this check is the trust boundary, not a second line of defence ([Design D23](design.md#d23-the-loader-is-a-trust-boundary), E15).
+- **Capabilities.** An application reaches the outside world only through what the host provides to its runtime. Capabilities are declared in the manifest, and an installation is refused if the host lacks one.
 - **Memory.** The host sets the heap limit; exceeding it gives a catchable out-of-memory error, which follows the recovery path of 6.4.
 - **Time.** The host's interrupt ends the current call when a frame overruns; the message queue is bounded.
 - **Isolation.** One application per runtime (C10); applications share no heap.
@@ -522,6 +530,22 @@ Resident memory has six parts: the decoded code (C12), the model's struct slabs,
 | the semantic version of the `perceus-ui` package | the public API and the dialect's rules | after 1.0, breaking changes only in a major version |
 | the linear application protocol version | the calling convention between application and host | a host declares the range it supports |
 | the PocketJS operation table | host operations | additions only |
-| the `DCST` version | the style table format | follows PocketJS |
 | the OXBC version and the engine fingerprint | images | see 8.4 and E10 |
 | the model's `schema` | an application's own state structure | the application provides `migrate` |
+
+## 13. Replacing a running application
+
+[Design D22](design.md#d22-an-application-can-be-replaced-under-its-state-loading-in-parts-is-kept-open) states the capability. What this layer provides for it is already in the protocol: the encode and decode functions an application registers, the structure hash, and `migrate`.
+
+1. At a frame boundary the host calls the encode function with the root borrowed, and keeps the text and the numeric workspaces.
+2. It drops the runtime and creates another with the new image.
+3. It compares structure hashes. Equal: the decode function builds the model. Different: `migrate(oldVersion, data)` builds it, and without `migrate` the application starts from `init`, with a notice.
+4. The first frame mounts the whole interface and reconciles subscriptions from the model.
+
+The same four steps are hot reload in the development loop and, with the checkpoint in place of a fresh encoding, recovery after a failed transaction (6.4). Local transient state, pending timers and unfinished asynchronous work belong to the dropped runtime and are gone.
+
+**Kept open for loading in parts.** Nothing here is built for it, but three properties are held so that it can be:
+
+- generated code calls the kernel through a fixed table of entry points (`__pui_create`, `__pui_text`, the queue and slot accessors), which is the whole interface between the two;
+- transaction numbers, handler numbers and dirty-bit domains are assigned per module and combined at the link step, not handed out from one global sequence;
+- two modules share data only through slices of the model, and the engine matches struct layouts by content when an image is loaded, so two images that describe the same type agree without coordination.

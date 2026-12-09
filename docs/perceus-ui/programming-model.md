@@ -2,9 +2,9 @@
 
 This page is everything an application developer sees: how the model is declared, how state changes, how the interface is written, how effects and subscriptions are expressed, and which rules the dialect adds to standard TypeScript. It specifies the target for v1. The reasons behind the rules are in [Design](design.md); what these forms compile to is in [Implementation](implementation.md).
 
-Every dialect rule has a diagnostic code (`PUI` and three digits) and belongs to one of two classes ([Design 5.3](design.md#53-two-classes-of-rule-one-switch)). A **rule of meaning** is an error in every build. A **rule of speed** is a finding in a permissive build, where the program still runs with its ordinary JavaScript meaning, and an error in a strict build, which is what a release is. The tables on this page give the class of each rule, and [section 16](#16-dialect-rules-and-diagnostic-codes) collects them.
+Ordinary JavaScript is not restricted: it can be written in any function and any module, and it runs as written. What this page describes is the part with a shape of its own — the model, transactions, the description of the interface — and what each form costs. Every diagnostic has a code (`PUI` and three digits) and is one of three kinds ([Design 5.3](design.md#53-errors-findings-and-notes)): an **error**, where a construct has no meaning; a **finding**, where the program runs and pays in copying or collection, which a strict build refuses; and a **note**, where something will behave in a way its author may not expect. [Section 16](#16-diagnostic-codes) collects them.
 
-A program means what it would mean with an immutable model: a transaction produces the next model from the current one, and a draft is a copy-on-write view of it. Updating in place is how the compiled code achieves that cheaply, and it is never something a program can observe.
+A transaction changes the model and the interface follows. Whether the engine updates the model in place or copies is never something a program can observe; it is what the findings are about.
 
 ## 1. A complete example
 
@@ -90,13 +90,13 @@ No closure in this code exists at run time and no object is allocated in a stead
 
 ## 2. Modules and the entry point
 
-- **Application modules** (`.ts`, `.tsx`) follow every rule on this page. They use static ESM `import` and `export` only, including `import type`, default exports and namespace imports. Dynamic `import()`, `eval` and `require` are not supported.
+- **Application modules** (`.ts`, `.tsx`) follow every rule on this page. They use ESM `import` and `export`, including `import type`, default exports and namespace imports. An `import()` with a literal specifier is compiled into the application and resolves at once. `eval` and the `Function` constructor are not available: the device has no compiler.
 - **Host modules** (file names ending in `.host.ts`) implement ports. The dialect's rules do not apply to them and in-place update is not required of them. An application module may import a host module's port declarations, never its mutable state.
-- **Ordinary modules** are plain TypeScript or JavaScript: a file whose name ends in `.plain.ts` or `.plain.js`, and every module of a package the project lists as a dependency (my call). The dialect's rules do not apply inside them. Their functions are called directly from views and transactions ([section 6.5](#65-calling-ordinary-javascript)) on the promise that they are pure; a module-level cache that never changes a result is theirs to keep.
+- **Packages.** Any npm package that needs no DOM can be imported. `qjsc` resolves it from `node_modules` (the `exports`, `module` and `main` fields, ES modules and CommonJS, cyclic imports) and compiles it into the application. Its functions are called directly ([section 6.5](#65-calling-ordinary-javascript)).
 - **The entry point** is the default export `defineApp({ init, view, subscriptions?, onError?, schema?, migrate? })`.
 - Package subpaths: `perceus-ui` (core), `perceus-ui/nav` (navigation), `perceus-ui/kit` (components), `perceus-ui/test` (testing).
 
-**An application module has no module-level mutable binding** (`PUI701`). At top level it may hold types, `const` constants (whose values are literals, constant expressions or frozen literal tables), functions, transactions, port declarations and numeric workspaces.
+**Module-level variables are ordinary JavaScript.** A module may keep a cache, a device handle or an instance of a library at top level. What the framework does not do is watch them: a view that reads one gets a note that the interface will not update when it changes (`PUI301`), and they are not saved. State the interface shows belongs in the model, in a local transient or in a numeric workspace.
 
 ## 3. The model
 
@@ -118,18 +118,19 @@ The first eight rows are the types of the **linear tree**, the part of the model
 
 Unions, nullable types and string fields are written and narrowed exactly as in TypeScript. Reading them in views and transactions without ending in-place update depends on an extension of the engine's Perceus planner ([Design D16](design.md#d16-model-types-are-written-as-typescript-writes-them-the-planner-is-extended-to-support-them), [analysis and experiment](engine-tree-reads.md)).
 
-### 3.2 Types that are not allowed
+### 3.2 Types outside the linear tree
 
-| Form | Diagnostic | Class | Write instead |
+| Form | Diagnostic | Kind | Write instead |
 | --- | --- | --- | --- |
-| a `class` instance, a function, a symbol, `Map`, `Set`, `Date`, `RegExp`, `any`, `unknown` | `PUI103` | meaning | plain data. For a keyed collection, an array sorted by key or a `Shared<Record<string, T>>`; for data of unknown shape, `Shared<Json>` |
-| an optional field `x?: T` | `PUI101` | speed | `x: T \| null` |
-| more than 64 fields in one interface | `PUI102` | speed | nested interfaces |
-| an index signature, a mapped type | `PUI104` | speed | a concrete type, or a `Shared<T>` field |
-| a tuple | `PUI105` | speed | an interface with named fields, or a `Shared<T>` field |
-| a typed array as a model field | `PUI107` | speed | a numeric workspace (3.5) |
+| an optional field `x?: T` | `PUI101` | finding | `x: T \| null` |
+| more than 64 fields in one interface | `PUI102` | finding | nested interfaces |
+| a `class` instance, a function, `Map`, `Set`, `Date`, `RegExp`, `any`, `unknown` | `PUI103` | finding | plain data, or a `Shared<T>` field |
+| an index signature, a mapped type | `PUI104` | finding | a concrete type, or a `Shared<T>` field |
+| a tuple | `PUI105` | finding | an interface with named fields, or a `Shared<T>` field |
+| a typed array as a model field | `PUI107` | finding | a numeric workspace (3.5) |
+| a value that cannot be encoded — a function, a class instance — anywhere in the model, inside a `Shared<T>` too | `PUI130` | note | nothing, if losing it on a restore is acceptable |
 
-The one rule of meaning says that the model is plain data: it must be possible to encode it, restore it and replay it, and that holds for a shared island too. The rules of speed say that a type has no packed layout, so its values are ordinary objects and every update of them copies. Inside a `Shared<T>` no rule of speed applies; that is what the type is for.
+Each finding says the same thing: the type has no packed layout, so its values are ordinary objects and every update of them copies. Inside a `Shared<T>` none of them applies; that is what the type is for. The note says that the value is not saved: after a hot reload, an update or a recovery the field has its initial value.
 
 ### 3.3 Tree ownership
 
@@ -139,14 +140,14 @@ The linear part of the model is a tree: every object and array in it has exactly
 2. To put an object that is already in the model somewhere else, **move** it: `m.done.push(m.todo.removeAt(i))`. `removeAt`, `pop` and `shift` return the element they remove, and ownership goes with it.
 3. To have two, `clone(x)` explicitly.
 
-Breaking one — assigning one object to two places, or storing a value that is not known to be new — is `PUI110`, a rule of speed: the program is correct, the values involved become shared, and each later update of them copies.
+Breaking one — assigning one object to two places, or storing a value that is not known to be new — is `PUI110`, a finding: the program is correct, the values involved become shared, and each later update of them copies.
 
 Strings and numbers are not restricted.
 
 ### 3.4 Initialization, versions and codecs
 
 - `init(): Model` is a pure function that returns a new tree built from literals. The keys of a literal need not follow the order of the interface declaration; the compiler reorders them.
-- `encode(x)` and `decode<T>(text)` are codecs the compiler generates from the layout, used for persistence, hot reload, snapshots and developer tools. `JSON.stringify` applied to the linear tree destroys its memory layout and makes it shared for good (`PUI120`, a rule of speed); `encode` is the form that only borrows.
+- `encode(x)` and `decode<T>(text)` are codecs the compiler generates from the layout, used for persistence, hot reload, snapshots and developer tools. `JSON.stringify` applied to the linear tree destroys its memory layout and makes it shared for good (`PUI120`, a finding); `encode` is the form that only borrows.
 - `schema` is the version number of the model's structure; `migrate(oldVersion, data)` turns the decoded form of an older version into the current one. Hot reload and restoring persisted state both go through it.
 
 ### 3.5 Numeric workspaces
@@ -162,9 +163,9 @@ const analyse = tx((m: Draft<Audio>, peak: number) => {
 });
 ```
 
-- `buffer(type, length)` appears only at module top level and is the one exception to "no module-level mutable state".
+- `buffer(type, length)` appears at module top level. Unlike an ordinary module-level variable it is tracked: the interface follows it.
 - Elements are written only inside a transaction body; views and subscriptions only read. The compiler records a write to a buffer as that buffer's dirty bit.
-- A buffer is application state: it is part of checkpoints, snapshots and replay.
+- A buffer is application state: it is saved and restored with the model.
 - On screen it is shown element by element with `<Index each={spectrum}>`.
 
 ### 3.6 Shared data
@@ -173,7 +174,7 @@ Some data has to be read as ordinary objects: a document a library walks, a resp
 
 ```ts
 import { tx, share, pack, type Draft, type Shared, type Json } from "perceus-ui";
-import { parse, outline, type Doc } from "./markdown.plain";
+import { parse, outline, type Doc } from "markdown-lite";   // a package
 
 interface Heading { level: number; text: string }
 
@@ -192,10 +193,10 @@ const edit = tx((m: Draft<Model>, text: string) => {
 });
 ```
 
-- `Shared<T>` is a property of the data and is written in the model's type. `T` is plain data without cycles: numbers, booleans, strings, `null`, arrays, tuples and objects, with optional fields and index signatures allowed. `Json` is the type of any such value.
+- `Shared<T>` is a property of the data and is written in the model's type. `T` is any type: optional fields, index signatures, tuples, `Map`, class instances. `Json` is the type of any plain value. What is plain data in an island is saved with the model; anything else in it is not (`PUI130`).
 - An island reads as a deeply read-only `T`. A view, a helper or an ordinary function may read it, pass it on and keep it, and a standard method on it — `map`, `filter`, `JSON.stringify` — is an ordinary call with no finding.
 - Inside a transaction a draft path may go through an island: `m.doc.title = t`, `m.settings.theme = "dark"`. The write copies along the path. For dirty tracking an island is one unit: a write anywhere in it re-evaluates every binding that reads any part of it.
-- An island is part of the model. It is encoded, restored and replayed with it.
+- An island is part of the model and is tracked: a transaction that writes it marks it changed.
 
 Two functions carry a value between the linear tree and ordinary JavaScript:
 
@@ -223,7 +224,7 @@ const tick = tx((m: Draft<Clock>, nowMs: number, fx: Fx) => {
 
 ### 4.1 Shape
 
-`tx((draft: Draft<S>, ...args, fx?: Fx) => { … })`. The first parameter is a draft of some model type and decides which kind of slice the transaction applies to; a last parameter of type `Fx` is the command outlet. A transaction is declared with `const` at module top level (`PUI201`) and may be exported.
+`tx((draft: Draft<S>, ...args, fx?: Fx) => { … })`. The first parameter is a draft of some model type and decides which kind of slice the transaction applies to; a last parameter of type `Fx` is the command outlet. A transaction is usually a `const` at module top level, and may be exported. A change that is used in one place can be written where it is used, with the same rules for its body: `update(item, (d) => { d.done = !d.done })`.
 
 ### 4.2 What a body may contain
 
@@ -236,7 +237,8 @@ The forms below are the ones the compiler turns into in-place updates. A body th
 - **A draft cursor**: after `const it = d.items[i]` one may write `it.done = true`. A cursor is a compile-time alias for a path, not a run-time reference; it cannot be stored or passed to a function that is not a transaction.
 - An early `return` with no value.
 - A call to a pure helper of an application module, passing scalars, strings or a draft slice it only reads.
-- A call to an ordinary function ([section 6.5](#65-calling-ordinary-javascript)), passing scalars, strings and shared values. Its result is used as a scalar or a string, stored in a shared island with `share`, or copied into the linear tree with `pack<T>`.
+- A call to any other function ([section 6.5](#65-calling-ordinary-javascript)), passing scalars, strings and shared values. Its result is used as a scalar or a string, stored in a shared island with `share`, or copied into the linear tree with `pack<T>`.
+- Effects: a call to a host API, `Date.now()`, `Math.random()`, starting a timer. A command sent with `fx.send` waits until the transaction has committed; a direct call happens where it is written.
 - A call to another transaction with a sub-draft: `toggle(d.items[i])`. This is direct, synchronous composition.
 - The linear array operations of the next table.
 
@@ -255,30 +257,27 @@ The forms below are the ones the compiler turns into in-place updates. A body th
 
 These are the array operations a strict build accepts on a draft. Those that share a name with a standard array method have exactly that method's result; the others are additions of `Draft<T[]>`. Each is compiled to a linear operation that does not go through a native array method. Any other standard array method on a draft — `map`, `filter`, `sort` with a comparator, `slice` — keeps its standard meaning and is `PUI213`. A predicate or key function passed to them is an arrow function written in place; it is expanded at compile time and creates no closure. Until the engine provides the corresponding linear array operations, an operation that changes the length copies the array: the result is the same, the cost is O(n) and one allocation, and the build report lists each such place.
 
-### 4.4 What a body may not contain
+### 4.4 Errors and findings in a body
 
-| Form | Diagnostic | Class | Reason |
+| Form | Diagnostic | Kind | Reason |
 | --- | --- | --- | --- |
-| `async`, `await`, generators | `PUI211` | meaning | a transaction completes within one step; a draft does not outlive it |
-| a draft used after its transaction has ended: returned, stored outside the body, captured by a callback that runs later | `PUI215` | meaning | the model changes only inside a transaction. Reported at build time where the escape is evident; otherwise the reference backend revokes the draft and the late use throws |
-| a direct call to a host capability, reading the clock, taking a random number | `PUI214` | meaning | effects go through `fx`; a replay must give the same model |
-| `try`, `catch`, `finally` | `PUI210` | speed | ends in-place reuse |
-| a closure that captures the draft; a draft stored in a variable that is not a cursor | `PUI212` | speed | the planner cannot follow the draft |
-| a native method on the draft: `JSON.stringify`, `Object.keys`, `for…in`, `delete`, the standard `map`, `filter`, `sort` | `PUI213` | speed | destroys the layout or the ownership |
-| one model object assigned to two places; a value stored in the linear tree that is not known to be new | `PUI110` | speed | tree ownership (3.3) |
-| a draft slice handed to an ordinary function | `PUI111` | speed | the callee may keep it; pass scalars, a shared value or `share(x)` |
+| `async`, `await`, generators | `PUI211` | error | a transaction runs within one step, while the host has handed the model over. Asynchronous work is written outside and calls a transaction with its result |
+| a draft used after its transaction has ended: returned, stored outside the body, captured by a callback that runs later | `PUI215` | error | there is no model to write to by then. Reported at build time where it is evident; otherwise the late use throws |
+| `try`, `catch`, `finally` | `PUI210` | finding | ends in-place reuse |
+| a closure that captures the draft; a draft stored in a variable that is not a cursor | `PUI212` | finding | the compiler cannot follow the draft |
+| a native method on the draft: `JSON.stringify`, `Object.keys`, `for…in`, `delete`, the standard `map`, `filter`, `sort` | `PUI213` | finding | destroys the layout or the ownership |
+| one model object assigned to two places; a value stored in the linear tree that is not known to be new | `PUI110` | finding | tree ownership (3.3) |
+| a draft slice handed to a function the compiler does not analyse | `PUI111` | finding | the callee may keep it; pass scalars, a shared value or `share(x)` |
 
-In a permissive build a form of the second class runs with its ordinary JavaScript meaning on a copy-on-write draft: `m.items = m.items.filter((it) => !it.done)` does what it says, by copying.
-
-When a transaction needs the time, a subscription message brings a timestamp as an argument. When it needs randomness, it keeps a seed in the model and advances it with `nextRandom(d)`, or requests entropy through a port.
+A transaction with a finding still does what it says. Where the compiler cannot keep it in place, it runs on a copy of its slice and the copy is written back: `m.items = m.items.filter((it) => !it.done)` gives the list without the finished items, by copying. This is the only fallback there is; a strict build refuses it.
 
 ### 4.5 Identity, arguments and recording
 
-A transaction has a stable id, fixed by its module path and export name and unchanged across builds.
+A transaction has an integer id, assigned by the compiler.
 
-An argument is a number, a boolean, a string, or a **flat record** of those (for example `Result<string>` or `{ ax: number; ay: number }`). A flat record is split into scalars in the message queue and the transaction body reads its fields directly; the object never exists at run time. A nested structure or an array is passed as encoded text and built into a new value inside the body with `decode<T>`; passing it as an object is `PUI220`, a rule of speed, and in a permissive build the object travels in the message as it is. An argument that is not plain data — a function, a class instance, a draft — is `PUI221`, a rule of meaning: a message is data. This rule guarantees that every object entering the model was created by the transaction itself and is uniquely owned: an existing object passed in from outside is already shared, and the subtree that received it could never again be updated in place.
+An argument is any value. A number, a boolean, a string, and a **flat record** of those (for example `Result<string>` or `{ ax: number; ay: number }`) travel in typed stores: a flat record is split into scalars in the message queue and the transaction body reads its fields directly, so the object never exists at run time. Any other argument — a nested structure, an array, a function — travels as it is, as an ordinary object managed by the collector. Storing such an object in the linear tree needs `pack<T>` or `decode<T>`: a value that arrives from outside is not known to be new (`PUI110`).
 
-There is no fixed limit on the number of arguments. A message can therefore be written as one line of text; development builds and the test host record every message by default.
+There is no fixed limit on the number of arguments. Development builds and the test host log every message.
 
 ### 4.6 Failure
 
@@ -296,13 +295,13 @@ An event handler is an arrow function:
 <Slider onChange={(v) => setVolume(m.audio, v)} />
 ```
 
-A handler body may call transactions (dispatch), call handler props, assign local transients, compute scalars with `const` (calls to helpers and ordinary functions included), and use `if` and `else`. Its expressions may use the event arguments, local transients, and scalars and strings from the view's scope. Anything else is `PUI401`, a rule of speed: the handler cannot be hoisted, and in a permissive build it is an ordinary closure.
+A handler body is any JavaScript. It calls transactions (dispatch), calls handler props, assigns local transients, and may loop, call a host API, start a timer or `await`. Its expressions may use the event arguments, local transients, and the values of the view's scope as they were when the view was last evaluated; the live model is not available outside a transaction, so code that has to look at the current state does so inside one.
 
-A handler is **not a closure**. The compiler hoists it to a static function; the view values it uses are written into capture slots at patch time, and a `Focus` value such as `item` or `m` is recorded as a lens, not as an object reference.
+A handler is **not a closure**. The compiler hoists it to a static function; the view values it uses are written into capture slots at patch time, and a `Focus` value such as `item` or `m` is recorded as a lens, not as an object reference. A handler that uses an object of the linear tree as a value, as opposed to passing it to a transaction, makes that object shared (`PUI312`).
 
 ### 5.2 What dispatch means
 
-Calling a transaction in a handler, a subscription callback or a request-result callback is a **dispatch**: a message joins the queue and the step phase of this frame runs the queue first in, first out. Calling a transaction inside a transaction body is **direct composition**. Calling a transaction in the body of a view is an error (`PUI402`).
+Calling a transaction in a handler, a subscription callback, a timer callback or after an `await` is a **dispatch**, and so is `update(target, fn)`: a message joins the queue and the step phase of this frame runs the queue first in, first out. Calling a transaction inside a transaction body is **direct composition**. Calling a transaction in the body of a view is an error (`PUI402`).
 
 A message dispatched from a row carries the row's key. If the row has been removed by the time the message runs, the message is dropped and counted; it never applies to another row.
 
@@ -385,7 +384,7 @@ function Results(props: { r: Focus<AsyncData<Hit[]>> }) {
 ```
 
 - **A derived value** is a `const` in the body. The compiler finds the model paths it depends on and recomputes it only when one of them is dirty. No annotation is needed. It may be any JavaScript value — a number, a string, an array or an object computed by ordinary code — and is cached with the instance. It is not part of the model, and after a restore it is simply computed again.
-- A view is pure: it dispatches no transaction, writes no state and touches no port. A helper called from a view is pure too, and the compiler checks this along the call graph through every application module (`PUI301`, a rule of meaning). An ordinary function is pure by promise (6.5).
+- A view body does not write the model and does not dispatch: both are errors while it is being evaluated (`PUI311`, `PUI402`). Beyond that it may call anything. Two things are worth knowing. A view is evaluated again whenever something it reads is dirty, so an effect written in it runs at those times. And if it reads state the framework does not track — a module-level variable, the clock, something inside a package — the build notes that the interface will not update when that state changes (`PUI301`).
 
 ### 6.3 Reading the model in a view
 
@@ -403,15 +402,18 @@ In a view the model is a read-only borrow. A view may:
 | `count(a, p)`, `sum(a, f)`, `min(a, f)`, `max(a, f)` | a number |
 | `select(a, { where?, order? })` | an index view, which can only be given to `<For>` or used again as the input of one of these functions |
 
-**A standard method keeps its standard meaning.** `m.items.filter(p)` in a view is `Array.prototype.filter`; the compiler never turns a standard method into a loop and never fuses a chain of them ([Design D19](design.md#d19-standard-methods-are-not-reinterpreted)). On an array of the linear tree that call makes the array and its elements shared, so it is a rule of speed, and the suggested fix is the function above with the same name. On a shared island (3.6) or on a derived value it is an ordinary call with no finding.
+**A standard method keeps its standard meaning.** `m.items.filter(p)` in a view is `Array.prototype.filter`; the compiler never turns a standard method into a loop and never fuses a chain of them ([Design D19](design.md#d19-standard-methods-are-not-reinterpreted)). On an array of the linear tree that call makes the array and its elements shared, so it is a finding, and the suggested fix is the function above with the same name. On a shared island (3.6) or on a derived value it is an ordinary call with no finding.
 
-| Form | Diagnostic | Class | Write instead |
+| Form | Diagnostic | Kind | Write instead |
 | --- | --- | --- | --- |
-| a write through a `Focus`: an assignment, `a.sort()`, `a.reverse()`, `a.push(…)` | `PUI311` | meaning | a transaction; for a sorted order, `select(a, { order })` |
-| a standard array method on an array of the linear tree: `a.map(…)`, `a.filter(…)`, `a.some(…)`, `a.find(…)`, `a.slice()`, `a.concat()`, spread `[...a]` | `PUI310` | speed | the function of the same name; `<For where order>`, `select`, `count` |
-| `JSON.stringify`, `Object.keys` or `for…in` on the linear tree | `PUI120` | speed | `encode`, or name the fields |
-| an object of the linear tree handed to an ordinary function | `PUI111` | speed | pass scalars, read from a shared island, or pass `share(x)` |
-| an object of the linear tree stored in a local transient or captured in a closure | `PUI312` | speed | store its key or a scalar field |
+| a write through a `Focus` in a view body: an assignment, `a.sort()`, `a.reverse()`, `a.push(…)` | `PUI311` | error | a transaction; for a sorted order, `select(a, { order })` |
+| an interface built as values: `a.map((it) => <Row />)`, elements collected in an array or kept in a variable, a component called as a function | `PUI330` | error | `<For>`, `<Show>`, `<Switch>`; the diagnostic carries the rewrite where it is mechanical |
+| a standard array method on an array of the linear tree: `a.map(…)`, `a.filter(…)`, `a.some(…)`, `a.find(…)`, `a.slice()`, `a.concat()`, spread `[...a]` | `PUI310` | finding | the function of the same name; `<For where order>`, `select`, `count` |
+| `JSON.stringify`, `Object.keys` or `for…in` on the linear tree | `PUI120` | finding | `encode`, or name the fields |
+| an object of the linear tree handed to a function the compiler does not analyse | `PUI111` | finding | pass scalars, read from a shared island, or pass `share(x)` |
+| an object of the linear tree kept as a value: in a local transient, a derived value, a closure, a module variable | `PUI312` | finding | keep its key or a scalar field |
+
+The description of the interface is the one place with a fixed vocabulary. JSX is compiled to code that creates and patches nodes, and no renderer of element objects exists at run time, so an element is not a value that ordinary code can build, store and return. Everything inside the braces of a binding is ordinary JavaScript.
 
 Strings are not restricted: template strings and string methods are available.
 
@@ -430,11 +432,11 @@ Element attributes fall into four groups: `class`; `style` (section 13); events;
 
 ### 6.5 Calling ordinary JavaScript
 
-A view, a helper, a handler and a transaction may call a function of an ordinary module (section 2) directly and use its result at once. No port is involved.
+A view, a helper, a handler and a transaction may call any function — one of the application's own, one from a package — and use its result. No port is involved and nothing is declared.
 
 ```tsx
-import { relativeTime } from "./dates.plain";     // ordinary TypeScript, outside the dialect
-import { fuzzy } from "fuzzy-match";               // a package
+import { formatDistance } from "date-fns";
+import { fuzzy } from "fuzzy-match";
 
 interface Contact { id: number; name: string }
 interface Model { directory: Shared<Contact[]>; lastSyncMs: number; nowMs: number }
@@ -445,7 +447,7 @@ function Contacts(props: { m: Focus<Model> }) {
   const hits = fuzzy(m.directory, ui.query);       // any value; computed again when either input changes
   return (
     <View>
-      <Text>{relativeTime(m.lastSyncMs, m.nowMs)}</Text>
+      <Text>{formatDistance(m.lastSyncMs, m.nowMs)}</Text>
       <TextInput value={ui.query} onInput={(v) => { ui.query = v; }} />
       <For each={hits} key={(c) => c.id}>
         {(c) => <Text onPress={() => openContact(m, c.id)}>{c.name}</Text>}
@@ -455,11 +457,11 @@ function Contacts(props: { m: Focus<Model> }) {
 }
 ```
 
-- **Arguments.** Scalars, strings, shared values and derived values pass freely. An object of the linear tree does not pass a strict build (`PUI111`), because the callee could keep it. Either the data is a shared island to begin with, as `directory` is here, or the call site passes a copy: `const names = share(m.contacts)` is made again only when `m.contacts` changes.
+- **Arguments.** Scalars, strings, shared values and derived values pass freely. An object of the linear tree can be passed too, and becomes shared by it (`PUI111`, a finding): the callee could keep it. Either the data is a shared island to begin with, as `directory` is here, or the call site passes a copy: `const names = share(m.contacts)` is made again only when `m.contacts` changes.
 - **Results.** Any value. In a view the result is a derived value or goes straight into a binding. In a transaction it is used as a scalar or a string, stored in an island with `share`, or copied into the linear tree with `pack<T>`.
-- **Purity is a promise.** The function gives the same result for the same arguments and changes nothing the application can see. The compiler cannot check an ordinary module. It rejects the impure builtins it knows of wherever an application module uses them (`PUI214`, `PUI301`), and the promise itself is checked by replay ([10.3](#103-replay-and-tests)).
-- **Cost.** An ordinary call is an ordinary call. What it allocates is managed by the collector. A derived value is computed again only when a path it reads is dirty, so the cost follows changes and not frames; the build report lists every call site and what it depends on. Something that changes every frame should not depend on one.
-- **Not a port.** Ports are for input and output. Computation is called.
+- **Nothing is asked of the function.** It may keep a cache, read the clock or log. What follows from I4 is only this: a derived value is computed again when a path it reads is dirty, so a function whose result depends on something else — a module variable, the time — gives a value that stays as it was until then. The build notes the cases it can see (`PUI301`).
+- **Cost.** An ordinary call is an ordinary call, and what it allocates is managed by the collector. Because a derived value is computed again only when something it reads is dirty, the cost follows changes and not frames; the build report lists every call site and what it depends on. Something that changes every frame should not depend on one.
+- **Where it runs.** In whatever called it: during the view phase with the model lent read-only, in a transaction with the draft, in a handler or a callback with the values the view captured.
 
 ## 7. Control flow
 
@@ -498,6 +500,7 @@ function Contacts(props: { m: Focus<Model> }) {
 - `where` and `order` filter and sort without changing the model. They are recomputed only when a path they depend on is dirty.
 - The `item` of the row function is a `Focus<T>` and can be given to a transaction directly: `onPress={() => toggle(item)}`.
 - `each` may also be a shared array or a derived array. A row is then a plain value and not a `Focus<T>`: a handler passes its key to a transaction, and when the array is replaced every row is evaluated again, with the slot comparison still deciding what reaches the host.
+- A list is written with `<For>`. `items.map((it) => <Row />)` is an error (`PUI330`) whose diagnostic carries the rewrite.
 - `Index` is a list matched by position, with no key. It suits a fixed-length numeric workspace (3.5), for example the bars of a spectrum.
 - `VirtualList` mounts only the rows in the visible range and needs `rowHeight` (fixed) or `estimateHeight`. It is the only recommended form for a long list.
 
@@ -519,14 +522,14 @@ function Accordion(props: { title: string; children: Slot }) {
 }
 ```
 
-- A field is a number, a boolean, a string or a union of string literals. Any other type is `PUI320`, a rule of speed: the slot banks hold numbers and strings.
+- A field is usually a number, a boolean, a string or a union of string literals, which live in typed slot stores. A field of any other type is kept in an ordinary array. An object of the linear tree kept in one becomes shared (`PUI312`).
 - Every component instance has its own, including each row of a list. It is discarded when the instance unmounts, and kept while a `keepAlive` branch is hidden.
 - It is written only in handlers of the same component. A subscription function or a transaction cannot read it.
 - The test: if it should survive an unmount, or another component, a subscription or a transaction needs to read it, it belongs to the model.
 
 ## 10. Effects: ports and commands
 
-A port is the way to the outside world: input and output, time, randomness, anything that takes time or can fail for reasons outside the program. Computation is not an effect. A pure function of ordinary JavaScript is called directly (6.5).
+An effect can be written directly: a handler, a callback or a transaction calls a host API, starts a timer or awaits a promise, and a result that arrives later calls a transaction. A **port** is an optional, typed way to do the same, and is worth using for three things. A command sent with `fx.send` runs only if its transaction commits. A stream is tied to a subscription, so the source runs exactly while some state wants it. And a test can replace a port's implementation with a double.
 
 ### 10.1 Declaring a port
 
@@ -550,7 +553,7 @@ export const Imu = port("m5.imu", {
 
 These three ports are examples that an application declares for itself; none is built into the framework. `Kv` stands for persistent key-value storage, and its capability name `data.kv` is made up for the example: the storage capabilities PocketJS provides today are a file system (`data.fs`) and SQLite (`data.sqlite`), so a real application would declare its port over one of those.
 
-A port's name is also a capability name and is written into the application manifest; an installation is refused if the host does not provide a capability. The parameter, result and event types of a port member follow the same rule as transaction arguments: scalars, strings or flat records, with structured data travelling as encoded text. The three member forms:
+A port's name is also a capability name and is written into the application manifest; an installation is refused if the host does not provide a capability. The parameter, result and event types of a port member are those of transaction arguments: any value, with scalars, strings and flat records travelling without allocation. The three member forms:
 
 | Form | Direction | Used with |
 | --- | --- | --- |
@@ -578,9 +581,9 @@ const loaded = tx((m: Draft<Model>, r: Result<string | null>) => {
 - The result is delivered as a message at the start of a later frame. Its type is `Result<T, E>`.
 - `AsyncData<T, E>` (`idle`, `loading`, `ready`, `error`) is the recommended type for the state of a request.
 
-### 10.3 Replay and tests
+### 10.3 Tests
 
-In a replay no port runs: commands are discarded and the recorded deliveries are injected at their original frame numbers. A test host implements ports with doubles and can assert which commands were emitted. The test host also replays every tape it records and compares the model and the scene frame by frame; a difference points at an ordinary function that is not pure, or at an effect that went around a port. `fx.run(() => …)` remains as an escape hatch; it cannot be replayed and is an error in a strict build (`PUI601`).
+A test host implements ports with doubles and can assert which commands were emitted. `fx.run(() => …)` runs a function after the transaction has committed; it is the direct form of a command.
 
 ## 11. Subscriptions
 
@@ -608,12 +611,19 @@ The subscription function states what the application wants to hear in the curre
 | `sub.after(ms, h, { restartOn })` | a one-shot timer, restarted when the value of `restartOn` changes |
 | `sub.frame(h)` | once per frame |
 | `sub.button(name, h, { on })` | a physical key; `on` is `press`, `release`, `hold` or `click` |
-| `sub.listen(stream, h)` | a port's stream; the host keeps the source running while the subscription lasts |
+| `sub.listen(source, h)` | a source that reports changes. `source` is a port's stream, or any function `(notify) => unsubscribe`: the kernel calls it when the subscription starts and calls what it returns when the subscription ends |
 | `sub.task(request, h, { restartOn })` | a request; when `restartOn` changes the old request is cancelled and a new one starts |
 
-- A subscription's identity is its **call site** in the source; no key is written by hand. Several subscriptions of one kind declared in a loop are told apart with `{ key }` (`PUI610`).
+- A subscription's identity is its **call site** in the source; no key is written by hand. Several subscriptions of one kind declared in a loop are told apart with `{ key }`; without one they are told apart by their position in the loop, and the build notes it (`PUI610`).
 - The subscription function borrows the model read-only and follows the same reading rules as a view. It may call other functions to organize itself by page: `sensorsSubs(m.sensors, sub)`.
-- **Entering and leaving a page** is the lifetime of a subscription: one declared only on a certain page starts on entry and stops on leaving. A one-off action on entry is written in the transaction that navigates.
+- **Entering and leaving a page** is the lifetime of a subscription: one declared only on a certain page starts on entry and stops on leaving. A one-off action on entry is written in the transaction that navigates. There is no component life-cycle hook; this is its replacement.
+- **A package that changes by itself** — a state machine, a cache, an event emitter — is connected the same way. The interface follows tracked state only, so its changes are turned into transactions:
+
+  ```ts
+  if (m.player.active) {
+    sub.listen((notify) => machine.subscribe(notify), () => syncPlayer(m.player, machine.state.value));
+  }
+  ```
 
 ## 12. Navigation
 
@@ -645,16 +655,16 @@ function Page(props: { m: Focus<Model>; route: Focus<Route> }) {
 <Stack nav={m.nav} keepAlive={2}>{(route) => <Page m={m} route={route} />}</Stack>
 ```
 
-Navigation state is an ordinary slice of the model and a route is a discriminated union. `Stack` and `Tabs` are ordinary components written in the dialect (a slot with parameters and a list region), not compiler built-ins. `Stack` renders the top of the stack and keeps the nodes of the most recent pages according to `keepAlive`; `Tabs` does likewise. The back key is handled by `sub.button("Back", () => back(m))`. Transitions between pages are expressed with style classes. Because navigation is in the model, replay, deep links and restoring a session need no extra mechanism.
+Navigation state is an ordinary slice of the model and a route is a discriminated union. `Stack` and `Tabs` are ordinary components written in the dialect (a slot with parameters and a list region), not compiler built-ins. `Stack` renders the top of the stack and keeps the nodes of the most recent pages according to `keepAlive`; `Tabs` does likewise. The back key is handled by `sub.button("Back", () => back(m))`. Transitions between pages are expressed with style classes. Because navigation is in the model, deep links and restoring a session need no extra mechanism.
 
 ## 13. Styles
 
 - **Class names.** `class` takes a literal of class names from the Tailwind subset PocketJS supports today: flex layout, absolute positioning and insets, sizes, padding and margin, colours including arbitrary values such as `bg-[#112233]`, gradients, radius, opacity, shadows, borders, text size and alignment, 2D and 3D transforms, `transition-*`, `duration-*`, `ease-*`, `delay-*`, and `animate-*` from the theme.
-- **Variants.** `focus:` and `active:`, switched natively by the host. `hover:` and any variant not listed are errors (`PUI501`, a rule of meaning).
-- **Conditional class names.** A ternary or `cx("base", cond && "extra")`, each branch a complete literal. The compiler enumerates every combination and gives each a style id; more than 256 combinations is `PUI502`, a rule of speed (the reference backend resolves class strings as it runs), and the varying part should then move to `style`.
-- **An unknown class name is a compile error** in every build (`PUI503`), with the closest valid name suggested.
+- **Variants.** `focus:` and `active:`, switched natively by the host. `hover:` and any variant not listed are errors (`PUI501`).
+- **Conditional class names.** A ternary or `cx("base", cond && "extra")`, each branch a complete literal. The compiler enumerates every combination and gives each a style id; more than 256 combinations is `PUI502`, a finding: the class names are then resolved as the program runs, and the varying part should move to `style`.
+- **An unknown class name is a compile error** (`PUI503`), with the closest valid name suggested.
 - **Dynamic numbers.** `style={{ translateX: m.x, opacity: ui.alpha }}`. The keys of `style` are names from the host's property table and the values are numbers or colours; each key is compared and updated on its own.
-- **Themes.** `theme.ts` declares colours, spacing, font slots and keyframes with `defineTheme`. It is evaluated at compile time and folded into the style table.
+- **Themes.** `theme.ts` declares colours, spacing, font slots and keyframes with `defineTheme`. PocketJS's tool evaluates it when it builds the style table.
 
 ## 14. Input, focus, scrolling and text input
 
@@ -682,33 +692,33 @@ app.press("buy milk");
 app.advance(3000);
 assert(app.text().includes("0 left"));
 assert(app.scene().checksum() === 0x5a17c3e2);
-const tape = app.tape();   // can be saved and replayed later with replay(tape)
 ```
 
 - `run(tx, model, ...args)` runs a transaction on a copy of the model and returns the new model and the commands emitted.
-- `mountTest` mounts an application on a headless host and offers: finding nodes by text or `debugName`, simulating input, advancing the virtual clock, reading the scene tree and its checksum, and exporting and replaying a tape.
+- `mountTest` mounts an application on a headless host and offers: finding nodes by text or `debugName`, simulating input, advancing the virtual clock, and reading the scene tree and its checksum.
 - `app.model()` returns a decoded copy of the model and never hands out the live one.
-- When a test ends, `mountTest` replays its own tape and fails if the model or the scene differs in any frame. This is how an ordinary function that is not pure is caught.
+- The test host supplies the clock and the random seed, so a test of an application that reads them gives the same result every time.
 - Tests run permissive by default, so a test can be written before its application passes a strict build; `qjsc ui test --strict` runs them as a release would be built.
 
-## 16. Dialect rules and diagnostic codes
+## 16. Diagnostic codes
 
-Every rule belongs to one of two classes ([Design 5.3](design.md#53-two-classes-of-rule-one-switch)):
+Every diagnostic is one of three kinds ([Design 5.3](design.md#53-errors-findings-and-notes)):
 
-- a **rule of meaning** is an error in every build. Breaking one leaves the program without a defined meaning in this architecture, or takes away a guarantee the framework makes;
-- a **rule of speed** is a finding. `qjsc ui check` lists it and the build report records it, with its position, what is lost and what to write instead. In a strict build, the default of `qjsc ui build`, it is an error. In a permissive build the program runs with its ordinary JavaScript meaning.
+- an **error**: the construct has no meaning, and the build fails;
+- a **finding**: the program is correct and runs, and this place pays in copying, allocation or collection. `qjsc ui check` lists it and the build report records it, with its position, what is lost and what to write instead. A strict build, the default of `qjsc ui build`, refuses it;
+- a **note**: the program runs, and something will behave in a way its author may not expect. Never an error.
 
-| Range | Scope | Rules of meaning | Rules of speed |
-| --- | --- | --- | --- |
-| `PUI1xx` | model types and ownership | `103` the model is not plain data | `101` optional field; `102` too many fields; `104` index signature or mapped type; `105` tuple; `107` typed-array field; `110` a value in the linear tree that is in two places or is not known to be new; `111` an object of the linear tree handed to ordinary code; `120` an operation on the linear tree that destroys its layout |
-| `PUI2xx` | transactions | `201` not at module top level; `211` `async`; `214` direct effect; `215` a draft used after its transaction; `221` an argument that is not plain data | `210` `try`; `212` a closure captures the draft; `213` native method on a draft; `220` an argument that is not a scalar, string or flat record |
-| `PUI3xx` | views | `301` a view or its helper is not pure; `311` a write through a `Focus` | `310` a standard array method on an array of the linear tree; `312` a reference into the linear tree escapes; `320` a local transient that is not a scalar or a string |
-| `PUI4xx` | handlers | `402` dispatch in a view body; `403` handler prop called in a view body | `401` a handler body that cannot be hoisted |
-| `PUI5xx` | styles | `501` unsupported variant; `503` unknown class name | `502` too many conditional combinations |
-| `PUI6xx` | effects and subscriptions | `610` subscription in a loop without a key; `620` undeclared capability | `601` `fx.run` |
-| `PUI7xx` | modules | `701` module-level mutable binding; `710` circular import; `720` dynamic import | — |
-| `PUI8xx` | ownership and budgets | — | `801` a step cannot be planned as an in-place update, or a view as a read-only borrow; `802` a function exceeds a code-generation limit and cannot be split |
+| Range | Scope | Errors | Findings | Notes |
+| --- | --- | --- | --- | --- |
+| `PUI1xx` | model types and ownership | — | `101` optional field; `102` too many fields; `103` a value that is not plain data outside a `Shared<T>`; `104` index signature or mapped type; `105` tuple; `107` typed-array field; `110` a value in the linear tree that is in two places or is not known to be new; `111` an object of the linear tree handed to code the compiler does not analyse; `120` an operation on the linear tree that destroys its layout | `130` a value that cannot be saved |
+| `PUI2xx` | transactions | `211` `async`; `215` a draft used after its transaction | `210` `try`; `212` a closure captures the draft; `213` native method on a draft | — |
+| `PUI3xx` | views | `311` a write through a `Focus` in a view body; `330` an interface built as values | `310` a standard array method on an array of the linear tree; `312` an object of the linear tree kept as a value | `301` a view reads state the framework does not track |
+| `PUI4xx` | handlers | `402` dispatch in a view body; `403` handler prop called in a view body | — | — |
+| `PUI5xx` | styles | `501` unsupported variant; `503` unknown class name | `502` too many conditional combinations | — |
+| `PUI6xx` | effects and subscriptions | `620` undeclared capability | — | `610` subscriptions in a loop told apart by position |
+| `PUI7xx` | modules | `710` an import that cannot be resolved; `720` `import()` with a specifier that is not a literal | — | `730` a global, `eval` or the `Function` constructor that the device does not provide |
+| `PUI8xx` | ownership and budgets | — | `801` a step cannot be planned as an in-place update, or a view as a read-only borrow; `802` a function exceeds a code-generation limit and cannot be split | `810` dirty bits were merged |
 
-Two entries need a word. `PUI601` is in the second column for a reason of its own: `fx.run` costs the replay of that one effect, not speed. `PUI810`, merged dirty bits, is a note in the report of every build and never an error.
+Codes that earlier versions of this page defined and that no longer exist: `201` (a transaction not at top level), `214` (an effect, the clock or a random number in a transaction), `220` and `221` (the type of an argument), `320` (the type of a local transient), `401` (the statements of a handler), `601` (`fx.run`), `701` (a module-level mutable binding). Each restricted ordinary JavaScript for the sake of replay or of an earlier compilation scheme ([Design D17, D20](design.md#d17-errors-findings-and-notes-a-strict-build-for-releases)).
 
-Every diagnostic carries: the code and its class, the file and the line and column range in the original source, one sentence on the cause, a change that can be applied as written, and a link to the relevant section of this page.
+Every diagnostic carries: the code and its kind, the file and the line and column range in the original source, one sentence on the cause, a change that can be applied as written, and a link to the relevant section of this page.

@@ -1,6 +1,6 @@
 # Perceus-UI host integration guide
 
-A Perceus-UI application compiles to a portable `.oxc` bytecode image and a `DCST` style table. Any host — an ESP32-S3 device firmware, a desktop window, a WebAssembly browser simulator, or a headless Rust test runner — drives the application through **Linear Application Protocol, version 1** ([exact specification](protocol.md)).
+A Perceus-UI application compiles to a portable `.oxc` bytecode image and a list of class names, from which PocketJS's tool makes the `DCST` style table. Any host — an ESP32-S3 device firmware, a desktop window, a WebAssembly browser simulator, or a headless Rust test runner — drives the application through **Linear Application Protocol, version 1** ([exact specification](protocol.md)).
 
 ---
 
@@ -59,7 +59,7 @@ If you connect Perceus-UI to your own retained scene engine (such as PocketJS's 
 
 ## 3. Passing the host conformance suite
 
-Every new host implementation must pass the host conformance tapes:
+Every new host implementation must pass the host conformance scripts:
 1. Mount & initial checkpoint checksum parity against `TreeUiHost`;
 2. `keepAlive` branch detachment (`removeChild`) and re-insertion (`insertBefore`) without losing child state;
 3. Keyed `<For>` prefix/suffix/LIS reorder move sequence parity;

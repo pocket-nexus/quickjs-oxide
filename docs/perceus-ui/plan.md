@@ -8,7 +8,7 @@ Stages are named by letter and express dependency, not dates. This page gives no
 
 1. **Measure before promising.** No comparison between frameworks on the same engine exists yet, and no device number for OXIDE mode ([evidence](design.md#4-evidence-and-premises)). The whole output of the first stage is measurement and contract, not features.
 2. **Build the reference for correctness before optimizing.** The reference backend and the semantic differential ([test layers](quality-and-tooling.md#5-test-layers), layer 3) are in place before the first line of optimized view code.
-3. **Start on the device early.** The first device is the M5Stack StopWatch. The engine's guest and the firmware's OXIDE mode exist in early form on the requester's forks, so device work starts in Stage A.
+3. **Start on the device early, with examples.** The first device is the M5Stack StopWatch, and example applications that work well on it come before breadth: the component kit stays small in 1.0. The engine's guest and the firmware's OXIDE mode exist in early form on the requester's forks, so device work starts in Stage A.
 4. **The main line works at the end of every stage.** There is no long branch that runs only when everything is finished. v1 is written from scratch; the prototype branch is background, not something to be compatible with.
 5. **A stopping point.** The end of Stage C decides, on real numbers, whether to continue, adjust or stop.
 6. **Engine changes land one at a time.** Each engine item is its own pull request with all the verification the agent guide requires. Additions to the front end must leave ordinary programs unchanged.
@@ -18,7 +18,7 @@ Stages are named by letter and express dependency, not dates. This page gives no
 | Workstream | Scope | Mainly in |
 | --- | --- | --- |
 | Compiler | front-end additions (TSX, view description, summaries, link step); model layout; transaction and view compilation; dirty bits; diagnostics | `src/engine/compiler/` |
-| Styles | the Tailwind subset, `DCST` output, theme evaluation | beside the compiler |
+| Styles | numbering of class names and `styles.json`; the style table itself is made by PocketJS's tool | beside the compiler; PocketJS |
 | Kernel | queue, scheduler, regions, lists, subscriptions, ports, input, text input, scrolling | `packages/perceus-ui/` |
 | Engine | the [engine work items](implementation.md#9-engine-work-items), above all the planner extension | `core/`, `src/engine/` |
 | Hosts | the Rust driver of the linear application protocol, headless hosts, the conformance suite, the PocketJS Oxide guest | this repository, and PocketJS and the firmware on the requester's forks |
@@ -47,13 +47,15 @@ Stages are named by letter and express dependency, not dates. This page gives no
    - the encoding of host operations: direct calls against a command buffer ([7.3](implementation.md#73-encoding-host-operations));
    - the instruction sequence for a transaction's scalar write: a spread with a reuse check against a direct slot write ([2.5](implementation.md#25-transactions));
    - the garbage produced by dynamic text with and without non-retaining host calls (a minimal form of E3).
-7. **Contracts fixed**: version 1 of the linear application protocol; this set of design documents approved; the proposed amendment to the agent guide ([Quality and tooling, section 6](quality-and-tooling.md#6-the-repositorys-existing-gates)).
+7. **The two claims that are not about speed**, tried before anything is promised: a set of real npm packages that need no DOM is built and run on the engine, recording what fails and why (conformance, a missing global, CommonJS interop, size); and a code-generating model writes two small applications from a draft of the single-file reference, recording where it goes wrong.
+8. **Contracts fixed**: version 1 of the linear application protocol; this set of design documents approved; the proposed amendment to the agent guide ([Quality and tooling, section 6](quality-and-tooling.md#6-the-repositorys-existing-gates)).
 
 **Exit criteria.**
 
 - every item marked "premise" in the [evidence](design.md#4-evidence-and-premises) tables has a measured value and its method; there is one table of frame times on the StopWatch with JS, AOT and OXIDE modes side by side;
 - the performance factors of the [release gates](quality-and-tooling.md#8-release-gates) are final;
 - the engine work items table is final;
+- there is a list of npm packages that run and of the reasons others do not, and a first account of how a model fares at writing an application;
 - a review to continue or adjust, on two numbers:
   - **framework headroom**: on one engine, the instructions of the hand-written target shape against the best control. If it has no advantage and the ablations do not explain why, the premises of the architecture are reviewed;
   - **engine speed ratio**: quickjs-oxide against QuickJS-NG on the target chip. If it is clearly behind, the whole-stack comparison cannot hold at 1.0 and the engine's interpretation speed becomes a prerequisite, planned separately.
@@ -66,7 +68,7 @@ That the present path (Solid on QuickJS-NG) does not meet the frame budget on th
 
 **Deliverables, engine side.**
 
-1. Front-end additions (E5): the marks on transactions and model reads, per-function summaries, and the link step that compiles a module graph as one unit with one type environment. JSX parsing may land here or with Stage C;
+1. Front-end additions (E5): the marks on transactions and model reads, per-function summaries, and the link step that compiles a module graph as one unit with one type environment, with npm packages resolved from `node_modules`, CommonJS interop and cyclic imports. JSX parsing may land here or with Stage C;
 2. Planner extension: [inspect-only reads](engine-tree-reads.md#31-inspect-only-reads), [shallow updates on a tree](engine-tree-reads.md#4-a-second-gap-found-in-the-same-experiments-shallow-updates-on-a-tree) (E14), and [reads used as values](engine-tree-reads.md#32-reads-used-as-values);
 3. Declared ownership and the structured report (E1);
 4. The Lean proof brought up to the 11 states in code (E6), in parallel.
@@ -75,9 +77,9 @@ That the present path (Solid on QuickJS-NG) does not meet the frame budget on th
 
 5. Model layout: struct table, path table, reordering of literal keys, generated codecs, structure hash; shared fields, `share` and `pack`;
 6. Transaction compilation: write sets, ownership rules, the catalogue of emitted shapes with a qualification test for each, splitting, step dispatch;
-7. The diagnostics infrastructure with the two classes of rule and the strict switch, and `PUI1xx`, `PUI2xx`, `PUI7xx`;
+7. The diagnostics infrastructure with its three kinds — error, finding, note — and the strict switch, and `PUI1xx`, `PUI2xx`, `PUI7xx`;
 8. `qjsc ui check` and `qjsc ui build`; the `run(tx, model, …)` test entry;
-9. The reference implementation of transactions: copy-on-write drafts on a frozen model, revoked when the transaction ends. It comes before the compiled path it is compared with.
+9. The reference implementation of transactions: copy-on-write drafts, revoked when the transaction ends. It comes before the compiled path it is compared with, and it is what a transaction that cannot be kept in place runs on.
 
 **Exit criteria.**
 
@@ -87,7 +89,8 @@ That the present path (Solid on QuickJS-NG) does not meet the frame budget on th
 - every implemented diagnostic code has an accepted and a rejected example and points at the original source;
 - codecs round-trip randomly generated models;
 - the transaction corpus produces the same model encoding with Perceus on and off, and on the reference implementation;
-- every rule of speed implemented so far has an example that a strict build rejects and that runs on the reference implementation with the result of its plain JavaScript reading.
+- every finding implemented so far has an example that a strict build rejects and that runs in a permissive build with the result of its plain JavaScript reading;
+- a small set of npm packages builds and runs, called from a transaction.
 
 ### 3.3 Stage C: view compilation
 
@@ -95,12 +98,12 @@ That the present path (Solid on QuickJS-NG) does not meet the frame budget on th
 
 **Deliverables.**
 
-1. **The reference backend and the semantic differential**, with the random application generator. It is finished before the items below, and it is also what a permissive build runs when an application has findings;
+1. **The reference backend and the semantic differential**, with the random application generator. It is finished before the items below;
 2. JSX parsing and the view description; view analysis: binding time, read sets, slot allocation, handler hoisting and captures, component calls and prop flattening, slots;
 3. The dirty-path system: bit allocation, levels, the two bits of an array and the dirty-row buffer;
-4. Regions: `Show`, `Switch`, `For`, `Index`; `local`; derived values of any type and their value slots; the borrow-only array functions (`some`, `count`, `select` and the rest); calls to ordinary functions from views; `For` over a shared or derived array;
+4. Regions: `Show`, `Switch`, `For`, `Index`; `local`; derived values of any type and their value slots; the borrow-only array functions (`some`, `count`, `select` and the rest); calls into packages and other code without a summary from views; `For` over a shared or derived array; the error and the rewrite for an interface built as values;
 5. The corresponding parts of the kernel: queue, regions, list reconcile, row pool;
-6. The style compiler and `DCST` output, with a byte-for-byte differential against PocketJS's implementation;
+6. Class-name numbering and `styles.json`, with PocketJS's tool producing the style table from it;
 7. Engine items E4 (linear array operations) and E7 (counters), and [navigation through untyped children](engine-tree-reads.md#33-navigation-through-untyped-children);
 8. `PUI3xx`, `PUI4xx`, `PUI5xx`, `PUI8xx`; the build report with its list of findings.
 
@@ -109,33 +112,34 @@ That the present path (Solid on QuickJS-NG) does not meet the frame budget on th
 - three examples pass their assertions on a headless host through the compiler: a counter, a to-do list without text input, and branches with slots. This stage has no input pipeline, so the tests dispatch messages directly;
 - the semantic differential passes on the fixed corpus, and random generation has run for the agreed duration with nothing new found;
 - the linearity and allocation gates pass on the operations group: no reuse miss, no inflation, no shared mark on the model;
-- the style table equals PocketJS's implementation byte for byte on its test corpus;
-- a rehearsal of the dialect: two pages of the StopWatch factory application are written with what exists so far, first as a permissive build and then brought to a strict one. Whatever the rules cannot express or make awkward is recorded, and so are every finding that was hard to remove and whether the reference backend was fast enough to develop against ([risks R4 and R15](#7-risk-register));
+- the examples' class names are numbered, and PocketJS's tool builds their style table from `styles.json`, reporting an unknown name at its source position;
+- a rehearsal of the dialect: two pages of the StopWatch factory application are written with what exists so far, first as a permissive build and then brought to a strict one. Whatever is awkward to express is recorded, above all in the fixed vocabulary of the interface, and so is every finding that was hard to remove ([risks R4 and R15](#7-risk-register));
 - **the performance checkpoint**: with hero and stats ported, steady-frame instructions are compared with Stage A's framework-comparison baseline. If the final gate is met, continue; if not but the ablations show a clear way to it, adjust and continue; otherwise stop and reassess ([risk R1](#7-risk-register)).
 
 ### 3.4 Stage D: kernel and host
 
-**Purpose.** A complete application driven through the host protocol: subscriptions, effects, input, error recovery, testing and replay.
+**Purpose.** A complete application driven through the host protocol: subscriptions, effects, input, error recovery and testing.
 
 **Deliverables.**
 
 1. The Rust host driver of the linear application protocol; the tree and flat buffer headless hosts in Rust;
 2. The whole frame pipeline and the drain policy; skipping idle frames;
-3. Subscription management (identity by call site, timers, keys, streams, tasks);
+3. Subscription management (identity by call site, timers, keys, streams, tasks, sources that are ordinary subscribe functions); the timer functions and promise jobs at the frame boundary, so that `async` handlers and packages that use timers work;
 4. Ports: declarations, command queue, requests and deliveries, host modules, test doubles;
 5. Input: key edges, touch and gestures, the hit table;
-6. Error recovery: checkpoints, the atomic mode of development builds, `ErrorBoundary`, `onError`;
+6. Error recovery: checkpoints, the atomic mode of development builds, `ErrorBoundary`, `onError`; replacing a running application under its model, by the same mechanism;
 7. Engine items E2 (the state survives a throwing step), E3 (non-retaining host calls) and, with E3, [borrowed strings](engine-tree-reads.md#34-borrowed-strings-a-replaced-string-is-freed-at-once) with their validator rule and proof;
-8. `perceus-ui/test`, `qjsc ui test`, tapes and `qjsc ui replay`; the replay check on every tape a test records;
+8. `perceus-ui/test` and `qjsc ui test`, with scripted input and a test host that supplies the clock and the random seed;
 9. The host conformance suite; the adapter for the PocketJS simulator host;
 10. `PUI6xx`.
 
 **Exit criteria.**
 
 - every tutorial that needs neither navigation nor text input, including those with subscriptions and asynchronous requests, runs through the protocol on the Rust headless host and on the PocketJS simulator host with the same scene checksum in every frame;
-- a tape recorded on one host replays on another with every frame equal;
-- in a 10-minute steady tape with text formatted from numbers, no collection is forced by heap growth and periodic updates add 0 collector-managed bytes;
+- the same scripted input gives the same scene in every frame on every host;
+- in a 10-minute steady input script with text formatted from numbers, no collection is forced by heap growth and periodic updates add 0 collector-managed bytes;
 - every path of error recovery has a test; in development mode a failing transaction leaves the model unchanged;
+- an example application is replaced while running, by the same image and by a changed one, and continues from its model;
 - the Lean proof checks over the extended set of states and rules, with no `sorry`.
 
 ### 3.5 Stage E: device
@@ -146,7 +150,7 @@ That the present path (Solid on QuickJS-NG) does not meet the frame budget on th
 
 1. The guest implements version 1 of the linear application protocol, closing each row of the [gap table](implementation.md#82-gaps-between-the-guest-and-the-protocol): no state lost when a step fails, the return values of `pre` and `post`, skipping idle frames, the full input, the image fingerprint check, manual collection;
 2. Tests for the guest itself: the same Rust code driven on the desktop against a headless host, as part of the conformance suite;
-3. Packing moved into `qjsc ui pack`, replacing the present Python and Bun scripts (the style part depends on Stage C's style compiler);
+3. PocketJS's tools build the style table and the bundle from what `qjsc ui build` emits (the image, `styles.json`, the manifest fragment);
 4. A one-shot command that pushes a bundle to the device (its integration with `qjsc ui dev` is in Stage G);
 5. Collecting performance receipts on the device — frame-time distribution, heap, collections — through the guest's existing statistics interface;
 6. The StopWatch's ports: the present device bridge arranged as typed port declarations and host modules.
@@ -155,7 +159,7 @@ That the present path (Solid on QuickJS-NG) does not meet the frame budget on th
 
 - a counter and a timer application that updates every frame run steadily at 60 Hz on the StopWatch;
 - device performance receipts are on disk; a one-hour soak shows no heap growth;
-- one tape gives the same checksum in every frame on the device and on the desktop headless host;
+- one input script gives the same checksum in every frame on the device and on the desktop headless host;
 - a transaction made to throw on purpose is recovered from, with the state kept.
 
 ### 3.6 Stage F: a complete application layer
@@ -169,14 +173,14 @@ That the present path (Solid on QuickJS-NG) does not meet the frame budget on th
 3. `TextInput` on the input-method contract, and the on-screen keyboard;
 4. `Scroll`, `VirtualList`; `Portal`, `Modal`, `Defer`;
 5. `perceus-ui/kit`: button, switch, slider, progress, list item, dialog, toast, action bar and the like;
-6. **The StopWatch factory application**, written in v1 from scratch, to the standard of no module-level mutable state and no `fx.run`. It is the acceptance application on the first device; its list of pages is agreed with the requester at the start of this stage and covers multi-page navigation, timing, alarms, sensors and visualizations. Visualizations such as a spectrum, a waveform or particles use a numeric workspace with `<Index>`, one node per datum; the upper bound on nodes is whatever the device's frame budget measures, and a page over budget shows fewer data points instead of introducing bitmap drawing. A bulk drawing port that uploads a buffer as a texture comes after 1.0 (my call). A Tab5 application, as the acceptance application of the second device, follows the StopWatch;
+6. **The StopWatch factory application**, written in v1 from scratch, to the standard of a strict build. It is the acceptance application on the first device; its list of pages is agreed with the requester at the start of this stage and covers multi-page navigation, timing, alarms, sensors and visualizations. Visualizations such as a spectrum, a waveform or particles use a numeric workspace with `<Index>`, one node per datum; the upper bound on nodes is whatever the device's frame budget measures, and a page over budget shows fewer data points instead of introducing bitmap drawing. A bulk drawing port that uploads a buffer as a texture comes after 1.0 (my call). A Tab5 application, as the acceptance application of the second device, follows the StopWatch;
 7. The whole applications group ported;
 8. The host operation needed for layout read-back (to be added in PocketJS, see [section 6](#6-work-in-other-repositories)).
 
 **Exit criteria.**
 
 - every required row except the tooling rows is done; every item of PocketJS's existing framework layer has a counterpart;
-- the StopWatch factory application is a strict build with no finding and passes its smoke tapes on the device;
+- the StopWatch factory application is a strict build with no finding and passes its smoke input scripts on the device;
 - the application's largest view function, after automatic splitting, passes the ownership check.
 
 ### 3.7 Stage G: tools and documentation
@@ -187,7 +191,7 @@ That the present path (Solid on QuickJS-NG) does not meet the frame budget on th
 
 1. `qjsc ui dev`: watching, incremental rebuild, reload that keeps the model; targets are the PocketJS desktop host on the development machine and a connected device;
 2. The four channels of the developer tools; engine item E9 (an instruction counter);
-3. `qjsc ui inspect`, `pack`, `new` and the project templates;
+3. `qjsc ui inspect`, `new` and the project templates;
 4. The content of the documentation site: tutorials, dialect specification, diagnostics manual, API reference, guides for people coming from other frameworks, the host integration guide;
 5. The playground; the single-file reference for code-generating tools.
 
@@ -203,7 +207,7 @@ That the present path (Solid on QuickJS-NG) does not meet the frame budget on th
 
 1. The full comparison report: every workload, every control, both engines, every ablation;
 2. A 24-hour soak on the device;
-3. The distribution and fingerprint policy for images implemented (engine item E10 and the PocketJS side);
+3. The loader examined as a trust boundary (engine item E15). (Deferred by the requester's decision: the compatibility of images across engine versions, engine item E10.)
 4. The API, the dialect and the protocol frozen; the version policy written;
 5. A beta: two or three applications written by people outside the core team, and the corrections their feedback calls for;
 6. The release.
@@ -234,7 +238,7 @@ This section says which directions within a stage do not depend on each other an
 | --- | --- |
 | A foundations | control baselines; device probes; the qualification survey and the three experiments |
 | B language core | front-end additions; the planner extension; declared ownership and the report; the Lean proof; model layout and transactions |
-| C view compilation | the reference backend and the semantic differential; view analysis and dirty bits; the kernel's regions and lists; the style compiler; engine items E4 and E7 |
+| C view compilation | the reference backend and the semantic differential; view analysis and dirty bits; the kernel's regions and lists; class-name numbering; engine items E4 and E7 |
 | D kernel and host | the host driver and headless hosts; subscriptions and ports; input; engine items E2 and E3 with borrowed strings |
 | E device | as a whole, beside B, C and D |
 | F application layer | navigation and focus; text input and scrolling; the component kit; the device application |
@@ -251,9 +255,9 @@ Work on the PocketJS and firmware side happens on the requester's forks, continu
 | `Eric-Song-Nop/pocketjs`, `feat/guest-oxide-perceus` | the guest implements version 1 of the linear application protocol, closing the [gap table](implementation.md#82-gaps-between-the-guest-and-the-protocol); tests are added | D, E |
 | same | operations added to the table: a node's bounding box; setting text from a byte buffer and flushing a general command buffer (the last two depending on Stage A's experiments) | D, F |
 | same | the simulator host and the desktop host use the same guest, for the conformance suite and for previews on the development machine | D, G |
-| same | the differential reference for the style compiler runs in its CI | C |
+| same | its tools build the style table from `styles.json` and write the bundle; its vocabulary of class names is published as a data file | C, E |
 | same | the distribution side compiles and caches images by engine fingerprint | H |
-| `Eric-Song-Nop/m5stack-firmware`, `feat/oxide-perceus-ui` | the OXIDE mode's build uses `qjsc ui build` and `qjsc ui pack`; the default application becomes the factory application written in v1 | E, F |
+| `Eric-Song-Nop/m5stack-firmware`, `feat/oxide-perceus-ui` | the OXIDE mode's build uses `qjsc ui build` and PocketJS's tools for the style table and the bundle; the default application becomes the factory application written in v1 | E, F |
 | same | the StopWatch's port implementations and the device bridge | E, F |
 | same | collecting device performance receipts and soak results | E, H |
 | quickjs-oxide | everything else | — |
@@ -267,25 +271,27 @@ The engine version the guest pins moves forward as engine items land, and every 
 | R1 | The performance advantage does not show up, or is small | Stage A's baseline shows the controls already fast enough on this engine; or Stage C's checkpoint misses the gate | ablations locate the cost; the candidate improvements, in order, are the direct slot write, the command buffer, a fused patch instruction, a fast path for host calls. If the gate is still missed after all of them, stop and review the premises of the architecture |
 | R2 | An engine item is harder than expected, or causes a performance regression | an item fails the Sweep or the gate on the size of the interpreter loop | each item lands alone; a new opcode goes on the cold path, out of the hot loop; E8 is done only if measurement shows it necessary |
 | R3 | Landing on the device is blocked | OXIDE mode does not come up on the StopWatch, or interpretation in PSRAM is clearly too slow | the toolchain and the guest exist in early form; the device probes are at the very front of Stage A, where such problems show |
-| R4 | The dialect's rules are too strict and developers go around the architecture | writing the StopWatch factory application meets a need the rules cannot express; the usability trial fails | rules of speed do not block development and each names the form to write instead; ordinary JavaScript is called directly and its data has a home in the model; two pages of the application are rehearsed at the end of Stage C |
+| R4 | The fixed vocabulary of the interface is not accepted | authors and code-generating models keep writing `items.map((it) => <Row />)`; the usability trial fails on it | computation is unrestricted and only the description of the interface has a vocabulary; the error carries a mechanical rewrite; two pages of the application are rehearsed at the end of Stage C |
 | R5 | The front-end additions change the behaviour of ordinary programs, or regress a performance gate | Test262, the position cases or the Sweep fail after an addition | the additions are gated by those checks from the first commit; each addition lands alone; the constructs are recognized only by their resolved import from `perceus-ui`, so a program that does not import it takes none of the new paths |
 | R6 | A soundness defect in incremental update (a missed dirty bit, a stale cache, a wrong reconcile) | any failure of the semantic differential | the reference backend comes first; the random generator runs for long periods; a failing case is reduced and joins the fixed corpus |
 | R7 | A generated function exceeds the register window or the planner's limits | a large component fails the ownership check or code generation | automatic splitting at region boundaries; verified early with the largest page of the factory application |
 | R8 | Images are tied to the engine build and that hinders distribution | a firmware upgrade invalidates every installed application; the guest does not compare the engine identifier today | check the fingerprint before loading; the distribution side caches by fingerprint; E10 narrows the fingerprint |
-| R9 | PocketJS's contract moves away from the framework | the operation table or the style table format changes | the conformance suite and the style differential run in the CI of both repositories |
+| R9 | PocketJS's contract moves away from the framework | the operation table or the style table format changes | the conformance suite runs in the CI of both repositories; the style table is made by PocketJS's own tool, so its format is not this repository's concern |
 | R10 | Scope creep | a feature outside a stage's exit criteria enters the stage | the [non-goals and anti-goals](design.md#3-goals-non-goals-and-anti-goals) and each stage's exit criteria decide |
 | R11 | A Stage A experiment overturns an assumption of the design | the experiment's conclusion | every experiment has an alternative in the design: three encodings of host operations; two instruction sequences for a scalar write; text can go through the byte-buffer operation |
 | R12 | The planner has more gaps than are known. C14's two gaps were confirmed only during review and experiment, which shows the list of "the engine as it is" may be incomplete | the qualification survey finds a refused construct that is in no table | the survey is in Stage A; the first choice is to extend the planner to accept what the validator already allows, as the first layer of E13 does; an item that needs a new validator rule or an addition to the proof is planned on its own |
 | R13 | On the target chip the engine interprets more slowly than the engine the device uses today | the engine speed ratio from the device probes | the framework comparison still holds, but the whole-stack comparison does not; speeding up the engine is planned separately and is not part of this plan |
-| R14 | An ordinary function that is not pure | a replay differs from its recording | the replay check runs on every tape a test records and names the first frame and path that differ; the known impure builtins are rejected in application modules; ordinary modules are marked by name, so the unanalysed part of an application can be listed |
-| R15 | The permissive path hides the cost until a release is built, or the reference backend is too slow to develop against on the device | the acceptance application reaches Stage F with many findings; the rehearsal at the end of Stage C cannot be used on the device in a permissive build | the count of findings is shown at every build and tracked weekly; a strict check runs in continuous integration; if the reference backend is too slow, the two backends are mixed within one application, compiled code for the clean functions |
+| R14 | The ecosystem claim does not hold up | the set of real packages tried in Stage A mostly fails; or a package an application needs expects a global the device lacks, more RAM than it has, or runs too slowly | the trial is in Stage A, before anything is promised; the build notes missing globals and reports each package's size; the kernel provides timers and `queueMicrotask`; further globals are added by demand |
+| R16 | A third party's image defeats the loader | fuzzing with hostile images finds an accepted image that stops the host, or a rejected class the validator misses | engine item E15 before any third-party image is accepted; the validator is treated as the boundary, with its own test layer |
+| R17 | Footprint or start-up time is not acceptable on the device; the small kit is not enough | on the StopWatch the examples need more memory or start more slowly than is acceptable; the examples keep needing components the kit lacks | the examples on the device come first and give the numbers; running an image in place (E12) is brought forward if memory or start-up time is the problem; the kit grows from what the examples need |
+| R15 | Findings pile up until a release is built | the acceptance application reaches Stage F with many findings | the count is shown at every build and tracked weekly; a strict check runs in continuous integration; every finding names the form to write instead |
 
 ## 8. Measures to track
 
 Recorded and published every week:
 
 - on each workload, the ratio of instructions to the best control (update, mount);
-- on the steady tapes, bytes allocated per frame and collections;
+- on the steady input scripts, bytes allocated per frame and collections;
 - image size, and the kernel's share of it;
 - the number of diagnostic codes covered by the corpus; how long the semantic differential has run with nothing new found;
 - the number of required rows of the completeness table that are done;
