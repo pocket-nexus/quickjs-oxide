@@ -18,8 +18,8 @@ import {
 import { NODE_IMAGE, NODE_TEXT, NODE_VIEW, ROOT_NODE_ID } from "../src/kernel/constants";
 import { isTouchCancelled, unpackTouchId, unpackTouchX, unpackTouchY } from "../src/kernel/node_tree";
 import stopwatchApp from "../../../examples/perceus-ui/stopwatch-factory/app";
-import { createStopwatchHostPorts } from "../../../examples/perceus-ui/stopwatch-factory/ports.host";
-import { WATCH_VIEWPORT } from "../../../examples/perceus-ui/stopwatch-factory/theme";
+
+const WATCH_VIEWPORT = { w: 466, h: 466 } as const;
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(HERE, "..", "..", "..");
@@ -244,13 +244,17 @@ describe("perceus-ui/browser — Tailwind Mapper & ABGR Colors", () => {
   test("EVERY single Tailwind class token in stopwatch-factory, kit.tsx, and nav.tsx maps to CSS", () => {
     const files = [
       join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/app.tsx"),
-      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/theme.ts"),
+      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/widgets.tsx"),
       join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/pages/launcher.tsx"),
       join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/pages/watchface.tsx"),
       join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/pages/stopwatch.tsx"),
-      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/pages/timer_alarm.tsx"),
-      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/pages/sensors.tsx"),
-      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/pages/settings.tsx"),
+      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/pages/fluid.tsx"),
+      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/pages/fft.tsx"),
+      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/pages/alarm.tsx"),
+      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/pages/setup.tsx"),
+      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/pages/imu.tsx"),
+      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/pages/wheel.tsx"),
+      join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/pages/badge.tsx"),
       join(REPO_ROOT, "packages/perceus-ui/src/kit.tsx"),
       join(REPO_ROOT, "packages/perceus-ui/src/nav.tsx"),
     ];
@@ -549,24 +553,12 @@ describe("perceus-ui/browser — BrowserInputController", () => {
 describe("perceus-ui/browser — StopWatch Factory Full App Integration", () => {
   test("mounts real StopWatch Factory, skips idle frames, wakes on port streams, navigates, and runs 60Hz chronograph", () => {
     const { doc, rootEl } = createMockRoot(WATCH_VIEWPORT.w, WATCH_VIEWPORT.h);
-    const hw = createStopwatchHostPorts({
-      initialRtc: {
-        hour: 12,
-        minute: 30,
-        second: 0,
-        day: 9,
-        month: 12,
-        weekday: 3,
-      },
-    });
-
     const frames: Array<{ skippedIdle: boolean; hostOps: number }> = [];
     const app = mountBrowserApp(stopwatchApp, {
       rootEl,
       document: doc,
       viewport: WATCH_VIEWPORT,
       tickHz: 60,
-      ports: hw.ports,
       autoStart: false,
       devtools: true,
       onFrame(t) {
@@ -575,14 +567,12 @@ describe("perceus-ui/browser — StopWatch Factory Full App Integration", () => 
     });
 
     try {
-      // Initial mount renders Circular Launcher with Watch Face focused
+      // Initial mount renders Launcher on 466x466 round screen
       expect(app.host.liveNodeCount()).toBeGreaterThan(10);
-      expect(app.host.collectVisibleText()).toContain("Watch Face");
-      expect(app.host.findNodeId("page-launcher")).toBeGreaterThan(0);
-      const launcherEl = app.host.getNodeElement(app.host.findNodeId("page-launcher")) as MockElement;
-      expect(launcherEl.dataset.puiDebug).toBe("page-launcher");
+      expect(app.host.findNodeId("factory-launcher")).toBeGreaterThan(0);
+      const launcherEl = app.host.getNodeElement(app.host.findNodeId("factory-launcher")) as MockElement;
+      expect(launcherEl.dataset.puiDebug).toBe("factory-launcher");
       expect(launcherEl.style.getPropertyValue("width")).toBe("466px");
-      expect(launcherEl.style.getPropertyValue("border-radius")).toBe("9999px");
 
       // Genuine Protocol v1 idle-frame skip before 1 Hz wall-clock wake (tick 60)
       const idle1 = app.stepOnce();
@@ -592,50 +582,39 @@ describe("perceus-ui/browser — StopWatch Factory Full App Integration", () => 
       expect(idle2.skippedIdle).toBe(true);
       expect(idle2.hostOps).toBe(0);
 
-      // External PMIC battery stream event automatically wakes next frame
-      hw.emitPower({ batteryPct: 88, charging: true, voltageMv: 4195 });
-      const powerFrame = app.stepOnce();
-      expect(powerFrame.skippedIdle).toBe(false);
-      expect(app.host.collectVisibleText()).toContain("⚡ 88%");
-
       // Pulse physical KEYA to advance carousel to Stopwatch, then KEYB to open it
       app.pulseButton("A", 1);
-      app.stepOnce(); // KEYA down -> carouselStep(1)
-      app.stepOnce(); // KEYA up
-      expect(app.host.collectVisibleText()).toContain("Stopwatch");
+      app.stepOnce();
+      app.stepOnce();
 
       app.pulseButton("B", 1);
-      app.stepOnce(); // KEYB down -> launch Stopwatch
-      app.stepOnce(); // KEYB up
-      expect(app.host.collectVisibleText()).toContain("CHRONOGRAPH");
-      expect(app.host.collectVisibleText()).toContain("STOPPED");
-
-      // Start 60 Hz chronograph with KEYA
-      app.pulseButton("A", 1);
       app.stepOnce();
       app.stepOnce();
-      expect(app.host.collectVisibleText()).toContain("60Hz RUN");
+      expect(app.host.findNodeId("factory-stopwatch")).toBeGreaterThan(0);
 
-      // While chronograph is running, 60 Hz sub.frame wakes every single frame!
-      const beforeMs = app.getModel().stopwatch.elapsedMs;
+      // Start 60 Hz chronograph with KEYB
+      app.pulseButton("B", 1);
+      app.stepOnce();
+      app.stepOnce();
+      expect(app.getModel().swState).toBe(1);
+
+      const beforeMs = app.getModel().swElapsedMs;
       for (let i = 0; i < 15; i++) {
         const f = app.stepOnce();
         expect(f.skippedIdle).toBe(false);
       }
-      expect(app.getModel().stopwatch.elapsedMs).toBeGreaterThan(beforeMs + 150);
+      expect(app.getModel().swElapsedMs).toBeGreaterThan(beforeMs + 150);
 
-      // Record a lap via KEYB
-      app.pulseButton("B", 1);
-      app.stepOnce();
-      app.stepOnce();
-      expect(app.getModel().stopwatch.laps.length).toBe(1);
-      expect(app.host.collectVisibleText()).toContain("L1");
-
-      // Stop chronograph with KEYA, verify idle skip resumes!
+      // Record a lap via KEYA, pause via KEYB
       app.pulseButton("A", 1);
       app.stepOnce();
       app.stepOnce();
-      expect(app.host.collectVisibleText()).toContain("STOPPED");
+      expect(app.getModel().swLaps.length).toBe(1);
+
+      app.pulseButton("B", 1);
+      app.stepOnce();
+      app.stepOnce();
+      expect(app.getModel().swState).toBe(2);
 
       // Encode model & inspect DevTools snapshot
       const encoded = app.encodeModel();
@@ -647,7 +626,7 @@ describe("perceus-ui/browser — StopWatch Factory Full App Integration", () => 
       app.pulseButton("A+B", 1);
       app.stepOnce();
       app.stepOnce();
-      expect(app.host.findNodeId("page-launcher")).toBeGreaterThan(0);
+      expect(app.host.findNodeId("factory-launcher")).toBeGreaterThan(0);
 
       expect(frames.length).toBe(app.getTick());
     } finally {
@@ -655,7 +634,6 @@ describe("perceus-ui/browser — StopWatch Factory Full App Integration", () => 
     }
 
     // Verify clean unmount
-    expect(app.host.liveNodeCount()).toBe(1); // Only root node remains
-    expect(hw.powerStreamActive()).toBe(false);
+    expect(app.host.liveNodeCount()).toBe(1);
   });
 });

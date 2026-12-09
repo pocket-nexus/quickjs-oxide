@@ -18,7 +18,7 @@
  */
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,6 +27,7 @@ const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, "../..");
 const APP_DIR = path.join(REPO_ROOT, "apps/web/stopwatch-sim");
 const EXAMPLE_ENTRY = path.join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/app.tsx");
+const EXAMPLE_IMAGES_DIR = path.join(REPO_ROOT, "examples/perceus-ui/stopwatch-factory/images");
 const CARGO_TARGET_DIR = process.env.CARGO_TARGET_DIR
   ? path.resolve(REPO_ROOT, process.env.CARGO_TARGET_DIR)
   : path.join(REPO_ROOT, "target");
@@ -191,6 +192,25 @@ function buildArtifacts(opts) {
     ARTIFACTS_DIR,
   ]);
 
+  // Augment styles.json with all PNG textures in examples/perceus-ui/stopwatch-factory/images/
+  const stylesJsonPath = path.join(ARTIFACTS_DIR, "styles.json");
+  if (existsSync(stylesJsonPath) && existsSync(EXAMPLE_IMAGES_DIR)) {
+    const doc = JSON.parse(readFileSync(stylesJsonPath, "utf8"));
+    const images = Array.isArray(doc.images) ? [...doc.images] : [];
+    const seen = new Set(images.map((e) => e.path));
+    let nextId = images.reduce((m, e) => Math.max(m, e.id + 1), 0);
+    for (const file of readdirSync(EXAMPLE_IMAGES_DIR).sort()) {
+      if (!file.endsWith(".png")) continue;
+      const rel = `images/${file}`;
+      if (!seen.has(rel)) {
+        images.push({ id: nextId++, path: rel });
+        seen.add(rel);
+      }
+    }
+    doc.images = images;
+    writeFileSync(stylesJsonPath, JSON.stringify(doc, null, 2));
+  }
+
   // 2. Build quickjs-oxide-web WASM + wasm-bindgen
   if (opts.skipWasm) {
     console.log("\n==> Skipping WASM build (--skip-wasm)");
@@ -261,6 +281,7 @@ function buildArtifacts(opts) {
 
 function startStaticServer(opts) {
   const rootResolved = path.resolve(OUT_DIR);
+  const imagesResolved = path.resolve(EXAMPLE_IMAGES_DIR);
 
   const server = http.createServer((req, res) => {
     const reqUrl = new URL(req.url ?? "/", `http://${opts.host}:${opts.port}`);
@@ -269,11 +290,22 @@ function startStaticServer(opts) {
       pathname = "/index.html";
     }
 
-    const filePath = path.resolve(rootResolved, `.${pathname}`);
-    if (!filePath.startsWith(rootResolved + path.sep) && filePath !== rootResolved) {
-      res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
-      res.end("Forbidden");
-      return;
+    let filePath;
+    if (pathname.startsWith("/images/")) {
+      const rel = pathname.slice("/images/".length);
+      filePath = path.resolve(imagesResolved, rel);
+      if (!filePath.startsWith(imagesResolved + path.sep)) {
+        res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("Forbidden");
+        return;
+      }
+    } else {
+      filePath = path.resolve(rootResolved, `.${pathname}`);
+      if (!filePath.startsWith(rootResolved + path.sep) && filePath !== rootResolved) {
+        res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("Forbidden");
+        return;
+      }
     }
 
     if (!existsSync(filePath)) {

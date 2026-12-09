@@ -1,137 +1,102 @@
 /** @jsxImportSource perceus-ui */
 /**
- * M5Stack StopWatch Factory — Page 1: Circular 466x466 Launcher Carousel
+ * Factory Launcher View (`apps/stopwatch-factory/LauncherView.tsx` replica).
  *
- * Pure Perceus-UI v1 view component: zero module-level mutable state.
+ * - Real 256x256 PNG icons from `stopwatch-factory.pak` (`images/icon_*.png`)
+ * - Real left/right indicator arrows (`images/icon_indicator_left/right.png`)
+ * - 9 PageDots at top=426, title at top=372
+ * - Swipe left/right to browse, tap center icon to open, swipe down / tap top clock for StatusBar
  */
 
-import { For, Text, View, cx, type Focus } from "perceus-ui";
-import { Badge, Button } from "perceus-ui/kit";
+import { Image, Show, Text, View, type Focus } from "perceus-ui";
 import {
-  LAUNCHER_APPS,
-  carouselStep,
-  launchFocusedCarouselApp,
-  openAppPage,
+  FACTORY_APPS,
+  hideStatusBar,
+  launcherOpenCurrent,
+  launcherStep,
   pad2,
-  selectCarouselIndex,
-  toggleStatusDrawer,
+  showStatusBar,
   type StopwatchFactoryModel,
 } from "../model";
+import { PageDot, StatusBar, TopClock } from "../widgets";
 
 export function LauncherPage(props: { m: Focus<StopwatchFactoryModel> }) {
   const { m } = props;
-  const activeApp = LAUNCHER_APPS[m.carouselIndex] ?? LAUNCHER_APPS[0]!;
-  const activeAccentClass =
-    m.carouselIndex === 1
-      ? "bg-[#eab308]"
-      : m.carouselIndex === 2
-        ? "bg-[#dc2626]"
-        : m.carouselIndex === 3
-          ? "bg-[#059669]"
-          : m.carouselIndex === 4
-            ? "bg-[#6366f1]"
-            : "bg-[#0284c7]";
-  const batText = m.power.charging
-    ? `⚡ ${m.power.batteryPct}%`
-    : `${m.power.batteryPct}%`;
+  const idx = m.launcherIndex;
+  const active = FACTORY_APPS[idx] ?? FACTORY_APPS[0]!;
+  const clockStr = `${pad2(m.hour)}:${pad2(m.minute)}`;
 
   return (
     <View
-      class="w-[466px] h-[466px] rounded-full bg-black p-7 flex-col items-center justify-between"
-      debugName="page-launcher"
+      class="absolute left-0 top-0 w-[466px] h-[466px] bg-black overflow-hidden"
+      debugName="factory-launcher"
       onSwipe={(dir) => {
-        if (dir === "left") carouselStep(m, 1);
-        else if (dir === "right") carouselStep(m, -1);
-        else if (dir === "down") toggleStatusDrawer(m);
+        if (dir === "left") launcherStep(m, 1);
+        else if (dir === "right") launcherStep(m, -1);
+        else if (dir === "down") showStatusBar(m);
+        else if (dir === "up") hideStatusBar(m);
       }}
     >
-      {/* Top Curved Clock & Battery Pill */}
+      {/* Center 256x256 Factory App Icon */}
       <View
-        class="px-4 py-1.5 rounded-[16px] bg-[#0f172a] flex-row items-center gap-3"
+        class="absolute left-[105px] top-[90px] w-[256px] h-[256px] flex items-center justify-center"
         focusable
-        debugName="launcher-status-pill"
-        onPress={() => toggleStatusDrawer(m)}
+        debugName="launcher-center-icon"
+        onPress={() => launcherOpenCurrent(m)}
       >
-        <Text class="text-sm font-bold text-[#d8f2ff]" debugName="launcher-clock">
-          {`${pad2(m.clock.hour)}:${pad2(m.clock.minute)}`}
-        </Text>
-        <Badge
-          text={batText}
-          tone={m.power.batteryPct > 25 ? "success" : "warn"}
-          debugName="launcher-battery"
+        <Image class="w-[256px] h-[256px]" src={active.icon} />
+      </View>
+
+      {/* Left / Right Factory Indicator Arrows */}
+      <View
+        class="absolute left-[7px] top-[153px] w-[52px] h-[160px] flex items-center justify-center"
+        focusable
+        debugName="launcher-prev"
+        onPress={() => launcherStep(m, -1)}
+      >
+        <Image class="w-[32px] h-[128px]" src="images/icon_indicator_left.png" />
+      </View>
+
+      <View
+        class="absolute left-[407px] top-[153px] w-[52px] h-[160px] flex items-center justify-center"
+        focusable
+        debugName="launcher-next"
+        onPress={() => launcherStep(m, 1)}
+      >
+        <Image class="w-[32px] h-[128px]" src="images/icon_indicator_right.png" />
+      </View>
+
+      {/* App Title */}
+      <View class="absolute left-0 top-[372px] w-[466px] h-[34px] flex items-center justify-center">
+        <Text class="text-2xl font-bold text-white">{active.title}</Text>
+      </View>
+
+      {/* 9 Factory Page Dots */}
+      <PageDot x={162} selected={idx === 0} />
+      <PageDot x={178} selected={idx === 1} />
+      <PageDot x={194} selected={idx === 2} />
+      <PageDot x={210} selected={idx === 3} />
+      <PageDot x={226} selected={idx === 4} />
+      <PageDot x={242} selected={idx === 5} />
+      <PageDot x={258} selected={idx === 6} />
+      <PageDot x={274} selected={idx === 7} />
+      <PageDot x={290} selected={idx === 8} />
+
+      {/* Top Clock (tap to pull down StatusBar) */}
+      <TopClock
+        timeText={clockStr}
+        tintBlue={false}
+        onTap={() => showStatusBar(m)}
+      />
+
+      {/* Factory Pull-Down StatusBar Pill (#EDF4FF, tap to dismiss immediately) */}
+      <Show when={m.statusVisible}>
+        <StatusBar
+          level={m.batteryPct}
+          charging={m.charging}
+          onTap={() => hideStatusBar(m)}
         />
-      </View>
-
-      {/* Center Circular App Carousel */}
-      <View class="w-full flex-row items-center justify-between px-2">
-        <View
-          class="w-11 h-11 rounded-[16px] bg-[#1e293b] active:bg-[#334155] items-center justify-center"
-          focusable
-          debugName="carousel-prev"
-          onPress={() => carouselStep(m, -1)}
-        >
-          <Text class="text-lg font-bold text-white">‹</Text>
-        </View>
-
-        <View
-          class="flex-col items-center gap-2"
-          focusable
-          debugName={`launch-center-${activeApp.id}`}
-          onPress={() => launchFocusedCarouselApp(m)}
-        >
-          <View
-            class={cx(
-              "w-28 h-28 rounded-[24px] items-center justify-center shadow-lg",
-              activeAccentClass,
-            )}
-          >
-            <Text class="text-4xl font-bold text-white">{activeApp.glyph}</Text>
-          </View>
-          <Text class="text-xl font-bold text-white" debugName="carousel-title">
-            {activeApp.title}
-          </Text>
-          <Text class="text-xs text-[#94a3b8]">{activeApp.subtitle}</Text>
-        </View>
-
-        <View
-          class="w-11 h-11 rounded-[16px] bg-[#1e293b] active:bg-[#334155] items-center justify-center"
-          focusable
-          debugName="carousel-next"
-          onPress={() => carouselStep(m, 1)}
-        >
-          <Text class="text-lg font-bold text-white">›</Text>
-        </View>
-      </View>
-
-      {/* Quick Dock Dots & Launch Action */}
-      <View class="flex-col items-center gap-2.5">
-        <View class="flex-row items-center gap-2" debugName="carousel-dots">
-          <For each={LAUNCHER_APPS} key={(item) => item.id}>
-            {(item, idx) => (
-              <View
-                class={cx(
-                  "h-2.5 rounded-md",
-                  idx === m.carouselIndex
-                    ? "w-6 bg-[#38bdf8]"
-                    : "w-2.5 bg-[#334155]",
-                )}
-                focusable
-                debugName={`dot-${item.id}`}
-                onPress={() => selectCarouselIndex(m, idx)}
-              />
-            )}
-          </For>
-        </View>
-
-        <View class="flex-row items-center gap-2">
-          <Button
-            label={`Open ${activeApp.title}`}
-            variant="primary"
-            debugName="btn-open-focused-app"
-            onPress={() => openAppPage(m, activeApp.id)}
-          />
-        </View>
-      </View>
+      </Show>
     </View>
   );
 }

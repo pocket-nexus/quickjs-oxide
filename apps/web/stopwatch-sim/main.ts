@@ -16,6 +16,7 @@ import {
   type BrowserDomHost,
 } from "perceus-ui/browser";
 import stopwatchApp from "../../../examples/perceus-ui/stopwatch-factory/app.tsx";
+import { installBrowserM5Bridge } from "./m5_bridge";
 import {
   BUTTON_MASKS,
   BrowserWatchHardware,
@@ -232,6 +233,8 @@ let activeTab = "model";
 
 // Route 1 (Pure JS)
 let jsHandle: BrowserAppHandle<unknown> | null = null;
+let preloadedStylesJson: string | undefined = undefined;
+let preloadedTextures: Record<string, number> = {};
 let jsImuRafId: number | null = null;
 let jsImuLastMs = 0;
 let jsImuAccumMs = 0;
@@ -537,6 +540,8 @@ function mountJsRuntime(initialEncodedModel?: string): void {
     viewport: VIEWPORT,
     tickHz: TICK_HZ,
     ports: hardware.jsPorts,
+    stylesJson: preloadedStylesJson,
+    textures: preloadedTextures,
     initialEncodedModel,
     devtools: true,
     onFrame: (stats) => {
@@ -1271,7 +1276,60 @@ function wireControls(): void {
 // Bootstrap
 // ---------------------------------------------------------------------------
 
-wireControls();
-renderHardwarePanel();
-void prefetchArtifactSummary();
-mountJsRuntime();
+async function bootstrap(): Promise<void> {
+  wireControls();
+  renderHardwarePanel();
+  try {
+    const res = await fetch("./artifacts/styles.json");
+    if (res.ok) {
+      preloadedStylesJson = await res.text();
+      const parsed = JSON.parse(preloadedStylesJson) as {
+        images?: Array<{ id: number; path: string }>;
+      };
+      const tex: Record<string, number> = {};
+      if (Array.isArray(parsed.images)) {
+        for (const img of parsed.images) {
+          tex[img.path] = img.id;
+        }
+      }
+      preloadedTextures = tex;
+    }
+  } catch (err) {
+    console.warn("Failed to preload styles.json:", err);
+  }
+
+  installBrowserM5Bridge(
+    {
+      getTiltX: () => Number(dom.imuTiltX.value) || 0,
+      getTiltY: () => Number(dom.imuTiltY.value) || 0,
+      isAutoWave: () => dom.imuAutoWave.checked,
+      getBatteryPct: () => Number(dom.pmicBattery.value) || 85,
+      isCharging: () => dom.pmicCharging.checked,
+      onBrightnessChanged: (pct) => {
+        dom.pmicBrightnessBar.style.width = `${pct}%`;
+        dom.pmicBrightnessVal.textContent = `${pct}%`;
+      },
+      onVolumeChanged: (pct) => {
+        dom.pmicVolumeBar.style.width = `${pct}%`;
+        dom.pmicVolumeVal.textContent = `${pct}%`;
+      },
+      onBeep: () => {
+        dom.hwBuzzerLed.classList.add("is-on");
+        if (buzzerTimer !== null) window.clearTimeout(buzzerTimer);
+        buzzerTimer = window.setTimeout(() => dom.hwBuzzerLed.classList.remove("is-on"), 120);
+      },
+      onVibe: () => {
+        dom.hwVibeLed.classList.add("is-on");
+        if (vibeTimer !== null) window.clearTimeout(vibeTimer);
+        vibeTimer = window.setTimeout(() => dom.hwVibeLed.classList.remove("is-on"), 120);
+      },
+      onRequestLog: () => {},
+    },
+    preloadedTextures,
+  );
+
+  void prefetchArtifactSummary();
+  mountJsRuntime();
+}
+
+void bootstrap();

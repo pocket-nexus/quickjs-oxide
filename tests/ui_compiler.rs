@@ -3159,96 +3159,79 @@ fn stopwatch_factory_full_navigation_roundtrip_differential() {
 
     assert_match("initial-launcher", &mut h_opt, &mut h_ref);
 
-    // 1. Clean read-only WatchFace round-trip: entering & immediately returning MUST restore exact checksum & node count!
+    let pulse_buttons = |mask: i32, step: &str, a: &mut HeadlessProtocolHost, b: &mut HeadlessProtocolHost| {
+        a.run_tick(mask, None);
+        b.run_tick(mask, None);
+        assert_match(&format!("{step}-down"), a, b);
+        a.run_tick(0, None);
+        b.run_tick(0, None);
+        assert_match(&format!("{step}-up"), a, b);
+    };
+    const BTN_A: i32 = 0x0100;
+    const BTN_B: i32 = 0x0200;
+    const BTN_AB: i32 = 0x0300;
+
+    // Dismiss initial auto-shown StatusBar if visible so round-trip compares steady Launcher state
+    press_both("factory-status-bar", &mut h_opt, &mut h_ref);
+
+    // 1. Clean read-only WatchFace round-trip: entering & returning via A+B MUST restore exact checksum & node count!
     let pre_wf_checksum = h_opt.scene_checksum();
     let pre_wf_live = h_opt.live_node_count();
-    press_both("btn-open-focused-app", &mut h_opt, &mut h_ref);
-    assert!(h_opt.visible_text().contains("CLASSIC") || h_opt.visible_text().contains(":"));
-    press_both("btn-face-back", &mut h_opt, &mut h_ref);
+    press_both("launcher-center-icon", &mut h_opt, &mut h_ref);
+    pulse_buttons(BTN_AB, "watchface-home", &mut h_opt, &mut h_ref);
     assert_eq!(
         h_opt.scene_checksum(),
         pre_wf_checksum,
-        "Launcher -> WatchFace -> Back must restore exact scene checksum!"
+        "Launcher -> WatchFace -> Home must restore exact scene checksum!"
     );
     assert_eq!(
         h_opt.live_node_count(),
         pre_wf_live,
-        "Launcher -> WatchFace -> Back must leak zero nodes!"
+        "Launcher -> WatchFace -> Home must leak zero nodes!"
     );
 
-    // 2. WatchFace interactive mutations (mode x3, palette, ticks) -> Back
-    press_both("btn-open-focused-app", &mut h_opt, &mut h_ref);
-    for btn in [
-        "btn-face-mode",
-        "btn-face-mode",
-        "btn-face-mode",
-        "btn-face-palette",
-    ] {
-        press_both(btn, &mut h_opt, &mut h_ref);
+    // 2. WatchFace interactive mutations (cycle 4 faces via BTN_B / BTN_A + ticks) -> Home
+    press_both("launcher-center-icon", &mut h_opt, &mut h_ref);
+    for step in ["wf-next-1", "wf-next-2", "wf-next-3", "wf-prev-1"] {
+        let mask = if step.contains("prev") { BTN_A } else { BTN_B };
+        pulse_buttons(mask, step, &mut h_opt, &mut h_ref);
     }
     for _ in 0..3 {
         h_opt.run_tick(0, None);
         h_ref.run_tick(0, None);
         assert_match("watchface-tick", &mut h_opt, &mut h_ref);
     }
-    press_both("btn-face-back", &mut h_opt, &mut h_ref);
+    pulse_buttons(BTN_AB, "watchface-home-2", &mut h_opt, &mut h_ref);
 
-    // 3. StopWatch page: start -> tick -> lap -> lap -> stop -> reset -> Back
-    press_both("carousel-next", &mut h_opt, &mut h_ref);
-    press_both("btn-open-focused-app", &mut h_opt, &mut h_ref);
-    press_both("btn-sw-toggle", &mut h_opt, &mut h_ref);
+    // 3. StopWatch page: start -> tick -> lap -> pause -> reset -> Home
+    press_both("launcher-next", &mut h_opt, &mut h_ref);
+    press_both("launcher-center-icon", &mut h_opt, &mut h_ref);
+    press_both("sw-btn-right", &mut h_opt, &mut h_ref);
     for _ in 0..3 {
         h_opt.run_tick(0, None);
         h_ref.run_tick(0, None);
         assert_match("stopwatch-tick", &mut h_opt, &mut h_ref);
     }
-    press_both("btn-sw-lap-reset", &mut h_opt, &mut h_ref);
-    press_both("btn-sw-lap-reset", &mut h_opt, &mut h_ref);
-    press_both("btn-sw-toggle", &mut h_opt, &mut h_ref);
-    press_both("btn-sw-lap-reset", &mut h_opt, &mut h_ref);
-    press_both("btn-sw-back", &mut h_opt, &mut h_ref);
+    press_both("sw-btn-left", &mut h_opt, &mut h_ref);
+    press_both("sw-btn-right", &mut h_opt, &mut h_ref);
+    press_both("sw-btn-left", &mut h_opt, &mut h_ref);
+    pulse_buttons(BTN_AB, "stopwatch-home", &mut h_opt, &mut h_ref);
 
-    // 4. Timer & Alarm page: preset -> toggle -> add alarm -> Back
-    press_both("carousel-next", &mut h_opt, &mut h_ref);
-    press_both("btn-open-focused-app", &mut h_opt, &mut h_ref);
-    press_both("preset-5m", &mut h_opt, &mut h_ref);
-    press_both("btn-cd-toggle", &mut h_opt, &mut h_ref);
-    press_both("btn-cd-toggle", &mut h_opt, &mut h_ref);
-    press_both("btn-ta-back", &mut h_opt, &mut h_ref);
-
-    // 5. Sensors page: freeze -> zero -> Back
-    press_both("carousel-next", &mut h_opt, &mut h_ref);
-    press_both("btn-open-focused-app", &mut h_opt, &mut h_ref);
-    press_both("btn-imu-freeze", &mut h_opt, &mut h_ref);
-    press_both("btn-imu-zero", &mut h_opt, &mut h_ref);
-    press_both("btn-imu-back", &mut h_opt, &mut h_ref);
-
-    // 6. Settings page: toggle haptics/sfx -> RTC inc/dec -> Home
-    press_both("carousel-next", &mut h_opt, &mut h_ref);
-    press_both("btn-open-focused-app", &mut h_opt, &mut h_ref);
-    press_both("settings-haptics", &mut h_opt, &mut h_ref);
-    press_both("settings-sfx", &mut h_opt, &mut h_ref);
-    press_both("rtc-hour-inc", &mut h_opt, &mut h_ref);
-    press_both("rtc-hour-dec", &mut h_opt, &mut h_ref);
-    press_both("btn-settings-home", &mut h_opt, &mut h_ref);
-
-    // 7. Status drawer overlay open -> close round-trip (must restore exact node count & checksum!)
-    press_both("launcher-status-pill", &mut h_opt, &mut h_ref);
-    press_both("btn-close-drawer", &mut h_opt, &mut h_ref);
-    let after_drawer_checksum = h_opt.scene_checksum();
-    let after_drawer_live = h_opt.live_node_count();
-    press_both("launcher-status-pill", &mut h_opt, &mut h_ref);
-    press_both("btn-close-drawer", &mut h_opt, &mut h_ref);
-    assert_eq!(
-        h_opt.scene_checksum(),
-        after_drawer_checksum,
-        "status drawer open/close round-trip must restore exact scene checksum!"
-    );
-    assert_eq!(
-        h_opt.live_node_count(),
-        after_drawer_live,
-        "status drawer open/close round-trip must leak zero nodes!"
-    );
+    // 4. Tour remaining factory apps (Badge, IMU, FFT, Wheel, Setup, FluidBox, Alarm) with zero leaks
+    for i in 0..7 {
+        press_both("launcher-next", &mut h_opt, &mut h_ref);
+        let pre_cs = h_opt.scene_checksum();
+        let pre_n = h_opt.live_node_count();
+        press_both("launcher-center-icon", &mut h_opt, &mut h_ref);
+        for _ in 0..2 {
+            h_opt.run_tick(0, None);
+            h_ref.run_tick(0, None);
+            assert_match(&format!("app-{i}-tick"), &mut h_opt, &mut h_ref);
+        }
+        pulse_buttons(BTN_AB, &format!("app-{i}-home"), &mut h_opt, &mut h_ref);
+        assert_eq!(h_opt.scene_checksum(), pre_cs, "app-{i} round-trip checksum mismatch");
+        assert_eq!(h_opt.live_node_count(), pre_n, "app-{i} round-trip node leak");
+    }
 }
 
 #[test]

@@ -1,197 +1,156 @@
 /** @jsxImportSource perceus-ui */
 /**
- * M5Stack StopWatch (C152) Factory Application — Root Entry (`app.tsx`)
+ * M5Stack StopWatch Factory — Complete Perceus-UI v1 Entry (`apps/stopwatch-perceus/app.tsx`)
  *
- * Written 100% from scratch in pure Perceus-UI v1:
- * - ZERO module-level mutable state (`let` / `var` = 0 across all app modules)
- * - ZERO `fx.run`
- * - Multi-page `<Stack keepAlive={3}>` navigation + physical KEYA / KEYB / A+B
- * - Global alarm/countdown ringing `<Modal>` (`<Portal>` + `<FocusScope>`)
- * - Pull-down battery & PMIC status drawer `<Portal>`
+ * Faithful replica of all 9 factory apps (`apps/stopwatch-factory/`):
+ *   Launcher + StatusBar -> FluidBox, Alarm Clock, Watch Face (x4), Stopwatch,
+ *   Badge, IMU, FFT, Lucky Wheel, Setup (+ V0.5 BSOD Easter egg).
+ *
+ * Controls:
+ *   - Touch: tap/swipe directly on the 466x466 round AMOLED
+ *   - KEYA (left/yellow) & KEYB (right/blue): contextual per app
+ *   - Go Home: swipe up / long-press / tap Home / press KEYA+KEYB
  */
 
+import { Image, Show, Text, View, defineApp, type Focus, type Sub } from "perceus-ui";
 import {
-  Portal,
-  Show,
-  Text,
-  View,
-  defineApp,
-  type Focus,
-  type Sub,
-} from "perceus-ui";
-import { Badge, Button, Modal } from "perceus-ui/kit";
-import { Stack, canPop, top } from "perceus-ui/nav";
-import {
-  calibrateImuZero,
-  carouselStep,
-  cycleWatchFaceMode,
-  cycleWatchFacePalette,
-  dismissRingingAlert,
+  alarmDismissRinging,
+  goHome,
   init,
-  launchFocusedCarouselApp,
-  navigateBack,
-  navigateHome,
-  onImuSample,
-  onPowerUpdate,
-  onWallClockSecond,
-  pad2,
-  resetCountdown,
-  swLapOrReset,
-  swStepFrame,
-  swToggleRun,
-  syncHardwareState,
-  toggleCountdownRun,
-  toggleSensorFreeze,
-  toggleStatusDrawer,
+  launcherOpenCurrent,
+  launcherStep,
+  onSecondTick,
+  stepFftFrame,
+  stepFluidFrame,
+  stepImuFrame,
+  stepStopwatchFrame,
+  stepWheelFrame,
+  stopwatchLeftAction,
+  stopwatchRightAction,
+  watchCycleFace,
+  wheelSpin,
   type StopwatchFactoryModel,
-  type WatchRoute,
 } from "./model";
+import { AlarmClockPage } from "./pages/alarm";
+import { BadgePage } from "./pages/badge";
+import { FftPage } from "./pages/fft";
+import { FluidPage } from "./pages/fluid";
+import { ImuPage } from "./pages/imu";
 import { LauncherPage } from "./pages/launcher";
-import { SensorsPage } from "./pages/sensors";
-import { SettingsPage } from "./pages/settings";
+import { SetupPage } from "./pages/setup";
 import { StopwatchPage } from "./pages/stopwatch";
-import { TimerAlarmPage } from "./pages/timer_alarm";
 import { WatchFacePage } from "./pages/watchface";
-import { ImuPort, PowerPort } from "./ports";
-import "./theme";
+import { WheelPage } from "./pages/wheel";
 
 function subscriptions(m: Focus<StopwatchFactoryModel>, sub: Sub) {
-  // 1. Always-on 1 Hz wall clock & countdown/alarm supervisor + PMIC battery stream
-  sub.every(1000, () => onWallClockSecond(m));
-  sub.listen(PowerPort.status, (snap) => onPowerUpdate(m, snap));
+  // 1. Always-on 1 Hz RTC, PMIC battery, StatusBar auto-hide & alarm supervisor
+  sub.every(1000, () => onSecondTick(m));
 
-  // 2. Global hardware navigation chords (`A+B` hold or `Back` button)
-  sub.button("A+B", () => navigateHome(m));
-  if (canPop(m.nav) || m.statusDrawerOpen) {
-    sub.button("Back", () => navigateBack(m));
-  }
+  // 2. Global Go Home chord (`KEYA + KEYB`)
+  sub.button("A+B", () => goHome(m));
 
-  // 3. When alarm/countdown modal is ringing, KEYA or KEYB silences the alert first
-  if (m.timerAlarm.ringingTitle !== null) {
-    sub.button("A", () => dismissRingingAlert(m));
-    sub.button("B", () => dismissRingingAlert(m));
+  // 3. Alarm ringing intercepts both physical keys
+  if (m.alarmRinging) {
+    sub.button("A", () => alarmDismissRinging(m));
+    sub.button("B", () => alarmDismissRinging(m));
     return;
   }
 
-  // 4. Contextual physical KEYA (yellow) / KEYB (blue) & sensor lifetimes by active page
-  const activeRoute = top(m.nav);
-  switch (activeRoute.page) {
+  // 4. Contextual KEYA (left) & KEYB (right) + on-demand 60 Hz frame subscriptions
+  switch (m.page) {
     case "launcher":
-      sub.button("A", () => carouselStep(m, 1));
-      sub.button("B", () => launchFocusedCarouselApp(m));
+      sub.button("A", () => launcherStep(m, 1));
+      sub.button("B", () => launcherOpenCurrent(m));
       break;
-    case "watchface":
-      sub.button("A", () => cycleWatchFaceMode(m, 1));
-      sub.button("B", () => cycleWatchFacePalette(m));
+    case "watch":
+      sub.button("A", () => watchCycleFace(m, -1));
+      sub.button("B", () => watchCycleFace(m, 1));
       break;
     case "stopwatch":
-      sub.button("A", () => swToggleRun(m));
-      sub.button("B", () => swLapOrReset(m));
+      sub.button("A", () => stopwatchLeftAction(m));
+      sub.button("B", () => stopwatchRightAction(m));
+      if (m.swState === 1) {
+        sub.frame(() => stepStopwatchFrame(m));
+      }
       break;
-    case "timer_alarm":
-      sub.button("A", () => toggleCountdownRun(m));
-      sub.button("B", () => resetCountdown(m));
+    case "fluid":
+      sub.button("A", () => goHome(m));
+      sub.button("B", () => goHome(m));
+      sub.frame(() => stepFluidFrame(m));
       break;
-    case "sensors":
-      sub.button("A", () => toggleSensorFreeze(m));
-      sub.button("B", () => calibrateImuZero(m));
-      // BMI270 6-axis stream runs ONLY while on the IMU & Spectrum page (`Section 11`)
-      sub.listen(ImuPort.samples, (s) => onImuSample(m, s));
+    case "imu":
+      sub.button("A", () => goHome(m));
+      sub.button("B", () => goHome(m));
+      sub.frame(() => stepImuFrame(m));
       break;
-    case "settings":
-      sub.button("B", () => navigateBack(m));
+    case "fft":
+      sub.button("A", () => goHome(m));
+      sub.button("B", () => goHome(m));
+      sub.frame(() => stepFftFrame(m));
       break;
-  }
-
-  // 5. 60 Hz frame subscription runs ONLY while the stopwatch chronograph is running
-  if (m.stopwatch.running) {
-    sub.frame((now) => swStepFrame(m, now));
-  }
-}
-
-function WatchRouteView(props: {
-  m: Focus<StopwatchFactoryModel>;
-  route: Focus<WatchRoute>;
-}) {
-  const { m, route } = props;
-  switch (route.page) {
-    case "launcher":
-      return <LauncherPage m={m} />;
-    case "watchface":
-      return <WatchFacePage m={m} />;
-    case "stopwatch":
-      return <StopwatchPage m={m} />;
-    case "timer_alarm":
-      return <TimerAlarmPage m={m} />;
-    case "sensors":
-      return <SensorsPage m={m} />;
-    case "settings":
-      return <SettingsPage m={m} />;
+    case "wheel":
+      sub.button("A", () => goHome(m));
+      sub.button("B", () => wheelSpin(m));
+      if (m.wheelVel > 0) {
+        sub.frame(() => stepWheelFrame(m));
+      }
+      break;
+    case "alarm":
+    case "badge":
+    case "setup":
+      sub.button("A", () => goHome(m));
+      break;
   }
 }
 
 function StopwatchFactoryView(m: Focus<StopwatchFactoryModel>) {
   return (
-    <View class="w-[466px] h-[466px] bg-black items-center justify-center">
-      <Stack nav={m.nav} keepAlive={3} class="w-[466px] h-[466px]">
-        {(route) => <WatchRouteView m={m} route={route} />}
-      </Stack>
-
-      {/* Pull-Down PMIC Status Drawer Overlay */}
-      <Show when={m.statusDrawerOpen}>
-        <Portal>
-          <View
-            class="w-[466px] p-5 rounded-[24px] bg-[#0f172aee] flex-col items-center gap-2"
-            debugName="status-drawer"
-          >
-            <Text class="text-sm font-bold text-white">
-              {`M5Stack StopWatch · ${pad2(m.clock.hour)}:${pad2(m.clock.minute)}:${pad2(m.clock.second)}`}
-            </Text>
-            <View class="flex-row items-center gap-2">
-              <Badge
-                text={`${m.power.batteryPct}% (${m.power.voltageMv} mV)`}
-                tone="success"
-              />
-              <Badge
-                text={m.power.charging ? "USB Charging" : "On Battery"}
-                tone={m.power.charging ? "info" : "default"}
-              />
-            </View>
-            <View class="flex-row gap-2">
-              <Button
-                label="Sync Hardware"
-                variant="secondary"
-                debugName="btn-sync-hw"
-                onPress={() => syncHardwareState(m)}
-              />
-              <Button
-                label="Close"
-                variant="ghost"
-                debugName="btn-close-drawer"
-                onPress={() => toggleStatusDrawer(m)}
-              />
-            </View>
-          </View>
-        </Portal>
+    <View class="w-[466px] h-[466px] bg-black overflow-hidden">
+      <Show when={m.page === "launcher"}>
+        <LauncherPage m={m} />
+      </Show>
+      <Show when={m.page === "fluid"}>
+        <FluidPage m={m} />
+      </Show>
+      <Show when={m.page === "alarm"}>
+        <AlarmClockPage m={m} />
+      </Show>
+      <Show when={m.page === "watch"}>
+        <WatchFacePage m={m} />
+      </Show>
+      <Show when={m.page === "stopwatch"}>
+        <StopwatchPage m={m} />
+      </Show>
+      <Show when={m.page === "badge"}>
+        <BadgePage m={m} />
+      </Show>
+      <Show when={m.page === "imu"}>
+        <ImuPage m={m} />
+      </Show>
+      <Show when={m.page === "fft"}>
+        <FftPage m={m} />
+      </Show>
+      <Show when={m.page === "wheel"}>
+        <WheelPage m={m} />
+      </Show>
+      <Show when={m.page === "setup"}>
+        <SetupPage m={m} />
       </Show>
 
-      {/* Global Ringing Alarm / Countdown Alert Modal (`<Portal>` + `<FocusScope>`) */}
-      <Modal
-        open={m.timerAlarm.ringingTitle !== null}
-        title="⏰ Watch Alert"
-        debugName="alarm-ringing-modal"
-        onClose={() => dismissRingingAlert(m)}
-      >
-        <Text class="text-base font-bold text-[#fbbf24]" debugName="alarm-ringing-text">
-          {m.timerAlarm.ringingTitle ?? ""}
-        </Text>
-        <Button
-          label="[A/B] Dismiss Alarm"
-          variant="danger"
-          debugName="btn-dismiss-alarm"
-          onPress={() => dismissRingingAlert(m)}
-        />
-      </Modal>
+      {/* Global Factory Alarm Ringing Screen */}
+      <Show when={m.alarmRinging}>
+        <View
+          class="absolute left-0 top-0 w-[466px] h-[466px] bg-[#1E1B4B] flex flex-col items-center justify-center gap-5"
+          focusable
+          onPress={() => alarmDismissRinging(m)}
+        >
+          <Image class="w-[96px] h-[96px]" src="images/alarm_icon.png" />
+          <Text class="text-4xl text-white">{m.alarmRingingLabel}</Text>
+          <View class="w-[220px] h-[64px] rounded-[32px] bg-[#EA5858] flex items-center justify-center">
+            <Text class="text-2xl font-bold text-white">Dismiss</Text>
+          </View>
+        </View>
+      </Show>
     </View>
   );
 }

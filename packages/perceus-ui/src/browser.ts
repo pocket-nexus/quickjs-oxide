@@ -376,6 +376,7 @@ const TAILWIND_PALETTE: Readonly<Record<string, Readonly<Record<string, string>>
 };
 
 const TEXT_SIZE_TABLE: Readonly<Record<string, readonly [string, string]>> = {
+  "2xs": ["10px", "14px"],
   xs: ["12px", "16px"],
   sm: ["14px", "20px"],
   base: ["16px", "24px"],

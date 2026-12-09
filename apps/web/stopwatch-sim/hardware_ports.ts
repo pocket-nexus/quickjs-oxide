@@ -8,11 +8,30 @@
  */
 
 import type { PortImplementation } from "perceus-ui";
-import type {
-  ImuSample,
-  PowerSnapshot,
-  RtcTimeSnapshot,
-} from "../../../examples/perceus-ui/stopwatch-factory/ports";
+
+export interface ImuSample {
+  readonly ax: number;
+  readonly ay: number;
+  readonly az: number;
+  readonly gx: number;
+  readonly gy: number;
+  readonly gz: number;
+}
+
+export interface PowerSnapshot {
+  readonly level: number;
+  readonly charging: boolean;
+  readonly mv: number;
+}
+
+export interface RtcTimeSnapshot {
+  readonly year: number;
+  readonly month: number;
+  readonly day: number;
+  readonly hour: number;
+  readonly minute: number;
+  readonly second: number;
+}
 
 export const BUTTON_MASKS = {
   KEY_A: 0x0100, // BTN.LTRIGGER
