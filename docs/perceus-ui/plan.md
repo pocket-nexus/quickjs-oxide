@@ -306,3 +306,18 @@ Recorded and published every week:
 4. Make the inspect-only reads change in the planner with its full verification, then run the qualification survey and the two experiments on host-operation encoding and the scalar-write sequence;
 5. Add JSX parsing and the marks on framework constructs to the front end behind the `ui` feature, with Test262, the position cases and the Sweep unchanged;
 6. Draft version 1 of the linear application protocol and the proposed amendment to the agent guide.
+
+## 10. Compiler front-end plan refactoring
+
+To decouple analysis from bytecode emission in `src/engine/compiler/ui/` and eliminate post-hoc IR splicing (`splice_ir_ops_with_relocation`), the compiler migrates to explicit `ViewPlan` and `TxPlan` structures ([Implementation 2.12](implementation.md#212-plans-and-plan-verification)) in eight dependency-ordered steps:
+
+1. **Specification first:** document the `ViewPlan` and `TxPlan` scope, rules, and verifier checks in [Implementation 2.12](implementation.md#212-plans-and-plan-verification).
+2. **`ViewPlan` shadow mode:** keep existing view emission intact while recording each unit into `ViewPlan` and running the verifier across all examples and tests; add regression tests proving multi-root `<Show>` residue and anchor/slot/mask defects are caught.
+3. **Parser range marks (`ui_mode` only):** emit zero-instruction start/end marks for assignments, compound/logical assignments, update expressions, and calls/method calls only when `ui_mode` is enabled; verify ordinary JS/TS output is unchanged and Test262, position cases, and the Sweep pass.
+4. **`TxPlan` shadow mode:** populate the write-site table in `summary.rs` during the same symbolic pass, derive write sets strictly from it, run the `TxPlan` verifier, and cross-check the table against every site matched by `tx.rs`; explain or fix every discrepancy.
+5. **View emitter cutover:** remove `StackFnBuilder` handles from the planning pass and cut emission over construct by construct (static nodes/attrs, bindings, branches, lists, components and slots), gated by frame-by-frame differential checks against the reference backend.
+6. **Transaction emitter cutover:** replace the in-place `rewrite_*` / `try_rewrite_*` passes in `tx.rs` with a single forward pass consuming `TxPlan`, removing all `splice_ir_ops_with_relocation` calls without regressing the count of in-place planned transactions.
+7. **Remove handler mini-language:** compile handler bodies as ordinary functions reading captured values from capture slots, retiring `HandlerStmt`.
+8. **Unified diagnostics and reports:** source diagnostics and build reports solely from the verified plans and remove the legacy paths.
+
+Steps 1–4 land first as a low-risk verification phase that immediately exposes analysis/emission mismatches without destabilizing the device examples; Steps 5–8 follow once the example apps stabilize.

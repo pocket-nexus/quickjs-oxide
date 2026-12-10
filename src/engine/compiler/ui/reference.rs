@@ -1584,8 +1584,8 @@ pub(in crate::engine::compiler) fn split_balanced_arg_slices(
     if argc == 0 {
         return slice.is_empty().then_some(Vec::new());
     }
-    if argc == 1 {
-        return (!slice.is_empty()).then_some(vec![slice]);
+    if slice.is_empty() {
+        return None;
     }
 
     let len = slice.len();
@@ -2921,6 +2921,8 @@ pub(crate) fn compile_reference_bundle(
         app_manifest_json,
         build_report,
         perceus_reports: Vec::new(),
+        view_plan: None,
+        tx_shadow_diffs: Vec::new(),
     })
 }
 

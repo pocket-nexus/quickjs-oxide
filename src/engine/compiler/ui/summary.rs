@@ -23,6 +23,9 @@ use crate::engine::compiler::ui::model::{DomainId, ModelLayout, ModelType, resol
 use crate::engine::compiler::ui::module_graph::{
     IntrinsicKind, LinkedProgram, ModuleId, ModuleRole, ResolvedSymbol, ir_const_string,
 };
+use crate::engine::compiler::ui::plan::{
+    TxExecutionMode, TxPlan, TxWriteKind, TxWriteSite, UnclassifiedDraftUse,
+};
 use crate::engine::compiler::ui::report::{
     CopyingArrayOpRecord, CrossingReportEntry, OrdinaryCallReportEntry,
 };
@@ -120,6 +123,9 @@ pub struct HelperSummary {
     pub uses_draft_array_methods: bool,
     /// Direct helper callees referenced by this helper (used to propagate `tx_called_helpers`).
     pub called_helpers: BTreeSet<usize>,
+    /// True when this helper passes a `ModelSlice` to an unknown/unsummarized callee, forcing
+    /// callers to conservatively mark the entire passed slice dirty (`Implementation §2.12`).
+    pub may_write_unknown: bool,
     pub is_pure: bool,
     pub impure_site: Option<(ModuleId, usize, String)>,
 }
@@ -188,6 +194,8 @@ pub struct ProgramSummaries {
     /// Transaction indices (`0..prog.txs.len()`) that emitted a finding preventing in-place
     /// lowering and therefore run on a copy-on-write revocable draft (`Implementation §2.5`).
     pub tx_copy_fallback: BTreeSet<usize>,
+    /// Single-use per-transaction plans (`TxPlan`: write-site table + execution mode, `Implementation §2.12`).
+    pub tx_plans: Vec<TxPlan>,
     /// `App` helper indices transitively called from `tx(...)` bodies (eligible for `DraftArray` & `subTx` lowering).
     pub tx_called_helpers: BTreeSet<usize>,
 }
@@ -369,23 +377,78 @@ fn same_union_item(a: &SymVal, b: &SymVal) -> bool {
     match (a, b) {
         (SymVal::ModelSlice { .. }, SymVal::ModelSlice { .. }) => same_model_slice(a, b),
         (SymVal::Symbol(sa), SymVal::Symbol(sb)) => sa == sb,
+        (SymVal::Workspace(wa), SymVal::Workspace(wb)) => wa == wb,
+        (
+            SymVal::SliceMethod {
+                slice: sa,
+                method: ma,
+            },
+            SymVal::SliceMethod {
+                slice: sb,
+                method: mb,
+            },
+        ) => ma == mb && same_union_item(sa, sb),
         _ => false,
     }
 }
 
 fn join_sym_val(old: SymVal, new_val: SymVal) -> SymVal {
+    // Preserve identical non-slice stack operands across ternary / short-circuit joins
+    // (e.g. `fluidLevel[i] = a ? 1 : 0`, `d.items.push(a ? x : y)`).
+    match (&old, &new_val) {
+        (SymVal::LocalTransient, SymVal::LocalTransient)
+        | (SymVal::FxOutlet, SymVal::FxOutlet)
+        | (SymVal::SubBuilder, SymVal::SubBuilder) => return old,
+        (SymVal::FxMethod(a), SymVal::FxMethod(b))
+        | (SymVal::SubMethod(a), SymVal::SubMethod(b))
+        | (SymVal::HandlerProp(a), SymVal::HandlerProp(b))
+        | (SymVal::Global(a), SymVal::Global(b))
+        | (SymVal::NamedMethod(a), SymVal::NamedMethod(b))
+            if a == b =>
+        {
+            return old;
+        }
+        (
+            SymVal::GlobalMethod {
+                global: ga,
+                method: ma,
+            },
+            SymVal::GlobalMethod {
+                global: gb,
+                method: mb,
+            },
+        ) if ga == gb && ma == mb => return old,
+        (
+            SymVal::PortMember {
+                port_idx: pa,
+                member_name: ma,
+            },
+            SymVal::PortMember {
+                port_idx: pb,
+                member_name: mb,
+            },
+        ) if pa == pb && ma == mb => return old,
+        (SymVal::SliceMethod { .. }, SymVal::SliceMethod { .. })
+            if same_union_item(&old, &new_val) =>
+        {
+            return old;
+        }
+        _ => {}
+    }
     let mut items: Vec<SymVal> = Vec::new();
     let mut has_unknown_or_other = false;
     let mut push_from = |v: &SymVal| match v {
-        SymVal::ModelSlice { .. } | SymVal::Symbol(_) => {
+        SymVal::ModelSlice { .. } | SymVal::Symbol(_) | SymVal::Workspace(_) => {
             if !items.iter().any(|s| same_union_item(s, v)) {
                 items.push(v.clone());
             }
         }
         SymVal::Union(sub) => {
             for item in sub {
-                if matches!(item, SymVal::ModelSlice { .. } | SymVal::Symbol(_))
-                    && !items.iter().any(|s| same_union_item(s, item))
+                if matches!(
+                    item,
+                    SymVal::ModelSlice { .. } | SymVal::Symbol(_) | SymVal::Workspace(_)
+                ) && !items.iter().any(|s| same_union_item(s, item))
                 {
                     items.push(item.clone());
                 }
@@ -420,7 +483,9 @@ fn join_sym_val(old: SymVal, new_val: SymVal) -> SymVal {
                     param_idx,
                     domain_id,
                     ..
-                }) = items.iter().find(|v| matches!(v, SymVal::ModelSlice { .. }))
+                }) = items
+                    .iter()
+                    .find(|v| matches!(v, SymVal::ModelSlice { .. }))
             {
                 SymVal::ModelSlice {
                     param_idx: *param_idx,
@@ -476,6 +541,7 @@ struct HelperScanOut {
     param_elem_domain_writes: Vec<Vec<(DomainId, ModelPath)>>,
     first_mutation_site: Option<(ModuleId, usize, String)>,
     uses_draft_array_methods: bool,
+    may_write_unknown: bool,
     calls_sub_tx: Vec<(usize, usize, Vec<String>, bool)>,
     call_edges: Vec<HelperCallEdge>,
 }
@@ -487,6 +553,7 @@ impl HelperScanOut {
             param_elem_domain_writes: vec![Vec::new(); pcount],
             first_mutation_site: None,
             uses_draft_array_methods: false,
+            may_write_unknown: false,
             calls_sub_tx: Vec::new(),
             call_edges: Vec::new(),
         }
@@ -512,6 +579,8 @@ pub(crate) fn compute_summaries(
         closure_env_stack: Vec::new(),
         active_helper_scan: None,
         active_tx_has_uncovered_calls: false,
+        active_tx_write_sites: Vec::new(),
+        active_tx_unclassified: Vec::new(),
         tx_called_helpers: BTreeSet::new(),
     };
 
@@ -526,8 +595,8 @@ pub(crate) fn compute_summaries(
     // 1. Helper summaries & call-graph purity (exempting `ModuleRole::Ordinary` from `PUI301`!)
     let helpers = ctx.compute_helper_summaries();
 
-    // 2. Transaction write/read summaries & `PUI2xx` checks (`tx_copy_fallback` for `Implementation §2.5`)
-    let (txs, tx_copy_fallback) = ctx.compute_tx_summaries(&helpers);
+    // 2. Transaction write/read summaries, `TxPlan`s & `PUI2xx` checks (`tx_copy_fallback` for `Implementation §2.5`, `§2.12`)
+    let (txs, tx_plans, tx_copy_fallback) = ctx.compute_tx_summaries(&helpers);
 
     // 3. Component view summaries & `PUI3xx` / `PUI4xx` / `PUI620` checks
     let mut readers = Vec::new();
@@ -581,6 +650,7 @@ pub(crate) fn compute_summaries(
         share_pack_crossings: ctx.share_pack_crossings,
         ordinary_calls: ctx.ordinary_calls,
         tx_copy_fallback,
+        tx_plans,
         tx_called_helpers: ctx.tx_called_helpers,
     }
 }
@@ -632,10 +702,24 @@ struct SummaryAnalyzer<'a> {
     closure_env_stack: Vec<BTreeMap<u16, SymVal>>,
     active_helper_scan: Option<HelperScanOut>,
     active_tx_has_uncovered_calls: bool,
+    active_tx_write_sites: Vec<TxWriteSite>,
+    active_tx_unclassified: Vec<UnclassifiedDraftUse>,
     tx_called_helpers: BTreeSet<usize>,
 }
 
 impl<'a> SummaryAnalyzer<'a> {
+    fn lookup_op_range(
+        &self,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+        op_idx: usize,
+    ) -> Option<Range<usize>> {
+        self.prog.modules[mod_id]
+            .tree
+            .ui_meta
+            .find_expr_range_for_op(fn_id, op_idx)
+            .map(|r| r.op_start..r.op_end)
+    }
     fn check_port_capabilities(&mut self) {
         let ports: Vec<(ModuleId, Span, String)> = self
             .prog
@@ -725,6 +809,7 @@ impl<'a> SummaryAnalyzer<'a> {
                     first_mutation_site: None,
                     uses_draft_array_methods: false,
                     called_helpers: BTreeSet::new(),
+                    may_write_unknown: false,
                     is_pure: true,
                     impure_site: None,
                 }
@@ -772,6 +857,7 @@ impl<'a> SummaryAnalyzer<'a> {
                     summaries[hid].param_elem_domain_writes = out.param_elem_domain_writes;
                     summaries[hid].first_mutation_site = out.first_mutation_site;
                     summaries[hid].uses_draft_array_methods = out.uses_draft_array_methods;
+                    summaries[hid].may_write_unknown = out.may_write_unknown;
                     summaries[hid].calls_sub_tx = out.calls_sub_tx;
                     helper_call_edges[hid] = out.call_edges;
                 }
@@ -818,6 +904,10 @@ impl<'a> SummaryAnalyzer<'a> {
                     if !summaries[callee].is_pure && summaries[hid].is_pure {
                         summaries[hid].is_pure = false;
                         summaries[hid].impure_site = summaries[callee].impure_site.clone();
+                        changed = true;
+                    }
+                    if summaries[callee].may_write_unknown && !summaries[hid].may_write_unknown {
+                        summaries[hid].may_write_unknown = true;
                         changed = true;
                     }
                     if summaries[callee].first_mutation_site.is_some()
@@ -941,10 +1031,12 @@ impl<'a> SummaryAnalyzer<'a> {
     fn compute_tx_summaries(
         &mut self,
         helpers: &[HelperSummary],
-    ) -> (Vec<TxWriteSummary>, BTreeSet<usize>) {
+    ) -> (Vec<TxWriteSummary>, Vec<TxPlan>, BTreeSet<usize>) {
         let tx_count = self.prog.txs.len();
         let mut summaries = Vec::with_capacity(tx_count);
-        let mut sub_tx_calls: Vec<Vec<(usize, Vec<String>, bool)>> = vec![Vec::new(); tx_count];
+        let mut tx_plans = Vec::with_capacity(tx_count);
+        type SubTxEdge = (usize, Vec<String>, bool, usize);
+        let mut sub_tx_calls: Vec<Vec<SubTxEdge>> = vec![Vec::new(); tx_count];
         let mut copy_fallback = BTreeSet::new();
 
         #[allow(clippy::needless_range_loop)]
@@ -976,13 +1068,15 @@ impl<'a> SummaryAnalyzer<'a> {
             let mut preads = vec![BTreeSet::new(); 1];
             let mut bufs = BTreeSet::new();
             let mut impure = None;
-            let mut writes = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+            let mut dummy_writes = (BTreeSet::new(), BTreeSet::new(), Vec::new());
             let mut dummy_c = BTreeSet::new();
             let mut dummy_l = Vec::new();
             let mut dummy_v = 0usize;
 
             let diag_start = self.prog.diagnostics.len();
             self.active_tx_has_uncovered_calls = false;
+            self.active_tx_write_sites.clear();
+            self.active_tx_unclassified.clear();
             let composed = self.scan_function_ir(
                 tx.module_id,
                 tx.body_fn_id,
@@ -994,25 +1088,37 @@ impl<'a> SummaryAnalyzer<'a> {
                 &mut preads,
                 &mut bufs,
                 &mut impure,
-                &mut writes,
+                &mut dummy_writes,
                 &mut dummy_c,
                 &mut dummy_l,
                 &mut dummy_v,
             );
             sub_tx_calls[tid] = composed;
 
-            // `Implementation §2.5`: if any finding preventing in-place lowering was emitted
-            // for this transaction (`PUI210`, `PUI212`, `PUI213`, `PUI110`, `PUI111`, `PUI120`),
-            // mark it for per-transaction copy-on-write fallback in permissive builds.
-            if self.prog.diagnostics[diag_start..].iter().any(|d| {
-                d.kind == crate::engine::compiler::ui::diag::UiDiagnosticKind::Finding
-                    && matches!(
-                        d.code.as_str(),
-                        "PUI210" | "PUI212" | "PUI213" | "PUI110" | "PUI111" | "PUI120"
-                    )
-            }) {
-                copy_fallback.insert(tid);
+            // `Implementation §2.5`, `§2.12`: decide `InPlace` vs `CopyFallback` once during planning.
+            let mut fallback_reasons: Vec<String> = self.prog.diagnostics[diag_start..]
+                .iter()
+                .filter(|d| {
+                    d.kind == crate::engine::compiler::ui::diag::UiDiagnosticKind::Finding
+                        && matches!(
+                            d.code.as_str(),
+                            "PUI210" | "PUI212" | "PUI213" | "PUI110" | "PUI111" | "PUI120"
+                        )
+                })
+                .map(|d| format!("{}: {}", d.code, d.message))
+                .collect();
+            let unclassified_uses = std::mem::take(&mut self.active_tx_unclassified);
+            for u in &unclassified_uses {
+                fallback_reasons.push(u.reason.clone());
             }
+            let execution_mode = if fallback_reasons.is_empty() {
+                TxExecutionMode::InPlace
+            } else {
+                copy_fallback.insert(tid);
+                TxExecutionMode::CopyFallback {
+                    reasons: fallback_reasons,
+                }
+            };
 
             // `PUI214` withdrawn (`D8`/`D20`): effects, `Date.now()`, and `Math.random()` are allowed in transactions.
             let _ = impure;
@@ -1021,60 +1127,88 @@ impl<'a> SummaryAnalyzer<'a> {
             for b in bufs {
                 reads.insert(ModelPath::Buffer(b));
             }
-            // Fallback conservative whole-domain write if `tx` called a helper like `push(d.nav, ...)`
-            if writes.0.is_empty() && writes.1.is_empty() {
-                writes.1.insert(ModelPath::Field(Vec::new()));
-            }
 
+            let tx_plan = TxPlan {
+                tx_id: tid,
+                name: tx.local_name.clone(),
+                module_id: tx.module_id,
+                body_fn_id: tx.body_fn_id,
+                domain_id: dom_id,
+                write_sites: std::mem::take(&mut self.active_tx_write_sites),
+                unclassified_uses,
+                execution_mode,
+            };
+            // Write sets are derived strictly from `TxPlan::write_sites` (`Implementation §2.12`).
+            let (unconditional_writes, conditional_writes, element_domain_writes) =
+                tx_plan.derive_write_sets();
+
+            tx_plans.push(tx_plan);
             summaries.push(TxWriteSummary {
                 tx_id: tid,
                 domain_id: dom_id,
                 slice_type: slice_ty,
-                unconditional_writes: writes.0,
-                conditional_writes: writes.1,
-                element_domain_writes: writes.2,
+                unconditional_writes,
+                conditional_writes,
+                element_domain_writes,
                 reads,
                 has_uncovered_calls: self.active_tx_has_uncovered_calls,
             });
         }
 
-        // Propagate sub-transaction writes (both domain writes AND element-domain writes) across `otherTx(d.sub, ...)`
+        // Propagate sub-transaction writes into each caller's `TxPlan::write_sites` and re-derive write sets!
         for _ in 0..tx_count + 1 {
             let mut changed = false;
             #[allow(clippy::needless_range_loop)]
             for tid in 0..tx_count {
                 let edges = sub_tx_calls[tid].clone();
-                for (sub_tid, prefix, is_array_elem) in edges {
+                let mut plan_mutated = false;
+                for (sub_tid, prefix, is_array_elem, site_idx) in edges {
                     let sub_dom = summaries[sub_tid].domain_id;
                     let sub_w: Vec<ModelPath> =
                         summaries[sub_tid].all_writes().into_iter().collect();
-                    for wp in sub_w {
-                        if is_array_elem {
-                            let arr_mp = ModelPath::ArrayElements(prefix.clone());
-                            if summaries[tid].conditional_writes.insert(arr_mp) {
-                                changed = true;
-                            }
-                            if sub_dom > 0 {
-                                let pair = (sub_dom, wp.clone());
-                                if !summaries[tid].element_domain_writes.contains(&pair) {
-                                    summaries[tid].element_domain_writes.push(pair);
-                                    changed = true;
+                    let sub_ew: Vec<(DomainId, ModelPath)> =
+                        summaries[sub_tid].element_domain_writes.clone();
+                    if let Some(site) = tx_plans[tid].write_sites.get_mut(site_idx) {
+                        for wp in sub_w {
+                            if is_array_elem {
+                                let arr_mp = ModelPath::ArrayElements(prefix.clone());
+                                if !site.paths.contains(&arr_mp) {
+                                    site.paths.push(arr_mp);
+                                    plan_mutated = true;
+                                }
+                                if sub_dom > 0 {
+                                    let pair = (sub_dom, wp.clone());
+                                    if !site.elem_domain_writes.contains(&pair) {
+                                        site.elem_domain_writes.push(pair);
+                                        plan_mutated = true;
+                                    }
+                                }
+                            } else {
+                                let prefixed = prefix_model_path(&prefix, &wp);
+                                if !site.paths.contains(&prefixed) {
+                                    site.paths.push(prefixed);
+                                    plan_mutated = true;
                                 }
                             }
-                        } else {
-                            let prefixed = prefix_model_path(&prefix, &wp);
-                            if summaries[tid].conditional_writes.insert(prefixed) {
-                                changed = true;
+                        }
+                        for pair in sub_ew {
+                            if !site.elem_domain_writes.contains(&pair) {
+                                site.elem_domain_writes.push(pair);
+                                plan_mutated = true;
                             }
                         }
                     }
-                    let sub_ew: Vec<(DomainId, ModelPath)> =
-                        summaries[sub_tid].element_domain_writes.clone();
-                    for pair in sub_ew {
-                        if !summaries[tid].element_domain_writes.contains(&pair) {
-                            summaries[tid].element_domain_writes.push(pair);
-                            changed = true;
-                        }
+                }
+                if plan_mutated {
+                    let (u, c, e) = tx_plans[tid].derive_write_sets();
+                    if summaries[tid].unconditional_writes != u
+                        || summaries[tid].conditional_writes != c
+                        || summaries[tid].element_domain_writes != e
+                    {
+                        summaries[tid].unconditional_writes = u;
+                        summaries[tid].conditional_writes = c;
+                        summaries[tid].element_domain_writes = e;
+                        changed = true;
                     }
                 }
             }
@@ -1083,7 +1217,7 @@ impl<'a> SummaryAnalyzer<'a> {
             }
         }
 
-        (summaries, copy_fallback)
+        (summaries, tx_plans, copy_fallback)
     }
 
     fn analyze_component_view(
@@ -1292,7 +1426,7 @@ impl<'a> SummaryAnalyzer<'a> {
         child_components: &mut BTreeSet<usize>,
         local_fields: &mut Vec<(String, LocalFieldKind)>,
         derived_val_slots: &mut usize,
-    ) -> Vec<(usize, Vec<String>, bool)> {
+    ) -> Vec<(usize, Vec<String>, bool, usize)> {
         let mut composed_sub_txs = Vec::new();
         let mod_role = self.prog.modules[mod_id].role;
         if mod_role != ModuleRole::App {
@@ -1358,13 +1492,16 @@ impl<'a> SummaryAnalyzer<'a> {
         // Seed initial argument symbolic values
         let mut arg_syms: Vec<SymVal> = vec![SymVal::Unknown; arg_count.max(4)];
         if matches!(role, ScanRole::Helper) {
-            for pi in 0..arg_count {
+            for (pi, slot) in arg_syms.iter_mut().enumerate().take(arg_count) {
                 let resolved = self.infer_fn_param_model_type(mod_id, fn_id, pi as u16);
-                if resolved.as_ref().is_some_and(ModelType::is_scalar_or_string) {
-                    arg_syms[pi] = SymVal::Scalar;
+                if resolved
+                    .as_ref()
+                    .is_some_and(ModelType::is_scalar_or_string)
+                {
+                    *slot = SymVal::Scalar;
                 } else {
                     let ty = resolved.or_else(|| if pi == 0 { param0_ty.clone() } else { None });
-                    arg_syms[pi] = SymVal::ModelSlice {
+                    *slot = SymVal::ModelSlice {
                         param_idx: pi as u16,
                         domain_id: 0,
                         fields: Vec::new(),
@@ -1551,6 +1688,7 @@ impl<'a> SummaryAnalyzer<'a> {
         let mut unreachable_fallthrough = false;
         let mut skip_ranges_destr: Vec<Range<usize>> = Vec::new();
 
+        let mut cur_pc_off = fn_start_off;
         for op_idx in 0..ops_len {
             if skip_ranges_destr.iter().any(|r| r.contains(&op_idx)) {
                 continue;
@@ -1560,7 +1698,7 @@ impl<'a> SummaryAnalyzer<'a> {
                     stack = saved;
                     unreachable_fallthrough = false;
                 } else if stack.len() == saved.len() {
-                    for (slot, incoming) in stack.iter_mut().zip(saved.into_iter()) {
+                    for (slot, incoming) in stack.iter_mut().zip(saved) {
                         let prev = std::mem::replace(slot, SymVal::Unknown);
                         *slot = join_sym_val(incoming, prev);
                     }
@@ -1576,9 +1714,12 @@ impl<'a> SummaryAnalyzer<'a> {
             let (op_clone, pc_off) = {
                 let func = &self.prog.modules[mod_id].tree.functions[fn_id];
                 let sop = &func.ops[op_idx];
+                if let Some(s) = sop.pc_site {
+                    cur_pc_off = s.as_usize();
+                }
                 (
                     crate::engine::compiler::ui::emitter::clone_spanned_ir_op(sop).op,
-                    sop.pc_site.map_or(fn_start_off, |s| s.as_usize()),
+                    cur_pc_off,
                 )
             };
             let in_branch = branch_ranges.iter().any(|r| r.contains(&op_idx));
@@ -2036,6 +2177,8 @@ impl<'a> SummaryAnalyzer<'a> {
                         .unwrap_or_default();
                         self.handle_property_write(
                             mod_id,
+                            fn_id,
+                            op_idx,
                             pc_off,
                             role,
                             &base,
@@ -2063,6 +2206,8 @@ impl<'a> SummaryAnalyzer<'a> {
                         }
                         self.handle_property_write(
                             mod_id,
+                            fn_id,
+                            op_idx,
                             pc_off,
                             role,
                             &base,
@@ -2933,6 +3078,8 @@ impl<'a> SummaryAnalyzer<'a> {
     fn handle_property_write(
         &mut self,
         mod_id: ModuleId,
+        fn_id: FunctionId,
+        op_idx: usize,
         pc_off: usize,
         role: ScanRole,
         base: &SymVal,
@@ -2950,6 +3097,8 @@ impl<'a> SummaryAnalyzer<'a> {
             for item in items {
                 self.handle_property_write(
                     mod_id,
+                    fn_id,
+                    op_idx,
                     pc_off,
                     role,
                     item,
@@ -2963,6 +3112,25 @@ impl<'a> SummaryAnalyzer<'a> {
             return;
         }
         match base {
+            SymVal::Workspace(bid) => {
+                if matches!(role, ScanRole::Tx { .. }) {
+                    let op_range = self.lookup_op_range(mod_id, fn_id, op_idx);
+                    self.active_tx_write_sites.push(TxWriteSite {
+                        op_idx,
+                        pc_off,
+                        op_range,
+                        paths: vec![ModelPath::Buffer(*bid)],
+                        elem_domain_writes: Vec::new(),
+                        kind: TxWriteKind::BufferWrite {
+                            buffer_id: *bid,
+                            via_helper: false,
+                        },
+                        in_branch: is_conditional,
+                    });
+                } else if matches!(role, ScanRole::Helper) {
+                    tx_writes.0.insert(ModelPath::Buffer(*bid));
+                }
+            }
             SymVal::ModelSlice {
                 param_idx,
                 fields,
@@ -2993,45 +3161,78 @@ impl<'a> SummaryAnalyzer<'a> {
                         alloc_store_count,
                     );
                     let mut wpath = fields.clone();
-                    if *is_array_elem {
-                        let mp = ModelPath::ArrayElements(wpath.clone());
-                        if is_conditional {
-                            tx_writes.1.insert(mp);
-                        } else {
-                            tx_writes.0.insert(mp);
-                        }
+                    let op_range = self.lookup_op_range(mod_id, fn_id, op_idx);
+                    let mut site_paths = Vec::new();
+                    let mut site_elem_writes = Vec::new();
+                    let (kind, site_in_branch) = if *is_array_elem {
+                        site_paths.push(ModelPath::ArrayElements(wpath.clone()));
                         if let (Some(f), Some(et)) = (field, ty)
                             && let Some(&edom) = self.layout.elem_type_to_domain.get(et)
                         {
                             let pair = (edom, ModelPath::Field(vec![f.to_owned()]));
-                            if !tx_writes.2.contains(&pair) {
-                                tx_writes.2.push(pair);
+                            if !site_elem_writes.contains(&pair) {
+                                site_elem_writes.push(pair);
                             }
                         }
-                        self.collect_ancestor_elem_domain_writes(&wpath, field, &mut tx_writes.2);
+                        self.collect_ancestor_elem_domain_writes(
+                            &wpath,
+                            field,
+                            &mut site_elem_writes,
+                        );
+                        (
+                            TxWriteKind::ArrayIndexWrite {
+                                arr_chain: wpath,
+                                elem_field: field.map(ToOwned::to_owned),
+                            },
+                            is_conditional,
+                        )
                     } else if let Some(f) = field {
                         if matches!(ty, Some(ModelType::Array(_))) && f == "length" {
-                            tx_writes.0.insert(ModelPath::ArrayStructure(wpath.clone()));
-                            tx_writes.0.insert(ModelPath::ArrayElements(wpath));
+                            site_paths.push(ModelPath::ArrayStructure(wpath.clone()));
+                            site_paths.push(ModelPath::ArrayElements(wpath.clone()));
+                            (TxWriteKind::ArrayLengthWrite { arr_chain: wpath }, false)
                         } else {
+                            let is_top = wpath.is_empty();
                             wpath.push(f.to_owned());
-                            self.collect_ancestor_elem_domain_writes(&wpath, None, &mut tx_writes.2);
-                            let mp = ModelPath::Field(wpath);
-                            if is_conditional {
-                                tx_writes.1.insert(mp);
+                            self.collect_ancestor_elem_domain_writes(
+                                &wpath,
+                                None,
+                                &mut site_elem_writes,
+                            );
+                            site_paths.push(ModelPath::Field(wpath.clone()));
+                            let kind = if is_top {
+                                TxWriteKind::FieldWrite {
+                                    field: f.to_owned(),
+                                }
                             } else {
-                                tx_writes.0.insert(mp);
-                            }
+                                TxWriteKind::NestedFieldWrite { chain: wpath }
+                            };
+                            (kind, is_conditional)
                         }
                     } else {
-                        let mp = ModelPath::ArrayElements(wpath.clone());
-                        if is_conditional {
-                            tx_writes.1.insert(mp);
-                        } else {
-                            tx_writes.0.insert(mp);
-                        }
-                        self.collect_ancestor_elem_domain_writes(&wpath, None, &mut tx_writes.2);
-                    }
+                        site_paths.push(ModelPath::ArrayElements(wpath.clone()));
+                        self.collect_ancestor_elem_domain_writes(
+                            &wpath,
+                            None,
+                            &mut site_elem_writes,
+                        );
+                        (
+                            TxWriteKind::ArrayIndexWrite {
+                                arr_chain: wpath,
+                                elem_field: None,
+                            },
+                            is_conditional,
+                        )
+                    };
+                    self.active_tx_write_sites.push(TxWriteSite {
+                        op_idx,
+                        pc_off,
+                        op_range,
+                        paths: site_paths,
+                        elem_domain_writes: site_elem_writes,
+                        kind,
+                        in_branch: site_in_branch,
+                    });
                 } else if matches!(role, ScanRole::Helper) {
                     let pi = usize::from(*param_idx);
                     let mut wpath = fields.clone();
@@ -3125,7 +3326,7 @@ impl<'a> SummaryAnalyzer<'a> {
         )>,
         local_fields: &mut Vec<(String, LocalFieldKind)>,
         next_alloc_id: &mut usize,
-        composed_sub_txs: &mut Vec<(usize, Vec<String>, bool)>,
+        composed_sub_txs: &mut Vec<(usize, Vec<String>, bool, usize)>,
     ) -> SymVal {
         if let SymVal::Union(callees) = callee {
             let mut acc = SymVal::Unknown;
@@ -3204,7 +3405,27 @@ impl<'a> SummaryAnalyzer<'a> {
                         } = sl
                         {
                             if matches!(role, ScanRole::Tx { .. }) {
-                                composed_sub_txs.push((target_tid, fields.clone(), *is_array_elem));
+                                let op_range = self.lookup_op_range(mod_id, fn_id, op_idx);
+                                let site_idx = self.active_tx_write_sites.len();
+                                self.active_tx_write_sites.push(TxWriteSite {
+                                    op_idx,
+                                    pc_off,
+                                    op_range,
+                                    paths: Vec::new(),
+                                    elem_domain_writes: Vec::new(),
+                                    kind: TxWriteKind::SubTxCall {
+                                        sub_tx_id: target_tid,
+                                        prefix: fields.clone(),
+                                        is_array_elem: *is_array_elem,
+                                    },
+                                    in_branch: true,
+                                });
+                                composed_sub_txs.push((
+                                    target_tid,
+                                    fields.clone(),
+                                    *is_array_elem,
+                                    site_idx,
+                                ));
                             } else if matches!(role, ScanRole::Helper)
                                 && let Some(ref mut hout) = self.active_helper_scan
                             {
@@ -3280,6 +3501,11 @@ impl<'a> SummaryAnalyzer<'a> {
                                     ),
                                     "Pass scalars/strings, declare the field as `Shared<T>`, or copy once via `share(slice)`.",
                                 ));
+                                if matches!(role, ScanRole::Helper)
+                                    && let Some(ref mut hout) = self.active_helper_scan
+                                {
+                                    hout.may_write_unknown = true;
+                                }
                             }
                         }
                     }
@@ -3337,7 +3563,10 @@ impl<'a> SummaryAnalyzer<'a> {
 
                 // Framework `perceus-ui/nav` mutations (`push`, `pop`, `replace`, `resetTo`) mutate `entries` & `nextKey`!
                 if h.role == ModuleRole::Framework
-                    && matches!(h.local_name.as_str(), "push" | "pop" | "replace" | "resetTo")
+                    && matches!(
+                        h.local_name.as_str(),
+                        "push" | "pop" | "replace" | "resetTo"
+                    )
                     && let Some(first_arg) = args.first()
                 {
                     let mut slices = Vec::new();
@@ -3351,12 +3580,24 @@ impl<'a> SummaryAnalyzer<'a> {
                             entries_p.push("entries".to_owned());
                             let mut nk_p = fields.clone();
                             nk_p.push("nextKey".to_owned());
-                            if matches!(role, ScanRole::Tx { .. })
-                                && let Some(ref mut tw) = tx_writes
-                            {
-                                tw.1.insert(ModelPath::Field(nk_p));
-                                tw.1.insert(ModelPath::ArrayStructure(entries_p.clone()));
-                                tw.1.insert(ModelPath::ArrayElements(entries_p));
+                            if matches!(role, ScanRole::Tx { .. }) {
+                                let op_range = self.lookup_op_range(mod_id, fn_id, op_idx);
+                                self.active_tx_write_sites.push(TxWriteSite {
+                                    op_idx,
+                                    pc_off,
+                                    op_range,
+                                    paths: vec![
+                                        ModelPath::Field(nk_p),
+                                        ModelPath::ArrayStructure(entries_p.clone()),
+                                        ModelPath::ArrayElements(entries_p),
+                                    ],
+                                    elem_domain_writes: Vec::new(),
+                                    kind: TxWriteKind::NavHelperCall {
+                                        nav_chain: fields.clone(),
+                                        method: h.local_name.clone(),
+                                    },
+                                    in_branch: true,
+                                });
                             } else if matches!(role, ScanRole::Helper)
                                 && let Some(ref mut hout) = self.active_helper_scan
                             {
@@ -3393,11 +3634,21 @@ impl<'a> SummaryAnalyzer<'a> {
                                 pc_off,
                                 "mutating numeric `buffer` workspace".to_owned(),
                             ));
-                        } else if matches!(role, ScanRole::Tx { .. })
-                            && let Some(ref mut tw) = tx_writes
-                        {
+                        } else if matches!(role, ScanRole::Tx { .. }) {
+                            let op_range = self.lookup_op_range(mod_id, fn_id, op_idx);
                             for &bw in &hs.buffer_writes {
-                                tw.0.insert(ModelPath::Buffer(bw));
+                                self.active_tx_write_sites.push(TxWriteSite {
+                                    op_idx,
+                                    pc_off,
+                                    op_range: op_range.clone(),
+                                    paths: vec![ModelPath::Buffer(bw)],
+                                    elem_domain_writes: Vec::new(),
+                                    kind: TxWriteKind::BufferWrite {
+                                        buffer_id: bw,
+                                        via_helper: true,
+                                    },
+                                    in_branch: false,
+                                });
                             }
                         }
                     }
@@ -3439,10 +3690,7 @@ impl<'a> SummaryAnalyzer<'a> {
                                 ScanRole::View { .. }
                                     | ScanRole::EventHandler { .. }
                                     | ScanRole::Subscriptions
-                            ) && hs
-                                .param_writes
-                                .get(ai)
-                                .is_some_and(|w| !w.is_empty())
+                            ) && hs.param_writes.get(ai).is_some_and(|w| !w.is_empty())
                             {
                                 let sp = self.prog.span_at_offset(mod_id, pc_off);
                                 self.prog.diagnostics.push(UiDiagnostic::for_code(
@@ -3458,78 +3706,120 @@ impl<'a> SummaryAnalyzer<'a> {
                             }
                             // Propagate helper writes & element-domain writes & sub-tx calls into `tx`!
                             if matches!(role, ScanRole::Tx { .. }) {
-                                let helper_mutates = hs
-                                    .param_writes
-                                    .get(ai)
-                                    .is_some_and(|w| !w.is_empty())
-                                    || hs
-                                        .param_elem_domain_writes
-                                        .get(ai)
-                                        .is_some_and(|ew| !ew.is_empty())
-                                    || hs.calls_sub_tx.iter().any(|(c_pi, ..)| *c_pi == ai)
-                                    || !hs.buffer_writes.is_empty();
+                                let helper_mutates =
+                                    hs.param_writes.get(ai).is_some_and(|w| !w.is_empty())
+                                        || hs
+                                            .param_elem_domain_writes
+                                            .get(ai)
+                                            .is_some_and(|ew| !ew.is_empty())
+                                        || hs.calls_sub_tx.iter().any(|(c_pi, ..)| *c_pi == ai)
+                                        || !hs.buffer_writes.is_empty()
+                                        || hs.may_write_unknown;
                                 if helper_mutates && h.role == ModuleRole::App {
                                     self.active_tx_has_uncovered_calls = true;
                                 }
-                                if let Some(ref mut tw) = tx_writes {
-                                    if let Some(h_pwrites) = hs.param_writes.get(ai) {
-                                        for wp in h_pwrites {
-                                            if *is_array_elem {
-                                                tw.1.insert(ModelPath::ArrayElements(
-                                                    fields.clone(),
-                                                ));
-                                                if let Some(et) = ty
-                                                    && let Some(&edom) =
-                                                        self.layout.elem_type_to_domain.get(et)
-                                                {
-                                                    let pair = (edom, wp.clone());
-                                                    if !tw.2.contains(&pair) {
-                                                        tw.2.push(pair);
-                                                    }
-                                                }
-                                                self.collect_ancestor_elem_domain_writes(
-                                                    fields,
-                                                    None,
-                                                    &mut tw.2,
-                                                );
-                                            } else {
-                                                let prefixed = prefix_model_path(fields, wp);
-                                                let anc_fields = match &prefixed {
-                                                    ModelPath::ArrayElements(ap)
-                                                    | ModelPath::Field(ap) => Some(ap.clone()),
-                                                    ModelPath::ArrayStructure(_)
-                                                    | ModelPath::Buffer(_) => None,
-                                                };
-                                                tw.1.insert(prefixed);
-                                                if let Some(ap) = anc_fields {
-                                                    self.collect_ancestor_elem_domain_writes(
-                                                        &ap,
-                                                        None,
-                                                        &mut tw.2,
-                                                    );
+                                let mut site_paths = Vec::new();
+                                let mut site_elem_writes = Vec::new();
+                                if let Some(h_pwrites) = hs.param_writes.get(ai) {
+                                    for wp in h_pwrites {
+                                        if *is_array_elem {
+                                            let mp = ModelPath::ArrayElements(fields.clone());
+                                            if !site_paths.contains(&mp) {
+                                                site_paths.push(mp);
+                                            }
+                                            if let Some(et) = ty
+                                                && let Some(&edom) =
+                                                    self.layout.elem_type_to_domain.get(et)
+                                            {
+                                                let pair = (edom, wp.clone());
+                                                if !site_elem_writes.contains(&pair) {
+                                                    site_elem_writes.push(pair);
                                                 }
                                             }
-                                        }
-                                    }
-                                    if let Some(h_ew) = hs.param_elem_domain_writes.get(ai) {
-                                        for pair in h_ew {
-                                            if !tw.2.contains(pair) {
-                                                tw.2.push(pair.clone());
+                                            self.collect_ancestor_elem_domain_writes(
+                                                fields,
+                                                None,
+                                                &mut site_elem_writes,
+                                            );
+                                        } else {
+                                            let prefixed = prefix_model_path(fields, wp);
+                                            let anc_fields = match &prefixed {
+                                                ModelPath::ArrayElements(ap)
+                                                | ModelPath::Field(ap) => Some(ap.clone()),
+                                                ModelPath::ArrayStructure(_)
+                                                | ModelPath::Buffer(_) => None,
+                                            };
+                                            if !site_paths.contains(&prefixed) {
+                                                site_paths.push(prefixed);
+                                            }
+                                            if let Some(ap) = anc_fields {
+                                                self.collect_ancestor_elem_domain_writes(
+                                                    &ap,
+                                                    None,
+                                                    &mut site_elem_writes,
+                                                );
                                             }
                                         }
                                     }
                                 }
-                                for &(c_pi, sub_tid, ref sub_fields, sub_is_elem) in
-                                    &hs.calls_sub_tx
+                                if let Some(h_ew) = hs.param_elem_domain_writes.get(ai) {
+                                    for pair in h_ew {
+                                        if !site_elem_writes.contains(pair) {
+                                            site_elem_writes.push(pair.clone());
+                                        }
+                                    }
+                                }
+                                if hs.may_write_unknown {
+                                    // Conservative whole-slice dirtying (`Implementation §2.12`)
+                                    let whole = if *is_array_elem {
+                                        ModelPath::ArrayElements(fields.clone())
+                                    } else {
+                                        ModelPath::Field(fields.clone())
+                                    };
+                                    if !site_paths.contains(&whole) {
+                                        site_paths.push(whole);
+                                    }
+                                    self.collect_ancestor_elem_domain_writes(
+                                        fields,
+                                        None,
+                                        &mut site_elem_writes,
+                                    );
+                                }
+                                let has_sub_tx_for_arg =
+                                    hs.calls_sub_tx.iter().any(|(c_pi, ..)| *c_pi == ai);
+                                if !site_paths.is_empty()
+                                    || !site_elem_writes.is_empty()
+                                    || has_sub_tx_for_arg
+                                    || hs.may_write_unknown
                                 {
-                                    if c_pi == ai {
-                                        let mut full_fields = fields.clone();
-                                        full_fields.extend(sub_fields.iter().cloned());
-                                        composed_sub_txs.push((
-                                            sub_tid,
-                                            full_fields,
-                                            *is_array_elem || sub_is_elem,
-                                        ));
+                                    let op_range = self.lookup_op_range(mod_id, fn_id, op_idx);
+                                    let site_idx = self.active_tx_write_sites.len();
+                                    self.active_tx_write_sites.push(TxWriteSite {
+                                        op_idx,
+                                        pc_off,
+                                        op_range,
+                                        paths: site_paths,
+                                        elem_domain_writes: site_elem_writes,
+                                        kind: TxWriteKind::HelperCall {
+                                            helper_id: hid,
+                                            helper_name: h.local_name.clone(),
+                                            may_write_unknown: hs.may_write_unknown,
+                                        },
+                                        in_branch: true,
+                                    });
+                                    for &(c_pi, sub_tid, ref sub_fields, sub_is_elem) in
+                                        &hs.calls_sub_tx
+                                    {
+                                        if c_pi == ai {
+                                            let mut full_fields = fields.clone();
+                                            full_fields.extend(sub_fields.iter().cloned());
+                                            composed_sub_txs.push((
+                                                sub_tid,
+                                                full_fields,
+                                                *is_array_elem || sub_is_elem,
+                                                site_idx,
+                                            ));
+                                        }
                                     }
                                 }
                             }
@@ -3744,14 +4034,22 @@ impl<'a> SummaryAnalyzer<'a> {
                             }
                             if matches!(role, ScanRole::Tx { .. }) {
                                 self.active_tx_has_uncovered_calls = true;
-                                if let Some(ref mut tw) = tx_writes {
-                                    tw.1.insert(mp);
-                                    self.collect_ancestor_elem_domain_writes(
-                                        fields,
-                                        None,
-                                        &mut tw.2,
-                                    );
-                                }
+                                let op_range = self.lookup_op_range(mod_id, fn_id, op_idx);
+                                let mut site_elem_writes = Vec::new();
+                                self.collect_ancestor_elem_domain_writes(
+                                    fields,
+                                    None,
+                                    &mut site_elem_writes,
+                                );
+                                self.active_tx_write_sites.push(TxWriteSite {
+                                    op_idx,
+                                    pc_off,
+                                    op_range,
+                                    paths: vec![mp],
+                                    elem_domain_writes: site_elem_writes,
+                                    kind: TxWriteKind::UnknownCallWrite,
+                                    in_branch: true,
+                                });
                             } else if matches!(role, ScanRole::Helper) {
                                 let mut extra_ed = Vec::new();
                                 self.collect_ancestor_elem_domain_writes(
@@ -3759,13 +4057,14 @@ impl<'a> SummaryAnalyzer<'a> {
                                     None,
                                     &mut extra_ed,
                                 );
-                                if let Some(ref mut hout) = self.active_helper_scan
-                                    && pi < hout.param_writes.len()
-                                {
-                                    hout.param_writes[pi].insert(mp);
-                                    for pair in extra_ed {
-                                        if !hout.param_elem_domain_writes[pi].contains(&pair) {
-                                            hout.param_elem_domain_writes[pi].push(pair);
+                                if let Some(ref mut hout) = self.active_helper_scan {
+                                    hout.may_write_unknown = true;
+                                    if pi < hout.param_writes.len() {
+                                        hout.param_writes[pi].insert(mp);
+                                        for pair in extra_ed {
+                                            if !hout.param_elem_domain_writes[pi].contains(&pair) {
+                                                hout.param_elem_domain_writes[pi].push(pair);
+                                            }
                                         }
                                     }
                                 }
@@ -3793,7 +4092,7 @@ impl<'a> SummaryAnalyzer<'a> {
         is_conditional: bool,
         param_reads: &mut [BTreeSet<ModelPath>],
         impure_site: &mut Option<(ModuleId, usize, String)>,
-        tx_writes: &mut (
+        _tx_writes: &mut (
             BTreeSet<ModelPath>,
             BTreeSet<ModelPath>,
             Vec<(DomainId, ModelPath)>,
@@ -3987,25 +4286,29 @@ impl<'a> SummaryAnalyzer<'a> {
                                     alloc_store_count,
                                 );
                             }
-                            let s_mp = ModelPath::ArrayStructure(fields.clone());
-                            if is_conditional {
-                                tx_writes.1.insert(s_mp);
-                                if also_elems_method {
-                                    tx_writes.1.insert(ModelPath::ArrayElements(fields.clone()));
-                                }
-                            } else {
-                                tx_writes.0.insert(s_mp);
-                                if also_elems_method {
-                                    tx_writes.0.insert(ModelPath::ArrayElements(fields.clone()));
-                                }
-                            }
+                            let op_range = self.lookup_op_range(mod_id, fn_id, op_idx);
+                            let mut site_paths = vec![ModelPath::ArrayStructure(fields.clone())];
+                            let mut site_elem_writes = Vec::new();
                             if also_elems_method {
+                                site_paths.push(ModelPath::ArrayElements(fields.clone()));
                                 self.collect_ancestor_elem_domain_writes(
                                     fields,
                                     None,
-                                    &mut tx_writes.2,
+                                    &mut site_elem_writes,
                                 );
                             }
+                            self.active_tx_write_sites.push(TxWriteSite {
+                                op_idx,
+                                pc_off,
+                                op_range,
+                                paths: site_paths,
+                                elem_domain_writes: site_elem_writes,
+                                kind: TxWriteKind::ArrayMethod {
+                                    arr_chain: fields.clone(),
+                                    method: mname.clone(),
+                                },
+                                in_branch: is_conditional,
+                            });
                             if matches!(
                                 mname.as_str(),
                                 "splice"

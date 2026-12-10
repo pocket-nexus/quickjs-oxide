@@ -29,6 +29,11 @@ use crate::engine::compiler::ui::model::{FlatArgShape, FlatScalarKind, ModelLayo
 use crate::engine::compiler::ui::module_graph::{
     IntrinsicKind, LinkedProgram, ModuleId, ResolvedSymbol, closure_name_string, ir_const_string,
 };
+use crate::engine::compiler::ui::plan::{
+    PlannedAnchor, PlannedBinding, PlannedBindingKind, PlannedChildUnit, PlannedCleanup,
+    PlannedHandler, PlannedNode, PlannedParent, PlannedRegion, PlannedRegionKind,
+    PlannedRegistration, PlannedRoot, UnitSlotCounts, ViewPlan, ViewUnitPlan, verify_view_plan,
+};
 use crate::engine::compiler::ui::reference::{
     BundleModuleLinks, CompiledClassAttr, CondClassInput, ProgramStyles, find_n_values_end_until,
     insn_stack_effect, split_balanced_arg_slices,
@@ -104,6 +109,7 @@ pub struct CompiledViews {
     pub extra_module_closures: BTreeMap<ModuleId, Vec<(u16, ModuleClosureTarget)>>,
     pub component_reports: Vec<ComponentSlotReport>,
     pub ownership_obligations: Vec<OwnershipObligation>,
+    pub view_plan: ViewPlan,
 }
 
 /// Cached framework kernel `bundle_fn` locals looked up once from `/__perceus_ui__/index.ts`.
@@ -586,6 +592,14 @@ struct UnitBuilders {
     /// Accumulated Domain 0 read paths inside this unit (for subtree early-out!).
     read_paths_d0: BTreeSet<ModelPath>,
     has_local_state: bool,
+    // Shadow `ViewPlan` recording (`Implementation §2.12`)
+    plan_label: String,
+    plan_nodes: Vec<PlannedNode>,
+    plan_bindings: Vec<PlannedBinding>,
+    plan_handlers: Vec<PlannedHandler>,
+    plan_regions: Vec<PlannedRegion>,
+    plan_child_units: Vec<PlannedChildUnit>,
+    plan_registrations: Vec<PlannedRegistration>,
 }
 
 enum UnmountCleanup {
@@ -621,6 +635,49 @@ enum UnmountCleanup {
     PopFocusScope {
         scope_num_slot: usize,
     },
+}
+
+impl UnmountCleanup {
+    fn to_planned(&self) -> PlannedCleanup {
+        match self {
+            Self::ChildUnit {
+                inst_num_slot,
+                always_destroy_host,
+                ..
+            } => PlannedCleanup::ChildUnit {
+                inst_num_slot: *inst_num_slot,
+                always_destroy_host: *always_destroy_host,
+            },
+            Self::BranchRegion {
+                region_num_slot,
+                branch_unmounts,
+            } => PlannedCleanup::BranchRegion {
+                region_num_slot: *region_num_slot,
+                branch_count: branch_unmounts.len(),
+            },
+            Self::ListRegion {
+                region_num_slot, ..
+            } => PlannedCleanup::ListRegion {
+                region_num_slot: *region_num_slot,
+            },
+            Self::FreeRegion { region_num_slot } => PlannedCleanup::FreeRegion {
+                region_num_slot: *region_num_slot,
+            },
+            Self::DestroyNode { node_slot, always } => PlannedCleanup::DestroyNode {
+                node_slot: *node_slot,
+                always: *always,
+            },
+            Self::TextInputNode { node_slot } => PlannedCleanup::TextInputNode {
+                node_slot: *node_slot,
+            },
+            Self::ScrollNode { node_slot } => PlannedCleanup::ScrollNode {
+                node_slot: *node_slot,
+            },
+            Self::PopFocusScope { scope_num_slot } => PlannedCleanup::PopFocusScope {
+                scope_num_slot: *scope_num_slot,
+            },
+        }
+    }
 }
 
 impl UnitBuilders {
@@ -703,6 +760,8 @@ pub(crate) struct ViewCompiler<'a> {
     extra_closures: BTreeMap<ModuleId, Vec<(u16, ModuleClosureTarget)>>,
     component_reports: Vec<ComponentSlotReport>,
     obligations: Vec<OwnershipObligation>,
+    view_plan: ViewPlan,
+    last_finalized_unit_id: usize,
 }
 
 /// Compile all reachable views, hoisted handlers, and subscriptions into `StackFnBuilder` functions!
@@ -797,6 +856,8 @@ pub(crate) fn compile_views(
         extra_closures: BTreeMap::new(),
         component_reports: Vec::new(),
         obligations: Vec::new(),
+        view_plan: ViewPlan::default(),
+        last_finalized_unit_id: 0,
     };
 
     // 1. Compile root `view` component if present
@@ -828,6 +889,7 @@ pub(crate) fn compile_views(
                 vc.dirty.component_root_subtree_masks.get(root_cid).cloned(),
                 None,
             )?;
+        vc.view_plan.root_unit_id = Some(vc.last_finalized_unit_id);
         vc.component_reports.push(slot_rep);
 
         // Wrap `root_mount(m)` -> `root_inst = last_mounted_inst` and `root_patch(m)` -> `patch(m, root_inst)` (`TreeBorrow`)!
@@ -920,6 +982,15 @@ pub(crate) fn compile_views(
     let has_events = !vc.event_groups.is_empty();
     let event_dispatcher_local = vc.build_central_event_dispatcher()?;
 
+    // 4. Shadow `ViewPlan` Verifier (`Implementation §2.12`)
+    if let Err(violations) = verify_view_plan(&vc.view_plan, vc.dirty) {
+        return Err(format!(
+            "ViewPlan verification failed ({} violation(s)): {}",
+            violations.len(),
+            violations.join("; ")
+        ));
+    }
+
     Ok(CompiledViews {
         root_mount_local,
         root_direct_patch,
@@ -933,6 +1004,7 @@ pub(crate) fn compile_views(
         extra_module_closures: vc.extra_closures,
         component_reports: vc.component_reports,
         ownership_obligations: vc.obligations,
+        view_plan: vc.view_plan,
     })
 }
 
@@ -976,7 +1048,7 @@ impl<'a> ViewCompiler<'a> {
 
     fn open_unit(
         &mut self,
-        _label: &str,
+        label: &str,
         ctx_arg_hints: &[(String, TsTypeHint)],
     ) -> Result<(UnitBuilders, UnitSlotPlaceholders), String> {
         let uid = self.next_unit_id;
@@ -1102,6 +1174,13 @@ impl<'a> ViewCompiler<'a> {
             cleanups: Vec::new(),
             read_paths_d0: BTreeSet::new(),
             has_local_state: false,
+            plan_label: label.to_owned(),
+            plan_nodes: Vec::new(),
+            plan_bindings: Vec::new(),
+            plan_handlers: Vec::new(),
+            plan_regions: Vec::new(),
+            plan_child_units: Vec::new(),
+            plan_registrations: Vec::new(),
         };
         let ph = UnitSlotPlaceholders {
             pc_nodes,
@@ -1314,6 +1393,7 @@ impl<'a> ViewCompiler<'a> {
             .first()
             .map(|d| d.read_mask_for(&unit.read_paths_d0))
             .unwrap_or_default();
+        let has_override_subtree_mask = override_subtree_mask.is_some();
         let computed_mask = if let Some(mut ov) = override_subtree_mask {
             ov.union_with(&direct_mask);
             ov
@@ -1762,7 +1842,7 @@ impl<'a> ViewCompiler<'a> {
             let dest_cv =
                 unit.unmount
                     .capture_parent_local(self.k.destroy, "__pui_destroy", false, false)?;
-            for rslot in destroyable_root_slots {
+            for &rslot in &destroyable_root_slots {
                 unit.unmount.emit(Instruction::GetVarRef(dest_cv));
                 Self::emit_read_nodes_slot(&mut unit.unmount, self.k.nodes, unit.u_nb, rslot)?;
                 unit.unmount.emit(Instruction::Call(1));
@@ -1811,6 +1891,51 @@ impl<'a> ViewCompiler<'a> {
             self.obligations
                 .push((unit.patch_name.clone(), mod_id, span, false));
         }
+
+        let mut emitted_cleanups: Vec<PlannedCleanup> = unit
+            .cleanups
+            .iter()
+            .map(UnmountCleanup::to_planned)
+            .collect();
+        for &rslot in &destroyable_root_slots {
+            emitted_cleanups.push(PlannedCleanup::DestroyNode {
+                node_slot: rslot,
+                always: false,
+            });
+        }
+        let unit_plan = ViewUnitPlan {
+            unit_id: unit.unit_id,
+            label: if report_name.is_empty() {
+                unit.plan_label.clone()
+            } else {
+                report_name.to_owned()
+            },
+            comp_type_id: unit.comp_type_id,
+            ctx_arg_count: unit.ctx_arg_count,
+            slot_counts: UnitSlotCounts {
+                nodes: unit.node_slots,
+                nums: unit.num_slots,
+                vals: unit.val_slots,
+                cap_nums: unit.cap_num_slots,
+                cap_strs: unit.cap_str_slots,
+                loc_nums: unit.loc_num_slots,
+                loc_strs: unit.loc_str_slots,
+            },
+            nodes: unit.plan_nodes,
+            roots: roots.iter().map(|r| r.to_planned()).collect(),
+            frag_region_num_slot: frag_region_slot.map(|(rs, _)| rs),
+            bindings: unit.plan_bindings,
+            handlers: unit.plan_handlers,
+            regions: unit.plan_regions,
+            child_units: unit.plan_child_units,
+            registrations: unit.plan_registrations,
+            direct_read_paths_d0: unit.read_paths_d0,
+            subtree_mask: computed_mask.clone(),
+            has_override_subtree_mask,
+            emitted_cleanups,
+        };
+        self.last_finalized_unit_id = unit.unit_id;
+        self.view_plan.units.push(unit_plan);
 
         let slot_report = ComponentSlotReport {
             name: report_name.to_owned(),
@@ -2161,12 +2286,33 @@ enum ParentTarget {
     OverlayRoot,
 }
 
+impl ParentTarget {
+    fn to_planned(self) -> PlannedParent {
+        match self {
+            Self::UnitArg(_) => PlannedParent::UnitArg,
+            Self::NodeSlot(s) => PlannedParent::NodeSlot(s),
+            Self::OverlayRoot => PlannedParent::OverlayRoot,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum AnchorTarget {
     UnitArg(u16),
     Zero,
     NodeSlot(usize),
     NegRegionSlot(usize),
+}
+
+impl AnchorTarget {
+    fn to_planned(self) -> PlannedAnchor {
+        match self {
+            Self::UnitArg(_) => PlannedAnchor::UnitArg,
+            Self::Zero => PlannedAnchor::Zero,
+            Self::NodeSlot(s) => PlannedAnchor::NodeSlot(s),
+            Self::NegRegionSlot(rs) => PlannedAnchor::NegRegionSlot(rs),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2178,6 +2324,22 @@ enum MountRoot {
     },
     RegionSlot(usize),
     ChildHandleSlot(usize),
+}
+
+impl MountRoot {
+    fn to_planned(self) -> PlannedRoot {
+        match self {
+            Self::NodeSlot {
+                slot,
+                destroy_on_unmount,
+            } => PlannedRoot::NodeSlot {
+                slot,
+                destroy_on_unmount,
+            },
+            Self::RegionSlot(rs) => PlannedRoot::RegionSlot(rs),
+            Self::ChildHandleSlot(s) => PlannedRoot::ChildHandleSlot(s),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2286,6 +2448,14 @@ impl<'a> ViewCompiler<'a> {
                         self.emit_push_anchor_ext(&mut unit.mount, m_nb, m_qb, next_anc)?;
                         unit.mount.emit(Instruction::Call(2));
                         unit.mount.emit(Instruction::Drop);
+                        if let Some(reg) = unit
+                            .plan_regions
+                            .iter_mut()
+                            .rev()
+                            .find(|r| r.region_num_slot == rslot)
+                        {
+                            reg.anchor = next_anc.to_planned();
+                        }
                     }
                     next_anc = AnchorTarget::NegRegionSlot(rslot);
                 }
@@ -2487,6 +2657,7 @@ impl<'a> ViewCompiler<'a> {
         let span = self.prog.modules[mod_id].tree.functions[fn_id].source.span;
         let parent_ctx_hints = unit.ctx_arg_hints.clone();
         let mut branch_units = Vec::with_capacity(return_jsx_sites.len());
+        let mut branch_unit_ids: Vec<Option<usize>> = Vec::with_capacity(return_jsx_sites.len());
         for (b_idx, &(_, _, jsx_node_id)) in return_jsx_sites.iter().enumerate() {
             let payload = SlotPayload::JsxNode {
                 mod_id,
@@ -2503,6 +2674,7 @@ impl<'a> ViewCompiler<'a> {
                 span,
                 &mut unit.read_paths_d0,
             )?;
+            branch_unit_ids.push(Some(self.last_finalized_unit_id));
             branch_units.push((bm, bp, bu));
         }
 
@@ -2564,6 +2736,13 @@ impl<'a> ViewCompiler<'a> {
         }
 
         let unmount_list = branch_units.into_iter().map(|(_, _, u)| Some(u)).collect();
+        unit.plan_regions.push(PlannedRegion {
+            kind: PlannedRegionKind::MultiReturn,
+            region_num_slot: region_slot,
+            parent: parent.to_planned(),
+            anchor: anchor.to_planned(),
+            child_unit_ids: branch_unit_ids,
+        });
         unit.cleanups.push(UnmountCleanup::BranchRegion {
             region_num_slot: region_slot,
             branch_unmounts: unmount_list,
@@ -2914,6 +3093,9 @@ impl<'a> ViewCompiler<'a> {
                         destroy_on_unmount: true,
                     } = *root
                     {
+                        if let Some(pn) = unit.plan_nodes.iter_mut().find(|n| n.slot == slot) {
+                            pn.is_portal_root = true;
+                        }
                         unit.cleanups.insert(
                             cleanup_mark,
                             UnmountCleanup::DestroyNode {
@@ -3378,6 +3560,38 @@ impl<'a> ViewCompiler<'a> {
     // Built-in Host Elements (`View`, `Text`, `Image`, `TextInput`, `Scroll`, `Sprite`, `Surface`)
     // ========================================================================
 
+    fn record_shadow_binding(
+        &self,
+        unit: &mut UnitBuilders,
+        node_slot: usize,
+        kind: PlannedBindingKind,
+        expr_ops: Option<Range<usize>>,
+        before_reads: &BTreeSet<ModelPath>,
+        before_nums: usize,
+        before_vals: usize,
+    ) {
+        let delta_reads: BTreeSet<ModelPath> = unit
+            .read_paths_d0
+            .difference(before_reads)
+            .cloned()
+            .collect();
+        let dirty_mask = self
+            .dirty
+            .domains
+            .first()
+            .map(|d| d.read_mask_for(&delta_reads))
+            .unwrap_or_default();
+        unit.plan_bindings.push(PlannedBinding {
+            node_slot,
+            kind,
+            expr_ops,
+            read_paths_d0: delta_reads,
+            dirty_mask,
+            num_slots: (before_nums..unit.num_slots).collect(),
+            val_slots: (before_vals..unit.val_slots).collect(),
+        });
+    }
+
     fn emit_host_element(
         &mut self,
         unit: &mut UnitBuilders,
@@ -3408,6 +3622,31 @@ impl<'a> ViewCompiler<'a> {
             None => Some(STYLE_ID_NONE),
             _ => None,
         };
+
+        // Shadow `ViewPlan` node records
+        unit.plan_nodes.push(PlannedNode {
+            slot: node_slot,
+            host_type,
+            parent: parent.to_planned(),
+            anchor: anchor.to_planned(),
+            is_portal_root: false,
+            static_style_id,
+        });
+        if let Some(in_slot) = inner_node_slot {
+            let inner_type = if kind == IntrinsicKind::ElemTextInput {
+                1
+            } else {
+                0
+            };
+            unit.plan_nodes.push(PlannedNode {
+                slot: in_slot,
+                host_type: inner_type,
+                parent: PlannedParent::NodeSlot(node_slot),
+                anchor: PlannedAnchor::Zero,
+                is_portal_root: false,
+                static_style_id: Some(STYLE_ID_NONE),
+            });
+        }
 
         // 2. Create host node in `mount`: `__pui_NODES[nb + node_slot] = __pui_create(host_type, parent, anchor, init_style)`
         {
@@ -3481,8 +3720,20 @@ impl<'a> ViewCompiler<'a> {
         if static_style_id.is_none()
             && let Some(c_attr) = compiled_class
         {
+            let before_reads = unit.read_paths_d0.clone();
+            let before_nums = unit.num_slots;
+            let before_vals = unit.val_slots;
             let style_num_slot = unit.alloc_num_slot();
             self.emit_dynamic_class_update(unit, mod_id, node_slot, style_num_slot, &c_attr, env)?;
+            self.record_shadow_binding(
+                unit,
+                node_slot,
+                PlannedBindingKind::DynamicClass,
+                None,
+                &before_reads,
+                before_nums,
+                before_vals,
+            );
         }
 
         // 4. Process attributes: `style={{ ... }}`, `debugName`, `focusable`, `hitRect`, `src`, `width`, `height`, `value`, `placeholder`, events
@@ -3508,7 +3759,24 @@ impl<'a> ViewCompiler<'a> {
             match name.as_str() {
                 "class" | "key" => {}
                 "style" => {
+                    let before_reads = unit.read_paths_d0.clone();
+                    let before_nums = unit.num_slots;
+                    let before_vals = unit.val_slots;
                     self.emit_style_object_attr(unit, mod_id, owner_fn, node_slot, value, env)?;
+                    if unit.num_slots > before_nums
+                        || unit.val_slots > before_vals
+                        || unit.read_paths_d0.len() > before_reads.len()
+                    {
+                        self.record_shadow_binding(
+                            unit,
+                            node_slot,
+                            PlannedBindingKind::StyleObject,
+                            None,
+                            &before_reads,
+                            before_nums,
+                            before_vals,
+                        );
+                    }
                 }
                 "debugName" => {
                     self.emit_debug_name_attr(unit, mod_id, owner_fn, node_slot, value, env)?;
@@ -3520,7 +3788,24 @@ impl<'a> ViewCompiler<'a> {
                     self.emit_hit_rect_attr(unit, mod_id, owner_fn, node_slot, value, env)?;
                 }
                 "src" if matches!(kind, IntrinsicKind::ElemImage | IntrinsicKind::ElemSprite) => {
+                    let before_reads = unit.read_paths_d0.clone();
+                    let before_nums = unit.num_slots;
+                    let before_vals = unit.val_slots;
                     self.emit_image_src_attr(unit, mod_id, owner_fn, node_slot, value, env)?;
+                    if unit.num_slots > before_nums
+                        || unit.val_slots > before_vals
+                        || unit.read_paths_d0.len() > before_reads.len()
+                    {
+                        self.record_shadow_binding(
+                            unit,
+                            node_slot,
+                            PlannedBindingKind::ImageSrc,
+                            None,
+                            &before_reads,
+                            before_nums,
+                            before_vals,
+                        );
+                    }
                 }
                 "width"
                     if matches!(
@@ -3530,10 +3815,22 @@ impl<'a> ViewCompiler<'a> {
                             | IntrinsicKind::ElemSurface
                     ) =>
                 {
+                    let before_reads = unit.read_paths_d0.clone();
+                    let before_nums = unit.num_slots;
+                    let before_vals = unit.val_slots;
                     let slot = unit.alloc_num_slot();
                     self.emit_numeric_prop_binding(
                         unit, mod_id, owner_fn, node_slot, 1, slot, value, env,
                     )?;
+                    self.record_shadow_binding(
+                        unit,
+                        node_slot,
+                        PlannedBindingKind::StyleProp(1),
+                        None,
+                        &before_reads,
+                        before_nums,
+                        before_vals,
+                    );
                 }
                 "height"
                     if matches!(
@@ -3543,10 +3840,22 @@ impl<'a> ViewCompiler<'a> {
                             | IntrinsicKind::ElemSurface
                     ) =>
                 {
+                    let before_reads = unit.read_paths_d0.clone();
+                    let before_nums = unit.num_slots;
+                    let before_vals = unit.val_slots;
                     let slot = unit.alloc_num_slot();
                     self.emit_numeric_prop_binding(
                         unit, mod_id, owner_fn, node_slot, 2, slot, value, env,
                     )?;
+                    self.record_shadow_binding(
+                        unit,
+                        node_slot,
+                        PlannedBindingKind::StyleProp(2),
+                        None,
+                        &before_reads,
+                        before_nums,
+                        before_vals,
+                    );
                 }
                 "value" if kind == IntrinsicKind::ElemTextInput => {
                     text_input_value = Some(value.clone());
@@ -3595,12 +3904,29 @@ impl<'a> ViewCompiler<'a> {
 
         // Event bindings
         if !event_attrs.is_empty() && !text_input_disabled {
+            let before_cap_nums = unit.cap_num_slots;
+            let before_cap_strs = unit.cap_str_slots;
+            let before_groups = self.event_groups.len();
             self.emit_hoisted_node_events(unit, mod_id, owner_fn, node_slot, &event_attrs, env)?;
+            if self.event_groups.len() > before_groups {
+                let grp = &self.event_groups[self.event_groups.len() - 1];
+                let ev_mask = event_attrs.iter().fold(0i32, |acc, (m, _)| acc | *m);
+                unit.plan_handlers.push(PlannedHandler {
+                    node_slot,
+                    group_id: grp.group_id,
+                    event_mask: ev_mask,
+                    cap_num_slots: (before_cap_nums..unit.cap_num_slots).collect(),
+                    cap_str_slots: (before_cap_strs..unit.cap_str_slots).collect(),
+                });
+            }
         }
 
         // 5. Element content / children
         match kind {
             IntrinsicKind::ElemText => {
+                let before_reads = unit.read_paths_d0.clone();
+                let before_nums = unit.num_slots;
+                let before_vals = unit.val_slots;
                 self.emit_text_element_content(
                     unit,
                     mod_id,
@@ -3609,6 +3935,20 @@ impl<'a> ViewCompiler<'a> {
                     &node.children,
                     env,
                 )?;
+                if unit.num_slots > before_nums
+                    || unit.val_slots > before_vals
+                    || unit.read_paths_d0.len() > before_reads.len()
+                {
+                    self.record_shadow_binding(
+                        unit,
+                        node_slot,
+                        PlannedBindingKind::Text,
+                        None,
+                        &before_reads,
+                        before_nums,
+                        before_vals,
+                    );
+                }
             }
             IntrinsicKind::ElemTextInput => {
                 let in_slot = inner_node_slot.expect("TextInput inner node");
@@ -3830,29 +4170,31 @@ impl<'a> ViewCompiler<'a> {
             (String::new(), 0u16),
             (String::new(), 0u16),
         );
-        let else_unit = if let Some(ep) = else_payload {
-            self.compile_jsx_payload_unit(
+        let (else_unit, else_uid) = if let Some(ep) = else_payload {
+            let u = self.compile_jsx_payload_unit(
                 "show_else",
                 &ep,
                 &parent_ctx_hints,
                 &[],
                 span,
                 &mut unit.read_paths_d0,
-            )?
+            )?;
+            (u, Some(self.last_finalized_unit_id))
         } else {
-            dummy_empty.clone()
+            (dummy_empty.clone(), None)
         };
-        let then_unit = if let Some(tp) = then_payload {
-            self.compile_jsx_payload_unit(
+        let (then_unit, then_uid) = if let Some(tp) = then_payload {
+            let u = self.compile_jsx_payload_unit(
                 "show_then",
                 &tp,
                 &parent_ctx_hints,
                 &then_extra_bindings,
                 span,
                 &mut unit.read_paths_d0,
-            )?
+            )?;
+            (u, Some(self.last_finalized_unit_id))
         } else {
-            dummy_empty
+            (dummy_empty, None)
         };
         let branch_units = vec![else_unit.clone(), then_unit.clone()];
 
@@ -3917,6 +4259,13 @@ impl<'a> ViewCompiler<'a> {
             )?;
         }
 
+        unit.plan_regions.push(PlannedRegion {
+            kind: PlannedRegionKind::InlineCond,
+            region_num_slot: region_slot,
+            parent: parent.to_planned(),
+            anchor: anchor.to_planned(),
+            child_unit_ids: vec![else_uid, then_uid],
+        });
         unit.cleanups.push(UnmountCleanup::BranchRegion {
             region_num_slot: region_slot,
             branch_unmounts: vec![
@@ -3947,6 +4296,8 @@ impl<'a> ViewCompiler<'a> {
             (String::new(), 0u16),
         );
         let mut branch_units = Vec::with_capacity(arms.len() + usize::from(else_payload.is_some()));
+        let mut branch_unit_ids: Vec<Option<usize>> =
+            Vec::with_capacity(arms.len() + usize::from(else_payload.is_some()));
         let mut unmount_list = Vec::with_capacity(arms.len() + usize::from(else_payload.is_some()));
         let mut arm_branch_ids = Vec::with_capacity(arms.len());
         for (idx, (_, pl_opt)) in arms.iter().enumerate() {
@@ -3960,10 +4311,12 @@ impl<'a> ViewCompiler<'a> {
                     &mut unit.read_paths_d0,
                 )?;
                 arm_branch_ids.push(branch_units.len() as i32);
+                branch_unit_ids.push(Some(self.last_finalized_unit_id));
                 unmount_list.push(Some(u.2.clone()));
                 branch_units.push(u);
             } else {
                 arm_branch_ids.push(-1);
+                branch_unit_ids.push(None);
                 unmount_list.push(None);
                 branch_units.push(dummy_empty.clone());
             }
@@ -3978,6 +4331,7 @@ impl<'a> ViewCompiler<'a> {
                 span,
                 &mut unit.read_paths_d0,
             )?;
+            branch_unit_ids.push(Some(self.last_finalized_unit_id));
             unmount_list.push(Some(u.2.clone()));
             branch_units.push(u);
             idx
@@ -4057,6 +4411,13 @@ impl<'a> ViewCompiler<'a> {
             )?;
         }
 
+        unit.plan_regions.push(PlannedRegion {
+            kind: PlannedRegionKind::InlineMultiBranch,
+            region_num_slot: region_slot,
+            parent: parent.to_planned(),
+            anchor: anchor.to_planned(),
+            child_unit_ids: branch_unit_ids,
+        });
         unit.cleanups.push(UnmountCleanup::BranchRegion {
             region_num_slot: region_slot,
             branch_unmounts: unmount_list,
@@ -4102,29 +4463,31 @@ impl<'a> ViewCompiler<'a> {
             (String::new(), 0u16),
             (String::new(), 0u16),
         );
-        let else_unit = if let Some(ep) = else_payload {
-            self.compile_jsx_payload_unit(
+        let (else_unit, else_uid) = if let Some(ep) = else_payload {
+            let u = self.compile_jsx_payload_unit(
                 "defer_fb",
                 &ep,
                 &parent_ctx_hints,
                 &[],
                 node.span,
                 &mut unit.read_paths_d0,
-            )?
+            )?;
+            (u, Some(self.last_finalized_unit_id))
         } else {
-            dummy_empty.clone()
+            (dummy_empty.clone(), None)
         };
-        let then_unit = if let Some(tp) = then_payload {
-            self.compile_jsx_payload_unit(
+        let (then_unit, then_uid) = if let Some(tp) = then_payload {
+            let u = self.compile_jsx_payload_unit(
                 "defer_body",
                 &tp,
                 &parent_ctx_hints,
                 &[],
                 node.span,
                 &mut unit.read_paths_d0,
-            )?
+            )?;
+            (u, Some(self.last_finalized_unit_id))
         } else {
-            dummy_empty
+            (dummy_empty, None)
         };
         let branch_units = vec![else_unit.clone(), then_unit.clone()];
 
@@ -4234,6 +4597,13 @@ impl<'a> ViewCompiler<'a> {
             )?;
         }
 
+        unit.plan_regions.push(PlannedRegion {
+            kind: PlannedRegionKind::Defer,
+            region_num_slot: region_slot,
+            parent: parent.to_planned(),
+            anchor: anchor.to_planned(),
+            child_unit_ids: vec![else_uid, then_uid],
+        });
         unit.cleanups.push(UnmountCleanup::BranchRegion {
             region_num_slot: region_slot,
             branch_unmounts: vec![
@@ -4339,6 +4709,8 @@ impl<'a> ViewCompiler<'a> {
 
         let parent_ctx_hints = unit.ctx_arg_hints.clone();
         let mut branch_units = Vec::with_capacity(match_arms.len() + usize::from(has_fb));
+        let mut branch_unit_ids: Vec<Option<usize>> =
+            Vec::with_capacity(match_arms.len() + usize::from(has_fb));
         let mut unmount_list = Vec::with_capacity(match_arms.len() + usize::from(has_fb));
         for (idx, (_, pl_opt, extra)) in match_arms.iter().enumerate() {
             if let Some(pl) = pl_opt {
@@ -4350,9 +4722,11 @@ impl<'a> ViewCompiler<'a> {
                     node.span,
                     &mut unit.read_paths_d0,
                 )?;
+                branch_unit_ids.push(Some(self.last_finalized_unit_id));
                 unmount_list.push(Some(u.2.clone()));
                 branch_units.push(u);
             } else {
+                branch_unit_ids.push(None);
                 unmount_list.push(None);
                 branch_units.push(((String::new(), 0), (String::new(), 0), (String::new(), 0)));
             }
@@ -4367,6 +4741,7 @@ impl<'a> ViewCompiler<'a> {
                 node.span,
                 &mut unit.read_paths_d0,
             )?;
+            branch_unit_ids.push(Some(self.last_finalized_unit_id));
             unmount_list.push(Some(u.2.clone()));
             branch_units.push(u);
             idx
@@ -4446,6 +4821,13 @@ impl<'a> ViewCompiler<'a> {
             )?;
         }
 
+        unit.plan_regions.push(PlannedRegion {
+            kind: PlannedRegionKind::Switch,
+            region_num_slot: region_slot,
+            parent: parent.to_planned(),
+            anchor: anchor.to_planned(),
+            child_unit_ids: branch_unit_ids,
+        });
         unit.cleanups.push(UnmountCleanup::BranchRegion {
             region_num_slot: region_slot,
             branch_unmounts: unmount_list,
@@ -4941,6 +5323,7 @@ impl<'a> ViewCompiler<'a> {
             )?;
             ((rm, rp, ru), true)
         };
+        let row_unit_id = self.last_finalized_unit_id;
         unit.read_paths_d0.extend(row_read_paths_d0.iter().cloned());
 
         // Optional `fallback` unit when list is empty (`len === 0`)
@@ -4957,7 +5340,7 @@ impl<'a> ViewCompiler<'a> {
                 node.span,
                 &mut unit.read_paths_d0,
             )?;
-            Some((fb_slot, u))
+            Some((fb_slot, u, self.last_finalized_unit_id))
         } else {
             None
         };
@@ -4997,7 +5380,7 @@ impl<'a> ViewCompiler<'a> {
                 unit.mount.emit(Instruction::CallMethod(1));
                 unit.mount.emit(Instruction::Drop);
             }
-            if let Some((fb_slot, _)) = &fb_unit_opt {
+            if let Some((fb_slot, _, _)) = &fb_unit_opt {
                 Self::emit_write_nums_slot(&mut unit.mount, self.k.nums, m_qb, *fb_slot, |b2| {
                     b2.push_i32(0);
                     Ok(())
@@ -5508,7 +5891,7 @@ impl<'a> ViewCompiler<'a> {
                 )?;
 
                 // Handle `<For fallback={...}>` when `__pui_regionCount(reg_loc) === 0`!
-                if let Some((fb_slot, ((fbm_n, fbm_l), (fbp_n, fbp_l), (fbu_n, fbu_l)))) =
+                if let Some((fb_slot, ((fbm_n, fbm_l), (fbp_n, fbp_l), (fbu_n, fbu_l)), _)) =
                     &fb_unit_opt
                 {
                     let rc_cv = b.capture_parent_local(
@@ -5628,7 +6011,15 @@ impl<'a> ViewCompiler<'a> {
             }
         }
 
-        if let Some((fb_slot, (_, _, fbu))) = fb_unit_opt {
+        if let Some((fb_slot, (_, _, fbu), fb_uid)) = fb_unit_opt {
+            unit.plan_child_units.push(PlannedChildUnit {
+                inst_num_slot: fb_slot,
+                root_node_slot: None,
+                child_unit_id: fb_uid,
+                always_destroy_host: true,
+                parent: parent.to_planned(),
+                anchor: anchor.to_planned(),
+            });
             unit.cleanups.push(UnmountCleanup::ChildUnit {
                 inst_num_slot: fb_slot,
                 root_node_slot: 0,
@@ -5636,6 +6027,13 @@ impl<'a> ViewCompiler<'a> {
                 always_destroy_host: true,
             });
         }
+        unit.plan_regions.push(PlannedRegion {
+            kind: PlannedRegionKind::For,
+            region_num_slot: region_slot,
+            parent: parent.to_planned(),
+            anchor: anchor.to_planned(),
+            child_unit_ids: vec![Some(row_unit_id)],
+        });
         unit.cleanups.push(UnmountCleanup::ListRegion {
             region_num_slot: region_slot,
             row_unmount: (ru_name, ru_loc),
@@ -5983,6 +6381,7 @@ impl<'a> ViewCompiler<'a> {
                 node.span,
                 &mut unit.read_paths_d0,
             )?;
+        let idx_row_uid = self.last_finalized_unit_id;
 
         let region_slot = unit.alloc_num_slot();
         {
@@ -6189,6 +6588,13 @@ impl<'a> ViewCompiler<'a> {
             b.emit(Instruction::Drop);
         }
 
+        unit.plan_regions.push(PlannedRegion {
+            kind: PlannedRegionKind::Index,
+            region_num_slot: region_slot,
+            parent: parent.to_planned(),
+            anchor: anchor.to_planned(),
+            child_unit_ids: vec![Some(idx_row_uid)],
+        });
         unit.cleanups.push(UnmountCleanup::ListRegion {
             region_num_slot: region_slot,
             row_unmount: (ru_name, ru_loc),
@@ -6261,6 +6667,10 @@ impl<'a> ViewCompiler<'a> {
             unit.mount.emit(Instruction::Call(1));
             unit.mount.emit(Instruction::Drop);
             unit.mount.bind_label(skip_push)?;
+            unit.plan_registrations
+                .push(PlannedRegistration::FocusScope {
+                    scope_num_slot: scope_slot,
+                });
             unit.cleanups.push(UnmountCleanup::PopFocusScope {
                 scope_num_slot: scope_slot,
             });
@@ -6400,6 +6810,7 @@ impl<'a> ViewCompiler<'a> {
                 None,
                 Some(&mut unit.read_paths_d0),
             )?;
+        let child_unit_id = self.last_finalized_unit_id;
         if comp.role == crate::engine::compiler::ui::module_graph::ModuleRole::App {
             self.component_reports.push(slot_rep);
         }
@@ -6473,6 +6884,14 @@ impl<'a> ViewCompiler<'a> {
             unit.patch.emit(Instruction::Drop);
         }
 
+        unit.plan_child_units.push(PlannedChildUnit {
+            inst_num_slot: child_inst_slot,
+            root_node_slot: Some(child_node_slot),
+            child_unit_id,
+            always_destroy_host: matches!(parent, ParentTarget::OverlayRoot),
+            parent: parent.to_planned(),
+            anchor: anchor.to_planned(),
+        });
         unit.cleanups.push(UnmountCleanup::ChildUnit {
             inst_num_slot: child_inst_slot,
             root_node_slot: child_node_slot,
@@ -9067,6 +9486,8 @@ impl<'a> ViewCompiler<'a> {
             unit.mount.emit(Instruction::Drop);
         }
 
+        unit.plan_registrations
+            .push(PlannedRegistration::TextInput { node_slot });
         unit.cleanups
             .push(UnmountCleanup::TextInputNode { node_slot });
         Ok(())
@@ -9190,6 +9611,8 @@ impl<'a> ViewCompiler<'a> {
             b.emit(Instruction::Drop);
         }
 
+        unit.plan_registrations
+            .push(PlannedRegistration::Scroll { node_slot });
         unit.cleanups.push(UnmountCleanup::ScrollNode { node_slot });
         Ok(())
     }

@@ -37,6 +37,7 @@ use crate::engine::compiler::ui::model::{
 use crate::engine::compiler::ui::module_graph::{
     IntrinsicKind, LinkedProgram, ModuleId, ModuleRole, ResolvedSymbol, ir_const_string,
 };
+use crate::engine::compiler::ui::plan::TxShadowDiffEntry;
 use crate::engine::compiler::ui::reference::{
     BundleModuleLinks, find_n_values_end_until, insn_stack_effect, simple_insn_stack_delta,
     split_balanced_arg_slices,
@@ -302,6 +303,7 @@ pub struct CompiledTransactions {
     pub extra_module_closures: BTreeMap<ModuleId, Vec<(u16, ModuleClosureTarget)>>,
     pub split_functions: Vec<SplitFunctionRecord>,
     pub ownership_obligations: Vec<OwnershipObligation>,
+    pub shadow_diffs: Vec<TxShadowDiffEntry>,
 }
 
 #[must_use]
@@ -1498,6 +1500,7 @@ pub(crate) fn compile_transactions(
     let mut txs_meta = Vec::with_capacity(prog.txs.len());
     let mut by_tx_id = BTreeMap::new();
     let mut split_functions = Vec::new();
+    let mut shadow_diffs = Vec::new();
 
     // First pre-allocate a `bundle_fn` local slot for every compiled transaction function
     // so sub-transaction composition (`subTx(d.sub, ...)`) can reference any sibling `tx`!
@@ -1593,6 +1596,7 @@ pub(crate) fn compile_transactions(
                 &compiled_fn_name,
                 strict_mode,
                 &mut split_functions,
+                &mut shadow_diffs,
             )?
         };
 
@@ -1689,6 +1693,7 @@ pub(crate) fn compile_transactions(
         extra_module_closures,
         split_functions,
         ownership_obligations: cache.obligations,
+        shadow_diffs,
     })
 }
 
@@ -1885,6 +1890,7 @@ fn rewrite_authored_tx_ir_in_place(
     compiled_fn_name: &str,
     strict_mode: bool,
     split_functions: &mut Vec<SplitFunctionRecord>,
+    shadow_diffs: &mut Vec<TxShadowDiffEntry>,
 ) -> Result<Vec<String>, String> {
     let tx = prog.txs[tx_idx].clone();
     let mod_id = tx.module_id;
@@ -1932,6 +1938,49 @@ fn rewrite_authored_tx_ir_in_place(
         .txs
         .get(tx_idx)
         .is_some_and(|s| s.has_uncovered_calls);
+    // Shadow tracking of original source byte offsets for `TxPlan` vs `tx.rs` cross-check (`Implementation §2.12`)
+    let mut op_meta: Vec<(usize, bool)> = {
+        let func = &prog.modules[mod_id].tree.functions[fn_id];
+        let mut cur_pc = func.source.span.start.byte_offset;
+        func.ops
+            .iter()
+            .map(|sop| {
+                if let Some(s) = sop.pc_site {
+                    cur_pc = s.as_usize();
+                }
+                let is_write = matches!(
+                    sop.op,
+                    IrOp::Bytecode(
+                        Instruction::PutField(_)
+                            | Instruction::PutArrayEl
+                            | Instruction::Call(_)
+                            | Instruction::CallMethod(_)
+                    )
+                );
+                (cur_pc, is_write)
+            })
+            .collect()
+    };
+    let mut tx_matched_rewrites: Vec<(usize, &'static str)> = Vec::new();
+    let record_rewrite = |op_meta: &mut Vec<(usize, bool)>,
+                          matched: &mut Vec<(usize, &'static str)>,
+                          cursor: usize,
+                          next_cursor: usize,
+                          new_len: usize,
+                          tag: &'static str| {
+        let suffix_len = new_len.saturating_sub(next_cursor);
+        let old_end = op_meta.len().saturating_sub(suffix_len).max(cursor);
+        let pc = op_meta[cursor..old_end]
+            .iter()
+            .rev()
+            .find(|(_, is_w)| *is_w)
+            .or_else(|| op_meta.get(cursor))
+            .map_or(0, |(p, _)| *p);
+        matched.push((pc, tag));
+        let repl_len = next_cursor.saturating_sub(cursor);
+        op_meta.splice(cursor..old_end, std::iter::repeat_n((pc, false), repl_len));
+    };
+
     let mut cursor = 0usize;
     loop {
         let ops_len = prog.modules[mod_id].tree.functions[fn_id].ops.len();
@@ -1968,6 +2017,15 @@ fn rewrite_authored_tx_ir_in_place(
             cursor,
             &mut shapes_emitted,
         )? {
+            let new_len = prog.modules[mod_id].tree.functions[fn_id].ops.len();
+            record_rewrite(
+                &mut op_meta,
+                &mut tx_matched_rewrites,
+                cursor,
+                next_cursor,
+                new_len,
+                "nav",
+            );
             cursor = next_cursor;
             continue;
         }
@@ -1989,6 +2047,15 @@ fn rewrite_authored_tx_ir_in_place(
             cursor,
             &mut shapes_emitted,
         )? {
+            let new_len = prog.modules[mod_id].tree.functions[fn_id].ops.len();
+            record_rewrite(
+                &mut op_meta,
+                &mut tx_matched_rewrites,
+                cursor,
+                next_cursor,
+                new_len,
+                "sub_tx",
+            );
             cursor = next_cursor;
             continue;
         }
@@ -2004,6 +2071,15 @@ fn rewrite_authored_tx_ir_in_place(
             dom_id,
             cursor,
         )? {
+            let new_len = prog.modules[mod_id].tree.functions[fn_id].ops.len();
+            record_rewrite(
+                &mut op_meta,
+                &mut tx_matched_rewrites,
+                cursor,
+                next_cursor,
+                new_len,
+                "buffer",
+            );
             cursor = next_cursor;
             continue;
         }
@@ -2026,6 +2102,15 @@ fn rewrite_authored_tx_ir_in_place(
             cursor,
             &mut shapes_emitted,
         )? {
+            let new_len = prog.modules[mod_id].tree.functions[fn_id].ops.len();
+            record_rewrite(
+                &mut op_meta,
+                &mut tx_matched_rewrites,
+                cursor,
+                next_cursor,
+                new_len,
+                "draft_mutation",
+            );
             cursor = next_cursor;
             continue;
         }
@@ -2100,6 +2185,35 @@ fn rewrite_authored_tx_ir_in_place(
         has_uncovered_mutations = true;
     }
 
+    // Shadow cross-check: compare `TxPlan::write_sites` against `tx_matched_rewrites` (`Implementation §2.12`)
+    if let Some(plan) = summaries.tx_plans.get(tx_idx) {
+        let mut remaining_tx: Vec<(usize, &'static str)> = tx_matched_rewrites;
+        let mut matched_count = 0usize;
+        let mut plan_only = Vec::new();
+        for site in &plan.write_sites {
+            if !site.kind.expects_direct_tx_rewrite() {
+                continue;
+            }
+            if let Some(pos) = remaining_tx.iter().position(|(pc, _)| *pc == site.pc_off) {
+                remaining_tx.remove(pos);
+                matched_count += 1;
+            } else {
+                plan_only.push((site.pc_off, format!("{:?}", site.kind)));
+            }
+        }
+        let tx_only: Vec<(usize, String)> = remaining_tx
+            .into_iter()
+            .map(|(pc, tag)| (pc, tag.to_owned()))
+            .collect();
+        shadow_diffs.push(TxShadowDiffEntry {
+            tx_id: tx_idx,
+            tx_name: plan.name.clone(),
+            matched_count,
+            plan_only,
+            tx_only,
+        });
+    }
+
     // Step 3: Belt-and-suspenders dirty-bit & dirty-row emission at every `GetArg(0); Return` site!
     // - Always OR `tx_unconditional_masks[tx_idx]` (and union `tx_all_masks[tx_idx]` whenever any
     //   mutation in this `tx` was not rewritten per-site in Step 2, e.g. helper calls / aliases / 2D arrays).
@@ -2113,9 +2227,7 @@ fn rewrite_authored_tx_ir_in_place(
         .get(tx_idx)
         .cloned()
         .unwrap_or_default();
-    if has_uncovered_mutations
-        && let Some(all_m) = dirty.tx_all_masks.get(tx_idx)
-    {
+    if has_uncovered_mutations && let Some(all_m) = dirty.tx_all_masks.get(tx_idx) {
         ret_mask.union_with(all_m);
     }
 
@@ -2124,20 +2236,15 @@ fn rewrite_authored_tx_ir_in_place(
         .get(tx_idx)
         .map(crate::engine::compiler::ui::summary::TxWriteSummary::all_writes)
         .unwrap_or_default();
-    let has_whole_container_array_write = all_writes.iter().any(|w| {
-        matches!(w, ModelPath::Field(p) if field_path_contains_array(layout, slice_ty, p))
-    });
+    let has_whole_container_array_write = all_writes.iter().any(
+        |w| matches!(w, ModelPath::Field(p) if field_path_contains_array(layout, slice_ty, p)),
+    );
     let emit_elem_masks: Vec<(DomainId, DirtyMask)> =
         if has_uncovered_mutations || has_whole_container_array_write {
             dirty
                 .tx_elem_domain_masks
                 .get(tx_idx)
-                .map(|v| {
-                    v.iter()
-                        .filter(|(_, m)| !m.is_zero())
-                        .cloned()
-                        .collect()
-                })
+                .map(|v| v.iter().filter(|(_, m)| !m.is_zero()).cloned().collect())
                 .unwrap_or_default()
         } else {
             Vec::new()
@@ -2331,10 +2438,11 @@ fn type_contains_array(
             if !visited.insert(*sid) {
                 return false;
             }
-            layout
-                .structs
-                .get(*sid)
-                .is_some_and(|st| st.fields.iter().any(|f| type_contains_array(layout, &f.ty, visited)))
+            layout.structs.get(*sid).is_some_and(|st| {
+                st.fields
+                    .iter()
+                    .any(|f| type_contains_array(layout, &f.ty, visited))
+            })
         }
         ModelType::DiscriminatedUnion { variants, .. } => variants
             .iter()
@@ -2631,9 +2739,11 @@ fn rewrite_sub_tx_calls_in_helper_fn(
                     field_kc: kc,
                 }
             } else if arg0.len() >= 3
-                && matches!(ops[arg0.end - 1].op, IrOp::Bytecode(Instruction::GetArrayEl))
-                && let Some(parts) =
-                    split_balanced_arg_slices(ops, arg0.start..(arg0.end - 1), 2)
+                && matches!(
+                    ops[arg0.end - 1].op,
+                    IrOp::Bytecode(Instruction::GetArrayEl)
+                )
+                && let Some(parts) = split_balanced_arg_slices(ops, arg0.start..(arg0.end - 1), 2)
             {
                 WritebackTarget::ArrayEl {
                     arr_range: parts[0].clone(),
@@ -2683,8 +2793,7 @@ fn rewrite_sub_tx_calls_in_helper_fn(
             } => {
                 let tmp_base =
                     alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
-                let tmp_res =
-                    alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+                let tmp_res = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
                 push_relocated_slice(
                     &mut rep,
                     &prog.modules[mod_id].tree.functions[fn_id].ops,
@@ -2747,12 +2856,9 @@ fn rewrite_sub_tx_calls_in_helper_fn(
                 arr_range,
                 idx_range,
             } => {
-                let tmp_arr =
-                    alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
-                let tmp_idx =
-                    alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
-                let tmp_res =
-                    alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+                let tmp_arr = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+                let tmp_idx = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+                let tmp_res = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
                 push_relocated_slice(
                     &mut rep,
                     &prog.modules[mod_id].tree.functions[fn_id].ops,

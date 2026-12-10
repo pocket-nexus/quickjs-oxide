@@ -3201,14 +3201,15 @@ fn stopwatch_factory_full_navigation_roundtrip_differential() {
 
     assert_match("initial-launcher", &mut h_opt, &mut h_ref);
 
-    let pulse_buttons = |mask: i32, step: &str, a: &mut HeadlessProtocolHost, b: &mut HeadlessProtocolHost| {
-        a.run_tick(mask, None);
-        b.run_tick(mask, None);
-        assert_match(&format!("{step}-down"), a, b);
-        a.run_tick(0, None);
-        b.run_tick(0, None);
-        assert_match(&format!("{step}-up"), a, b);
-    };
+    let pulse_buttons =
+        |mask: i32, step: &str, a: &mut HeadlessProtocolHost, b: &mut HeadlessProtocolHost| {
+            a.run_tick(mask, None);
+            b.run_tick(mask, None);
+            assert_match(&format!("{step}-down"), a, b);
+            a.run_tick(0, None);
+            b.run_tick(0, None);
+            assert_match(&format!("{step}-up"), a, b);
+        };
     const BTN_A: i32 = 0x0100;
     const BTN_B: i32 = 0x0200;
     const BTN_AB: i32 = 0x0300;
@@ -3271,8 +3272,16 @@ fn stopwatch_factory_full_navigation_roundtrip_differential() {
             assert_match(&format!("app-{i}-tick"), &mut h_opt, &mut h_ref);
         }
         pulse_buttons(BTN_AB, &format!("app-{i}-home"), &mut h_opt, &mut h_ref);
-        assert_eq!(h_opt.scene_checksum(), pre_cs, "app-{i} round-trip checksum mismatch");
-        assert_eq!(h_opt.live_node_count(), pre_n, "app-{i} round-trip node leak");
+        assert_eq!(
+            h_opt.scene_checksum(),
+            pre_cs,
+            "app-{i} round-trip checksum mismatch"
+        );
+        assert_eq!(
+            h_opt.live_node_count(),
+            pre_n,
+            "app-{i} round-trip node leak"
+        );
     }
 }
 
@@ -3705,7 +3714,10 @@ fn run_aot_vs_ref_differential(
     let mut h_opt = HeadlessProtocolHost::mount(&opt.oxc_bytes, None);
     let mut h_ref = HeadlessProtocolHost::mount(&reference.oxc_bytes, None);
 
-    let check = |tag: &str, a: &mut HeadlessProtocolHost, b: &mut HeadlessProtocolHost| -> Result<(), String> {
+    let check = |tag: &str,
+                 a: &mut HeadlessProtocolHost,
+                 b: &mut HeadlessProtocolHost|
+     -> Result<(), String> {
         let ma = a.encode_model();
         let mb = b.encode_model();
         if ma != mb {
@@ -4500,9 +4512,13 @@ export default defineApp({ init, view: App });
 fn dirty_bit_interprocedural_and_aliasing_fuzz_differential() {
     let mut failures: Vec<String> = Vec::new();
     for seed in 0..48u64 {
-        let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let mut s = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let mut next = || -> u64 {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             s >> 33
         };
 
@@ -4601,14 +4617,22 @@ function h1(m: Draft<Model>, delta: number): void {
         let tx_helper_body = match helper_call_mode {
             0 => "m.internal += 1; h1(m, 5);",
             1 => "m.internal += 1; if (m.flag) { h1(m, 7); } m.flag = !m.flag;",
-            2 => "m.internal += 1; if (m.rows.length > 0) { m.rows[0]!.title = \"DIR-\" + m.internal; } h1(m, 3);",
+            2 => {
+                "m.internal += 1; if (m.rows.length > 0) { m.rows[0]!.title = \"DIR-\" + m.internal; } h1(m, 3);"
+            }
             _ => "m.internal += 1; const fn = m.flag ? h1 : hAlt; fn(m, 4); m.flag = !m.flag;",
         };
 
         let tx_alias_body = match alias_mode {
-            0 => "m.internal += 1; let b = m.subA; if (m.pickB) { b = m.subB; } b.val += 4; b.label = \"B\" + m.internal; m.pickB = !m.pickB;",
-            1 => "m.internal += 1; let b: Sub | null = m.subB; if (m.pickB) { b = null; } if (b !== null) { b.val += 6; b.label = \"N\" + m.internal; } m.pickB = !m.pickB;",
-            2 => "m.internal += 1; const b = m.pickB ? m.subB : m.subA; b.val += 5; b.label = \"T\" + m.internal; m.pickB = !m.pickB;",
+            0 => {
+                "m.internal += 1; let b = m.subA; if (m.pickB) { b = m.subB; } b.val += 4; b.label = \"B\" + m.internal; m.pickB = !m.pickB;"
+            }
+            1 => {
+                "m.internal += 1; let b: Sub | null = m.subB; if (m.pickB) { b = null; } if (b !== null) { b.val += 6; b.label = \"N\" + m.internal; } m.pickB = !m.pickB;"
+            }
+            2 => {
+                "m.internal += 1; const b = m.pickB ? m.subB : m.subA; b.val += 5; b.label = \"T\" + m.internal; m.pickB = !m.pickB;"
+            }
             3 => "m.internal += 1; (m.pickB ? m.subB : m.subA).val += 8; m.pickB = !m.pickB;",
             _ => "m.internal += 1; const r = m.rows[0]!; r.score += 7;",
         };
@@ -4616,9 +4640,15 @@ function h1(m: Draft<Model>, delta: number): void {
         let tx_arr_body = match arr_mode {
             0 => "m.internal += 1; if (m.rows.length >= 2) { m.rows.swap(0, 1); }",
             1 => "m.internal += 1; m.rows[0]!.meta.tag = \"D\" + m.internal;",
-            2 => "m.internal += 1; if (m.rows.length < 5) { m.rows.push({ id: 50 + m.internal, title: \"P\" + m.internal, score: m.internal, meta: { tag: \"p\" } }); } else { m.rows.removeAt(0); }",
-            3 => "m.internal += 1; if (m.rows.length >= 2) { m.rows.move(0, m.rows.length - 1); m.rows.sortBy((r) => r.id); }",
-            _ => "m.internal += 1; m.rows = [{ id: 1, title: \"WR1-\" + m.internal, score: 10 + m.internal, meta: { tag: \"w1\" } }, { id: 2, title: \"WR2-\" + m.internal, score: 20 + m.internal, meta: { tag: \"w2\" } }];",
+            2 => {
+                "m.internal += 1; if (m.rows.length < 5) { m.rows.push({ id: 50 + m.internal, title: \"P\" + m.internal, score: m.internal, meta: { tag: \"p\" } }); } else { m.rows.removeAt(0); }"
+            }
+            3 => {
+                "m.internal += 1; if (m.rows.length >= 2) { m.rows.move(0, m.rows.length - 1); m.rows.sortBy((r) => r.id); }"
+            }
+            _ => {
+                "m.internal += 1; m.rows = [{ id: 1, title: \"WR1-\" + m.internal, score: 10 + m.internal, meta: { tag: \"w1\" } }, { id: 2, title: \"WR2-\" + m.internal, score: 20 + m.internal, meta: { tag: \"w2\" } }];"
+            }
         };
 
         let view_header = if use_view_helper {
@@ -4719,12 +4749,9 @@ export default defineApp({{ init, view: App }});
             }
         }
 
-        if let Err(e) = run_aot_vs_ref_differential(
-            &format!("fuzz_seed_{seed}"),
-            &src,
-            &actions,
-            false,
-        ) {
+        if let Err(e) =
+            run_aot_vs_ref_differential(&format!("fuzz_seed_{seed}"), &src, &actions, false)
+        {
             failures.push(e);
             if failures.len() >= 6 {
                 break;
@@ -4738,4 +4765,76 @@ export default defineApp({{ init, view: App }});
         failures.len(),
         failures.join("\n\n---\n\n")
     );
+}
+
+/// Regression tests for bugs caught by `TxPlan` shadow cross-checking (`Implementation §2.12`):
+/// 1. `split_balanced_arg_slices` `argc == 1` shortcut previously matched inner 1-arg calls like
+///    `Math.round(m.elapsedMs)` inside `m.laps.push({ index: idx, elapsedMs: Math.round(m.elapsedMs) })`.
+/// 2. `join_sym_val` previously degraded `SymVal::Workspace` and `SymVal::SliceMethod` to `Unknown`
+///    across ternary joins (`ws[i] = cond ? a : b`, `m.laps.push(cond ? x : y)`), dropping dirty bits.
+#[test]
+fn tx_plan_shadow_regression_nested_one_arg_push_and_ternary_buffer_write() {
+    let src = r#"
+import { defineApp, View, Text, For, Index, buffer, tx, type Draft, type Focus } from "perceus-ui";
+
+interface Lap { id: number; ms: number; tag: string; }
+interface Model {
+  flag: boolean;
+  elapsed: number;
+  laps: Lap[];
+}
+
+const levels = buffer(Float32Array, 2);
+
+const pushNestedCall = tx((d: Draft<Model>) => {
+  d.elapsed += 12.6;
+  const idx = d.laps.length + 1;
+  d.laps.push({ id: idx, ms: Math.round(d.elapsed), tag: "lap" });
+});
+
+const pushTernaryAndBuffer = tx((d: Draft<Model>) => {
+  d.flag = !d.flag;
+  const nextId = d.laps.length + 100;
+  d.laps.push(
+    d.flag
+      ? { id: nextId, ms: 1, tag: "yes" }
+      : { id: nextId, ms: 0, tag: "no" },
+  );
+  levels[0] = d.flag ? 3 : 1;
+  levels[1] = d.elapsed > 20 ? 9 : d.elapsed > 10 ? 5 : 2;
+});
+
+function App(m: Focus<Model>) {
+  return (
+    <View>
+      <Text>{`elapsed=${Math.round(m.elapsed)} count=${m.laps.length}`}</Text>
+      <For each={m.laps} key={(it) => it.id}>
+        {(it) => <Text>{`${it.id}:${it.ms}:${it.tag}`}</Text>}
+      </For>
+      <Index each={levels}>
+        {(v, i) => <Text>{`lvl[${i}]=${v}`}</Text>}
+      </Index>
+      <View debugName="btn-lap" onPress={() => pushNestedCall(m)}><Text>lap</Text></View>
+      <View debugName="btn-tern" onPress={() => pushTernaryAndBuffer(m)}><Text>tern</Text></View>
+    </View>
+  );
+}
+
+export default defineApp({
+  init: (): Model => ({ flag: false, elapsed: 0, laps: [] }),
+  view: App,
+});
+"#;
+    run_aot_vs_ref_differential(
+        "tx_plan_shadow_regression_nested_one_arg_push_and_ternary_buffer_write",
+        src,
+        &[
+            DiffAction::Press("btn-lap"),
+            DiffAction::Press("btn-tern"),
+            DiffAction::Press("btn-lap"),
+            DiffAction::Press("btn-tern"),
+        ],
+        true,
+    )
+    .expect("nested 1-arg push and ternary buffer/array write must match reference backend");
 }

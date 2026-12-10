@@ -28,10 +28,11 @@ A Perceus-UI application goes through the same pipeline as any program. The stag
 | Resolve | linear IR | names bound to declarations | undefined names and the like |
 | **Link** | all modules of the application | one unit with one type environment; imports bound to exports | `PUI7xx` |
 | **Model layout** | type declarations | struct table, path table, codecs, structure hash | `PUI1xx` |
-| **Summaries** | resolved code of the marked constructs | per function: paths read through each parameter, paths written, whether it keeps an argument | `PUI2xx`, `PUI3xx` |
+| **Summaries** | resolved code of the marked constructs | per function: paths read through each parameter, paths written, whether it keeps an argument, and transaction write-site tables (`TxPlan`) | `PUI2xx`, `PUI3xx` |
 | **Dirty-bit allocation** | read sets and write sets | bit assignment per mask domain; a mask constant per transaction and per binding | `PUI810` |
 | **Class-name numbering** | class-name literals | integer ids in the generated code; `styles.json` | `PUI5xx` |
-| **Emission of generated functions** | view descriptions, summaries, masks | mount, patch and step functions, written through the ordinary function builder | `PUI4xx`, `PUI6xx` |
+| **Plans and verification** | view descriptions, summaries, masks | verified `ViewPlan` and `TxPlan` (2.12) | internal consistency checks |
+| **Emission of generated functions** | verified plans, masks | mount, patch, unmount and step functions, written through the ordinary function builder | `PUI4xx`, `PUI6xx` |
 | Stack code and register lowering | all functions | register code, with in-place updates planned by Perceus | `PUI801`: a declared ownership could not be granted; `PUI802` |
 | Validation | the image | accepted or rejected | the bytecode validator, the last line of defence |
 
@@ -39,7 +40,7 @@ A Perceus-UI application goes through the same pipeline as any program. The stag
 
 There is one front end, the engine's. The framework adds to it; it does not sit beside it.
 
-**Parsing.** The parser learns JSX. It also recognizes the framework's constructs by their resolved import: a call to `tx`, a component (a function whose body returns JSX), a handler arrow in an event attribute, `defineApp`. It parses their bodies with the ordinary statement and expression parser, in a mode that marks what the later stages need: each member chain that starts at a `Focus` or `Draft` binding, each assignment whose target is a draft path, each dispatch.
+**Parsing.** The parser learns JSX. It also recognizes the framework's constructs by their resolved import: a call to `tx`, a component (a function whose body returns JSX), a handler arrow in an event attribute, `defineApp`. It parses their bodies with the ordinary statement and expression parser, in a mode (`ui_mode`) that emits zero-instruction range marks for what the later stages need: JSX expression boundaries, statement boundaries, assignments, compound/logical assignments, update expressions (`++`/`--`), and call/method-call boundaries. When `ui_mode` is off, none of these marks are emitted.
 
 **The view description.** For a component the parser does not emit code for the JSX directly. It records a small tree — elements, attributes, children, regions — in which every dynamic attribute or child holds its expression as ordinarily compiled code. This is the only tree the framework introduces, and it describes views, not programs.
 
@@ -177,6 +178,43 @@ The reference backend is the meaning of [Design 5.1](design.md#51-what-a-program
 - **The front end is the same.** The reference backend takes the same parsed program, with the same errors.
 
 Agreement between the two is required for every program without an error, findings or not, and is what layer 3 tests. The test host supplies the clock and the random seed to both runs, so a program that reads them is compared on equal terms ([Design D20](design.md#d20-nothing-is-asked-of-an-application-for-the-sake-of-determinism)).
+
+### 2.12 Plans and plan verification
+
+Between front-end analysis and bytecode emission sit two thin, single-use **plans**: `ViewPlan` and `TxPlan`. They separate *what* the UI compiler decided from *how* register bytecode is emitted, so analysis, emission, diagnostics and build reports share one source of truth.
+
+**`ViewPlan` (a tree of view units).** Each unit — a component root, a branch of `Show` or `Switch`, or a row of `For` or `Index` — records:
+
+- its created nodes (each with parent, anchor, and slot) and its explicit top-level root node list;
+- its bindings: target node and property/style/text/image kind, compiled expression instruction range (not an AST), read set, dirty mask, and cache slots;
+- its hoisted handlers: handler id, captured values, and capture slots;
+- its dynamic child regions (`Show`, `Switch`, `For`, `Index`, `VirtualList`, `Portal`, `Defer`, `ErrorBoundary`) with their parent container, anchor node, and child units;
+- its side-effect registrations (scroll containers, text inputs, focus scopes).
+
+Unmount, detach and reattach sequences are **not** stored as a separate ad-hoc list: they are derived directly from the unit's root nodes, regions, child units and registrations, so mount/unmount symmetry holds by construction.
+
+**`TxPlan` (a write-site table plus summary, not a second representation of the body).** A transaction body is arbitrary JavaScript whose control flow stays in the engine's linear IR. Each transaction's `TxPlan` holds:
+
+- a **write-site table**: each entry carries its parser-marked instruction range, resolved model path (or array domain path), write kind (field write, nested write, array index write, linear array method, sub-transaction call, nav helper, or mutating helper call), and whether it executes inside a branch;
+- the write set and dirty mask, **derived strictly from the write-site table** (never computed independently);
+- the execution mode decided during planning: `InPlace` or `CopyFallback` (with the reason recorded once);
+- per-helper summaries extended with a `may_write_unknown` flag.
+
+**Rules and guardrails.**
+
+- Plans are built once and consumed once. No optimization passes run on a plan, and a plan never represents ordinary statements, control flow, or general expressions.
+- **Allowed:** copying a self-contained compiled expression instruction range into a generated function (with jump relocation).
+- **Forbidden:** pattern-matching already-emitted instructions to discover mutation sites and splicing edits back into an existing function's instruction stream. Mutation sites come only from parser marks emitted in `ui_mode`, and transaction emission is a single forward pass over the original instructions that copies unchanged ops and emits the planned shape at each write site into a fresh instruction stream.
+
+**Plan verifier.** Before emission (and during shadow migration, alongside the existing emitter), a lightweight verifier checks internal self-consistency of both plans:
+
+1. **Regions and slots:** every dynamic region has a valid anchor in its parent container; slot indices within each store (`NODES`, `NUMS`, `VALS`, `CAP_NUMS`, `CAP_STRS`, `LOC_NUMS`, `LOC_STRS`) are non-overlapping and within the unit's declared counts; every root node, child unit, region and registration has an exact 1-to-1 cleanup entry.
+2. **Binding and subtree masks:** every binding's dirty mask covers the dirty bits of its read set; each unit's subtree mask equals the union of its own bindings and its child units.
+3. **Dirty-bit soundness (Section 3.2):** for every write site in `TxPlan` and every reader site whose path is related, the transaction's dirty mask intersects the reader's mask.
+4. **Exhaustive draft classification:** every use of a draft value in a transaction is classified as a read, a recognized write site, or an argument to a summarized helper; any unclassified use forces `CopyFallback` rather than being silently ignored.
+5. **Conservative helper fallback:** if a helper has `may_write_unknown`, the entire slice passed to it is marked dirty.
+
+The verifier checks plan self-consistency; it does not prove that a plan matches source semantics or that an emitter faithfully lowered a plan. Those remain verified by frame-by-frame differential testing against the reference backend ([test layer 3](quality-and-tooling.md#5-test-layers)).
 
 ## 3. Dirty paths
 

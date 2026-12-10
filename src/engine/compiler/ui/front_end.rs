@@ -209,6 +209,45 @@ pub(crate) enum UiMarkKind {
     StmtStart(Span),
 }
 
+/// Syntactic expression range recorded by [`Parser`] exclusively when `ui_mode` is active
+/// (`docs/perceus-ui/implementation.md#22-the-front-end`, `#212-plans-and-plan-verification`).
+///
+/// Kept as a side-table on [`UiModuleMeta`] so jump targets, stack accounting, and bytecode
+/// output for ordinary JavaScript/TypeScript programs remain byte-for-byte unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UiExprMarkKind {
+    /// Simple assignment `lhs = rhs`.
+    Assign { is_member: bool },
+    /// Compound assignment `lhs += rhs`, `lhs -= rhs`, etc.
+    CompoundAssign { is_member: bool },
+    /// Logical assignment `lhs &&= rhs`, `lhs ||= rhs`, `lhs ??= rhs`.
+    LogicalAssign { is_member: bool },
+    /// Prefix or postfix `++` / `--`.
+    Update {
+        is_member: bool,
+        postfix: bool,
+        increment: bool,
+    },
+    /// Method call `receiver.method(args...)` or `receiver[key](args...)`.
+    MethodCall { arg_count: Option<u16> },
+    /// Plain function call `callee(args...)`.
+    Call { arg_count: Option<u16> },
+}
+
+/// Parser-recorded [`FunctionIr::ops`] range for one assignment, update, or call expression.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UiExprRange {
+    pub fn_id: FunctionId,
+    pub kind: UiExprMarkKind,
+    /// Inclusive start index in `FunctionIr::ops`.
+    pub op_start: usize,
+    /// Index in `FunctionIr::ops` where the RHS (assignments) or arguments (calls) begin.
+    pub split_op: usize,
+    /// Exclusive end index in `FunctionIr::ops` (immediately after the terminating Put/Call/Update).
+    pub op_end: usize,
+    pub span: Span,
+}
+
 /// Module-wide UI dialect & TypeScript metadata recorded by [`Parser`] when `ui_mode` is active.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct UiModuleMeta {
@@ -228,6 +267,8 @@ pub(crate) struct UiModuleMeta {
     pub call_type_args: Vec<(Vec<UiTypeExpr>, Span)>,
     /// Table indexed by `IrOp::UiMark(mark_id)`.
     pub marks: Vec<UiMarkKind>,
+    /// Parser-recorded start/end `FunctionIr::ops` ranges for assignments, updates, and calls.
+    pub expr_ranges: Vec<UiExprRange>,
     /// Monotonic counter for `JsxExprStart` / `JsxExprEnd` pairs.
     pub next_jsx_expr_id: u32,
 
@@ -243,6 +284,40 @@ impl UiModuleMeta {
         let id = self.marks.len() as u32;
         self.marks.push(kind);
         id
+    }
+
+    pub(in crate::engine::compiler) fn push_expr_range(&mut self, range: UiExprRange) {
+        self.expr_ranges.push(range);
+    }
+
+    /// Find the tightest parser-recorded [`UiExprRange`] in `fn_id` whose terminating
+    /// instruction covers `op_idx` (`op_end == op_idx + 1`, or enclosing logical assignment).
+    #[must_use]
+    pub(crate) fn find_expr_range_for_op(
+        &self,
+        fn_id: FunctionId,
+        op_idx: usize,
+    ) -> Option<&UiExprRange> {
+        let mut exact: Option<&UiExprRange> = None;
+        let mut enclosing_logical: Option<&UiExprRange> = None;
+        for r in &self.expr_ranges {
+            if r.fn_id != fn_id {
+                continue;
+            }
+            if r.op_end == op_idx + 1 {
+                if exact.is_none_or(|cur| (r.op_end - r.op_start) < (cur.op_end - cur.op_start)) {
+                    exact = Some(r);
+                }
+            } else if matches!(r.kind, UiExprMarkKind::LogicalAssign { .. })
+                && r.op_start <= op_idx
+                && op_idx < r.op_end
+                && enclosing_logical
+                    .is_none_or(|cur| (r.op_end - r.op_start) < (cur.op_end - cur.op_start))
+            {
+                enclosing_logical = Some(r);
+            }
+        }
+        exact.or(enclosing_logical)
     }
 
     pub(in crate::engine::compiler) fn alloc_jsx_expr_id(&mut self) -> u32 {
@@ -610,6 +685,89 @@ mod tests {
             "single front end failed on {} file(s):\n{}",
             failures.len(),
             failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn ui_mode_records_assignment_update_and_call_expr_ranges() {
+        let src = SourceText::from_utf8(
+            r#"
+            function sample(d: any, helper: any, x: number) {
+                d.a = 1;
+                d.a += 2;
+                d.a ||= 3;
+                ++d.a;
+                d.a--;
+                d.items.push(x);
+                helper(d.sub, x);
+            }
+            "#,
+        );
+        let tree = parse_and_resolve_ui_module(&src, "marks.ts").expect("parse");
+        assert_eq!(tree.functions.len(), 2);
+        let fn_idx = 1usize;
+        let ops = &tree.functions[fn_idx].ops;
+        let ranges: Vec<&UiExprRange> = tree
+            .ui_meta
+            .expr_ranges
+            .iter()
+            .filter(|r| r.fn_id == fn_idx)
+            .collect();
+
+        for r in &ranges {
+            assert!(
+                r.op_start <= r.split_op && r.split_op <= r.op_end && r.op_end <= ops.len(),
+                "invalid range bounds: {r:?} (ops.len() = {})",
+                ops.len()
+            );
+            assert!(
+                tree.ui_meta
+                    .find_expr_range_for_op(fn_idx, r.op_end - 1)
+                    .is_some(),
+                "find_expr_range_for_op failed for {r:?}"
+            );
+        }
+
+        assert!(
+            ranges
+                .iter()
+                .any(|r| r.kind == UiExprMarkKind::Assign { is_member: true })
+        );
+        assert!(
+            ranges
+                .iter()
+                .any(|r| r.kind == UiExprMarkKind::CompoundAssign { is_member: true })
+        );
+        assert!(
+            ranges
+                .iter()
+                .any(|r| r.kind == UiExprMarkKind::LogicalAssign { is_member: true })
+        );
+        assert!(ranges.iter().any(|r| {
+            r.kind
+                == UiExprMarkKind::Update {
+                    is_member: true,
+                    postfix: false,
+                    increment: true,
+                }
+        }));
+        assert!(ranges.iter().any(|r| {
+            r.kind
+                == UiExprMarkKind::Update {
+                    is_member: true,
+                    postfix: true,
+                    increment: false,
+                }
+        }));
+        assert!(
+            ranges
+                .iter()
+                .any(|r| { r.kind == UiExprMarkKind::MethodCall { arg_count: Some(1) } })
+        );
+        assert!(
+            ranges
+                .iter()
+                .any(|r| { r.kind == UiExprMarkKind::Call { arg_count: Some(2) } })
         );
     }
 }

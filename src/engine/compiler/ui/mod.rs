@@ -24,6 +24,7 @@ pub(in crate::engine::compiler) mod front_end;
 pub(crate) mod jsx;
 pub(crate) mod model;
 pub(crate) mod module_graph;
+pub(crate) mod plan;
 pub(crate) mod reference;
 pub(crate) mod report;
 pub(crate) mod style;
@@ -109,6 +110,25 @@ pub(crate) fn run_full_pipeline(
         cfg.dirty_bit_budget
     };
     let dirty = allocate_dirty_bits(&mut prog, &layout, &summaries, budget);
+    if !has_errors(&prog.diagnostics)
+        && let Err(violations) = plan::verify_tx_plans(&summaries.tx_plans, &summaries, &dirty)
+    {
+        let sp = prog
+            .app
+            .as_ref()
+            .map(|a| prog.span_of(a.module_id, a.span))
+            .unwrap_or_else(|| diag::UiSpan::point("<tx-plan>", 1, 1));
+        prog.diagnostics.push(UiDiagnostic::error(
+            "PUI801",
+            sp,
+            format!(
+                "TxPlan verification failed ({} violation(s)): {}",
+                violations.len(),
+                violations.join("; ")
+            ),
+            "Internal Perceus-UI compiler invariant violation.",
+        ));
+    }
     let styles = compile_program_styles(&mut prog, cfg.strict_mode, cfg.style_vocabulary);
 
     if has_errors(&prog.diagnostics) {
