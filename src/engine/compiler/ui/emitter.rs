@@ -12,7 +12,9 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use crate::engine::api::error::Error;
-use crate::engine::code::bytecode::Instruction;
+use crate::engine::code::bytecode::{
+    DynamicEnvironmentSource, EvalVariableSource, Instruction, PrivateNameSource, WithObjectSource,
+};
 use crate::engine::code::debug::DebugInfoMode;
 use crate::engine::code::function::metadata::{
     ClosureSource, ClosureVariable, ClosureVariableKind, ClosureVariableName, ConstructorKind,
@@ -201,11 +203,15 @@ impl StackFnBuilder {
         if let Some(&cv) = self.parent_local_map.get(&parent_local) {
             return Ok(cv);
         }
-        let nc = self.string_const(name)?;
+        let cv_name = if is_lexical {
+            ClosureVariableName::Constant(self.string_const(name)?)
+        } else {
+            ClosureVariableName::None
+        };
         let cv = u16::try_from(self.closures.len()).map_err(|_| "too many closures".to_owned())?;
         self.closures.push(ClosureVariable {
             source: ClosureSource::ParentLocal(parent_local),
-            name: ClosureVariableName::Constant(nc),
+            name: cv_name,
             is_lexical,
             is_const,
             kind: ClosureVariableKind::Normal,
@@ -225,11 +231,15 @@ impl StackFnBuilder {
         if let Some(&cv) = self.parent_closure_map.get(&parent_closure) {
             return Ok(cv);
         }
-        let nc = self.string_const(name)?;
+        let cv_name = if is_lexical {
+            ClosureVariableName::Constant(self.string_const(name)?)
+        } else {
+            ClosureVariableName::None
+        };
         let cv = u16::try_from(self.closures.len()).map_err(|_| "too many closures".to_owned())?;
         self.closures.push(ClosureVariable {
             source: ClosureSource::ParentClosure(parent_closure),
-            name: ClosureVariableName::Constant(nc),
+            name: cv_name,
             is_lexical,
             is_const,
             kind: ClosureVariableKind::Normal,
@@ -485,8 +495,9 @@ impl StackFnBuilder {
     /// Eliminate hoisted or top-level function closures (`[FClosure(c), Put/InitLocal(L)]` or
     /// `[FClosure(c), SetName(_), Put/InitLocal(L)]`) in `self.code` whose binding `L` is never
     /// read in `self.code` and never captured (`ClosureSource::ParentLocal(L)`) by any live child
-    /// function. Rewrites instructions in place (zero PC shifts!) and drops dead child `UnlinkedFunction`
-    /// constants so production `.oxc` images pay zero size or cold-start cost for unused exports.
+    /// function, plus dead side-effect-free module-local initializers, unused local slots,
+    /// and unreferenced constants so production `.oxc` images pay zero size or cold-start cost
+    /// for unused framework exports and tables.
     pub fn eliminate_dead_hoisted_functions(&mut self) {
         let code_len = self.code.len();
         if code_len < 2 || self.locals.is_empty() {
@@ -499,6 +510,11 @@ impl StackFnBuilder {
                 && (t as usize) <= code_len
             {
                 jump_targets[t as usize] = true;
+            }
+        }
+        for patch in &self.patches {
+            if patch.pc <= code_len {
+                jump_targets[patch.pc] = true;
             }
         }
         for insn in &self.code {
@@ -532,6 +548,53 @@ impl StackFnBuilder {
                 | Instruction::InitializePrivateMethod(l)
                 | Instruction::InitializePrivateAccessor(l)
                 | Instruction::ReturnDerived(l) => Some(l),
+                Instruction::GetPrivateField(PrivateNameSource::Local(l))
+                | Instruction::GetPrivateField2(PrivateNameSource::Local(l))
+                | Instruction::PutPrivateField(PrivateNameSource::Local(l))
+                | Instruction::DefinePrivateField(PrivateNameSource::Local(l))
+                | Instruction::PrivateIn(PrivateNameSource::Local(l))
+                | Instruction::DefineEvalVariable {
+                    source: EvalVariableSource::Local(l),
+                    ..
+                }
+                | Instruction::HasDynamicBinding {
+                    source: DynamicEnvironmentSource::Eval(EvalVariableSource::Local(l)),
+                    ..
+                }
+                | Instruction::HasDynamicBinding {
+                    source: DynamicEnvironmentSource::With(WithObjectSource::Local(l)),
+                    ..
+                }
+                | Instruction::GetDynamicBinding {
+                    source: DynamicEnvironmentSource::Eval(EvalVariableSource::Local(l)),
+                    ..
+                }
+                | Instruction::GetDynamicBinding {
+                    source: DynamicEnvironmentSource::With(WithObjectSource::Local(l)),
+                    ..
+                }
+                | Instruction::PutDynamicBinding {
+                    source: DynamicEnvironmentSource::Eval(EvalVariableSource::Local(l)),
+                    ..
+                }
+                | Instruction::PutDynamicBinding {
+                    source: DynamicEnvironmentSource::With(WithObjectSource::Local(l)),
+                    ..
+                }
+                | Instruction::DeleteDynamicBinding {
+                    source: DynamicEnvironmentSource::Eval(EvalVariableSource::Local(l)),
+                    ..
+                }
+                | Instruction::DeleteDynamicBinding {
+                    source: DynamicEnvironmentSource::With(WithObjectSource::Local(l)),
+                    ..
+                }
+                | Instruction::DynamicEnvironmentObject(DynamicEnvironmentSource::Eval(
+                    EvalVariableSource::Local(l),
+                ))
+                | Instruction::DynamicEnvironmentObject(DynamicEnvironmentSource::With(
+                    WithObjectSource::Local(l),
+                )) => Some(l),
                 _ => None,
             }
         };
@@ -545,53 +608,180 @@ impl StackFnBuilder {
             }
         };
 
+        let is_pure_push1 = |insn: &Instruction| -> bool {
+            matches!(
+                *insn,
+                Instruction::PushI32(_)
+                    | Instruction::PushConst(_)
+                    | Instruction::Undefined
+                    | Instruction::Null
+                    | Instruction::PushFalse
+                    | Instruction::PushTrue
+                    | Instruction::ArrayFrom(0)
+                    | Instruction::Object
+            )
+        };
+
+        let closure_global_name = |gcv: u16| -> Option<&JsString> {
+            let cv = self.closures.get(usize::from(gcv))?;
+            if !matches!(
+                cv.source,
+                ClosureSource::Global | ClosureSource::ParentGlobal(_)
+            ) {
+                return None;
+            }
+            let ClosureVariableName::Constant(nc) = cv.name else {
+                return None;
+            };
+            match self.constants.get(nc as usize)?.as_primitive()? {
+                PrimitiveValue::String(s) => Some(s),
+                _ => None,
+            }
+        };
+
+        let is_pure_ctor0_global = |gcv: u16| -> bool {
+            closure_global_name(gcv).is_some_and(|s| {
+                *s == JsString::from_static("Map")
+                    || *s == JsString::from_static("Set")
+                    || *s == JsString::from_static("Array")
+            })
+        };
+
+        let is_pure_ctor1_global = |gcv: u16| -> bool {
+            closure_global_name(gcv).is_some_and(|s| {
+                *s == JsString::from_static("Int32Array")
+                    || *s == JsString::from_static("Uint32Array")
+                    || *s == JsString::from_static("Float64Array")
+                    || *s == JsString::from_static("Float32Array")
+                    || *s == JsString::from_static("Uint8Array")
+                    || *s == JsString::from_static("Uint16Array")
+                    || *s == JsString::from_static("Int16Array")
+                    || *s == JsString::from_static("Int8Array")
+                    || *s == JsString::from_static("Array")
+            })
+        };
+
+        let is_symbol_global = |gcv: u16| -> bool {
+            closure_global_name(gcv).is_some_and(|s| *s == JsString::from_static("Symbol"))
+        };
+
+        let no_jump_into = |start: usize, span: usize| -> bool {
+            start + span <= code_len && !(start + 1..start + span).any(|i| jump_targets[i])
+        };
+
+        type LocalInitCand = (usize, u8, Option<u32>, Option<u16>);
         let num_locals = self.locals.len();
-        // `(pc, span_len, const_idx)`
-        let mut candidate_for_local: Vec<Option<(usize, u8, u32)>> = vec![None; num_locals];
+        // `(pc, span_len, optional_fclosure_const_idx, optional_dep_local)`
+        let mut candidates_for_local: Vec<Vec<LocalInitCand>> = vec![Vec::new(); num_locals];
         let mut disqualified = vec![false; num_locals];
         let mut is_candidate_fclosure_pc = vec![false; code_len];
 
         let mut pc = 0usize;
         while pc < code_len {
+            let mut matched_cand: Option<LocalInitCand> = None;
             if let Instruction::FClosure(c_idx) = self.code[pc] {
-                if pc + 1 < code_len
-                    && !jump_targets[pc + 1]
+                if no_jump_into(pc, 2)
                     && let Some(l) = is_store_local(&self.code[pc + 1])
                     && usize::from(l) < num_locals
                 {
-                    let li = usize::from(l);
-                    if candidate_for_local[li].is_none() && !disqualified[li] {
-                        candidate_for_local[li] = Some((pc, 2, c_idx));
-                        is_candidate_fclosure_pc[pc] = true;
-                    } else {
-                        if let Some((old_pc, _, _)) = candidate_for_local[li].take() {
-                            is_candidate_fclosure_pc[old_pc] = false;
-                        }
-                        disqualified[li] = true;
-                    }
-                    pc += 2;
-                    continue;
-                }
-                if pc + 2 < code_len
-                    && !jump_targets[pc + 1]
-                    && !jump_targets[pc + 2]
+                    matched_cand = Some((usize::from(l), 2, Some(c_idx), None));
+                } else if no_jump_into(pc, 3)
                     && matches!(self.code[pc + 1], Instruction::SetName(_))
                     && let Some(l) = is_store_local(&self.code[pc + 2])
                     && usize::from(l) < num_locals
                 {
-                    let li = usize::from(l);
-                    if candidate_for_local[li].is_none() && !disqualified[li] {
-                        candidate_for_local[li] = Some((pc, 3, c_idx));
-                        is_candidate_fclosure_pc[pc] = true;
-                    } else {
-                        if let Some((old_pc, _, _)) = candidate_for_local[li].take() {
-                            is_candidate_fclosure_pc[old_pc] = false;
-                        }
-                        disqualified[li] = true;
-                    }
-                    pc += 3;
-                    continue;
+                    matched_cand = Some((usize::from(l), 3, Some(c_idx), None));
                 }
+            } else if is_pure_push1(&self.code[pc]) {
+                if no_jump_into(pc, 2)
+                    && let Some(l) = is_store_local(&self.code[pc + 1])
+                    && usize::from(l) < num_locals
+                {
+                    matched_cand = Some((usize::from(l), 2, None, None));
+                } else if no_jump_into(pc, 3)
+                    && matches!(
+                        self.code[pc + 1],
+                        Instruction::ArrayFrom(1) | Instruction::Neg | Instruction::BitNot
+                    )
+                    && let Some(l) = is_store_local(&self.code[pc + 2])
+                    && usize::from(l) < num_locals
+                {
+                    matched_cand = Some((usize::from(l), 3, None, None));
+                } else if no_jump_into(pc, 4)
+                    && matches!(self.code[pc], Instruction::PushI32(_))
+                    && matches!(self.code[pc + 1], Instruction::PushI32(_))
+                    && matches!(
+                        self.code[pc + 2],
+                        Instruction::Shl
+                            | Instruction::Sar
+                            | Instruction::Shr
+                            | Instruction::BitOr
+                            | Instruction::BitAnd
+                            | Instruction::BitXor
+                            | Instruction::Add
+                            | Instruction::Sub
+                            | Instruction::Mul
+                    )
+                    && let Some(l) = is_store_local(&self.code[pc + 3])
+                    && usize::from(l) < num_locals
+                {
+                    matched_cand = Some((usize::from(l), 4, None, None));
+                }
+            } else if let Instruction::GetVar(gcv) = self.code[pc] {
+                if no_jump_into(pc, 4)
+                    && is_pure_ctor0_global(gcv)
+                    && matches!(self.code[pc + 1], Instruction::Dup)
+                    && matches!(self.code[pc + 2], Instruction::Construct(0))
+                    && let Some(l) = is_store_local(&self.code[pc + 3])
+                    && usize::from(l) < num_locals
+                {
+                    matched_cand = Some((usize::from(l), 4, None, None));
+                } else if no_jump_into(pc, 5)
+                    && is_pure_ctor1_global(gcv)
+                    && matches!(self.code[pc + 1], Instruction::Dup)
+                    && matches!(self.code[pc + 3], Instruction::Construct(1))
+                    && let Some(l) = is_store_local(&self.code[pc + 4])
+                    && usize::from(l) < num_locals
+                {
+                    match self.code[pc + 2] {
+                        Instruction::PushI32(n) if (0..=65536).contains(&n) => {
+                            matched_cand = Some((usize::from(l), 5, None, None));
+                        }
+                        Instruction::GetLocal(dep_l) | Instruction::GetLocalCheck(dep_l)
+                            if usize::from(dep_l) < num_locals && dep_l != l =>
+                        {
+                            matched_cand = Some((usize::from(l), 5, None, Some(dep_l)));
+                        }
+                        _ => {}
+                    }
+                } else if no_jump_into(pc, 5)
+                    && is_symbol_global(gcv)
+                    && let Instruction::GetField2(fc) = self.code[pc + 1]
+                    && self
+                        .constants
+                        .get(fc as usize)
+                        .and_then(UnlinkedConstant::as_primitive)
+                        .is_some_and(|p| matches!(p, PrimitiveValue::String(s) if *s == JsString::from_static("for")))
+                    && matches!(self.code[pc + 2], Instruction::PushConst(_))
+                    && matches!(self.code[pc + 3], Instruction::CallMethod(1))
+                    && let Some(l) = is_store_local(&self.code[pc + 4])
+                    && usize::from(l) < num_locals
+                {
+                    matched_cand = Some((usize::from(l), 5, None, None));
+                }
+            }
+
+            if let Some((li, span, fclosure_c, dep_l)) = matched_cand {
+                if !disqualified[li] {
+                    candidates_for_local[li].push((pc, span, fclosure_c, dep_l));
+                    if fclosure_c.is_some() {
+                        is_candidate_fclosure_pc[pc] = true;
+                    }
+                } else if let Some(dl) = dep_l {
+                    disqualified[usize::from(dl)] = true;
+                }
+                pc += usize::from(span);
+                continue;
             }
 
             if !matches!(
@@ -600,17 +790,32 @@ impl StackFnBuilder {
             ) && let Some(l) = local_touch_slot(&self.code[pc])
                 && usize::from(l) < num_locals
             {
-                let li = usize::from(l);
-                if let Some((old_pc, _, _)) = candidate_for_local[li].take() {
-                    is_candidate_fclosure_pc[old_pc] = false;
-                }
-                disqualified[li] = true;
+                disqualified[usize::from(l)] = true;
             }
             pc += 1;
         }
 
-        // Seed `live_const` with every `FClosure(c)` in `self.code` that is NOT an active candidate
+        // Propagate disqualification through `dep_l` edges and seed `live_const`
         let mut live_const = vec![false; self.constants.len()];
+        let mut live_local_queue: Vec<usize> =
+            (0..num_locals).filter(|&li| disqualified[li]).collect();
+        while let Some(li) = live_local_queue.pop() {
+            for (old_pc, _, fclosure_c, dep_l) in candidates_for_local[li].drain(..) {
+                if let Some(cand_c) = fclosure_c {
+                    is_candidate_fclosure_pc[old_pc] = false;
+                    if (cand_c as usize) < live_const.len() {
+                        live_const[cand_c as usize] = true;
+                    }
+                }
+                if let Some(dl) = dep_l {
+                    let dli = usize::from(dl);
+                    if !disqualified[dli] {
+                        disqualified[dli] = true;
+                        live_local_queue.push(dli);
+                    }
+                }
+            }
+        }
         for (idx, insn) in self.code.iter().enumerate() {
             if let Instruction::FClosure(c_idx) = *insn
                 && !is_candidate_fclosure_pc[idx]
@@ -620,7 +825,7 @@ impl StackFnBuilder {
             }
         }
 
-        // Fixpoint: any `ParentLocal(L)` captured by a live child function marks `L` (and its child constant) live!
+        // Fixpoint: any `ParentLocal(L)` captured by a live child function marks `L` (and its child constants & dep locals) live!
         let mut scanned_const = vec![false; self.constants.len()];
         loop {
             let mut progressed = false;
@@ -633,15 +838,30 @@ impl StackFnBuilder {
                     for cv in child.closure_variables() {
                         if let ClosureSource::ParentLocal(l) = cv.source
                             && usize::from(l) < num_locals
-                            && let Some((cand_pc, _, cand_c)) =
-                                candidate_for_local[usize::from(l)].take()
                         {
-                            is_candidate_fclosure_pc[cand_pc] = false;
-                            if (cand_c as usize) < live_const.len() && !live_const[cand_c as usize]
-                            {
-                                live_const[cand_c as usize] = true;
-                                progressed = true;
+                            let li = usize::from(l);
+                            if !disqualified[li] {
+                                disqualified[li] = true;
+                                live_local_queue.push(li);
                             }
+                        }
+                    }
+                }
+            }
+            while let Some(li) = live_local_queue.pop() {
+                for (cand_pc, _, cand_c_opt, dep_l) in candidates_for_local[li].drain(..) {
+                    if let Some(cand_c) = cand_c_opt {
+                        is_candidate_fclosure_pc[cand_pc] = false;
+                        if (cand_c as usize) < live_const.len() && !live_const[cand_c as usize] {
+                            live_const[cand_c as usize] = true;
+                            progressed = true;
+                        }
+                    }
+                    if let Some(dl) = dep_l {
+                        let dli = usize::from(dl);
+                        if !disqualified[dli] {
+                            disqualified[dli] = true;
+                            live_local_queue.push(dli);
                         }
                     }
                 }
@@ -656,24 +876,32 @@ impl StackFnBuilder {
         let mut remove_insn = vec![false; code_len];
         let mut dead_local = vec![false; num_locals];
         let mut any_removed = false;
-        for (li, cand_opt) in candidate_for_local.into_iter().enumerate() {
-            if let Some((cand_pc, span_len, _)) = cand_opt {
+        for (li, cands) in candidates_for_local.into_iter().enumerate() {
+            if !disqualified[li] && !cands.is_empty() {
                 dead_local[li] = true;
-                for k in 0..usize::from(span_len) {
-                    remove_insn[cand_pc + k] = true;
-                    any_removed = true;
+                for (cand_pc, span_len, _, _) in cands {
+                    for k in 0..usize::from(span_len) {
+                        remove_insn[cand_pc + k] = true;
+                        any_removed = true;
+                    }
                 }
             }
         }
-        if any_removed {
-            for (pc, insn) in self.code.iter().enumerate() {
-                if let Instruction::SetLocalUninitialized(l) | Instruction::CloseLocal(l) = *insn
-                    && usize::from(l) < num_locals
-                    && dead_local[usize::from(l)]
-                {
-                    remove_insn[pc] = true;
-                }
+        for (li, &disq) in disqualified.iter().enumerate() {
+            if !disq {
+                dead_local[li] = true;
             }
+        }
+        for (pc, insn) in self.code.iter().enumerate() {
+            if let Instruction::SetLocalUninitialized(l) | Instruction::CloseLocal(l) = *insn
+                && usize::from(l) < num_locals
+                && dead_local[usize::from(l)]
+            {
+                remove_insn[pc] = true;
+                any_removed = true;
+            }
+        }
+        if any_removed {
             let mut old_to_new = vec![0u32; code_len + 1];
             let mut new_pc = 0u32;
             for (pc, &rem) in remove_insn.iter().enumerate() {
@@ -725,23 +953,195 @@ impl StackFnBuilder {
             self.code = compacted;
         }
 
-        // Replace any child `UnlinkedFunction` constant no longer referenced by any `FClosure` in `self.code`
-        let mut still_referenced = vec![false; self.constants.len()];
+        // Compact unreferenced constants (dead child functions, dead strings, dead numbers) out of `self.constants`.
+        let mut keep_const = vec![false; self.constants.len()];
+        let mut mark_const = |c: u32| {
+            if (c as usize) < keep_const.len() {
+                keep_const[c as usize] = true;
+            }
+        };
         for insn in &self.code {
-            if let Instruction::FClosure(c_idx) = *insn
-                && (c_idx as usize) < still_referenced.len()
-            {
-                still_referenced[c_idx as usize] = true;
+            match *insn {
+                Instruction::PushConst(c)
+                | Instruction::FClosure(c)
+                | Instruction::RegExp(c)
+                | Instruction::SetName(c)
+                | Instruction::ThrowReadOnly(c)
+                | Instruction::ThrowRedeclaration(c)
+                | Instruction::DefineEvalVariable { name: c, .. }
+                | Instruction::HasDynamicBinding { name: c, .. }
+                | Instruction::GetDynamicBinding { name: c, .. }
+                | Instruction::PutDynamicBinding { name: c, .. }
+                | Instruction::DeleteDynamicBinding { name: c, .. }
+                | Instruction::GetRefValue(c)
+                | Instruction::GetRefValueUndef(c)
+                | Instruction::PutRefValue(c)
+                | Instruction::GetField(c)
+                | Instruction::GetField2(c)
+                | Instruction::PutField(c)
+                | Instruction::DefineField(c)
+                | Instruction::DefineMethod { key: c, .. }
+                | Instruction::DefineClass { name: c, .. } => mark_const(c),
+                _ => {}
             }
         }
-        for (c_i, keep) in still_referenced.into_iter().enumerate() {
-            if !keep
-                && self.constants[c_i].as_child().is_some()
-                && let Ok(zero_c) = crate::engine::code::function::UnlinkedConstant::primitive(
-                    PrimitiveValue::Int(0),
-                )
+        for cv in &self.closures {
+            if let ClosureVariableName::Constant(c) = cv.name {
+                mark_const(c);
+            }
+        }
+        if keep_const.contains(&false) {
+            let mut old_const_to_new = vec![0u32; self.constants.len()];
+            let mut new_constants = Vec::with_capacity(self.constants.len());
+            for (old_idx, c) in self.constants.drain(..).enumerate() {
+                if keep_const[old_idx] {
+                    old_const_to_new[old_idx] = new_constants.len() as u32;
+                    new_constants.push(c);
+                }
+            }
+            self.constants = new_constants;
+            self.string_pool.clear();
+            self.atom_pool.clear();
+            for insn in &mut self.code {
+                match insn {
+                    Instruction::PushConst(c)
+                    | Instruction::FClosure(c)
+                    | Instruction::RegExp(c)
+                    | Instruction::SetName(c)
+                    | Instruction::ThrowReadOnly(c)
+                    | Instruction::ThrowRedeclaration(c)
+                    | Instruction::DefineEvalVariable { name: c, .. }
+                    | Instruction::HasDynamicBinding { name: c, .. }
+                    | Instruction::GetDynamicBinding { name: c, .. }
+                    | Instruction::PutDynamicBinding { name: c, .. }
+                    | Instruction::DeleteDynamicBinding { name: c, .. }
+                    | Instruction::GetRefValue(c)
+                    | Instruction::GetRefValueUndef(c)
+                    | Instruction::PutRefValue(c)
+                    | Instruction::GetField(c)
+                    | Instruction::GetField2(c)
+                    | Instruction::PutField(c)
+                    | Instruction::DefineField(c)
+                    | Instruction::DefineMethod { key: c, .. }
+                    | Instruction::DefineClass { name: c, .. } => {
+                        *c = old_const_to_new[*c as usize];
+                    }
+                    _ => {}
+                }
+            }
+            for cv in &mut self.closures {
+                if let ClosureVariableName::Constant(c) = &mut cv.name {
+                    *c = old_const_to_new[*c as usize];
+                }
+            }
+        }
+
+        // Compact unreferenced local slots out of `self.locals` so dead module bindings do not bloat register windows.
+        let mut keep_local = vec![false; self.locals.len()];
+        for insn in &self.code {
+            if let Some(l) = local_touch_slot(insn)
+                && usize::from(l) < keep_local.len()
             {
-                self.constants[c_i] = zero_c;
+                keep_local[usize::from(l)] = true;
+            }
+        }
+        for c in &self.constants {
+            if let Some(child) = c.as_child() {
+                for cv in child.closure_variables() {
+                    if let ClosureSource::ParentLocal(l) = cv.source
+                        && usize::from(l) < keep_local.len()
+                    {
+                        keep_local[usize::from(l)] = true;
+                    }
+                }
+            }
+        }
+        if keep_local.contains(&false) {
+            let mut old_loc_to_new = vec![0u16; self.locals.len()];
+            let mut new_locals = Vec::with_capacity(self.locals.len());
+            for (old_idx, def) in self.locals.drain(..).enumerate() {
+                if keep_local[old_idx] {
+                    old_loc_to_new[old_idx] = new_locals.len() as u16;
+                    new_locals.push(def);
+                }
+            }
+            self.locals = new_locals;
+            for insn in &mut self.code {
+                match insn {
+                    Instruction::GetLocal(l)
+                    | Instruction::PutLocal(l)
+                    | Instruction::SetLocal(l)
+                    | Instruction::SetLocalUninitialized(l)
+                    | Instruction::GetLocalCheck(l)
+                    | Instruction::InitializeLocal(l)
+                    | Instruction::InitializeDerivedLocal(l)
+                    | Instruction::PutLocalCheck(l)
+                    | Instruction::SetLocalCheck(l)
+                    | Instruction::CloseLocal(l)
+                    | Instruction::InitializePrivateName(l)
+                    | Instruction::InitializePrivateMethod(l)
+                    | Instruction::InitializePrivateAccessor(l)
+                    | Instruction::ReturnDerived(l)
+                    | Instruction::GetPrivateField(PrivateNameSource::Local(l))
+                    | Instruction::GetPrivateField2(PrivateNameSource::Local(l))
+                    | Instruction::PutPrivateField(PrivateNameSource::Local(l))
+                    | Instruction::DefinePrivateField(PrivateNameSource::Local(l))
+                    | Instruction::PrivateIn(PrivateNameSource::Local(l))
+                    | Instruction::DefineEvalVariable {
+                        source: EvalVariableSource::Local(l),
+                        ..
+                    }
+                    | Instruction::HasDynamicBinding {
+                        source: DynamicEnvironmentSource::Eval(EvalVariableSource::Local(l)),
+                        ..
+                    }
+                    | Instruction::HasDynamicBinding {
+                        source: DynamicEnvironmentSource::With(WithObjectSource::Local(l)),
+                        ..
+                    }
+                    | Instruction::GetDynamicBinding {
+                        source: DynamicEnvironmentSource::Eval(EvalVariableSource::Local(l)),
+                        ..
+                    }
+                    | Instruction::GetDynamicBinding {
+                        source: DynamicEnvironmentSource::With(WithObjectSource::Local(l)),
+                        ..
+                    }
+                    | Instruction::PutDynamicBinding {
+                        source: DynamicEnvironmentSource::Eval(EvalVariableSource::Local(l)),
+                        ..
+                    }
+                    | Instruction::PutDynamicBinding {
+                        source: DynamicEnvironmentSource::With(WithObjectSource::Local(l)),
+                        ..
+                    }
+                    | Instruction::DeleteDynamicBinding {
+                        source: DynamicEnvironmentSource::Eval(EvalVariableSource::Local(l)),
+                        ..
+                    }
+                    | Instruction::DeleteDynamicBinding {
+                        source: DynamicEnvironmentSource::With(WithObjectSource::Local(l)),
+                        ..
+                    }
+                    | Instruction::DynamicEnvironmentObject(DynamicEnvironmentSource::Eval(
+                        EvalVariableSource::Local(l),
+                    ))
+                    | Instruction::DynamicEnvironmentObject(DynamicEnvironmentSource::With(
+                        WithObjectSource::Local(l),
+                    )) => {
+                        *l = old_loc_to_new[usize::from(*l)];
+                    }
+                    _ => {}
+                }
+            }
+            for c in &mut self.constants {
+                if let Some(child) = c.as_child_mut() {
+                    for cv in child.closure_variables_mut() {
+                        if let ClosureSource::ParentLocal(l) = &mut cv.source {
+                            *l = old_loc_to_new[usize::from(*l)];
+                        }
+                    }
+                }
             }
         }
     }
@@ -1039,6 +1439,36 @@ pub fn attach_schemas_recursively(
     }
 }
 
+fn strip_non_obligation_synth_names(
+    func: &mut UnlinkedFunction,
+    declared_ownership: &[(String, DeclaredOwnership)],
+) {
+    for c in func.constants_mut() {
+        if let Some(child) = c.as_child_mut() {
+            strip_non_obligation_synth_names(child, declared_ownership);
+        }
+    }
+    let should_strip = func.func_name().is_some_and(|js_name| {
+        let s = js_name.to_utf8_lossy();
+        (s.starts_with('$') || s.starts_with("__pui_"))
+            && !declared_ownership.iter().any(|(n, _)| n == &s)
+    });
+    if should_strip {
+        let taken = core::mem::replace(
+            func,
+            UnlinkedFunction::new(
+                Vec::new(),
+                Vec::new(),
+                FunctionMetadata::default(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+        );
+        *func = taken.with_name(None);
+    }
+}
+
 /// Wrap a finalized strict IIFE `bundle_fn` inside an outer script `UnlinkedFunction`
 /// (`(() => { ... })()`), lower directly through `lower_owned_script_into_with_reports`,
 /// and serialize to `.oxc` bytecode bytes!
@@ -1058,6 +1488,7 @@ pub fn compile_bundle_fn_to_oxc(
 ) -> Result<CompiledBundleOxc, String> {
     let js_filename = JsString::try_from_utf8(filename).map_err(|e| e.to_string())?;
     attach_schemas_recursively(&mut bundle_fn, &js_filename, &ts_schemas);
+    strip_non_obligation_synth_names(&mut bundle_fn, declared_ownership);
 
     let mut outer = StackFnBuilder::new(None);
     for g in global_names {

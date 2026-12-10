@@ -275,6 +275,38 @@ fn layer11_validator_rejects_structural_and_multiregister_attacks() {
     let mut cap_rt = bounded_runtime(256 * 1024, 32);
     assert!(matches!(cap_rt.run_image(&none_cap_img), Ok(Err(_))));
 
+    // Executing `MakeClosure` whose child captures a non-`Scope` register throws cleanly.
+    let mut child_cap = CodeBuilder::new();
+    child_cap.a_capture(Opcode::LoadCaptured, 1, 0);
+    child_cap.a(Opcode::Return, 1);
+    let mut child_cap_unit = child_cap.finish(UnitLayout {
+        register_count: 4,
+        flags: flags::STRICT,
+        ..UnitLayout::default()
+    });
+    child_cap_unit.captures = vec![Capture::Register(1)].into_boxed_slice();
+    let mut parent_cap_rt = Runtime::new(RuntimeOptions::default()).expect("encoder runtime");
+    let forged_closure_img = {
+        let mut compiler = parent_cap_rt.compiler();
+        let child_id = compiler.publish(child_cap_unit).expect("publish child");
+        let mut parent_b = CodeBuilder::new();
+        parent_b.a_int(Opcode::LoadInt, 1, 99); // r1 is Int32, NOT a Scope cell!
+        parent_b.a_child(Opcode::MakeClosure, 2, 0);
+        parent_b.call(Opcode::Call, 3, 2, 0);
+        parent_b.a(Opcode::Return, 3);
+        let mut parent_u = parent_b.finish(script_layout(6));
+        parent_u.children = vec![child_id].into_boxed_slice();
+        let bc = compiler.publish(parent_u).expect("publish parent");
+        let script = compiler.instantiate(bc, &[&[], &[]]).expect("instantiate");
+        drop(compiler);
+        encode_script(&parent_cap_rt, script).expect("encode_script")
+    };
+    let mut forged_rt = bounded_runtime(256 * 1024, 32);
+    assert!(matches!(
+        forged_rt.run_image(&forged_closure_img),
+        Ok(Err(_))
+    ));
+
     // 5. Ownership verifier OOM bomb (`register_count = 65535`, `code.len() = 300`, `PERCEUS_UNIQUE`).
     let mut oom_unit = CodeBuilder::new();
     for _ in 0..300 {

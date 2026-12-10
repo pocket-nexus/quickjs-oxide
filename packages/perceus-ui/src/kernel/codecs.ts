@@ -618,5 +618,12 @@ __pui_registerPlainDataHooks(assertPlainData, clone as <T>(val: T) => T, deepFre
 __pui_registerKernelResetHook(__pui_resetWorkspacesToInitial);
 __pui_bootHooks.snapshotWorkspaces = __pui_snapshotWorkspaces;
 __pui_bootHooks.restoreWorkspaces = __pui_restoreWorkspaces;
+__pui_bootHooks.snapshotWorkspacesJson = (): string => JSON.stringify(__pui_snapshotWorkspaces());
+__pui_bootHooks.restoreWorkspacesJson = (rawJson: string): void => {
+  const parsed = JSON.parse(rawJson);
+  if (Array.isArray(parsed)) {
+    __pui_restoreWorkspaces(parsed);
+  }
+};
 __pui_bootHooks.encodePlain = encode;
 __pui_bootHooks.decodePlain = decode;

@@ -38,9 +38,11 @@ export interface HostCommandBufferHooks {
 
 let currentEncoding: HostOpEncoding = "direct";
 let bufHooks: HostCommandBufferHooks | null = null;
+let activeBuf: HostCommandBufferHooks | null = null;
 
 export function __pui_registerCommandBufferHooks(hooks: HostCommandBufferHooks): void {
   bufHooks = hooks;
+  activeBuf = currentEncoding === "buffer" ? hooks : null;
 }
 
 const fallbackStyleIds = new Map<string, number>();
@@ -64,6 +66,7 @@ export function __pui_setOpEncoding(mode: HostOpEncoding): void {
     bufHooks.flush();
   }
   currentEncoding = mode;
+  activeBuf = mode === "buffer" ? bufHooks : null;
 }
 
 export function __pui_getOpEncoding(): HostOpEncoding {
@@ -167,14 +170,14 @@ export function __pui_create(
   const id = host.createNode(type);
   let ops = 1;
   const onIns = __pui_bootHooks.onNodeInsert;
-  if (bufHooks !== null && currentEncoding === "buffer") {
+  if (activeBuf !== null) {
     if (styleId >= 0) {
-      bufHooks.push3(CMD_SET_STYLE, id, styleId);
+      activeBuf.push3(CMD_SET_STYLE, id, styleId);
       ops += 1;
     }
     if (parent > 0) {
       if (onIns !== undefined) onIns(parent, id, anchor);
-      bufHooks.push4(CMD_INSERT_BEFORE, parent, id, anchor);
+      activeBuf.push4(CMD_INSERT_BEFORE, parent, id, anchor);
       ops += 1;
     }
   } else {
@@ -199,8 +202,8 @@ export function __pui_destroy(id: number): void {
   if (onDest !== undefined) onDest(id);
   __pui_COST[2] = (__pui_COST[2]! + 1) | 0;
   __pui_COST[4] = (__pui_COST[4]! + 1) | 0;
-  if (bufHooks !== null && currentEncoding === "buffer") {
-    bufHooks.push2(CMD_DESTROY_NODE, id);
+  if (activeBuf !== null) {
+    activeBuf.push2(CMD_DESTROY_NODE, id);
     return;
   }
   (globalThis.ui ?? getHostUi()).destroyNode(id);
@@ -215,8 +218,8 @@ export function __pui_insert(parent: number, child: number, anchor: number): voi
   const onIns = __pui_bootHooks.onNodeInsert;
   if (onIns !== undefined) onIns(parent, child, anchor);
   __pui_COST[2] = (__pui_COST[2]! + 1) | 0;
-  if (bufHooks !== null && currentEncoding === "buffer") {
-    bufHooks.push4(CMD_INSERT_BEFORE, parent, child, anchor);
+  if (activeBuf !== null) {
+    activeBuf.push4(CMD_INSERT_BEFORE, parent, child, anchor);
     return;
   }
   (globalThis.ui ?? getHostUi()).insertBefore(parent, child, anchor);
@@ -227,8 +230,8 @@ export function __pui_remove(parent: number, child: number): void {
   const onRem = __pui_bootHooks.onNodeRemove;
   if (onRem !== undefined) onRem(child);
   __pui_COST[2] = (__pui_COST[2]! + 1) | 0;
-  if (bufHooks !== null && currentEncoding === "buffer") {
-    bufHooks.push3(CMD_REMOVE_CHILD, parent, child);
+  if (activeBuf !== null) {
+    activeBuf.push3(CMD_REMOVE_CHILD, parent, child);
     return;
   }
   (globalThis.ui ?? getHostUi()).removeChild(parent, child);
@@ -237,8 +240,8 @@ export function __pui_remove(parent: number, child: number): void {
 export function __pui_style(id: number, styleId: number): void {
   if (id <= 0) return;
   __pui_COST[2] = (__pui_COST[2]! + 1) | 0;
-  if (bufHooks !== null && currentEncoding === "buffer") {
-    bufHooks.push3(CMD_SET_STYLE, id, styleId);
+  if (activeBuf !== null) {
+    activeBuf.push3(CMD_SET_STYLE, id, styleId);
     return;
   }
   (globalThis.ui ?? getHostUi()).setStyle(id, styleId);
@@ -247,8 +250,8 @@ export function __pui_style(id: number, styleId: number): void {
 export function __pui_prop(id: number, propId: number, value: number): void {
   if (id <= 0) return;
   __pui_COST[2] = (__pui_COST[2]! + 1) | 0;
-  if (bufHooks !== null && currentEncoding === "buffer") {
-    bufHooks.push4(CMD_SET_PROP, id, propId, value);
+  if (activeBuf !== null) {
+    activeBuf.push4(CMD_SET_PROP, id, propId, value);
     return;
   }
   (globalThis.ui ?? getHostUi()).setProp(id, propId, value);
@@ -257,8 +260,8 @@ export function __pui_prop(id: number, propId: number, value: number): void {
 export function __pui_text(id: number, text: string): void {
   if (id <= 0) return;
   __pui_COST[2] = (__pui_COST[2]! + 1) | 0;
-  if (bufHooks !== null && currentEncoding === "buffer") {
-    bufHooks.pushText(id, text);
+  if (activeBuf !== null) {
+    activeBuf.pushText(id, text);
     return;
   }
   const host = globalThis.ui ?? getHostUi();
@@ -272,8 +275,8 @@ export function __pui_text(id: number, text: string): void {
 export function __pui_image(id: number, texture: number): void {
   if (id <= 0) return;
   __pui_COST[2] = (__pui_COST[2]! + 1) | 0;
-  if (bufHooks !== null && currentEncoding === "buffer") {
-    bufHooks.push3(CMD_SET_IMAGE, id, texture);
+  if (activeBuf !== null) {
+    activeBuf.push3(CMD_SET_IMAGE, id, texture);
     return;
   }
   (globalThis.ui ?? getHostUi()).setImage(id, texture);
@@ -281,8 +284,8 @@ export function __pui_image(id: number, texture: number): void {
 
 export function __pui_focus(id: number): void {
   __pui_COST[2] = (__pui_COST[2]! + 1) | 0;
-  if (bufHooks !== null && currentEncoding === "buffer") {
-    bufHooks.push2(CMD_SET_FOCUS, id);
+  if (activeBuf !== null) {
+    activeBuf.push2(CMD_SET_FOCUS, id);
     return;
   }
   (globalThis.ui ?? getHostUi()).setFocus(id);
@@ -291,8 +294,8 @@ export function __pui_focus(id: number): void {
 export function __pui_active(id: number, on: number): void {
   if (id <= 0) return;
   __pui_COST[2] = (__pui_COST[2]! + 1) | 0;
-  if (bufHooks !== null && currentEncoding === "buffer") {
-    bufHooks.push3(CMD_SET_ACTIVE, id, on);
+  if (activeBuf !== null) {
+    activeBuf.push3(CMD_SET_ACTIVE, id, on);
     return;
   }
   (globalThis.ui ?? getHostUi()).setActive(id, on);
@@ -300,6 +303,7 @@ export function __pui_active(id: number, on: number): void {
 
 export function __pui_resetHostOpState(): void {
   bufHooks?.reset();
+  activeBuf = currentEncoding === "buffer" ? bufHooks : null;
   if (fallbackStyleIds.size > 0) fallbackStyleIds.clear();
   nextFallbackStyleId = 0;
   __pui_resetFrameCost();

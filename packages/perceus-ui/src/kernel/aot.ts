@@ -211,20 +211,24 @@ export function __pui_getRegisteredTx(txId: number): Tx<any, any> | undefined {
 }
 
 function drainDevtoolsJson(): string {
-  const messages = __pui_getDevMessages().map((m) => ({
-    seq: m.seq,
-    tick: m.tick,
-    tx: m.txName,
-    path:
-      "$" +
-      m.lens
-        .map((s) =>
-          s.kind === "field" ? "." + s.prop : s.kind === "index" ? `[${s.index}]` : `[key=${s.key}]`,
-        )
-        .join(""),
-    args: m.args,
-    dirtyBits: m.dirtyBits ?? "0x0",
-  }));
+  const raw = __pui_getDevMessages();
+  const messages = new Array(raw.length);
+  for (let i = 0; i < raw.length; i++) {
+    const m = raw[i]!;
+    let path = "$";
+    for (let j = 0; j < m.lens.length; j++) {
+      const s = m.lens[j]!;
+      path += s.kind === "field" ? "." + s.prop : s.kind === "index" ? "[" + s.index + "]" : "[key=" + s.key + "]";
+    }
+    messages[i] = {
+      seq: m.seq,
+      tick: m.tick,
+      tx: m.txName,
+      path,
+      args: m.args,
+      dirtyBits: m.dirtyBits ?? "0x0",
+    };
+  }
   __pui_clearDevMessages();
   const c = __pui_COST;
   return JSON.stringify({
@@ -446,7 +450,7 @@ export function __pui_bootAot<M>(spec: AotCompiledBootSpec<M>): PuiMountedApp<M>
   const flushOpsFn = spec.flushOps;
 
   if (kernelNeedsReset) {
-    __pui_resetAllKernelState();
+    referenceResetHook?.();
   } else {
     kernelNeedsReset = true;
     if (host && (host.__pui_testHarness || bh.processInput !== undefined)) {
@@ -454,7 +458,6 @@ export function __pui_bootAot<M>(spec: AotCompiledBootSpec<M>): PuiMountedApp<M>
     }
   }
   __pui_session.appConfig = savedAppCfg;
-  __pui_installTimerGlobals();
   const devtoolsOn =
     (globalThis as { __pui_devtools_enabled?: boolean }).__pui_devtools_enabled === true;
   __pui_setDuplicateKeyCheck(devtoolsOn || Boolean(host?.__pui_testHarness));
@@ -513,17 +516,13 @@ export function __pui_bootAot<M>(spec: AotCompiledBootSpec<M>): PuiMountedApp<M>
       }
       const nowMs = (tick * 1000) / hz;
 
-      if (bh.hasPendingDeliveries === undefined && bh.processInput === undefined) {
-        if (__pui_ACTIVE_FRAME_SUBS > 0 || __pui_TIMER_HEAP_SIZE > 0) {
-          currentPhase = "dispatch";
-          try {
-            __pui_fireDueTimersAndFrameSubs(nowMs);
-          } finally {
-            currentPhase = "idle";
-          }
-        } else {
-          __pui_setSubClockMs(nowMs);
-        }
+      if (
+        bh.hasPendingDeliveries === undefined &&
+        bh.processInput === undefined &&
+        __pui_ACTIVE_FRAME_SUBS === 0 &&
+        __pui_TIMER_HEAP_SIZE === 0
+      ) {
+        __pui_setSubClockMs(nowMs);
       } else {
         __pui_setSubClockMs(nowMs);
         currentPhase = "dispatch";
@@ -598,32 +597,18 @@ export function __pui_bootAot<M>(spec: AotCompiledBootSpec<M>): PuiMountedApp<M>
 
     encode: spec.encode,
     decode: spec.decode,
-
-    ...(bh.snapshotWorkspaces
-      ? {
-          snapshotWorkspaces(): string {
-            return JSON.stringify(bh.snapshotWorkspaces!());
-          },
-        }
-      : {}),
-
-    ...(bh.restoreWorkspaces
-      ? {
-          restoreWorkspaces(rawJson: string): void {
-            const parsed = JSON.parse(rawJson);
-            if (Array.isArray(parsed)) {
-              bh.restoreWorkspaces!(parsed);
-            }
-          },
-        }
-      : {}),
-
-    ...(devtoolsOn || Boolean(host?.__pui_testHarness)
-      ? {
-          __pui_devtoolsSnapshot: drainDevtoolsJson,
-        }
-      : {}),
   };
+
+  const extApp = protocolApp as unknown as Record<string, unknown>;
+  if (bh.snapshotWorkspacesJson) {
+    extApp.snapshotWorkspaces = bh.snapshotWorkspacesJson;
+  }
+  if (bh.restoreWorkspacesJson) {
+    extApp.restoreWorkspaces = bh.restoreWorkspacesJson;
+  }
+  if (devtoolsOn || Boolean(host?.__pui_testHarness)) {
+    protocolApp.__pui_devtoolsSnapshot = drainDevtoolsJson;
+  }
 
   if (host && typeof host.__pui_mount === "function" && !host.__pui_testHarness) {
     host.__pui_mount(protocolApp);

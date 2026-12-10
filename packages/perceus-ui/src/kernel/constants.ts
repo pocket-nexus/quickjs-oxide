@@ -154,6 +154,8 @@ export interface PuiOptionalBootHooks {
   setPortHooks?: (onErr: (err: Error) => void) => void;
   snapshotWorkspaces?: () => number[][];
   restoreWorkspaces?: (snap: number[][]) => void;
+  snapshotWorkspacesJson?: () => string;
+  restoreWorkspacesJson?: (rawJson: string) => void;
   encodePlain?: (val: unknown) => string;
   decodePlain?: (text: string) => any;
   onNodeInsert?: (parent: number, child: number, anchor: number) => void;

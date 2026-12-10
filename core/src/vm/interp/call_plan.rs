@@ -500,7 +500,7 @@ pub(super) fn value(
             (value, 0)
         }
         CallPlan::Captured { index } => {
-            let Some(slots) = try_captured_cell_slots(
+            let Some(slot) = try_captured_cell_slot0(
                 &heap.objects,
                 &heap.payloads.functions,
                 &heap.values,
@@ -509,10 +509,10 @@ pub(super) fn value(
             ) else {
                 return Value::EMPTY;
             };
-            (heap.values.get(slots, 0), 0)
+            (heap.values.get_at(slot), 0)
         }
         CallPlan::CapturedField { site, index } => {
-            let Some(slots) = try_captured_cell_slots(
+            let Some(slot) = try_captured_cell_slot0(
                 &heap.objects,
                 &heap.payloads.functions,
                 &heap.values,
@@ -521,7 +521,7 @@ pub(super) fn value(
             ) else {
                 return Value::EMPTY;
             };
-            let receiver = heap.values.get(slots, 0);
+            let receiver = heap.values.get_at(slot);
             if receiver.is_empty() {
                 return Value::EMPTY;
             }
@@ -531,7 +531,7 @@ pub(super) fn value(
             (value, 1)
         }
         CallPlan::CapturedPackedField { slot, index, key } => {
-            let Some(slots) = try_captured_cell_slots(
+            let Some(cell_slot) = try_captured_cell_slot0(
                 &heap.objects,
                 &heap.payloads.functions,
                 &heap.values,
@@ -540,7 +540,7 @@ pub(super) fn value(
             ) else {
                 return Value::EMPTY;
             };
-            let receiver = heap.values.get(slots, 0);
+            let receiver = heap.values.get_at(cell_slot);
             if receiver.is_empty() {
                 return Value::EMPTY;
             }

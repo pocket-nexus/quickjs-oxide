@@ -2636,6 +2636,8 @@ pub(crate) fn expand_jsx_and_prepare_modules(
         }
 
         let strip_all_debug = links.strip_compiled_components && role == ModuleRole::Framework;
+        let strip_line_debug = links.strip_compiled_components
+            && matches!(role, ModuleRole::Framework | ModuleRole::App);
         if strip_all_debug {
             for func in &mut tree.functions {
                 func.function_name = None;
@@ -2674,9 +2676,25 @@ pub(crate) fn expand_jsx_and_prepare_modules(
                     };
                 }
             }
+        } else if strip_line_debug {
+            for func in &mut tree.functions {
+                for cv in &mut func.closure_variables {
+                    if !cv.is_lexical
+                        && !cv.is_const
+                        && !matches!(
+                            cv.source,
+                            ClosureSource::Global
+                                | ClosureSource::GlobalDeclaration
+                                | ClosureSource::ParentGlobal(_)
+                        )
+                    {
+                        cv.name = ClosureVariableName::None;
+                    }
+                }
+            }
         }
         let lowered_root =
-            lower_ui_module_tree_with_debug(tree, strip_all_debug).map_err(|e| e.to_string())?;
+            lower_ui_module_tree_with_debug(tree, strip_line_debug).map_err(|e| e.to_string())?;
         prepared.push(PreparedLinkModule {
             logical_path,
             lowered_root,

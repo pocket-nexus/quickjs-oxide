@@ -56,7 +56,7 @@ let heapSubSlot = new Int32Array(heapCap);
 let subCap = 64;
 let subTop = 1; // 0 = unused
 let subWords = new Int32Array(subCap * 8);
-let subIntervalMs = new Float64Array(subCap);
+const subIntervalMs: number[] = [0];
 let freeSubHead = 0;
 
 const subHandlers: Array<((...args: any[]) => void) | null> = [null];
@@ -83,6 +83,7 @@ export { activeFrameSubCount as __pui_ACTIVE_FRAME_SUBS, heapSize as __pui_TIMER
 
 let timerHeapFireHook: ((nowMs: number) => void) | null = null;
 let timerHeapRemoveHook: ((slot: number) => void) | null = null;
+let subListenCleanupHook: ((slot: number) => void) | null = null;
 let currentClockMs = 0;
 let lastFrameClockMs = 0;
 
@@ -91,9 +92,6 @@ function growSubArrays(): void {
   const nw = new Int32Array(c * 8);
   nw.set(subWords);
   subWords = nw;
-  const ni = new Float64Array(c);
-  ni.set(subIntervalMs);
-  subIntervalMs = ni;
   subCap = c;
 }
 
@@ -223,12 +221,7 @@ function allocSubSlot(identity: string, kind: number, keylessIdx = -1): number {
   subWords[sb + 4] = 0;
   subWords[sb + 5] = 0;
   subWords[sb + 7] = keylessIdx;
-  subIntervalMs[slot] = 0;
   subHandlers[slot] = null;
-  subRestartKeys[slot] = undefined;
-  subStreamRefs[slot] = null;
-  subUnsubRefs[slot] = null;
-  subButtonTriggers[slot] = "press";
   if (keylessIdx >= 0) {
     subSlotToIdentity[slot] = "";
     keylessToSlotPlusOne[keylessIdx] = slot + 1;
@@ -243,28 +236,15 @@ function cancelSubSlot(slot: number): void {
   const sb = slot << 3;
   if (subWords[sb + 1] === 0) return;
   const kind = subWords[sb]!;
-  if (kind === SUB_EVERY || kind === SUB_AFTER || kind === SUB_TIMEOUT || kind === SUB_INTERVAL) {
-    timerHeapRemoveHook?.(slot);
-  } else if (kind === SUB_FRAME) {
+  if (kind === SUB_FRAME) {
     activeFrameSubCount = Math.max(0, activeFrameSubCount - 1);
+  } else if (kind === SUB_EVERY || kind === SUB_AFTER || kind === SUB_TIMEOUT || kind === SUB_INTERVAL) {
+    timerHeapRemoveHook?.(slot);
   } else if (kind === SUB_LISTEN) {
-    const stream = subStreamRefs[slot];
-    if (stream) {
-      portStopStreamHook?.(stream, slot);
-    }
-    const unsub = subUnsubRefs[slot];
-    if (typeof unsub === "function") {
-      try {
-        unsub();
-      } catch {
-        // Ignore teardown errors from external unsubscribe callbacks
-      }
-    }
-  } else if (kind === SUB_TASK) {
-    if (subWords[sb + 5]! > 0) {
-      portCancelTaskHook?.(subWords[sb + 5]!);
-      subWords[sb + 5] = 0;
-    }
+    subListenCleanupHook?.(slot);
+  } else if (kind === SUB_TASK && subWords[sb + 5]! > 0) {
+    portCancelTaskHook?.(subWords[sb + 5]!);
+    subWords[sb + 5] = 0;
   }
 
   const kidx = subWords[sb + 7]!;
@@ -278,16 +258,9 @@ function cancelSubSlot(slot: number): void {
     subSlotToIdentity[slot] = "";
   }
   subHandlers[slot] = null;
-  subRestartKeys[slot] = undefined;
-  subStreamRefs[slot] = null;
-  subUnsubRefs[slot] = null;
   subWords[sb + 1] = 0;
   subWords[sb + 6] = freeSubHead;
   freeSubHead = slot;
-}
-
-function makeSubIdentity(kind: number, siteId: number, key?: number | string): string {
-  return key !== undefined ? `${kind}:${siteId}:${String(key)}` : `${kind}:${siteId}`;
 }
 
 const seenIdentitiesInPass = new Set<string>();
@@ -372,6 +345,7 @@ function enableTimerHeap(): void {
  * `{ key }` are disambiguated by their position in the loop rather than throwing.
  */
 function acquireSubSlot(kind: number, siteId: number, key?: number | string): number {
+  let ident: string;
   if (key === undefined && siteId >= 0 && siteId < 512) {
     const kidx = (kind << 9) | siteId;
     if (keylessSeenGen[kidx] !== reconcileGen) {
@@ -383,24 +357,17 @@ function acquireSubSlot(kind: number, siteId: number, key?: number | string): nu
       }
       return allocSubSlot("", kind, kidx);
     }
-    // Positional disambiguation for 2nd+ occurrence of the same keyless call site in a loop (`PUI610` note)
-    const base = `${kind}:${siteId}`;
+    const base = kind + ":" + siteId;
     const pos = (passKeylessCounts.get(base) ?? 0) + 1;
     passKeylessCounts.set(base, pos);
-    const ident = `${base}:#pos:${pos}`;
-    seenIdentitiesInPass.add(ident);
-    const existing = subIdentityToSlot.get(ident);
-    if (existing !== undefined) {
-      subWords[(existing << 3) + 2] = reconcileGen;
-      return -existing;
+    ident = base + ":#pos:" + pos;
+  } else {
+    ident = key !== undefined ? kind + ":" + siteId + ":" + String(key) : kind + ":" + siteId;
+    if (seenIdentitiesInPass.has(ident)) {
+      const pos = (passKeylessCounts.get(ident) ?? 0) + 1;
+      passKeylessCounts.set(ident, pos);
+      ident = ident + ":#pos:" + pos;
     }
-    return allocSubSlot(ident, kind);
-  }
-  let ident = makeSubIdentity(kind, siteId, key);
-  if (seenIdentitiesInPass.has(ident)) {
-    const pos = (passKeylessCounts.get(ident) ?? 0) + 1;
-    passKeylessCounts.set(ident, pos);
-    ident = `${ident}:#pos:${pos}`;
   }
   seenIdentitiesInPass.add(ident);
   const existing = subIdentityToSlot.get(ident);
@@ -501,12 +468,32 @@ export function __pui_subButton(
   activeButtonSlots[activeButtonCount++] = slot;
 }
 
+function cleanupListenSlot(slot: number): void {
+  const stream = subStreamRefs[slot];
+  if (stream) {
+    portStopStreamHook?.(stream, slot);
+    subStreamRefs[slot] = null;
+  }
+  const unsub = subUnsubRefs[slot];
+  subUnsubRefs[slot] = null;
+  if (typeof unsub === "function") {
+    try {
+      unsub();
+    } catch {
+      // Ignore teardown errors from external unsubscribe callbacks
+    }
+  }
+}
+
 export function __pui_subListen<Event>(
   siteId: number,
   source: PortStream<Event> | ((notify: (event: Event) => void) => (() => void) | void),
   handler: (event: Event) => void,
   key?: number | string,
 ): void {
+  if (subListenCleanupHook === null) {
+    subListenCleanupHook = cleanupListenSlot;
+  }
   if (typeof source === "function") {
     const s = acquireSubSlot(
       SUB_LISTEN,

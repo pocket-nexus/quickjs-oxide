@@ -325,6 +325,28 @@ fn rare_op(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn) -> Result<(), Throw> {
             cx.heap.scope_set(cell, 0, 0, Value::EMPTY);
             return Ok(());
         }
+        Opcode::CloseCell => {
+            let old = checked_scope(cx, reg(cx, insn.a), 0)?;
+            let value = cx.heap.scope_get(old, 0, 0);
+            (insn.a, new_cell(cx, value)?)
+        }
+        Opcode::DefineField => {
+            let (object, value) = (reg(cx, insn.a), reg(cx, insn.b));
+            let Some(object) = object.as_object() else {
+                return Err(invalid_bytecode_operand(cx, "expected an object"));
+            };
+            property::define(cx, object, insn.key(), value)?;
+            return Ok(());
+        }
+        Opcode::DefineElem => {
+            let (object, key, value) = (reg(cx, insn.a), reg(cx, insn.b), reg(cx, insn.c));
+            let Some(object) = object.as_object() else {
+                return Err(invalid_bytecode_operand(cx, "expected an object"));
+            };
+            let key = ops::to_property_key(cx, key)?;
+            property::define(cx, object, key, value)?;
+            return Ok(());
+        }
         Opcode::LoadSlot => {
             let spill = checked_scope(cx, reg(cx, insn.b), insn.imm)?;
             (insn.a, cx.heap.scope_get(spill, 0, insn.imm))
@@ -1400,19 +1422,24 @@ fn invalid_bytecode_operand(cx: &mut Cx<'_>, message: &str) -> Throw {
     error::type_error(cx, message)
 }
 
-#[inline]
-fn try_scope_slot(
-    objects: &Arena<ObjectHeader>,
-    value: Value,
-    slot: u32,
-) -> Option<crate::heap::values::Range> {
+#[cold]
+#[inline(never)]
+fn invalid_cell_operand(cx: &mut Cx<'_>) -> Throw {
+    error::type_error(cx, "invalid scope cell")
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_return_target(cx: &mut Cx<'_>) -> Throw {
+    error::type_error(cx, "invalid return target")
+}
+
+#[inline(always)]
+fn try_scope_slot0(objects: &Arena<ObjectHeader>, value: Value) -> Option<u32> {
     let obj = value.as_object()?;
     let header = objects.get(obj.index());
-    if header.kind == ObjectKind::Scope {
-        let slots = header.slots();
-        if slot < slots.len {
-            return Some(slots);
-        }
+    if header.kind == ObjectKind::Scope && header.slots_log != u8::MAX {
+        return Some(header.slots_start);
     }
     None
 }
@@ -1427,28 +1454,35 @@ fn checked_scope(cx: &mut Cx<'_>, value: Value, slot: u32) -> Result<ScopeId, Th
     Err(invalid_bytecode_operand(cx, "invalid scope cell"))
 }
 
-/// The cell of capture `index` of the running function.
+/// Value-heap slot 0 of capture `index` of the running bytecode function.
+///
+/// Closure creation (`make_closure`, `closure_over_captures`, and `vm::module`)
+/// allocates `FunctionRecord::scope` with at least `unit.captures.len()` slots
+/// and validates every non-placeholder entry as a `Scope` cell with `>= 1` slot,
+/// while `validate` guarantees `index < unit.captures.len()`.
 #[inline(always)]
-fn try_captured_cell_slots(
+fn try_captured_cell_slot0(
     objects: &Arena<ObjectHeader>,
     functions: &Arena<FunctionRecord>,
     values: &ValueHeap,
     function: ObjectId,
     index: u32,
-) -> Option<crate::heap::values::Range> {
+) -> Option<u32> {
     let function = objects.get(function.index());
-    if function.kind != ObjectKind::Function {
-        return None;
-    }
+    debug_assert_eq!(function.kind, ObjectKind::Function);
     let captures = functions.get(function.payload).scope;
     if captures == NONE {
         return None;
     }
-    let captures = objects.get(captures).slots();
-    if index >= captures.len {
-        return None;
-    }
-    try_scope_slot(objects, values.get(captures, index), 0)
+    let captures_header = objects.get(captures);
+    debug_assert!(index < captures_header.slots_len());
+    let cell = values
+        .get_at(captures_header.slots_start + index)
+        .as_object()?;
+    let cell_header = objects.get(cell.index());
+    debug_assert_eq!(cell_header.kind, ObjectKind::Scope);
+    debug_assert_ne!(cell_header.slots_log, u8::MAX);
+    Some(cell_header.slots_start)
 }
 
 /// `MakeClosure`: a function over child `index` of the running unit, with the
@@ -1473,13 +1507,17 @@ fn make_closure(cx: &mut Cx<'_>, unit: &CodeUnit, index: u32) -> Result<Value, T
                 let value = match *capture {
                     Capture::None => Value::UNDEFINED,
                     Capture::Register(register) => {
-                        cx.heap.vm.registers[frame.base as usize + register as usize]
+                        let val = cx.heap.vm.registers[frame.base as usize + register as usize];
+                        checked_scope(cx, val, 0)?;
+                        val
                     }
                     Capture::Slot(slot) => {
                         let spill_val = cx.heap.vm.registers
                             [frame.base as usize + unit.spill_register as usize];
                         let spill = checked_scope(cx, spill_val, u32::from(slot))?;
-                        cx.heap.scope_get(spill, 0, u32::from(slot))
+                        let val = cx.heap.scope_get(spill, 0, u32::from(slot));
+                        checked_scope(cx, val, 0)?;
+                        val
                     }
                     Capture::Outer(outer) => {
                         let Some(captures) = cx.heap.function_scope(frame.function) else {
@@ -1487,7 +1525,11 @@ fn make_closure(cx: &mut Cx<'_>, unit: &CodeUnit, index: u32) -> Result<Value, T
                         };
                         let captures =
                             checked_scope(cx, Value::object(captures.object()), u32::from(outer))?;
-                        cx.heap.scope_get(captures, 0, u32::from(outer))
+                        let val = cx.heap.scope_get(captures, 0, u32::from(outer));
+                        if !val.is_undefined() && !val.is_empty() {
+                            checked_scope(cx, val, 0)?;
+                        }
+                        val
                     }
                 };
                 cx.heap.scope_set(scope, 0, slot as u32, value);
@@ -1708,7 +1750,13 @@ pub(crate) fn closure_over_captures(
             for (slot, capture) in child_unit.captures.iter().enumerate() {
                 let value = match (*capture, captures) {
                     (Capture::Outer(outer), Some(captures)) => {
-                        cx.heap.scope_get(captures, 0, u32::from(outer))
+                        let captures =
+                            checked_scope(cx, Value::object(captures.object()), u32::from(outer))?;
+                        let val = cx.heap.scope_get(captures, 0, u32::from(outer));
+                        if !val.is_undefined() && !val.is_empty() {
+                            checked_scope(cx, val, 0)?;
+                        }
+                        val
                     }
                     (Capture::None, _) => Value::UNDEFINED,
                     _ => {
@@ -2714,6 +2762,20 @@ fn local_binding_error(cx: &mut Cx<'_>, insn: Insn) -> Throw {
 /// every arm that calls into the heap copies its operands out first and
 /// takes the window again afterwards (`set!`, `write!`, and the common tail).
 pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
+    if cx.heap.vm.count_instructions {
+        return run_at_counted(cx, start);
+    }
+    run_loop::<false>(cx, start)
+}
+
+#[cold]
+#[inline(never)]
+fn run_at_counted(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
+    run_loop::<true>(cx, start)
+}
+
+#[inline(always)]
+fn run_loop<const COUNT_INSNS: bool>(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
     let entry = top_frame(&cx.heap.vm.frames);
 
     // The running unit: borrowed from the code store, or from `held`, which
@@ -2735,16 +2797,6 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
     let mut base = entry.base as usize;
     let mut ic_base = unit.ic_base as usize;
     let mut pc = start;
-    let mut pc_mark = start;
-
-    macro_rules! jump_pc {
-        ($next:expr) => {{
-            let next_pc: usize = $next;
-            cx.heap.vm.executed_instructions += (pc - pc_mark) as u64;
-            pc = next_pc;
-            pc_mark = next_pc;
-        }};
-    }
 
     macro_rules! window {
         () => {
@@ -2823,11 +2875,11 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     if let Err(throw) = error::poll_interrupts(cx) {
                         break $failure Err(throw);
                     }
-                    jump_pc!(target);
+                    pc = target;
                     break $failure Ok(());
                 }
             }
-            jump_pc!(target);
+            pc = target;
         }};
     }
 
@@ -2848,16 +2900,13 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     code = &unit.code;
                     base = $next_frame.base as usize;
                     ic_base = unit.ic_base as usize;
-                    jump_pc!(0);
+                    pc = 0;
                     regs = window!();
                     continue $dispatch;
                 }
                 Called::Value(value) => set!($dispatch, $insn.a, value),
                 Called::Threw(throw) => Err(throw),
-                Called::Exit(value) => {
-                    cx.heap.vm.executed_instructions += (pc - pc_mark) as u64;
-                    return Ok(value);
-                }
+                Called::Exit(value) => return Ok(value),
                 Called::Resume(resume) => break $restore resume,
             }
         }};
@@ -2868,6 +2917,9 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
         // locally so their inputs can be decoded together.
         let insn = &code[pc];
         pc += 1;
+        if COUNT_INSNS {
+            cx.heap.vm.executed_instructions += 1;
+        }
         let resume = 'restore: {
             let outcome: Result<(), Throw> = 'op: {
                 match insn.op {
@@ -3201,7 +3253,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
 
                     // ---- control ----
                     Opcode::Jmp => {
-                        jump_pc!(insn.imm as usize);
+                        pc = insn.imm as usize;
                         continue 'dispatch;
                     }
                     Opcode::JmpBack => {
@@ -3211,10 +3263,10 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             if let Err(throw) = error::poll_interrupts(cx) {
                                 break 'op Err(throw);
                             }
-                            jump_pc!(insn.imm as usize);
+                            pc = insn.imm as usize;
                             break 'op Ok(());
                         }
-                        jump_pc!(insn.imm as usize);
+                        pc = insn.imm as usize;
                         continue 'dispatch;
                     }
                     Opcode::JTrue | Opcode::JFalse => {
@@ -3241,7 +3293,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     }
                     Opcode::Gosub => {
                         reg!(insn.a) = Value::int32(pc as i32);
-                        jump_pc!(insn.imm as usize);
+                        pc = insn.imm as usize;
                         continue 'dispatch;
                     }
                     Opcode::Ret => {
@@ -3250,10 +3302,10 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             .and_then(|idx| usize::try_from(idx).ok())
                             .filter(|&idx| idx < code.len())
                         {
-                            jump_pc!(next_pc);
+                            pc = next_pc;
                             continue 'dispatch;
                         }
-                        Err(invalid_bytecode_operand(cx, "invalid return target"))
+                        Err(invalid_return_target(cx))
                     }
                     Opcode::JLt
                     | Opcode::JLte
@@ -3358,14 +3410,6 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             fill,
                         )
                     }
-                    Opcode::DefineField => {
-                        let (object, value) = (reg!(insn.a), reg!(insn.b));
-                        if let Some(object) = object.as_object() {
-                            property::define(cx, object, insn.key(), value)
-                        } else {
-                            Err(invalid_bytecode_operand(cx, "expected an object"))
-                        }
-                    }
                     Opcode::GetElem => {
                         let insn = *insn;
                         let (object, key) = (reg!(insn.b), reg!(insn.c));
@@ -3442,15 +3486,6 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             property::set(cx, object, key, value, unit.has(flags::STRICT))
                         })
                     }
-                    Opcode::DefineElem => {
-                        let (object, key, value) = (reg!(insn.a), reg!(insn.b), reg!(insn.c));
-                        if let Some(object) = object.as_object() {
-                            ops::to_property_key(cx, key)
-                                .and_then(|key| property::define(cx, object, key, value))
-                        } else {
-                            Err(invalid_bytecode_operand(cx, "expected an object"))
-                        }
-                    }
                     Opcode::DeleteElem => {
                         let (object, key) = (reg!(insn.b), reg!(insn.c));
                         let result = ops::to_property_key(cx, key).and_then(|key| {
@@ -3506,64 +3541,56 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         write!('dispatch, insn.a, new_cell(cx, value))
                     }
                     Opcode::NewCellEmpty => write!('dispatch, insn.a, new_cell(cx, Value::EMPTY)),
-                    Opcode::CloseCell => {
-                        if let Some(slots) = try_scope_slot(&cx.heap.objects, reg!(insn.a), 0) {
-                            let value = cx.heap.values.get(slots, 0);
-                            write!('dispatch, insn.a, new_cell(cx, value))
-                        } else {
-                            Err(invalid_bytecode_operand(cx, "invalid scope cell"))
-                        }
-                    }
                     Opcode::LoadCell => {
-                        if let Some(slots) = try_scope_slot(&cx.heap.objects, reg!(insn.b), 0) {
-                            reg!(insn.a) = cx.heap.values.get(slots, 0);
+                        if let Some(slot) = try_scope_slot0(&cx.heap.objects, reg!(insn.b)) {
+                            reg!(insn.a) = cx.heap.values.get_at(slot);
                             continue 'dispatch;
                         }
-                        Err(invalid_bytecode_operand(cx, "invalid scope cell"))
+                        Err(invalid_cell_operand(cx))
                     }
                     Opcode::StoreCell => {
-                        if let Some(slots) = try_scope_slot(&cx.heap.objects, reg!(insn.a), 0) {
-                            cx.heap.values.set(slots, 0, reg!(insn.b));
+                        if let Some(slot) = try_scope_slot0(&cx.heap.objects, reg!(insn.a)) {
+                            cx.heap.values.set_at(slot, reg!(insn.b));
                             continue 'dispatch;
                         }
-                        Err(invalid_bytecode_operand(cx, "invalid scope cell"))
+                        Err(invalid_cell_operand(cx))
                     }
                     Opcode::CheckCellInit => {
-                        if let Some(slots) = try_scope_slot(&cx.heap.objects, reg!(insn.a), 0) {
-                            if !cx.heap.values.get(slots, 0).is_empty() {
+                        if let Some(slot) = try_scope_slot0(&cx.heap.objects, reg!(insn.a)) {
+                            if !cx.heap.values.get_at(slot).is_empty() {
                                 continue 'dispatch;
                             }
                             Err(local_binding_error(cx, *insn))
                         } else {
-                            Err(invalid_bytecode_operand(cx, "invalid scope cell"))
+                            Err(invalid_cell_operand(cx))
                         }
                     }
                     Opcode::LoadCaptured => {
-                        if let Some(slots) = try_captured_cell_slots(
+                        if let Some(slot) = try_captured_cell_slot0(
                             &cx.heap.objects,
                             &cx.heap.payloads.functions,
                             &cx.heap.values,
                             current_frame!().function,
                             insn.imm,
                         ) {
-                            reg!(insn.a) = cx.heap.values.get(slots, 0);
+                            reg!(insn.a) = cx.heap.values.get_at(slot);
                             continue 'dispatch;
                         }
-                        Err(invalid_bytecode_operand(cx, "invalid captured cell"))
+                        Err(invalid_cell_operand(cx))
                     }
                     Opcode::StoreCaptured => {
                         let value = reg!(insn.a);
-                        if let Some(slots) = try_captured_cell_slots(
+                        if let Some(slot) = try_captured_cell_slot0(
                             &cx.heap.objects,
                             &cx.heap.payloads.functions,
                             &cx.heap.values,
                             current_frame!().function,
                             insn.imm,
                         ) {
-                            cx.heap.values.set(slots, 0, value);
+                            cx.heap.values.set_at(slot, value);
                             continue 'dispatch;
                         }
-                        Err(invalid_bytecode_operand(cx, "invalid captured cell"))
+                        Err(invalid_cell_operand(cx))
                     }
 
                     Opcode::GetPackedSlot => {
@@ -3626,6 +3653,9 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     // ---- rare forms, out of line ----
                     Opcode::NewSpill
                     | Opcode::ClearCell
+                    | Opcode::CloseCell
+                    | Opcode::DefineField
+                    | Opcode::DefineElem
                     | Opcode::LoadSlot
                     | Opcode::StoreSlot
                     | Opcode::NewArguments
@@ -3708,7 +3738,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         let iterator = reg!(insn.b);
                         match property::for_in_next(cx, iterator) {
                             Ok(Some(key)) => {
-                                jump_pc!(insn.imm as usize);
+                                pc = insn.imm as usize;
                                 set!('dispatch, insn.a, key)
                             }
                             Ok(None) => Ok(()),
@@ -3807,7 +3837,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                                                 code = &unit.code;
                                                 base = next_base;
                                                 ic_base = unit.ic_base as usize;
-                                                jump_pc!(0);
+                                                pc = 0;
                                                 regs = window!();
                                                 continue 'dispatch;
                                             }
@@ -3870,10 +3900,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             };
                         }
                         match finish_popped_return(cx, frame, value) {
-                            Returned::Exit(value) => {
-                                cx.heap.vm.executed_instructions += (pc - pc_mark) as u64;
-                                return Ok(value);
-                            }
+                            Returned::Exit(value) => return Ok(value),
                             Returned::Resume(resume) => break 'restore resume,
                         }
                     }
@@ -3885,10 +3912,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     | Opcode::Yield
                     | Opcode::YieldStar
                     | Opcode::Await => match suspend_op(cx, unit, *insn, pc) {
-                        Ok(Returned::Exit(value)) => {
-                            cx.heap.vm.executed_instructions += (pc - pc_mark) as u64;
-                            return Ok(value);
-                        }
+                        Ok(Returned::Exit(value)) => return Ok(value),
                         Ok(Returned::Resume(resume)) => break 'restore resume,
                         Err(throw) => Err(throw),
                     },
@@ -3900,8 +3924,6 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                 regs = window!();
                 continue 'dispatch;
             };
-            cx.heap.vm.executed_instructions += (pc - pc_mark) as u64;
-            pc_mark = pc;
             // Place the fault before unwinding removes any backtrace frames.
             error::place_frame(cx, thrown, unit, (pc - 1) as u32);
             if cx.heap.vm.interrupted {
@@ -3911,7 +3933,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
         };
         load_frame!();
         cx.heap.vm.registers[resume.dst as usize] = resume.value;
-        jump_pc!(resume.pc as usize);
+        pc = resume.pc as usize;
         regs = window!();
     }
 }

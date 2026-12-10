@@ -1938,7 +1938,9 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                     self.emit(|b| b.ab(Opcode::BorrowReg, d8, s8));
                     self.borrowed_temps.remove(&dst);
                     self.param_borrowed_temps.insert(dst);
-                } else if dst >= self.temp_base && self.borrowed_temps.contains(&src) {
+                } else if dst >= self.temp_base
+                    && (self.borrowed_temps.contains(&src) || self.is_borrowed_sub_local_reg(src))
+                {
                     self.emit(|b| b.ab(Opcode::BorrowReg, d8, s8));
                     self.param_borrowed_temps.remove(&dst);
                     self.borrowed_temps.insert(dst);
@@ -2110,6 +2112,16 @@ impl<'a, 'c> Lowerer<'a, 'c> {
     }
 
     #[inline]
+    fn is_borrowed_sub_local_reg(&self, reg: u32) -> bool {
+        !self.perceus.clear_borrowed_before_return.is_empty()
+            && self
+                .perceus
+                .clear_borrowed_before_return
+                .iter()
+                .any(|&l| self.local_register(l) == reg)
+    }
+
+    #[inline]
     fn is_borrowed_or_unique_reg(&self, reg: u32) -> bool {
         if reg >= 256 {
             return false;
@@ -2120,7 +2132,10 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         {
             return true;
         }
-        if self.borrowed_temps.contains(&reg) || self.unique_temps.contains(&reg) {
+        if self.borrowed_temps.contains(&reg)
+            || self.unique_temps.contains(&reg)
+            || self.is_borrowed_sub_local_reg(reg)
+        {
             return true;
         }
         self.perceus
@@ -2149,7 +2164,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         {
             return true;
         }
-        if self.borrowed_temps.contains(&reg) {
+        if self.borrowed_temps.contains(&reg) || self.is_borrowed_sub_local_reg(reg) {
             return true;
         }
         self.perceus
@@ -3444,20 +3459,6 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                         self.check_init(reg, name)?;
                     }
                     self.emit_eager_move_or_borrow(src, false)?;
-                    return Ok(1);
-                }
-                if self.perceus.clear_borrowed_before_return.contains(&local) {
-                    let check = matches!(instruction, I::GetLocalCheck(_));
-                    if check {
-                        let reg = self.local_register(local);
-                        let name = self.local_key(local)?;
-                        self.check_init(reg, name)?;
-                    }
-                    let depth = self.stack.len();
-                    self.emit_eager_move_or_borrow(PerceusSource::Local(local), false)?;
-                    if !self.spilled(depth) {
-                        self.borrowed_temps.insert(self.temp(depth));
-                    }
                     return Ok(1);
                 }
                 let check = matches!(instruction, I::GetLocalCheck(_));

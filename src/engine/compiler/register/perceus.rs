@@ -2520,11 +2520,18 @@ fn can_merge_borrow_call(
     source: PerceusSource,
 ) -> bool {
     if let Some(existing) = plan.perceus_calls.get(&call_pc) {
-        if source != PerceusSource::PreMaterialized && existing.linear_arg0 == Some(source) {
-            return false;
-        }
         if existing.linear_arg0.is_some() {
-            return false;
+            if arg_idx == 0
+                || source == PerceusSource::PreMaterialized
+                || existing.linear_arg0 == Some(source)
+            {
+                return false;
+            }
+            if plan.tree_return_calls.contains(&call_pc)
+                && !matches!(source, PerceusSource::Param(_))
+            {
+                return false;
+            }
         }
         if existing.borrowed_args.iter().any(|&(k, _)| k == arg_idx) {
             return false;
@@ -2602,14 +2609,15 @@ fn resolve_declared_ownership(
 
 fn can_merge_linear_call(plan: &PerceusPlan, call_pc: usize, source: PerceusSource) -> bool {
     if let Some(existing) = plan.perceus_calls.get(&call_pc) {
-        if existing.linear_arg0.is_some() || !existing.borrowed_args.is_empty() {
+        if existing.linear_arg0.is_some() || existing.drop_temp_mask != 0 || existing.unique_return
+        {
             return false;
         }
-        if existing
-            .borrowed_args
-            .iter()
-            .any(|&(k, s)| k == 0 || (source != PerceusSource::PreMaterialized && s == source))
-        {
+        if existing.borrowed_args.iter().any(|&(k, s)| {
+            k == 0
+                || s == PerceusSource::PreMaterialized
+                || (source != PerceusSource::PreMaterialized && s == source)
+        }) {
             return false;
         }
     }
@@ -3555,7 +3563,6 @@ pub(super) fn plan_function(
         || param_types.iter().any(Option::is_some)
         || local_types.iter().any(Option::is_some)
         || declared_ownership != DeclaredOwnership::Inferred
-        || plan.unit_borrow_args != 0
     {
         plan_ts_packed_and_slots(
             function,
@@ -3608,6 +3615,13 @@ fn plan_inline_tracked_strings(
     temp_base: u32,
     plan: &mut PerceusPlan,
 ) {
+    if !function
+        .constants()
+        .iter()
+        .any(|c| matches!(c.as_primitive(), Some(PrimitiveValue::String(_))))
+    {
+        return;
+    }
     let code = function.code();
     let len = code.len();
     let fusible = |pc: usize| pc < len && analysis.depth[pc].is_some() && !analysis.label[pc];
@@ -3651,6 +3665,14 @@ fn plan_inline_tracked_strings(
         if let LinearArrayOpKind::Push { val_end_pc, .. } = aop.kind {
             tree_field_sinks.insert(val_end_pc);
         }
+    }
+
+    if tree_field_sinks.is_empty()
+        && !code
+            .iter()
+            .any(|i| matches!(i, Instruction::Call(1..=8) | Instruction::CallMethod(1..=8)))
+    {
+        return;
     }
 
     let try_attach_unique_str_consumer = |end_expr_pc: usize, plan: &mut PerceusPlan| -> bool {
@@ -3716,18 +3738,23 @@ fn plan_inline_tracked_strings(
         };
         match *insn {
             Instruction::Add if pc >= skip_add_until && fusible(pc) => {
-                let start_pc_opt = depth
-                    .checked_sub(2)
-                    .and_then(|b| find_expr_start(analysis, pc, b));
                 let right_is_str = pc >= 1
                     && matches!(code[pc - 1], Instruction::PushConst(c) if is_string_const(function, c));
-                let left_is_str = start_pc_opt.is_some_and(|sp_pc| {
-                    sp_pc + 1 < pc
-                        && matches!(code[sp_pc], Instruction::PushConst(c) if is_string_const(function, c))
-                        && !((sp_pc + 1)..=pc).any(|q| analysis.label[q])
-                        && ((sp_pc + 2)..pc)
-                            .all(|q| analysis.depth[q].is_some_and(|d| d >= depth))
-                });
+                let mut cached_start_pc: Option<Option<usize>> = None;
+                let left_is_str = !right_is_str
+                    && {
+                        let sp_opt = depth
+                            .checked_sub(2)
+                            .and_then(|b| find_expr_start(analysis, pc, b));
+                        cached_start_pc = Some(sp_opt);
+                        sp_opt.is_some_and(|sp_pc| {
+                        sp_pc + 1 < pc
+                            && matches!(code[sp_pc], Instruction::PushConst(c) if is_string_const(function, c))
+                            && !((sp_pc + 1)..=pc).any(|q| analysis.label[q])
+                            && ((sp_pc + 2)..pc)
+                                .all(|q| analysis.depth[q].is_some_and(|d| d >= depth))
+                    })
+                    };
                 if !right_is_str && !left_is_str {
                     continue;
                 }
@@ -3756,8 +3783,11 @@ fn plan_inline_tracked_strings(
                 }
                 // Ensure the string literal isn't inside an internal branch of a ternary or catch region!
                 if (pc..=last_add).all(|q| analysis.regions[q] == super::analysis::NO_REGION)
-                    && let Some(base) = depth.checked_sub(2)
-                    && let Some(start_pc) = find_expr_start(analysis, pc, base)
+                    && let Some(start_pc) = cached_start_pc.unwrap_or_else(|| {
+                        depth
+                            .checked_sub(2)
+                            .and_then(|b| find_expr_start(analysis, pc, b))
+                    })
                     && !((start_pc + 1)..=last_add).any(|q| analysis.label[q])
                     && try_attach_unique_str_consumer(last_add, plan)
                 {
@@ -5042,6 +5072,21 @@ fn try_plan_perceus_unique_param0(
     }
 
     if needs_tree_param0 && !tree_reads_ok {
+        return false;
+    }
+    if needs_tree_param0
+        && linear_calls.iter().any(|&(call_pc, eager_pc)| {
+            let move_at = eager_pc.unwrap_or(call_pc);
+            plan.eager_borrow_ranges
+                .iter()
+                .any(|r| r.contains(&move_at) || r.contains(&call_pc))
+                || plan.perceus_calls.get(&call_pc).is_some_and(|ex| {
+                    ex.borrowed_args
+                        .iter()
+                        .any(|&(_, s)| !matches!(s, PerceusSource::Param(_)))
+                })
+        })
+    {
         return false;
     }
     if !saw_object_read {
@@ -6347,6 +6392,21 @@ fn try_plan_state_reuse_local(
     }
 
     let is_tree_local = tree_reads_ok && wants_tree_local;
+    if is_tree_local
+        && linear_calls.iter().any(|&(call_pc, eager_pc)| {
+            let move_at = eager_pc.unwrap_or(call_pc);
+            plan.eager_borrow_ranges
+                .iter()
+                .any(|r| r.contains(&move_at) || r.contains(&call_pc))
+                || plan.perceus_calls.get(&call_pc).is_some_and(|ex| {
+                    ex.borrowed_args
+                        .iter()
+                        .any(|&(_, s)| !matches!(s, PerceusSource::Param(_)))
+                })
+        })
+    {
+        return false;
+    }
 
     if let Some((arg_pc, put_pc, _)) = entry_param0 {
         plan.unit_perceus_unique = true;
@@ -7110,7 +7170,9 @@ fn plan_ts_packed_and_slots(
                                         .iter()
                                         .any(|&(c, k, _)| c == call_pc && k == arg_k)
                                 {
-                                    saw_nested_param = true;
+                                    if param_type.is_some() {
+                                        saw_nested_param = true;
+                                    }
                                     extra_borrow_calls.push((
                                         call_pc,
                                         arg_k,
@@ -7122,7 +7184,9 @@ fn plan_ts_packed_and_slots(
                                         .iter()
                                         .any(|&(c, k, _)| c == call_pc && k == arg_k)
                                 {
-                                    saw_nested_param = true;
+                                    if param_type.is_some() {
+                                        saw_nested_param = true;
+                                    }
                                     extra_method_borrow_calls.push((
                                         call_pc,
                                         arg_k,
@@ -7161,7 +7225,9 @@ fn plan_ts_packed_and_slots(
                                         2,
                                     )
                                 {
-                                    saw_nested_param = true;
+                                    if param_type.is_some() {
+                                        saw_nested_param = true;
+                                    }
                                     if let Some(st) = sub_sym {
                                         pending_local_types.push((sub, st));
                                     }
@@ -7204,7 +7270,11 @@ fn plan_ts_packed_and_slots(
             }
         }
 
-        if all_borrowed_tree_safe && saw_nested_param {
+        let has_inferred_subtree_escape = plan.declared_ownership != DeclaredOwnership::TreeBorrow
+            && extra_escape_reads
+                .iter()
+                .any(|&(_, _, may_be_object)| may_be_object);
+        if all_borrowed_tree_safe && saw_nested_param && !has_inferred_subtree_escape {
             plan.unit_perceus_flags |= oxide_core::bytecode::perceus_flags::TREE_BORROW;
             for (sl, st) in pending_local_types {
                 if let Some(slot) = local_types.get_mut(usize::from(sl))

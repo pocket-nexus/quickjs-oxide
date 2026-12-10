@@ -431,6 +431,7 @@ pub fn dev_reload_cycle_detailed(
     };
 
     if collect_devtools {
+        rt.set_instruction_counting(true);
         let _ = drv.devtools_snapshot(&mut rt);
     }
 

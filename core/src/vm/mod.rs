@@ -184,6 +184,8 @@ pub struct VmStack {
     pub(crate) interrupted: bool,
     /// Cumulative bytecode instructions executed by the dispatch loop (`E9`).
     pub(crate) executed_instructions: u64,
+    /// Whether development bytecode instruction counting is active (`E9`).
+    pub(crate) count_instructions: bool,
     /// Active `new_host_function_non_retaining` calls (`E3` leaf-only guard).
     pub(crate) non_retaining_depth: u32,
 }
@@ -216,6 +218,7 @@ impl Default for VmStack {
             poll: INTERRUPT_INTERVAL,
             interrupted: false,
             executed_instructions: 0,
+            count_instructions: false,
             non_retaining_depth: 0,
         }
     }

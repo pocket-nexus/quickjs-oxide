@@ -1325,9 +1325,16 @@ impl Runtime {
         self.heap.vm.executed_instructions
     }
 
-    /// Resets the cumulative executed bytecode instruction counter to zero (`E9`).
+    /// Resets the cumulative executed bytecode instruction counter to zero and enables
+    /// instruction counting (`E9`).
     pub fn reset_executed_instructions(&mut self) {
         self.heap.vm.executed_instructions = 0;
+        self.heap.vm.count_instructions = true;
+    }
+
+    /// Enables or disables development bytecode instruction counting (`E9`).
+    pub fn set_instruction_counting(&mut self, enabled: bool) {
+        self.heap.set_instruction_counting(enabled);
     }
 
     /// Holds `value` for the embedder until [`Runtime::release`].

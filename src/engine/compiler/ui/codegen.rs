@@ -18,7 +18,7 @@ use crate::engine::compiler::ui::emitter::{
     JumpOp, ModuleClosureTarget, ModuleIrLinker, StackFnBuilder, compile_bundle_fn_to_oxc,
 };
 use crate::engine::compiler::ui::model::{ModelLayout, ModelType, synthesize_model_codecs};
-use crate::engine::compiler::ui::module_graph::{LinkedProgram, ModuleId};
+use crate::engine::compiler::ui::module_graph::{LinkedProgram, ModuleId, ModuleRole};
 use crate::engine::compiler::ui::reference::{
     ProgramStyles, allocate_canonical_module_locals_for_mode, build_app_manifest_json,
     emit_bundle_global_preseed, expand_jsx_and_prepare_modules, populate_namespace_objects,
@@ -927,6 +927,33 @@ fn emit_protocol_boot_tail(
     }
 
     // 5. Call `__pui_bootAot(spec)` or `__pui_boot(spec)` in `linker.bundle`!
+    if !has_migrate {
+        let needs_timer_globals = links
+            .ordered_modules
+            .iter()
+            .any(|&mid| prog.modules[mid].logical_path == "/__perceus_ui__/test.ts")
+            || prog.modules.iter().any(|m| {
+                m.role != ModuleRole::Framework
+                    && [
+                        "setTimeout",
+                        "setInterval",
+                        "clearTimeout",
+                        "clearInterval",
+                        "queueMicrotask",
+                    ]
+                    .iter()
+                    .any(|kw| m.raw_source.contains(kw))
+            });
+        if needs_timer_globals {
+            let install_timers_loc =
+                links.lookup_framework_export(prog, "__pui_installTimerGlobals")?;
+            linker
+                .bundle
+                .emit(Instruction::GetLocal(install_timers_loc));
+            linker.bundle.emit(Instruction::Call(0));
+            linker.bundle.emit(Instruction::Drop);
+        }
+    }
     if !has_migrate && host_encoding == HostEncoding::CommandBuffer {
         let set_enc_loc = links.lookup_framework_export(prog, "__pui_setOpEncoding")?;
         linker.bundle.emit(Instruction::GetLocal(set_enc_loc));

@@ -420,7 +420,8 @@ impl Heap {
         }
     }
 
-    /// Resets cumulative allocation, saturation, GC delta, and instruction counters to zero.
+    /// Resets cumulative allocation, saturation, GC delta, and instruction counters to zero,
+    /// and enables development instruction counting (`E9`).
     pub fn reset_telemetry(&mut self) {
         self.gc.total_alloc_count = 0;
         self.gc.total_alloc_bytes = 0;
@@ -429,6 +430,17 @@ impl Heap {
         self.strings.reset_telemetry();
         self.packed.reset_telemetry();
         self.vm.executed_instructions = 0;
+        self.vm.count_instructions = true;
+    }
+
+    /// Enables or disables development bytecode instruction counting (`E9`).
+    pub fn set_instruction_counting(&mut self, enabled: bool) {
+        self.vm.count_instructions = enabled;
+    }
+
+    /// Whether development bytecode instruction counting (`E9`) is enabled.
+    pub fn instruction_counting_enabled(&self) -> bool {
+        self.vm.count_instructions
     }
 
     pub fn live_objects(&self) -> usize {
@@ -450,7 +462,8 @@ impl Heap {
     /// True while any Perceus-tracked object, string, or packed struct holds `rc < RC_SATURATED`.
     #[inline(always)]
     pub fn has_unique(&self) -> bool {
-        self.objects.has_unique() || self.strings.has_unique() || self.packed.has_unique()
+        (self.objects.unique_count() | self.strings.unique_count() | self.packed.unique_count())
+            != 0
     }
 
     pub fn is_live(&self, value: Value) -> bool {

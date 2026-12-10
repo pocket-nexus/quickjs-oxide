@@ -620,9 +620,16 @@ impl Runtime {
         Ok(self.enter()?.core.executed_instructions())
     }
 
-    /// Resets the cumulative executed bytecode instruction counter to zero (`E9`).
+    /// Resets the cumulative executed bytecode instruction counter to zero and enables
+    /// instruction counting (`E9`).
     pub fn reset_executed_instructions(&self) -> Result<(), RuntimeError> {
         self.enter()?.core.reset_executed_instructions();
+        Ok(())
+    }
+
+    /// Enables or disables development bytecode instruction counting (`E9`).
+    pub fn set_instruction_counting(&self, enabled: bool) -> Result<(), RuntimeError> {
+        self.enter()?.core.set_instruction_counting(enabled);
         Ok(())
     }
 

@@ -677,7 +677,9 @@ impl UiSession {
             driver.queue_delivery(0, true, DeliveryValue::Undefined);
         }
 
-        let input = TickInput::with_touches(u64::from(tick), buttons, touches.to_vec(), hits.to_vec());
+        let input =
+            TickInput::with_touches(u64::from(tick), buttons, touches.to_vec(), hits.to_vec());
+        runtime.set_instruction_counting(true);
 
         let tel_before = runtime.telemetry();
         let insns_before = runtime.executed_instructions();
@@ -693,9 +695,7 @@ impl UiSession {
 
         let host_ops_delta = host_ops_after.saturating_sub(host_ops_before);
         let insns_delta = insns_after.saturating_sub(insns_before);
-        let alloc_bytes_delta = tel_after
-            .alloc_bytes
-            .saturating_sub(tel_before.alloc_bytes);
+        let alloc_bytes_delta = tel_after.alloc_bytes.saturating_sub(tel_before.alloc_bytes);
         let gc_delta = tel_after
             .gc_collections
             .saturating_sub(tel_before.gc_collections);
@@ -732,7 +732,11 @@ impl UiSession {
             &JsValue::from_f64(outcome.next_wake as f64),
         );
         crate::set_result_field(&result, "sceneChecksum", &JsValue::from_str(&checksum_hex));
-        crate::set_result_field(&result, "hostOps", &JsValue::from_f64(host_ops_delta as f64));
+        crate::set_result_field(
+            &result,
+            "hostOps",
+            &JsValue::from_f64(host_ops_delta as f64),
+        );
         crate::set_result_field(
             &result,
             "instructions",
