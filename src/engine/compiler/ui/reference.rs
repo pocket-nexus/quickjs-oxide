@@ -2921,7 +2921,7 @@ pub(crate) fn compile_reference_bundle(
         build_report,
         perceus_reports: Vec::new(),
         view_plan: None,
-        tx_shadow_diffs: Vec::new(),
+        tx_plan_audits: Vec::new(),
     })
 }
 

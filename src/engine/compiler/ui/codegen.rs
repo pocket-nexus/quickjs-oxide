@@ -43,7 +43,7 @@ pub struct AssembledUiArtifact {
     pub build_report: UiBuildReport,
     pub perceus_reports: Vec<String>,
     pub view_plan: Option<crate::engine::compiler::ui::plan::ViewPlan>,
-    pub tx_shadow_diffs: Vec<crate::engine::compiler::ui::plan::TxShadowDiffEntry>,
+    pub tx_plan_audits: Vec<crate::engine::compiler::ui::plan::TxPlanEmissionAudit>,
 }
 
 /// Assemble the Optimized Incremental Backend directly in [`ModuleIrLinker`], compile it to `.oxc`
@@ -467,7 +467,7 @@ pub fn assemble_and_compile_oxc(
         build_report,
         perceus_reports: raw_diags,
         view_plan: Some(view_out.view_plan),
-        tx_shadow_diffs: tx_out.shadow_diffs,
+        tx_plan_audits: tx_out.plan_audits,
     })
 }
 

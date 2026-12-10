@@ -31,6 +31,7 @@ pub(crate) mod style;
 pub(crate) mod summary;
 pub(crate) mod tx;
 pub(crate) mod view;
+pub(crate) mod view_planner;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

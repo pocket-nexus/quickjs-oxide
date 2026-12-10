@@ -37,7 +37,7 @@ use crate::engine::compiler::ui::model::{
 use crate::engine::compiler::ui::module_graph::{
     IntrinsicKind, LinkedProgram, ModuleId, ModuleRole, ResolvedSymbol, ir_const_string,
 };
-use crate::engine::compiler::ui::plan::{TxExecutionMode, TxShadowDiffEntry};
+use crate::engine::compiler::ui::plan::{TxExecutionMode, TxPlanEmissionAudit, TxWriteKind};
 use crate::engine::compiler::ui::reference::{
     BundleModuleLinks, find_n_values_end_until, insn_stack_effect, simple_insn_stack_delta,
     split_balanced_arg_slices,
@@ -303,7 +303,7 @@ pub struct CompiledTransactions {
     pub extra_module_closures: BTreeMap<ModuleId, Vec<(u16, ModuleClosureTarget)>>,
     pub split_functions: Vec<SplitFunctionRecord>,
     pub ownership_obligations: Vec<OwnershipObligation>,
-    pub shadow_diffs: Vec<TxShadowDiffEntry>,
+    pub plan_audits: Vec<TxPlanEmissionAudit>,
 }
 
 #[must_use]
@@ -1500,7 +1500,7 @@ pub(crate) fn compile_transactions(
     let mut txs_meta = Vec::with_capacity(prog.txs.len());
     let mut by_tx_id = BTreeMap::new();
     let mut split_functions = Vec::new();
-    let mut shadow_diffs = Vec::new();
+    let mut plan_audits = Vec::new();
 
     // First pre-allocate a `bundle_fn` local slot for every compiled transaction function
     // so sub-transaction composition (`subTx(d.sub, ...)`) can reference any sibling `tx`!
@@ -1599,7 +1599,7 @@ pub(crate) fn compile_transactions(
                 &compiled_fn_name,
                 strict_mode,
                 &mut split_functions,
-                &mut shadow_diffs,
+                &mut plan_audits,
             )?
         };
 
@@ -1696,7 +1696,7 @@ pub(crate) fn compile_transactions(
         extra_module_closures,
         split_functions,
         ownership_obligations: cache.obligations,
-        shadow_diffs,
+        plan_audits,
     })
 }
 
@@ -1894,7 +1894,7 @@ fn emit_authored_tx_from_plan(
     compiled_fn_name: &str,
     strict_mode: bool,
     split_functions: &mut Vec<SplitFunctionRecord>,
-    shadow_diffs: &mut Vec<TxShadowDiffEntry>,
+    plan_audits: &mut Vec<TxPlanEmissionAudit>,
 ) -> Result<Vec<String>, String> {
     let tx = prog.txs[tx_idx].clone();
     let mod_id = tx.module_id;
@@ -1913,9 +1913,11 @@ fn emit_authored_tx_from_plan(
 
     // Step 1: Forward-pass normalizations (inline `perceus-ui/nav` read helpers, linear slice aliases,
     // `for...of` over linear arrays, decouple `fx.request` callbacks, and specialize codec intrinsics)
+    let pre_norm_ops_len = prog.modules[mod_id].tree.functions[fn_id].ops.len();
     inline_nav_read_helpers_in_fn(prog, mod_id, fn_id)?;
     inline_linear_slice_local_aliases(prog, layout, mod_id, fn_id, slice_ty)?;
-    if lower_for_of_model_arrays_in_fn(prog, layout, mod_id, fn_id, slice_ty)? {
+    let lowered_for_of = lower_for_of_model_arrays_in_fn(prog, layout, mod_id, fn_id, slice_ty)?;
+    if lowered_for_of {
         inline_linear_slice_local_aliases(prog, layout, mod_id, fn_id, slice_ty)?;
     }
     decouple_tx_fx_callbacks_from_param0(
@@ -1935,14 +1937,76 @@ fn emit_authored_tx_from_plan(
         fn_id,
         Some(slice_ty),
     )?;
+    let ops_len = prog.modules[mod_id].tree.functions[fn_id].ops.len();
+    let step1_shifted_ops = lowered_for_of || ops_len != pre_norm_ops_len;
 
-    // Step 2: Single forward pass over `orig_ops` driven by `TxPlan` into a fresh `ForwardIrBuilder`
-    // (never splicing into `func.ops`!).
+    // Step 2: Single forward pass over `orig_ops` driven strictly by `TxPlan::write_sites`
+    // and parser-marked `op_range`s (`Implementation §2.12`) into a fresh `ForwardIrBuilder`.
     let tx_plan_opt = summaries.tx_plans.get(tx_idx);
     let mut has_uncovered_mutations = summaries
         .txs
         .get(tx_idx)
         .is_some_and(|s| s.has_uncovered_calls);
+
+    // Index `TxPlan::write_sites` by category & parser `op_range.start` so the forward emitter
+    // only dispatches emitters at sites planned by `TxPlan`!
+    let mut plan_has_nav = false;
+    let mut plan_has_sub_tx = false;
+    let mut plan_has_buffer = false;
+    let mut plan_has_draft = false;
+    let mut nav_starts: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    let mut sub_tx_starts: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    let mut buffer_starts: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    let mut draft_starts: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    let mut nav_any_unranged = false;
+    let mut sub_tx_any_unranged = false;
+    let mut buffer_any_unranged = false;
+    let mut draft_any_unranged = false;
+    if let Some(plan) = tx_plan_opt {
+        for site in &plan.write_sites {
+            match &site.kind {
+                TxWriteKind::NavHelperCall { .. } => {
+                    plan_has_nav = true;
+                    if let Some(r) = &site.op_range {
+                        nav_starts.insert(r.start);
+                    } else {
+                        nav_any_unranged = true;
+                    }
+                }
+                TxWriteKind::SubTxCall { .. } => {
+                    plan_has_sub_tx = true;
+                    if let Some(r) = &site.op_range {
+                        sub_tx_starts.insert(r.start);
+                    } else {
+                        sub_tx_any_unranged = true;
+                    }
+                }
+                TxWriteKind::BufferWrite {
+                    via_helper: false, ..
+                } => {
+                    plan_has_buffer = true;
+                    if let Some(r) = &site.op_range {
+                        buffer_starts.insert(r.start);
+                    } else {
+                        buffer_any_unranged = true;
+                    }
+                }
+                TxWriteKind::FieldWrite { .. }
+                | TxWriteKind::NestedFieldWrite { .. }
+                | TxWriteKind::ArrayLengthWrite { .. }
+                | TxWriteKind::ArrayIndexWrite { .. }
+                | TxWriteKind::ArrayMethod { .. } => {
+                    plan_has_draft = true;
+                    if let Some(r) = &site.op_range {
+                        draft_starts.insert(r.start);
+                    } else {
+                        draft_any_unranged = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 
     let unconditional_mask = dirty
         .tx_unconditional_masks
@@ -1977,7 +2041,6 @@ fn emit_authored_tx_from_plan(
         Vec::new()
     };
 
-    let ops_len = prog.modules[mod_id].tree.functions[fn_id].ops.len();
     // Precompute source byte offsets for `orig_ops` (immutable during the forward pass)
     let orig_op_meta: Vec<(usize, bool)> = {
         let func = &prog.modules[mod_id].tree.functions[fn_id];
@@ -2063,21 +2126,24 @@ fn emit_authored_tx_from_plan(
             continue;
         }
 
-        // 2a-bis. `perceus-ui/nav` linear stack mutations (`push(d.nav, r)`, `pop(d.nav)`, `replace(d.nav, r)`, `resetTo(d.nav, r)`)
-        if let Some((stmt_end, rep)) = try_rewrite_nav_tx_mutation_at(
-            prog,
-            layout,
-            dirty,
-            dirty_slots,
-            cache,
-            extra_closures,
-            mod_id,
-            fn_id,
-            dom_id,
-            slice_ty,
-            cursor,
-            &mut shapes_emitted,
-        )? {
+        // 2a-bis. Planned `NavHelperCall` (`push(d.nav, r)`, `pop(d.nav)`, `replace(d.nav, r)`, `resetTo(d.nav, r)`)
+        if plan_has_nav
+            && (step1_shifted_ops || nav_any_unranged || nav_starts.contains(&cursor))
+            && let Some((stmt_end, rep)) = try_rewrite_nav_tx_mutation_at(
+                prog,
+                layout,
+                dirty,
+                dirty_slots,
+                cache,
+                extra_closures,
+                mod_id,
+                fn_id,
+                dom_id,
+                slice_ty,
+                cursor,
+                &mut shapes_emitted,
+            )?
+        {
             record_emitted_site(&mut tx_matched_rewrites, cursor, stmt_end, "nav");
             fb.emit_replacement(cursor..stmt_end, rep)
                 .map_err(|e| e.to_string())?;
@@ -2085,23 +2151,26 @@ fn emit_authored_tx_from_plan(
             continue;
         }
 
-        // 2b. Sub-transaction composition: `GetVarRef(sub_tx_cv); GetArg(0); ...; Call(argc); Drop`
-        if let Some((stmt_end, rep)) = try_rewrite_sub_tx_call_at(
-            prog,
-            layout,
-            summaries,
-            dirty,
-            dirty_slots,
-            cache,
-            extra_closures,
-            tx_fn_locals,
-            mod_id,
-            fn_id,
-            dom_id,
-            slice_ty,
-            cursor,
-            &mut shapes_emitted,
-        )? {
+        // 2b. Planned `SubTxCall` composition: `GetVarRef(sub_tx_cv); GetArg(0); ...; Call(argc); Drop`
+        if plan_has_sub_tx
+            && (step1_shifted_ops || sub_tx_any_unranged || sub_tx_starts.contains(&cursor))
+            && let Some((stmt_end, rep)) = try_rewrite_sub_tx_call_at(
+                prog,
+                layout,
+                summaries,
+                dirty,
+                dirty_slots,
+                cache,
+                extra_closures,
+                tx_fn_locals,
+                mod_id,
+                fn_id,
+                dom_id,
+                slice_ty,
+                cursor,
+                &mut shapes_emitted,
+            )?
+        {
             record_emitted_site(&mut tx_matched_rewrites, cursor, stmt_end, "sub_tx");
             fb.emit_replacement(cursor..stmt_end, rep)
                 .map_err(|e| e.to_string())?;
@@ -2109,17 +2178,20 @@ fn emit_authored_tx_from_plan(
             continue;
         }
 
-        // 2c. Numeric `buffer` workspace write `buf[idx] = val`: keep native `PutArrayEl`, set buffer dirty bit
-        if let Some((stmt_end, rep)) = try_instrument_buffer_write_at(
-            prog,
-            dirty,
-            dirty_slots,
-            extra_closures,
-            mod_id,
-            fn_id,
-            dom_id,
-            cursor,
-        )? {
+        // 2c. Planned `BufferWrite`: keep native `PutArrayEl`, set buffer dirty bit
+        if plan_has_buffer
+            && (step1_shifted_ops || buffer_any_unranged || buffer_starts.contains(&cursor))
+            && let Some((stmt_end, rep)) = try_instrument_buffer_write_at(
+                prog,
+                dirty,
+                dirty_slots,
+                extra_closures,
+                mod_id,
+                fn_id,
+                dom_id,
+                cursor,
+            )?
+        {
             record_emitted_site(&mut tx_matched_rewrites, cursor, stmt_end, "buffer");
             fb.emit_replacement(cursor..stmt_end, rep)
                 .map_err(|e| e.to_string())?;
@@ -2127,24 +2199,28 @@ fn emit_authored_tx_from_plan(
             continue;
         }
 
-        // 2d. Draft mutation starting with `GetArg(0)` (`d.f = ...`, `d.a[i].f = ...`, `d.a.push(...)`, etc.)
-        if matches!(
-            prog.modules[mod_id].tree.functions[fn_id].ops[cursor].op,
-            IrOp::Bytecode(Instruction::GetArg(0))
-        ) && let Some((stmt_end, rep)) = try_rewrite_draft_mutation_at(
-            prog,
-            layout,
-            dirty,
-            dirty_slots,
-            cache,
-            extra_closures,
-            mod_id,
-            fn_id,
-            dom_id,
-            slice_ty,
-            cursor,
-            &mut shapes_emitted,
-        )? {
+        // 2d. Planned draft mutation (`FieldWrite`, `NestedFieldWrite`, `ArrayLengthWrite`, `ArrayIndexWrite`, `ArrayMethod`)
+        if plan_has_draft
+            && (step1_shifted_ops || draft_any_unranged || draft_starts.contains(&cursor))
+            && matches!(
+                prog.modules[mod_id].tree.functions[fn_id].ops[cursor].op,
+                IrOp::Bytecode(Instruction::GetArg(0))
+            )
+            && let Some((stmt_end, rep)) = try_rewrite_draft_mutation_at(
+                prog,
+                layout,
+                dirty,
+                dirty_slots,
+                cache,
+                extra_closures,
+                mod_id,
+                fn_id,
+                dom_id,
+                slice_ty,
+                cursor,
+                &mut shapes_emitted,
+            )?
+        {
             record_emitted_site(&mut tx_matched_rewrites, cursor, stmt_end, "draft_mutation");
             fb.emit_replacement(cursor..stmt_end, rep)
                 .map_err(|e| e.to_string())?;
@@ -2243,16 +2319,16 @@ fn emit_authored_tx_from_plan(
                 plan_only.push((site.pc_off, format!("{:?}", site.kind)));
             }
         }
-        let tx_only: Vec<(usize, String)> = remaining_tx
+        let emitted_only: Vec<(usize, String)> = remaining_tx
             .into_iter()
             .map(|(pc, tag)| (pc, tag.to_owned()))
             .collect();
-        shadow_diffs.push(TxShadowDiffEntry {
+        plan_audits.push(TxPlanEmissionAudit {
             tx_id: tx_idx,
             tx_name: plan.name.clone(),
             matched_count,
             plan_only,
-            tx_only,
+            emitted_only,
         });
     }
 

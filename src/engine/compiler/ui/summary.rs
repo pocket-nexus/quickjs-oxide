@@ -593,7 +593,7 @@ pub(crate) fn compute_summaries(
     let helpers = ctx.compute_helper_summaries();
 
     // 2. Transaction write/read summaries, `TxPlan`s & `PUI2xx` checks (`Implementation §2.5`, `§2.12`)
-    let (txs, tx_plans, _tx_copy_fallback) = ctx.compute_tx_summaries(&helpers);
+    let (txs, tx_plans) = ctx.compute_tx_summaries(&helpers);
 
     // 3. Component view summaries & `PUI3xx` / `PUI4xx` / `PUI620` checks
     let mut readers = Vec::new();
@@ -1027,13 +1027,12 @@ impl<'a> SummaryAnalyzer<'a> {
     fn compute_tx_summaries(
         &mut self,
         helpers: &[HelperSummary],
-    ) -> (Vec<TxWriteSummary>, Vec<TxPlan>, BTreeSet<usize>) {
+    ) -> (Vec<TxWriteSummary>, Vec<TxPlan>) {
         let tx_count = self.prog.txs.len();
         let mut summaries = Vec::with_capacity(tx_count);
         let mut tx_plans = Vec::with_capacity(tx_count);
         type SubTxEdge = (usize, Vec<String>, bool, usize);
         let mut sub_tx_calls: Vec<Vec<SubTxEdge>> = vec![Vec::new(); tx_count];
-        let mut copy_fallback = BTreeSet::new();
 
         #[allow(clippy::needless_range_loop)]
         for tid in 0..tx_count {
@@ -1110,7 +1109,6 @@ impl<'a> SummaryAnalyzer<'a> {
             let execution_mode = if fallback_reasons.is_empty() {
                 TxExecutionMode::InPlace
             } else {
-                copy_fallback.insert(tid);
                 TxExecutionMode::CopyFallback {
                     reasons: fallback_reasons,
                 }
@@ -1213,7 +1211,7 @@ impl<'a> SummaryAnalyzer<'a> {
             }
         }
 
-        (summaries, tx_plans, copy_fallback)
+        (summaries, tx_plans)
     }
 
     fn analyze_component_view(

@@ -357,15 +357,20 @@ pub fn allocate_dirty_bits(
         ));
     }
 
-    // 4. Compute transaction masks and verify soundness condition (Implementation 3.2)!
-    let mut tx_unconditional_masks = Vec::with_capacity(summaries.txs.len());
-    let mut tx_all_masks = Vec::with_capacity(summaries.txs.len());
-    let mut tx_elem_domain_masks = Vec::with_capacity(summaries.txs.len());
+    // 4. Compute transaction masks strictly from `TxPlan::derive_write_sets()` (`Implementation §2.12`)
+    //    and verify soundness condition (`Implementation §3.2`)!
+    let tx_count = summaries.tx_plans.len();
+    let mut tx_unconditional_masks = Vec::with_capacity(tx_count);
+    let mut tx_all_masks = Vec::with_capacity(tx_count);
+    let mut tx_elem_domain_masks = Vec::with_capacity(tx_count);
 
-    for txs in &summaries.txs {
-        let dom = &domains[txs.domain_id.min(domains.len() - 1)];
-        let unc = dom.write_mask_for(&txs.unconditional_writes);
-        let all_w = txs.all_writes();
+    for plan in &summaries.tx_plans {
+        let dom = &domains[plan.domain_id.min(domains.len() - 1)];
+        let (unconditional_writes, conditional_writes, element_domain_writes) =
+            plan.derive_write_sets();
+        let unc = dom.write_mask_for(&unconditional_writes);
+        let mut all_w = unconditional_writes;
+        all_w.extend(conditional_writes);
         let all_m = dom.write_mask_for(&all_w);
 
         // Soundness verification: every related `(write, read)` pair MUST intersect!
@@ -386,7 +391,7 @@ pub fn allocate_dirty_bits(
         }
 
         let mut ed_masks: BTreeMap<DomainId, DirtyMask> = BTreeMap::new();
-        for (edom_id, epath) in &txs.element_domain_writes {
+        for (edom_id, epath) in &element_domain_writes {
             if let Some(edom) = domains.get(*edom_id) {
                 let m = edom.write_mask_for(std::iter::once(epath));
                 ed_masks

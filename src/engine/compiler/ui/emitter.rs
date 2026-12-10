@@ -368,16 +368,6 @@ impl StackFnBuilder {
         self.patches.push(PendingPatch { pc, op, label });
     }
 
-    pub fn emit_i32_placeholder(&mut self) -> usize {
-        let pc = self.code.len();
-        self.code.push(Instruction::PushI32(0));
-        pc
-    }
-
-    pub fn patch_i32_placeholder(&mut self, pc: usize, value: i32) {
-        self.code[pc] = Instruction::PushI32(value);
-    }
-
     // ---- Perceus-qualified stack bytecode pattern helpers (`perceus.rs`) ----
 
     /// Emit `[...arr, elem]` matching `scan_linear_array_op_core` (`ReuseArrayOp::Push`).

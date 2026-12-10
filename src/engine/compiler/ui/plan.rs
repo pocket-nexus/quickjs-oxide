@@ -831,17 +831,18 @@ impl TxPlan {
     }
 }
 
-/// Shadow cross-check record comparing `TxPlan::write_sites` against `tx.rs`'s existing rewriter.
+/// Completeness audit record comparing `TxPlan::write_sites` against the sites emitted by
+/// `emit_authored_tx_from_plan`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TxShadowDiffEntry {
+pub struct TxPlanEmissionAudit {
     pub tx_id: usize,
     pub tx_name: String,
-    /// Number of direct write sites in `TxPlan` matched by `tx.rs`.
+    /// Number of direct write sites in `TxPlan` emitted by `emit_authored_tx_from_plan`.
     pub matched_count: usize,
-    /// Write sites in `TxPlan` (direct body mutations) NOT matched by `tx.rs`.
+    /// Write sites in `TxPlan` (direct body mutations) NOT emitted by `emit_authored_tx_from_plan`.
     pub plan_only: Vec<(usize, String)>,
-    /// Rewrites performed by `tx.rs` whose original op index had NO matching `TxPlan` write site.
-    pub tx_only: Vec<(usize, String)>,
+    /// Rewrites performed during emission whose original op index had NO matching `TxPlan` write site.
+    pub emitted_only: Vec<(usize, String)>,
 }
 
 /// Verify all internal self-consistency invariants of [`TxPlan`]s (`Implementation §2.12`):
@@ -1421,7 +1422,7 @@ export default defineApp({
     }
 
     #[test]
-    fn tx_plan_shadow_diff_audits_workspace_examples() {
+    fn tx_plan_driven_emission_audits_workspace_examples() {
         use crate::engine::compiler::ui::view::HostEncoding;
         use crate::engine::compiler::ui::{
             DEFAULT_DIRTY_BIT_BUDGET, PipelineConfig, run_full_pipeline,
@@ -1469,19 +1470,19 @@ export default defineApp({
             let (artifact_opt, diags) = run_full_pipeline(&entry, &cfg);
             let artifact = artifact_opt.unwrap_or_else(|| panic!("{rel} failed: {diags:?}"));
             assert!(artifact.view_plan.is_some());
-            for diff in &artifact.tx_shadow_diffs {
+            for audit in &artifact.tx_plan_audits {
                 total_txs += 1;
-                total_matched += diff.matched_count;
-                if !diff.plan_only.is_empty() || !diff.tx_only.is_empty() {
+                total_matched += audit.matched_count;
+                if !audit.plan_only.is_empty() || !audit.emitted_only.is_empty() {
                     discrepancies.push(format!(
-                        "{rel} :: tx `{}` (matched={}): plan_only={:?} tx_only={:?}",
-                        diff.tx_name, diff.matched_count, diff.plan_only, diff.tx_only
+                        "{rel} :: tx `{}` (matched={}): plan_only={:?} emitted_only={:?}",
+                        audit.tx_name, audit.matched_count, audit.plan_only, audit.emitted_only
                     ));
                 }
             }
         }
         eprintln!(
-            "TxPlan shadow audit: {total_txs} txs, {total_matched} matched write sites, {} discrepancies",
+            "TxPlan emission audit: {total_txs} txs, {total_matched} matched write sites, {} discrepancies",
             discrepancies.len()
         );
         for d in &discrepancies {
@@ -1490,8 +1491,27 @@ export default defineApp({
         assert!(total_txs > 0 && total_matched > 0);
         assert!(
             discrepancies.is_empty(),
-            "Unexplained TxPlan vs tx.rs shadow discrepancies:\n{}",
+            "Unexplained TxPlan emission discrepancies:\n{}",
             discrepancies.join("\n")
         );
+    }
+
+    #[test]
+    fn view_planner_has_zero_builder_or_linker_dependencies() {
+        let src = include_str!("view_planner.rs");
+        for forbidden in ["StackFnBuilder", "ModuleIrLinker", "KernelLocals"] {
+            let code_uses: Vec<(usize, &str)> = src
+                .lines()
+                .enumerate()
+                .filter(|(_, line)| {
+                    let t = line.trim();
+                    !t.starts_with("//") && t.contains(forbidden)
+                })
+                .collect();
+            assert!(
+                code_uses.is_empty(),
+                "view_planner.rs must not reference `{forbidden}` in code, found: {code_uses:?}"
+            );
+        }
     }
 }
