@@ -380,6 +380,7 @@ struct HeadlessProtocolHost {
     encode_fn: CallableRef,
     tick: u32,
     next_wake: i32,
+    last_step_error: Option<String>,
 }
 
 impl HeadlessProtocolHost {
@@ -602,6 +603,7 @@ impl HeadlessProtocolHost {
             encode_fn,
             tick: 1,
             next_wake,
+            last_step_error: None,
         }
     }
 
@@ -645,12 +647,16 @@ impl HeadlessProtocolHost {
 
     /// Run one Protocol v1 frame tick (`protocol.md` Section 3), including automatic `recover` if `step` throws!
     fn run_tick(&mut self, buttons: i32, hit_node: Option<i32>) {
+        self.run_touch_tick(buttons, hit_node.map(|hid| (0u32, hid)));
+    }
+
+    fn run_touch_tick(&mut self, buttons: i32, touch: Option<(u32, i32)>) {
         let t = self.tick as i32;
         self.tick += 1;
 
-        let flags_val = if let Some(hid) = hit_node {
+        let flags_val = if let Some((word, hid)) = touch {
             let call_js = format!(
-                "globalThis.__mounted_pui_app.pre({t}, {buttons}, new Uint32Array([0]), new Int32Array([{hid}]))"
+                "globalThis.__mounted_pui_app.pre({t}, {buttons}, new Uint32Array([{word}]), new Int32Array([{hid}]))"
             );
             self.context.eval(&call_js).unwrap()
         } else {
@@ -667,6 +673,15 @@ impl HeadlessProtocolHost {
         if (flags & 1) != 0
             && let Err(err) = self.context.step_linear(&self.step_fn, ())
         {
+            let err_detail = match &err {
+                quickjs_oxide::RuntimeError::Exception(Value::Object(o)) => {
+                    let msg: Option<String> = self.context.get(o, "message").ok();
+                    let stk: Option<String> = self.context.get(o, "stack").ok();
+                    format!("{err} msg={msg:?} stack={stk:?}")
+                }
+                _ => err.to_string(),
+            };
+            self.last_step_error = Some(err_detail);
             // `step` threw: call `root = app.recover(message)`, set linear root, call `app.view(root)`!
             let msg_val = Value::String(JsString::try_from_utf8(&err.to_string()).unwrap());
             let recovered = self
@@ -724,6 +739,33 @@ impl HeadlessProtocolHost {
         );
         self.run_tick(0, Some(nid));
         self.run_tick(0, None);
+    }
+
+    fn pan_debug_name(
+        &mut self,
+        debug_name: &str,
+        contact_id: u32,
+        x0: u32,
+        y0: u32,
+        x1: u32,
+        y1: u32,
+        steps: usize,
+    ) {
+        let nid = self.find_debug_node(debug_name);
+        assert!(
+            nid > 0,
+            "pan debugName {debug_name:?} not found in mounted scene"
+        );
+        let pack = |id: u32, x: u32, y: u32| -> u32 {
+            ((id & 0xff) << 18) | ((y & 0x1ff) << 9) | (x & 0x1ff)
+        };
+        let n = steps.max(2);
+        for i in 0..=n {
+            let x = (x0 as f64 + (x1 as f64 - x0 as f64) * (i as f64 / n as f64)).round() as u32;
+            let y = (y0 as f64 + (y1 as f64 - y0 as f64) * (i as f64 / n as f64)).round() as u32;
+            self.run_touch_tick(0, Some((pack(contact_id, x, y), nid)));
+        }
+        self.run_touch_tick(0, None);
     }
 
     fn press_nth_debug_name(&mut self, debug_name: &str, idx: usize) -> bool {
@@ -3633,4 +3675,1067 @@ fn real_hardware_stopwatch_perceus_full_9page_differential() {
         // Advance Launcher carousel to the next app
         press_btn(&format!("app{app_idx}-next"), BTN_A, &mut h_opt, &mut h_ref);
     }
+}
+
+/// Helper: compiles `src` with BOTH Optimized AOT and Reference VDOM backends, runs `actions`,
+/// and checks exact model/scene/live-node equivalence on every step. Returns a list of divergence messages.
+enum DiffAction {
+    Press(&'static str),
+    Pan(&'static str, u32, u32, u32, u32, u32, usize),
+    Tick(usize),
+}
+
+fn run_aot_vs_ref_differential(
+    label: &str,
+    src: &str,
+    actions: &[DiffAction],
+    strict_perceus_gate: bool,
+) -> Result<(), String> {
+    let mut files = BTreeMap::new();
+    let entry = PathBuf::from("/virtual/app.tsx");
+    files.insert(entry.clone(), src.to_owned());
+    let mut opts = UiBuildOptions::default();
+    opts.check.virtual_files = Some(files);
+    opts.verify_perceus_ownership = strict_perceus_gate;
+    let opt = build_ui_entry(&entry, &opts)
+        .map_err(|e| format!("[{label}] Optimized build failed: {e:#?}"))?;
+    let reference = build_virtual_reference_single(src)
+        .map_err(|e| format!("[{label}] Reference build failed: {e:#?}"))?;
+
+    let mut h_opt = HeadlessProtocolHost::mount(&opt.oxc_bytes, None);
+    let mut h_ref = HeadlessProtocolHost::mount(&reference.oxc_bytes, None);
+
+    let check = |tag: &str, a: &mut HeadlessProtocolHost, b: &mut HeadlessProtocolHost| -> Result<(), String> {
+        let ma = a.encode_model();
+        let mb = b.encode_model();
+        if ma != mb {
+            return Err(format!(
+                "[{label} @ {tag}] model divergence:\nOPT={ma}\nREF={mb}\nOPT_ERR={:?}\nREF_ERR={:?}",
+                a.last_step_error, b.last_step_error
+            ));
+        }
+        if a.scene_checksum() != b.scene_checksum() {
+            return Err(format!(
+                "[{label} @ {tag}] scene checksum divergence!\nMODEL={ma}\nOPT:\n{}\nREF:\n{}",
+                a.dump_tree(),
+                b.dump_tree()
+            ));
+        }
+        if a.live_node_count() != b.live_node_count() {
+            return Err(format!(
+                "[{label} @ {tag}] live_node_count divergence: opt={} ref={}",
+                a.live_node_count(),
+                b.live_node_count()
+            ));
+        }
+        if a.detached_live_node_count() != b.detached_live_node_count() {
+            return Err(format!(
+                "[{label} @ {tag}] detached_live_node_count divergence: opt={} ref={}",
+                a.detached_live_node_count(),
+                b.detached_live_node_count()
+            ));
+        }
+        Ok(())
+    };
+
+    check("mount", &mut h_opt, &mut h_ref)?;
+    for (idx, act) in actions.iter().enumerate() {
+        match act {
+            DiffAction::Press(name) => {
+                h_opt.press_debug_name(name);
+                h_ref.press_debug_name(name);
+                check(&format!("step{idx}:press({name})"), &mut h_opt, &mut h_ref)?;
+            }
+            DiffAction::Pan(name, cid, x0, y0, x1, y1, steps) => {
+                h_opt.pan_debug_name(name, *cid, *x0, *y0, *x1, *y1, *steps);
+                h_ref.pan_debug_name(name, *cid, *x0, *y0, *x1, *y1, *steps);
+                check(&format!("step{idx}:pan({name})"), &mut h_opt, &mut h_ref)?;
+            }
+            DiffAction::Tick(n) => {
+                for _ in 0..*n {
+                    h_opt.run_tick(0, None);
+                    h_ref.run_tick(0, None);
+                }
+                check(&format!("step{idx}:tick({n})"), &mut h_opt, &mut h_ref)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dirty_bit_soundness_adversarial_matrix_differential() {
+    let mut failures: Vec<String> = Vec::new();
+
+    // Case 1: Exact Linear scrolling pattern — tx directly writes non-view fields (`scrollTop`, `dragBase`)
+    // and mutates view-read fields (`scrollFrac`, `rows[i].code`) inside a plain helper `rebuild(m)`.
+    // Driven via real `onPanStart`/`onPanMove`/`onPanEnd` gesture!
+    let case1 = r#"
+import { defineApp, View, Text, For, tx, type Focus, type Draft } from "perceus-ui";
+interface Row { slot: number; code: string; }
+interface Model {
+  scrollTop: number;
+  dragBase: number;
+  dragLast: number;
+  dragging: boolean;
+  scrollFrac: number;
+  rows: Row[];
+}
+function rebuild(m: Draft<Model>): void {
+  const start = Math.floor(m.scrollTop / 20);
+  m.scrollFrac = m.scrollTop - start * 20;
+  for (let s = 0; s < m.rows.length; s++) {
+    m.rows[s]!.code = "ITEM-" + (start + s + 1);
+  }
+}
+const dragStart = tx<Model, [number]>((m, dy) => {
+  m.dragging = true;
+  m.dragBase = m.scrollTop;
+  m.dragLast = dy;
+});
+const dragMove = tx<Model, [number]>((m, dy) => {
+  if (!m.dragging) return;
+  const step = dy - m.dragLast;
+  m.dragLast = dy;
+  let next = m.dragBase - step;
+  if (next < 0) next = 0;
+  if (next > 200) next = 200;
+  m.dragBase = next;
+  m.scrollTop = next;
+  rebuild(m);
+});
+const dragEnd = tx<Model>((m) => { m.dragging = false; });
+function init(): Model {
+  return {
+    scrollTop: 0, dragBase: 0, dragLast: 0, dragging: false, scrollFrac: 0,
+    rows: [
+      { slot: 0, code: "ITEM-1" },
+      { slot: 1, code: "ITEM-2" },
+      { slot: 2, code: "ITEM-3" },
+    ],
+  };
+}
+function App(m: Focus<Model>) {
+  return (
+    <View
+      debugName="list"
+      style={{ translateY: -m.scrollFrac }}
+      onPanStart={(e) => dragStart(m, e.dy)}
+      onPanMove={(e) => dragMove(m, e.dy)}
+      onPanEnd={() => dragEnd(m)}
+    >
+      <For each={m.rows} key={(r) => r.slot}>
+        {(r) => <Text>{r.code}</Text>}
+      </For>
+    </View>
+  );
+}
+export default defineApp({ init, view: App });
+"#;
+    if let Err(e) = run_aot_vs_ref_differential(
+        "case1_helper_rebuild_pan_scroll",
+        case1,
+        &[
+            DiffAction::Pan("list", 1, 100, 180, 100, 60, 10),
+            DiffAction::Pan("list", 2, 100, 60, 100, 110, 6),
+        ],
+        true,
+    ) {
+        failures.push(e);
+    }
+
+    // Case 2: Multi-hop helper chain (`tx -> helperA -> helperB -> helperC(m.sub)`) + conditional helper call
+    // + helper mutating array (`push`/`swap`/`removeAt`).
+    let case2 = r#"
+import { defineApp, View, Text, For, tx, type Focus, type Draft } from "perceus-ui";
+interface Sub { label: string; count: number; }
+interface Item { id: number; name: string; }
+interface Model {
+  internalSeq: number;
+  gate: boolean;
+  sub: Sub;
+  items: Item[];
+}
+function helperC(s: Draft<Sub>, tag: string): void {
+  s.label = tag;
+  s.count += 1;
+}
+function helperB(m: Draft<Model>, tag: string): void {
+  helperC(m.sub, tag);
+  if (m.items.length >= 2) {
+    m.items.swap(0, 1);
+  }
+}
+function helperA(m: Draft<Model>, tag: string): void {
+  helperB(m, tag);
+}
+function helperPush(arr: Draft<Item[]>, id: number): void {
+  arr.push({ id, name: "N" + id });
+}
+const runChain = tx<Model>((m) => {
+  m.internalSeq += 1;
+  helperA(m, "v" + m.internalSeq);
+});
+const condRun = tx<Model>((m) => {
+  m.internalSeq += 1;
+  if (m.gate) {
+    helperPush(m.items, 10 + m.internalSeq);
+  }
+  m.gate = !m.gate;
+});
+function init(): Model {
+  return {
+    internalSeq: 0,
+    gate: false,
+    sub: { label: "init", count: 0 },
+    items: [{ id: 1, name: "A" }, { id: 2, name: "B" }],
+  };
+}
+function App(m: Focus<Model>) {
+  return (
+    <View>
+      <View debugName="btn-chain" onPress={() => runChain(m)}><Text>{m.sub.label + ":" + m.sub.count}</Text></View>
+      <View debugName="btn-cond" onPress={() => condRun(m)}><Text>cond</Text></View>
+      <Text>{m.items.length > 0 ? m.items[0]!.name : "empty"}</Text>
+      <For each={m.items} key={(it) => it.id}>
+        {(it) => <Text>{it.name}</Text>}
+      </For>
+    </View>
+  );
+}
+export default defineApp({ init, view: App });
+"#;
+    if let Err(e) = run_aot_vs_ref_differential(
+        "case2_multihop_helper_and_array_swap_push",
+        case2,
+        &[
+            DiffAction::Press("btn-chain"),
+            DiffAction::Press("btn-cond"),
+            DiffAction::Press("btn-cond"),
+            DiffAction::Press("btn-chain"),
+        ],
+        false,
+    ) {
+        failures.push(e);
+    }
+
+    // Case 3: Transitive view helper reads (`viewReadA(m)` reads `m.a` directly AND calls `viewReadB(m)`
+    // reading `m.sub.deep + m.b`) AND subscription helper reads (`checkArmedOuter(m)` reads `m.a` AND calls
+    // `checkArmedInner(m)` reading `m.armed`)!
+    let case3 = r#"
+import { defineApp, View, Text, tx, type Focus, type Sub } from "perceus-ui";
+interface SubData { deep: number; }
+interface Model { a: number; b: number; armed: boolean; ticks: number; sub: SubData; }
+function readDeepB(m: Focus<Model>): number { return m.sub.deep + m.b; }
+function readDeepA(m: Focus<Model>): string { return m.a + ":" + readDeepB(m); }
+function checkArmedInner(m: Focus<Model>): boolean { return m.armed; }
+function checkArmedOuter(m: Focus<Model>): boolean { return m.a >= 0 && checkArmedInner(m); }
+const bumpB = tx<Model>((m) => { m.b += 1; });
+const bumpDeep = tx<Model>((m) => { m.sub.deep += 10; });
+const toggleArm = tx<Model>((m) => { m.armed = !m.armed; });
+const onTick = tx<Model>((m) => { m.ticks += 1; });
+function init(): Model { return { a: 0, b: 1, armed: false, ticks: 0, sub: { deep: 5 } }; }
+function subscriptions(m: Focus<Model>, sub: Sub) {
+  if (checkArmedOuter(m)) {
+    sub.frame(() => onTick(m));
+  }
+}
+function App(m: Focus<Model>) {
+  return (
+    <View>
+      <Text>{readDeepA(m)}</Text>
+      <Text>{"ticks=" + m.ticks}</Text>
+      <View debugName="btn-b" onPress={() => bumpB(m)}><Text>b</Text></View>
+      <View debugName="btn-deep" onPress={() => bumpDeep(m)}><Text>deep</Text></View>
+      <View debugName="btn-arm" onPress={() => toggleArm(m)}><Text>arm</Text></View>
+    </View>
+  );
+}
+export default defineApp({ init, view: App, subscriptions });
+"#;
+    if let Err(e) = run_aot_vs_ref_differential(
+        "case3_transitive_view_and_sub_helper_reads",
+        case3,
+        &[
+            DiffAction::Press("btn-b"),
+            DiffAction::Press("btn-deep"),
+            DiffAction::Press("btn-arm"),
+            DiffAction::Tick(3),
+            DiffAction::Press("btn-arm"),
+            DiffAction::Tick(2),
+        ],
+        true,
+    ) {
+        failures.push(e);
+    }
+
+    // Case 4: Local-variable aliasing + CFG branch-merged aliasing + nullable reset inside `tx`!
+    let case4 = r#"
+import { defineApp, View, Text, For, tx, type Focus } from "perceus-ui";
+interface Box { val: number; tag: string; }
+interface Row { id: number; score: number; }
+interface Model {
+  internal: number;
+  pickB: boolean;
+  skip: boolean;
+  boxA: Box;
+  boxB: Box;
+  rows: Row[];
+}
+const branchAlias = tx<Model>((m) => {
+  m.internal += 1;
+  let target = m.boxA;
+  if (m.pickB) {
+    target = m.boxB;
+  }
+  target.val += 1;
+  target.tag = "t" + m.internal;
+  m.pickB = !m.pickB;
+});
+const nullableResetAlias = tx<Model>((m) => {
+  m.internal += 1;
+  let target: Box | null = m.boxA;
+  if (m.skip) {
+    target = null;
+  }
+  if (target !== null) {
+    target.val += 10;
+  }
+  m.skip = !m.skip;
+});
+const rowAlias = tx<Model>((m) => {
+  m.internal += 1;
+  const r = m.rows[1]!;
+  r.score += 5;
+});
+function init(): Model {
+  return {
+    internal: 0,
+    pickB: false,
+    skip: false,
+    boxA: { val: 1, tag: "a0" },
+    boxB: { val: 2, tag: "b0" },
+    rows: [{ id: 1, score: 10 }, { id: 2, score: 20 }],
+  };
+}
+function App(m: Focus<Model>) {
+  return (
+    <View>
+      <Text>{"A=" + m.boxA.val + ":" + m.boxA.tag}</Text>
+      <Text>{"B=" + m.boxB.val + ":" + m.boxB.tag}</Text>
+      <For each={m.rows} key={(r) => r.id}>
+        {(r) => <Text>{"R" + r.id + "=" + r.score}</Text>}
+      </For>
+      <View debugName="btn-branch" onPress={() => branchAlias(m)}><Text>br</Text></View>
+      <View debugName="btn-null" onPress={() => nullableResetAlias(m)}><Text>nl</Text></View>
+      <View debugName="btn-row" onPress={() => rowAlias(m)}><Text>rw</Text></View>
+    </View>
+  );
+}
+export default defineApp({ init, view: App });
+"#;
+    if let Err(e) = run_aot_vs_ref_differential(
+        "case4_local_and_cfg_branch_alias_writes",
+        case4,
+        &[
+            DiffAction::Press("btn-branch"),
+            DiffAction::Press("btn-branch"),
+            DiffAction::Press("btn-null"),
+            DiffAction::Press("btn-null"),
+            DiffAction::Press("btn-row"),
+        ],
+        false,
+    ) {
+        failures.push(e);
+    }
+
+    // Case 5: Nested struct inside array element (`rows[i].meta.badge = ...`) + 2D array
+    // (`groups[0].items[0].title = ...`) + `ArrayStructure` ops (`swap`, `push`, `pop`, `removeAt`)
+    // read by `for..of`, direct index `rows[0]`, `count()`, AND `<For>`!
+    let case5 = r#"
+import { defineApp, View, Text, For, tx, count, type Focus } from "perceus-ui";
+interface Meta { badge: string; level: number; }
+interface Row { id: number; title: string; meta: Meta; }
+interface Group { id: number; items: Row[]; }
+interface Model {
+  internal: number;
+  rows: Row[];
+  groups: Group[];
+}
+function summarizeForOf(m: Focus<Model>): string {
+  let out = "";
+  for (const r of m.rows) {
+    out += r.title + "(" + r.meta.badge + "),";
+  }
+  return out;
+}
+const mutateNestedMeta = tx<Model>((m) => {
+  m.internal += 1;
+  m.rows[0]!.meta.badge = "B" + m.internal;
+  m.rows[0]!.meta.level += 1;
+});
+const mutate2D = tx<Model>((m) => {
+  m.internal += 1;
+  m.groups[0]!.items[0]!.title = "G" + m.internal;
+});
+const swapRows = tx<Model>((m) => {
+  m.internal += 1;
+  m.rows.swap(0, 1);
+});
+const pushRow = tx<Model>((m) => {
+  m.internal += 1;
+  m.rows.push({ id: 10 + m.internal, title: "P" + m.internal, meta: { badge: "new", level: 1 } });
+});
+const removeFirst = tx<Model>((m) => {
+  m.internal += 1;
+  if (m.rows.length > 1) m.rows.removeAt(0);
+});
+function init(): Model {
+  return {
+    internal: 0,
+    rows: [
+      { id: 1, title: "First", meta: { badge: "ok", level: 1 } },
+      { id: 2, title: "Second", meta: { badge: "hi", level: 2 } },
+    ],
+    groups: [
+      { id: 100, items: [{ id: 101, title: "G0", meta: { badge: "g", level: 0 } }] },
+    ],
+  };
+}
+function App(m: Focus<Model>) {
+  return (
+    <View>
+      <Text>{summarizeForOf(m)}</Text>
+      <Text>{"head=" + m.rows[0]!.title + ":" + m.rows[0]!.meta.badge}</Text>
+      <Text>{"hiCount=" + count(m.rows, (r) => r.meta.level > 1)}</Text>
+      <For each={m.rows} key={(r) => r.id}>
+        {(r) => <Text>{r.title + "[" + r.meta.badge + ":" + r.meta.level + "]"}</Text>}
+      </For>
+      <For each={m.groups} key={(g) => g.id}>
+        {(g) => (
+          <For each={g.items} key={(it) => it.id}>
+            {(it) => <Text>{it.title}</Text>}
+          </For>
+        )}
+      </For>
+      <View debugName="btn-meta" onPress={() => mutateNestedMeta(m)}><Text>meta</Text></View>
+      <View debugName="btn-2d" onPress={() => mutate2D(m)}><Text>2d</Text></View>
+      <View debugName="btn-swap" onPress={() => swapRows(m)}><Text>swap</Text></View>
+      <View debugName="btn-push" onPress={() => pushRow(m)}><Text>push</Text></View>
+      <View debugName="btn-rem" onPress={() => removeFirst(m)}><Text>rem</Text></View>
+    </View>
+  );
+}
+export default defineApp({ init, view: App });
+"#;
+    if let Err(e) = run_aot_vs_ref_differential(
+        "case5_nested_elem_meta_2d_and_array_struct_vs_elems",
+        case5,
+        &[
+            DiffAction::Press("btn-meta"),
+            DiffAction::Press("btn-2d"),
+            DiffAction::Press("btn-swap"),
+            DiffAction::Press("btn-push"),
+            DiffAction::Press("btn-rem"),
+        ],
+        false,
+    ) {
+        failures.push(e);
+    }
+
+    // Case 6: Sub-tx composition (`rowTx(m.rows[i])`, conditional `subTx(m.sub)`, helper -> `subTx(m.sub)`)
+    // AND framework `nav.push` mixed with direct non-view write!
+    let case6 = r#"
+import { defineApp, View, Text, For, tx, type Focus, type Draft } from "perceus-ui";
+import { createNav, push, pop, top, type Nav } from "perceus-ui/nav";
+interface Route { name: string; }
+interface Sub { msg: string; }
+interface Row { id: number; done: boolean; }
+interface Model {
+  internal: number;
+  flag: boolean;
+  sub: Sub;
+  rows: Row[];
+  nav: Nav<Route>;
+}
+const toggleRow = tx<Row>((r) => { r.done = !r.done; });
+const setSub = tx<Sub, [string]>((s, v) => { s.msg = v; });
+function viaHelper(m: Draft<Model>, v: string): void {
+  setSub(m.sub, v);
+}
+const flipRow0 = tx<Model>((m) => {
+  m.internal += 1;
+  toggleRow(m.rows[0]!);
+});
+const condSub = tx<Model>((m) => {
+  m.internal += 1;
+  if (m.flag) {
+    viaHelper(m, "h" + m.internal);
+  }
+  m.flag = !m.flag;
+});
+const pushNav = tx<Model>((m) => {
+  m.internal += 1;
+  push(m.nav, { name: "page" + m.internal });
+});
+const popNav = tx<Model>((m) => {
+  m.internal += 1;
+  pop(m.nav);
+});
+function init(): Model {
+  return {
+    internal: 0,
+    flag: true,
+    sub: { msg: "s0" },
+    rows: [{ id: 1, done: false }, { id: 2, done: true }],
+    nav: createNav<Route>({ name: "home" }),
+  };
+}
+function App(m: Focus<Model>) {
+  return (
+    <View>
+      <Text>{"sub=" + m.sub.msg}</Text>
+      <Text>{"route=" + top(m.nav).name}</Text>
+      <For each={m.rows} key={(r) => r.id}>
+        {(r) => <Text>{r.id + ":" + (r.done ? "Y" : "N")}</Text>}
+      </For>
+      <View debugName="btn-row0" onPress={() => flipRow0(m)}><Text>r0</Text></View>
+      <View debugName="btn-sub" onPress={() => condSub(m)}><Text>sub</Text></View>
+      <View debugName="btn-push" onPress={() => pushNav(m)}><Text>push</Text></View>
+      <View debugName="btn-pop" onPress={() => popNav(m)}><Text>pop</Text></View>
+    </View>
+  );
+}
+export default defineApp({ init, view: App });
+"#;
+    if let Err(e) = run_aot_vs_ref_differential(
+        "case6_subtx_elem_helper_and_nav_push",
+        case6,
+        &[
+            DiffAction::Press("btn-row0"),
+            DiffAction::Press("btn-sub"),
+            DiffAction::Press("btn-sub"),
+            DiffAction::Press("btn-push"),
+            DiffAction::Press("btn-pop"),
+        ],
+        false,
+    ) {
+        failures.push(e);
+    }
+
+    // Case 7: Mixed direct indexed row mutation + helper row mutation in the SAME tx!
+    // Direct `m.rows[0].label = ...` records `dirtyCount = 1`, while `mutateOtherRows(m)` mutates
+    // rows 1 and 2 — without `rowIndex === -1` -> `dirtyOverflow = true`, `<For>` skips rows 1 & 2!
+    let case7 = r#"
+import { defineApp, View, Text, For, tx, type Focus, type Draft } from "perceus-ui";
+interface Row { id: number; label: string; score: number; }
+interface Model { tick: number; rows: Row[]; }
+function mutateOtherRows(m: Draft<Model>): void {
+  m.rows[1]!.label = "H1-" + m.tick;
+  m.rows[2]!.score += 7;
+}
+const mixMut = tx<Model>((m) => {
+  m.tick += 1;
+  m.rows[0]!.label = "D0-" + m.tick;
+  mutateOtherRows(m);
+});
+function init(): Model {
+  return {
+    tick: 0,
+    rows: [
+      { id: 10, label: "r0", score: 1 },
+      { id: 20, label: "r1", score: 2 },
+      { id: 30, label: "r2", score: 3 },
+    ],
+  };
+}
+function App(m: Focus<Model>) {
+  return (
+    <View>
+      <View debugName="btn-mix" onPress={() => mixMut(m)}><Text>mix</Text></View>
+      <For each={m.rows} key={(r) => r.id}>
+        {(r) => <Text>{r.id + ":" + r.label + ":" + r.score}</Text>}
+      </For>
+    </View>
+  );
+}
+export default defineApp({ init, view: App });
+"#;
+    if let Err(e) = run_aot_vs_ref_differential(
+        "case7_mixed_direct_and_helper_row_mutation",
+        case7,
+        &[DiffAction::Press("btn-mix"), DiffAction::Press("btn-mix")],
+        false,
+    ) {
+        failures.push(e);
+    }
+
+    // Case 8: Indirect callee (`const fn = m.flag ? mutA : mutB; fn(m);`), ternary alias,
+    // whole-array replacement keeping IDENTICAL `<For>` keys with changed row fields,
+    // whole-sub-struct replacement containing an array, AND all `DraftArray` methods inside helpers
+    // (`insert`, `removeAt`, `removeWhere`, `move`, `truncate`, `clear`, `set`)!
+    let case8 = r#"
+import { defineApp, View, Text, For, tx, type Focus, type Draft } from "perceus-ui";
+interface Box { val: number; }
+interface Row { id: number; label: string; keep: boolean; }
+interface Section { title: string; rows: Row[]; }
+interface Model {
+  flag: boolean;
+  seq: number;
+  boxA: Box;
+  boxB: Box;
+  rows: Row[];
+  section: Section;
+}
+function mutA(m: Draft<Model>): void { m.boxA.val += 11; }
+function mutB(m: Draft<Model>): void { m.boxB.val += 22; }
+function helperArrayOps(m: Draft<Model>): void {
+  m.rows.insert(1, { id: 90 + m.seq, label: "INS" + m.seq, keep: true });
+  if (m.rows.length >= 3) {
+    m.rows.move(0, 2);
+  }
+  m.rows.removeWhere((r) => !r.keep);
+  if (m.rows.length > 3) {
+    m.rows.truncate(3);
+  }
+}
+function helperClearAndSet(m: Draft<Model>): void {
+  m.rows.clear();
+  m.rows.push({ id: 2, label: "C2", keep: true });
+  m.rows.push({ id: 1, label: "C1", keep: true });
+  m.rows.sortBy((r) => r.id);
+  m.rows[0] = { id: 1, label: "SET1-" + m.seq, keep: true };
+  m.rows.removeAt(1);
+}
+const doIndirectAndTernary = tx<Model>((m) => {
+  m.seq += 1;
+  const fn = m.flag ? mutA : mutB;
+  fn(m);
+  const b = m.flag ? m.boxB : m.boxA;
+  b.val += 3;
+  (m.flag ? m.boxA : m.boxB).val += 5;
+  m.flag = !m.flag;
+});
+const doWholeReplaceSameKeys = tx<Model>((m) => {
+  m.seq += 1;
+  m.rows = [
+    { id: 1, label: "REPL1-" + m.seq, keep: true },
+    { id: 2, label: "REPL2-" + m.seq, keep: false },
+  ];
+  m.section = {
+    title: "SEC-" + m.seq,
+    rows: [{ id: 100, label: "SROW-" + m.seq, keep: true }],
+  };
+});
+const doHelperArrayOps = tx<Model>((m) => {
+  m.seq += 1;
+  helperArrayOps(m);
+});
+const doHelperClearSet = tx<Model>((m) => {
+  m.seq += 1;
+  helperClearAndSet(m);
+});
+function init(): Model {
+  return {
+    flag: true,
+    seq: 0,
+    boxA: { val: 1 },
+    boxB: { val: 2 },
+    rows: [
+      { id: 1, label: "A", keep: true },
+      { id: 2, label: "B", keep: false },
+    ],
+    section: {
+      title: "SEC-0",
+      rows: [{ id: 100, label: "SROW-0", keep: true }],
+    },
+  };
+}
+function App(m: Focus<Model>) {
+  return (
+    <View>
+      <Text>{"A=" + m.boxA.val + " B=" + m.boxB.val}</Text>
+      <Text>{m.section.title}</Text>
+      <For each={m.rows} key={(r) => r.id}>
+        {(r) => <Text>{r.id + ":" + r.label}</Text>}
+      </For>
+      <For each={m.section.rows} key={(r) => r.id}>
+        {(r) => <Text>{"s:" + r.id + ":" + r.label}</Text>}
+      </For>
+      <View debugName="btn-ind" onPress={() => doIndirectAndTernary(m)}><Text>ind</Text></View>
+      <View debugName="btn-rep" onPress={() => doWholeReplaceSameKeys(m)}><Text>rep</Text></View>
+      <View debugName="btn-arr" onPress={() => doHelperArrayOps(m)}><Text>arr</Text></View>
+      <View debugName="btn-clr" onPress={() => doHelperClearSet(m)}><Text>clr</Text></View>
+    </View>
+  );
+}
+export default defineApp({ init, view: App });
+"#;
+    if let Err(e) = run_aot_vs_ref_differential(
+        "case8_indirect_ternary_wholereplace_and_all_draft_array_methods",
+        case8,
+        &[
+            DiffAction::Press("btn-ind"),
+            DiffAction::Press("btn-ind"),
+            DiffAction::Press("btn-rep"),
+            DiffAction::Press("btn-arr"),
+            DiffAction::Press("btn-clr"),
+            DiffAction::Press("btn-rep"),
+        ],
+        false,
+    ) {
+        failures.push(e);
+    }
+
+    // Case 9: `for (const r of m.rows)` inside BOTH a view helper (`sumScores`) AND a `tx` helper
+    // (`bumpAllRows`), PLUS early-return multi-return `tx`, PLUS multi-parameter helper (`arg[1]`, `arg[2]`),
+    // PLUS mutually recursive helpers (`ping` <-> `pong`), PLUS `subTx(m.rows[i], v)` inside a helper!
+    let case9 = r#"
+import { defineApp, View, Text, For, tx, type Focus, type Draft } from "perceus-ui";
+interface Row { id: number; score: number; }
+interface Sub { tag: string; }
+interface Model { flag: boolean; seq: number; sub: Sub; rows: Row[]; }
+function sumScores(m: Focus<Model>): number {
+  let s = 0;
+  for (const r of m.rows) {
+    s += r.score;
+  }
+  return s;
+}
+function bumpAllRows(m: Draft<Model>): void {
+  for (const r of m.rows) {
+    r.score += 2;
+  }
+}
+function applyMultiParam(prefix: string, m: Draft<Model>, sub: Draft<Sub>): void {
+  sub.tag = prefix + ":" + m.seq;
+  m.rows[0]!.score += 5;
+}
+function pong(m: Draft<Model>, n: number): void {
+  if (n <= 0) return;
+  m.rows[0]!.score += 1;
+  ping(m, n - 1);
+}
+function ping(m: Draft<Model>, n: number): void {
+  if (n <= 0) return;
+  m.sub.tag = "p" + n;
+  pong(m, n - 1);
+}
+const setRowScore = tx<Row, [number]>((r, v) => {
+  r.score = v;
+});
+function setRowViaHelper(m: Draft<Model>, idx: number, v: number): void {
+  setRowScore(m.rows[idx]!, v);
+}
+const doForOf = tx<Model>((m) => {
+  m.seq += 1;
+  bumpAllRows(m);
+});
+const doPush = tx<Model>((m) => {
+  m.seq += 1;
+  m.rows.push({ id: 10 + m.seq, score: 100 });
+});
+const doEarlyReturn = tx<Model>((m) => {
+  m.seq += 1;
+  if (m.flag) {
+    m.flag = false;
+    applyMultiParam("EARLY", m, m.sub);
+    return;
+  }
+  m.flag = true;
+  ping(m, 3);
+});
+const doSubTxElem = tx<Model>((m) => {
+  m.seq += 1;
+  setRowViaHelper(m, 1, 500 + m.seq);
+});
+function init(): Model {
+  return {
+    flag: true,
+    seq: 0,
+    sub: { tag: "t0" },
+    rows: [{ id: 1, score: 10 }, { id: 2, score: 20 }],
+  };
+}
+function App(m: Focus<Model>) {
+  return (
+    <View>
+      <Text>{"sum=" + sumScores(m) + " tag=" + m.sub.tag}</Text>
+      <For each={m.rows} key={(r) => r.id}>
+        {(r) => <Text>{r.id + "=" + r.score}</Text>}
+      </For>
+      <View debugName="btn-forof" onPress={() => doForOf(m)}><Text>forof</Text></View>
+      <View debugName="btn-push" onPress={() => doPush(m)}><Text>push</Text></View>
+      <View debugName="btn-early" onPress={() => doEarlyReturn(m)}><Text>early</Text></View>
+      <View debugName="btn-subelem" onPress={() => doSubTxElem(m)}><Text>subelem</Text></View>
+    </View>
+  );
+}
+export default defineApp({ init, view: App });
+"#;
+    if let Err(e) = run_aot_vs_ref_differential(
+        "case9_forof_multiparam_earlyreturn_mutualrec_and_subtx_elem",
+        case9,
+        &[
+            DiffAction::Press("btn-forof"),
+            DiffAction::Press("btn-push"),
+            DiffAction::Press("btn-early"),
+            DiffAction::Press("btn-early"),
+            DiffAction::Press("btn-subelem"),
+        ],
+        false,
+    ) {
+        failures.push(e);
+    }
+
+    assert!(
+        failures.is_empty(),
+        "dirty_bit_soundness_adversarial_matrix_differential had {} failure(s):\n\n{}",
+        failures.len(),
+        failures.join("\n\n---\n\n")
+    );
+}
+
+#[test]
+fn dirty_bit_interprocedural_and_aliasing_fuzz_differential() {
+    let mut failures: Vec<String> = Vec::new();
+    for seed in 0..48u64 {
+        let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let mut next = || -> u64 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s >> 33
+        };
+
+        let hop_depth = (next() % 5) + 1; // 1..=5 helper styles (multi-hop, for..of, subTx-in-helper, DraftArray-in-helper)
+        let helper_call_mode = next() % 4; // 0: direct, 1: cond, 2: mixed direct row0 + helper, 3: indirect fn
+        let alias_mode = next() % 5; // 0: branch alias, 1: nullable alias, 2: ternary alias, 3: ternary LHS, 4: row alias
+        let arr_mode = next() % 5; // 0: swap, 1: nested meta, 2: push/removeAt, 3: sortBy/move, 4: whole-array replace same keys
+        let use_view_helper = (next() % 2) == 0;
+        let init_rows = ((next() % 3) + 2) as usize; // 2..=4 rows
+
+        let mut rows_init = String::new();
+        for i in 0..init_rows {
+            rows_init.push_str(&format!(
+                "{{ id: {}, title: \"R{}\", score: {}, meta: {{ tag: \"t{}\" }} }},",
+                i + 1,
+                i + 1,
+                (i + 1) * 10,
+                i
+            ));
+        }
+
+        let helper_chain = match hop_depth {
+            1 => r#"
+function h1(m: Draft<Model>, delta: number): void {
+  m.scrollFrac = (m.scrollFrac + delta) % 40;
+  m.subA.val += delta;
+  if (m.rows.length > 0) {
+    m.rows[0]!.title = "H1-" + m.internal;
+    m.rows[0]!.meta.tag = "m" + m.internal;
+  }
+}
+"#
+            .to_owned(),
+            2 => r#"
+function h2(sub: Draft<Sub>, rows: Draft<Row[]>, seq: number): void {
+  sub.val += 2;
+  sub.label = "L" + seq;
+  if (rows.length > 0) {
+    rows[rows.length - 1]!.score += 3;
+    rows[0]!.meta.tag = "m2-" + seq;
+  }
+}
+function h1(m: Draft<Model>, delta: number): void {
+  m.scrollFrac = (m.scrollFrac + delta) % 40;
+  h2(m.subA, m.rows, m.internal);
+}
+"#
+            .to_owned(),
+            3 => r#"
+function h3(meta: Draft<Meta>, seq: number): void {
+  meta.tag = "m3-" + seq;
+}
+function h2(m: Draft<Model>, seq: number): void {
+  m.subB.val += 3;
+  if (m.rows.length > 0) {
+    h3(m.rows[0]!.meta, seq);
+    m.rows[0]!.title = "H3-" + seq;
+  }
+}
+function h1(m: Draft<Model>, delta: number): void {
+  m.scrollFrac = (m.scrollFrac + delta) % 40;
+  h2(m, m.internal);
+}
+"#
+            .to_owned(),
+            4 => r#"
+function h1(m: Draft<Model>, delta: number): void {
+  m.scrollFrac = (m.scrollFrac + delta) % 40;
+  for (const r of m.rows) {
+    r.score += 1;
+    r.meta.tag = "fo" + m.internal;
+  }
+  if (m.rows.length >= 2) {
+    m.rows.swap(0, m.rows.length - 1);
+  }
+}
+"#
+            .to_owned(),
+            _ => r#"
+const subBump = tx<Sub, [number]>((sub, d) => {
+  sub.val += d;
+  sub.label = "ST" + sub.val;
+});
+function h1(m: Draft<Model>, delta: number): void {
+  m.scrollFrac = (m.scrollFrac + delta) % 40;
+  subBump(m.subA, delta);
+  if (m.rows.length >= 2) {
+    m.rows.sortBy((r) => -r.score);
+    m.rows[1]!.title = "HS-" + m.internal;
+  }
+}
+"#
+            .to_owned(),
+        };
+
+        let tx_helper_body = match helper_call_mode {
+            0 => "m.internal += 1; h1(m, 5);",
+            1 => "m.internal += 1; if (m.flag) { h1(m, 7); } m.flag = !m.flag;",
+            2 => "m.internal += 1; if (m.rows.length > 0) { m.rows[0]!.title = \"DIR-\" + m.internal; } h1(m, 3);",
+            _ => "m.internal += 1; const fn = m.flag ? h1 : hAlt; fn(m, 4); m.flag = !m.flag;",
+        };
+
+        let tx_alias_body = match alias_mode {
+            0 => "m.internal += 1; let b = m.subA; if (m.pickB) { b = m.subB; } b.val += 4; b.label = \"B\" + m.internal; m.pickB = !m.pickB;",
+            1 => "m.internal += 1; let b: Sub | null = m.subB; if (m.pickB) { b = null; } if (b !== null) { b.val += 6; b.label = \"N\" + m.internal; } m.pickB = !m.pickB;",
+            2 => "m.internal += 1; const b = m.pickB ? m.subB : m.subA; b.val += 5; b.label = \"T\" + m.internal; m.pickB = !m.pickB;",
+            3 => "m.internal += 1; (m.pickB ? m.subB : m.subA).val += 8; m.pickB = !m.pickB;",
+            _ => "m.internal += 1; const r = m.rows[0]!; r.score += 7;",
+        };
+
+        let tx_arr_body = match arr_mode {
+            0 => "m.internal += 1; if (m.rows.length >= 2) { m.rows.swap(0, 1); }",
+            1 => "m.internal += 1; m.rows[0]!.meta.tag = \"D\" + m.internal;",
+            2 => "m.internal += 1; if (m.rows.length < 5) { m.rows.push({ id: 50 + m.internal, title: \"P\" + m.internal, score: m.internal, meta: { tag: \"p\" } }); } else { m.rows.removeAt(0); }",
+            3 => "m.internal += 1; if (m.rows.length >= 2) { m.rows.move(0, m.rows.length - 1); m.rows.sortBy((r) => r.id); }",
+            _ => "m.internal += 1; m.rows = [{ id: 1, title: \"WR1-\" + m.internal, score: 10 + m.internal, meta: { tag: \"w1\" } }, { id: 2, title: \"WR2-\" + m.internal, score: 20 + m.internal, meta: { tag: \"w2\" } }];",
+        };
+
+        let view_header = if use_view_helper {
+            r#"
+function readInner(m: Focus<Model>): string {
+  let acc = m.subA.label + ":" + m.subB.val + "|";
+  for (const r of m.rows) { acc += r.title + ":" + r.meta.tag + ";"; }
+  return acc;
+}
+function readOuter(m: Focus<Model>): string { return readInner(m); }
+"#
+        } else {
+            ""
+        };
+        let header_expr = if use_view_helper {
+            "readOuter(m)"
+        } else {
+            "m.subA.label + ':' + m.subB.val + '|' + m.rows[0]!.title + ':' + m.rows[0]!.meta.tag"
+        };
+
+        let src = format!(
+            r#"
+import {{ defineApp, View, Text, For, Show, tx, count, type Focus, type Draft }} from "perceus-ui";
+interface Meta {{ tag: string; }}
+interface Row {{ id: number; title: string; score: number; meta: Meta; }}
+interface Sub {{ val: number; label: string; }}
+interface Model {{
+  internal: number;
+  flag: boolean;
+  pickB: boolean;
+  scrollFrac: number;
+  subA: Sub;
+  subB: Sub;
+  rows: Row[];
+}}
+function hAlt(m: Draft<Model>, delta: number): void {{
+  m.subB.val += delta;
+  m.subB.label = "ALT" + m.internal;
+}}
+{helper_chain}
+{view_header}
+const actHelper = tx<Model>((m) => {{ {tx_helper_body} }});
+const actAlias = tx<Model>((m) => {{ {tx_alias_body} }});
+const actArr = tx<Model>((m) => {{ {tx_arr_body} }});
+const actPan = tx<Model, [number]>((m, dy) => {{
+  m.internal += 1;
+  h1(m, Math.round(Math.abs(dy)));
+}});
+function init(): Model {{
+  return {{
+    internal: 0,
+    flag: true,
+    pickB: false,
+    scrollFrac: 0,
+    subA: {{ val: 1, label: "a" }},
+    subB: {{ val: 2, label: "b" }},
+    rows: [{rows_init}],
+  }};
+}}
+function App(m: Focus<Model>) {{
+  return (
+    <View>
+      <Text>{{{header_expr}}}</Text>
+      <Text>{{"A=" + m.subA.val + " B=" + m.subB.val + " C=" + count(m.rows, (r) => r.score > 15)}}</Text>
+      <Show when={{m.subA.val > 3}}>
+        <Text>{{"BIG:" + m.subA.label}}</Text>
+      </Show>
+      <View debugName="pan-box" style={{{{ translateY: -m.scrollFrac }}}} onPanMove={{(e) => actPan(m, e.dy)}}>
+        <For each={{m.rows}} key={{(r) => r.id}}>
+          {{(r) => <Text>{{r.title + "/" + r.score + "/" + r.meta.tag}}</Text>}}
+        </For>
+      </View>
+      <View debugName="b-helper" onPress={{() => actHelper(m)}}><Text>h</Text></View>
+      <View debugName="b-alias" onPress={{() => actAlias(m)}}><Text>a</Text></View>
+      <View debugName="b-arr" onPress={{() => actArr(m)}}><Text>r</Text></View>
+    </View>
+  );
+}}
+export default defineApp({{ init, view: App }});
+"#
+        );
+
+        let mut actions = Vec::new();
+        for step in 0..8 {
+            match next() % 4 {
+                0 => actions.push(DiffAction::Press("b-helper")),
+                1 => actions.push(DiffAction::Press("b-alias")),
+                2 => actions.push(DiffAction::Press("b-arr")),
+                _ => actions.push(DiffAction::Pan(
+                    "pan-box",
+                    (step as u32) + 1,
+                    50,
+                    120,
+                    50,
+                    70,
+                    5,
+                )),
+            }
+        }
+
+        if let Err(e) = run_aot_vs_ref_differential(
+            &format!("fuzz_seed_{seed}"),
+            &src,
+            &actions,
+            false,
+        ) {
+            failures.push(e);
+            if failures.len() >= 6 {
+                break;
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "dirty_bit_interprocedural_and_aliasing_fuzz_differential found {} failure(s):\n\n{}",
+        failures.len(),
+        failures.join("\n\n---\n\n")
+    );
 }

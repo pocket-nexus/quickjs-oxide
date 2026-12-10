@@ -85,10 +85,16 @@ pub fn paths_related(write_path: &ModelPath, read_path: &ModelPath) -> bool {
         (ModelPath::ArrayStructure(w) | ModelPath::ArrayElements(w), ModelPath::Field(r)) => {
             is_prefix(r, w)
         }
-        (ModelPath::ArrayStructure(w), ModelPath::ArrayStructure(r)) => w == r,
-        (ModelPath::ArrayElements(w), ModelPath::ArrayElements(r)) => w == r,
-        (ModelPath::ArrayStructure(_), ModelPath::ArrayElements(_))
-        | (ModelPath::ArrayElements(_), ModelPath::ArrayStructure(_)) => false,
+        (ModelPath::ArrayStructure(w), ModelPath::ArrayStructure(r)) => {
+            is_prefix(w, r) || is_prefix(r, w)
+        }
+        (ModelPath::ArrayElements(w), ModelPath::ArrayElements(r)) => {
+            is_prefix(w, r) || is_prefix(r, w)
+        }
+        (ModelPath::ArrayStructure(w), ModelPath::ArrayElements(r)) => {
+            is_prefix(r, w) && r.len() < w.len()
+        }
+        (ModelPath::ArrayElements(_), ModelPath::ArrayStructure(_)) => false,
     }
 }
 
@@ -100,8 +106,20 @@ fn is_prefix(short: &[String], long: &[String]) -> bool {
 pub struct HelperSummary {
     pub helper_id: usize,
     pub param_reads: Vec<BTreeSet<ModelPath>>,
+    /// Writes performed through each parameter `0..param_count` (including transitive helper writes).
+    pub param_writes: Vec<BTreeSet<ModelPath>>,
+    /// Element-domain writes performed through each parameter `0..param_count`.
+    pub param_elem_domain_writes: Vec<Vec<(DomainId, ModelPath)>>,
     pub buffer_reads: BTreeSet<u16>,
     pub buffer_writes: BTreeSet<u16>,
+    /// Sub-transaction calls executed by this helper: `(caller_param_idx, sub_tx_id, fields, is_array_elem)`.
+    pub calls_sub_tx: Vec<(usize, usize, Vec<String>, bool)>,
+    /// First mutation site inside this helper (used to report `PUI311` if called from a read-only `View`/`Subscriptions`).
+    pub first_mutation_site: Option<(ModuleId, usize, String)>,
+    /// True when this helper calls `DraftArray`-only methods (`.swap`, `.removeAt`, `.removeWhere`, `.insert`, `.clear`, `.truncate`, `.move`, `.set`).
+    pub uses_draft_array_methods: bool,
+    /// Direct helper callees referenced by this helper (used to propagate `tx_called_helpers`).
+    pub called_helpers: BTreeSet<usize>,
     pub is_pure: bool,
     pub impure_site: Option<(ModuleId, usize, String)>,
 }
@@ -115,6 +133,9 @@ pub struct TxWriteSummary {
     pub conditional_writes: BTreeSet<ModelPath>,
     pub element_domain_writes: Vec<(DomainId, ModelPath)>,
     pub reads: BTreeSet<ModelPath>,
+    /// True when this transaction calls a mutating helper or opaque callee with a `ModelSlice`
+    /// argument whose writes are not rewritten per-site in `tx.rs` Step 2.
+    pub has_uncovered_calls: bool,
 }
 
 impl TxWriteSummary {
@@ -167,6 +188,8 @@ pub struct ProgramSummaries {
     /// Transaction indices (`0..prog.txs.len()`) that emitted a finding preventing in-place
     /// lowering and therefore run on a copy-on-write revocable draft (`Implementation §2.5`).
     pub tx_copy_fallback: BTreeSet<usize>,
+    /// `App` helper indices transitively called from `tx(...)` bodies (eligible for `DraftArray` & `subTx` lowering).
+    pub tx_called_helpers: BTreeSet<usize>,
 }
 
 const MUTATING_ARRAY_METHODS: &[&str] = &[
@@ -193,6 +216,8 @@ const DRAFT_LINEAR_ARRAY_METHODS: &[&str] = &[
     "removeAt",
     "removeWhere",
     "swap",
+    "move",
+    "sortBy",
 ];
 
 const STANDARD_ARRAY_READ_OR_COPY_METHODS: &[&str] = &[
@@ -302,6 +327,170 @@ enum SymVal {
     JsxElement(usize),
     /// Named method on an arbitrary non-slice receiver (used to detect `.map(jsxCb)` / `.push(jsx)` `PUI330`).
     NamedMethod(String),
+    /// CFG-joined set of possible `ModelSlice` targets (e.g., `let b = m.boxA; if (c) b = m.boxB;`).
+    Union(Vec<SymVal>),
+}
+
+fn collect_model_slices_from_sym<'a>(val: &'a SymVal, out: &mut Vec<&'a SymVal>) {
+    match val {
+        SymVal::ModelSlice { .. } => out.push(val),
+        SymVal::Union(items) => {
+            for item in items {
+                collect_model_slices_from_sym(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn same_model_slice(a: &SymVal, b: &SymVal) -> bool {
+    match (a, b) {
+        (
+            SymVal::ModelSlice {
+                param_idx: pa,
+                domain_id: da,
+                fields: fa,
+                is_array_elem: ea,
+                ..
+            },
+            SymVal::ModelSlice {
+                param_idx: pb,
+                domain_id: db,
+                fields: fb,
+                is_array_elem: eb,
+                ..
+            },
+        ) => pa == pb && da == db && fa == fb && ea == eb,
+        _ => false,
+    }
+}
+
+fn same_union_item(a: &SymVal, b: &SymVal) -> bool {
+    match (a, b) {
+        (SymVal::ModelSlice { .. }, SymVal::ModelSlice { .. }) => same_model_slice(a, b),
+        (SymVal::Symbol(sa), SymVal::Symbol(sb)) => sa == sb,
+        _ => false,
+    }
+}
+
+fn join_sym_val(old: SymVal, new_val: SymVal) -> SymVal {
+    let mut items: Vec<SymVal> = Vec::new();
+    let mut has_unknown_or_other = false;
+    let mut push_from = |v: &SymVal| match v {
+        SymVal::ModelSlice { .. } | SymVal::Symbol(_) => {
+            if !items.iter().any(|s| same_union_item(s, v)) {
+                items.push(v.clone());
+            }
+        }
+        SymVal::Union(sub) => {
+            for item in sub {
+                if matches!(item, SymVal::ModelSlice { .. } | SymVal::Symbol(_))
+                    && !items.iter().any(|s| same_union_item(s, item))
+                {
+                    items.push(item.clone());
+                }
+            }
+        }
+        SymVal::Scalar => {}
+        _ => {
+            has_unknown_or_other = true;
+        }
+    };
+    push_from(&old);
+    push_from(&new_val);
+    let has_slices = items.iter().any(|v| matches!(v, SymVal::ModelSlice { .. }));
+    let has_syms = items.iter().any(|v| matches!(v, SymVal::Symbol(_)));
+    if has_syms && has_unknown_or_other {
+        // Mixing a known symbol with an unknown callee must degrade to Unknown (opaque call guard)
+        return SymVal::Unknown;
+    }
+    match items.len() {
+        0 => {
+            if has_unknown_or_other {
+                SymVal::Unknown
+            } else {
+                new_val
+            }
+        }
+        1 => items.into_iter().next().unwrap(),
+        2..=12 => SymVal::Union(items),
+        _ => {
+            if has_slices
+                && let Some(SymVal::ModelSlice {
+                    param_idx,
+                    domain_id,
+                    ..
+                }) = items.iter().find(|v| matches!(v, SymVal::ModelSlice { .. }))
+            {
+                SymVal::ModelSlice {
+                    param_idx: *param_idx,
+                    domain_id: *domain_id,
+                    fields: Vec::new(),
+                    ty: None,
+                    is_array_elem: false,
+                }
+            } else {
+                SymVal::Unknown
+            }
+        }
+    }
+}
+
+fn merge_stack_into(
+    join_stacks: &mut BTreeMap<usize, Vec<SymVal>>,
+    target: usize,
+    stack: &[SymVal],
+) {
+    match join_stacks.get_mut(&target) {
+        Some(existing) if existing.len() == stack.len() => {
+            for (slot, incoming) in existing.iter_mut().zip(stack.iter()) {
+                let prev = std::mem::replace(slot, SymVal::Unknown);
+                *slot = join_sym_val(prev, incoming.clone());
+            }
+        }
+        Some(_) => {}
+        None => {
+            join_stacks.insert(target, stack.to_vec());
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct HelperCallEdgeArg {
+    callee_param: usize,
+    caller_param: usize,
+    prefix: Vec<String>,
+    is_array_elem: bool,
+    arg_ty: Option<ModelType>,
+}
+
+#[derive(Clone, Debug)]
+struct HelperCallEdge {
+    callee_hid: usize,
+    arg_maps: Vec<HelperCallEdgeArg>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct HelperScanOut {
+    param_writes: Vec<BTreeSet<ModelPath>>,
+    param_elem_domain_writes: Vec<Vec<(DomainId, ModelPath)>>,
+    first_mutation_site: Option<(ModuleId, usize, String)>,
+    uses_draft_array_methods: bool,
+    calls_sub_tx: Vec<(usize, usize, Vec<String>, bool)>,
+    call_edges: Vec<HelperCallEdge>,
+}
+
+impl HelperScanOut {
+    fn new(pcount: usize) -> Self {
+        Self {
+            param_writes: vec![BTreeSet::new(); pcount],
+            param_elem_domain_writes: vec![Vec::new(); pcount],
+            first_mutation_site: None,
+            uses_draft_array_methods: false,
+            calls_sub_tx: Vec::new(),
+            call_edges: Vec::new(),
+        }
+    }
 }
 
 /// Compute all summaries and run static `D17`–`D19` dialect checks across the linked program.
@@ -321,6 +510,9 @@ pub(crate) fn compute_summaries(
         share_pack_crossings: Vec::new(),
         ordinary_calls: Vec::new(),
         closure_env_stack: Vec::new(),
+        active_helper_scan: None,
+        active_tx_has_uncovered_calls: false,
+        tx_called_helpers: BTreeSet::new(),
     };
 
     // Check port capabilities (`PUI620`)
@@ -364,6 +556,20 @@ pub(crate) fn compute_summaries(
             Some(ctx.analyze_subscriptions_fn(&helpers, sub_hid, &mut readers));
     }
 
+    // Close `tx_called_helpers` transitively over helper-to-helper calls
+    let mut worklist: Vec<usize> = ctx.tx_called_helpers.iter().copied().collect();
+    while let Some(hid) = worklist.pop() {
+        if let Some(hs) = helpers.get(hid) {
+            for &callee in &hs.called_helpers {
+                if ctx.prog.helpers[callee].role == ModuleRole::App
+                    && ctx.tx_called_helpers.insert(callee)
+                {
+                    worklist.push(callee);
+                }
+            }
+        }
+    }
+
     ProgramSummaries {
         helpers,
         txs,
@@ -375,6 +581,7 @@ pub(crate) fn compute_summaries(
         share_pack_crossings: ctx.share_pack_crossings,
         ordinary_calls: ctx.ordinary_calls,
         tx_copy_fallback,
+        tx_called_helpers: ctx.tx_called_helpers,
     }
 }
 
@@ -423,6 +630,9 @@ struct SummaryAnalyzer<'a> {
     share_pack_crossings: Vec<CrossingReportEntry>,
     ordinary_calls: Vec<OrdinaryCallReportEntry>,
     closure_env_stack: Vec<BTreeMap<u16, SymVal>>,
+    active_helper_scan: Option<HelperScanOut>,
+    active_tx_has_uncovered_calls: bool,
+    tx_called_helpers: BTreeSet<usize>,
 }
 
 impl<'a> SummaryAnalyzer<'a> {
@@ -507,8 +717,14 @@ impl<'a> SummaryAnalyzer<'a> {
                 HelperSummary {
                     helper_id: hid,
                     param_reads: vec![BTreeSet::new(); pcount],
+                    param_writes: vec![BTreeSet::new(); pcount],
+                    param_elem_domain_writes: vec![Vec::new(); pcount],
                     buffer_reads: BTreeSet::new(),
                     buffer_writes: BTreeSet::new(),
+                    calls_sub_tx: Vec::new(),
+                    first_mutation_site: None,
+                    uses_draft_array_methods: false,
+                    called_helpers: BTreeSet::new(),
                     is_pure: true,
                     impure_site: None,
                 }
@@ -517,6 +733,7 @@ impl<'a> SummaryAnalyzer<'a> {
 
         // Direct pass on `App` and `Framework` helpers (`ModuleRole::Ordinary` is pure by promise — `D18`!)
         let mut helper_callees: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); count];
+        let mut helper_call_edges: Vec<Vec<HelperCallEdge>> = vec![Vec::new(); count];
         for hid in 0..count {
             let h = self.prog.helpers[hid].clone();
             if !self.prog.reachable_helpers.contains(&hid) || h.role == ModuleRole::Ordinary {
@@ -533,6 +750,7 @@ impl<'a> SummaryAnalyzer<'a> {
 
             // Only perform dialect checks on `ModuleRole::App`
             if h.role == ModuleRole::App {
+                self.active_helper_scan = Some(HelperScanOut::new(pcount));
                 self.scan_function_ir(
                     h.module_id,
                     h.fn_id,
@@ -549,9 +767,17 @@ impl<'a> SummaryAnalyzer<'a> {
                     &mut dummy_l,
                     &mut dummy_v,
                 );
+                if let Some(out) = self.active_helper_scan.take() {
+                    summaries[hid].param_writes = out.param_writes;
+                    summaries[hid].param_elem_domain_writes = out.param_elem_domain_writes;
+                    summaries[hid].first_mutation_site = out.first_mutation_site;
+                    summaries[hid].uses_draft_array_methods = out.uses_draft_array_methods;
+                    summaries[hid].calls_sub_tx = out.calls_sub_tx;
+                    helper_call_edges[hid] = out.call_edges;
+                }
             }
 
-            // Record helper-to-helper call edges for transitive purity propagation
+            // Record helper-to-helper call edges for transitive purity & buffer propagation
             {
                 let func = &self.prog.modules[h.module_id].tree.functions[h.fn_id];
                 for sop in &func.ops {
@@ -576,14 +802,16 @@ impl<'a> SummaryAnalyzer<'a> {
             summaries[hid].param_reads = preads;
             summaries[hid].buffer_reads = bufs;
             summaries[hid].buffer_writes = buf_writes;
+            summaries[hid].called_helpers = helper_callees[hid].clone();
             if let Some(site) = impure {
                 summaries[hid].is_pure = false;
                 summaries[hid].impure_site = Some(site);
             }
         }
 
-        // Propagate impurity & workspace buffer writes transitively across `App` helper call graph
-        for _ in 0..count + 1 {
+        // Propagate impurity, buffer reads/writes, `param_reads`, `param_writes`,
+        // `param_elem_domain_writes`, and `calls_sub_tx` transitively across `App` helper call graph!
+        for _ in 0..(count + 2) {
             let mut changed = false;
             for hid in 0..count {
                 for &callee in &helper_callees[hid] {
@@ -592,11 +820,112 @@ impl<'a> SummaryAnalyzer<'a> {
                         summaries[hid].impure_site = summaries[callee].impure_site.clone();
                         changed = true;
                     }
+                    if summaries[callee].first_mutation_site.is_some()
+                        && summaries[hid].first_mutation_site.is_none()
+                    {
+                        summaries[hid].first_mutation_site =
+                            summaries[callee].first_mutation_site.clone();
+                        changed = true;
+                    }
+                    let callee_br: Vec<u16> =
+                        summaries[callee].buffer_reads.iter().copied().collect();
+                    for br in callee_br {
+                        if summaries[hid].buffer_reads.insert(br) {
+                            changed = true;
+                        }
+                    }
                     let callee_bw: Vec<u16> =
                         summaries[callee].buffer_writes.iter().copied().collect();
                     for bw in callee_bw {
                         if summaries[hid].buffer_writes.insert(bw) {
                             changed = true;
+                        }
+                    }
+                }
+
+                let edges = helper_call_edges[hid].clone();
+                for edge in edges {
+                    let callee = edge.callee_hid;
+                    if callee >= count {
+                        continue;
+                    }
+                    for am in &edge.arg_maps {
+                        let caller_pi = am.caller_param;
+                        let callee_pi = am.callee_param;
+                        if caller_pi >= summaries[hid].param_reads.len()
+                            || callee_pi >= summaries[callee].param_reads.len()
+                        {
+                            continue;
+                        }
+                        // 1. Propagate `param_reads`
+                        let c_reads: Vec<ModelPath> = summaries[callee].param_reads[callee_pi]
+                            .iter()
+                            .cloned()
+                            .collect();
+                        for rp in c_reads {
+                            let mapped = if am.is_array_elem {
+                                ModelPath::ArrayElements(am.prefix.clone())
+                            } else {
+                                prefix_model_path(&am.prefix, &rp)
+                            };
+                            if summaries[hid].param_reads[caller_pi].insert(mapped) {
+                                changed = true;
+                            }
+                        }
+                        // 2. Propagate `param_writes`
+                        let c_writes: Vec<ModelPath> = summaries[callee].param_writes[callee_pi]
+                            .iter()
+                            .cloned()
+                            .collect();
+                        for wp in &c_writes {
+                            let mapped = if am.is_array_elem {
+                                ModelPath::ArrayElements(am.prefix.clone())
+                            } else {
+                                prefix_model_path(&am.prefix, wp)
+                            };
+                            if summaries[hid].param_writes[caller_pi].insert(mapped) {
+                                changed = true;
+                            }
+                            if am.is_array_elem
+                                && let Some(ref aty) = am.arg_ty
+                                && let Some(&edom) = self.layout.elem_type_to_domain.get(aty)
+                            {
+                                let pair = (edom, wp.clone());
+                                if !summaries[hid].param_elem_domain_writes[caller_pi]
+                                    .contains(&pair)
+                                {
+                                    summaries[hid].param_elem_domain_writes[caller_pi].push(pair);
+                                    changed = true;
+                                }
+                            }
+                        }
+                        // 3. Propagate `param_elem_domain_writes`
+                        let c_ew: Vec<(DomainId, ModelPath)> =
+                            summaries[callee].param_elem_domain_writes[callee_pi].clone();
+                        for pair in c_ew {
+                            if !summaries[hid].param_elem_domain_writes[caller_pi].contains(&pair) {
+                                summaries[hid].param_elem_domain_writes[caller_pi].push(pair);
+                                changed = true;
+                            }
+                        }
+                        // 4. Propagate `calls_sub_tx`
+                        let c_subtx: Vec<(usize, usize, Vec<String>, bool)> =
+                            summaries[callee].calls_sub_tx.clone();
+                        for (c_pi, sub_tid, sub_fields, sub_is_elem) in c_subtx {
+                            if c_pi == callee_pi {
+                                let mut full_fields = am.prefix.clone();
+                                full_fields.extend(sub_fields);
+                                let entry = (
+                                    caller_pi,
+                                    sub_tid,
+                                    full_fields,
+                                    am.is_array_elem || sub_is_elem,
+                                );
+                                if !summaries[hid].calls_sub_tx.contains(&entry) {
+                                    summaries[hid].calls_sub_tx.push(entry);
+                                    changed = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -615,7 +944,7 @@ impl<'a> SummaryAnalyzer<'a> {
     ) -> (Vec<TxWriteSummary>, BTreeSet<usize>) {
         let tx_count = self.prog.txs.len();
         let mut summaries = Vec::with_capacity(tx_count);
-        let mut sub_tx_calls: Vec<Vec<(usize, Vec<String>)>> = vec![Vec::new(); tx_count];
+        let mut sub_tx_calls: Vec<Vec<(usize, Vec<String>, bool)>> = vec![Vec::new(); tx_count];
         let mut copy_fallback = BTreeSet::new();
 
         #[allow(clippy::needless_range_loop)]
@@ -653,6 +982,7 @@ impl<'a> SummaryAnalyzer<'a> {
             let mut dummy_v = 0usize;
 
             let diag_start = self.prog.diagnostics.len();
+            self.active_tx_has_uncovered_calls = false;
             let composed = self.scan_function_ir(
                 tx.module_id,
                 tx.body_fn_id,
@@ -704,21 +1034,45 @@ impl<'a> SummaryAnalyzer<'a> {
                 conditional_writes: writes.1,
                 element_domain_writes: writes.2,
                 reads,
+                has_uncovered_calls: self.active_tx_has_uncovered_calls,
             });
         }
 
-        // Propagate sub-transaction writes across `otherTx(d.sub, ...)`
+        // Propagate sub-transaction writes (both domain writes AND element-domain writes) across `otherTx(d.sub, ...)`
         for _ in 0..tx_count + 1 {
             let mut changed = false;
             #[allow(clippy::needless_range_loop)]
             for tid in 0..tx_count {
                 let edges = sub_tx_calls[tid].clone();
-                for (sub_tid, prefix) in edges {
+                for (sub_tid, prefix, is_array_elem) in edges {
+                    let sub_dom = summaries[sub_tid].domain_id;
                     let sub_w: Vec<ModelPath> =
                         summaries[sub_tid].all_writes().into_iter().collect();
                     for wp in sub_w {
-                        let prefixed = prefix_model_path(&prefix, &wp);
-                        if summaries[tid].conditional_writes.insert(prefixed) {
+                        if is_array_elem {
+                            let arr_mp = ModelPath::ArrayElements(prefix.clone());
+                            if summaries[tid].conditional_writes.insert(arr_mp) {
+                                changed = true;
+                            }
+                            if sub_dom > 0 {
+                                let pair = (sub_dom, wp.clone());
+                                if !summaries[tid].element_domain_writes.contains(&pair) {
+                                    summaries[tid].element_domain_writes.push(pair);
+                                    changed = true;
+                                }
+                            }
+                        } else {
+                            let prefixed = prefix_model_path(&prefix, &wp);
+                            if summaries[tid].conditional_writes.insert(prefixed) {
+                                changed = true;
+                            }
+                        }
+                    }
+                    let sub_ew: Vec<(DomainId, ModelPath)> =
+                        summaries[sub_tid].element_domain_writes.clone();
+                    for pair in sub_ew {
+                        if !summaries[tid].element_domain_writes.contains(&pair) {
+                            summaries[tid].element_domain_writes.push(pair);
                             changed = true;
                         }
                     }
@@ -851,12 +1205,21 @@ impl<'a> SummaryAnalyzer<'a> {
         mod_id: ModuleId,
         fn_id: FunctionId,
     ) -> Option<ModelType> {
+        self.infer_fn_param_model_type(mod_id, fn_id, 0)
+    }
+
+    fn infer_fn_param_model_type(
+        &self,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+        param_idx: u16,
+    ) -> Option<ModelType> {
         let (_, _, ty) = self.prog.modules[mod_id]
             .tree
             .ui_meta
             .param_types
             .iter()
-            .find(|(fid, pidx, _)| *fid == fn_id && *pidx == 0)?;
+            .find(|(fid, pidx, _)| *fid == fn_id && *pidx == param_idx)?;
         resolve_type_for_hint(self.prog, self.layout, mod_id, ty)
     }
 
@@ -929,7 +1292,7 @@ impl<'a> SummaryAnalyzer<'a> {
         child_components: &mut BTreeSet<usize>,
         local_fields: &mut Vec<(String, LocalFieldKind)>,
         derived_val_slots: &mut usize,
-    ) -> Vec<(usize, Vec<String>)> {
+    ) -> Vec<(usize, Vec<String>, bool)> {
         let mut composed_sub_txs = Vec::new();
         let mod_role = self.prog.modules[mod_id].role;
         if mod_role != ModuleRole::App {
@@ -994,7 +1357,23 @@ impl<'a> SummaryAnalyzer<'a> {
 
         // Seed initial argument symbolic values
         let mut arg_syms: Vec<SymVal> = vec![SymVal::Unknown; arg_count.max(4)];
-        if arg_count >= 1 {
+        if matches!(role, ScanRole::Helper) {
+            for pi in 0..arg_count {
+                let resolved = self.infer_fn_param_model_type(mod_id, fn_id, pi as u16);
+                if resolved.as_ref().is_some_and(ModelType::is_scalar_or_string) {
+                    arg_syms[pi] = SymVal::Scalar;
+                } else {
+                    let ty = resolved.or_else(|| if pi == 0 { param0_ty.clone() } else { None });
+                    arg_syms[pi] = SymVal::ModelSlice {
+                        param_idx: pi as u16,
+                        domain_id: 0,
+                        fields: Vec::new(),
+                        ty,
+                        is_array_elem: false,
+                    };
+                }
+            }
+        } else if arg_count >= 1 {
             if matches!(role, ScanRole::EventHandler { .. } | ScanRole::Init) {
                 arg_syms[0] = SymVal::Scalar;
             } else if matches!(role, ScanRole::View { .. }) && param0_ty.is_none() {
@@ -1168,11 +1547,28 @@ impl<'a> SummaryAnalyzer<'a> {
         }
 
         let mut stack: Vec<SymVal> = Vec::with_capacity(32);
+        let mut join_stacks: BTreeMap<usize, Vec<SymVal>> = BTreeMap::new();
+        let mut unreachable_fallthrough = false;
         let mut skip_ranges_destr: Vec<Range<usize>> = Vec::new();
 
         for op_idx in 0..ops_len {
             if skip_ranges_destr.iter().any(|r| r.contains(&op_idx)) {
                 continue;
+            }
+            if let Some(saved) = join_stacks.remove(&op_idx) {
+                if unreachable_fallthrough {
+                    stack = saved;
+                    unreachable_fallthrough = false;
+                } else if stack.len() == saved.len() {
+                    for (slot, incoming) in stack.iter_mut().zip(saved.into_iter()) {
+                        let prev = std::mem::replace(slot, SymVal::Unknown);
+                        *slot = join_sym_val(incoming, prev);
+                    }
+                } else {
+                    stack = saved;
+                }
+            } else if unreachable_fallthrough {
+                unreachable_fallthrough = false;
             }
             if let Some(elem_sym) = for_of_assign_elem.get(&op_idx) {
                 stack.push(elem_sym.clone());
@@ -1251,13 +1647,21 @@ impl<'a> SummaryAnalyzer<'a> {
                     Instruction::PutArg(a) => {
                         let v = stack.pop().unwrap_or(SymVal::Unknown);
                         if let Some(slot) = arg_syms.get_mut(usize::from(a)) {
-                            *slot = v;
+                            *slot = if in_branch || in_loop {
+                                join_sym_val(slot.clone(), v)
+                            } else {
+                                v
+                            };
                         }
                     }
                     Instruction::SetArg(a) => {
                         let v = stack.last().cloned().unwrap_or(SymVal::Unknown);
                         if let Some(slot) = arg_syms.get_mut(usize::from(a)) {
-                            *slot = v;
+                            *slot = if in_branch || in_loop {
+                                join_sym_val(slot.clone(), v)
+                            } else {
+                                v
+                            };
                         }
                     }
 
@@ -1292,7 +1696,11 @@ impl<'a> SummaryAnalyzer<'a> {
                             *derived_val_slots += 1;
                         }
                         if let Some(slot) = local_syms.get_mut(usize::from(l)) {
-                            *slot = v;
+                            *slot = if in_branch || in_loop {
+                                join_sym_val(slot.clone(), v)
+                            } else {
+                                v
+                            };
                         }
                     }
                     Instruction::SetLocal(l) | Instruction::SetLocalCheck(l) => {
@@ -1310,7 +1718,11 @@ impl<'a> SummaryAnalyzer<'a> {
                             ));
                         }
                         if let Some(slot) = local_syms.get_mut(usize::from(l)) {
-                            *slot = v;
+                            *slot = if in_branch || in_loop {
+                                join_sym_val(slot.clone(), v)
+                            } else {
+                                v
+                            };
                         }
                     }
 
@@ -1492,10 +1904,12 @@ impl<'a> SummaryAnalyzer<'a> {
                             {
                                 SymVal::HandlerProp(fname)
                             }
-                            SymVal::ModelSlice { .. } if !is_destr_get => SymVal::SliceMethod {
-                                slice: Box::new(base),
-                                method: fname,
-                            },
+                            SymVal::ModelSlice { .. } | SymVal::Union(_) if !is_destr_get => {
+                                SymVal::SliceMethod {
+                                    slice: Box::new(base),
+                                    method: fname,
+                                }
+                            }
                             SymVal::FxOutlet => SymVal::FxMethod(fname),
                             SymVal::SubBuilder => SymVal::SubMethod(fname),
                             SymVal::Symbol(ResolvedSymbol::Port(pidx)) => SymVal::PortMember {
@@ -1548,6 +1962,42 @@ impl<'a> SummaryAnalyzer<'a> {
                                     is_array_elem: true,
                                 });
                             }
+                            SymVal::Union(items) => {
+                                let mut acc = SymVal::Unknown;
+                                for item in items {
+                                    if let SymVal::ModelSlice {
+                                        param_idx,
+                                        domain_id: dom,
+                                        fields,
+                                        ty,
+                                        ..
+                                    } = item
+                                    {
+                                        if usize::from(param_idx) < param_reads.len() {
+                                            param_reads[usize::from(param_idx)]
+                                                .insert(ModelPath::ArrayStructure(fields.clone()));
+                                            param_reads[usize::from(param_idx)]
+                                                .insert(ModelPath::ArrayElements(fields.clone()));
+                                        }
+                                        let elem_ty = match ty {
+                                            Some(ModelType::Array(inner)) => Some(*inner),
+                                            Some(ModelType::Shared) => Some(ModelType::Shared),
+                                            _ => None,
+                                        };
+                                        acc = join_sym_val(
+                                            acc,
+                                            SymVal::ModelSlice {
+                                                param_idx,
+                                                domain_id: dom,
+                                                fields,
+                                                ty: elem_ty,
+                                                is_array_elem: true,
+                                            },
+                                        );
+                                    }
+                                }
+                                stack.push(acc);
+                            }
                             SymVal::Workspace(bid) => {
                                 buffer_reads.insert(bid);
                                 stack.push(SymVal::Scalar);
@@ -1559,15 +2009,19 @@ impl<'a> SummaryAnalyzer<'a> {
                     Instruction::GetArrayEl2 => {
                         let _idx = stack.pop().unwrap_or(SymVal::Unknown);
                         let base = stack.last().cloned().unwrap_or(SymVal::Unknown);
-                        if let SymVal::ModelSlice {
-                            param_idx, fields, ..
-                        } = &base
-                            && usize::from(*param_idx) < param_reads.len()
-                        {
-                            param_reads[usize::from(*param_idx)]
-                                .insert(ModelPath::ArrayStructure(fields.clone()));
-                            param_reads[usize::from(*param_idx)]
-                                .insert(ModelPath::ArrayElements(fields.clone()));
+                        let mut slices = Vec::new();
+                        collect_model_slices_from_sym(&base, &mut slices);
+                        for sl in slices {
+                            if let SymVal::ModelSlice {
+                                param_idx, fields, ..
+                            } = sl
+                                && usize::from(*param_idx) < param_reads.len()
+                            {
+                                param_reads[usize::from(*param_idx)]
+                                    .insert(ModelPath::ArrayStructure(fields.clone()));
+                                param_reads[usize::from(*param_idx)]
+                                    .insert(ModelPath::ArrayElements(fields.clone()));
+                            }
                         }
                         stack.push(SymVal::Unknown);
                     }
@@ -1645,13 +2099,19 @@ impl<'a> SummaryAnalyzer<'a> {
 
                     Instruction::ForOfStart => {
                         let target = stack.pop().unwrap_or(SymVal::Unknown);
-                        if let SymVal::ModelSlice {
-                            param_idx, fields, ..
-                        } = &target
-                            && usize::from(*param_idx) < param_reads.len()
-                        {
-                            param_reads[usize::from(*param_idx)]
-                                .insert(ModelPath::ArrayElements(fields.clone()));
+                        let mut slices = Vec::new();
+                        collect_model_slices_from_sym(&target, &mut slices);
+                        for sl in slices {
+                            if let SymVal::ModelSlice {
+                                param_idx, fields, ..
+                            } = sl
+                                && usize::from(*param_idx) < param_reads.len()
+                            {
+                                param_reads[usize::from(*param_idx)]
+                                    .insert(ModelPath::ArrayStructure(fields.clone()));
+                                param_reads[usize::from(*param_idx)]
+                                    .insert(ModelPath::ArrayElements(fields.clone()));
+                            }
                         }
                         stack.push(SymVal::Unknown);
                         stack.push(SymVal::Unknown);
@@ -1791,6 +2251,7 @@ impl<'a> SummaryAnalyzer<'a> {
                                 "Mutate `d` in place and return `void` (`return;`).",
                             ));
                         }
+                        unreachable_fallthrough = true;
                     }
 
                     Instruction::Drop => {
@@ -1896,7 +2357,22 @@ impl<'a> SummaryAnalyzer<'a> {
                             );
                             stack.push(init_sym);
                             skip_ranges_destr.push((init_t - 1)..done_t);
+                        } else {
+                            if init_t > op_idx {
+                                merge_stack_into(&mut join_stacks, init_t, &stack);
+                            }
+                            unreachable_fallthrough = true;
                         }
+                    }
+                    Instruction::IfFalse(t) | Instruction::IfTrue(t) => {
+                        let _ = stack.pop();
+                        if (t as usize) > op_idx {
+                            merge_stack_into(&mut join_stacks, t as usize, &stack);
+                        }
+                    }
+                    Instruction::Throw => {
+                        let _ = stack.pop();
+                        unreachable_fallthrough = true;
                     }
 
                     other => {
@@ -2303,7 +2779,114 @@ impl<'a> SummaryAnalyzer<'a> {
                 port_idx: pidx,
                 member_name: fname.to_owned(),
             },
+            SymVal::Union(items) => {
+                let mut acc = SymVal::Unknown;
+                for item in items {
+                    let stepped = self.step_get_field(item, fname, handler_prop_names, param_reads);
+                    acc = join_sym_val(acc, stepped);
+                }
+                acc
+            }
             _ => SymVal::Unknown,
+        }
+    }
+
+    /// Walk `wpath` (+ optional `leaf_field`) from `layout.root_type`, recording element-domain writes
+    /// for EVERY array element domain crossed along the path (handles both 1D `rows[i].meta.badge`
+    /// and 2D `groups[g].items[j].title`!).
+    fn collect_ancestor_elem_domain_writes(
+        &self,
+        wpath: &[String],
+        leaf_field: Option<&str>,
+        out: &mut Vec<(DomainId, ModelPath)>,
+    ) {
+        let Some(mut cur_ty) = self.layout.root_type.clone() else {
+            return;
+        };
+        let mut full: Vec<&str> = wpath.iter().map(String::as_str).collect();
+        if let Some(lf) = leaf_field {
+            full.push(lf);
+        }
+        for (i, seg) in full.iter().enumerate() {
+            let Some(next) = self.layout.resolve_single_field(&cur_ty, seg) else {
+                break;
+            };
+            if let ModelType::Array(inner) = next {
+                let rem: Vec<String> = full[(i + 1)..].iter().map(|s| (*s).to_owned()).collect();
+                if let Some(&edom) = self.layout.elem_type_to_domain.get(inner.as_ref()) {
+                    let mp = if rem.is_empty() {
+                        ModelPath::Field(Vec::new())
+                    } else {
+                        ModelPath::Field(rem.clone())
+                    };
+                    let pair = (edom, mp);
+                    if !out.contains(&pair) {
+                        out.push(pair);
+                    }
+                    // Also mark nested arrays inside this element domain (e.g. `Group.items`)
+                    if let Some(first_rem) = rem.first()
+                        && matches!(
+                            self.layout.resolve_single_field(inner.as_ref(), first_rem),
+                            Some(ModelType::Array(_))
+                        )
+                    {
+                        let ep = (edom, ModelPath::ArrayElements(vec![first_rem.clone()]));
+                        if !out.contains(&ep) {
+                            out.push(ep);
+                        }
+                    }
+                }
+                cur_ty = *inner;
+            } else {
+                cur_ty = next;
+            }
+        }
+        // If the written target itself contains nested arrays (e.g. `m.rows = newRows`, `m.sub = newSub`,
+        // or root `Field([])`), mark all descendant element domains dirty so surviving `<For>` rows re-patch!
+        let mut visited = BTreeSet::new();
+        self.collect_descendant_elem_domains(&cur_ty, &mut visited, out);
+    }
+
+    fn collect_descendant_elem_domains(
+        &self,
+        ty: &ModelType,
+        visited: &mut BTreeSet<crate::engine::compiler::ui::model::ModelStructId>,
+        out: &mut Vec<(DomainId, ModelPath)>,
+    ) {
+        match ty {
+            ModelType::Array(inner) => {
+                if let Some(&edom) = self.layout.elem_type_to_domain.get(inner.as_ref()) {
+                    let pair = (edom, ModelPath::Field(Vec::new()));
+                    if !out.contains(&pair) {
+                        out.push(pair);
+                    }
+                }
+                self.collect_descendant_elem_domains(inner, visited, out);
+            }
+            ModelType::Struct(sid) => {
+                if !visited.insert(*sid) {
+                    return;
+                }
+                if let Some(st) = self.layout.structs.get(*sid) {
+                    for f in &st.fields {
+                        self.collect_descendant_elem_domains(&f.ty, visited, out);
+                    }
+                }
+            }
+            ModelType::DiscriminatedUnion { variants, .. } => {
+                for (_, sid) in variants {
+                    self.collect_descendant_elem_domains(&ModelType::Struct(*sid), visited, out);
+                }
+            }
+            ModelType::Nullable(inner) => {
+                self.collect_descendant_elem_domains(inner, visited, out);
+            }
+            ModelType::Number
+            | ModelType::Boolean
+            | ModelType::String
+            | ModelType::StringEnum(_)
+            | ModelType::Shared
+            | ModelType::PermissivePlain => {}
         }
     }
 
@@ -2363,8 +2946,25 @@ impl<'a> SummaryAnalyzer<'a> {
         ),
         alloc_store_count: &mut BTreeMap<usize, usize>,
     ) {
+        if let SymVal::Union(items) = base {
+            for item in items {
+                self.handle_property_write(
+                    mod_id,
+                    pc_off,
+                    role,
+                    item,
+                    field,
+                    val,
+                    true,
+                    tx_writes,
+                    alloc_store_count,
+                );
+            }
+            return;
+        }
         match base {
             SymVal::ModelSlice {
+                param_idx,
                 fields,
                 ty,
                 is_array_elem,
@@ -2403,16 +3003,19 @@ impl<'a> SummaryAnalyzer<'a> {
                         if let (Some(f), Some(et)) = (field, ty)
                             && let Some(&edom) = self.layout.elem_type_to_domain.get(et)
                         {
-                            tx_writes
-                                .2
-                                .push((edom, ModelPath::Field(vec![f.to_owned()])));
+                            let pair = (edom, ModelPath::Field(vec![f.to_owned()]));
+                            if !tx_writes.2.contains(&pair) {
+                                tx_writes.2.push(pair);
+                            }
                         }
+                        self.collect_ancestor_elem_domain_writes(&wpath, field, &mut tx_writes.2);
                     } else if let Some(f) = field {
                         if matches!(ty, Some(ModelType::Array(_))) && f == "length" {
                             tx_writes.0.insert(ModelPath::ArrayStructure(wpath.clone()));
                             tx_writes.0.insert(ModelPath::ArrayElements(wpath));
                         } else {
                             wpath.push(f.to_owned());
+                            self.collect_ancestor_elem_domain_writes(&wpath, None, &mut tx_writes.2);
                             let mp = ModelPath::Field(wpath);
                             if is_conditional {
                                 tx_writes.1.insert(mp);
@@ -2421,11 +3024,60 @@ impl<'a> SummaryAnalyzer<'a> {
                             }
                         }
                     } else {
-                        let mp = ModelPath::ArrayElements(wpath);
+                        let mp = ModelPath::ArrayElements(wpath.clone());
                         if is_conditional {
                             tx_writes.1.insert(mp);
                         } else {
                             tx_writes.0.insert(mp);
+                        }
+                        self.collect_ancestor_elem_domain_writes(&wpath, None, &mut tx_writes.2);
+                    }
+                } else if matches!(role, ScanRole::Helper) {
+                    let pi = usize::from(*param_idx);
+                    let mut wpath = fields.clone();
+                    let mut extra_ed = Vec::new();
+                    if *is_array_elem {
+                        if let (Some(f), Some(et)) = (field, ty)
+                            && let Some(&edom) = self.layout.elem_type_to_domain.get(et)
+                        {
+                            extra_ed.push((edom, ModelPath::Field(vec![f.to_owned()])));
+                        }
+                        self.collect_ancestor_elem_domain_writes(&wpath, field, &mut extra_ed);
+                    } else if let Some(f) = field {
+                        if !(matches!(ty, Some(ModelType::Array(_))) && f == "length") {
+                            let mut wp2 = wpath.clone();
+                            wp2.push(f.to_owned());
+                            self.collect_ancestor_elem_domain_writes(&wp2, None, &mut extra_ed);
+                        }
+                    } else {
+                        self.collect_ancestor_elem_domain_writes(&wpath, None, &mut extra_ed);
+                    }
+                    if let Some(ref mut hout) = self.active_helper_scan {
+                        if hout.first_mutation_site.is_none() {
+                            let label = field.unwrap_or("[index]").to_owned();
+                            hout.first_mutation_site = Some((mod_id, pc_off, label));
+                        }
+                        if pi < hout.param_writes.len() {
+                            for pair in extra_ed {
+                                if !hout.param_elem_domain_writes[pi].contains(&pair) {
+                                    hout.param_elem_domain_writes[pi].push(pair);
+                                }
+                            }
+                            if *is_array_elem {
+                                hout.param_writes[pi]
+                                    .insert(ModelPath::ArrayElements(wpath.clone()));
+                            } else if let Some(f) = field {
+                                if matches!(ty, Some(ModelType::Array(_))) && f == "length" {
+                                    hout.param_writes[pi]
+                                        .insert(ModelPath::ArrayStructure(wpath.clone()));
+                                    hout.param_writes[pi].insert(ModelPath::ArrayElements(wpath));
+                                } else {
+                                    wpath.push(f.to_owned());
+                                    hout.param_writes[pi].insert(ModelPath::Field(wpath));
+                                }
+                            } else {
+                                hout.param_writes[pi].insert(ModelPath::ArrayElements(wpath));
+                            }
                         }
                     }
                 }
@@ -2473,8 +3125,35 @@ impl<'a> SummaryAnalyzer<'a> {
         )>,
         local_fields: &mut Vec<(String, LocalFieldKind)>,
         next_alloc_id: &mut usize,
-        composed_sub_txs: &mut Vec<(usize, Vec<String>)>,
+        composed_sub_txs: &mut Vec<(usize, Vec<String>, bool)>,
     ) -> SymVal {
+        if let SymVal::Union(callees) = callee {
+            let mut acc = SymVal::Unknown;
+            for c in callees {
+                let r = self.handle_direct_call(
+                    mod_id,
+                    fn_id,
+                    caller_name,
+                    op_idx,
+                    pc_off,
+                    role,
+                    c,
+                    args,
+                    arg_syms,
+                    local_syms,
+                    helpers,
+                    param_reads,
+                    buffer_reads,
+                    impure_site,
+                    tx_writes.as_deref_mut(),
+                    local_fields,
+                    next_alloc_id,
+                    composed_sub_txs,
+                );
+                acc = join_sym_val(acc, r);
+            }
+            return acc;
+        }
         match callee {
             SymVal::Global(g) => {
                 if is_impure_global_call(&g, None) && impure_site.is_none() {
@@ -2512,11 +3191,42 @@ impl<'a> SummaryAnalyzer<'a> {
                         format!("Wrap the call in an event handler (`onPress={{() => {tx_name}(m)}}`)."),
                     ));
                 }
-                // Record synchronous sub-transaction composition inside `tx` (`PUI221` withdrawn)
-                if matches!(role, ScanRole::Tx { .. })
-                    && let Some(SymVal::ModelSlice { fields, .. }) = args.first()
-                {
-                    composed_sub_txs.push((target_tid, fields.clone()));
+                // Record synchronous sub-transaction composition inside `tx` OR `Draft` helper!
+                if let Some(first_arg) = args.first() {
+                    let mut slices = Vec::new();
+                    collect_model_slices_from_sym(first_arg, &mut slices);
+                    for sl in slices {
+                        if let SymVal::ModelSlice {
+                            param_idx,
+                            fields,
+                            is_array_elem,
+                            ..
+                        } = sl
+                        {
+                            if matches!(role, ScanRole::Tx { .. }) {
+                                composed_sub_txs.push((target_tid, fields.clone(), *is_array_elem));
+                            } else if matches!(role, ScanRole::Helper)
+                                && let Some(ref mut hout) = self.active_helper_scan
+                            {
+                                let entry = (
+                                    usize::from(*param_idx),
+                                    target_tid,
+                                    fields.clone(),
+                                    *is_array_elem,
+                                );
+                                if !hout.calls_sub_tx.contains(&entry) {
+                                    hout.calls_sub_tx.push(entry);
+                                }
+                                if hout.first_mutation_site.is_none() {
+                                    hout.first_mutation_site = Some((
+                                        mod_id,
+                                        pc_off,
+                                        self.prog.txs[target_tid].local_name.clone(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
                 }
                 SymVal::Scalar
             }
@@ -2538,6 +3248,9 @@ impl<'a> SummaryAnalyzer<'a> {
             }
             SymVal::Symbol(ResolvedSymbol::Helper(hid)) => {
                 let h = self.prog.helpers[hid].clone();
+                if matches!(role, ScanRole::Tx { .. }) && h.role == ModuleRole::App {
+                    self.tx_called_helpers.insert(hid);
+                }
                 if h.role == ModuleRole::Ordinary {
                     // `D18` Ordinary module outlet!
                     // Check `PUI111` (speed): handing a linear model object (`is_linear_heap()`) to ordinary code!
@@ -2587,7 +3300,85 @@ impl<'a> SummaryAnalyzer<'a> {
                     };
                 }
 
-                // Propagate helper `param_reads`, `buffer_reads`, `buffer_writes`, and `impure_site`!
+                // Record helper-to-helper call edge during `compute_helper_summaries` for transitive read/write propagation!
+                if matches!(role, ScanRole::Helper) && h.role == ModuleRole::App {
+                    let mut arg_maps = Vec::new();
+                    for (ai, arg) in args.iter().enumerate() {
+                        let mut slices = Vec::new();
+                        collect_model_slices_from_sym(arg, &mut slices);
+                        for sl in slices {
+                            if let SymVal::ModelSlice {
+                                param_idx,
+                                fields,
+                                is_array_elem,
+                                ty,
+                                ..
+                            } = sl
+                            {
+                                arg_maps.push(HelperCallEdgeArg {
+                                    callee_param: ai,
+                                    caller_param: usize::from(*param_idx),
+                                    prefix: fields.clone(),
+                                    is_array_elem: *is_array_elem,
+                                    arg_ty: ty.clone(),
+                                });
+                            }
+                        }
+                    }
+                    if !arg_maps.is_empty()
+                        && let Some(ref mut hout) = self.active_helper_scan
+                    {
+                        hout.call_edges.push(HelperCallEdge {
+                            callee_hid: hid,
+                            arg_maps,
+                        });
+                    }
+                }
+
+                // Framework `perceus-ui/nav` mutations (`push`, `pop`, `replace`, `resetTo`) mutate `entries` & `nextKey`!
+                if h.role == ModuleRole::Framework
+                    && matches!(h.local_name.as_str(), "push" | "pop" | "replace" | "resetTo")
+                    && let Some(first_arg) = args.first()
+                {
+                    let mut slices = Vec::new();
+                    collect_model_slices_from_sym(first_arg, &mut slices);
+                    for sl in slices {
+                        if let SymVal::ModelSlice {
+                            param_idx, fields, ..
+                        } = sl
+                        {
+                            let mut entries_p = fields.clone();
+                            entries_p.push("entries".to_owned());
+                            let mut nk_p = fields.clone();
+                            nk_p.push("nextKey".to_owned());
+                            if matches!(role, ScanRole::Tx { .. })
+                                && let Some(ref mut tw) = tx_writes
+                            {
+                                tw.1.insert(ModelPath::Field(nk_p));
+                                tw.1.insert(ModelPath::ArrayStructure(entries_p.clone()));
+                                tw.1.insert(ModelPath::ArrayElements(entries_p));
+                            } else if matches!(role, ScanRole::Helper)
+                                && let Some(ref mut hout) = self.active_helper_scan
+                            {
+                                let pi = usize::from(*param_idx);
+                                if pi < hout.param_writes.len() {
+                                    hout.param_writes[pi].insert(ModelPath::Field(nk_p));
+                                    hout.param_writes[pi]
+                                        .insert(ModelPath::ArrayStructure(entries_p.clone()));
+                                    hout.param_writes[pi]
+                                        .insert(ModelPath::ArrayElements(entries_p));
+                                }
+                                if hout.first_mutation_site.is_none() {
+                                    hout.first_mutation_site =
+                                        Some((mod_id, pc_off, h.local_name.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Propagate helper `param_reads`, `param_writes`, `param_elem_domain_writes`, `calls_sub_tx`,
+                // `buffer_reads`, `buffer_writes`, and `impure_site`!
                 if let Some(hs) = helpers.get(hid) {
                     for b in &hs.buffer_reads {
                         buffer_reads.insert(*b);
@@ -2611,21 +3402,135 @@ impl<'a> SummaryAnalyzer<'a> {
                         }
                     }
                     for (ai, arg) in args.iter().enumerate() {
-                        if let (
-                            Some(h_preads),
-                            SymVal::ModelSlice {
-                                param_idx, fields, ..
-                            },
-                        ) = (hs.param_reads.get(ai), arg)
-                            && usize::from(*param_idx) < param_reads.len()
-                        {
-                            if h_preads.is_empty() {
-                                param_reads[usize::from(*param_idx)]
-                                    .insert(ModelPath::Field(fields.clone()));
-                            } else {
-                                for rp in h_preads {
+                        let mut slices = Vec::new();
+                        collect_model_slices_from_sym(arg, &mut slices);
+                        for sl in slices {
+                            let SymVal::ModelSlice {
+                                param_idx,
+                                fields,
+                                is_array_elem,
+                                ty,
+                                ..
+                            } = sl
+                            else {
+                                continue;
+                            };
+                            // Propagate reads
+                            if let Some(h_preads) = hs.param_reads.get(ai)
+                                && usize::from(*param_idx) < param_reads.len()
+                            {
+                                if h_preads.is_empty() {
                                     param_reads[usize::from(*param_idx)]
-                                        .insert(prefix_model_path(fields, rp));
+                                        .insert(ModelPath::Field(fields.clone()));
+                                } else {
+                                    for rp in h_preads {
+                                        let mapped = if *is_array_elem {
+                                            ModelPath::ArrayElements(fields.clone())
+                                        } else {
+                                            prefix_model_path(fields, rp)
+                                        };
+                                        param_reads[usize::from(*param_idx)].insert(mapped);
+                                    }
+                                }
+                            }
+                            // Reject calling a mutating helper on read-only `Focus` (`PUI311`)!
+                            if matches!(
+                                role,
+                                ScanRole::View { .. }
+                                    | ScanRole::EventHandler { .. }
+                                    | ScanRole::Subscriptions
+                            ) && hs
+                                .param_writes
+                                .get(ai)
+                                .is_some_and(|w| !w.is_empty())
+                            {
+                                let sp = self.prog.span_at_offset(mod_id, pc_off);
+                                self.prog.diagnostics.push(UiDiagnostic::for_code(
+                                    "PUI311",
+                                    self.strict_mode,
+                                    sp,
+                                    format!(
+                                        "Helper `{}` mutates its parameter and cannot be called on a read-only `Focus`.",
+                                        h.local_name
+                                    ),
+                                    "Mutate state only inside `tx(...)`.",
+                                ));
+                            }
+                            // Propagate helper writes & element-domain writes & sub-tx calls into `tx`!
+                            if matches!(role, ScanRole::Tx { .. }) {
+                                let helper_mutates = hs
+                                    .param_writes
+                                    .get(ai)
+                                    .is_some_and(|w| !w.is_empty())
+                                    || hs
+                                        .param_elem_domain_writes
+                                        .get(ai)
+                                        .is_some_and(|ew| !ew.is_empty())
+                                    || hs.calls_sub_tx.iter().any(|(c_pi, ..)| *c_pi == ai)
+                                    || !hs.buffer_writes.is_empty();
+                                if helper_mutates && h.role == ModuleRole::App {
+                                    self.active_tx_has_uncovered_calls = true;
+                                }
+                                if let Some(ref mut tw) = tx_writes {
+                                    if let Some(h_pwrites) = hs.param_writes.get(ai) {
+                                        for wp in h_pwrites {
+                                            if *is_array_elem {
+                                                tw.1.insert(ModelPath::ArrayElements(
+                                                    fields.clone(),
+                                                ));
+                                                if let Some(et) = ty
+                                                    && let Some(&edom) =
+                                                        self.layout.elem_type_to_domain.get(et)
+                                                {
+                                                    let pair = (edom, wp.clone());
+                                                    if !tw.2.contains(&pair) {
+                                                        tw.2.push(pair);
+                                                    }
+                                                }
+                                                self.collect_ancestor_elem_domain_writes(
+                                                    fields,
+                                                    None,
+                                                    &mut tw.2,
+                                                );
+                                            } else {
+                                                let prefixed = prefix_model_path(fields, wp);
+                                                let anc_fields = match &prefixed {
+                                                    ModelPath::ArrayElements(ap)
+                                                    | ModelPath::Field(ap) => Some(ap.clone()),
+                                                    ModelPath::ArrayStructure(_)
+                                                    | ModelPath::Buffer(_) => None,
+                                                };
+                                                tw.1.insert(prefixed);
+                                                if let Some(ap) = anc_fields {
+                                                    self.collect_ancestor_elem_domain_writes(
+                                                        &ap,
+                                                        None,
+                                                        &mut tw.2,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(h_ew) = hs.param_elem_domain_writes.get(ai) {
+                                        for pair in h_ew {
+                                            if !tw.2.contains(pair) {
+                                                tw.2.push(pair.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                                for &(c_pi, sub_tid, ref sub_fields, sub_is_elem) in
+                                    &hs.calls_sub_tx
+                                {
+                                    if c_pi == ai {
+                                        let mut full_fields = fields.clone();
+                                        full_fields.extend(sub_fields.iter().cloned());
+                                        composed_sub_txs.push((
+                                            sub_tid,
+                                            full_fields,
+                                            *is_array_elem || sub_is_elem,
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -2809,7 +3714,67 @@ impl<'a> SummaryAnalyzer<'a> {
                 }
                 _ => SymVal::Scalar,
             },
-            _ => SymVal::Unknown,
+            _ => {
+                // Soundness guard: if an indirect/unknown callee receives a `ModelSlice`:
+                // - in `View`/`Subscriptions`/`EventHandler`/`Helper`: conservatively mark it read
+                // - in `Tx`/`Helper`: conservatively mark that slice's subtree written so dirty bits can never be silently dropped!
+                for arg in args {
+                    let mut slices = Vec::new();
+                    collect_model_slices_from_sym(arg, &mut slices);
+                    for sl in slices {
+                        if let SymVal::ModelSlice {
+                            param_idx,
+                            fields,
+                            is_array_elem,
+                            ..
+                        } = sl
+                        {
+                            let mp = if *is_array_elem {
+                                ModelPath::ArrayElements(fields.clone())
+                            } else {
+                                ModelPath::Field(fields.clone())
+                            };
+                            let pi = usize::from(*param_idx);
+                            if pi < param_reads.len() {
+                                param_reads[pi].insert(mp.clone());
+                                if *is_array_elem {
+                                    param_reads[pi]
+                                        .insert(ModelPath::ArrayStructure(fields.clone()));
+                                }
+                            }
+                            if matches!(role, ScanRole::Tx { .. }) {
+                                self.active_tx_has_uncovered_calls = true;
+                                if let Some(ref mut tw) = tx_writes {
+                                    tw.1.insert(mp);
+                                    self.collect_ancestor_elem_domain_writes(
+                                        fields,
+                                        None,
+                                        &mut tw.2,
+                                    );
+                                }
+                            } else if matches!(role, ScanRole::Helper) {
+                                let mut extra_ed = Vec::new();
+                                self.collect_ancestor_elem_domain_writes(
+                                    fields,
+                                    None,
+                                    &mut extra_ed,
+                                );
+                                if let Some(ref mut hout) = self.active_helper_scan
+                                    && pi < hout.param_writes.len()
+                                {
+                                    hout.param_writes[pi].insert(mp);
+                                    for pair in extra_ed {
+                                        if !hout.param_elem_domain_writes[pi].contains(&pair) {
+                                            hout.param_elem_domain_writes[pi].push(pair);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                SymVal::Unknown
+            }
         }
     }
 
@@ -2985,113 +3950,204 @@ impl<'a> SummaryAnalyzer<'a> {
             }
         }
 
-        // 4. Method call on a `ModelSlice` (`Draft` or `Focus`)!
+        // 4. Method call on a `ModelSlice` (`Draft` or `Focus`, including CFG `Union`)!
         if let SymVal::SliceMethod {
             slice,
             method: mname,
         } = &method
-            && let SymVal::ModelSlice {
-                param_idx,
-                fields,
-                ty,
-                ..
-            } = slice.as_ref()
         {
-            let is_linear = ty.as_ref().is_none_or(ModelType::is_linear_heap);
-            let is_array = matches!(ty, Some(ModelType::Array(_)));
-            match role {
-                ScanRole::Tx { .. } => {
-                    if is_array && DRAFT_LINEAR_ARRAY_METHODS.contains(&mname.as_str()) {
-                        for a in args {
-                            self.record_value_stored_in_container(
-                                a,
-                                role,
-                                mod_id,
-                                pc_off,
-                                alloc_store_count,
-                            );
+            let mut slices = Vec::new();
+            collect_model_slices_from_sym(slice.as_ref(), &mut slices);
+            for sl in slices {
+                let SymVal::ModelSlice {
+                    param_idx,
+                    fields,
+                    ty,
+                    ..
+                } = sl
+                else {
+                    continue;
+                };
+                let is_linear = ty.as_ref().is_none_or(ModelType::is_linear_heap);
+                let is_array = matches!(ty, Some(ModelType::Array(_)));
+                let also_elems_method =
+                    matches!(mname.as_str(), "set" | "splice" | "fill" | "copyWithin");
+                match role {
+                    ScanRole::Tx { .. } => {
+                        if (is_array || ty.is_none())
+                            && (DRAFT_LINEAR_ARRAY_METHODS.contains(&mname.as_str())
+                                || matches!(mname.as_str(), "set" | "move" | "reverse" | "sort"))
+                        {
+                            for a in args {
+                                self.record_value_stored_in_container(
+                                    a,
+                                    role,
+                                    mod_id,
+                                    pc_off,
+                                    alloc_store_count,
+                                );
+                            }
+                            let s_mp = ModelPath::ArrayStructure(fields.clone());
+                            if is_conditional {
+                                tx_writes.1.insert(s_mp);
+                                if also_elems_method {
+                                    tx_writes.1.insert(ModelPath::ArrayElements(fields.clone()));
+                                }
+                            } else {
+                                tx_writes.0.insert(s_mp);
+                                if also_elems_method {
+                                    tx_writes.0.insert(ModelPath::ArrayElements(fields.clone()));
+                                }
+                            }
+                            if also_elems_method {
+                                self.collect_ancestor_elem_domain_writes(
+                                    fields,
+                                    None,
+                                    &mut tx_writes.2,
+                                );
+                            }
+                            if matches!(
+                                mname.as_str(),
+                                "splice"
+                                    | "unshift"
+                                    | "shift"
+                                    | "insert"
+                                    | "removeAt"
+                                    | "removeWhere"
+                            ) {
+                                let sp = self.prog.span_at_offset(mod_id, pc_off);
+                                self.copying_array_ops.push(CopyingArrayOpRecord {
+                                    tx_name: caller_name.to_owned(),
+                                    operation: mname.clone(),
+                                    file: sp.file,
+                                    line: sp.start_line,
+                                    col: sp.start_col,
+                                });
+                            }
+                        } else if is_linear
+                            && is_array
+                            && STANDARD_ARRAY_READ_OR_COPY_METHODS.contains(&mname.as_str())
+                        {
+                            let sp = self.prog.span_at_offset(mod_id, pc_off);
+                            self.prog.diagnostics.push(UiDiagnostic::for_code(
+                                "PUI213",
+                                self.strict_mode,
+                                sp,
+                                format!(
+                                    "Standard native array method `.{mname}(...)` on a linear `Draft` array saturates its reference count."
+                                ),
+                                "Use linear `DraftArray` operations (`push`, `pop`, `removeWhere`, `clear`, `swap`) or an explicit index loop.",
+                            ));
                         }
-                        let s_mp = ModelPath::ArrayStructure(fields.clone());
-                        let also_elems = mname == "set";
-                        if is_conditional {
-                            tx_writes.1.insert(s_mp);
-                            if also_elems {
-                                tx_writes.1.insert(ModelPath::ArrayElements(fields.clone()));
+                    }
+                    ScanRole::Helper => {
+                        if (is_array || ty.is_none())
+                            && (MUTATING_ARRAY_METHODS.contains(&mname.as_str())
+                                || DRAFT_LINEAR_ARRAY_METHODS.contains(&mname.as_str())
+                                || matches!(mname.as_str(), "set" | "move"))
+                        {
+                            let pi = usize::from(*param_idx);
+                            let mut anc_ed = Vec::new();
+                            if also_elems_method {
+                                self.collect_ancestor_elem_domain_writes(fields, None, &mut anc_ed);
+                            }
+                            if let Some(ref mut hout) = self.active_helper_scan {
+                                if hout.first_mutation_site.is_none() {
+                                    hout.first_mutation_site =
+                                        Some((mod_id, pc_off, format!(".{mname}()")));
+                                }
+                                if matches!(
+                                    mname.as_str(),
+                                    "clear"
+                                        | "truncate"
+                                        | "insert"
+                                        | "removeAt"
+                                        | "removeWhere"
+                                        | "swap"
+                                        | "move"
+                                        | "set"
+                                        | "sortBy"
+                                ) {
+                                    hout.uses_draft_array_methods = true;
+                                }
+                                if pi < hout.param_writes.len() {
+                                    hout.param_writes[pi]
+                                        .insert(ModelPath::ArrayStructure(fields.clone()));
+                                    if also_elems_method {
+                                        hout.param_writes[pi]
+                                            .insert(ModelPath::ArrayElements(fields.clone()));
+                                    }
+                                    for pair in anc_ed {
+                                        if !hout.param_elem_domain_writes[pi].contains(&pair) {
+                                            hout.param_elem_domain_writes[pi].push(pair);
+                                        }
+                                    }
+                                }
                             }
                         } else {
-                            tx_writes.0.insert(s_mp);
-                            if also_elems {
-                                tx_writes.0.insert(ModelPath::ArrayElements(fields.clone()));
+                            if usize::from(*param_idx) < param_reads.len() {
+                                param_reads[usize::from(*param_idx)]
+                                    .insert(ModelPath::ArrayStructure(fields.clone()));
+                                param_reads[usize::from(*param_idx)]
+                                    .insert(ModelPath::ArrayElements(fields.clone()));
+                            }
+                            if is_linear
+                                && is_array
+                                && STANDARD_ARRAY_READ_OR_COPY_METHODS.contains(&mname.as_str())
+                            {
+                                let sp = self.prog.span_at_offset(mod_id, pc_off);
+                                self.prog.diagnostics.push(UiDiagnostic::for_code(
+                                    "PUI310",
+                                    self.strict_mode,
+                                    sp,
+                                    format!(
+                                        "Standard array method `.{mname}(...)` on a linear `Focus` array crosses the native boundary and shares elements."
+                                    ),
+                                    format!(
+                                        "Import borrow-only `{mname}` / `find` / `some` / `reduce` / `select` / `count` from `\"perceus-ui\"`, or use `<For where={{...}} order={{...}}>`."
+                                    ),
+                                ));
+                                return SymVal::Unknown;
                             }
                         }
-                        if matches!(
-                            mname.as_str(),
-                            "splice" | "unshift" | "shift" | "insert" | "removeAt" | "removeWhere"
-                        ) {
-                            let sp = self.prog.span_at_offset(mod_id, pc_off);
-                            self.copying_array_ops.push(CopyingArrayOpRecord {
-                                tx_name: caller_name.to_owned(),
-                                operation: mname.clone(),
-                                file: sp.file,
-                                line: sp.start_line,
-                                col: sp.start_col,
-                            });
+                    }
+                    _ => {
+                        // View / Subscriptions / EventHandler (`Focus`)
+                        if usize::from(*param_idx) < param_reads.len() {
+                            param_reads[usize::from(*param_idx)]
+                                .insert(ModelPath::ArrayStructure(fields.clone()));
+                            param_reads[usize::from(*param_idx)]
+                                .insert(ModelPath::ArrayElements(fields.clone()));
                         }
-                    } else if is_linear
-                        && is_array
-                        && STANDARD_ARRAY_READ_OR_COPY_METHODS.contains(&mname.as_str())
-                    {
-                        let sp = self.prog.span_at_offset(mod_id, pc_off);
-                        self.prog.diagnostics.push(UiDiagnostic::for_code(
-                            "PUI213",
-                            self.strict_mode,
-                            sp,
-                            format!(
-                                "Standard native array method `.{mname}(...)` on a linear `Draft` array saturates its reference count."
-                            ),
-                            "Use linear `DraftArray` operations (`push`, `pop`, `removeWhere`, `clear`, `swap`) or an explicit index loop.",
-                        ));
-                    }
-                }
-                _ => {
-                    // View / Helper / Subscriptions / EventHandler (`Focus`)
-                    if usize::from(*param_idx) < param_reads.len() {
-                        param_reads[usize::from(*param_idx)]
-                            .insert(ModelPath::ArrayStructure(fields.clone()));
-                        param_reads[usize::from(*param_idx)]
-                            .insert(ModelPath::ArrayElements(fields.clone()));
-                    }
-                    if is_array && MUTATING_ARRAY_METHODS.contains(&mname.as_str()) {
-                        // `PUI311` (meaning): mutating array method directly on `Focus`!
-                        let sp = self.prog.span_at_offset(mod_id, pc_off);
-                        self.prog.diagnostics.push(UiDiagnostic::for_code(
-                            "PUI311",
-                            self.strict_mode,
-                            sp,
-                            format!(
-                                "Mutating array method `.{mname}(...)` cannot be called on a read-only `Focus` array."
-                            ),
-                            "Mutate arrays only inside `tx(...)`, or sort/filter declaratively in `<For order={...} where={...}>`.",
-                        ));
-                    } else if is_linear
-                        && is_array
-                        && STANDARD_ARRAY_READ_OR_COPY_METHODS.contains(&mname.as_str())
-                    {
-                        // `PUI310` (speed, `D19`): standard array method on linear `Focus` array — NEVER rewritten!
-                        let sp = self.prog.span_at_offset(mod_id, pc_off);
-                        self.prog.diagnostics.push(UiDiagnostic::for_code(
-                            "PUI310",
-                            self.strict_mode,
-                            sp,
-                            format!(
-                                "Standard array method `.{mname}(...)` on a linear `Focus` array crosses the native boundary and shares elements."
-                            ),
-                            format!(
-                                "Import borrow-only `{mname}` / `find` / `some` / `reduce` / `select` / `count` from `\"perceus-ui\"`, or use `<For where={{...}} order={{...}}>`."
-                            ),
-                        ));
-                        // Note: `.slice()` returns a fresh non-Focus array copy, so `.slice().sort()` does NOT emit `PUI311` (`diagnostics.md` §PUI311)!
-                        return SymVal::Unknown;
+                        if is_array && MUTATING_ARRAY_METHODS.contains(&mname.as_str()) {
+                            let sp = self.prog.span_at_offset(mod_id, pc_off);
+                            self.prog.diagnostics.push(UiDiagnostic::for_code(
+                                "PUI311",
+                                self.strict_mode,
+                                sp,
+                                format!(
+                                    "Mutating array method `.{mname}(...)` cannot be called on a read-only `Focus` array."
+                                ),
+                                "Mutate arrays only inside `tx(...)`, or sort/filter declaratively in `<For order={...} where={...}>`.",
+                            ));
+                        } else if is_linear
+                            && is_array
+                            && STANDARD_ARRAY_READ_OR_COPY_METHODS.contains(&mname.as_str())
+                        {
+                            let sp = self.prog.span_at_offset(mod_id, pc_off);
+                            self.prog.diagnostics.push(UiDiagnostic::for_code(
+                                "PUI310",
+                                self.strict_mode,
+                                sp,
+                                format!(
+                                    "Standard array method `.{mname}(...)` on a linear `Focus` array crosses the native boundary and shares elements."
+                                ),
+                                format!(
+                                    "Import borrow-only `{mname}` / `find` / `some` / `reduce` / `select` / `count` from `\"perceus-ui\"`, or use `<For where={{...}} order={{...}}>`."
+                                ),
+                            ));
+                            return SymVal::Unknown;
+                        }
                     }
                 }
             }

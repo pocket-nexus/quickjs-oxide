@@ -342,6 +342,9 @@ struct UpdaterCache<'a> {
     /// `(root_type, arr_chain, elem_field_chain) -> (fn_name, bundle_local)` for `(root, idx, val) => root`
     #[allow(clippy::type_complexity)]
     array_elem_field_setters: BTreeMap<(ModelType, Vec<String>, Vec<String>), (String, u16)>,
+    /// Lazy in-place `DraftArray` method helpers (`clear`, `truncate`, `insert`, `removeAt`, `removeWhere`, `swap`, `move`, `set`)
+    /// synthesized only when used inside `App` helpers or unrewritten alias expressions (0 bytes when unused).
+    draft_array_helpers: BTreeMap<String, (String, u16)>,
     next_uid: usize,
 }
 
@@ -362,6 +365,7 @@ impl<'a> UpdaterCache<'a> {
             array_ops: BTreeMap::new(),
             nested_array_ops: BTreeMap::new(),
             array_elem_field_setters: BTreeMap::new(),
+            draft_array_helpers: BTreeMap::new(),
             next_uid: 0,
         }
     }
@@ -951,6 +955,385 @@ impl<'a> UpdaterCache<'a> {
         Ok((reg_name, reg_loc, extra_hints))
     }
 
+    /// Lazily synthesize an in-place `DraftArray` method helper (`clear`, `truncate`, `insert`,
+    /// `removeAt`, `removeWhere`, `swap`, `move`, `set`) for use inside `Draft` helpers or
+    /// unrewritten alias expressions. Checks `Array.isArray(a)` first so non-array objects
+    /// (e.g. `Map.set`/`Set.clear`) keep their native methods.
+    pub fn ensure_in_place_draft_array_helper(
+        &mut self,
+        op: &str,
+        mod_id: ModuleId,
+        span: Span,
+    ) -> Result<(String, u16), String> {
+        if let Some(existing) = self.draft_array_helpers.get(op) {
+            return Ok(existing.clone());
+        }
+        let fn_name = format!("__pui_draft_{op}");
+        let arr_g = self.linker.ensure_global("Array")?;
+        let mut b = StackFnBuilder::new(Some(&fn_name));
+        let arr_cv = b.capture_parent_global(arr_g, "Array")?;
+        b.add_param("a", TsTypeHint::Unknown)?;
+        let extra_argc: u16 = match op {
+            "clear" => 0,
+            "truncate" | "removeAt" | "removeWhere" | "sortBy" => {
+                b.add_param("p1", TsTypeHint::Unknown)?;
+                1
+            }
+            "insert" | "swap" | "move" | "set" => {
+                b.add_param("p1", TsTypeHint::Unknown)?;
+                b.add_param("p2", TsTypeHint::Unknown)?;
+                2
+            }
+            _ => return Err(format!("unsupported DraftArray helper op: {op}")),
+        };
+
+        // Guard: if (!Array.isArray(a)) return a[op](...args);
+        let is_arr_lbl = b.new_label();
+        b.emit(Instruction::GetVar(arr_cv));
+        b.get_field2("isArray")?;
+        b.emit(Instruction::GetArg(0));
+        b.emit(Instruction::CallMethod(1));
+        b.emit_jump(JumpOp::IfTrue, is_arr_lbl);
+        b.emit(Instruction::GetArg(0));
+        b.get_field2(op)?;
+        for i in 0..extra_argc {
+            b.emit(Instruction::GetArg(1 + i));
+        }
+        b.emit(Instruction::CallMethod(extra_argc));
+        b.emit(Instruction::Return);
+
+        b.bind_label(is_arr_lbl)?;
+        match op {
+            "clear" => {
+                b.emit(Instruction::GetArg(0));
+                b.push_i32(0);
+                b.put_field("length")?;
+                b.emit(Instruction::Undefined);
+                b.emit(Instruction::Return);
+            }
+            "truncate" => {
+                let t_loc = b.alloc_local(Some("t"), false, false, TsTypeHint::Number)?;
+                let non_neg = b.new_label();
+                let done = b.new_label();
+                b.emit(Instruction::GetArg(1));
+                b.push_i32(0);
+                b.emit(Instruction::BitOr);
+                b.emit(Instruction::PutLocal(t_loc));
+                b.emit(Instruction::GetLocal(t_loc));
+                b.push_i32(0);
+                b.emit(Instruction::Gte);
+                b.emit_jump(JumpOp::IfTrue, non_neg);
+                b.push_i32(0);
+                b.emit(Instruction::PutLocal(t_loc));
+                b.bind_label(non_neg)?;
+                b.emit(Instruction::GetLocal(t_loc));
+                b.emit(Instruction::GetArg(0));
+                b.get_field("length")?;
+                b.emit(Instruction::Lt);
+                b.emit_jump(JumpOp::IfFalse, done);
+                b.emit(Instruction::GetArg(0));
+                b.emit(Instruction::GetLocal(t_loc));
+                b.put_field("length")?;
+                b.bind_label(done)?;
+                b.emit(Instruction::Undefined);
+                b.emit(Instruction::Return);
+            }
+            "set" => {
+                b.emit(Instruction::GetArg(0));
+                b.emit(Instruction::GetArg(1));
+                b.emit(Instruction::GetArg(2));
+                b.emit(Instruction::PutArrayEl);
+                b.emit(Instruction::Undefined);
+                b.emit(Instruction::Return);
+            }
+            "insert" => {
+                let idx_loc = b.alloc_local(Some("idx"), false, false, TsTypeHint::Number)?;
+                let len_loc = b.alloc_local(Some("len"), false, false, TsTypeHint::Number)?;
+                let ok_lo = b.new_label();
+                let ok_hi = b.new_label();
+                b.emit(Instruction::GetArg(0));
+                b.get_field("length")?;
+                b.emit(Instruction::PutLocal(len_loc));
+                b.emit(Instruction::GetArg(1));
+                b.push_i32(0);
+                b.emit(Instruction::BitOr);
+                b.emit(Instruction::PutLocal(idx_loc));
+                b.emit(Instruction::GetLocal(idx_loc));
+                b.push_i32(0);
+                b.emit(Instruction::Gte);
+                b.emit_jump(JumpOp::IfTrue, ok_lo);
+                b.push_i32(0);
+                b.emit(Instruction::PutLocal(idx_loc));
+                b.bind_label(ok_lo)?;
+                b.emit(Instruction::GetLocal(idx_loc));
+                b.emit(Instruction::GetLocal(len_loc));
+                b.emit(Instruction::Lte);
+                b.emit_jump(JumpOp::IfTrue, ok_hi);
+                b.emit(Instruction::GetLocal(len_loc));
+                b.emit(Instruction::PutLocal(idx_loc));
+                b.bind_label(ok_hi)?;
+                b.emit(Instruction::GetArg(0));
+                b.get_field2("splice")?;
+                b.emit(Instruction::GetLocal(idx_loc));
+                b.push_i32(0);
+                b.emit(Instruction::GetArg(2));
+                b.emit(Instruction::CallMethod(3));
+                b.emit(Instruction::Drop);
+                b.emit(Instruction::Undefined);
+                b.emit(Instruction::Return);
+            }
+            "removeAt" => {
+                b.emit(Instruction::GetArg(0));
+                b.get_field2("splice")?;
+                b.emit(Instruction::GetArg(1));
+                b.push_i32(1);
+                b.emit(Instruction::CallMethod(2));
+                b.push_i32(0);
+                b.emit(Instruction::GetArrayEl);
+                b.emit(Instruction::Return);
+            }
+            "swap" => {
+                let tmp_loc = b.alloc_local(Some("tmp"), false, false, TsTypeHint::Unknown)?;
+                let done = b.new_label();
+                b.emit(Instruction::GetArg(1));
+                b.emit(Instruction::GetArg(2));
+                b.emit(Instruction::StrictEq);
+                b.emit_jump(JumpOp::IfTrue, done);
+                b.emit(Instruction::GetArg(0));
+                b.emit(Instruction::GetArg(1));
+                b.emit(Instruction::GetArrayEl);
+                b.emit(Instruction::PutLocal(tmp_loc));
+                b.emit(Instruction::GetArg(0));
+                b.emit(Instruction::GetArg(1));
+                b.emit(Instruction::GetArg(0));
+                b.emit(Instruction::GetArg(2));
+                b.emit(Instruction::GetArrayEl);
+                b.emit(Instruction::PutArrayEl);
+                b.emit(Instruction::GetArg(0));
+                b.emit(Instruction::GetArg(2));
+                b.emit(Instruction::GetLocal(tmp_loc));
+                b.emit(Instruction::PutArrayEl);
+                b.bind_label(done)?;
+                b.emit(Instruction::Undefined);
+                b.emit(Instruction::Return);
+            }
+            "move" => {
+                let item_loc = b.alloc_local(Some("item"), false, false, TsTypeHint::Unknown)?;
+                let done = b.new_label();
+                b.emit(Instruction::GetArg(1));
+                b.emit(Instruction::GetArg(2));
+                b.emit(Instruction::StrictEq);
+                b.emit_jump(JumpOp::IfTrue, done);
+                b.emit(Instruction::GetArg(0));
+                b.get_field2("splice")?;
+                b.emit(Instruction::GetArg(1));
+                b.push_i32(1);
+                b.emit(Instruction::CallMethod(2));
+                b.push_i32(0);
+                b.emit(Instruction::GetArrayEl);
+                b.emit(Instruction::PutLocal(item_loc));
+                b.emit(Instruction::GetArg(0));
+                b.get_field2("splice")?;
+                b.emit(Instruction::GetArg(2));
+                b.push_i32(0);
+                b.emit(Instruction::GetLocal(item_loc));
+                b.emit(Instruction::CallMethod(3));
+                b.emit(Instruction::Drop);
+                b.bind_label(done)?;
+                b.emit(Instruction::Undefined);
+                b.emit(Instruction::Return);
+            }
+            "removeWhere" => {
+                let w_loc = b.alloc_local(Some("w"), false, false, TsTypeHint::Number)?;
+                let r_loc = b.alloc_local(Some("r"), false, false, TsTypeHint::Number)?;
+                let len_loc = b.alloc_local(Some("len"), false, false, TsTypeHint::Number)?;
+                let top = b.new_label();
+                let next = b.new_label();
+                let skip_copy = b.new_label();
+                let end = b.new_label();
+                b.push_i32(0);
+                b.emit(Instruction::PutLocal(w_loc));
+                b.push_i32(0);
+                b.emit(Instruction::PutLocal(r_loc));
+                b.emit(Instruction::GetArg(0));
+                b.get_field("length")?;
+                b.emit(Instruction::PutLocal(len_loc));
+                b.bind_label(top)?;
+                b.emit(Instruction::GetLocal(r_loc));
+                b.emit(Instruction::GetLocal(len_loc));
+                b.emit(Instruction::Lt);
+                b.emit_jump(JumpOp::IfFalse, end);
+                b.emit(Instruction::GetArg(1));
+                b.emit(Instruction::GetArg(0));
+                b.emit(Instruction::GetLocal(r_loc));
+                b.emit(Instruction::GetArrayEl);
+                b.emit(Instruction::GetLocal(r_loc));
+                b.emit(Instruction::Call(2));
+                b.emit_jump(JumpOp::IfTrue, next);
+                b.emit(Instruction::GetLocal(w_loc));
+                b.emit(Instruction::GetLocal(r_loc));
+                b.emit(Instruction::StrictEq);
+                b.emit_jump(JumpOp::IfTrue, skip_copy);
+                b.emit(Instruction::GetArg(0));
+                b.emit(Instruction::GetLocal(w_loc));
+                b.emit(Instruction::GetArg(0));
+                b.emit(Instruction::GetLocal(r_loc));
+                b.emit(Instruction::GetArrayEl);
+                b.emit(Instruction::PutArrayEl);
+                b.bind_label(skip_copy)?;
+                b.emit(Instruction::GetLocal(w_loc));
+                b.push_i32(1);
+                b.emit(Instruction::Add);
+                b.emit(Instruction::PutLocal(w_loc));
+                b.bind_label(next)?;
+                b.emit(Instruction::GetLocal(r_loc));
+                b.push_i32(1);
+                b.emit(Instruction::Add);
+                b.emit(Instruction::PutLocal(r_loc));
+                b.emit_jump(JumpOp::Goto, top);
+                b.bind_label(end)?;
+                b.emit(Instruction::GetArg(0));
+                b.emit(Instruction::GetLocal(w_loc));
+                b.put_field("length")?;
+                b.emit(Instruction::GetLocal(len_loc));
+                b.emit(Instruction::GetLocal(w_loc));
+                b.emit(Instruction::Sub);
+                b.emit(Instruction::Return);
+            }
+            "sortBy" => {
+                let n_loc = b.alloc_local(Some("n"), false, false, TsTypeHint::Number)?;
+                let keys_loc = b.alloc_local(Some("keys"), false, false, TsTypeHint::Unknown)?;
+                let i_loc = b.alloc_local(Some("i"), false, false, TsTypeHint::Number)?;
+                let j_loc = b.alloc_local(Some("j"), false, false, TsTypeHint::Number)?;
+                let kv_loc = b.alloc_local(Some("kv"), false, false, TsTypeHint::Unknown)?;
+                let av_loc = b.alloc_local(Some("av"), false, false, TsTypeHint::Unknown)?;
+                let done = b.new_label();
+                let k_top = b.new_label();
+                let k_end = b.new_label();
+                let o_top = b.new_label();
+                let o_end = b.new_label();
+                let w_top = b.new_label();
+                let w_end = b.new_label();
+
+                b.emit(Instruction::GetArg(0));
+                b.get_field("length")?;
+                b.emit(Instruction::PutLocal(n_loc));
+                b.emit(Instruction::GetLocal(n_loc));
+                b.push_i32(1);
+                b.emit(Instruction::Lte);
+                b.emit_jump(JumpOp::IfTrue, done);
+
+                b.emit(Instruction::ArrayFrom(0));
+                b.emit(Instruction::PutLocal(keys_loc));
+                b.push_i32(0);
+                b.emit(Instruction::PutLocal(i_loc));
+                b.bind_label(k_top)?;
+                b.emit(Instruction::GetLocal(i_loc));
+                b.emit(Instruction::GetLocal(n_loc));
+                b.emit(Instruction::Lt);
+                b.emit_jump(JumpOp::IfFalse, k_end);
+                b.emit(Instruction::GetLocal(keys_loc));
+                b.emit(Instruction::GetLocal(i_loc));
+                b.emit(Instruction::GetArg(1));
+                b.emit(Instruction::GetArg(0));
+                b.emit(Instruction::GetLocal(i_loc));
+                b.emit(Instruction::GetArrayEl);
+                b.emit(Instruction::Call(1));
+                b.emit(Instruction::PutArrayEl);
+                b.emit(Instruction::GetLocal(i_loc));
+                b.push_i32(1);
+                b.emit(Instruction::Add);
+                b.emit(Instruction::PutLocal(i_loc));
+                b.emit_jump(JumpOp::Goto, k_top);
+                b.bind_label(k_end)?;
+
+                b.push_i32(1);
+                b.emit(Instruction::PutLocal(i_loc));
+                b.bind_label(o_top)?;
+                b.emit(Instruction::GetLocal(i_loc));
+                b.emit(Instruction::GetLocal(n_loc));
+                b.emit(Instruction::Lt);
+                b.emit_jump(JumpOp::IfFalse, o_end);
+                b.emit(Instruction::GetLocal(keys_loc));
+                b.emit(Instruction::GetLocal(i_loc));
+                b.emit(Instruction::GetArrayEl);
+                b.emit(Instruction::PutLocal(kv_loc));
+                b.emit(Instruction::GetArg(0));
+                b.emit(Instruction::GetLocal(i_loc));
+                b.emit(Instruction::GetArrayEl);
+                b.emit(Instruction::PutLocal(av_loc));
+                b.emit(Instruction::GetLocal(i_loc));
+                b.push_i32(1);
+                b.emit(Instruction::Sub);
+                b.emit(Instruction::PutLocal(j_loc));
+                b.bind_label(w_top)?;
+                b.emit(Instruction::GetLocal(j_loc));
+                b.push_i32(0);
+                b.emit(Instruction::Gte);
+                b.emit_jump(JumpOp::IfFalse, w_end);
+                b.emit(Instruction::GetLocal(keys_loc));
+                b.emit(Instruction::GetLocal(j_loc));
+                b.emit(Instruction::GetArrayEl);
+                b.emit(Instruction::GetLocal(kv_loc));
+                b.emit(Instruction::Gt);
+                b.emit_jump(JumpOp::IfFalse, w_end);
+                // keys[j + 1] = keys[j]
+                b.emit(Instruction::GetLocal(keys_loc));
+                b.emit(Instruction::GetLocal(j_loc));
+                b.push_i32(1);
+                b.emit(Instruction::Add);
+                b.emit(Instruction::GetLocal(keys_loc));
+                b.emit(Instruction::GetLocal(j_loc));
+                b.emit(Instruction::GetArrayEl);
+                b.emit(Instruction::PutArrayEl);
+                // a[j + 1] = a[j]
+                b.emit(Instruction::GetArg(0));
+                b.emit(Instruction::GetLocal(j_loc));
+                b.push_i32(1);
+                b.emit(Instruction::Add);
+                b.emit(Instruction::GetArg(0));
+                b.emit(Instruction::GetLocal(j_loc));
+                b.emit(Instruction::GetArrayEl);
+                b.emit(Instruction::PutArrayEl);
+                b.emit(Instruction::GetLocal(j_loc));
+                b.push_i32(1);
+                b.emit(Instruction::Sub);
+                b.emit(Instruction::PutLocal(j_loc));
+                b.emit_jump(JumpOp::Goto, w_top);
+                b.bind_label(w_end)?;
+                // keys[j + 1] = kv; a[j + 1] = av;
+                b.emit(Instruction::GetLocal(keys_loc));
+                b.emit(Instruction::GetLocal(j_loc));
+                b.push_i32(1);
+                b.emit(Instruction::Add);
+                b.emit(Instruction::GetLocal(kv_loc));
+                b.emit(Instruction::PutArrayEl);
+                b.emit(Instruction::GetArg(0));
+                b.emit(Instruction::GetLocal(j_loc));
+                b.push_i32(1);
+                b.emit(Instruction::Add);
+                b.emit(Instruction::GetLocal(av_loc));
+                b.emit(Instruction::PutArrayEl);
+                b.emit(Instruction::GetLocal(i_loc));
+                b.push_i32(1);
+                b.emit(Instruction::Add);
+                b.emit(Instruction::PutLocal(i_loc));
+                b.emit_jump(JumpOp::Goto, o_top);
+                b.bind_label(o_end)?;
+                b.bind_label(done)?;
+                b.emit(Instruction::Undefined);
+                b.emit(Instruction::Return);
+            }
+            _ => unreachable!(),
+        }
+
+        let uf = b.finish("__pui_tx.ts", None)?;
+        let (reg_name, reg_loc) = self.register_fn(fn_name, uf, mod_id, span, false)?;
+        self.draft_array_helpers
+            .insert(op.to_owned(), (reg_name.clone(), reg_loc));
+        Ok((reg_name, reg_loc))
+    }
+
     /// Nested linear array op on `root.f0...a.<op>(...args)` -> `(root, ...args) => root` (`TreeUniqueInOut`).
     pub fn ensure_nested_array_op(
         &mut self,
@@ -1262,6 +1645,42 @@ pub(crate) fn compile_transactions(
         }
     }
 
+    // Lower `DraftArray` methods (`.swap`, `.removeAt`, `.sortBy`, etc.) inside ANY reachable `App`
+    // helper that uses them (safe for non-arrays thanks to `Array.isArray(a)` guard), and lower
+    // synchronous `subTx(...)` calls inside `App` helpers transitively called from `tx(...)` bodies!
+    let helper_count = prog.helpers.len();
+    for hid in 0..helper_count {
+        if !prog.reachable_helpers.contains(&hid) {
+            continue;
+        }
+        let h = prog.helpers[hid].clone();
+        if h.role != ModuleRole::App || tx_body_fns.contains(&(h.module_id, h.fn_id)) {
+            continue;
+        }
+        let hs = summaries.helpers.get(hid);
+        if hs.is_some_and(|s| s.uses_draft_array_methods) {
+            rewrite_draft_array_methods_in_fn(
+                prog,
+                &mut cache,
+                &mut extra_module_closures,
+                h.module_id,
+                h.fn_id,
+                h.span,
+            )?;
+        }
+        if summaries.tx_called_helpers.contains(&hid)
+            && hs.is_some_and(|s| !s.calls_sub_tx.is_empty())
+        {
+            rewrite_sub_tx_calls_in_helper_fn(
+                prog,
+                &mut extra_module_closures,
+                &tx_fn_locals,
+                h.module_id,
+                h.fn_id,
+            )?;
+        }
+    }
+
     let _ = links;
     Ok(CompiledTransactions {
         txs: txs_meta,
@@ -1509,6 +1928,10 @@ fn rewrite_authored_tx_ir_in_place(
     )?;
 
     // Step 2: Scan statements in `functions[fn_id].ops` and splice `TreeUniqueInOut` updaters
+    let mut has_uncovered_mutations = summaries
+        .txs
+        .get(tx_idx)
+        .is_some_and(|s| s.has_uncovered_calls);
     let mut cursor = 0usize;
     loop {
         let ops_len = prog.modules[mod_id].tree.functions[fn_id].ops.len();
@@ -1607,17 +2030,129 @@ fn rewrite_authored_tx_ir_in_place(
             continue;
         }
 
+        // Soundness check: detect any mutation op not rewritten by Step 2 (e.g. local alias write,
+        // 2D nested array write, unrewritten mutating array method, or unrewritten sub-tx/nav call).
+        {
+            let func = &prog.modules[mod_id].tree.functions[fn_id];
+            match func.ops[cursor].op {
+                IrOp::Bytecode(
+                    Instruction::PutField(_) | Instruction::PutArrayEl | Instruction::Delete,
+                ) => {
+                    has_uncovered_mutations = true;
+                }
+                IrOp::Bytecode(Instruction::GetField2(kc)) => {
+                    if let Some(mname) = ir_const_string(func, kc)
+                        && matches!(
+                            mname.as_str(),
+                            "push"
+                                | "pop"
+                                | "shift"
+                                | "unshift"
+                                | "splice"
+                                | "sort"
+                                | "reverse"
+                                | "fill"
+                                | "copyWithin"
+                                | "clear"
+                                | "truncate"
+                                | "insert"
+                                | "removeAt"
+                                | "removeWhere"
+                                | "swap"
+                                | "move"
+                                | "set"
+                                | "sortBy"
+                        )
+                    {
+                        has_uncovered_mutations = true;
+                    }
+                }
+                IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) => {
+                    match prog.resolve_fn_closure_symbol(mod_id, fn_id, cv) {
+                        Some(ResolvedSymbol::Tx(_)) => {
+                            has_uncovered_mutations = true;
+                        }
+                        Some(ResolvedSymbol::Helper(hid))
+                            if prog.helpers[hid].role == ModuleRole::Framework
+                                && matches!(
+                                    prog.helpers[hid].local_name.as_str(),
+                                    "push" | "pop" | "replace" | "resetTo"
+                                ) =>
+                        {
+                            has_uncovered_mutations = true;
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+
         cursor += 1;
     }
 
-    // Step 3: Set unconditional write dirty bits once at the end of the `tx` body (before `GetArg(0); Return`)
-    // if any unconditional writes weren't already covered per-site (belt-and-suspenders guarantee).
-    let uncond_mask = dirty
+    // Fallback lowering for any remaining unrewritten `DraftArray` methods (e.g. on local aliases
+    // or 2D nested arrays) and unrewritten synchronous `subTx(...)` calls inside this `tx` body!
+    if rewrite_draft_array_methods_in_fn(prog, cache, extra_closures, mod_id, fn_id, tx.span)? {
+        has_uncovered_mutations = true;
+    }
+    if rewrite_sub_tx_calls_in_helper_fn(prog, extra_closures, tx_fn_locals, mod_id, fn_id)? {
+        has_uncovered_mutations = true;
+    }
+
+    // Step 3: Belt-and-suspenders dirty-bit & dirty-row emission at every `GetArg(0); Return` site!
+    // - Always OR `tx_unconditional_masks[tx_idx]` (and union `tx_all_masks[tx_idx]` whenever any
+    //   mutation in this `tx` was not rewritten per-site in Step 2, e.g. helper calls / aliases / 2D arrays).
+    // - Always OR `tx_elem_domain_masks[tx_idx]` when `has_uncovered_mutations` is true OR when a
+    //   whole-container `Field(p)` write replaces an array / struct containing an array.
+    // - When `dom_id == 0 && has_uncovered_mutations`, mark every affected root array region as
+    //   `dirtyOverflow = true` (`rowIndex = -1`) so `<For>` never misses helper/alias row mutations
+    //   even if a direct indexed mutation also ran in the same `tx`!
+    let mut ret_mask = dirty
         .tx_unconditional_masks
         .get(tx_idx)
         .cloned()
         .unwrap_or_default();
-    if !uncond_mask.is_zero() {
+    if has_uncovered_mutations
+        && let Some(all_m) = dirty.tx_all_masks.get(tx_idx)
+    {
+        ret_mask.union_with(all_m);
+    }
+
+    let all_writes = summaries
+        .txs
+        .get(tx_idx)
+        .map(crate::engine::compiler::ui::summary::TxWriteSummary::all_writes)
+        .unwrap_or_default();
+    let has_whole_container_array_write = all_writes.iter().any(|w| {
+        matches!(w, ModelPath::Field(p) if field_path_contains_array(layout, slice_ty, p))
+    });
+    let emit_elem_masks: Vec<(DomainId, DirtyMask)> =
+        if has_uncovered_mutations || has_whole_container_array_write {
+            dirty
+                .tx_elem_domain_masks
+                .get(tx_idx)
+                .map(|v| {
+                    v.iter()
+                        .filter(|(_, m)| !m.is_zero())
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+    let mut overflow_arr_chains: Vec<Vec<String>> = Vec::new();
+    if dom_id == 0 && has_uncovered_mutations {
+        let mut seen = std::collections::BTreeSet::new();
+        for wp in &all_writes {
+            collect_root_array_chains_for_write(layout, slice_ty, wp, &mut seen);
+        }
+        overflow_arr_chains = seen.into_iter().collect();
+    }
+
+    if !ret_mask.is_zero() || !emit_elem_masks.is_empty() || !overflow_arr_chains.is_empty() {
         let mut return_sites = Vec::new();
         for (idx, sop) in prog.modules[mod_id].tree.functions[fn_id]
             .ops
@@ -1636,16 +2171,70 @@ fn rewrite_authored_tx_ir_in_place(
         }
         for rsite in return_sites.into_iter().rev() {
             let mut patch = Vec::new();
-            append_dirty_mask_or_ir(
-                prog,
-                extra_closures,
-                dirty_slots,
-                mod_id,
-                fn_id,
-                dom_id,
-                &uncond_mask,
-                &mut patch,
-            )?;
+            if !ret_mask.is_zero() {
+                append_dirty_mask_or_ir(
+                    prog,
+                    extra_closures,
+                    dirty_slots,
+                    mod_id,
+                    fn_id,
+                    dom_id,
+                    &ret_mask,
+                    &mut patch,
+                )?;
+            }
+            for (edom_id, edom_mask) in &emit_elem_masks {
+                append_dirty_mask_or_ir(
+                    prog,
+                    extra_closures,
+                    dirty_slots,
+                    mod_id,
+                    fn_id,
+                    *edom_id,
+                    edom_mask,
+                    &mut patch,
+                )?;
+            }
+            for arr_chain in &overflow_arr_chains {
+                let (_, regs_loc) =
+                    dirty_slots.ensure_array_path_regions(arr_chain, cache.linker)?;
+                let notify_cv = bind_bundle_local_in_module_fn(
+                    prog,
+                    extra_closures,
+                    mod_id,
+                    fn_id,
+                    dirty_slots.notify_dirty_row_local,
+                    "__pui_notify_dirty_row",
+                )?;
+                let regs_cv = bind_bundle_local_in_module_fn(
+                    prog,
+                    extra_closures,
+                    mod_id,
+                    fn_id,
+                    regs_loc,
+                    "__pui_arr_regs",
+                )?;
+                patch.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetVarRef(notify_cv)),
+                    pc_site: None,
+                });
+                patch.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetVarRef(regs_cv)),
+                    pc_site: None,
+                });
+                patch.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PushI32(-1)),
+                    pc_site: None,
+                });
+                patch.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Call(2)),
+                    pc_site: None,
+                });
+                patch.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Drop),
+                    pc_site: None,
+                });
+            }
             let get_op =
                 clone_spanned_ir_op(&prog.modules[mod_id].tree.functions[fn_id].ops[rsite]);
             patch.push(get_op);
@@ -1728,6 +2317,633 @@ fn rewrite_authored_tx_ir_in_place(
         shapes_emitted.push("noop-unique".to_owned());
     }
     Ok(shapes_emitted)
+}
+
+fn type_contains_array(
+    layout: &ModelLayout,
+    ty: &ModelType,
+    visited: &mut std::collections::BTreeSet<crate::engine::compiler::ui::model::ModelStructId>,
+) -> bool {
+    match ty {
+        ModelType::Array(_) => true,
+        ModelType::Nullable(inner) => type_contains_array(layout, inner, visited),
+        ModelType::Struct(sid) => {
+            if !visited.insert(*sid) {
+                return false;
+            }
+            layout
+                .structs
+                .get(*sid)
+                .is_some_and(|st| st.fields.iter().any(|f| type_contains_array(layout, &f.ty, visited)))
+        }
+        ModelType::DiscriminatedUnion { variants, .. } => variants
+            .iter()
+            .any(|(_, sid)| type_contains_array(layout, &ModelType::Struct(*sid), visited)),
+        _ => false,
+    }
+}
+
+fn field_path_contains_array(layout: &ModelLayout, root_ty: &ModelType, path: &[String]) -> bool {
+    let mut cur = root_ty.clone();
+    for seg in path {
+        let Some(next) = layout.resolve_single_field(&cur, seg) else {
+            return false;
+        };
+        if matches!(next, ModelType::Array(_)) {
+            return true;
+        }
+        cur = next;
+    }
+    let mut visited = std::collections::BTreeSet::new();
+    type_contains_array(layout, &cur, &mut visited)
+}
+
+fn collect_descendant_root_array_chains(
+    layout: &ModelLayout,
+    ty: &ModelType,
+    prefix: &mut Vec<String>,
+    visited: &mut std::collections::BTreeSet<crate::engine::compiler::ui::model::ModelStructId>,
+    out: &mut std::collections::BTreeSet<Vec<String>>,
+) {
+    match ty {
+        ModelType::Array(_) => {
+            if !prefix.is_empty() {
+                out.insert(prefix.clone());
+            }
+        }
+        ModelType::Nullable(inner) => {
+            collect_descendant_root_array_chains(layout, inner, prefix, visited, out);
+        }
+        ModelType::Struct(sid) => {
+            if !visited.insert(*sid) {
+                return;
+            }
+            if let Some(st) = layout.structs.get(*sid) {
+                for f in &st.fields {
+                    prefix.push(f.name.clone());
+                    collect_descendant_root_array_chains(layout, &f.ty, prefix, visited, out);
+                    prefix.pop();
+                }
+            }
+        }
+        ModelType::DiscriminatedUnion { variants, .. } => {
+            for (_, sid) in variants {
+                collect_descendant_root_array_chains(
+                    layout,
+                    &ModelType::Struct(*sid),
+                    prefix,
+                    visited,
+                    out,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_root_array_chains_for_write(
+    layout: &ModelLayout,
+    root_ty: &ModelType,
+    wp: &ModelPath,
+    out: &mut std::collections::BTreeSet<Vec<String>>,
+) {
+    let path = match wp {
+        ModelPath::ArrayElements(p) | ModelPath::Field(p) => p,
+        ModelPath::ArrayStructure(_) | ModelPath::Buffer(_) => return,
+    };
+    let mut cur = root_ty.clone();
+    let mut prefix = Vec::new();
+    for seg in path {
+        let Some(next) = layout.resolve_single_field(&cur, seg) else {
+            return;
+        };
+        prefix.push(seg.clone());
+        if matches!(next, ModelType::Array(_)) {
+            out.insert(prefix.clone());
+            return;
+        }
+        cur = next;
+    }
+    let mut visited = std::collections::BTreeSet::new();
+    collect_descendant_root_array_chains(layout, &cur, &mut prefix, &mut visited, out);
+}
+
+fn ir_op_stack_effect(op: &IrOp) -> Option<(i32, i32)> {
+    match op {
+        IrOp::PushConstant(_) | IrOp::MakeClosure(_) | IrOp::ImportMeta { .. } | IrOp::UiJsx(_) => {
+            Some((0, 1))
+        }
+        IrOp::GlobalSet(_) | IrOp::CapturedLexicalSet(_) => Some((1, 1)),
+        IrOp::EnterScope(_)
+        | IrOp::PrepareCatchScope(_)
+        | IrOp::LeaveScope(_)
+        | IrOp::ParameterInitializationEnd
+        | IrOp::UiMark(_) => Some((0, 0)),
+        IrOp::Bytecode(insn) => {
+            let (pops, pushes, _) = insn_stack_effect(insn)?;
+            Some((pops, pushes))
+        }
+        _ => None,
+    }
+}
+
+/// Rewrite any `DraftArray`-only method call (`clear`, `truncate`, `insert`, `removeAt`,
+/// `removeWhere`, `swap`, `move`, `set`) in `(mod_id, fn_id)` from `GetField2(op); <args>; CallMethod(argc)`
+/// into `GetVarRef(__pui_draft_<op>); Swap; <args>; Call(argc + 1)`.
+fn rewrite_draft_array_methods_in_fn(
+    prog: &mut LinkedProgram,
+    cache: &mut UpdaterCache<'_>,
+    extra_closures: &mut BTreeMap<ModuleId, Vec<(u16, ModuleClosureTarget)>>,
+    mod_id: ModuleId,
+    fn_id: FunctionId,
+    span: Span,
+) -> Result<bool, String> {
+    let mut rewrote_any = false;
+    let mut cursor = 0usize;
+    loop {
+        let matched = {
+            let func = &prog.modules[mod_id].tree.functions[fn_id];
+            if cursor >= func.ops.len() {
+                break;
+            }
+            if let IrOp::Bytecode(Instruction::GetField2(kc)) = func.ops[cursor].op
+                && let Some(op_name) = ir_const_string(func, kc)
+                && matches!(
+                    op_name.as_str(),
+                    "clear"
+                        | "truncate"
+                        | "insert"
+                        | "removeAt"
+                        | "removeWhere"
+                        | "swap"
+                        | "move"
+                        | "set"
+                        | "sortBy"
+                )
+            {
+                let mut depth: i32 = 0;
+                let mut found = None;
+                for i in (cursor + 1)..func.ops.len() {
+                    if let IrOp::Bytecode(Instruction::CallMethod(argc)) = func.ops[i].op
+                        && depth == i32::from(argc)
+                    {
+                        found = Some((op_name, i, argc));
+                        break;
+                    }
+                    let Some((pops, pushes)) = ir_op_stack_effect(&func.ops[i].op) else {
+                        break;
+                    };
+                    if depth < pops {
+                        break;
+                    }
+                    depth = depth - pops + pushes;
+                }
+                found
+            } else {
+                None
+            }
+        };
+
+        if let Some((op_name, call_pos, argc)) = matched {
+            let (hname, hloc) = cache.ensure_in_place_draft_array_helper(&op_name, mod_id, span)?;
+            let hcv =
+                bind_bundle_local_in_module_fn(prog, extra_closures, mod_id, fn_id, hloc, &hname)?;
+            // Splice the later instruction (`CallMethod(argc)` -> `Call(argc + 1)`) first so `cursor` stays valid
+            splice_ir_ops_with_relocation(
+                &mut prog.modules[mod_id].tree.functions[fn_id],
+                call_pos..(call_pos + 1),
+                vec![SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Call(argc + 1)),
+                    pc_site: None,
+                }],
+            )
+            .map_err(|e| e.to_string())?;
+            splice_ir_ops_with_relocation(
+                &mut prog.modules[mod_id].tree.functions[fn_id],
+                cursor..(cursor + 1),
+                vec![
+                    SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetVarRef(hcv)),
+                        pc_site: None,
+                    },
+                    SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::Swap),
+                        pc_site: None,
+                    },
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            rewrote_any = true;
+            cursor += 2;
+            continue;
+        }
+        cursor += 1;
+    }
+    Ok(rewrote_any)
+}
+
+/// Rewrite synchronous `subTx(sliceExpr, ...args)` calls inside `Draft` helpers (or unrewritten
+/// alias calls in `tx` bodies) into direct calls to the compiled `TreeUniqueInOut` transaction
+/// function, writing the returned updated slice back into `obj.field`, `arr[idx]`, or local/arg!
+fn rewrite_sub_tx_calls_in_helper_fn(
+    prog: &mut LinkedProgram,
+    extra_closures: &mut BTreeMap<ModuleId, Vec<(u16, ModuleClosureTarget)>>,
+    tx_fn_locals: &[(String, u16)],
+    mod_id: ModuleId,
+    fn_id: FunctionId,
+) -> Result<bool, String> {
+    let mut rewrote_any = false;
+    let mut cursor = 0usize;
+    loop {
+        let matched = {
+            let func = &prog.modules[mod_id].tree.functions[fn_id];
+            if cursor >= func.ops.len() {
+                break;
+            }
+            if let IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) =
+                func.ops[cursor].op
+                && let Some(ResolvedSymbol::Tx(sub_tid)) =
+                    prog.resolve_fn_closure_symbol(mod_id, fn_id, cv)
+            {
+                // Find the matching `Call(argc)` where `argc >= 1`
+                let mut depth: i32 = 0;
+                let mut found = None;
+                for i in (cursor + 1)..func.ops.len() {
+                    if let IrOp::Bytecode(Instruction::Call(argc)) = func.ops[i].op
+                        && argc >= 1
+                        && depth == i32::from(argc)
+                    {
+                        if let Some(arg_ranges) =
+                            split_balanced_arg_slices(&func.ops, (cursor + 1)..i, usize::from(argc))
+                        {
+                            found = Some((sub_tid, i, arg_ranges));
+                        }
+                        break;
+                    }
+                    let Some((pops, pushes)) = ir_op_stack_effect(&func.ops[i].op) else {
+                        break;
+                    };
+                    if depth < pops {
+                        break;
+                    }
+                    depth = depth - pops + pushes;
+                }
+                found
+            } else {
+                None
+            }
+        };
+
+        let Some((sub_tid, call_pos, arg_ranges)) = matched else {
+            cursor += 1;
+            continue;
+        };
+
+        let Some((sub_tx_name, sub_tx_loc)) = tx_fn_locals.get(sub_tid).cloned() else {
+            cursor += 1;
+            continue;
+        };
+        let sub_has_fx = tx_has_fx_param(prog, &prog.txs[sub_tid]);
+        let arg0 = arg_ranges[0].clone();
+
+        // Classify writeback target for `arg0`
+        enum WritebackTarget {
+            Field {
+                base_range: Range<usize>,
+                field_kc: u32,
+            },
+            ArrayEl {
+                arr_range: Range<usize>,
+                idx_range: Range<usize>,
+            },
+            Local(u16),
+            Arg(u16),
+            None,
+        }
+
+        let target = {
+            let ops = &prog.modules[mod_id].tree.functions[fn_id].ops;
+            if arg0.len() >= 2
+                && let IrOp::Bytecode(Instruction::GetField(kc)) = ops[arg0.end - 1].op
+            {
+                WritebackTarget::Field {
+                    base_range: arg0.start..(arg0.end - 1),
+                    field_kc: kc,
+                }
+            } else if arg0.len() >= 3
+                && matches!(ops[arg0.end - 1].op, IrOp::Bytecode(Instruction::GetArrayEl))
+                && let Some(parts) =
+                    split_balanced_arg_slices(ops, arg0.start..(arg0.end - 1), 2)
+            {
+                WritebackTarget::ArrayEl {
+                    arr_range: parts[0].clone(),
+                    idx_range: parts[1].clone(),
+                }
+            } else if arg0.len() == 1 {
+                match ops[arg0.start].op {
+                    IrOp::Bytecode(Instruction::GetLocal(l)) => WritebackTarget::Local(l),
+                    IrOp::Bytecode(Instruction::GetArg(p)) => WritebackTarget::Arg(p),
+                    _ => WritebackTarget::None,
+                }
+            } else {
+                WritebackTarget::None
+            }
+        };
+
+        let sub_cv = bind_bundle_local_in_module_fn(
+            prog,
+            extra_closures,
+            mod_id,
+            fn_id,
+            sub_tx_loc,
+            &sub_tx_name,
+        )?;
+
+        let mut rep = Vec::new();
+        let mut arg_tmps = Vec::with_capacity(arg_ranges.len().saturating_sub(1));
+        for ar in arg_ranges.iter().skip(1) {
+            let t = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+            push_relocated_slice(
+                &mut rep,
+                &prog.modules[mod_id].tree.functions[fn_id].ops,
+                ar.clone(),
+            );
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PutLocal(t)),
+                pc_site: None,
+            });
+            arg_tmps.push(t);
+        }
+
+        let call_argc = (1 + arg_tmps.len() + usize::from(sub_has_fx)) as u16;
+        match target {
+            WritebackTarget::Field {
+                base_range,
+                field_kc,
+            } => {
+                let tmp_base =
+                    alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+                let tmp_res =
+                    alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+                push_relocated_slice(
+                    &mut rep,
+                    &prog.modules[mod_id].tree.functions[fn_id].ops,
+                    base_range,
+                );
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutLocal(tmp_base)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetVarRef(sub_cv)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(tmp_base)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetField(field_kc)),
+                    pc_site: None,
+                });
+                for &at in &arg_tmps {
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetLocal(at)),
+                        pc_site: None,
+                    });
+                }
+                if sub_has_fx {
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::Undefined),
+                        pc_site: None,
+                    });
+                }
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Call(call_argc)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutLocal(tmp_res)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(tmp_base)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(tmp_res)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutField(field_kc)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Undefined),
+                    pc_site: None,
+                });
+            }
+            WritebackTarget::ArrayEl {
+                arr_range,
+                idx_range,
+            } => {
+                let tmp_arr =
+                    alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+                let tmp_idx =
+                    alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+                let tmp_res =
+                    alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+                push_relocated_slice(
+                    &mut rep,
+                    &prog.modules[mod_id].tree.functions[fn_id].ops,
+                    arr_range,
+                );
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutLocal(tmp_arr)),
+                    pc_site: None,
+                });
+                push_relocated_slice(
+                    &mut rep,
+                    &prog.modules[mod_id].tree.functions[fn_id].ops,
+                    idx_range,
+                );
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutLocal(tmp_idx)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetVarRef(sub_cv)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(tmp_arr)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(tmp_idx)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetArrayEl),
+                    pc_site: None,
+                });
+                for &at in &arg_tmps {
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetLocal(at)),
+                        pc_site: None,
+                    });
+                }
+                if sub_has_fx {
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::Undefined),
+                        pc_site: None,
+                    });
+                }
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Call(call_argc)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutLocal(tmp_res)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(tmp_arr)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(tmp_idx)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(tmp_res)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutArrayEl),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Undefined),
+                    pc_site: None,
+                });
+            }
+            WritebackTarget::Local(l) => {
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetVarRef(sub_cv)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(l)),
+                    pc_site: None,
+                });
+                for &at in &arg_tmps {
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetLocal(at)),
+                        pc_site: None,
+                    });
+                }
+                if sub_has_fx {
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::Undefined),
+                        pc_site: None,
+                    });
+                }
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Call(call_argc)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutLocal(l)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Undefined),
+                    pc_site: None,
+                });
+            }
+            WritebackTarget::Arg(p) => {
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetVarRef(sub_cv)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetArg(p)),
+                    pc_site: None,
+                });
+                for &at in &arg_tmps {
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetLocal(at)),
+                        pc_site: None,
+                    });
+                }
+                if sub_has_fx {
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::Undefined),
+                        pc_site: None,
+                    });
+                }
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Call(call_argc)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutArg(p)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Undefined),
+                    pc_site: None,
+                });
+            }
+            WritebackTarget::None => {
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetVarRef(sub_cv)),
+                    pc_site: None,
+                });
+                push_relocated_slice(
+                    &mut rep,
+                    &prog.modules[mod_id].tree.functions[fn_id].ops,
+                    arg0,
+                );
+                for &at in &arg_tmps {
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetLocal(at)),
+                        pc_site: None,
+                    });
+                }
+                if sub_has_fx {
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::Undefined),
+                        pc_site: None,
+                    });
+                }
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Call(call_argc)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Drop),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Undefined),
+                    pc_site: None,
+                });
+            }
+        }
+
+        let new_len = rep.len();
+        splice_ir_ops_with_relocation(
+            &mut prog.modules[mod_id].tree.functions[fn_id],
+            cursor..(call_pos + 1),
+            rep,
+        )
+        .map_err(|e| e.to_string())?;
+        rewrote_any = true;
+        cursor += new_len;
+    }
+    Ok(rewrote_any)
 }
 
 /// Inline `perceus-ui/nav` pure borrow helpers (`top(nav)`, `canPop(nav)`, `depth(nav)`) in `(mod_id, fn_id)`
@@ -2804,6 +4020,36 @@ pub(crate) fn lower_for_of_model_arrays_in_fn(
     Ok(lowered_any)
 }
 
+fn has_external_jump_into(ops: &[SpannedIrOp], range: Range<usize>) -> bool {
+    if range.len() <= 1 {
+        return false;
+    }
+    let inner_start = range.start + 1;
+    let inner_end = range.end;
+    for (idx, sop) in ops.iter().enumerate() {
+        if idx >= range.start && idx < range.end {
+            continue;
+        }
+        let target = match sop.op {
+            IrOp::Bytecode(
+                Instruction::Goto(t)
+                | Instruction::IfFalse(t)
+                | Instruction::IfTrue(t)
+                | Instruction::Catch(t)
+                | Instruction::Gosub(t),
+            ) => Some(t as usize),
+            _ => None,
+        };
+        if let Some(t) = target
+            && t >= inner_start
+            && t < inner_end
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn inline_linear_slice_local_aliases(
     prog: &mut LinkedProgram,
     layout: &ModelLayout,
@@ -2881,6 +4127,7 @@ fn inline_linear_slice_local_aliases(
                         Instruction::InitializeLocal(l) | Instruction::PutLocal(l),
                     ) = ops[j].op
                     && const_locals.contains(&l)
+                    && !has_external_jump_into(ops, i..(j + 1))
                 {
                     let resolved = layout.resolve_field_chain(slice_ty, &field_names);
                     if resolved.as_ref().is_some_and(ModelType::is_linear_heap) {
@@ -2911,6 +4158,7 @@ fn inline_linear_slice_local_aliases(
                             ) = ops[m].op
                             && const_locals.contains(&l)
                             && l != idx_loc
+                            && !has_external_jump_into(ops, i..(m + 1))
                         {
                             let resolved = layout.resolve_field_chain(slice_ty, &field_names);
                             if matches!(
@@ -3957,6 +5205,14 @@ fn try_rewrite_draft_mutation_at(
         }
         (p, keys, names)
     };
+
+    // Guard against matching the `else` branch of a ternary/short-circuit expression like `(c ? m.a : m.b).val = 5`!
+    {
+        let ops = &prog.modules[mod_id].tree.functions[fn_id].ops;
+        if has_external_jump_into(ops, cursor..(after_prefix + 1).min(ops.len())) {
+            return Ok(None);
+        }
+    }
 
     // ---- Case A: `GetField2(last_c)` right after `prefix` -> either compound/postfix field write OR `DraftArray` method call! ----
     let gf2_opt = {

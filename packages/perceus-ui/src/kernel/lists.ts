@@ -290,7 +290,12 @@ export function __pui_freeRegion(
  */
 export function __pui_markRowDirty(regionId: number, rowIndex: number): void {
   const r = regions[regionId];
-  if (!r || rowIndex < 0 || r.dirtyOverflow) return;
+  if (!r || r.dirtyOverflow) return;
+  if (rowIndex === -1) {
+    r.dirtyOverflow = true;
+    return;
+  }
+  if (rowIndex < 0) return;
   for (let i = 0; i < r.dirtyCount; i++) {
     if (r.dirtyRows[i] === rowIndex) return;
   }
