@@ -18,8 +18,8 @@ use crate::engine::compiler::model::bindings::BindingStorage;
 use crate::engine::compiler::model::ir::{FunctionId, IrConstant, IrOp};
 use crate::engine::compiler::ui::dirty::{DirtyAllocation, DirtyMask};
 use crate::engine::compiler::ui::emitter::{
-    JumpOp, ModuleClosureTarget, ModuleIrLinker, StackFnBuilder, ensure_ir_string_const,
-    instruction_jump_target_mut, splice_ir_ops_with_relocation,
+    ForwardIrBuilder, JumpOp, LabelId, ModuleClosureTarget, ModuleIrLinker, StackFnBuilder,
+    ensure_ir_string_const, instruction_jump_target_mut,
 };
 use crate::engine::compiler::ui::front_end::UiMarkKind;
 use crate::engine::compiler::ui::jsx::{
@@ -38,7 +38,6 @@ use crate::engine::compiler::ui::reference::{
     BundleModuleLinks, CompiledClassAttr, CondClassInput, ProgramStyles, find_n_values_end_until,
     insn_stack_effect, split_balanced_arg_slices,
 };
-use crate::engine::compiler::ui::report::ComponentSlotReport;
 use crate::engine::compiler::ui::style::STYLE_ID_NONE;
 use crate::engine::compiler::ui::summary::{ModelPath, ProgramSummaries};
 use crate::engine::compiler::ui::tx::{
@@ -107,7 +106,6 @@ pub struct CompiledViews {
     pub root_inst_local: u16,
     pub fn_inits: Vec<(u16, u32)>,
     pub extra_module_closures: BTreeMap<ModuleId, Vec<(u16, ModuleClosureTarget)>>,
-    pub component_reports: Vec<ComponentSlotReport>,
     pub ownership_obligations: Vec<OwnershipObligation>,
     pub view_plan: ViewPlan,
 }
@@ -349,62 +347,15 @@ impl KernelLocals {
 }
 
 // ============================================================================
-// Hoisted Event Handler Actions & Capture Slots
+// Hoisted Event Handler Functions & Capture Slots (`Implementation §2.6`)
 // ============================================================================
-
-#[derive(Clone, Debug)]
-enum HandlerScalarExpr {
-    ConstNum(f64),
-    ConstBool(bool),
-    ConstStr(String),
-    EventArg0,
-    EventArg1Field(String),
-    EventArg0Field(String),
-    CapturedNum(usize),
-    CapturedBool(usize),
-    CapturedStr(usize),
-    LocalNum { off: usize, is_bool: bool },
-    LocalStr { off: usize },
-    Not(Box<HandlerScalarExpr>),
-    AddStr(Box<HandlerScalarExpr>, Box<HandlerScalarExpr>),
-    AddNum(Box<HandlerScalarExpr>, Box<HandlerScalarExpr>),
-    SubNum(Box<HandlerScalarExpr>, Box<HandlerScalarExpr>),
-    MulNum(Box<HandlerScalarExpr>, Box<HandlerScalarExpr>),
-}
-
-#[derive(Clone, Debug)]
-enum HandlerRowKey {
-    None,
-    CapNum(usize),
-    CapStr(usize),
-}
-
-#[derive(Clone, Debug)]
-enum HandlerStmt {
-    DispatchTx {
-        tx_id: u16,
-        lens_id: u16,
-        row_key: HandlerRowKey,
-        scalar_args: Option<Vec<(FlatScalarKind, HandlerScalarExpr)>>,
-        fallback_fn_local: Option<(String, u16, usize)>,
-    },
-    SetLocalNum {
-        off: usize,
-        val: HandlerScalarExpr,
-    },
-    SetLocalStr {
-        off: usize,
-        val: HandlerScalarExpr,
-    },
-    CallClosure {
-        fn_local: (String, u16),
-    },
-}
 
 #[derive(Clone, Debug)]
 struct HoistedEventGroup {
     group_id: i32,
-    arms: Vec<(i32, Vec<HandlerStmt>)>,
+    /// `(event_mask, (fn_name, bundle_local))` where each hoisted handler has signature
+    /// `(inst, cnb, csb, lnb, lsb, a0, a1) => void`.
+    arms: Vec<(i32, (String, u16))>,
 }
 
 // ============================================================================
@@ -497,6 +448,8 @@ enum BoundValue {
     },
     /// Props object mapping `prop_name -> BoundValue` when specializing a child component!
     PropsObject(BTreeMap<String, BoundValue>),
+    /// Local slot on the hoisted event handler function currently being compiled (used when inlining prop callbacks).
+    HandlerLocal(u16),
 }
 
 #[derive(Clone, Debug)]
@@ -545,7 +498,7 @@ struct ViewEnv {
     focus_grid_cols: i32,
 }
 
-/// Active `(mount, patch, unmount)` `StackFnBuilder` unit under construction.
+/// Active view unit under construction (`unmount` is synthesized purely from `ViewUnitPlan`).
 struct UnitBuilders {
     unit_id: usize,
     comp_type_id: i32,
@@ -554,7 +507,6 @@ struct UnitBuilders {
     unmount_name: String,
     mount: StackFnBuilder,
     patch: StackFnBuilder,
-    unmount: StackFnBuilder,
     /// Number of context args between `Arg(0)` (`m`) and `(parent, anchor)` / `(inst)`.
     ctx_arg_count: u16,
     ctx_arg_hints: Vec<(String, TsTypeHint)>,
@@ -576,9 +528,6 @@ struct UnitBuilders {
     p_lnb: u16,
     p_lsb: u16,
     p_loc_dirty: u16,
-    // `unmount` locals
-    u_nb: u16,
-    u_qb: u16,
     // Static slot counters on this unit's `instId`
     node_slots: usize,
     num_slots: usize,
@@ -587,12 +536,10 @@ struct UnitBuilders {
     cap_str_slots: usize,
     loc_num_slots: usize,
     loc_str_slots: usize,
-    /// Cleanup actions executed during `unmount(inst, destroyRoot)`!
-    cleanups: Vec<UnmountCleanup>,
     /// Accumulated Domain 0 read paths inside this unit (for subtree early-out!).
     read_paths_d0: BTreeSet<ModelPath>,
     has_local_state: bool,
-    // Shadow `ViewPlan` recording (`Implementation §2.12`)
+    // `ViewUnitPlan` data (`Implementation §2.12`)
     plan_label: String,
     plan_nodes: Vec<PlannedNode>,
     plan_bindings: Vec<PlannedBinding>,
@@ -600,84 +547,6 @@ struct UnitBuilders {
     plan_regions: Vec<PlannedRegion>,
     plan_child_units: Vec<PlannedChildUnit>,
     plan_registrations: Vec<PlannedRegistration>,
-}
-
-enum UnmountCleanup {
-    ChildUnit {
-        inst_num_slot: usize,
-        root_node_slot: usize,
-        unmount_fn: (String, u16),
-        always_destroy_host: bool,
-    },
-    BranchRegion {
-        region_num_slot: usize,
-        branch_unmounts: Vec<Option<(String, u16)>>,
-    },
-    ListRegion {
-        region_num_slot: usize,
-        row_unmount: (String, u16),
-        arr_regs_bundle_local: Option<u16>,
-        always_destroy_host: bool,
-    },
-    FreeRegion {
-        region_num_slot: usize,
-    },
-    DestroyNode {
-        node_slot: usize,
-        always: bool,
-    },
-    TextInputNode {
-        node_slot: usize,
-    },
-    ScrollNode {
-        node_slot: usize,
-    },
-    PopFocusScope {
-        scope_num_slot: usize,
-    },
-}
-
-impl UnmountCleanup {
-    fn to_planned(&self) -> PlannedCleanup {
-        match self {
-            Self::ChildUnit {
-                inst_num_slot,
-                always_destroy_host,
-                ..
-            } => PlannedCleanup::ChildUnit {
-                inst_num_slot: *inst_num_slot,
-                always_destroy_host: *always_destroy_host,
-            },
-            Self::BranchRegion {
-                region_num_slot,
-                branch_unmounts,
-            } => PlannedCleanup::BranchRegion {
-                region_num_slot: *region_num_slot,
-                branch_count: branch_unmounts.len(),
-            },
-            Self::ListRegion {
-                region_num_slot, ..
-            } => PlannedCleanup::ListRegion {
-                region_num_slot: *region_num_slot,
-            },
-            Self::FreeRegion { region_num_slot } => PlannedCleanup::FreeRegion {
-                region_num_slot: *region_num_slot,
-            },
-            Self::DestroyNode { node_slot, always } => PlannedCleanup::DestroyNode {
-                node_slot: *node_slot,
-                always: *always,
-            },
-            Self::TextInputNode { node_slot } => PlannedCleanup::TextInputNode {
-                node_slot: *node_slot,
-            },
-            Self::ScrollNode { node_slot } => PlannedCleanup::ScrollNode {
-                node_slot: *node_slot,
-            },
-            Self::PopFocusScope { scope_num_slot } => PlannedCleanup::PopFocusScope {
-                scope_num_slot: *scope_num_slot,
-            },
-        }
-    }
 }
 
 impl UnitBuilders {
@@ -758,10 +627,13 @@ pub(crate) struct ViewCompiler<'a> {
     event_groups: Vec<HoistedEventGroup>,
     fn_inits: Vec<(u16, u32)>,
     extra_closures: BTreeMap<ModuleId, Vec<(u16, ModuleClosureTarget)>>,
-    component_reports: Vec<ComponentSlotReport>,
     obligations: Vec<OwnershipObligation>,
     view_plan: ViewPlan,
     last_finalized_unit_id: usize,
+    /// `unit_id -> (unmount_fn_name, bundle_local)` for Plan-driven unmount synthesis.
+    unit_unmount_fns: BTreeMap<usize, (String, u16)>,
+    /// `(unit_id, region_num_slot) -> arr_regs_bundle_local` for `<For>` dirty-row unregister on unmount.
+    list_region_arr_regs: BTreeMap<(usize, usize), u16>,
 }
 
 /// Compile all reachable views, hoisted handlers, and subscriptions into `StackFnBuilder` functions!
@@ -854,10 +726,11 @@ pub(crate) fn compile_views(
         event_groups: Vec::new(),
         fn_inits: Vec::new(),
         extra_closures: BTreeMap::new(),
-        component_reports: Vec::new(),
         obligations: Vec::new(),
         view_plan: ViewPlan::default(),
         last_finalized_unit_id: 0,
+        unit_unmount_fns: BTreeMap::new(),
+        list_region_arr_regs: BTreeMap::new(),
     };
 
     // 1. Compile root `view` component if present
@@ -878,19 +751,18 @@ pub(crate) fn compile_views(
                 key_field: None,
             },
         );
-        let ((m_name, m_loc), (p_name, p_loc), (_u_name, u_loc), slot_rep) = vc
-            .compile_component_unit(
-                &root_comp.local_name,
-                root_comp.module_id,
-                root_comp.fn_id,
-                root_comp.span,
-                &[],
-                &mut root_env,
-                vc.dirty.component_root_subtree_masks.get(root_cid).cloned(),
-                None,
-            )?;
+        let ((m_name, m_loc), (p_name, p_loc), (_u_name, u_loc)) = vc.compile_component_unit(
+            &root_comp.local_name,
+            root_comp.module_id,
+            root_comp.fn_id,
+            root_comp.span,
+            &[],
+            &mut root_env,
+            vc.dirty.component_root_subtree_masks.get(root_cid).cloned(),
+            None,
+            true,
+        )?;
         vc.view_plan.root_unit_id = Some(vc.last_finalized_unit_id);
-        vc.component_reports.push(slot_rep);
 
         // Wrap `root_mount(m)` -> `root_inst = last_mounted_inst` and `root_patch(m)` -> `patch(m, root_inst)` (`TreeBorrow`)!
         let entry_mount_loc = vc.linker.bundle.alloc_local(
@@ -1002,7 +874,6 @@ pub(crate) fn compile_views(
         root_inst_local,
         fn_inits: vc.fn_inits,
         extra_module_closures: vc.extra_closures,
-        component_reports: vc.component_reports,
         ownership_obligations: vc.obligations,
         view_plan: vc.view_plan,
     })
@@ -1119,22 +990,6 @@ impl<'a> ViewCompiler<'a> {
         pb.emit_jump(JumpOp::Goto, patch_guard_lbl);
         pb.bind_label(patch_body_lbl)?;
 
-        // ---- `unmount(inst, destroyRoot)` ----
-        let mut ub = StackFnBuilder::new(Some(&unmount_name));
-        ub.add_param("i", TsTypeHint::Number)?;
-        ub.add_param("d", TsTypeHint::Number)?;
-        let u_nb = ub.alloc_local(None, false, false, TsTypeHint::Number)?;
-        let u_qb = ub.alloc_local(None, false, false, TsTypeHint::Number)?;
-
-        let skip_dead = ub.new_label();
-        ub.emit(Instruction::GetArg(0));
-        ub.push_i32(0);
-        ub.emit(Instruction::Gt);
-        ub.emit_jump(JumpOp::IfTrue, skip_dead);
-        ub.emit(Instruction::Undefined);
-        ub.emit(Instruction::Return);
-        ub.bind_label(skip_dead)?;
-
         let unit = UnitBuilders {
             unit_id: uid,
             comp_type_id,
@@ -1143,7 +998,6 @@ impl<'a> ViewCompiler<'a> {
             unmount_name,
             mount: mb,
             patch: pb,
-            unmount: ub,
             ctx_arg_count: ctx_arg_hints.len() as u16,
             ctx_arg_hints: ctx_arg_hints.to_vec(),
             m_inst,
@@ -1162,8 +1016,6 @@ impl<'a> ViewCompiler<'a> {
             p_lnb,
             p_lsb,
             p_loc_dirty,
-            u_nb,
-            u_qb,
             node_slots: 0,
             num_slots: 0,
             val_slots: 0,
@@ -1171,7 +1023,6 @@ impl<'a> ViewCompiler<'a> {
             cap_str_slots: 0,
             loc_num_slots: 0,
             loc_str_slots: 0,
-            cleanups: Vec::new(),
             read_paths_d0: BTreeSet::new(),
             has_local_state: false,
             plan_label: label.to_owned(),
@@ -1199,7 +1050,7 @@ impl<'a> ViewCompiler<'a> {
         Ok((unit, ph))
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn finalize_unit(
         &mut self,
         mut unit: UnitBuilders,
@@ -1209,20 +1060,69 @@ impl<'a> ViewCompiler<'a> {
         span: Span,
         override_subtree_mask: Option<DirtyMask>,
         report_name: &str,
-    ) -> Result<
-        (
-            (String, u16),
-            (String, u16),
-            (String, u16),
-            ComponentSlotReport,
-        ),
-        String,
-    > {
-        // Multi-root units (multi-child `<Show>` / `<Match>` / `<>...</>` / multi-root `<For>` rows)
-        // wrap their sibling handles in a fragment region (`-frag_reg`) so `keepAlive` detach/re-attach,
-        // `<For>` moves, and `firstMountedNodeOfHandle` operate atomically across ALL sibling roots!
-        let frag_region_slot = if roots.len() > 1 {
-            let rslot = unit.alloc_num_slot();
+        is_component: bool,
+    ) -> Result<((String, u16), (String, u16), (String, u16)), String> {
+        // 1. Finalize the unit's `ViewUnitPlan` FIRST (`Implementation §2.12`) so mount epilogue,
+        //    patch guard, and the entire `unmount` function are emitted directly from the plan!
+        let frag_region_num_slot = if roots.len() > 1 {
+            Some(unit.alloc_num_slot())
+        } else {
+            None
+        };
+
+        let direct_mask = self
+            .dirty
+            .domains
+            .first()
+            .map(|d| d.read_mask_for(&unit.read_paths_d0))
+            .unwrap_or_default();
+        let has_override_subtree_mask = override_subtree_mask.is_some();
+        let computed_mask = if let Some(mut ov) = override_subtree_mask {
+            ov.union_with(&direct_mask);
+            ov
+        } else {
+            direct_mask
+        };
+
+        let m_parent = unit.mount_parent_arg();
+        let m_anchor = unit.mount_anchor_arg();
+        let mut unit_plan = ViewUnitPlan {
+            unit_id: unit.unit_id,
+            label: if report_name.is_empty() {
+                unit.plan_label.clone()
+            } else {
+                report_name.to_owned()
+            },
+            is_component,
+            comp_type_id: unit.comp_type_id,
+            ctx_arg_count: unit.ctx_arg_count,
+            slot_counts: UnitSlotCounts {
+                nodes: unit.node_slots,
+                nums: unit.num_slots,
+                vals: unit.val_slots,
+                cap_nums: unit.cap_num_slots,
+                cap_strs: unit.cap_str_slots,
+                loc_nums: unit.loc_num_slots,
+                loc_strs: unit.loc_str_slots,
+            },
+            nodes: unit.plan_nodes,
+            roots: roots.iter().map(|r| r.to_planned()).collect(),
+            frag_region_num_slot,
+            bindings: unit.plan_bindings,
+            handlers: unit.plan_handlers,
+            regions: unit.plan_regions,
+            child_units: unit.plan_child_units,
+            registrations: unit.plan_registrations,
+            direct_read_paths_d0: unit.read_paths_d0,
+            subtree_mask: computed_mask,
+            has_override_subtree_mask,
+            emitted_cleanups: Vec::new(),
+        };
+        // Unmount cleanups are derived structurally from `ViewUnitPlan` (1:1 symmetry by construction).
+        unit_plan.emitted_cleanups = unit_plan.derive_expected_cleanups();
+
+        // 2. Emit `mount` fragment-region wrapper, slot counts, and root handle return from `unit_plan`!
+        let frag_reg_tmp = if let Some(rslot) = unit_plan.frag_region_num_slot {
             let ar_cv = unit.mount.capture_parent_local(
                 self.k.alloc_region,
                 "__pui_allocRegion",
@@ -1241,8 +1141,6 @@ impl<'a> ViewCompiler<'a> {
                 false,
                 false,
             )?;
-            let m_parent = unit.mount_parent_arg();
-            let m_anchor = unit.mount_anchor_arg();
             let m_nb = unit.m_nb;
             let m_qb = unit.m_qb;
             let reg_tmp = unit
@@ -1251,7 +1149,7 @@ impl<'a> ViewCompiler<'a> {
             unit.mount.emit(Instruction::GetVarRef(ar_cv));
             unit.mount.emit(Instruction::GetArg(m_parent));
             unit.mount.emit(Instruction::GetArg(m_anchor));
-            unit.mount.push_i32(roots.len() as i32);
+            unit.mount.push_i32(unit_plan.roots.len() as i32);
             unit.mount.emit(Instruction::Call(3));
             unit.mount.emit(Instruction::PutLocal(reg_tmp));
             Self::emit_write_nums_slot(&mut unit.mount, self.k.nums, m_qb, rslot, |b2| {
@@ -1260,19 +1158,19 @@ impl<'a> ViewCompiler<'a> {
             })?;
             unit.mount.emit(Instruction::GetVarRef(rsc_cv));
             unit.mount.emit(Instruction::GetLocal(reg_tmp));
-            unit.mount.push_i32(roots.len() as i32);
+            unit.mount.push_i32(unit_plan.roots.len() as i32);
             unit.mount.emit(Instruction::Call(2));
             unit.mount.emit(Instruction::Drop);
-            for (idx, &root) in roots.iter().enumerate() {
+            for (idx, &root) in unit_plan.roots.iter().enumerate() {
                 unit.mount.emit(Instruction::GetVarRef(rss_cv));
                 unit.mount.emit(Instruction::GetLocal(reg_tmp));
                 unit.mount.push_i32(idx as i32);
                 unit.mount.push_i32(0);
                 match root {
-                    MountRoot::NodeSlot { slot, .. } | MountRoot::ChildHandleSlot(slot) => {
+                    PlannedRoot::NodeSlot { slot, .. } | PlannedRoot::ChildHandleSlot(slot) => {
                         Self::emit_read_nodes_slot(&mut unit.mount, self.k.nodes, m_nb, slot)?;
                     }
-                    MountRoot::RegionSlot(rs) => {
+                    PlannedRoot::RegionSlot(rs) => {
                         unit.mount.push_i32(0);
                         Self::emit_read_nums_slot(&mut unit.mount, self.k.nums, m_qb, rs)?;
                         unit.mount.push_i32(0);
@@ -1283,10 +1181,7 @@ impl<'a> ViewCompiler<'a> {
                 unit.mount.emit(Instruction::Call(4));
                 unit.mount.emit(Instruction::Drop);
             }
-            // If the last root in this multi-root fragment is a dynamic region, redirect its
-            // `endAnchor` to `-(frag_reg + 0x1000000)` so moving/reordering this fragment inside
-            // a `<For>` or `<Index>` automatically updates nested regions' live anchor!
-            if let Some(MountRoot::RegionSlot(last_rs)) = roots.last().copied() {
+            if let Some(PlannedRoot::RegionSlot(last_rs)) = unit_plan.roots.last().copied() {
                 let sra_cv = unit.mount.capture_parent_local(
                     self.k.set_region_anchor,
                     "__pui_setRegionAnchor",
@@ -1305,30 +1200,25 @@ impl<'a> ViewCompiler<'a> {
                 unit.mount.emit(Instruction::Call(2));
                 unit.mount.emit(Instruction::Drop);
             }
-            unit.cleanups.push(UnmountCleanup::FreeRegion {
-                region_num_slot: rslot,
-            });
-            Some((rslot, reg_tmp))
+            Some(reg_tmp)
         } else {
             None
         };
 
+        let sc = &unit_plan.slot_counts;
         unit.mount
-            .patch_i32_placeholder(ph.pc_nodes, unit.node_slots as i32);
+            .patch_i32_placeholder(ph.pc_nodes, sc.nodes as i32);
+        unit.mount.patch_i32_placeholder(ph.pc_nums, sc.nums as i32);
         unit.mount
-            .patch_i32_placeholder(ph.pc_nums, unit.num_slots as i32);
+            .patch_i32_placeholder(ph.pc_cap_nums, sc.cap_nums as i32);
         unit.mount
-            .patch_i32_placeholder(ph.pc_cap_nums, unit.cap_num_slots as i32);
+            .patch_i32_placeholder(ph.pc_cap_strs, sc.cap_strs as i32);
         unit.mount
-            .patch_i32_placeholder(ph.pc_cap_strs, unit.cap_str_slots as i32);
+            .patch_i32_placeholder(ph.pc_loc_nums, sc.loc_nums as i32);
         unit.mount
-            .patch_i32_placeholder(ph.pc_loc_nums, unit.loc_num_slots as i32);
-        unit.mount
-            .patch_i32_placeholder(ph.pc_loc_strs, unit.loc_str_slots as i32);
-        unit.mount
-            .patch_i32_placeholder(ph.pc_vals, unit.val_slots as i32);
+            .patch_i32_placeholder(ph.pc_loc_strs, sc.loc_strs as i32);
+        unit.mount.patch_i32_placeholder(ph.pc_vals, sc.vals as i32);
 
-        // Store `__pui_last_mounted_inst = inst` and return root handle (`> 0` host node, `< 0` negative region ID, or `0`)
         let lmi_cv = unit.mount.capture_parent_local(
             self.last_mounted_inst_local,
             "__pui_last_mounted_inst",
@@ -1337,16 +1227,16 @@ impl<'a> ViewCompiler<'a> {
         )?;
         unit.mount.emit(Instruction::GetLocal(unit.m_inst));
         unit.mount.emit(Instruction::PutVarRef(lmi_cv));
-        if let Some((_, reg_tmp)) = frag_region_slot {
+        if let Some(reg_tmp) = frag_reg_tmp {
             unit.mount.push_i32(0);
             unit.mount.emit(Instruction::GetLocal(reg_tmp));
             unit.mount.emit(Instruction::Sub);
         } else {
-            match roots.first().copied() {
-                Some(MountRoot::NodeSlot { slot, .. } | MountRoot::ChildHandleSlot(slot)) => {
+            match unit_plan.roots.first().copied() {
+                Some(PlannedRoot::NodeSlot { slot, .. } | PlannedRoot::ChildHandleSlot(slot)) => {
                     Self::emit_read_nodes_slot(&mut unit.mount, self.k.nodes, unit.m_nb, slot)?;
                 }
-                Some(MountRoot::RegionSlot(rslot)) => {
+                Some(PlannedRoot::RegionSlot(rslot)) => {
                     unit.mount.push_i32(0);
                     Self::emit_read_nums_slot(&mut unit.mount, self.k.nums, unit.m_qb, rslot)?;
                     unit.mount.push_i32(0);
@@ -1383,23 +1273,9 @@ impl<'a> ViewCompiler<'a> {
         }
         unit.mount.emit_jump(JumpOp::Goto, ph.mount_body_lbl);
 
-        // Finish `patch`: end of body -> `Undefined; Return`, then `patch_guard_lbl` checking subtree dirty mask!
+        // 3. Emit `patch` subtree dirty-mask guard and base loads from `unit_plan`!
         unit.patch.emit(Instruction::Undefined);
         unit.patch.emit(Instruction::Return);
-
-        let direct_mask = self
-            .dirty
-            .domains
-            .first()
-            .map(|d| d.read_mask_for(&unit.read_paths_d0))
-            .unwrap_or_default();
-        let has_override_subtree_mask = override_subtree_mask.is_some();
-        let computed_mask = if let Some(mut ov) = override_subtree_mask {
-            ov.union_with(&direct_mask);
-            ov
-        } else {
-            direct_mask
-        };
 
         let patch_loads_lbl = unit.patch.new_label();
         unit.patch.bind_label(ph.patch_guard_lbl)?;
@@ -1426,16 +1302,20 @@ impl<'a> ViewCompiler<'a> {
         }
         unit.patch.emit(Instruction::PutLocal(unit.p_loc_dirty));
 
-        if !self.dirty_bits_enabled || unit.ctx_arg_count > 0 {
-            // Row units inside `<For>` / `<Index>` are already gated by the `<For>` reconciler / O(1) dirty-row plan,
-            // so always run when explicitly invoked by the list plan!
+        if !self.dirty_bits_enabled || unit_plan.ctx_arg_count > 0 {
+            // Row units inside `<For>` / `<Index>` are gated by the list reconciler / O(1) dirty-row plan.
         } else {
             unit.patch.emit(Instruction::GetLocal(unit.p_loc_dirty));
             unit.patch.push_i32(0);
             unit.patch.emit(Instruction::StrictNeq);
             unit.patch.emit_jump(JumpOp::IfTrue, patch_loads_lbl);
 
-            self.emit_dirty_mask_jump_if_hit(&mut unit.patch, 0, &computed_mask, patch_loads_lbl)?;
+            self.emit_dirty_mask_jump_if_hit(
+                &mut unit.patch,
+                0,
+                &unit_plan.subtree_mask,
+                patch_loads_lbl,
+            )?;
             unit.patch.emit(Instruction::Undefined);
             unit.patch.emit(Instruction::Return);
         }
@@ -1462,408 +1342,11 @@ impl<'a> ViewCompiler<'a> {
         }
         unit.patch.emit_jump(JumpOp::Goto, ph.patch_body_lbl);
 
-        // Finish `unmount`: load non-zero `u_nb` / `u_qb`, run cleanups in reverse order, destroy `root_node_slot` if `destroyRoot !== 0`, then `__pui_freeInst(inst)`
-        for (slots, arr_loc, arr_name, dst_loc) in [
-            (unit.node_slots, self.k.inst_nb, "__pui_INST_NB", unit.u_nb),
-            (unit.num_slots, self.k.inst_qb, "__pui_INST_QB", unit.u_qb),
-        ] {
-            if slots > 0 {
-                let cv = unit
-                    .unmount
-                    .capture_parent_local(arr_loc, arr_name, true, false)?;
-                unit.unmount.emit(Instruction::GetVarRef(cv));
-                unit.unmount.emit(Instruction::GetArg(0));
-                unit.unmount.emit(Instruction::GetArrayEl);
-                unit.unmount.emit(Instruction::PutLocal(dst_loc));
-            }
-        }
-        for cleanup in unit.cleanups.iter().rev() {
-            match cleanup {
-                UnmountCleanup::TextInputNode { node_slot } => {
-                    let unreg_cv = unit.unmount.capture_parent_local(
-                        self.k.unreg_text_input,
-                        "__pui_unregisterTextInput",
-                        false,
-                        false,
-                    )?;
-                    unit.unmount.emit(Instruction::GetVarRef(unreg_cv));
-                    Self::emit_read_nodes_slot(
-                        &mut unit.unmount,
-                        self.k.nodes,
-                        unit.u_nb,
-                        *node_slot,
-                    )?;
-                    unit.unmount.emit(Instruction::Call(1));
-                    unit.unmount.emit(Instruction::Drop);
-                }
-                UnmountCleanup::ScrollNode { node_slot } => {
-                    let unreg_cv = unit.unmount.capture_parent_local(
-                        self.k.unreg_scroll,
-                        "__pui_unregisterScrollContainer",
-                        false,
-                        false,
-                    )?;
-                    unit.unmount.emit(Instruction::GetVarRef(unreg_cv));
-                    Self::emit_read_nodes_slot(
-                        &mut unit.unmount,
-                        self.k.nodes,
-                        unit.u_nb,
-                        *node_slot,
-                    )?;
-                    unit.unmount.emit(Instruction::Call(1));
-                    unit.unmount.emit(Instruction::Drop);
-                }
-                UnmountCleanup::PopFocusScope { scope_num_slot } => {
-                    let pop_cv = unit.unmount.capture_parent_local(
-                        self.k.pop_focus_scope,
-                        "__pui_popFocusScope",
-                        false,
-                        false,
-                    )?;
-                    let skip_p = unit.unmount.new_label();
-                    let sc_tmp =
-                        unit.unmount
-                            .alloc_local(None, false, false, TsTypeHint::Number)?;
-                    Self::emit_read_nums_slot(
-                        &mut unit.unmount,
-                        self.k.nums,
-                        unit.u_qb,
-                        *scope_num_slot,
-                    )?;
-                    unit.unmount.push_i32(0);
-                    unit.unmount.emit(Instruction::BitOr);
-                    unit.unmount.emit(Instruction::SetLocal(sc_tmp));
-                    unit.unmount.push_i32(0);
-                    unit.unmount.emit(Instruction::Gt);
-                    unit.unmount.emit_jump(JumpOp::IfFalse, skip_p);
-                    unit.unmount.emit(Instruction::GetVarRef(pop_cv));
-                    unit.unmount.emit(Instruction::GetLocal(sc_tmp));
-                    unit.unmount.emit(Instruction::Call(1));
-                    unit.unmount.emit(Instruction::Drop);
-                    unit.unmount.bind_label(skip_p)?;
-                }
-                UnmountCleanup::ChildUnit {
-                    inst_num_slot,
-                    root_node_slot: _,
-                    unmount_fn: (uf_name, uf_loc),
-                    always_destroy_host,
-                } => {
-                    let ci_tmp =
-                        unit.unmount
-                            .alloc_local(None, false, false, TsTypeHint::Number)?;
-                    let skip_ci = unit.unmount.new_label();
-                    Self::emit_read_nums_slot(
-                        &mut unit.unmount,
-                        self.k.nums,
-                        unit.u_qb,
-                        *inst_num_slot,
-                    )?;
-                    unit.unmount.push_i32(0);
-                    unit.unmount.emit(Instruction::BitOr);
-                    unit.unmount.emit(Instruction::SetLocal(ci_tmp));
-                    unit.unmount.push_i32(0);
-                    unit.unmount.emit(Instruction::Gt);
-                    unit.unmount.emit_jump(JumpOp::IfFalse, skip_ci);
-                    let uf_cv = unit
-                        .unmount
-                        .capture_parent_local(*uf_loc, uf_name, false, false)?;
-                    unit.unmount.emit(Instruction::GetVarRef(uf_cv));
-                    unit.unmount.emit(Instruction::GetLocal(ci_tmp));
-                    if *always_destroy_host {
-                        unit.unmount.push_i32(1);
-                    } else {
-                        unit.unmount.emit(Instruction::GetArg(1));
-                    }
-                    unit.unmount.emit(Instruction::Call(2));
-                    unit.unmount.emit(Instruction::Drop);
-                    unit.unmount.bind_label(skip_ci)?;
-                }
-                UnmountCleanup::BranchRegion {
-                    region_num_slot,
-                    branch_unmounts,
-                } => {
-                    let reg_tmp =
-                        unit.unmount
-                            .alloc_local(None, false, false, TsTypeHint::Number)?;
-                    let skip_r = unit.unmount.new_label();
-                    Self::emit_read_nums_slot(
-                        &mut unit.unmount,
-                        self.k.nums,
-                        unit.u_qb,
-                        *region_num_slot,
-                    )?;
-                    unit.unmount.push_i32(0);
-                    unit.unmount.emit(Instruction::BitOr);
-                    unit.unmount.emit(Instruction::SetLocal(reg_tmp));
-                    unit.unmount.push_i32(0);
-                    unit.unmount.emit(Instruction::Gt);
-                    unit.unmount.emit_jump(JumpOp::IfFalse, skip_r);
-
-                    let bi_cv = unit.unmount.capture_parent_local(
-                        self.k.branch_inst,
-                        "__pui_branchInst",
-                        false,
-                        false,
-                    )?;
-                    for (b_idx, u_opt) in branch_unmounts.iter().enumerate() {
-                        let Some((uf_name, uf_loc)) = u_opt else {
-                            continue;
-                        };
-                        let b_inst_tmp =
-                            unit.unmount
-                                .alloc_local(None, false, false, TsTypeHint::Number)?;
-                        let skip_b = unit.unmount.new_label();
-                        unit.unmount.emit(Instruction::GetVarRef(bi_cv));
-                        unit.unmount.emit(Instruction::GetLocal(reg_tmp));
-                        unit.unmount.push_i32(b_idx as i32);
-                        unit.unmount.emit(Instruction::Call(2));
-                        unit.unmount.emit(Instruction::SetLocal(b_inst_tmp));
-                        unit.unmount.push_i32(0);
-                        unit.unmount.emit(Instruction::Gt);
-                        unit.unmount.emit_jump(JumpOp::IfFalse, skip_b);
-
-                        let uf_cv = unit
-                            .unmount
-                            .capture_parent_local(*uf_loc, uf_name, false, false)?;
-                        unit.unmount.emit(Instruction::GetVarRef(uf_cv));
-                        unit.unmount.emit(Instruction::GetLocal(b_inst_tmp));
-                        // Always pass `1` so detached `keepAlive` branches ALSO destroy their host subtrees!
-                        unit.unmount.push_i32(1);
-                        unit.unmount.emit(Instruction::Call(2));
-                        unit.unmount.emit(Instruction::Drop);
-                        unit.unmount.bind_label(skip_b)?;
-                    }
-
-                    let fr_cv = unit.unmount.capture_parent_local(
-                        self.k.free_region,
-                        "__pui_freeRegion",
-                        false,
-                        false,
-                    )?;
-                    unit.unmount.emit(Instruction::GetVarRef(fr_cv));
-                    unit.unmount.emit(Instruction::GetLocal(reg_tmp));
-                    unit.unmount.emit(Instruction::Call(1));
-                    unit.unmount.emit(Instruction::Drop);
-                    unit.unmount.bind_label(skip_r)?;
-                }
-                UnmountCleanup::ListRegion {
-                    region_num_slot,
-                    row_unmount: (ru_name, ru_loc),
-                    arr_regs_bundle_local,
-                    always_destroy_host,
-                } => {
-                    let reg_tmp =
-                        unit.unmount
-                            .alloc_local(None, false, false, TsTypeHint::Number)?;
-                    let skip_r = unit.unmount.new_label();
-                    Self::emit_read_nums_slot(
-                        &mut unit.unmount,
-                        self.k.nums,
-                        unit.u_qb,
-                        *region_num_slot,
-                    )?;
-                    unit.unmount.push_i32(0);
-                    unit.unmount.emit(Instruction::BitOr);
-                    unit.unmount.emit(Instruction::SetLocal(reg_tmp));
-                    unit.unmount.push_i32(0);
-                    unit.unmount.emit(Instruction::Gt);
-                    unit.unmount.emit_jump(JumpOp::IfFalse, skip_r);
-
-                    if let Some(regs_loc) = arr_regs_bundle_local {
-                        let regs_cv = unit.unmount.capture_parent_local(
-                            *regs_loc,
-                            "__pui_arr_regs",
-                            false,
-                            false,
-                        )?;
-                        let idx_t =
-                            unit.unmount
-                                .alloc_local(None, false, false, TsTypeHint::Number)?;
-                        let skip_rm = unit.unmount.new_label();
-                        unit.unmount.emit(Instruction::GetVarRef(regs_cv));
-                        unit.unmount.get_field2("indexOf")?;
-                        unit.unmount.emit(Instruction::GetLocal(reg_tmp));
-                        unit.unmount.emit(Instruction::CallMethod(1));
-                        unit.unmount.emit(Instruction::SetLocal(idx_t));
-                        unit.unmount.push_i32(0);
-                        unit.unmount.emit(Instruction::Gte);
-                        unit.unmount.emit_jump(JumpOp::IfFalse, skip_rm);
-                        unit.unmount.emit(Instruction::GetVarRef(regs_cv));
-                        unit.unmount.get_field2("splice")?;
-                        unit.unmount.emit(Instruction::GetLocal(idx_t));
-                        unit.unmount.push_i32(1);
-                        unit.unmount.emit(Instruction::CallMethod(2));
-                        unit.unmount.emit(Instruction::Drop);
-                        unit.unmount.bind_label(skip_rm)?;
-                    }
-
-                    let rc_cv = unit.unmount.capture_parent_local(
-                        self.k.region_count,
-                        "__pui_regionCount",
-                        false,
-                        false,
-                    )?;
-                    let ri_cv = unit.unmount.capture_parent_local(
-                        self.k.region_inst,
-                        "__pui_regionInst",
-                        false,
-                        false,
-                    )?;
-                    let ru_cv = unit
-                        .unmount
-                        .capture_parent_local(*ru_loc, ru_name, false, false)?;
-                    let i_t = unit
-                        .unmount
-                        .alloc_local(None, false, false, TsTypeHint::Number)?;
-                    let n_t = unit
-                        .unmount
-                        .alloc_local(None, false, false, TsTypeHint::Number)?;
-                    unit.unmount.push_i32(0);
-                    unit.unmount.emit(Instruction::PutLocal(i_t));
-                    unit.unmount.emit(Instruction::GetVarRef(rc_cv));
-                    unit.unmount.emit(Instruction::GetLocal(reg_tmp));
-                    unit.unmount.emit(Instruction::Call(1));
-                    unit.unmount.emit(Instruction::PutLocal(n_t));
-                    let ltop = unit.unmount.new_label();
-                    let lend = unit.unmount.new_label();
-                    unit.unmount.bind_label(ltop)?;
-                    unit.unmount.emit(Instruction::GetLocal(i_t));
-                    unit.unmount.emit(Instruction::GetLocal(n_t));
-                    unit.unmount.emit(Instruction::Lt);
-                    unit.unmount.emit_jump(JumpOp::IfFalse, lend);
-                    unit.unmount.emit(Instruction::GetVarRef(ru_cv));
-                    unit.unmount.emit(Instruction::GetVarRef(ri_cv));
-                    unit.unmount.emit(Instruction::GetLocal(reg_tmp));
-                    unit.unmount.emit(Instruction::GetLocal(i_t));
-                    unit.unmount.emit(Instruction::Call(2));
-                    if *always_destroy_host {
-                        unit.unmount.push_i32(1);
-                    } else {
-                        unit.unmount.emit(Instruction::GetArg(1));
-                    }
-                    unit.unmount.emit(Instruction::Call(2));
-                    unit.unmount.emit(Instruction::Drop);
-                    unit.unmount.emit(Instruction::GetLocal(i_t));
-                    unit.unmount.push_i32(1);
-                    unit.unmount.emit(Instruction::Add);
-                    unit.unmount.emit(Instruction::PutLocal(i_t));
-                    unit.unmount.emit_jump(JumpOp::Goto, ltop);
-                    unit.unmount.bind_label(lend)?;
-
-                    let fr_cv = unit.unmount.capture_parent_local(
-                        self.k.free_region,
-                        "__pui_freeRegion",
-                        false,
-                        false,
-                    )?;
-                    unit.unmount.emit(Instruction::GetVarRef(fr_cv));
-                    unit.unmount.emit(Instruction::GetLocal(reg_tmp));
-                    unit.unmount.emit(Instruction::Call(1));
-                    unit.unmount.emit(Instruction::Drop);
-                    unit.unmount.bind_label(skip_r)?;
-                }
-                UnmountCleanup::FreeRegion { region_num_slot } => {
-                    let reg_tmp =
-                        unit.unmount
-                            .alloc_local(None, false, false, TsTypeHint::Number)?;
-                    let skip_r = unit.unmount.new_label();
-                    Self::emit_read_nums_slot(
-                        &mut unit.unmount,
-                        self.k.nums,
-                        unit.u_qb,
-                        *region_num_slot,
-                    )?;
-                    unit.unmount.push_i32(0);
-                    unit.unmount.emit(Instruction::BitOr);
-                    unit.unmount.emit(Instruction::SetLocal(reg_tmp));
-                    unit.unmount.push_i32(0);
-                    unit.unmount.emit(Instruction::Gt);
-                    unit.unmount.emit_jump(JumpOp::IfFalse, skip_r);
-                    let fr_cv = unit.unmount.capture_parent_local(
-                        self.k.free_region,
-                        "__pui_freeRegion",
-                        false,
-                        false,
-                    )?;
-                    unit.unmount.emit(Instruction::GetVarRef(fr_cv));
-                    unit.unmount.emit(Instruction::GetLocal(reg_tmp));
-                    unit.unmount.emit(Instruction::Call(1));
-                    unit.unmount.emit(Instruction::Drop);
-                    unit.unmount.bind_label(skip_r)?;
-                }
-                UnmountCleanup::DestroyNode { node_slot, always } => {
-                    let skip_d = unit.unmount.new_label();
-                    if !*always {
-                        unit.unmount.emit(Instruction::GetArg(1));
-                        unit.unmount.push_i32(0);
-                        unit.unmount.emit(Instruction::StrictEq);
-                        unit.unmount.emit_jump(JumpOp::IfTrue, skip_d);
-                    }
-                    let dest_cv = unit.unmount.capture_parent_local(
-                        self.k.destroy,
-                        "__pui_destroy",
-                        false,
-                        false,
-                    )?;
-                    unit.unmount.emit(Instruction::GetVarRef(dest_cv));
-                    Self::emit_read_nodes_slot(
-                        &mut unit.unmount,
-                        self.k.nodes,
-                        unit.u_nb,
-                        *node_slot,
-                    )?;
-                    unit.unmount.emit(Instruction::Call(1));
-                    unit.unmount.emit(Instruction::Drop);
-                    if !*always {
-                        unit.unmount.bind_label(skip_d)?;
-                    }
-                }
-            }
-        }
-
-        let destroyable_root_slots: Vec<usize> = roots
-            .iter()
-            .rev()
-            .filter_map(|r| match *r {
-                MountRoot::NodeSlot {
-                    slot,
-                    destroy_on_unmount: true,
-                } => Some(slot),
-                _ => None,
-            })
-            .collect();
-        if !destroyable_root_slots.is_empty() {
-            let skip_destroy = unit.unmount.new_label();
-            unit.unmount.emit(Instruction::GetArg(1));
-            unit.unmount.push_i32(0);
-            unit.unmount.emit(Instruction::StrictEq);
-            unit.unmount.emit_jump(JumpOp::IfTrue, skip_destroy);
-
-            let dest_cv =
-                unit.unmount
-                    .capture_parent_local(self.k.destroy, "__pui_destroy", false, false)?;
-            for &rslot in &destroyable_root_slots {
-                unit.unmount.emit(Instruction::GetVarRef(dest_cv));
-                Self::emit_read_nodes_slot(&mut unit.unmount, self.k.nodes, unit.u_nb, rslot)?;
-                unit.unmount.emit(Instruction::Call(1));
-                unit.unmount.emit(Instruction::Drop);
-            }
-            unit.unmount.bind_label(skip_destroy)?;
-        }
-
-        let free_cv =
-            unit.unmount
-                .capture_parent_local(self.k.free_inst, "__pui_freeInst", false, false)?;
-        unit.unmount.emit(Instruction::GetVarRef(free_cv));
-        unit.unmount.emit(Instruction::GetArg(0));
-        unit.unmount.emit(Instruction::Call(1));
-        unit.unmount.emit(Instruction::Drop);
-        unit.unmount.emit(Instruction::Undefined);
-        unit.unmount.emit(Instruction::Return);
+        // 4. Synthesize `unmount(inst, destroyRoot)` purely from `unit_plan.derive_expected_cleanups()`!
+        let unmount_uf = self.emit_unit_unmount_from_plan(&unit.unmount_name, &unit_plan)?;
 
         let mount_uf = unit.mount.finish("__pui_view.ts", self.schemas.clone())?;
         let patch_uf = unit.patch.finish("__pui_view.ts", self.schemas.clone())?;
-        let unmount_uf = unit.unmount.finish("__pui_view.ts", self.schemas.clone())?;
 
         let mount_loc = self
             .linker
@@ -1892,69 +1375,398 @@ impl<'a> ViewCompiler<'a> {
                 .push((unit.patch_name.clone(), mod_id, span, false));
         }
 
-        let mut emitted_cleanups: Vec<PlannedCleanup> = unit
-            .cleanups
-            .iter()
-            .map(UnmountCleanup::to_planned)
-            .collect();
-        for &rslot in &destroyable_root_slots {
-            emitted_cleanups.push(PlannedCleanup::DestroyNode {
-                node_slot: rslot,
-                always: false,
-            });
-        }
-        let unit_plan = ViewUnitPlan {
-            unit_id: unit.unit_id,
-            label: if report_name.is_empty() {
-                unit.plan_label.clone()
-            } else {
-                report_name.to_owned()
-            },
-            comp_type_id: unit.comp_type_id,
-            ctx_arg_count: unit.ctx_arg_count,
-            slot_counts: UnitSlotCounts {
-                nodes: unit.node_slots,
-                nums: unit.num_slots,
-                vals: unit.val_slots,
-                cap_nums: unit.cap_num_slots,
-                cap_strs: unit.cap_str_slots,
-                loc_nums: unit.loc_num_slots,
-                loc_strs: unit.loc_str_slots,
-            },
-            nodes: unit.plan_nodes,
-            roots: roots.iter().map(|r| r.to_planned()).collect(),
-            frag_region_num_slot: frag_region_slot.map(|(rs, _)| rs),
-            bindings: unit.plan_bindings,
-            handlers: unit.plan_handlers,
-            regions: unit.plan_regions,
-            child_units: unit.plan_child_units,
-            registrations: unit.plan_registrations,
-            direct_read_paths_d0: unit.read_paths_d0,
-            subtree_mask: computed_mask.clone(),
-            has_override_subtree_mask,
-            emitted_cleanups,
-        };
-        self.last_finalized_unit_id = unit.unit_id;
+        self.unit_unmount_fns
+            .insert(unit_plan.unit_id, (unit.unmount_name.clone(), unmount_loc));
+        self.last_finalized_unit_id = unit_plan.unit_id;
         self.view_plan.units.push(unit_plan);
-
-        let slot_report = ComponentSlotReport {
-            name: report_name.to_owned(),
-            node_slots: unit.node_slots,
-            num_slots: unit.num_slots,
-            cap_num_slots: unit.cap_num_slots,
-            cap_str_slots: unit.cap_str_slots,
-            loc_num_slots: unit.loc_num_slots,
-            loc_str_slots: unit.loc_str_slots,
-            val_slots: unit.val_slots,
-            subtree_dirty_words: computed_mask.words,
-        };
 
         Ok((
             (unit.mount_name, mount_loc),
             (unit.patch_name, patch_loc),
             (unit.unmount_name, unmount_loc),
-            slot_report,
         ))
+    }
+
+    /// Synthesize a unit's entire `unmount(inst, destroyRoot)` function purely from `ViewUnitPlan`
+    /// (`Implementation §2.12`) so mount/unmount lifecycle symmetry holds by construction.
+    fn emit_unit_unmount_from_plan(
+        &self,
+        unmount_name: &str,
+        unit_plan: &ViewUnitPlan,
+    ) -> Result<crate::engine::code::function::UnlinkedFunction, String> {
+        let mut ub = StackFnBuilder::new(Some(unmount_name));
+        ub.add_param("i", TsTypeHint::Number)?;
+        ub.add_param("d", TsTypeHint::Number)?;
+        let u_nb = ub.alloc_local(None, false, false, TsTypeHint::Number)?;
+        let u_qb = ub.alloc_local(None, false, false, TsTypeHint::Number)?;
+
+        let skip_dead = ub.new_label();
+        ub.emit(Instruction::GetArg(0));
+        ub.push_i32(0);
+        ub.emit(Instruction::Gt);
+        ub.emit_jump(JumpOp::IfTrue, skip_dead);
+        ub.emit(Instruction::Undefined);
+        ub.emit(Instruction::Return);
+        ub.bind_label(skip_dead)?;
+
+        for (slots, arr_loc, arr_name, dst_loc) in [
+            (
+                unit_plan.slot_counts.nodes,
+                self.k.inst_nb,
+                "__pui_INST_NB",
+                u_nb,
+            ),
+            (
+                unit_plan.slot_counts.nums,
+                self.k.inst_qb,
+                "__pui_INST_QB",
+                u_qb,
+            ),
+        ] {
+            if slots > 0 {
+                let cv = ub.capture_parent_local(arr_loc, arr_name, true, false)?;
+                ub.emit(Instruction::GetVarRef(cv));
+                ub.emit(Instruction::GetArg(0));
+                ub.emit(Instruction::GetArrayEl);
+                ub.emit(Instruction::PutLocal(dst_loc));
+            }
+        }
+
+        // Index planned regions and child units by their slot for O(1) lookup while iterating cleanups
+        let mut regions_by_slot: BTreeMap<usize, &PlannedRegion> = BTreeMap::new();
+        for reg in &unit_plan.regions {
+            regions_by_slot.insert(reg.region_num_slot, reg);
+        }
+        let mut children_by_slot: BTreeMap<usize, &PlannedChildUnit> = BTreeMap::new();
+        for ch in &unit_plan.child_units {
+            children_by_slot.insert(ch.inst_num_slot, ch);
+        }
+
+        let mut destroyable_root_slots: Vec<usize> = Vec::new();
+        for cleanup in &unit_plan.emitted_cleanups {
+            match *cleanup {
+                PlannedCleanup::TextInputNode { node_slot } => {
+                    let unreg_cv = ub.capture_parent_local(
+                        self.k.unreg_text_input,
+                        "__pui_unregisterTextInput",
+                        false,
+                        false,
+                    )?;
+                    ub.emit(Instruction::GetVarRef(unreg_cv));
+                    Self::emit_read_nodes_slot(&mut ub, self.k.nodes, u_nb, node_slot)?;
+                    ub.emit(Instruction::Call(1));
+                    ub.emit(Instruction::Drop);
+                }
+                PlannedCleanup::ScrollNode { node_slot } => {
+                    let unreg_cv = ub.capture_parent_local(
+                        self.k.unreg_scroll,
+                        "__pui_unregisterScrollContainer",
+                        false,
+                        false,
+                    )?;
+                    ub.emit(Instruction::GetVarRef(unreg_cv));
+                    Self::emit_read_nodes_slot(&mut ub, self.k.nodes, u_nb, node_slot)?;
+                    ub.emit(Instruction::Call(1));
+                    ub.emit(Instruction::Drop);
+                }
+                PlannedCleanup::PopFocusScope { scope_num_slot } => {
+                    let pop_cv = ub.capture_parent_local(
+                        self.k.pop_focus_scope,
+                        "__pui_popFocusScope",
+                        false,
+                        false,
+                    )?;
+                    let skip_p = ub.new_label();
+                    let sc_tmp = ub.alloc_local(None, false, false, TsTypeHint::Number)?;
+                    Self::emit_read_nums_slot(&mut ub, self.k.nums, u_qb, scope_num_slot)?;
+                    ub.push_i32(0);
+                    ub.emit(Instruction::BitOr);
+                    ub.emit(Instruction::SetLocal(sc_tmp));
+                    ub.push_i32(0);
+                    ub.emit(Instruction::Gt);
+                    ub.emit_jump(JumpOp::IfFalse, skip_p);
+                    ub.emit(Instruction::GetVarRef(pop_cv));
+                    ub.emit(Instruction::GetLocal(sc_tmp));
+                    ub.emit(Instruction::Call(1));
+                    ub.emit(Instruction::Drop);
+                    ub.bind_label(skip_p)?;
+                }
+                PlannedCleanup::ChildUnit {
+                    inst_num_slot,
+                    always_destroy_host,
+                } => {
+                    let Some(child) = children_by_slot.get(&inst_num_slot) else {
+                        continue;
+                    };
+                    let Some((uf_name, uf_loc)) = self.unit_unmount_fns.get(&child.child_unit_id)
+                    else {
+                        return Err(format!(
+                            "ViewPlan unmount: missing unmount fn for child unit {}",
+                            child.child_unit_id
+                        ));
+                    };
+                    let ci_tmp = ub.alloc_local(None, false, false, TsTypeHint::Number)?;
+                    let skip_ci = ub.new_label();
+                    Self::emit_read_nums_slot(&mut ub, self.k.nums, u_qb, inst_num_slot)?;
+                    ub.push_i32(0);
+                    ub.emit(Instruction::BitOr);
+                    ub.emit(Instruction::SetLocal(ci_tmp));
+                    ub.push_i32(0);
+                    ub.emit(Instruction::Gt);
+                    ub.emit_jump(JumpOp::IfFalse, skip_ci);
+                    let uf_cv = ub.capture_parent_local(*uf_loc, uf_name, false, false)?;
+                    ub.emit(Instruction::GetVarRef(uf_cv));
+                    ub.emit(Instruction::GetLocal(ci_tmp));
+                    if always_destroy_host {
+                        ub.push_i32(1);
+                    } else {
+                        ub.emit(Instruction::GetArg(1));
+                    }
+                    ub.emit(Instruction::Call(2));
+                    ub.emit(Instruction::Drop);
+                    ub.bind_label(skip_ci)?;
+                }
+                PlannedCleanup::BranchRegion {
+                    region_num_slot, ..
+                } => {
+                    let Some(reg) = regions_by_slot.get(&region_num_slot) else {
+                        continue;
+                    };
+                    let reg_tmp = ub.alloc_local(None, false, false, TsTypeHint::Number)?;
+                    let skip_r = ub.new_label();
+                    Self::emit_read_nums_slot(&mut ub, self.k.nums, u_qb, region_num_slot)?;
+                    ub.push_i32(0);
+                    ub.emit(Instruction::BitOr);
+                    ub.emit(Instruction::SetLocal(reg_tmp));
+                    ub.push_i32(0);
+                    ub.emit(Instruction::Gt);
+                    ub.emit_jump(JumpOp::IfFalse, skip_r);
+
+                    let bi_cv = ub.capture_parent_local(
+                        self.k.branch_inst,
+                        "__pui_branchInst",
+                        false,
+                        false,
+                    )?;
+                    for (b_idx, uid_opt) in reg.child_unit_ids.iter().enumerate() {
+                        let Some(cid) = uid_opt else {
+                            continue;
+                        };
+                        let Some((uf_name, uf_loc)) = self.unit_unmount_fns.get(cid) else {
+                            return Err(format!(
+                                "ViewPlan unmount: missing unmount fn for branch unit {cid}"
+                            ));
+                        };
+                        let b_inst_tmp = ub.alloc_local(None, false, false, TsTypeHint::Number)?;
+                        let skip_b = ub.new_label();
+                        ub.emit(Instruction::GetVarRef(bi_cv));
+                        ub.emit(Instruction::GetLocal(reg_tmp));
+                        ub.push_i32(b_idx as i32);
+                        ub.emit(Instruction::Call(2));
+                        ub.emit(Instruction::SetLocal(b_inst_tmp));
+                        ub.push_i32(0);
+                        ub.emit(Instruction::Gt);
+                        ub.emit_jump(JumpOp::IfFalse, skip_b);
+
+                        let uf_cv = ub.capture_parent_local(*uf_loc, uf_name, false, false)?;
+                        ub.emit(Instruction::GetVarRef(uf_cv));
+                        ub.emit(Instruction::GetLocal(b_inst_tmp));
+                        // Always pass `1` so detached `keepAlive` branches ALSO destroy their host subtrees!
+                        ub.push_i32(1);
+                        ub.emit(Instruction::Call(2));
+                        ub.emit(Instruction::Drop);
+                        ub.bind_label(skip_b)?;
+                    }
+
+                    let fr_cv = ub.capture_parent_local(
+                        self.k.free_region,
+                        "__pui_freeRegion",
+                        false,
+                        false,
+                    )?;
+                    ub.emit(Instruction::GetVarRef(fr_cv));
+                    ub.emit(Instruction::GetLocal(reg_tmp));
+                    ub.emit(Instruction::Call(1));
+                    ub.emit(Instruction::Drop);
+                    ub.bind_label(skip_r)?;
+                }
+                PlannedCleanup::ListRegion { region_num_slot } => {
+                    let Some(reg) = regions_by_slot.get(&region_num_slot) else {
+                        continue;
+                    };
+                    let Some(Some(row_uid)) = reg.child_unit_ids.first() else {
+                        continue;
+                    };
+                    let Some((ru_name, ru_loc)) = self.unit_unmount_fns.get(row_uid) else {
+                        return Err(format!(
+                            "ViewPlan unmount: missing unmount fn for row unit {row_uid}"
+                        ));
+                    };
+                    let always_destroy_host = matches!(reg.parent, PlannedParent::OverlayRoot);
+                    let arr_regs_bundle_local = self
+                        .list_region_arr_regs
+                        .get(&(unit_plan.unit_id, region_num_slot))
+                        .copied();
+
+                    let reg_tmp = ub.alloc_local(None, false, false, TsTypeHint::Number)?;
+                    let skip_r = ub.new_label();
+                    Self::emit_read_nums_slot(&mut ub, self.k.nums, u_qb, region_num_slot)?;
+                    ub.push_i32(0);
+                    ub.emit(Instruction::BitOr);
+                    ub.emit(Instruction::SetLocal(reg_tmp));
+                    ub.push_i32(0);
+                    ub.emit(Instruction::Gt);
+                    ub.emit_jump(JumpOp::IfFalse, skip_r);
+
+                    if let Some(regs_loc) = arr_regs_bundle_local {
+                        let regs_cv =
+                            ub.capture_parent_local(regs_loc, "__pui_arr_regs", false, false)?;
+                        let idx_t = ub.alloc_local(None, false, false, TsTypeHint::Number)?;
+                        let skip_rm = ub.new_label();
+                        ub.emit(Instruction::GetVarRef(regs_cv));
+                        ub.get_field2("indexOf")?;
+                        ub.emit(Instruction::GetLocal(reg_tmp));
+                        ub.emit(Instruction::CallMethod(1));
+                        ub.emit(Instruction::SetLocal(idx_t));
+                        ub.push_i32(0);
+                        ub.emit(Instruction::Gte);
+                        ub.emit_jump(JumpOp::IfFalse, skip_rm);
+                        ub.emit(Instruction::GetVarRef(regs_cv));
+                        ub.get_field2("splice")?;
+                        ub.emit(Instruction::GetLocal(idx_t));
+                        ub.push_i32(1);
+                        ub.emit(Instruction::CallMethod(2));
+                        ub.emit(Instruction::Drop);
+                        ub.bind_label(skip_rm)?;
+                    }
+
+                    let rc_cv = ub.capture_parent_local(
+                        self.k.region_count,
+                        "__pui_regionCount",
+                        false,
+                        false,
+                    )?;
+                    let ri_cv = ub.capture_parent_local(
+                        self.k.region_inst,
+                        "__pui_regionInst",
+                        false,
+                        false,
+                    )?;
+                    let ru_cv = ub.capture_parent_local(*ru_loc, ru_name, false, false)?;
+                    let i_t = ub.alloc_local(None, false, false, TsTypeHint::Number)?;
+                    let n_t = ub.alloc_local(None, false, false, TsTypeHint::Number)?;
+                    ub.push_i32(0);
+                    ub.emit(Instruction::PutLocal(i_t));
+                    ub.emit(Instruction::GetVarRef(rc_cv));
+                    ub.emit(Instruction::GetLocal(reg_tmp));
+                    ub.emit(Instruction::Call(1));
+                    ub.emit(Instruction::PutLocal(n_t));
+                    let ltop = ub.new_label();
+                    let lend = ub.new_label();
+                    ub.bind_label(ltop)?;
+                    ub.emit(Instruction::GetLocal(i_t));
+                    ub.emit(Instruction::GetLocal(n_t));
+                    ub.emit(Instruction::Lt);
+                    ub.emit_jump(JumpOp::IfFalse, lend);
+                    ub.emit(Instruction::GetVarRef(ru_cv));
+                    ub.emit(Instruction::GetVarRef(ri_cv));
+                    ub.emit(Instruction::GetLocal(reg_tmp));
+                    ub.emit(Instruction::GetLocal(i_t));
+                    ub.emit(Instruction::Call(2));
+                    if always_destroy_host {
+                        ub.push_i32(1);
+                    } else {
+                        ub.emit(Instruction::GetArg(1));
+                    }
+                    ub.emit(Instruction::Call(2));
+                    ub.emit(Instruction::Drop);
+                    ub.emit(Instruction::GetLocal(i_t));
+                    ub.push_i32(1);
+                    ub.emit(Instruction::Add);
+                    ub.emit(Instruction::PutLocal(i_t));
+                    ub.emit_jump(JumpOp::Goto, ltop);
+                    ub.bind_label(lend)?;
+
+                    let fr_cv = ub.capture_parent_local(
+                        self.k.free_region,
+                        "__pui_freeRegion",
+                        false,
+                        false,
+                    )?;
+                    ub.emit(Instruction::GetVarRef(fr_cv));
+                    ub.emit(Instruction::GetLocal(reg_tmp));
+                    ub.emit(Instruction::Call(1));
+                    ub.emit(Instruction::Drop);
+                    ub.bind_label(skip_r)?;
+                }
+                PlannedCleanup::FreeRegion { region_num_slot } => {
+                    let reg_tmp = ub.alloc_local(None, false, false, TsTypeHint::Number)?;
+                    let skip_r = ub.new_label();
+                    Self::emit_read_nums_slot(&mut ub, self.k.nums, u_qb, region_num_slot)?;
+                    ub.push_i32(0);
+                    ub.emit(Instruction::BitOr);
+                    ub.emit(Instruction::SetLocal(reg_tmp));
+                    ub.push_i32(0);
+                    ub.emit(Instruction::Gt);
+                    ub.emit_jump(JumpOp::IfFalse, skip_r);
+                    let fr_cv = ub.capture_parent_local(
+                        self.k.free_region,
+                        "__pui_freeRegion",
+                        false,
+                        false,
+                    )?;
+                    ub.emit(Instruction::GetVarRef(fr_cv));
+                    ub.emit(Instruction::GetLocal(reg_tmp));
+                    ub.emit(Instruction::Call(1));
+                    ub.emit(Instruction::Drop);
+                    ub.bind_label(skip_r)?;
+                }
+                PlannedCleanup::DestroyNode {
+                    node_slot,
+                    always: true,
+                } => {
+                    let dest_cv =
+                        ub.capture_parent_local(self.k.destroy, "__pui_destroy", false, false)?;
+                    ub.emit(Instruction::GetVarRef(dest_cv));
+                    Self::emit_read_nodes_slot(&mut ub, self.k.nodes, u_nb, node_slot)?;
+                    ub.emit(Instruction::Call(1));
+                    ub.emit(Instruction::Drop);
+                }
+                PlannedCleanup::DestroyNode {
+                    node_slot,
+                    always: false,
+                } => {
+                    destroyable_root_slots.push(node_slot);
+                }
+            }
+        }
+
+        if !destroyable_root_slots.is_empty() {
+            let skip_destroy = ub.new_label();
+            ub.emit(Instruction::GetArg(1));
+            ub.push_i32(0);
+            ub.emit(Instruction::StrictEq);
+            ub.emit_jump(JumpOp::IfTrue, skip_destroy);
+
+            let dest_cv = ub.capture_parent_local(self.k.destroy, "__pui_destroy", false, false)?;
+            for &rslot in &destroyable_root_slots {
+                ub.emit(Instruction::GetVarRef(dest_cv));
+                Self::emit_read_nodes_slot(&mut ub, self.k.nodes, u_nb, rslot)?;
+                ub.emit(Instruction::Call(1));
+                ub.emit(Instruction::Drop);
+            }
+            ub.bind_label(skip_destroy)?;
+        }
+
+        let free_cv = ub.capture_parent_local(self.k.free_inst, "__pui_freeInst", false, false)?;
+        ub.emit(Instruction::GetVarRef(free_cv));
+        ub.emit(Instruction::GetArg(0));
+        ub.emit(Instruction::Call(1));
+        ub.emit(Instruction::Drop);
+        ub.emit(Instruction::Undefined);
+        ub.emit(Instruction::Return);
+
+        ub.finish("__pui_view.ts", self.schemas.clone())
     }
 
     fn emit_read_nodes_slot(
@@ -2106,15 +1918,8 @@ impl<'a> ViewCompiler<'a> {
         env: &mut ViewEnv,
         override_subtree_mask: Option<DirtyMask>,
         parent_reads: Option<&mut BTreeSet<ModelPath>>,
-    ) -> Result<
-        (
-            (String, u16),
-            (String, u16),
-            (String, u16),
-            ComponentSlotReport,
-        ),
-        String,
-    > {
+        is_app_component: bool,
+    ) -> Result<((String, u16), (String, u16), (String, u16)), String> {
         let (mut unit, ph) = self.open_unit(label, ctx_arg_hints)?;
         let m_parent = unit.mount_parent_arg();
         let m_anchor = unit.mount_anchor_arg();
@@ -2130,7 +1935,16 @@ impl<'a> ViewCompiler<'a> {
         if let Some(pr) = parent_reads {
             pr.extend(unit.read_paths_d0.iter().cloned());
         }
-        self.finalize_unit(unit, ph, &roots, mod_id, span, override_subtree_mask, label)
+        self.finalize_unit(
+            unit,
+            ph,
+            &roots,
+            mod_id,
+            span,
+            override_subtree_mask,
+            label,
+            is_app_component,
+        )
     }
 
     /// Compile a single JSX node or child list into a standalone `(mount, patch, unmount)` unit
@@ -2215,8 +2029,7 @@ impl<'a> ViewCompiler<'a> {
         self.emit_link_sibling_anchors(&mut unit, &roots, AnchorTarget::UnitArg(m_anchor))?;
 
         parent_reads.extend(unit.read_paths_d0.iter().cloned());
-        let (m, p, u, _) = self.finalize_unit(unit, ph, &roots, mod_id, span, None, label)?;
-        Ok((m, p, u))
+        self.finalize_unit(unit, ph, &roots, mod_id, span, None, label, false)
     }
 
     fn derive_child_closure_env(
@@ -2735,17 +2548,12 @@ impl<'a> ViewCompiler<'a> {
             )?;
         }
 
-        let unmount_list = branch_units.into_iter().map(|(_, _, u)| Some(u)).collect();
         unit.plan_regions.push(PlannedRegion {
             kind: PlannedRegionKind::MultiReturn,
             region_num_slot: region_slot,
             parent: parent.to_planned(),
             anchor: anchor.to_planned(),
             child_unit_ids: branch_unit_ids,
-        });
-        unit.cleanups.push(UnmountCleanup::BranchRegion {
-            region_num_slot: region_slot,
-            branch_unmounts: unmount_list,
         });
         Ok(vec![MountRoot::RegionSlot(region_slot)])
     }
@@ -3072,7 +2880,6 @@ impl<'a> ViewCompiler<'a> {
                 self.emit_index_region(unit, mod_id, owner_fn, &node, env, parent, anchor)
             }
             Some(ResolvedSymbol::Intrinsic(IntrinsicKind::RegionPortal)) => {
-                let cleanup_mark = unit.cleanups.len();
                 let overlay_roots = self.emit_jsx_children_list(
                     unit,
                     mod_id,
@@ -3084,25 +2891,16 @@ impl<'a> ViewCompiler<'a> {
                 )?;
                 self.emit_link_sibling_anchors(unit, &overlay_roots, AnchorTarget::Zero)?;
                 // Portal host nodes live in `overlay_root` (outside the enclosing parent subtree),
-                // so they MUST always be destroyed on unmount even when `destroyRoot == 0`!
-                // Insert BEFORE descendant cleanups so reverse-order unmount tears down nested
-                // child components/regions FIRST and destroys the portal root LAST (zero double-destroy).
+                // so marking `is_portal_root = true` ensures `ViewUnitPlan::derive_expected_cleanups`
+                // tears down nested child regions/components first and always destroys portal roots last.
                 for root in overlay_roots.iter().rev() {
                     if let MountRoot::NodeSlot {
                         slot,
                         destroy_on_unmount: true,
                     } = *root
+                        && let Some(pn) = unit.plan_nodes.iter_mut().find(|n| n.slot == slot)
                     {
-                        if let Some(pn) = unit.plan_nodes.iter_mut().find(|n| n.slot == slot) {
-                            pn.is_portal_root = true;
-                        }
-                        unit.cleanups.insert(
-                            cleanup_mark,
-                            UnmountCleanup::DestroyNode {
-                                node_slot: slot,
-                                always: true,
-                            },
-                        );
+                        pn.is_portal_root = true;
                     }
                 }
                 Ok(Vec::new())
@@ -4266,13 +4064,7 @@ impl<'a> ViewCompiler<'a> {
             anchor: anchor.to_planned(),
             child_unit_ids: vec![else_uid, then_uid],
         });
-        unit.cleanups.push(UnmountCleanup::BranchRegion {
-            region_num_slot: region_slot,
-            branch_unmounts: vec![
-                has_else.then_some(else_unit.2),
-                has_then.then_some(then_unit.2),
-            ],
-        });
+        let _ = (has_else, has_then, &else_unit, &then_unit);
         Ok(vec![MountRoot::RegionSlot(region_slot)])
     }
 
@@ -4298,7 +4090,6 @@ impl<'a> ViewCompiler<'a> {
         let mut branch_units = Vec::with_capacity(arms.len() + usize::from(else_payload.is_some()));
         let mut branch_unit_ids: Vec<Option<usize>> =
             Vec::with_capacity(arms.len() + usize::from(else_payload.is_some()));
-        let mut unmount_list = Vec::with_capacity(arms.len() + usize::from(else_payload.is_some()));
         let mut arm_branch_ids = Vec::with_capacity(arms.len());
         for (idx, (_, pl_opt)) in arms.iter().enumerate() {
             if let Some(pl) = pl_opt {
@@ -4312,12 +4103,10 @@ impl<'a> ViewCompiler<'a> {
                 )?;
                 arm_branch_ids.push(branch_units.len() as i32);
                 branch_unit_ids.push(Some(self.last_finalized_unit_id));
-                unmount_list.push(Some(u.2.clone()));
                 branch_units.push(u);
             } else {
                 arm_branch_ids.push(-1);
                 branch_unit_ids.push(None);
-                unmount_list.push(None);
                 branch_units.push(dummy_empty.clone());
             }
         }
@@ -4332,7 +4121,6 @@ impl<'a> ViewCompiler<'a> {
                 &mut unit.read_paths_d0,
             )?;
             branch_unit_ids.push(Some(self.last_finalized_unit_id));
-            unmount_list.push(Some(u.2.clone()));
             branch_units.push(u);
             idx
         } else {
@@ -4417,10 +4205,6 @@ impl<'a> ViewCompiler<'a> {
             parent: parent.to_planned(),
             anchor: anchor.to_planned(),
             child_unit_ids: branch_unit_ids,
-        });
-        unit.cleanups.push(UnmountCleanup::BranchRegion {
-            region_num_slot: region_slot,
-            branch_unmounts: unmount_list,
         });
         Ok(vec![MountRoot::RegionSlot(region_slot)])
     }
@@ -4604,13 +4388,7 @@ impl<'a> ViewCompiler<'a> {
             anchor: anchor.to_planned(),
             child_unit_ids: vec![else_uid, then_uid],
         });
-        unit.cleanups.push(UnmountCleanup::BranchRegion {
-            region_num_slot: region_slot,
-            branch_unmounts: vec![
-                has_else.then_some(else_unit.2),
-                has_then.then_some(then_unit.2),
-            ],
-        });
+        let _ = (has_else, has_then, &else_unit, &then_unit);
         Ok(vec![MountRoot::RegionSlot(region_slot)])
     }
 
@@ -4711,7 +4489,6 @@ impl<'a> ViewCompiler<'a> {
         let mut branch_units = Vec::with_capacity(match_arms.len() + usize::from(has_fb));
         let mut branch_unit_ids: Vec<Option<usize>> =
             Vec::with_capacity(match_arms.len() + usize::from(has_fb));
-        let mut unmount_list = Vec::with_capacity(match_arms.len() + usize::from(has_fb));
         for (idx, (_, pl_opt, extra)) in match_arms.iter().enumerate() {
             if let Some(pl) = pl_opt {
                 let u = self.compile_jsx_payload_unit(
@@ -4723,11 +4500,9 @@ impl<'a> ViewCompiler<'a> {
                     &mut unit.read_paths_d0,
                 )?;
                 branch_unit_ids.push(Some(self.last_finalized_unit_id));
-                unmount_list.push(Some(u.2.clone()));
                 branch_units.push(u);
             } else {
                 branch_unit_ids.push(None);
-                unmount_list.push(None);
                 branch_units.push(((String::new(), 0), (String::new(), 0), (String::new(), 0)));
             }
         }
@@ -4742,7 +4517,6 @@ impl<'a> ViewCompiler<'a> {
                 &mut unit.read_paths_d0,
             )?;
             branch_unit_ids.push(Some(self.last_finalized_unit_id));
-            unmount_list.push(Some(u.2.clone()));
             branch_units.push(u);
             idx
         } else {
@@ -4827,10 +4601,6 @@ impl<'a> ViewCompiler<'a> {
             parent: parent.to_planned(),
             anchor: anchor.to_planned(),
             child_unit_ids: branch_unit_ids,
-        });
-        unit.cleanups.push(UnmountCleanup::BranchRegion {
-            region_num_slot: region_slot,
-            branch_unmounts: unmount_list,
         });
         Ok(vec![MountRoot::RegionSlot(region_slot)])
     }
@@ -5312,7 +5082,7 @@ impl<'a> ViewCompiler<'a> {
             )?;
             self.emit_link_sibling_anchors(&mut r_unit, &r_roots, AnchorTarget::UnitArg(rm_anc))?;
             row_read_paths_d0.extend(r_unit.read_paths_d0.iter().cloned());
-            let (rm, rp, ru, _) = self.finalize_unit(
+            let (rm, rp, ru) = self.finalize_unit(
                 r_unit,
                 r_ph,
                 &r_roots,
@@ -5320,6 +5090,7 @@ impl<'a> ViewCompiler<'a> {
                 node.span,
                 None,
                 &format!("for_shrow_f{row_fn_id}"),
+                false,
             )?;
             ((rm, rp, ru), true)
         };
@@ -6011,7 +5782,7 @@ impl<'a> ViewCompiler<'a> {
             }
         }
 
-        if let Some((fb_slot, (_, _, fbu), fb_uid)) = fb_unit_opt {
+        if let Some((fb_slot, (_, _, _fbu), fb_uid)) = fb_unit_opt {
             unit.plan_child_units.push(PlannedChildUnit {
                 inst_num_slot: fb_slot,
                 root_node_slot: None,
@@ -6020,12 +5791,10 @@ impl<'a> ViewCompiler<'a> {
                 parent: parent.to_planned(),
                 anchor: anchor.to_planned(),
             });
-            unit.cleanups.push(UnmountCleanup::ChildUnit {
-                inst_num_slot: fb_slot,
-                root_node_slot: 0,
-                unmount_fn: fbu,
-                always_destroy_host: true,
-            });
+        }
+        if let Some(regs_loc) = arr_regs_bundle_local {
+            self.list_region_arr_regs
+                .insert((unit.unit_id, region_slot), regs_loc);
         }
         unit.plan_regions.push(PlannedRegion {
             kind: PlannedRegionKind::For,
@@ -6034,12 +5803,7 @@ impl<'a> ViewCompiler<'a> {
             anchor: anchor.to_planned(),
             child_unit_ids: vec![Some(row_unit_id)],
         });
-        unit.cleanups.push(UnmountCleanup::ListRegion {
-            region_num_slot: region_slot,
-            row_unmount: (ru_name, ru_loc),
-            arr_regs_bundle_local,
-            always_destroy_host: matches!(parent, ParentTarget::OverlayRoot),
-        });
+        let _ = (&ru_name, ru_loc);
         Ok(vec![MountRoot::RegionSlot(region_slot)])
     }
 
@@ -6595,12 +6359,7 @@ impl<'a> ViewCompiler<'a> {
             anchor: anchor.to_planned(),
             child_unit_ids: vec![Some(idx_row_uid)],
         });
-        unit.cleanups.push(UnmountCleanup::ListRegion {
-            region_num_slot: region_slot,
-            row_unmount: (ru_name, ru_loc),
-            arr_regs_bundle_local: None,
-            always_destroy_host: matches!(parent, ParentTarget::OverlayRoot),
-        });
+        let _ = (&ru_name, ru_loc);
         Ok(vec![MountRoot::RegionSlot(region_slot)])
     }
 
@@ -6671,9 +6430,6 @@ impl<'a> ViewCompiler<'a> {
                 .push(PlannedRegistration::FocusScope {
                     scope_num_slot: scope_slot,
                 });
-            unit.cleanups.push(UnmountCleanup::PopFocusScope {
-                scope_num_slot: scope_slot,
-            });
         } else {
             Self::emit_write_nums_slot(
                 &mut unit.mount,
@@ -6799,7 +6555,7 @@ impl<'a> ViewCompiler<'a> {
         for c in 0..parent_ctx {
             ctx_hints.push((format!("c{c}"), TsTypeHint::Number));
         }
-        let ((cm_name, cm_loc), (cp_name, cp_loc), (cu_name, cu_loc), slot_rep) = self
+        let ((cm_name, cm_loc), (cp_name, cp_loc), (_cu_name, _cu_loc)) = self
             .compile_component_unit(
                 &comp.local_name,
                 comp.module_id,
@@ -6809,11 +6565,9 @@ impl<'a> ViewCompiler<'a> {
                 &mut child_env,
                 None,
                 Some(&mut unit.read_paths_d0),
+                comp.role == crate::engine::compiler::ui::module_graph::ModuleRole::App,
             )?;
         let child_unit_id = self.last_finalized_unit_id;
-        if comp.role == crate::engine::compiler::ui::module_graph::ModuleRole::App {
-            self.component_reports.push(slot_rep);
-        }
 
         let child_inst_slot = unit.alloc_num_slot();
         let child_node_slot = unit.alloc_node_slot();
@@ -6891,12 +6645,6 @@ impl<'a> ViewCompiler<'a> {
             always_destroy_host: matches!(parent, ParentTarget::OverlayRoot),
             parent: parent.to_planned(),
             anchor: anchor.to_planned(),
-        });
-        unit.cleanups.push(UnmountCleanup::ChildUnit {
-            inst_num_slot: child_inst_slot,
-            root_node_slot: child_node_slot,
-            unmount_fn: (cu_name, cu_loc),
-            always_destroy_host: matches!(parent, ParentTarget::OverlayRoot),
         });
         Ok(vec![MountRoot::ChildHandleSlot(child_node_slot)])
     }
@@ -9488,8 +9236,6 @@ impl<'a> ViewCompiler<'a> {
 
         unit.plan_registrations
             .push(PlannedRegistration::TextInput { node_slot });
-        unit.cleanups
-            .push(UnmountCleanup::TextInputNode { node_slot });
         Ok(())
     }
 
@@ -9613,7 +9359,6 @@ impl<'a> ViewCompiler<'a> {
 
         unit.plan_registrations
             .push(PlannedRegistration::Scroll { node_slot });
-        unit.cleanups.push(UnmountCleanup::ScrollNode { node_slot });
         Ok(())
     }
 
@@ -10536,7 +10281,8 @@ impl<'a> ViewCompiler<'a> {
             BoundValue::LocalRecord { .. }
             | BoundValue::PropsObject(_)
             | BoundValue::SlotTemplate(_)
-            | BoundValue::CallbackArrow { .. } => {
+            | BoundValue::CallbackArrow { .. }
+            | BoundValue::HandlerLocal(_) => {
                 let b = if is_patch {
                     &mut unit.patch
                 } else {
@@ -12378,7 +12124,7 @@ impl<'a> ViewCompiler<'a> {
     }
 
     // ========================================================================
-    // Hoisted Static Event Handlers & Central Dispatcher (`Implementation §2.7`)
+    // Hoisted Event Handler Functions & Central Dispatcher (`Implementation §2.6`)
     // ========================================================================
 
     fn emit_hoisted_node_events(
@@ -12391,7 +12137,8 @@ impl<'a> ViewCompiler<'a> {
         env: &mut ViewEnv,
     ) -> Result<(), String> {
         let mut combined_mask = 0i32;
-        let mut arms: Vec<(i32, Vec<HandlerStmt>)> = Vec::new();
+        let mut arms: Vec<(i32, (String, u16))> = Vec::new();
+        let group_id = self.next_group_id;
 
         for (ev_mask, attr_val) in event_attrs {
             let Some((h_mod, h_fn, h_env)) =
@@ -12399,18 +12146,16 @@ impl<'a> ViewCompiler<'a> {
             else {
                 continue;
             };
-            let stmts = self.extract_hoisted_handler_stmts(unit, h_mod, h_fn, ev_mask, &h_env)?;
-            if !stmts.is_empty() {
-                combined_mask |= *ev_mask;
-                arms.push((*ev_mask, stmts));
-            }
+            let fn_ref =
+                self.compile_hoisted_handler_fn(unit, group_id, h_mod, h_fn, *ev_mask, &h_env)?;
+            combined_mask |= *ev_mask;
+            arms.push((*ev_mask, fn_ref));
         }
 
         if combined_mask == 0 || arms.is_empty() {
             return Ok(());
         }
 
-        let group_id = self.next_group_id;
         self.next_group_id += 1;
         self.event_groups.push(HoistedEventGroup { group_id, arms });
 
@@ -12496,16 +12241,19 @@ impl<'a> ViewCompiler<'a> {
         None
     }
 
-    fn extract_hoisted_handler_stmts(
+    /// Compile an event handler arrow directly as an ordinary hoisted function
+    /// `__pui_h_g{group_id}_e{ev_mask}(inst, cnb, csb, lnb, lsb, a0, a1) => void`
+    /// (`Implementation §2.6`, Step 7 — no `HandlerStmt` mini-language).
+    fn compile_hoisted_handler_fn(
         &mut self,
         unit: &mut UnitBuilders,
+        group_id: i32,
         mod_id: ModuleId,
         arrow_fn_id: FunctionId,
-        ev_mask: &i32,
+        ev_mask: i32,
         outer_env: &ViewEnv,
-    ) -> Result<Vec<HandlerStmt>, String> {
+    ) -> Result<(String, u16), String> {
         let mut h_env = self.derive_child_closure_env(mod_id, arrow_fn_id, outer_env);
-        // Bind handler event parameter 0 (`val`, `offset`, `dir`, `e`) and parameter 1 (`e` for `onSwipe(dir, e)`)
         let param_cnt = self.prog.modules[mod_id].tree.functions[arrow_fn_id]
             .parameters
             .len();
@@ -12513,66 +12261,378 @@ impl<'a> ViewCompiler<'a> {
             h_env.args.insert(
                 p as u16,
                 BoundValue::UnitArg {
-                    arg_idx: (1000 + p) as u16, // sentinel `1000` = `evArg0`, `1001` = `evArg1`
-                    is_string: matches!(*ev_mask, EVT_INPUT | EVT_SUBMIT | EVT_SWIPE),
+                    arg_idx: (1000 + p) as u16, // sentinel `1000` = `evArg0` (`Arg(5)`), `1001` = `evArg1` (`Arg(6)`)
+                    is_string: matches!(ev_mask, EVT_INPUT | EVT_SUBMIT | EVT_SWIPE),
                 },
             );
         }
         self.bind_function_param_locals(mod_id, arrow_fn_id, &mut h_env);
 
-        let mut stmts = Vec::new();
+        let fn_name = format!("__pui_h_g{group_id}_e{ev_mask}");
+        let mut hb = StackFnBuilder::new(Some(&fn_name));
+        hb.add_param("inst", TsTypeHint::Number)?;
+        hb.add_param("cnb", TsTypeHint::Number)?;
+        hb.add_param("csb", TsTypeHint::Number)?;
+        hb.add_param("lnb", TsTypeHint::Number)?;
+        hb.add_param("lsb", TsTypeHint::Number)?;
+        hb.add_param("a0", TsTypeHint::Unknown)?;
+        hb.add_param("a1", TsTypeHint::Unknown)?;
+
         let ops_len = self.prog.modules[mod_id].tree.functions[arrow_fn_id]
             .ops
             .len();
-        let mut cursor = 0usize;
+        let mut local_slots: BTreeMap<u16, u16> = BTreeMap::new();
+        self.emit_handler_ir_slice(
+            unit,
+            &mut hb,
+            mod_id,
+            arrow_fn_id,
+            0..ops_len,
+            &mut h_env,
+            &mut local_slots,
+            ev_mask,
+            None,
+            None,
+            0,
+        )?;
+        hb.emit(Instruction::Undefined);
+        hb.emit(Instruction::Return);
 
-        while cursor < ops_len {
-            // 1. Direct `tx(targetSlice, arg1, ...)` call!
-            if let Some((next_c, stmt)) =
-                self.try_extract_handler_tx_call(unit, mod_id, arrow_fn_id, cursor, &mut h_env)?
-            {
-                stmts.push(stmt);
-                cursor = next_c;
-                continue;
-            }
-
-            // 2. Callback prop forwarding `props.onSelect(arg)` / `props.onChange(!props.checked)` / `props.onScroll?.(off)`!
-            if let Some((next_c, mut sub_stmts)) = self.try_extract_handler_prop_callback_call(
-                unit,
-                mod_id,
-                arrow_fn_id,
-                cursor,
-                ev_mask,
-                &mut h_env,
-            )? {
-                stmts.append(&mut sub_stmts);
-                cursor = next_c;
-                continue;
-            }
-
-            // 3. `local` transient state write `ui.open = !ui.open;` / `ui.offset = off;`!
-            if let Some((next_c, stmt)) =
-                self.try_extract_handler_local_write(unit, mod_id, arrow_fn_id, cursor, &mut h_env)?
-            {
-                stmts.push(stmt);
-                cursor = next_c;
-                continue;
-            }
-
-            cursor += 1;
-        }
-
-        Ok(stmts)
+        let uf = hb.finish("__pui_handler.ts", self.schemas.clone())?;
+        let loc =
+            self.linker
+                .bundle
+                .alloc_local(Some(&fn_name), false, false, TsTypeHint::Unknown)?;
+        let c = self.linker.bundle.add_child(uf)?;
+        self.fn_inits.push((loc, c));
+        Ok((fn_name, loc))
     }
 
-    fn try_extract_handler_tx_call(
+    #[allow(clippy::too_many_arguments)]
+    fn emit_handler_ir_slice(
         &mut self,
         unit: &mut UnitBuilders,
+        hb: &mut StackFnBuilder,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+        range: Range<usize>,
+        h_env: &mut ViewEnv,
+        local_slots: &mut BTreeMap<u16, u16>,
+        ev_mask: i32,
+        expected_kind: Option<FlatScalarKind>,
+        inline_ret: Option<(LabelId, u16)>,
+        depth: usize,
+    ) -> Result<(), String> {
+        if depth > 16 || range.is_empty() {
+            return Ok(());
+        }
+
+        // Pre-allocate labels for every internal jump target inside `range` (including `range.end`)
+        let mut op_labels: BTreeMap<usize, LabelId> = BTreeMap::new();
+        {
+            let ops = &self.prog.modules[mod_id].tree.functions[fn_id].ops;
+            for idx in range.clone() {
+                if let IrOp::Bytecode(
+                    Instruction::IfFalse(t) | Instruction::IfTrue(t) | Instruction::Goto(t),
+                ) = ops[idx].op
+                {
+                    let tu = t as usize;
+                    if tu >= range.start && tu <= range.end {
+                        op_labels.entry(tu).or_insert_with(|| hb.new_label());
+                    }
+                }
+            }
+        }
+
+        let mut idx = range.start;
+        while idx < range.end {
+            if let Some(&lbl) = op_labels.get(&idx) {
+                hb.bind_label(lbl)?;
+            }
+
+            // 1. Direct `tx(targetSlice, ...args)` or `update(targetSlice, d => ...)` call
+            if let Some(next_idx) = self.try_emit_handler_tx_call(
+                unit,
+                hb,
+                mod_id,
+                fn_id,
+                idx,
+                range.end,
+                h_env,
+                local_slots,
+                ev_mask,
+                &op_labels,
+                depth,
+            )? {
+                idx = next_idx;
+                continue;
+            }
+
+            // 2. Callback prop call `props.onSelect(arg0, ...)` or destructured `onSelect(arg0, ...)`
+            if let Some(next_idx) = self.try_emit_handler_callback_call(
+                unit,
+                hb,
+                mod_id,
+                fn_id,
+                idx,
+                range.end,
+                h_env,
+                local_slots,
+                ev_mask,
+                &op_labels,
+                depth,
+            )? {
+                idx = next_idx;
+                continue;
+            }
+
+            // 3. `local` transient field write (`ui.open = ...`, `ui.hits += d`, `ui.hits++`)
+            if let Some(next_idx) = self.try_emit_handler_local_write(
+                unit,
+                hb,
+                mod_id,
+                fn_id,
+                idx,
+                range.end,
+                h_env,
+                local_slots,
+                ev_mask,
+                &op_labels,
+                depth,
+            )? {
+                idx = next_idx;
+                continue;
+            }
+
+            // 4. `local` transient field read (`ui.open`, `ui.hits`, `ui.text`)
+            if idx + 1 < range.end
+                && !op_labels.contains_key(&(idx + 1))
+                && let Some(BoundValue::LocalRecord { fields }) =
+                    self.resolve_bound_value_of_slice(mod_id, fn_id, idx..(idx + 1), h_env)
+                && let IrOp::Bytecode(Instruction::GetField(kc)) =
+                    self.prog.modules[mod_id].tree.functions[fn_id].ops[idx + 1].op
+                && let Some(fnm) =
+                    ir_const_string(&self.prog.modules[mod_id].tree.functions[fn_id], kc)
+                && let Some(slot) = fields.get(&fnm)
+            {
+                self.emit_handler_local_slot_read(hb, slot)?;
+                idx += 2;
+                continue;
+            }
+
+            // 5. Bound view expression / captured value read (`ModelPath`, `UnitArg`, `PropsObject.field`,
+            //    `PreambleLocal`, `CallerExpr`, `Const*`, `HandlerLocal`)
+            if let Some(next_idx) = self.try_emit_handler_bound_read(
+                unit,
+                hb,
+                mod_id,
+                fn_id,
+                idx,
+                range.end,
+                h_env,
+                local_slots,
+                ev_mask,
+                expected_kind,
+                &op_labels,
+                depth,
+            )? {
+                idx = next_idx;
+                continue;
+            }
+
+            // 6. Ordinary JS bytecode instruction
+            let op_clone = crate::engine::compiler::ui::emitter::clone_spanned_ir_op(
+                &self.prog.modules[mod_id].tree.functions[fn_id].ops[idx],
+            )
+            .op;
+            match op_clone {
+                IrOp::Bytecode(Instruction::GetArg(a)) => match h_env.args.get(&a) {
+                    Some(BoundValue::UnitArg { arg_idx: 1000, .. }) => {
+                        hb.emit(Instruction::GetArg(5));
+                    }
+                    Some(BoundValue::UnitArg { arg_idx: 1001, .. }) => {
+                        hb.emit(Instruction::GetArg(6));
+                    }
+                    Some(BoundValue::HandlerLocal(hloc)) => {
+                        hb.emit(Instruction::GetLocal(*hloc));
+                    }
+                    _ => hb.emit(Instruction::Undefined),
+                },
+                IrOp::Bytecode(Instruction::GetLocal(l) | Instruction::GetLocalCheck(l)) => {
+                    if let Some(&sl) = local_slots.get(&l) {
+                        hb.emit(Instruction::GetLocal(sl));
+                    } else if let Some(BoundValue::UnitArg { arg_idx: 1000, .. }) =
+                        h_env.locals.get(&l)
+                    {
+                        hb.emit(Instruction::GetArg(5));
+                    } else if let Some(BoundValue::UnitArg { arg_idx: 1001, .. }) =
+                        h_env.locals.get(&l)
+                    {
+                        hb.emit(Instruction::GetArg(6));
+                    } else if let Some(BoundValue::HandlerLocal(hloc)) = h_env.locals.get(&l) {
+                        hb.emit(Instruction::GetLocal(*hloc));
+                    } else {
+                        hb.emit(Instruction::Undefined);
+                    }
+                }
+                IrOp::Bytecode(
+                    Instruction::PutLocal(l)
+                    | Instruction::PutLocalCheck(l)
+                    | Instruction::InitializeLocal(l),
+                ) => {
+                    let sl = if let Some(&s) = local_slots.get(&l) {
+                        s
+                    } else {
+                        let s = hb.alloc_local(None, false, false, TsTypeHint::Unknown)?;
+                        local_slots.insert(l, s);
+                        s
+                    };
+                    // If a local is written dynamically inside the handler body, drop any stale
+                    // static binding so subsequent reads read the handler local slot.
+                    h_env.locals.remove(&l);
+                    hb.emit(Instruction::PutLocal(sl));
+                }
+                IrOp::Bytecode(Instruction::SetLocal(l) | Instruction::SetLocalCheck(l)) => {
+                    let sl = if let Some(&s) = local_slots.get(&l) {
+                        s
+                    } else {
+                        let s = hb.alloc_local(None, false, false, TsTypeHint::Unknown)?;
+                        local_slots.insert(l, s);
+                        s
+                    };
+                    h_env.locals.remove(&l);
+                    hb.emit(Instruction::SetLocal(sl));
+                }
+                IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) => {
+                    if let Some((b_loc, is_lex, b_name)) =
+                        self.resolve_closure_to_bundle_local(mod_id, fn_id, cv)
+                    {
+                        let mcv = hb.capture_parent_local(b_loc, &b_name, is_lex, false)?;
+                        hb.emit(if is_lex {
+                            Instruction::GetVarRefCheck(mcv)
+                        } else {
+                            Instruction::GetVarRef(mcv)
+                        });
+                    } else if let Some(gname) = self.prog.resolve_fn_global_name(mod_id, fn_id, cv)
+                    {
+                        let g_cv = self.linker.ensure_global(&gname)?;
+                        let mg = hb.capture_parent_global(g_cv, &gname)?;
+                        hb.emit(Instruction::GetVar(mg));
+                    } else {
+                        hb.emit(Instruction::Undefined);
+                    }
+                }
+                IrOp::Bytecode(Instruction::GetVar(cv) | Instruction::GetVarUndef(cv)) => {
+                    if let Some(gname) = self.prog.resolve_fn_global_name(mod_id, fn_id, cv) {
+                        let g_cv = self.linker.ensure_global(&gname)?;
+                        let mg = hb.capture_parent_global(g_cv, &gname)?;
+                        hb.emit(Instruction::GetVar(mg));
+                    } else {
+                        hb.emit(Instruction::Undefined);
+                    }
+                }
+                IrOp::Bytecode(Instruction::GetField(kc)) => {
+                    if let Some(fnm) =
+                        ir_const_string(&self.prog.modules[mod_id].tree.functions[fn_id], kc)
+                    {
+                        hb.get_field(&fnm)?;
+                    }
+                }
+                IrOp::Bytecode(Instruction::GetField2(kc)) => {
+                    if let Some(fnm) =
+                        ir_const_string(&self.prog.modules[mod_id].tree.functions[fn_id], kc)
+                    {
+                        hb.get_field2(&fnm)?;
+                    }
+                }
+                IrOp::Bytecode(Instruction::PutField(kc)) => {
+                    if let Some(fnm) =
+                        ir_const_string(&self.prog.modules[mod_id].tree.functions[fn_id], kc)
+                    {
+                        hb.put_field(&fnm)?;
+                    }
+                }
+                IrOp::Bytecode(Instruction::DefineField(kc)) => {
+                    if let Some(fnm) =
+                        ir_const_string(&self.prog.modules[mod_id].tree.functions[fn_id], kc)
+                    {
+                        hb.define_field(&fnm)?;
+                    }
+                }
+                IrOp::Bytecode(Instruction::Return) => {
+                    if let Some((ret_lbl, ret_loc)) = inline_ret {
+                        hb.emit(Instruction::PutLocal(ret_loc));
+                        hb.emit_jump(JumpOp::Goto, ret_lbl);
+                    } else {
+                        hb.emit(Instruction::Return);
+                    }
+                }
+                IrOp::Bytecode(Instruction::IfFalse(t)) => {
+                    if let Some(&lbl) = op_labels.get(&(t as usize)) {
+                        hb.emit_jump(JumpOp::IfFalse, lbl);
+                    }
+                }
+                IrOp::Bytecode(Instruction::IfTrue(t)) => {
+                    if let Some(&lbl) = op_labels.get(&(t as usize)) {
+                        hb.emit_jump(JumpOp::IfTrue, lbl);
+                    }
+                }
+                IrOp::Bytecode(Instruction::Goto(t)) => {
+                    if let Some(&lbl) = op_labels.get(&(t as usize)) {
+                        hb.emit_jump(JumpOp::Goto, lbl);
+                    }
+                }
+                IrOp::TemplateCall {
+                    argument_count,
+                    method: _,
+                } => {
+                    hb.emit(Instruction::CallMethod(argument_count as u16));
+                }
+                IrOp::PushConstant(kc) => {
+                    match &self.prog.modules[mod_id].tree.functions[fn_id].constants[kc as usize] {
+                        IrConstant::Primitive(PrimitiveValue::String(s))
+                        | IrConstant::AtomString(s) => {
+                            hb.push_str(&s.to_utf8_lossy())?;
+                        }
+                        IrConstant::Primitive(PrimitiveValue::Float(f)) => hb.push_f64(*f)?,
+                        IrConstant::Primitive(PrimitiveValue::Int(n)) => hb.push_i32(*n),
+                        _ => hb.emit(Instruction::Undefined),
+                    }
+                }
+                IrOp::Bytecode(insn)
+                    if !matches!(
+                        insn,
+                        Instruction::SetLocalUninitialized(_) | Instruction::CloseLocal(_)
+                    ) =>
+                {
+                    hb.emit(insn);
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+
+        if let Some(&lbl) = op_labels.get(&range.end) {
+            hb.bind_label(lbl)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_emit_handler_tx_call(
+        &mut self,
+        unit: &mut UnitBuilders,
+        hb: &mut StackFnBuilder,
         mod_id: ModuleId,
         fn_id: FunctionId,
         cursor: usize,
+        limit: usize,
         h_env: &mut ViewEnv,
-    ) -> Result<Option<(usize, HandlerStmt)>, String> {
+        local_slots: &mut BTreeMap<u16, u16>,
+        ev_mask: i32,
+        op_labels: &BTreeMap<usize, LabelId>,
+        depth: usize,
+    ) -> Result<Option<usize>, String> {
         enum CallKind {
             Tx(usize),
             InlineUpdate,
@@ -12594,7 +12654,7 @@ impl<'a> ViewCompiler<'a> {
         let (call_pc, mut argc, arg_slices) = {
             let ops = &self.prog.modules[mod_id].tree.functions[fn_id].ops;
             let mut found = None;
-            for cand in (cursor + 2)..ops.len() {
+            for cand in (cursor + 2)..limit {
                 if let IrOp::Bytecode(Instruction::Call(ac_u16)) = ops[cand].op
                     && ac_u16 >= 1
                     && let Some(slices) =
@@ -12625,63 +12685,966 @@ impl<'a> ViewCompiler<'a> {
         };
 
         let txm = self.tx_out.txs[tx_idx].clone();
-
-        // Resolve target slice (`arg_slices[0]`) -> `LensKind` + optional captured row key(s)!
         let target_bv =
             self.resolve_bound_value_of_slice(mod_id, fn_id, arg_slices[0].clone(), h_env);
-        let (lens_id, row_key, extra_outer_keys) =
+        let (lens_id, row_key_cap, extra_outer_key_caps) =
             self.resolve_handler_target_lens(unit, target_bv.as_ref(), &txm.slice_type)?;
 
-        // Extract scalar payload arguments `arg_slices[1..argc]`!
-        let mut scalar_args = Vec::with_capacity((argc - 1) + extra_outer_keys.len());
+        // Check whether every user payload argument is a flat scalar (or inferred scalar)
+        let mut scalar_kinds = Vec::with_capacity(argc - 1);
         let mut all_scalar = true;
         for (ai, ar) in arg_slices[1..argc].iter().enumerate() {
-            let sk = match txm.user_arg_shapes.get(ai).and_then(|s| s.as_ref()) {
-                Some(FlatArgShape::Scalar(k)) => *k,
-                None => self.infer_handler_arg_scalar_kind(mod_id, fn_id, ar.clone(), h_env),
+            match txm.user_arg_shapes.get(ai).and_then(|s| s.as_ref()) {
+                Some(FlatArgShape::Scalar(k)) => scalar_kinds.push(*k),
+                None => scalar_kinds.push(self.infer_handler_arg_scalar_kind(
+                    mod_id,
+                    fn_id,
+                    ar.clone(),
+                    h_env,
+                )),
                 _ => {
                     all_scalar = false;
                     break;
                 }
-            };
-            if let Some(hexpr) =
-                self.extract_handler_scalar_expr(unit, mod_id, fn_id, ar.clone(), sk, h_env)?
-            {
-                scalar_args.push((sk, hexpr));
-            } else {
-                all_scalar = false;
-                break;
             }
         }
 
         if all_scalar {
-            scalar_args.extend(extra_outer_keys);
-            return Ok(Some((
-                call_pc + 1,
-                HandlerStmt::DispatchTx {
-                    tx_id: txm.tx_id,
-                    lens_id,
-                    row_key,
-                    scalar_args: Some(scalar_args),
-                    fallback_fn_local: None,
-                },
-            )));
+            // Evaluate all user payload expressions FIRST (into locals) so nested calls or
+            // arbitrary expressions never interleave with the AOT message builder!
+            let mut arg_locals = Vec::with_capacity(scalar_kinds.len());
+            for (ai, ar) in arg_slices[1..argc].iter().enumerate() {
+                let sk = scalar_kinds[ai];
+                let tmp = hb.alloc_local(None, false, false, TsTypeHint::Unknown)?;
+                self.emit_handler_ir_slice(
+                    unit,
+                    hb,
+                    mod_id,
+                    fn_id,
+                    ar.clone(),
+                    h_env,
+                    local_slots,
+                    ev_mask,
+                    Some(sk),
+                    None,
+                    depth + 1,
+                )?;
+                hb.emit(Instruction::PutLocal(tmp));
+                arg_locals.push((sk, tmp));
+            }
+
+            let bam_cv = hb.capture_parent_local(
+                self.k.begin_aot_msg,
+                "__pui_beginAotMessage",
+                false,
+                false,
+            )?;
+            let cam_cv = hb.capture_parent_local(
+                self.k.commit_aot_msg,
+                "__pui_commitAotMessage",
+                false,
+                false,
+            )?;
+            let as_loc = hb.alloc_local(None, false, false, TsTypeHint::Number)?;
+            hb.emit(Instruction::GetVarRef(bam_cv));
+            hb.emit(Instruction::Call(0));
+            hb.emit(Instruction::PutLocal(as_loc));
+
+            for (sk, tmp) in &arg_locals {
+                let (pfn_loc, pfn_name) = match sk {
+                    FlatScalarKind::Number => (self.k.push_arg_num, "__pui_pushArgNum"),
+                    FlatScalarKind::Boolean => (self.k.push_arg_bool, "__pui_pushArgBool"),
+                    FlatScalarKind::String => (self.k.push_arg_str, "__pui_pushArgStr"),
+                };
+                let pcv = hb.capture_parent_local(pfn_loc, pfn_name, false, false)?;
+                hb.emit(Instruction::GetVarRef(pcv));
+                hb.emit(Instruction::GetLocal(*tmp));
+                hb.emit(Instruction::Call(1));
+                hb.emit(Instruction::Drop);
+            }
+            for (sk, cap_off) in &extra_outer_key_caps {
+                let (pfn_loc, pfn_name) = match sk {
+                    FlatScalarKind::Number => (self.k.push_arg_num, "__pui_pushArgNum"),
+                    FlatScalarKind::Boolean => (self.k.push_arg_bool, "__pui_pushArgBool"),
+                    FlatScalarKind::String => (self.k.push_arg_str, "__pui_pushArgStr"),
+                };
+                let pcv = hb.capture_parent_local(pfn_loc, pfn_name, false, false)?;
+                hb.emit(Instruction::GetVarRef(pcv));
+                self.emit_handler_cap_slot_read(hb, *sk, *cap_off)?;
+                hb.emit(Instruction::Call(1));
+                hb.emit(Instruction::Drop);
+            }
+
+            hb.emit(Instruction::GetVarRef(cam_cv));
+            hb.push_i32(i32::from(txm.tx_id));
+            hb.push_i32(i32::from(lens_id));
+            match row_key_cap {
+                Some((false, off)) => {
+                    self.emit_handler_cap_slot_read(hb, FlatScalarKind::Number, off)?;
+                    hb.push_str("")?;
+                }
+                Some((true, off)) => {
+                    hb.push_i32(0);
+                    self.emit_handler_cap_slot_read(hb, FlatScalarKind::String, off)?;
+                }
+                None => {
+                    hb.push_i32(0);
+                    hb.push_str("")?;
+                }
+            }
+            hb.emit(Instruction::GetLocal(as_loc));
+            hb.push_i32((arg_locals.len() + extra_outer_key_caps.len()) as i32);
+            hb.emit(Instruction::Call(6));
+            hb.emit(Instruction::Drop);
+        } else {
+            // Non-scalar (`FlatRecord`, e.g. `{ x: 1, y: 2 }` or `Result`): synthesize a zero-capture
+            // argument-builder function and dispatch via `__pui_dispatch`!
+            let (fb_name, fb_loc) = self.synthesize_handler_complex_args_fn(
+                unit,
+                mod_id,
+                fn_id,
+                &arg_slices[1..],
+                h_env,
+            )?;
+            let disp_cv =
+                hb.capture_parent_local(self.k.dispatch_generic, "__pui_dispatch", false, false)?;
+            let fb_cv = hb.capture_parent_local(fb_loc, &fb_name, false, false)?;
+            hb.emit(Instruction::GetVarRef(disp_cv));
+            hb.push_i32(i32::from(txm.tx_id));
+            hb.emit(Instruction::ArrayFrom(0));
+            hb.emit(Instruction::GetVarRef(fb_cv));
+            hb.emit(Instruction::GetArg(0)); // `inst`
+            hb.emit(Instruction::Call(1));
+            hb.emit(Instruction::Call(3));
+            hb.emit(Instruction::Drop);
         }
 
-        // Non-scalar (`FlatRecord`, e.g. `{ x: 1, y: 2 }` or `Result`): synthesize a tiny zero-capture
-        // argument-builder function `(cnb, csb, ev0, ev1) => [arg1, ...]` and dispatch via `__pui_dispatch`!
-        let fb_fn =
-            self.synthesize_handler_complex_args_fn(unit, mod_id, fn_id, &arg_slices[1..], h_env)?;
-        Ok(Some((
-            call_pc + 1,
-            HandlerStmt::DispatchTx {
-                tx_id: txm.tx_id,
-                lens_id,
-                row_key,
-                scalar_args: None,
-                fallback_fn_local: Some((fb_fn.0, fb_fn.1, argc - 1)),
+        let consume_drop = call_pc + 1 < limit
+            && !op_labels.contains_key(&(call_pc + 1))
+            && matches!(
+                self.prog.modules[mod_id].tree.functions[fn_id].ops[call_pc + 1].op,
+                IrOp::Bytecode(Instruction::Drop)
+            );
+        if consume_drop {
+            Ok(Some(call_pc + 2))
+        } else {
+            hb.emit(Instruction::Undefined);
+            Ok(Some(call_pc + 1))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_emit_handler_callback_call(
+        &mut self,
+        unit: &mut UnitBuilders,
+        hb: &mut StackFnBuilder,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+        cursor: usize,
+        limit: usize,
+        h_env: &mut ViewEnv,
+        local_slots: &mut BTreeMap<u16, u16>,
+        ev_mask: i32,
+        op_labels: &BTreeMap<usize, LabelId>,
+        depth: usize,
+    ) -> Result<Option<usize>, String> {
+        // Match either:
+        // (a) `props.onSelect(arg0, ...)` (`<props>; GetField2(pname); <args>; CallMethod(argc)`)
+        // (b) destructured callback prop `onSelect(arg0, ...)` (`<cb>; <args>; Call(argc)`)
+        let matched = {
+            let func = &self.prog.modules[mod_id].tree.functions[fn_id];
+            let ops = &func.ops;
+            if cursor + 2 < limit
+                && let IrOp::Bytecode(Instruction::GetField2(kc)) = ops[cursor + 1].op
+                && let Some(pname) = ir_const_string(func, kc)
+                && let Some(BoundValue::PropsObject(pmap)) =
+                    self.resolve_bound_value_of_slice(mod_id, fn_id, cursor..(cursor + 1), h_env)
+            {
+                let cb_opt = pmap.get(&pname).cloned();
+                let mut call_found = None;
+                for cand in (cursor + 2)..limit {
+                    if let IrOp::Bytecode(Instruction::CallMethod(ac_u16)) = ops[cand].op
+                        && let Some(slices) =
+                            split_balanced_arg_slices(ops, (cursor + 2)..cand, usize::from(ac_u16))
+                    {
+                        call_found = Some((cand, cb_opt, slices));
+                        break;
+                    }
+                }
+                call_found
+            } else if let Some(bv @ BoundValue::CallbackArrow { .. }) =
+                self.resolve_bound_value_of_slice(mod_id, fn_id, cursor..(cursor + 1), h_env)
+            {
+                let mut call_found = None;
+                for cand in (cursor + 1)..limit {
+                    if let IrOp::Bytecode(Instruction::Call(ac_u16)) = ops[cand].op
+                        && let Some(slices) =
+                            split_balanced_arg_slices(ops, (cursor + 1)..cand, usize::from(ac_u16))
+                    {
+                        call_found = Some((cand, Some(bv), slices));
+                        break;
+                    }
+                }
+                call_found
+            } else {
+                None
+            }
+        };
+
+        let Some((call_pc, cb_opt, arg_slices)) = matched else {
+            return Ok(None);
+        };
+
+        let consume_drop = call_pc + 1 < limit
+            && !op_labels.contains_key(&(call_pc + 1))
+            && matches!(
+                self.prog.modules[mod_id].tree.functions[fn_id].ops[call_pc + 1].op,
+                IrOp::Bytecode(Instruction::Drop)
+            );
+
+        let Some(BoundValue::CallbackArrow {
+            mod_id: cb_mod,
+            arrow_fn_id: cb_fn,
+            env: cb_env,
+        }) = cb_opt
+        else {
+            if !consume_drop {
+                hb.emit(Instruction::Undefined);
+            }
+            return Ok(Some(call_pc + 1 + usize::from(consume_drop)));
+        };
+
+        // Bind callback arguments: symbolic view values (`ModelPath`, `LocalRecord`, `PropsObject`,
+        // `CallbackArrow`, constants) pass symbolically so `tx(r)` lens resolution still sees them;
+        // runtime expressions (including event args, arithmetic, local reads) evaluate into handler locals!
+        let mut sub_h_env = self.derive_child_closure_env(cb_mod, cb_fn, &cb_env);
+        for (ai, ar) in arg_slices.iter().enumerate() {
+            let trimmed = self.trim_ir_range(mod_id, fn_id, ar.clone());
+            let symbolic = self
+                .resolve_bound_value_of_slice(mod_id, fn_id, trimmed.clone(), h_env)
+                .filter(|bv| {
+                    matches!(
+                        bv,
+                        BoundValue::ModelPath { .. }
+                            | BoundValue::LocalRecord { .. }
+                            | BoundValue::PropsObject(_)
+                            | BoundValue::CallbackArrow { .. }
+                            | BoundValue::ConstNum(_)
+                            | BoundValue::ConstBool(_)
+                            | BoundValue::ConstStr(_)
+                            | BoundValue::ConstUndefined
+                    )
+                });
+            if let Some(sbv) = symbolic {
+                sub_h_env.args.insert(ai as u16, sbv);
+            } else {
+                let arg_loc = hb.alloc_local(None, false, false, TsTypeHint::Unknown)?;
+                self.emit_handler_ir_slice(
+                    unit,
+                    hb,
+                    mod_id,
+                    fn_id,
+                    trimmed,
+                    h_env,
+                    local_slots,
+                    ev_mask,
+                    None,
+                    None,
+                    depth + 1,
+                )?;
+                hb.emit(Instruction::PutLocal(arg_loc));
+                sub_h_env
+                    .args
+                    .insert(ai as u16, BoundValue::HandlerLocal(arg_loc));
+            }
+        }
+        self.bind_function_param_locals(cb_mod, cb_fn, &mut sub_h_env);
+
+        let ret_lbl = hb.new_label();
+        let ret_loc = hb.alloc_local(None, false, false, TsTypeHint::Unknown)?;
+        hb.emit(Instruction::Undefined);
+        hb.emit(Instruction::PutLocal(ret_loc));
+
+        let cb_len = self.prog.modules[cb_mod].tree.functions[cb_fn].ops.len();
+        let mut sub_locals: BTreeMap<u16, u16> = BTreeMap::new();
+        self.emit_handler_ir_slice(
+            unit,
+            hb,
+            cb_mod,
+            cb_fn,
+            0..cb_len,
+            &mut sub_h_env,
+            &mut sub_locals,
+            ev_mask,
+            None,
+            Some((ret_lbl, ret_loc)),
+            depth + 1,
+        )?;
+        hb.bind_label(ret_lbl)?;
+
+        if !consume_drop {
+            hb.emit(Instruction::GetLocal(ret_loc));
+        }
+        Ok(Some(call_pc + 1 + usize::from(consume_drop)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_emit_handler_local_write(
+        &mut self,
+        unit: &mut UnitBuilders,
+        hb: &mut StackFnBuilder,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+        cursor: usize,
+        limit: usize,
+        h_env: &mut ViewEnv,
+        local_slots: &mut BTreeMap<u16, u16>,
+        ev_mask: i32,
+        op_labels: &BTreeMap<usize, LabelId>,
+        depth: usize,
+    ) -> Result<Option<usize>, String> {
+        let base_fields = {
+            let Some(BoundValue::LocalRecord { fields }) =
+                self.resolve_bound_value_of_slice(mod_id, fn_id, cursor..(cursor + 1), h_env)
+            else {
+                return Ok(None);
+            };
+            fields
+        };
+
+        // Match postfix update `ui.x++` / `ui.x--` (`<local>; GetField2(kc); PostInc|PostDec; Perm3; PutField(kc); [Drop]`)
+        let postfix_match = {
+            let func = &self.prog.modules[mod_id].tree.functions[fn_id];
+            let ops = &func.ops;
+            if cursor + 4 < limit
+                && let IrOp::Bytecode(Instruction::GetField2(kc)) = ops[cursor + 1].op
+                && matches!(
+                    ops[cursor + 2].op,
+                    IrOp::Bytecode(Instruction::PostInc | Instruction::PostDec)
+                )
+                && matches!(ops[cursor + 3].op, IrOp::Bytecode(Instruction::Perm3))
+                && matches!(ops[cursor + 4].op, IrOp::Bytecode(Instruction::PutField(k2)) if k2 == kc)
+                && let Some(fnm) = ir_const_string(func, kc)
+            {
+                let is_inc = matches!(ops[cursor + 2].op, IrOp::Bytecode(Instruction::PostInc));
+                let has_drop = cursor + 5 < limit
+                    && !op_labels.contains_key(&(cursor + 5))
+                    && matches!(ops[cursor + 5].op, IrOp::Bytecode(Instruction::Drop));
+                Some((fnm, is_inc, has_drop, cursor + 5 + usize::from(has_drop)))
+            } else {
+                None
+            }
+        };
+        if let Some((prop_name, is_inc, has_drop, stmt_end)) = postfix_match
+            && let Some(slot @ LocalFieldSlot::Num { off, .. }) = base_fields.get(&prop_name)
+        {
+            let old_tmp = hb.alloc_local(None, false, false, TsTypeHint::Number)?;
+            let new_tmp = hb.alloc_local(None, false, false, TsTypeHint::Number)?;
+            self.emit_handler_local_slot_read(hb, slot)?;
+            hb.emit(Instruction::PutLocal(old_tmp));
+            hb.emit(Instruction::GetLocal(old_tmp));
+            hb.push_i32(1);
+            hb.emit(if is_inc {
+                Instruction::Add
+            } else {
+                Instruction::Sub
+            });
+            hb.emit(Instruction::PutLocal(new_tmp));
+            self.emit_handler_local_slot_write(hb, *off, false, new_tmp)?;
+            if !has_drop {
+                hb.emit(Instruction::GetLocal(old_tmp));
+            }
+            return Ok(Some(stmt_end));
+        }
+
+        // Match compound write (`<local>; GetField2(kc); <modify>; Insert2; PutField(kc); [Drop]`)
+        // or simple write (`<local>; <rhs>; Insert2; PutField(kc); [Drop]`)
+        let write_match = {
+            let func = &self.prog.modules[mod_id].tree.functions[fn_id];
+            let ops = &func.ops;
+            if cursor + 1 < limit
+                && let IrOp::Bytecode(Instruction::GetField2(kc)) = ops[cursor + 1].op
+                && let Some(fnm) = ir_const_string(func, kc)
+            {
+                // `GetField2(kc)` leaves `[obj, old_val]` on stack -> walk from `cursor + 2` with `depth = 1`
+                let mut depth: i32 = 1;
+                let mut found_ve = None;
+                let mut p = cursor + 2;
+                while p < limit {
+                    if depth == 1
+                        && p + 1 < limit
+                        && matches!(ops[p].op, IrOp::Bytecode(Instruction::Insert2))
+                        && matches!(ops[p + 1].op, IrOp::Bytecode(Instruction::PutField(k2)) if k2 == kc)
+                    {
+                        found_ve = Some(p);
+                        break;
+                    }
+                    let Some((pops, pushes)) = (match &ops[p].op {
+                        IrOp::Bytecode(i) => insn_stack_effect(i).map(|(po, pu, _)| (po, pu)),
+                        IrOp::PushConstant(_) | IrOp::MakeClosure(_) => Some((0, 1)),
+                        IrOp::UiMark(_) | IrOp::EnterScope(_) | IrOp::LeaveScope(_) => Some((0, 0)),
+                        _ => None,
+                    }) else {
+                        break;
+                    };
+                    if depth < pops {
+                        break;
+                    }
+                    depth = depth - pops + pushes;
+                    p += 1;
+                }
+                found_ve.map(|ve| {
+                    let has_drop = ve + 2 < limit
+                        && !op_labels.contains_key(&(ve + 2))
+                        && matches!(ops[ve + 2].op, IrOp::Bytecode(Instruction::Drop));
+                    (
+                        fnm,
+                        true,
+                        (cursor + 2)..ve,
+                        has_drop,
+                        ve + 2 + usize::from(has_drop),
+                    )
+                })
+            } else if let Some(ve) = find_n_values_end_until(ops, cursor + 1, limit, 1, |ve| {
+                ve + 1 < limit
+                    && matches!(ops[ve].op, IrOp::Bytecode(Instruction::Insert2))
+                    && matches!(ops[ve + 1].op, IrOp::Bytecode(Instruction::PutField(_)))
+            }) && let IrOp::Bytecode(Instruction::PutField(kc)) = ops[ve + 1].op
+                && let Some(fnm) = ir_const_string(func, kc)
+            {
+                let has_drop = ve + 2 < limit
+                    && !op_labels.contains_key(&(ve + 2))
+                    && matches!(ops[ve + 2].op, IrOp::Bytecode(Instruction::Drop));
+                Some((
+                    fnm,
+                    false,
+                    (cursor + 1)..ve,
+                    has_drop,
+                    ve + 2 + usize::from(has_drop),
+                ))
+            } else {
+                None
+            }
+        };
+        let Some((prop_name, is_compound, rhs_range, has_drop, stmt_end)) = write_match else {
+            return Ok(None);
+        };
+        let Some(slot) = base_fields.get(&prop_name) else {
+            return Ok(None);
+        };
+
+        let (off, is_str, expected_sk) = match slot {
+            LocalFieldSlot::Num { off, is_bool } => (
+                *off,
+                false,
+                if *is_bool {
+                    FlatScalarKind::Boolean
+                } else {
+                    FlatScalarKind::Number
+                },
+            ),
+            LocalFieldSlot::Str { off } => (*off, true, FlatScalarKind::String),
+            LocalFieldSlot::Val { .. } => return Ok(None),
+        };
+
+        if is_compound {
+            // Push the current local slot value, then emit `<modify>` ops directly on top of it!
+            self.emit_handler_local_slot_read(hb, slot)?;
+            self.emit_handler_ir_slice(
+                unit,
+                hb,
+                mod_id,
+                fn_id,
+                rhs_range,
+                h_env,
+                local_slots,
+                ev_mask,
+                Some(expected_sk),
+                None,
+                depth + 1,
+            )?;
+        } else {
+            self.emit_handler_ir_slice(
+                unit,
+                hb,
+                mod_id,
+                fn_id,
+                rhs_range,
+                h_env,
+                local_slots,
+                ev_mask,
+                Some(expected_sk),
+                None,
+                depth + 1,
+            )?;
+        }
+
+        let val_tmp = hb.alloc_local(None, false, false, TsTypeHint::Unknown)?;
+        hb.emit(Instruction::PutLocal(val_tmp));
+        self.emit_handler_local_slot_write(hb, off, is_str, val_tmp)?;
+        if !has_drop {
+            hb.emit(Instruction::GetLocal(val_tmp));
+        }
+        Ok(Some(stmt_end))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_emit_handler_bound_read(
+        &mut self,
+        unit: &mut UnitBuilders,
+        hb: &mut StackFnBuilder,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+        cursor: usize,
+        limit: usize,
+        h_env: &mut ViewEnv,
+        local_slots: &mut BTreeMap<u16, u16>,
+        ev_mask: i32,
+        expected_kind: Option<FlatScalarKind>,
+        op_labels: &BTreeMap<usize, LabelId>,
+        depth: usize,
+    ) -> Result<Option<usize>, String> {
+        // Only intercept ops that can start a view-bound expression (`GetArg`, `GetLocal`, `GetVarRef`)
+        let is_ident_start = matches!(
+            self.prog.modules[mod_id].tree.functions[fn_id].ops[cursor].op,
+            IrOp::Bytecode(
+                Instruction::GetArg(_)
+                    | Instruction::GetLocal(_)
+                    | Instruction::GetLocalCheck(_)
+                    | Instruction::GetVarRef(_)
+                    | Instruction::GetVarRefCheck(_)
+            )
+        );
+        if !is_ident_start {
+            return Ok(None);
+        }
+
+        // Do NOT intercept handler-local variables written inside this handler body
+        if let IrOp::Bytecode(Instruction::GetLocal(l) | Instruction::GetLocalCheck(l)) =
+            self.prog.modules[mod_id].tree.functions[fn_id].ops[cursor].op
+            && local_slots.contains_key(&l)
+        {
+            return Ok(None);
+        }
+
+        // Find the longest field-access chain `cursor..chain_end` that resolves to a `BoundValue`
+        // (and extend one more `GetField("length")` on `ModelPath { ty: Some(ModelType::Array(_)) }`)
+        let mut best: Option<(usize, BoundValue, bool)> = None;
+        let mut end = cursor + 1;
+        while end <= limit {
+            if end > cursor + 1 && op_labels.contains_key(&(end - 1)) {
+                break;
+            }
+            if let Some(bv) = self.resolve_bound_value_of_slice(mod_id, fn_id, cursor..end, h_env) {
+                best = Some((end, bv, false));
+                if end < limit
+                    && !op_labels.contains_key(&end)
+                    && matches!(
+                        self.prog.modules[mod_id].tree.functions[fn_id].ops[end].op,
+                        IrOp::Bytecode(Instruction::GetField(_))
+                    )
+                {
+                    end += 1;
+                    continue;
+                }
+            } else if let Some((
+                prev_end,
+                BoundValue::ModelPath {
+                    ty: Some(ModelType::Array(_)),
+                    ..
+                },
+                false,
+            )) = &best
+                && *prev_end == end - 1
+                && let IrOp::Bytecode(Instruction::GetField(kc)) =
+                    self.prog.modules[mod_id].tree.functions[fn_id].ops[end - 1].op
+                && ir_const_string(&self.prog.modules[mod_id].tree.functions[fn_id], kc).as_deref()
+                    == Some("length")
+            {
+                let prev_bv = best.as_ref().unwrap().1.clone();
+                best = Some((end, prev_bv, true));
+            }
+            break;
+        }
+
+        let Some((chain_end, bv, is_array_length)) = best else {
+            return Ok(None);
+        };
+
+        match bv {
+            BoundValue::ConstNum(n) => {
+                hb.push_f64(n)?;
+                Ok(Some(chain_end))
+            }
+            BoundValue::ConstBool(v) => {
+                hb.push_bool(v);
+                Ok(Some(chain_end))
+            }
+            BoundValue::ConstStr(s) => {
+                hb.push_str(&s)?;
+                Ok(Some(chain_end))
+            }
+            BoundValue::ConstUndefined => {
+                hb.emit(Instruction::Undefined);
+                Ok(Some(chain_end))
+            }
+            BoundValue::UnitArg { arg_idx: 1000, .. } => {
+                hb.emit(Instruction::GetArg(5));
+                Ok(Some(chain_end))
+            }
+            BoundValue::UnitArg { arg_idx: 1001, .. } => {
+                hb.emit(Instruction::GetArg(6));
+                Ok(Some(chain_end))
+            }
+            BoundValue::HandlerLocal(hloc) => {
+                hb.emit(Instruction::GetLocal(hloc));
+                Ok(Some(chain_end))
+            }
+            BoundValue::CallerExpr {
+                mod_id: cm,
+                fn_id: cf,
+                range: cr,
+                env: cenv,
+            } => {
+                let mut sub_env = (*cenv).clone();
+                if self.slice_uses_handler_event_arg(cm, cf, cr.clone(), &sub_env)
+                    || self.slice_uses_handler_local(cm, cf, cr.clone(), &sub_env)
+                {
+                    let mut sub_locals = BTreeMap::new();
+                    self.emit_handler_ir_slice(
+                        unit,
+                        hb,
+                        cm,
+                        cf,
+                        cr,
+                        &mut sub_env,
+                        &mut sub_locals,
+                        ev_mask,
+                        expected_kind,
+                        None,
+                        depth + 1,
+                    )?;
+                } else {
+                    let sk = self.infer_handler_bound_scalar_kind(
+                        cm,
+                        cf,
+                        cr.clone(),
+                        &sub_env,
+                        expected_kind,
+                    );
+                    let cap_off =
+                        self.capture_handler_expr_in_slot(unit, cm, cf, cr, sk, &mut sub_env)?;
+                    self.emit_handler_cap_slot_read(hb, sk, cap_off)?;
+                }
+                Ok(Some(chain_end))
+            }
+            BoundValue::ModelPath { .. }
+            | BoundValue::UnitArg { .. }
+            | BoundValue::SharedArrayElem { .. }
+            | BoundValue::BuilderLocal { .. }
+            | BoundValue::PreambleLocal { .. }
+            | BoundValue::ValSlot { .. }
+            | BoundValue::FoundLinearElem { .. } => {
+                let sk = if is_array_length {
+                    FlatScalarKind::Number
+                } else {
+                    self.infer_handler_bound_scalar_kind(
+                        mod_id,
+                        fn_id,
+                        cursor..chain_end,
+                        h_env,
+                        expected_kind,
+                    )
+                };
+                let cap_off = self.capture_handler_expr_in_slot(
+                    unit,
+                    mod_id,
+                    fn_id,
+                    cursor..chain_end,
+                    sk,
+                    h_env,
+                )?;
+                self.emit_handler_cap_slot_read(hb, sk, cap_off)?;
+                Ok(Some(chain_end))
+            }
+            BoundValue::PropsObject(_)
+            | BoundValue::LocalRecord { .. }
+            | BoundValue::SlotTemplate(_)
+            | BoundValue::CallbackArrow { .. } => Ok(None),
+        }
+    }
+
+    fn infer_handler_bound_scalar_kind(
+        &self,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+        range: Range<usize>,
+        h_env: &ViewEnv,
+        expected_kind: Option<FlatScalarKind>,
+    ) -> FlatScalarKind {
+        let r = self.trim_ir_range(mod_id, fn_id, range);
+        match self.resolve_bound_value_of_slice(mod_id, fn_id, r.clone(), h_env) {
+            Some(BoundValue::ConstBool(_)) => return FlatScalarKind::Boolean,
+            Some(BoundValue::ConstStr(_)) => return FlatScalarKind::String,
+            Some(BoundValue::ConstNum(_)) => return FlatScalarKind::Number,
+            Some(BoundValue::UnitArg { is_string, .. })
+            | Some(BoundValue::BuilderLocal { is_string, .. }) => {
+                return if is_string {
+                    FlatScalarKind::String
+                } else {
+                    FlatScalarKind::Number
+                };
+            }
+            Some(BoundValue::ModelPath {
+                ty: Some(ref t), ..
+            }) => match t {
+                ModelType::Boolean => return FlatScalarKind::Boolean,
+                ModelType::String | ModelType::StringEnum(_) => return FlatScalarKind::String,
+                ModelType::Number => return FlatScalarKind::Number,
+                _ => {}
             },
-        )))
+            Some(BoundValue::CallerExpr {
+                mod_id: cm,
+                fn_id: cf,
+                range: cr,
+                env: cenv,
+            }) => {
+                return self.infer_handler_bound_scalar_kind(cm, cf, cr, &cenv, expected_kind);
+            }
+            _ => {}
+        }
+        if let Some(ek) = expected_kind {
+            return ek;
+        }
+        self.infer_handler_arg_scalar_kind(mod_id, fn_id, r, h_env)
+    }
+
+    fn capture_handler_expr_in_slot(
+        &mut self,
+        unit: &mut UnitBuilders,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+        range: Range<usize>,
+        kind: FlatScalarKind,
+        h_env: &mut ViewEnv,
+    ) -> Result<usize, String> {
+        match kind {
+            FlatScalarKind::String => {
+                let cap_off = unit.alloc_cap_str_slot();
+                for is_patch in [false, true] {
+                    self.emit_expr_slice(unit, is_patch, mod_id, fn_id, range.clone(), h_env)?;
+                    let b = if is_patch {
+                        &mut unit.patch
+                    } else {
+                        &mut unit.mount
+                    };
+                    let csb = if is_patch { unit.p_csb } else { unit.m_csb };
+                    let v_t = b.alloc_local(None, false, false, TsTypeHint::Primitive)?;
+                    b.push_str("")?;
+                    b.emit(Instruction::Add);
+                    b.emit(Instruction::PutLocal(v_t));
+                    let cs_cv =
+                        b.capture_parent_local(self.k.cap_strs, "__pui_CAP_STRS", true, true)?;
+                    b.emit(Instruction::GetVarRef(cs_cv));
+                    b.emit(Instruction::GetLocal(csb));
+                    if cap_off > 0 {
+                        b.push_i32(cap_off as i32);
+                        b.emit(Instruction::Add);
+                    }
+                    b.emit(Instruction::GetLocal(v_t));
+                    b.emit(Instruction::PutArrayEl);
+                }
+                Ok(cap_off)
+            }
+            FlatScalarKind::Boolean => {
+                let cap_off = unit.alloc_cap_num_slot();
+                for is_patch in [false, true] {
+                    self.emit_expr_slice(unit, is_patch, mod_id, fn_id, range.clone(), h_env)?;
+                    let b = if is_patch {
+                        &mut unit.patch
+                    } else {
+                        &mut unit.mount
+                    };
+                    let cnb = if is_patch { unit.p_cnb } else { unit.m_cnb };
+                    let v_t = b.alloc_local(None, false, false, TsTypeHint::Unknown)?;
+                    b.emit(Instruction::PutLocal(v_t));
+                    let cn_cv =
+                        b.capture_parent_local(self.k.cap_nums, "__pui_CAP_NUMS", true, false)?;
+                    b.emit(Instruction::GetVarRef(cn_cv));
+                    b.emit(Instruction::GetLocal(cnb));
+                    if cap_off > 0 {
+                        b.push_i32(cap_off as i32);
+                        b.emit(Instruction::Add);
+                    }
+                    let f_l = b.new_label();
+                    let d_l = b.new_label();
+                    b.emit(Instruction::GetLocal(v_t));
+                    b.emit_jump(JumpOp::IfFalse, f_l);
+                    b.push_i32(1);
+                    b.emit_jump(JumpOp::Goto, d_l);
+                    b.bind_label(f_l)?;
+                    b.push_i32(0);
+                    b.bind_label(d_l)?;
+                    b.emit(Instruction::PutArrayEl);
+                }
+                Ok(cap_off)
+            }
+            FlatScalarKind::Number => {
+                let cap_off = unit.alloc_cap_num_slot();
+                for is_patch in [false, true] {
+                    self.emit_expr_slice(unit, is_patch, mod_id, fn_id, range.clone(), h_env)?;
+                    let b = if is_patch {
+                        &mut unit.patch
+                    } else {
+                        &mut unit.mount
+                    };
+                    let cnb = if is_patch { unit.p_cnb } else { unit.m_cnb };
+                    let v_t = b.alloc_local(None, false, false, TsTypeHint::Number)?;
+                    b.emit(Instruction::PutLocal(v_t));
+                    let cn_cv =
+                        b.capture_parent_local(self.k.cap_nums, "__pui_CAP_NUMS", true, false)?;
+                    b.emit(Instruction::GetVarRef(cn_cv));
+                    b.emit(Instruction::GetLocal(cnb));
+                    if cap_off > 0 {
+                        b.push_i32(cap_off as i32);
+                        b.emit(Instruction::Add);
+                    }
+                    b.emit(Instruction::GetLocal(v_t));
+                    b.emit(Instruction::PutArrayEl);
+                }
+                Ok(cap_off)
+            }
+        }
+    }
+
+    fn emit_handler_cap_slot_read(
+        &self,
+        hb: &mut StackFnBuilder,
+        kind: FlatScalarKind,
+        off: usize,
+    ) -> Result<(), String> {
+        match kind {
+            FlatScalarKind::Number => {
+                let cn_cv =
+                    hb.capture_parent_local(self.k.cap_nums, "__pui_CAP_NUMS", true, false)?;
+                hb.emit(Instruction::GetVarRef(cn_cv));
+                hb.emit(Instruction::GetArg(1)); // `cnb`
+                if off > 0 {
+                    hb.push_i32(off as i32);
+                    hb.emit(Instruction::Add);
+                }
+                hb.emit(Instruction::GetArrayEl);
+            }
+            FlatScalarKind::Boolean => {
+                let cn_cv =
+                    hb.capture_parent_local(self.k.cap_nums, "__pui_CAP_NUMS", true, false)?;
+                hb.emit(Instruction::GetVarRef(cn_cv));
+                hb.emit(Instruction::GetArg(1)); // `cnb`
+                if off > 0 {
+                    hb.push_i32(off as i32);
+                    hb.emit(Instruction::Add);
+                }
+                hb.emit(Instruction::GetArrayEl);
+                hb.push_i32(0);
+                hb.emit(Instruction::StrictNeq);
+            }
+            FlatScalarKind::String => {
+                let cs_cv =
+                    hb.capture_parent_local(self.k.cap_strs, "__pui_CAP_STRS", true, true)?;
+                hb.emit(Instruction::GetVarRef(cs_cv));
+                hb.emit(Instruction::GetArg(2)); // `csb`
+                if off > 0 {
+                    hb.push_i32(off as i32);
+                    hb.emit(Instruction::Add);
+                }
+                hb.emit(Instruction::GetArrayEl);
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_handler_local_slot_read(
+        &self,
+        hb: &mut StackFnBuilder,
+        slot: &LocalFieldSlot,
+    ) -> Result<(), String> {
+        match slot {
+            LocalFieldSlot::Num { off, is_bool } => {
+                let ln_cv =
+                    hb.capture_parent_local(self.k.loc_nums, "__pui_LOC_NUMS", true, false)?;
+                hb.emit(Instruction::GetVarRef(ln_cv));
+                hb.emit(Instruction::GetArg(3)); // `lnb`
+                if *off > 0 {
+                    hb.push_i32(*off as i32);
+                    hb.emit(Instruction::Add);
+                }
+                hb.emit(Instruction::GetArrayEl);
+                if *is_bool {
+                    hb.push_i32(0);
+                    hb.emit(Instruction::StrictNeq);
+                }
+            }
+            LocalFieldSlot::Str { off } => {
+                let ls_cv =
+                    hb.capture_parent_local(self.k.loc_strs, "__pui_LOC_STRS", true, true)?;
+                hb.emit(Instruction::GetVarRef(ls_cv));
+                hb.emit(Instruction::GetArg(4)); // `lsb`
+                if *off > 0 {
+                    hb.push_i32(*off as i32);
+                    hb.emit(Instruction::Add);
+                }
+                hb.emit(Instruction::GetArrayEl);
+            }
+            LocalFieldSlot::Val { .. } => {
+                hb.emit(Instruction::Undefined);
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_handler_local_slot_write(
+        &self,
+        hb: &mut StackFnBuilder,
+        off: usize,
+        is_str: bool,
+        val_tmp: u16,
+    ) -> Result<(), String> {
+        if is_str {
+            let ls_cv = hb.capture_parent_local(self.k.loc_strs, "__pui_LOC_STRS", true, true)?;
+            hb.emit(Instruction::GetVarRef(ls_cv));
+            hb.emit(Instruction::GetArg(4)); // `lsb`
+            if off > 0 {
+                hb.push_i32(off as i32);
+                hb.emit(Instruction::Add);
+            }
+            hb.emit(Instruction::GetLocal(val_tmp));
+            hb.push_str("")?;
+            hb.emit(Instruction::Add);
+            hb.emit(Instruction::PutArrayEl);
+        } else {
+            let ln_cv = hb.capture_parent_local(self.k.loc_nums, "__pui_LOC_NUMS", true, false)?;
+            hb.emit(Instruction::GetVarRef(ln_cv));
+            hb.emit(Instruction::GetArg(3)); // `lnb`
+            if off > 0 {
+                hb.push_i32(off as i32);
+                hb.emit(Instruction::Add);
+            }
+            hb.emit(Instruction::GetLocal(val_tmp));
+            hb.emit(Instruction::Plus);
+            hb.emit(Instruction::PutArrayEl);
+        }
+        let mld_cv = hb.capture_parent_local(
+            self.k.mark_local_dirty,
+            "__pui_markLocalDirty",
+            false,
+            false,
+        )?;
+        hb.emit(Instruction::GetVarRef(mld_cv));
+        hb.emit(Instruction::GetArg(0)); // `inst`
+        hb.push_i32(1);
+        hb.emit(Instruction::Call(2));
+        hb.emit(Instruction::Drop);
+        Ok(())
     }
 
     #[allow(clippy::type_complexity)]
@@ -12690,18 +13653,18 @@ impl<'a> ViewCompiler<'a> {
         unit: &mut UnitBuilders,
         target_bv: Option<&BoundValue>,
         fallback_slice_ty: &ModelType,
-    ) -> Result<(u16, HandlerRowKey, Vec<(FlatScalarKind, HandlerScalarExpr)>), String> {
+    ) -> Result<(u16, Option<(bool, usize)>, Vec<(FlatScalarKind, usize)>), String> {
         let Some(BoundValue::ModelPath {
             steps,
             ty,
             key_field,
         }) = target_bv
         else {
-            return Ok((0, HandlerRowKey::None, Vec::new()));
+            return Ok((0, None, Vec::new()));
         };
         let slice_ty = ty.clone().unwrap_or_else(|| fallback_slice_ty.clone());
         if steps.is_empty() {
-            return Ok((0, HandlerRowKey::None, Vec::new()));
+            return Ok((0, None, Vec::new()));
         }
         if steps.iter().all(|s| matches!(s, ModelAccessStep::Field(_))) {
             let chain: Vec<String> = steps
@@ -12712,7 +13675,7 @@ impl<'a> ViewCompiler<'a> {
                 })
                 .collect();
             let lid = self.lenses.intern(LensKind::StructPath(chain), slice_ty);
-            return Ok((lid, HandlerRowKey::None, Vec::new()));
+            return Ok((lid, None, Vec::new()));
         }
 
         // Split `steps` into array traversal levels (`Field* + ArrayIndexArg`) + trailing `Field*`!
@@ -12720,7 +13683,7 @@ impl<'a> ViewCompiler<'a> {
             .iter()
             .any(|s| matches!(s, ModelAccessStep::ArrayLast))
         {
-            return Ok((0, HandlerRowKey::None, Vec::new()));
+            return Ok((0, None, Vec::new()));
         }
         let mut levels: Vec<(
             Vec<String>,
@@ -12769,18 +13732,18 @@ impl<'a> ViewCompiler<'a> {
                 if *is_str {
                     let cap_off = unit.alloc_cap_str_slot();
                     self.emit_capture_row_key_str(unit, &arr_chain, idx_arg, kfield, cap_off)?;
-                    return Ok((lid, HandlerRowKey::CapStr(cap_off), Vec::new()));
+                    return Ok((lid, Some((true, cap_off)), Vec::new()));
                 }
                 let cap_off = unit.alloc_cap_num_slot();
                 self.emit_capture_row_key_num(unit, &arr_chain, idx_arg, kfield, cap_off)?;
-                return Ok((lid, HandlerRowKey::CapNum(cap_off), Vec::new()));
+                return Ok((lid, Some((false, cap_off)), Vec::new()));
             }
             let lid = self
                 .lenses
                 .intern(LensKind::ArrayRowByIndex { arr_chain }, slice_ty);
             let cap_off = unit.alloc_cap_num_slot();
             self.emit_capture_unit_arg_num(unit, idx_arg, cap_off)?;
-            return Ok((lid, HandlerRowKey::CapNum(cap_off), Vec::new()));
+            return Ok((lid, Some((false, cap_off)), Vec::new()));
         }
 
         // General multi-level nested `<For>` / `<Index>` row lens (2D/3D+ or row sub-field slice)!
@@ -12801,9 +13764,9 @@ impl<'a> ViewCompiler<'a> {
                 },
                 slice_ty,
             );
-            let mut extra_outer_keys: Vec<(FlatScalarKind, HandlerScalarExpr)> =
+            let mut extra_outer_keys: Vec<(FlatScalarKind, usize)> =
                 Vec::with_capacity(levels.len().saturating_sub(1));
-            let mut inner_row_key = HandlerRowKey::None;
+            let mut inner_row_key: Option<(bool, usize)> = None;
             let last_k = levels.len() - 1;
             for (k_i, (_, idx_arg, kf, psteps)) in levels.iter().enumerate() {
                 let is_last = k_i == last_k;
@@ -12812,42 +13775,33 @@ impl<'a> ViewCompiler<'a> {
                         let cap_off = unit.alloc_cap_str_slot();
                         self.emit_capture_steps_key_str(unit, psteps, kfield, cap_off)?;
                         if is_last {
-                            inner_row_key = HandlerRowKey::CapStr(cap_off);
+                            inner_row_key = Some((true, cap_off));
                         } else {
-                            extra_outer_keys.push((
-                                FlatScalarKind::String,
-                                HandlerScalarExpr::CapturedStr(cap_off),
-                            ));
+                            extra_outer_keys.push((FlatScalarKind::String, cap_off));
                         }
                     } else {
                         let cap_off = unit.alloc_cap_num_slot();
                         self.emit_capture_steps_key_num(unit, psteps, kfield, cap_off)?;
                         if is_last {
-                            inner_row_key = HandlerRowKey::CapNum(cap_off);
+                            inner_row_key = Some((false, cap_off));
                         } else {
-                            extra_outer_keys.push((
-                                FlatScalarKind::Number,
-                                HandlerScalarExpr::CapturedNum(cap_off),
-                            ));
+                            extra_outer_keys.push((FlatScalarKind::Number, cap_off));
                         }
                     }
                 } else {
                     let cap_off = unit.alloc_cap_num_slot();
                     self.emit_capture_unit_arg_num(unit, *idx_arg, cap_off)?;
                     if is_last {
-                        inner_row_key = HandlerRowKey::CapNum(cap_off);
+                        inner_row_key = Some((false, cap_off));
                     } else {
-                        extra_outer_keys.push((
-                            FlatScalarKind::Number,
-                            HandlerScalarExpr::CapturedNum(cap_off),
-                        ));
+                        extra_outer_keys.push((FlatScalarKind::Number, cap_off));
                     }
                 }
             }
             return Ok((lid, inner_row_key, extra_outer_keys));
         }
 
-        Ok((0, HandlerRowKey::None, Vec::new()))
+        Ok((0, None, Vec::new()))
     }
 
     fn emit_capture_steps_key_num(
@@ -13052,217 +14006,6 @@ impl<'a> ViewCompiler<'a> {
         FlatScalarKind::Number
     }
 
-    fn extract_handler_scalar_expr(
-        &mut self,
-        unit: &mut UnitBuilders,
-        mod_id: ModuleId,
-        fn_id: FunctionId,
-        range: Range<usize>,
-        kind: FlatScalarKind,
-        h_env: &mut ViewEnv,
-    ) -> Result<Option<HandlerScalarExpr>, String> {
-        let r = self.trim_ir_range(mod_id, fn_id, range);
-        if r.is_empty() {
-            return Ok(None);
-        }
-
-        // 1. Direct constant or handler event parameter (`evArg0`, `evArg0.ratioX`, `evArg1.dx`)!
-        match self.resolve_bound_value_of_slice(mod_id, fn_id, r.clone(), h_env) {
-            Some(BoundValue::ConstNum(n)) => return Ok(Some(HandlerScalarExpr::ConstNum(n))),
-            Some(BoundValue::ConstBool(b)) => return Ok(Some(HandlerScalarExpr::ConstBool(b))),
-            Some(BoundValue::ConstStr(s)) => return Ok(Some(HandlerScalarExpr::ConstStr(s))),
-            Some(BoundValue::UnitArg { arg_idx: 1000, .. }) => {
-                return Ok(Some(HandlerScalarExpr::EventArg0));
-            }
-            _ => {}
-        }
-
-        // Check `e.field` on `evArg0` (`arg_idx == 1000`) or `evArg1` (`arg_idx == 1001`)
-        {
-            let func = &self.prog.modules[mod_id].tree.functions[fn_id];
-            if r.len() == 2
-                && let IrOp::Bytecode(Instruction::GetField(kc)) = func.ops[r.start + 1].op
-                && let Some(fnm) = ir_const_string(func, kc)
-                && let Some(BoundValue::UnitArg { arg_idx, .. }) =
-                    self.resolve_bound_value_of_slice(mod_id, fn_id, r.start..(r.start + 1), h_env)
-            {
-                if arg_idx == 1000 {
-                    return Ok(Some(HandlerScalarExpr::EventArg0Field(fnm)));
-                }
-                if arg_idx == 1001 {
-                    return Ok(Some(HandlerScalarExpr::EventArg1Field(fnm)));
-                }
-            }
-            // Check `local.field` read inside handler!
-            if r.len() == 2
-                && let IrOp::Bytecode(Instruction::GetField(kc)) = func.ops[r.start + 1].op
-                && let Some(fnm) = ir_const_string(func, kc)
-                && let Some(BoundValue::LocalRecord { fields }) =
-                    self.resolve_bound_value_of_slice(mod_id, fn_id, r.start..(r.start + 1), h_env)
-            {
-                match fields.get(&fnm) {
-                    Some(LocalFieldSlot::Num { off, is_bool }) => {
-                        return Ok(Some(HandlerScalarExpr::LocalNum {
-                            off: *off,
-                            is_bool: *is_bool,
-                        }));
-                    }
-                    Some(LocalFieldSlot::Str { off }) => {
-                        return Ok(Some(HandlerScalarExpr::LocalStr { off: *off }));
-                    }
-                    _ => {}
-                }
-            }
-            // Check `!inner` (`Not` at `r.end - 1`)
-            let is_not =
-                r.len() >= 2 && matches!(func.ops[r.end - 1].op, IrOp::Bytecode(Instruction::Not));
-            let bin_split = if r.len() >= 3 {
-                let btag = match func.ops[r.end - 1].op {
-                    IrOp::Bytecode(Instruction::Add) => Some(0u8),
-                    IrOp::Bytecode(Instruction::Sub) => Some(1u8),
-                    IrOp::Bytecode(Instruction::Mul) => Some(2u8),
-                    _ => None,
-                };
-                btag.and_then(|tag| {
-                    split_balanced_arg_slices(&func.ops, r.start..(r.end - 1), 2)
-                        .map(|parts| (tag, parts[0].clone(), parts[1].clone()))
-                })
-            } else {
-                None
-            };
-            if is_not
-                && let Some(inner) = self.extract_handler_scalar_expr(
-                    unit,
-                    mod_id,
-                    fn_id,
-                    r.start..(r.end - 1),
-                    FlatScalarKind::Boolean,
-                    h_env,
-                )?
-            {
-                return Ok(Some(HandlerScalarExpr::Not(Box::new(inner))));
-            }
-            // Check binary `lhs (+ | - | *) rhs` (e.g. `ui.hits + 1`, `"tab-" + id`)!
-            if let Some((btag, l_slice, r_slice)) = bin_split {
-                let sub_kind = if btag == 0 && kind == FlatScalarKind::String {
-                    FlatScalarKind::String
-                } else {
-                    FlatScalarKind::Number
-                };
-                if let Some(lhs) =
-                    self.extract_handler_scalar_expr(unit, mod_id, fn_id, l_slice, sub_kind, h_env)?
-                    && let Some(rhs) = self.extract_handler_scalar_expr(
-                        unit, mod_id, fn_id, r_slice, sub_kind, h_env,
-                    )?
-                {
-                    let combined = match btag {
-                        0 if kind == FlatScalarKind::String => {
-                            HandlerScalarExpr::AddStr(Box::new(lhs), Box::new(rhs))
-                        }
-                        0 => HandlerScalarExpr::AddNum(Box::new(lhs), Box::new(rhs)),
-                        1 => HandlerScalarExpr::SubNum(Box::new(lhs), Box::new(rhs)),
-                        _ => HandlerScalarExpr::MulNum(Box::new(lhs), Box::new(rhs)),
-                    };
-                    return Ok(Some(combined));
-                }
-            }
-        }
-
-        // Check if `r` references any `evArg0` (`UnitArg >= 1000`): if NOT, we can evaluate `r` during
-        // `mount` & `patch` and capture its scalar/string value in `__pui_CAP_NUMS` / `__pui_CAP_STRS`!!
-        if !self.slice_uses_handler_event_arg(mod_id, fn_id, r.clone(), h_env) {
-            match kind {
-                FlatScalarKind::String => {
-                    let cap_off = unit.alloc_cap_str_slot();
-                    for is_patch in [false, true] {
-                        self.emit_expr_slice(unit, is_patch, mod_id, fn_id, r.clone(), h_env)?;
-                        let b = if is_patch {
-                            &mut unit.patch
-                        } else {
-                            &mut unit.mount
-                        };
-                        let csb = if is_patch { unit.p_csb } else { unit.m_csb };
-                        let v_t = b.alloc_local(None, false, false, TsTypeHint::Primitive)?;
-                        b.push_str("")?;
-                        b.emit(Instruction::Add);
-                        b.emit(Instruction::PutLocal(v_t));
-                        let cs_cv =
-                            b.capture_parent_local(self.k.cap_strs, "__pui_CAP_STRS", true, true)?;
-                        b.emit(Instruction::GetVarRef(cs_cv));
-                        b.emit(Instruction::GetLocal(csb));
-                        if cap_off > 0 {
-                            b.push_i32(cap_off as i32);
-                            b.emit(Instruction::Add);
-                        }
-                        b.emit(Instruction::GetLocal(v_t));
-                        b.emit(Instruction::PutArrayEl);
-                    }
-                    return Ok(Some(HandlerScalarExpr::CapturedStr(cap_off)));
-                }
-                FlatScalarKind::Boolean => {
-                    let cap_off = unit.alloc_cap_num_slot();
-                    for is_patch in [false, true] {
-                        self.emit_expr_slice(unit, is_patch, mod_id, fn_id, r.clone(), h_env)?;
-                        let b = if is_patch {
-                            &mut unit.patch
-                        } else {
-                            &mut unit.mount
-                        };
-                        let cnb = if is_patch { unit.p_cnb } else { unit.m_cnb };
-                        let v_t = b.alloc_local(None, false, false, TsTypeHint::Unknown)?;
-                        b.emit(Instruction::PutLocal(v_t));
-                        let cn_cv =
-                            b.capture_parent_local(self.k.cap_nums, "__pui_CAP_NUMS", true, false)?;
-                        b.emit(Instruction::GetVarRef(cn_cv));
-                        b.emit(Instruction::GetLocal(cnb));
-                        if cap_off > 0 {
-                            b.push_i32(cap_off as i32);
-                            b.emit(Instruction::Add);
-                        }
-                        let f_l = b.new_label();
-                        let d_l = b.new_label();
-                        b.emit(Instruction::GetLocal(v_t));
-                        b.emit_jump(JumpOp::IfFalse, f_l);
-                        b.push_i32(1);
-                        b.emit_jump(JumpOp::Goto, d_l);
-                        b.bind_label(f_l)?;
-                        b.push_i32(0);
-                        b.bind_label(d_l)?;
-                        b.emit(Instruction::PutArrayEl);
-                    }
-                    return Ok(Some(HandlerScalarExpr::CapturedBool(cap_off)));
-                }
-                FlatScalarKind::Number => {
-                    let cap_off = unit.alloc_cap_num_slot();
-                    for is_patch in [false, true] {
-                        self.emit_expr_slice(unit, is_patch, mod_id, fn_id, r.clone(), h_env)?;
-                        let b = if is_patch {
-                            &mut unit.patch
-                        } else {
-                            &mut unit.mount
-                        };
-                        let cnb = if is_patch { unit.p_cnb } else { unit.m_cnb };
-                        let v_t = b.alloc_local(None, false, false, TsTypeHint::Number)?;
-                        b.emit(Instruction::PutLocal(v_t));
-                        let cn_cv =
-                            b.capture_parent_local(self.k.cap_nums, "__pui_CAP_NUMS", true, false)?;
-                        b.emit(Instruction::GetVarRef(cn_cv));
-                        b.emit(Instruction::GetLocal(cnb));
-                        if cap_off > 0 {
-                            b.push_i32(cap_off as i32);
-                            b.emit(Instruction::Add);
-                        }
-                        b.emit(Instruction::GetLocal(v_t));
-                        b.emit(Instruction::PutArrayEl);
-                    }
-                    return Ok(Some(HandlerScalarExpr::CapturedNum(cap_off)));
-                }
-            }
-        }
-
-        Ok(None)
-    }
-
     fn slice_uses_handler_event_arg(
         &self,
         mod_id: ModuleId,
@@ -13302,247 +14045,35 @@ impl<'a> ViewCompiler<'a> {
         false
     }
 
-    fn try_extract_handler_prop_callback_call(
-        &mut self,
-        unit: &mut UnitBuilders,
+    fn slice_uses_handler_local(
+        &self,
         mod_id: ModuleId,
         fn_id: FunctionId,
-        cursor: usize,
-        ev_mask: &i32,
-        h_env: &mut ViewEnv,
-    ) -> Result<Option<(usize, Vec<HandlerStmt>)>, String> {
-        // Match `props.onSelect(arg0)` (`<props>; GetField2(pname); <args>; CallMethod(argc)`)
-        let matched = {
-            let func = &self.prog.modules[mod_id].tree.functions[fn_id];
-            let ops = &func.ops;
-            if cursor + 2 < ops.len()
-                && let IrOp::Bytecode(Instruction::GetField2(kc)) = ops[cursor + 1].op
-                && let Some(pname) = ir_const_string(func, kc)
-                && let Some(BoundValue::PropsObject(pmap)) =
-                    self.resolve_bound_value_of_slice(mod_id, fn_id, cursor..(cursor + 1), h_env)
-            {
-                let cb_opt = pmap.get(&pname).cloned();
-                let mut call_found = None;
-                for cand in (cursor + 2)..ops.len() {
-                    if let IrOp::Bytecode(Instruction::CallMethod(ac_u16)) = ops[cand].op
-                        && let Some(slices) =
-                            split_balanced_arg_slices(ops, (cursor + 2)..cand, usize::from(ac_u16))
-                    {
-                        call_found = Some((cand + 1, slices));
-                        break;
+        range: Range<usize>,
+        h_env: &ViewEnv,
+    ) -> bool {
+        let ops = &self.prog.modules[mod_id].tree.functions[fn_id].ops;
+        for idx in range {
+            match ops[idx].op {
+                IrOp::Bytecode(Instruction::GetArg(a)) => {
+                    if matches!(h_env.args.get(&a), Some(BoundValue::HandlerLocal(_))) {
+                        return true;
                     }
                 }
-                call_found.map(|(end_p, slices)| (end_p, cb_opt, slices))
-            } else {
-                None
-            }
-        };
-
-        let Some((end_p, cb_opt, arg_slices)) = matched else {
-            return Ok(None);
-        };
-        let Some(BoundValue::CallbackArrow {
-            mod_id: cb_mod,
-            arrow_fn_id: cb_fn,
-            env: cb_env,
-        }) = cb_opt
-        else {
-            return Ok(Some((end_p, Vec::new())));
-        };
-
-        // Substitute argument slices into `cb_env` and recursively extract `cb_fn`'s hoisted statements!
-        let mut merged_env = (*cb_env).clone();
-        let mut sub_h_env = self.derive_child_closure_env(cb_mod, cb_fn, &merged_env);
-        for (ai, ar) in arg_slices.iter().enumerate() {
-            let bv = self
-                .resolve_bound_value_of_slice(mod_id, fn_id, ar.clone(), h_env)
-                .unwrap_or_else(|| BoundValue::CallerExpr {
-                    mod_id,
-                    fn_id,
-                    range: ar.clone(),
-                    env: Box::new(h_env.clone()),
-                });
-            sub_h_env.args.insert(ai as u16, bv);
-        }
-        self.bind_function_param_locals(cb_mod, cb_fn, &mut sub_h_env);
-        let _ = &mut merged_env;
-
-        let mut out_stmts = Vec::new();
-        let cb_len = self.prog.modules[cb_mod].tree.functions[cb_fn].ops.len();
-        let mut c = 0usize;
-        while c < cb_len {
-            if let Some((nc, st)) =
-                self.try_extract_handler_tx_call(unit, cb_mod, cb_fn, c, &mut sub_h_env)?
-            {
-                out_stmts.push(st);
-                c = nc;
-                continue;
-            }
-            if let Some((nc, st)) =
-                self.try_extract_handler_local_write(unit, cb_mod, cb_fn, c, &mut sub_h_env)?
-            {
-                out_stmts.push(st);
-                c = nc;
-                continue;
-            }
-            let _ = ev_mask;
-            c += 1;
-        }
-        Ok(Some((end_p, out_stmts)))
-    }
-
-    fn try_extract_handler_local_write(
-        &mut self,
-        unit: &mut UnitBuilders,
-        mod_id: ModuleId,
-        fn_id: FunctionId,
-        cursor: usize,
-        h_env: &mut ViewEnv,
-    ) -> Result<Option<(usize, HandlerStmt)>, String> {
-        let base_fields = {
-            let Some(BoundValue::LocalRecord { fields }) =
-                self.resolve_bound_value_of_slice(mod_id, fn_id, cursor..(cursor + 1), h_env)
-            else {
-                return Ok(None);
-            };
-            fields
-        };
-
-        let (rhs_range, prop_name, stmt_end) = {
-            let func = &self.prog.modules[mod_id].tree.functions[fn_id];
-            let ops = &func.ops;
-            let Some(ve) = find_n_values_end_until(ops, cursor + 1, ops.len(), 1, |ve| {
-                ve + 1 < ops.len()
-                    && matches!(ops[ve].op, IrOp::Bytecode(Instruction::Insert2))
-                    && matches!(ops[ve + 1].op, IrOp::Bytecode(Instruction::PutField(_)))
-            }) else {
-                return Ok(None);
-            };
-            if let IrOp::Bytecode(Instruction::PutField(kc)) = ops[ve + 1].op
-                && let Some(fnm) = ir_const_string(func, kc)
-            {
-                let hd = usize::from(
-                    ve + 2 < ops.len()
-                        && matches!(ops[ve + 2].op, IrOp::Bytecode(Instruction::Drop)),
-                );
-                ((cursor + 1)..ve, fnm, ve + 2 + hd)
-            } else {
-                return Ok(None);
-            }
-        };
-
-        match base_fields.get(&prop_name) {
-            Some(LocalFieldSlot::Num { off, is_bool }) => {
-                let kind = if *is_bool {
-                    FlatScalarKind::Boolean
-                } else {
-                    FlatScalarKind::Number
-                };
-                // Check compound assignment `ui.hits += delta` / `ui.hits++`:
-                // `rhs_range` is `GetField2(kc); [<delta>; Add|Sub | PostInc|Inc|Dec|PostDec]`
-                let compound_expr = {
-                    let ops = &self.prog.modules[mod_id].tree.functions[fn_id].ops;
-                    if !rhs_range.is_empty()
-                        && matches!(
-                            ops[rhs_range.start].op,
-                            IrOp::Bytecode(Instruction::GetField2(_))
-                        )
-                    {
-                        let tail = (rhs_range.start + 1)..rhs_range.end;
-                        if tail.len() == 1 {
-                            match ops[tail.start].op {
-                                IrOp::Bytecode(Instruction::Inc | Instruction::PostInc) => {
-                                    Some((0u8, None, Some(HandlerScalarExpr::ConstNum(1.0))))
-                                }
-                                IrOp::Bytecode(Instruction::Dec | Instruction::PostDec) => {
-                                    Some((1u8, None, Some(HandlerScalarExpr::ConstNum(1.0))))
-                                }
-                                _ => None,
-                            }
-                        } else if tail.len() >= 2 {
-                            match ops[tail.end - 1].op {
-                                IrOp::Bytecode(Instruction::Add) => {
-                                    Some((0u8, Some(tail.start..(tail.end - 1)), None))
-                                }
-                                IrOp::Bytecode(Instruction::Sub) => {
-                                    Some((1u8, Some(tail.start..(tail.end - 1)), None))
-                                }
-                                IrOp::Bytecode(Instruction::Mul) => {
-                                    Some((2u8, Some(tail.start..(tail.end - 1)), None))
-                                }
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                };
-                if let Some((btag, delta_slice_opt, const_delta_opt)) = compound_expr {
-                    let rhs_delta = if let Some(cd) = const_delta_opt {
-                        Some(cd)
-                    } else if let Some(ds) = delta_slice_opt {
-                        self.extract_handler_scalar_expr(
-                            unit,
-                            mod_id,
-                            fn_id,
-                            ds,
-                            FlatScalarKind::Number,
-                            h_env,
-                        )?
-                    } else {
-                        None
-                    };
-                    if let Some(rd) = rhs_delta {
-                        let lhs = Box::new(HandlerScalarExpr::LocalNum {
-                            off: *off,
-                            is_bool: *is_bool,
-                        });
-                        let val = match btag {
-                            0 => HandlerScalarExpr::AddNum(lhs, Box::new(rd)),
-                            1 => HandlerScalarExpr::SubNum(lhs, Box::new(rd)),
-                            _ => HandlerScalarExpr::MulNum(lhs, Box::new(rd)),
-                        };
-                        return Ok(Some((
-                            stmt_end,
-                            HandlerStmt::SetLocalNum { off: *off, val },
-                        )));
+                IrOp::Bytecode(Instruction::GetLocal(l) | Instruction::GetLocalCheck(l)) => {
+                    if matches!(h_env.locals.get(&l), Some(BoundValue::HandlerLocal(_))) {
+                        return true;
                     }
                 }
-                if let Some(hexpr) =
-                    self.extract_handler_scalar_expr(unit, mod_id, fn_id, rhs_range, kind, h_env)?
-                {
-                    return Ok(Some((
-                        stmt_end,
-                        HandlerStmt::SetLocalNum {
-                            off: *off,
-                            val: hexpr,
-                        },
-                    )));
+                IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) => {
+                    if matches!(h_env.closures.get(&cv), Some(BoundValue::HandlerLocal(_))) {
+                        return true;
+                    }
                 }
+                _ => {}
             }
-            Some(LocalFieldSlot::Str { off }) => {
-                if let Some(hexpr) = self.extract_handler_scalar_expr(
-                    unit,
-                    mod_id,
-                    fn_id,
-                    rhs_range,
-                    FlatScalarKind::String,
-                    h_env,
-                )? {
-                    return Ok(Some((
-                        stmt_end,
-                        HandlerStmt::SetLocalStr {
-                            off: *off,
-                            val: hexpr,
-                        },
-                    )));
-                }
-            }
-            _ => {}
         }
-        Ok(None)
+        false
     }
 
     fn synthesize_handler_complex_args_fn(
@@ -13553,7 +14084,6 @@ impl<'a> ViewCompiler<'a> {
         arg_slices: &[Range<usize>],
         h_env: &mut ViewEnv,
     ) -> Result<(String, u16), String> {
-        // Pre-capture each scalar sub-field or capture entire plain object into a `VALS` slot if static wrt event!
         let val_slot = unit.alloc_val_slot();
         for is_patch in [false, true] {
             for ar in arg_slices {
@@ -13599,7 +14129,8 @@ impl<'a> ViewCompiler<'a> {
         Ok((fn_name, loc))
     }
 
-    /// Synthesize central `__pui_aot_dispatch_event(hid, inst, evMask, a0, a1)` (`StackFnBuilder`)!
+    /// Synthesize central `__pui_aot_dispatch_event(hid, inst, evMask, a0, a1)` (`StackFnBuilder`)
+    /// dispatching to hoisted ordinary handler functions!
     fn build_central_event_dispatcher(&mut self) -> Result<u16, String> {
         let mut b = StackFnBuilder::new(Some("__pui_aot_dispatch_event"));
         b.add_param("hid", TsTypeHint::Number)?;
@@ -13634,7 +14165,7 @@ impl<'a> ViewCompiler<'a> {
             b.emit(Instruction::StrictEq);
             b.emit_jump(JumpOp::IfFalse, next_grp);
 
-            for (arm_mask, stmts) in &grp.arms {
+            for (arm_mask, (h_name, h_loc)) in &grp.arms {
                 let next_arm = b.new_label();
                 b.emit(Instruction::GetArg(2));
                 b.push_i32(*arm_mask);
@@ -13643,11 +14174,18 @@ impl<'a> ViewCompiler<'a> {
                 b.emit(Instruction::StrictEq);
                 b.emit_jump(JumpOp::IfTrue, next_arm);
 
-                for st in stmts {
-                    self.emit_handler_stmt_bytecode(
-                        &mut b, cnb_loc, csb_loc, lnb_loc, lsb_loc, st,
-                    )?;
-                }
+                let h_cv = b.capture_parent_local(*h_loc, h_name, false, false)?;
+                b.emit(Instruction::GetVarRef(h_cv));
+                b.emit(Instruction::GetArg(1)); // `inst`
+                b.emit(Instruction::GetLocal(cnb_loc));
+                b.emit(Instruction::GetLocal(csb_loc));
+                b.emit(Instruction::GetLocal(lnb_loc));
+                b.emit(Instruction::GetLocal(lsb_loc));
+                b.emit(Instruction::GetArg(3)); // `a0`
+                b.emit(Instruction::GetArg(4)); // `a1`
+                b.emit(Instruction::Call(7));
+                b.emit(Instruction::Drop);
+
                 b.bind_label(next_arm)?;
             }
 
@@ -13668,291 +14206,6 @@ impl<'a> ViewCompiler<'a> {
         let c = self.linker.bundle.add_child(uf)?;
         self.fn_inits.push((loc, c));
         Ok(loc)
-    }
-
-    fn emit_handler_stmt_bytecode(
-        &self,
-        b: &mut StackFnBuilder,
-        cnb_loc: u16,
-        csb_loc: u16,
-        lnb_loc: u16,
-        lsb_loc: u16,
-        st: &HandlerStmt,
-    ) -> Result<(), String> {
-        match st {
-            HandlerStmt::DispatchTx {
-                tx_id,
-                lens_id,
-                row_key,
-                scalar_args: Some(sargs),
-                ..
-            } => {
-                let bam_cv = b.capture_parent_local(
-                    self.k.begin_aot_msg,
-                    "__pui_beginAotMessage",
-                    false,
-                    false,
-                )?;
-                let cam_cv = b.capture_parent_local(
-                    self.k.commit_aot_msg,
-                    "__pui_commitAotMessage",
-                    false,
-                    false,
-                )?;
-                let as_loc = b.alloc_local(None, false, false, TsTypeHint::Number)?;
-                b.emit(Instruction::GetVarRef(bam_cv));
-                b.emit(Instruction::Call(0));
-                b.emit(Instruction::PutLocal(as_loc));
-
-                for (sk, hexpr) in sargs {
-                    let (pfn_loc, pfn_name) = match sk {
-                        FlatScalarKind::Number => (self.k.push_arg_num, "__pui_pushArgNum"),
-                        FlatScalarKind::Boolean => (self.k.push_arg_bool, "__pui_pushArgBool"),
-                        FlatScalarKind::String => (self.k.push_arg_str, "__pui_pushArgStr"),
-                    };
-                    let pcv = b.capture_parent_local(pfn_loc, pfn_name, false, false)?;
-                    b.emit(Instruction::GetVarRef(pcv));
-                    self.emit_handler_scalar_expr_bytecode(
-                        b, cnb_loc, csb_loc, lnb_loc, lsb_loc, hexpr,
-                    )?;
-                    b.emit(Instruction::Call(1));
-                    b.emit(Instruction::Drop);
-                }
-
-                b.emit(Instruction::GetVarRef(cam_cv));
-                b.push_i32(i32::from(*tx_id));
-                b.push_i32(i32::from(*lens_id));
-                match row_key {
-                    HandlerRowKey::CapNum(off) => {
-                        let cn_cv =
-                            b.capture_parent_local(self.k.cap_nums, "__pui_CAP_NUMS", true, false)?;
-                        b.emit(Instruction::GetVarRef(cn_cv));
-                        b.emit(Instruction::GetLocal(cnb_loc));
-                        if *off > 0 {
-                            b.push_i32(*off as i32);
-                            b.emit(Instruction::Add);
-                        }
-                        b.emit(Instruction::GetArrayEl);
-                        b.push_str("")?;
-                    }
-                    HandlerRowKey::CapStr(off) => {
-                        b.push_i32(0);
-                        let cs_cv =
-                            b.capture_parent_local(self.k.cap_strs, "__pui_CAP_STRS", true, true)?;
-                        b.emit(Instruction::GetVarRef(cs_cv));
-                        b.emit(Instruction::GetLocal(csb_loc));
-                        if *off > 0 {
-                            b.push_i32(*off as i32);
-                            b.emit(Instruction::Add);
-                        }
-                        b.emit(Instruction::GetArrayEl);
-                    }
-                    HandlerRowKey::None => {
-                        b.push_i32(0);
-                        b.push_str("")?;
-                    }
-                }
-                b.emit(Instruction::GetLocal(as_loc));
-                b.push_i32(sargs.len() as i32);
-                b.emit(Instruction::Call(6));
-                b.emit(Instruction::Drop);
-            }
-            HandlerStmt::DispatchTx {
-                tx_id,
-                lens_id,
-                fallback_fn_local: Some((fb_name, fb_loc, _)),
-                ..
-            } => {
-                // Complex flat-record args -> `__pui_dispatch(txId, [], argsArr)` (when `lens_id == 0`)
-                let disp_cv = b.capture_parent_local(
-                    self.k.dispatch_generic,
-                    "__pui_dispatch",
-                    false,
-                    false,
-                )?;
-                let fb_cv = b.capture_parent_local(*fb_loc, fb_name, false, false)?;
-                let _ = lens_id;
-                b.emit(Instruction::GetVarRef(disp_cv));
-                b.push_i32(i32::from(*tx_id));
-                b.emit(Instruction::ArrayFrom(0));
-                b.emit(Instruction::GetVarRef(fb_cv));
-                b.emit(Instruction::GetArg(1));
-                b.emit(Instruction::Call(1));
-                b.emit(Instruction::Call(3));
-                b.emit(Instruction::Drop);
-            }
-            HandlerStmt::DispatchTx { .. } => {}
-            HandlerStmt::SetLocalNum { off, val } => {
-                let ln_cv =
-                    b.capture_parent_local(self.k.loc_nums, "__pui_LOC_NUMS", true, false)?;
-                let mld_cv = b.capture_parent_local(
-                    self.k.mark_local_dirty,
-                    "__pui_markLocalDirty",
-                    false,
-                    false,
-                )?;
-                b.emit(Instruction::GetVarRef(ln_cv));
-                b.emit(Instruction::GetLocal(lnb_loc));
-                if *off > 0 {
-                    b.push_i32(*off as i32);
-                    b.emit(Instruction::Add);
-                }
-                self.emit_handler_scalar_expr_bytecode(b, cnb_loc, csb_loc, lnb_loc, lsb_loc, val)?;
-                b.emit(Instruction::Plus);
-                b.emit(Instruction::PutArrayEl);
-
-                b.emit(Instruction::GetVarRef(mld_cv));
-                b.emit(Instruction::GetArg(1));
-                b.push_i32(1);
-                b.emit(Instruction::Call(2));
-                b.emit(Instruction::Drop);
-            }
-            HandlerStmt::SetLocalStr { off, val } => {
-                let ls_cv =
-                    b.capture_parent_local(self.k.loc_strs, "__pui_LOC_STRS", true, true)?;
-                let mld_cv = b.capture_parent_local(
-                    self.k.mark_local_dirty,
-                    "__pui_markLocalDirty",
-                    false,
-                    false,
-                )?;
-                b.emit(Instruction::GetVarRef(ls_cv));
-                b.emit(Instruction::GetLocal(lsb_loc));
-                if *off > 0 {
-                    b.push_i32(*off as i32);
-                    b.emit(Instruction::Add);
-                }
-                self.emit_handler_scalar_expr_bytecode(b, cnb_loc, csb_loc, lnb_loc, lsb_loc, val)?;
-                b.push_str("")?;
-                b.emit(Instruction::Add);
-                b.emit(Instruction::PutArrayEl);
-
-                b.emit(Instruction::GetVarRef(mld_cv));
-                b.emit(Instruction::GetArg(1));
-                b.push_i32(1);
-                b.emit(Instruction::Call(2));
-                b.emit(Instruction::Drop);
-            }
-            HandlerStmt::CallClosure {
-                fn_local: (fn_n, fn_l),
-            } => {
-                let cv = b.capture_parent_local(*fn_l, fn_n, false, false)?;
-                b.emit(Instruction::GetVarRef(cv));
-                b.emit(Instruction::GetArg(3));
-                b.emit(Instruction::GetArg(4));
-                b.emit(Instruction::Call(2));
-                b.emit(Instruction::Drop);
-            }
-        }
-        Ok(())
-    }
-
-    fn emit_handler_scalar_expr_bytecode(
-        &self,
-        b: &mut StackFnBuilder,
-        cnb_loc: u16,
-        csb_loc: u16,
-        lnb_loc: u16,
-        lsb_loc: u16,
-        expr: &HandlerScalarExpr,
-    ) -> Result<(), String> {
-        match expr {
-            HandlerScalarExpr::ConstNum(n) => b.push_f64(*n)?,
-            HandlerScalarExpr::ConstBool(v) => b.push_bool(*v),
-            HandlerScalarExpr::ConstStr(s) => b.push_str(s)?,
-            HandlerScalarExpr::EventArg0 => b.emit(Instruction::GetArg(3)),
-            HandlerScalarExpr::EventArg0Field(f) => {
-                b.emit(Instruction::GetArg(3));
-                b.get_field(f)?;
-            }
-            HandlerScalarExpr::EventArg1Field(f) => {
-                b.emit(Instruction::GetArg(4));
-                b.get_field(f)?;
-            }
-            HandlerScalarExpr::CapturedNum(off) => {
-                let cn_cv =
-                    b.capture_parent_local(self.k.cap_nums, "__pui_CAP_NUMS", true, false)?;
-                b.emit(Instruction::GetVarRef(cn_cv));
-                b.emit(Instruction::GetLocal(cnb_loc));
-                if *off > 0 {
-                    b.push_i32(*off as i32);
-                    b.emit(Instruction::Add);
-                }
-                b.emit(Instruction::GetArrayEl);
-            }
-            HandlerScalarExpr::CapturedBool(off) => {
-                let cn_cv =
-                    b.capture_parent_local(self.k.cap_nums, "__pui_CAP_NUMS", true, false)?;
-                b.emit(Instruction::GetVarRef(cn_cv));
-                b.emit(Instruction::GetLocal(cnb_loc));
-                if *off > 0 {
-                    b.push_i32(*off as i32);
-                    b.emit(Instruction::Add);
-                }
-                b.emit(Instruction::GetArrayEl);
-                b.push_i32(0);
-                b.emit(Instruction::StrictNeq);
-            }
-            HandlerScalarExpr::CapturedStr(off) => {
-                let cs_cv =
-                    b.capture_parent_local(self.k.cap_strs, "__pui_CAP_STRS", true, true)?;
-                b.emit(Instruction::GetVarRef(cs_cv));
-                b.emit(Instruction::GetLocal(csb_loc));
-                if *off > 0 {
-                    b.push_i32(*off as i32);
-                    b.emit(Instruction::Add);
-                }
-                b.emit(Instruction::GetArrayEl);
-            }
-            HandlerScalarExpr::LocalNum { off, is_bool } => {
-                let ln_cv =
-                    b.capture_parent_local(self.k.loc_nums, "__pui_LOC_NUMS", true, false)?;
-                b.emit(Instruction::GetVarRef(ln_cv));
-                b.emit(Instruction::GetLocal(lnb_loc));
-                if *off > 0 {
-                    b.push_i32(*off as i32);
-                    b.emit(Instruction::Add);
-                }
-                b.emit(Instruction::GetArrayEl);
-                if *is_bool {
-                    b.push_i32(0);
-                    b.emit(Instruction::StrictNeq);
-                }
-            }
-            HandlerScalarExpr::LocalStr { off } => {
-                let ls_cv =
-                    b.capture_parent_local(self.k.loc_strs, "__pui_LOC_STRS", true, true)?;
-                b.emit(Instruction::GetVarRef(ls_cv));
-                b.emit(Instruction::GetLocal(lsb_loc));
-                if *off > 0 {
-                    b.push_i32(*off as i32);
-                    b.emit(Instruction::Add);
-                }
-                b.emit(Instruction::GetArrayEl);
-            }
-            HandlerScalarExpr::Not(inner) => {
-                self.emit_handler_scalar_expr_bytecode(
-                    b, cnb_loc, csb_loc, lnb_loc, lsb_loc, inner,
-                )?;
-                b.emit(Instruction::Not);
-            }
-            HandlerScalarExpr::AddStr(lhs, rhs) | HandlerScalarExpr::AddNum(lhs, rhs) => {
-                self.emit_handler_scalar_expr_bytecode(b, cnb_loc, csb_loc, lnb_loc, lsb_loc, lhs)?;
-                self.emit_handler_scalar_expr_bytecode(b, cnb_loc, csb_loc, lnb_loc, lsb_loc, rhs)?;
-                b.emit(Instruction::Add);
-            }
-            HandlerScalarExpr::SubNum(lhs, rhs) => {
-                self.emit_handler_scalar_expr_bytecode(b, cnb_loc, csb_loc, lnb_loc, lsb_loc, lhs)?;
-                self.emit_handler_scalar_expr_bytecode(b, cnb_loc, csb_loc, lnb_loc, lsb_loc, rhs)?;
-                b.emit(Instruction::Sub);
-            }
-            HandlerScalarExpr::MulNum(lhs, rhs) => {
-                self.emit_handler_scalar_expr_bytecode(b, cnb_loc, csb_loc, lnb_loc, lsb_loc, lhs)?;
-                self.emit_handler_scalar_expr_bytecode(b, cnb_loc, csb_loc, lnb_loc, lsb_loc, rhs)?;
-                b.emit(Instruction::Mul);
-            }
-        }
-        Ok(())
     }
 
     // ========================================================================
@@ -14139,18 +14392,14 @@ impl<'a> ViewCompiler<'a> {
             _ => None,
         };
         let insert_at = Self::module_root_body_insert_pos(&root_fn.ops);
-        splice_ir_ops_with_relocation(root_fn, insert_at..insert_at, ops_to_insert)
-            .map_err(|e| e.to_string())?;
-        // If the module had an empty body (`insert_at == orig_body_pc`), `splice_ir_ops_with_relocation`
-        // shifted `IfFalse(orig_body_pc)` past our inserted ops, which would misplace the hoist's
-        // `[Undefined, Return]` inside Phase A! Keep `body_pc` anchored at `orig_body_pc` so our
-        // inserted ops run in Phase B (module body).
-        if let Some(bp) = orig_body_pc
-            && insert_at == bp
-            && let Some(op1) = root_fn.ops.get_mut(1)
-        {
-            op1.op = IrOp::Bytecode(Instruction::IfFalse(bp as u32));
-        }
+        let anchor_to_inserted = orig_body_pc.is_some_and(|bp| insert_at == bp);
+        ForwardIrBuilder::replace_range_once(
+            root_fn,
+            insert_at..insert_at,
+            ops_to_insert,
+            anchor_to_inserted,
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -14608,10 +14857,11 @@ impl<'a> ViewCompiler<'a> {
         });
 
         let new_len = rep.len();
-        splice_ir_ops_with_relocation(
+        ForwardIrBuilder::replace_range_once(
             &mut self.prog.modules[mod_id].tree.functions[fn_id],
             cursor..(call_pc + 1),
             rep,
+            false,
         )
         .map_err(|e| e.to_string())?;
         Ok(Some(cursor + new_len))
@@ -14833,10 +15083,11 @@ impl<'a> ViewCompiler<'a> {
             }
 
             let new_len = rep.len();
-            splice_ir_ops_with_relocation(
+            ForwardIrBuilder::replace_range_once(
                 &mut self.prog.modules[mod_id].tree.functions[cb_fid],
                 c..(call_pc + 1),
                 rep,
+                false,
             )
             .map_err(|e| e.to_string())?;
             c += new_len;
@@ -14923,13 +15174,14 @@ impl<'a> ViewCompiler<'a> {
                     pc_site: None,
                 });
 
-                splice_ir_ops_with_relocation(
+                ForwardIrBuilder::replace_range_once(
                     &mut self.prog.modules[mod_id].tree.functions[cb_fid],
                     idx..p,
                     vec![crate::engine::compiler::model::ir::SpannedIrOp {
                         op: IrOp::Bytecode(Instruction::GetVarRef(cb_cap_cv)),
                         pc_site: None,
                     }],
+                    false,
                 )
                 .map_err(|e| e.to_string())?;
                 idx += 1;

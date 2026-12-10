@@ -666,7 +666,17 @@ impl HeadlessProtocolHost {
                     Value::Undefined,
                     &[Value::Int(t), Value::Int(buttons), Value::Null, Value::Null],
                 )
-                .unwrap()
+                .unwrap_or_else(|e| {
+                    let extra = match &e {
+                        quickjs_oxide::RuntimeError::Exception(Value::Object(o)) => {
+                            let msg: Option<String> = self.context.get(o, "message").ok();
+                            let stk: Option<String> = self.context.get(o, "stack").ok();
+                            format!("msg={msg:?} stack={stk:?}")
+                        }
+                        _ => String::new(),
+                    };
+                    panic!("pre_fn threw at tick {t}: {e} {extra}");
+                })
         };
         let flags = val_i32(&flags_val);
 
@@ -4837,4 +4847,95 @@ export default defineApp({
         true,
     )
     .expect("nested 1-arg push and ternary buffer/array write must match reference backend");
+}
+
+/// Phase 2 verification (`Implementation §2.6, §2.12`):
+/// 1. Event handlers compile as ordinary hoisted functions (no `HandlerStmt` mini-language),
+///    supporting arbitrary JS control flow (`if`/`else`, local variables, conditional `tx` dispatch,
+///    and mixed `local` state + `tx` updates in one handler).
+/// 2. `UiBuildReport` derives component slots from `ViewPlan` and transaction write sets from `TxPlan`.
+#[test]
+fn phase2_handler_control_flow_and_plan_driven_reports_differential() {
+    let src = r#"
+import { defineApp, View, Text, Show, local, tx, type Draft, type Focus } from "perceus-ui";
+
+interface Model {
+  count: number;
+  resetCount: number;
+  showExtra: boolean;
+}
+
+const setCount = tx((d: Draft<Model>, next: number) => {
+  d.count = next;
+});
+
+const resetAll = tx((d: Draft<Model>) => {
+  d.count = 0;
+  d.resetCount += 1;
+  d.showExtra = !d.showExtra;
+});
+
+function App(m: Focus<Model>) {
+  const ui = local({ clicks: 0 });
+  return (
+    <View>
+      <Text>{`count=${m.count} resets=${m.resetCount} clicks=${ui.clicks}`}</Text>
+      <Show when={m.showExtra}>
+        <Text>extra-a</Text>
+        <Text>extra-b</Text>
+      </Show>
+      <View
+        debugName="btn-branch"
+        onPress={() => {
+          ui.clicks += 1;
+          const next = m.count + 2;
+          if (next >= 6) {
+            resetAll(m);
+          } else {
+            setCount(m, next);
+          }
+        }}
+      >
+        <Text>step</Text>
+      </View>
+    </View>
+  );
+}
+
+export default defineApp({
+  init: (): Model => ({ count: 0, resetCount: 0, showExtra: false }),
+  view: App,
+});
+"#;
+    run_aot_vs_ref_differential(
+        "phase2_handler_control_flow_and_plan_driven_reports_differential",
+        src,
+        &[
+            DiffAction::Press("btn-branch"),
+            DiffAction::Press("btn-branch"),
+            DiffAction::Press("btn-branch"),
+            DiffAction::Press("btn-branch"),
+            DiffAction::Press("btn-branch"),
+            DiffAction::Press("btn-branch"),
+        ],
+        true,
+    )
+    .expect("arbitrary JS control flow inside hoisted event handler must match reference backend");
+
+    let opt = build_virtual_single(src).expect("strict build must succeed");
+    assert_eq!(opt.build_report.components.len(), 1);
+    assert_eq!(opt.build_report.components[0].name, "App");
+    assert!(opt.build_report.components[0].loc_num_slots >= 1);
+    assert_eq!(opt.build_report.transactions.len(), 2);
+    assert!(
+        opt.build_report
+            .transactions
+            .iter()
+            .any(|t| t.name == "resetAll"
+                && t.write_paths.contains(&"count".to_owned())
+                && t.write_paths.contains(&"resetCount".to_owned())
+                && t.write_paths.contains(&"showExtra".to_owned())),
+        "TxPlan-driven build report must list exact write paths: {:?}",
+        opt.build_report.transactions
+    );
 }

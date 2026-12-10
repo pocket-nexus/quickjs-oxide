@@ -1449,10 +1449,11 @@ pub(in crate::engine::compiler) fn expand_jsx_to_runtime_calls_in_tree(
             &mut replacement,
         )?;
 
-        splice_ir_ops_with_relocation(
+        ForwardIrBuilder::replace_range_once(
             &mut tree.functions[owner_fn],
             first_op_idx..(ui_jsx_op_idx + 1),
             replacement,
+            false,
         )?;
     }
     Ok(())
@@ -1794,57 +1795,184 @@ fn emit_jsx_child_ops(
     Ok(())
 }
 
-/// Splice `replacement` in place of `old_range` inside `func.ops`, relocating all jump targets
-/// outside `old_range` (internal jumps inside `replacement` must already be relative to `0..replacement.len()`,
-/// which we shift by `+ old_range.start`!).
-pub(in crate::engine::compiler) fn splice_ir_ops_with_relocation(
-    func: &mut FunctionIr,
-    old_range: Range<usize>,
-    mut replacement: Vec<SpannedIrOp>,
-) -> Result<(), Error> {
-    let old_len = old_range.len();
-    let new_len = replacement.len();
-    let delta = (new_len as isize) - (old_len as isize);
+/// Single-pass forward IR stream builder (`Implementation §2.12`).
+///
+/// Copies unchanged ops and emits planned replacement sequences into a fresh
+/// `Vec<SpannedIrOp>` without splicing into an existing `FunctionIr::ops` buffer,
+/// then relocates all external jump targets and `scoped_functions` indices once on `finish`.
+pub(in crate::engine::compiler) struct ForwardIrBuilder {
+    orig_len: usize,
+    out: Vec<SpannedIrOp>,
+    old_to_new: Vec<Option<usize>>,
+    copied_jump_sites: Vec<usize>,
+    modified: bool,
+}
 
-    // Shift internal jump targets inside `replacement` (which were 0-based within `replacement`) by `+ old_range.start`
-    for sop in &mut replacement {
-        if let IrOp::Bytecode(ref mut insn) = sop.op
-            && let Some(target) = instruction_jump_target_mut(insn)
-        {
-            let abs = old_range
-                .start
-                .checked_add(*target as usize)
-                .ok_or_else(|| Error::internal("IR splice target overflow"))?;
-            *target =
-                u32::try_from(abs).map_err(|_| Error::internal("IR splice target u32 overflow"))?;
+impl ForwardIrBuilder {
+    pub(in crate::engine::compiler) fn new(orig_len: usize) -> Self {
+        Self {
+            orig_len,
+            out: Vec::with_capacity(orig_len),
+            old_to_new: vec![None; orig_len + 1],
+            copied_jump_sites: Vec::new(),
+            modified: false,
         }
     }
 
-    // Relocate external jumps in `func.ops[..old_range.start]` and `func.ops[old_range.end..]`
-    for (idx, sop) in func.ops.iter_mut().enumerate() {
-        if old_range.contains(&idx) {
-            continue;
+    pub(in crate::engine::compiler) fn copy_op(&mut self, old_pc: usize, op: SpannedIrOp) {
+        let out_idx = self.out.len();
+        if self.old_to_new[old_pc].is_none() {
+            self.old_to_new[old_pc] = Some(out_idx);
         }
-        if let IrOp::Bytecode(ref mut insn) = sop.op
-            && let Some(target) = instruction_jump_target_mut(insn)
-            && *target != u32::MAX
+        if let IrOp::Bytecode(ref insn) = op.op
+            && matches!(
+                insn,
+                Instruction::Goto(_)
+                    | Instruction::IfFalse(_)
+                    | Instruction::IfTrue(_)
+                    | Instruction::Catch(_)
+                    | Instruction::Gosub(_)
+            )
         {
-            let t = *target as usize;
-            if t >= old_range.end {
-                let shifted = (t as isize) + delta;
-                *target = u32::try_from(shifted)
-                    .map_err(|_| Error::internal("IR jump shift overflow"))?;
+            self.copied_jump_sites.push(out_idx);
+        }
+        self.out.push(op);
+    }
+
+    /// Emit `ops` (whose internal jump targets are 0-based within `ops`) immediately before `old_pc`.
+    /// When `anchor_jumps_to_inserted` is true, external jumps targeting `old_pc` land at the start
+    /// of the inserted sequence; otherwise they land on the op emitted for `old_pc` afterwards.
+    pub(in crate::engine::compiler) fn emit_insert_before(
+        &mut self,
+        old_pc: usize,
+        mut ops: Vec<SpannedIrOp>,
+        anchor_jumps_to_inserted: bool,
+    ) -> Result<(), Error> {
+        let base = self.out.len();
+        if anchor_jumps_to_inserted && self.old_to_new[old_pc].is_none() {
+            self.old_to_new[old_pc] = Some(base);
+        }
+        Self::shift_internal_jumps(&mut ops, base)?;
+        self.out.extend(ops);
+        self.modified = true;
+        Ok(())
+    }
+
+    /// Emit `replacement` (whose internal jump targets are 0-based within `replacement`) in place of `old_range`.
+    pub(in crate::engine::compiler) fn emit_replacement(
+        &mut self,
+        old_range: Range<usize>,
+        mut replacement: Vec<SpannedIrOp>,
+    ) -> Result<(), Error> {
+        let base = self.out.len();
+        if old_range.start < old_range.end && self.old_to_new[old_range.start].is_none() {
+            self.old_to_new[old_range.start] = Some(base);
+        }
+        Self::shift_internal_jumps(&mut replacement, base)?;
+        self.out.extend(replacement);
+        if old_range.start + 1 < old_range.end {
+            for slot in &mut self.old_to_new[(old_range.start + 1)..old_range.end] {
+                if slot.is_none() {
+                    *slot = Some(base);
+                }
             }
         }
-    }
-    for scoped in &mut func.scoped_functions {
-        if scoped.authored_closure >= old_range.end {
-            scoped.authored_closure = ((scoped.authored_closure as isize) + delta) as usize;
-        }
+        self.modified = true;
+        Ok(())
     }
 
-    func.ops.splice(old_range, replacement);
-    Ok(())
+    /// Single-shot forward stream build that replaces `old_range` with `replacement` in `func.ops`.
+    pub(in crate::engine::compiler) fn replace_range_once(
+        func: &mut FunctionIr,
+        old_range: Range<usize>,
+        replacement: Vec<SpannedIrOp>,
+        anchor_empty_insert_to_inserted: bool,
+    ) -> Result<(), Error> {
+        let orig_ops = std::mem::take(&mut func.ops);
+        let mut fb = Self::new(orig_ops.len());
+        let mut repl = Some(replacement);
+        let mut idx = 0usize;
+        for op in orig_ops {
+            if idx == old_range.start {
+                if let Some(r) = repl.take() {
+                    if old_range.is_empty() {
+                        fb.emit_insert_before(idx, r, anchor_empty_insert_to_inserted)?;
+                        fb.copy_op(idx, op);
+                    } else {
+                        fb.emit_replacement(old_range.clone(), r)?;
+                    }
+                }
+            } else if idx < old_range.start || idx >= old_range.end {
+                fb.copy_op(idx, op);
+            }
+            idx += 1;
+        }
+        if old_range.is_empty()
+            && old_range.start == idx
+            && let Some(r) = repl.take()
+        {
+            fb.emit_insert_before(idx, r, anchor_empty_insert_to_inserted)?;
+        }
+        fb.finish(func)?;
+        Ok(())
+    }
+
+    fn shift_internal_jumps(ops: &mut [SpannedIrOp], base: usize) -> Result<(), Error> {
+        for sop in ops {
+            if let IrOp::Bytecode(ref mut insn) = sop.op
+                && let Some(target) = instruction_jump_target_mut(insn)
+                && *target != u32::MAX
+            {
+                let abs = base
+                    .checked_add(*target as usize)
+                    .ok_or_else(|| Error::internal("ForwardIrBuilder internal jump overflow"))?;
+                *target = u32::try_from(abs)
+                    .map_err(|_| Error::internal("ForwardIrBuilder internal jump u32 overflow"))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::engine::compiler) fn finish(
+        mut self,
+        func: &mut FunctionIr,
+    ) -> Result<bool, Error> {
+        if self.old_to_new[self.orig_len].is_none() {
+            self.old_to_new[self.orig_len] = Some(self.out.len());
+        }
+        let mut next_known = self.out.len();
+        for slot in self.old_to_new.iter_mut().rev() {
+            if let Some(v) = *slot {
+                next_known = v;
+            } else {
+                *slot = Some(next_known);
+            }
+        }
+
+        for out_idx in self.copied_jump_sites {
+            if let IrOp::Bytecode(ref mut insn) = self.out[out_idx].op
+                && let Some(target) = instruction_jump_target_mut(insn)
+                && *target != u32::MAX
+            {
+                let old_t = *target as usize;
+                let new_t =
+                    self.old_to_new.get(old_t).and_then(|v| *v).ok_or_else(|| {
+                        Error::internal("ForwardIrBuilder jump target out of range")
+                    })?;
+                *target = u32::try_from(new_t)
+                    .map_err(|_| Error::internal("ForwardIrBuilder jump target u32 overflow"))?;
+            }
+        }
+
+        for scoped in &mut func.scoped_functions {
+            if let Some(Some(new_pc)) = self.old_to_new.get(scoped.authored_closure) {
+                scoped.authored_closure = *new_pc;
+            }
+        }
+
+        func.ops = self.out;
+        Ok(self.modified)
+    }
 }
 
 pub(crate) fn instruction_jump_target_mut(insn: &mut Instruction) -> Option<&mut u32> {

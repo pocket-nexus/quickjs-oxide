@@ -17,8 +17,8 @@ use crate::engine::compiler::model::ir::function::FunctionIr;
 use crate::engine::compiler::model::ir::{IrOp, SpannedIrOp};
 use crate::engine::compiler::ui::diag::{UiDiagnostic, UiFixEdit};
 use crate::engine::compiler::ui::emitter::{
-    JumpOp, ModuleIrLinker, StackFnBuilder, clone_spanned_ir_op, instruction_jump_target_mut,
-    splice_ir_ops_with_relocation,
+    ForwardIrBuilder, JumpOp, ModuleIrLinker, StackFnBuilder, clone_spanned_ir_op,
+    instruction_jump_target_mut,
 };
 use crate::engine::compiler::ui::front_end::{UiObjectMember, UiTypeExpr, UiTypeParam};
 use crate::engine::compiler::ui::module_graph::{
@@ -2220,7 +2220,9 @@ fn reorder_object_literals_in_fn(
                     pc_site: None,
                 });
             }
-            if splice_ir_ops_with_relocation(func, cursor..lit_end, replacement).is_ok() {
+            if ForwardIrBuilder::replace_range_once(func, cursor..lit_end, replacement, false)
+                .is_ok()
+            {
                 cursor += 1;
                 continue;
             }

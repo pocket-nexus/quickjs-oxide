@@ -320,4 +320,4 @@ To decouple analysis from bytecode emission in `src/engine/compiler/ui/` and eli
 7. **Remove handler mini-language:** compile handler bodies as ordinary functions reading captured values from capture slots, retiring `HandlerStmt`.
 8. **Unified diagnostics and reports:** source diagnostics and build reports solely from the verified plans and remove the legacy paths.
 
-Steps 1–4 land first as a low-risk verification phase that immediately exposes analysis/emission mismatches without destabilizing the device examples; Steps 5–8 follow once the example apps stabilize.
+All eight steps are landed: `ViewPlan` drives unit mount epilogues, patch guards, unmount synthesis (`derive_expected_cleanups()`), and component slot reports; `TxPlan` drives the single-pass `ForwardIrBuilder` transaction emitter and transaction build reports with zero `splice_ir_ops_with_relocation` calls remaining; and event handlers compile directly as ordinary hoisted functions without `HandlerStmt`.

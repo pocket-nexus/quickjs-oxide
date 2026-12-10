@@ -111,7 +111,13 @@ pub fn assemble_and_compile_oxc(
                     .contains_key(&crate::engine::value::JsString::from_static("migrate"))
             })
     });
-    let needs_copy_fallback = !strict_mode && !summaries.tx_copy_fallback.is_empty();
+    let needs_copy_fallback = !strict_mode
+        && summaries.tx_plans.iter().any(|p| {
+            matches!(
+                p.execution_mode,
+                crate::engine::compiler::ui::plan::TxExecutionMode::CopyFallback { .. }
+            )
+        });
     let mut linker = ModuleIrLinker::new();
     let links = match allocate_canonical_module_locals_for_mode(
         prog,
@@ -771,9 +777,10 @@ fn emit_protocol_boot_tail(
 
         vb.bind_label(after_render)?;
         let has_any_local_state = view_out
-            .component_reports
+            .view_plan
+            .units
             .iter()
-            .any(|c| c.loc_num_slots > 0 || c.loc_str_slots > 0);
+            .any(|u| u.slot_counts.loc_nums > 0 || u.slot_counts.loc_strs > 0);
         if has_any_local_state {
             let cfld_loc = links.lookup_framework_export(prog, "__pui_clearFrameLocalDirty")?;
             let cfld_cv =
@@ -1048,13 +1055,12 @@ fn build_optimized_report(
         .iter()
         .map(|txm| {
             let writes = summaries
-                .txs
+                .tx_plans
                 .get(txm.tx_idx)
-                .map(|s| {
-                    s.all_writes()
-                        .into_iter()
-                        .map(|p| p.display_name())
-                        .collect()
+                .map(|p| {
+                    let (mut u, c, _) = p.derive_write_sets();
+                    u.extend(c);
+                    u.into_iter().map(|path| path.display_name()).collect()
                 })
                 .unwrap_or_default();
             TxReportEntry {
@@ -1099,7 +1105,7 @@ fn build_optimized_report(
         split_functions: tx_out.split_functions.clone(),
         dirty_domains,
         merged_dirty_classes: dirty.merged_classes.clone(),
-        components: view_out.component_reports.clone(),
+        components: view_out.view_plan.to_component_slot_reports(),
         style_count: styles.record_count,
         subscription_sites: usize::from(view_out.subs_fn_local.is_some()),
         required_capabilities: summaries.required_capabilities.iter().cloned().collect(),
@@ -1156,7 +1162,7 @@ fn format_ir_debug_summary(
         ));
     }
     out.push_str("//\n// --- Specialized View Units ---\n");
-    for c in &view_out.component_reports {
+    for c in &view_out.view_plan.to_component_slot_reports() {
         out.push_str(&format!(
             "//   unit {:<26} nodes={} nums={} vals={} cap=({},{}) loc=({},{}))\n",
             c.name,

@@ -16,6 +16,7 @@ use crate::engine::compiler::model::ir::FunctionId;
 use crate::engine::compiler::ui::dirty::{DirtyAllocation, DirtyMask};
 use crate::engine::compiler::ui::model::DomainId;
 use crate::engine::compiler::ui::module_graph::ModuleId;
+use crate::engine::compiler::ui::report::ComponentSlotReport;
 use crate::engine::compiler::ui::summary::{ModelPath, ProgramSummaries, paths_related};
 
 // ============================================================================
@@ -204,6 +205,8 @@ pub enum PlannedCleanup {
 pub struct ViewUnitPlan {
     pub unit_id: usize,
     pub label: String,
+    /// True for named component units surfaced in `UiBuildReport::components`.
+    pub is_component: bool,
     pub comp_type_id: i32,
     pub ctx_arg_count: u16,
     pub slot_counts: UnitSlotCounts,
@@ -218,19 +221,49 @@ pub struct ViewUnitPlan {
     pub direct_read_paths_d0: BTreeSet<ModelPath>,
     pub subtree_mask: DirtyMask,
     pub has_override_subtree_mask: bool,
-    /// Shadow snapshot of the cleanups actually emitted by `view.rs` (`UnitBuilders::cleanups`
-    /// plus `destroyable_root_slots`), cross-checked against [`Self::derive_expected_cleanups`].
+    /// Cleanup list emitted for this unit (derived directly from [`Self::derive_expected_cleanups`]
+    /// during code generation, and checked by [`verify_view_plan`] for 1-to-1 lifecycle symmetry).
     pub emitted_cleanups: Vec<PlannedCleanup>,
 }
 
 impl ViewUnitPlan {
-    /// Derive the exact required unmount cleanup set solely from this unit's planned nodes,
-    /// roots, fragment region, dynamic regions, child units, and registrations.
+    /// Derive the exact unmount cleanup sequence in LIFO teardown order solely from this unit's
+    /// planned dynamic regions, child units, fragment region, registrations, portal roots, and roots.
     #[must_use]
     pub fn derive_expected_cleanups(&self) -> Vec<PlannedCleanup> {
         let mut expected = Vec::new();
 
-        for reg in &self.registrations {
+        // 1. Tear down nested dynamic regions and child component units first (LIFO)
+        //    so inner focus scopes / inputs / subtrees unmount before outer containers.
+        for region in self.regions.iter().rev() {
+            if region.kind.is_list() {
+                expected.push(PlannedCleanup::ListRegion {
+                    region_num_slot: region.region_num_slot,
+                });
+            } else {
+                expected.push(PlannedCleanup::BranchRegion {
+                    region_num_slot: region.region_num_slot,
+                    branch_count: region.child_unit_ids.len(),
+                });
+            }
+        }
+
+        for child in self.child_units.iter().rev() {
+            expected.push(PlannedCleanup::ChildUnit {
+                inst_num_slot: child.inst_num_slot,
+                always_destroy_host: child.always_destroy_host,
+            });
+        }
+
+        // 2. Free this unit's multi-root fragment region handle (if any).
+        if let Some(frag_slot) = self.frag_region_num_slot {
+            expected.push(PlannedCleanup::FreeRegion {
+                region_num_slot: frag_slot,
+            });
+        }
+
+        // 3. Unregister imperative host registrations before destroying host nodes.
+        for reg in self.registrations.iter().rev() {
             match *reg {
                 PlannedRegistration::TextInput { node_slot } => {
                     expected.push(PlannedCleanup::TextInputNode { node_slot });
@@ -244,33 +277,8 @@ impl ViewUnitPlan {
             }
         }
 
-        for child in &self.child_units {
-            expected.push(PlannedCleanup::ChildUnit {
-                inst_num_slot: child.inst_num_slot,
-                always_destroy_host: child.always_destroy_host,
-            });
-        }
-
-        for region in &self.regions {
-            if region.kind.is_list() {
-                expected.push(PlannedCleanup::ListRegion {
-                    region_num_slot: region.region_num_slot,
-                });
-            } else {
-                expected.push(PlannedCleanup::BranchRegion {
-                    region_num_slot: region.region_num_slot,
-                    branch_count: region.child_unit_ids.len(),
-                });
-            }
-        }
-
-        if let Some(frag_slot) = self.frag_region_num_slot {
-            expected.push(PlannedCleanup::FreeRegion {
-                region_num_slot: frag_slot,
-            });
-        }
-
-        for node in &self.nodes {
+        // 4. Destroy `<Portal>` overlay root nodes unconditionally (`always = true`).
+        for node in self.nodes.iter().rev() {
             if node.is_portal_root {
                 expected.push(PlannedCleanup::DestroyNode {
                     node_slot: node.slot,
@@ -279,7 +287,8 @@ impl ViewUnitPlan {
             }
         }
 
-        for root in &self.roots {
+        // 5. Destroy this unit's own root host nodes when `destroyRoot !== 0`.
+        for root in self.roots.iter().rev() {
             if let PlannedRoot::NodeSlot {
                 slot,
                 destroy_on_unmount: true,
@@ -301,6 +310,28 @@ impl ViewUnitPlan {
 pub struct ViewPlan {
     pub units: Vec<ViewUnitPlan>,
     pub root_unit_id: Option<usize>,
+}
+
+impl ViewPlan {
+    /// Derive `UiBuildReport::components` directly from the verified `ViewPlan` (`Implementation §2.12`).
+    #[must_use]
+    pub fn to_component_slot_reports(&self) -> Vec<ComponentSlotReport> {
+        self.units
+            .iter()
+            .filter(|u| u.is_component)
+            .map(|u| ComponentSlotReport {
+                name: u.label.clone(),
+                node_slots: u.slot_counts.nodes,
+                num_slots: u.slot_counts.nums,
+                cap_num_slots: u.slot_counts.cap_nums,
+                cap_str_slots: u.slot_counts.cap_strs,
+                loc_num_slots: u.slot_counts.loc_nums,
+                loc_str_slots: u.slot_counts.loc_strs,
+                val_slots: u.slot_counts.vals,
+                subtree_dirty_words: u.subtree_mask.words.clone(),
+            })
+            .collect()
+    }
 }
 
 /// Check whether `sub` is bitwise covered by `sup` (`(sub & !sup) == 0`).
@@ -985,6 +1016,7 @@ mod tests {
         ViewUnitPlan {
             unit_id: 2,
             label: "show_then".to_owned(),
+            is_component: false,
             comp_type_id: 102,
             ctx_arg_count: 0,
             slot_counts: UnitSlotCounts {
@@ -1232,7 +1264,6 @@ mod tests {
             copying_array_ops: Vec::new(),
             share_pack_crossings: Vec::new(),
             ordinary_calls: Vec::new(),
-            tx_copy_fallback: BTreeSet::new(),
             tx_plans: vec![plan.clone()],
             tx_called_helpers: BTreeSet::new(),
         };
@@ -1290,7 +1321,6 @@ mod tests {
             copying_array_ops: Vec::new(),
             share_pack_crossings: Vec::new(),
             ordinary_calls: Vec::new(),
-            tx_copy_fallback: BTreeSet::new(),
             tx_plans: vec![plan.clone()],
             tx_called_helpers: BTreeSet::new(),
         };

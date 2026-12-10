@@ -25,9 +25,9 @@ use crate::engine::compiler::model::ir::{FunctionId, IrConstant, IrOp, SpannedIr
 use crate::engine::compiler::ui::diag::UiDiagnostic;
 use crate::engine::compiler::ui::dirty::{DirtyAllocation, DirtyMask};
 use crate::engine::compiler::ui::emitter::{
-    JumpOp, ModuleClosureTarget, ModuleIrLinker, StackFnBuilder, clone_spanned_ir_op,
-    ensure_closure_relay_from_module_root, ensure_ir_string_const, instruction_jump_target_mut,
-    splice_ir_ops_with_relocation,
+    ForwardIrBuilder, JumpOp, ModuleClosureTarget, ModuleIrLinker, StackFnBuilder,
+    clone_spanned_ir_op, ensure_closure_relay_from_module_root, ensure_ir_string_const,
+    instruction_jump_target_mut,
 };
 use crate::engine::compiler::ui::front_end::{UiMarkKind, UiTypeExpr};
 use crate::engine::compiler::ui::model::{
@@ -37,7 +37,7 @@ use crate::engine::compiler::ui::model::{
 use crate::engine::compiler::ui::module_graph::{
     IntrinsicKind, LinkedProgram, ModuleId, ModuleRole, ResolvedSymbol, ir_const_string,
 };
-use crate::engine::compiler::ui::plan::TxShadowDiffEntry;
+use crate::engine::compiler::ui::plan::{TxExecutionMode, TxShadowDiffEntry};
 use crate::engine::compiler::ui::reference::{
     BundleModuleLinks, find_n_values_end_until, insn_stack_effect, simple_insn_stack_delta,
     split_balanced_arg_slices,
@@ -1531,9 +1531,12 @@ pub(crate) fn compile_transactions(
         let (has_fx_param, user_arg_shapes, flat_arg_slots) =
             classify_tx_parameters(prog, layout, &tx);
 
-        // `Implementation §2.5`: per-transaction copy-on-write fallback when a transaction
-        // has findings preventing in-place lowering (`PUI210`/`PUI212`/`PUI213`/`PUI111` etc.).
-        let is_copy_fallback = !strict_mode && summaries.tx_copy_fallback.contains(&tx_idx);
+        // `Implementation §2.5 & §2.12`: `TxPlan::execution_mode` decides `InPlace` vs `CopyFallback`.
+        let is_copy_fallback = !strict_mode
+            && summaries
+                .tx_plans
+                .get(tx_idx)
+                .is_some_and(|p| matches!(p.execution_mode, TxExecutionMode::CopyFallback { .. }));
         let shapes_emitted = if is_copy_fallback {
             let raw_name = format!("__pui_tx_raw_{tx_idx}");
             let raw_body_loc = cache.linker.bundle.alloc_local(
@@ -1579,8 +1582,8 @@ pub(crate) fn compile_transactions(
             cache.fn_inits.push((compiled_fn_local, child_idx));
             vec!["copy-fallback".to_owned()]
         } else {
-            // Transform `prog.modules[tx.module_id].tree.functions[tx.body_fn_id]` in place!
-            rewrite_authored_tx_ir_in_place(
+            // Emit `TreeUniqueInOut` body in a single forward pass consuming `TxPlan` (`Implementation §2.12`)
+            emit_authored_tx_from_plan(
                 prog,
                 layout,
                 summaries,
@@ -1872,9 +1875,10 @@ fn append_dirty_mask_or_ir(
     Ok(())
 }
 
-/// Rewrite `prog.modules[tx.module_id].tree.functions[tx.body_fn_id]` in place into a
-/// `TreeUniqueInOut` function `(d, ...args) => updated_d` and export it to `compiled_fn_local`!
-fn rewrite_authored_tx_ir_in_place(
+/// Emit `prog.modules[tx.module_id].tree.functions[tx.body_fn_id]` into a `TreeUniqueInOut`
+/// function `(d, ...args) => updated_d` in a single forward pass consuming `TxPlan`
+/// (`Implementation §2.12`) and export it to `compiled_fn_local`.
+fn emit_authored_tx_from_plan(
     prog: &mut LinkedProgram,
     layout: &ModelLayout,
     summaries: &ProgramSummaries,
@@ -1907,9 +1911,8 @@ fn rewrite_authored_tx_ir_in_place(
         tree.functions[fn_id].ts_return_hint = hint;
     }
 
-    // Step 1: Inline `const alias = d.f0.f1;` linear sub-object local aliases, `perceus-ui/nav`
-    // read helpers (`top`, `canPop`, `depth`), decouple `fx.request` delivery callbacks from `Arg(0)`,
-    // and specialize `encode`/`clone`/`decode<T>`/`pack<T>` to `TreeBorrow`/`PackedStruct` codecs!
+    // Step 1: Forward-pass normalizations (inline `perceus-ui/nav` read helpers, linear slice aliases,
+    // `for...of` over linear arrays, decouple `fx.request` callbacks, and specialize codec intrinsics)
     inline_nav_read_helpers_in_fn(prog, mod_id, fn_id)?;
     inline_linear_slice_local_aliases(prog, layout, mod_id, fn_id, slice_ty)?;
     if lower_for_of_model_arrays_in_fn(prog, layout, mod_id, fn_id, slice_ty)? {
@@ -1933,13 +1936,50 @@ fn rewrite_authored_tx_ir_in_place(
         Some(slice_ty),
     )?;
 
-    // Step 2: Scan statements in `functions[fn_id].ops` and splice `TreeUniqueInOut` updaters
+    // Step 2: Single forward pass over `orig_ops` driven by `TxPlan` into a fresh `ForwardIrBuilder`
+    // (never splicing into `func.ops`!).
+    let tx_plan_opt = summaries.tx_plans.get(tx_idx);
     let mut has_uncovered_mutations = summaries
         .txs
         .get(tx_idx)
         .is_some_and(|s| s.has_uncovered_calls);
-    // Shadow tracking of original source byte offsets for `TxPlan` vs `tx.rs` cross-check (`Implementation §2.12`)
-    let mut op_meta: Vec<(usize, bool)> = {
+
+    let unconditional_mask = dirty
+        .tx_unconditional_masks
+        .get(tx_idx)
+        .cloned()
+        .unwrap_or_default();
+    let all_writes = tx_plan_opt
+        .map(|p| {
+            let (u, c, _) = p.derive_write_sets();
+            let mut merged = u;
+            merged.extend(c);
+            merged
+        })
+        .or_else(|| {
+            summaries
+                .txs
+                .get(tx_idx)
+                .map(crate::engine::compiler::ui::summary::TxWriteSummary::all_writes)
+        })
+        .unwrap_or_default();
+    let has_whole_container_array_write = all_writes.iter().any(
+        |w| matches!(w, ModelPath::Field(p) if field_path_contains_array(layout, slice_ty, p)),
+    );
+    let whole_container_elem_masks: Vec<(DomainId, DirtyMask)> = if has_whole_container_array_write
+    {
+        dirty
+            .tx_elem_domain_masks
+            .get(tx_idx)
+            .map(|v| v.iter().filter(|(_, m)| !m.is_zero()).cloned().collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let ops_len = prog.modules[mod_id].tree.functions[fn_id].ops.len();
+    // Precompute source byte offsets for `orig_ops` (immutable during the forward pass)
+    let orig_op_meta: Vec<(usize, bool)> = {
         let func = &prog.modules[mod_id].tree.functions[fn_id];
         let mut cur_pc = func.source.span.start.byte_offset;
         func.ops
@@ -1962,48 +2002,69 @@ fn rewrite_authored_tx_ir_in_place(
             .collect()
     };
     let mut tx_matched_rewrites: Vec<(usize, &'static str)> = Vec::new();
-    let record_rewrite = |op_meta: &mut Vec<(usize, bool)>,
-                          matched: &mut Vec<(usize, &'static str)>,
-                          cursor: usize,
-                          next_cursor: usize,
-                          new_len: usize,
-                          tag: &'static str| {
-        let suffix_len = new_len.saturating_sub(next_cursor);
-        let old_end = op_meta.len().saturating_sub(suffix_len).max(cursor);
-        let pc = op_meta[cursor..old_end]
-            .iter()
-            .rev()
-            .find(|(_, is_w)| *is_w)
-            .or_else(|| op_meta.get(cursor))
-            .map_or(0, |(p, _)| *p);
-        matched.push((pc, tag));
-        let repl_len = next_cursor.saturating_sub(cursor);
-        op_meta.splice(cursor..old_end, std::iter::repeat_n((pc, false), repl_len));
-    };
+    let record_emitted_site =
+        |matched: &mut Vec<(usize, &'static str)>, start: usize, end: usize, tag: &'static str| {
+            let pc = orig_op_meta[start..end]
+                .iter()
+                .rev()
+                .find(|(_, is_w)| *is_w)
+                .or_else(|| orig_op_meta.get(start))
+                .map_or(0, |(p, _)| *p);
+            matched.push((pc, tag));
+        };
 
+    let mut fb = ForwardIrBuilder::new(ops_len);
     let mut cursor = 0usize;
-    loop {
-        let ops_len = prog.modules[mod_id].tree.functions[fn_id].ops.len();
-        if cursor >= ops_len {
-            break;
-        }
-
-        // 2a. Rewrite `Undefined; Return` -> `GetArg(0); Return`
+    while cursor < ops_len {
+        // 2a. Rewrite `Undefined; Return` -> `[unconditional dirty epilogue]; GetArg(0); Return`
         let is_undef_return = {
             let ops = &prog.modules[mod_id].tree.functions[fn_id].ops;
-            cursor + 1 < ops.len()
+            cursor + 1 < ops_len
                 && matches!(ops[cursor].op, IrOp::Bytecode(Instruction::Undefined))
                 && matches!(ops[cursor + 1].op, IrOp::Bytecode(Instruction::Return))
         };
         if is_undef_return {
-            prog.modules[mod_id].tree.functions[fn_id].ops[cursor].op =
-                IrOp::Bytecode(Instruction::GetArg(0));
+            let mut epilogue = Vec::new();
+            if !unconditional_mask.is_zero() {
+                append_dirty_mask_or_ir(
+                    prog,
+                    extra_closures,
+                    dirty_slots,
+                    mod_id,
+                    fn_id,
+                    dom_id,
+                    &unconditional_mask,
+                    &mut epilogue,
+                )?;
+            }
+            for (edom_id, edom_mask) in &whole_container_elem_masks {
+                append_dirty_mask_or_ir(
+                    prog,
+                    extra_closures,
+                    dirty_slots,
+                    mod_id,
+                    fn_id,
+                    *edom_id,
+                    edom_mask,
+                    &mut epilogue,
+                )?;
+            }
+            let pc_site = prog.modules[mod_id].tree.functions[fn_id].ops[cursor].pc_site;
+            epilogue.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetArg(0)),
+                pc_site,
+            });
+            let ret_op =
+                clone_spanned_ir_op(&prog.modules[mod_id].tree.functions[fn_id].ops[cursor + 1]);
+            epilogue.push(ret_op);
+            fb.emit_replacement(cursor..(cursor + 2), epilogue)
+                .map_err(|e| e.to_string())?;
             cursor += 2;
             continue;
         }
 
         // 2a-bis. `perceus-ui/nav` linear stack mutations (`push(d.nav, r)`, `pop(d.nav)`, `replace(d.nav, r)`, `resetTo(d.nav, r)`)
-        if let Some(next_cursor) = try_rewrite_nav_tx_mutation_at(
+        if let Some((stmt_end, rep)) = try_rewrite_nav_tx_mutation_at(
             prog,
             layout,
             dirty,
@@ -2017,21 +2078,15 @@ fn rewrite_authored_tx_ir_in_place(
             cursor,
             &mut shapes_emitted,
         )? {
-            let new_len = prog.modules[mod_id].tree.functions[fn_id].ops.len();
-            record_rewrite(
-                &mut op_meta,
-                &mut tx_matched_rewrites,
-                cursor,
-                next_cursor,
-                new_len,
-                "nav",
-            );
-            cursor = next_cursor;
+            record_emitted_site(&mut tx_matched_rewrites, cursor, stmt_end, "nav");
+            fb.emit_replacement(cursor..stmt_end, rep)
+                .map_err(|e| e.to_string())?;
+            cursor = stmt_end;
             continue;
         }
 
-        // 2b. Check for sub-transaction composition: `GetVarRef(sub_tx_cv); GetArg(0); ...; Call(argc); Drop`
-        if let Some(next_cursor) = try_rewrite_sub_tx_call_at(
+        // 2b. Sub-transaction composition: `GetVarRef(sub_tx_cv); GetArg(0); ...; Call(argc); Drop`
+        if let Some((stmt_end, rep)) = try_rewrite_sub_tx_call_at(
             prog,
             layout,
             summaries,
@@ -2047,21 +2102,15 @@ fn rewrite_authored_tx_ir_in_place(
             cursor,
             &mut shapes_emitted,
         )? {
-            let new_len = prog.modules[mod_id].tree.functions[fn_id].ops.len();
-            record_rewrite(
-                &mut op_meta,
-                &mut tx_matched_rewrites,
-                cursor,
-                next_cursor,
-                new_len,
-                "sub_tx",
-            );
-            cursor = next_cursor;
+            record_emitted_site(&mut tx_matched_rewrites, cursor, stmt_end, "sub_tx");
+            fb.emit_replacement(cursor..stmt_end, rep)
+                .map_err(|e| e.to_string())?;
+            cursor = stmt_end;
             continue;
         }
 
-        // 2c. Check for numeric `buffer` workspace write `buf[idx] = val`: keep native `PutArrayEl`, just set buffer dirty bit!
-        if let Some(next_cursor) = try_instrument_buffer_write_at(
+        // 2c. Numeric `buffer` workspace write `buf[idx] = val`: keep native `PutArrayEl`, set buffer dirty bit
+        if let Some((stmt_end, rep)) = try_instrument_buffer_write_at(
             prog,
             dirty,
             dirty_slots,
@@ -2071,24 +2120,18 @@ fn rewrite_authored_tx_ir_in_place(
             dom_id,
             cursor,
         )? {
-            let new_len = prog.modules[mod_id].tree.functions[fn_id].ops.len();
-            record_rewrite(
-                &mut op_meta,
-                &mut tx_matched_rewrites,
-                cursor,
-                next_cursor,
-                new_len,
-                "buffer",
-            );
-            cursor = next_cursor;
+            record_emitted_site(&mut tx_matched_rewrites, cursor, stmt_end, "buffer");
+            fb.emit_replacement(cursor..stmt_end, rep)
+                .map_err(|e| e.to_string())?;
+            cursor = stmt_end;
             continue;
         }
 
-        // 2d. Check for mutation starting with `GetArg(0)` (`d.f = ...`, `d.a[i].f = ...`, `d.a.push(...)`, etc.)
+        // 2d. Draft mutation starting with `GetArg(0)` (`d.f = ...`, `d.a[i].f = ...`, `d.a.push(...)`, etc.)
         if matches!(
             prog.modules[mod_id].tree.functions[fn_id].ops[cursor].op,
             IrOp::Bytecode(Instruction::GetArg(0))
-        ) && let Some(next_cursor) = try_rewrite_draft_mutation_at(
+        ) && let Some((stmt_end, rep)) = try_rewrite_draft_mutation_at(
             prog,
             layout,
             dirty,
@@ -2102,21 +2145,15 @@ fn rewrite_authored_tx_ir_in_place(
             cursor,
             &mut shapes_emitted,
         )? {
-            let new_len = prog.modules[mod_id].tree.functions[fn_id].ops.len();
-            record_rewrite(
-                &mut op_meta,
-                &mut tx_matched_rewrites,
-                cursor,
-                next_cursor,
-                new_len,
-                "draft_mutation",
-            );
-            cursor = next_cursor;
+            record_emitted_site(&mut tx_matched_rewrites, cursor, stmt_end, "draft_mutation");
+            fb.emit_replacement(cursor..stmt_end, rep)
+                .map_err(|e| e.to_string())?;
+            cursor = stmt_end;
             continue;
         }
 
-        // Soundness check: detect any mutation op not rewritten by Step 2 (e.g. local alias write,
-        // 2D nested array write, unrewritten mutating array method, or unrewritten sub-tx/nav call).
+        // Soundness check: detect any mutation op copied verbatim without direct lowering
+        // (e.g. local alias write, 2D nested array write, unrewritten mutating array method, or helper call).
         {
             let func = &prog.modules[mod_id].tree.functions[fn_id];
             match func.ops[cursor].op {
@@ -2173,11 +2210,16 @@ fn rewrite_authored_tx_ir_in_place(
             }
         }
 
+        let op_copy = clone_spanned_ir_op(&prog.modules[mod_id].tree.functions[fn_id].ops[cursor]);
+        fb.copy_op(cursor, op_copy);
         cursor += 1;
     }
 
+    fb.finish(&mut prog.modules[mod_id].tree.functions[fn_id])
+        .map_err(|e| e.to_string())?;
+
     // Fallback lowering for any remaining unrewritten `DraftArray` methods (e.g. on local aliases
-    // or 2D nested arrays) and unrewritten synchronous `subTx(...)` calls inside this `tx` body!
+    // or 2D nested arrays) and unrewritten synchronous `subTx(...)` calls inside this `tx` body.
     if rewrite_draft_array_methods_in_fn(prog, cache, extra_closures, mod_id, fn_id, tx.span)? {
         has_uncovered_mutations = true;
     }
@@ -2185,8 +2227,8 @@ fn rewrite_authored_tx_ir_in_place(
         has_uncovered_mutations = true;
     }
 
-    // Shadow cross-check: compare `TxPlan::write_sites` against `tx_matched_rewrites` (`Implementation §2.12`)
-    if let Some(plan) = summaries.tx_plans.get(tx_idx) {
+    // Verify `TxPlan::write_sites` agreement with emitted write sites (`Implementation §2.12`)
+    if let Some(plan) = tx_plan_opt {
         let mut remaining_tx: Vec<(usize, &'static str)> = tx_matched_rewrites;
         let mut matched_count = 0usize;
         let mut plan_only = Vec::new();
@@ -2214,143 +2256,116 @@ fn rewrite_authored_tx_ir_in_place(
         });
     }
 
-    // Step 3: Belt-and-suspenders dirty-bit & dirty-row emission at every `GetArg(0); Return` site!
-    // - Always OR `tx_unconditional_masks[tx_idx]` (and union `tx_all_masks[tx_idx]` whenever any
-    //   mutation in this `tx` was not rewritten per-site in Step 2, e.g. helper calls / aliases / 2D arrays).
-    // - Always OR `tx_elem_domain_masks[tx_idx]` when `has_uncovered_mutations` is true OR when a
-    //   whole-container `Field(p)` write replaces an array / struct containing an array.
-    // - When `dom_id == 0 && has_uncovered_mutations`, mark every affected root array region as
-    //   `dirtyOverflow = true` (`rowIndex = -1`) so `<For>` never misses helper/alias row mutations
-    //   even if a direct indexed mutation also ran in the same `tx`!
-    let mut ret_mask = dirty
-        .tx_unconditional_masks
-        .get(tx_idx)
-        .cloned()
-        .unwrap_or_default();
-    if has_uncovered_mutations && let Some(all_m) = dirty.tx_all_masks.get(tx_idx) {
-        ret_mask.union_with(all_m);
-    }
-
-    let all_writes = summaries
-        .txs
-        .get(tx_idx)
-        .map(crate::engine::compiler::ui::summary::TxWriteSummary::all_writes)
-        .unwrap_or_default();
-    let has_whole_container_array_write = all_writes.iter().any(
-        |w| matches!(w, ModelPath::Field(p) if field_path_contains_array(layout, slice_ty, p)),
-    );
-    let emit_elem_masks: Vec<(DomainId, DirtyMask)> =
-        if has_uncovered_mutations || has_whole_container_array_write {
-            dirty
-                .tx_elem_domain_masks
-                .get(tx_idx)
-                .map(|v| v.iter().filter(|(_, m)| !m.is_zero()).cloned().collect())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-
-    let mut overflow_arr_chains: Vec<Vec<String>> = Vec::new();
-    if dom_id == 0 && has_uncovered_mutations {
-        let mut seen = std::collections::BTreeSet::new();
-        for wp in &all_writes {
-            collect_root_array_chains_for_write(layout, slice_ty, wp, &mut seen);
+    // Step 3 (only when uncovered helper/alias/2D mutations occurred): prepend conservative
+    // `tx_all_masks`, element-domain masks, and `<For>` overflow notifications before each
+    // `GetArg(0); Return` in a single forward pass.
+    if has_uncovered_mutations {
+        let ret_mask = dirty.tx_all_masks.get(tx_idx).cloned().unwrap_or_default();
+        let emit_elem_masks: Vec<(DomainId, DirtyMask)> = dirty
+            .tx_elem_domain_masks
+            .get(tx_idx)
+            .map(|v| v.iter().filter(|(_, m)| !m.is_zero()).cloned().collect())
+            .unwrap_or_default();
+        let mut overflow_arr_chains: Vec<Vec<String>> = Vec::new();
+        if dom_id == 0 {
+            let mut seen = std::collections::BTreeSet::new();
+            for wp in &all_writes {
+                collect_root_array_chains_for_write(layout, slice_ty, wp, &mut seen);
+            }
+            overflow_arr_chains = seen.into_iter().collect();
         }
-        overflow_arr_chains = seen.into_iter().collect();
-    }
-
-    if !ret_mask.is_zero() || !emit_elem_masks.is_empty() || !overflow_arr_chains.is_empty() {
-        let mut return_sites = Vec::new();
-        for (idx, sop) in prog.modules[mod_id].tree.functions[fn_id]
-            .ops
-            .iter()
-            .enumerate()
-        {
-            if idx >= 1
-                && matches!(sop.op, IrOp::Bytecode(Instruction::Return))
-                && matches!(
-                    prog.modules[mod_id].tree.functions[fn_id].ops[idx - 1].op,
-                    IrOp::Bytecode(Instruction::GetArg(0))
-                )
-            {
-                return_sites.push(idx - 1);
+        if !ret_mask.is_zero() || !emit_elem_masks.is_empty() || !overflow_arr_chains.is_empty() {
+            let post_len = prog.modules[mod_id].tree.functions[fn_id].ops.len();
+            let mut ep_fb = ForwardIrBuilder::new(post_len);
+            let mut idx = 0usize;
+            while idx < post_len {
+                let is_ret_arg0 = idx + 1 < post_len
+                    && matches!(
+                        prog.modules[mod_id].tree.functions[fn_id].ops[idx].op,
+                        IrOp::Bytecode(Instruction::GetArg(0))
+                    )
+                    && matches!(
+                        prog.modules[mod_id].tree.functions[fn_id].ops[idx + 1].op,
+                        IrOp::Bytecode(Instruction::Return)
+                    );
+                if is_ret_arg0 {
+                    let mut patch = Vec::new();
+                    if !ret_mask.is_zero() {
+                        append_dirty_mask_or_ir(
+                            prog,
+                            extra_closures,
+                            dirty_slots,
+                            mod_id,
+                            fn_id,
+                            dom_id,
+                            &ret_mask,
+                            &mut patch,
+                        )?;
+                    }
+                    for (edom_id, edom_mask) in &emit_elem_masks {
+                        append_dirty_mask_or_ir(
+                            prog,
+                            extra_closures,
+                            dirty_slots,
+                            mod_id,
+                            fn_id,
+                            *edom_id,
+                            edom_mask,
+                            &mut patch,
+                        )?;
+                    }
+                    for arr_chain in &overflow_arr_chains {
+                        let (_, regs_loc) =
+                            dirty_slots.ensure_array_path_regions(arr_chain, cache.linker)?;
+                        let notify_cv = bind_bundle_local_in_module_fn(
+                            prog,
+                            extra_closures,
+                            mod_id,
+                            fn_id,
+                            dirty_slots.notify_dirty_row_local,
+                            "__pui_notify_dirty_row",
+                        )?;
+                        let regs_cv = bind_bundle_local_in_module_fn(
+                            prog,
+                            extra_closures,
+                            mod_id,
+                            fn_id,
+                            regs_loc,
+                            "__pui_arr_regs",
+                        )?;
+                        patch.push(SpannedIrOp {
+                            op: IrOp::Bytecode(Instruction::GetVarRef(notify_cv)),
+                            pc_site: None,
+                        });
+                        patch.push(SpannedIrOp {
+                            op: IrOp::Bytecode(Instruction::GetVarRef(regs_cv)),
+                            pc_site: None,
+                        });
+                        patch.push(SpannedIrOp {
+                            op: IrOp::Bytecode(Instruction::PushI32(-1)),
+                            pc_site: None,
+                        });
+                        patch.push(SpannedIrOp {
+                            op: IrOp::Bytecode(Instruction::Call(2)),
+                            pc_site: None,
+                        });
+                        patch.push(SpannedIrOp {
+                            op: IrOp::Bytecode(Instruction::Drop),
+                            pc_site: None,
+                        });
+                    }
+                    ep_fb
+                        .emit_insert_before(idx, patch, true)
+                        .map_err(|e| e.to_string())?;
+                }
+                let op_copy =
+                    clone_spanned_ir_op(&prog.modules[mod_id].tree.functions[fn_id].ops[idx]);
+                ep_fb.copy_op(idx, op_copy);
+                idx += 1;
             }
-        }
-        for rsite in return_sites.into_iter().rev() {
-            let mut patch = Vec::new();
-            if !ret_mask.is_zero() {
-                append_dirty_mask_or_ir(
-                    prog,
-                    extra_closures,
-                    dirty_slots,
-                    mod_id,
-                    fn_id,
-                    dom_id,
-                    &ret_mask,
-                    &mut patch,
-                )?;
-            }
-            for (edom_id, edom_mask) in &emit_elem_masks {
-                append_dirty_mask_or_ir(
-                    prog,
-                    extra_closures,
-                    dirty_slots,
-                    mod_id,
-                    fn_id,
-                    *edom_id,
-                    edom_mask,
-                    &mut patch,
-                )?;
-            }
-            for arr_chain in &overflow_arr_chains {
-                let (_, regs_loc) =
-                    dirty_slots.ensure_array_path_regions(arr_chain, cache.linker)?;
-                let notify_cv = bind_bundle_local_in_module_fn(
-                    prog,
-                    extra_closures,
-                    mod_id,
-                    fn_id,
-                    dirty_slots.notify_dirty_row_local,
-                    "__pui_notify_dirty_row",
-                )?;
-                let regs_cv = bind_bundle_local_in_module_fn(
-                    prog,
-                    extra_closures,
-                    mod_id,
-                    fn_id,
-                    regs_loc,
-                    "__pui_arr_regs",
-                )?;
-                patch.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::GetVarRef(notify_cv)),
-                    pc_site: None,
-                });
-                patch.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::GetVarRef(regs_cv)),
-                    pc_site: None,
-                });
-                patch.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::PushI32(-1)),
-                    pc_site: None,
-                });
-                patch.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::Call(2)),
-                    pc_site: None,
-                });
-                patch.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::Drop),
-                    pc_site: None,
-                });
-            }
-            let get_op =
-                clone_spanned_ir_op(&prog.modules[mod_id].tree.functions[fn_id].ops[rsite]);
-            patch.push(get_op);
-            splice_ir_ops_with_relocation(
-                &mut prog.modules[mod_id].tree.functions[fn_id],
-                rsite..(rsite + 1),
-                patch,
-            )
-            .map_err(|e| e.to_string())?;
+            ep_fb
+                .finish(&mut prog.modules[mod_id].tree.functions[fn_id])
+                .map_err(|e| e.to_string())?;
         }
     }
 
@@ -2566,14 +2581,11 @@ fn rewrite_draft_array_methods_in_fn(
     fn_id: FunctionId,
     span: Span,
 ) -> Result<bool, String> {
-    let mut rewrote_any = false;
-    let mut cursor = 0usize;
-    loop {
-        let matched = {
-            let func = &prog.modules[mod_id].tree.functions[fn_id];
-            if cursor >= func.ops.len() {
-                break;
-            }
+    let ops_len = prog.modules[mod_id].tree.functions[fn_id].ops.len();
+    let mut matches: Vec<(usize, String, usize, u16)> = Vec::new();
+    {
+        let func = &prog.modules[mod_id].tree.functions[fn_id];
+        for cursor in 0..ops_len {
             if let IrOp::Bytecode(Instruction::GetField2(kc)) = func.ops[cursor].op
                 && let Some(op_name) = ir_const_string(func, kc)
                 && matches!(
@@ -2590,12 +2602,11 @@ fn rewrite_draft_array_methods_in_fn(
                 )
             {
                 let mut depth: i32 = 0;
-                let mut found = None;
-                for i in (cursor + 1)..func.ops.len() {
+                for i in (cursor + 1)..ops_len {
                     if let IrOp::Bytecode(Instruction::CallMethod(argc)) = func.ops[i].op
                         && depth == i32::from(argc)
                     {
-                        found = Some((op_name, i, argc));
+                        matches.push((cursor, op_name, i, argc));
                         break;
                     }
                     let Some((pops, pushes)) = ir_op_stack_effect(&func.ops[i].op) else {
@@ -2606,48 +2617,52 @@ fn rewrite_draft_array_methods_in_fn(
                     }
                     depth = depth - pops + pushes;
                 }
-                found
-            } else {
-                None
             }
-        };
-
-        if let Some((op_name, call_pos, argc)) = matched {
-            let (hname, hloc) = cache.ensure_in_place_draft_array_helper(&op_name, mod_id, span)?;
-            let hcv =
-                bind_bundle_local_in_module_fn(prog, extra_closures, mod_id, fn_id, hloc, &hname)?;
-            // Splice the later instruction (`CallMethod(argc)` -> `Call(argc + 1)`) first so `cursor` stays valid
-            splice_ir_ops_with_relocation(
-                &mut prog.modules[mod_id].tree.functions[fn_id],
-                call_pos..(call_pos + 1),
-                vec![SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::Call(argc + 1)),
-                    pc_site: None,
-                }],
-            )
-            .map_err(|e| e.to_string())?;
-            splice_ir_ops_with_relocation(
-                &mut prog.modules[mod_id].tree.functions[fn_id],
-                cursor..(cursor + 1),
-                vec![
-                    SpannedIrOp {
-                        op: IrOp::Bytecode(Instruction::GetVarRef(hcv)),
-                        pc_site: None,
-                    },
-                    SpannedIrOp {
-                        op: IrOp::Bytecode(Instruction::Swap),
-                        pc_site: None,
-                    },
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-            rewrote_any = true;
-            cursor += 2;
-            continue;
         }
-        cursor += 1;
     }
-    Ok(rewrote_any)
+    if matches.is_empty() {
+        return Ok(false);
+    }
+
+    let mut per_pc: BTreeMap<usize, Vec<SpannedIrOp>> = BTreeMap::new();
+    for (cursor, op_name, call_pos, argc) in matches {
+        let (hname, hloc) = cache.ensure_in_place_draft_array_helper(&op_name, mod_id, span)?;
+        let hcv =
+            bind_bundle_local_in_module_fn(prog, extra_closures, mod_id, fn_id, hloc, &hname)?;
+        per_pc.insert(
+            cursor,
+            vec![
+                SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetVarRef(hcv)),
+                    pc_site: None,
+                },
+                SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Swap),
+                    pc_site: None,
+                },
+            ],
+        );
+        per_pc.insert(
+            call_pos,
+            vec![SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::Call(argc + 1)),
+                pc_site: None,
+            }],
+        );
+    }
+
+    let mut fb = ForwardIrBuilder::new(ops_len);
+    for idx in 0..ops_len {
+        if let Some(rep) = per_pc.remove(&idx) {
+            fb.emit_replacement(idx..(idx + 1), rep)
+                .map_err(|e| e.to_string())?;
+        } else {
+            let op_copy = clone_spanned_ir_op(&prog.modules[mod_id].tree.functions[fn_id].ops[idx]);
+            fb.copy_op(idx, op_copy);
+        }
+    }
+    fb.finish(&mut prog.modules[mod_id].tree.functions[fn_id])
+        .map_err(|e| e.to_string())
 }
 
 /// Rewrite synchronous `subTx(sliceExpr, ...args)` calls inside `Draft` helpers (or unrewritten
@@ -2660,14 +2675,12 @@ fn rewrite_sub_tx_calls_in_helper_fn(
     mod_id: ModuleId,
     fn_id: FunctionId,
 ) -> Result<bool, String> {
-    let mut rewrote_any = false;
+    let ops_len = prog.modules[mod_id].tree.functions[fn_id].ops.len();
+    let mut fb = ForwardIrBuilder::new(ops_len);
     let mut cursor = 0usize;
-    loop {
+    while cursor < ops_len {
         let matched = {
             let func = &prog.modules[mod_id].tree.functions[fn_id];
-            if cursor >= func.ops.len() {
-                break;
-            }
             if let IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) =
                 func.ops[cursor].op
                 && let Some(ResolvedSymbol::Tx(sub_tid)) =
@@ -2676,7 +2689,7 @@ fn rewrite_sub_tx_calls_in_helper_fn(
                 // Find the matching `Call(argc)` where `argc >= 1`
                 let mut depth: i32 = 0;
                 let mut found = None;
-                for i in (cursor + 1)..func.ops.len() {
+                for i in (cursor + 1)..ops_len {
                     if let IrOp::Bytecode(Instruction::Call(argc)) = func.ops[i].op
                         && argc >= 1
                         && depth == i32::from(argc)
@@ -2703,11 +2716,17 @@ fn rewrite_sub_tx_calls_in_helper_fn(
         };
 
         let Some((sub_tid, call_pos, arg_ranges)) = matched else {
+            let op_copy =
+                clone_spanned_ir_op(&prog.modules[mod_id].tree.functions[fn_id].ops[cursor]);
+            fb.copy_op(cursor, op_copy);
             cursor += 1;
             continue;
         };
 
         let Some((sub_tx_name, sub_tx_loc)) = tx_fn_locals.get(sub_tid).cloned() else {
+            let op_copy =
+                clone_spanned_ir_op(&prog.modules[mod_id].tree.functions[fn_id].ops[cursor]);
+            fb.copy_op(cursor, op_copy);
             cursor += 1;
             continue;
         };
@@ -3039,17 +3058,12 @@ fn rewrite_sub_tx_calls_in_helper_fn(
             }
         }
 
-        let new_len = rep.len();
-        splice_ir_ops_with_relocation(
-            &mut prog.modules[mod_id].tree.functions[fn_id],
-            cursor..(call_pos + 1),
-            rep,
-        )
-        .map_err(|e| e.to_string())?;
-        rewrote_any = true;
-        cursor += new_len;
+        fb.emit_replacement(cursor..(call_pos + 1), rep)
+            .map_err(|e| e.to_string())?;
+        cursor = call_pos + 1;
     }
-    Ok(rewrote_any)
+    fb.finish(&mut prog.modules[mod_id].tree.functions[fn_id])
+        .map_err(|e| e.to_string())
 }
 
 /// Inline `perceus-ui/nav` pure borrow helpers (`top(nav)`, `canPop(nav)`, `depth(nav)`) in `(mod_id, fn_id)`
@@ -3060,136 +3074,149 @@ pub(crate) fn inline_nav_read_helpers_in_fn(
     mod_id: ModuleId,
     fn_id: FunctionId,
 ) -> Result<(), String> {
-    let mut cursor = 0usize;
-    while cursor < prog.modules[mod_id].tree.functions[fn_id].ops.len() {
-        let nav_helper_name = {
-            let ops = &prog.modules[mod_id].tree.functions[fn_id].ops;
-            if let IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) =
-                ops[cursor].op
-                && let Some(ResolvedSymbol::Helper(hid)) =
-                    prog.resolve_fn_closure_symbol(mod_id, fn_id, cv)
-            {
-                let h = &prog.helpers[hid];
-                let h_path = &prog.modules[h.module_id].logical_path;
-                if h_path.ends_with("/nav.tsx")
-                    && matches!(h.local_name.as_str(), "top" | "canPop" | "depth")
+    loop {
+        let ops_len = prog.modules[mod_id].tree.functions[fn_id].ops.len();
+        let mut fb = ForwardIrBuilder::new(ops_len);
+        let mut cursor = 0usize;
+        while cursor < ops_len {
+            let nav_helper_name = {
+                let ops = &prog.modules[mod_id].tree.functions[fn_id].ops;
+                if let IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) =
+                    ops[cursor].op
+                    && let Some(ResolvedSymbol::Helper(hid)) =
+                        prog.resolve_fn_closure_symbol(mod_id, fn_id, cv)
                 {
-                    Some(h.local_name.clone())
+                    let h = &prog.helpers[hid];
+                    let h_path = &prog.modules[h.module_id].logical_path;
+                    if h_path.ends_with("/nav.tsx")
+                        && matches!(h.local_name.as_str(), "top" | "canPop" | "depth")
+                    {
+                        Some(h.local_name.clone())
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
-            } else {
-                None
-            }
-        };
+            };
 
-        let Some(hname) = nav_helper_name else {
-            cursor += 1;
-            continue;
-        };
+            let Some(hname) = nav_helper_name else {
+                let op_copy =
+                    clone_spanned_ir_op(&prog.modules[mod_id].tree.functions[fn_id].ops[cursor]);
+                fb.copy_op(cursor, op_copy);
+                cursor += 1;
+                continue;
+            };
 
-        let arg_end_opt = {
-            let ops = &prog.modules[mod_id].tree.functions[fn_id].ops;
-            find_n_values_end_until(ops, cursor + 1, ops.len(), 1, |ae| {
-                ae < ops.len() && matches!(ops[ae].op, IrOp::Bytecode(Instruction::Call(1)))
-            })
-        };
-        let Some(arg_end) = arg_end_opt else {
-            cursor += 1;
-            continue;
-        };
-        let call_end = arg_end + 1;
+            let arg_end_opt = {
+                let ops = &prog.modules[mod_id].tree.functions[fn_id].ops;
+                find_n_values_end_until(ops, cursor + 1, ops_len, 1, |ae| {
+                    ae < ops_len && matches!(ops[ae].op, IrOp::Bytecode(Instruction::Call(1)))
+                })
+            };
+            let Some(arg_end) = arg_end_opt else {
+                let op_copy =
+                    clone_spanned_ir_op(&prog.modules[mod_id].tree.functions[fn_id].ops[cursor]);
+                fb.copy_op(cursor, op_copy);
+                cursor += 1;
+                continue;
+            };
+            let call_end = arg_end + 1;
 
-        let entries_c = ensure_ir_string_const(
-            &mut prog.modules[mod_id].tree.functions[fn_id],
-            JsString::from_static("entries"),
-        )
-        .map_err(|e| e.to_string())?;
-        let length_c = ensure_ir_string_const(
-            &mut prog.modules[mod_id].tree.functions[fn_id],
-            JsString::from_static("length"),
-        )
-        .map_err(|e| e.to_string())?;
-        let route_c = ensure_ir_string_const(
-            &mut prog.modules[mod_id].tree.functions[fn_id],
-            JsString::from_static("route"),
-        )
-        .map_err(|e| e.to_string())?;
+            let entries_c = ensure_ir_string_const(
+                &mut prog.modules[mod_id].tree.functions[fn_id],
+                JsString::from_static("entries"),
+            )
+            .map_err(|e| e.to_string())?;
+            let length_c = ensure_ir_string_const(
+                &mut prog.modules[mod_id].tree.functions[fn_id],
+                JsString::from_static("length"),
+            )
+            .map_err(|e| e.to_string())?;
+            let route_c = ensure_ir_string_const(
+                &mut prog.modules[mod_id].tree.functions[fn_id],
+                JsString::from_static("route"),
+            )
+            .map_err(|e| e.to_string())?;
 
-        let mut rep = Vec::new();
-        push_relocated_slice(
-            &mut rep,
-            &prog.modules[mod_id].tree.functions[fn_id].ops,
-            (cursor + 1)..arg_end,
-        );
-        rep.push(SpannedIrOp {
-            op: IrOp::Bytecode(Instruction::GetField(entries_c)),
-            pc_site: None,
-        });
-        match hname.as_str() {
-            "depth" => {
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::GetField(length_c)),
-                    pc_site: None,
-                });
+            let mut rep = Vec::new();
+            push_relocated_slice(
+                &mut rep,
+                &prog.modules[mod_id].tree.functions[fn_id].ops,
+                (cursor + 1)..arg_end,
+            );
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetField(entries_c)),
+                pc_site: None,
+            });
+            match hname.as_str() {
+                "depth" => {
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetField(length_c)),
+                        pc_site: None,
+                    });
+                }
+                "canPop" => {
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetField(length_c)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::PushI32(1)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::Gt),
+                        pc_site: None,
+                    });
+                }
+                "top" => {
+                    // Re-emit `<nav>; GetField("entries")` for `.length - 1` rather than `Dup` so `perceus.rs`
+                    // sees a single linear `GetArrayEl` borrow chain with zero `SubtreeEscape`!
+                    push_relocated_slice(
+                        &mut rep,
+                        &prog.modules[mod_id].tree.functions[fn_id].ops,
+                        (cursor + 1)..arg_end,
+                    );
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetField(entries_c)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetField(length_c)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::PushI32(1)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::Sub),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetArrayEl),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetField(route_c)),
+                        pc_site: None,
+                    });
+                }
+                _ => unreachable!(),
             }
-            "canPop" => {
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::GetField(length_c)),
-                    pc_site: None,
-                });
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::PushI32(1)),
-                    pc_site: None,
-                });
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::Gt),
-                    pc_site: None,
-                });
-            }
-            "top" => {
-                // Re-emit `<nav>; GetField("entries")` for `.length - 1` rather than `Dup` so `perceus.rs`
-                // sees a single linear `GetArrayEl` borrow chain with zero `SubtreeEscape`!
-                push_relocated_slice(
-                    &mut rep,
-                    &prog.modules[mod_id].tree.functions[fn_id].ops,
-                    (cursor + 1)..arg_end,
-                );
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::GetField(entries_c)),
-                    pc_site: None,
-                });
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::GetField(length_c)),
-                    pc_site: None,
-                });
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::PushI32(1)),
-                    pc_site: None,
-                });
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::Sub),
-                    pc_site: None,
-                });
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::GetArrayEl),
-                    pc_site: None,
-                });
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::GetField(route_c)),
-                    pc_site: None,
-                });
-            }
-            _ => unreachable!(),
+
+            fb.emit_replacement(cursor..call_end, rep)
+                .map_err(|e| e.to_string())?;
+            cursor = call_end;
         }
-
-        splice_ir_ops_with_relocation(
-            &mut prog.modules[mod_id].tree.functions[fn_id],
-            cursor..call_end,
-            rep,
-        )
-        .map_err(|e| e.to_string())?;
-        // Re-scan from `cursor` in case nested `top(...)` was inside the argument!
+        // Repeat only if a replacement happened (in case nested `top(...)` appeared inside an argument)
+        if !fb
+            .finish(&mut prog.modules[mod_id].tree.functions[fn_id])
+            .map_err(|e| e.to_string())?
+        {
+            break;
+        }
     }
     Ok(())
 }
@@ -3209,7 +3236,7 @@ fn try_rewrite_nav_tx_mutation_at(
     slice_ty: &ModelType,
     cursor: usize,
     shapes_emitted: &mut Vec<String>,
-) -> Result<Option<usize>, String> {
+) -> Result<Option<(usize, Vec<SpannedIrOp>)>, String> {
     let nav_mut_name = {
         let ops = &prog.modules[mod_id].tree.functions[fn_id].ops;
         let IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) =
@@ -3715,14 +3742,7 @@ fn try_rewrite_nav_tx_mutation_at(
         _ => unreachable!(),
     }
 
-    let new_len = rep.len();
-    splice_ir_ops_with_relocation(
-        &mut prog.modules[mod_id].tree.functions[fn_id],
-        cursor..stmt_end,
-        rep,
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(Some(cursor + new_len))
+    Ok(Some((stmt_end, rep)))
 }
 
 /// Inline `const s = d.a.b;` linear-heap local aliases inside `fn_id` so no local variable holds
@@ -4316,33 +4336,36 @@ fn inline_linear_slice_local_aliases(
         return Ok(());
     }
 
-    // Replace initializer with `Undefined; InitializeLocal(l)` and every `GetLocal(l)` / `GetLocalCheck(l)`
-    // with `GetArg(0); GetField(...)` (and `[idx_op; GetArrayEl]` for `ArrayElem`).
-    for (&loc, alias) in &aliases {
-        // First neutralize the initializer by walking back from `InitializeLocal(loc)|PutLocal(loc)` to `GetArg(0)`
-        let init_pos = prog.modules[mod_id].tree.functions[fn_id]
-            .ops
-            .iter()
-            .position(|s| {
+    // Replace every alias initializer with `Undefined; InitializeLocal(l)` and every
+    // `GetLocal(l)` / `GetLocalCheck(l)` with `GetArg(0); GetField(...)` in one forward pass.
+    let ops_len = prog.modules[mod_id].tree.functions[fn_id].ops.len();
+    let mut init_ranges: BTreeMap<usize, (usize, SpannedIrOp)> = BTreeMap::new();
+    {
+        let ops = &prog.modules[mod_id].tree.functions[fn_id].ops;
+        for &loc in aliases.keys() {
+            if let Some(end_p) = ops.iter().position(|s| {
                 matches!(
                     s.op,
                     IrOp::Bytecode(Instruction::InitializeLocal(x) | Instruction::PutLocal(x))
                         if x == loc
                 )
-            });
-        if let Some(end_p) = init_pos {
-            let mut start_p = end_p;
-            while start_p > 0 {
-                start_p -= 1;
-                if matches!(
-                    prog.modules[mod_id].tree.functions[fn_id].ops[start_p].op,
-                    IrOp::Bytecode(Instruction::GetArg(0))
-                ) {
-                    break;
+            }) {
+                let mut start_p = end_p;
+                while start_p > 0 {
+                    start_p -= 1;
+                    if matches!(ops[start_p].op, IrOp::Bytecode(Instruction::GetArg(0))) {
+                        break;
+                    }
                 }
+                init_ranges.insert(start_p, (end_p + 1, clone_spanned_ir_op(&ops[end_p])));
             }
-            let init_op =
-                clone_spanned_ir_op(&prog.modules[mod_id].tree.functions[fn_id].ops[end_p]);
+        }
+    }
+
+    let mut fb = ForwardIrBuilder::new(ops_len);
+    let mut idx = 0usize;
+    while idx < ops_len {
+        if let Some((end_excl, init_op)) = init_ranges.remove(&idx) {
             let rep = vec![
                 SpannedIrOp {
                     op: IrOp::Bytecode(Instruction::Undefined),
@@ -4350,66 +4373,60 @@ fn inline_linear_slice_local_aliases(
                 },
                 init_op,
             ];
-            splice_ir_ops_with_relocation(
-                &mut prog.modules[mod_id].tree.functions[fn_id],
-                start_p..(end_p + 1),
-                rep,
-            )
-            .map_err(|e| e.to_string())?;
+            fb.emit_replacement(idx..end_excl, rep)
+                .map_err(|e| e.to_string())?;
+            idx = end_excl;
+            continue;
         }
-
-        // Now expand every `GetLocal(loc)` / `GetLocalCheck(loc)`
-        let mut idx = 0usize;
-        while idx < prog.modules[mod_id].tree.functions[fn_id].ops.len() {
-            let is_get = matches!(
-                prog.modules[mod_id].tree.functions[fn_id].ops[idx].op,
-                IrOp::Bytecode(Instruction::GetLocal(x) | Instruction::GetLocalCheck(x)) if x == loc
-            );
-            if is_get {
-                let mut rep = Vec::new();
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::GetArg(0)),
-                    pc_site: None,
-                });
-                match alias {
-                    LinearSliceAlias::FieldChain { key_consts } => {
-                        for &kc in key_consts {
-                            rep.push(SpannedIrOp {
-                                op: IrOp::Bytecode(Instruction::GetField(kc)),
-                                pc_site: None,
-                            });
-                        }
-                    }
-                    LinearSliceAlias::ArrayElem { key_consts, idx_op } => {
-                        for &kc in key_consts {
-                            rep.push(SpannedIrOp {
-                                op: IrOp::Bytecode(Instruction::GetField(kc)),
-                                pc_site: None,
-                            });
-                        }
+        let alias_opt = match prog.modules[mod_id].tree.functions[fn_id].ops[idx].op {
+            IrOp::Bytecode(Instruction::GetLocal(x) | Instruction::GetLocalCheck(x)) => {
+                aliases.get(&x)
+            }
+            _ => None,
+        };
+        if let Some(alias) = alias_opt {
+            let mut rep = Vec::new();
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetArg(0)),
+                pc_site: None,
+            });
+            match alias {
+                LinearSliceAlias::FieldChain { key_consts } => {
+                    for &kc in key_consts {
                         rep.push(SpannedIrOp {
-                            op: IrOp::Bytecode(idx_op.clone()),
-                            pc_site: None,
-                        });
-                        rep.push(SpannedIrOp {
-                            op: IrOp::Bytecode(Instruction::GetArrayEl),
+                            op: IrOp::Bytecode(Instruction::GetField(kc)),
                             pc_site: None,
                         });
                     }
                 }
-                let step = rep.len();
-                splice_ir_ops_with_relocation(
-                    &mut prog.modules[mod_id].tree.functions[fn_id],
-                    idx..(idx + 1),
-                    rep,
-                )
-                .map_err(|e| e.to_string())?;
-                idx += step;
-            } else {
-                idx += 1;
+                LinearSliceAlias::ArrayElem { key_consts, idx_op } => {
+                    for &kc in key_consts {
+                        rep.push(SpannedIrOp {
+                            op: IrOp::Bytecode(Instruction::GetField(kc)),
+                            pc_site: None,
+                        });
+                    }
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(idx_op.clone()),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetArrayEl),
+                        pc_site: None,
+                    });
+                }
             }
+            fb.emit_replacement(idx..(idx + 1), rep)
+                .map_err(|e| e.to_string())?;
+            idx += 1;
+            continue;
         }
+        let op_copy = clone_spanned_ir_op(&prog.modules[mod_id].tree.functions[fn_id].ops[idx]);
+        fb.copy_op(idx, op_copy);
+        idx += 1;
     }
+    fb.finish(&mut prog.modules[mod_id].tree.functions[fn_id])
+        .map_err(|e| e.to_string())?;
 
     Ok(())
 }
@@ -4475,8 +4492,9 @@ pub(crate) fn decouple_tx_fx_callbacks_from_param0(
         })
     };
 
-    let mut cursor = 0usize;
-    while cursor < prog.modules[mod_id].tree.functions[fn_id].ops.len() {
+    let ops_len = prog.modules[mod_id].tree.functions[fn_id].ops.len();
+    let mut fn_fb = ForwardIrBuilder::new(ops_len);
+    for cursor in 0..ops_len {
         let cb_fid_opt = {
             let func = &prog.modules[mod_id].tree.functions[fn_id];
             if let IrOp::MakeClosure(mc) = func.ops[cursor].op
@@ -4488,7 +4506,9 @@ pub(crate) fn decouple_tx_fx_callbacks_from_param0(
             }
         };
         let Some(cb_fid) = cb_fid_opt else {
-            cursor += 1;
+            let op_copy =
+                clone_spanned_ir_op(&prog.modules[mod_id].tree.functions[fn_id].ops[cursor]);
+            fn_fb.copy_op(cursor, op_copy);
             continue;
         };
 
@@ -4503,24 +4523,31 @@ pub(crate) fn decouple_tx_fx_callbacks_from_param0(
             .map(|i| i as u16);
 
         let Some(m_cv) = m_cv_opt else {
-            cursor += 1;
+            let op_copy =
+                clone_spanned_ir_op(&prog.modules[mod_id].tree.functions[fn_id].ops[cursor]);
+            fn_fb.copy_op(cursor, op_copy);
             continue;
         };
 
         let mut pre_capture_ops: Vec<SpannedIrOp> = Vec::new();
+        let cb_len = prog.modules[mod_id].tree.functions[cb_fid].ops.len();
+        let mut cb_fb = ForwardIrBuilder::new(cb_len);
         let mut idx = 0usize;
-        while idx < prog.modules[mod_id].tree.functions[cb_fid].ops.len() {
+        while idx < cb_len {
             let is_m_read = matches!(
                 prog.modules[mod_id].tree.functions[cb_fid].ops[idx].op,
                 IrOp::Bytecode(Instruction::GetVarRef(c) | Instruction::GetVarRefCheck(c)) if c == m_cv
             );
             if !is_m_read {
+                let op_copy =
+                    clone_spanned_ir_op(&prog.modules[mod_id].tree.functions[cb_fid].ops[idx]);
+                cb_fb.copy_op(idx, op_copy);
                 idx += 1;
                 continue;
             }
             let mut field_names = Vec::new();
             let mut p = idx + 1;
-            while p < prog.modules[mod_id].tree.functions[cb_fid].ops.len() {
+            while p < cb_len {
                 if let IrOp::Bytecode(Instruction::GetField(kc)) =
                     prog.modules[mod_id].tree.functions[cb_fid].ops[p].op
                     && let Some(fnm) =
@@ -4535,8 +4562,16 @@ pub(crate) fn decouple_tx_fx_callbacks_from_param0(
 
             if field_names.is_empty() {
                 // Standalone `m` passed as root `TxTarget` (`arg 0`) to `subTx(m, r)` -> `Null`!
-                prog.modules[mod_id].tree.functions[cb_fid].ops[idx].op =
-                    IrOp::Bytecode(Instruction::Null);
+                let pc_site = prog.modules[mod_id].tree.functions[cb_fid].ops[idx].pc_site;
+                cb_fb
+                    .emit_replacement(
+                        idx..(idx + 1),
+                        vec![SpannedIrOp {
+                            op: IrOp::Bytecode(Instruction::Null),
+                            pc_site,
+                        }],
+                    )
+                    .map_err(|e| e.to_string())?;
                 idx += 1;
             } else {
                 let uid = *next_uid;
@@ -4585,18 +4620,21 @@ pub(crate) fn decouple_tx_fx_callbacks_from_param0(
                     pc_site: None,
                 });
 
-                splice_ir_ops_with_relocation(
-                    &mut prog.modules[mod_id].tree.functions[cb_fid],
-                    idx..p,
-                    vec![SpannedIrOp {
-                        op: IrOp::Bytecode(Instruction::GetVarRef(cb_cap_cv)),
-                        pc_site: None,
-                    }],
-                )
-                .map_err(|e| e.to_string())?;
-                idx += 1;
+                cb_fb
+                    .emit_replacement(
+                        idx..p,
+                        vec![SpannedIrOp {
+                            op: IrOp::Bytecode(Instruction::GetVarRef(cb_cap_cv)),
+                            pc_site: None,
+                        }],
+                    )
+                    .map_err(|e| e.to_string())?;
+                idx = p;
             }
         }
+        cb_fb
+            .finish(&mut prog.modules[mod_id].tree.functions[cb_fid])
+            .map_err(|e| e.to_string())?;
 
         // Redirect `cb_fid.closure_variables[m_cv]` to a dummy `bundle_fn` local so `fn_id` has
         // zero closure capture of `Arg(0)`!
@@ -4619,21 +4657,16 @@ pub(crate) fn decouple_tx_fx_callbacks_from_param0(
             ClosureSource::ParentClosure(tx_dummy_cv);
 
         if !pre_capture_ops.is_empty() {
-            let added = pre_capture_ops.len();
-            let mc_op =
-                clone_spanned_ir_op(&prog.modules[mod_id].tree.functions[fn_id].ops[cursor]);
-            pre_capture_ops.push(mc_op);
-            splice_ir_ops_with_relocation(
-                &mut prog.modules[mod_id].tree.functions[fn_id],
-                cursor..(cursor + 1),
-                pre_capture_ops,
-            )
-            .map_err(|e| e.to_string())?;
-            cursor += added + 1;
-        } else {
-            cursor += 1;
+            fn_fb
+                .emit_insert_before(cursor, pre_capture_ops, true)
+                .map_err(|e| e.to_string())?;
         }
+        let mc_op = clone_spanned_ir_op(&prog.modules[mod_id].tree.functions[fn_id].ops[cursor]);
+        fn_fb.copy_op(cursor, mc_op);
     }
+    fn_fb
+        .finish(&mut prog.modules[mod_id].tree.functions[fn_id])
+        .map_err(|e| e.to_string())?;
 
     Ok(())
 }
@@ -4854,7 +4887,7 @@ fn try_instrument_buffer_write_at(
     fn_id: FunctionId,
     dom_id: DomainId,
     cursor: usize,
-) -> Result<Option<usize>, String> {
+) -> Result<Option<(usize, Vec<SpannedIrOp>)>, String> {
     let buf_id = {
         let ops = &prog.modules[mod_id].tree.functions[fn_id].ops;
         let IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) =
@@ -4918,32 +4951,23 @@ fn try_instrument_buffer_write_at(
         .get(dom_id)
         .map(|d| d.write_mask_for([&bpath]))
         .unwrap_or_default();
-    if mask.is_zero() {
-        return Ok(Some(stmt_end));
-    }
-
     let mut replacement = clone_relocated_ir_slice(
         &prog.modules[mod_id].tree.functions[fn_id].ops,
         cursor..stmt_end,
     );
-    append_dirty_mask_or_ir(
-        prog,
-        extra_closures,
-        dirty_slots,
-        mod_id,
-        fn_id,
-        dom_id,
-        &mask,
-        &mut replacement,
-    )?;
-    let new_len = replacement.len();
-    splice_ir_ops_with_relocation(
-        &mut prog.modules[mod_id].tree.functions[fn_id],
-        cursor..stmt_end,
-        replacement,
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(Some(cursor + new_len))
+    if !mask.is_zero() {
+        append_dirty_mask_or_ir(
+            prog,
+            extra_closures,
+            dirty_slots,
+            mod_id,
+            fn_id,
+            dom_id,
+            &mask,
+            &mut replacement,
+        )?;
+    }
+    Ok(Some((stmt_end, replacement)))
 }
 
 /// Rewrite `subTx(d[.f0...][idx?], arg1, ...)` into a `TreeUniqueInOut` lens call on `Arg(0)`!
@@ -4962,7 +4986,7 @@ fn try_rewrite_sub_tx_call_at(
     slice_ty: &ModelType,
     cursor: usize,
     shapes_emitted: &mut Vec<String>,
-) -> Result<Option<usize>, String> {
+) -> Result<Option<(usize, Vec<SpannedIrOp>)>, String> {
     let sub_tx_idx = {
         let ops = &prog.modules[mod_id].tree.functions[fn_id].ops;
         let IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) =
@@ -5261,14 +5285,7 @@ fn try_rewrite_sub_tx_call_at(
     }
 
     shapes_emitted.push(format!("compose:{sub_tx_name}"));
-    let new_len = replacement.len();
-    splice_ir_ops_with_relocation(
-        &mut prog.modules[mod_id].tree.functions[fn_id],
-        cursor..call_end,
-        replacement,
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(Some(cursor + new_len))
+    Ok(Some((call_end, replacement)))
 }
 
 /// Match and rewrite any mutation starting with `GetArg(0)` at `cursor`:
@@ -5289,7 +5306,7 @@ fn try_rewrite_draft_mutation_at(
     slice_ty: &ModelType,
     cursor: usize,
     shapes_emitted: &mut Vec<String>,
-) -> Result<Option<usize>, String> {
+) -> Result<Option<(usize, Vec<SpannedIrOp>)>, String> {
     let span = prog.modules[mod_id].tree.functions[fn_id].source.span;
 
     // Parse leading `GetArg(0); GetField(c_0); ...; GetField(c_{m-1})`
@@ -5448,14 +5465,7 @@ fn try_rewrite_draft_mutation_at(
                 });
             }
             shapes_emitted.push(format!("field-set:{upd_name}"));
-            let new_len = rep.len();
-            splice_ir_ops_with_relocation(
-                &mut prog.modules[mod_id].tree.functions[fn_id],
-                cursor..stmt_end,
-                rep,
-            )
-            .map_err(|e| e.to_string())?;
-            return Ok(Some(cursor + new_len));
+            return Ok(Some((stmt_end, rep)));
         }
 
         // Subcase A2: Compound `d.f += rhs` / `++d.f`: `GetField2(last_kc); <modify_ops>; Insert2; PutField(last_kc); [Drop]`
@@ -5554,14 +5564,7 @@ fn try_rewrite_draft_mutation_at(
                 });
             }
             shapes_emitted.push(format!("field-compound:{upd_name}"));
-            let new_len = rep.len();
-            splice_ir_ops_with_relocation(
-                &mut prog.modules[mod_id].tree.functions[fn_id],
-                cursor..stmt_end,
-                rep,
-            )
-            .map_err(|e| e.to_string())?;
-            return Ok(Some(cursor + new_len));
+            return Ok(Some((stmt_end, rep)));
         }
 
         // Subcase A3: Linear `DraftArray` method call on `d.f0...a.<last_name>(...args)`!
@@ -5697,14 +5700,7 @@ fn try_rewrite_draft_mutation_at(
         }
 
         shapes_emitted.push(format!("field-set:{upd_name}"));
-        let new_len = rep.len();
-        splice_ir_ops_with_relocation(
-            &mut prog.modules[mod_id].tree.functions[fn_id],
-            cursor..stmt_end,
-            rep,
-        )
-        .map_err(|e| e.to_string())?;
-        return Ok(Some(cursor + new_len));
+        return Ok(Some((stmt_end, rep)));
     }
 
     // ---- Case C: Indexed array element / element-field mutation `d.f0...a[idx]...` ----
@@ -5745,13 +5741,13 @@ fn try_rewrite_draft_array_method(
     fn_id: FunctionId,
     dom_id: DomainId,
     slice_ty: &ModelType,
-    cursor: usize,
+    _cursor: usize,
     gf2_idx: usize,
     prefix_keys: &[u32],
     prefix_names: &[String],
     method_name: &str,
     shapes_emitted: &mut Vec<String>,
-) -> Result<Option<usize>, String> {
+) -> Result<Option<(usize, Vec<SpannedIrOp>)>, String> {
     let span = prog.modules[mod_id].tree.functions[fn_id].source.span;
 
     // Find matching `CallMethod(argc)` after `gf2_idx + 1`
@@ -6437,14 +6433,7 @@ fn try_rewrite_draft_array_method(
         }
     }
 
-    let new_len = rep.len();
-    splice_ir_ops_with_relocation(
-        &mut prog.modules[mod_id].tree.functions[fn_id],
-        cursor..stmt_end,
-        rep,
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(Some(cursor + new_len))
+    Ok(Some((stmt_end, rep)))
 }
 
 fn inline_remove_where_predicate_ops(
@@ -6761,12 +6750,12 @@ fn try_rewrite_array_index_mutation(
     fn_id: FunctionId,
     dom_id: DomainId,
     slice_ty: &ModelType,
-    cursor: usize,
+    _cursor: usize,
     after_prefix: usize,
     prefix_keys: &[u32],
     prefix_names: &[String],
     shapes_emitted: &mut Vec<String>,
-) -> Result<Option<usize>, String> {
+) -> Result<Option<(usize, Vec<SpannedIrOp>)>, String> {
     let span = prog.modules[mod_id].tree.functions[fn_id].source.span;
 
     // 1. Direct element write `d.a[idx] = val;` (`<idx>; <val>; Insert3; PutArrayEl; [Drop]`)
@@ -7311,14 +7300,7 @@ fn try_rewrite_array_index_mutation(
     }
 
     shapes_emitted.push(format!("array-with:{upd_name}"));
-    let new_len = rep.len();
-    splice_ir_ops_with_relocation(
-        &mut prog.modules[mod_id].tree.functions[fn_id],
-        cursor..stmt_end,
-        rep,
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(Some(cursor + new_len))
+    Ok(Some((stmt_end, rep)))
 }
 
 fn install_tx_export_in_module_root(
@@ -7421,10 +7403,11 @@ fn install_tx_export_in_module_root(
         });
     }
 
-    splice_ir_ops_with_relocation(
+    ForwardIrBuilder::replace_range_once(
         &mut prog.modules[mod_id].tree.functions[0],
         insert_at..insert_at,
         tail,
+        false,
     )
     .map_err(|e| e.to_string())?;
 
@@ -7894,7 +7877,7 @@ fn try_auto_split_oversized_tx(
                 r_ops.len()
             }
         };
-        splice_ir_ops_with_relocation(
+        ForwardIrBuilder::replace_range_once(
             &mut prog.modules[mod_id].tree.functions[0],
             insert_at..insert_at,
             vec![
@@ -7907,6 +7890,7 @@ fn try_auto_split_oversized_tx(
                     pc_site: None,
                 },
             ],
+            false,
         )
         .map_err(|e| e.to_string())?;
 
@@ -7942,10 +7926,11 @@ fn try_auto_split_oversized_tx(
             pc_site: None,
         });
     }
-    splice_ir_ops_with_relocation(
+    ForwardIrBuilder::replace_range_once(
         &mut prog.modules[mod_id].tree.functions[fn_id],
         body_start..body_end,
         seq_ops,
+        false,
     )
     .map_err(|e| e.to_string())?;
 

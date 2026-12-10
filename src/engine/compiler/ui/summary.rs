@@ -191,9 +191,6 @@ pub struct ProgramSummaries {
     pub copying_array_ops: Vec<CopyingArrayOpRecord>,
     pub share_pack_crossings: Vec<CrossingReportEntry>,
     pub ordinary_calls: Vec<OrdinaryCallReportEntry>,
-    /// Transaction indices (`0..prog.txs.len()`) that emitted a finding preventing in-place
-    /// lowering and therefore run on a copy-on-write revocable draft (`Implementation §2.5`).
-    pub tx_copy_fallback: BTreeSet<usize>,
     /// Single-use per-transaction plans (`TxPlan`: write-site table + execution mode, `Implementation §2.12`).
     pub tx_plans: Vec<TxPlan>,
     /// `App` helper indices transitively called from `tx(...)` bodies (eligible for `DraftArray` & `subTx` lowering).
@@ -595,8 +592,8 @@ pub(crate) fn compute_summaries(
     // 1. Helper summaries & call-graph purity (exempting `ModuleRole::Ordinary` from `PUI301`!)
     let helpers = ctx.compute_helper_summaries();
 
-    // 2. Transaction write/read summaries, `TxPlan`s & `PUI2xx` checks (`tx_copy_fallback` for `Implementation §2.5`, `§2.12`)
-    let (txs, tx_plans, tx_copy_fallback) = ctx.compute_tx_summaries(&helpers);
+    // 2. Transaction write/read summaries, `TxPlan`s & `PUI2xx` checks (`Implementation §2.5`, `§2.12`)
+    let (txs, tx_plans, _tx_copy_fallback) = ctx.compute_tx_summaries(&helpers);
 
     // 3. Component view summaries & `PUI3xx` / `PUI4xx` / `PUI620` checks
     let mut readers = Vec::new();
@@ -649,7 +646,6 @@ pub(crate) fn compute_summaries(
         copying_array_ops: ctx.copying_array_ops,
         share_pack_crossings: ctx.share_pack_crossings,
         ordinary_calls: ctx.ordinary_calls,
-        tx_copy_fallback,
         tx_plans,
         tx_called_helpers: ctx.tx_called_helpers,
     }

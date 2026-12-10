@@ -2846,13 +2846,12 @@ pub(crate) fn compile_reference_bundle(
         .enumerate()
         .map(|(idx, tx)| {
             let writes = summaries
-                .txs
+                .tx_plans
                 .get(idx)
-                .map(|s| {
-                    s.all_writes()
-                        .into_iter()
-                        .map(|p| p.display_name())
-                        .collect()
+                .map(|p| {
+                    let (mut u, c, _) = p.derive_write_sets();
+                    u.extend(c);
+                    u.into_iter().map(|path| path.display_name()).collect()
                 })
                 .unwrap_or_default();
             TxReportEntry {

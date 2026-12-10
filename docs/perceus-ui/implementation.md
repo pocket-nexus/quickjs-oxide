@@ -206,7 +206,7 @@ Unmount, detach and reattach sequences are **not** stored as a separate ad-hoc l
 - **Allowed:** copying a self-contained compiled expression instruction range into a generated function (with jump relocation).
 - **Forbidden:** pattern-matching already-emitted instructions to discover mutation sites and splicing edits back into an existing function's instruction stream. Mutation sites come only from parser marks emitted in `ui_mode`, and transaction emission is a single forward pass over the original instructions that copies unchanged ops and emits the planned shape at each write site into a fresh instruction stream.
 
-**Plan verifier.** Before emission (and during shadow migration, alongside the existing emitter), a lightweight verifier checks internal self-consistency of both plans:
+**Plan verifier.** Before emission, a lightweight verifier checks internal self-consistency of both plans:
 
 1. **Regions and slots:** every dynamic region has a valid anchor in its parent container; slot indices within each store (`NODES`, `NUMS`, `VALS`, `CAP_NUMS`, `CAP_STRS`, `LOC_NUMS`, `LOC_STRS`) are non-overlapping and within the unit's declared counts; every root node, child unit, region and registration has an exact 1-to-1 cleanup entry.
 2. **Binding and subtree masks:** every binding's dirty mask covers the dirty bits of its read set; each unit's subtree mask equals the union of its own bindings and its child units.
