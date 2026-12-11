@@ -11,7 +11,7 @@ homepage.workspace = true
 readme = "README.md"
 # The engine and its documentation; the tests, corpora and tooling stay in
 # the repository.
-include = ["/src", "/examples", "/README.md", "/LICENSE", "/NOTICE", "/LICENSES"]
+include = ["/src", "/packages/perceus-ui/src", "/examples", "/README.md", "/LICENSE", "/NOTICE", "/LICENSES"]
 keywords = ["javascript", "ecmascript", "quickjs", "interpreter", "engine"]
 categories = ["compilers", "development-tools"]
 

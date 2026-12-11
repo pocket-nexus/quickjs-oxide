@@ -435,26 +435,26 @@ pub fn byte_to_line_col(source: &str, byte_offset: usize) -> (u32, u32) {
 }
 
 #[must_use]
-pub fn doc_url_for_code(code: &str) -> &'static str {
-    if code.starts_with("PUI1") {
+pub fn doc_url_for_code(diagnostic_code: &str) -> &'static str {
+    if diagnostic_code.starts_with("PUI1") {
         "docs/perceus-ui/programming-model.md#3-the-model"
-    } else if code.starts_with("PUI2") {
+    } else if diagnostic_code.starts_with("PUI2") {
         "docs/perceus-ui/programming-model.md#4-transactions"
-    } else if code.starts_with("PUI32") {
+    } else if diagnostic_code.starts_with("PUI32") {
         "docs/perceus-ui/programming-model.md#9-local-transient-state"
-    } else if code.starts_with("PUI3") {
+    } else if diagnostic_code.starts_with("PUI3") {
         "docs/perceus-ui/programming-model.md#6-components-and-views"
-    } else if code.starts_with("PUI4") {
+    } else if diagnostic_code.starts_with("PUI4") {
         "docs/perceus-ui/programming-model.md#5-event-handlers-and-dispatch"
-    } else if code.starts_with("PUI5") {
+    } else if diagnostic_code.starts_with("PUI5") {
         "docs/perceus-ui/programming-model.md#13-styles"
-    } else if code == "PUI610" {
+    } else if diagnostic_code == "PUI610" {
         "docs/perceus-ui/programming-model.md#11-subscriptions"
-    } else if code.starts_with("PUI6") {
+    } else if diagnostic_code.starts_with("PUI6") {
         "docs/perceus-ui/programming-model.md#10-effects-ports-and-commands"
-    } else if code.starts_with("PUI7") {
+    } else if diagnostic_code.starts_with("PUI7") {
         "docs/perceus-ui/programming-model.md#2-modules-and-the-entry-point"
-    } else if code.starts_with("PUI8") {
+    } else if diagnostic_code.starts_with("PUI8") {
         "docs/perceus-ui/implementation.md#28-ownership-check"
     } else {
         "docs/perceus-ui/programming-model.md#16-diagnostic-codes"

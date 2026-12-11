@@ -83,7 +83,7 @@ pub fn assemble_and_compile_oxc(
             .as_ref()
             .map(|a| prog.span_of(a.module_id, a.span))
             .unwrap_or_else(|| UiSpan::point(&entry_filename, 1, 1));
-        let code = if err_msg.contains("limit")
+        let diagnostic_code = if err_msg.contains("limit")
             || err_msg.contains("overflow")
             || err_msg.contains("too many")
             || err_msg.contains("register")
@@ -93,7 +93,7 @@ pub fn assemble_and_compile_oxc(
             "PUI801"
         };
         prog.diagnostics.push(UiDiagnostic::for_code(
-            code,
+            diagnostic_code,
             strict_mode,
             sp,
             format!("Optimized backend lowering failed: {err_msg}"),

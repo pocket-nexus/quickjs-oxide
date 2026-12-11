@@ -135,11 +135,11 @@ scan_regex "a filename-specific branch" "$filename_probe_pattern" "" "$filename_
 scan_regex "an aliased JavaScript filename-specific branch" "$filename_alias_pattern"
 scan_regex "an embedded Test262 or fixture source" "$embedded_fixture_pattern"
 
-# Production code has one authenticated data-provenance digest: the pinned
-# QuickJS Unicode table source. Reject every other SHA-1/SHA-256-shaped literal
-# instead of coupling this gate to the runner's current profile history.
+# Allow the pinned Unicode table source and the core build script's SHA-256
+# self-test vector for "abc". Reject other SHA-1/SHA-256-shaped literals.
 hash_pattern='(?i:\b(?=[0-9a-f]{40}\b)(?=[0-9a-f]*[a-f])[0-9a-f]{40}\b|\b(?=[0-9a-f]{64}\b)(?=[0-9a-f]*[a-f])[0-9a-f]{64}\b)'
 unicode_source_sha=cf782bc7a07549e976f606bd3cb8555858482b279574554dcb8d46412986006c
+sha256_abc=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
 set +e
 hash_output=$(rg --line-number --no-heading --color never --pcre2 \
     "${scan_globs[@]}" -- "$hash_pattern" "${scan_roots[@]}" 2>&1)
@@ -151,6 +151,7 @@ case $hash_status in
         : > "$unexpected_hashes"
         while IFS= read -r occurrence; do
             case $occurrence in
+                ./core/build.rs:*':        "'"$sha256_abc"'"') ;;
                 regexp/src/unicode/case.rs*"$unicode_source_sha"*|regexp/src/unicode/normalize.rs*"$unicode_source_sha"*|regexp/src/unicode/generated/unicode/unicode_*"$unicode_source_sha"*) ;;
                 *) printf '%s\n' "$occurrence" >> "$unexpected_hashes" ;;
             esac

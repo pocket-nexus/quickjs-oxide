@@ -783,13 +783,13 @@ impl<'a> GraphBuilder<'a> {
                     UiSpan::point(&logical_path, 1, 1)
                 };
                 let msg = err.message().to_owned();
-                let code = if msg.contains("import(") || msg.contains("eval") {
+                let diagnostic_code = if msg.contains("import(") || msg.contains("eval") {
                     "PUI720"
                 } else {
                     "SYNTAX"
                 };
                 self.diagnostics.push(UiDiagnostic::error(
-                    code,
+                    diagnostic_code,
                     sp,
                     format!("Parse error in `{logical_path}`: {msg}"),
                     "Fix the TypeScript/TSX syntax error.",

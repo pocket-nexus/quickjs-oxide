@@ -31,7 +31,7 @@ expected_dependencies = {
     "quickjs-oxide-web-host": {"quickjs-oxide"},
     "quickjs-oxide-cli": {"quickjs-oxide", "quickjs-oxide-host"},
     "quickjs-oxide-rt-cli": {"quickjs-oxide-core", "quickjs-oxide-host"},
-    "quickjs-oxide-web": {"quickjs-oxide", "quickjs-oxide-web-host"},
+    "quickjs-oxide-web": {"quickjs-oxide-core", "quickjs-oxide", "quickjs-oxide-web-host"},
     "quickjs-oxide-test262": {"quickjs-oxide", "quickjs-oxide-host"},
     "quickjs-oxide-core": {"quickjs-oxide-regexp"},
     "quickjs-oxide-regexp": set(),
@@ -85,9 +85,15 @@ for name, expected in {
         "rust_only",
         "script_image",
         "spread_operand",
+        "ui_compiler",
+        "ui_fuzzer",
+        "ui_host_conformance",
+        "ui_packages",
+        "ui_replacement",
+        "ui_style",
         "unsupported_diagnostics",
     },
-    "quickjs-oxide-cli": {"cli", "oracle", "qjsc"},
+    "quickjs-oxide-cli": {"cli", "oracle", "qjsc", "qjsc_ui"},
     "quickjs-oxide-rt-cli": {"rt_cli"},
 }.items():
     targets = [t for t in packages[name]["targets"] if t.get("kind") == ["test"]]
@@ -111,8 +117,8 @@ engine_dependencies = [
 if len(engine_dependencies) != 1:
     fail("WASM wrapper must have exactly one quickjs-oxide dependency")
 dependency = engine_dependencies[0]
-if dependency["uses_default_features"] or dependency["features"] != ["compiler"]:
-    fail("WASM wrapper must disable default features and enable only compiler (no dev-support feature)")
+if dependency["uses_default_features"] or set(dependency["features"]) != {"compiler", "ui"}:
+    fail("WASM wrapper must disable default features and enable only compiler and ui (no dev-support feature)")
 
 feature = '#[cfg(feature = "test262-host")]'
 
