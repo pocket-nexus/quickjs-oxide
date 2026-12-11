@@ -303,6 +303,7 @@ export {
   __pui_ACTIVE_FRAME_SUBS,
   __pui_TIMER_HEAP_SIZE,
   __pui_fireDueTimersAndFrameSubs,
+  __pui_installTimerGlobals,
   __pui_nextSubWakeMs,
   __pui_setSubClockMs,
   __pui_subAfter,
