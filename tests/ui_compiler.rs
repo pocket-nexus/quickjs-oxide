@@ -755,10 +755,8 @@ impl HeadlessProtocolHost {
         &mut self,
         debug_name: &str,
         contact_id: u32,
-        x0: u32,
-        y0: u32,
-        x1: u32,
-        y1: u32,
+        (x0, y0): (u32, u32),
+        (x1, y1): (u32, u32),
         steps: usize,
     ) {
         let nid = self.find_debug_node(debug_name);
@@ -3700,7 +3698,7 @@ fn real_hardware_stopwatch_perceus_full_9page_differential() {
 /// and checks exact model/scene/live-node equivalence on every step. Returns a list of divergence messages.
 enum DiffAction {
     Press(&'static str),
-    Pan(&'static str, u32, u32, u32, u32, u32, usize),
+    Pan(&'static str, u32, (u32, u32), (u32, u32), usize),
     Tick(usize),
 }
 
@@ -3768,9 +3766,9 @@ fn run_aot_vs_ref_differential(
                 h_ref.press_debug_name(name);
                 check(&format!("step{idx}:press({name})"), &mut h_opt, &mut h_ref)?;
             }
-            DiffAction::Pan(name, cid, x0, y0, x1, y1, steps) => {
-                h_opt.pan_debug_name(name, *cid, *x0, *y0, *x1, *y1, *steps);
-                h_ref.pan_debug_name(name, *cid, *x0, *y0, *x1, *y1, *steps);
+            DiffAction::Pan(name, cid, start, end, steps) => {
+                h_opt.pan_debug_name(name, *cid, *start, *end, *steps);
+                h_ref.pan_debug_name(name, *cid, *start, *end, *steps);
                 check(&format!("step{idx}:pan({name})"), &mut h_opt, &mut h_ref)?;
             }
             DiffAction::Tick(n) => {
@@ -3858,8 +3856,8 @@ export default defineApp({ init, view: App });
         "case1_helper_rebuild_pan_scroll",
         case1,
         &[
-            DiffAction::Pan("list", 1, 100, 180, 100, 60, 10),
-            DiffAction::Pan("list", 2, 100, 60, 100, 110, 6),
+            DiffAction::Pan("list", 1, (100, 180), (100, 60), 10),
+            DiffAction::Pan("list", 2, (100, 60), (100, 110), 6),
         ],
         true,
     ) {
@@ -4750,10 +4748,8 @@ export default defineApp({{ init, view: App }});
                 _ => actions.push(DiffAction::Pan(
                     "pan-box",
                     (step as u32) + 1,
-                    50,
-                    120,
-                    50,
-                    70,
+                    (50, 120),
+                    (50, 70),
                     5,
                 )),
             }
