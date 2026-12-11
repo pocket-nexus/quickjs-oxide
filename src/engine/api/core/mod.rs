@@ -38,15 +38,19 @@ pub use property::{
     OrdinaryPropertyDescriptor, PropertyKey, WellKnownSymbol,
 };
 pub use runtime::{
-    DeclaredOwnership, GcPolicy, GcStats, InterruptHandle, PendingJobOutcome, PerceusFallbackIssue,
-    PerceusFunctionReport, PerceusIssueKind, PerceusReportSpan, PromiseSnapshot, PromiseState,
-    Runtime, TelemetrySnapshot,
+    GcPolicy, GcStats, InterruptHandle, PendingJobOutcome, PromiseSnapshot, PromiseState, Runtime,
+    TelemetrySnapshot,
 };
 pub use value::{CallableRef, ObjectRef, SymbolRef, Value};
 
 pub use crate::engine::api::error::{Error, ErrorKind, NativeErrorKind};
 pub use crate::engine::api::{declare_thread_stack, number_to_string};
 pub use crate::engine::code::debug::DebugInfoMode;
+#[cfg(feature = "compiler")]
+pub use crate::engine::code::function::metadata::{
+    DeclaredOwnership, PerceusFallbackIssue, PerceusFunctionReport, PerceusIssueKind,
+    PerceusReportSpan,
+};
 pub use crate::engine::code::module::{ModuleImportAttribute, ModuleImportAttributes};
 #[cfg(feature = "compiler")]
 pub use crate::engine::compiler::CompileOptions;

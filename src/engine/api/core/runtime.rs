@@ -25,10 +25,8 @@ use super::property::{
 };
 use super::value::{CallableRef, ObjectRef, Slot, SymbolRef, Value};
 use crate::engine::code::debug::DebugInfoMode;
-pub use crate::engine::code::function::metadata::{
-    DeclaredOwnership, PerceusFallbackIssue, PerceusFunctionReport, PerceusIssueKind,
-    PerceusReportSpan,
-};
+#[cfg(feature = "compiler")]
+use crate::engine::code::function::metadata::PerceusFunctionReport;
 use crate::engine::value::JsString;
 
 /// Interrupts a runtime's running script from any thread: the script stops

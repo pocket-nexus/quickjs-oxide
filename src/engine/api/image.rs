@@ -1,6 +1,7 @@
 //! Host-side compilation of classic script bundles for the core image loader.
 
 pub use crate::engine::code::debug::DebugInfoMode;
+#[cfg(feature = "compiler")]
 pub use crate::engine::code::function::metadata::{
     DeclaredOwnership, PerceusFallbackIssue, PerceusFunctionReport, PerceusIssueKind,
     PerceusReportSpan,
