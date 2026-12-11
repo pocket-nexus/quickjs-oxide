@@ -8,10 +8,10 @@
  * direction; ball size and position are derived in the view.
  */
 
-import { Show, Text, View, tx, type Draft, type Focus } from "perceus-ui";
+import { Show, Text, View, tx, type Draft, type Focus, type Sub } from "perceus-ui";
 import { clamp, formatSignedG } from "../format";
 import { click, readAccel, type Model } from "../model";
-import { pollBoardBridge } from "../pak_bridge.plain";
+import { pollBoardBridge } from "../pak_bridge";
 import { goHome } from "../system";
 
 const ORBIT_RADIUS = 214;
@@ -33,6 +33,12 @@ export const sampleImu = tx((m: Draft<Model>) => {
     imu.orbitY = Math.round((-y / mag) * ORBIT_RADIUS);
   }
 });
+
+export function subscribeImu(m: Focus<Model>, sub: Sub) {
+  sub.button("A", () => goHome(m));
+  sub.button("B", () => goHome(m));
+  sub.frame(() => sampleImu(m));
+}
 
 export function ImuPage(props: { m: Focus<Model> }) {
   const { m } = props;

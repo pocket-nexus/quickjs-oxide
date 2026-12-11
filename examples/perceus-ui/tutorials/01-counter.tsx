@@ -2,8 +2,8 @@
 /**
  * Tutorial 01: Counter
  *
- * Minimal linear model, named transactions (`tx`), conditional styles (`cx`),
- * and dynamic numeric properties (`style={{ scale: ... }}`).
+ * Minimal linear model, named transactions (`tx`), reusable pure components,
+ * conditional classes (`cx`), and typed literal unions (`StepSize`).
  */
 
 import {
@@ -16,9 +16,11 @@ import {
   type Focus,
 } from "perceus-ui";
 
+export type StepSize = 1 | 5 | 10;
+
 export interface CounterModel {
   count: number;
-  stepSize: number;
+  stepSize: StepSize;
 }
 
 export const init = (): CounterModel => ({
@@ -34,7 +36,7 @@ export const decrement = tx((m: Draft<CounterModel>) => {
   m.count -= m.stepSize;
 });
 
-export const setStepSize = tx((m: Draft<CounterModel>, nextStep: number) => {
+export const setStepSize = tx((m: Draft<CounterModel>, nextStep: StepSize) => {
   m.stepSize = nextStep;
 });
 
@@ -42,6 +44,55 @@ export const reset = tx((m: Draft<CounterModel>) => {
   m.count = 0;
   m.stepSize = 1;
 });
+
+type ActionTone = "primary" | "secondary" | "muted";
+
+function ActionButton(props: {
+  label: string;
+  tone: ActionTone;
+  debugName: string;
+  onPress: () => void;
+}) {
+  return (
+    <View
+      class={cx(
+        "px-4 py-2 rounded-xl",
+        props.tone === "primary"
+          ? "bg-[#2563eb] active:bg-[#1d4ed8]"
+          : props.tone === "muted"
+            ? "bg-[#334155] active:bg-[#475569]"
+            : "bg-[#1e293b] active:bg-[#334155]",
+      )}
+      focusable
+      debugName={props.debugName}
+      onPress={props.onPress}
+    >
+      <Text class={props.tone === "muted" ? "text-base text-white" : "text-base font-bold text-white"}>
+        {props.label}
+      </Text>
+    </View>
+  );
+}
+
+function StepButton(props: {
+  step: StepSize;
+  active: boolean;
+  onSelect: () => void;
+}) {
+  return (
+    <View
+      class={cx(
+        "px-3 py-1 rounded-lg",
+        props.active ? "bg-[#2563eb]" : "bg-[#1e293b]",
+      )}
+      focusable
+      debugName={`step-${props.step}`}
+      onPress={props.onSelect}
+    >
+      <Text class="text-xs text-white">{`x${props.step}`}</Text>
+    </View>
+  );
+}
 
 function CounterView(m: Focus<CounterModel>) {
   const toneClass =
@@ -54,70 +105,21 @@ function CounterView(m: Focus<CounterModel>) {
   return (
     <View class="w-full h-full p-6 bg-[#020617] flex-col items-center justify-center gap-4">
       <Text class="text-sm text-[#94a3b8]">Perceus-UI Counter</Text>
-      <Text class={toneClass} debugName="counter-value">{`Count: ${m.count}`}</Text>
+      <Text class={toneClass} debugName="counter-value">
+        {`Count: ${m.count}`}
+      </Text>
       <Text class="text-xs text-[#64748b]">{`Step: ±${m.stepSize}`}</Text>
 
       <View class="flex-row gap-3">
-        <View
-          class="px-4 py-2 rounded-xl bg-[#1e293b] active:bg-[#334155]"
-          focusable
-          debugName="btn-dec"
-          onPress={() => decrement(m)}
-        >
-          <Text class="text-base font-bold text-white">-</Text>
-        </View>
-        <View
-          class="px-4 py-2 rounded-xl bg-[#2563eb] active:bg-[#1d4ed8]"
-          focusable
-          debugName="btn-inc"
-          onPress={() => increment(m)}
-        >
-          <Text class="text-base font-bold text-white">+</Text>
-        </View>
-        <View
-          class="px-4 py-2 rounded-xl bg-[#334155] active:bg-[#475569]"
-          focusable
-          debugName="btn-reset"
-          onPress={() => reset(m)}
-        >
-          <Text class="text-base text-white">Reset</Text>
-        </View>
+        <ActionButton label="-" tone="secondary" debugName="btn-dec" onPress={() => decrement(m)} />
+        <ActionButton label="+" tone="primary" debugName="btn-inc" onPress={() => increment(m)} />
+        <ActionButton label="Reset" tone="muted" debugName="btn-reset" onPress={() => reset(m)} />
       </View>
 
       <View class="flex-row gap-2">
-        <View
-          class={cx(
-            "px-3 py-1 rounded-lg",
-            m.stepSize === 1 ? "bg-[#2563eb]" : "bg-[#1e293b]",
-          )}
-          focusable
-          debugName="step-1"
-          onPress={() => setStepSize(m, 1)}
-        >
-          <Text class="text-xs text-white">x1</Text>
-        </View>
-        <View
-          class={cx(
-            "px-3 py-1 rounded-lg",
-            m.stepSize === 5 ? "bg-[#2563eb]" : "bg-[#1e293b]",
-          )}
-          focusable
-          debugName="step-5"
-          onPress={() => setStepSize(m, 5)}
-        >
-          <Text class="text-xs text-white">x5</Text>
-        </View>
-        <View
-          class={cx(
-            "px-3 py-1 rounded-lg",
-            m.stepSize === 10 ? "bg-[#2563eb]" : "bg-[#1e293b]",
-          )}
-          focusable
-          debugName="step-10"
-          onPress={() => setStepSize(m, 10)}
-        >
-          <Text class="text-xs text-white">x10</Text>
-        </View>
+        <StepButton step={1} active={m.stepSize === 1} onSelect={() => setStepSize(m, 1)} />
+        <StepButton step={5} active={m.stepSize === 5} onSelect={() => setStepSize(m, 5)} />
+        <StepButton step={10} active={m.stepSize === 10} onSelect={() => setStepSize(m, 10)} />
       </View>
     </View>
   );

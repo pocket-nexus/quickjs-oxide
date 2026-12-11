@@ -209,13 +209,13 @@ describe("Graded Tutorials (01..07)", () => {
     expect(app.model().peakDb).toBe(120);
   });
 
-  test("08-shared-outlets: Shared<T> & Json islands, *.plain.ts helper, share/pack crossings, and derived <For>", () => {
+  test("08-shared-outlets: Shared<T> & Json islands, ordinary TS helper, share/pack crossings, and derived <For>", () => {
     const app = mountTest(sharedOutletsApp);
     expect(app.text()).toContain("3 matches");
     expect(app.text()).toContain("Selected: Ada Lovelace [ir, perceus]");
     expect(app.text()).toContain("ALL PINNED");
 
-    // Filter via ordinary `searchDirectory` in `08-shared-helpers.plain.ts`
+    // Filter via ordinary `searchDirectory` in `08-shared-helpers.ts`
     app.press("dir-search-input").type("grace");
     expect(app.text()).toContain("1 matches");
     app.press("dir-hit-2");

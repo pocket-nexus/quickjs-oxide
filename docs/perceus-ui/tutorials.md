@@ -111,13 +111,22 @@ Demonstrates `export const spectrum = buffer(Float32Array, 32)` paired with `<In
 
 ---
 
-## 8. Complete acceptance app: M5Stack StopWatch factory (`stopwatch-factory/`)
+## 8. Shared islands and ordinary TypeScript modules (`08-shared-outlets.tsx`)
+
+Demonstrates the three D18 outlets between the linear model tree and ordinary TypeScript (`08-shared-helpers.ts`):
+- `Shared<DirectoryEntry[]>` and `Json` fields stay collector-managed outside `PackedStruct`, so `searchDirectory` calls standard `.filter()`, `.map()`, and `.sort()` directly with no special file suffix.
+- `share(...)` crosses from plain data into a `Shared<T>` island; `pack<PinnedNote[]>(...)` validates and packs plain data into a linear `Model` array.
+- `<For each={matches} key={(m) => m.id}>` renders a derived array returned by an ordinary module alongside linear `<For each={m.notes}>` rows.
+
+---
+
+## 9. Complete acceptance app: M5Stack StopWatch factory (`stopwatch-factory/`)
 
 Located at `examples/perceus-ui/stopwatch-factory/`, built for the 466×466 round AMOLED StopWatch:
 - Apps: Launcher with status bar, FluidBox, Alarm Clock, four Watch Faces, 60 Hz Stopwatch with split laps, Badge, IMU, FFT spectrum, Lucky Wheel and Setup.
 - `model.ts` declares one slice per concern (`clock`, `settings`, `stopwatch`, `alarm`, ...), with string-literal unions for every finite state and `T | null` for optional values.
-- `system.ts` holds the app-wide transactions (going home, the 1 Hz tick, the alarm screen); each file in `apps/` holds one app's transactions and view; `app.tsx` routes pages with a `switch` and declares the per-page keys and frame steps in `subscriptions`.
-- Particles and spectrum bars live in `buffer(Float32Array, n)` workspaces (`workspaces.ts`) drawn with `<Index>`; hardware is reached through the plain `pak_bridge.plain.ts` module.
+- `system.ts` holds the app-wide transactions (going home, the 1 Hz tick, the alarm screen); each file in `apps/` holds one app's transactions, view, and per-page subscriptions; `app.tsx` routes pages with a `switch` and delegates `subscriptions` to each app.
+- Particles and spectrum bars live in `buffer(Float32Array, n)` workspaces (`workspaces.ts`) drawn with `<Index>`; hardware is reached through the ordinary TypeScript `pak_bridge.ts` module.
 - Build, test, and pack in three commands:
   ```sh
   qjsc ui check examples/perceus-ui/stopwatch-factory/app.tsx

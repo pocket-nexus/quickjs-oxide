@@ -85,24 +85,30 @@ export const toggleLikeTrack = tx((t: Draft<Track>) => {
   t.liked = !t.liked;
 });
 
+const stepQueue = tx((m: Draft<MusicModel>, delta: number) => {
+  const len = m.queue.length;
+  let curIdx = -1;
+  for (let i = 0; i < len; i++) {
+    if (m.queue[i]!.id === m.currentTrackId) {
+      curIdx = i;
+      break;
+    }
+  }
+  const nextIdx =
+    curIdx >= 0 ? (curIdx + delta + len) % len : delta >= 0 ? 0 : len - 1;
+  m.currentTrackId = m.queue[nextIdx]!.id;
+  m.positionSec = 0;
+});
+
 export const nextTrack = tx((m: Draft<MusicModel>) => {
   if (m.queue.length === 0) return;
   if (m.shuffleOn && m.queue.length > 1) {
-    const r = nextRandom(m);
-    const idx = Math.floor(r * m.queue.length);
+    const idx = Math.floor(nextRandom(m) * m.queue.length);
     m.currentTrackId = m.queue[idx]!.id;
+    m.positionSec = 0;
   } else {
-    let curIdx = -1;
-    for (let i = 0; i < m.queue.length; i++) {
-      if (m.queue[i]!.id === m.currentTrackId) {
-        curIdx = i;
-        break;
-      }
-    }
-    const nextIdx = curIdx >= 0 ? (curIdx + 1) % m.queue.length : 0;
-    m.currentTrackId = m.queue[nextIdx]!.id;
+    stepQueue(m, 1);
   }
-  m.positionSec = 0;
   updateEqualizer(m.playing, 0, m.volume);
 });
 
@@ -112,24 +118,15 @@ export const prevTrack = tx((m: Draft<MusicModel>) => {
     m.positionSec = 0;
     return;
   }
-  let curIdx = -1;
-  for (let i = 0; i < m.queue.length; i++) {
-    if (m.queue[i]!.id === m.currentTrackId) {
-      curIdx = i;
-      break;
-    }
-  }
-  const prevIdx = curIdx > 0 ? curIdx - 1 : m.queue.length - 1;
-  m.currentTrackId = m.queue[prevIdx]!.id;
-  m.positionSec = 0;
+  stepQueue(m, -1);
 });
 
 export const advancePlayback = tx((m: Draft<MusicModel>) => {
   if (!m.playing || m.queue.length === 0) return;
   let dur = 180;
-  for (let i = 0; i < m.queue.length; i++) {
-    if (m.queue[i]!.id === m.currentTrackId) {
-      dur = m.queue[i]!.durationSec;
+  for (const track of m.queue) {
+    if (track.id === m.currentTrackId) {
+      dur = track.durationSec;
       break;
     }
   }
@@ -161,6 +158,36 @@ function subscriptions(m: Focus<MusicModel>, sub: Sub) {
   if (m.playing) {
     sub.every(1000, () => advancePlayback(m));
   }
+}
+
+function TrackRow(props: {
+  track: Focus<Track>;
+  active: boolean;
+  onSelect: () => void;
+}) {
+  const { track } = props;
+  return (
+    <View
+      class={cx(
+        "px-3 py-2 rounded-lg flex-row items-center justify-between",
+        props.active ? "bg-[#312e81]" : "bg-[#0f172a]",
+      )}
+      debugName={`track-row-${track.id}`}
+      onPress={props.onSelect}
+    >
+      <View class="flex-col">
+        <Text class="text-sm font-bold text-white">{track.title}</Text>
+        <Text class="text-xs text-[#94a3b8]">{track.artist}</Text>
+      </View>
+      <View
+        class="px-2 py-1 rounded bg-[#1e293b]"
+        debugName={`track-like-${track.id}`}
+        onPress={() => toggleLikeTrack(track)}
+      >
+        <Text class="text-xs text-white">{track.liked ? "♥" : "♡"}</Text>
+      </View>
+    </View>
+  );
 }
 
 function MusicBenchView(m: Focus<MusicModel>) {
@@ -236,31 +263,13 @@ function MusicBenchView(m: Focus<MusicModel>) {
 
       <View class="flex-col gap-1.5">
         <For each={m.queue} key={(t) => t.id}>
-          {(track) => {
-            const active = track.id === m.currentTrackId;
-            return (
-              <View
-                class={cx(
-                  "px-3 py-2 rounded-lg flex-row items-center justify-between",
-                  active ? "bg-[#312e81]" : "bg-[#0f172a]",
-                )}
-                debugName={`track-row-${track.id}`}
-                onPress={() => selectTrack(m, track.id)}
-              >
-                <View class="flex-col">
-                  <Text class="text-sm font-bold text-white">{track.title}</Text>
-                  <Text class="text-xs text-[#94a3b8]">{track.artist}</Text>
-                </View>
-                <View
-                  class="px-2 py-1 rounded bg-[#1e293b]"
-                  debugName={`track-like-${track.id}`}
-                  onPress={() => toggleLikeTrack(track)}
-                >
-                  <Text class="text-xs text-white">{track.liked ? "♥" : "♡"}</Text>
-                </View>
-              </View>
-            );
-          }}
+          {(track) => (
+            <TrackRow
+              track={track}
+              active={track.id === m.currentTrackId}
+              onSelect={() => selectTrack(m, track.id)}
+            />
+          )}
         </For>
       </View>
     </View>

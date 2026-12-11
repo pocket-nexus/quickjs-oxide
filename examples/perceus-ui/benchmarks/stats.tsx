@@ -27,11 +27,12 @@ import { Badge, Button, Card } from "perceus-ui/kit";
 export const HISTORY_BINS = 16;
 export const frameTimeHistory = buffer(Float32Array, HISTORY_BINS);
 
-export type LogLevel = "info" | "warn" | "all";
+export type Severity = "info" | "warn";
+export type LogLevel = "all" | Severity;
 
 export interface TelemetryEvent {
   id: number;
-  level: "info" | "warn";
+  level: Severity;
   message: string;
   frameMs: number;
 }
@@ -101,6 +102,24 @@ function subscriptions(m: Focus<StatsModel>, sub: Sub) {
       recordTelemetrySample(m, syntheticMs);
     });
   }
+}
+
+function EventRow(props: { event: Focus<TelemetryEvent> }) {
+  const { event } = props;
+  return (
+    <View class="px-2.5 py-1 rounded bg-[#0f172a] flex-row justify-between">
+      <Text
+        class={
+          event.level === "warn"
+            ? "text-xs font-bold text-[#fbbf24]"
+            : "text-xs text-[#cbd5e1]"
+        }
+      >
+        {event.message}
+      </Text>
+      <Text class="text-xs text-[#64748b]">{`#${event.id}`}</Text>
+    </View>
+  );
 }
 
 function StatsBenchView(m: Focus<StatsModel>) {
@@ -186,20 +205,7 @@ function StatsBenchView(m: Focus<StatsModel>) {
           key={(ev) => ev.id}
           where={(ev) => m.filterLevel === "all" || ev.level === m.filterLevel}
         >
-          {(ev) => (
-            <View class="px-2.5 py-1 rounded bg-[#0f172a] flex-row justify-between">
-              <Text
-                class={
-                  ev.level === "warn"
-                    ? "text-xs font-bold text-[#fbbf24]"
-                    : "text-xs text-[#cbd5e1]"
-                }
-              >
-                {ev.message}
-              </Text>
-              <Text class="text-xs text-[#64748b]">{`#${ev.id}`}</Text>
-            </View>
-          )}
+          {(ev) => <EventRow event={ev} />}
         </For>
       </View>
     </View>

@@ -1,12 +1,12 @@
 /** @jsxImportSource perceus-ui */
 /**
- * Tutorial 08: Three Outlets to Ordinary JavaScript (`D18` & `D19`)
+ * Tutorial 08: Three Outlets to Ordinary JavaScript (`D18`–`D21`)
  *
  * Demonstrates:
- * 1. Ordinary pure helper modules (`./08-shared-helpers.plain.ts`) called directly;
+ * 1. Ordinary TypeScript helper modules (`./08-shared-helpers.ts`) with no special suffix;
  * 2. `Shared<T>` & `Shared<Json>` islands in `Model` updated with `share(...)` and
  *    imported into the linear tree with `pack<T>(...)`;
- * 3. Derived JS values in views (`const hits = searchDirectory(...)`) rendered via `<For>`,
+ * 3. Derived JS values in views (`const matches = searchDirectory(...)`) rendered via `<For>`,
  *    plus borrow-only linear array combinators (`some`, `every`, `find`, `reduce`).
  */
 
@@ -35,7 +35,8 @@ import {
   parseBatchLines,
   searchDirectory,
   type DirectoryEntry,
-} from "./08-shared-helpers.plain";
+  type SearchMatch,
+} from "./08-shared-helpers";
 
 export interface PinnedNote {
   id: number;
@@ -47,19 +48,17 @@ export interface SharedOutletsModel {
   directory: Shared<DirectoryEntry[]>;
   manifestMeta: Shared<Json>;
   notes: PinnedNote[];
-  selectedEntryId: number;
+  selectedEntryId: number | null;
 }
 
-const INITIAL_DIRECTORY: DirectoryEntry[] = [
+const INITIAL_DIRECTORY: readonly DirectoryEntry[] = [
   { id: 1, name: "Ada Lovelace", role: "Compiler", tags: ["ir", "perceus"] },
   { id: 2, name: "Grace Hopper", role: "Firmware", tags: ["esp32", "linker"] },
-  { id: 3, name: " Susan Kare", role: "Design", tags: ["icons", "watchface"] },
+  { id: 3, name: "Susan Kare", role: "Design", tags: ["icons", "watchface"] },
 ];
 
 export const init = (): SharedOutletsModel => ({
-  directory: share(
-    INITIAL_DIRECTORY.map((e) => ({ ...e, name: e.name.trim() })),
-  ),
+  directory: share([...INITIAL_DIRECTORY]),
   manifestMeta: share<Json>({ version: 1, source: "local-seed" }),
   notes: [{ id: 1, text: "Check zero-GC loop", pinned: true }],
   selectedEntryId: 1,
@@ -84,8 +83,8 @@ export const appendDirectoryMember = tx(
 
 export const importNotesBatch = tx((m: Draft<SharedOutletsModel>, rawLine: string) => {
   const parsed = pack<PinnedNote[]>(parseBatchLines(rawLine));
-  for (let i = 0; i < parsed.length; i++) {
-    m.notes.push(parsed[i]!);
+  for (const note of parsed) {
+    m.notes.push(note);
   }
 });
 
@@ -93,15 +92,46 @@ export const toggleNotePin = tx((note: Draft<PinnedNote>) => {
   note.pinned = !note.pinned;
 });
 
+function DirectoryMatchRow(props: { hit: SearchMatch; onSelect: () => void }) {
+  const { hit } = props;
+  return (
+    <View
+      class="px-3 py-1.5 rounded-lg bg-[#0f172a] flex-row items-center justify-between"
+      debugName={`dir-hit-${hit.id}`}
+      onPress={props.onSelect}
+    >
+      <Text class="text-sm text-white">{hit.label}</Text>
+      <Badge text={`#${hit.score}`} />
+    </View>
+  );
+}
+
+function NoteRow(props: { note: Focus<PinnedNote> }) {
+  const { note } = props;
+  return (
+    <View
+      class="px-2.5 py-1 rounded bg-[#1e293b] flex-row items-center justify-between"
+      debugName={`note-row-${note.id}`}
+      onPress={() => toggleNotePin(note)}
+    >
+      <Text class="text-xs text-white">{note.text}</Text>
+      <Text class="text-xs text-[#fbbf24]">{note.pinned ? "★" : "☆"}</Text>
+    </View>
+  );
+}
+
 function SharedOutletsView(m: Focus<SharedOutletsModel>) {
   const ui = local({ query: "" });
 
-  // Outlet 1 + 2 + 3: `m.directory` is `Shared<DirectoryEntry[]>`, passed directly to
-  // ordinary JS `searchDirectory` with zero `SubtreeEscape`, producing a derived array!
+  // `m.directory` is `Shared<DirectoryEntry[]>`, passed directly to ordinary TS
+  // `searchDirectory` without escaping any linear model slice, yielding a derived array.
   const matches = searchDirectory(m.directory, ui.query);
-  const selected = m.directory.find((d) => d.id === m.selectedEntryId) ?? null;
+  const selected =
+    m.selectedEntryId === null
+      ? null
+      : (m.directory.find((d) => d.id === m.selectedEntryId) ?? null);
 
-  // `D19` borrow-only array functions on the linear `m.notes` tree:
+  // `D19` borrow-only array combinators on the linear `m.notes` tree:
   const anyPinned = some(m.notes, (n) => n.pinned);
   const allPinned = every(m.notes, (n) => n.pinned);
   const totalChars = reduce(m.notes, (acc, n) => acc + n.text.length, 0);
@@ -125,14 +155,10 @@ function SharedOutletsView(m: Focus<SharedOutletsModel>) {
         <View class="flex-col gap-1.5">
           <For each={matches} key={(hit) => hit.id}>
             {(hit) => (
-              <View
-                class="px-3 py-1.5 rounded-lg bg-[#0f172a] flex-row items-center justify-between"
-                debugName={`dir-hit-${hit.id}`}
-                onPress={() => selectDirectoryEntry(m, hit.id)}
-              >
-                <Text class="text-sm text-white">{hit.label}</Text>
-                <Badge text={`#${hit.score}`} />
-              </View>
+              <DirectoryMatchRow
+                hit={hit}
+                onSelect={() => selectDirectoryEntry(m, hit.id)}
+              />
             )}
           </For>
         </View>
@@ -156,7 +182,7 @@ function SharedOutletsView(m: Focus<SharedOutletsModel>) {
             label="Import Notes"
             variant="primary"
             debugName="btn-import-batch"
-            onPress={() => importNotesBatch(m, "Verify replay; Ship firmware")}
+            onPress={() => importNotesBatch(m, "Check strict build; Ship firmware")}
           />
         </View>
       </Card>
@@ -174,16 +200,7 @@ function SharedOutletsView(m: Focus<SharedOutletsModel>) {
           {`Chars: ${totalChars} · Top: ${firstPinned ? firstPinned.text : "none"}`}
         </Text>
         <For each={m.notes} key={(n) => n.id}>
-          {(note) => (
-            <View
-              class="px-2.5 py-1 rounded bg-[#1e293b] flex-row items-center justify-between"
-              debugName={`note-row-${note.id}`}
-              onPress={() => toggleNotePin(note)}
-            >
-              <Text class="text-xs text-white">{note.text}</Text>
-              <Text class="text-xs text-[#fbbf24]">{note.pinned ? "★" : "☆"}</Text>
-            </View>
-          )}
+          {(note) => <NoteRow note={note} />}
         </For>
       </Card>
     </View>

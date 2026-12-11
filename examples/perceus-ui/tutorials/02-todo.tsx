@@ -2,9 +2,10 @@
 /**
  * Tutorial 02: To-Do List with Persistence Port
  *
- * Complete idiomatic implementation of docs/perceus-ui/programming-model.md Section 1 & 10:
- * `TextInput`, `local` draft state, `<Show>`, `<For key where>`, `count`, sub-slice `toggle`,
- * linear `removeWhere`, and `Kv` port persistence via `encode` / `decode`.
+ * Idiomatic implementation of docs/perceus-ui/programming-model.md Sections 1 & 10:
+ * `TextInput`, `local` transient draft, `<Show>`, `<For key where>`, `count`,
+ * sub-slice `toggle`, `for...of`, linear `removeWhere`, and `Kv` port persistence
+ * via `encode` / `decode`.
  */
 
 import {
@@ -84,22 +85,40 @@ export const setFilter = tx((m: Draft<TodoModel>, f: Filter) => {
 
 export const loaded = tx((m: Draft<TodoModel>, r: Result<string | null>) => {
   m.hydrated = true;
-  if (r.ok && r.value !== null) {
-    const parsed = decode<Todo[]>(r.value);
-    m.items.clear();
-    let maxId = 0;
-    for (let i = 0; i < parsed.length; i++) {
-      const it = parsed[i]!;
-      m.items.push({ id: it.id, title: it.title, done: it.done });
-      if (it.id > maxId) maxId = it.id;
-    }
-    m.nextId = maxId + 1;
+  if (!r.ok || r.value === null) return;
+  const parsed = decode<Todo[]>(r.value);
+  m.items.clear();
+  let maxId = 0;
+  for (const it of parsed) {
+    m.items.push({ id: it.id, title: it.title, done: it.done });
+    if (it.id > maxId) maxId = it.id;
   }
+  m.nextId = maxId + 1;
 });
 
 export const loadSaved = tx((m: Draft<TodoModel>, fx: Fx) => {
   fx.request(Kv.get("todos"), (r) => loaded(m, r));
 });
+
+function FilterButton(props: {
+  filter: Filter;
+  label: string;
+  active: boolean;
+  onSelect: () => void;
+}) {
+  return (
+    <View
+      class={cx(
+        "px-2 py-1 rounded",
+        props.active ? "bg-[#2563eb]" : "bg-[#1e293b]",
+      )}
+      debugName={`filter-${props.filter}`}
+      onPress={props.onSelect}
+    >
+      <Text class="text-xs text-white">{props.label}</Text>
+    </View>
+  );
+}
 
 function Row(props: { item: Focus<Todo>; onRemove: () => void }) {
   const { item } = props;
@@ -160,27 +179,9 @@ function TodoApp(m: Focus<TodoModel>) {
 
       <View class="flex-row items-center justify-between">
         <View class="flex-row gap-2">
-          <View
-            class={m.filter === "all" ? "px-2 py-1 rounded bg-[#2563eb]" : "px-2 py-1 rounded bg-[#1e293b]"}
-            debugName="filter-all"
-            onPress={() => setFilter(m, "all")}
-          >
-            <Text class="text-xs text-white">All</Text>
-          </View>
-          <View
-            class={m.filter === "active" ? "px-2 py-1 rounded bg-[#2563eb]" : "px-2 py-1 rounded bg-[#1e293b]"}
-            debugName="filter-active"
-            onPress={() => setFilter(m, "active")}
-          >
-            <Text class="text-xs text-white">Active</Text>
-          </View>
-          <View
-            class={m.filter === "done" ? "px-2 py-1 rounded bg-[#2563eb]" : "px-2 py-1 rounded bg-[#1e293b]"}
-            debugName="filter-done"
-            onPress={() => setFilter(m, "done")}
-          >
-            <Text class="text-xs text-white">Done</Text>
-          </View>
+          <FilterButton filter="all" label="All" active={m.filter === "all"} onSelect={() => setFilter(m, "all")} />
+          <FilterButton filter="active" label="Active" active={m.filter === "active"} onSelect={() => setFilter(m, "active")} />
+          <FilterButton filter="done" label="Done" active={m.filter === "done"} onSelect={() => setFilter(m, "done")} />
         </View>
 
         <Show when={doneCount > 0}>

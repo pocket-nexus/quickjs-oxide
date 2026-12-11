@@ -6,10 +6,10 @@
  * decelerates every frame and the sector it stops on wins.
  */
 
-import { Image, Text, View, tx, type Draft, type Focus } from "perceus-ui";
+import { Image, Text, View, tx, type Draft, type Focus, type Sub } from "perceus-ui";
 import { clamp } from "../format";
-import { click, type Key, type Model, type WheelState } from "../model";
-import { sendBoardRequest } from "../pak_bridge.plain";
+import { click, type Model, type WheelState } from "../model";
+import { sendBoardRequest } from "../pak_bridge";
 import { goHome } from "../system";
 import { OkButton, ScreenTitle } from "../widgets";
 
@@ -21,10 +21,17 @@ export const enterWheel = tx((w: Draft<WheelState>) => {
 });
 
 export const adjustOptions = tx((m: Draft<Model>, delta: number) => {
-  const key: Key = delta < 0 ? "A" : "B";
-  click(m, key);
+  click(m, delta < 0 ? "A" : "B");
   m.wheel.options = clamp(m.wheel.options + delta, 2, 8);
 });
+
+export function subscribeWheel(m: Focus<Model>, sub: Sub) {
+  sub.button("A", () => goHome(m));
+  sub.button("B", () => spinWheel(m));
+  if (m.wheel.velocity > 0) {
+    sub.frame(() => stepWheel(m));
+  }
+}
 
 export const showWheel = tx((m: Draft<Model>) => {
   click(m, "B");

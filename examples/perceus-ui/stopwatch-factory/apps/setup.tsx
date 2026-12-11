@@ -10,7 +10,7 @@
 import { Scroll, Text, View, tx, type Draft, type Focus } from "perceus-ui";
 import { clamp, pad2, wrap } from "../format";
 import { click, type Model, type SetupScreen, type SetupState } from "../model";
-import { sendBoardRequest } from "../pak_bridge.plain";
+import { sendBoardRequest } from "../pak_bridge";
 import { goHome } from "../system";
 import { OkButton, ScreenTitle, Stepper, ToggleRow } from "../widgets";
 

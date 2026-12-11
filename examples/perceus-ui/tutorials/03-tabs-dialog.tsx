@@ -2,9 +2,9 @@
 /**
  * Tutorial 03: Tabs, Accordion, Modal Overlay & Component Kit
  *
- * Demonstrates `Tabs` (`keepAlive`), component-local transient state (`Accordion` via `local`),
- * `Modal` / `Portal` overlays with `FocusScope`, and `perceus-ui/kit` controls
- * (`Button`, `Toggle`, `Slider`, `Card`, `Badge`).
+ * Demonstrates `Tabs` (`keepAlive`) with exhaustive `switch` panel routing,
+ * component-local transient state (`Accordion` via `local`), `Modal` / `Portal`
+ * overlays with `FocusScope`, and `perceus-ui/kit` controls.
  */
 
 import {
@@ -92,6 +92,72 @@ function Accordion(props: { title: string; debugName: string; children: Slot }) 
   );
 }
 
+function ControlsTab(props: { m: Focus<ControlsModel> }) {
+  const { m } = props;
+  return (
+    <Card title="Display & Haptics" subtitle="Saved in linear model">
+      <Slider
+        label="Brightness"
+        value={m.brightness}
+        min={10}
+        max={100}
+        step={5}
+        showValue
+        debugName="slider-brightness"
+        onChange={(v) => setBrightness(m, v)}
+      />
+      <Toggle
+        label="Haptic Feedback"
+        checked={m.haptics}
+        debugName="toggle-haptics"
+        onChange={(on) => setHaptics(m, on)}
+      />
+      <Button
+        label="Reset Defaults"
+        variant="danger"
+        debugName="btn-open-reset"
+        onPress={() => openResetModal(m)}
+      />
+    </Card>
+  );
+}
+
+function FaqTab() {
+  return (
+    <View class="flex-col gap-2">
+      <Accordion title="Why Perceus-UI?" debugName="acc-why">
+        <Text class="text-xs text-[#cbd5e1]">
+          In-place linear state updates with zero virtual DOM allocation.
+        </Text>
+      </Accordion>
+      <Accordion title="How does keepAlive work?" debugName="acc-keepalive">
+        <Text class="text-xs text-[#cbd5e1]">
+          Detached branches preserve local transient slots across tab switches.
+        </Text>
+      </Accordion>
+    </View>
+  );
+}
+
+function AboutTab(props: { resetCount: number }) {
+  return (
+    <Card title="System Summary" tone="info">
+      <Text class="text-xs text-[#cbd5e1]">{`Resets performed: ${props.resetCount}`}</Text>
+    </Card>
+  );
+}
+
+function PanelContent(props: { m: Focus<ControlsModel>; tabId: PanelId }) {
+  switch (props.tabId) {
+    case "controls":
+      return <ControlsTab m={props.m} />;
+    case "faq":
+      return <FaqTab />;
+    case "about":
+      return <AboutTab resetCount={props.m.resetCount} />;
+  }
+}
+
 function ControlsTutorialView(m: Focus<ControlsModel>) {
   return (
     <View class="w-full h-full p-4 bg-[#020617] flex-col gap-3">
@@ -109,57 +175,7 @@ function ControlsTutorialView(m: Focus<ControlsModel>) {
         keepAlive
         onSelect={(id) => selectTab(m, id)}
       >
-        {(tabId) => {
-          if (tabId === "controls") {
-            return (
-              <Card title="Display & Haptics" subtitle="Saved in linear model">
-                <Slider
-                  label="Brightness"
-                  value={m.brightness}
-                  min={10}
-                  max={100}
-                  step={5}
-                  showValue
-                  debugName="slider-brightness"
-                  onChange={(v) => setBrightness(m, v)}
-                />
-                <Toggle
-                  label="Haptic Feedback"
-                  checked={m.haptics}
-                  debugName="toggle-haptics"
-                  onChange={(on) => setHaptics(m, on)}
-                />
-                <Button
-                  label="Reset Defaults"
-                  variant="danger"
-                  debugName="btn-open-reset"
-                  onPress={() => openResetModal(m)}
-                />
-              </Card>
-            );
-          }
-          if (tabId === "faq") {
-            return (
-              <View class="flex-col gap-2">
-                <Accordion title="Why Perceus-UI?" debugName="acc-why">
-                  <Text class="text-xs text-[#cbd5e1]">
-                    In-place linear state updates with zero virtual DOM allocation.
-                  </Text>
-                </Accordion>
-                <Accordion title="How does keepAlive work?" debugName="acc-keepalive">
-                  <Text class="text-xs text-[#cbd5e1]">
-                    Detached branches preserve local transient slots across tab switches.
-                  </Text>
-                </Accordion>
-              </View>
-            );
-          }
-          return (
-            <Card title="System Summary" tone="info">
-              <Text class="text-xs text-[#cbd5e1]">{`Resets performed: ${m.resetCount}`}</Text>
-            </Card>
-          );
-        }}
+        {(tabId) => <PanelContent m={m} tabId={tabId} />}
       </Tabs>
 
       <Modal

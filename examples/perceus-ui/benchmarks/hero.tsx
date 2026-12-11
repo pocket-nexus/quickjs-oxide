@@ -68,7 +68,7 @@ export const setLiveFeed = tx((m: Draft<HeroModel>, active: boolean) => {
 
 export const setPowerMode = tx((m: Draft<HeroModel>, mode: PowerMode) => {
   m.powerMode = mode;
-  m.fps = mode === "turbo" ? 60 : mode === "balanced" ? 60 : 30;
+  m.fps = mode === "eco" ? 30 : 60;
 });
 
 export const setTargetLoad = tx((m: Draft<HeroModel>, val: number) => {
@@ -100,6 +100,39 @@ function subscriptions(m: Focus<HeroModel>, sub: Sub) {
   if (m.liveFeed) {
     sub.every(250, () => pulseMetrics(m));
   }
+}
+
+function PowerModeButton(props: {
+  label: string;
+  mode: PowerMode;
+  current: PowerMode;
+  onSelect: (mode: PowerMode) => void;
+}) {
+  return (
+    <Button
+      label={props.label}
+      variant={props.current === props.mode ? "primary" : "secondary"}
+      debugName={`mode-${props.mode}`}
+      onPress={() => props.onSelect(props.mode)}
+    />
+  );
+}
+
+function ServiceRow(props: { svc: Focus<ServiceMetric> }) {
+  const { svc } = props;
+  return (
+    <View
+      class="px-3 py-2 rounded-lg bg-[#0f172a] flex-row items-center justify-between"
+      debugName={`service-row-${svc.id}`}
+      onPress={() => toggleService(svc)}
+    >
+      <Text class="text-sm font-bold text-white">{svc.name}</Text>
+      <Badge
+        text={svc.online ? `${svc.loadPct}%` : "OFFLINE"}
+        tone={svc.online ? "success" : "default"}
+      />
+    </View>
+  );
 }
 
 function HeroDashboardView(m: Focus<HeroModel>) {
@@ -144,23 +177,23 @@ function HeroDashboardView(m: Focus<HeroModel>) {
 
         <Card title="Power Profile" class="grow">
           <View class="flex-row gap-1.5">
-            <Button
+            <PowerModeButton
               label="Eco"
-              variant={m.powerMode === "eco" ? "primary" : "secondary"}
-              debugName="mode-eco"
-              onPress={() => setPowerMode(m, "eco")}
+              mode="eco"
+              current={m.powerMode}
+              onSelect={(mode) => setPowerMode(m, mode)}
             />
-            <Button
+            <PowerModeButton
               label="Bal"
-              variant={m.powerMode === "balanced" ? "primary" : "secondary"}
-              debugName="mode-balanced"
-              onPress={() => setPowerMode(m, "balanced")}
+              mode="balanced"
+              current={m.powerMode}
+              onSelect={(mode) => setPowerMode(m, mode)}
             />
-            <Button
+            <PowerModeButton
               label="Turbo"
-              variant={m.powerMode === "turbo" ? "primary" : "secondary"}
-              debugName="mode-turbo"
-              onPress={() => setPowerMode(m, "turbo")}
+              mode="turbo"
+              current={m.powerMode}
+              onSelect={(mode) => setPowerMode(m, mode)}
             />
           </View>
           <Toggle
@@ -185,19 +218,7 @@ function HeroDashboardView(m: Focus<HeroModel>) {
 
       <View class="flex-col gap-1.5">
         <For each={m.services} key={(s) => s.id}>
-          {(svc) => (
-            <View
-              class="px-3 py-2 rounded-lg bg-[#0f172a] flex-row items-center justify-between"
-              debugName={`service-row-${svc.id}`}
-              onPress={() => toggleService(svc)}
-            >
-              <Text class="text-sm font-bold text-white">{svc.name}</Text>
-              <Badge
-                text={svc.online ? `${svc.loadPct}%` : "OFFLINE"}
-                tone={svc.online ? "success" : "default"}
-              />
-            </View>
-          )}
+          {(svc) => <ServiceRow svc={svc} />}
         </For>
       </View>
     </View>

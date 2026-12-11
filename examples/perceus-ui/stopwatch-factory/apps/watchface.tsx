@@ -10,7 +10,7 @@
  *   - simple:  minimalist HH:MM and the date
  */
 
-import { Image, Show, Text, View, tx, type Draft, type Focus } from "perceus-ui";
+import { Image, Show, Text, View, tx, type Draft, type Focus, type Sub } from "perceus-ui";
 import { pad2, wrap } from "../format";
 import {
   CLASSIC_DETAILS,
@@ -19,17 +19,20 @@ import {
   WEEKDAY_NAMES,
   click,
   type Clock,
-  type Key,
   type Model,
 } from "../model";
 import { goHome } from "../system";
 
 export const cycleFace = tx((m: Draft<Model>, delta: number) => {
-  const key: Key = delta < 0 ? "A" : "B";
-  click(m, key);
+  click(m, delta < 0 ? "A" : "B");
   const i = WATCH_FACES.indexOf(m.watch.face);
   m.watch.face = WATCH_FACES[wrap(i, delta, WATCH_FACES.length)]!;
 });
+
+export function subscribeWatchFace(m: Focus<Model>, sub: Sub) {
+  sub.button("A", () => cycleFace(m, -1));
+  sub.button("B", () => cycleFace(m, 1));
+}
 
 /** Tap: more or less detail on the classic face, next colour theme on the others. */
 export const tapFace = tx((m: Draft<Model>) => {

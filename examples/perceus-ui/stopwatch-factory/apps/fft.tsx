@@ -7,10 +7,10 @@
  * shows the peak frequency. Bars live in the `fft*` workspaces.
  */
 
-import { Index, Show, Text, View, tx, type Draft, type Focus } from "perceus-ui";
+import { Index, Show, Text, View, tx, type Draft, type Focus, type Sub } from "perceus-ui";
 import { clamp } from "../format";
 import { click, type FftState, type Model } from "../model";
-import { hwPeakHz, hwSpecBand, pollBoardBridge, sendBoardRequest } from "../pak_bridge.plain";
+import { hwPeakHz, hwSpecBand, pollBoardBridge, sendBoardRequest } from "../pak_bridge";
 import { goHome } from "../system";
 import { FFT_BARS, fftAngle, fftLen, fftLevel } from "../workspaces";
 
@@ -45,6 +45,12 @@ export const sampleSpectrum = tx((m: Draft<Model>) => {
   }
   fft.scale = 0.96 + Math.min(0.28, (energy / BANDS) * 0.45);
 });
+
+export function subscribeFft(m: Focus<Model>, sub: Sub) {
+  sub.button("A", () => goHome(m));
+  sub.button("B", () => goHome(m));
+  sub.frame(() => sampleSpectrum(m));
+}
 
 export function FftPage(props: { m: Focus<Model> }) {
   const { m } = props;

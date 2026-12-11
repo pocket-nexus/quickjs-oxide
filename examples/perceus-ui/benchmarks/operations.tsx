@@ -99,47 +99,33 @@ function buildLabel(r1: number, r2: number, r3: number): string {
   return `${a} ${c} ${n}`;
 }
 
-export const create100 = tx((m: Draft<OperationsModel>) => {
-  m.rows.clear();
-  for (let i = 0; i < 100; i++) {
+const appendRandomRows = tx((m: Draft<OperationsModel>, count: number) => {
+  for (let i = 0; i < count; i++) {
     const r1 = nextRandom(m);
     const r2 = nextRandom(m);
     const r3 = nextRandom(m);
     m.rows.push({ id: m.nextId, label: buildLabel(r1, r2, r3) });
     m.nextId += 1;
   }
+});
+
+export const create100 = tx((m: Draft<OperationsModel>) => {
+  m.rows.clear();
+  appendRandomRows(m, 100);
 });
 
 export const create1000 = tx((m: Draft<OperationsModel>) => {
   m.rows.clear();
-  for (let i = 0; i < 1000; i++) {
-    const r1 = nextRandom(m);
-    const r2 = nextRandom(m);
-    const r3 = nextRandom(m);
-    m.rows.push({ id: m.nextId, label: buildLabel(r1, r2, r3) });
-    m.nextId += 1;
-  }
+  appendRandomRows(m, 1000);
 });
 
 export const replaceAll100 = tx((m: Draft<OperationsModel>) => {
   m.rows.clear();
-  for (let i = 0; i < 100; i++) {
-    const r1 = nextRandom(m);
-    const r2 = nextRandom(m);
-    const r3 = nextRandom(m);
-    m.rows.push({ id: m.nextId, label: buildLabel(r1, r2, r3) });
-    m.nextId += 1;
-  }
+  appendRandomRows(m, 100);
 });
 
 export const append100 = tx((m: Draft<OperationsModel>) => {
-  for (let i = 0; i < 100; i++) {
-    const r1 = nextRandom(m);
-    const r2 = nextRandom(m);
-    const r3 = nextRandom(m);
-    m.rows.push({ id: m.nextId, label: buildLabel(r1, r2, r3) });
-    m.nextId += 1;
-  }
+  appendRandomRows(m, 100);
 });
 
 export const updateEvery10th = tx((m: Draft<OperationsModel>) => {

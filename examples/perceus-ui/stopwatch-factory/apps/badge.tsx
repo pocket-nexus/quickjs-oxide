@@ -9,7 +9,7 @@
 
 import { Image, Show, Text, View, tx, type Draft, type Focus } from "perceus-ui";
 import { click, readBadgeImage, type BadgeState, type Model } from "../model";
-import { hwApSsid, pollDynamicTextures, sendBoardRequest } from "../pak_bridge.plain";
+import { hwApSsid, pollDynamicTextures, sendBoardRequest } from "../pak_bridge";
 import { goHome } from "../system";
 import { FactoryDialog } from "../widgets";
 

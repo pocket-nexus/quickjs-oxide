@@ -8,25 +8,25 @@
  *
  * Controls:
  *   - Touch: tap and swipe on the 466x466 round AMOLED
- *   - KEYA (left/yellow) and KEYB (right/blue): per app, see `subscriptions`
+ *   - KEYA (left/yellow) and KEYB (right/blue): per app, see each `apps/*.tsx`
  *   - Home: swipe up, long-press, the Home button, or KEYA+KEYB together
  *
  * Layout: `model.ts` declares the state, `system.ts` the app-wide transactions,
- * each file in `apps/` owns one app's transactions and view, and this file
- * routes pages and keys.
+ * each file in `apps/` owns one app's transactions, subscriptions, and view,
+ * and this file routes pages and global shortcuts.
  */
 
 import { Image, Show, Text, View, defineApp, type Focus, type Sub } from "perceus-ui";
 import { AlarmPage } from "./apps/alarm";
 import { BadgePage } from "./apps/badge";
-import { FftPage, sampleSpectrum } from "./apps/fft";
-import { FluidPage, stepFluid } from "./apps/fluid";
-import { ImuPage, sampleImu } from "./apps/imu";
-import { LauncherPage, openSelectedApp, stepLauncher } from "./apps/launcher";
+import { FftPage, subscribeFft } from "./apps/fft";
+import { FluidPage, subscribeFluid } from "./apps/fluid";
+import { ImuPage, subscribeImu } from "./apps/imu";
+import { LauncherPage, subscribeLauncher } from "./apps/launcher";
 import { SetupPage } from "./apps/setup";
-import { StopwatchPage, advanceStopwatch, lapOrReset, toggleRunning } from "./apps/stopwatch";
-import { WatchFacePage, cycleFace } from "./apps/watchface";
-import { WheelPage, spinWheel, stepWheel } from "./apps/wheel";
+import { StopwatchPage, subscribeStopwatch } from "./apps/stopwatch";
+import { WatchFacePage, subscribeWatchFace } from "./apps/watchface";
+import { WheelPage, subscribeWheel } from "./apps/wheel";
 import { formatClock } from "./format";
 import { init, type Model } from "./model";
 import { dismissAlarm, goHome, onSecondTick } from "./system";
@@ -42,44 +42,27 @@ function subscriptions(m: Focus<Model>, sub: Sub) {
     return;
   }
 
-  // Per-page keys, and frame steps only while a page animates.
   switch (m.page) {
     case "launcher":
-      sub.button("A", () => stepLauncher(m, 1));
-      sub.button("B", () => openSelectedApp(m));
+      subscribeLauncher(m, sub);
       break;
     case "watch":
-      sub.button("A", () => cycleFace(m, -1));
-      sub.button("B", () => cycleFace(m, 1));
+      subscribeWatchFace(m, sub);
       break;
     case "stopwatch":
-      sub.button("A", () => lapOrReset(m));
-      sub.button("B", () => toggleRunning(m));
-      if (m.stopwatch.status === "running") {
-        sub.frame((_now, dt) => advanceStopwatch(m, dt));
-      }
+      subscribeStopwatch(m, sub);
       break;
     case "wheel":
-      sub.button("A", () => goHome(m));
-      sub.button("B", () => spinWheel(m));
-      if (m.wheel.velocity > 0) {
-        sub.frame(() => stepWheel(m));
-      }
+      subscribeWheel(m, sub);
       break;
     case "fluid":
-      sub.button("A", () => goHome(m));
-      sub.button("B", () => goHome(m));
-      sub.frame(() => stepFluid(m));
+      subscribeFluid(m, sub);
       break;
     case "imu":
-      sub.button("A", () => goHome(m));
-      sub.button("B", () => goHome(m));
-      sub.frame(() => sampleImu(m));
+      subscribeImu(m, sub);
       break;
     case "fft":
-      sub.button("A", () => goHome(m));
-      sub.button("B", () => goHome(m));
-      sub.frame(() => sampleSpectrum(m));
+      subscribeFft(m, sub);
       break;
     case "alarm":
     case "badge":

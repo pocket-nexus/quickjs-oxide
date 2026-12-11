@@ -5,7 +5,7 @@
 
 import { tx, type Draft } from "perceus-ui";
 import { click, readClock, readPower, type Clock, type Model } from "./model";
-import { hwBridged, pollBoardBridge, sendBoardRequest } from "./pak_bridge.plain";
+import { hwBridged, pollBoardBridge, sendBoardRequest } from "./pak_bridge";
 
 /** Leaves the current app for the launcher, undoing what entering it started. */
 export const goHome = tx((m: Draft<Model>) => {
@@ -74,8 +74,7 @@ export const onSecondTick = tx((m: Draft<Model>) => {
     sendBoardRequest("tone 88 0.15");
     sendBoardRequest("vibrate 80 80");
   } else if (m.clock.second === 0) {
-    for (let i = 0; i < m.alarm.items.length; i++) {
-      const alarm = m.alarm.items[i]!;
+    for (const alarm of m.alarm.items) {
       if (alarm.enabled && alarm.hour === m.clock.hour && alarm.minute === m.clock.minute) {
         m.alarm.ringing = { hour: alarm.hour, minute: alarm.minute };
         sendBoardRequest("tone 88 0.25");

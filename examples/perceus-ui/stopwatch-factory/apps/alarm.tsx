@@ -22,8 +22,7 @@ export const enterAlarm = tx((a: Draft<AlarmState>) => {
 
 export const toggleAlarm = tx((m: Draft<Model>, id: number) => {
   click(m, "A");
-  for (let i = 0; i < m.alarm.items.length; i++) {
-    const alarm = m.alarm.items[i]!;
+  for (const alarm of m.alarm.items) {
     if (alarm.id === id) {
       alarm.enabled = !alarm.enabled;
       break;

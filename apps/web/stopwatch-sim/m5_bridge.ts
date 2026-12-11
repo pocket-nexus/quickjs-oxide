@@ -1,5 +1,5 @@
 /**
- * Browser mock for `globalThis.m5` consumed by `apps/stopwatch-perceus/pak_bridge.plain.ts`.
+ * Browser mock for `globalThis.m5` consumed by `examples/perceus-ui/stopwatch-factory/pak_bridge.ts`.
  *
  * Bridges the StopWatch simulator's interactive controls (IMU tilt sliders, auto-wave,
  * PMIC battery/charging/brightness/volume, buzzer/vibe LEDs, simulated mic FFT) directly

@@ -134,7 +134,7 @@ function ResultsPanel(props: { r: Focus<AsyncData<SearchHit[]>>; crash: boolean 
           <Text class="text-sm text-[#fca5a5]">{`Search failed: ${r.error}`}</Text>
         </Card>
       );
-    default:
+    case "idle":
       return <Text class="text-xs text-[#64748b]">Type a query to search packages</Text>;
   }
 }

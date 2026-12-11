@@ -31,15 +31,14 @@ import {
   hwWifiOn,
   hwYear,
   triggerKeyFeedback,
-} from "./pak_bridge.plain";
+} from "./pak_bridge";
 import { resetFft, resetFluid } from "./workspaces";
 
 // ---------------------------------------------------------------------------
 // Navigation
 // ---------------------------------------------------------------------------
 
-export type PageId =
-  | "launcher"
+export type AppId =
   | "fluid"
   | "alarm"
   | "watch"
@@ -50,7 +49,7 @@ export type PageId =
   | "wheel"
   | "setup";
 
-export type AppId = Exclude<PageId, "launcher">;
+export type PageId = "launcher" | AppId;
 
 export interface FactoryApp {
   readonly id: AppId;

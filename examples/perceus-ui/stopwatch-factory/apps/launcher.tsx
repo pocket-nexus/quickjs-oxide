@@ -7,22 +7,26 @@
  * tap the icon (or KEYB) to open, swipe down / tap the clock for the status bar.
  */
 
-import { Image, Index, Show, Text, View, tx, type Draft, type Focus } from "perceus-ui";
+import { Image, Index, Show, Text, View, tx, type Draft, type Focus, type Sub } from "perceus-ui";
 import { enterAlarm } from "./alarm";
 import { enterBadge } from "./badge";
 import { enterFft } from "./fft";
 import { enterSetup } from "./setup";
 import { enterWheel } from "./wheel";
 import { formatClock, wrap } from "../format";
-import { FACTORY_APPS, click, type Key, type Model } from "../model";
+import { FACTORY_APPS, click, type Model } from "../model";
 import { hideStatusBar, showStatusBar } from "../system";
 import { PageDot, StatusBar, TopClock } from "../widgets";
 
 export const stepLauncher = tx((m: Draft<Model>, delta: number) => {
-  const key: Key = delta < 0 ? "A" : "B";
-  click(m, key);
+  click(m, delta < 0 ? "A" : "B");
   m.launcher.index = wrap(m.launcher.index, delta, FACTORY_APPS.length);
 });
+
+export function subscribeLauncher(m: Focus<Model>, sub: Sub) {
+  sub.button("A", () => stepLauncher(m, 1));
+  sub.button("B", () => openSelectedApp(m));
+}
 
 export const openSelectedApp = tx((m: Draft<Model>) => {
   click(m, "B");

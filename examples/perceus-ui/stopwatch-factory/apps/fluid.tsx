@@ -7,9 +7,9 @@
  * lives in the `fluid*` workspaces; nothing is allocated per frame.
  */
 
-import { Index, View, tx, type Draft, type Focus } from "perceus-ui";
+import { Index, View, tx, type Draft, type Focus, type Sub } from "perceus-ui";
 import type { Model } from "../model";
-import { hwAx, hwAy, hwBridged, pollBoardBridge } from "../pak_bridge.plain";
+import { hwAx, hwAy, hwBridged, pollBoardBridge } from "../pak_bridge";
 import { goHome } from "../system";
 import {
   FLUID_PARTICLES,
@@ -85,6 +85,12 @@ export const stepFluid = tx((_m: Draft<Model>) => {
     fluidLevel[i] = speedSq > 36 ? 3 : speedSq > 14 ? 2 : speedSq > 3 ? 1 : 0;
   }
 });
+
+export function subscribeFluid(m: Focus<Model>, sub: Sub) {
+  sub.button("A", () => goHome(m));
+  sub.button("B", () => goHome(m));
+  sub.frame(() => stepFluid(m));
+}
 
 export function FluidPage(props: { m: Focus<Model> }) {
   const { m } = props;

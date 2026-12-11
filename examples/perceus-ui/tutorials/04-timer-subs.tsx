@@ -2,8 +2,9 @@
 /**
  * Tutorial 04: Precision Timer & Declarative Subscriptions
  *
- * Demonstrates `sub.every`, `sub.after` with `restartOn` (auto-dismissing banner),
- * and hardware button bindings `sub.button("A", ...)` / `sub.button("B", ...)`.
+ * Demonstrates split subscription helpers (`bindTimerKeys` / `bindTimerClocks`),
+ * `sub.every`, `sub.after` with `restartOn` (auto-dismissing banner), and
+ * hardware button bindings `sub.button("A", ...)` / `sub.button("B", ...)`.
  */
 
 import {
@@ -91,17 +92,33 @@ function formatDurationMs(totalMs: number): string {
   return `${mm}:${ss}.${cc}`;
 }
 
-function subscriptions(m: Focus<TimerModel>, sub: Sub) {
+function bindTimerKeys(m: Focus<TimerModel>, sub: Sub) {
   sub.button("A", () => toggleRunning(m));
   sub.button("B", () => recordLapOrReset(m));
+}
 
+function bindTimerClocks(m: Focus<TimerModel>, sub: Sub) {
   if (m.running) {
     sub.every(50, (now) => onTimerTick(m, now));
   }
-
   if (m.bannerText !== null) {
     sub.after(2000, () => dismissBanner(m), { restartOn: m.bannerSeq });
   }
+}
+
+function subscriptions(m: Focus<TimerModel>, sub: Sub) {
+  bindTimerKeys(m, sub);
+  bindTimerClocks(m, sub);
+}
+
+function LapRow(props: { lap: Focus<LapEntry> }) {
+  const { lap } = props;
+  return (
+    <View class="px-3 py-1 rounded bg-[#0f172a] flex-row justify-between">
+      <Text class="text-xs text-[#94a3b8]">{`Lap #${lap.index}`}</Text>
+      <Text class="text-xs font-bold text-white">{formatDurationMs(lap.elapsedMs)}</Text>
+    </View>
+  );
 }
 
 function TimerView(m: Focus<TimerModel>) {
@@ -137,14 +154,7 @@ function TimerView(m: Focus<TimerModel>) {
 
       <View class="w-full flex-col gap-1">
         <For each={m.laps} key={(lap) => lap.index}>
-          {(lap) => (
-            <View class="px-3 py-1 rounded bg-[#0f172a] flex-row justify-between">
-              <Text class="text-xs text-[#94a3b8]">{`Lap #${lap.index}`}</Text>
-              <Text class="text-xs font-bold text-white">
-                {formatDurationMs(lap.elapsedMs)}
-              </Text>
-            </View>
-          )}
+          {(lap) => <LapRow lap={lap} />}
         </For>
       </View>
     </View>

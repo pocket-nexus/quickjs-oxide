@@ -7,9 +7,9 @@
  * real frame delta while running, so the readout is independent of frame rate.
  */
 
-import { For, Show, Text, View, tx, type Draft, type Focus } from "perceus-ui";
+import { For, Show, Text, View, tx, type Draft, type Focus, type Sub } from "perceus-ui";
 import { formatClock, formatStopwatchMs } from "../format";
-import { click, type Model } from "../model";
+import { click, type Model, type StopwatchState } from "../model";
 import { goHome } from "../system";
 import { TopClock } from "../widgets";
 
@@ -42,12 +42,20 @@ export const lapOrReset = tx((m: Draft<Model>) => {
   }
 });
 
-/** Frame step while running: advance by the real frame delta. */
-export const advanceStopwatch = tx((m: Draft<Model>, dtMs: number) => {
-  if (m.stopwatch.status === "running") {
-    m.stopwatch.elapsedMs += dtMs;
+/** Frame step while running: advance the stopwatch slice by the real frame delta. */
+export const advanceStopwatch = tx((sw: Draft<StopwatchState>, dtMs: number) => {
+  if (sw.status === "running") {
+    sw.elapsedMs += dtMs;
   }
 });
+
+export function subscribeStopwatch(m: Focus<Model>, sub: Sub) {
+  sub.button("A", () => lapOrReset(m));
+  sub.button("B", () => toggleRunning(m));
+  if (m.stopwatch.status === "running") {
+    sub.frame((_now, dt) => advanceStopwatch(m.stopwatch, dt));
+  }
+}
 
 export function StopwatchPage(props: { m: Focus<Model> }) {
   const { m } = props;

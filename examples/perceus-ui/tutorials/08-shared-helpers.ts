@@ -1,8 +1,8 @@
 /**
- * Ordinary JavaScript helper module (`*.plain.ts`, `D18` & `Programming Model §6.5`).
+ * Ordinary TypeScript helper module (no special file suffix required under D18–D21).
  *
- * Exempt from Perceus-UI dialect rules (uses local `Map`, `RegExp`, `.filter`, `.sort`),
- * pure by promise, and verified automatically by Layer 7 tape self-replay.
+ * Uses everyday JavaScript APIs (`Map`, `RegExp`, `.filter`, `.map`, `.sort`) on
+ * `Shared<T>` data and returns derived arrays consumed directly by `<For>`.
  */
 
 export interface DirectoryEntry {
@@ -18,6 +18,12 @@ export interface SearchMatch {
   readonly score: number;
 }
 
+const ROLE_WEIGHTS = new Map<string, number>([
+  ["firmware", 30],
+  ["compiler", 25],
+  ["design", 20],
+]);
+
 export function searchDirectory(
   entries: readonly DirectoryEntry[],
   rawQuery: string,
@@ -25,13 +31,8 @@ export function searchDirectory(
   const trimmed = rawQuery.trim().toLowerCase();
   const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const pattern = trimmed.length > 0 ? new RegExp(escaped, "i") : null;
-  const roleWeights = new Map<string, number>([
-    ["firmware", 30],
-    ["compiler", 25],
-    ["design", 20],
-  ]);
 
-  let matches = entries
+  return entries
     .filter((entry) => {
       if (!pattern) return true;
       return (
@@ -41,7 +42,7 @@ export function searchDirectory(
       );
     })
     .map((entry) => {
-      const base = roleWeights.get(entry.role.toLowerCase()) ?? 10;
+      const base = ROLE_WEIGHTS.get(entry.role.toLowerCase()) ?? 10;
       const prefixBonus =
         trimmed.length > 0 && entry.name.toLowerCase().startsWith(trimmed) ? 50 : 0;
       return {
@@ -49,20 +50,20 @@ export function searchDirectory(
         label: `${entry.name} (${entry.role})`,
         score: base + prefixBonus,
       };
-    });
-
-  matches = matches.sort((a, b) => b.score - a.score || a.id - b.id);
-  return matches;
+    })
+    .sort((a, b) => b.score - a.score || a.id - b.id);
 }
 
-export function parseBatchLines(csvLines: string): Array<{ id: number; text: string; pinned: boolean }> {
-  const parts = csvLines
+export function parseBatchLines(
+  csvLines: string,
+): Array<{ id: number; text: string; pinned: boolean }> {
+  return csvLines
     .split(";")
     .map((s) => s.trim())
-    .filter((s) => s.length > 0);
-  return parts.map((text, idx) => ({
-    id: 100 + idx,
-    text,
-    pinned: idx === 0,
-  }));
+    .filter((s) => s.length > 0)
+    .map((text, idx) => ({
+      id: 100 + idx,
+      text,
+      pinned: idx === 0,
+    }));
 }

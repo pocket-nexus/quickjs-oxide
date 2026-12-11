@@ -35,7 +35,7 @@ type DeepReadonlyPlain<T> = T extends number | boolean | string | null | undefin
 /**
  * A shared island in `Model` (`D18`, `programming-model.md` Section 3.6):
  * ordinary immutable data managed by the collector, outside `PackedStruct` layout
- * and in-place update. Any code (including `*.plain.ts` and external libraries)
+ * and in-place update. Any code (ordinary TypeScript modules and external packages)
  * may read it, call standard array methods on it, and retain references to it.
  */
 export type Shared<T> = T extends number | boolean | string | null | undefined
