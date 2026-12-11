@@ -261,9 +261,14 @@ pub(crate) fn async_from_sync_iterator(
     iterator: Value,
     next: Value,
 ) -> Result<Value, Throw> {
-    let prototype = cx
-        .realm
-        .intrinsic(Intrinsic::AsyncFromSyncIteratorPrototype);
+    let prototype = {
+        let mark = cx.heap.roots().mark();
+        cx.heap.roots().push(iterator);
+        cx.heap.roots().push(next);
+        let res = cx.ensure_intrinsic_throw(Intrinsic::AsyncFromSyncIteratorPrototype);
+        cx.heap.roots().truncate(mark);
+        res?
+    };
     cx.heap
         .alloc_internal(
             crate::heap::object::ObjectKind::Builtin,
@@ -302,7 +307,7 @@ fn async_from_sync_parts(
     cx: &mut Cx<'_>,
     site: &CallSite,
 ) -> Result<(Value, Value, [Value; 3]), Throw> {
-    let constructor = Value::object(cx.realm.intrinsic(Intrinsic::Promise));
+    let constructor = Value::object(cx.ensure_intrinsic_throw(Intrinsic::Promise)?);
     let capability = crate::vm::jobs::new_capability(cx, constructor)?;
     let this = site
         .this(cx)
@@ -336,16 +341,16 @@ fn continuation(
     iterator: Value,
     close_on_rejection: bool,
 ) -> Result<Value, Throw> {
-    let Some(result_object) = result.as_object() else {
+    if !result.is_any_object() {
         let error = error::type_error(cx, "iterator must return an object");
         return reject_with(cx, capability, error);
-    };
+    }
     root(cx, result);
     let names = cx.realm.names;
     let outcome = (|| {
-        let done = crate::vm::object::get_property(cx, result_object, Names::key(names.done))?;
+        let done = crate::vm::property::get(cx, result, Names::key(names.done))?;
         let done = crate::vm::ops::to_boolean(cx.heap, done);
-        let value = crate::vm::object::get_property(cx, result_object, Names::key(names.value))?;
+        let value = crate::vm::property::get(cx, result, Names::key(names.value))?;
         Ok((done, value))
     })();
     let (done, value) = match outcome {
@@ -353,7 +358,7 @@ fn continuation(
         Err(throw) => return reject_with(cx, capability, throw),
     };
     root(cx, value);
-    let constructor = Value::object(cx.realm.intrinsic(Intrinsic::Promise));
+    let constructor = Value::object(cx.ensure_intrinsic_throw(Intrinsic::Promise)?);
     let wrapper = match crate::vm::jobs::promise_resolve(cx, constructor, value) {
         Ok(wrapper) => wrapper,
         Err(throw) => {

@@ -9,7 +9,7 @@ publish.workspace = true
 description = "The new quickjs-oxide core: 8-byte values, typed arenas and a mark-sweep heap"
 homepage.workspace = true
 
-include = ["/src", "/README.md", "/LICENSE", "/NOTICE", "/LICENSES"]
+include = ["/src", "/build.rs", "/README.md", "/LICENSE", "/NOTICE", "/LICENSES"]
 
 [lib]
 name = "oxide_core"
@@ -26,8 +26,18 @@ libm = { workspace = true }
 oxide-regexp = { workspace = true }
 
 [features]
-default = []
+default = ["image-encode", "snapshot-encode", "disasm"]
+# Portable `.oxc` code-image encoding (`bytecode::image::encode_script`).
+image-encode = []
+# Heap snapshot `.oxs` serialization (`Runtime::snapshot`).
+snapshot-encode = []
+# Bytecode disassembler (`bytecode::disasm`, `Runtime::disassemble`).
+disasm = []
 # Collects before every allocation.
 gc-stress = []
 # Counts inline-cache hits and misses per kind and site.
 ic-stats = []
+# Counts Perceus eager drops, in-place reuse hits/misses, and PackedStruct operations.
+perceus-stats = []
+# Unboxed single-precision `f32` register instructions for 32-bit FPU hardware.
+f32 = []

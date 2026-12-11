@@ -11,7 +11,9 @@
 
 pub mod builder;
 pub(crate) mod call_plan;
+#[cfg(feature = "disasm")]
 pub mod disasm;
+pub mod image;
 pub mod opcode;
 pub mod validate;
 
@@ -19,8 +21,9 @@ use alloc::{boxed::Box, vec, vec::Vec};
 use core::fmt;
 
 pub use self::builder::CodeBuilder;
+#[cfg(feature = "disasm")]
 pub use self::disasm::disassemble;
-pub use self::opcode::{Format, Opcode};
+pub use self::opcode::{Format, Opcode, f32_binary, f32_cmp, f32_unary};
 pub use self::validate::{ValidateError, ValidateErrorKind};
 use crate::heap::atom::PropertyKey;
 
@@ -73,11 +76,13 @@ impl Insn {
     #[inline]
     pub const fn site(self) -> Option<u32> {
         match self.op {
-            Opcode::GetField | Opcode::SetField | Opcode::NewObjectLit => Some(self.c as u32),
+            Opcode::GetField | Opcode::SetField | Opcode::NewObjectLit | Opcode::ReuseObjectLit => {
+                Some(self.c as u32)
+            }
             Opcode::GetGlobal | Opcode::GetGlobalOrUndefined | Opcode::SetGlobal => {
                 Some(self.b as u32 | (self.c as u32) << 8)
             }
-            Opcode::New => Some(self.imm),
+            Opcode::New | Opcode::NewPerceus => Some(self.imm),
             _ => None,
         }
     }
@@ -171,7 +176,47 @@ pub mod flags {
     /// The root of `eval` code: `import()` in it resolves against the code
     /// that called `eval`.
     pub const EVAL: u16 = 1 << 13;
+    /// Verified Perceus ownership unit: parameters may enter with `rc == 1`
+    /// (`MaybeUnique`) when invoked via `CallPerceus`, and `Return` may return
+    /// a `MaybeUnique` value to a `CallPerceus` caller.
+    pub const PERCEUS_UNIQUE: u16 = 1 << 14;
+    /// Verified Perceus constructor: `this` (`r0`) may enter with `rc == 1`
+    /// (`MaybeUnique`) when invoked via `NewPerceus`, never escapes during the
+    /// constructor body, and is returned uniquely to the caller.
+    pub const PERCEUS_CTOR: u16 = 1 << 15;
 }
+
+pub mod perceus_call {
+    /// Low 8 bits of `CallPerceus::imm`: bit `k` is set when argument `k` is
+    /// passed as a read-only borrow (`BorrowedParam` / `BorrowedLocal`).
+    pub const BORROW_MASK: u32 = 0x00ff;
+    /// Bit 8 of `CallPerceus::imm`: borrow-only call (no linear argument 0
+    /// transfer and return value is `Safe`, not `MaybeUnique`).
+    pub const BORROW_ONLY: u32 = 1 << 8;
+    /// Bit 9 of `CallPerceus::imm`: return value may be a `UniqueParent` tree.
+    pub const TREE_RETURN: u32 = 1 << 9;
+}
+
+/// Extra Perceus unit flags stored in `CodeUnit::perceus_flags`.
+pub mod perceus_flags {
+    /// Parameter 0 (`r1`) enters as `STATE_UNIQUE_PARENT` and `Return` may
+    /// return `STATE_UNIQUE_PARENT` (tree-consistent Perceus ownership).
+    pub const TREE_PARAM0: u8 = 1 << 0;
+    /// Read-only borrowed parameters may be `UniqueParent` trees (reading an
+    /// `Any` field yields `BorrowedLocal` instead of `Safe`).
+    pub const TREE_BORROW: u8 = 1 << 1;
+}
+
+/// Bit 23 of `ReuseObjectLit`/`ReuseSpreadLit` `imm`: enables tree mode
+/// (accepts `UniqueParent` candidate and linearly moves `MaybeUnique`/`UniqueParent`
+/// field values into the result without saturating them).
+pub const REUSE_TREE_FLAG: u32 = 1 << 23;
+/// Mask for the constant-pool start index inside `ReuseObjectLit`/`ReuseSpreadLit` `imm`.
+pub const REUSE_POOL_MASK: u32 = 0x007f_ffff;
+/// Maximum own-field count of a `PackedStruct` schema (`1..=64`).
+pub const MAX_PACKED_FIELDS: usize = 64;
+/// Maximum field/override count of `ReuseObjectLit` and `ReuseSpreadLit` (`1..=64`).
+pub const MAX_REUSE_FIELDS: usize = 64;
 
 /// Where a closure created by `MakeClosure` gets one captured cell, read in
 /// the frame that runs the `MakeClosure`.
@@ -237,6 +282,13 @@ pub struct CodeUnit {
     pub parameter_count: u16,
     pub local_count: u16,
     pub flags: u16,
+    /// 8-bit mask of formal parameters (`0..min(parameter_count, 8)`) verified
+    /// as read-only borrowed (`STATE_BORROWED_PARAM`) by the publication
+    /// validator: `CallPerceus` may pass `rc == 1` values into these slots
+    /// without saturating `rc` to `255`.
+    pub borrow_args: u8,
+    /// Extra Perceus unit flags ([`perceus_flags`]), e.g. tree-consistent ownership.
+    pub perceus_flags: u8,
     /// Distinct `this.x =` names in a constructor body: the slots `New`
     /// reserves on the receiver.
     pub this_slots: u16,
@@ -274,6 +326,10 @@ pub struct CodeUnit {
     /// when it is published; empty for a static unit, whose atoms are
     /// pinned.
     pub atoms: Box<[crate::value::StringId]>,
+    /// TypeScript `PackedStruct` schema descriptors referenced by
+    /// `NewPackedStruct`, `ReusePackedStruct`, and `GuardPackedStruct`.
+    /// Empty for plain JavaScript units.
+    pub packed_schemas: Box<[crate::heap::packed::PackedSchemaDesc]>,
 }
 
 impl CodeUnit {
@@ -478,6 +534,11 @@ impl CodeUnit {
                 _ => None,
             })
             .chain(self.name_atom)
+            .chain(
+                self.packed_schemas
+                    .iter()
+                    .flat_map(|s| s.keys.iter().copied()),
+            )
     }
 
     /// Bytes the unit holds: its instructions, tables, positions, source

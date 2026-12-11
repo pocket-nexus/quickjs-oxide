@@ -14,6 +14,7 @@ pub mod code;
 pub mod gc;
 pub(crate) mod hash;
 pub mod object;
+pub mod packed;
 pub mod report;
 pub mod string;
 pub mod symbol;
@@ -33,12 +34,15 @@ use self::object::{
     FunctionBytecode, FunctionRecord, Internal, InternalData, InternalTag, NONE, ObjectHeader,
     ObjectKind, PayloadArenas, flags,
 };
+use self::packed::PackedStore;
 use self::string::{AtomKeep, StringRecord, StringRepr};
 use self::symbol::SymbolRecord;
 use self::values::{Range, ValueHeap};
 use crate::bytecode::CodeUnitId;
 use crate::shape::{Dictionary, PrototypeInfo, STATIC_CELL, Shape, ValidityCell};
-use crate::value::{BigIntId, BytecodeId, ObjectId, ScopeId, ShapeId, StringId, SymbolId, Value};
+use crate::value::{
+    BigIntId, BytecodeId, ObjectId, ScopeId, ShapeId, StringId, StructId, SymbolId, Value,
+};
 use crate::vm::VmStack;
 use crate::vm::ic::IcStore;
 
@@ -97,6 +101,7 @@ impl Need {
     /// reserved conservatively (an operation that might create one asks for
     /// one), so they count toward the cap through [`Heap::growth_bytes`] but
     /// not toward the trigger.
+    #[inline]
     pub fn nominal_bytes(&self) -> usize {
         self.objects * size_of::<ObjectHeader>()
             + self.strings * size_of::<StringRecord>()
@@ -187,6 +192,10 @@ pub struct Heap {
     pub(crate) arguments_shapes: [Option<ShapeId>; 2],
     /// The job queue: roots until each runs.
     pub(crate) jobs: alloc::collections::VecDeque<crate::vm::jobs::Job>,
+    /// Schema-keyed compact `0xFFFF` `PackedStruct` slabs and cold inflation table.
+    pub(crate) packed: alloc::boxed::Box<PackedStore>,
+    #[cfg(feature = "perceus-stats")]
+    pub(crate) perceus_stats: report::PerceusStats,
 }
 
 /// How long an atom [`Heap::intern`] returns is kept. Atoms are otherwise
@@ -253,6 +262,9 @@ impl Heap {
             pending_closure_shapes: [None; CLOSURE_SHAPES],
             arguments_shapes: [None; 2],
             jobs: alloc::collections::VecDeque::new(),
+            packed: alloc::boxed::Box::new(PackedStore::default()),
+            #[cfg(feature = "perceus-stats")]
+            perceus_stats: report::PerceusStats::default(),
         };
         let cell = heap
             .cells
@@ -304,6 +316,7 @@ impl Heap {
     /// cap limits and the budget bounds.
     pub fn bytes(&self) -> usize {
         self.objects.bytes()
+            + self.packed.bytes()
             + self.shapes.bytes()
             + self.strings.bytes()
             + self.rope_bytes.get()
@@ -330,6 +343,7 @@ impl Heap {
     /// Bytes held by live records and live value ranges.
     pub fn used_bytes(&self) -> usize {
         self.objects.used_bytes()
+            + self.packed.used_bytes()
             + self.shapes.used_bytes()
             + self.strings.used_bytes()
             + self.rope_bytes.get()
@@ -396,9 +410,17 @@ impl Heap {
         self.cells.live_count()
     }
 
+    /// True while any Perceus-tracked object, string, or packed struct holds `rc < RC_SATURATED`.
+    #[inline(always)]
+    pub fn has_unique(&self) -> bool {
+        self.objects.has_unique() || self.strings.has_unique() || self.packed.has_unique()
+    }
+
     pub fn is_live(&self, value: Value) -> bool {
         if let Some(id) = value.as_object() {
             self.objects.is_live(id.0)
+        } else if let Some(id) = value.as_struct() {
+            self.packed.is_live(id)
         } else if let Some(id) = value.as_string() {
             self.strings.is_live(id.0)
         } else if let Some(id) = value.as_symbol() {
@@ -407,6 +429,240 @@ impl Heap {
             self.bigints.is_live(id.0)
         } else {
             true
+        }
+    }
+
+    /// Allocates one `PackedStruct` instance in `schema` with `initial_rc`,
+    /// running a GC safepoint first. Returns `Ok(None)` if the schema's 22-bit
+    /// slot space is full (caller falls back to an ordinary object).
+    pub(crate) fn alloc_packed_struct(
+        &mut self,
+        schema: u16,
+        initial_rc: u8,
+        keep: &[Value],
+    ) -> Result<Option<StructId>, HeapError> {
+        let growth = self.packed.slab(schema).growth_bytes();
+        let stride = self.packed.slab(schema).stride;
+        let need = Need {
+            extra: growth.max(stride),
+            ..Need::default()
+        };
+        self.safepoint(&need, keep)?;
+        Ok(self.packed.alloc_in(schema, initial_rc, &mut self.gc.room))
+    }
+
+    /// Deep-clones a clean `PackedStruct` or plain dense `Array` tree into
+    /// brand-new unaliased `RC_UNIQUE_LEAF` / `RC_UNIQUE_PARENT` slots and
+    /// arrays, saturating any non-packed/non-plain-array leaf values.
+    pub(crate) fn clone_unique_packed_tree(
+        &mut self,
+        root: Value,
+        array_proto: ObjectId,
+    ) -> Result<Value, HeapError> {
+        self.saturate_value_rc(root);
+        self.clone_unique_packed_inner(root, array_proto, 0)
+    }
+
+    fn clone_unique_packed_inner(
+        &mut self,
+        value: Value,
+        array_proto: ObjectId,
+        depth: u8,
+    ) -> Result<Value, HeapError> {
+        if depth >= 16 {
+            self.saturate_value_rc(value);
+            return Ok(value);
+        }
+        if let Some(sid) = value.as_struct() {
+            let schema = sid.schema();
+            if self.packed.slab(schema).is_inflated(sid.slot()) {
+                self.saturate_value_rc(value);
+                return Ok(value);
+            }
+            let count = self.packed.slab(schema).field_count();
+            if count > crate::bytecode::MAX_PACKED_FIELDS {
+                self.saturate_value_rc(value);
+                return Ok(value);
+            }
+            let mark = self.roots.stack.mark();
+            self.roots.stack.push(value);
+            let mut cloned_fields = [Value::UNDEFINED; crate::bytecode::MAX_PACKED_FIELDS];
+            let mut has_unique_child = false;
+            for i in 0..count {
+                let orig_field = self.packed.slab(schema).get_field(sid.slot(), i);
+                match self.clone_unique_packed_inner(orig_field, array_proto, depth + 1) {
+                    Ok(cf) => {
+                        if self.is_unique_value(cf) {
+                            has_unique_child = true;
+                        }
+                        cloned_fields[i] = cf;
+                        self.roots.stack.push(cf);
+                    }
+                    Err(err) => {
+                        self.roots.stack.truncate(mark);
+                        for &prev in &cloned_fields[..i] {
+                            self.drop_perceus_value(prev);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            let initial_rc = if has_unique_child {
+                arena::RC_UNIQUE_PARENT
+            } else {
+                arena::RC_UNIQUE_LEAF
+            };
+            let alloc_res = self.alloc_packed_struct(schema, initial_rc, &[]);
+            self.roots.stack.truncate(mark);
+            return match alloc_res {
+                Ok(Some(new_sid)) => {
+                    let slab = self.packed.slab_mut(schema);
+                    for (i, &cf) in cloned_fields[..count].iter().enumerate() {
+                        slab.set_field(new_sid.slot(), i, cf);
+                    }
+                    Ok(Value::packed_struct(new_sid))
+                }
+                Ok(None) => {
+                    for &cf in &cloned_fields[..count] {
+                        self.saturate_value_rc(cf);
+                    }
+                    self.saturate_value_rc(value);
+                    Ok(value)
+                }
+                Err(err) => {
+                    for &cf in &cloned_fields[..count] {
+                        self.drop_perceus_value(cf);
+                    }
+                    Err(err)
+                }
+            };
+        }
+
+        if let Some(arr_id) = value.as_object() {
+            let array_root_shape = self.root_shape(Some(array_proto), ObjectKind::Array);
+            let header = *self.objects.get(arr_id.index());
+            let len = header.payload;
+            let elements = header.elements();
+            if header.kind == ObjectKind::Array
+                && header.flags == object::flags::EXTENSIBLE
+                && header.shape == array_root_shape
+                && header.slots().len == 0
+                && len <= elements.len
+                && len <= 4096
+                && self.holes_writable()
+                && !self.holey.contains(&arr_id.index())
+                && (0..len).all(|i| !self.values.get(elements, i).is_empty())
+            {
+                let count = len as usize;
+                let mark = self.roots.stack.mark();
+                self.roots.stack.push(value);
+                let mut cloned_elems = alloc::vec::Vec::with_capacity(count);
+                let mut has_unique_child = false;
+                for i in 0..count {
+                    let cur_elems = self.objects.get(arr_id.index()).elements();
+                    let orig_elem = self.values.get(cur_elems, i as u32);
+                    match self.clone_unique_packed_inner(orig_elem, array_proto, depth + 1) {
+                        Ok(ce) => {
+                            if self.is_unique_value(ce) {
+                                has_unique_child = true;
+                            }
+                            cloned_elems.push(ce);
+                            self.roots.stack.push(ce);
+                        }
+                        Err(err) => {
+                            self.roots.stack.truncate(mark);
+                            for prev in cloned_elems {
+                                self.drop_perceus_value(prev);
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+                let alloc_res = self.alloc_array(Some(array_proto), len);
+                self.roots.stack.truncate(mark);
+                return match alloc_res {
+                    Ok(new_arr) => {
+                        let new_elems = self.objects.get(new_arr.index()).elements();
+                        for (i, &ce) in cloned_elems.iter().enumerate() {
+                            self.values.set(new_elems, i as u32, ce);
+                        }
+                        self.objects.get_mut(new_arr.index()).payload = len;
+                        self.objects.set_unique_rc(new_arr.index());
+                        if has_unique_child {
+                            self.objects.mark_unique_parent(new_arr.index());
+                        }
+                        Ok(Value::object(new_arr))
+                    }
+                    Err(err) => {
+                        for ce in cloned_elems {
+                            self.drop_perceus_value(ce);
+                        }
+                        Err(err)
+                    }
+                };
+            }
+        }
+
+        self.saturate_value_rc(value);
+        Ok(value)
+    }
+
+    /// Cold-inflates `id` into a backing ordinary `ObjectId` without changing
+    /// its `0xFFFF` `Value` bits. Idempotent: returns the existing backing
+    /// object if already inflated.
+    #[cold]
+    #[inline(never)]
+    pub fn inflate_struct(&mut self, id: StructId) -> Result<ObjectId, HeapError> {
+        if let Some(existing) = self.packed.inflated_object(id) {
+            return Ok(existing);
+        }
+        #[cfg(feature = "perceus-stats")]
+        {
+            self.perceus_stats.packed_inflations += 1;
+        }
+        let schema = id.schema();
+        let slot = id.slot();
+        let field_count = self.packed.slab(schema).field_count();
+        let proto = self.packed.slab(schema).prototype;
+
+        // Root `id` across `alloc_object` and `add_property` safepoints.
+        let mark = self.roots.stack.mark();
+        self.roots.stack.push(Value::packed_struct(id));
+        let obj = match self.alloc_object(ObjectKind::Ordinary, Some(proto), field_count as u32) {
+            Ok(o) => o,
+            Err(e) => {
+                self.roots.stack.truncate(mark);
+                return Err(e);
+            }
+        };
+        self.roots.stack.push(Value::object(obj));
+        for i in 0..field_count {
+            let key = self.packed.slab(schema).key(i);
+            let val = self.packed.slab(schema).get_field(slot, i);
+            self.saturate_value_rc(val);
+            if let Err(e) = self.add_property(
+                obj,
+                PropertyKey::atom(key),
+                crate::shape::PropertyFlags::DEFAULT,
+                val,
+            ) {
+                self.roots.stack.truncate(mark);
+                return Err(e);
+            }
+        }
+        self.roots.stack.truncate(mark);
+        self.packed.record_inflated(id, obj);
+        Ok(obj)
+    }
+
+    /// Wraps an `ObjectId` back into its `Value::packed_struct` identity if it
+    /// is the cold-inflated backing store of a `PackedStruct`.
+    #[inline(always)]
+    pub fn value_of_object(&self, obj: ObjectId) -> Value {
+        if let Some(sid) = self.packed.reverse_struct(obj) {
+            Value::packed_struct(sid)
+        } else {
+            Value::object(obj)
         }
     }
 
@@ -560,9 +816,23 @@ impl Heap {
         };
         self.safepoint(&need, &[prototype.map_or(Value::UNDEFINED, Value::object)])?;
         let shape = self.root_shape(prototype, kind);
-        let slots = self.values.alloc_slots(slot_capacity, &mut self.gc.room);
-        let elements = self.values.alloc(element_capacity, &mut self.gc.room);
-        let header = ObjectHeader::new(kind, shape, slots, elements, 0, flags::EXTENSIBLE);
+        let (slots_start, slots_log) = self.values.alloc_with_log(slot_capacity, &mut self.gc.room);
+        let (elements_start, elements_log) = if element_capacity == 0 {
+            (0, u8::MAX)
+        } else {
+            self.values
+                .alloc_with_log(element_capacity, &mut self.gc.room)
+        };
+        let header = ObjectHeader {
+            shape,
+            slots_start,
+            elements_start,
+            payload: 0,
+            slots_log,
+            elements_log,
+            kind,
+            flags: flags::EXTENSIBLE,
+        };
         Ok(ObjectId(self.objects.alloc(header, &mut self.gc.room)))
     }
 
@@ -712,7 +982,8 @@ impl Heap {
                 },
                 &[Value::object(object), value],
             )?;
-            elements = self.values.grow(elements, new_len, &mut self.gc.room);
+            let current = self.objects.get(object.0).elements();
+            elements = self.values.grow(current, new_len, &mut self.gc.room);
             self.objects.get_mut(object.0).set_elements(elements);
         }
         // An array that gets a hole stays a "slow" array for the value
@@ -1113,7 +1384,7 @@ impl Heap {
     fn alloc_string_record(&mut self, record: StringRecord) -> Result<StringId, HeapError> {
         let need = Need {
             strings: 1,
-            extra: record.flat().map_or(0, StringRepr::content_bytes),
+            extra: record.flat().map_or(0, StringRepr::heap_bytes),
             ..Need::default()
         };
         self.safepoint(&need, &[])?;
@@ -1178,9 +1449,9 @@ impl Heap {
             let mut bytes = Vec::with_capacity(record.len());
             while let Some(id) = stack.pop() {
                 let part = self.strings.get(id.0);
-                match (part.flat(), halves(id)) {
-                    (Some(StringRepr::OneByte(flat)), _) => bytes.extend_from_slice(flat),
-                    (Some(StringRepr::TwoByte(_)), _) => unreachable!("a one-byte rope"),
+                match (part.flat().map(StringRepr::as_slice), halves(id)) {
+                    (Some(string::StringSlice::OneByte(flat)), _) => bytes.extend_from_slice(flat),
+                    (Some(string::StringSlice::TwoByte(_)), _) => unreachable!("a one-byte rope"),
                     (None, Some((left, right))) => {
                         stack.push(right);
                         stack.push(left);
@@ -1188,7 +1459,7 @@ impl Heap {
                     (None, None) => unreachable!("a string with neither units nor halves"),
                 }
             }
-            StringRepr::OneByte(bytes.into())
+            StringRepr::from_one_byte_vec(bytes)
         } else {
             let mut units = Vec::with_capacity(record.len());
             while let Some(id) = stack.pop() {
@@ -1202,15 +1473,19 @@ impl Heap {
                     (None, None) => unreachable!("a string with neither units nor halves"),
                 }
             }
-            StringRepr::TwoByte(units.into())
+            StringRepr::from_two_byte(&units)
         };
         self.rope_bytes
-            .set(self.rope_bytes.get() + repr.content_bytes());
+            .set(self.rope_bytes.get() + repr.heap_bytes());
         record.set_flat(repr);
     }
 
     /// The concatenation of `left` and `right` as a rope (`len` units).
     pub fn alloc_rope(&mut self, left: StringId, right: StringId) -> Result<StringId, HeapError> {
+        if self.strings.has_unique() {
+            self.strings.saturate_rc(left.0);
+            self.strings.saturate_rc(right.0);
+        }
         let len = self.string_len(left) + self.string_len(right);
         let one_byte = self.string_is_one_byte(left) && self.string_is_one_byte(right);
         let need = Need {
@@ -1343,7 +1618,7 @@ impl Heap {
             self.retain_atom(id);
             return Ok(id);
         }
-        self.insert_atom(StringRepr::OneByte(bytes.into()), hash)
+        self.insert_atom(StringRepr::from_one_byte(bytes), hash)
     }
 
     /// The atom with the content of `string` (itself, if it is one).

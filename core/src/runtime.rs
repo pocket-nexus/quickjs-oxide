@@ -1,10 +1,15 @@
 //! The `Runtime`: the heap, the code store and the realm. Every operation is
 //! `fn(&mut Runtime, …)`; there is no shared interior mutability.
 
-use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
+#[cfg(feature = "disasm")]
+use alloc::format;
+use alloc::{boxed::Box, string::String, vec, vec::Vec};
 
 use crate::PropertyKey;
-use crate::bytecode::{self, CodeStore, CodeUnit, CodeUnitId, ValidateError};
+#[cfg(feature = "disasm")]
+use crate::bytecode;
+use crate::bytecode::{CodeStore, CodeUnit, CodeUnitId, ValidateError};
+#[cfg(feature = "disasm")]
 use crate::heap::atom::KeyKind;
 use crate::heap::gc::{Handle, HeapLimits};
 use crate::heap::object::ObjectKind;
@@ -148,6 +153,19 @@ macro_rules! names {
                     $($field: heap.intern($text)?,)*
                 })
             }
+
+            #[cfg(feature = "snapshot-encode")]
+            pub(crate) fn to_vec(self) -> Vec<StringId> {
+                vec![$(self.$field,)*]
+            }
+
+            pub(crate) fn from_slice(slice: &[StringId]) -> Option<Names> {
+                let mut iter = slice.iter().copied();
+                let names = Names {
+                    $($field: iter.next()?,)*
+                };
+                iter.next().is_none().then_some(names)
+            }
         }
     };
 }
@@ -247,6 +265,19 @@ macro_rules! well_known {
             pub fn all(&self) -> Vec<(&'static str, SymbolId)> {
                 vec![$((&$text["Symbol.".len()..], self.$field),)*]
             }
+
+            #[cfg(feature = "snapshot-encode")]
+            pub(crate) fn to_vec(self) -> Vec<SymbolId> {
+                vec![$(self.$field,)*]
+            }
+
+            pub(crate) fn from_slice(slice: &[SymbolId]) -> Option<WellKnown> {
+                let mut iter = slice.iter().copied();
+                let well_known = WellKnown {
+                    $($field: iter.next()?,)*
+                };
+                iter.next().is_none().then_some(well_known)
+            }
         }
     };
 }
@@ -274,12 +305,135 @@ impl WellKnown {
     }
 }
 
+/// Groups of secondary builtins installed lazily on first access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum LazyGroup {
+    Symbol = 0,
+    ReflectProxy = 1,
+    IteratorHelpers = 2,
+    Generator = 3,
+    Promise = 4,
+    Math = 5,
+    BigInt = 6,
+    Uri = 7,
+    RegExp = 8,
+    Date = 9,
+    Json = 10,
+    Collection = 11,
+    Buffer = 12,
+    TypedArray = 13,
+    Atomics = 14,
+}
+
+impl LazyGroup {
+    pub(crate) const fn bit(self) -> u32 {
+        1u32 << (self as u8)
+    }
+
+    pub(crate) const fn from_u8(raw: u8) -> Option<LazyGroup> {
+        match raw {
+            0 => Some(LazyGroup::Symbol),
+            1 => Some(LazyGroup::ReflectProxy),
+            2 => Some(LazyGroup::IteratorHelpers),
+            3 => Some(LazyGroup::Generator),
+            4 => Some(LazyGroup::Promise),
+            5 => Some(LazyGroup::Math),
+            6 => Some(LazyGroup::BigInt),
+            7 => Some(LazyGroup::Uri),
+            8 => Some(LazyGroup::RegExp),
+            9 => Some(LazyGroup::Date),
+            10 => Some(LazyGroup::Json),
+            11 => Some(LazyGroup::Collection),
+            12 => Some(LazyGroup::Buffer),
+            13 => Some(LazyGroup::TypedArray),
+            14 => Some(LazyGroup::Atomics),
+            _ => None,
+        }
+    }
+}
+
+impl Intrinsic {
+    /// The lazy builtin group that initializes this intrinsic, or `None` for
+    /// core intrinsics installed eagerly in [`Runtime::new`].
+    #[inline]
+    pub(crate) const fn lazy_group(self) -> Option<LazyGroup> {
+        match self {
+            Intrinsic::Symbol | Intrinsic::SymbolPrototype => Some(LazyGroup::Symbol),
+            Intrinsic::Proxy => Some(LazyGroup::ReflectProxy),
+            Intrinsic::Iterator
+            | Intrinsic::IteratorHelperPrototype
+            | Intrinsic::WrapForValidIteratorPrototype => Some(LazyGroup::IteratorHelpers),
+            Intrinsic::AsyncIteratorPrototype
+            | Intrinsic::AsyncFromSyncIteratorPrototype
+            | Intrinsic::GeneratorFunctionPrototype
+            | Intrinsic::GeneratorPrototype
+            | Intrinsic::AsyncFunctionPrototype
+            | Intrinsic::AsyncGeneratorFunctionPrototype
+            | Intrinsic::AsyncGeneratorPrototype
+            | Intrinsic::GeneratorFunction
+            | Intrinsic::AsyncFunction
+            | Intrinsic::AsyncGeneratorFunction => Some(LazyGroup::Generator),
+            Intrinsic::Promise | Intrinsic::PromisePrototype => Some(LazyGroup::Promise),
+            Intrinsic::BigInt | Intrinsic::BigIntPrototype => Some(LazyGroup::BigInt),
+            Intrinsic::RegExp
+            | Intrinsic::RegExpPrototype
+            | Intrinsic::RegExpStringIteratorPrototype => Some(LazyGroup::RegExp),
+            Intrinsic::Date | Intrinsic::DatePrototype => Some(LazyGroup::Date),
+            Intrinsic::MapPrototype
+            | Intrinsic::SetPrototype
+            | Intrinsic::WeakMapPrototype
+            | Intrinsic::WeakSetPrototype
+            | Intrinsic::WeakRefPrototype
+            | Intrinsic::FinalizationRegistryPrototype
+            | Intrinsic::MapIteratorPrototype
+            | Intrinsic::SetIteratorPrototype => Some(LazyGroup::Collection),
+            Intrinsic::ArrayBuffer
+            | Intrinsic::ArrayBufferPrototype
+            | Intrinsic::SharedArrayBufferPrototype
+            | Intrinsic::DataViewPrototype => Some(LazyGroup::Buffer),
+            Intrinsic::TypedArray
+            | Intrinsic::TypedArrayPrototype
+            | Intrinsic::Int8ArrayPrototype
+            | Intrinsic::Uint8ArrayPrototype
+            | Intrinsic::Uint8ClampedArrayPrototype
+            | Intrinsic::Int16ArrayPrototype
+            | Intrinsic::Uint16ArrayPrototype
+            | Intrinsic::Int32ArrayPrototype
+            | Intrinsic::Uint32ArrayPrototype
+            | Intrinsic::Float16ArrayPrototype
+            | Intrinsic::Float32ArrayPrototype
+            | Intrinsic::Float64ArrayPrototype
+            | Intrinsic::BigInt64ArrayPrototype
+            | Intrinsic::BigUint64ArrayPrototype
+            | Intrinsic::Int8Array
+            | Intrinsic::Uint8Array
+            | Intrinsic::Uint8ClampedArray
+            | Intrinsic::Int16Array
+            | Intrinsic::Uint16Array
+            | Intrinsic::Int32Array
+            | Intrinsic::Uint32Array
+            | Intrinsic::Float16Array
+            | Intrinsic::Float32Array
+            | Intrinsic::Float64Array
+            | Intrinsic::BigInt64Array
+            | Intrinsic::BigUint64Array => Some(LazyGroup::TypedArray),
+            _ => None,
+        }
+    }
+}
+
 /// The single realm of a runtime. Its objects are fixed roots of the heap.
 pub struct Realm {
     global: ObjectId,
     /// Cells so the builtins can record the intrinsics they create while the
     /// realm is shared (installation runs with a `Cx`); each is a fixed root.
     intrinsics: [core::cell::Cell<ObjectId>; Intrinsic::COUNT],
+    /// Bitmask of [`LazyGroup`]s already materialized in this realm.
+    lazy_installed: core::cell::Cell<u32>,
+    /// True while a lazy builtin group is writing its globals into the
+    /// pre-ordered `AUTOINIT` slots of `global`.
+    in_lazy_install: core::cell::Cell<bool>,
     pub(crate) names: Names,
     pub(crate) symbols: WellKnown,
     /// The private key under which a home object keeps its class's brand.
@@ -300,12 +454,80 @@ impl Realm {
 
     #[inline]
     pub fn intrinsic(&self, intrinsic: Intrinsic) -> ObjectId {
-        self.intrinsics[intrinsic as usize].get()
+        let id = self.intrinsics[intrinsic as usize].get();
+        debug_assert_ne!(
+            id.0,
+            crate::heap::object::NONE,
+            "lazy intrinsic {intrinsic:?} accessed before initialization"
+        );
+        id
+    }
+
+    #[inline]
+    pub(crate) fn intrinsic_opt(&self, intrinsic: Intrinsic) -> Option<ObjectId> {
+        let id = self.intrinsics[intrinsic as usize].get();
+        (id.0 != crate::heap::object::NONE).then_some(id)
     }
 
     /// Records an intrinsic; the caller makes it a fixed root.
     pub(crate) fn record_intrinsic(&self, intrinsic: Intrinsic, object: ObjectId) {
         self.intrinsics[intrinsic as usize].set(object);
+    }
+
+    #[inline]
+    pub(crate) fn is_lazy_installed(&self, group: LazyGroup) -> bool {
+        self.lazy_installed.get() & group.bit() != 0
+    }
+
+    #[inline]
+    pub(crate) fn mark_lazy_installed(&self, group: LazyGroup) {
+        self.lazy_installed
+            .set(self.lazy_installed.get() | group.bit());
+    }
+
+    #[cfg(feature = "snapshot-encode")]
+    #[inline]
+    pub(crate) fn lazy_installed_mask(&self) -> u32 {
+        self.lazy_installed.get()
+    }
+
+    #[inline]
+    pub(crate) fn in_lazy_install(&self) -> bool {
+        self.in_lazy_install.get()
+    }
+
+    #[cfg(feature = "snapshot-encode")]
+    pub(crate) fn intrinsics_raw(&self) -> [ObjectId; Intrinsic::COUNT] {
+        core::array::from_fn(|i| self.intrinsics[i].get())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_snapshot(
+        global: ObjectId,
+        intrinsics: [ObjectId; Intrinsic::COUNT],
+        lazy_installed: u32,
+        names: Names,
+        symbols: WellKnown,
+        brand: SymbolId,
+        regexp_flags: Option<crate::builtins::RegExpFlagCache>,
+        regexp_instance_shape: Option<(crate::value::ShapeId, u32)>,
+    ) -> Realm {
+        Realm {
+            global,
+            intrinsics: intrinsics.map(core::cell::Cell::new),
+            lazy_installed: core::cell::Cell::new(lazy_installed),
+            in_lazy_install: core::cell::Cell::new(false),
+            names,
+            symbols,
+            brand,
+            regexp_flags: core::cell::Cell::new(regexp_flags),
+            regexp_instance_shape: core::cell::Cell::new(regexp_instance_shape),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_in_lazy_install(&self, active: bool) {
+        self.in_lazy_install.set(active);
     }
 }
 
@@ -332,12 +554,36 @@ pub struct RuntimeOptions {
     /// Registers the register file may hold before a call fails with
     /// `InternalError: stack overflow`.
     pub stack_limit: u32,
+    /// Initial register reservation kept when the call stack returns to empty.
+    pub initial_registers: u32,
+    /// Fragmentation percentage (`1..=100`) of the value heap that triggers
+    /// sliding compaction after a GC sweep (`0` uses the default release
+    /// heuristic).
+    pub compact_fragmentation_pct: u8,
     /// Bytes of host stack nested re-entries into the loop may use.
     pub native_stack_budget: usize,
     /// Nested re-entries into the loop allowed at most (unbounded by
     /// default): for a host whose stack the byte measure cannot see, such as
     /// a WebAssembly engine's.
     pub native_depth_limit: u32,
+}
+
+impl RuntimeOptions {
+    /// Low-memory profile: 128 KiB minimum heap, `0.5` GC growth (`1.5×` live
+    /// budget), 64K register limit, 512 initial registers, and sliding
+    /// value-heap compaction whenever fragmentation exceeds 25%.
+    pub fn low_memory() -> Self {
+        RuntimeOptions {
+            heap: HeapLimits::default(),
+            min_heap: 128 << 10,
+            growth: 0.5,
+            stack_limit: 1 << 16,
+            initial_registers: 512,
+            compact_fragmentation_pct: 25,
+            native_stack_budget: 256 << 10,
+            native_depth_limit: u32::MAX,
+        }
+    }
 }
 
 impl Default for RuntimeOptions {
@@ -347,6 +593,8 @@ impl Default for RuntimeOptions {
             min_heap: crate::heap::gc::DEFAULT_MIN_HEAP,
             growth: 2.0,
             stack_limit: crate::vm::DEFAULT_STACK_LIMIT,
+            initial_registers: (4 * crate::vm::SPAN) as u32,
+            compact_fragmentation_pct: 0,
             native_stack_budget: crate::vm::NATIVE_STACK_BUDGET,
             native_depth_limit: u32::MAX,
         }
@@ -396,7 +644,9 @@ impl Runtime {
         let reserved = heap.bytes();
         heap.gc
             .configure(options.min_heap, options.growth, reserved);
+        heap.gc.compact_fragmentation_pct = options.compact_fragmentation_pct;
         heap.vm.limit = options.stack_limit;
+        heap.vm.initial_registers = options.initial_registers;
         heap.vm.native_budget = options.native_stack_budget;
         heap.vm.native_depth = options.native_depth_limit;
         let root = |heap: &mut Heap, object: ObjectId| {
@@ -418,9 +668,6 @@ impl Runtime {
         let string_prototype =
             heap.alloc_object(ObjectKind::Ordinary, Some(object_prototype), 4)?;
         let string_prototype = root(&mut heap, string_prototype);
-        let regexp_prototype =
-            heap.alloc_object(ObjectKind::Ordinary, Some(object_prototype), 4)?;
-        let regexp_prototype = root(&mut heap, regexp_prototype);
         // `%Number.prototype%` and `%Boolean.prototype%` are wrappers of 0
         // and `false`; `%String.prototype%` stays ordinary (its exotic
         // indices would be empty), so the string-receiver cache keeps it.
@@ -454,11 +701,11 @@ impl Runtime {
         let symbols = WellKnown::new(&mut heap)?;
         let brand = heap.alloc_symbol(None, true)?;
         heap.add_fixed_root(Value::symbol(brand));
-        let mut intrinsics = [object_prototype; Intrinsic::COUNT];
+        let mut intrinsics = [ObjectId(crate::heap::object::NONE); Intrinsic::COUNT];
+        intrinsics[Intrinsic::ObjectPrototype as usize] = object_prototype;
         intrinsics[Intrinsic::FunctionPrototype as usize] = function_prototype;
         intrinsics[Intrinsic::ArrayPrototype as usize] = array_prototype;
         intrinsics[Intrinsic::StringPrototype as usize] = string_prototype;
-        intrinsics[Intrinsic::RegExpPrototype as usize] = regexp_prototype;
         intrinsics[Intrinsic::NumberPrototype as usize] = number_prototype;
         intrinsics[Intrinsic::BooleanPrototype as usize] = boolean_prototype;
         intrinsics[Intrinsic::GlobalLexical as usize] = lexical;
@@ -474,6 +721,8 @@ impl Runtime {
         let realm = Realm {
             global,
             intrinsics: intrinsics.map(core::cell::Cell::new),
+            lazy_installed: core::cell::Cell::new(0),
+            in_lazy_install: core::cell::Cell::new(false),
             names,
             symbols,
             brand,
@@ -519,6 +768,16 @@ impl Runtime {
     pub(crate) fn set_intrinsic(&mut self, intrinsic: Intrinsic, object: ObjectId) {
         self.heap.add_fixed_root(Value::object(object));
         self.realm.record_intrinsic(intrinsic, object);
+    }
+
+    /// Materializes `intrinsic`'s lazy builtin group if needed and returns its
+    /// object id.
+    pub fn ensure_intrinsic(&mut self, intrinsic: Intrinsic) -> Result<ObjectId, HeapError> {
+        let mut cx = self.cx();
+        if intrinsic == Intrinsic::IteratorPrototype {
+            crate::builtins::ensure_lazy_group(&mut cx, LazyGroup::IteratorHelpers)?;
+        }
+        cx.ensure_intrinsic(intrinsic)
     }
 
     pub fn regexps(&self) -> &RegExpStore {
@@ -646,6 +905,68 @@ impl Runtime {
     /// caller keeps `function` alive (a handle or a rooted object).
     pub fn call(&mut self, function: Value, this: Value, args: &[Value]) -> Result<Value, Throw> {
         self.native_cx().call(function, this, args)
+    }
+
+    /// Calls `function(state_arg0, ...rest_args)` transferring linear Perceus
+    /// ownership of `state_arg0` without saturating its reference count.
+    pub fn call_linear(
+        &mut self,
+        function: Value,
+        this: Value,
+        state_arg0: Value,
+        rest_args: &[Value],
+    ) -> Result<Value, Throw> {
+        self.native_cx()
+            .call_linear(function, this, state_arg0, rest_args)
+    }
+
+    /// Calls `function(borrowed_arg0)` borrowing `borrowed_arg0` read-only via
+    /// `PERCEUS_BORROW` without saturating or dropping `borrowed_arg0`.
+    pub fn call_borrow(
+        &mut self,
+        function: Value,
+        this: Value,
+        borrowed_arg0: Value,
+    ) -> Result<Value, Throw> {
+        self.native_cx().call_borrow(function, this, borrowed_arg0)
+    }
+
+    /// Calls `function(borrowed_arg0, ...rest_args)` borrowing `borrowed_arg0`
+    /// read-only via `PERCEUS_BORROW` and passing `rest_args` as ordinary safe
+    /// arguments.
+    pub fn call_borrow_with(
+        &mut self,
+        function: Value,
+        this: Value,
+        borrowed_arg0: Value,
+        rest_args: &[Value],
+    ) -> Result<Value, Throw> {
+        self.native_cx()
+            .call_borrow_with(function, this, borrowed_arg0, rest_args)
+    }
+
+    pub fn set_linear_state(&mut self, value: Value) {
+        self.native_cx().set_linear_state(value);
+    }
+
+    pub fn set_linear_state_cloned(&mut self, value: Value) -> Result<(), HeapError> {
+        self.native_cx().set_linear_state_cloned(value)
+    }
+
+    pub fn linear_state(&self) -> Value {
+        self.heap.roots.linear.unwrap_or(Value::UNDEFINED)
+    }
+
+    pub fn take_linear_state(&mut self) -> Value {
+        self.native_cx().take_linear_state()
+    }
+
+    pub fn clear_linear_state(&mut self) {
+        self.native_cx().clear_linear_state();
+    }
+
+    pub fn has_linear_state(&self) -> bool {
+        self.heap.roots.linear.is_some()
     }
 
     /// `ToString(value)` as Rust text, for hosts printing a result or an
@@ -827,6 +1148,7 @@ impl Runtime {
     }
 
     /// The disassembly of `unit`, with atom keys spelled out.
+    #[cfg(feature = "disasm")]
     pub fn disassemble(&self, unit: CodeUnitId) -> String {
         let heap = &self.heap;
         bytecode::disassemble(&self.units().get(unit), &mut |key| match key.kind() {
@@ -953,6 +1275,27 @@ impl Runtime {
             code.source_bytes += unit.source.as_ref().map_or(0, |source| source.len());
         }
         report
+    }
+
+    /// Perceus RC and `PackedStruct` runtime counters (zeros unless compiled
+    /// with the `perceus-stats` feature).
+    pub fn perceus_stats(&self) -> crate::heap::report::PerceusStats {
+        #[cfg(feature = "perceus-stats")]
+        {
+            self.heap.perceus_stats
+        }
+        #[cfg(not(feature = "perceus-stats"))]
+        {
+            crate::heap::report::PerceusStats::default()
+        }
+    }
+
+    /// Resets the `perceus-stats` counters to zero.
+    pub fn reset_perceus_stats(&mut self) {
+        #[cfg(feature = "perceus-stats")]
+        {
+            self.heap.perceus_stats = crate::heap::report::PerceusStats::default();
+        }
     }
 
     /// Holds `value` for the embedder until [`Runtime::release`].

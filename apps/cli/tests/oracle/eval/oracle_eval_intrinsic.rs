@@ -20,7 +20,7 @@ fn foreign_realm_eval_callable_preserves_non_string_identity() {
         .call(
             &eval,
             Value::Object(caller_global),
-            &[Value::Object(ordinary.try_clone().expect("duplicate root"))],
+            &[Value::Object(ordinary.clone())],
         )
         .unwrap()
     else {
@@ -32,13 +32,7 @@ fn foreign_realm_eval_callable_preserves_non_string_identity() {
         panic!("String construction did not return an object");
     };
     let Value::Object(returned) = caller
-        .call(
-            &eval,
-            Value::Null,
-            &[Value::Object(
-                boxed_string.try_clone().expect("duplicate root"),
-            )],
-        )
+        .call(&eval, Value::Null, &[Value::Object(boxed_string.clone())])
         .unwrap()
     else {
         panic!("foreign eval did not return the String object");
@@ -49,11 +43,7 @@ fn foreign_realm_eval_callable_preserves_non_string_identity() {
         .new_symbol(Some(JsString::try_from_utf8("foreign eval").unwrap()))
         .unwrap();
     let Value::Symbol(returned) = caller
-        .call(
-            &eval,
-            Value::Bool(true),
-            &[Value::Symbol(symbol.try_clone().expect("duplicate root"))],
-        )
+        .call(&eval, Value::Bool(true), &[Value::Symbol(symbol.clone())])
         .unwrap()
     else {
         panic!("foreign eval did not return the Symbol");

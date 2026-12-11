@@ -3,10 +3,12 @@
 
 use quickjs_oxide::QUICKJS_COMPAT_VERSION;
 use quickjs_oxide::engine::api::core::{
-    Context, DebugInfoMode, HeapLimits, JsString, ModuleImportAttributes, ModuleLoader,
-    ModuleScope, ModuleSource, NativeErrorKind, PromiseState, QjsHelpers, Runtime, RuntimeError,
-    RuntimeOptions, Value, declare_thread_stack, number_to_string, quickjs_detect_module_bytes,
+    CompileOptions, Context, DebugInfoMode, EvalOptions, HeapLimits, JsString,
+    ModuleImportAttributes, ModuleLoader, ModuleScope, ModuleSource, NativeErrorKind, PromiseState,
+    QjsHelpers, Runtime, RuntimeError, RuntimeOptions, SnapshotOptions, Value,
+    declare_thread_stack, number_to_string, quickjs_detect_module_bytes,
 };
+use quickjs_oxide::engine::api::image::{compile_script_image_with_diagnostics, is_script_image};
 use quickjs_oxide_host::SystemHost;
 use std::io::Write as _;
 use std::process::ExitCode;
@@ -39,23 +41,32 @@ usage: qjs [options] [file [args]]
   -e, --eval EXPR       evaluate EXPR
   -m, --module          load as an ES module
       --script          load as a script
+      --typescript      enable direct TypeScript parsing and type specialization
   -s                    strip all debug information
       --strip-source    strip only function source text
+      --compile OUT     compile FILE to a portable .oxc code image at OUT
+      --snapshot OUT    write a quiescent .oxs heap snapshot (after optional FILE) to OUT
+      --load-snapshot F restore the initial runtime from .oxs snapshot F
       --no-unhandled-rejection ignore unhandled promise rejections
       --print-result    print the script completion value
   -q, --quit            create the runtime and exit
       --std             define load and read
   -v, --version         show version and compatibility target
 memory and measurement:
+      --low-memory      use the low-memory profile (128 KiB floor, 0.5 growth, 25% compaction)
       --heap-cap-mib N  cap the heap at N MiB
-      --min-heap-mib N  reserved heap budget floor (default 1)
+      --min-heap-mib N  reserved heap budget floor in MiB (default 1)
+      --min-heap-kib N  reserved heap budget floor in KiB
       --gc-growth F     bytes allocated between collections per live byte (default 2)
+      --compact-frag-pct N compact value heap when free slots exceed N% (0 = default heuristic)
       --stack-limit N   registers the register file may hold
       --gc-stats        print the collector's statistics at exit
       --memory-report   print the memory report at exit
       --ic-stats        print the inline-cache report at exit (ic-stats build)
       --gc-stress=N     collect before every N-th allocation (gc-stress build)
       --disassemble     print the register code of FILE and exit
+      --perceus-warn    print Perceus and PackedStruct fallback warnings to stderr
+      --perceus-report  print per-function Perceus lowering summary to stderr
 Test262:
       --test262         define $262 (test262-host build)
       --cannot-block    forbid Atomics.wait from blocking";
@@ -90,28 +101,43 @@ struct Options {
     print_result: bool,
     dump_unhandled_rejection: bool,
     std: bool,
+    low_memory: bool,
     heap_cap: Option<usize>,
     min_heap: Option<usize>,
     growth: Option<f64>,
+    compact_frag_pct: Option<u8>,
     stack_limit: Option<u32>,
     gc_stats: bool,
     memory_report: bool,
     ic_stats: bool,
     gc_stress: Option<u32>,
     disassemble: bool,
+    perceus_warn: bool,
+    perceus_report: bool,
+    compile_out: Option<String>,
+    snapshot_out: Option<String>,
+    load_snapshot: Option<String>,
+    typescript: bool,
     test262: bool,
     cannot_block: bool,
 }
 
 impl Options {
     fn runtime_options(&self) -> RuntimeOptions {
-        let defaults = RuntimeOptions::default();
+        let defaults = if self.low_memory {
+            RuntimeOptions::low_memory()
+        } else {
+            RuntimeOptions::default()
+        };
         RuntimeOptions {
             heap: HeapLimits {
                 max_bytes: self.heap_cap.unwrap_or(defaults.heap.max_bytes),
             },
             min_heap: self.min_heap.unwrap_or(defaults.min_heap),
             growth: self.growth.unwrap_or(defaults.growth),
+            compact_fragmentation_pct: self
+                .compact_frag_pct
+                .unwrap_or(defaults.compact_fragmentation_pct),
             stack_limit: self.stack_limit.unwrap_or(defaults.stack_limit),
             ..defaults
         }
@@ -164,6 +190,7 @@ fn parse_and_run(args: &[String]) -> Result<ExitCode, String> {
             "--print-result" => options.print_result = true,
             "--module" => source_goal = SourceGoal::Module,
             "--script" => source_goal = SourceGoal::Script,
+            "--typescript" => options.typescript = true,
             "--version" => return Ok(version()),
             "--help" => {
                 println!("{USAGE}");
@@ -180,6 +207,27 @@ fn parse_and_run(args: &[String]) -> Result<ExitCode, String> {
                 options.ic_stats = true;
             }
             "--disassemble" => options.disassemble = true,
+            "--perceus-warn" => options.perceus_warn = true,
+            "--perceus-report" => options.perceus_report = true,
+            "--compile" => {
+                let out = args.get(index).ok_or("--compile requires an output path")?;
+                options.compile_out = Some(out.clone());
+                index += 1;
+            }
+            "--snapshot" => {
+                let out = args
+                    .get(index)
+                    .ok_or("--snapshot requires an output path")?;
+                options.snapshot_out = Some(out.clone());
+                index += 1;
+            }
+            "--load-snapshot" => {
+                let path = args
+                    .get(index)
+                    .ok_or("--load-snapshot requires a snapshot path")?;
+                options.load_snapshot = Some(path.clone());
+                index += 1;
+            }
             "--test262" => {
                 if !cfg!(feature = "test262-host") {
                     return Err("--test262 needs a build with the test262-host feature".into());
@@ -187,6 +235,7 @@ fn parse_and_run(args: &[String]) -> Result<ExitCode, String> {
                 options.test262 = true;
             }
             "--cannot-block" => options.cannot_block = true,
+            "--low-memory" => options.low_memory = true,
             "--heap-cap-mib" => {
                 let mib: usize = parse_count(&option, args.get(index))?;
                 options.heap_cap = Some(mib << 20);
@@ -197,12 +246,25 @@ fn parse_and_run(args: &[String]) -> Result<ExitCode, String> {
                 options.min_heap = Some(mib << 20);
                 index += 1;
             }
+            "--min-heap-kib" => {
+                let kib: usize = parse_count(&option, args.get(index))?;
+                options.min_heap = Some(kib << 10);
+                index += 1;
+            }
             "--gc-growth" => {
                 let growth: f64 = parse_count(&option, args.get(index))?;
-                if growth.is_nan() || growth <= 1.0 {
+                if !growth.is_finite() || growth <= 0.0 {
                     return Err(format!("invalid value for {option}: {growth}"));
                 }
                 options.growth = Some(growth);
+                index += 1;
+            }
+            "--compact-frag-pct" => {
+                let pct: u8 = parse_count(&option, args.get(index))?;
+                if pct > 100 {
+                    return Err(format!("invalid value for {option}: {pct}"));
+                }
+                options.compact_frag_pct = Some(pct);
                 index += 1;
             }
             "--stack-limit" => {
@@ -256,8 +318,30 @@ fn parse_and_run(args: &[String]) -> Result<ExitCode, String> {
     }
 
     if quit {
-        let runtime = Runtime::with_host(SystemHost::default(), options.runtime_options());
+        let runtime = if let Some(snapshot_path) = &options.load_snapshot {
+            let bytes = match std::fs::read(snapshot_path) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    eprintln!("{snapshot_path}: {error}");
+                    return Ok(ExitCode::from(1));
+                }
+            };
+            match Runtime::from_snapshot_with_host(
+                &bytes,
+                SystemHost::default(),
+                options.runtime_options(),
+            ) {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    eprintln!("qjs: {error}");
+                    return Ok(ExitCode::from(1));
+                }
+            }
+        } else {
+            Runtime::with_host(SystemHost::default(), options.runtime_options())
+        };
         drop(runtime.context());
+        report_statistics(&runtime, &options);
         return Ok(ExitCode::SUCCESS);
     }
     let request = if let Some(source) = expression {
@@ -281,11 +365,7 @@ fn parse_and_run(args: &[String]) -> Result<ExitCode, String> {
             script_args: args[index..].to_vec(),
             options,
         }
-    } else {
-        let Some(file) = args.get(index) else {
-            println!("{USAGE}");
-            return Ok(ExitCode::SUCCESS);
-        };
+    } else if let Some(file) = args.get(index) {
         let source = match std::fs::read(file) {
             Ok(source) => source,
             Err(error) => {
@@ -293,10 +373,15 @@ fn parse_and_run(args: &[String]) -> Result<ExitCode, String> {
                 return Ok(ExitCode::from(1));
             }
         };
-        let source_goal = match source_goal {
-            SourceGoal::Auto if is_module_file(file, &source) => SourceGoal::Module,
-            SourceGoal::Auto => SourceGoal::Script,
-            source_goal => source_goal,
+        let is_image = is_script_image(&source);
+        let source_goal = if is_image {
+            SourceGoal::Script
+        } else {
+            match source_goal {
+                SourceGoal::Auto if is_module_file(file, &source) => SourceGoal::Module,
+                SourceGoal::Auto => SourceGoal::Script,
+                source_goal => source_goal,
+            }
         };
         EvaluationRequest {
             source,
@@ -306,6 +391,18 @@ fn parse_and_run(args: &[String]) -> Result<ExitCode, String> {
             script_args: args[index..].to_vec(),
             options,
         }
+    } else if options.snapshot_out.is_some() {
+        EvaluationRequest {
+            source: Vec::new(),
+            filename: String::new(),
+            source_goal: SourceGoal::Script,
+            main_module_path: None,
+            script_args: Vec::new(),
+            options,
+        }
+    } else {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
     };
     Ok(run_on_evaluation_stack(move || evaluate(&request)))
 }
@@ -413,10 +510,58 @@ fn is_module_file(filename: &str, source: &[u8]) -> bool {
 
 fn evaluate(request: &EvaluationRequest) -> ExitCode {
     let options = &request.options;
-    let runtime = Runtime::with_host(SystemHost::default(), options.runtime_options());
+    if let Some(out_path) = &options.compile_out {
+        let (bytes, diags) = match compile_script_image_with_diagnostics(
+            &request.source,
+            &request.filename,
+            options.debug_info,
+            options.typescript,
+            options.perceus_warn,
+            options.perceus_report,
+        ) {
+            Ok(pair) => pair,
+            Err(error) => {
+                eprintln!("qjs: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        for line in diags {
+            eprintln!("{line}");
+        }
+        if let Err(error) = std::fs::write(out_path, &bytes) {
+            eprintln!("{out_path}: {error}");
+            return ExitCode::from(1);
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let from_snapshot = options.load_snapshot.is_some();
+    let runtime = if let Some(snapshot_path) = &options.load_snapshot {
+        let bytes = match std::fs::read(snapshot_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!("{snapshot_path}: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        match Runtime::from_snapshot_with_host(
+            &bytes,
+            SystemHost::default(),
+            options.runtime_options(),
+        ) {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                eprintln!("qjs: {error}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        Runtime::with_host(SystemHost::default(), options.runtime_options())
+    };
     let mut context = runtime.context();
     let setup = (|| -> Result<(), RuntimeError> {
         runtime.set_debug_info_mode(options.debug_info)?;
+        runtime.set_perceus_diagnostics(options.perceus_warn, options.perceus_report)?;
         runtime.set_gc_stress(options.gc_stress)?;
         runtime.set_record_gc_pauses(options.gc_stats)?;
         // QuickJS's `qjs` main thread may not block (`Atomics.wait` throws);
@@ -429,13 +574,15 @@ fn evaluate(request: &EvaluationRequest) -> ExitCode {
         runtime.set_module_loader(FileModuleLoader)?;
         // `js_std_promise_rejection_tracker`.
         runtime.set_track_rejections(options.dump_unhandled_rejection)?;
-        context.install_qjs_helpers(&QjsHelpers {
-            std: options.std,
-            script_args: Some(request.script_args.clone()),
-        })?;
-        #[cfg(feature = "test262-host")]
-        if options.test262 {
-            context.install_test262_host()?;
+        if !from_snapshot {
+            context.install_qjs_helpers(&QjsHelpers {
+                std: options.std,
+                script_args: Some(request.script_args.clone()),
+            })?;
+            #[cfg(feature = "test262-host")]
+            if options.test262 {
+                context.install_test262_host()?;
+            }
         }
         Ok(())
     })();
@@ -444,8 +591,17 @@ fn evaluate(request: &EvaluationRequest) -> ExitCode {
         return ExitCode::FAILURE;
     }
     if options.disassemble {
-        return match runtime.disassemble(&request.source, &request.filename) {
+        let mut compile_opts = CompileOptions::new(request.filename.clone());
+        if options.typescript {
+            compile_opts = compile_opts.typescript();
+        }
+        return match runtime.disassemble_with_options(&request.source, &compile_opts) {
             Ok(text) => {
+                if let Ok(diags) = runtime.take_perceus_diagnostics() {
+                    for line in diags {
+                        eprintln!("{line}");
+                    }
+                }
                 print!("{text}");
                 ExitCode::SUCCESS
             }
@@ -455,16 +611,52 @@ fn evaluate(request: &EvaluationRequest) -> ExitCode {
             }
         };
     }
-    let evaluation = match request.source_goal {
-        SourceGoal::Module => evaluate_module(&runtime, &mut context, request),
-        _ => context
-            .eval_bytes_with_filename(&request.source, &request.filename)
-            .map_err(Failure::Runtime),
+    let is_image = is_script_image(&request.source);
+    let has_input = !request.filename.is_empty();
+    let evaluation = if !has_input {
+        Ok(Value::Undefined)
+    } else if is_image {
+        context
+            .eval_image_bytes(&request.source)
+            .map_err(Failure::Runtime)
+    } else {
+        match request.source_goal {
+            SourceGoal::Module => evaluate_module(&runtime, &mut context, request),
+            _ => {
+                let mut eval_opts = EvalOptions::new(request.filename.clone());
+                if options.typescript {
+                    eval_opts = eval_opts.typescript();
+                }
+                context
+                    .eval_bytes_with_options(&request.source, &eval_opts)
+                    .map_err(Failure::Runtime)
+            }
+        }
     };
     let code = match evaluation {
         Ok(value) => {
             if !drain_pending_jobs(&runtime) || report_unhandled_rejections(&runtime) {
                 ExitCode::from(1)
+            } else if let Some(snapshot_out) = &options.snapshot_out {
+                drop(value);
+                drop(context);
+                let snap_opts = SnapshotOptions {
+                    strip_source: options.debug_info != DebugInfoMode::Full,
+                };
+                match runtime.snapshot(snap_opts) {
+                    Ok(bytes) => {
+                        if let Err(error) = std::fs::write(snapshot_out, &bytes) {
+                            eprintln!("{snapshot_out}: {error}");
+                            ExitCode::from(1)
+                        } else {
+                            ExitCode::SUCCESS
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("qjs: {error}");
+                        ExitCode::from(1)
+                    }
+                }
             } else {
                 if options.print_result {
                     println!("{}", completion_text(&value));
@@ -624,6 +816,13 @@ fn format_exception(runtime: &Runtime, exception: &Value) -> Option<String> {
 
 /// `--gc-stats`, `--ic-stats` and `--memory-report`, to stderr at exit.
 fn report_statistics(runtime: &Runtime, options: &Options) {
+    if (options.perceus_warn || options.perceus_report)
+        && let Ok(diags) = runtime.take_perceus_diagnostics()
+    {
+        for line in diags {
+            eprintln!("{line}");
+        }
+    }
     if options.ic_stats
         && let Ok(Some(report)) = runtime.ic_report(10)
     {

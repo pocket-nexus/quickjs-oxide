@@ -12,7 +12,7 @@ packages = {package["name"]: package for package in metadata["packages"]}
 
 expected_packages = {
     "quickjs-oxide", "quickjs-oxide-web-host",
-    "quickjs-oxide-host", "quickjs-oxide-cli",
+    "quickjs-oxide-host", "quickjs-oxide-cli", "quickjs-oxide-rt-cli",
     "quickjs-oxide-web", "quickjs-oxide-test262",
     # The engine (#122) and the regular-expression engine and Unicode
     # tables it uses.
@@ -21,15 +21,16 @@ expected_packages = {
 }
 if set(packages) != expected_packages:
     fail("workspace package set drifted from the reviewed engine/app split")
-# Candidate A: providers depend on the complete engine, never the reverse.
-# The root crate's edges are to the core and the regular-expression crate;
-# the core's single edge is to the regular-expression crate, which depends
-# on nothing.
+# Candidate A: providers depend on the complete engine (or core directly for
+# runtime-only builds), never the reverse. The root crate's edges are to the
+# core and the regular-expression crate; the core's single edge is to the
+# regular-expression crate, which depends on nothing.
 expected_dependencies = {
     "quickjs-oxide": {"quickjs-oxide-core", "quickjs-oxide-regexp"},
-    "quickjs-oxide-host": {"quickjs-oxide"},
+    "quickjs-oxide-host": {"quickjs-oxide-core", "quickjs-oxide"},
     "quickjs-oxide-web-host": {"quickjs-oxide"},
     "quickjs-oxide-cli": {"quickjs-oxide", "quickjs-oxide-host"},
+    "quickjs-oxide-rt-cli": {"quickjs-oxide-core", "quickjs-oxide-host"},
     "quickjs-oxide-web": {"quickjs-oxide", "quickjs-oxide-web-host"},
     "quickjs-oxide-test262": {"quickjs-oxide", "quickjs-oxide-host"},
     "quickjs-oxide-core": {"quickjs-oxide-regexp"},
@@ -44,9 +45,9 @@ for name, expected in expected_dependencies.items():
         fail(f"{name} production dependencies violate candidate A: {sorted(actual)}")
 
 engine = packages["quickjs-oxide"]
-if engine["features"].get("default") != []:
+if engine["features"].get("default") != ["compiler", "typescript"]:
     fail("engine and embedding defaults must exclude Test262")
-if engine["features"].get("test262-host") != []:
+if engine["features"].get("test262-host") != ["compiler"]:
     fail("engine Test262 feature must be an opt-in internal capability")
 runner_package = packages["quickjs-oxide-test262"]
 runner = [target for target in runner_package["targets"] if target["name"] == "run-test262"]
@@ -55,16 +56,21 @@ if len(runner) != 1:
 runner_dependencies = [d for d in runner_package["dependencies"] if d["name"] == "quickjs-oxide"]
 if len(runner_dependencies) != 1 or runner_dependencies[0]["features"] != ["test262-host"]:
     fail("runner must explicitly enable the Test262 host")
-# The one reviewed build script: `qjs`'s, which only passes its link order
-# file to the linker. Its package is outside the Test262 runner's graph.
-allowed_build_scripts = {"quickjs-oxide-cli": "apps/cli/build.rs"}
+# The CLI linker setup is outside the runner's graph. The core's image ABI
+# build script and its inputs are covered by the fingerprint's core tree.
+workspace_root = Path(metadata["workspace_root"])
+allowed_build_scripts = {
+    "quickjs-oxide-cli": workspace_root / "apps/cli/build.rs",
+    "quickjs-oxide-rt-cli": workspace_root / "apps/cli-rt/build.rs",
+    "quickjs-oxide-core": workspace_root / "core/build.rs",
+}
 for package in packages.values():
     for target in package["targets"]:
         if "custom-build" not in target.get("kind", []):
             continue
         allowed = allowed_build_scripts.get(package["name"])
-        if allowed is None or not target["src_path"].endswith("/" + allowed):
-            fail("workspace must not introduce an unhashed custom build target")
+        if Path(target["src_path"]) != allowed:
+            fail(f"unreviewed custom build target for {package['name']}: {target['src_path']}")
     for dependency in package["dependencies"]:
         if dependency.get("path") is not None and dependency["name"] not in expected_packages:
             fail("unreviewed path dependency is outside engine fingerprint coverage")
@@ -77,14 +83,22 @@ for name, expected in {
         "main_thread_stack_probe",
         "parser_stack_depth",
         "rust_only",
+        "script_image",
         "spread_operand",
         "unsupported_diagnostics",
     },
-    "quickjs-oxide-cli": {"cli", "oracle"},
+    "quickjs-oxide-cli": {"cli", "oracle", "qjsc"},
+    "quickjs-oxide-rt-cli": {"rt_cli"},
 }.items():
     targets = [t for t in packages[name]["targets"] if t.get("kind") == ["test"]]
     if {t["name"] for t in targets} != expected or any(t.get("required-features") for t in targets):
         fail(f"{name} must retain its ungated Cargo integration targets")
+
+rt_cli = packages["quickjs-oxide-rt-cli"]
+for dep in rt_cli["dependencies"]:
+    if dep["name"] in {"quickjs-oxide-core", "quickjs-oxide-host"}:
+        if dep["uses_default_features"] or dep["features"]:
+            fail(f"quickjs-oxide-rt-cli must disable default features on {dep['name']}")
 
 web = packages.get("quickjs-oxide-web")
 if web is None:
@@ -97,8 +111,8 @@ engine_dependencies = [
 if len(engine_dependencies) != 1:
     fail("WASM wrapper must have exactly one quickjs-oxide dependency")
 dependency = engine_dependencies[0]
-if dependency["uses_default_features"] or dependency["features"]:
-    fail("WASM wrapper must disable default features and enable no dev-support feature")
+if dependency["uses_default_features"] or dependency["features"] != ["compiler"]:
+    fail("WASM wrapper must disable default features and enable only compiler (no dev-support feature)")
 
 feature = '#[cfg(feature = "test262-host")]'
 

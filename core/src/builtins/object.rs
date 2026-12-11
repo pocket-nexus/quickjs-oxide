@@ -88,9 +88,9 @@ fn root(cx: &mut Cx<'_>, value: Value) {
     cx.heap.roots().push(value);
 }
 
-/// The argument as an object, or a `TypeError`.
+/// The argument as an object (cold-inflating a `PackedStruct` if needed), or a `TypeError`.
 fn object_arg(cx: &mut Cx<'_>, value: Value, _what: &str) -> Result<ObjectId, Throw> {
-    match value.as_object() {
+    match internal::as_object_or_inflate(cx, value)? {
         Some(object) => Ok(object),
         None => Err(error::type_error(cx, "not an object")),
     }
@@ -132,6 +132,7 @@ pub(super) fn constructor(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Thro
     let value = site.arg(cx, 0);
     match value.kind() {
         Kind::Undefined | Kind::Null => super::new_plain(cx, 4).map(Value::object),
+        Kind::Struct => Ok(value),
         _ => internal::to_object(cx, value).map(Value::object),
     }
 }
@@ -185,6 +186,10 @@ pub(super) fn to_locale_string(cx: &mut Cx<'_>, site: CallSite) -> Result<Value,
 
 /// `Object.prototype.valueOf`: `ToObject(this)`.
 pub(super) fn value_of(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
+    let this = site.this(cx);
+    if this.as_struct().is_some() {
+        return Ok(this);
+    }
     this_object(cx, &site).map(Value::object)
 }
 
@@ -201,12 +206,13 @@ pub(super) fn has_own_property(cx: &mut Cx<'_>, site: CallSite) -> Result<Value,
 /// `Object.prototype.isPrototypeOf(value)`.
 pub(super) fn is_prototype_of(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let value = site.arg(cx, 0);
-    let Some(mut current) = value.as_object() else {
+    let Some(mut current) = internal::as_object_or_inflate(cx, value)? else {
         return Ok(Value::FALSE);
     };
     let object = this_object(cx, &site)?;
     loop {
-        match internal::get_prototype_of(cx, current)?.as_object() {
+        let proto = internal::get_prototype_of(cx, current)?;
+        match internal::as_object_or_inflate(cx, proto)? {
             None => return Ok(Value::FALSE),
             Some(next) if next == object => return Ok(Value::TRUE),
             Some(next) => current = next,
@@ -239,10 +245,10 @@ pub(super) fn proto_setter(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Thr
         return Err(error::type_error(cx, "not an object"));
     }
     let prototype = site.arg(cx, 0);
-    if prototype.as_object().is_none() && !prototype.is_null() {
+    if !prototype.is_any_object() && !prototype.is_null() {
         return Ok(Value::UNDEFINED);
     }
-    let Some(object) = this.as_object() else {
+    let Some(object) = internal::as_object_or_inflate(cx, this)? else {
         return Ok(Value::UNDEFINED);
     };
     if !internal::set_prototype_of(cx, object, prototype)? {
@@ -296,7 +302,8 @@ fn lookup_accessor_half(cx: &mut Cx<'_>, site: CallSite, setter: bool) -> Result
             }
             return Ok(Value::UNDEFINED);
         }
-        match internal::get_prototype_of(cx, object)?.as_object() {
+        let proto = internal::get_prototype_of(cx, object)?;
+        match internal::as_object_or_inflate(cx, proto)? {
             Some(next) => object = next,
             None => return Ok(Value::UNDEFINED),
         }
@@ -315,9 +322,10 @@ pub(super) fn lookup_setter(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Th
 
 /// `Object.assign(target, ...sources)`.
 pub(super) fn assign(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
-    let target = site.arg(cx, 0);
-    let target = internal::to_object(cx, target)?;
+    let orig_target = site.arg(cx, 0);
+    let target = internal::to_object(cx, orig_target)?;
     root(cx, Value::object(target));
+    root(cx, orig_target);
     for index in 1..site.argc {
         let source = site.arg(cx, index);
         if source.is_undefined() || source.is_null() {
@@ -329,18 +337,23 @@ pub(super) fn assign(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
             internal::put(cx, target, key, value, true)
         })?;
     }
-    Ok(Value::object(target))
+    Ok(if orig_target.as_struct().is_some() {
+        orig_target
+    } else {
+        Value::object(target)
+    })
 }
 
 /// `Object.create(prototype, properties)`.
 pub(super) fn create(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let prototype = site.arg(cx, 0);
-    if prototype.as_object().is_none() && !prototype.is_null() {
+    if !prototype.is_any_object() && !prototype.is_null() {
         return Err(error::type_error(cx, "not a prototype"));
     }
+    let proto_obj = internal::as_object_or_inflate(cx, prototype)?;
     let object = cx
         .heap
-        .alloc_object(ObjectKind::Ordinary, prototype.as_object(), 4)
+        .alloc_object(ObjectKind::Ordinary, proto_obj, 4)
         .map_err(|error| error::heap_error(cx, error))?;
     root(cx, Value::object(object));
     let properties = site.arg(cx, 1);
@@ -418,6 +431,36 @@ enum Enumerate {
 /// `EnumerableOwnProperties(O, kind)` as an array.
 fn enumerable_own(cx: &mut Cx<'_>, site: CallSite, kind: Enumerate) -> Result<Value, Throw> {
     let value = site.arg(cx, 0);
+    // Fast path for a clean `PackedStruct`: enumerate fields directly without inflation.
+    if let Some(sid) = value.as_struct()
+        && !cx.heap.packed.slab(sid.schema()).is_inflated(sid.slot())
+    {
+        let schema = sid.schema();
+        let slot = sid.slot();
+        let count = cx.heap.packed.slab(schema).field_count();
+        root(cx, value);
+        let mut list = Vec::with_capacity(count);
+        for i in 0..count {
+            let key_value = Value::string(cx.heap.packed.slab(schema).key(i));
+            root(cx, key_value);
+            let entry = match kind {
+                Enumerate::Keys => key_value,
+                Enumerate::Values | Enumerate::Entries => {
+                    let field_val = cx.heap.packed.slab(schema).get_field(slot, i);
+                    cx.heap.saturate_value_rc(field_val);
+                    if kind == Enumerate::Values {
+                        field_val
+                    } else {
+                        root(cx, field_val);
+                        Value::object(internal::array_from_list(cx, &[key_value, field_val])?)
+                    }
+                }
+            };
+            root(cx, entry);
+            list.push(entry);
+        }
+        return internal::array_from_list(cx, &list).map(Value::object);
+    }
     let object = internal::to_object(cx, value)?;
     root(cx, Value::object(object));
     let mut list = Vec::new();
@@ -481,7 +524,7 @@ pub(super) fn seal(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
 
 fn integrity(cx: &mut Cx<'_>, site: CallSite, frozen: bool) -> Result<Value, Throw> {
     let value = site.arg(cx, 0);
-    let Some(object) = value.as_object() else {
+    let Some(object) = internal::as_object_or_inflate(cx, value)? else {
         return Ok(value);
     };
     if !internal::set_integrity_level(cx, object, frozen)? {
@@ -495,7 +538,12 @@ fn integrity(cx: &mut Cx<'_>, site: CallSite, frozen: bool) -> Result<Value, Thr
 
 pub(super) fn is_frozen(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let value = site.arg(cx, 0);
-    match value.as_object() {
+    if let Some(sid) = value.as_struct()
+        && !cx.heap.packed.slab(sid.schema()).is_inflated(sid.slot())
+    {
+        return Ok(Value::FALSE);
+    }
+    match internal::as_object_or_inflate(cx, value)? {
         Some(object) => internal::test_integrity_level(cx, object, true).map(Value::bool),
         None => Ok(Value::TRUE),
     }
@@ -503,7 +551,12 @@ pub(super) fn is_frozen(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw>
 
 pub(super) fn is_sealed(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let value = site.arg(cx, 0);
-    match value.as_object() {
+    if let Some(sid) = value.as_struct()
+        && !cx.heap.packed.slab(sid.schema()).is_inflated(sid.slot())
+    {
+        return Ok(Value::FALSE);
+    }
+    match internal::as_object_or_inflate(cx, value)? {
         Some(object) => internal::test_integrity_level(cx, object, false).map(Value::bool),
         None => Ok(Value::TRUE),
     }
@@ -511,7 +564,12 @@ pub(super) fn is_sealed(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw>
 
 pub(super) fn is_extensible(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let value = site.arg(cx, 0);
-    match value.as_object() {
+    if let Some(sid) = value.as_struct()
+        && !cx.heap.packed.slab(sid.schema()).is_inflated(sid.slot())
+    {
+        return Ok(Value::TRUE);
+    }
+    match internal::as_object_or_inflate(cx, value)? {
         Some(object) => internal::is_extensible(cx, object).map(Value::bool),
         None => Ok(Value::FALSE),
     }
@@ -519,7 +577,7 @@ pub(super) fn is_extensible(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Th
 
 pub(super) fn prevent_extensions(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let value = site.arg(cx, 0);
-    if let Some(object) = value.as_object()
+    if let Some(object) = internal::as_object_or_inflate(cx, value)?
         && !internal::prevent_extensions(cx, object)?
     {
         return Err(error::type_error(
@@ -545,12 +603,12 @@ pub(super) fn from_entries(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Thr
         let mark = cx.heap.roots().mark();
         root(cx, entry);
         let result = (|| {
-            let Some(entry) = entry.as_object() else {
+            if !entry.is_any_object() {
                 return Err(error::type_error(cx, "not an object"));
-            };
-            let key = internal::get_property(cx, entry, PropertyKey::index(0).unwrap())?;
+            }
+            let key = crate::vm::property::get(cx, entry, PropertyKey::index(0).unwrap())?;
             root(cx, key);
-            let value = internal::get_property(cx, entry, PropertyKey::index(1).unwrap())?;
+            let value = crate::vm::property::get(cx, entry, PropertyKey::index(1).unwrap())?;
             root(cx, value);
             let key = ops::to_property_key(cx, key)?;
             root(cx, key.to_value());
@@ -627,6 +685,12 @@ pub(super) fn get_prototype_of(cx: &mut Cx<'_>, site: CallSite) -> Result<Value,
     if value.is_undefined() || value.is_null() {
         return Err(error::type_error(cx, "not an object"));
     }
+    if let Some(sid) = value.as_struct()
+        && !cx.heap.packed.slab(sid.schema()).is_inflated(sid.slot())
+    {
+        let proto = cx.heap.packed.slab(sid.schema()).prototype;
+        return Ok(cx.heap.value_of_object(proto));
+    }
     let object = internal::to_object(cx, value)?;
     root(cx, Value::object(object));
     internal::get_prototype_of(cx, object)
@@ -639,10 +703,10 @@ pub(super) fn set_prototype_of(cx: &mut Cx<'_>, site: CallSite) -> Result<Value,
         return Err(error::type_error(cx, "not an object"));
     }
     let prototype = site.arg(cx, 1);
-    if prototype.as_object().is_none() && !prototype.is_null() {
+    if !prototype.is_any_object() && !prototype.is_null() {
         return Err(error::type_error(cx, "not an object"));
     }
-    let Some(object) = value.as_object() else {
+    let Some(object) = internal::as_object_or_inflate(cx, value)? else {
         return Ok(value);
     };
     if !internal::set_prototype_of(cx, object, prototype)? {
@@ -699,10 +763,11 @@ pub(crate) fn group(
     let mut iterator = iter::get_iterator(cx, items)?;
     // The groups in order of their first member; `index` maps a key to its
     // group, by SameValue of the canonical property key or SameValueZero.
+    let map_prototype = cx.ensure_intrinsic_throw(Intrinsic::MapPrototype)?;
     let index = super::collection::new_collection(
         cx,
         crate::heap::object::InternalTag::Map,
-        cx.realm.intrinsic(Intrinsic::MapPrototype),
+        map_prototype,
     )?;
     root(cx, Value::object(index));
     let mut groups: Vec<(Value, Vec<Value>)> = Vec::new();

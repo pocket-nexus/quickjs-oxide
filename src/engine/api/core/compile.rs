@@ -7,10 +7,14 @@ use oxide_core::vm::module::ModuleSource;
 
 use crate::engine::api::error::{Error, ErrorKind};
 use crate::engine::code::debug::DebugInfoMode;
-use crate::engine::compiler::register::{LowerError, LoweredScript, lower_owned_script_into};
+use crate::engine::compiler::register::{
+    LowerError, LoweredScript, lower_owned_script_into_with_diagnostics,
+    lower_owned_script_into_with_perceus,
+};
 use crate::engine::compiler::{
     EvalCompileContext, compile_unlinked_eval_source_with_filename,
-    compile_unlinked_script_bytes_with_filename, compile_unlinked_script_source_with_filename,
+    compile_unlinked_module_bytes_with_ts, compile_unlinked_script_bytes_with_ts,
+    compile_unlinked_script_source_with_filename, is_typescript_filename,
 };
 use crate::source::SourceText;
 
@@ -66,15 +70,45 @@ pub(crate) enum ScriptCompileError {
 }
 
 /// Compiles and lowers the script `source` into `compiler`.
-pub(crate) fn compile_script(
+pub(crate) fn compile_script_with_ts(
     compiler: &mut Compiler<'_>,
     source: &[u8],
     filename: &str,
     debug_info: DebugInfoMode,
+    typescript: bool,
+    perceus: bool,
 ) -> Result<LoweredScript, ScriptCompileError> {
-    let script = compile_unlinked_script_bytes_with_filename(source, filename, debug_info)
+    let (rt_warn, rt_report) = super::runtime::current_perceus_diag_flags();
+    let mut lowered = compile_script_with_diagnostics(
+        compiler, source, filename, debug_info, typescript, perceus, rt_warn, rt_report,
+    )?;
+    if !lowered.diagnostics.is_empty() {
+        super::runtime::record_perceus_diagnostics(std::mem::take(&mut lowered.diagnostics));
+    }
+    Ok(lowered)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_script_with_diagnostics(
+    compiler: &mut Compiler<'_>,
+    source: &[u8],
+    filename: &str,
+    debug_info: DebugInfoMode,
+    typescript: bool,
+    perceus: bool,
+    perceus_warn: bool,
+    perceus_report: bool,
+) -> Result<LoweredScript, ScriptCompileError> {
+    let script = compile_unlinked_script_bytes_with_ts(source, filename, debug_info, typescript)
         .map_err(ScriptCompileError::Front)?;
-    lower_owned_script_into(compiler, script).map_err(ScriptCompileError::Lower)
+    lower_owned_script_into_with_diagnostics(
+        compiler,
+        script,
+        perceus,
+        perceus_warn,
+        perceus_report,
+    )
+    .map_err(ScriptCompileError::Lower)
 }
 
 /// The debug-information mode `eval` code compiles with: the running API
@@ -105,44 +139,9 @@ pub(crate) fn compile_for_core(
     };
     let script = compiled
         .map_err(|error| front_compile_error(&error, source.raw_bytes(), request.filename))?;
-    let lowered = lower_owned_script_into(compiler, script).map_err(lower_compile_error)?;
+    let lowered = lower_owned_script_into_with_perceus(compiler, script, false)
+        .map_err(lower_compile_error)?;
     Ok(lowered.function)
-}
-
-/// QuickJS's `js_module_normalize_name`: a specifier starting with `.`
-/// resolves against the referrer's directory; any other is a name as is.
-pub(crate) fn normalize_module_name(referrer: &str, specifier: &str) -> String {
-    if !specifier.starts_with('.') {
-        return specifier.to_owned();
-    }
-    let mut directory = match referrer.rfind('/') {
-        Some(slash) => referrer[..slash].to_owned(),
-        None => String::new(),
-    };
-    let mut rest = specifier;
-    loop {
-        if let Some(next) = rest.strip_prefix("./") {
-            rest = next;
-        } else if let Some(next) = rest.strip_prefix("../") {
-            if directory.is_empty() {
-                break;
-            }
-            let last = directory.rfind('/').map_or(0, |slash| slash + 1);
-            let component = &directory[last..];
-            if component == "." || component == ".." {
-                break;
-            }
-            directory.truncate(last.saturating_sub(1));
-            rest = next;
-        } else {
-            break;
-        }
-    }
-    if directory.is_empty() {
-        rest.to_owned()
-    } else {
-        format!("{directory}/{rest}")
-    }
 }
 
 /// Why a module did not compile: the front end's error, with its position,
@@ -160,19 +159,61 @@ pub(crate) fn compile_module(
     source: &[u8],
     debug_info: DebugInfoMode,
 ) -> Result<(ModuleSource, oxide_core::CodeUnitId), ModuleCompileError> {
+    compile_module_with_ts(
+        compiler,
+        name,
+        source,
+        debug_info,
+        is_typescript_filename(name),
+        true,
+    )
+}
+
+pub(crate) fn compile_module_with_ts(
+    compiler: &mut Compiler<'_>,
+    name: &str,
+    source: &[u8],
+    debug_info: DebugInfoMode,
+    typescript: bool,
+    perceus: bool,
+) -> Result<(ModuleSource, oxide_core::CodeUnitId), ModuleCompileError> {
+    compile_module_with_diagnostics(
+        compiler, name, source, debug_info, typescript, perceus, false, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_module_with_diagnostics(
+    compiler: &mut Compiler<'_>,
+    name: &str,
+    source: &[u8],
+    debug_info: DebugInfoMode,
+    typescript: bool,
+    perceus: bool,
+    perceus_warn: bool,
+    perceus_report: bool,
+) -> Result<(ModuleSource, oxide_core::CodeUnitId), ModuleCompileError> {
     let failure = |kind: oxide_core::ErrorKind, message: String| {
         ModuleCompileError::Core(CompileError::new(kind, message))
     };
     let module_name = crate::engine::value::JsString::try_from_utf8(name)
         .map_err(|error| failure(oxide_core::ErrorKind::Internal, error.to_string()))?;
-    let module = crate::engine::compiler::compile_unlinked_module_bytes_with_name(
-        source,
-        module_name,
-        debug_info,
-    )
-    .map_err(ModuleCompileError::Front)?;
-    crate::engine::compiler::register::lower_module_tree_into(compiler, &module)
-        .map_err(|error| ModuleCompileError::Core(lower_compile_error(error)))
+    let module = compile_unlinked_module_bytes_with_ts(source, module_name, debug_info, typescript)
+        .map_err(ModuleCompileError::Front)?;
+    let (rt_warn, rt_report) = super::runtime::current_perceus_diag_flags();
+    let (src, root, diags) =
+        crate::engine::compiler::register::lower_module_tree_into_with_diagnostics(
+            compiler,
+            &module,
+            perceus,
+            perceus_warn || rt_warn,
+            perceus_report || rt_report,
+        )
+        .map_err(|error| ModuleCompileError::Core(lower_compile_error(error)))?;
+    if !diags.is_empty() {
+        super::runtime::record_perceus_diagnostics(diags);
+    }
+    Ok((src, root))
 }
 
 /// `$262.agent.start`'s runner: an agent's script and then its jobs.
@@ -181,11 +222,13 @@ pub(crate) fn run_agent_script(
     runtime: &mut oxide_core::Runtime,
     source: &str,
 ) -> Result<(), String> {
-    let lowered = compile_script(
+    let lowered = compile_script_with_ts(
         &mut runtime.compiler(),
         source.as_bytes(),
         "<agent>",
         DebugInfoMode::Full,
+        false,
+        true,
     )
     .map_err(|error| match error {
         ScriptCompileError::Front(error) => error.to_string(),

@@ -78,6 +78,7 @@ jobs:
           python3 -m unittest discover -s scripts/release -p 'test_*.py'
           ./scripts/checks/check-no-test262-special-casing.sh
           node scripts/checks/check-test262-artifact-inventory.mjs
+          node --check scripts/checks/check-ts-frontend-oracle.mjs
           node --check scripts/test262/audit-negative-diagnostics.mjs
           node --check scripts/test262/test-negative-diagnostic-generator.mjs
           node --check scripts/test262/generate-test262-dynamic-import-a.mjs
@@ -119,15 +120,17 @@ jobs:
           # The lowering and the corpus under stress.
           cargo test --locked -p quickjs-oxide --features gc-stress --lib compiler::register
           # The driver under stress: the fixed probes at smoke size and the corpus.
-          cargo build --locked -p quickjs-oxide-cli --features gc-stress --bin qjs
+          cargo build --locked -p quickjs-oxide-cli --features gc-stress --bin qjs --bin qjsc
           python3 scripts/checks/check-gc-stress.py --qjs target/debug/qjs
+          # Unified TypeScript frontend differential oracle (direct TS & .oxc vs Node/tsc).
+          node scripts/checks/check-ts-frontend-oracle.mjs --qjs target/debug/qjs --qjsc target/debug/qjsc
 
       # The release workflow publishes these; each must build from its
       # packaged sources alone.
       - name: Package the published crates
         run: |
           # Each package carries copies of the license and notices.
-          for crate in core regexp adapters/native apps/cli; do
+          for crate in core regexp adapters/native apps/cli apps/cli-rt; do
             for file in LICENSE NOTICE LICENSES/QuickJS-MIT.txt LICENSES/Unicode-3.0.txt LICENSES/Libm.txt; do
               cmp "${file}" "${crate}/${file}"
             done

@@ -36,7 +36,7 @@ fn proxy_hidden_edges_survive_gc_and_revocation_is_safe_across_collection() {
     runtime.run_gc().expect("collect while Proxy is live");
     assert_eq!(
         context
-            .get_property(&proxy, &runtime.intern_property_key("answer").unwrap())
+            .get_property(&proxy, runtime.intern_property_key("answer").unwrap())
             .expect("Proxy target and handler did not survive collection"),
         Value::Int(42),
     );
@@ -52,7 +52,7 @@ fn proxy_hidden_edges_survive_gc_and_revocation_is_safe_across_collection() {
         .run_gc()
         .expect("collect after one-shot revoke capture");
     let error = exception_object(
-        context.get_property(&proxy, &runtime.intern_property_key("answer").unwrap()),
+        context.get_property(&proxy, runtime.intern_property_key("answer").unwrap()),
         "revoked Proxy after collection",
     );
     assert_eq!(
@@ -68,7 +68,7 @@ fn string_property(
     name: &str,
 ) -> String {
     let Value::String(value) = context
-        .get_property(object, &runtime.intern_property_key(name).unwrap())
+        .get_property(object, runtime.intern_property_key(name).unwrap())
         .unwrap_or_else(|error| panic!("read {name}: {error}"))
     else {
         panic!("{name} was not a string");

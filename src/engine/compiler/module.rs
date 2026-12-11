@@ -218,6 +218,106 @@ impl<'source> Parser<'source> {
     fn parse_module_export(&mut self) -> Result<(), Error> {
         let export_span = self.current().span;
         self.advance()?;
+        if self.typescript {
+            // `export declare ...`
+            if self.is_ts_contextual("declare")
+                && let Some(next) = self.peek_next_div_token()
+                && !next.line_terminator_before
+                && self.try_parse_ts_statement(
+                    crate::engine::compiler::parser::context::StatementPosition::ProgramBody,
+                )?
+            {
+                return Ok(());
+            }
+            // `export interface Name { ... }`
+            if self.is_ts_contextual("interface")
+                && self.peek_next_div_token().is_some_and(|n| {
+                    !n.line_terminator_before && matches!(n.kind, TokenKind::Identifier(_))
+                })
+            {
+                return self.parse_ts_interface_declaration();
+            }
+            // `export type { A, B } [from '...'];` or `export type Alias = ...;`
+            if self.is_ts_contextual("type")
+                && let Some(next) = self.peek_next_div_token()
+                && !next.line_terminator_before
+            {
+                if matches!(
+                    next.kind,
+                    TokenKind::Punctuator(Punctuator::LeftBrace | Punctuator::Multiply)
+                ) {
+                    self.advance()?; // `type`
+                    if self.is_punctuator(Punctuator::Multiply) {
+                        self.advance()?;
+                        if self.is_contextual_keyword("as") {
+                            self.advance()?;
+                            let _ = self.module_identifier_name()?;
+                        }
+                        if !self.is_contextual_keyword("from") {
+                            return Err(self.syntax_here("from clause expected"));
+                        }
+                        self.advance()?;
+                        let _ = self.parse_module_specifier()?;
+                        let _ = self.parse_module_import_attributes()?;
+                        return self.consume_statement_terminator();
+                    }
+                    self.expect_punctuator(Punctuator::LeftBrace)?;
+                    while !self.is_punctuator(Punctuator::RightBrace) {
+                        let _ = self.module_export_name()?;
+                        if self.is_contextual_keyword("as") {
+                            self.advance()?;
+                            let _ = self.module_export_name()?;
+                        }
+                        if !self.consume_punctuator(Punctuator::Comma)? {
+                            break;
+                        }
+                    }
+                    self.expect_punctuator(Punctuator::RightBrace)?;
+                    if self.is_contextual_keyword("from") {
+                        self.advance()?;
+                        let attrs = {
+                            let _ = self.parse_module_specifier()?;
+                            self.parse_module_import_attributes()?
+                        };
+                        if matches!(attrs, ModuleImportAttributes::Present(_)) {
+                            self.expect_punctuator(Punctuator::RightBrace)?;
+                        }
+                    }
+                    return self.consume_statement_terminator();
+                }
+                if matches!(next.kind, TokenKind::Identifier(_)) {
+                    return self.parse_ts_type_alias_declaration();
+                }
+            }
+            // `export const enum Name { ... }`
+            if matches!(self.current().kind, TokenKind::Keyword(Keyword::Const))
+                && self.peek_next_div_token().is_some_and(|n| {
+                    !n.line_terminator_before && matches!(n.kind, TokenKind::Keyword(Keyword::Enum))
+                })
+            {
+                self.advance()?;
+                return self.parse_ts_enum_declaration(true);
+            }
+            // `export enum Name { ... }`
+            if matches!(self.current().kind, TokenKind::Keyword(Keyword::Enum)) {
+                return self.with_module_declaration_export(ModuleDeclarationExport::Named, |p| {
+                    p.parse_ts_enum_declaration(false)
+                });
+            }
+            // `export abstract class ...`
+            if self.is_ts_contextual("abstract")
+                && self.peek_next_div_token().is_some_and(|n| {
+                    !n.line_terminator_before
+                        && matches!(n.kind, TokenKind::Keyword(Keyword::Class))
+                })
+            {
+                self.advance()?;
+            }
+            // `export [async] function f(...): R;` (bodyless overload signature)
+            if self.ts_function_overload_ahead() {
+                return self.skip_ts_function_overload();
+            }
+        }
         match self.current().kind {
             TokenKind::Punctuator(Punctuator::LeftBrace) => self.parse_module_export_clause()?,
             TokenKind::Keyword(Keyword::Var) => self.with_module_declaration_export(
@@ -251,6 +351,52 @@ impl<'source> Parser<'source> {
     fn parse_module_import(&mut self) -> Result<(), Error> {
         self.advance()?;
 
+        // `import type ... from '...'` -> zero runtime module request or bindings!
+        if self.typescript
+            && self.is_ts_contextual("type")
+            && self.peek_next_div_token().is_some_and(|n| {
+                !n.line_terminator_before
+                    && (matches!(
+                        n.kind,
+                        TokenKind::Punctuator(Punctuator::LeftBrace | Punctuator::Multiply)
+                    ) || (matches!(n.kind, TokenKind::Identifier(_))
+                        && !matches!(&n.kind, TokenKind::Identifier(id) if id.raw == "from")))
+            })
+        {
+            self.advance()?; // `type`
+            if matches!(self.current().kind, TokenKind::Identifier(_)) {
+                self.advance()?;
+            } else if self.consume_punctuator(Punctuator::Multiply)? {
+                if !self.is_contextual_keyword("as") {
+                    return Err(self.syntax_here("expecting 'as'"));
+                }
+                self.advance()?;
+                let _ = self.module_binding_identifier()?;
+            } else if self.consume_punctuator(Punctuator::LeftBrace)? {
+                while !self.is_punctuator(Punctuator::RightBrace) {
+                    let _ = self.module_export_name()?;
+                    if self.is_contextual_keyword("as") {
+                        self.advance()?;
+                        let _ = self.module_binding_identifier()?;
+                    }
+                    if !self.consume_punctuator(Punctuator::Comma)? {
+                        break;
+                    }
+                }
+                self.expect_punctuator(Punctuator::RightBrace)?;
+            }
+            if !self.is_contextual_keyword("from") {
+                return Err(self.syntax_here("from clause expected"));
+            }
+            self.advance()?;
+            let _ = self.parse_module_specifier()?;
+            let attrs = self.parse_module_import_attributes()?;
+            if matches!(attrs, ModuleImportAttributes::Present(_)) {
+                self.expect_punctuator(Punctuator::RightBrace)?;
+            }
+            return self.consume_statement_terminator();
+        }
+
         if matches!(self.current().kind, TokenKind::String(_)) {
             self.parse_module_request()?;
             return self.consume_statement_terminator();
@@ -281,6 +427,19 @@ impl<'source> Parser<'source> {
         } else if parse_secondary_clause && self.is_punctuator(Punctuator::LeftBrace) {
             self.expect_punctuator(Punctuator::LeftBrace)?;
             while !self.is_punctuator(Punctuator::RightBrace) {
+                let is_type_specifier = self.typescript
+                    && self.is_ts_contextual("type")
+                    && self.peek_next_div_token().is_some_and(|n| {
+                        !n.line_terminator_before
+                            && !matches!(
+                                n.kind,
+                                TokenKind::Punctuator(Punctuator::Comma | Punctuator::RightBrace)
+                            )
+                            && !matches!(&n.kind, TokenKind::Identifier(id) if id.raw == "as")
+                    });
+                if is_type_specifier {
+                    self.advance()?; // `type`
+                }
                 let imported_token = *self.current();
                 let import_name = self.module_export_name()?;
                 let (local_name, local_span) = if self.is_contextual_keyword("as") {
@@ -301,8 +460,11 @@ impl<'source> Parser<'source> {
                     )?;
                     (self.intern_identifier(&identifier), imported_token.span)
                 };
-                let binding = self.register_module_import_binding(local_name, local_span, false)?;
-                imports.push((binding, ModuleImportName::Name(import_name)));
+                if !is_type_specifier {
+                    let binding =
+                        self.register_module_import_binding(local_name, local_span, false)?;
+                    imports.push((binding, ModuleImportName::Name(import_name)));
+                }
                 if !self.consume_punctuator(Punctuator::Comma)? {
                     break;
                 }
@@ -529,6 +691,19 @@ impl<'source> Parser<'source> {
         self.expect_punctuator(Punctuator::LeftBrace)?;
         let mut entries = Vec::new();
         while !self.is_punctuator(Punctuator::RightBrace) {
+            let is_type_specifier = self.typescript
+                && self.is_ts_contextual("type")
+                && self.peek_next_div_token().is_some_and(|n| {
+                    !n.line_terminator_before
+                        && !matches!(
+                            n.kind,
+                            TokenKind::Punctuator(Punctuator::Comma | Punctuator::RightBrace)
+                        )
+                        && !matches!(&n.kind, TokenKind::Identifier(id) if id.raw == "as")
+                });
+            if is_type_specifier {
+                self.advance()?; // `type`
+            }
             let (local_name, local_span) = self.module_identifier_name()?;
             let export_name = if self.is_contextual_keyword("as") {
                 self.advance()?;
@@ -536,7 +711,9 @@ impl<'source> Parser<'source> {
             } else {
                 JsString::try_from_utf8(self.names.name(local_name))?
             };
-            entries.push((local_name, export_name, local_span));
+            if !is_type_specifier {
+                entries.push((local_name, export_name, local_span));
+            }
             if !self.consume_punctuator(Punctuator::Comma)? {
                 break;
             }
@@ -593,6 +770,26 @@ impl<'source> Parser<'source> {
     fn parse_module_default_export(&mut self, export_span: Span) -> Result<(), Error> {
         let default_span = self.current().span;
         self.advance()?;
+        if self.typescript {
+            if self.is_ts_contextual("interface")
+                && self.peek_next_div_token().is_some_and(|n| {
+                    !n.line_terminator_before && matches!(n.kind, TokenKind::Identifier(_))
+                })
+            {
+                return self.parse_ts_interface_declaration();
+            }
+            if self.is_ts_contextual("abstract")
+                && self.peek_next_div_token().is_some_and(|n| {
+                    !n.line_terminator_before
+                        && matches!(n.kind, TokenKind::Keyword(Keyword::Class))
+                })
+            {
+                self.advance()?;
+            }
+            if self.ts_function_overload_ahead() {
+                return self.skip_ts_function_overload();
+            }
+        }
         if matches!(self.current().kind, TokenKind::Keyword(Keyword::Class)) {
             return self.with_module_declaration_export(
                 ModuleDeclarationExport::Default,

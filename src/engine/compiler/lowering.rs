@@ -269,7 +269,12 @@ pub(super) fn lower_unlinked_tree(
         module: _,
         pending_unsupported: _,
         path_scratch: _,
+        ts_schemas,
+        ts_oversized_interfaces,
     } = tree;
+    let shared_ts_schemas: Option<
+        std::rc::Rc<[crate::engine::code::function::metadata::TsStructSchema]>,
+    > = (!ts_schemas.is_empty()).then(|| std::rc::Rc::from(ts_schemas.into_boxed_slice()));
     let source_index = if debug_info == DebugInfoMode::StripDebug {
         None
     } else {
@@ -386,9 +391,10 @@ pub(super) fn lower_unlinked_tree(
             *definition = match binding.kind {
                 BindingKind::Lexical { is_const } => {
                     UnlinkedVariableDefinition::lexical(name, is_const)
+                        .with_ts_hint(binding.ts_hint)
                 }
                 BindingKind::Normal | BindingKind::FunctionName { .. } => {
-                    UnlinkedVariableDefinition::ordinary(name)
+                    UnlinkedVariableDefinition::ordinary(name).with_ts_hint(binding.ts_hint)
                 }
                 BindingKind::EvalVariableObject => UnlinkedVariableDefinition {
                     name: Some(JsString::from_static(EVAL_VARIABLE_OBJECT_LOCAL_NAME)),
@@ -396,6 +402,7 @@ pub(super) fn lower_unlinked_tree(
                     is_const: false,
                     is_parameter_initializer: false,
                     kind: ClosureVariableKind::EvalVariableObject,
+                    ts_hint: crate::engine::code::function::metadata::TsTypeHint::Unknown,
                 },
                 BindingKind::ArgEvalVariableObject => UnlinkedVariableDefinition {
                     name: Some(JsString::from_static(ARG_EVAL_VARIABLE_OBJECT_LOCAL_NAME)),
@@ -403,6 +410,7 @@ pub(super) fn lower_unlinked_tree(
                     is_const: false,
                     is_parameter_initializer: false,
                     kind: ClosureVariableKind::ArgEvalVariableObject,
+                    ts_hint: crate::engine::code::function::metadata::TsTypeHint::Unknown,
                 },
                 BindingKind::WithObject => UnlinkedVariableDefinition::with_object(),
                 BindingKind::PrivateField { .. } => UnlinkedVariableDefinition {
@@ -411,6 +419,7 @@ pub(super) fn lower_unlinked_tree(
                     is_const: true,
                     is_parameter_initializer: false,
                     kind: ClosureVariableKind::PrivateField,
+                    ts_hint: crate::engine::code::function::metadata::TsTypeHint::Unknown,
                 },
                 BindingKind::PrivateMethod { .. } => UnlinkedVariableDefinition {
                     name,
@@ -418,6 +427,7 @@ pub(super) fn lower_unlinked_tree(
                     is_const: true,
                     is_parameter_initializer: false,
                     kind: ClosureVariableKind::PrivateMethod,
+                    ts_hint: crate::engine::code::function::metadata::TsTypeHint::Unknown,
                 },
                 BindingKind::PrivateGetter { .. } => UnlinkedVariableDefinition {
                     name,
@@ -425,6 +435,7 @@ pub(super) fn lower_unlinked_tree(
                     is_const: true,
                     is_parameter_initializer: false,
                     kind: ClosureVariableKind::PrivateGetter,
+                    ts_hint: crate::engine::code::function::metadata::TsTypeHint::Unknown,
                 },
                 BindingKind::PrivateSetter { .. } => UnlinkedVariableDefinition {
                     name,
@@ -432,6 +443,7 @@ pub(super) fn lower_unlinked_tree(
                     is_const: true,
                     is_parameter_initializer: false,
                     kind: ClosureVariableKind::PrivateSetter,
+                    ts_hint: crate::engine::code::function::metadata::TsTypeHint::Unknown,
                 },
                 BindingKind::PrivateGetterSetter { .. } => UnlinkedVariableDefinition {
                     name,
@@ -439,6 +451,7 @@ pub(super) fn lower_unlinked_tree(
                     is_const: true,
                     is_parameter_initializer: false,
                     kind: ClosureVariableKind::PrivateGetterSetter,
+                    ts_hint: crate::engine::code::function::metadata::TsTypeHint::Unknown,
                 },
             }
             .with_parameter_initializer(is_parameter_initializer);
@@ -618,6 +631,14 @@ pub(super) fn lower_unlinked_tree(
             },
             class_initializer_kind: function.class_initializer_kind,
             class_private_brand: function.class_private_brand,
+            ts_param_hints: {
+                let mut hints = [crate::engine::code::function::metadata::TsTypeHint::Unknown; 8];
+                for (dst, &src) in hints.iter_mut().zip(&function.ts_param_hints) {
+                    *dst = src;
+                }
+                hints
+            },
+            ts_return_hint: function.ts_return_hint,
         };
         let func_name = function
             .function_name
@@ -650,6 +671,7 @@ pub(super) fn lower_unlinked_tree(
         )
         .with_parameter_environment(parameter_environment)
         .with_eval_environments(function.eval_environments)
+        .with_ts_schemas(shared_ts_schemas.clone())
         .with_name(func_name);
         lowered[function_id] = Some(match debug {
             Some(debug) => unlinked.with_debug(debug),
@@ -657,9 +679,24 @@ pub(super) fn lower_unlinked_tree(
         });
     }
 
-    lowered[0]
+    let mut root_fn = lowered[0]
         .take()
-        .ok_or_else(|| Error::internal("root function was not lowered"))
+        .ok_or_else(|| Error::internal("root function was not lowered"))?;
+    if !ts_oversized_interfaces.is_empty() {
+        let locator = QuickJsSourceLocator::from_bytes(source.raw_bytes());
+        let mut entries = Vec::with_capacity(ts_oversized_interfaces.len());
+        for (name_id, byte_offset, count) in ts_oversized_interfaces {
+            let name_str = names.js_string(name_id)?.to_utf8_lossy().into_boxed_str();
+            let (line, col) = locator
+                .locate_byte_offset(byte_offset)
+                .ok()
+                .and_then(|lc| lc.one_based())
+                .unwrap_or((1, 1));
+            entries.push((name_str, line, col, count));
+        }
+        root_fn = root_fn.with_ts_oversized(Some(entries.into_boxed_slice()));
+    }
+    Ok(root_fn)
 }
 
 struct LoweredOps {

@@ -5,6 +5,7 @@
 #[cfg(feature = "test262-host")]
 mod agent;
 mod buffer;
+#[cfg(feature = "compiler")]
 pub(crate) mod compile;
 mod context;
 mod convert;
@@ -18,12 +19,14 @@ mod property;
 mod runtime;
 #[cfg(feature = "test262-host")]
 pub mod test262;
-mod value;
+pub(crate) mod value;
 mod waiter;
 
 pub use buffer::{TypedArrayKind, TypedArrayView};
-pub use context::{Context, EvalOptions, FunctionBytecodeRef, ModuleBytecodeRef, QjsHelpers};
-pub use convert::{FromJs, IntoJs};
+#[cfg(feature = "compiler")]
+pub use context::EvalOptions;
+pub use context::{Context, FunctionBytecodeRef, ModuleBytecodeRef, QjsHelpers};
+pub use convert::{FromJs, IntoJs, IntoJsArgs};
 pub use error::RuntimeError;
 pub use function::{FunctionOptions, HostFunction, Raw, Scope};
 pub use host::{Host, SystemHost};
@@ -31,8 +34,8 @@ pub use module::{CompiledModule, ModuleLoader, ModuleScope, ModuleSource};
 pub use ops::{Js, JsResult};
 pub use promise::PromiseCapability;
 pub use property::{
-    AccessorValue, CompleteOrdinaryPropertyDescriptor, DescriptorField, OrdinaryPropertyDescriptor,
-    PropertyKey, WellKnownSymbol,
+    AccessorValue, CompleteOrdinaryPropertyDescriptor, DescriptorField, IntoPropertyKey,
+    OrdinaryPropertyDescriptor, PropertyKey, WellKnownSymbol,
 };
 pub use runtime::{
     GcPolicy, GcStats, InterruptHandle, PendingJobOutcome, PromiseSnapshot, PromiseState, Runtime,
@@ -40,16 +43,19 @@ pub use runtime::{
 pub use value::{CallableRef, ObjectRef, SymbolRef, Value};
 
 pub use crate::engine::api::error::{Error, ErrorKind, NativeErrorKind};
-pub use crate::engine::api::{declare_thread_stack, number_to_string, quickjs_detect_module_bytes};
+pub use crate::engine::api::{declare_thread_stack, number_to_string};
 pub use crate::engine::code::debug::DebugInfoMode;
 pub use crate::engine::code::module::{ModuleImportAttribute, ModuleImportAttributes};
+#[cfg(feature = "compiler")]
 pub use crate::engine::compiler::CompileOptions;
+#[cfg(feature = "compiler")]
+pub use crate::engine::compiler::lexer::quickjs_detect_module_bytes;
 pub use crate::engine::value::bigint::{BigIntError, JsBigInt};
 pub use crate::engine::value::{JsString, JsStringError};
 /// The core's value, which [`Host::promise_rejection`] receives.
 pub use oxide_core::Value as CoreValue;
 pub use oxide_core::host::{Monotonic, RejectionEvent, Stream};
-pub use oxide_core::{HeapLimits, MemoryReport, RuntimeOptions};
+pub use oxide_core::{HeapLimits, MemoryReport, RuntimeOptions, SnapshotOptions};
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests;

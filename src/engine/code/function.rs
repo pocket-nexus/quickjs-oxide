@@ -182,6 +182,9 @@ impl TryFrom<PrimitiveValue> for UnlinkedConstant {
 /// publishes each lowered unit into the runtime's code store, which validates
 /// it. The lowering checks the stack code's operand-stack flow as it goes.
 /// Published code therefore has no mutation path back to this draft.
+/// Oversized TypeScript interface entry: `(name, line, col, field_count)`.
+pub type TsOversizedEntry = (Box<str>, u32, u32, usize);
+
 #[derive(Debug)]
 pub struct UnlinkedFunction {
     code: Vec<Instruction>,
@@ -194,6 +197,8 @@ pub struct UnlinkedFunction {
     closure_variables: Vec<ClosureVariable>,
     eval_environments: Vec<EvalEnvironment<JsString>>,
     debug: Option<UnlinkedFunctionDebug>,
+    ts_schemas: Option<std::rc::Rc<[metadata::TsStructSchema]>>,
+    ts_oversized: Option<Box<[TsOversizedEntry]>>,
 }
 
 /// Runtime-independent form of QuickJS's `JSVarDef`/argument metadata.
@@ -211,6 +216,8 @@ pub struct UnlinkedVariableDefinition {
     /// their dedicated layout and leave this flag clear.
     pub is_parameter_initializer: bool,
     pub kind: ClosureVariableKind,
+    /// Optional TypeScript type annotation hint (`Unknown` in JS mode).
+    pub ts_hint: metadata::TsTypeHint,
 }
 
 impl UnlinkedVariableDefinition {
@@ -223,6 +230,7 @@ impl UnlinkedVariableDefinition {
             is_const: false,
             is_parameter_initializer: false,
             kind: ClosureVariableKind::Normal,
+            ts_hint: metadata::TsTypeHint::Unknown,
         }
     }
 
@@ -235,7 +243,15 @@ impl UnlinkedVariableDefinition {
             is_const,
             is_parameter_initializer: false,
             kind: ClosureVariableKind::Normal,
+            ts_hint: metadata::TsTypeHint::Unknown,
         }
+    }
+
+    /// Attach a TypeScript type hint to this binding.
+    #[must_use]
+    pub const fn with_ts_hint(mut self, ts_hint: metadata::TsTypeHint) -> Self {
+        self.ts_hint = ts_hint;
+        self
     }
 
     /// Retain compiler-authored parameter-initializer scope provenance for the
@@ -253,6 +269,7 @@ impl UnlinkedVariableDefinition {
             is_const,
             is_parameter_initializer: false,
             kind: ClosureVariableKind::FunctionName,
+            ts_hint: metadata::TsTypeHint::Unknown,
         }
     }
 
@@ -263,6 +280,7 @@ impl UnlinkedVariableDefinition {
             is_const: false,
             is_parameter_initializer: false,
             kind: ClosureVariableKind::ArgEvalVariableObject,
+            ts_hint: metadata::TsTypeHint::Unknown,
         }
     }
 
@@ -273,6 +291,7 @@ impl UnlinkedVariableDefinition {
             is_const: false,
             is_parameter_initializer: false,
             kind: ClosureVariableKind::WithObject,
+            ts_hint: metadata::TsTypeHint::Unknown,
         }
     }
 }
@@ -313,7 +332,38 @@ impl UnlinkedFunction {
             closure_variables,
             eval_environments: Vec::new(),
             debug: None,
+            ts_schemas: None,
+            ts_oversized: None,
         }
+    }
+
+    /// Attach the compilation unit's shared TypeScript interface/struct schema table.
+    #[must_use]
+    pub fn with_ts_schemas(
+        mut self,
+        ts_schemas: Option<std::rc::Rc<[metadata::TsStructSchema]>>,
+    ) -> Self {
+        self.ts_schemas = ts_schemas;
+        self
+    }
+
+    /// Attach oversized TypeScript interface metadata (`(name, line, col, field_count)`) for `--perceus-warn`.
+    #[must_use]
+    pub fn with_ts_oversized(mut self, ts_oversized: Option<Box<[TsOversizedEntry]>>) -> Self {
+        self.ts_oversized = ts_oversized;
+        self
+    }
+
+    /// Oversized TypeScript interfaces (`> 64` fields) recorded on the root unit.
+    #[must_use]
+    pub fn ts_oversized(&self) -> &[TsOversizedEntry] {
+        self.ts_oversized.as_deref().unwrap_or(&[])
+    }
+
+    /// The compilation unit's TypeScript struct schemas (empty slice in JS mode).
+    #[must_use]
+    pub fn ts_schemas(&self) -> &[metadata::TsStructSchema] {
+        self.ts_schemas.as_deref().unwrap_or(&[])
     }
 
     /// Attach the compiler-produced lexical-environment descriptors used by

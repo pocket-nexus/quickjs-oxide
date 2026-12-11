@@ -3,9 +3,13 @@
 //! A failure is an internal error of the lowering, never a JavaScript
 //! exception.
 
+use alloc::{vec, vec::Vec};
 use core::fmt;
 
-use super::{Capture, CodeUnit, Format, NO_SPILL, Opcode, flags};
+use super::{
+    Capture, CodeUnit, Format, Insn, NO_SPILL, Opcode, REUSE_POOL_MASK, REUSE_TREE_FLAG, flags,
+    perceus_call, perceus_flags,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValidateErrorKind {
@@ -15,7 +19,6 @@ pub enum ValidateErrorKind {
     /// `register_count` is below `1 + parameters + locals`.
     LayoutOverflow,
     Register(u32),
-    WideRegister(u32),
     /// A call's callee, receiver or arguments reach past `register_count`.
     CallWindow,
     /// The element range of `NewArray` reaches past `register_count`.
@@ -43,6 +46,12 @@ pub enum ValidateErrorKind {
     /// A spill access that does not name the unit's spill register and one
     /// of its slots.
     Spill,
+    /// A Perceus `MaybeUnique` (`rc < 255`) register reached an untracked
+    /// alias, heap store, call, or return without `EscapeReg` or linear move.
+    UnescapedUnique(u32),
+    /// A `ReuseObjectLit` instruction has an invalid count, overlapping
+    /// candidate register, or out-of-range field/constant window.
+    ReuseRange,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +97,32 @@ pub fn validate<'a>(
     }
     if unit.has(flags::ARROW) && unit.has(flags::CONSTRUCTOR) {
         return fail(None, E::Flags);
+    }
+    if unit.has(flags::PERCEUS_UNIQUE) && unit.has(flags::ASYNC | flags::GENERATOR | flags::DERIVED)
+    {
+        return fail(None, E::Flags);
+    }
+    if unit.has(flags::PERCEUS_CTOR)
+        && (unit.has(flags::ASYNC | flags::GENERATOR | flags::DERIVED | flags::PERCEUS_UNIQUE)
+            || !unit.has(flags::CONSTRUCTOR))
+    {
+        return fail(None, E::Flags);
+    }
+    if unit.borrow_args != 0 {
+        if unit.has(flags::ASYNC | flags::GENERATOR | flags::DERIVED | flags::ARGUMENTS) {
+            return fail(None, E::Flags);
+        }
+        if unit.has(flags::PERCEUS_UNIQUE) && (unit.borrow_args & 1) != 0 {
+            return fail(None, E::Flags);
+        }
+        let valid_mask = if unit.parameter_count >= 8 {
+            0xffu8
+        } else {
+            (1u8 << unit.parameter_count) - 1
+        };
+        if unit.borrow_args & !valid_mask != 0 {
+            return fail(None, E::Flags);
+        }
     }
     let positions = &unit.debug.positions;
     if positions.windows(2).any(|pair| pair[0].pc >= pair[1].pc)
@@ -145,7 +180,7 @@ pub fn validate<'a>(
                 register(insn.a)?;
                 register(insn.b)?;
             }
-            Format::ABC => {
+            Format::ABC | Format::ABCInt => {
                 register(insn.a)?;
                 register(insn.b)?;
                 register(insn.c)?;
@@ -182,10 +217,10 @@ pub fn validate<'a>(
             }
             Format::Call => {
                 register(insn.a)?;
-                // Call and TailCall: callee, arguments. The others: receiver
-                // or callee, then callee or new.target, then arguments.
+                // Call and CallPerceus: callee, arguments. The others:
+                // receiver or callee, then callee or new.target, then arguments.
                 let operands = match insn.op {
-                    Opcode::Call | Opcode::TailCall => 1,
+                    Opcode::Call | Opcode::CallPerceus => 1,
                     Opcode::CallSpread | Opcode::NewSpread => 3,
                     _ => 2,
                 };
@@ -202,12 +237,6 @@ pub fn validate<'a>(
                 register(insn.a)?;
                 register(insn.b)?;
                 target(insn.imm)?;
-            }
-            Format::AWide => {
-                register(insn.a)?;
-                if insn.imm >= registers {
-                    return fail(at, E::WideRegister(insn.imm));
-                }
             }
         }
         if insn.op == Opcode::FinishObjectLit
@@ -241,6 +270,113 @@ pub fn validate<'a>(
                 return fail(at, E::Spill);
             }
         }
+        if insn.op == Opcode::ReuseObjectLit {
+            let count = insn.imm >> 24;
+            let pool_start = insn.imm & REUSE_POOL_MASK;
+            let dst = u32::from(insn.a);
+            let candidate = u32::from(insn.b);
+            if count == 0
+                || count as usize > super::MAX_REUSE_FIELDS
+                || dst + count > registers
+                || (candidate >= dst && candidate < dst + count)
+                || u64::from(pool_start) + u64::from(count) > u64::from(unit.constant_count)
+            {
+                return fail(at, E::ReuseRange);
+            }
+        }
+        if insn.op == Opcode::ReuseSpreadLit {
+            let count = insn.imm >> 24;
+            let pool_start = insn.imm & REUSE_POOL_MASK;
+            let dst = u32::from(insn.a);
+            let candidate = u32::from(insn.b);
+            let span = count.max(1);
+            if count as usize > super::MAX_REUSE_FIELDS
+                || dst + span > registers
+                || (candidate >= dst && candidate < dst + span)
+                || u64::from(pool_start) + u64::from(count) > u64::from(unit.constant_count)
+            {
+                return fail(at, E::ReuseRange);
+            }
+        }
+        if insn.op == Opcode::NewPackedStruct {
+            let Some(desc) = unit.packed_schemas.get(insn.imm as usize) else {
+                return fail(at, E::ReuseRange);
+            };
+            let count = desc.keys.len() as u32;
+            if count == 0
+                || count as usize > super::MAX_PACKED_FIELDS
+                || desc.keys.len() != desc.types.len()
+                || insn.c > 2
+                || u32::from(insn.b) + count > registers
+            {
+                return fail(at, E::ReuseRange);
+            }
+        }
+        if insn.op == Opcode::ReusePackedStruct {
+            let Some(desc) = unit.packed_schemas.get(insn.imm as usize) else {
+                return fail(at, E::ReuseRange);
+            };
+            let count = desc.keys.len() as u32;
+            let dst = u32::from(insn.a);
+            let candidate = u32::from(insn.b);
+            if count == 0
+                || count as usize > super::MAX_PACKED_FIELDS
+                || desc.keys.len() != desc.types.len()
+                || insn.c > 3
+                || (((insn.c & 2) != 0) != unit.has(flags::PERCEUS_UNIQUE))
+                || dst + count > registers
+                || (candidate >= dst && candidate < dst + count)
+            {
+                return fail(at, E::ReuseRange);
+            }
+        }
+        if insn.op == Opcode::TakeUniqueSlot && insn.a == insn.b {
+            return fail(at, E::UnescapedUnique(u32::from(insn.b)));
+        }
+        #[cfg(feature = "f32")]
+        match insn.op {
+            Opcode::F32Unary if insn.imm > super::f32_unary::MAX_OP => {
+                return fail(at, E::Flags);
+            }
+            Opcode::F32Binary if insn.imm > super::f32_binary::MAX_OP => {
+                return fail(at, E::Flags);
+            }
+            Opcode::F32Cmp if insn.imm == 0 || insn.imm > u32::from(super::f32_cmp::ALL) => {
+                return fail(at, E::Flags);
+            }
+            Opcode::JCmpF32 if insn.c == 0 || insn.c > super::f32_cmp::ALL => {
+                return fail(at, E::Flags);
+            }
+            _ => {}
+        }
+        if insn.op == Opcode::TakeUniqueElem && insn.a == insn.b {
+            return fail(at, E::UnescapedUnique(u32::from(insn.b)));
+        }
+        if insn.op == Opcode::ReuseArrayWith && (insn.a == insn.b || insn.a == insn.c) {
+            return fail(at, E::ReuseRange);
+        }
+        if insn.op == Opcode::NewArray && insn.c > 2 {
+            return fail(at, E::ReuseRange);
+        }
+        if insn.op == Opcode::CallPerceus {
+            if insn.imm
+                & !(perceus_call::BORROW_MASK
+                    | perceus_call::BORROW_ONLY
+                    | perceus_call::TREE_RETURN)
+                != 0
+            {
+                return fail(at, E::Flags);
+            }
+            let borrow_mask = (insn.imm & perceus_call::BORROW_MASK) as u8;
+            let valid_mask = if insn.c >= 8 {
+                0xffu8
+            } else {
+                (1u8 << insn.c) - 1
+            };
+            if borrow_mask & !valid_mask != 0 {
+                return fail(at, E::CallWindow);
+            }
+        }
         if let Some(site) = insn.site()
             && site >= unit.ic_count
         {
@@ -266,6 +402,1308 @@ pub fn validate<'a>(
             let encloses = later.start <= handler.start && handler.end <= later.end;
             if !disjoint && !encloses {
                 return fail(at, E::HandlerNesting);
+            }
+        }
+    }
+
+    verify_ownership(unit)
+}
+
+/// Abstract register state in the Perceus ownership & borrowing lattice:
+///
+/// ```text
+///                        Poison (7)
+///              /             |             \
+///      UniqueFrozen (3) UniqueParent (4) BorrowedLocal (6)
+///              \             |             /     |
+///               \            |      BorrowedParam (5)
+///                \           |           /
+///                     MaybeUnique (2)
+///                            |
+///                         Safe (1)
+///                            |
+///                      Primitive (0)
+/// ```
+///
+/// - `Primitive`: guaranteed non-heap primitive (`Int32`, `Number`, `Bool`,
+///   `Undefined`, `Null`, `Empty`). Never needs `EscapeReg` or `DropReg`.
+/// - `Safe`: primitive, or a heap reference whose saturating counter is
+///   `RC_SATURATED (255)`. Safe to copy, store in the heap, or pass anywhere.
+/// - `MaybeUnique`: may hold a uniquely-owned (`rc == 1`) Perceus allocation
+///   whose fields/elements are all `Safe`, with zero active local borrows.
+/// - `UniqueFrozen`: a `MaybeUnique` register currently lent out to one or more
+///   `BorrowedLocal` registers (via `BorrowReg` or `ToObject`). Cannot be
+///   moved, dropped, reused, mutated, or escaped while frozen; automatically
+///   unfreezes back to `MaybeUnique` once zero `BorrowedLocal` registers remain.
+/// - `UniqueParent`: may hold a uniquely-owned (`rc == 1`) Perceus container
+///   that owns `rc == 1` leaf child values in its slots/elements. Reading a
+///   property/element yields `BorrowedLocal`, and `DropReg`/`EscapeReg` require
+///   no live `BorrowedLocal` register.
+/// - `BorrowedParam`: read-only borrowed formal parameter (`CodeUnit::borrow_args`)
+///   owned by the caller. Cannot alias any local `MaybeUnique` / `UniqueParent`,
+///   and cannot be moved, dropped, reused, returned, mutated, or escaped; may
+///   be read or forwarded as a borrowed argument to `CallPerceus`.
+/// - `BorrowedLocal`: temporary read-only alias of a local `UniqueFrozen` or
+///   `UniqueParent` child. Cannot escape, move, drop, reuse, or return; reading
+///   a field on it yields `Safe`.
+/// - `Poison`: join of incompatible ownership/borrow states; unreadable.
+const STATE_PRIMITIVE: u8 = 0;
+const STATE_SAFE: u8 = 1;
+const STATE_MAYBE_UNIQUE: u8 = 2;
+const STATE_UNIQUE_FROZEN: u8 = 3;
+/// Depth-1 uniquely-owned parent: its fields/elements hold only `<= MaybeUnique`
+/// leaf values, so reading one level yields a leaf `STATE_BORROWED_LOCAL`.
+const STATE_UNIQUE_PARENT: u8 = 4;
+/// Arbitrary-depth uniquely-owned tree container (`TREE_PARAM0` or nested
+/// parent children): reading any non-primitive field yields `STATE_BORROWED_TREE`.
+const STATE_UNIQUE_TREE: u8 = 5;
+const STATE_BORROWED_PARAM: u8 = 6;
+/// Borrow of a leaf (`MaybeUnique`/`UniqueFrozen`, or depth-1 child of
+/// `STATE_UNIQUE_PARENT`): its own fields are guaranteed `Safe`.
+const STATE_BORROWED_LOCAL: u8 = 7;
+/// Borrow of a possibly-nested unique container (`UniqueParent`/`UniqueTree`,
+/// or a field loaded from `UniqueTree`/`BorrowedTree`/`TREE_BORROW` param):
+/// reading any non-primitive field stays `STATE_BORROWED_TREE`.
+const STATE_BORROWED_TREE: u8 = 8;
+/// Register overwritten by a callee's overlapping register window: unreadable
+/// until re-written, and guaranteed not to borrow any caller `UniqueParent`.
+const STATE_CLOBBERED: u8 = 9;
+const STATE_POISON: u8 = 10;
+
+#[inline]
+const fn is_parent_or_tree(s: u8) -> bool {
+    s == STATE_UNIQUE_PARENT || s == STATE_UNIQUE_TREE
+}
+
+#[inline]
+const fn is_local_borrow(s: u8) -> bool {
+    s == STATE_BORROWED_LOCAL || s == STATE_BORROWED_TREE
+}
+
+#[inline]
+fn join_state(a: u8, b: u8) -> u8 {
+    if a == b {
+        return a;
+    }
+    if a <= STATE_SAFE && b <= STATE_SAFE {
+        return a.max(b);
+    }
+    if a <= STATE_SAFE {
+        return b;
+    }
+    if b <= STATE_SAFE {
+        return a;
+    }
+    if a == STATE_POISON || b == STATE_POISON {
+        return STATE_POISON;
+    }
+    if a == STATE_CLOBBERED || b == STATE_CLOBBERED {
+        return STATE_POISON;
+    }
+    if a == STATE_MAYBE_UNIQUE {
+        return b;
+    }
+    if b == STATE_MAYBE_UNIQUE {
+        return a;
+    }
+    match (a, b) {
+        (STATE_UNIQUE_PARENT, STATE_UNIQUE_TREE) | (STATE_UNIQUE_TREE, STATE_UNIQUE_PARENT) => {
+            STATE_UNIQUE_TREE
+        }
+        (STATE_BORROWED_PARAM, STATE_BORROWED_LOCAL)
+        | (STATE_BORROWED_LOCAL, STATE_BORROWED_PARAM) => STATE_BORROWED_LOCAL,
+        (STATE_BORROWED_PARAM, STATE_BORROWED_TREE)
+        | (STATE_BORROWED_TREE, STATE_BORROWED_PARAM)
+        | (STATE_BORROWED_LOCAL, STATE_BORROWED_TREE)
+        | (STATE_BORROWED_TREE, STATE_BORROWED_LOCAL) => STATE_BORROWED_TREE,
+        _ => STATE_POISON,
+    }
+}
+
+fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
+    let introduces_unique = unit.has(flags::PERCEUS_UNIQUE | flags::PERCEUS_CTOR)
+        || unit.borrow_args != 0
+        || unit.perceus_flags != 0
+        || unit.code.iter().any(|insn| {
+            (insn.op == Opcode::NewObjectLit && insn.b != 0)
+                || (matches!(insn.op, Opcode::NewArray | Opcode::ConcatN) && insn.c != 0)
+                || (insn.op == Opcode::NewPackedStruct && insn.c != 0)
+                || matches!(
+                    insn.op,
+                    Opcode::ReuseObjectLit
+                        | Opcode::ReuseSpreadLit
+                        | Opcode::ReusePackedStruct
+                        | Opcode::TakeUniqueSlot
+                        | Opcode::TakeUniqueElem
+                        | Opcode::ReuseArrayWith
+                        | Opcode::CallPerceus
+                        | Opcode::NewPerceus
+                        | Opcode::BorrowReg
+                )
+        });
+    if !introduces_unique {
+        // Monotonicity: entry states are `<= STATE_SAFE` and no instruction in
+        // `unit` can elevate a state above `STATE_SAFE`, so non-safe states
+        // are unreachable at every PC.
+        return Ok(());
+    }
+
+    let len = unit.code.len();
+    let regs = unit.register_count as usize;
+    let mut visited = vec![false; len];
+    let mut states = vec![STATE_PRIMITIVE; len * regs];
+    let mut current = vec![STATE_PRIMITIVE; regs];
+
+    // Entry state at PC 0: `this` and formal parameters start `Safe`, refined by:
+    // - `PERCEUS_UNIQUE`: parameter 0 (`r1`) starts `MaybeUnique`.
+    // - `PERCEUS_CTOR`: `this` (`r0`) starts `MaybeUnique`.
+    // - `borrow_args`: each set bit `k` marks parameter `k` (`r_{1+k}`) `BorrowedParam`.
+    // Locals/temps start `UNDEFINED` (`Primitive`).
+    visited[0] = true;
+    let bound = (1 + unit.parameter_count as usize).min(regs);
+    states[..bound].fill(STATE_SAFE);
+    if unit.has(flags::PERCEUS_UNIQUE) {
+        if bound > 1 {
+            states[1] = if unit.perceus_flags & perceus_flags::TREE_PARAM0 != 0 {
+                STATE_UNIQUE_TREE
+            } else {
+                STATE_MAYBE_UNIQUE
+            };
+        }
+    } else if unit.has(flags::PERCEUS_CTOR) && bound > 0 {
+        states[0] = STATE_MAYBE_UNIQUE;
+    }
+    if unit.borrow_args != 0 {
+        for k in 0..8usize {
+            if (unit.borrow_args & (1 << k)) != 0 && 1 + k < bound {
+                states[1 + k] = STATE_BORROWED_PARAM;
+            }
+        }
+    }
+
+    // Pre-collect Gosub return PCs so `Ret` propagates abstract states soundly.
+    let gosub_returns: Vec<usize> = unit
+        .code
+        .iter()
+        .enumerate()
+        .filter_map(|(pc, insn)| (insn.op == Opcode::Gosub && pc + 1 < len).then_some(pc + 1))
+        .collect();
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for pc in 0..len {
+            if !visited[pc] {
+                continue;
+            }
+            let base = pc * regs;
+            current.copy_from_slice(&states[base..base + regs]);
+
+            // Propagate pre-instruction state along any covering exception handlers
+            // (an instruction might throw before completing its destination write).
+            let pc32 = pc as u32;
+            for handler in &unit.handlers {
+                if handler.start <= pc32 && pc32 < handler.end {
+                    let t = handler.target as usize;
+                    let tbase = t * regs;
+                    let mut h_changed = !visited[t];
+                    visited[t] = true;
+                    for r in 0..regs {
+                        let incoming = if r == handler.register as usize {
+                            STATE_SAFE
+                        } else {
+                            current[r]
+                        };
+                        let joined = join_state(states[tbase + r], incoming);
+                        if joined != states[tbase + r] {
+                            states[tbase + r] = joined;
+                            h_changed = true;
+                        }
+                    }
+                    if h_changed && t <= pc {
+                        changed = true;
+                    }
+                }
+            }
+
+            step_ownership(unit, pc, &unit.code[pc], &mut current)?;
+
+            let mut merge = |target: usize, state: &[u8]| {
+                if target >= len {
+                    return;
+                }
+                let tbase = target * regs;
+                let mut t_changed = !visited[target];
+                visited[target] = true;
+                for r in 0..regs {
+                    let joined = join_state(states[tbase + r], state[r]);
+                    if joined != states[tbase + r] {
+                        states[tbase + r] = joined;
+                        t_changed = true;
+                    }
+                }
+                if t_changed && target <= pc {
+                    changed = true;
+                }
+            };
+
+            let insn = unit.code[pc];
+            match insn.op {
+                Opcode::Jmp | Opcode::JmpBack => merge(insn.imm as usize, &current),
+                Opcode::Gosub => {
+                    merge(insn.imm as usize, &current);
+                }
+                Opcode::Ret => {
+                    for &ret_pc in &gosub_returns {
+                        merge(ret_pc, &current);
+                    }
+                }
+                Opcode::ForInNext => {
+                    // Exhausted enumeration falls through without writing `insn.a`.
+                    if pc + 1 < len {
+                        merge(pc + 1, &current);
+                    }
+                    // Non-exhausted enumeration writes the string key to `insn.a` and jumps to `imm`.
+                    let mut taken = current.clone();
+                    let dst = insn.a as usize;
+                    if dst < taken.len() {
+                        let was_bl = is_local_borrow(taken[dst]);
+                        taken[dst] = STATE_SAFE;
+                        if was_bl && !taken.iter().any(|&s| is_local_borrow(s)) {
+                            for s in &mut taken {
+                                if *s == STATE_UNIQUE_FROZEN {
+                                    *s = STATE_MAYBE_UNIQUE;
+                                }
+                            }
+                        }
+                    }
+                    merge(insn.imm as usize, &taken);
+                }
+                Opcode::Return
+                | Opcode::Throw
+                | Opcode::ThrowConstAssign
+                | Opcode::ThrowReference => {}
+                _ => {
+                    if insn.has_target() {
+                        merge(insn.imm as usize, &current);
+                    }
+                    if pc + 1 < len {
+                        merge(pc + 1, &current);
+                    }
+                }
+            }
+        }
+    }
+
+    // Final verification pass over all reachable instructions once the fixpoint settles.
+    for (pc, &is_visited) in visited.iter().enumerate() {
+        if !is_visited {
+            continue;
+        }
+        let base = pc * regs;
+        current.copy_from_slice(&states[base..base + regs]);
+        step_ownership(unit, pc, &unit.code[pc], &mut current)?;
+    }
+
+    Ok(())
+}
+
+fn step_ownership(
+    unit: &CodeUnit,
+    pc: usize,
+    insn: &Insn,
+    state: &mut [u8],
+) -> Result<(), ValidateError> {
+    use Opcode as O;
+    use ValidateErrorKind as E;
+    let at = Some(pc as u32);
+    let check_safe = |state: &[u8], r: usize| -> Result<(), ValidateError> {
+        if state[r] > STATE_SAFE {
+            fail(at, E::UnescapedUnique(r as u32))
+        } else {
+            Ok(())
+        }
+    };
+    let check_not_poison = |state: &[u8], r: usize| -> Result<(), ValidateError> {
+        if state[r] >= STATE_CLOBBERED {
+            fail(at, E::UnescapedUnique(r as u32))
+        } else {
+            Ok(())
+        }
+    };
+    let check_no_borrowed_local = |state: &[u8], skip: usize| -> Result<(), ValidateError> {
+        for (r, &s) in state.iter().enumerate() {
+            if r != skip && (is_local_borrow(s) || s == STATE_POISON) {
+                return fail(at, E::UnescapedUnique(r as u32));
+            }
+        }
+        Ok(())
+    };
+    let maybe_unfreeze = |state: &mut [u8]| {
+        if !state.iter().any(|&s| is_local_borrow(s)) {
+            for s in state.iter_mut() {
+                if *s == STATE_UNIQUE_FROZEN {
+                    *s = STATE_MAYBE_UNIQUE;
+                }
+            }
+        }
+    };
+    let set = |state: &mut [u8], r: u8, s: u8| {
+        if (r as usize) < state.len() {
+            let was_borrowed_local = is_local_borrow(state[r as usize]);
+            state[r as usize] = s;
+            if was_borrowed_local && !is_local_borrow(s) {
+                maybe_unfreeze(state);
+            }
+        }
+    };
+
+    match insn.op {
+        // ---- Perceus ownership primitives ----
+        O::MoveUnique => {
+            let src = state[insn.b as usize];
+            if src == STATE_UNIQUE_FROZEN || src >= STATE_BORROWED_PARAM {
+                return fail(at, E::UnescapedUnique(insn.b as u32));
+            }
+            if is_parent_or_tree(src) {
+                check_no_borrowed_local(state, insn.b as usize)?;
+            }
+            if insn.a != insn.b {
+                set(state, insn.b, STATE_PRIMITIVE);
+            }
+            set(state, insn.a, src);
+        }
+        O::BorrowReg => {
+            if is_parent_or_tree(state[insn.a as usize]) {
+                return fail(at, E::UnescapedUnique(insn.a as u32));
+            }
+            let src = state[insn.b as usize];
+            match src {
+                STATE_PRIMITIVE | STATE_SAFE => {
+                    set(state, insn.a, src);
+                }
+                STATE_BORROWED_PARAM | STATE_BORROWED_LOCAL | STATE_BORROWED_TREE => {
+                    if insn.a == 1 && unit.has(flags::PERCEUS_UNIQUE) {
+                        return fail(at, E::UnescapedUnique(insn.a as u32));
+                    }
+                    set(state, insn.a, src);
+                }
+                STATE_MAYBE_UNIQUE | STATE_UNIQUE_FROZEN => {
+                    if insn.a == insn.b || (insn.a == 1 && unit.has(flags::PERCEUS_UNIQUE)) {
+                        return fail(at, E::UnescapedUnique(insn.b as u32));
+                    }
+                    state[insn.b as usize] = STATE_UNIQUE_FROZEN;
+                    set(state, insn.a, STATE_BORROWED_LOCAL);
+                }
+                STATE_UNIQUE_PARENT | STATE_UNIQUE_TREE => {
+                    if insn.a == insn.b || (insn.a == 1 && unit.has(flags::PERCEUS_UNIQUE)) {
+                        return fail(at, E::UnescapedUnique(insn.b as u32));
+                    }
+                    set(state, insn.a, STATE_BORROWED_TREE);
+                }
+                _ => return fail(at, E::UnescapedUnique(insn.b as u32)),
+            }
+        }
+        O::ToObject => {
+            let src = state[insn.b as usize];
+            match src {
+                STATE_PRIMITIVE | STATE_SAFE => {
+                    set(state, insn.a, STATE_SAFE);
+                }
+                STATE_BORROWED_PARAM => {
+                    if insn.a == 1 && unit.has(flags::PERCEUS_UNIQUE) {
+                        return fail(at, E::UnescapedUnique(insn.a as u32));
+                    }
+                    set(state, insn.a, STATE_BORROWED_PARAM);
+                }
+                STATE_BORROWED_LOCAL | STATE_BORROWED_TREE if insn.a == insn.b => {
+                    set(state, insn.a, src);
+                }
+                STATE_MAYBE_UNIQUE | STATE_UNIQUE_FROZEN => {
+                    if insn.a == insn.b || (insn.a == 1 && unit.has(flags::PERCEUS_UNIQUE)) {
+                        return fail(at, E::UnescapedUnique(insn.b as u32));
+                    }
+                    state[insn.b as usize] = STATE_UNIQUE_FROZEN;
+                    set(state, insn.a, STATE_BORROWED_LOCAL);
+                }
+                STATE_UNIQUE_PARENT | STATE_UNIQUE_TREE => {
+                    if insn.a == insn.b || (insn.a == 1 && unit.has(flags::PERCEUS_UNIQUE)) {
+                        return fail(at, E::UnescapedUnique(insn.b as u32));
+                    }
+                    set(state, insn.a, STATE_BORROWED_TREE);
+                }
+                _ => return fail(at, E::UnescapedUnique(insn.b as u32)),
+            }
+        }
+        O::IsUniqueSpread | O::IsUniqueFieldSpread => {
+            check_not_poison(state, insn.b as usize)?;
+            set(state, insn.a, STATE_PRIMITIVE);
+        }
+        O::DropReg => {
+            let s = state[insn.a as usize];
+            if s == STATE_UNIQUE_FROZEN || s >= STATE_BORROWED_PARAM {
+                return fail(at, E::UnescapedUnique(insn.a as u32));
+            }
+            if is_parent_or_tree(s) {
+                check_no_borrowed_local(state, insn.a as usize)?;
+            }
+            set(state, insn.a, STATE_PRIMITIVE);
+        }
+        O::EscapeReg => {
+            let s = state[insn.a as usize];
+            if s == STATE_UNIQUE_FROZEN || s == STATE_BORROWED_PARAM || s >= STATE_CLOBBERED {
+                return fail(at, E::UnescapedUnique(insn.a as u32));
+            }
+            if is_parent_or_tree(s) {
+                check_no_borrowed_local(state, insn.a as usize)?;
+            }
+            if s >= STATE_MAYBE_UNIQUE {
+                set(state, insn.a, STATE_SAFE);
+            }
+        }
+        O::ReuseObjectLit | O::ReuseSpreadLit => {
+            let count = (insn.imm >> 24) as usize;
+            let tree = (insn.imm & REUSE_TREE_FLAG) != 0;
+            let dst = insn.a as usize;
+            let cand_state = state[insn.b as usize];
+            let mut out_tree = insn.op == O::ReuseSpreadLit && cand_state == STATE_UNIQUE_TREE;
+            if tree {
+                if !matches!(
+                    cand_state,
+                    STATE_PRIMITIVE
+                        | STATE_SAFE
+                        | STATE_MAYBE_UNIQUE
+                        | STATE_UNIQUE_PARENT
+                        | STATE_UNIQUE_TREE
+                ) {
+                    return fail(at, E::UnescapedUnique(insn.b as u32));
+                }
+                if is_parent_or_tree(cand_state) {
+                    check_no_borrowed_local(state, insn.b as usize)?;
+                }
+                for r in dst..dst + count {
+                    let s = state[r];
+                    if !matches!(
+                        s,
+                        STATE_PRIMITIVE
+                            | STATE_SAFE
+                            | STATE_MAYBE_UNIQUE
+                            | STATE_UNIQUE_PARENT
+                            | STATE_UNIQUE_TREE
+                    ) {
+                        return fail(at, E::UnescapedUnique(r as u32));
+                    }
+                    if is_parent_or_tree(s) {
+                        check_no_borrowed_local(state, r)?;
+                        out_tree = true;
+                    }
+                }
+                for slot in &mut state[dst..dst + count] {
+                    if *slot >= STATE_MAYBE_UNIQUE {
+                        *slot = STATE_PRIMITIVE;
+                    }
+                }
+            } else {
+                if cand_state > STATE_MAYBE_UNIQUE {
+                    return fail(at, E::UnescapedUnique(insn.b as u32));
+                }
+                for r in dst..dst + count {
+                    check_safe(state, r)?;
+                }
+            }
+            set(state, insn.b, STATE_PRIMITIVE);
+            set(
+                state,
+                insn.a,
+                if !tree {
+                    STATE_MAYBE_UNIQUE
+                } else if out_tree {
+                    STATE_UNIQUE_TREE
+                } else {
+                    STATE_UNIQUE_PARENT
+                },
+            );
+        }
+        O::NewPackedStruct => {
+            let count = unit.packed_schemas[insn.imm as usize].keys.len();
+            let first = insn.b as usize;
+            if insn.c == 2 {
+                let mut out_tree = false;
+                for r in first..first + count {
+                    let s = state[r];
+                    if !matches!(
+                        s,
+                        STATE_PRIMITIVE
+                            | STATE_SAFE
+                            | STATE_MAYBE_UNIQUE
+                            | STATE_UNIQUE_PARENT
+                            | STATE_UNIQUE_TREE
+                    ) {
+                        return fail(at, E::UnescapedUnique(r as u32));
+                    }
+                    if is_parent_or_tree(s) {
+                        check_no_borrowed_local(state, r)?;
+                        out_tree = true;
+                    }
+                }
+                for slot in &mut state[first..first + count] {
+                    if *slot >= STATE_MAYBE_UNIQUE {
+                        *slot = STATE_PRIMITIVE;
+                    }
+                }
+                set(
+                    state,
+                    insn.a,
+                    if out_tree {
+                        STATE_UNIQUE_TREE
+                    } else {
+                        STATE_UNIQUE_PARENT
+                    },
+                );
+            } else {
+                for r in first..first + count {
+                    check_safe(state, r)?;
+                }
+                set(
+                    state,
+                    insn.a,
+                    if insn.c == 1 {
+                        STATE_MAYBE_UNIQUE
+                    } else {
+                        STATE_SAFE
+                    },
+                );
+            }
+        }
+        O::ReusePackedStruct => {
+            let count = unit.packed_schemas[insn.imm as usize].keys.len();
+            let dst = insn.a as usize;
+            let tree = (insn.c & 1) != 0;
+            let cand_state = state[insn.b as usize];
+            let mut out_tree = false;
+            if tree {
+                if !matches!(
+                    cand_state,
+                    STATE_PRIMITIVE
+                        | STATE_SAFE
+                        | STATE_MAYBE_UNIQUE
+                        | STATE_UNIQUE_PARENT
+                        | STATE_UNIQUE_TREE
+                ) {
+                    return fail(at, E::UnescapedUnique(insn.b as u32));
+                }
+                if is_parent_or_tree(cand_state) {
+                    check_no_borrowed_local(state, insn.b as usize)?;
+                }
+                for r in dst..dst + count {
+                    let s = state[r];
+                    if !matches!(
+                        s,
+                        STATE_PRIMITIVE
+                            | STATE_SAFE
+                            | STATE_MAYBE_UNIQUE
+                            | STATE_UNIQUE_PARENT
+                            | STATE_UNIQUE_TREE
+                    ) {
+                        return fail(at, E::UnescapedUnique(r as u32));
+                    }
+                    if is_parent_or_tree(s) {
+                        check_no_borrowed_local(state, r)?;
+                        out_tree = true;
+                    }
+                }
+                for slot in &mut state[dst..dst + count] {
+                    if *slot >= STATE_MAYBE_UNIQUE {
+                        *slot = STATE_PRIMITIVE;
+                    }
+                }
+            } else {
+                if cand_state > STATE_MAYBE_UNIQUE {
+                    return fail(at, E::UnescapedUnique(insn.b as u32));
+                }
+                for r in dst..dst + count {
+                    check_safe(state, r)?;
+                }
+            }
+            set(state, insn.b, STATE_PRIMITIVE);
+            set(
+                state,
+                insn.a,
+                if !tree {
+                    STATE_MAYBE_UNIQUE
+                } else if out_tree {
+                    STATE_UNIQUE_TREE
+                } else {
+                    STATE_UNIQUE_PARENT
+                },
+            );
+        }
+        O::TakeUniqueSlot => {
+            let parent = state[insn.b as usize];
+            if !matches!(
+                parent,
+                STATE_PRIMITIVE
+                    | STATE_SAFE
+                    | STATE_MAYBE_UNIQUE
+                    | STATE_UNIQUE_PARENT
+                    | STATE_UNIQUE_TREE
+            ) {
+                return fail(at, E::UnescapedUnique(insn.b as u32));
+            }
+            if is_parent_or_tree(parent) {
+                check_no_borrowed_local(state, insn.b as usize)?;
+            }
+            let out = if parent == STATE_UNIQUE_TREE {
+                STATE_UNIQUE_TREE
+            } else if parent == STATE_UNIQUE_PARENT || parent == STATE_MAYBE_UNIQUE {
+                STATE_MAYBE_UNIQUE
+            } else {
+                STATE_SAFE
+            };
+            set(state, insn.a, out);
+        }
+        O::TakeUniqueElem => {
+            let parent = state[insn.b as usize];
+            if !matches!(
+                parent,
+                STATE_PRIMITIVE
+                    | STATE_SAFE
+                    | STATE_MAYBE_UNIQUE
+                    | STATE_UNIQUE_PARENT
+                    | STATE_UNIQUE_TREE
+            ) {
+                return fail(at, E::UnescapedUnique(insn.b as u32));
+            }
+            if is_parent_or_tree(parent) {
+                check_no_borrowed_local(state, insn.b as usize)?;
+            }
+            check_safe(state, insn.c as usize)?;
+            let out = if parent == STATE_UNIQUE_TREE {
+                STATE_UNIQUE_TREE
+            } else if parent == STATE_UNIQUE_PARENT || parent == STATE_MAYBE_UNIQUE {
+                STATE_MAYBE_UNIQUE
+            } else {
+                STATE_SAFE
+            };
+            set(state, insn.a, out);
+        }
+        O::ReuseArrayWith => {
+            let cand = state[insn.b as usize];
+            if !matches!(
+                cand,
+                STATE_PRIMITIVE
+                    | STATE_SAFE
+                    | STATE_MAYBE_UNIQUE
+                    | STATE_UNIQUE_PARENT
+                    | STATE_UNIQUE_TREE
+            ) {
+                return fail(at, E::UnescapedUnique(insn.b as u32));
+            }
+            if is_parent_or_tree(cand) {
+                check_no_borrowed_local(state, insn.b as usize)?;
+            }
+            check_safe(state, insn.c as usize)?;
+            let val = state[insn.a as usize];
+            if !matches!(
+                val,
+                STATE_PRIMITIVE
+                    | STATE_SAFE
+                    | STATE_MAYBE_UNIQUE
+                    | STATE_UNIQUE_PARENT
+                    | STATE_UNIQUE_TREE
+            ) {
+                return fail(at, E::UnescapedUnique(insn.a as u32));
+            }
+            if is_parent_or_tree(val) {
+                check_no_borrowed_local(state, insn.a as usize)?;
+            }
+            set(state, insn.b, STATE_PRIMITIVE);
+            set(state, insn.a, STATE_UNIQUE_TREE);
+        }
+        O::CallPerceus => {
+            let callee = insn.b as usize;
+            check_safe(state, callee)?;
+            let argc = insn.c as usize;
+            let borrow_mask = (insn.imm & perceus_call::BORROW_MASK) as u8;
+            let borrow_only = (insn.imm & perceus_call::BORROW_ONLY) != 0;
+            let tree_return = (insn.imm & perceus_call::TREE_RETURN) != 0;
+            let linear_arg0 = !borrow_only && argc >= 1 && (borrow_mask & 1) == 0;
+            for k in 0..argc {
+                let r = callee + 1 + k;
+                if k == 0 && linear_arg0 {
+                    if !matches!(
+                        state[r],
+                        STATE_PRIMITIVE
+                            | STATE_SAFE
+                            | STATE_MAYBE_UNIQUE
+                            | STATE_UNIQUE_PARENT
+                            | STATE_UNIQUE_TREE
+                    ) {
+                        return fail(at, E::UnescapedUnique(r as u32));
+                    }
+                    if is_parent_or_tree(state[r]) {
+                        check_no_borrowed_local(state, r)?;
+                    }
+                } else if k < 8 && (borrow_mask & (1 << k)) != 0 {
+                    if !matches!(
+                        state[r],
+                        STATE_PRIMITIVE
+                            | STATE_SAFE
+                            | STATE_BORROWED_PARAM
+                            | STATE_BORROWED_LOCAL
+                            | STATE_BORROWED_TREE
+                    ) {
+                        return fail(at, E::UnescapedUnique(r as u32));
+                    }
+                } else {
+                    check_safe(state, r)?;
+                }
+            }
+            state[callee..].fill(STATE_CLOBBERED);
+            maybe_unfreeze(state);
+            set(
+                state,
+                insn.a,
+                if borrow_only {
+                    STATE_SAFE
+                } else if tree_return {
+                    STATE_UNIQUE_TREE
+                } else {
+                    STATE_MAYBE_UNIQUE
+                },
+            );
+        }
+        O::NewPerceus => {
+            let callee = insn.b as usize;
+            let argc = insn.c as usize;
+            for r in callee..(callee + 2 + argc) {
+                check_safe(state, r)?;
+            }
+            state[callee..].fill(STATE_CLOBBERED);
+            maybe_unfreeze(state);
+            set(state, insn.a, STATE_MAYBE_UNIQUE);
+        }
+
+        // ---- Object literal, array, and tracked string construction ----
+        O::NewObjectLit => {
+            let tracked = insn.b != 0;
+            set(
+                state,
+                insn.a,
+                if tracked {
+                    STATE_MAYBE_UNIQUE
+                } else {
+                    STATE_SAFE
+                },
+            );
+        }
+        O::InitField => {
+            let a = insn.a as usize;
+            let b = insn.b as usize;
+            if state[b] == STATE_MAYBE_UNIQUE {
+                if a == b
+                    || !matches!(
+                        state[a],
+                        STATE_MAYBE_UNIQUE | STATE_UNIQUE_PARENT | STATE_UNIQUE_TREE
+                    )
+                {
+                    return fail(at, E::UnescapedUnique(insn.b as u32));
+                }
+                if state[a] == STATE_MAYBE_UNIQUE {
+                    state[a] = STATE_UNIQUE_PARENT;
+                }
+                state[b] = STATE_BORROWED_LOCAL;
+            } else {
+                if state[a] == STATE_UNIQUE_FROZEN || state[a] >= STATE_BORROWED_PARAM {
+                    return fail(at, E::UnescapedUnique(insn.a as u32));
+                }
+                check_safe(state, b)?;
+            }
+        }
+        O::FinishObjectLit => {
+            // Records only `ShapeId` in `IcStore`, preserving `a`'s ownership state.
+        }
+        O::NewArray => {
+            let first = insn.b as usize;
+            let count = insn.imm as usize;
+            if insn.c == 2 {
+                for r in first..first + count {
+                    let s = state[r];
+                    if !matches!(
+                        s,
+                        STATE_PRIMITIVE
+                            | STATE_SAFE
+                            | STATE_MAYBE_UNIQUE
+                            | STATE_UNIQUE_PARENT
+                            | STATE_UNIQUE_TREE
+                    ) {
+                        return fail(at, E::UnescapedUnique(r as u32));
+                    }
+                    if is_parent_or_tree(s) {
+                        check_no_borrowed_local(state, r)?;
+                    }
+                }
+                for slot in &mut state[first..first + count] {
+                    if *slot >= STATE_MAYBE_UNIQUE {
+                        *slot = STATE_PRIMITIVE;
+                    }
+                }
+                set(state, insn.a, STATE_UNIQUE_TREE);
+            } else {
+                for offset in 0..count {
+                    check_safe(state, first + offset)?;
+                }
+                set(
+                    state,
+                    insn.a,
+                    if insn.c != 0 {
+                        STATE_MAYBE_UNIQUE
+                    } else {
+                        STATE_SAFE
+                    },
+                );
+            }
+        }
+        O::ConcatN => {
+            for offset in 0..(insn.imm as usize) {
+                check_safe(state, insn.b as usize + offset)?;
+            }
+            set(
+                state,
+                insn.a,
+                if insn.c != 0 {
+                    STATE_MAYBE_UNIQUE
+                } else {
+                    STATE_SAFE
+                },
+            );
+        }
+
+        // ---- Moves and constants ----
+        O::Mov => {
+            check_safe(state, insn.b as usize)?;
+            let src = state[insn.b as usize];
+            set(state, insn.a, src);
+        }
+        O::Swap => {
+            check_safe(state, insn.a as usize)?;
+            check_safe(state, insn.b as usize)?;
+            state.swap(insn.a as usize, insn.b as usize);
+        }
+        O::LoadInt | O::LoadUndefined | O::LoadNull | O::LoadTrue | O::LoadFalse | O::LoadEmpty => {
+            set(state, insn.a, STATE_PRIMITIVE);
+        }
+        O::LoadConst | O::LoadFunction | O::NewRegExp | O::NewArrayK | O::MakeClosure => {
+            set(state, insn.a, STATE_SAFE);
+        }
+        O::CheckInit | O::CheckCellInit | O::CheckCtor => {
+            // Non-escaping TDZ / constructor tag checks.
+        }
+
+        // ---- Pure receiver / type / strict-equality inspections (borrow-safe) ----
+        O::GetPackedSlot => {
+            check_not_poison(state, insn.b as usize)?;
+            let is_prim = (insn.c & 0x80) != 0;
+            let recv = state[insn.b as usize];
+            let out = if is_prim {
+                STATE_SAFE
+            } else if recv == STATE_UNIQUE_TREE
+                || recv == STATE_BORROWED_TREE
+                || (recv == STATE_BORROWED_PARAM
+                    && (unit.perceus_flags & perceus_flags::TREE_BORROW != 0))
+            {
+                STATE_BORROWED_TREE
+            } else if recv == STATE_UNIQUE_PARENT {
+                STATE_BORROWED_LOCAL
+            } else {
+                STATE_SAFE
+            };
+            set(state, insn.a, out);
+        }
+        O::SetPackedSlot => {
+            let recv = state[insn.a as usize];
+            if !matches!(
+                recv,
+                STATE_PRIMITIVE
+                    | STATE_SAFE
+                    | STATE_MAYBE_UNIQUE
+                    | STATE_UNIQUE_PARENT
+                    | STATE_UNIQUE_TREE
+            ) {
+                return fail(at, E::UnescapedUnique(insn.a as u32));
+            }
+            if is_parent_or_tree(recv) {
+                check_no_borrowed_local(state, insn.a as usize)?;
+            }
+            check_safe(state, insn.b as usize)?;
+        }
+        O::GetField => {
+            // Receiver `b` may be any non-poison state (slow-path getters/Proxies
+            // saturate `rc`). Loading from a depth-1 `UniqueParent` yields a leaf
+            // `BorrowedLocal`; loading from `UniqueTree`, `BorrowedTree`, or a
+            // `TREE_BORROW` `BorrowedParam` yields `BorrowedTree`.
+            check_not_poison(state, insn.b as usize)?;
+            let recv = state[insn.b as usize];
+            let out = if recv == STATE_UNIQUE_TREE
+                || recv == STATE_BORROWED_TREE
+                || (recv == STATE_BORROWED_PARAM
+                    && (unit.perceus_flags & perceus_flags::TREE_BORROW != 0))
+            {
+                STATE_BORROWED_TREE
+            } else if recv == STATE_UNIQUE_PARENT {
+                STATE_BORROWED_LOCAL
+            } else {
+                STATE_SAFE
+            };
+            set(state, insn.a, out);
+        }
+        O::GetElem => {
+            check_not_poison(state, insn.b as usize)?;
+            check_safe(state, insn.c as usize)?;
+            let recv = state[insn.b as usize];
+            let out = if recv == STATE_UNIQUE_TREE
+                || recv == STATE_BORROWED_TREE
+                || (recv == STATE_BORROWED_PARAM
+                    && (unit.perceus_flags & perceus_flags::TREE_BORROW != 0))
+            {
+                STATE_BORROWED_TREE
+            } else if recv == STATE_UNIQUE_PARENT {
+                STATE_BORROWED_LOCAL
+            } else {
+                STATE_SAFE
+            };
+            set(state, insn.a, out);
+        }
+        O::SetField => {
+            // Receiver `a` may be `MaybeUnique` (slow-path setters/Proxies
+            // saturate `rc`); stored value `b` must be `Safe`.
+            if state[insn.a as usize] > STATE_MAYBE_UNIQUE {
+                return fail(at, E::UnescapedUnique(insn.a as u32));
+            }
+            check_safe(state, insn.b as usize)?;
+        }
+        O::InitFields => {
+            // Class constructor field initializer: no-op when `fields == NONE`;
+            // otherwise `vm::call` saturates `receiver` (`a`) before invoking.
+            if state[insn.a as usize] > STATE_MAYBE_UNIQUE {
+                return fail(at, E::UnescapedUnique(insn.a as u32));
+            }
+            check_safe(state, insn.b as usize)?;
+        }
+        #[cfg(feature = "f32")]
+        O::GetF32Elem => {
+            check_not_poison(state, insn.b as usize)?;
+            check_safe(state, insn.c as usize)?;
+            set(state, insn.a, STATE_PRIMITIVE);
+        }
+        O::SetElem => {
+            // Receiver `a` may be `MaybeUnique`; key `b` and value `c` must be `Safe`.
+            if state[insn.a as usize] > STATE_MAYBE_UNIQUE {
+                return fail(at, E::UnescapedUnique(insn.a as u32));
+            }
+            check_safe(state, insn.b as usize)?;
+            check_safe(state, insn.c as usize)?;
+        }
+        #[cfg(feature = "f32")]
+        O::SetF32Elem => {
+            if state[insn.a as usize] > STATE_MAYBE_UNIQUE {
+                return fail(at, E::UnescapedUnique(insn.a as u32));
+            }
+            check_safe(state, insn.b as usize)?;
+            check_safe(state, insn.c as usize)?;
+        }
+        O::TypeOf => {
+            check_not_poison(state, insn.b as usize)?;
+            set(state, insn.a, STATE_SAFE);
+        }
+        O::Not | O::IsUndefinedOrNull => {
+            check_not_poison(state, insn.b as usize)?;
+            set(state, insn.a, STATE_PRIMITIVE);
+        }
+        O::StrictEq | O::StrictNeq => {
+            check_not_poison(state, insn.b as usize)?;
+            check_not_poison(state, insn.c as usize)?;
+            set(state, insn.a, STATE_PRIMITIVE);
+        }
+        O::JTrue
+        | O::JFalse
+        | O::JUndefinedOrNull
+        | O::JEqI
+        | O::JNeqI
+        | O::JStrictEqI
+        | O::JStrictNeqI => {
+            check_not_poison(state, insn.a as usize)?;
+        }
+        O::JStrictEq | O::JStrictNeq => {
+            check_not_poison(state, insn.a as usize)?;
+            check_not_poison(state, insn.b as usize)?;
+        }
+
+        // ---- Returns ----
+        O::Return => {
+            if unit.has(flags::PERCEUS_UNIQUE) {
+                let s = state[insn.a as usize];
+                if unit.perceus_flags & perceus_flags::TREE_PARAM0 != 0 {
+                    if !matches!(
+                        s,
+                        STATE_PRIMITIVE
+                            | STATE_SAFE
+                            | STATE_MAYBE_UNIQUE
+                            | STATE_UNIQUE_PARENT
+                            | STATE_UNIQUE_TREE
+                    ) {
+                        return fail(at, E::UnescapedUnique(insn.a as u32));
+                    }
+                    if is_parent_or_tree(s) {
+                        check_no_borrowed_local(state, insn.a as usize)?;
+                    }
+                } else if s > STATE_MAYBE_UNIQUE {
+                    return fail(at, E::UnescapedUnique(insn.a as u32));
+                }
+            } else if unit.has(flags::PERCEUS_CTOR) {
+                if insn.a == 0 {
+                    if state[0] > STATE_MAYBE_UNIQUE {
+                        return fail(at, E::UnescapedUnique(0));
+                    }
+                } else {
+                    check_safe(state, insn.a as usize)?;
+                }
+            } else {
+                check_safe(state, insn.a as usize)?;
+            }
+        }
+        O::Jmp | O::JmpBack | O::InitialYield | O::AsyncStart => {}
+        O::Gosub => set(state, insn.a, STATE_PRIMITIVE),
+        O::Ret => check_safe(state, insn.a as usize)?,
+        O::ForInNext => check_safe(state, insn.b as usize)?,
+
+        // ---- Generic fallback for all other opcodes ----
+        _ => {
+            // Require all register inputs read by `insn` to be `Safe`, then mark
+            // written destination registers according to primitive vs general result.
+            match insn.op.format() {
+                Format::None | Format::Key | Format::Jump => {}
+                Format::A
+                | Format::AInt
+                | Format::AKey
+                | Format::ACount
+                | Format::ACapture
+                | Format::AConst
+                | Format::AConstRange
+                | Format::AChild => {
+                    // Instructions in Format::A* that read `a` before writing or without writing:
+                    if matches!(
+                        insn.op,
+                        O::SetGlobal
+                            | O::DefineGlobal
+                            | O::StoreCaptured
+                            | O::CloseCell
+                            | O::ClearCell
+                            | O::IterClose
+                            | O::IterCheckObject
+                            | O::CallStaticBlock
+                            | O::PutSuperValue
+                            | O::NamePrivateMethod
+                            | O::Yield
+                            | O::YieldStar
+                            | O::Await
+                            | O::Throw
+                    ) {
+                        let count = if insn.op == O::PutSuperValue { 4 } else { 1 };
+                        for offset in 0..count {
+                            if (insn.a as usize + offset) < state.len() {
+                                check_safe(state, insn.a as usize + offset)?;
+                            }
+                        }
+                    }
+                }
+                Format::AJump | Format::AShortJump => {
+                    check_safe(state, insn.a as usize)?;
+                }
+                Format::AB | Format::ABInt | Format::ABKey => {
+                    // Opcodes that also read `a` (as target object/cell/value):
+                    if matches!(
+                        insn.op,
+                        O::SetField
+                            | O::DefineField
+                            | O::StoreCell
+                            | O::StoreSlot
+                            | O::SetProto
+                            | O::DefineMethod
+                            | O::SetFunctionName
+                            | O::IterCloseThrow
+                            | O::MakeClass
+                            | O::InitFields
+                            | O::RunStaticInit
+                            | O::InitThis
+                            | O::InitThisCell
+                            | O::CheckDerivedReturn
+                            | O::SetHomeObject
+                            | O::CopyData
+                            | O::PutRef
+                    ) {
+                        check_safe(state, insn.a as usize)?;
+                    }
+                    if insn.op == O::GetSuperValue {
+                        for offset in 0..3 {
+                            if (insn.b as usize + offset) < state.len() {
+                                check_safe(state, insn.b as usize + offset)?;
+                            }
+                        }
+                    } else {
+                        check_safe(state, insn.b as usize)?;
+                    }
+                }
+                Format::ABJump => {
+                    check_safe(state, insn.a as usize)?;
+                    check_safe(state, insn.b as usize)?;
+                }
+                Format::ABC | Format::ABCInt => {
+                    if matches!(
+                        insn.op,
+                        O::SetElem
+                            | O::DefineElem
+                            | O::AppendSpread
+                            | O::DefineMethodComputed
+                            | O::IterResult
+                            | O::InstallFields
+                            | O::PutPrivate
+                            | O::DefinePrivate
+                            | O::CallPrivateSetter
+                            | O::CopyDataExcluded
+                    ) {
+                        check_safe(state, insn.a as usize)?;
+                    }
+                    check_safe(state, insn.b as usize)?;
+                    check_safe(state, insn.c as usize)?;
+                }
+                Format::ABRange => {
+                    for offset in 0..(insn.imm as usize) {
+                        check_safe(state, insn.b as usize + offset)?;
+                    }
+                }
+                Format::Call => {
+                    let operands = match insn.op {
+                        O::Call => 1,
+                        O::CallSpread | O::NewSpread => 3,
+                        _ => 2,
+                    };
+                    for offset in 0..(operands + insn.c as usize) {
+                        check_safe(state, insn.b as usize + offset)?;
+                    }
+                    state[insn.b as usize..].fill(STATE_CLOBBERED);
+                    maybe_unfreeze(state);
+                }
+            }
+
+            // Update written destination register(s).
+            let writes_primitive = matches!(
+                insn.op,
+                O::BitNot
+                    | O::BitAnd
+                    | O::BitOr
+                    | O::BitXor
+                    | O::Shl
+                    | O::Sar
+                    | O::Shr
+                    | O::BitAndI
+                    | O::BitOrI
+                    | O::BitXorI
+                    | O::ShlI
+                    | O::SarI
+                    | O::ShrI
+                    | O::Eq
+                    | O::Neq
+                    | O::Lt
+                    | O::Lte
+                    | O::Gt
+                    | O::Gte
+                    | O::InstanceOf
+                    | O::In
+                    | O::DeleteElem
+                    | O::DeleteGlobal
+                    | O::PrivateIn
+                    | O::PrivateBrandIn
+            ) || {
+                #[cfg(feature = "f32")]
+                {
+                    matches!(insn.op, O::F32Unary | O::F32Binary | O::F32Cmp)
+                }
+                #[cfg(not(feature = "f32"))]
+                {
+                    false
+                }
+            };
+            let out_state = if writes_primitive {
+                STATE_PRIMITIVE
+            } else {
+                STATE_SAFE
+            };
+            match insn.op {
+                O::SetField
+                | O::DefineField
+                | O::SetElem
+                | O::DefineElem
+                | O::SetGlobal
+                | O::DefineGlobal
+                | O::DeclareGlobal
+                | O::DeclareGlobalLet
+                | O::DeclareGlobalConst
+                | O::CheckGlobalVar
+                | O::CheckGlobalLexical
+                | O::StoreCell
+                | O::StoreCaptured
+                | O::StoreSlot
+                | O::ClearCell
+                | O::SetProto
+                | O::DefineMethod
+                | O::DefineMethodComputed
+                | O::SetFunctionName
+                | O::ThrowType
+                | O::ThrowReference
+                | O::ThrowConstAssign
+                | O::IterClose
+                | O::IterCloseThrow
+                | O::IterCheckObject
+                | O::InstallFields
+                | O::InitFields
+                | O::RunStaticInit
+                | O::CallStaticBlock
+                | O::PutSuperValue
+                | O::InitThisCell
+                | O::InitThisCaptured
+                | O::SetHomeObject
+                | O::NamePrivateMethod
+                | O::PutPrivate
+                | O::DefinePrivate
+                | O::CallPrivateSetter
+                | O::CopyData
+                | O::CopyDataExcluded
+                | O::PutRef
+                | O::Throw => {}
+                O::AppendSpread => set(state, insn.b, STATE_PRIMITIVE),
+                O::IterStart | O::IterStartAsync => {
+                    set(state, insn.a, STATE_SAFE);
+                    set(state, insn.a.saturating_add(1), STATE_SAFE);
+                    set(state, insn.a.saturating_add(2), STATE_PRIMITIVE);
+                }
+                O::IterNext | O::IterResult => {
+                    set(state, insn.a, STATE_SAFE);
+                    set(state, insn.c, STATE_PRIMITIVE);
+                }
+                O::IterCall | O::Yield | O::YieldStar => {
+                    set(state, insn.a, STATE_SAFE);
+                    set(state, insn.a.saturating_add(1), STATE_PRIMITIVE);
+                }
+                O::MakeClass => {
+                    set(state, insn.a, STATE_SAFE);
+                    set(state, insn.b, STATE_SAFE);
+                }
+                _ => {
+                    if !insn.has_target() {
+                        set(state, insn.a, out_state);
+                    }
+                }
             }
         }
     }

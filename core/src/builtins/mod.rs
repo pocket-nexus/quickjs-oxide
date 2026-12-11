@@ -95,32 +95,32 @@ macro_rules! natives {
             /// Every native, in index order.
             pub const ALL: &'static [Native] = &[$(Native::$name,)*];
 
+            const FUNCTIONS: &'static [NativeFn] = &[$($function,)*];
+            const CONSTRUCTORS: &'static [bool] = &[$(natives!(@constructor $($constructor)?),)*];
+            const JS_NAMES: &'static [&'static str] = &[$($js,)*];
+            const LENGTHS: &'static [u8] = &[$($length,)*];
+
             #[inline]
             pub(crate) fn function(self) -> NativeFn {
-                match self {
-                    $(Native::$name => $function,)*
-                }
+                Self::FUNCTIONS[self as usize]
             }
 
             /// Whether `new` may call it.
+            #[inline]
             pub const fn is_constructor(self) -> bool {
-                match self {
-                    $(Native::$name => natives!(@constructor $($constructor)?),)*
-                }
+                Self::CONSTRUCTORS[self as usize]
             }
 
             /// Its `name` property (a getter's without the `get `).
+            #[inline]
             pub const fn js_name(self) -> &'static str {
-                match self {
-                    $(Native::$name => $js,)*
-                }
+                Self::JS_NAMES[self as usize]
             }
 
             /// Its `length` property.
+            #[inline]
             pub const fn length(self) -> u32 {
-                match self {
-                    $(Native::$name => $length,)*
-                }
+                Self::LENGTHS[self as usize] as u32
             }
         }
     };
@@ -809,7 +809,7 @@ pub(crate) fn string_repr(cx: &mut Cx<'_>, repr: StringRepr) -> Result<Value, Th
 /// A string value from Rust text.
 pub(crate) fn string_text(cx: &mut Cx<'_>, text: &str) -> Result<Value, Throw> {
     if text.is_ascii() {
-        return string_repr(cx, StringRepr::OneByte(text.as_bytes().into()));
+        return string_repr(cx, StringRepr::from_one_byte(text.as_bytes()));
     }
     let units: Vec<u16> = text.encode_utf16().collect();
     string_units(cx, &units)
@@ -866,7 +866,33 @@ fn define(
     flags: PropertyFlags,
 ) -> Result<(), HeapError> {
     let key = cx.heap.property_key(name)?;
+    if object == cx.realm.global() && cx.realm.in_lazy_install() {
+        return define_lazy_global_key(cx, object, key, value, flags);
+    }
     define_key(cx, object, key, value, flags)
+}
+
+fn define_lazy_global_key(
+    cx: &mut Cx<'_>,
+    global: ObjectId,
+    key: crate::PropertyKey,
+    value: Value,
+    flags: PropertyFlags,
+) -> Result<(), HeapError> {
+    let Some((slot, existing)) = cx.heap.lookup_own(global, key) else {
+        // The user deleted this global before its lazy group materialized.
+        return Ok(());
+    };
+    if !existing.has(PropertyFlags::AUTOINIT) {
+        // The user overwrote this global before its lazy group materialized.
+        return Ok(());
+    }
+    let mark = cx.heap.roots().mark();
+    cx.heap.roots().push(value);
+    cx.heap.set_slot(global, slot, value);
+    let result = cx.heap.set_property_flags(global, key, flags).map(|_| ());
+    cx.heap.roots().truncate(mark);
+    result
 }
 
 fn define_key(
@@ -1115,6 +1141,129 @@ pub(crate) fn install(cx: &mut Cx<'_>) -> Result<ObjectId, HeapError> {
     result
 }
 
+/// Lazy global placeholders installed in `global` in [`GLOBAL_ORDER`] and
+/// materialized on first read or descriptor inspection.
+const LAZY_GLOBALS: &[(&str, crate::runtime::LazyGroup)] = {
+    use crate::runtime::LazyGroup as G;
+    &[
+        ("Iterator", G::IteratorHelpers),
+        ("decodeURI", G::Uri),
+        ("decodeURIComponent", G::Uri),
+        ("encodeURI", G::Uri),
+        ("encodeURIComponent", G::Uri),
+        ("escape", G::Uri),
+        ("unescape", G::Uri),
+        ("Math", G::Math),
+        ("Reflect", G::ReflectProxy),
+        ("Symbol", G::Symbol),
+        ("BigInt", G::BigInt),
+        ("Date", G::Date),
+        ("RegExp", G::RegExp),
+        ("JSON", G::Json),
+        ("Proxy", G::ReflectProxy),
+        ("Map", G::Collection),
+        ("Set", G::Collection),
+        ("WeakMap", G::Collection),
+        ("WeakSet", G::Collection),
+        ("ArrayBuffer", G::Buffer),
+        ("SharedArrayBuffer", G::Buffer),
+        ("Uint8ClampedArray", G::TypedArray),
+        ("Int8Array", G::TypedArray),
+        ("Uint8Array", G::TypedArray),
+        ("Int16Array", G::TypedArray),
+        ("Uint16Array", G::TypedArray),
+        ("Int32Array", G::TypedArray),
+        ("Uint32Array", G::TypedArray),
+        ("BigInt64Array", G::TypedArray),
+        ("BigUint64Array", G::TypedArray),
+        ("Float16Array", G::TypedArray),
+        ("Float32Array", G::TypedArray),
+        ("Float64Array", G::TypedArray),
+        ("DataView", G::Buffer),
+        ("Atomics", G::Atomics),
+        ("Promise", G::Promise),
+        ("WeakRef", G::Collection),
+        ("FinalizationRegistry", G::Collection),
+    ]
+};
+
+/// Materializes `group` (and any prerequisite groups) at most once, pinning its
+/// property-name atoms as eager installation does.
+#[cold]
+#[inline(never)]
+pub(crate) fn ensure_lazy_group(
+    cx: &mut Cx<'_>,
+    group: crate::runtime::LazyGroup,
+) -> Result<(), HeapError> {
+    if cx.realm.is_lazy_installed(group) {
+        return Ok(());
+    }
+    use crate::runtime::LazyGroup as G;
+    match group {
+        G::Generator | G::RegExp | G::Collection => ensure_lazy_group(cx, G::IteratorHelpers)?,
+        G::TypedArray => ensure_lazy_group(cx, G::Buffer)?,
+        G::Atomics => ensure_lazy_group(cx, G::TypedArray)?,
+        _ => {}
+    }
+    if cx.realm.is_lazy_installed(group) {
+        return Ok(());
+    }
+    let previous_mode = cx.heap.atom_mode();
+    cx.heap.set_atom_mode(crate::heap::AtomMode::Pin);
+    let previous_lazy = cx.realm.in_lazy_install();
+    cx.realm.set_in_lazy_install(true);
+    let mark = cx.heap.roots().mark();
+    let result = match group {
+        G::Symbol => symbol::install(cx),
+        G::ReflectProxy => reflect::install(cx).and_then(|()| proxy::install(cx)),
+        G::IteratorHelpers => iterator_helpers::install(cx),
+        G::Generator => {
+            generator::install(cx).and_then(|()| generator::install_async_from_sync(cx))
+        }
+        G::Promise => promise::install(cx),
+        G::Math => math::install(cx),
+        G::BigInt => bigint::install(cx),
+        G::Uri => uri::install(cx),
+        G::RegExp => regexp::install(cx).and_then(|()| regexp::record_flag_cache(cx)),
+        G::Date => date::install(cx),
+        G::Json => json::install(cx),
+        G::Collection => collection::install(cx),
+        G::Buffer => buffer::install(cx),
+        G::TypedArray => typed_array::install(cx),
+        G::Atomics => atomics::install(cx),
+    };
+    cx.heap.roots().truncate(mark);
+    cx.realm.set_in_lazy_install(previous_lazy);
+    cx.heap.set_atom_mode(previous_mode);
+    result?;
+    cx.realm.mark_lazy_installed(group);
+    Ok(())
+}
+
+/// Materializes the lazy builtin group backing `global[key]` if `key` is still
+/// an `AUTOINIT` placeholder.
+#[cold]
+#[inline(never)]
+pub(crate) fn materialize_global(
+    cx: &mut Cx<'_>,
+    key: crate::PropertyKey,
+) -> Result<(), HeapError> {
+    let global = cx.realm.global();
+    let Some((slot, flags)) = cx.heap.lookup_own(global, key) else {
+        return Ok(());
+    };
+    if !flags.has(PropertyFlags::AUTOINIT) {
+        return Ok(());
+    }
+    let Some(group_id) = cx.heap.get_slot(global, slot).as_int32() else {
+        return Ok(());
+    };
+    let Some(group) = crate::runtime::LazyGroup::from_u8(group_id as u8) else {
+        return Ok(());
+    };
+    ensure_lazy_group(cx, group)
+}
+
 fn install_rooted(cx: &mut Cx<'_>) -> Result<ObjectId, HeapError> {
     let global = cx.realm.global();
     let constant = PropertyFlags::data(false, false, false);
@@ -1143,30 +1292,16 @@ fn install_rooted(cx: &mut Cx<'_>) -> Result<ObjectId, HeapError> {
     define(cx, global, "eval", Value::object(eval), hidden())?;
     function::install(cx)?;
     object::install(cx)?;
-    symbol::install(cx)?;
-    reflect::install(cx)?;
-    proxy::install(cx)?;
     array::install(cx)?;
     string::install(cx)?;
     iterator::install(cx)?;
-    iterator_helpers::install(cx)?;
-    generator::install(cx)?;
-    generator::install_async_from_sync(cx)?;
-    promise::install(cx)?;
     number::install(cx)?;
     boolean::install(cx)?;
-    math::install(cx)?;
-    bigint::install(cx)?;
-    uri::install(cx)?;
-    regexp::install(cx)?;
-    date::install(cx)?;
-    json::install(cx)?;
-    collection::install(cx)?;
-    buffer::install(cx)?;
-    typed_array::install(cx)?;
-    atomics::install(cx)?;
     error::install(cx)?;
-    regexp::record_flag_cache(cx)?;
+    let lazy_flags = hidden().with(PropertyFlags::AUTOINIT);
+    for &(name, group) in LAZY_GLOBALS {
+        define(cx, global, name, Value::int32(group as i32), lazy_flags)?;
+    }
     to_string_tag(cx, global, "global")?;
     order_globals(cx, global)?;
     let message = cx.heap.intern("out of memory")?;
@@ -1383,7 +1518,7 @@ pub(crate) fn detach_array_buffer(cx: &mut Cx<'_>, site: CallSite) -> Result<Val
 
 pub(crate) use bigint::to_bigint;
 pub(crate) use buffer::detach as detach_buffer;
-pub(crate) use buffer::new_array_buffer;
+pub(crate) use buffer::{new_array_buffer, new_static_array_buffer};
 pub(crate) use date::iso_string as date_iso_string;
 pub(crate) use generator::async_from_sync_iterator;
 pub(crate) use json::json_module_text;

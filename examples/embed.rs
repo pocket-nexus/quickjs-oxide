@@ -6,7 +6,7 @@
 //! ```
 
 // docs:start imports
-use quickjs_oxide::engine::api::core::{JsString, QjsHelpers, Runtime, RuntimeError, Value};
+use quickjs_oxide::{JsString, QjsHelpers, Runtime, RuntimeError, Value};
 use quickjs_oxide_host::SystemHost;
 // docs:end imports
 
@@ -47,11 +47,12 @@ fn read_result() -> Result<(), Box<dyn std::error::Error>> {
     let total = context.eval("[1.5, 2, 3].reduce((a, b) => a + b)")?;
     assert_eq!(total.as_number(), Some(6.5));
 
-    // Objects come back as handles; read their properties through the context.
+    // Objects come back as handles; read their properties by name or typed conversion.
     let point = context.eval("({ x: 3, y: 4 })")?;
     let point = point.as_object().expect("an object");
-    let x = runtime.intern_property_key("x")?;
-    assert_eq!(context.get_property(point, &x)?, Value::Int(3));
+    assert_eq!(context.get_property(point, "x")?, Value::Int(3));
+    let y: i32 = context.get(point, "y")?;
+    assert_eq!(y, 4);
     // docs:end read-result
     Ok(())
 }
@@ -60,24 +61,14 @@ fn call_function() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = Runtime::new_with_host_services(SystemHost::default());
     let context = runtime.new_context()?;
     // docs:start call-function
-    // Define a function in JavaScript.
+    // Define a function in JavaScript and invoke it as a method on the global object.
     context.eval(
         "function greet(name, times) { return ('hi ' + name + ' ').repeat(times).trim(); }",
     )?;
 
-    // Look it up on the global object and check that it is callable.
     let global = context.global_object()?;
-    let key = runtime.intern_property_key("greet")?;
-    let Value::Object(object) = context.get_property(&global, &key)? else {
-        panic!("greet is not an object");
-    };
-    let greet = runtime.as_callable(&object)?.expect("greet is callable");
-
-    // Call it with `this` undefined and two arguments.
-    let name = Value::String(JsString::try_from_utf8("Ada")?);
-    let result = context.call(&greet, Value::Undefined, &[name, Value::Int(2)])?;
-    let text = context.to_js_string(&result)?;
-    assert_eq!(text.to_utf8_lossy(), "hi Ada hi Ada");
+    let text: String = context.call_method(&global, "greet", ("Ada", 2))?;
+    assert_eq!(text, "hi Ada hi Ada");
     // docs:end call-function
     Ok(())
 }

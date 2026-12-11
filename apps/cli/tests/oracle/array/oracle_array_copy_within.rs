@@ -39,7 +39,7 @@ fn array_copy_within_boxing_native_errors_and_user_throws_use_pinned_realms() {
     let Value::Object(result) = caller
         .call(
             &method,
-            Value::Object(receiver.try_clone().expect("duplicate root")),
+            Value::Object(receiver.clone()),
             &[Value::Int(0), Value::Int(1)],
         )
         .expect("cross-realm Array.copyWithin call")
@@ -84,7 +84,7 @@ fn array_copy_within_boxing_native_errors_and_user_throws_use_pinned_realms() {
     );
     assert_eq!(
         runtime.get_prototype_of(&set_error).unwrap(),
-        Some(defining_type_error.try_clone().expect("duplicate root")),
+        Some(defining_type_error.clone()),
         "Array.copyWithin Set TypeError did not use the method defining realm",
     );
 

@@ -115,7 +115,7 @@ pub(super) fn broadcast(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw>
             let record = typed::buffer(cx.heap, object);
             match &record.store {
                 Store::Shared(bytes) => (bytes.clone(), record.max),
-                Store::Owned(_) => unreachable!("a shared buffer"),
+                Store::Owned(_) | Store::Static(_) => unreachable!("a shared buffer"),
             }
         }
         _ => return Err(error::object_expected(cx, "ArrayBuffer")),
@@ -258,8 +258,8 @@ impl Runtime {
         max: Option<usize>,
         value: f64,
     ) -> Result<(), Throw> {
-        let cx = self.cx();
-        let prototype = cx.realm.intrinsic(Intrinsic::SharedArrayBufferPrototype);
+        let mut cx = self.cx();
+        let prototype = cx.ensure_intrinsic_throw(Intrinsic::SharedArrayBufferPrototype)?;
         let buffer = Buffer {
             store: Store::Shared(bytes),
             detached: false,

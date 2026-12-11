@@ -9,6 +9,16 @@ use crate::engine::value::JsString;
 /// Default filename used by the Rust convenience compile/eval APIs.
 pub const DEFAULT_EVAL_FILENAME: &str = "<input>";
 
+/// Whether `filename` carries a TypeScript source extension (`.ts`, `.mts`, `.cts`).
+#[must_use]
+pub fn is_typescript_filename(filename: &str) -> bool {
+    let bytes = filename.as_bytes();
+    let ends_ci = |ext: &[u8]| {
+        bytes.len() >= ext.len() && bytes[bytes.len() - ext.len()..].eq_ignore_ascii_case(ext)
+    };
+    ends_ci(b".ts") || ends_ci(b".mts") || ends_ci(b".cts")
+}
+
 /// Named source compilation options.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompileOptions {
@@ -16,14 +26,30 @@ pub struct CompileOptions {
     /// The code is freed once nothing names it (a REPL's line), instead of
     /// living as long as the runtime.
     pub transient: bool,
+    /// Strip TypeScript type syntax directly during single-pass parsing and
+    /// record explicit type/interface hints for Perceus & register lowering.
+    pub typescript: bool,
+    /// Enable Perceus ownership reuse, SROA, and `PackedStruct` lowering.
+    /// Defaults to `true`; set to `false` for pure-GC differential testing.
+    pub perceus: bool,
+    /// Emit Perceus / `PackedStruct` fallback warnings (`--perceus-warn`).
+    pub perceus_warn: bool,
+    /// Emit per-function Perceus / `PackedStruct` summary report (`--perceus-report`).
+    pub perceus_report: bool,
 }
 
 impl CompileOptions {
     #[must_use]
     pub fn new(filename: impl Into<String>) -> Self {
+        let filename = filename.into();
+        let typescript = is_typescript_filename(&filename);
         Self {
-            filename: filename.into(),
+            filename,
             transient: false,
+            typescript,
+            perceus: true,
+            perceus_warn: false,
+            perceus_report: false,
         }
     }
 
@@ -31,6 +57,41 @@ impl CompileOptions {
     #[must_use]
     pub fn transient(mut self) -> Self {
         self.transient = true;
+        self
+    }
+
+    /// These options with [`CompileOptions::typescript`] enabled.
+    #[must_use]
+    pub fn typescript(mut self) -> Self {
+        self.typescript = true;
+        self
+    }
+
+    /// Explicitly set [`CompileOptions::typescript`].
+    #[must_use]
+    pub fn with_typescript(mut self, typescript: bool) -> Self {
+        self.typescript = typescript;
+        self
+    }
+
+    /// Explicitly set [`CompileOptions::perceus`].
+    #[must_use]
+    pub fn with_perceus(mut self, perceus: bool) -> Self {
+        self.perceus = perceus;
+        self
+    }
+
+    /// Enable [`CompileOptions::perceus_warn`].
+    #[must_use]
+    pub fn perceus_warn(mut self) -> Self {
+        self.perceus_warn = true;
+        self
+    }
+
+    /// Enable [`CompileOptions::perceus_report`].
+    #[must_use]
+    pub fn perceus_report(mut self) -> Self {
+        self.perceus_report = true;
         self
     }
 }

@@ -59,6 +59,8 @@ impl SharedBytes {
 pub enum Store {
     Owned(Vec<u8>),
     Shared(Arc<SharedBytes>),
+    /// Immutable zero-copy slice (e.g. XIP Flash asset pack).
+    Static(&'static [u8]),
 }
 
 /// An `ArrayBuffer` or `SharedArrayBuffer` record.
@@ -79,6 +81,14 @@ impl Buffer {
         }
     }
 
+    pub fn from_static(bytes: &'static [u8]) -> Buffer {
+        Buffer {
+            store: Store::Static(bytes),
+            detached: false,
+            max: None,
+        }
+    }
+
     pub fn shared(len: usize, max: Option<usize>) -> Buffer {
         Buffer {
             store: Store::Shared(SharedBytes::new(len, max.unwrap_or(len))),
@@ -91,10 +101,15 @@ impl Buffer {
         matches!(self.store, Store::Shared(_))
     }
 
+    pub fn is_immutable(&self) -> bool {
+        matches!(self.store, Store::Static(_))
+    }
+
     pub fn len(&self) -> usize {
         match &self.store {
             Store::Owned(bytes) => bytes.len(),
             Store::Shared(shared) => shared.len(),
+            Store::Static(bytes) => bytes.len(),
         }
     }
 
@@ -106,6 +121,7 @@ impl Buffer {
         match &self.store {
             Store::Owned(bytes) => bytes.capacity(),
             Store::Shared(shared) => shared.capacity(),
+            Store::Static(_) => 0,
         }
     }
 
@@ -117,6 +133,7 @@ impl Buffer {
         }
         match &self.store {
             Store::Owned(bytes) => out.copy_from_slice(&bytes[offset..offset + out.len()]),
+            Store::Static(bytes) => out.copy_from_slice(&bytes[offset..offset + out.len()]),
             Store::Shared(shared) => {
                 for (index, byte) in out.iter_mut().enumerate() {
                     *byte = shared.byte(offset + index).load(Ordering::Relaxed);
@@ -133,6 +150,7 @@ impl Buffer {
         }
         match &mut self.store {
             Store::Owned(bytes) => bytes[offset..offset + data.len()].copy_from_slice(data),
+            Store::Static(_) => {}
             Store::Shared(shared) => {
                 for (index, byte) in data.iter().enumerate() {
                     shared.byte(offset + index).store(*byte, Ordering::Relaxed);
@@ -148,6 +166,7 @@ impl Buffer {
         }
         match &mut self.store {
             Store::Owned(bytes) => bytes.copy_within(from..from + len, to),
+            Store::Static(_) => {}
             Store::Shared(_) => {
                 let mut temporary = vec![0; len];
                 self.read(from, &mut temporary);
@@ -156,10 +175,11 @@ impl Buffer {
         }
     }
 
-    /// The owned bytes, for bulk work (`None` for a shared buffer).
+    /// The contiguous readable bytes, for bulk work (`None` for a shared buffer).
     pub fn owned_slice(&self) -> Option<&[u8]> {
         match &self.store {
             Store::Owned(bytes) => Some(bytes),
+            Store::Static(bytes) => Some(bytes),
             Store::Shared(_) => None,
         }
     }
@@ -167,7 +187,7 @@ impl Buffer {
     pub fn owned_slice_mut(&mut self) -> Option<&mut Vec<u8>> {
         match &mut self.store {
             Store::Owned(bytes) => Some(bytes),
-            Store::Shared(_) => None,
+            Store::Static(_) | Store::Shared(_) => None,
         }
     }
 

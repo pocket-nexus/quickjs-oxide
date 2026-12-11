@@ -16,10 +16,8 @@ pass rate is 79.815%.
 - **Zero `unsafe`.** Every crate in the workspace sets
   `unsafe_code = "forbid"`, so the compiler rejects `unsafe` anywhere in the
   engine, the CLI and the WebAssembly bindings. The collector, the compiler,
-  the loop, the regular expression engine and the Unicode tables are all safe
-  Rust; the only third-party code in the engine is `num-bigint` and
-  `num-traits`, for the front end's BigInt literals and the embedding API's
-  BigInt values.
+  the loop, the BigInt arithmetic, the regular expression engine and the Unicode
+  tables are all safe Rust.
 - **Performance close to QuickJS.** On the 37 fixed-work programs of the
   V8 v7, Octane 2.0 and AWFY suites, quickjs-oxide takes 0.94× QuickJS
   2026-06-04's time over V8 v7's eight programs, 1.15× over Octane's 15 and
@@ -75,16 +73,14 @@ quickjs-oxide-host = "0.4"
 ```
 
 ```rust
-use quickjs_oxide::engine::api::core::{Runtime, Value};
+use quickjs_oxide::Runtime;
 use quickjs_oxide_host::SystemHost;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = Runtime::new_with_host_services(SystemHost::default());
     let context = runtime.new_context()?;
-    let value = context.eval("[1, 2, 3].map((x) => x * 2).join()")?;
-    if let Value::String(text) = value {
-        println!("{}", text.to_utf8_lossy()); // 2,4,6
-    }
+    let text: String = context.eval_as("[1, 2, 3].map((x) => x * 2).join()")?;
+    println!("{text}"); // 2,4,6
     Ok(())
 }
 ```
@@ -93,13 +89,13 @@ A Rust closure becomes a JavaScript function; its arguments are converted
 to the closure's parameter types:
 
 ```rust
-use quickjs_oxide::engine::api::core::{Runtime, Scope};
+use quickjs_oxide::{Runtime, Scope};
 
 let runtime = Runtime::new();
 let context = runtime.context();
 let global = context.global_object()?;
 context.define_function(&global, "add", 2, |_: &mut Scope<'_>, a: f64, b: f64| Ok(a + b))?;
-assert_eq!(context.eval("add(40, 2)")?.as_number(), Some(42.0));
+assert_eq!(context.eval_as::<f64>("add(40, 2)")?, 42.0);
 ```
 
 `examples/eval.rs` handles every completion value and uncaught exceptions;

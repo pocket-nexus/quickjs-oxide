@@ -165,6 +165,7 @@ impl<'source> Parser<'source> {
             break;
         }
         self.emit_instruction(Instruction::Dup)?;
+        let _ = self.try_consume_ts_call_type_arguments()?;
         let no_arguments_span = self.current().span;
         let (arguments, construct_span) = if self.is_punctuator(Punctuator::LeftParen) {
             let call_span = self.current().span;
@@ -258,6 +259,26 @@ impl<'source> Parser<'source> {
                 IdentifierAccess::Get,
             )?;
             self.emit_instruction(Instruction::CallClassInstanceInitializer)?;
+            if self.typescript {
+                let derived_props = {
+                    let mut cur = Some(self.current_function);
+                    let mut found = Vec::new();
+                    while let Some(fid) = cur {
+                        if self.functions[fid].derived_class_constructor {
+                            found = self.functions[fid].context.ts_ctor_param_props.clone();
+                            break;
+                        }
+                        cur = self.functions[fid].parent.map(|p| p.function);
+                    }
+                    found
+                };
+                for (param_name, param_span) in &derived_props {
+                    let key_str = self.names.js_string(*param_name)?;
+                    let key = self.add_constant(IrConstant::Primitive(Value::String(key_str)))?;
+                    self.emit_identifier(*param_name, *param_span, IdentifierAccess::Get)?;
+                    self.emit_instruction(Instruction::DefineField(key))?;
+                }
+            }
             self.anonymous_function_definition = None;
             return Ok(());
         }

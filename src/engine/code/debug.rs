@@ -6,6 +6,7 @@
 //! coordinates (which have different ECMAScript line-terminator semantics)
 //! from leaking into runtime debug metadata.
 
+#[cfg(feature = "compiler")]
 use crate::source::LineColumn;
 
 /// Runtime-wide policy for the currently represented, JS-observable portion
@@ -25,6 +26,7 @@ pub enum DebugInfoMode {
 }
 
 /// One absolute typed entry in a bytecode PC-to-source table.
+#[cfg(feature = "compiler")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Pc2LineEntry {
     pub pc: u32,
@@ -32,12 +34,14 @@ pub struct Pc2LineEntry {
 }
 
 /// Debug position of a function definition and marked bytecode instructions.
+#[cfg(feature = "compiler")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pc2LineTable {
     pub definition: LineColumn,
     pub entries: Box<[Pc2LineEntry]>,
 }
 
+#[cfg(feature = "compiler")]
 impl Pc2LineTable {
     #[must_use]
     pub fn new(definition: LineColumn, entries: impl Into<Box<[Pc2LineEntry]>>) -> Self {
@@ -49,7 +53,6 @@ impl Pc2LineTable {
 
     /// Match QuickJS `find_line_num`: the last entry whose PC is no greater
     /// than the queried PC wins. A missing current PC uses the definition site.
-    #[cfg(test)]
     #[must_use]
     pub fn lookup(&self, pc: Option<u32>) -> LineColumn {
         let Some(pc) = pc else {
@@ -63,7 +66,7 @@ impl Pc2LineTable {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use super::{LineColumn, Pc2LineEntry, Pc2LineTable};
     use crate::source::DebugMetadataError;

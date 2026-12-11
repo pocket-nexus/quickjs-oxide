@@ -4,7 +4,12 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from oxbench.compile_probe import exact_git_root, manifest_files, validate_frozen_source
+from oxbench.compile_probe import (
+    engine_dependency_spec,
+    exact_git_root,
+    manifest_files,
+    validate_frozen_source,
+)
 from oxbench.common import digest
 
 
@@ -41,6 +46,22 @@ class CompileProbeIdentityTests(unittest.TestCase):
         for name in ["../lib.rs", "/lib.rs", "./lib.rs"]:
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "unsafe"):
                 manifest_files({"files": {name: self.files["lib.rs"]}})
+
+    def test_engine_dependency_spec_enables_compiler_features_when_present(self):
+        manifest = self.root / "Cargo.toml"
+        manifest.write_text('[package]\nname = "quickjs-oxide"\n[features]\ndefault = []\n')
+        self.assertEqual(
+            engine_dependency_spec(self.root),
+            f'quickjs-oxide={{path="{self.root}",default-features=false}}',
+        )
+        manifest.write_text(
+            '[package]\nname = "quickjs-oxide"\n[features]\n'
+            'default = ["compiler", "typescript"]\ncompiler = []\ntypescript = ["compiler"]\n'
+        )
+        self.assertEqual(
+            engine_dependency_spec(self.root),
+            f'quickjs-oxide={{path="{self.root}",default-features=false,features=["compiler", "typescript"]}}',
+        )
 
 
 if __name__ == "__main__":

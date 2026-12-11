@@ -145,7 +145,7 @@ pub(super) fn catch(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
 /// `Promise.prototype.finally(onFinally)`.
 pub(super) fn finally(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let this = site.this(cx);
-    if this.as_object().is_none() {
+    if !this.is_any_object() {
         return Err(error::type_error(cx, "not an object"));
     }
     let on_finally = site.arg(cx, 0);

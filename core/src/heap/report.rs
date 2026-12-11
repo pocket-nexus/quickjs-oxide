@@ -10,6 +10,23 @@ use super::Heap;
 use super::arena::{Arena, Record};
 use super::gc::GcStats;
 
+/// Perceus RC and `PackedStruct` runtime counters (populated when built with
+/// `--features perceus-stats`; all zeros otherwise).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PerceusStats {
+    pub drop_reg_calls: u64,
+    pub eager_drops_object: u64,
+    pub eager_drops_packed: u64,
+    pub reuse_object_hits: u64,
+    pub reuse_object_misses: u64,
+    pub reuse_spread_hits: u64,
+    pub reuse_spread_misses: u64,
+    pub packed_allocs: u64,
+    pub reuse_packed_hits: u64,
+    pub reuse_packed_misses: u64,
+    pub packed_inflations: u64,
+}
+
 /// One typed arena's records and storage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ArenaReport {
@@ -78,6 +95,7 @@ pub struct CodeReport {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MemoryReport {
     pub objects: ArenaReport,
+    pub packed: ArenaReport,
     pub shapes: ArenaReport,
     pub strings: ArenaReport,
     pub symbols: ArenaReport,
@@ -119,9 +137,10 @@ pub struct MemoryReport {
 
 impl MemoryReport {
     /// The arenas by name, in report order.
-    pub fn arenas(&self) -> [(&'static str, &ArenaReport); 9] {
+    pub fn arenas(&self) -> [(&'static str, &ArenaReport); 10] {
         [
             ("objects", &self.objects),
+            ("packed", &self.packed),
             ("shapes", &self.shapes),
             ("strings", &self.strings),
             ("symbols", &self.symbols),
@@ -159,6 +178,12 @@ impl Heap {
         }
         MemoryReport {
             objects: ArenaReport::of(&self.objects),
+            packed: ArenaReport {
+                live: self.packed.live_count(),
+                capacity: self.packed.slot_count(),
+                used_bytes: self.packed.used_bytes(),
+                reserved_bytes: self.packed.bytes(),
+            },
             shapes: ArenaReport::of(&self.shapes),
             strings: ArenaReport::of(&self.strings),
             symbols: ArenaReport::of(&self.symbols),

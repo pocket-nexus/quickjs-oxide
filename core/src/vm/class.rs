@@ -194,7 +194,7 @@ fn class_op_rooted(
         }
         Opcode::CheckDerivedReturn => {
             let value = reg(cx, frame, insn.a);
-            if value.as_object().is_some() {
+            if value.is_any_object() {
                 return Ok(());
             }
             if !value.is_undefined() {
@@ -500,13 +500,14 @@ fn make_class(
             let parent_object = parent.as_object().unwrap();
             let names = cx.realm.names;
             let prototype = object::get_property(cx, parent_object, Names::key(names.prototype))?;
-            if prototype.as_object().is_none() && !prototype.is_null() {
+            if !prototype.is_any_object() && !prototype.is_null() {
                 return Err(error::type_error(
                     cx,
                     "parent prototype must be an object or null",
                 ));
             }
-            (prototype.as_object(), parent_object)
+            let prototype_obj = object::as_object_or_inflate(cx, prototype)?;
+            (prototype_obj, parent_object)
         }
     } else {
         (

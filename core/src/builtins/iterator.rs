@@ -61,6 +61,16 @@ pub(crate) fn create_array_iterator(
     object: Value,
     kind: ArrayIterKind,
 ) -> Result<Value, Throw> {
+    if !cx
+        .realm
+        .is_lazy_installed(crate::runtime::LazyGroup::IteratorHelpers)
+    {
+        let mark = cx.heap.roots().mark();
+        cx.heap.roots().push(object);
+        let res = super::ensure_lazy_group(cx, crate::runtime::LazyGroup::IteratorHelpers);
+        cx.heap.roots().truncate(mark);
+        res.map_err(|err| error::heap_error(cx, err))?;
+    }
     let prototype = cx.realm.intrinsic(Intrinsic::ArrayIteratorPrototype);
     cx.heap
         .alloc_internal(
@@ -167,6 +177,16 @@ pub(crate) fn typed_array_length(cx: &mut Cx<'_>, object: ObjectId) -> Result<Op
 /// string (`undefined` once done) and the next index.
 pub(super) fn string_iterator(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let string = super::this_string(cx, &site)?;
+    if !cx
+        .realm
+        .is_lazy_installed(crate::runtime::LazyGroup::IteratorHelpers)
+    {
+        let mark = cx.heap.roots().mark();
+        cx.heap.roots().push(Value::string(string));
+        let res = super::ensure_lazy_group(cx, crate::runtime::LazyGroup::IteratorHelpers);
+        cx.heap.roots().truncate(mark);
+        res.map_err(|err| error::heap_error(cx, err))?;
+    }
     let prototype = cx.realm.intrinsic(Intrinsic::StringIteratorPrototype);
     cx.heap
         .alloc_internal(

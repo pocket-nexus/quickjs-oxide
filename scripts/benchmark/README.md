@@ -94,6 +94,52 @@ time ratio to `--reference` and, with `--instructions`, its instruction ratio
 to four places, followed by the geometric means. A workload with any failed
 sample shows `fail`.
 
+## ts-suite
+
+```sh
+python3 scripts/benchmark/bench.py ts-suite build --edition js --group all --oracle node --output target/ts-suite-js
+python3 scripts/benchmark/bench.py ts-suite build --edition ts --group all --oracle node --output target/ts-suite-ts
+python3 scripts/benchmark/bench.py ts-suite table \
+  target/ts-bench-js/results.json target/ts-bench-ts/results.json \
+  --memory-results target/ts-mem-js.json target/ts-mem-ts.json \
+  --reference qjs_js --gate zero-tax
+```
+
+`ts-suite build` generates paired, strictly symmetric workloads in erasable
+TypeScript (`--edition ts`) and 1:1 type-erased JavaScript (`--edition js`)
+together with a `run`/`memory` manifest. Both editions use identical lexical
+constants (`const MASK = ...`) and identical ES2022 class field declarations,
+avoiding `const enum` vs runtime-object asymmetry or bundler constant folding.
+Both editions run unmodified on Node 23.6+ (`--oracle node`) and `qjs` with
+identical deterministic checksum lines; `--smoke` uses small iteration counts
+for build-time verification.
+
+`--group` selects one or more of four orthogonal axes (`all`, the default,
+selects the first three = 15 workloads; `all-f32` adds `f32` = 18 workloads):
+
+- `zero-tax` (`ts-zero-*`, 7 cases): compute, OOP, RegExp and `Float64Array`
+  programs (`richards`, `deltablue`, `crypto`, `raytrace`, `earley-boyer`,
+  `regexp`, `navier-stokes`) where untyped JS already gets inline-cache and flat
+  Perceus reuse — measures the pure overhead of direct `.ts` execution;
+- `structural` (`ts-struct-*`, 4 cases): programs (`packed-cloud`,
+  `nested-state`, `array-with`, `sroa-pipeline`) where TypeScript `interface`
+  schemas unlock `PackedSlab` density, nested state-tree Perceus reuse,
+  `ReuseArrayWith` or SROA beyond untyped JS analysis;
+- `polymorphic` (`ts-poly-*`, 4 cases): guardrail programs (`mixed-receivers`,
+  `width-subtypes`, `splay-nullable`, `shared-escape`) exercising mixed
+  `class`/literal dispatch, structural width subtypes, nullable recursive trees
+  and shared (`rc > 1`) copy-on-write escapes;
+- `f32` (`ts-f32-*`, 3 cases): opt-in `--features f32` single-precision
+  `Float32Array` + `: f32` register kernels (`heat-stencil`, `fir-filter`,
+  `spring-soa`).
+
+`ts-suite table` merges one or more `run` `results.json` files (and optional
+`memory --output` JSON files via `--memory-results` for cross-platform RSS KiB
+and GC collection counts), prints a grouped Markdown table with per-group
+geometric means relative to `--reference`, and optionally evaluates `--gate
+zero-tax` (exiting 1 if any `zero-tax` or `polymorphic` workload exceeds
+`--max-instr-ratio`, default `1.02`).
+
 ## fixed-matrix
 
 ```sh
@@ -194,10 +240,12 @@ python3 scripts/benchmark/bench.py memory --engine base=/tmp/oxide-base-target/r
   --engine candidate=target/release/qjs --markdown /tmp/oxide-memory.md
 ```
 
-Peak RSS of each `--engine NAME=PATH` over a `run` manifest (default
-`target/suite-matrix/manifest.json`; `--case` selects programs). The first
-engine is the reference of every ratio. QuickJS takes part only when named,
-for example `--engine quickjs=target/oracle/quickjs-2026-06-04/qjs`. Each
+Peak RSS of each `--engine NAME="PATH [ARGS...]"` over a `run` manifest
+(default `target/suite-matrix/manifest.json`; `--case` selects programs). The
+first engine is the reference of every ratio. Engines whose executable is
+`qjs-rt` (or named by `--oxc-engine NAME`) automatically receive precompiled
+`.oxc` images built with `--qjsc` (defaulting to `target/release/qjsc`). QuickJS
+takes part only when named, for example `--engine quickjs=target/oracle/quickjs-2026-06-04/qjs`. Each
 sample is one process started by a small C helper (`vfork`, `execvp`,
 `wait4`), so `ru_maxrss` is the measured process's own peak. Each engine that
 accepts `--gc-stats --memory-report` (`qjs`) runs once more per program for the

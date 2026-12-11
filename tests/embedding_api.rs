@@ -140,7 +140,7 @@ fn calls_construct_and_properties() {
         runtime.get_prototype_of(&instance).unwrap(),
         Some(
             match context
-                .get_property(&point, &runtime.intern_property_key("prototype").unwrap())
+                .get_property(&point, runtime.intern_property_key("prototype").unwrap())
                 .unwrap()
             {
                 Value::Object(prototype) => prototype,
@@ -249,7 +249,7 @@ fn symbols_and_conversions() {
     );
     let array = context.new_array().unwrap();
     assert!(matches!(
-        context.get_property(&array, &iterator.into()).unwrap(),
+        context.get_property(&array, &iterator).unwrap(),
         Value::Object(_)
     ));
     assert_eq!(
@@ -2331,4 +2331,2036 @@ fn into_js_makes_javascript_values() {
     );
     let failed: Result<i32, RuntimeError> = Err(RuntimeError::Invariant("x"));
     assert_eq!(failed.into_js(js), Err(RuntimeError::Invariant("x")));
+}
+
+mod typescript_direct {
+    use quickjs_oxide::engine::api::core::{
+        CompileOptions, EvalOptions, Runtime, RuntimeError, Value,
+    };
+
+    fn format_err(runtime: &Runtime, err: &RuntimeError) -> String {
+        match err {
+            RuntimeError::Exception(v) => {
+                String::from_utf8_lossy(&runtime.qjs_print_value_bytes(v).unwrap_or_default())
+                    .into_owned()
+            }
+            other => format!("{other}"),
+        }
+    }
+
+    #[test]
+    fn direct_typescript_executes_types_generics_classes_and_enums() {
+        let runtime = Runtime::new();
+        let context = runtime.context();
+
+        let source = r#"
+            declare const AMBIENT_IGNORED: number;
+            interface Identifiable {
+                readonly id: number;
+            }
+            type Mode = "fast" | "safe" | 0;
+            const enum Op {
+                Add = 10,
+                Sub = -3,
+                Tag = "ok",
+            }
+            enum Status {
+                Idle,
+                Active = 5,
+                Done,
+            }
+
+            function identity<T, U = string>(value: T, _unused?: U): T {
+                return value!;
+            }
+
+            const arrowAdd = (a: number, b: number = 2): number => (a + b) as number;
+            const genericArrow = <T extends number>(x: T): number => x * 2;
+
+            class Counter<T extends Identifiable> implements Identifiable {
+                public readonly id: number;
+                private count: number = 0;
+                declare ghostField: string;
+
+                constructor(public seed: number) {
+                    this.id = seed;
+                    this.count = seed;
+                }
+
+                public bump(this: Counter<T>, delta: number): number {
+                    this.count = this.count + delta;
+                    return this.count;
+                }
+            }
+
+            const c: Counter<Identifiable> = new Counter<Identifiable>(3);
+            const mode = "fast" satisfies Mode;
+            const total: number =
+                identity<number>(Op.Add) +
+                Op.Sub +
+                arrowAdd(4) +
+                genericArrow(5) +
+                c.bump(2) +
+                Status.Idle +
+                Status.Active +
+                Status.Done;
+            `${Op.Tag}:${mode}:${total}`
+        "#;
+
+        let value = context
+            .eval_with_options(source, &EvalOptions::new("app.ts"))
+            .unwrap_or_else(|e| panic!("TS failed: {}", format_err(&runtime, &e)));
+        let Value::String(text) = value else {
+            panic!("expected string result, got {value:?}");
+        };
+        assert_eq!(text.to_utf8_lossy(), "ok:fast:39");
+    }
+
+    #[test]
+    fn const_enum_inlines_to_load_int_without_get_field_or_object_alloc() {
+        let runtime = Runtime::new();
+        let source = br#"
+            const enum Flags {
+                Read = 1,
+                Write = 2,
+                Exec = 4,
+            }
+            function mask(): number {
+                return Flags.Read | Flags.Write | Flags.Exec;
+            }
+            mask();
+        "#;
+        let disasm = runtime
+            .disassemble_with_options(source, &CompileOptions::new("<eval>").typescript())
+            .expect("disassemble TypeScript");
+        assert!(
+            !disasm.contains("GetField"),
+            "expected const enum member accesses to inline without GetField:\n{disasm}"
+        );
+    }
+
+    #[test]
+    fn interface_guided_four_field_perceus_reuse_eliminates_allocations() {
+        let runtime = Runtime::new();
+        let context = runtime.context();
+        let source = br#"
+            interface Particle {
+                x: number;
+                y: number;
+                vx: number;
+                vy: number;
+            }
+
+            function stepParticle(p: Particle, dt: number): Particle {
+                return {
+                    x: p.x + p.vx * dt,
+                    y: p.y + p.vy * dt,
+                    vx: p.vx,
+                    vy: p.vy - dt,
+                };
+            }
+
+            function simulate(steps: number): number {
+                let p: Particle = { x: 0, y: 0, vx: 2, vy: 100 };
+                for (let i: number = 0; i < steps; i = i + 1) {
+                    p = stepParticle(p, 1);
+                }
+                return p.x + p.y + p.vx + p.vy;
+            }
+            simulate(1500)
+        "#;
+
+        let disasm = runtime
+            .disassemble(source, "physics.ts")
+            .expect("disassemble physics.ts");
+        assert!(
+            disasm.contains("ReusePackedStruct"),
+            "expected 4-field Particle interface to emit ReusePackedStruct:\n{disasm}"
+        );
+        assert!(
+            disasm.contains("NewPackedStruct") && disasm.contains("GetPackedSlot"),
+            "expected Particle interface to emit NewPackedStruct and GetPackedSlot:\n{disasm}"
+        );
+        assert!(
+            disasm.contains("CallPerceus"),
+            "expected simulate() to call stepParticle via CallPerceus:\n{disasm}"
+        );
+
+        let before = runtime.memory_report().unwrap();
+        let result = context
+            .eval_bytes_with_filename(source, "physics.ts")
+            .expect("run physics.ts");
+        let after = runtime.memory_report().unwrap();
+        assert_eq!(result, Value::Int(-972648));
+        if !Runtime::GC_STRESS_AVAILABLE {
+            assert_eq!(after.gc.collections, before.gc.collections);
+            assert!(
+                after.objects.live < before.objects.live + 25,
+                "expected 4-field Particle reuse (< +25 live objects across 1,500 steps), got {} -> {}",
+                before.objects.live,
+                after.objects.live
+            );
+        }
+    }
+
+    #[test]
+    fn typescript_module_strips_type_only_imports_and_exports() {
+        let runtime = Runtime::new();
+        let context = runtime.context();
+        let module_src = br#"
+            import type { NonExistentType } from "./does-not-exist-at-runtime.mts";
+            export interface Vec2 { x: number; y: number; }
+            export type Scalar = number;
+            export const answer: Scalar = 42;
+        "#;
+        let compiled = context
+            .compile_module_bytes_with_options(module_src, &CompileOptions::new("mod.mts"))
+            .expect("compile .mts module without loading type-only import");
+        let _ = context
+            .execute_module(&compiled)
+            .expect("execute .mts module without missing-file error");
+    }
+
+    #[test]
+    fn plain_javascript_rejects_typescript_annotations() {
+        let runtime = Runtime::new();
+        let context = runtime.context();
+        let err = context
+            .eval_with_filename("let x: number = 1;", "plain.js")
+            .expect_err("plain .js must reject TypeScript syntax");
+        let text = format_err(&runtime, &err);
+        assert!(
+            text.contains("SyntaxError"),
+            "expected SyntaxError on plain .js, got {text}"
+        );
+    }
+
+    #[test]
+    fn direct_ts_supports_param_props_overloads_and_unlabeled_optional_tuples() {
+        let ts_src = r#"
+            const enum Bias {
+                Neg = -7,
+            }
+            function decode(x: string): { n: number };
+            function decode(x: number): { n: number };
+            function decode(x: string | number): { n: number } {
+                return { n: typeof x === "string" ? x.length : x };
+            }
+            class Base {
+                constructor(public x: number, protected y: number = 4) {}
+            }
+            class Sub extends Base {
+                constructor(x: number);
+                constructor(x: number, y: number, z?: number);
+                constructor(x: number, y: number = 4, private readonly z: number = 5) {
+                    super(x as number, y);
+                }
+                sum([a = 1, b = 2]: [number?, number?]): number {
+                    return this.x + this.y + this.z + a + b - Bias.Neg;
+                }
+            }
+            const inst = new Sub(10);
+            `${inst.x}:${inst.sum([3])}:${decode("hello").n}`
+        "#;
+
+        let rt = Runtime::new();
+        let cx = rt.context();
+        let val = cx
+            .eval_with_options(ts_src, &EvalOptions::new("check.ts"))
+            .unwrap_or_else(|e| panic!("direct TS failed: {}", format_err(&rt, &e)));
+        let Value::String(s) = val else {
+            panic!("expected string from direct TS, got {val:?}");
+        };
+        assert_eq!(s.to_utf8_lossy(), "10:31:5");
+    }
+
+    #[test]
+    fn packed_struct_memory_density_and_zero_ic() {
+        let ts_source = br#"
+            interface Vec3 { x: number; y: number; z: number; }
+            interface Entity { id: number; x: number; y: number; active: boolean; tag: number; }
+
+            function buildAndSum(n: number): number {
+                const vecs: Vec3[] = [];
+                const ents: Entity[] = [];
+                for (let i: number = 0; i < n; i = i + 1) {
+                    vecs.push({ x: i, y: i * 2, z: i * 3 });
+                    ents.push({ id: i, x: i + 0.5, y: i - 0.5, active: (i & 1) === 0, tag: i * 7 });
+                }
+                let sum: number = 0;
+                for (let i: number = 0; i < n; i = i + 1) {
+                    const v: Vec3 = vecs[i];
+                    const e: Entity = ents[i];
+                    sum = sum + v.x + v.y + v.z + e.id + e.x + e.y + (e.active ? e.tag : 0);
+                }
+                (globalThis as any).__keep = [vecs, ents];
+                return sum;
+            }
+            buildAndSum(4000)
+        "#;
+
+        let js_source = br#"
+            function buildAndSum(n) {
+                const vecs = [];
+                const ents = [];
+                for (let i = 0; i < n; i = i + 1) {
+                    vecs.push({ x: i, y: i * 2, z: i * 3 });
+                    ents.push({ id: i, x: i + 0.5, y: i - 0.5, active: (i & 1) === 0, tag: i * 7 });
+                }
+                let sum = 0;
+                for (let i = 0; i < n; i = i + 1) {
+                    const v = vecs[i];
+                    const e = ents[i];
+                    sum = sum + v.x + v.y + v.z + e.id + e.x + e.y + (e.active ? e.tag : 0);
+                }
+                globalThis.__keep = [vecs, ents];
+                return sum;
+            }
+            buildAndSum(4000)
+        "#;
+
+        let ts_rt = Runtime::new();
+        let disasm = ts_rt
+            .disassemble(ts_source, "density.ts")
+            .expect("disassemble density.ts");
+        assert!(
+            disasm.contains("NewPackedStruct") && disasm.contains("GetPackedSlot"),
+            "expected NewPackedStruct and GetPackedSlot in density.ts:\n{disasm}"
+        );
+        let ts_res = ts_rt
+            .context()
+            .eval_bytes_with_filename(ts_source, "density.ts")
+            .expect("run density.ts");
+        let ts_mem = ts_rt.memory_report().unwrap();
+
+        let js_rt = Runtime::new();
+        let js_res = js_rt
+            .context()
+            .eval_bytes_with_filename(js_source, "density.js")
+            .expect("run density.js");
+        let js_mem = js_rt.memory_report().unwrap();
+
+        assert_eq!(ts_res, js_res);
+        assert!(
+            ts_mem.packed.live >= 8000,
+            "expected >= 8000 live packed structs, got {}",
+            ts_mem.packed.live
+        );
+        let ts_struct_bytes =
+            ts_mem.objects.used_bytes + ts_mem.values.used_slots * 8 + ts_mem.packed.used_bytes;
+        let js_struct_bytes = js_mem.objects.used_bytes + js_mem.values.used_slots * 8;
+        assert!(
+            ts_struct_bytes * 100 < js_struct_bytes * 65,
+            "expected >= 35% object+slot+packed live-byte savings for typed TS vs JS: ts={ts_struct_bytes}B, js={js_struct_bytes}B (ts_packed={}B)",
+            ts_mem.packed.used_bytes
+        );
+    }
+
+    #[test]
+    fn packed_struct_cold_inflation_preserves_identity_and_full_ecma262() {
+        let runtime = Runtime::new();
+        let context = runtime.context();
+        let source = br#"
+            interface Vec3 { x: number; y: number; z: number; }
+            interface Point2D { x: number; y: number; }
+
+            function read2D(p: Point2D): number {
+                return p.x * 10 + p.y;
+            }
+
+            function run(): string {
+                const a: Vec3 = { x: 1, y: 2, z: 3 };
+                const b: Vec3 = { x: 4, y: 5, z: 6 };
+                const c: Vec3 = { x: 7, y: 8, z: 9 };
+                const d: Vec3 = { x: 10, y: 20, z: 30 };
+
+                if (typeof a !== "object") return "fail-typeof";
+                if (!(a instanceof Object)) return "fail-instanceof";
+                if (Object.getPrototypeOf(a) !== Object.prototype) return "fail-proto";
+                if (Object.isFrozen(a) || Object.isSealed(a) || !Object.isExtensible(a)) return "fail-flags";
+                if (JSON.stringify(a) !== '{"x":1,"y":2,"z":3}') return "fail-json";
+                const { x, y, z } = a;
+                if (x !== 1 || y !== 2 || z !== 3) return "fail-destructure";
+                if (Object.keys(a).join(",") !== "x,y,z") return "fail-keys";
+                if (Object.values(a).join(",") !== "1,2,3") return "fail-values";
+                if (Object.entries(a).map((e: any) => e[0] + ":" + e[1]).join(",") !== "x:1,y:2,z:3") return "fail-entries";
+                const spread = { ...a, z: 99 };
+                if (spread.x !== 1 || spread.y !== 2 || spread.z !== 99) return "fail-spread";
+                if (read2D(a as any) !== 12) return "fail-subtype";
+
+                const map = new Map();
+                const wm = new WeakMap();
+                map.set(a, "alpha");
+                wm.set(a, "weak-alpha");
+                const refA = a;
+
+                (a as any).x = "not-a-number";
+                if (a !== refA) return "fail-identity-type";
+                if (a.x !== ("not-a-number" as any) || a.y !== 2 || a.z !== 3) return "fail-inflated-read";
+                if (map.get(a) !== "alpha" || wm.get(a) !== "weak-alpha") return "fail-map-after-inflate";
+
+                (a as any).extra = 42;
+                if (Object.keys(a).join(",") !== "x,y,z,extra") return "fail-extra-keys";
+                delete (a as any).y;
+                if ("y" in a || a.y !== undefined) return "fail-delete";
+                Object.defineProperty(a, "z", { get() { return 777; } });
+                if (a.z !== 777) return "fail-getter";
+
+                const frozen = Object.freeze(b);
+                if (frozen !== b || !Object.isFrozen(b) || !Object.isSealed(b) || Object.isExtensible(b)) {
+                    return "fail-freeze";
+                }
+
+                (c as any).tag = "proto";
+                const child = Object.create(c);
+                if (Object.getPrototypeOf(child) !== c) return "fail-proto-identity";
+                if (child.x !== 7 || child.tag !== "proto") return "fail-proto-lookup";
+
+                const prox = new Proxy(d, {
+                    get(target: any, prop: any) {
+                        return prop === "x" ? target.x * 100 : target[prop];
+                    },
+                });
+                if (prox.x !== 1000 || prox.y !== 20) return "fail-proxy";
+
+                let fk = "";
+                for (const k in d) fk += k;
+                if (fk !== "xyz") return "fail-for-in";
+                const assigned = Object.assign({}, d);
+                if (assigned.x !== 10 || assigned.y !== 20 || assigned.z !== 30) return "fail-assign";
+
+                return "ok";
+            }
+            run()
+        "#;
+        let result = context
+            .eval_bytes_with_filename(source, "inflate.ts")
+            .expect("run inflate.ts");
+        let Value::String(s) = result else {
+            panic!("expected string result, got {result:?}");
+        };
+        assert_eq!(s.to_utf8_lossy(), "ok");
+    }
+
+    #[test]
+    fn tree_perceus_nested_state_zero_alloc_and_shared_fallback() {
+        let runtime = Runtime::new();
+        let context = runtime.context();
+        let source = br#"
+            interface User {
+                x: number;
+                y: number;
+                score: number;
+            }
+            interface AppState {
+                tick: number;
+                user: User;
+            }
+
+            function bumpScore(state: AppState): AppState {
+                return {
+                    ...state,
+                    tick: state.tick + 1,
+                    user: {
+                        ...state.user,
+                        score: state.user.score + 1,
+                    },
+                };
+            }
+
+            function readScore(state: AppState): number {
+                const u = state.user;
+                return u.x + u.y + u.score;
+            }
+
+            function run(n: number): number {
+                let state: AppState = { tick: 0, user: { x: 1, y: 2, score: 0 } };
+                let total: number = 0;
+                for (let i: number = 0; i < n; i = i + 1) {
+                    state = bumpScore(state);
+                    total = total + readScore(state);
+                }
+                return state.tick * 1000 + state.user.score + (total > 0 ? 1 : 0);
+            }
+
+            function testSharedFallback(): string {
+                let state: AppState = { tick: 10, user: { x: 1, y: 2, score: 5 } };
+                const snap: AppState = state;
+                const next: AppState = bumpScore(state);
+                if (snap.tick !== 10 || snap.user.score !== 5) return "mutated-snap";
+                if (next.tick !== 11 || next.user.score !== 6) return "bad-next";
+                return "ok";
+            }
+
+            testSharedFallback() + ":" + run(20000)
+        "#;
+
+        let disasm = runtime
+            .disassemble(source, "nested_tree.ts")
+            .expect("disassemble nested_tree.ts");
+        assert!(
+            disasm.contains("TakeUniqueSlot")
+                && disasm.contains("ReuseSpreadLit")
+                && disasm.contains("GetPackedSlot")
+                && disasm.contains("NewPackedStruct")
+                && disasm.contains("CallPerceus"),
+            "expected Tree-Perceus opcodes in nested_tree.ts:\n{disasm}"
+        );
+
+        let before = runtime.memory_report().unwrap();
+        let result = context
+            .eval_bytes_with_filename(source, "nested_tree.ts")
+            .expect("run nested_tree.ts");
+        let after = runtime.memory_report().unwrap();
+        let Value::String(s) = result else {
+            panic!("expected string result, got {result:?}");
+        };
+        assert_eq!(s.to_utf8_lossy(), "ok:20020001");
+
+        if !Runtime::GC_STRESS_AVAILABLE {
+            assert_eq!(
+                after.gc.collections, before.gc.collections,
+                "expected 0 GC collections across 20,000 nested state updates"
+            );
+            assert!(
+                after.objects.live < before.objects.live + 30,
+                "expected zero-alloc nested updates (objects {} -> {})",
+                before.objects.live,
+                after.objects.live
+            );
+            assert!(
+                after.packed.live < before.packed.live + 20,
+                "expected zero-alloc nested updates (packed {} -> {})",
+                before.packed.live,
+                after.packed.live
+            );
+        }
+    }
+
+    #[test]
+    fn local_plain_literal_sroa_zero_alloc_and_var_tdz() {
+        let runtime = Runtime::new();
+        let context = runtime.context();
+        let source = br#"
+            function kernel(n) {
+                let acc = 0;
+                for (let i = 0; i < n; i = i + 1) {
+                    const d = { x: i + 1, y: i + 2, z: i + 3 };
+                    acc = acc + d.x + d.y + d.z;
+                }
+                return acc;
+            }
+            function varBeforeInit(cond) {
+                if (cond) {
+                    return o.x;
+                }
+                var o = { x: 42 };
+                return o.x;
+            }
+            let threw = false;
+            try {
+                varBeforeInit(true);
+            } catch (e) {
+                threw = e instanceof TypeError;
+            }
+            if (!threw || varBeforeInit(false) !== 42) {
+                throw new Error("var TDZ/dominance broken");
+            }
+            kernel(20000)
+        "#;
+
+        let disasm = runtime
+            .disassemble(source, "sroa.js")
+            .expect("disassemble sroa.js");
+        assert!(
+            !disasm.contains("NewObjectLit") || disasm.matches("NewObjectLit").count() <= 1,
+            "expected SROA to eliminate NewObjectLit in kernel():\n{disasm}"
+        );
+
+        let before = runtime.memory_report().unwrap();
+        let result = context
+            .eval_bytes_with_filename(source, "sroa.js")
+            .expect("run sroa.js");
+        let after = runtime.memory_report().unwrap();
+        assert_eq!(result, Value::Int(600_090_000));
+        if !Runtime::GC_STRESS_AVAILABLE {
+            assert_eq!(after.gc.collections, before.gc.collections);
+            assert!(
+                after.objects.live < before.objects.live + 25,
+                "expected 0 loop object allocations under SROA: {} -> {}",
+                before.objects.live,
+                after.objects.live
+            );
+        }
+    }
+
+    fn eval_printed(filename: &str, source: &str, perceus: bool) -> Result<String, String> {
+        let runtime = Runtime::new();
+        let context = runtime.context();
+        let options = EvalOptions::new(filename).with_perceus(perceus);
+        match context.eval_with_options(source, &options) {
+            Ok(value) => {
+                runtime
+                    .run_jobs()
+                    .map_err(|e| format!("jobs error: {e:?}"))?;
+                runtime
+                    .print_value(&value)
+                    .map_err(|e| format!("print error: {e:?}"))
+            }
+            Err(RuntimeError::Exception(exc)) => {
+                let msg = runtime
+                    .print_value(&exc)
+                    .unwrap_or_else(|_| format!("{exc:?}"));
+                Err(format!("Exception({msg})"))
+            }
+            Err(other) => Err(format!("RuntimeError({other:?})")),
+        }
+    }
+
+    fn assert_perceus_on_off_equal(filename: &str, source: &str) -> String {
+        let on = eval_printed(filename, source, true);
+        let off = eval_printed(filename, source, false);
+        assert_eq!(
+            on, off,
+            "Perceus ON vs OFF semantic drift in {filename}:\n  ON:  {on:?}\n  OFF: {off:?}"
+        );
+        on.expect("expected normal completion")
+    }
+
+    #[test]
+    fn perceus_concat_n_single_operand_and_sroa_across_calls() {
+        // 1. Regression for pure-JS `ConcatN (c=1)` UAF: a 1-part template literal
+        //    on an existing string returns the original string without fresh allocation.
+        let concat_src = r#"
+            function makeKey(prefix, n) {
+                let out = "";
+                const shared = prefix + "_" + n;
+                for (let i = 0; i < 64; i++) {
+                    const tmp = `${shared}`;
+                    out = tmp;
+                }
+                return shared + ":" + out;
+            }
+            const kept = [];
+            for (let i = 0; i < 32; i++) {
+                kept.push(makeKey("hello_world", i));
+            }
+            kept[0] + "|" + kept[31]
+        "#;
+        let out = assert_perceus_on_off_equal("concat_n_uaf.js", concat_src);
+        assert_eq!(
+            out,
+            "\"hello_world_0:hello_world_0|hello_world_31:hello_world_31\""
+        );
+
+        // 2. Regression for SROA / parking registers placed inside overlapping call windows:
+        //    live SROA'd fields must survive arbitrary nested calls with many arguments.
+        let sroa_call_src = r#"
+            function leaf(a, b, c, d, e, f) {
+                return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6;
+            }
+            function mid(x, y) {
+                const t = { p: x + 1, q: y + 2 };
+                const r = leaf(t.p, t.q, x, y, x - y, x + y);
+                return r + t.p * 10 + t.q * 100;
+            }
+            function driver(n) {
+                let sum = 0;
+                for (let i = 0; i < n; i++) {
+                    const d = { x: i + 1, y: i + 2, z: i + 3 };
+                    const m = mid(d.x, d.y);
+                    sum += d.x + d.y + d.z + m;
+                }
+                return sum;
+            }
+            driver(50)
+        "#;
+        assert_perceus_on_off_equal("sroa_calls.js", sroa_call_src);
+    }
+
+    #[test]
+    fn packed_struct_polymorphic_get_slot_and_weakref() {
+        // Regression for polymorphic `GetPackedSlot (is_prim=1)` reading an `Any` field
+        // holding a unique `PackedStruct`, plus native-call `cx.heap.has_unique()` saturation
+        // (WeakRef / WeakMap).
+        let src = r#"
+            interface NumBox { a: number; }
+            interface AnyBox { a: any; }
+            interface Inner { v: number; }
+
+            function readA(o: NumBox): any {
+                return o.a;
+            }
+
+            function run(): string {
+                const numBox: NumBox = { a: 42 };
+                const inner: Inner = { v: 99 };
+                const anyBox: AnyBox = { a: inner };
+                // Polymorphic call passes `AnyBox` to a function lowered with `GetPackedSlot (is_prim=1)`.
+                const leaked = readA(anyBox as any);
+                const wr = new WeakRef(leaked);
+                const wm = new WeakMap();
+                wm.set(leaked, "tag");
+                const extra: NumBox = { a: 1 };
+                // Force allocations & let `anyBox` die while `leaked` is still held via WeakRef/WeakMap.
+                let acc = readA(numBox) + readA(extra);
+                for (let i = 0; i < 64; i++) {
+                    const tmp: Inner = { v: i };
+                    acc += tmp.v;
+                }
+                return [leaked.v, wr.deref()?.v, wm.get(leaked), acc].join(",");
+            }
+            run()
+        "#;
+        let out = assert_perceus_on_off_equal("poly_get_slot.ts", src);
+        assert_eq!(out, "\"99,99,tag,2059\"");
+    }
+
+    #[test]
+    fn packed_struct_mega_ic_and_fast_reuse_differential() {
+        let src = r#"
+            interface Pair { a: number; b: number; }
+            interface ReorderedPair { b: number; extra: boolean; a: number; }
+            class ClassPair {
+                a: number;
+                b: number;
+                constructor(a: number, b: number) { this.a = a; this.b = b; }
+            }
+
+            function sumPair(p: Pair): number {
+                return p.a + p.b;
+            }
+
+            function stepPair(p: Pair, d: number): Pair {
+                return { a: p.a + d, b: p.b + d * 2 };
+            }
+
+            function run(): string {
+                const packed: Pair = { a: 1, b: 2 };
+                const reordered: ReorderedPair = { b: 20, extra: true, a: 10 };
+                const cls = new ClassPair(100, 200);
+                const plain: any = Object.assign(Object.create(Object.prototype), { a: 7, b: 8 });
+                let log = 0;
+                for (let i = 0; i < 8; i++) {
+                    log += sumPair(packed) + sumPair(reordered) + sumPair(cls) + sumPair(plain);
+                }
+                // Transition `plain` to dictionary mode via `delete`, then install an accessor on `cls`.
+                delete plain.a;
+                plain.a = 70;
+                let getterHits = 0;
+                Object.defineProperty(cls, "a", {
+                    get() { getterHits++; return 500; },
+                    configurable: true,
+                });
+                const proxy = new Proxy({ a: 3, b: 4 }, {
+                    get(t, k, r) {
+                        const v = Reflect.get(t, k, r);
+                        return typeof v === "number" ? v * 10 : v;
+                    }
+                });
+                const afterInvalidation = sumPair(plain) + sumPair(cls) + sumPair(proxy);
+
+                // Exercise `ReusePackedStruct` both via `CallPerceus` and via dynamic `Call` on shared alias.
+                let cur: Pair = { a: 5, b: 6 };
+                for (let i = 0; i < 16; i++) {
+                    cur = stepPair(cur, 1);
+                }
+                const sharedSnap = cur;
+                const dynFns = [stepPair];
+                const nextFromShared = dynFns[0]!(cur, 100);
+                return [
+                    log,
+                    afterInvalidation,
+                    getterHits,
+                    sharedSnap.a,
+                    sharedSnap.b,
+                    nextFromShared.a,
+                    nextFromShared.b,
+                ].join(",");
+            }
+            run()
+        "#;
+        let out = assert_perceus_on_off_equal("mega_ic_and_fast_reuse.ts", src);
+        assert_eq!(out, "\"2784,848,1,21,38,121,238\"");
+    }
+
+    #[test]
+    fn tree_perceus_nested_spread_eval_order_and_shared_child() {
+        // Regression for Tree-Perceus nested spread evaluation order and shared-child snapshot:
+        // 1) Shared `s.user` with unique `s` must NOT mutate the shared child.
+        // 2) Override expressions must observe `s.user` BEFORE any destructive detachment,
+        //    and side effects / getters / exceptions must execute in strict ECMA-262 order.
+        let src = r#"
+            interface User { score: number; name: string; }
+            interface State { tick: number; user: User; }
+
+            const log: string[] = [];
+
+            function bump(s: State, delta: number): State {
+                return {
+                    ...s,
+                    tick: (log.push("tick:" + s.user.score), s.tick + 1),
+                    user: {
+                        ...s.user,
+                        score: (log.push("score:" + s.user.score), s.user.score + delta),
+                    },
+                };
+            }
+
+            function run(): string {
+                // Case A: unique parent + shared child
+                const sharedUser: User = { score: 10, name: "alice" };
+                const s1: State = { tick: 1, user: sharedUser };
+                const r1 = bump(s1, 5);
+
+                // Case B: shared parent
+                const s2: State = { tick: 2, user: { score: 20, name: "bob" } };
+                const snap2 = s2;
+                const r2 = bump(s2, 7);
+
+                // Case C: getter on `user` property (non-packed exotic/accessor)
+                let getterCount = 0;
+                const s3: any = {
+                    tick: 3,
+                    get user() {
+                        getterCount++;
+                        log.push("get-user:" + getterCount);
+                        return { score: 30 + getterCount, name: "carol" };
+                    },
+                };
+                const r3 = bump(s3, 1);
+
+                // Case D: unique tree hot loop
+                let cur: State = { tick: 0, user: { score: 0, name: "loop" } };
+                for (let i = 0; i < 100; i++) {
+                    cur = bump(cur, 1);
+                }
+
+                return JSON.stringify({
+                    sharedScore: sharedUser.score,
+                    r1: [r1.tick, r1.user.score, r1.user.name],
+                    snap2: [snap2.tick, snap2.user.score],
+                    r2: [r2.tick, r2.user.score],
+                    r3: [r3.tick, r3.user.score, getterCount],
+                    cur: [cur.tick, cur.user.score],
+                    logHead: log.slice(0, 12),
+                });
+            }
+            run()
+        "#;
+        assert_perceus_on_off_equal("nested_spread_order.ts", src);
+    }
+
+    #[test]
+    fn packed_struct_dual_object_semantics_on_vs_off() {
+        // Exhaustive check of JS semantic boundaries where `PackedStruct` must behave
+        // identically to an ordinary `Object` (zero identity split, zero skipped hooks).
+        let src = r#"
+            interface Point { x: number; y: number; }
+            interface Thenable { then: any; val: number; }
+            interface IterRes { value: number; done: boolean; }
+            interface MyIter { next: any; i: number; }
+            interface Desc { value: number; writable: boolean; enumerable: boolean; configurable: boolean; }
+            interface Pair { 0: string; 1: number; length: number; }
+            interface ErrOpts { cause: string; }
+            interface Handler { get: any; getPrototypeOf: any; }
+
+            function mkPoint(x: number, y: number): Point {
+                return { x, y };
+            }
+
+            // 1. Sloppy `this` identity
+            function sloppyThis() { return this; }
+            const p1 = mkPoint(3, 4);
+            const sloppyEq = sloppyThis.call(p1) === p1;
+
+            // 2. Prototype setter `this` identity
+            let setterThis: any = null;
+            Object.defineProperty(Object.prototype, "__packed_test_setter", {
+                set(v: any) { setterThis = this; },
+                configurable: true,
+            });
+            const p2 = mkPoint(5, 6);
+            (p2 as any).__packed_test_setter = 123;
+            const setterEq = setterThis === p2;
+            delete (Object.prototype as any).__packed_test_setter;
+
+            // 3. Reflect.get / Reflect.set / Reflect.setPrototypeOf
+            const p3 = mkPoint(7, 8);
+            const rGet = Reflect.get(p3, "x");
+            Reflect.set(p3, "x", 70);
+            const rSet = p3.x;
+            const childObj = {};
+            const rProtoOk = Reflect.setPrototypeOf(childObj, p3);
+            const rProtoEq = Object.getPrototypeOf(childObj) === p3;
+
+            // 4. Proxy with PackedStruct target & handler (including getPrototypeOf trap)
+            const pTarget = mkPoint(10, 20);
+            const pProto = mkPoint(99, 100);
+            let handlerThisEq = false;
+            let trapTargetEq = false;
+            const handler: Handler = {
+                get(target: any, prop: any, recv: any) {
+                    handlerThisEq = this === handler;
+                    trapTargetEq = target === pTarget;
+                    return Reflect.get(target, prop, target);
+                },
+                getPrototypeOf(target: any) {
+                    return pProto;
+                },
+            };
+            const prox = new Proxy(pTarget, handler);
+            const proxX = prox.x;
+            const proxProtoEq = Object.getPrototypeOf(prox) === pProto;
+            const forInKeys: string[] = [];
+            for (const k in prox) forInKeys.push(k);
+
+            // 5. Constructors (base & derived) returning PackedStruct
+            const pCtor = mkPoint(1, 2);
+            function BaseCtor() { return pCtor; }
+            const baseEq = new (BaseCtor as any)() === pCtor;
+            class BaseClass {}
+            class DerivedClass extends BaseClass {
+                constructor() {
+                    super();
+                    return pCtor as any;
+                }
+            }
+            const derivedEq = new DerivedClass() === pCtor;
+
+            // 6. Object.defineProperty descriptor as PackedStruct
+            const desc: Desc = { value: 321, writable: true, enumerable: true, configurable: true };
+            const defObj: any = {};
+            Object.defineProperty(defObj, "k", desc);
+
+            // 7. ToPrimitive (`this` identity + returning PackedStruct throws TypeError)
+            const pPrim: any = mkPoint(11, 22);
+            let primThisEq = false;
+            pPrim.valueOf = function() { primThisEq = this === pPrim; return 77; };
+            const primVal = +pPrim;
+            const pBadPrim: any = mkPoint(1, 1);
+            pBadPrim.valueOf = () => mkPoint(2, 2);
+            pBadPrim.toString = () => mkPoint(3, 3);
+            let badPrimThrew = false;
+            try { +pBadPrim; } catch (e) { badPrimThrew = e instanceof TypeError; }
+
+            // 8. Error cause options, Object.fromEntries, new Map
+            const errOpts: ErrOpts = { cause: "boom" };
+            const errCause = (new Error("fail", errOpts) as any).cause;
+            const pair1: Pair = { 0: "k1", 1: 42, length: 2 };
+            const fromEnt = Object.fromEntries([pair1 as any]).k1;
+            const mapVal = new Map([pair1 as any]).get("k1");
+
+            // 9. Iterator returning PackedStruct IteratorResult & PackedStruct iterable
+            function mkIter(): MyIter {
+                return {
+                    i: 0,
+                    next(): IterRes {
+                        const idx = this.i++;
+                        return { value: idx * 10, done: idx >= 3 };
+                    },
+                };
+            }
+            const iterable = { [Symbol.iterator]() { return mkIter(); } };
+            const spreadIter = [...iterable];
+
+            function* genWrap() { return yield* iterable; }
+            const genVals = [...genWrap()];
+            const helperVals = Iterator.from(mkIter()).map((v: number) => v + 1).toArray();
+
+            // 10. Async/await thenable PackedStruct & Promise.prototype.finally
+            let asyncRes = "pending";
+            let finallyCalled = false;
+            const thenable: Thenable = {
+                val: 555,
+                then(resolve: any) {
+                    resolve(this === thenable ? this.val : -1);
+                },
+            };
+            Promise.prototype.finally.call(thenable, () => { finallyCalled = true; });
+            (async () => {
+                const v = await thenable;
+                const p4 = mkPoint(8, 9);
+                const awaitedPlain = await p4;
+                asyncRes = v + ":" + (awaitedPlain === p4) + ":" + finallyCalled;
+            })();
+
+            globalThis.__result = () => JSON.stringify({
+                sloppyEq,
+                setterEq,
+                rGet,
+                rSet,
+                rProtoOk,
+                rProtoEq,
+                handlerThisEq,
+                trapTargetEq,
+                proxX,
+                proxProtoEq,
+                forInKeys,
+                baseEq,
+                derivedEq,
+                defK: defObj.k,
+                primThisEq,
+                primVal,
+                badPrimThrew,
+                errCause,
+                fromEnt,
+                mapVal,
+                spreadIter,
+                genVals,
+                helperVals,
+                asyncRes,
+            });
+            "scheduled"
+        "#;
+
+        // Run with jobs drained so asyncRes is resolved, then read `__result()`.
+        let run_full = |perceus: bool| -> String {
+            let runtime = Runtime::new();
+            let context = runtime.context();
+            let opts = EvalOptions::new("dual_obj.ts").with_perceus(perceus);
+            context.eval_with_options(src, &opts).unwrap();
+            runtime.run_jobs().unwrap();
+            let val = context.eval("__result()").unwrap();
+            super::text(&val)
+        };
+
+        let on = run_full(true);
+        let off = run_full(false);
+        assert_eq!(on, off, "ON vs OFF drift:\n  ON:  {on}\n  OFF: {off}");
+        assert!(on.contains("\"sloppyEq\":true"), "{on}");
+        assert!(on.contains("\"setterEq\":true"), "{on}");
+        assert!(on.contains("\"rProtoEq\":true"), "{on}");
+        assert!(on.contains("\"handlerThisEq\":true"), "{on}");
+        assert!(on.contains("\"trapTargetEq\":true"), "{on}");
+        assert!(on.contains("\"proxProtoEq\":true"), "{on}");
+        assert!(on.contains("\"baseEq\":true"), "{on}");
+        assert!(on.contains("\"derivedEq\":true"), "{on}");
+        assert!(on.contains("\"defK\":321"), "{on}");
+        assert!(on.contains("\"primThisEq\":true"), "{on}");
+        assert!(on.contains("\"badPrimThrew\":true"), "{on}");
+        assert!(on.contains("\"errCause\":\"boom\""), "{on}");
+        assert!(on.contains("\"fromEnt\":42"), "{on}");
+        assert!(on.contains("\"mapVal\":42"), "{on}");
+        assert!(on.contains("\"spreadIter\":[0,10,20]"), "{on}");
+        assert!(on.contains("\"genVals\":[0,10,20]"), "{on}");
+        assert!(on.contains("\"helperVals\":[1,11,21]"), "{on}");
+        assert!(on.contains("\"asyncRes\":\"555:true:true\""), "{on}");
+    }
+
+    #[test]
+    fn perceus_corpus_differential_on_vs_off() {
+        // Run the entire Perceus corpus script with Perceus ON vs OFF and verify
+        // byte-for-byte identical output.
+        let corpus = include_str!("../core/tests/corpus/perceus.js");
+        let run_capture = |perceus: bool| -> String {
+            let runtime = Runtime::new();
+            let context = runtime.context();
+            let wrapped = format!(
+                "const __out = []; function print(...a) {{ __out.push(a.join(' ')); }}\n{corpus}\n__out.join('\\n')"
+            );
+            let opts = EvalOptions::new("perceus_corpus.js").with_perceus(perceus);
+            let val = context.eval_with_options(&wrapped, &opts).unwrap();
+            runtime.print_value(&val).unwrap()
+        };
+        let on = run_capture(true);
+        let off = run_capture(false);
+        assert_eq!(on, off, "Perceus corpus ON vs OFF mismatch");
+        assert!(on.len() > 20, "expected non-empty corpus output");
+    }
+
+    #[test]
+    fn perceus_parked_registers_and_sroa_survive_calls() {
+        let runtime = Runtime::new();
+        let context = runtime.context();
+        let js_source = br#"
+            function helper(a, b) {
+                let t1 = a + 1;
+                let t2 = b + 2;
+                let t3 = Math.fround(t1 + t2);
+                return t3;
+            }
+            function tweenTo(t, target, duration) {
+                return {
+                    value: t.value,
+                    from: t.value,
+                    to: target,
+                    elapsed: helper(0, 1),
+                    duration: Math.fround(duration),
+                };
+            }
+            function spreadWithCall(s, delta) {
+                return {
+                    ...s,
+                    a: s.a + 1,
+                    b: helper(delta, 2),
+                    c: s.c + delta,
+                };
+            }
+            function sroaAcrossCall(x, y) {
+                const box = { x: x + 1, y: y + 2, z: x + y };
+                const k = helper(x, y);
+                return box.x + box.y + box.z + k;
+            }
+            let tw = { value: 0.25, from: 0, to: 1, elapsed: 0, duration: 1 };
+            for (let i = 0; i < 50; i = i + 1) {
+                tw = tweenTo(tw, i * 0.5, 2.5);
+            }
+            let sp = { a: 1, b: 2, c: 3, d: 4 };
+            for (let i = 0; i < 20; i = i + 1) {
+                sp = spreadWithCall(sp, i);
+            }
+            const sr = sroaAcrossCall(10, 20);
+            `${tw.value}|${tw.from}|${tw.to}|${tw.elapsed}|${tw.duration}|${sp.a}|${sp.b}|${sp.c}|${sp.d}|${sr}`
+        "#;
+
+        let disasm = runtime
+            .disassemble(js_source, "park_call.js")
+            .expect("disassemble park_call.js");
+        assert!(
+            disasm.contains("ReuseObjectLit") && disasm.contains("ReuseSpreadLit"),
+            "expected ReuseObjectLit and ReuseSpreadLit:\n{disasm}"
+        );
+        let result = context
+            .eval_bytes_with_filename(js_source, "park_call.js")
+            .expect("run park_call.js");
+        let Value::String(s) = result else {
+            panic!("expected string, got {result:?}");
+        };
+        assert_eq!(s.to_utf8_lossy(), "0.25|0.25|24.5|4|2.5|21|24|193|4|96");
+
+        // Also test TypeScript NewPackedStruct with a call inside a later field initializer.
+        let ts_source = br#"
+            interface Point3 {
+                x: number;
+                y: number;
+                z: number;
+            }
+            function bump(v: number): number {
+                let a = v + 1;
+                let b = a * 2;
+                return Math.fround(b);
+            }
+            function makePoint(x: number, y: number): Point3 {
+                return { x: x + 10, y: y + 20, z: bump(x + y) };
+            }
+            function run(): string {
+                let acc = 0;
+                for (let i = 0; i < 100; i = i + 1) {
+                    const p: Point3 = makePoint(i, i + 1);
+                    acc = acc + p.x + p.y + p.z;
+                }
+                return `${acc}`;
+            }
+            run()
+        "#;
+        let ts_res = context
+            .eval_bytes_with_filename(ts_source, "park_packed.ts")
+            .expect("run park_packed.ts");
+        let Value::String(ts_s) = ts_res else {
+            panic!("expected string, got {ts_res:?}");
+        };
+        // Per iteration: (i+10) + (i+21) + 2*(2i+2) = 6i + 35. Sum over i=0..99: 6*4950 + 3500 = 33200.
+        assert_eq!(ts_s.to_utf8_lossy(), "33200");
+
+        // Zero-arg, zero-local arrow/getter functions also lower matching literals to NewPackedStruct
+        // and only serialize referenced schemas into each CodeUnit.
+        let zero_local_ts = br#"
+            interface UnusedA { u1: number; u2: number; }
+            interface UnusedB { v1: string; v2: boolean; }
+            interface StyleBox { insetT: number; opacity: number; }
+            const makeStyle = () => ({ insetT: 12, opacity: 0.75 });
+            const st = makeStyle();
+            st.insetT + st.opacity * 100
+        "#;
+        let zl_disasm = runtime
+            .disassemble(zero_local_ts, "zero_local_packed.ts")
+            .expect("disassemble zero_local_packed.ts");
+        assert!(
+            zl_disasm.contains("NewPackedStruct"),
+            "expected NewPackedStruct in zero-local arrow function:\n{zl_disasm}"
+        );
+        let zl_res = context
+            .eval_bytes_with_filename(zero_local_ts, "zero_local_packed.ts")
+            .expect("run zero_local_packed.ts");
+        assert_eq!(zl_res, Value::Float(87.0));
+    }
+
+    #[test]
+    fn perceus_packed_struct_ic_and_branching_field_literals() {
+        let runtime = Runtime::new();
+        let branch_ts = br#"
+            interface SignalState {
+                value: any;
+                observers: any;
+                observerSlots: any;
+                comparator: any;
+            }
+            interface WindowView {
+                visible: boolean;
+                open: boolean;
+                left: number;
+                top: number;
+                width: number;
+                height: number;
+                opacity: number;
+            }
+            function createSignal(val: any, options?: any): SignalState {
+                return {
+                    value: val,
+                    observers: null,
+                    observerSlots: null,
+                    comparator: options ? options.equals || false : false,
+                };
+            }
+            function makeWindowView(state: number, x: number, y: number): WindowView {
+                return {
+                    visible: state !== 0,
+                    open: state === 1 || state === 2,
+                    left: x >= 0 ? x : 0,
+                    top: y >= 0 ? y : 0,
+                    width: state === 2 ? 320 : 160,
+                    height: (state && 240) || 120,
+                    opacity: state ? 1.0 : 0.0,
+                };
+            }
+        "#;
+        let disasm = runtime
+            .disassemble(branch_ts, "branch_packed.ts")
+            .expect("disassemble branch_packed.ts");
+        let packed_count = disasm.matches("NewPackedStruct").count();
+        assert!(
+            packed_count >= 2,
+            "expected NewPackedStruct in both createSignal and makeWindowView, got {packed_count}:\n{disasm}"
+        );
+
+        let diff_ts = r#"
+            interface SignalState {
+                value: any;
+                observers: any;
+                observerSlots: any;
+                comparator: any;
+            }
+            interface ComputationNode {
+                fn: any;
+                state: number;
+                sources: any;
+                value: any;
+                owner: any;
+                context: any;
+                pure: boolean;
+            }
+            interface WindowView {
+                visible: boolean;
+                open: boolean;
+                left: number;
+                top: number;
+                width: number;
+                height: number;
+                opacity: number;
+            }
+            interface Pair2 {
+                x: number;
+                y: number;
+            }
+            interface OuterPair {
+                tag: number;
+                pair: Pair2;
+            }
+
+            function createSignal(value: any, options?: any): SignalState {
+                const s: SignalState = {
+                    value,
+                    observers: null,
+                    observerSlots: null,
+                    comparator: options ? options.equals || undefined : undefined,
+                };
+                return s;
+            }
+
+            function createComp(fn: any, init: any, owner: any, pure: boolean): ComputationNode {
+                return {
+                    fn,
+                    state: pure ? 1 : 2,
+                    sources: null,
+                    value: init ?? 0,
+                    owner,
+                    context: owner ? owner.context : null,
+                    pure: !!pure,
+                };
+            }
+
+            function makeView(st: number, x: number, y: number): WindowView {
+                return {
+                    visible: st !== 0,
+                    open: st === 1 || st === 2,
+                    left: x > 0 ? x : 0,
+                    top: y > 0 ? y : 0,
+                    width: st === 2 ? 640 : 320,
+                    height: st === 2 ? 360 : 180,
+                    opacity: st === 0 ? 0 : 0.875,
+                };
+            }
+
+            function makeOuter(flag: boolean, a: number): OuterPair {
+                return {
+                    tag: flag ? 1 : 2,
+                    pair: flag ? { x: a, y: a + 1 } : { x: a * 2, y: a * 3 },
+                };
+            }
+
+            // Unannotated JS helpers exercise GetField / SetField ICs (mono, poly, mega)
+            // and short captured/argument CallPlan closures on PackedStruct receivers.
+            function readSignalUnannotated(s) {
+                return s.value;
+            }
+            function writeSignalUnannotated(s, next) {
+                s.value = next;
+            }
+            function readViewSumUnannotated(v) {
+                return (v.visible ? 1000 : 0) + (v.open ? 100 : 0) + v.left + v.top + v.width + v.height + v.opacity * 8;
+            }
+            function toggleViewUnannotated(v, flag, nx) {
+                v.open = flag;
+                v.left = nx;
+            }
+            const typedLeft = (v: WindowView) => v.left;
+
+            const wm = new WeakMap();
+            const sigA = createSignal(10);
+            const sigB = createSignal(20, { equals: (a, b) => a === b });
+            wm.set(sigA, "alpha");
+            wm.set(sigB, "beta");
+
+            // Captured CallPlan thunks (`() => captured` and `() => captured.field` and `() => typedPacked.field`)
+            const readA = () => sigA.value;
+            const getSigRef = () => sigA;
+            const view0 = makeView(2, 15, 25);
+            const readViewLeftThunk = () => view0.left;
+
+            let total = 0;
+            for (let i = 0; i < 40; i++) {
+                writeSignalUnannotated(sigA, readSignalUnannotated(sigA) + 1);
+                writeSignalUnannotated(sigB, readSignalUnannotated(sigB) + (i & 1));
+                total += readA() + readSignalUnannotated(getSigRef());
+            }
+
+            // Cold-inflate `viewInflated` via extra property & type-changing write while
+            // keeping `viewClean` uninflated in the same `WindowView` slab!
+            const viewInflated = makeView(1, 5, 6);
+            const viewClean = makeView(2, 30, 40);
+            const refBefore = viewInflated;
+            toggleViewUnannotated(viewClean, false, 33);
+            toggleViewUnannotated(viewInflated, true, 77);
+            (viewInflated as any).extraTag = 999;
+            (viewInflated as any).left = "not-a-number";
+            const idPreserved = refBefore === viewInflated;
+
+            // Polymorphic GetField/SetField mixing PackedStruct + inflated PackedStruct + plain Object
+            const plainView = { visible: true, open: true, left: 12, top: 8, width: 100, height: 50, opacity: 0.5 };
+            let polyAcc = "";
+            for (const item of [viewClean, plainView, viewInflated, view0]) {
+                polyAcc += String(item.left) + ":" + String(item.open) + ",";
+            }
+
+            // Inherited prototype property IC on PackedStruct + invalidation via getter
+            (Object.prototype as any).__packedProtoVal = 7;
+            const readProto = (o) => o.__packedProtoVal;
+            const p1 = readProto(viewClean) + readProto(viewClean);
+            Object.defineProperty(Object.prototype, "__packedProtoVal", {
+                get() { return this === viewClean ? 42 : 9; },
+                configurable: true,
+            });
+            const p2 = readProto(viewClean) + readProto(plainView);
+            delete (Object.prototype as any).__packedProtoVal;
+
+            // Megamorphic GetField (>5 distinct shapes/schemas + PackedStruct)
+            const megaRead = (o) => o.value;
+            const megaItems = [
+                sigA,
+                createComp(() => 1, 55, { context: "ctx" }, true),
+                { a: 1, value: 3 },
+                { a: 1, b: 2, value: 4 },
+                { a: 1, b: 2, c: 3, value: 5 },
+                { a: 1, b: 2, c: 3, d: 4, value: 6 },
+                { x: 9, value: 7 },
+            ];
+            let megaSum = 0;
+            for (let r = 0; r < 4; r++) {
+                for (const m of megaItems) {
+                    megaSum += megaRead(m);
+                }
+            }
+
+            // Exception inside conditional field initializer inside try/catch
+            let caughtMsg = "";
+            function boom(): number { throw new Error("field-boom"); }
+            try {
+                const bad = makeOuter(true, 3);
+                const worse: OuterPair = {
+                    tag: bad.tag + 1,
+                    pair: bad.tag > 0 ? { x: boom(), y: 1 } : { x: 2, y: 3 },
+                };
+                total += worse.tag;
+            } catch (e: any) {
+                caughtMsg = e.message;
+            }
+
+            // Proxy wrapping a PackedStruct
+            const prox = new Proxy(sigA, {
+                get(t, k, r) { return Reflect.get(t, k, r); },
+            });
+
+            const out1 = makeOuter(true, 10);
+            const out2 = makeOuter(false, 10);
+
+            JSON.stringify({
+                total,
+                sigA: sigA.value,
+                sigB: sigB.value,
+                hasComp: typeof sigB.comparator === "function",
+                wm: wm.get(sigA) + ":" + wm.get(sigB),
+                view0Left: typedLeft(view0) + readViewLeftThunk(),
+                cleanSum: readViewSumUnannotated(viewClean),
+                idPreserved,
+                polyAcc,
+                proto: [p1, p2],
+                megaSum,
+                caughtMsg,
+                proxVal: prox.value,
+                outers: [out1.tag, out1.pair.x, out1.pair.y, out2.tag, out2.pair.x, out2.pair.y],
+            })
+        "#;
+        let out = assert_perceus_on_off_equal("packed_ic_branch.ts", diff_ts);
+        assert!(out.contains("\\\"idPreserved\\\":true"), "{out}");
+        assert!(
+            out.contains("\\\"caughtMsg\\\":\\\"field-boom\\\""),
+            "{out}"
+        );
+        assert!(out.contains("\\\"proto\\\":[14,51]"), "{out}");
+        assert!(out.contains("\\\"outers\\\":[1,10,11,2,20,30]"), "{out}");
+    }
+
+    #[test]
+    fn perceus_array_with_wide_packed_struct_ternary_aliases_and_multi_borrow_on_vs_off() {
+        // Differential test (perceus=true vs perceus=false) covering:
+        // 1. >16-field (24-field) `PackedStruct` + >8-override (12-override) nested spreads
+        // 2. `windows: WinBox[]` for-loop `.with(i, ...)` in-place updates (inline spread + helper call)
+        // 3. Ternary expressions inside object literals and spread overrides
+        // 4. Local read-only field aliases (`const hud = s.hud; const wins = s.windows;`)
+        // 5. Multi-child nested updates in a single outer spread (`hud: { ...hud, ... }, windows: wins.with(...)`)
+        // 6. Multi-parameter `TREE_BORROW` views `(s: AppState, ctx: number, theme: ThemeBox)`
+        // 7. Negative indices, RangeError unwinding, shared array COW, and monkey-patched `Array.prototype.with`!
+        let src = r#"
+            interface WinBox {
+                id: number;
+                x: number;
+                y: number;
+                w: number;
+                h: number;
+                open: boolean;
+                alpha: number;
+            }
+            interface Hud24 {
+                f0: number; f1: number; f2: number; f3: number;
+                f4: number; f5: number; f6: number; f7: number;
+                f8: number; f9: number; f10: number; f11: number;
+                f12: number; f13: number; f14: number; f15: number;
+                f16: number; f17: number; f18: number; f19: number;
+                f20: boolean; f21: boolean; f22: boolean; f23: boolean;
+            }
+            interface ThemeBox {
+                scale: number;
+                dark: boolean;
+            }
+            interface AppState {
+                frame: number;
+                activeWin: number;
+                hud: Hud24;
+                windows: WinBox[];
+            }
+
+            function stepOneWin(w: WinBox, dt: number): WinBox {
+                return {
+                    ...w,
+                    x: w.open ? w.x + dt : w.x - 1,
+                    y: w.open ? w.y + 2 : w.y,
+                    alpha: w.open ? 100 : 0,
+                };
+            }
+
+            function stepWindowsLoop(wins: WinBox[], dt: number): WinBox[] {
+                let acc = wins;
+                for (let i = 0; i < acc.length; i = i + 1) {
+                    acc = acc.with(i, stepOneWin(acc[i], dt));
+                }
+                return acc;
+            }
+
+            function stepApp(s: AppState, tick: number): AppState {
+                const hud = s.hud;
+                const wins = s.windows;
+                const targetIdx = tick % wins.length;
+                // 12 overrides inside `hud` (> 8) + ternaries + multi-child (`hud` + `windows`)!
+                let next: AppState = {
+                    ...s,
+                    frame: s.frame + 1,
+                    activeWin: tick % 2 === 0 ? targetIdx : s.activeWin,
+                    hud: {
+                        ...hud,
+                        f0: hud.f0 + 1,
+                        f1: hud.f1 + 2,
+                        f2: tick % 2 === 0 ? hud.f2 + 3 : hud.f2,
+                        f3: hud.f3 + 4,
+                        f4: hud.f4 + 5,
+                        f5: hud.f5 + 6,
+                        f6: hud.f6 + 7,
+                        f7: hud.f7 + 8,
+                        f8: hud.f8 + 9,
+                        f9: hud.f9 + 10,
+                        f18: hud.f18 + 11,
+                        f20: !hud.f20,
+                    },
+                    windows: wins.with(targetIdx, {
+                        ...wins[targetIdx],
+                        open: !wins[targetIdx].open,
+                        w: wins[targetIdx].open ? 320 : 640,
+                    }),
+                };
+                next = {
+                    ...next,
+                    windows: stepWindowsLoop(next.windows, (tick % 3) + 1),
+                };
+                return next;
+            }
+
+            function renderWinRow(w: WinBox, ctx: number): number {
+                return (w.open ? w.x + w.y + w.w : w.alpha) + ctx;
+            }
+
+            // Multi-parameter TREE_BORROW view (struct + primitive + struct + loop sub-local)!
+            function renderApp(s: AppState, ctx: number, theme: ThemeBox): number {
+                let sum = s.frame + s.hud.f0 + s.hud.f9 + s.hud.f18 + (s.hud.f20 ? 10 : 0);
+                for (let i = 0; i < s.windows.length; i = i + 1) {
+                    const w = s.windows[i];
+                    sum = sum + renderWinRow(w, ctx) * theme.scale;
+                }
+                return sum + (theme.dark ? 7 : 3);
+            }
+
+            function initApp(): AppState {
+                return {
+                    frame: 0,
+                    activeWin: 0,
+                    hud: {
+                        f0: 1, f1: 2, f2: 3, f3: 4, f4: 5, f5: 6, f6: 7, f7: 8,
+                        f8: 9, f9: 10, f10: 11, f11: 12, f12: 13, f13: 14, f14: 15, f15: 16,
+                        f16: 17, f17: 18, f18: 19, f19: 20,
+                        f20: false, f21: true, f22: false, f23: true,
+                    },
+                    windows: [
+                        { id: 0, x: 10, y: 20, w: 300, h: 200, open: true, alpha: 100 },
+                        { id: 1, x: 30, y: 40, w: 300, h: 200, open: false, alpha: 0 },
+                        { id: 2, x: 50, y: 60, w: 300, h: 200, open: true, alpha: 100 },
+                        { id: 3, x: 70, y: 80, w: 300, h: 200, open: false, alpha: 0 },
+                    ],
+                };
+            }
+
+            function testEdgeCases(): string {
+                // Shared array COW + negative index + RangeError
+                let shared = [{ id: 0, x: 1, y: 2, w: 3, h: 4, open: true, alpha: 10 },
+                              { id: 1, x: 5, y: 6, w: 7, h: 8, open: false, alpha: 0 }];
+                const keep = shared;
+                shared = shared.with(-1, { ...shared[1], x: 99 });
+                let rangeThrew = false;
+                try {
+                    shared = shared.with(5, { ...shared[0], x: 123 });
+                } catch (e: any) {
+                    rangeThrew = e instanceof RangeError;
+                }
+                // Monkey-patched `Array.prototype.with` must observe unmodified receiver!
+                const origWith = Array.prototype.with;
+                let observedFirstX = -1;
+                (Array.prototype as any).with = function(idx: number, val: any) {
+                    observedFirstX = this[idx].x;
+                    return origWith.call(this, idx, val);
+                };
+                function updatePatched(arr: WinBox[]): WinBox[] {
+                    return arr.with(0, { ...arr[0], x: 777 });
+                }
+                let pArr: WinBox[] = [{ id: 0, x: 42, y: 1, w: 1, h: 1, open: true, alpha: 1 }];
+                pArr = updatePatched(pArr);
+                Array.prototype.with = origWith;
+                return `${keep[1].x}|${shared[1].x}|${rangeThrew}|${observedFirstX}|${pArr[0].x}`;
+            }
+
+            function main(): string {
+                let s: AppState = initApp();
+                const theme: ThemeBox = { scale: 2, dark: true };
+                let viewAcc = 0;
+                for (let t = 0; t < 40; t = t + 1) {
+                    s = stepApp(s, t);
+                    viewAcc = viewAcc + renderApp(s, t, theme);
+                }
+                return `${s.frame}|${s.activeWin}|${s.hud.f0}|${s.hud.f9}|${s.hud.f18}|${s.hud.f20}|${s.windows[0].x}|${s.windows[3].w}|${viewAcc}|${testEdgeCases()}`;
+            }
+            main()
+        "#;
+        assert_perceus_on_off_equal("wide_array_with_perceus.ts", src);
+
+        let rt = Runtime::new();
+        let disasm = rt
+            .disassemble(src.as_bytes(), "wide_array_with_perceus.ts")
+            .unwrap();
+        assert!(
+            disasm.contains("TakeUniqueElem") && disasm.contains("ReuseArrayWith"),
+            "expected TakeUniqueElem and ReuseArrayWith in disassembly:\n{disasm}"
+        );
+    }
+
+    #[test]
+    fn linear_state_cross_frame_api_es_module_perceus_and_diagnostics() {
+        use quickjs_oxide::CompileOptions;
+
+        let runtime = Runtime::new();
+        let context = runtime.context();
+
+        // 1. Cross-frame `set_linear_state_cloned` + `step_linear` + `borrow_linear`
+        //    over an ES Module exporting `initState`, `step`, and `render`!
+        let mod_src = br#"
+            export interface ItemBox {
+                id: number;
+                val: number;
+            }
+            export interface CounterState {
+                ticks: number;
+                items: ItemBox[];
+            }
+            function bumpItem(it: ItemBox, delta: number): ItemBox {
+                return { ...it, val: it.val + delta };
+            }
+            export function initState(): CounterState {
+                return {
+                    ticks: 0,
+                    items: [
+                        { id: 0, val: 10 },
+                        { id: 1, val: 20 },
+                        { id: 2, val: 30 },
+                    ],
+                };
+            }
+            export function step(s: CounterState, delta: number): CounterState {
+                const idx = s.ticks % s.items.length;
+                const items = s.items;
+                return {
+                    ...s,
+                    ticks: s.ticks + 1,
+                    items: items.with(idx, bumpItem(items[idx], delta)),
+                };
+            }
+            export function render(s: CounterState, bonus: number): number {
+                let total = s.ticks + bonus;
+                for (let i = 0; i < s.items.length; i = i + 1) {
+                    const it = s.items[i];
+                    total = total + it.val;
+                }
+                return total;
+            }
+        "#;
+        let mod_opts = CompileOptions::new("linear_app.mts").perceus_report();
+        let compiled_mod = context
+            .compile_module_bytes_with_options(mod_src, &mod_opts)
+            .expect("compile linear_app.mts");
+        let _ = context
+            .execute_module(&compiled_mod)
+            .expect("execute linear_app.mts");
+        let report_lines = runtime.take_perceus_diagnostics().unwrap();
+        assert!(
+            report_lines
+                .iter()
+                .any(|l| l.contains("fn step") && l.contains("unique=true(tree=true)")),
+            "expected step to report unique=true(tree=true): {report_lines:?}"
+        );
+        assert!(
+            report_lines
+                .iter()
+                .any(|l| l.contains("fn render") && l.contains("borrow=0x01(tree=true)")),
+            "expected render to report borrow=0x01(tree=true): {report_lines:?}"
+        );
+
+        let setup_mod = context
+            .compile_module_with_filename(
+                "import { initState, step, render } from 'linear_app.mts';\n\
+                 globalThis.__init = initState();\n\
+                 globalThis.__step = step;\n\
+                 globalThis.__render = render;",
+                "boot.mts",
+            )
+            .unwrap();
+        let _ = context.execute_module(&setup_mod).unwrap();
+
+        let global = context.global_object().unwrap();
+        let init_val = context.get_property(&global, "__init").unwrap();
+        let step_obj: quickjs_oxide::ObjectRef = context.get(&global, "__step").unwrap();
+        let render_obj: quickjs_oxide::ObjectRef = context.get(&global, "__render").unwrap();
+        let step_fn = runtime.as_callable(&step_obj).unwrap().unwrap();
+        let render_fn = runtime.as_callable(&render_obj).unwrap().unwrap();
+
+        assert!(!context.has_linear_state().unwrap());
+        context.set_linear_state_cloned(&init_val).unwrap();
+        assert!(context.has_linear_state().unwrap());
+
+        let mut total_rendered = 0i32;
+        for frame in 0..30i32 {
+            context.step_linear(&step_fn, (frame % 5 + 1,)).unwrap();
+            let v: i32 = context.borrow_linear(&render_fn, (100,)).unwrap();
+            total_rendered += v;
+        }
+        let final_view: i32 = context.borrow_linear(&render_fn, (0,)).unwrap();
+        // Initial sum of items = 60. Sum of (frame % 5 + 1) over 0..29 = 6 * (1+2+3+4+5) = 90.
+        // Final ticks = 30. So final_view = 30 + 60 + 90 = 180.
+        assert_eq!(final_view, 180);
+        assert!(total_rendered > 4000);
+        context.clear_linear_state().unwrap();
+        assert!(!context.has_linear_state().unwrap());
+
+        // 2. Verify `--perceus-warn` reports oversized >64-field interfaces and escaped struct params!
+        let mut fields_66 = String::new();
+        for i in 0..66 {
+            fields_66.push_str(&format!("k{i}: number; "));
+        }
+        let warn_src = format!(
+            "interface TooWide {{ {fields_66} }}\n\
+             interface Box2 {{ a: number; b: number; }}\n\
+             let leaked: any = null;\n\
+             function badStep(s: Box2): Box2 {{\n\
+                 leaked = s;\n\
+                 return {{ ...s, a: s.a + 1 }};\n\
+             }}"
+        );
+        let warn_opts = CompileOptions::new("warn_test.ts").perceus_warn();
+        let _ = context
+            .compile_with_options(&warn_src, &warn_opts)
+            .expect("compile warn_test.ts");
+        let warns = runtime.take_perceus_diagnostics().unwrap();
+        assert!(
+            warns
+                .iter()
+                .any(|w| w.contains("TooWide") && w.contains("66 fields")),
+            "expected >64-field warning in {warns:?}"
+        );
+        assert!(
+            warns
+                .iter()
+                .any(|w| w.contains("[badStep]") && w.contains("struct parameter 's'")),
+            "expected escaped struct parameter warning in {warns:?}"
+        );
+    }
+}
+
+#[test]
+fn root_exports_into_property_key_and_typed_call_helpers() {
+    let runtime = quickjs_oxide::Runtime::new();
+    let context = runtime.context();
+
+    let answer: i32 = context.eval_as("6 * 7").unwrap();
+    assert_eq!(answer, 42);
+
+    let global = context.global_object().unwrap();
+    context
+        .eval(
+            "function greet(name, times) { return ('hi ' + name + ' ').repeat(times).trim(); }\n\
+             var box = { x: 10, items: ['zero', 'one'] };",
+        )
+        .unwrap();
+
+    // `call_method` with `&str` method name and typed tuple arguments.
+    let greeted: String = context.call_method(&global, "greet", ("Ada", 2)).unwrap();
+    assert_eq!(greeted, "hi Ada hi Ada");
+
+    // `get` and `set` with `&str`, `u32`, `usize`, `SymbolRef`, and `WellKnownSymbol`.
+    let box_obj: quickjs_oxide::ObjectRef = context.get(&global, "box").unwrap();
+    let x: i32 = context.get(&box_obj, "x").unwrap();
+    assert_eq!(x, 10);
+    assert!(context.set(&box_obj, "x", 99).unwrap());
+    assert_eq!(context.get::<i32, _>(&box_obj, "x").unwrap(), 99);
+    assert!(context.has_property(&box_obj, "x").unwrap());
+    assert!(runtime.has_own_property(&box_obj, "x").unwrap());
+
+    let items: quickjs_oxide::ObjectRef = context.get(&box_obj, "items").unwrap();
+    let first: String = context.get(&items, 0u32).unwrap();
+    let second: String = context.get(&items, 1usize).unwrap();
+    assert_eq!((first.as_str(), second.as_str()), ("zero", "one"));
+    assert!(
+        context
+            .get_property(&items, WellKnownSymbol::Iterator)
+            .unwrap()
+            .as_object()
+            .is_some()
+    );
+
+    let tag = runtime
+        .new_symbol(Some(JsString::from_static("secret")))
+        .unwrap();
+    assert!(context.set(&box_obj, &tag, "hidden").unwrap());
+    let hidden: String = context.get(&box_obj, &tag).unwrap();
+    assert_eq!(hidden, "hidden");
+    assert!(runtime.delete_property(&box_obj, &tag).unwrap());
+    assert!(!runtime.has_property(&box_obj, &tag).unwrap());
+
+    // Cached `PropertyKey` works across repeated accesses and also falls back cleanly
+    // when passed to a second runtime.
+    let cached_key = runtime.intern_property_key("x").unwrap();
+    for expected in 0..5 {
+        context.set(&box_obj, &cached_key, expected).unwrap();
+        assert_eq!(
+            context.get::<i32, _>(&box_obj, &cached_key).unwrap(),
+            expected
+        );
+    }
+    let other_rt = quickjs_oxide::Runtime::new();
+    let other_ctx = other_rt.context();
+    let other_obj = other_ctx.new_object().unwrap();
+    other_ctx.set(&other_obj, &cached_key, 777).unwrap();
+    assert_eq!(
+        other_ctx.get::<i32, _>(&other_obj, &cached_key).unwrap(),
+        777
+    );
+}
+
+#[test]
+fn string_and_bigint_handles_avoid_reallocation_on_round_trip() {
+    let (runtime, context) = runtime();
+    let global = context.global_object().unwrap();
+
+    // Allocate one large heap string (>22 inline limit) and one multi-limb BigInt in JS.
+    let long_str = context.eval("'oxide-zero-copy-'.repeat(64)").unwrap();
+    let big_val = context.eval("(1n << 200n) + 123456789n").unwrap();
+    let short_big = context.eval("-42n").unwrap();
+    assert_eq!(short_big.as_bigint().unwrap().as_i64(), Some(-42));
+
+    // Pre-create the property keys so `strings.live` measures the values alone.
+    context.set(&global, "sameStr", Value::Null).unwrap();
+    context.set(&global, "sameBig", Value::Null).unwrap();
+    context.set(&global, "shortBig", Value::Null).unwrap();
+    runtime.run_gc().unwrap();
+    let before = runtime.memory_report().unwrap();
+
+    // Passing the lifted String and BigInt back into the same runtime reuses
+    // their existing core records without allocating new string/bigint slots.
+    for _ in 0..10 {
+        context.set(&global, "sameStr", &long_str).unwrap();
+        context.set(&global, "sameBig", &big_val).unwrap();
+    }
+    context.set(&global, "shortBig", &short_big).unwrap();
+    let after = runtime.memory_report().unwrap();
+    assert_eq!(
+        after.strings.live, before.strings.live,
+        "round-tripping a lifted heap string must not allocate a duplicate StringRecord"
+    );
+    assert_eq!(
+        after.bigints.live,
+        before.bigints.live + 1,
+        "only the short i64 BigInt allocates a core record; the lifted multi-limb BigInt is reused"
+    );
+    assert!(
+        context
+            .eval_as::<bool>("sameStr === 'oxide-zero-copy-'.repeat(64) && sameBig === (1n << 200n) + 123456789n && shortBig === -42n")
+            .unwrap()
+    );
+
+    // Values remain usable in another runtime and after the original runtime drops.
+    let other = Runtime::new();
+    let other_ctx = other.context();
+    let other_global = other_ctx.global_object().unwrap();
+    other_ctx
+        .set(&other_global, "copiedStr", &long_str)
+        .unwrap();
+    other_ctx.set(&other_global, "copiedBig", &big_val).unwrap();
+    drop(context);
+    drop(runtime);
+    assert_eq!(
+        long_str.as_js_string().unwrap().to_utf8_lossy(),
+        "oxide-zero-copy-".repeat(64)
+    );
+    assert!(
+        other_ctx
+            .eval_as::<bool>("copiedStr.length === 1024 && copiedBig === (1n << 200n) + 123456789n")
+            .unwrap()
+    );
+}
+
+#[cfg(all(feature = "typescript", not(feature = "f32")))]
+#[test]
+fn ts_f32_annotation_falls_back_to_number_without_f32_feature() {
+    use quickjs_oxide::EvalOptions;
+    let ts_src = r#"
+        type f32 = number;
+        const arr = new Float32Array([1.5, 2.5]);
+        function add(a: f32, b: f32, buf: Float32Array): f32 {
+            return a + b + buf[0] + buf[1];
+        }
+        globalThis.fallbackOut = add(1.25, 2.75, arr);
+    "#;
+    let rt = Runtime::new();
+    let disasm = rt.disassemble(ts_src.as_bytes(), "fallback.ts").unwrap();
+    assert!(!disasm.contains("F32"), "unexpected F32 opcode:\n{disasm}");
+    let ctx = rt.context();
+    let opts = EvalOptions::new("fallback.ts").typescript();
+    ctx.eval_with_options(ts_src, &opts).unwrap();
+    let out: f64 = ctx.eval_as("fallbackOut").unwrap();
+    assert!((out - 8.0).abs() < 1e-9);
+}
+
+#[cfg(feature = "f32")]
+#[test]
+fn perceus_f32_unboxed_registers_and_float32array() {
+    use quickjs_oxide::engine::api::image::compile_script_image_with_ts;
+    use quickjs_oxide::{DebugInfoMode, EvalOptions};
+
+    let ts_src = r#"
+        type f32 = number;
+
+        const px = new Float32Array(8);
+        const py = new Float32Array(8);
+        const dens = new Float32Array(8);
+        const levels = new Int32Array(8);
+
+        for (let i = 0; i < 8; i = i + 1) {
+            px[i] = 10.0 + i * 5.5;
+            py[i] = 20.0 - i * 3.25;
+        }
+
+        function stepSph(dt: f32, gx: f32, invH: f32): f32 {
+            let total: f32 = 0;
+            for (let i = 0; i < 8; i = i + 1) {
+                const xi: f32 = px[i] + gx * dt;
+                px[i] = xi;
+                dens[i] = 0;
+            }
+            for (let i = 0; i < 8; i = i + 1) {
+                const xi: f32 = px[i];
+                const yi: f32 = py[i];
+                let di: f32 = dens[i];
+                for (let j = i + 1; j < 8; j = j + 1) {
+                    const dx: f32 = px[j] - xi;
+                    const dy: f32 = py[j] - yi;
+                    const d2: f32 = dx * dx + dy * dy;
+                    if (d2 < 900.0 && d2 > 0.0001) {
+                        const q: f32 = 1.0 - Math.sqrt(d2) * invH;
+                        const q2: f32 = q * q;
+                        di = di + q2;
+                        dens[j] = dens[j] + q2;
+                    }
+                }
+                dens[i] = di;
+                levels[i] = (Math.round(di * 10.0) | 0);
+                total = total + di;
+            }
+            return total;
+        }
+
+        function checkEdges(uptimeMs: number): string {
+            const zNeg: f32 = Math.round(-0.5);
+            const signOk = 1 / zNeg === -Infinity;
+            const nanVal: f32 = px[99]; // out-of-bounds Float32Array -> NaN
+            px[99] = 42.0; // out-of-bounds write ignored
+            let nanBranch = "ok";
+            if (nanVal < 1.0) nanBranch = "bad_lt";
+            if (nanVal >= 1.0) nanBranch = "bad_gte";
+            if (nanVal === nanVal) nanBranch = "bad_eq";
+            if (!(nanVal !== nanVal)) nanBranch = "bad_neq";
+            const neg: f32 = -Math.abs(-3.5);
+            const mm: f32 = Math.min(Math.max(neg, -2.25), 5.0);
+            const strMix = "v=" + mm;
+            // 64-bit f64 Math.floor in the same function must keep full 53-bit precision!
+            const sec64 = Math.floor(uptimeMs / 1000);
+            let caught = "";
+            try {
+                const keepLive: f32 = mm * 2.0;
+                if (keepLive < 0) {
+                    throw new Error("boom:" + keepLive);
+                }
+            } catch (e: any) {
+                caught = e.message;
+            }
+            const tot = stepSph(0.016, 9.8, 1.0 / 30.0);
+            // Slow-path fallbacks: Proxy / plain array typed as Float32Array, missing/coerced f32 args, trig & rounding
+            function polyArr(arr: Float32Array, scale: f32): f32 {
+                arr[0] = (arr[0] + 1.25) * scale;
+                return arr[0];
+            }
+            const proxyBacking = new Float32Array([2.75]);
+            const proxied: any = new Proxy(proxyBacking, {});
+            const proxyOut = polyArr(proxied, "2" as any);
+            const undefArg = polyArr(proxyBacking, undefined as any);
+            const trig: f32 = Math.atan2(Math.sin(0.5), Math.cos(0.5)) + Math.ceil(-1.2) + Math.trunc(-2.9);
+            return `${signOk}|${nanBranch}|${strMix}|${sec64}|${caught}|${tot.toFixed(4)}|${levels[0]},${levels[3]}|${proxyOut}|${Number.isNaN(undefArg)}|${trig.toFixed(3)}`;
+        }
+
+        async function asyncF32(x: f32): Promise<f32> {
+            let acc: f32 = x * 1.5;
+            const delta: number = await Promise.resolve(2.25);
+            acc = acc + delta;
+            return acc;
+        }
+
+        let asyncOut = 0;
+        asyncF32(4.0).then((v) => { asyncOut = v; });
+
+        checkEdges(1765432198765)
+    "#;
+
+    let rt = Runtime::new();
+    let disasm = rt.disassemble(ts_src.as_bytes(), "sph_f32.ts").unwrap();
+    for expected_op in [
+        "GetF32Elem",
+        "SetF32Elem",
+        "F32Binary",
+        "F32Unary",
+        "JCmpF32",
+    ] {
+        assert!(
+            disasm.contains(expected_op),
+            "expected {expected_op} in disassembly:\n{disasm}"
+        );
+    }
+
+    let run_mode = |perceus: bool| -> String {
+        let r = Runtime::new();
+        let c = r.context();
+        let opts = EvalOptions::new("sph_f32.ts")
+            .typescript()
+            .with_perceus(perceus);
+        let v = c.eval_with_options(ts_src, &opts).unwrap();
+        r.run_jobs().unwrap();
+        let async_v: f64 = c.eval_as("asyncOut").unwrap();
+        assert!(
+            (async_v - 8.25).abs() < 1e-6,
+            "asyncF32 mismatch: {async_v}"
+        );
+        v.as_js_string().unwrap().to_utf8_lossy()
+    };
+    let out_on = run_mode(true);
+    let out_off = run_mode(false);
+    assert_eq!(out_on, out_off, "Perceus ON vs OFF mismatch on f32");
+    assert!(
+        out_on.starts_with("true|ok|v=-2.25|1765432198|boom:-4.5|")
+            && out_on.ends_with("|8|true|-2.500"),
+        "unexpected output: {out_on}"
+    );
+
+    // Also verify `.oxc` bytecode image encode + decode round-trip!
+    let image = compile_script_image_with_ts(
+        ts_src.as_bytes(),
+        "sph_f32.ts",
+        DebugInfoMode::StripSource,
+        true,
+    )
+    .unwrap();
+    let rt2 = Runtime::new();
+    let ctx2 = rt2.context();
+    let img_val = ctx2.eval_image_bytes(&image).unwrap();
+    assert_eq!(img_val.as_js_string().unwrap().to_utf8_lossy(), out_on);
 }

@@ -141,8 +141,9 @@ pub(crate) fn materialize(cx: &mut Cx<'_>, object: ObjectId) -> Result<(), Throw
     Ok(())
 }
 
-/// Materializes `object` if `key` is one of its pending closure properties:
-/// before an operation that reads `key`'s value.
+/// Materializes `object` if `key` is a pending closure property or a lazy
+/// global builtin placeholder: before an operation that reads or reconfigures
+/// `key`'s value.
 #[inline(always)]
 pub(crate) fn materialize_for(
     cx: &mut Cx<'_>,
@@ -152,6 +153,12 @@ pub(crate) fn materialize_for(
     // A pending shape holds only pending properties.
     if cx.heap.is_pending_closure(object) && cx.heap.lookup_own(object, key).is_some() {
         return super::interp::materialize_closure(cx, object, None);
+    }
+    if object == cx.realm.global()
+        && let Some((_, flags)) = cx.heap.lookup_own(object, key)
+        && flags.has(PropertyFlags::AUTOINIT)
+    {
+        return crate::builtins::materialize_global(cx, key).map_err(|error| heap_error(cx, error));
     }
     Ok(())
 }
@@ -397,6 +404,7 @@ pub(crate) fn ordinary_define(
     descriptor: &Descriptor,
 ) -> Result<bool, Throw> {
     materialize(cx, object)?;
+    materialize_for(cx, object, key)?;
     let current = ordinary_get_own(cx, object, key);
     let extensible = cx.heap.header(object).has(flags::EXTENSIBLE);
     if !compatible(cx, extensible, descriptor, current.as_ref()) {
@@ -896,7 +904,7 @@ pub(crate) fn set(
     if own.writable == Some(false) {
         return Ok(false);
     }
-    let Some(receiver) = receiver.as_object() else {
+    let Some(receiver) = as_object_or_inflate(cx, receiver)? else {
         return Ok(false);
     };
     let mark = cx.heap.roots().mark();
@@ -1122,7 +1130,7 @@ pub(crate) fn get_prototype_of(cx: &mut Cx<'_>, object: ObjectId) -> Result<Valu
     Ok(cx
         .heap
         .prototype_of(object)
-        .map_or(Value::NULL, Value::object))
+        .map_or(Value::NULL, |proto| cx.heap.value_of_object(proto)))
 }
 
 /// `object.[[SetPrototypeOf]](prototype)`; `prototype` is an object or
@@ -1143,7 +1151,7 @@ pub(crate) fn ordinary_set_prototype_of(
     object: ObjectId,
     prototype: Value,
 ) -> Result<bool, Throw> {
-    let new = prototype.as_object();
+    let new = as_object_or_inflate(cx, prototype)?;
     let current = cx.heap.prototype_of(object);
     if current == new {
         return Ok(true);
@@ -1418,10 +1426,35 @@ pub(crate) fn to_integer_or_infinity(cx: &mut Cx<'_>, value: Value) -> Result<f6
     })
 }
 
+/// Returns `Some(object)` for an `Object` or cold-inflated `PackedStruct`,
+/// `None` for any primitive.
+#[inline]
+pub(crate) fn as_object_or_inflate(
+    cx: &mut Cx<'_>,
+    value: Value,
+) -> Result<Option<ObjectId>, Throw> {
+    if let Some(object) = value.as_object() {
+        Ok(Some(object))
+    } else if let Some(sid) = value.as_struct() {
+        cx.heap
+            .inflate_struct(sid)
+            .map(Some)
+            .map_err(|error| heap_error(cx, error))
+    } else {
+        Ok(None)
+    }
+}
+
 /// `ToObject`.
 pub(crate) fn to_object(cx: &mut Cx<'_>, value: Value) -> Result<ObjectId, Throw> {
     if let Some(object) = value.as_object() {
         return Ok(object);
+    }
+    if let Some(sid) = value.as_struct() {
+        return cx
+            .heap
+            .inflate_struct(sid)
+            .map_err(|error| heap_error(cx, error));
     }
     let (kind, prototype) = match value.kind() {
         Kind::Undefined | Kind::Null | Kind::Empty => {
@@ -1432,10 +1465,13 @@ pub(crate) fn to_object(cx: &mut Cx<'_>, value: Value) -> Result<ObjectId, Throw
         Kind::Bool => (ObjectKind::BooleanWrapper, Intrinsic::BooleanPrototype),
         Kind::Symbol => (ObjectKind::SymbolWrapper, Intrinsic::SymbolPrototype),
         Kind::BigInt => (ObjectKind::BigIntWrapper, Intrinsic::BigIntPrototype),
-        Kind::Object => unreachable!(),
+        Kind::Object | Kind::Struct => unreachable!(),
     };
-    let prototype = cx.realm.intrinsic(prototype);
-    wrap(cx, kind, value, prototype)
+    let mark = cx.heap.roots().mark();
+    cx.heap.roots().push(value);
+    let prototype = cx.ensure_intrinsic_throw(prototype);
+    cx.heap.roots().truncate(mark);
+    wrap(cx, kind, value, prototype?)
 }
 
 /// A primitive wrapper of `kind` holding `value`, with `prototype`.
@@ -1562,12 +1598,12 @@ pub(crate) fn prototype_from_constructor(
 ) -> Result<ObjectId, Throw> {
     if let Some(constructor) = new_target.as_object() {
         let prototype = get_property(cx, constructor, Names::key(cx.realm.names.prototype))?;
-        if let Some(prototype) = prototype.as_object() {
+        if let Some(prototype) = as_object_or_inflate(cx, prototype)? {
             return Ok(prototype);
         }
         function_realm(cx, constructor)?;
     }
-    Ok(cx.realm.intrinsic(default))
+    cx.ensure_intrinsic_throw(default)
 }
 
 /// `GetFunctionRealm`: one realm, so only its revoked-proxy `TypeError`
@@ -1603,11 +1639,11 @@ pub(crate) fn ordinary_has_instance(
         let target = cx.heap.internal_slot(constructor, 0);
         return ops::instance_of(cx, value, target);
     }
-    let Some(mut object) = value.as_object() else {
+    let Some(mut object) = as_object_or_inflate(cx, value)? else {
         return Ok(false);
     };
     let prototype = get_property(cx, constructor, Names::key(cx.realm.names.prototype))?;
-    let Some(prototype) = prototype.as_object() else {
+    let Some(prototype) = as_object_or_inflate(cx, prototype)? else {
         return Err(error::type_error(
             cx,
             "operand 'prototype' property is not an object",
@@ -1615,7 +1651,7 @@ pub(crate) fn ordinary_has_instance(
     };
     loop {
         let next = get_prototype_of(cx, object)?;
-        match next.as_object() {
+        match as_object_or_inflate(cx, next)? {
             None => return Ok(false),
             Some(next) if next == prototype => return Ok(true),
             Some(next) => object = next,
@@ -1625,7 +1661,7 @@ pub(crate) fn ordinary_has_instance(
 
 /// `CreateListFromArrayLike`: the values, rooted on the root stack.
 pub(crate) fn list_from_array_like(cx: &mut Cx<'_>, value: Value) -> Result<Vec<Value>, Throw> {
-    let Some(object) = value.as_object() else {
+    let Some(object) = as_object_or_inflate(cx, value)? else {
         return Err(error::type_error(cx, "not a object"));
     };
     let length = length_of_array_like(cx, object)?;
@@ -1683,7 +1719,7 @@ pub(crate) fn array_create(cx: &mut Cx<'_>, length: u64) -> Result<ObjectId, Thr
 
 /// `ToPropertyDescriptor`. The descriptor's values are rooted.
 pub(crate) fn to_property_descriptor(cx: &mut Cx<'_>, value: Value) -> Result<Descriptor, Throw> {
-    let Some(object) = value.as_object() else {
+    let Some(object) = as_object_or_inflate(cx, value)? else {
         return Err(error::type_error(cx, "not an object"));
     };
     let names = cx.realm.names;
@@ -1906,6 +1942,31 @@ pub(crate) fn copy_data_properties(
 ) -> Result<(), Throw> {
     if source.is_undefined() || source.is_null() {
         return Ok(());
+    }
+    // Fast path for a clean `PackedStruct`: copy fields directly without inflation.
+    if let Some(sid) = source.as_struct()
+        && !cx.heap.packed.slab(sid.schema()).is_inflated(sid.slot())
+    {
+        let schema = sid.schema();
+        let slot = sid.slot();
+        let count = cx.heap.packed.slab(schema).field_count();
+        let mark = cx.heap.roots().mark();
+        root(cx, source);
+        let result = (|| {
+            for i in 0..count {
+                let key = PropertyKey::atom(cx.heap.packed.slab(schema).key(i));
+                if excluded.contains(&key) {
+                    continue;
+                }
+                let val = cx.heap.packed.slab(schema).get_field(slot, i);
+                cx.heap.saturate_value_rc(val);
+                root(cx, val);
+                create_data_property(cx, target, key, val)?;
+            }
+            Ok(())
+        })();
+        cx.heap.roots().truncate(mark);
+        return result;
     }
     let mark = cx.heap.roots().mark();
     let result = (|| {

@@ -89,6 +89,7 @@ fn new_arguments_rooted(
     let elements = cx.heap.header(object).elements();
     for index in mapped_count..argc {
         let value = actual(cx, frame, unit, index);
+        cx.heap.saturate_value_rc(value);
         cx.heap.values.set(elements, index as u32, value);
     }
     // An unmapped object (strict code or non-simple parameters) has the
@@ -221,6 +222,7 @@ pub(crate) fn rest(
     let elements = cx.heap.header(array).elements();
     for index in 0..count {
         let value = actual(cx, frame, unit, start + index);
+        cx.heap.saturate_value_rc(value);
         cx.heap.values.set(elements, index as u32, value);
     }
     cx.heap.set_array_length(array, count as u32);

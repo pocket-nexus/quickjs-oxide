@@ -45,12 +45,17 @@ pub enum Format {
     ABJump,
     /// `a` register, `b | c << 8` an `i16` literal, `imm` a jump target.
     AShortJump,
-    /// `a` register, `imm` a register above the 8-bit window.
-    AWide,
+    /// `a`, `b`, `c` registers, `imm` an `i32` sub-op selector or immediate.
+    ABCInt,
 }
 
 macro_rules! opcodes {
-    ($($(#[$doc:meta])* $name:ident: $format:ident,)*) => {
+    (
+        $($(#[$doc:meta])* $name:ident: $format:ident,)*
+        @f32 {
+            $($(#[$f32_doc:meta])* $f32_name:ident: $f32_format:ident,)*
+        }
+    ) => {
         /// A register instruction's operation. The lowering builds instructions
         /// as Rust values, so the main loop never decodes or validates an
         /// opcode byte.
@@ -58,22 +63,41 @@ macro_rules! opcodes {
         #[repr(u8)]
         pub enum Opcode {
             $($(#[$doc])* $name,)*
+            $(
+                #[cfg(feature = "f32")]
+                $(#[$f32_doc])*
+                $f32_name,
+            )*
         }
 
         impl Opcode {
             /// Every opcode, in discriminant order.
-            pub const ALL: &'static [Opcode] = &[$(Opcode::$name,)*];
+            pub const ALL: &'static [Opcode] = &[
+                $(Opcode::$name,)*
+                $(
+                    #[cfg(feature = "f32")]
+                    Opcode::$f32_name,
+                )*
+            ];
 
             #[inline]
             pub const fn format(self) -> Format {
                 match self {
                     $(Opcode::$name => Format::$format,)*
+                    $(
+                        #[cfg(feature = "f32")]
+                        Opcode::$f32_name => Format::$f32_format,
+                    )*
                 }
             }
 
             pub const fn name(self) -> &'static str {
                 match self {
                     $(Opcode::$name => stringify!($name),)*
+                    $(
+                        #[cfg(feature = "f32")]
+                        Opcode::$f32_name => stringify!($f32_name),
+                    )*
                 }
             }
         }
@@ -81,17 +105,11 @@ macro_rules! opcodes {
 }
 
 opcodes! {
-    Nop: None,
-
     // ---- moves and constants ----
     /// `a = b`.
     Mov: AB,
     /// Exchanges `a` and `b` (cyclic stack shuffles).
     Swap: AB,
-    /// `a = register imm`, for a register above the window.
-    LoadWide: AWide,
-    /// `register imm = a`.
-    StoreWide: AWide,
     LoadInt: AInt,
     LoadConst: AConst,
     LoadUndefined: A,
@@ -120,10 +138,6 @@ opcodes! {
     TypeOf: AB,
     ToPropertyKey: AB,
     IsUndefinedOrNull: AB,
-    IsUndefined: AB,
-    IsNull: AB,
-    TypeOfIsUndefined: AB,
-    TypeOfIsFunction: AB,
 
     // ---- binary operators: a = b op c ----
     Add: ABC,
@@ -207,13 +221,6 @@ opcodes! {
     SetField: ABKey,
     /// Defines own data property `imm` of `a` as `b` (literals).
     DefineField: ABKey,
-    /// `a = delete b.imm`.
-    DeleteField: ABKey,
-    /// Defines the getter of own accessor `imm` of `a` as function `b`
-    /// (`get x() {}` in a literal), keeping an existing setter.
-    DefineGetter: ABKey,
-    /// Defines the setter of own accessor `imm` of `a` as function `b`.
-    DefineSetter: ABKey,
     /// `a = b[c]`.
     GetElem: ABC,
     /// `a[b] = c`.
@@ -286,9 +293,6 @@ opcodes! {
     NewArguments: AInt,
     /// `a` = an array of the arguments from index `imm` (a rest parameter).
     Rest: AInt,
-    /// `a` = new.target: the running function in a `new` call, else
-    /// `undefined`.
-    LoadNewTarget: A,
     /// `a` = a new regular expression over constants `imm` (the source) and
     /// `imm + 1` (the flags).
     NewRegExp: AConst,
@@ -301,9 +305,6 @@ opcodes! {
     /// array in `a` from index `b`, leaving the next index in `b` (a spread
     /// element).
     AppendSpread: ABC,
-    /// Throws `InternalError` whose message is the atom `imm` (a construct
-    /// outside the surface, reached at run time).
-    ThrowInternal: Key,
 
     // ---- classes, modules, iteration and suspension (out of line) ----
     /// Throws `TypeError` when `a` (the `new.target` register) is
@@ -472,11 +473,6 @@ opcodes! {
     /// `a = (b + 1)(b + 2, …)` with receiver `b`: the window starts at
     /// `b + 1`, which receives the receiver.
     CallMethod: Call,
-    /// `Call` that returns the callee's result from this frame; `a` is
-    /// ignored.
-    TailCall: Call,
-    /// `TailCall` with a receiver, as `CallMethod`.
-    TailCallMethod: Call,
     /// `a = new b(b + 2, …)` with new.target in `b + 1`: the window starts at
     /// `b + 1`, which receives the constructed object.
     New: Call,
@@ -488,7 +484,6 @@ opcodes! {
     /// array in `b + 2` as the arguments.
     NewSpread: Call,
     Return: A,
-    ReturnUndefined: None,
     Throw: A,
     /// `a = ToPropertyKey(b)` for the base `c` of a compound assignment: a
     /// `null` or `undefined` base throws first.
@@ -514,6 +509,142 @@ opcodes! {
     InitField: ABKey,
     /// Publishes the completed shape at the NewObjectLit instruction `imm`.
     FinishObjectLit: AInt,
+
+    // ---- Perceus ownership and in-place reuse ----
+    /// Affine ownership transfer `a = b; b = undefined` (no-op clear if `a == b`).
+    MoveUnique: AB,
+    /// Drops a Perceus-tracked register `a`, immediately freeing an unescaped
+    /// `rc == 1` record and setting `a = undefined`.
+    DropReg: A,
+    /// Transitions `a` from Perceus-tracked (`rc < 255`) to heap-escaped (`rc = 255`).
+    EscapeReg: A,
+    /// Perceus `DropReuse` literal: consumes candidate `b` (`b = undefined`) and
+    /// writes `count = imm >> 24` field values at `a .. a + count` using the
+    /// key atoms at constant pool `imm & 0x00ff_ffff`, reusing `b`'s object and
+    /// slot range in-place when `rc == 1` and unescaped.
+    ReuseObjectLit: ABInt,
+    /// Ownership-preserving call `a = b(b + 1, ..., b + c)`: passes `rc == 1`
+    /// arguments directly to `flags::PERCEUS_UNIQUE` bytecode functions and
+    /// saturates them to `rc = 255` for any other callee.
+    CallPerceus: Call,
+    /// Ownership-tracking construction `a = new b(b + 2, ...)`: like `New`,
+    /// but marks the fresh receiver `rc = 1` when the callee is a verified
+    /// `flags::PERCEUS_CTOR` non-derived constructor without field initializers.
+    NewPerceus: Call,
+    /// Read-only borrow `a = b`: copies a `MaybeUnique` or `BorrowedParam`
+    /// register into `a` without saturating `rc`, freezing `b` (when local)
+    /// until all local borrows are cleared.
+    BorrowReg: AB,
+    /// Sets `a` to `true` when `b` is a uniquely-owned (`rc == 1`), extensible,
+    /// ordinary `%Object.prototype%` data object with no elements or accessors
+    /// (eligible for in-place `ReuseSpreadLit` delta updates).
+    IsUniqueSpread: AB,
+    /// Perceus spread delta update `{ ...b, k0: a, ..., k_{N-1}: a + N - 1 }`:
+    /// consumes candidate `b` (`b = undefined`) and applies `count = imm >> 24`
+    /// override fields (keys at constant pool `imm & 0x00ff_ffff`) in-place
+    /// when `b` is a unique plain data object, else falls back to copy+define.
+    ReuseSpreadLit: ABInt,
+
+    // ---- PackedStruct (`0xFFFF`) & Tree Perceus ----
+    /// Allocates a `PackedStruct` of `unit.packed_schemas[imm]` initialized
+    /// from registers `b .. b + count` (`c`: 0 = safe, 1 = leaf unique, 2 = tree parent).
+    NewPackedStruct: ABInt,
+    /// Reuses dying candidate `b` (`b = undefined`) as `unit.packed_schemas[imm]`
+    /// with field values at `a .. a + count` (`c`: 0 = leaf, 1 = tree parent).
+    ReusePackedStruct: ABInt,
+    /// Reads field `c & 0x7f` (key `imm`, prim bit `c >> 7`) from `b` into `a`
+    /// with O(1) `PackedStruct` fast path (zero IC entries) and `property::get` fallback.
+    GetPackedSlot: ABKey,
+    /// Writes `b` to field `c & 0x7f` (key `imm`) of `a` with O(1) `PackedStruct`
+    /// fast path (zero IC entries) and `property::set` fallback.
+    SetPackedSlot: ABKey,
+    /// Sets `a` to `true` when both `b` and its own plain-data field `imm`
+    /// (hint slot `c`) pass `is_unique_spread` without calling getters or
+    /// mutating `b` (guards nested Tree-Perceus spread fast path).
+    IsUniqueFieldSpread: ABKey,
+    /// Tree-Perceus linear child projection: reads field `imm` (hint slot `c`)
+    /// from unique parent `b` into `a`; when `b` is unique (`rc == 1/0x81`),
+    /// clears `b`'s slot to `undefined` preserving `rc(child) == 1` with 0 RC ops.
+    TakeUniqueSlot: ABKey,
+    /// Tree-Perceus linear array element projection: reads element `c` from
+    /// unique plain dense array `b` into `a`; when `b` is unique (`rc == 1/0x81`)
+    /// and `c` is an in-bounds non-hole index, replaces `b[c]` with `undefined`
+    /// preserving `rc(elem) == 1` with 0 RC ops.
+    TakeUniqueElem: ABC,
+    /// Perceus in-place `Array.prototype.with`: consumes candidate array `b`
+    /// (`b = undefined`) and replacement value `a`, updating index `c` in place
+    /// when `b` is a unique plain `%Array.prototype%` array (else copy/fallback)
+    /// and writing the resulting array into `a`.
+    ReuseArrayWith: ABC,
+
+    @f32 {
+        // ---- folded single-precision `f32` unboxed register operations ----
+        /// Unary `f32` operation selected by `imm` ([`f32_unary`]): conversions
+        /// (`TO_F32`, `FROM_F32`, `TO_I32`), negation (`NEG`), `SQRT`, and unary
+        /// `Math.*` intrinsics (`ABS..=COS`).
+        F32Unary: ABInt,
+        /// Binary `f32` operation `a = op(imm, b, c)` ([`f32_binary`]):
+        /// `ADD`, `SUB`, `MUL`, `DIV`, `MIN`, `MAX`, `ATAN2`.
+        F32Binary: ABCInt,
+        /// Relational/equality `f32` predicate `a = (order_f32(b, c) & imm) != 0`
+        /// ([`f32_cmp`]).
+        F32Cmp: ABCInt,
+        /// Compare-jump on unboxed `f32` registers `a` and `b` to `imm` when
+        /// `(order_f32(a, b) & c) != 0` ([`f32_cmp`]).
+        JCmpF32: ABJump,
+        /// `a = f32_bits(b[c])` with zero-conversion `Float32Array` fast path.
+        GetF32Elem: ABC,
+        /// `a[b] = from_f32_bits(c)` with zero-conversion `Float32Array` fast path.
+        SetF32Elem: ABC,
+    }
+}
+
+/// Sub-operation selector (`imm`) of [`Opcode::F32Unary`].
+pub mod f32_unary {
+    pub const TO_F32: i32 = 0;
+    pub const FROM_F32: i32 = 1;
+    pub const TO_I32: i32 = 2;
+    pub const NEG: i32 = 3;
+    pub const SQRT: i32 = 4;
+    pub const ABS: i32 = 5;
+    pub const FLOOR: i32 = 6;
+    pub const CEIL: i32 = 7;
+    pub const ROUND: i32 = 8;
+    pub const TRUNC: i32 = 9;
+    pub const SIN: i32 = 10;
+    pub const COS: i32 = 11;
+    pub const MAX_OP: u32 = 11;
+}
+
+/// Sub-operation selector (`imm`) of [`Opcode::F32Binary`].
+pub mod f32_binary {
+    pub const ADD: i32 = 0;
+    pub const SUB: i32 = 1;
+    pub const MUL: i32 = 2;
+    pub const DIV: i32 = 3;
+    pub const MIN: i32 = 4;
+    pub const MAX: i32 = 5;
+    pub const ATAN2: i32 = 6;
+    pub const MAX_OP: u32 = 6;
+}
+
+/// Comparison order bitmask (`imm` of [`Opcode::F32Cmp`], `c` of [`Opcode::JCmpF32`]).
+pub mod f32_cmp {
+    pub const LESS: u8 = 1 << 0;
+    pub const EQUAL: u8 = 1 << 1;
+    pub const GREATER: u8 = 1 << 2;
+    pub const UNORDERED: u8 = 1 << 3;
+    pub const ALL: u8 = LESS | EQUAL | GREATER | UNORDERED;
+    pub const LT: u8 = LESS;
+    pub const LTE: u8 = LESS | EQUAL;
+    pub const GT: u8 = GREATER;
+    pub const GTE: u8 = GREATER | EQUAL;
+    pub const EQ: u8 = EQUAL;
+    pub const NEQ: u8 = ALL ^ EQUAL;
+    pub const NLT: u8 = ALL ^ LT;
+    pub const NLTE: u8 = ALL ^ LTE;
+    pub const NGT: u8 = ALL ^ GT;
+    pub const NGTE: u8 = ALL ^ GTE;
 }
 
 /// The flags of `CheckGlobalVar`, `DeclareGlobal` and `DefineGlobal`, in
@@ -546,14 +677,10 @@ impl Opcode {
             Opcode::Jmp
                 | Opcode::JmpBack
                 | Opcode::Ret
-                | Opcode::TailCall
-                | Opcode::TailCallMethod
                 | Opcode::Return
-                | Opcode::ReturnUndefined
                 | Opcode::Throw
                 | Opcode::ThrowConstAssign
                 | Opcode::ThrowReference
-                | Opcode::ThrowInternal
         )
     }
 }

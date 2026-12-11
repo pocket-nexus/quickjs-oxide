@@ -178,6 +178,32 @@ impl Printer<'_, '_> {
                 self.out.push(')');
             }
             Kind::Object => self.object(value.as_object().expect("an object")),
+            Kind::Struct => {
+                let sid = value.as_struct().expect("a packed struct");
+                if let Some(obj) = self.cx.heap.packed.inflated_object(sid) {
+                    self.object(obj);
+                } else {
+                    let count = self.cx.heap.packed.slab(sid.schema()).field_count();
+                    self.out.push_str("{ ");
+                    for i in 0..count {
+                        if i > 0 {
+                            self.out.push_str(", ");
+                        }
+                        let key = self.cx.heap.packed.slab(sid.schema()).key(i);
+                        let units = self.units(key);
+                        self.atom_units(&units);
+                        self.out.push_str(": ");
+                        let field_val = self
+                            .cx
+                            .heap
+                            .packed
+                            .slab(sid.schema())
+                            .get_field(sid.slot(), i);
+                        self.value(field_val);
+                    }
+                    self.out.push_str(" }");
+                }
+            }
             _ => self.out.push_str("uninitialized"),
         }
     }

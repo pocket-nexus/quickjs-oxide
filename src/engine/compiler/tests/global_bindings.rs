@@ -220,7 +220,7 @@ fn global_put_matches_strict_sloppy_readonly_and_setter_semantics() {
     );
     assert_eq!(
         context.eval("getterTarget").unwrap(),
-        Value::Object(global.try_clone().expect("duplicate root"))
+        Value::Object(global.clone())
     );
     assert_eq!(
         context.eval("typeof getterTarget").unwrap(),

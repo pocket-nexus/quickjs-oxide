@@ -209,43 +209,48 @@ fn fixed_probes_print_their_recorded_outputs() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// Opcodes no compiled program lowers to: the wide shuttles (locals and
-/// temporaries past the window live in spill slots), stack-code forms the
-/// compiler never emits (tail calls, `return_undef`, the fused `typeof`/nullish tests,
-/// a field-form `delete`), and `JUndefinedOrNull`, which fuses only the
-/// for-of iterator-close pattern. `core/tests/vm.rs` runs each of them from
-/// built units.
+/// Opcodes not emitted by the plain JS script corpus (`JUndefinedOrNull`
+/// fuses only the for-of iterator-close pattern; `CheckCtor`/`LoadHomeObject`
+/// need class constructors/methods with `super`; `GetRef` needs direct `eval`;
+/// `ImportCall` needs the module host; `PackedStruct` and `: f32` opcodes are
+/// emitted only for TypeScript sources).
 const NOT_EMITTED: &[Opcode] = &[
-    Opcode::Nop,
-    Opcode::LoadWide,
-    Opcode::StoreWide,
-    Opcode::TailCall,
-    Opcode::TailCallMethod,
-    Opcode::ReturnUndefined,
-    Opcode::IsUndefined,
-    Opcode::IsNull,
-    Opcode::TypeOfIsUndefined,
-    Opcode::TypeOfIsFunction,
-    Opcode::DeleteField,
     Opcode::JUndefinedOrNull,
-    // Not emitted: a direct `eval` call lowers as a call of `eval`, which runs
-    // as indirect eval.
-    Opcode::ThrowInternal,
-    // `new.target` is a register; the opcode remains for built units.
-    Opcode::LoadNewTarget,
     // Class constructors and methods with `super`.
     Opcode::CheckCtor,
     Opcode::LoadHomeObject,
-    // Accessors in literals lower through `DefineMethod` with the getter
-    // and setter flags; the opcodes remain for built units.
-    Opcode::DefineGetter,
-    Opcode::DefineSetter,
     // A reference read through a prepared global reference, emitted only
     // in a function that also calls `eval` directly.
     Opcode::GetRef,
     // `import()` needs the module host, which the corpus's scripts run
     // without; Test262's dynamic-import tests run it.
     Opcode::ImportCall,
+    // TypeScript schema-aware `PackedStruct` & Tree-Perceus opcodes are only
+    // emitted for `.ts`/`.mts` sources with `TsStructSchema` metadata; covered
+    // by `tests/embedding_api.rs` and `core` unit tests.
+    Opcode::NewPackedStruct,
+    Opcode::ReusePackedStruct,
+    Opcode::GetPackedSlot,
+    Opcode::SetPackedSlot,
+    Opcode::IsUniqueFieldSpread,
+    Opcode::TakeUniqueSlot,
+    Opcode::TakeUniqueElem,
+    Opcode::ReuseArrayWith,
+    // TypeScript `: f32` / `: Float32Array` specialized single-precision opcodes
+    // are only emitted for `.ts`/`.mts` sources when `--features f32` is enabled;
+    // `ts_f32_corpus_covers_every_f32_opcode` below verifies every one of them.
+    #[cfg(feature = "f32")]
+    Opcode::F32Unary,
+    #[cfg(feature = "f32")]
+    Opcode::F32Binary,
+    #[cfg(feature = "f32")]
+    Opcode::F32Cmp,
+    #[cfg(feature = "f32")]
+    Opcode::JCmpF32,
+    #[cfg(feature = "f32")]
+    Opcode::GetF32Elem,
+    #[cfg(feature = "f32")]
+    Opcode::SetF32Elem,
 ];
 
 /// The corpus and probes lower to every opcode the lowering can emit, so the
@@ -267,6 +272,108 @@ fn corpus_covers_every_emitted_opcode() {
         .map(|op| op.name())
         .collect();
     assert!(missing.is_empty(), "not covered: {missing:?}");
+}
+
+#[cfg(feature = "f32")]
+#[test]
+fn ts_f32_corpus_covers_every_f32_opcode() {
+    use crate::engine::code::debug::DebugInfoMode;
+    use crate::engine::compiler::compile_unlinked_script_bytes_with_ts;
+
+    use oxide_core::bytecode::{f32_binary, f32_unary};
+
+    const F32_OPCODES: &[Opcode] = &[
+        Opcode::F32Unary,
+        Opcode::F32Binary,
+        Opcode::F32Cmp,
+        Opcode::JCmpF32,
+        Opcode::GetF32Elem,
+        Opcode::SetF32Elem,
+    ];
+
+    let ts_source = r#"
+        type f32 = number;
+        const buf = new Float32Array(4);
+        function coverAll(dynVal: any): string {
+            let a: f32 = dynVal;
+            buf[0] = a;
+            let b: f32 = buf[0];
+            b = -b + 4.0 - 1.0;
+            b = (b * 2.0) / 1.5;
+            b = Math.sqrt(Math.abs(b)) + Math.min(a, b) + Math.max(a, b) + Math.atan2(b, a);
+            b = Math.floor(b) + Math.ceil(b) + Math.round(b) + Math.trunc(b) + Math.sin(b) + Math.cos(b);
+            const i: number = b | 0;
+            const cLt = a < b;
+            const cLte = a <= b;
+            const cGt = a > b;
+            const cGte = a >= b;
+            const cEq = a === b;
+            const cNeq = a !== b;
+            let hits = 0;
+            if (a < b) hits += 1;
+            if (a <= b) hits += 2;
+            if (a > b) hits += 4;
+            if (a >= b) hits += 8;
+            if (a === b) hits += 16;
+            if (a !== b) hits += 32;
+            do { hits += 1; } while (a > b);
+            do { hits += 1; } while (a >= b);
+            do { hits += 1; } while (b < a);
+            do { hits += 1; } while (b <= a);
+            do { hits += 1; } while (a === b);
+            return `${i}|${cLt},${cLte},${cGt},${cGte},${cEq},${cNeq}|${hits}|${b.toFixed(2)}`;
+        }
+        print(coverAll(1.5));
+    "#;
+
+    let script = compile_unlinked_script_bytes_with_ts(
+        ts_source.as_bytes(),
+        "cover_f32.ts",
+        DebugInfoMode::Full,
+        true,
+    )
+    .expect("compiles ts f32");
+    let mut runtime = Runtime::new(HeapLimits::default()).unwrap();
+    runtime.install_print().unwrap();
+    runtime.capture_output();
+    let lowered = lower_script(&mut runtime, &script).expect("lowers ts f32");
+    let mut seen = std::collections::HashSet::new();
+    let mut seen_unary = std::collections::HashSet::new();
+    let mut seen_binary = std::collections::HashSet::new();
+    for unit in runtime.code().tree(lowered.root) {
+        for insn in &runtime.code().get(unit).code {
+            seen.insert(insn.op);
+            if insn.op == Opcode::F32Unary {
+                seen_unary.insert(insn.int());
+            } else if insn.op == Opcode::F32Binary {
+                seen_binary.insert(insn.int());
+            }
+        }
+    }
+    let missing: Vec<&str> = F32_OPCODES
+        .iter()
+        .filter(|op| !seen.contains(*op))
+        .map(|op| op.name())
+        .collect();
+    assert!(missing.is_empty(), "f32 opcodes not covered: {missing:?}");
+    for sub in 0..=(f32_unary::MAX_OP as i32) {
+        assert!(
+            seen_unary.contains(&sub),
+            "F32Unary sub-op {sub} not covered"
+        );
+    }
+    for sub in 0..=(f32_binary::MAX_OP as i32) {
+        assert!(
+            seen_binary.contains(&sub),
+            "F32Binary sub-op {sub} not covered"
+        );
+    }
+
+    let handle = runtime.hold(oxide_core::Value::object(lowered.function));
+    runtime.run_script(lowered.function).expect("runs ts f32");
+    runtime.release(handle);
+    let out = runtime.take_output();
+    assert_eq!(out, "22|true,true,false,false,false,true|40|22.48\n");
 }
 
 /// Measurement hook for `scripts/benchmark/bench.py slopes instructions`:
@@ -354,14 +461,14 @@ fn census(script: &crate::engine::code::function::UnlinkedFunction) -> Census {
             .and_then(|analysis| super::Layout::of(function, &analysis).ok());
         for constant in function.constants() {
             if let Some(child) = constant.as_child() {
-                walk(child, layout, out);
+                walk(child, layout.clone(), out);
             }
         }
     }
 
     let mut runtime = Runtime::new(HeapLimits::default()).unwrap();
     let mut builder = CodeBuilder::new();
-    builder.op(Opcode::ReturnUndefined);
+    builder.a(Opcode::Return, 0);
     let placeholder = runtime
         .publish(builder.finish(UnitLayout {
             register_count: 1,
@@ -406,7 +513,7 @@ fn census(script: &crate::engine::code::function::UnlinkedFunction) -> Census {
                     function,
                     analysis,
                     layout,
-                    *parent,
+                    parent.as_ref(),
                     children,
                     None,
                     Default::default(),

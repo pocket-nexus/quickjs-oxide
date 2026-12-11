@@ -32,19 +32,13 @@ fn object_assign_cross_realm_targets_and_error_realms_are_exact() {
         .call(
             &assign,
             Value::Undefined,
-            &[
-                Value::Object(target.try_clone().expect("duplicate root")),
-                Value::Object(source),
-            ],
+            &[Value::Object(target.clone()), Value::Object(source)],
         )
         .unwrap();
-    assert_eq!(
-        returned,
-        Value::Object(target.try_clone().expect("duplicate root"))
-    );
+    assert_eq!(returned, Value::Object(target.clone()));
     assert_eq!(
         caller
-            .get_property(&target, &runtime.intern_property_key("x").unwrap())
+            .get_property(&target, runtime.intern_property_key("x").unwrap())
             .unwrap(),
         Value::Int(1),
     );
@@ -73,7 +67,7 @@ fn object_assign_cross_realm_targets_and_error_realms_are_exact() {
     let framework_error = exception_object(caller.call(&assign, Value::Undefined, &[Value::Null]));
     assert_eq!(
         runtime.get_prototype_of(&framework_error).unwrap(),
-        Some(defining_type_error.try_clone().expect("duplicate root")),
+        Some(defining_type_error.clone()),
     );
 
     let readonly = eval_object(
@@ -106,7 +100,7 @@ fn object_assign_cross_realm_targets_and_error_realms_are_exact() {
     ));
     assert_eq!(
         runtime.get_prototype_of(&user_error).unwrap(),
-        Some(caller_range_error.try_clone().expect("duplicate root")),
+        Some(caller_range_error.clone()),
     );
 
     let setter_target = eval_object(

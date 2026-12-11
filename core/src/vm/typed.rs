@@ -229,7 +229,10 @@ pub(crate) fn set_element(
     index: f64,
     value: Value,
 ) -> Result<(), Throw> {
-    let (view, _) = view(cx.heap, object);
+    let (view, store) = view(cx.heap, object);
+    if buffer(cx.heap, store).is_immutable() {
+        return Err(super::error::type_error(cx, "ArrayBuffer is immutable"));
+    }
     let bytes = convert(cx, view.kind, value)?;
     write_converted(cx.heap, object, index, &bytes);
     Ok(())
@@ -367,6 +370,114 @@ pub(crate) fn fast_set(
             let size = encode_number(kind, number, &mut out);
             bytes[at..at + size].copy_from_slice(&out[..size]);
         }
+    }
+    true
+}
+
+/// `a[i]` for a typed array and a non-negative `i32` index, returning unboxed
+/// `f32` bits in `Value::int32(...)` with zero `f64` conversion on `Float32Array`
+/// and integer typed arrays (`None` defers to the slow path).
+#[cfg(feature = "f32")]
+#[inline(never)]
+pub(crate) fn fast_get_f32_bits(
+    objects: &Arena<ObjectHeader>,
+    internals: &Arena<Internal>,
+    object: ObjectId,
+    index: u32,
+) -> Option<Value> {
+    let internal = fast_internal(objects, internals, object);
+    let InternalData::View(view) = internal.data else {
+        return None;
+    };
+    let InternalData::Buffer(store) =
+        &fast_internal(objects, internals, internal.slots[0].as_object()?).data
+    else {
+        unreachable!("a buffer");
+    };
+    let size = view.kind.size();
+    let length = view.current_length(store.len(), store.detached, size)?;
+    if index as usize >= length {
+        return None;
+    }
+    let at = view.byte_offset + index as usize * size;
+    let bytes = &store.owned_slice()?[at..at + size];
+    let bits: u32 = match view.kind {
+        ElementKind::Float32 => u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        ElementKind::Int8 => (f32::from(bytes[0] as i8)).to_bits(),
+        ElementKind::Uint8 | ElementKind::Uint8Clamped => (f32::from(bytes[0])).to_bits(),
+        ElementKind::Int16 => (f32::from(i16::from_le_bytes([bytes[0], bytes[1]]))).to_bits(),
+        ElementKind::Uint16 => (f32::from(u16::from_le_bytes([bytes[0], bytes[1]]))).to_bits(),
+        ElementKind::Int32 => {
+            (i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32).to_bits()
+        }
+        ElementKind::Uint32 => {
+            (u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32).to_bits()
+        }
+        ElementKind::Float64
+        | ElementKind::Float16
+        | ElementKind::BigInt64
+        | ElementKind::BigUint64 => return None,
+    };
+    Some(Value::int32(bits as i32))
+}
+
+/// `a[i] = from_f32_bits(raw_bits)` for a typed array and a non-negative `i32`
+/// index, writing raw 32-bit IEEE-754 bytes directly on `Float32Array` with
+/// zero `f64` conversion.
+#[cfg(feature = "f32")]
+#[inline(never)]
+pub(crate) fn fast_set_f32_bits(
+    objects: &Arena<ObjectHeader>,
+    internals: &mut Arena<Internal>,
+    object: ObjectId,
+    index: u32,
+    raw_bits: u32,
+) -> bool {
+    let internal = fast_internal(objects, internals, object);
+    let InternalData::View(view) = internal.data else {
+        return false;
+    };
+    if view.kind.is_bigint() {
+        return false;
+    }
+    let Some(store) = internal.slots[0].as_object() else {
+        return false;
+    };
+    let header = objects.get(store.index());
+    debug_assert!(header.kind.has_internal(), "{:?}", header.kind);
+    let InternalData::Buffer(buffer) = &mut internals.get_mut(header.payload).data else {
+        unreachable!("a buffer");
+    };
+    if buffer.is_immutable() {
+        return false;
+    }
+    let size = view.kind.size();
+    let Some(length) = view.current_length(buffer.len(), buffer.detached, size) else {
+        return true;
+    };
+    if index as usize >= length {
+        return true;
+    }
+    let at = view.byte_offset + index as usize * size;
+    let Some(bytes) = buffer.owned_slice_mut() else {
+        return false;
+    };
+    match view.kind {
+        ElementKind::Float32 => {
+            bytes[at..at + 4].copy_from_slice(&raw_bits.to_le_bytes());
+        }
+        ElementKind::Int32 | ElementKind::Uint32 => {
+            let int = crate::float::f32_to_int32(f32::from_bits(raw_bits));
+            bytes[at..at + 4].copy_from_slice(&int.to_le_bytes());
+        }
+        ElementKind::Uint8 | ElementKind::Int8 => {
+            bytes[at] = crate::float::f32_to_int32(f32::from_bits(raw_bits)) as u8;
+        }
+        ElementKind::Int16 | ElementKind::Uint16 => {
+            let short = crate::float::f32_to_int32(f32::from_bits(raw_bits)) as u16;
+            bytes[at..at + 2].copy_from_slice(&short.to_le_bytes());
+        }
+        _ => return false,
     }
     true
 }

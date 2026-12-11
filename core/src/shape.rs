@@ -71,6 +71,10 @@ impl PropertyFlags {
         self.0
     }
 
+    pub const fn from_raw(bits: u8) -> Self {
+        PropertyFlags(bits)
+    }
+
     pub const fn has(self, flag: u8) -> bool {
         self.0 & flag != 0
     }
@@ -126,7 +130,7 @@ impl Transitions {
         }
     }
 
-    fn insert(&mut self, key: PropertyKey, flags: PropertyFlags, child: ShapeId) {
+    pub(crate) fn insert(&mut self, key: PropertyKey, flags: PropertyFlags, child: ShapeId) {
         match self {
             Transitions::None => *self = Transitions::Small(vec![(key, flags, child)]),
             Transitions::Small(entries) if entries.len() < SMALL_TRANSITIONS => {
@@ -281,6 +285,31 @@ impl Dictionary {
     /// Live entries in insertion order.
     pub fn entries(&self) -> impl Iterator<Item = &DictEntry> {
         self.entries.iter().filter(|entry| entry.slot != NONE)
+    }
+
+    #[cfg(feature = "snapshot-encode")]
+    pub(crate) fn snapshot_parts(&self) -> (u32, &[u32]) {
+        (self.next_slot, &self.free_slots)
+    }
+
+    pub(crate) fn from_snapshot(
+        entries: Vec<DictEntry>,
+        next_slot: u32,
+        free_slots: Vec<u32>,
+    ) -> Dictionary {
+        let mut map = FxHashMap::default();
+        map.reserve(entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            if entry.slot != NONE {
+                map.insert(entry.key, index as u32);
+            }
+        }
+        Dictionary {
+            entries,
+            map,
+            next_slot,
+            free_slots,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -748,14 +777,15 @@ impl Heap {
             };
             self.safepoint(&need, &keep)?;
         }
-        // The object was rooted, so its shape and ranges are unchanged. A
-        // known child is reused only if no collection ran: it is reachable
-        // only through the weak transition and may have died.
+        // The object was rooted, so its shape is unchanged; reload `slots` in
+        // case `safepoint` compacted `ValueHeap`. A known child is reused only
+        // if no collection ran: it is reachable only through the weak
+        // transition and may have died.
         let next = match known {
             Some(child) if self.gc.stats.collections == collections => child,
             _ => self.transition(header.shape, key, flags),
         };
-        let mut slots = slots;
+        let mut slots = self.objects.get(object.0).slots();
         if grow {
             slots = self.values.grow_slots(slots, new_len, &mut self.gc.room);
         }
@@ -801,7 +831,8 @@ impl Heap {
             };
             let keep = [Value::object(object), key.to_value(), values[0], values[1]];
             self.safepoint(&need, &keep)?;
-            slots = self.values.grow_slots(slots, new_len, &mut self.gc.room);
+            let current = self.objects.get(object.0).slots();
+            slots = self.values.grow_slots(current, new_len, &mut self.gc.room);
             self.objects.get_mut(object.0).set_slots(slots);
         }
         let dictionary = self
@@ -992,7 +1023,8 @@ impl Heap {
                         },
                         &[Value::object(object)],
                     )?;
-                    let slots = self.values.grow_slots(slots, new_len, &mut self.gc.room);
+                    let current = self.objects.get(object.0).slots();
+                    let slots = self.values.grow_slots(current, new_len, &mut self.gc.room);
                     self.objects.get_mut(object.0).set_slots(slots);
                 }
                 self.dictionary_changed(object);

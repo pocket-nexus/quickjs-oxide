@@ -238,6 +238,21 @@ pub(crate) fn get_computed(cx: &mut Cx<'_>, receiver: Value, key: Value) -> Resu
 pub(crate) fn get(cx: &mut Cx<'_>, receiver: Value, key: PropertyKey) -> Result<Value, Throw> {
     let object = match receiver.kind() {
         Kind::Object => receiver.as_object().unwrap(),
+        Kind::Struct => {
+            let sid = receiver.as_struct().unwrap();
+            if let Some(obj) = cx.heap.packed.inflated_object(sid) {
+                obj
+            } else {
+                let slab = cx.heap.packed.slab(sid.schema());
+                if let KeyKind::String(atom) = key.kind()
+                    && let Some(idx) = slab.lookup_key(atom)
+                {
+                    let val = slab.get_field(sid.slot(), idx);
+                    return Ok(val);
+                }
+                slab.prototype
+            }
+        }
         Kind::String => {
             let id = receiver.as_string().unwrap();
             let length = cx.heap.string_len(id);
@@ -258,8 +273,20 @@ pub(crate) fn get(cx: &mut Cx<'_>, receiver: Value, key: PropertyKey) -> Result<
         }
         Kind::Number | Kind::Int32 => cx.realm.intrinsic(Intrinsic::NumberPrototype),
         Kind::Bool => cx.realm.intrinsic(Intrinsic::BooleanPrototype),
-        Kind::Symbol => cx.realm.intrinsic(Intrinsic::SymbolPrototype),
-        Kind::BigInt => cx.realm.intrinsic(Intrinsic::BigIntPrototype),
+        Kind::Symbol => {
+            let mark = cx.heap.roots().mark();
+            cx.heap.roots().push(receiver);
+            let proto = cx.ensure_intrinsic_throw(Intrinsic::SymbolPrototype);
+            cx.heap.roots().truncate(mark);
+            proto?
+        }
+        Kind::BigInt => {
+            let mark = cx.heap.roots().mark();
+            cx.heap.roots().push(receiver);
+            let proto = cx.ensure_intrinsic_throw(Intrinsic::BigIntPrototype);
+            cx.heap.roots().truncate(mark);
+            proto?
+        }
         Kind::Undefined | Kind::Null => {
             let message = format!(
                 "cannot read property '{}' of {}",
@@ -285,6 +312,95 @@ pub(crate) fn get(cx: &mut Cx<'_>, receiver: Value, key: PropertyKey) -> Result<
 /// misses leave the entry as it was. `fill` is false for the reserved no-cache
 /// site.
 #[inline(never)]
+fn get_cached_struct_hit(
+    cx: &mut Cx<'_>,
+    sid: crate::value::StructId,
+    receiver: Value,
+    key: PropertyKey,
+    site: usize,
+    fill: bool,
+) -> Result<Option<Value>, Throw> {
+    if fill {
+        let heap = &*cx.heap;
+        if let Some(value) = super::ic::get_hit_struct(
+            &heap.packed,
+            &heap.cells,
+            &heap.objects,
+            &heap.values,
+            heap.ics.entries[site],
+            sid,
+        ) {
+            cx.heap.ics.count_hit(IcKind::Get);
+            return Ok(Some(value));
+        }
+    }
+    let schema_tag = super::ic::PACKED_SCHEMA_BASE + u32::from(sid.schema());
+    if cx.heap.ics.is_megamorphic(site)
+        && let Some(entry) = cx.heap.ics.mega_entry(schema_tag, key.raw())
+    {
+        let heap = &*cx.heap;
+        if let Some(value) = super::ic::get_hit_struct(
+            &heap.packed,
+            &heap.cells,
+            &heap.objects,
+            &heap.values,
+            entry,
+            sid,
+        ) {
+            cx.heap.ics.count_poly_hit(IcKind::Get);
+            return Ok(Some(value));
+        }
+    }
+    if let Some(row) = cx.heap.ics.poly_row(site) {
+        let heap = &*cx.heap;
+        for &entry in row {
+            if let Some(value) = super::ic::get_hit_struct(
+                &heap.packed,
+                &heap.cells,
+                &heap.objects,
+                &heap.values,
+                entry,
+                sid,
+            ) {
+                cx.heap.ics.count_poly_hit(IcKind::Get);
+                cx.heap.ics.promote(site, entry);
+                return Ok(Some(value));
+            }
+        }
+    }
+    if !fill || matches!(key.kind(), KeyKind::Index(_)) {
+        cx.heap.ics.count_miss(site, false);
+        return get(cx, receiver, key).map(Some);
+    }
+    let slab = cx.heap.packed.slab(sid.schema());
+    if slab.is_inflated(sid.slot()) {
+        cx.heap.ics.count_miss(site, false);
+        return get(cx, receiver, key).map(Some);
+    }
+    if let KeyKind::String(atom) = key.kind()
+        && let Some(idx) = slab.lookup_key(atom)
+    {
+        let value = slab.get_field(sid.slot(), idx);
+        let encoded = slab.encoded_ic_field(idx);
+        let entry = IcEntry {
+            w0: schema_tag,
+            w1: NONE,
+            w2: encoded,
+            w3: NONE,
+        };
+        let filled = if cx.heap.ics.is_megamorphic(site) {
+            cx.heap.ics.record_mega(key.raw(), entry);
+            true
+        } else {
+            cx.heap.ics.record(site, entry)
+        };
+        cx.heap.ics.count_miss(site, filled);
+        return Ok(Some(value));
+    }
+    Ok(None)
+}
+
+#[inline(never)]
 pub(crate) fn get_cached(
     cx: &mut Cx<'_>,
     receiver: Value,
@@ -292,24 +408,30 @@ pub(crate) fn get_cached(
     site: usize,
     fill: bool,
 ) -> Result<Value, Throw> {
+    if let Some(sid) = receiver.as_struct()
+        && let Some(value) = get_cached_struct_hit(cx, sid, receiver, key, site, fill)?
+    {
+        return Ok(value);
+    }
     if cx.heap.ics.is_megamorphic(site)
         && let Some(object) = receiver.as_object()
+        && let Some(entry) = cx
+            .heap
+            .ics
+            .mega_entry(cx.heap.shape_of(object).index(), key.raw())
     {
-        let shape = cx.heap.shape_of(object).index();
-        if let Some(entry) = cx.heap.ics.mega_entry(shape, key.raw()) {
-            let heap = &*cx.heap;
-            let hit = super::ic::get_hit(
-                &heap.objects,
-                &heap.cells,
-                &heap.values,
-                &heap.strings,
-                entry,
-                receiver,
-            );
-            if let Some(value) = hit {
-                cx.heap.ics.count_poly_hit(IcKind::Get);
-                return Ok(value);
-            }
+        let heap = &*cx.heap;
+        let hit = super::ic::get_hit(
+            &heap.objects,
+            &heap.cells,
+            &heap.values,
+            &heap.strings,
+            entry,
+            receiver,
+        );
+        if let Some(value) = hit {
+            cx.heap.ics.count_poly_hit(IcKind::Get);
+            return Ok(value);
         }
     }
     if let Some(row) = cx.heap.ics.poly_row(site) {
@@ -354,16 +476,28 @@ pub(crate) fn get_cached(
             return Ok(length_value(length as u32));
         }
     }
-    let (start, string) = match receiver.kind() {
+    let (start, proto_receiver_tag) = match receiver.kind() {
         Kind::Object if fill && !matches!(key.kind(), KeyKind::Index(_)) => {
-            (receiver.as_object().unwrap(), false)
+            (receiver.as_object().unwrap(), None)
         }
-        Kind::String if fill && named => (cx.realm.intrinsic(Intrinsic::StringPrototype), true),
+        Kind::Struct => {
+            let sid = receiver.as_struct().unwrap();
+            let schema_tag = super::ic::PACKED_SCHEMA_BASE + u32::from(sid.schema());
+            (
+                cx.heap.packed.slab(sid.schema()).prototype,
+                Some(schema_tag),
+            )
+        }
+        Kind::String if fill && named => (
+            cx.realm.intrinsic(Intrinsic::StringPrototype),
+            Some(STRING_RECEIVER_TAG),
+        ),
         _ => {
             cx.heap.ics.count_miss(site, false);
             return get(cx, receiver, key);
         }
     };
+    let proto_receiver = proto_receiver_tag.is_some();
     let heap = &*cx.heap;
     let mut holder = start;
     let mut pending = false;
@@ -385,7 +519,7 @@ pub(crate) fn get_cached(
             // not (its shape does not change with its properties).
             if property.has(PropertyFlags::ACCESSOR)
                 || (heap.is_dictionary(holder) && holder == start)
-                || (!string && heap.is_dictionary(start))
+                || (!proto_receiver && heap.is_dictionary(start))
             {
                 break Err(Some(slot_value(heap, holder, slot, property)));
             }
@@ -397,12 +531,11 @@ pub(crate) fn get_cached(
         }
     };
     if pending {
-        // A pending closure's first read of one of its properties reads the
-        // materialized slot; the entry fills on a later read of a function
-        // already materialized.
+        // A pending closure's or lazy global's first read materializes the
+        // property; the entry fills on a later read once materialized.
         cx.heap.ics.count_miss(site, false);
-        super::object::materialize(cx, holder)?;
-        let (slot, _) = cx.heap.lookup_own(holder, key).expect("a closure property");
+        super::object::materialize_for(cx, holder, key)?;
+        let (slot, _) = cx.heap.lookup_own(holder, key).expect("a pending property");
         return Ok(cx.heap.get_slot(holder, slot));
     }
     let slot = match walked {
@@ -415,7 +548,7 @@ pub(crate) fn get_cached(
     // The receiver is in a register and the holder on its chain (or the
     // chain of an intrinsic), so both survive the cell's allocation; the
     // value is read after it.
-    let cell = if string {
+    let cell = if proto_receiver {
         cx.heap.chain_cell(start)
     } else if holder == start {
         Ok(ValidityCellId(NONE))
@@ -425,13 +558,10 @@ pub(crate) fn get_cached(
     let heap = &mut *cx.heap;
     let mut filled = false;
     if let Ok(cell) = cell {
-        let shape = if string {
-            STRING_RECEIVER_TAG
-        } else {
-            heap.shape_of(start).index()
-        };
-        // A string entry always names its holder; an own entry names none.
-        let holder = if holder == start && !string {
+        let shape = proto_receiver_tag.unwrap_or_else(|| heap.shape_of(start).index());
+        // A prototype-delegating primitive/struct entry always names its holder;
+        // an own entry names none.
+        let holder = if holder == start && !proto_receiver {
             NONE
         } else {
             holder.index()
@@ -442,7 +572,7 @@ pub(crate) fn get_cached(
             w2: slot,
             w3: cell.index(),
         };
-        if heap.ics.is_megamorphic(site) && !string {
+        if heap.ics.is_megamorphic(site) && shape != STRING_RECEIVER_TAG {
             heap.ics.record_mega(key.raw(), fill);
             filled = true;
         } else {
@@ -459,6 +589,78 @@ pub(crate) fn get_cached(
 /// extensible object that is not a prototype. Accessors, read-only properties
 /// and dictionary objects go uncached.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn set_cached_struct(
+    cx: &mut Cx<'_>,
+    sid: crate::value::StructId,
+    receiver: Value,
+    key: PropertyKey,
+    value: Value,
+    strict: bool,
+    site: usize,
+    fill: bool,
+) -> Result<(), Throw> {
+    if fill {
+        let entry = cx.heap.ics.entries[site];
+        if super::ic::set_hit_struct(&mut cx.heap.packed, entry, sid, value) {
+            cx.heap.ics.count_hit(IcKind::Set);
+            return Ok(());
+        }
+    }
+    if let Some(row) = cx.heap.ics.poly_row(site) {
+        let row = *row;
+        let heap = &mut *cx.heap;
+        for entry in row {
+            if super::ic::set_hit_struct(&mut heap.packed, entry, sid, value) {
+                heap.ics.count_poly_hit(IcKind::Set);
+                heap.ics.promote(site, entry);
+                return Ok(());
+            }
+        }
+    }
+    if fill && let KeyKind::String(atom) = key.kind() {
+        let schema_tag = super::ic::PACKED_SCHEMA_BASE + u32::from(sid.schema());
+        let encoded_opt = {
+            let slab = cx.heap.packed.slab(sid.schema());
+            if !slab.is_inflated(sid.slot())
+                && let Some(idx) = slab.lookup_key(atom)
+                && slab.field_type(idx).matches(value)
+            {
+                Some((idx, slab.encoded_ic_field(idx)))
+            } else {
+                None
+            }
+        };
+        if let Some((idx, encoded)) = encoded_opt {
+            if !cx.heap.packed.is_unique(sid) {
+                cx.heap.saturate_value_rc(value);
+            } else if cx.heap.is_unique_value(value) {
+                cx.heap.packed.mark_unique_parent(sid);
+            }
+            let old = cx.heap.packed.slab(sid.schema()).get_field(sid.slot(), idx);
+            cx.heap
+                .packed
+                .slab_mut(sid.schema())
+                .set_field(sid.slot(), idx, value);
+            if cx.heap.is_unique_value(old) {
+                cx.heap.drop_perceus_value(old);
+            }
+            let entry = IcEntry {
+                w0: schema_tag,
+                w1: schema_tag,
+                w2: encoded,
+                w3: NONE,
+            };
+            let filled = cx.heap.ics.record(site, entry);
+            cx.heap.ics.count_miss(site, filled);
+            return Ok(());
+        }
+    }
+    cx.heap.ics.count_miss(site, false);
+    set(cx, receiver, key, value, strict)
+}
+
+#[inline(never)]
 pub(crate) fn set_cached(
     cx: &mut Cx<'_>,
     receiver: Value,
@@ -468,6 +670,9 @@ pub(crate) fn set_cached(
     site: usize,
     fill: bool,
 ) -> Result<(), Throw> {
+    if let Some(sid) = receiver.as_struct() {
+        return set_cached_struct(cx, sid, receiver, key, value, strict, site, fill);
+    }
     if let Some(row) = cx.heap.ics.poly_row(site) {
         let row = *row;
         let heap = &mut *cx.heap;
@@ -603,6 +808,43 @@ pub(crate) fn set(
 ) -> Result<(), Throw> {
     match receiver.kind() {
         Kind::Object => set_on(cx, receiver.as_object().unwrap(), key, value, strict),
+        Kind::Struct => {
+            let sid = receiver.as_struct().unwrap();
+            if !cx.heap.packed.slab(sid.schema()).is_inflated(sid.slot())
+                && let KeyKind::String(atom) = key.kind()
+                && let Some(idx) = cx.heap.packed.slab(sid.schema()).lookup_key(atom)
+                && cx
+                    .heap
+                    .packed
+                    .slab(sid.schema())
+                    .field_type(idx)
+                    .matches(value)
+            {
+                if !cx.heap.packed.is_unique(sid) {
+                    cx.heap.saturate_value_rc(value);
+                } else if cx.heap.is_unique_value(value) {
+                    cx.heap.packed.mark_unique_parent(sid);
+                }
+                let old = cx.heap.packed.slab(sid.schema()).get_field(sid.slot(), idx);
+                cx.heap
+                    .packed
+                    .slab_mut(sid.schema())
+                    .set_field(sid.slot(), idx, value);
+                if cx.heap.is_unique_value(old) {
+                    cx.heap.drop_perceus_value(old);
+                }
+                return Ok(());
+            }
+            let mark = cx.heap.roots().mark();
+            cx.heap.roots().push(value);
+            cx.heap.roots().push(key.to_value());
+            let obj = cx
+                .heap
+                .inflate_struct(sid)
+                .map_err(|error| error::heap_error(cx, error));
+            cx.heap.roots().truncate(mark);
+            set_on(cx, obj?, key, value, strict)
+        }
         Kind::Undefined | Kind::Null => {
             let message = format!(
                 "cannot set property '{}' of {}",
@@ -636,8 +878,22 @@ pub(crate) fn set(
                 }
                 Kind::Number | Kind::Int32 => cx.realm.intrinsic(Intrinsic::NumberPrototype),
                 Kind::Bool => cx.realm.intrinsic(Intrinsic::BooleanPrototype),
-                Kind::Symbol => cx.realm.intrinsic(Intrinsic::SymbolPrototype),
-                Kind::BigInt => cx.realm.intrinsic(Intrinsic::BigIntPrototype),
+                Kind::Symbol => {
+                    let mark = cx.heap.roots().mark();
+                    cx.heap.roots().push(receiver);
+                    cx.heap.roots().push(value);
+                    let proto = cx.ensure_intrinsic_throw(Intrinsic::SymbolPrototype);
+                    cx.heap.roots().truncate(mark);
+                    proto?
+                }
+                Kind::BigInt => {
+                    let mark = cx.heap.roots().mark();
+                    cx.heap.roots().push(receiver);
+                    cx.heap.roots().push(value);
+                    let proto = cx.ensure_intrinsic_throw(Intrinsic::BigIntPrototype);
+                    cx.heap.roots().truncate(mark);
+                    proto?
+                }
                 _ => cx.realm.intrinsic(Intrinsic::ObjectPrototype),
             };
             match lookup(cx.heap, &cx.realm.names, prototype, key) {
@@ -732,7 +988,8 @@ pub(crate) fn set_on(
         }
         if property.has(PropertyFlags::ACCESSOR) {
             let setter = heap.get_slot(object, slot + 1);
-            return call_setter(cx, setter, Value::object(object), value, strict);
+            let receiver = cx.heap.value_of_object(object);
+            return call_setter(cx, setter, receiver, value, strict);
         }
         if property.has(PropertyFlags::WRITABLE) {
             heap.set_slot(object, slot, value);
@@ -764,7 +1021,8 @@ pub(crate) fn set_on(
             _ => match heap.lookup_own(prototype, key) {
                 Some((slot, property)) if property.has(PropertyFlags::ACCESSOR) => {
                     let setter = heap.get_slot(prototype, slot + 1);
-                    return call_setter(cx, setter, Value::object(object), value, strict);
+                    let receiver = cx.heap.value_of_object(object);
+                    return call_setter(cx, setter, receiver, value, strict);
                 }
                 found => found.map(|(_, property)| property),
             },
@@ -791,6 +1049,25 @@ fn set_pending(
     value: Value,
     strict: bool,
 ) -> Result<(), Throw> {
+    if object == cx.realm.global() {
+        // Overwriting an unmaterialized lazy global replaces it directly
+        // without allocating the shadowed builtin.
+        if let Some((slot, property)) = cx.heap.lookup_own(object, key) {
+            if !property.has(PropertyFlags::WRITABLE) {
+                return read_only(cx, key, strict);
+            }
+            cx.heap.set_slot(object, slot, value);
+            let cleared = PropertyFlags::data(
+                property.has(PropertyFlags::WRITABLE),
+                property.has(PropertyFlags::ENUMERABLE),
+                property.has(PropertyFlags::CONFIGURABLE),
+            );
+            cx.heap
+                .set_property_flags(object, key, cleared)
+                .map_err(|_| error::oom(cx.realm))?;
+            return Ok(());
+        }
+    }
     if key == Names::key(cx.realm.names.prototype)
         && cx
             .heap
@@ -817,13 +1094,13 @@ fn generic_set(
     // reads it after a trap or setter ran.
     let mark = cx.heap.roots().mark();
     super::object::root_keys(cx, &[key]);
-    let result =
-        super::object::set(cx, object, key, value, Value::object(object)).and_then(|done| {
-            if !done && strict {
-                return Err(set_failed(cx, object, key));
-            }
-            Ok(())
-        });
+    let receiver = cx.heap.value_of_object(object);
+    let result = super::object::set(cx, object, key, value, receiver).and_then(|done| {
+        if !done && strict {
+            return Err(set_failed(cx, object, key));
+        }
+        Ok(())
+    });
     cx.heap.roots().truncate(mark);
     result
 }
@@ -1006,43 +1283,6 @@ fn define_slow(
     super::object::create_data_property_or_throw(cx, object, key, value)
 }
 
-/// Defines one half of an own accessor property (`get x() {}` and
-/// `set x(v) {}` in a literal, and the builtins' accessors): the other half
-/// of an existing accessor is kept; a data property is replaced.
-#[inline(never)]
-pub(crate) fn define_accessor(
-    cx: &mut Cx<'_>,
-    object: ObjectId,
-    key: PropertyKey,
-    function: Value,
-    setter: bool,
-    flags: PropertyFlags,
-) -> Result<(), Throw> {
-    super::object::materialize(cx, object)?;
-    let heap = &mut *cx.heap;
-    if let Some((slot, property)) = heap.lookup_own(object, key)
-        && property.has(PropertyFlags::ACCESSOR)
-    {
-        heap.set_slot(object, slot + u32::from(setter), function);
-        return Ok(());
-    }
-    let mark = heap.roots().mark();
-    heap.roots().push(function);
-    let result = (|| {
-        if heap.lookup_own(object, key).is_some() {
-            heap.delete_property(object, key)?;
-        }
-        let (getter, setter) = if setter {
-            (Value::UNDEFINED, function)
-        } else {
-            (function, Value::UNDEFINED)
-        };
-        heap.add_accessor(object, key, flags, getter, setter)
-    })();
-    heap.roots().truncate(mark);
-    result.map_err(|_| error::oom(cx.realm))
-}
-
 /// `delete receiver[key]`.
 #[inline(never)]
 pub(crate) fn delete(
@@ -1053,6 +1293,10 @@ pub(crate) fn delete(
 ) -> Result<bool, Throw> {
     let object = match receiver.kind() {
         Kind::Object => receiver.as_object().unwrap(),
+        Kind::Struct => cx
+            .heap
+            .inflate_struct(receiver.as_struct().unwrap())
+            .map_err(|error| error::heap_error(cx, error))?,
         Kind::Undefined | Kind::Null => {
             return Err(error::type_error(cx, "cannot convert to object"));
         }
@@ -1477,7 +1721,7 @@ fn for_in_next_level(
         let mut current = object;
         loop {
             let prototype = super::object::get_prototype_of(cx, current)?;
-            let Some(prototype) = prototype.as_object() else {
+            let Some(prototype) = super::object::as_object_or_inflate(cx, prototype)? else {
                 return Ok(false);
             };
             let mark = cx.heap.roots().mark();
@@ -1539,7 +1783,7 @@ fn for_in_next_level(
             .set_raw_slot(iterator, 3, Value::int32(FOR_IN_CHAIN));
     }
     let prototype = super::object::get_prototype_of(cx, object)?;
-    let Some(prototype) = prototype.as_object() else {
+    let Some(prototype) = super::object::as_object_or_inflate(cx, prototype)? else {
         return Ok(false);
     };
     cx.heap.set_raw_slot(iterator, 0, Value::object(prototype));

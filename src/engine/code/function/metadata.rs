@@ -152,6 +152,129 @@ pub struct FunctionMetadata {
     /// hidden brand lifecycle for private methods on that class side.
     /// Static blocks and ordinary authored functions may never carry it.
     pub class_private_brand: bool,
+    /// Optional TypeScript formal-parameter type hints (first 8 parameters; `Unknown` in JS mode).
+    pub ts_param_hints: [TsTypeHint; 8],
+    /// Optional TypeScript return type hint (`Unknown` in ECMAScript mode).
+    pub ts_return_hint: TsTypeHint,
+}
+
+/// Storage class of a field inside a TypeScript `interface` / object-type schema.
+#[cfg_attr(not(feature = "typescript"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TsFieldType {
+    /// `number` (or numeric `const enum`).
+    Number,
+    /// `boolean`.
+    Bool,
+    /// Nested known `interface` / object-type schema index in `UnlinkedFunction::ts_schemas`.
+    Nested(u16),
+    /// Homogeneous array `T[]` / `Array<T>` whose element is a known `TsStructSchema`.
+    NestedArray(u16),
+    /// Non-struct `Array` (`number[]`, `string[]`, `unknown[]`).
+    Array,
+    /// Any other JS type (`string`, `any`, union, class, etc.).
+    Any,
+}
+
+impl TsFieldType {
+    #[inline]
+    pub const fn is_primitive(self) -> bool {
+        matches!(self, TsFieldType::Number | TsFieldType::Bool)
+    }
+
+    #[inline]
+    pub const fn is_nested_heap_tree(self) -> bool {
+        matches!(
+            self,
+            TsFieldType::Nested(_) | TsFieldType::NestedArray(_) | TsFieldType::Array
+        )
+    }
+
+    #[inline]
+    pub const fn packed_field_type(self) -> oxide_core::PackedFieldType {
+        match self {
+            TsFieldType::Number => oxide_core::PackedFieldType::Number,
+            TsFieldType::Bool => oxide_core::PackedFieldType::Bool,
+            TsFieldType::Nested(_)
+            | TsFieldType::NestedArray(_)
+            | TsFieldType::Array
+            | TsFieldType::Any => oxide_core::PackedFieldType::Any,
+        }
+    }
+}
+
+/// Ordered own-property schema extracted from a TypeScript `interface` or
+/// `type` object literal (`1..=64` required own data properties).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TsStructSchema {
+    pub fields: Box<[(Box<str>, TsFieldType)]>,
+}
+
+/// Compile-time TypeScript type summary carried into Perceus & register lowering.
+#[cfg_attr(not(all(feature = "typescript", feature = "f32")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TsTypeHint {
+    #[default]
+    Unknown,
+    /// Statically annotated `number` (or numeric `const enum`).
+    Number,
+    /// Statically annotated single-precision `f32` / `float32` unboxed register hint.
+    Float32,
+    /// Statically annotated `boolean`.
+    Bool,
+    /// Other statically annotated primitive (`string`, `bigint`, `symbol`,
+    /// `void`, `undefined`, `null`, or union thereof).
+    Primitive,
+    /// Statically annotated `interface` / object type schema index (`0..`)
+    /// into `UnlinkedFunction::ts_schemas`.
+    Struct(u16),
+    /// Statically annotated homogeneous struct array `T[]` / `Array<T>`.
+    StructArray(u16),
+    /// Statically annotated non-struct array `number[]`, `string[]`, etc.
+    Array,
+    /// Statically annotated `Float32Array` view.
+    Float32Array,
+}
+
+#[cfg_attr(not(feature = "typescript"), allow(dead_code))]
+impl TsTypeHint {
+    #[inline]
+    pub const fn is_guaranteed_primitive(self) -> bool {
+        matches!(
+            self,
+            TsTypeHint::Number | TsTypeHint::Float32 | TsTypeHint::Bool | TsTypeHint::Primitive
+        )
+    }
+
+    #[inline]
+    pub const fn as_field_type(self) -> TsFieldType {
+        match self {
+            TsTypeHint::Number | TsTypeHint::Float32 => TsFieldType::Number,
+            TsTypeHint::Bool => TsFieldType::Bool,
+            TsTypeHint::Struct(id) => TsFieldType::Nested(id),
+            TsTypeHint::StructArray(id) => TsFieldType::NestedArray(id),
+            TsTypeHint::Array => TsFieldType::Array,
+            TsTypeHint::Float32Array | TsTypeHint::Primitive | TsTypeHint::Unknown => {
+                TsFieldType::Any
+            }
+        }
+    }
+
+    #[inline]
+    pub const fn as_struct(self) -> Option<u16> {
+        match self {
+            TsTypeHint::Struct(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn as_struct_array(self) -> Option<u16> {
+        match self {
+            TsTypeHint::StructArray(id) => Some(id),
+            _ => None,
+        }
+    }
 }
 
 /// QuickJS eval type carried by one synthetic eval bytecode root.

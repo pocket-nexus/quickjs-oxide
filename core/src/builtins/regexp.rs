@@ -20,7 +20,6 @@ use super::{
 };
 use crate::heap::HeapError;
 use crate::heap::object::{InternalTag, ObjectKind};
-use crate::heap::string::StringRepr;
 use crate::runtime::{Intrinsic, Names, WellKnown};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, StringId, Value};
@@ -42,7 +41,9 @@ const FLAG_GETTERS: [(Native, u8); 8] = [
 ];
 
 pub(super) fn install(cx: &mut Cx<'_>) -> Result<(), HeapError> {
-    let prototype = cx.realm.intrinsic(Intrinsic::RegExpPrototype);
+    let object_prototype = cx.realm.intrinsic(Intrinsic::ObjectPrototype);
+    let prototype = plain_object(cx, Some(object_prototype), 16)?;
+    cx.set_intrinsic(Intrinsic::RegExpPrototype, prototype);
     // QuickJS's `js_regexp_funcs` and `js_regexp_proto_funcs`, in order.
     let constructor = install_constructor(cx, Native::RegExpConstructor)?;
     cx.set_intrinsic(Intrinsic::RegExp, constructor);
@@ -110,7 +111,7 @@ fn atom(cx: &mut Cx<'_>, value: Value) -> Result<StringId, Throw> {
 }
 
 fn units(cx: &Cx<'_>, string: StringId) -> Vec<u16> {
-    cx.heap.string(string).repr().units().collect()
+    cx.heap.string(string).repr().to_units_vec()
 }
 
 fn flags_of(cx: &Cx<'_>, object: ObjectId) -> RegExpFlags {
@@ -367,16 +368,16 @@ pub(super) fn source(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
 /// each accessor's slot and getter, and the keys.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RegExpFlagCache {
-    shape: crate::value::ShapeId,
-    slots: [u32; 8],
-    getters: [ObjectId; 8],
-    keys: [crate::PropertyKey; 8],
+    pub(crate) shape: crate::value::ShapeId,
+    pub(crate) slots: [u32; 8],
+    pub(crate) getters: [ObjectId; 8],
+    pub(crate) keys: [crate::PropertyKey; 8],
     /// `exec`'s slot and the intrinsic `exec`.
-    exec_slot: u32,
-    exec: ObjectId,
+    pub(crate) exec_slot: u32,
+    pub(crate) exec: ObjectId,
     /// The slots of `@@match`, `@@matchAll`, `@@replace`, `@@search` and
     /// `@@split`.
-    symbol_slots: [(crate::SymbolId, u32); 5],
+    pub(crate) symbol_slots: [(crate::SymbolId, u32); 5],
 }
 
 /// Records the flag accessors once every builtin is installed.
@@ -593,15 +594,17 @@ fn run(
     start: usize,
 ) -> Result<Option<RegExpMatch>, Throw> {
     let compiled = cx.heap.regexps.program(program);
-    let result = match &cx.heap.string(string).repr() {
-        StringRepr::OneByte(bytes) => oxide_regexp::execute_latin1_with_interrupt(
-            &cx.host.regexp_scratch,
-            compiled,
-            bytes,
-            start,
-            || false,
-        ),
-        StringRepr::TwoByte(units) => {
+    let result = match cx.heap.string(string).repr().as_slice() {
+        crate::heap::string::StringSlice::OneByte(bytes) => {
+            oxide_regexp::execute_latin1_with_interrupt(
+                &cx.host.regexp_scratch,
+                compiled,
+                bytes,
+                start,
+                || false,
+            )
+        }
+        crate::heap::string::StringSlice::TwoByte(units) => {
             oxide_regexp::execute(&cx.host.regexp_scratch, compiled, units, start)
         }
     };
@@ -1011,7 +1014,7 @@ pub(super) fn symbol_match_all(cx: &mut Cx<'_>, site: CallSite) -> Result<Value,
     let flags = flags_text(cx, object)?;
     let flags_value = string_units(cx, &flags)?;
     root(cx, flags_value);
-    let constructor = Value::object(cx.realm.intrinsic(Intrinsic::RegExp));
+    let constructor = Value::object(cx.ensure_intrinsic_throw(Intrinsic::RegExp)?);
     let matcher = crate::vm::construct(
         cx,
         constructor,
@@ -1416,7 +1419,7 @@ pub(super) fn symbol_split(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Thr
     } else {
         let flags_value = string_units(cx, &flags)?;
         root(cx, flags_value);
-        let constructor = Value::object(cx.realm.intrinsic(Intrinsic::RegExp));
+        let constructor = Value::object(cx.ensure_intrinsic_throw(Intrinsic::RegExp)?);
         let splitter = crate::vm::construct(
             cx,
             constructor,
@@ -1631,7 +1634,7 @@ pub(crate) fn string_match(
         Value::string(to_string_id(cx, argument)?)
     };
     root(cx, pattern);
-    let constructor = Value::object(cx.realm.intrinsic(Intrinsic::RegExp));
+    let constructor = Value::object(cx.ensure_intrinsic_throw(Intrinsic::RegExp)?);
     let regexp = if global {
         let flags = Value::string(
             cx.heap

@@ -98,6 +98,10 @@ pub(super) fn save_frame(
 ) {
     let base = frame.base as usize;
     let end = interp::frame_end(frame, unit) as usize;
+    for r in base..end {
+        let val = cx.heap.vm.registers[r];
+        cx.heap.saturate_value_rc(val);
+    }
     let heap = &mut *cx.heap;
     let registers = &heap.vm.registers[base..end];
     let internal = heap
@@ -154,7 +158,7 @@ pub(crate) fn resume(
         argc: saved.argc,
         flags: frame_flags::ENTRY,
     };
-    cx.heap.vm.frames.push(frame);
+    cx.heap.vm.push_frame(frame);
     let pc = saved.pc as usize;
     let point = pc.checked_sub(1).map(|at| unit.code[at]);
     let mut thrown = None;
@@ -179,7 +183,7 @@ pub(crate) fn resume(
     }
     cx.heap.vm.active.push(record);
     let result = if !cx.heap.vm.enter_native() {
-        cx.heap.vm.frames.pop();
+        cx.heap.vm.pop_frame();
         Err(error::stack_overflow(cx))
     } else {
         let result = match thrown {
@@ -212,13 +216,14 @@ pub(super) fn generator_prototype(
 ) -> Result<ObjectId, Throw> {
     let key = Names::key(cx.realm.names.prototype);
     let prototype = super::property::get_value(cx, function, key)?;
-    Ok(prototype.as_object().unwrap_or_else(|| {
-        cx.realm.intrinsic(if asynchronous {
+    match prototype.as_object() {
+        Some(object) => Ok(object),
+        None => cx.ensure_intrinsic_throw(if asynchronous {
             Intrinsic::AsyncGeneratorPrototype
         } else {
             Intrinsic::GeneratorPrototype
-        })
-    }))
+        }),
+    }
 }
 
 // ---- async functions ----
@@ -274,7 +279,13 @@ pub(super) fn await_value(cx: &mut Cx<'_>, value: Value) -> Result<(), Throw> {
         .active
         .last()
         .expect("an active async activation");
-    let constructor = Value::object(cx.realm.intrinsic(Intrinsic::Promise));
+    let constructor = {
+        let mark = cx.heap.roots().mark();
+        cx.heap.roots().push(value);
+        let res = cx.ensure_intrinsic_throw(Intrinsic::Promise);
+        cx.heap.roots().truncate(mark);
+        Value::object(res?)
+    };
     let mark = cx.heap.roots().mark();
     let result = (|| {
         let promise = jobs::promise_resolve(cx, constructor, value)?;

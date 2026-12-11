@@ -24,6 +24,10 @@ impl fmt::Display for Named {
         let value = self.0;
         match value.kind() {
             Kind::Object => write!(f, "object {}", value.as_object().unwrap().0),
+            Kind::Struct => {
+                let id = value.as_struct().unwrap();
+                write!(f, "struct {}:{}", id.schema(), id.slot())
+            }
             Kind::String => write!(f, "string {}", value.as_string().unwrap().0),
             Kind::Symbol => write!(f, "symbol {}", value.as_symbol().unwrap().0),
             Kind::BigInt => write!(f, "bigint {}", value.as_bigint().unwrap().0),
@@ -52,12 +56,14 @@ impl Heap {
     /// Checks every edge of every live record, side table and root.
     pub(super) fn verify_edges(&self) {
         self.verify_objects();
+        self.verify_packed();
         self.verify_payloads();
         self.verify_code();
         self.verify_shapes();
         self.verify_strings();
         self.verify_tables();
         self.verify_roots();
+        self.verify_perceus_invariants();
     }
 
     fn verify_objects(&self) {
@@ -102,6 +108,44 @@ impl Heap {
                     header.payload
                 ),
                 _ => {}
+            }
+        }
+    }
+
+    fn verify_packed(&self) {
+        let mut fields = Vec::new();
+        for (schema_idx, slab) in self.packed.slabs().iter().enumerate() {
+            value(
+                self,
+                Value::object(slab.prototype),
+                format_args!("prototype of packed schema {schema_idx}"),
+            );
+            for (k_idx, &key) in slab.keys.iter().enumerate() {
+                value(
+                    self,
+                    Value::string(key),
+                    format_args!("key {k_idx} of packed schema {schema_idx}"),
+                );
+            }
+            for slot in slab.live_indices() {
+                let sid = crate::value::StructId::new(schema_idx as u16, slot);
+                if let Some(obj_id) = self.packed.inflated_object(sid) {
+                    value(
+                        self,
+                        Value::object(obj_id),
+                        format_args!("inflated object of packed struct {schema_idx}:{slot}"),
+                    );
+                } else {
+                    fields.clear();
+                    slab.push_heap_fields(slot, &mut fields);
+                    for (i, &v) in fields.iter().enumerate() {
+                        value(
+                            self,
+                            v,
+                            format_args!("heap field {i} of packed struct {schema_idx}:{slot}"),
+                        );
+                    }
+                }
             }
         }
     }
@@ -471,6 +515,9 @@ impl Heap {
         for (slot, &v) in self.roots.fixed.iter().enumerate() {
             value(self, v, format_args!("fixed root {slot}"));
         }
+        if let Some(v) = self.roots.linear {
+            value(self, v, format_args!("linear root"));
+        }
         let mut job = Vec::new();
         for (position, queued) in self.jobs.iter().enumerate() {
             job.clear();
@@ -526,6 +573,212 @@ impl Heap {
                 shape.0,
                 format_args!("a cached closure or arguments shape"),
             );
+        }
+    }
+
+    /// Checks Perceus side-RC graph invariants under `gc-stress`:
+    /// 1. Exact `unique_count` reconciliation for `objects` and `strings`.
+    /// 2. `HeapSaturated`: no saturated (`rc == 255`) object, inflated struct,
+    ///    internal payload, handle, job, kept `WeakRef` target, rejection,
+    ///    atom, or rope half references an unsaturated (`rc < 255`) record.
+    /// 3. `Leaf`: no `RC_UNIQUE_LEAF` (`1`) object or `PackedStruct` contains
+    ///    an unsaturated child value.
+    /// 4. Forest / single-owner: every unsaturated heap child owned by an
+    ///    `RC_UNIQUE_PARENT` (`0x81`) has heap-parent in-degree 1 and no cycles.
+    fn verify_perceus_invariants(&self) {
+        use super::arena::{RC_SATURATED, has_unique_children_rc};
+        use super::hash::FxHashMap;
+        use crate::value::StructId;
+
+        let mut obj_unique = 0u32;
+        for idx in self.objects.live_indices() {
+            let rc = self.objects.rc(idx);
+            assert!(rc != 0, "gc verify: live object {idx} has zero perceus rc");
+            if rc < RC_SATURATED {
+                obj_unique += 1;
+            }
+        }
+        assert_eq!(
+            obj_unique,
+            self.objects.unique_count(),
+            "gc verify: objects unique_count mismatch"
+        );
+
+        let mut str_unique = 0u32;
+        for idx in self.strings.live_indices() {
+            let rc = self.strings.rc(idx);
+            assert!(rc != 0, "gc verify: live string {idx} has zero perceus rc");
+            if rc < RC_SATURATED {
+                assert!(
+                    !self.strings.get(idx).is_atom,
+                    "gc verify: atom string {idx} has non-saturated rc {rc}"
+                );
+                str_unique += 1;
+            }
+        }
+        assert_eq!(
+            str_unique,
+            self.strings.unique_count(),
+            "gc verify: strings unique_count mismatch"
+        );
+
+        if !self.has_unique() {
+            return;
+        }
+
+        let assert_saturated = |v: Value, edge: fmt::Arguments<'_>| {
+            assert!(
+                !self.is_unique_value(v),
+                "gc verify: Perceus HeapSaturated/Leaf violation: {} ({edge}) is non-saturated",
+                Named(v)
+            );
+        };
+
+        // Global / non-frame roots must only reference saturated records.
+        for v in self.roots.handles.values() {
+            assert_saturated(v, format_args!("embedder handle"));
+        }
+        for (slot, &v) in self.roots.fixed.iter().enumerate() {
+            assert_saturated(v, format_args!("fixed root {slot}"));
+        }
+        let mut job_vals = Vec::new();
+        for (pos, queued) in self.jobs.iter().enumerate() {
+            job_vals.clear();
+            queued.trace(&mut job_vals);
+            for &v in &job_vals {
+                assert_saturated(v, format_args!("job {pos}"));
+            }
+        }
+        for (list, values) in [("kept", &self.kept), ("rejection", &self.rejections)] {
+            for (pos, &v) in values.iter().enumerate() {
+                assert_saturated(v, format_args!("{list} {pos}"));
+            }
+        }
+        for (pos, &m) in self.modules.iter().enumerate() {
+            assert_saturated(m, format_args!("module {pos}"));
+        }
+        if let Some((error, _)) = &self.vm.unpositioned {
+            assert_saturated(Value::object(*error), format_args!("unpositioned error"));
+        }
+        for (&rope_id, &(left, right)) in &self.ropes {
+            assert_saturated(
+                Value::string(left),
+                format_args!("left half of rope {rope_id}"),
+            );
+            assert_saturated(
+                Value::string(right),
+                format_args!("right half of rope {rope_id}"),
+            );
+        }
+        for idx in self.payloads.internals.live_indices() {
+            let internal = self.payloads.internals.get(idx);
+            for (slot, &v) in internal.slots.iter().enumerate() {
+                assert_saturated(v, format_args!("slot {slot} of internal {idx}"));
+            }
+        }
+        for idx in self.payloads.bytecode.live_indices() {
+            let bc = self.payloads.bytecode.get(idx);
+            for (c, &v) in self.values.slice(bc.constants).iter().enumerate() {
+                assert_saturated(v, format_args!("constant {c} of bytecode {idx}"));
+            }
+        }
+
+        // Map child Value bits -> unique heap parent Value bits (checks in-degree <= 1 & forest).
+        let mut unique_owners: FxHashMap<u64, u64> = FxHashMap::default();
+        let mut record_unique_child = |parent: Value, child: Value, edge: fmt::Arguments<'_>| {
+            if let Some(prev) = unique_owners.insert(child.bits(), parent.bits()) {
+                panic!(
+                    "gc verify: Perceus double heap owner for {} ({edge}): owned by both {} and {}",
+                    Named(child),
+                    Named(Value::from_raw(prev)),
+                    Named(parent)
+                );
+            }
+        };
+
+        if let Some(v) = self.roots.linear
+            && self.is_unique_value(v)
+        {
+            record_unique_child(Value::EMPTY, v, format_args!("linear root"));
+        }
+
+        for idx in self.objects.live_indices() {
+            let header = self.objects.get(idx);
+            let rc = self.objects.rc(idx);
+            let parent_val = Value::object(ObjectId(idx));
+            let allow_unique_children = has_unique_children_rc(rc);
+            for (slot, &v) in self.values.slice(header.slots()).iter().enumerate() {
+                if self.is_unique_value(v) {
+                    assert!(
+                        allow_unique_children,
+                        "gc verify: object {idx} (rc={rc}) cannot own unique child {} at slot {slot}",
+                        Named(v)
+                    );
+                    record_unique_child(parent_val, v, format_args!("slot {slot} of object {idx}"));
+                }
+            }
+            for (elem, &v) in self.values.slice(header.elements()).iter().enumerate() {
+                if self.is_unique_value(v) {
+                    assert!(
+                        allow_unique_children,
+                        "gc verify: object {idx} (rc={rc}) cannot own unique child {} at elem {elem}",
+                        Named(v)
+                    );
+                    record_unique_child(
+                        parent_val,
+                        v,
+                        format_args!("element {elem} of object {idx}"),
+                    );
+                }
+            }
+        }
+
+        let mut fields = Vec::new();
+        for (schema_idx, slab) in self.packed.slabs().iter().enumerate() {
+            for slot in slab.live_indices() {
+                let sid = StructId::new(schema_idx as u16, slot);
+                let rc = slab.rc(slot);
+                if slab.is_inflated(slot) {
+                    assert_eq!(
+                        rc, RC_SATURATED,
+                        "gc verify: inflated packed struct {schema_idx}:{slot} has non-saturated rc {rc}"
+                    );
+                    continue;
+                }
+                let parent_val = Value::packed_struct(sid);
+                let allow_unique_children = has_unique_children_rc(rc);
+                fields.clear();
+                slab.push_heap_fields(slot, &mut fields);
+                for (i, &v) in fields.iter().enumerate() {
+                    if self.is_unique_value(v) {
+                        assert!(
+                            allow_unique_children,
+                            "gc verify: packed struct {schema_idx}:{slot} (rc={rc}) cannot own unique child {} at heap field {i}",
+                            Named(v)
+                        );
+                        record_unique_child(
+                            parent_val,
+                            v,
+                            format_args!("heap field {i} of packed struct {schema_idx}:{slot}"),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Acyclicity check on the unique-ownership parent graph.
+        for &child in unique_owners.keys() {
+            let mut cur = child;
+            let mut steps = 0usize;
+            while let Some(&parent) = unique_owners.get(&cur) {
+                steps += 1;
+                assert!(
+                    steps <= unique_owners.len(),
+                    "gc verify: Perceus unique-ownership cycle involving {}",
+                    Named(Value::from_raw(child))
+                );
+                cur = parent;
+            }
         }
     }
 }

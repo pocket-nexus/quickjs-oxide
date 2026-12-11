@@ -156,14 +156,24 @@ impl CodeBuilder {
     }
 
     #[track_caller]
-    pub fn a_wide(&mut self, op: Opcode, a: u8, register: u32) -> u32 {
-        self.push(Format::AWide, Insn::new(op, a, 0, 0, register))
+    pub fn abc_int(&mut self, op: Opcode, a: u8, b: u8, c: u8, value: i32) -> u32 {
+        self.push(Format::ABCInt, Insn::new(op, a, b, c, value as u32))
     }
 
     /// Changes the destination register of the instruction at `pc` (the
     /// lowering's retargeting of a temporary into a local).
     pub fn retarget(&mut self, pc: u32, a: u8) {
         self.code[pc as usize].a = a;
+    }
+
+    /// Replaces the opcode at `pc` with `op` of the same [`Format`].
+    #[track_caller]
+    pub fn set_op(&mut self, pc: u32, op: Opcode) {
+        debug_assert_eq!(self.code[pc as usize].op.format(), op.format());
+        self.code[pc as usize].op = op;
+        if pc > 0 && self.code[pc as usize - 1].op == Opcode::IncGetElem && op != Opcode::GetElem {
+            self.code[pc as usize - 1].op = Opcode::Inc;
+        }
     }
 
     /// Sets the target of the jump at `pc`, emitted before its target was
@@ -220,6 +230,8 @@ impl CodeBuilder {
             parameter_count: layout.parameter_count,
             local_count: layout.local_count,
             flags: layout.flags,
+            borrow_args: layout.borrow_args,
+            perceus_flags: layout.perceus_flags,
             this_slots: layout.this_slots,
             constant_count: layout.constant_count,
             spill_register: layout.spill_register.unwrap_or(super::NO_SPILL),
@@ -239,6 +251,7 @@ impl CodeBuilder {
             source: layout.source,
             direct_eval_sites: Box::new([]),
             atoms: Box::new([]),
+            packed_schemas: layout.packed_schemas.into(),
         }
     }
 }
@@ -279,7 +292,10 @@ fn number_sites(code: &mut [Insn]) -> u32 {
     if first_global + globals > GLOBAL_NO_SITE {
         next = GLOBAL_NO_SITE + 1;
     }
-    for insn in code.iter_mut().filter(|insn| insn.op == Opcode::New) {
+    for insn in code
+        .iter_mut()
+        .filter(|insn| matches!(insn.op, Opcode::New | Opcode::NewPerceus))
+    {
         insn.imm = next;
         next += 1;
     }
@@ -293,6 +309,8 @@ pub struct UnitLayout {
     pub parameter_count: u16,
     pub local_count: u16,
     pub flags: u16,
+    pub borrow_args: u8,
+    pub perceus_flags: u8,
     pub this_slots: u16,
     pub constant_count: u32,
     pub spill_register: Option<u16>,
@@ -310,4 +328,6 @@ pub struct UnitLayout {
     pub source: Option<Box<[u8]>>,
     /// The script or module the function belongs to.
     pub filename: Option<alloc::rc::Rc<str>>,
+    /// TypeScript `PackedStruct` schema descriptors owned by this unit.
+    pub packed_schemas: Vec<crate::heap::packed::PackedSchemaDesc>,
 }

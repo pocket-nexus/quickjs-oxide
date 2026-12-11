@@ -69,7 +69,7 @@ fn string_match_all_delegation_and_fallback_preserve_cross_realm_ownership() {
     let Value::Object(fallback_step) = caller
         .call(
             &fallback_next,
-            Value::Object(fallback_iterator.try_clone().expect("duplicate root")),
+            Value::Object(fallback_iterator.clone()),
             &[],
         )
         .expect("fallback iterator next")
@@ -112,7 +112,7 @@ fn string_match_all_delegation_and_fallback_preserve_cross_realm_ownership() {
     let Value::Object(delegated_step) = caller
         .call(
             &delegated_next,
-            Value::Object(delegated_iterator.try_clone().expect("duplicate root")),
+            Value::Object(delegated_iterator.clone()),
             &[],
         )
         .expect("delegated iterator next")

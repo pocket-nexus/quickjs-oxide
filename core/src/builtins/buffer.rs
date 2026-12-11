@@ -175,8 +175,33 @@ pub(crate) fn alloc_buffer(
 
 /// An `%ArrayBuffer%` of `len` zero bytes, rooted.
 pub(crate) fn new_array_buffer(cx: &mut Cx<'_>, len: usize) -> Result<ObjectId, Throw> {
-    let prototype = cx.realm.intrinsic(Intrinsic::ArrayBufferPrototype);
+    let prototype = cx.ensure_intrinsic_throw(Intrinsic::ArrayBufferPrototype)?;
     alloc_buffer(cx, prototype, len, None, false)
+}
+
+/// An immutable zero-copy `%ArrayBuffer%` backed by `bytes` (e.g. Flash rodata), rooted.
+pub(crate) fn new_static_array_buffer(
+    cx: &mut Cx<'_>,
+    bytes: &'static [u8],
+) -> Result<ObjectId, Throw> {
+    if bytes.len() > MAX_BUFFER_LENGTH {
+        return Err(error::range_error(cx, "invalid array buffer length"));
+    }
+    let prototype = cx.ensure_intrinsic_throw(Intrinsic::ArrayBufferPrototype)?;
+    let object = cx
+        .heap
+        .alloc_internal(
+            ObjectKind::Builtin,
+            InternalTag::ArrayBuffer,
+            Some(prototype),
+            0,
+            &[],
+            InternalData::Buffer(Box::new(Buffer::from_static(bytes))),
+            0,
+        )
+        .map_err(|error| error::heap_error(cx, error))?;
+    cx.heap.roots().push(Value::object(object));
+    Ok(object)
 }
 
 /// Whether `value` is a buffer object (of either kind).
@@ -193,6 +218,9 @@ pub(crate) fn is_buffer(cx: &Cx<'_>, value: Value) -> bool {
 pub(crate) fn detach(cx: &mut Cx<'_>, value: Value) -> Result<(), Throw> {
     match value.as_object() {
         Some(object) if cx.heap.internal_tag(object) == InternalTag::ArrayBuffer => {
+            if typed::buffer(cx.heap, object).is_immutable() {
+                return Err(error::type_error(cx, "ArrayBuffer is immutable"));
+            }
             let buffer = typed::buffer_mut(cx.heap, object);
             buffer.store = Store::Owned(Vec::new());
             buffer.detached = true;
@@ -385,6 +413,9 @@ fn transfer_buffer(cx: &mut Cx<'_>, site: CallSite, preserve: bool) -> Result<Va
     if buffer.detached {
         return Err(error::type_error(cx, "ArrayBuffer is detached"));
     }
+    if buffer.is_immutable() {
+        return Err(error::type_error(cx, "ArrayBuffer is immutable"));
+    }
     let max = if preserve { buffer.max } else { None };
     // AllocateArrayBuffer: past the maximum is a RangeError.
     if max.is_some_and(|max| len > max as u64) {
@@ -393,12 +424,12 @@ fn transfer_buffer(cx: &mut Cx<'_>, site: CallSite, preserve: bool) -> Result<Va
     if len > MAX_BUFFER_LENGTH as u64 {
         return Err(error::range_error(cx, "invalid array buffer length"));
     }
-    let prototype = cx.realm.intrinsic(Intrinsic::ArrayBufferPrototype);
+    let prototype = cx.ensure_intrinsic_throw(Intrinsic::ArrayBufferPrototype)?;
     let result = alloc_buffer(cx, prototype, 0, max, false)?;
     let source = typed::buffer_mut(cx.heap, object);
     let mut bytes = match core::mem::replace(&mut source.store, Store::Owned(Vec::new())) {
         Store::Owned(bytes) => bytes,
-        Store::Shared(_) => unreachable!("an ArrayBuffer"),
+        Store::Static(_) | Store::Shared(_) => unreachable!("a mutable ArrayBuffer"),
     };
     source.detached = true;
     bytes.resize(len as usize, 0);
@@ -614,6 +645,9 @@ fn set_value(cx: &mut Cx<'_>, site: CallSite, kind: ElementKind) -> Result<Value
         bytes[..size].reverse();
     }
     let (view, store) = typed::view(cx.heap, object);
+    if typed::buffer(cx.heap, store).is_immutable() {
+        return Err(error::type_error(cx, "ArrayBuffer is immutable"));
+    }
     typed::buffer_mut(cx.heap, store).write(view.byte_offset + index, &bytes[..size]);
     Ok(Value::UNDEFINED)
 }

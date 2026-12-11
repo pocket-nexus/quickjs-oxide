@@ -34,18 +34,14 @@ fn object_enumeration_cross_realm_results_and_error_realms_are_exact() {
         "(function(){var value=Object();value.x=1;return value})()",
     );
     let Value::Object(keys_result) = caller
-        .call(
-            &keys,
-            Value::Undefined,
-            &[Value::Object(source.try_clone().expect("duplicate root"))],
-        )
+        .call(&keys, Value::Undefined, &[Value::Object(source.clone())])
         .unwrap()
     else {
         panic!("cross-realm Object.keys did not return an object");
     };
     assert_eq!(
         runtime.get_prototype_of(&keys_result).unwrap(),
-        Some(defining_array.try_clone().expect("duplicate root"))
+        Some(defining_array.clone())
     );
 
     let Value::Object(entries_result) = caller
@@ -56,7 +52,7 @@ fn object_enumeration_cross_realm_results_and_error_realms_are_exact() {
     };
     assert_eq!(
         runtime.get_prototype_of(&entries_result).unwrap(),
-        Some(defining_array.try_clone().expect("duplicate root"))
+        Some(defining_array.clone())
     );
     let pair = object_index(&runtime, &mut caller, &entries_result, 0);
     assert_eq!(
@@ -93,7 +89,7 @@ fn object_index(
     let Value::Object(value) = context
         .get_property(
             object,
-            &runtime.intern_property_key(&index.to_string()).unwrap(),
+            runtime.intern_property_key(&index.to_string()).unwrap(),
         )
         .unwrap()
     else {

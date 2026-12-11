@@ -21,10 +21,11 @@ use alloc::vec::Vec;
 use crate::bytecode::{CodeUnit, Opcode};
 use crate::heap::arena::Arena;
 use crate::heap::object::{NONE, ObjectHeader, ObjectKind, flags};
+use crate::heap::packed::PackedStore;
 use crate::heap::string::StringRecord;
 use crate::heap::values::ValueHeap;
 use crate::shape::{STATIC_CELL, ValidityCell};
-use crate::value::{ShapeId, ValidityCellId, Value};
+use crate::value::{ShapeId, StructId, ValidityCellId, Value};
 
 /// What a cache site caches; decides how [`IcStore::prune`] reads an entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -52,8 +53,8 @@ impl IcKind {
             Opcode::GetGlobal | Opcode::GetGlobalOrUndefined | Opcode::SetGlobal => {
                 Some(IcKind::Global)
             }
-            Opcode::New => Some(IcKind::Construct),
-            Opcode::NewObjectLit => Some(IcKind::Literal),
+            Opcode::New | Opcode::NewPerceus => Some(IcKind::Construct),
+            Opcode::NewObjectLit | Opcode::ReuseObjectLit => Some(IcKind::Literal),
             _ => None,
         }
     }
@@ -105,6 +106,9 @@ pub const MEGA_TAG: u32 = NONE - 3;
 /// `w0` of a `GetField` entry for `length` read on an array or a string: the
 /// array's length or the string's unit count, with no shape to compare.
 pub const LENGTH_TAG: u32 = NONE - 4;
+/// Base `w0` tag for `PackedStruct` schemas (`PACKED_SCHEMA_BASE + schema_id`
+/// occupies `PACKED_SCHEMA_BASE..LENGTH_TAG`).
+pub const PACKED_SCHEMA_BASE: u32 = LENGTH_TAG - (StructId::MAX_SCHEMAS as u32);
 /// Entries a polymorphic site probes, in order, on the out-of-line path.
 pub const POLY: usize = 4;
 /// Entries of the table megamorphic `GetField` sites share: a direct-mapped
@@ -125,11 +129,11 @@ impl IcEntry {
         self.w0 == EMPTY_TAG
     }
 
-    /// Whether the inline entry holds a shape rather than an empty or
+    /// Whether the inline entry holds a shape or schema rather than an empty or
     /// megamorphic mark.
     #[inline]
     pub fn is_filled(&self) -> bool {
-        self.w0 < LENGTH_TAG || self.w0 == STRING_RECEIVER_TAG || self.w0 == LENGTH_TAG
+        self.w0 <= LENGTH_TAG || self.w0 == STRING_RECEIVER_TAG
     }
 
     /// The validity cell of a filled `GetField` or `SetField` entry.
@@ -138,10 +142,53 @@ impl IcEntry {
     }
 }
 
+/// `PackedStruct` read hit, evaluated at the entry of `property::get_cached`
+/// and `call_plan` so `Kind::Object` in `run_at` keeps its original register
+/// pressure and code size.
+#[inline]
+pub(crate) fn get_hit_struct(
+    packed: &PackedStore,
+    cells: &Arena<ValidityCell>,
+    objects: &Arena<ObjectHeader>,
+    values: &ValueHeap,
+    entry: IcEntry,
+    sid: StructId,
+) -> Option<Value> {
+    if entry.w0 != PACKED_SCHEMA_BASE + u32::from(sid.schema()) {
+        return None;
+    }
+    let slab = packed.slab(sid.schema());
+    if slab.is_inflated(sid.slot()) {
+        return None;
+    }
+    if entry.w1 == NONE {
+        return Some(slab.get_encoded(sid.slot(), entry.w2));
+    }
+    if !cells.get(entry.w3).valid {
+        return None;
+    }
+    Some(values.get_at(objects.get(entry.w1).slots_start + entry.w2))
+}
+
+#[inline]
+pub(crate) fn set_hit_struct(
+    packed: &mut PackedStore,
+    entry: IcEntry,
+    sid: StructId,
+    value: Value,
+) -> bool {
+    if entry.w0 != PACKED_SCHEMA_BASE + u32::from(sid.schema()) {
+        return false;
+    }
+    packed
+        .slab_mut(sid.schema())
+        .set_encoded(sid.slot(), entry.w2, value)
+}
+
 /// A `GetField` hit: an own hit is one shape compare and a load; a prototype or
 /// string-receiver hit adds the cell test. It takes the heap's arenas rather
 /// than the heap, so the loop keeps its register window borrowed across it.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn get_hit(
     objects: &Arena<ObjectHeader>,
     cells: &Arena<ValidityCell>,
@@ -179,7 +226,7 @@ pub(crate) fn get_hit(
 }
 
 /// A length as a value: an `Int32` below 2^31.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn length_value(length: usize) -> Value {
     match i32::try_from(length) {
         Ok(length) => Value::int32(length),
@@ -191,7 +238,7 @@ fn length_value(length: usize) -> Value {
 /// matches; a transition when the shape matches, the chain's cell holds, the
 /// slot is inside the reserved range and the object is extensible and not a
 /// prototype (whose shape change must invalidate).
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn set_hit(
     objects: &mut Arena<ObjectHeader>,
     cells: &Arena<ValidityCell>,
@@ -209,7 +256,7 @@ pub(crate) fn set_hit(
     }
     if entry.w1 != entry.w0 {
         let plain = header.flags & (flags::EXTENSIBLE | flags::USED_AS_PROTOTYPE);
-        if entry.w2 >= header.slots().len
+        if entry.w2 >= header.slots_len()
             || plain != flags::EXTENSIBLE
             || !cells.get(entry.w3).valid
         {
@@ -489,6 +536,14 @@ impl IcStore {
         (entry_shape == shape && entry_key == key).then_some(entry)
     }
 
+    /// Direct own-property slot (`w2` when `w1 == NONE`) in the megamorphic table,
+    /// avoiding copying the full 16-byte `IcEntry` on polymorphic `GetPackedSlot` hits.
+    #[inline(always)]
+    pub(crate) fn mega_own_slot(&self, shape: u32, key: u32) -> Option<u32> {
+        let &(s, k, ref e) = self.mega.get(Self::mega_index(shape, key))?;
+        (s == shape && k == key && e.w1 == NONE).then_some(e.w2)
+    }
+
     /// Records a megamorphic site's fill in the shared table.
     pub(crate) fn record_mega(&mut self, key: u32, fill: IcEntry) {
         if self.mega.is_empty() {
@@ -687,7 +742,7 @@ fn records(kind: IcKind, entry: IcEntry) -> impl Iterator<Item = Record> {
     match kind {
         IcKind::Get if entry.w0 == LENGTH_TAG => {}
         IcKind::Get => {
-            if entry.w0 != STRING_RECEIVER_TAG {
+            if entry.w0 < PACKED_SCHEMA_BASE {
                 found[0] = Some(Record::Shape(entry.w0));
             }
             if entry.w1 != NONE {
@@ -698,8 +753,12 @@ fn records(kind: IcKind, entry: IcEntry) -> impl Iterator<Item = Record> {
             }
         }
         IcKind::Set => {
-            found[0] = Some(Record::Shape(entry.w0));
-            found[1] = Some(Record::Shape(entry.w1));
+            if entry.w0 < PACKED_SCHEMA_BASE {
+                found[0] = Some(Record::Shape(entry.w0));
+            }
+            if entry.w1 < PACKED_SCHEMA_BASE {
+                found[1] = Some(Record::Shape(entry.w1));
+            }
             if entry.w3 != NONE && entry.w3 != STATIC_CELL.index() {
                 found[2] = Some(Record::Cell(entry.w3));
             }

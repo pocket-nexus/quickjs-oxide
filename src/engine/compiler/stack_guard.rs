@@ -240,6 +240,7 @@ fn stack_floor(entry: usize) -> usize {
 }
 
 /// Guard pages a thread's stack mapping may include below its usable part.
+#[cfg(target_os = "linux")]
 const STACK_GUARD_ALLOWANCE: usize = 64 * 1024;
 
 /// Host stack below the caller down to this thread's floor, and whether the

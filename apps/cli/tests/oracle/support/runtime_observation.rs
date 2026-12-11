@@ -82,7 +82,7 @@ pub(crate) fn property_callable(
     name: &str,
 ) -> CallableRef {
     let Value::Object(object) = context
-        .get_property(owner, &runtime.intern_property_key(name).unwrap())
+        .get_property(owner, runtime.intern_property_key(name).unwrap())
         .unwrap()
     else {
         panic!("{name} was not an object");
@@ -123,7 +123,7 @@ pub(crate) fn string_property(
     name: &str,
 ) -> String {
     let Value::String(value) = context
-        .get_property(object, &runtime.intern_property_key(name).unwrap())
+        .get_property(object, runtime.intern_property_key(name).unwrap())
         .unwrap()
     else {
         panic!("{name} was not a String property");

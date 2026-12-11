@@ -10,14 +10,14 @@ use alloc::{
 };
 use core::cmp::Ordering;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Big {
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Big {
     pub negative: bool,
     pub limbs: Vec<u64>,
 }
 
 #[derive(Debug)]
-pub(crate) enum BigError {
+pub enum BigError {
     DivisionByZero,
     NegativeExponent,
     TooLarge,
@@ -30,7 +30,7 @@ pub(crate) enum BigError {
 /// allocates. QuickJS's two's complement values may grow one limb past it
 /// (`js_bigint_extend` does not check); the operations below fail where
 /// QuickJS's allocation of their result or scratch would.
-pub(crate) const MAX_LIMBS: usize = 1 << 14;
+pub const MAX_LIMBS: usize = 1 << 14;
 
 impl Big {
     pub fn zero() -> Big {
@@ -52,6 +52,214 @@ impl Big {
 
     pub fn from_u64(value: u64) -> Big {
         Big::new(false, vec![value])
+    }
+
+    pub fn from_i128(value: i128) -> Big {
+        let mag = value.unsigned_abs();
+        Big::new(value < 0, vec![mag as u64, (mag >> 64) as u64])
+    }
+
+    pub fn from_u128(value: u128) -> Big {
+        Big::new(false, vec![value as u64, (value >> 64) as u64])
+    }
+
+    pub fn to_i64(&self) -> Option<i64> {
+        match self.limbs[..] {
+            [] => Some(0),
+            [lo] => {
+                if self.negative {
+                    if lo <= (i64::MAX as u64) + 1 {
+                        Some((lo as i64).wrapping_neg())
+                    } else {
+                        None
+                    }
+                } else {
+                    i64::try_from(lo).ok()
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn to_u32(&self) -> Option<u32> {
+        if self.negative {
+            return None;
+        }
+        match self.limbs[..] {
+            [] => Some(0),
+            [lo] => u32::try_from(lo).ok(),
+            _ => None,
+        }
+    }
+
+    pub fn to_u64_magnitude(&self) -> Option<u64> {
+        match self.limbs[..] {
+            [] => Some(0),
+            [lo] => Some(lo),
+            _ => None,
+        }
+    }
+
+    pub fn bit_len(&self) -> u64 {
+        bit_length(&self.limbs)
+    }
+
+    pub fn bit(&self, index: u64) -> bool {
+        let word = (index / 64) as usize;
+        self.limbs
+            .get(word)
+            .is_some_and(|&limb| (limb >> (index % 64)) & 1 != 0)
+    }
+
+    pub fn trailing_zeros(&self) -> Option<u64> {
+        for (i, &limb) in self.limbs.iter().enumerate() {
+            if limb != 0 {
+                return Some(i as u64 * 64 + u64::from(limb.trailing_zeros()));
+            }
+        }
+        None
+    }
+
+    pub fn add_unbounded(&self, other: &Big) -> Big {
+        if self.negative == other.negative {
+            Big::new(self.negative, add_mag(&self.limbs, &other.limbs))
+        } else {
+            match cmp_mag(&self.limbs, &other.limbs) {
+                Ordering::Less => Big::new(other.negative, sub_mag(&other.limbs, &self.limbs)),
+                _ => Big::new(self.negative, sub_mag(&self.limbs, &other.limbs)),
+            }
+        }
+    }
+
+    pub fn sub_unbounded(&self, other: &Big) -> Big {
+        self.add_unbounded(&other.neg())
+    }
+
+    pub fn mul_unbounded(&self, other: &Big) -> Big {
+        Big::new(
+            self.negative != other.negative,
+            mul_mag(&self.limbs, &other.limbs),
+        )
+    }
+
+    pub fn div_rem_unbounded(&self, other: &Big) -> (Big, Big) {
+        let (quotient, remainder) = div_rem_mag(&self.limbs, &other.limbs);
+        (
+            Big::new(self.negative != other.negative, quotient),
+            Big::new(self.negative, remainder),
+        )
+    }
+
+    pub fn shl_bits(&self, shift: u64) -> Big {
+        Big::new(self.negative, shl_mag(&self.limbs, shift))
+    }
+
+    pub fn shr_bits(&self, shift: u64) -> Big {
+        if !self.negative {
+            Big::new(false, shr_mag(&self.limbs, shift))
+        } else {
+            let less = sub_mag(&self.limbs, &[1]);
+            let shifted = shr_mag(&less, shift);
+            Big::new(true, add_mag(&shifted, &[1]))
+        }
+    }
+
+    pub fn bit_not_unbounded(&self) -> Big {
+        self.neg().sub_unbounded(&Big::from_i64(1))
+    }
+
+    /// Parses an unsigned digit sequence in `radix` (`2..=36`) with optional sign.
+    pub fn parse_radix_digits(digits: &str, radix: u32, negative: bool) -> Option<Big> {
+        if !(2..=36).contains(&radix) || digits.is_empty() {
+            return None;
+        }
+        let base = u64::from(radix);
+        let limit = u64::MAX / base;
+        let mut limbs: Vec<u64> = Vec::new();
+        let mut chunk: u64 = 0;
+        let mut chunk_mul: u64 = 1;
+        for byte in digits.bytes() {
+            let digit = match byte {
+                b'0'..=b'9' => u32::from(byte - b'0'),
+                b'a'..=b'z' => u32::from(byte - b'a') + 10,
+                b'A'..=b'Z' => u32::from(byte - b'A') + 10,
+                _ => return None,
+            };
+            if digit >= radix {
+                return None;
+            }
+            chunk = chunk * base + u64::from(digit);
+            chunk_mul *= base;
+            if chunk_mul > limit {
+                let mut carry = u128::from(chunk);
+                for limb in limbs.iter_mut() {
+                    let current = u128::from(*limb) * u128::from(chunk_mul) + carry;
+                    *limb = current as u64;
+                    carry = current >> 64;
+                }
+                if carry != 0 {
+                    limbs.push(carry as u64);
+                }
+                chunk = 0;
+                chunk_mul = 1;
+            }
+        }
+        if chunk_mul > 1 {
+            let mut carry = u128::from(chunk);
+            for limb in limbs.iter_mut() {
+                let current = u128::from(*limb) * u128::from(chunk_mul) + carry;
+                *limb = current as u64;
+                carry = current >> 64;
+            }
+            if carry != 0 {
+                limbs.push(carry as u64);
+            }
+        }
+        Some(Big::new(negative, limbs))
+    }
+
+    /// Formats the integer with lowercase digits in `radix` (`2..=36`).
+    pub fn to_string_radix(&self, radix: u32) -> String {
+        if radix == 10 {
+            return self.to_string_radix10();
+        }
+        if self.is_zero() {
+            return "0".into();
+        }
+        const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let mut out = Vec::new();
+        if radix.is_power_of_two() {
+            let width = radix.trailing_zeros() as u64;
+            let limbs = &self.limbs;
+            let bits = limbs.len() as u64 * 64 - u64::from(limbs.last().unwrap().leading_zeros());
+            let mut position = 0;
+            while position < bits {
+                let (index, offset) = ((position / 64) as usize, position % 64);
+                let mut digit = limbs[index] >> offset;
+                if offset + width > 64 && index + 1 < limbs.len() {
+                    digit |= limbs[index + 1] << (64 - offset);
+                }
+                out.push(DIGITS[(digit & u64::from(radix - 1)) as usize]);
+                position += width;
+            }
+            if self.negative {
+                out.push(b'-');
+            }
+            out.reverse();
+            return String::from_utf8(out).expect("ASCII digits");
+        }
+        let mut rest = Big::new(false, self.limbs.clone());
+        let divisor = Big::from_u64(u64::from(radix));
+        while !rest.is_zero() {
+            let (quotient, remainder) = rest.div_rem_unbounded(&divisor);
+            out.push(DIGITS[remainder.limbs.first().copied().unwrap_or(0) as usize]);
+            rest = quotient;
+        }
+        if self.negative {
+            out.push(b'-');
+        }
+        out.reverse();
+        String::from_utf8(out).expect("ASCII digits")
     }
 
     /// The double nearest the exact value, ties to even; `±Infinity` past
@@ -108,6 +316,7 @@ impl Big {
         Big::new(!self.negative, self.limbs.clone())
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn cmp(&self, other: &Big) -> Ordering {
         match (self.negative, other.negative) {
             (false, true) => Ordering::Greater,
@@ -115,6 +324,10 @@ impl Big {
             (false, false) => cmp_mag(&self.limbs, &other.limbs),
             (true, true) => cmp_mag(&other.limbs, &self.limbs),
         }
+    }
+
+    pub fn cmp_abs(&self, other: &Big) -> Ordering {
+        cmp_mag(&self.limbs, &other.limbs)
     }
 
     pub fn add(&self, other: &Big) -> Result<Big, BigError> {
@@ -342,20 +555,7 @@ impl Big {
         if digits.is_empty() {
             return None;
         }
-        let mut limbs: Vec<u64> = Vec::new();
-        for c in digits.chars() {
-            let digit = c.to_digit(radix)?;
-            let mut carry = u128::from(digit);
-            for limb in limbs.iter_mut() {
-                let current = u128::from(*limb) * u128::from(radix) + carry;
-                *limb = current as u64;
-                carry = current >> 64;
-            }
-            if carry != 0 {
-                limbs.push(carry as u64);
-            }
-        }
-        Some(Big::new(negative, limbs))
+        Big::parse_radix_digits(digits, radix, negative)
     }
 
     /// [`Big::parse`] with `js_bigint_from_string`'s size limits.

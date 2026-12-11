@@ -20,7 +20,8 @@ use super::host::{Host, Hosted, SystemHost};
 use super::module::ModuleLoader;
 use super::ops::View;
 use super::property::{
-    CompleteOrdinaryPropertyDescriptor, OrdinaryPropertyDescriptor, PropertyKey, WellKnownSymbol,
+    CachedKey, CompleteOrdinaryPropertyDescriptor, IntoPropertyKey, Key,
+    OrdinaryPropertyDescriptor, PropertyKey, WellKnownSymbol,
 };
 use super::value::{CallableRef, ObjectRef, Slot, SymbolRef, Value};
 use crate::engine::code::debug::DebugInfoMode;
@@ -60,6 +61,7 @@ pub struct Runtime {
 /// `Context::define_module`, waiting for the core to load it by name.
 #[derive(Clone)]
 pub(crate) enum Preloaded {
+    #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
     Compiled {
         function: ObjectRef,
         tables: ModuleTables,
@@ -80,6 +82,12 @@ pub(crate) struct Shared {
     pub(crate) loader: RefCell<Option<Box<dyn ModuleLoader>>>,
     pub(crate) modules: RefCell<HashMap<String, Preloaded>>,
     pub(crate) debug_info: Cell<DebugInfoMode>,
+    #[cfg(feature = "compiler")]
+    pub(crate) perceus_warn: Cell<bool>,
+    #[cfg(feature = "compiler")]
+    pub(crate) perceus_report: Cell<bool>,
+    #[cfg(feature = "compiler")]
+    pub(crate) perceus_diagnostics: RefCell<Vec<String>>,
     /// Execution turns in progress (`with_execution_turn`).
     turns: Cell<u32>,
 }
@@ -109,6 +117,7 @@ pub(crate) struct Inner {
 
 /// Host stack an outermost entry keeps below the loop's re-entry budget for
 /// the frames that build and unwind a stack overflow error.
+#[cfg(feature = "compiler")]
 const NATIVE_RESERVE: usize = if cfg!(debug_assertions) {
     256 * 1024
 } else {
@@ -126,8 +135,26 @@ pub(crate) fn current() -> Option<Rc<Shared>> {
     CURRENT.with(|current| current.borrow().last().cloned())
 }
 
+#[cfg(feature = "compiler")]
 pub(crate) fn current_debug_info() -> Option<DebugInfoMode> {
     current().map(|shared| shared.debug_info.get())
+}
+
+#[cfg(feature = "compiler")]
+pub(crate) fn current_perceus_diag_flags() -> (bool, bool) {
+    current().map_or((false, false), |shared| {
+        (shared.perceus_warn.get(), shared.perceus_report.get())
+    })
+}
+
+#[cfg(feature = "compiler")]
+pub(crate) fn record_perceus_diagnostics(lines: Vec<String>) {
+    if lines.is_empty() {
+        return;
+    }
+    if let Some(shared) = current() {
+        shared.perceus_diagnostics.borrow_mut().extend(lines);
+    }
 }
 
 /// One engine entry: the borrowed runtime.
@@ -215,10 +242,6 @@ impl PromiseSnapshot {
         PromiseSnapshot { state, result }
     }
 
-    pub fn try_clone(&self) -> Result<Self, RuntimeError> {
-        Ok(self.clone())
-    }
-
     pub const fn state(&self) -> PromiseState {
         self.state
     }
@@ -264,6 +287,7 @@ impl Runtime {
         let mut core = oxide_core::Runtime::with_host(options, Box::new(Hosted(host)))
             .expect("the initial realm fits any heap cap the options allow");
         core.set_waiter(super::waiter::ProcessWaiter::shared());
+        #[cfg(feature = "compiler")]
         core.set_compiler(super::compile::compile_for_core);
         core.set_module_host(oxide_core::vm::module::ModuleHost {
             normalize: super::module::normalize_shim,
@@ -279,9 +303,63 @@ impl Runtime {
                 loader: RefCell::new(None),
                 modules: RefCell::new(HashMap::new()),
                 debug_info: Cell::new(DebugInfoMode::Full),
+                #[cfg(feature = "compiler")]
+                perceus_warn: Cell::new(false),
+                #[cfg(feature = "compiler")]
+                perceus_report: Cell::new(false),
+                #[cfg(feature = "compiler")]
+                perceus_diagnostics: RefCell::new(Vec::new()),
                 turns: Cell::new(0),
             }),
         }
+    }
+
+    /// Restores a runtime from a `.oxs` heap snapshot over `host`.
+    pub fn from_snapshot_with_host(
+        bytes: &[u8],
+        host: impl Host + 'static,
+        options: RuntimeOptions,
+    ) -> Result<Self, RuntimeError> {
+        let mut core =
+            oxide_core::Runtime::from_snapshot(bytes, Some(Box::new(Hosted(host))), options)
+                .map_err(|error| RuntimeError::Internal(error.to_string()))?;
+        core.set_waiter(super::waiter::ProcessWaiter::shared());
+        #[cfg(feature = "compiler")]
+        core.set_compiler(super::compile::compile_for_core);
+        core.set_module_host(oxide_core::vm::module::ModuleHost {
+            normalize: super::module::normalize_shim,
+            load: super::module::load_shim,
+        });
+        let interrupt = core.native_cx().interrupt_flag();
+        Ok(Runtime {
+            shared: Rc::new(Shared {
+                interrupt,
+                inner: RefCell::new(Inner { core }),
+                released: RefCell::new(Vec::new()),
+                poisoned: Cell::new(false),
+                loader: RefCell::new(None),
+                modules: RefCell::new(HashMap::new()),
+                debug_info: Cell::new(DebugInfoMode::Full),
+                #[cfg(feature = "compiler")]
+                perceus_warn: Cell::new(false),
+                #[cfg(feature = "compiler")]
+                perceus_report: Cell::new(false),
+                #[cfg(feature = "compiler")]
+                perceus_diagnostics: RefCell::new(Vec::new()),
+                turns: Cell::new(0),
+            }),
+        })
+    }
+
+    /// Serializes this quiescent runtime to a `.oxs` heap snapshot.
+    #[cfg(feature = "snapshot-encode")]
+    pub fn snapshot(&self, options: oxide_core::SnapshotOptions) -> Result<Vec<u8>, RuntimeError> {
+        let mut entry = self.enter()?;
+        entry
+            .inner
+            .core
+            .snapshot(options)
+            .map_err(|error| RuntimeError::Internal(error.to_string()))
     }
 
     /// [`Runtime::with_host`] with the default options (the current API's
@@ -308,17 +386,20 @@ impl Runtime {
             // its frames reach at the depths its nesting tests pin, takes
             // larger debug frames here.
             // An undeclared thread keeps the default as a ceiling.
-            let (available, declared) = crate::engine::compiler::stack_guard::available_stack();
-            let budget = available
-                .saturating_sub(available / 8)
-                .saturating_sub(NATIVE_RESERVE)
-                .max(available / 2);
-            let budget = if declared {
-                budget
-            } else {
-                budget.min(oxide_core::vm::NATIVE_STACK_BUDGET)
-            };
-            inner.core.set_native_stack_budget(budget);
+            #[cfg(feature = "compiler")]
+            {
+                let (available, declared) = crate::engine::compiler::stack_guard::available_stack();
+                let budget = available
+                    .saturating_sub(available / 8)
+                    .saturating_sub(NATIVE_RESERVE)
+                    .max(available / 2);
+                let budget = if declared {
+                    budget
+                } else {
+                    budget.min(oxide_core::vm::NATIVE_STACK_BUDGET)
+                };
+                inner.core.set_native_stack_budget(budget);
+            }
         }
         CURRENT.with(|current| current.borrow_mut().push(Rc::clone(&self.shared)));
         Ok(Entry {
@@ -578,12 +659,55 @@ impl Runtime {
     }
 
     /// The disassembly of every unit `source` compiles to, root first.
+    #[cfg(feature = "compiler")]
     pub fn disassemble(&self, source: &[u8], filename: &str) -> Result<String, RuntimeError> {
+        self.disassemble_with_options(
+            source,
+            &crate::engine::compiler::CompileOptions::new(filename),
+        )
+    }
+
+    /// Configures runtime-wide Perceus / `PackedStruct` compile diagnostics.
+    #[cfg(feature = "compiler")]
+    pub fn set_perceus_diagnostics(&self, warn: bool, report: bool) -> Result<(), RuntimeError> {
+        let _entry = self.enter()?;
+        self.shared.perceus_warn.set(warn);
+        self.shared.perceus_report.set(report);
+        Ok(())
+    }
+
+    /// Drains any Perceus / `PackedStruct` diagnostic lines emitted by compilations on this runtime.
+    #[cfg(feature = "compiler")]
+    pub fn take_perceus_diagnostics(&self) -> Result<Vec<String>, RuntimeError> {
+        let _entry = self.enter()?;
+        Ok(std::mem::take(
+            &mut *self.shared.perceus_diagnostics.borrow_mut(),
+        ))
+    }
+
+    /// The disassembly of every unit `source` compiles to under `options`, root first.
+    #[cfg(feature = "compiler")]
+    pub fn disassemble_with_options(
+        &self,
+        source: &[u8],
+        options: &crate::engine::compiler::CompileOptions,
+    ) -> Result<String, RuntimeError> {
         let mut entry = self.enter()?;
         let debug_info = self.shared.debug_info.get();
+        let warn = options.perceus_warn || self.shared.perceus_warn.get();
+        let report = options.perceus_report || self.shared.perceus_report.get();
         let lowered = {
             let mut compiler = entry.inner.core.compiler();
-            super::compile::compile_script(&mut compiler, source, filename, debug_info)
+            super::compile::compile_script_with_diagnostics(
+                &mut compiler,
+                source,
+                &options.filename,
+                debug_info,
+                options.typescript,
+                options.perceus,
+                warn,
+                report,
+            )
         };
         let lowered = match lowered {
             Ok(lowered) => lowered,
@@ -594,6 +718,12 @@ impl Runtime {
                 return Err(RuntimeError::Internal(error.to_string()));
             }
         };
+        if !lowered.diagnostics.is_empty() {
+            self.shared
+                .perceus_diagnostics
+                .borrow_mut()
+                .extend(lowered.diagnostics);
+        }
         let mut text = String::new();
         for unit in entry.core.units().tree(lowered.root) {
             text.push_str(&entry.core.disassemble(unit));
@@ -605,14 +735,52 @@ impl Runtime {
     // ---- keys and symbols ----
 
     pub fn intern_property_key(&self, text: &str) -> Result<PropertyKey, RuntimeError> {
-        Ok(PropertyKey::from_js_string(JsString::try_from_utf8(text)?))
+        let key = PropertyKey::from_str(text)?;
+        if matches!(key.key, Key::String(_))
+            && !self.shared.poisoned.get()
+            && let Ok(mut inner) = self.shared.inner.try_borrow_mut()
+        {
+            self.shared.drain_released(&mut inner.core.native_cx());
+            let core_key = inner.core.key(text)?;
+            if let Some(atom_val) = core_key.heap_value() {
+                let handle_slot = slot(&self.shared, inner.core.hold(atom_val), atom_val);
+                let _ = key.cached.set(CachedKey {
+                    key: core_key,
+                    slot: handle_slot,
+                });
+            }
+        }
+        Ok(key)
     }
 
     pub fn intern_property_key_js_string(
         &self,
         text: &JsString,
     ) -> Result<PropertyKey, RuntimeError> {
-        Ok(PropertyKey::from_js_string(text.clone()))
+        let key = PropertyKey::from_js_string(text.clone());
+        if matches!(key.key, Key::String(_))
+            && !self.shared.poisoned.get()
+            && let Ok(mut inner) = self.shared.inner.try_borrow_mut()
+        {
+            let mut cx = inner.core.native_cx();
+            self.shared.drain_released(&mut cx);
+            let core_key = match (text.flat_latin1(), text.flat_utf16()) {
+                (Some(bytes), _) => cx.key_latin1(bytes)?,
+                (_, Some(units)) => cx.key_from_units(units)?,
+                _ => {
+                    let units: Vec<u16> = text.utf16_units().collect();
+                    cx.key_from_units(&units)?
+                }
+            };
+            if let Some(atom_val) = core_key.heap_value() {
+                let handle_slot = slot(&self.shared, cx.hold(atom_val), atom_val);
+                let _ = key.cached.set(CachedKey {
+                    key: core_key,
+                    slot: handle_slot,
+                });
+            }
+        }
+        Ok(key)
     }
 
     /// The key as a string; a symbol key's description (empty when it has
@@ -672,43 +840,43 @@ impl Runtime {
         self.enter()?.view().is_error_object(object)
     }
 
-    pub fn define_own_property(
+    pub fn define_own_property<K: IntoPropertyKey>(
         &self,
         object: &ObjectRef,
-        key: &PropertyKey,
+        key: K,
         descriptor: &OrdinaryPropertyDescriptor,
     ) -> Result<bool, RuntimeError> {
         self.context().define_own_property(object, key, descriptor)
     }
 
-    pub fn get_own_property(
+    pub fn get_own_property<K: IntoPropertyKey>(
         &self,
         object: &ObjectRef,
-        key: &PropertyKey,
+        key: K,
     ) -> Result<Option<CompleteOrdinaryPropertyDescriptor>, RuntimeError> {
         self.context().get_own_property(object, key)
     }
 
-    pub fn delete_property(
+    pub fn delete_property<K: IntoPropertyKey>(
         &self,
         object: &ObjectRef,
-        key: &PropertyKey,
+        key: K,
     ) -> Result<bool, RuntimeError> {
         self.enter()?.view().delete_property(object, key)
     }
 
-    pub fn has_property(
+    pub fn has_property<K: IntoPropertyKey>(
         &self,
         object: &ObjectRef,
-        key: &PropertyKey,
+        key: K,
     ) -> Result<bool, RuntimeError> {
         self.enter()?.view().has_property(object, key)
     }
 
-    pub fn has_own_property(
+    pub fn has_own_property<K: IntoPropertyKey>(
         &self,
         object: &ObjectRef,
-        key: &PropertyKey,
+        key: K,
     ) -> Result<bool, RuntimeError> {
         self.enter()?.view().has_own_property(object, key)
     }

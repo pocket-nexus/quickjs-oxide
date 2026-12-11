@@ -7,17 +7,21 @@
 //! lowering (`lower_module_tree_into`) reads the whole draft and turns it into
 //! the core's module source.
 
+#[cfg(feature = "compiler")]
 use crate::engine::code::function::UnlinkedFunction;
 use crate::engine::value::JsString;
 
 /// Rust spelling of QuickJS's private `JS_ATOM__default_` module binding.
 /// Source text cannot name this cell.
+#[cfg(feature = "compiler")]
 pub const MODULE_DEFAULT_BINDING_NAME: &str = "<module-default>";
 
 /// Unspellable compiler/runtime cell which caches one module's `import.meta`.
+#[cfg(feature = "compiler")]
 pub const MODULE_IMPORT_META_BINDING_NAME: &str = "<import.meta>";
 
 /// Source-order index into [`UnlinkedModule::requested_modules`].
+#[cfg(feature = "compiler")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ModuleRequestIndex(pub u32);
 
@@ -71,6 +75,7 @@ impl ModuleImportAttributes {
 }
 
 /// One normalized-later module specifier from an import or re-export.
+#[cfg(feature = "compiler")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModuleRequest {
     pub specifier: JsString,
@@ -78,6 +83,7 @@ pub struct ModuleRequest {
 }
 
 /// One imported binding linked to a root closure slot.
+#[cfg(feature = "compiler")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModuleImport {
     pub request: ModuleRequestIndex,
@@ -90,6 +96,7 @@ pub struct ModuleImport {
 /// QuickJS represents the namespace case with its private `JS_ATOM__star_`
 /// atom. Keeping it outside the JavaScript string domain prevents a real
 /// exported name `"*"` from being mistaken for that implementation sentinel.
+#[cfg(feature = "compiler")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModuleImportName {
     Name(JsString),
@@ -98,6 +105,7 @@ pub enum ModuleImportName {
 
 /// Compiler-authored value installed into one hoisted module declaration
 /// during the synthetic link entry.
+#[cfg(feature = "compiler")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModuleLinkInitializerValue {
     Undefined,
@@ -111,6 +119,7 @@ pub enum ModuleLinkInitializerValue {
 }
 
 /// One exact link-entry write to a non-lexical module declaration cell.
+#[cfg(feature = "compiler")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ModuleLinkInitializer {
     pub closure_index: u16,
@@ -122,6 +131,7 @@ pub struct ModuleLinkInitializer {
 /// QuickJS resolves both records to the import's first closure slot. Ordinary
 /// writes remain read-only, while declaration initialization has a narrowly
 /// authenticated raw-write path.
+#[cfg(feature = "compiler")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ModuleImportCollision {
     pub closure_index: u16,
@@ -129,6 +139,7 @@ pub struct ModuleImportCollision {
 }
 
 /// Declaration flavor sharing an import's effective closure slot.
+#[cfg(feature = "compiler")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModuleImportCollisionDeclaration {
     Var,
@@ -137,6 +148,7 @@ pub enum ModuleImportCollisionDeclaration {
 }
 
 /// Resolved target of one exported name.
+#[cfg(feature = "compiler")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModuleExportTarget {
     /// Exact root closure slot for a local declaration or imported binding.
@@ -150,6 +162,7 @@ pub enum ModuleExportTarget {
 
 /// One non-star export. Export names are stored as JavaScript strings because
 /// current ECMAScript permits string-literal names in import/export clauses.
+#[cfg(feature = "compiler")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModuleExport {
     pub export_name: JsString,
@@ -157,12 +170,14 @@ pub struct ModuleExport {
 }
 
 /// One `export * from` edge.
+#[cfg(feature = "compiler")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ModuleStarExport {
     pub request: ModuleRequestIndex,
 }
 
 /// Mutable compiler output which has not entered a runtime domain yet.
+#[cfg(feature = "compiler")]
 #[derive(Debug)]
 pub struct UnlinkedModule {
     function: UnlinkedFunction,
@@ -177,6 +192,7 @@ pub struct UnlinkedModule {
 }
 
 /// Compiler-owned module tables, sealed into one [`UnlinkedModule`].
+#[cfg(feature = "compiler")]
 pub struct UnlinkedModuleTables {
     pub declaration_order: Vec<u16>,
     pub link_initializers: Vec<ModuleLinkInitializer>,
@@ -187,6 +203,7 @@ pub struct UnlinkedModuleTables {
     pub star_exports: Vec<ModuleStarExport>,
 }
 
+#[cfg(feature = "compiler")]
 impl UnlinkedModule {
     #[must_use]
     pub fn new(

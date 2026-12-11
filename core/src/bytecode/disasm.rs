@@ -82,7 +82,13 @@ pub fn operands(
         Format::AJump => format!("{}, {}", r(insn.a), target(insn.imm)),
         Format::ABJump => format!("{}, {}, {}", r(insn.a), r(insn.b), target(insn.imm)),
         Format::AShortJump => format!("{}, {}, {}", r(insn.a), insn.short(), target(insn.imm)),
-        Format::AWide => format!("{}, {}", r(insn.a), register_name(unit, insn.imm)),
+        Format::ABCInt => format!(
+            "{}, {}, {}, {}",
+            r(insn.a),
+            r(insn.b),
+            r(insn.c),
+            insn.int()
+        ),
     };
     match insn.site() {
         Some(site) => format!("{text}, ic{site}"),

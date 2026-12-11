@@ -8,6 +8,7 @@ use std::iter::FusedIterator;
 use std::rc::{Rc, Weak};
 
 use crate::engine::api::error::{Error, ErrorKind, NativeErrorMessage};
+#[cfg(feature = "compiler")]
 use crate::engine::value::bigint::JsBigInt;
 
 /// ECMAScript strings are sequences of UTF-16 code units, not UTF-8 scalar
@@ -104,6 +105,7 @@ pub fn fail_next_trim_reservation_for_test() {
 
 struct StringRepr {
     content_hash: Cell<Option<u32>>,
+    core_slot: Option<Rc<crate::engine::api::core::value::Slot>>,
     data: StringData,
 }
 
@@ -111,6 +113,18 @@ impl StringRepr {
     fn allocate(data: StringData) -> Rc<Self> {
         Rc::new(Self {
             content_hash: Cell::new(None),
+            core_slot: None,
+            data,
+        })
+    }
+
+    fn allocate_with_slot(
+        data: StringData,
+        core_slot: Option<Rc<crate::engine::api::core::value::Slot>>,
+    ) -> Rc<Self> {
+        Rc::new(Self {
+            content_hash: Cell::new(None),
+            core_slot,
             data,
         })
     }
@@ -466,6 +480,7 @@ impl JsString {
 
     /// The address of the representation, which [`Self::same_representation`]
     /// compares; it identifies the string while a clone of it is alive.
+    #[cfg(feature = "compiler")]
     #[must_use]
     pub(crate) fn address(&self) -> usize {
         Rc::as_ptr(&self.0).addr()
@@ -664,6 +679,41 @@ impl JsString {
     pub fn from_owned_utf16(units: Vec<u16>) -> Self {
         debug_assert!(units.len() <= Self::MAX_LEN);
         Self(StringRepr::allocate(StringData::Utf16(units)))
+    }
+
+    /// Construct from a core flat [`oxide_core::heap::string::StringSlice`],
+    /// optionally retaining a core handle slot so passing this string back into
+    /// the same runtime reuses its existing heap record without copying.
+    pub(crate) fn from_core_slice(
+        slice: oxide_core::heap::string::StringSlice<'_>,
+        core_slot: Option<Rc<crate::engine::api::core::value::Slot>>,
+    ) -> Result<Self, JsStringError> {
+        match slice {
+            oxide_core::heap::string::StringSlice::OneByte(units) => {
+                if units.len() > Self::MAX_LEN {
+                    return Err(JsStringError::TooLong);
+                }
+                Ok(Self(StringRepr::allocate_with_slot(
+                    StringData::Latin1(units.to_vec()),
+                    core_slot,
+                )))
+            }
+            oxide_core::heap::string::StringSlice::TwoByte(units) => {
+                if units.len() > Self::MAX_LEN {
+                    return Err(JsStringError::TooLong);
+                }
+                let data = if units.iter().all(|&unit| unit <= 0xff) {
+                    StringData::Latin1(units.iter().map(|&unit| unit as u8).collect())
+                } else {
+                    StringData::Utf16(units.to_vec())
+                };
+                Ok(Self(StringRepr::allocate_with_slot(data, core_slot)))
+            }
+        }
+    }
+
+    pub(crate) fn core_slot(&self) -> Option<&Rc<crate::engine::api::core::value::Slot>> {
+        self.0.core_slot.as_ref()
     }
 
     /// Build the compact one-code-unit form used by String exotic indices and
@@ -1690,6 +1740,7 @@ impl fmt::Display for JsString {
 
 /// A constant-pool value of the front end. Numbers follow `QuickJS`'s split
 /// between immediate 32-bit integers and IEEE-754 doubles.
+#[cfg(feature = "compiler")]
 #[derive(Clone, Debug)]
 pub enum PrimitiveValue {
     Int(i32),
@@ -1698,6 +1749,7 @@ pub enum PrimitiveValue {
     String(JsString),
 }
 
+#[cfg(feature = "compiler")]
 impl PrimitiveValue {
     #[must_use]
     pub fn number(value: f64) -> Self {
@@ -1780,13 +1832,14 @@ pub(super) const fn is_ecmascript_whitespace(unit: u16) -> bool {
     )
 }
 
+#[cfg(feature = "compiler")]
 impl PartialEq for PrimitiveValue {
     fn eq(&self, other: &Self) -> bool {
         self.strict_equal(other)
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use std::cell::Cell;
     use std::collections::hash_map::DefaultHasher;

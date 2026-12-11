@@ -2,7 +2,6 @@
 //! and `BigInt.prototype`'s `toString(radix)`, `toLocaleString` and `valueOf`.
 
 use alloc::string::String;
-use alloc::vec::Vec;
 
 use super::{Native, install_constructor, link_constructor, methods, string_text, to_string_tag};
 use crate::heap::HeapError;
@@ -82,7 +81,7 @@ fn convert(cx: &mut Cx<'_>, value: Value, constructor: bool) -> Result<Value, Th
         Kind::Undefined | Kind::Null | Kind::Empty | Kind::Number | Kind::Int32 | Kind::Symbol => {
             Err(error::type_error(cx, failure))
         }
-        Kind::Object => unreachable!("ToPrimitive returned an object"),
+        Kind::Object | Kind::Struct => unreachable!("ToPrimitive returned an object"),
     }
 }
 
@@ -157,47 +156,7 @@ pub(super) fn to_string(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw>
 
 /// The digits of `value` in `radix`.
 pub(crate) fn radix_text(value: &Big, radix: u32) -> String {
-    if radix == 10 {
-        return value.to_string_radix10();
-    }
-    if value.is_zero() {
-        return "0".into();
-    }
-    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
-    let mut out = Vec::new();
-    if radix.is_power_of_two() {
-        // Read the digits off the bits, low first.
-        let width = radix.trailing_zeros() as u64;
-        let limbs = &value.limbs;
-        let bits = limbs.len() as u64 * 64 - u64::from(limbs.last().unwrap().leading_zeros());
-        let mut position = 0;
-        while position < bits {
-            let (index, offset) = ((position / 64) as usize, position % 64);
-            let mut digit = limbs[index] >> offset;
-            if offset + width > 64 && index + 1 < limbs.len() {
-                digit |= limbs[index + 1] << (64 - offset);
-            }
-            out.push(DIGITS[(digit & u64::from(radix - 1)) as usize]);
-            position += width;
-        }
-        if value.negative {
-            out.push(b'-');
-        }
-        out.reverse();
-        return String::from_utf8(out).expect("ASCII digits");
-    }
-    let mut rest = Big::new(false, value.limbs.clone());
-    let divisor = Big::from_u64(u64::from(radix));
-    while !rest.is_zero() {
-        let (quotient, remainder) = rest.div_rem(&divisor).expect("a non-zero divisor");
-        out.push(DIGITS[remainder.limbs.first().copied().unwrap_or(0) as usize]);
-        rest = quotient;
-    }
-    if value.negative {
-        out.push(b'-');
-    }
-    out.reverse();
-    String::from_utf8(out).expect("ASCII digits")
+    value.to_string_radix(radix)
 }
 
 /// `asIntN` and `asUintN`, as QuickJS computes them ([`qjs::as_n`]).

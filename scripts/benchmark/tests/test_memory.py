@@ -1,6 +1,7 @@
 """The memory table must read the reports `qjs` prints and refuse a run without them."""
+import sys
 import unittest
-from oxbench.memory import geomean, markdown, parse_reports
+from oxbench.memory import geomean, is_oxc_engine, markdown, parse_engine_spec, parse_reports
 
 REPORT = """\
 gc: 9 collections, total pause 719.8 ms, p50 102.449 ms, p99 141.841 ms, max 141.841 ms, live 76839 KiB, reserved 300807 KiB
@@ -55,6 +56,14 @@ class ReportTests(unittest.TestCase):
         table = markdown({"quickjs": 3000, "oxide": 4000}, [row])
         self.assertIn("| Program | quickjs KiB | oxide KiB | oxide / quickjs | oxide collections |", table)
         self.assertNotIn("quickjs collections", table)
+
+    def test_engine_spec_parses_extra_args_and_detects_qjs_rt(self):
+        name, command = parse_engine_spec(f"rt={sys.executable} --low-memory")
+        self.assertEqual(name, "rt")
+        self.assertEqual(command[1:], ["--low-memory"])
+        self.assertTrue(is_oxc_engine("rt", ["/tmp/qjs-rt", "--low-memory"], set()))
+        self.assertTrue(is_oxc_engine("qjs-oxc", ["/tmp/qjs"], {"qjs-oxc"}))
+        self.assertFalse(is_oxc_engine("qjs", ["/tmp/qjs"], set()))
 
 if __name__ == "__main__":
     unittest.main()

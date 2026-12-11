@@ -155,6 +155,9 @@ impl<'source> Parser<'source> {
             // declaration outside the class.
             self.register_lexical_binding(*name, *span, self.current().span, true, false)?;
         }
+        if self.typescript && self.is_punctuator(Punctuator::Less) {
+            self.parse_ts_type_parameters()?;
+        }
 
         let has_heritage = if matches!(self.current().kind, TokenKind::Keyword(Keyword::Extends)) {
             self.advance_expression_start()?;
@@ -162,12 +165,24 @@ impl<'source> Parser<'source> {
             // constructor check is deliberately deferred until after the
             // entire heritage value has been evaluated.
             self.parse_left_hand_side_expression()?;
+            if self.typescript && self.is_punctuator(Punctuator::Less) {
+                self.parse_ts_type_arguments()?;
+            }
             self.anonymous_function_definition = None;
             true
         } else {
             self.emit_instruction(Instruction::Undefined)?;
             false
         };
+        if self.typescript && self.is_ts_contextual("implements") {
+            self.advance()?;
+            loop {
+                let _ = self.parse_ts_type()?;
+                if !self.consume_punctuator(Punctuator::Comma)? {
+                    break;
+                }
+            }
+        }
         self.expect_punctuator(Punctuator::LeftBrace)?;
         // QuickJS enters a distinct private-name scope only after heritage has
         // completed. Declarations are added while parsing the complete body,
@@ -279,7 +294,63 @@ impl<'source> Parser<'source> {
     ) -> Result<(), Error> {
         let element_span = self.current().span;
         let mut is_static = false;
-        if matches!(self.current().kind, TokenKind::Keyword(Keyword::Static)) {
+        let mut is_ts_declare_or_abstract = false;
+        if self.typescript {
+            loop {
+                if (self.is_ts_contextual("public")
+                    || self.is_ts_contextual("private")
+                    || self.is_ts_contextual("protected")
+                    || self.is_ts_contextual("readonly")
+                    || self.is_ts_contextual("override")
+                    || self.is_ts_contextual("abstract")
+                    || self.is_ts_contextual("declare"))
+                    && let Ok(next) = self.class_token_after_current()
+                    && !matches!(
+                        next.kind,
+                        TokenKind::Punctuator(
+                            Punctuator::LeftParen
+                                | Punctuator::Less
+                                | Punctuator::Colon
+                                | Punctuator::Question
+                                | Punctuator::Semicolon
+                                | Punctuator::Equal
+                                | Punctuator::RightBrace
+                        )
+                    )
+                {
+                    if self.is_ts_contextual("abstract") || self.is_ts_contextual("declare") {
+                        is_ts_declare_or_abstract = true;
+                    }
+                    self.advance()?;
+                    continue;
+                }
+                if matches!(self.current().kind, TokenKind::Keyword(Keyword::Static))
+                    && !is_static
+                    && let Ok(next) = self.class_token_after_current()
+                    && !matches!(
+                        next.kind,
+                        TokenKind::Punctuator(
+                            Punctuator::LeftParen
+                                | Punctuator::Less
+                                | Punctuator::Colon
+                                | Punctuator::Question
+                                | Punctuator::Semicolon
+                                | Punctuator::Equal
+                                | Punctuator::RightBrace
+                        )
+                    )
+                {
+                    is_static = true;
+                    self.advance()?;
+                    if self.is_punctuator(Punctuator::LeftBrace) {
+                        self.parse_class_static_block(elements, element_span)?;
+                        return Ok(());
+                    }
+                    continue;
+                }
+                break;
+            }
+        } else if matches!(self.current().kind, TokenKind::Keyword(Keyword::Static)) {
             let next = self.class_token_after_current()?;
             if !matches!(
                 next.kind,
@@ -339,6 +410,67 @@ impl<'source> Parser<'source> {
             self.emit_instruction(Instruction::Swap)?;
         }
         let key = self.parse_class_property_key()?;
+        if self.typescript && is_ts_declare_or_abstract {
+            // `declare x: number;` or `abstract m(x: number): void;` emits no property or closure.
+            if matches!(key, ClassPropertyKey::Computed) {
+                self.emit_instruction(Instruction::Drop)?;
+            }
+            let _ = self.consume_punctuator(Punctuator::Question)?;
+            if !self.current().line_terminator_before && self.is_punctuator(Punctuator::Not) {
+                self.advance()?;
+            }
+            if self.is_punctuator(Punctuator::Less) {
+                self.parse_ts_type_parameters()?;
+            }
+            if self.is_punctuator(Punctuator::LeftParen) {
+                self.advance()?;
+                while !self.is_punctuator(Punctuator::RightParen) {
+                    let _ = self.consume_punctuator(Punctuator::Ellipsis)?;
+                    if matches!(
+                        self.current().kind,
+                        TokenKind::Identifier(_) | TokenKind::Keyword(_)
+                    ) {
+                        self.advance()?;
+                    }
+                    let _ = self.consume_punctuator(Punctuator::Question)?;
+                    let _ = self.maybe_parse_ts_type_annotation()?;
+                    if !self.consume_punctuator(Punctuator::Comma)? {
+                        break;
+                    }
+                }
+                self.expect_punctuator(Punctuator::RightParen)?;
+            }
+            let _ = self.maybe_parse_ts_type_annotation()?;
+            self.consume_statement_terminator()?;
+            if is_static {
+                self.emit_instruction(Instruction::Swap)?;
+            }
+            return Ok(());
+        }
+        if self.typescript
+            && self.is_punctuator(Punctuator::Question)
+            && self.peek_next_div_token().is_some_and(|n| {
+                matches!(
+                    n.kind,
+                    TokenKind::Punctuator(Punctuator::Less | Punctuator::LeftParen)
+                )
+            })
+        {
+            self.advance()?;
+        }
+        if self.typescript && self.is_punctuator(Punctuator::Less) {
+            self.parse_ts_type_parameters()?;
+        }
+        if self.typescript && self.ts_method_overload_ahead() {
+            if matches!(key, ClassPropertyKey::Computed) {
+                self.emit_instruction(Instruction::Drop)?;
+            }
+            self.skip_ts_overload_from_lparen()?;
+            if is_static {
+                self.emit_instruction(Instruction::Swap)?;
+            }
+            return Ok(());
+        }
         if !self.is_punctuator(Punctuator::LeftParen) {
             if generator || asynchronous || method_kind != DefineMethodKind::Method {
                 return Err(self.syntax_here("invalid property name"));

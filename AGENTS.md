@@ -65,6 +65,74 @@ The tier, the commands as run, base and candidate commits, the Sweep's
 `summary.md` (and any other table or `paired` output), and one line per
 explained instruction change.
 
+## Perceus & PackedStruct verification
+
+Perceus ownership analysis, side-RC tracking, and `PackedStruct` (`0xFFFF`)
+are not gated in CI for formal proofs or exhaustive fuzzing; any agent
+modifying related code **must** run the full local verification suite below
+before reporting done.
+
+### Triggering paths
+
+Run this suite whenever any changed file touches:
+
+- `src/engine/compiler/register/perceus.rs`, `src/engine/compiler/register/mod.rs`
+  (Perceus planning, SROA, `PackedStruct` lowering, nested spread reuse);
+- `core/src/bytecode/validate.rs`, `core/src/bytecode/opcode.rs`
+  (ownership lattice or Perceus/Packed opcodes);
+- `core/src/heap/arena.rs`, `core/src/heap/packed.rs`, `core/src/heap/gc.rs`,
+  `core/src/heap/verify.rs`, `core/src/value.rs`
+  (side-RC tables, eager drops, `PackedStruct` slabs/inflation, NaN-box tags);
+- `core/src/vm/packed_op.rs`, `core/src/vm/interp.rs`, `core/src/vm/native.rs`,
+  `core/src/vm/property.rs`, `core/src/vm/ops.rs`, `core/src/vm/jobs.rs`,
+  `core/src/vm/iter.rs`, `core/src/vm/proxy.rs`, or any `saturate_value_rc` /
+  `as_object()` boundary;
+- `tests/formal/PerceusMemory.lean`.
+
+### Required checks
+
+1. **`gc-stress` with Perceus RC invariants and quarantine**:
+   ```sh
+   cargo test -p quickjs-oxide-core --features gc-stress
+   cargo test --features gc-stress --lib compiler::register
+   cargo test --features gc-stress --test embedding_api
+   cargo build -p quickjs-oxide-cli --features gc-stress --bin qjs
+   python3 scripts/checks/check-gc-stress.py --qjs target/debug/qjs
+   ```
+   `Heap::verify` under `gc-stress` must pass all Perceus RC graph invariants
+   (`HeapSaturated`, `Leaf`, unique-parent tree/in-degree, exact `unique_count`)
+   and quarantine-on-free checks with zero stale-index panics.
+
+2. **Bytecode verifier soundness & deterministic adversarial fuzzing**:
+   ```sh
+   cargo test -p quickjs-oxide-core --features gc-stress --test bytecode
+   ```
+   Must pass all negative `validate.rs` rejection tests and the deterministic
+   Perceus/Packed bytecode fuzzer executed under `gc-stress`.
+
+3. **JS/TS semantic equivalence (Perceus/Packed ON vs OFF differential tests)**:
+   ```sh
+   cargo test --test embedding_api perceus
+   ```
+   Any new Perceus/Packed optimization must add regression coverage for
+   observational equivalence (`===` identity, `WeakMap`/`WeakRef`, `async`/`await`
+   thenables, iterators, `Proxy`, prototype accessors, exception unwinding, and
+   spread evaluation order) verified against Perceus/Packed disabled.
+
+4. **Lean 4 formal proof check (local)**:
+   ```sh
+   lean tests/formal/PerceusMemory.lean
+   ```
+   (Use `~/.elan/bin/lean` if `lean` is not on `PATH`.) Must succeed with zero
+   `sorry` axioms whenever the ownership lattice, borrow rules, `validate.rs`,
+   or side-RC/reuse preconditions change.
+
+5. **Dual-object tag boundary audit**:
+   Whenever `Value` tags or `PackedStruct` handling change, audit touched
+   `.as_object()` call sites to ensure JS object checks use `is_any_object()` /
+   `as_object_or_inflate` and never leak a cold-inflated backing `ObjectId`
+   instead of the original `PackedStruct` `Value`.
+
 ## Benchmark tooling
 
 `scripts/benchmark/bench.py` is the only entry point; each command lives in

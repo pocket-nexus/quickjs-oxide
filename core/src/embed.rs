@@ -291,7 +291,7 @@ impl<'a> NativeCx<'a> {
     }
 }
 
-impl NativeCx<'_> {
+impl<'a> NativeCx<'a> {
     // ---- calls and handles ----
 
     /// Calls `function`; the result or the thrown value is unrooted. The
@@ -300,14 +300,125 @@ impl NativeCx<'_> {
         crate::vm::call(&mut self.cx(), function, this, args)
     }
 
-    /// Runs a script function with the global object as `this`.
+    /// Calls `function(state_arg0, ...rest_args)` transferring linear Perceus
+    /// ownership of `state_arg0` without saturating its reference count.
+    pub fn call_linear(
+        &mut self,
+        function: Value,
+        this: Value,
+        state_arg0: Value,
+        rest_args: &[Value],
+    ) -> Result<Value, Throw> {
+        crate::vm::call_linear(&mut self.cx(), function, this, state_arg0, rest_args)
+    }
+
+    /// Calls `function(borrowed_arg0)` borrowing `borrowed_arg0` read-only via
+    /// `PERCEUS_BORROW` without saturating or dropping `borrowed_arg0`.
+    pub fn call_borrow(
+        &mut self,
+        function: Value,
+        this: Value,
+        borrowed_arg0: Value,
+    ) -> Result<Value, Throw> {
+        crate::vm::call_borrow(&mut self.cx(), function, this, borrowed_arg0, &[])
+    }
+
+    /// Calls `function(borrowed_arg0, ...rest_args)` borrowing `borrowed_arg0`
+    /// read-only via `PERCEUS_BORROW` and passing `rest_args` as ordinary safe
+    /// arguments.
+    pub fn call_borrow_with(
+        &mut self,
+        function: Value,
+        this: Value,
+        borrowed_arg0: Value,
+        rest_args: &[Value],
+    ) -> Result<Value, Throw> {
+        crate::vm::call_borrow(&mut self.cx(), function, this, borrowed_arg0, rest_args)
+    }
+
+    /// Stores `value` in the runtime's single-owner linear state root without
+    /// saturating its Perceus reference count (dropping any previous linear root).
+    pub fn set_linear_state(&mut self, value: Value) {
+        if let Some(old) = self.heap.roots.linear.replace(value) {
+            self.heap.drop_perceus_value(old);
+        }
+    }
+
+    /// Deep-clones any clean `PackedStruct` / plain dense `Array` tree in `value`
+    /// into fresh unaliased `rc == 1` (`RC_UNIQUE_LEAF` / `RC_UNIQUE_PARENT`)
+    /// slots and installs the result as the runtime's single-owner linear state root.
+    pub fn set_linear_state_cloned(&mut self, value: Value) -> Result<(), HeapError> {
+        let array_proto = self.realm.intrinsic(crate::Intrinsic::ArrayPrototype);
+        let cloned = self.heap.clone_unique_packed_tree(value, array_proto)?;
+        self.set_linear_state(cloned);
+        Ok(())
+    }
+
+    /// Borrows the current linear state root value (`UNDEFINED` if unset).
+    pub fn linear_state(&self) -> Value {
+        self.heap.roots.linear.unwrap_or(Value::UNDEFINED)
+    }
+
+    /// Takes ownership of the runtime's linear state root (leaving it empty).
+    pub fn take_linear_state(&mut self) -> Value {
+        self.heap.roots.linear.take().unwrap_or(Value::UNDEFINED)
+    }
+
+    /// Drops and clears any currently stored linear state root.
+    pub fn clear_linear_state(&mut self) {
+        if let Some(old) = self.heap.roots.linear.take() {
+            self.heap.drop_perceus_value(old);
+        }
+    }
+
+    /// True when a linear state root is currently stored.
+    pub fn has_linear_state(&self) -> bool {
+        self.heap.roots.linear.is_some()
+    }
+
+    /// Runs a script function with the global object as `this`, rooting
+    /// `script` for the duration of the call.
     pub fn run_script(&mut self, script: ObjectId) -> Result<Value, Throw> {
         let global = Value::object(self.realm.global());
-        self.call(Value::object(script), global, &[])
+        let script_val = Value::object(script);
+        let mark = self.heap.roots().mark();
+        self.heap.saturate_value_rc(script_val);
+        self.heap.roots().push(script_val);
+        let result = self.call(script_val, global, &[]);
+        self.heap.roots().truncate(mark);
+        result
+    }
+
+    /// Runs `f` with a lexical [`RootScope`] whose rooted values are
+    /// automatically truncated from the root stack on return.
+    #[inline]
+    pub fn scope<R>(&mut self, f: impl for<'s, 'id> FnOnce(&mut RootScope<'s, 'a, 'id>) -> R) -> R {
+        let mark = self.heap.roots().mark();
+        let mut scope = RootScope {
+            cx: self,
+            mark,
+            _id: core::marker::PhantomData,
+        };
+        f(&mut scope)
+    }
+
+    /// Holds `value` in a temporary [`crate::Handle`] for `f` and releases it
+    /// before returning.
+    #[inline]
+    pub fn with_held<R>(
+        &mut self,
+        value: Value,
+        f: impl FnOnce(&mut Self, crate::Handle) -> R,
+    ) -> R {
+        let handle = self.hold(value);
+        let out = f(self, handle);
+        self.release(handle);
+        out
     }
 
     /// Holds `value` for the embedder until [`NativeCx::release`].
     pub fn hold(&mut self, value: Value) -> crate::Handle {
+        self.heap.saturate_value_rc(value);
         self.heap.handles().create(value)
     }
 
@@ -325,6 +436,19 @@ impl NativeCx<'_> {
 
     pub fn intrinsic(&self, intrinsic: crate::Intrinsic) -> ObjectId {
         self.realm.intrinsic(intrinsic)
+    }
+
+    /// Materializes `intrinsic`'s lazy builtin group if needed and returns its
+    /// object id.
+    pub fn ensure_intrinsic(&mut self, intrinsic: crate::Intrinsic) -> Result<ObjectId, HeapError> {
+        let mut cx = self.cx();
+        if intrinsic == crate::Intrinsic::IteratorPrototype {
+            crate::builtins::ensure_lazy_group(
+                &mut cx,
+                crate::runtime::LazyGroup::IteratorHelpers,
+            )?;
+        }
+        cx.ensure_intrinsic(intrinsic)
     }
 
     /// An ordinary object inheriting from `%Object.prototype%`.
@@ -377,6 +501,23 @@ impl NativeCx<'_> {
     }
 
     // ---- keys ----
+
+    /// The property key of `name` (an array index when it is one's canonical
+    /// form). ASCII keys hit the one-byte fast path with zero temporary
+    /// allocation when the atom is already interned.
+    pub fn key(&mut self, name: &str) -> Result<PropertyKey, HeapError> {
+        if name.is_ascii() {
+            self.heap.property_key_latin1(name.as_bytes())
+        } else {
+            self.heap.property_key(name)
+        }
+    }
+
+    /// The property key of the Latin-1 string `bytes` (an array index when it
+    /// is one's canonical form).
+    pub fn key_latin1(&mut self, bytes: &[u8]) -> Result<PropertyKey, HeapError> {
+        self.heap.property_key_latin1(bytes)
+    }
 
     /// The property key of the string `units` (an array index when it is
     /// one's canonical form).
@@ -467,6 +608,138 @@ impl NativeCx<'_> {
         crate::vm::object::has_own_property(&mut self.cx(), object, key)
     }
 
+    /// `object.[[Get]](key, object)` for a string property name, rooting
+    /// `object` and the interned key across safepoints.
+    pub fn get_str(&mut self, object: ObjectId, name: &str) -> Result<Value, Throw> {
+        let receiver = self.heap.value_of_object(object);
+        let mark = self.heap.roots().mark();
+        self.heap.saturate_value_rc(receiver);
+        self.heap.roots().push(receiver);
+        let result = match self.key(name) {
+            Ok(key) => {
+                if let Some(atom) = key.heap_value() {
+                    self.heap.roots().push(atom);
+                }
+                self.get(object, key, receiver)
+            }
+            Err(error) => Err(crate::vm::error::heap_error(&self.cx(), error)),
+        };
+        self.heap.roots().truncate(mark);
+        result
+    }
+
+    /// `object.[[Set]](key, value, object)` for a string property name,
+    /// rooting `object`, `value`, and the interned key across safepoints.
+    pub fn set_str(&mut self, object: ObjectId, name: &str, value: Value) -> Result<bool, Throw> {
+        let receiver = self.heap.value_of_object(object);
+        let mark = self.heap.roots().mark();
+        self.heap.saturate_value_rc(receiver);
+        self.heap.saturate_value_rc(value);
+        self.heap.roots().push(receiver);
+        self.heap.roots().push(value);
+        let result = match self.key(name) {
+            Ok(key) => {
+                if let Some(atom) = key.heap_value() {
+                    self.heap.roots().push(atom);
+                }
+                self.set(object, key, value, receiver)
+            }
+            Err(error) => Err(crate::vm::error::heap_error(&self.cx(), error)),
+        };
+        self.heap.roots().truncate(mark);
+        result
+    }
+
+    /// `object.[[DefineOwnProperty]](key, descriptor)` for a string property
+    /// name, rooting `object`, descriptor values, and the interned key across
+    /// safepoints.
+    pub fn define_own_str(
+        &mut self,
+        object: ObjectId,
+        name: &str,
+        descriptor: &PropertyDescriptor,
+    ) -> Result<bool, Throw> {
+        let obj_val = self.heap.value_of_object(object);
+        let mark = self.heap.roots().mark();
+        self.heap.saturate_value_rc(obj_val);
+        self.heap.roots().push(obj_val);
+        for candidate in [descriptor.value, descriptor.get, descriptor.set]
+            .into_iter()
+            .flatten()
+        {
+            self.heap.saturate_value_rc(candidate);
+            self.heap.roots().push(candidate);
+        }
+        let result = match self.key(name) {
+            Ok(key) => {
+                if let Some(atom) = key.heap_value() {
+                    self.heap.roots().push(atom);
+                }
+                self.define_own_property(object, key, descriptor)
+            }
+            Err(error) => Err(crate::vm::error::heap_error(&self.cx(), error)),
+        };
+        self.heap.roots().truncate(mark);
+        result
+    }
+
+    /// `HasProperty(object, key)` for a string property name.
+    pub fn has_str(&mut self, object: ObjectId, name: &str) -> Result<bool, Throw> {
+        let obj_val = self.heap.value_of_object(object);
+        let mark = self.heap.roots().mark();
+        self.heap.saturate_value_rc(obj_val);
+        self.heap.roots().push(obj_val);
+        let result = match self.key(name) {
+            Ok(key) => {
+                if let Some(atom) = key.heap_value() {
+                    self.heap.roots().push(atom);
+                }
+                self.has_property(object, key)
+            }
+            Err(error) => Err(crate::vm::error::heap_error(&self.cx(), error)),
+        };
+        self.heap.roots().truncate(mark);
+        result
+    }
+
+    /// `HasOwnProperty(object, key)` for a string property name.
+    pub fn has_own_str(&mut self, object: ObjectId, name: &str) -> Result<bool, Throw> {
+        let obj_val = self.heap.value_of_object(object);
+        let mark = self.heap.roots().mark();
+        self.heap.saturate_value_rc(obj_val);
+        self.heap.roots().push(obj_val);
+        let result = match self.key(name) {
+            Ok(key) => {
+                if let Some(atom) = key.heap_value() {
+                    self.heap.roots().push(atom);
+                }
+                self.has_own_property(object, key)
+            }
+            Err(error) => Err(crate::vm::error::heap_error(&self.cx(), error)),
+        };
+        self.heap.roots().truncate(mark);
+        result
+    }
+
+    /// `object.[[Delete]](key)` for a string property name.
+    pub fn delete_str(&mut self, object: ObjectId, name: &str) -> Result<bool, Throw> {
+        let obj_val = self.heap.value_of_object(object);
+        let mark = self.heap.roots().mark();
+        self.heap.saturate_value_rc(obj_val);
+        self.heap.roots().push(obj_val);
+        let result = match self.key(name) {
+            Ok(key) => {
+                if let Some(atom) = key.heap_value() {
+                    self.heap.roots().push(atom);
+                }
+                self.delete_property(object, key)
+            }
+            Err(error) => Err(crate::vm::error::heap_error(&self.cx(), error)),
+        };
+        self.heap.roots().truncate(mark);
+        result
+    }
+
     /// `object.[[OwnPropertyKeys]]()`.
     pub fn own_property_keys(&mut self, object: ObjectId) -> Result<Vec<PropertyKey>, Throw> {
         crate::vm::object::own_property_keys(&mut self.cx(), object)
@@ -474,7 +747,9 @@ impl NativeCx<'_> {
 
     /// `object.[[GetPrototypeOf]]()`.
     pub fn get_prototype_of(&mut self, object: ObjectId) -> Result<Option<ObjectId>, Throw> {
-        Ok(crate::vm::object::get_prototype_of(&mut self.cx(), object)?.as_object())
+        let mut cx = self.cx();
+        let proto = crate::vm::object::get_prototype_of(&mut cx, object)?;
+        crate::vm::object::as_object_or_inflate(&mut cx, proto)
     }
 
     /// `object.[[SetPrototypeOf]](prototype)`.
@@ -602,7 +877,7 @@ impl NativeCx<'_> {
     /// functions, unrooted.
     pub fn new_promise_capability(&mut self) -> Result<(ObjectId, ObjectId, ObjectId), Throw> {
         let mut cx = self.cx();
-        let prototype = cx.realm.intrinsic(crate::Intrinsic::PromisePrototype);
+        let prototype = cx.ensure_intrinsic_throw(crate::Intrinsic::PromisePrototype)?;
         let promise = crate::vm::jobs::new_promise(&mut cx, prototype)?;
         let mark = cx.heap.roots().mark();
         cx.heap.roots().push(Value::object(promise));
@@ -614,8 +889,9 @@ impl NativeCx<'_> {
 
     /// A pending promise of `%Promise.prototype%`.
     pub fn new_promise(&mut self) -> Result<ObjectId, Throw> {
-        let prototype = self.realm.intrinsic(crate::Intrinsic::PromisePrototype);
-        crate::vm::jobs::new_promise(&mut self.cx(), prototype)
+        let mut cx = self.cx();
+        let prototype = cx.ensure_intrinsic_throw(crate::Intrinsic::PromisePrototype)?;
+        crate::vm::jobs::new_promise(&mut cx, prototype)
     }
 
     // ---- buffers ----
@@ -626,6 +902,15 @@ impl NativeCx<'_> {
         let mut cx = self.cx();
         let mark = cx.heap.roots().mark();
         let buffer = crate::builtins::new_array_buffer(&mut cx, len);
+        cx.heap.roots().truncate(mark);
+        buffer
+    }
+
+    /// A new immutable zero-copy `ArrayBuffer` backed by `bytes` (e.g. Flash rodata).
+    pub fn new_static_array_buffer(&mut self, bytes: &'static [u8]) -> Result<ObjectId, Throw> {
+        let mut cx = self.cx();
+        let mark = cx.heap.roots().mark();
+        let buffer = crate::builtins::new_static_array_buffer(&mut cx, bytes);
         cx.heap.roots().truncate(mark);
         buffer
     }
@@ -693,6 +978,12 @@ impl NativeCx<'_> {
         data: &[u8],
     ) -> Result<(), Throw> {
         self.buffer_range(object, offset, data.len())?;
+        if crate::vm::typed::buffer(self.heap, object).is_immutable() {
+            return Err(crate::vm::error::type_error(
+                &mut self.cx(),
+                "ArrayBuffer is immutable",
+            ));
+        }
         crate::vm::typed::buffer_mut(self.heap, object).write(offset, data);
         Ok(())
     }
@@ -703,6 +994,18 @@ impl NativeCx<'_> {
         self.buffer(object)
             .filter(|buffer| !buffer.detached)
             .and_then(crate::heap::buffer::Buffer::owned_slice)
+    }
+
+    /// A `DataView`'s backing buffer, byte offset and current byte length
+    /// (`None` when out of bounds or detached); `None` for anything but a `DataView`.
+    pub fn data_view_view(&self, object: ObjectId) -> Option<(ObjectId, usize, Option<usize>)> {
+        if self.heap.internal_tag(object) != InternalTag::DataView {
+            return None;
+        }
+        let (view, buffer) = crate::vm::typed::view(self.heap, object);
+        let store = crate::vm::typed::buffer(self.heap, buffer);
+        let len = view.current_length(store.len(), store.detached, 1);
+        Some((buffer, view.byte_offset, len))
     }
 
     /// A typed array's element kind, buffer, byte offset and current
@@ -776,6 +1079,19 @@ impl NativeCx<'_> {
                 .alloc_bigint(big.negative, &big.limbs)
                 .map(Value::bigint),
         )
+    }
+
+    /// A BigInt value from sign and little-endian 64-bit magnitude limbs
+    /// (trailing zero limbs and `-0` are normalized automatically).
+    pub fn new_bigint_limbs(&mut self, negative: bool, limbs: &[u64]) -> Result<Value, HeapError> {
+        self.heap.alloc_bigint(negative, limbs).map(Value::bigint)
+    }
+
+    /// Borrow a BigInt value's `(negative, limbs)` without radix conversion or
+    /// allocation; `None` for any other value.
+    pub fn bigint_parts(&self, value: Value) -> Option<(bool, &[u64])> {
+        let record = self.heap.bigint(value.as_bigint()?);
+        Some((record.negative, &record.limbs))
     }
 
     /// A BigInt value in decimal; `None` for any other value.
@@ -889,7 +1205,42 @@ impl NativeCx<'_> {
 }
 
 impl Runtime {
+    /// Runs `f` with a lexical [`RootScope`] whose rooted values are
+    /// automatically truncated from the root stack on return.
+    #[inline]
+    pub fn scope<'rt, R>(
+        &'rt mut self,
+        f: impl for<'s, 'id> FnOnce(&mut RootScope<'s, 'rt, 'id>) -> R,
+    ) -> R {
+        let mut cx = self.native_cx();
+        cx.scope(f)
+    }
+
+    /// Holds `value` in a temporary [`crate::Handle`] for `f` and releases it
+    /// before returning.
+    #[inline]
+    pub fn with_held<R>(
+        &mut self,
+        value: Value,
+        f: impl FnOnce(&mut Self, crate::Handle) -> R,
+    ) -> R {
+        let handle = self.hold(value);
+        let out = f(self, handle);
+        self.release(handle);
+        out
+    }
+
     // ---- keys ----
+
+    /// [`NativeCx::key`].
+    pub fn key(&mut self, name: &str) -> Result<PropertyKey, HeapError> {
+        self.native_cx().key(name)
+    }
+
+    /// [`NativeCx::key_latin1`].
+    pub fn key_latin1(&mut self, bytes: &[u8]) -> Result<PropertyKey, HeapError> {
+        self.native_cx().key_latin1(bytes)
+    }
 
     /// [`NativeCx::key_from_units`].
     pub fn key_from_units(&mut self, units: &[u16]) -> Result<PropertyKey, HeapError> {
@@ -970,6 +1321,41 @@ impl Runtime {
     /// [`NativeCx::has_own_property`].
     pub fn has_own_property(&mut self, object: ObjectId, key: PropertyKey) -> Result<bool, Throw> {
         self.native_cx().has_own_property(object, key)
+    }
+
+    /// [`NativeCx::get_str`].
+    pub fn get_str(&mut self, object: ObjectId, name: &str) -> Result<Value, Throw> {
+        self.native_cx().get_str(object, name)
+    }
+
+    /// [`NativeCx::set_str`].
+    pub fn set_str(&mut self, object: ObjectId, name: &str, value: Value) -> Result<bool, Throw> {
+        self.native_cx().set_str(object, name, value)
+    }
+
+    /// [`NativeCx::define_own_str`].
+    pub fn define_own_str(
+        &mut self,
+        object: ObjectId,
+        name: &str,
+        descriptor: &PropertyDescriptor,
+    ) -> Result<bool, Throw> {
+        self.native_cx().define_own_str(object, name, descriptor)
+    }
+
+    /// [`NativeCx::has_str`].
+    pub fn has_str(&mut self, object: ObjectId, name: &str) -> Result<bool, Throw> {
+        self.native_cx().has_str(object, name)
+    }
+
+    /// [`NativeCx::has_own_str`].
+    pub fn has_own_str(&mut self, object: ObjectId, name: &str) -> Result<bool, Throw> {
+        self.native_cx().has_own_str(object, name)
+    }
+
+    /// [`NativeCx::delete_str`].
+    pub fn delete_str(&mut self, object: ObjectId, name: &str) -> Result<bool, Throw> {
+        self.native_cx().delete_str(object, name)
     }
 
     /// [`NativeCx::own_property_keys`].
@@ -1075,6 +1461,75 @@ impl Runtime {
         self.native_cx().new_promise()
     }
 
+    // ---- buffers ----
+
+    /// [`NativeCx::new_array_buffer`].
+    pub fn new_array_buffer(&mut self, len: usize) -> Result<ObjectId, Throw> {
+        self.native_cx().new_array_buffer(len)
+    }
+
+    /// [`NativeCx::new_static_array_buffer`].
+    pub fn new_static_array_buffer(&mut self, bytes: &'static [u8]) -> Result<ObjectId, Throw> {
+        self.native_cx().new_static_array_buffer(bytes)
+    }
+
+    /// [`NativeCx::array_buffer_len`].
+    pub fn array_buffer_len(&self, object: ObjectId) -> Option<usize> {
+        match self.heap.internal_tag(object) {
+            InternalTag::ArrayBuffer | InternalTag::SharedArrayBuffer => {
+                let buf = crate::vm::typed::buffer(&self.heap, object);
+                (!buf.detached).then(|| buf.len())
+            }
+            _ => None,
+        }
+    }
+
+    /// [`NativeCx::array_buffer_bytes`].
+    pub fn array_buffer_bytes(&self, object: ObjectId) -> Option<&[u8]> {
+        match self.heap.internal_tag(object) {
+            InternalTag::ArrayBuffer | InternalTag::SharedArrayBuffer => {
+                let buf = crate::vm::typed::buffer(&self.heap, object);
+                (!buf.detached)
+                    .then_some(buf)
+                    .and_then(crate::heap::buffer::Buffer::owned_slice)
+            }
+            _ => None,
+        }
+    }
+
+    /// [`NativeCx::data_view_view`].
+    pub fn data_view_view(&self, object: ObjectId) -> Option<(ObjectId, usize, Option<usize>)> {
+        if self.heap.internal_tag(object) != InternalTag::DataView {
+            return None;
+        }
+        let (view, buffer) = crate::vm::typed::view(&self.heap, object);
+        let store = crate::vm::typed::buffer(&self.heap, buffer);
+        let len = view.current_length(store.len(), store.detached, 1);
+        Some((buffer, view.byte_offset, len))
+    }
+
+    /// [`NativeCx::typed_array_view`].
+    pub fn typed_array_view(
+        &self,
+        object: ObjectId,
+    ) -> Option<(
+        crate::heap::buffer::ElementKind,
+        ObjectId,
+        usize,
+        Option<usize>,
+    )> {
+        if self.heap.internal_tag(object) != InternalTag::TypedArray {
+            return None;
+        }
+        let (view, buffer) = crate::vm::typed::view(&self.heap, object);
+        Some((
+            view.kind,
+            buffer,
+            view.byte_offset,
+            crate::vm::typed::length(&self.heap, object),
+        ))
+    }
+
     /// [`NativeCx::detach_array_buffer`].
     pub fn detach_array_buffer(&mut self, value: Value) -> Result<(), Throw> {
         self.native_cx().detach_array_buffer(value)
@@ -1110,6 +1565,17 @@ impl Runtime {
     /// [`NativeCx::new_bigint`].
     pub fn new_bigint(&mut self, decimal: &str) -> Option<Result<Value, HeapError>> {
         self.native_cx().new_bigint(decimal)
+    }
+
+    /// [`NativeCx::new_bigint_limbs`].
+    pub fn new_bigint_limbs(&mut self, negative: bool, limbs: &[u64]) -> Result<Value, HeapError> {
+        self.native_cx().new_bigint_limbs(negative, limbs)
+    }
+
+    /// [`NativeCx::bigint_parts`].
+    pub fn bigint_parts(&self, value: Value) -> Option<(bool, &[u64])> {
+        let record = self.heap.bigint(value.as_bigint()?);
+        Some((record.negative, &record.limbs))
     }
 
     /// A BigInt value in decimal; `None` for any other value.
@@ -1209,5 +1675,291 @@ impl Runtime {
     /// [`NativeCx::run_gc`].
     pub fn run_gc(&mut self) {
         self.native_cx().run_gc()
+    }
+}
+
+/// A value, object id, or property key rooted in a lexical [`RootScope`].
+///
+/// Because the heap is non-moving, `Rooted` is `Copy` within its `'id` scope
+/// and adds zero runtime indirection while preventing unrooted escapes past the
+/// scope boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Rooted<'id, T = Value> {
+    value: T,
+    _id: core::marker::PhantomData<fn(&'id ()) -> &'id ()>,
+}
+
+impl<T: Copy> Rooted<'_, T> {
+    #[inline]
+    pub const fn get(self) -> T {
+        self.value
+    }
+}
+
+impl<'id> Rooted<'id, ObjectId> {
+    #[inline]
+    pub const fn as_value(self) -> Rooted<'id, Value> {
+        Rooted {
+            value: Value::object(self.value),
+            _id: core::marker::PhantomData,
+        }
+    }
+}
+
+impl<T> core::ops::Deref for Rooted<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl From<Rooted<'_, Value>> for Value {
+    #[inline]
+    fn from(rooted: Rooted<'_, Value>) -> Value {
+        rooted.value
+    }
+}
+
+impl From<Rooted<'_, ObjectId>> for ObjectId {
+    #[inline]
+    fn from(rooted: Rooted<'_, ObjectId>) -> ObjectId {
+        rooted.value
+    }
+}
+
+impl From<Rooted<'_, ObjectId>> for Value {
+    #[inline]
+    fn from(rooted: Rooted<'_, ObjectId>) -> Value {
+        Value::object(rooted.value)
+    }
+}
+
+impl From<Rooted<'_, PropertyKey>> for PropertyKey {
+    #[inline]
+    fn from(rooted: Rooted<'_, PropertyKey>) -> PropertyKey {
+        rooted.value
+    }
+}
+
+/// Lexical root-stack guard created by [`NativeCx::scope`] or
+/// [`Runtime::scope`]. Every value rooted through it stays live across GC
+/// safepoints until the scope returns or unwinds.
+pub struct RootScope<'cx, 'a, 'id> {
+    cx: &'cx mut NativeCx<'a>,
+    mark: crate::RootMark,
+    _id: core::marker::PhantomData<fn(&'id ()) -> &'id ()>,
+}
+
+impl Drop for RootScope<'_, '_, '_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.cx.heap.roots().truncate(self.mark);
+    }
+}
+
+impl<'a, 'id> RootScope<'_, 'a, 'id> {
+    /// Underlying [`NativeCx`] for operations that do not allocate or need a
+    /// new root.
+    #[inline]
+    pub fn cx(&mut self) -> &mut NativeCx<'a> {
+        self.cx
+    }
+
+    #[inline]
+    fn wrap<T>(&self, value: T) -> Rooted<'id, T> {
+        Rooted {
+            value,
+            _id: core::marker::PhantomData,
+        }
+    }
+
+    /// Pushes `value` onto this scope's root stack segment.
+    #[inline]
+    pub fn root(&mut self, value: Value) -> Rooted<'id, Value> {
+        if value.is_heap() {
+            self.cx.heap.saturate_value_rc(value);
+            self.cx.heap.roots().push(value);
+        }
+        self.wrap(value)
+    }
+
+    /// Pushes `object` onto this scope's root stack segment.
+    #[inline]
+    pub fn root_object(&mut self, object: ObjectId) -> Rooted<'id, ObjectId> {
+        let val = self.cx.heap.value_of_object(object);
+        self.cx.heap.saturate_value_rc(val);
+        self.cx.heap.roots().push(val);
+        self.wrap(object)
+    }
+
+    /// Pushes `key`'s backing atom or symbol (if any) onto this scope's root
+    /// stack segment.
+    #[inline]
+    pub fn root_key(&mut self, key: PropertyKey) -> Rooted<'id, PropertyKey> {
+        if let Some(val) = key.heap_value() {
+            self.cx.heap.saturate_value_rc(val);
+            self.cx.heap.roots().push(val);
+        }
+        self.wrap(key)
+    }
+
+    /// Promotes `value` to an explicit [`crate::Handle`] that outlives this
+    /// lexical scope.
+    #[inline]
+    pub fn hold(&mut self, value: Value) -> crate::Handle {
+        self.cx.hold(value)
+    }
+
+    #[inline]
+    pub fn global_object(&self) -> ObjectId {
+        self.cx.global_object()
+    }
+
+    pub fn new_object(&mut self) -> Result<Rooted<'id, ObjectId>, HeapError> {
+        let obj = self.cx.new_object()?;
+        Ok(self.root_object(obj))
+    }
+
+    pub fn new_string(&mut self, text: &str) -> Result<Rooted<'id, Value>, HeapError> {
+        let s = self.cx.new_string(text)?;
+        Ok(self.root(s))
+    }
+
+    pub fn new_bigint_limbs(
+        &mut self,
+        negative: bool,
+        limbs: &[u64],
+    ) -> Result<Rooted<'id, Value>, HeapError> {
+        let b = self.cx.new_bigint_limbs(negative, limbs)?;
+        Ok(self.root(b))
+    }
+
+    pub fn new_array_from(&mut self, values: &[Value]) -> Result<Rooted<'id, ObjectId>, Throw> {
+        let arr = self.cx.new_array_from(values)?;
+        Ok(self.root_object(arr))
+    }
+
+    pub fn new_array_buffer(&mut self, len: usize) -> Result<Rooted<'id, ObjectId>, Throw> {
+        let buf = self.cx.new_array_buffer(len)?;
+        Ok(self.root_object(buf))
+    }
+
+    pub fn new_static_array_buffer(
+        &mut self,
+        bytes: &'static [u8],
+    ) -> Result<Rooted<'id, ObjectId>, Throw> {
+        let buf = self.cx.new_static_array_buffer(bytes)?;
+        Ok(self.root_object(buf))
+    }
+
+    pub fn key(&mut self, name: &str) -> Result<Rooted<'id, PropertyKey>, HeapError> {
+        let k = self.cx.key(name)?;
+        Ok(self.root_key(k))
+    }
+
+    pub fn call(
+        &mut self,
+        function: Value,
+        this: Value,
+        args: &[Value],
+    ) -> Result<Rooted<'id, Value>, Throw> {
+        let res = self.cx.call(function, this, args)?;
+        Ok(self.root(res))
+    }
+
+    pub fn get(
+        &mut self,
+        object: ObjectId,
+        key: PropertyKey,
+        receiver: Value,
+    ) -> Result<Rooted<'id, Value>, Throw> {
+        let res = self.cx.get(object, key, receiver)?;
+        Ok(self.root(res))
+    }
+
+    pub fn get_str(&mut self, object: ObjectId, name: &str) -> Result<Rooted<'id, Value>, Throw> {
+        let res = self.cx.get_str(object, name)?;
+        Ok(self.root(res))
+    }
+
+    pub fn set_str(&mut self, object: ObjectId, name: &str, value: Value) -> Result<bool, Throw> {
+        self.cx.set_str(object, name, value)
+    }
+
+    pub fn define_own_str(
+        &mut self,
+        object: ObjectId,
+        name: &str,
+        descriptor: &PropertyDescriptor,
+    ) -> Result<bool, Throw> {
+        self.cx.define_own_str(object, name, descriptor)
+    }
+
+    pub fn has_str(&mut self, object: ObjectId, name: &str) -> Result<bool, Throw> {
+        self.cx.has_str(object, name)
+    }
+
+    pub fn has_own_str(&mut self, object: ObjectId, name: &str) -> Result<bool, Throw> {
+        self.cx.has_own_str(object, name)
+    }
+
+    pub fn delete_str(&mut self, object: ObjectId, name: &str) -> Result<bool, Throw> {
+        self.cx.delete_str(object, name)
+    }
+
+    pub fn set_linear_state(&mut self, value: Value) {
+        self.cx.set_linear_state(value);
+    }
+
+    pub fn set_linear_state_cloned(&mut self, value: Value) -> Result<(), HeapError> {
+        self.cx.set_linear_state_cloned(value)
+    }
+
+    pub fn linear_state(&self) -> Value {
+        self.cx.linear_state()
+    }
+
+    pub fn take_linear_state(&mut self) -> Value {
+        self.cx.take_linear_state()
+    }
+
+    pub fn clear_linear_state(&mut self) {
+        self.cx.clear_linear_state();
+    }
+
+    pub fn has_linear_state(&self) -> bool {
+        self.cx.has_linear_state()
+    }
+
+    pub fn call_linear(
+        &mut self,
+        function: Value,
+        this: Value,
+        state_arg0: Value,
+        rest_args: &[Value],
+    ) -> Result<Value, Throw> {
+        self.cx.call_linear(function, this, state_arg0, rest_args)
+    }
+
+    pub fn call_borrow(
+        &mut self,
+        function: Value,
+        this: Value,
+        borrowed_arg0: Value,
+    ) -> Result<Value, Throw> {
+        self.cx.call_borrow(function, this, borrowed_arg0)
+    }
+
+    pub fn call_borrow_with(
+        &mut self,
+        function: Value,
+        this: Value,
+        borrowed_arg0: Value,
+        rest_args: &[Value],
+    ) -> Result<Value, Throw> {
+        self.cx
+            .call_borrow_with(function, this, borrowed_arg0, rest_args)
     }
 }
