@@ -4057,6 +4057,864 @@ mod typescript_direct {
             "expected escaped struct parameter warning in {warns:?}"
         );
     }
+
+    #[test]
+    fn perceus_ui_v1_tree_reads_non_retaining_host_and_eager_string_free() {
+        use quickjs_oxide::engine::api::core::{DeclaredOwnership, PerceusIssueKind};
+        use quickjs_oxide::{EvalOptions, FunctionOptions, GcPolicy, Value};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let runtime = Runtime::new();
+        runtime.set_gc_policy(GcPolicy::Manual).unwrap();
+        runtime.set_collect_perceus_reports(true).unwrap();
+        let context = runtime.context();
+        let global = context.global_object().unwrap();
+
+        let last_rendered: Rc<RefCell<(i32, String)>> = Rc::new(RefCell::new((0, String::new())));
+        let sink_ref = Rc::clone(&last_rendered);
+        let ui_text = context
+            .new_function(
+                FunctionOptions::new("uiText").length(2).non_retaining(true),
+                move |scope: &mut quickjs_oxide::Scope<'_>| {
+                    let id = match scope.arg(0) {
+                        Value::Int(n) => n,
+                        Value::Float(f) => f as i32,
+                        _ => -1,
+                    };
+                    let text = scope
+                        .arg(1)
+                        .as_js_string()
+                        .map(|s| s.to_utf8_lossy())
+                        .unwrap_or_default();
+                    *sink_ref.borrow_mut() = (id, text);
+                    Ok(Value::Undefined)
+                },
+            )
+            .unwrap();
+        context.set(&global, "uiText", &ui_text).unwrap();
+
+        // Layers 3.1 (inspect-only), 3.3 (navigation chains through nullable/array children),
+        // and 3.4 + E3 (borrowed strings & template/concat strings passed to non-retaining host fn)!
+        let app_src = r#"
+            interface UserProfile {
+                name: string;
+                role: string;
+            }
+            interface RowItem {
+                id: number;
+                title: string;
+            }
+            interface UiState {
+                status: string;
+                count: number;
+                label: string;
+                user: UserProfile | null;
+                rows: RowItem[];
+            }
+
+            function initApp(): UiState {
+                return {
+                    status: "ready",
+                    count: 0,
+                    label: "initial-dynamic-label-payload-exceeding-22-bytes",
+                    user: { name: "Ada Lovelace", role: "architect" },
+                    rows: [
+                        { id: 1, title: "first-row-long-heap-string-payload" },
+                        { id: 2, title: "second-row-long-heap-string-payload" },
+                    ],
+                };
+            }
+
+            function stepApp(s: UiState, stepNo: number): UiState {
+                const nextCount = s.count + 1;
+                return {
+                    ...s,
+                    count: nextCount,
+                    label: `frame-${stepNo}-dynamic-string-payload-exceeding-22-bytes-${nextCount}`,
+                };
+            }
+
+            function inspectUser(u: UserProfile): number {
+                return u.name.length;
+            }
+
+            function renderApp(s: UiState): number {
+                // Layer 3.1: inspect-only reads (`===`, `!==`, `typeof`, `!`, truthy branch)
+                if (s.status !== "ready" || !s.label || typeof s.label !== "string") {
+                    return -1;
+                }
+                // Layer 3.4: direct borrowed string field + template concat + `+` concat -> non-retaining `uiText`
+                uiText(1, s.label);
+                uiText(2, '[' + s.label + ']');
+                uiText(3, `Count: ${s.count} (${s.label})`);
+                // Layer 3.3: navigation through nullable struct & array of structs + borrowing sibling helper
+                if (s.user !== null) {
+                    const u = s.user;
+                    if (u.role === "architect" && inspectUser(s.user) > 0) {
+                        uiText(4, `User: ${u.name} / ${s.user?.role}`);
+                    }
+                }
+                let seen = 0;
+                for (let i = 0; i < s.rows.length; i = i + 1) {
+                    if (s.rows[i].title !== "") {
+                        uiText(10 + i, s.rows[i].title);
+                        seen = seen + s.rows[i].id;
+                    }
+                }
+                return s.count + seen;
+            }
+
+            let retainedGlobal: unknown = null;
+            function retainSink(x: unknown): number {
+                retainedGlobal = x;
+                return 1;
+            }
+
+            // Layer 3.2: escaping a non-primitive subtree as a general value keeps `tree=true`
+            // via `EscapeReg`, while emitting `PerceusIssueKind::SubtreeEscape` for `PUI801`!
+            function renderEscapingSubtree(s: UiState): number {
+                if (s.user !== null) {
+                    return retainSink(s.user);
+                }
+                return 0;
+            }
+        "#;
+
+        let eval_opts = EvalOptions::new("ui_tree_reads.ts")
+            .typescript()
+            .declare_ownership("stepApp", DeclaredOwnership::TreeUniqueInOut)
+            .declare_ownership("renderApp", DeclaredOwnership::TreeBorrow)
+            .declare_ownership("renderEscapingSubtree", DeclaredOwnership::TreeBorrow);
+        context.eval_with_options(app_src, &eval_opts).unwrap();
+
+        let reports = runtime.take_perceus_reports().unwrap();
+        let step_rep = reports
+            .iter()
+            .find(|r| r.function_name == "stepApp")
+            .expect("stepApp report");
+        assert!(
+            step_rep.granted_unique && step_rep.granted_tree_unique && step_rep.declared_granted(),
+            "stepApp should satisfy TreeUniqueInOut: {step_rep:?}"
+        );
+        let render_rep = reports
+            .iter()
+            .find(|r| r.function_name == "renderApp")
+            .expect("renderApp report");
+        assert!(
+            (render_rep.borrow_args & 1) != 0
+                && render_rep.granted_tree_borrow
+                && render_rep.escaped_reads == 0
+                && render_rep.issues.is_empty(),
+            "renderApp should have zero EscapeReg and zero issues: {render_rep:?}"
+        );
+        let esc_rep = reports
+            .iter()
+            .find(|r| r.function_name == "renderEscapingSubtree")
+            .expect("renderEscapingSubtree report");
+        assert!(
+            (esc_rep.borrow_args & 1) != 0
+                && esc_rep.granted_tree_borrow
+                && esc_rep.escaped_reads >= 1,
+            "Layer 3.2 must preserve tree=true via EscapeReg: {esc_rep:?}"
+        );
+        assert!(
+            esc_rep
+                .issues
+                .iter()
+                .any(|iss| iss.kind == PerceusIssueKind::SubtreeEscape && iss.span.line > 0),
+            "Layer 3.2 must emit SubtreeEscape with source span for PUI801: {esc_rep:?}"
+        );
+
+        let init_val = context.eval("initApp()").unwrap();
+        let step_obj: quickjs_oxide::ObjectRef = context.get(&global, "stepApp").unwrap();
+        let render_obj: quickjs_oxide::ObjectRef = context.get(&global, "renderApp").unwrap();
+        let step_fn = runtime.as_callable(&step_obj).unwrap().unwrap();
+        let render_fn = runtime.as_callable(&render_obj).unwrap().unwrap();
+
+        context.set_linear_state_unique(&init_val).unwrap();
+        drop(init_val);
+        runtime.run_gc().unwrap();
+
+        // Warm 1 cycle so any one-time IC / constant warmup settles, then reset telemetry.
+        context.step_linear(&step_fn, (0i32,)).unwrap();
+        let first_out: i32 = context.borrow_linear(&render_fn, ()).unwrap();
+        assert_eq!(first_out, 4);
+        let baseline_strings = runtime.telemetry().unwrap().live_strings;
+        runtime.reset_telemetry().unwrap();
+
+        // Run 150 step + render frames WITHOUT GC (`GcPolicy::Manual`)!
+        for frame in 1..=150i32 {
+            context.step_linear(&step_fn, (frame,)).unwrap();
+            let out: i32 = context.borrow_linear(&render_fn, ()).unwrap();
+            assert_eq!(out, (frame + 1) + 3);
+        }
+
+        let snap = runtime.telemetry().unwrap();
+        #[cfg(not(feature = "gc-stress"))]
+        assert_eq!(snap.gc_collections, 0, "no GC may run during the loop");
+        assert_eq!(
+            snap.perceus_saturations, 0,
+            "borrowed strings & non-retaining host calls must cause 0 Perceus saturations: {snap:?}"
+        );
+        assert_eq!(
+            snap.saturated_allocs, 0,
+            "all temporary & replaced dynamic strings must stay unique (0 saturated allocs): {snap:?}"
+        );
+        assert_eq!(
+            snap.live_strings, baseline_strings,
+            "replaced model strings and temporary formatted render strings must be eagerly freed without GC: {snap:?}"
+        );
+        assert_eq!(
+            last_rendered.borrow().1,
+            "second-row-long-heap-string-payload"
+        );
+    }
+
+    #[test]
+    fn perceus_ui_v1_shallow_tree_updates_and_declared_ownership_reports() {
+        use quickjs_oxide::engine::api::core::{DeclaredOwnership, PerceusIssueKind};
+        use quickjs_oxide::engine::api::image::{DebugInfoMode, compile_script_image_with_reports};
+        use quickjs_oxide::{EvalOptions, GcPolicy};
+
+        // E14 + E1: Shallow scalar / string / null updates on a struct that owns nested
+        // child structs & arrays MUST be planned in `unique=true(tree=true)` so a runtime
+        // `RC_UNIQUE_PARENT` root reuses in place with ZERO allocations!
+        let src = r#"
+            interface ChildItem {
+                id: number;
+                done: boolean;
+            }
+            interface OwnerInfo {
+                handle: string;
+            }
+            interface BoardModel {
+                nextId: number;
+                filter: string;
+                owner: OwnerInfo | null;
+                items: ChildItem[];
+            }
+
+            function initBoard(): BoardModel {
+                return {
+                    nextId: 1,
+                    filter: "all",
+                    owner: { handle: "eric" },
+                    items: [{ id: 1, done: false }, { id: 2, done: true }],
+                };
+            }
+
+            function bumpNextId(s: BoardModel): BoardModel {
+                return { ...s, nextId: s.nextId + 1 };
+            }
+
+            function setFilterDone(s: BoardModel): BoardModel {
+                return { ...s, filter: "done" };
+            }
+
+            function clearOwner(s: BoardModel): BoardModel {
+                return { ...s, owner: null };
+            }
+
+            function readBoard(s: BoardModel): number {
+                return s.nextId + s.items.length + (s.owner === null ? 0 : 100);
+            }
+
+            let escapedGlobal: unknown = null;
+            function violatingUpdate(s: BoardModel): BoardModel {
+                escapedGlobal = s;
+                return { ...s, nextId: s.nextId + 1 };
+            }
+
+            function nonLinearUpdate(s: BoardModel): number {
+                return s.nextId;
+            }
+        "#;
+
+        let declared = vec![
+            ("bumpNextId".to_string(), DeclaredOwnership::TreeUniqueInOut),
+            (
+                "setFilterDone".to_string(),
+                DeclaredOwnership::TreeUniqueInOut,
+            ),
+            ("clearOwner".to_string(), DeclaredOwnership::TreeUniqueInOut),
+            ("readBoard".to_string(), DeclaredOwnership::TreeBorrow),
+            (
+                "violatingUpdate".to_string(),
+                DeclaredOwnership::TreeUniqueInOut,
+            ),
+            (
+                "nonLinearUpdate".to_string(),
+                DeclaredOwnership::TreeUniqueInOut,
+            ),
+        ];
+
+        let (_img, _diags, img_reports) = compile_script_image_with_reports(
+            src.as_bytes(),
+            "board_shallow.ts",
+            DebugInfoMode::Full,
+            true,
+            true,
+            false,
+            &declared,
+        )
+        .expect("compile_script_image_with_reports");
+
+        for fn_name in ["bumpNextId", "setFilterDone", "clearOwner"] {
+            let r = img_reports
+                .iter()
+                .find(|r| r.function_name == fn_name)
+                .unwrap_or_else(|| panic!("missing report for {fn_name}"));
+            assert!(
+                r.granted_unique && r.granted_tree_unique && r.declared_granted(),
+                "E14 shallow tree update `{fn_name}` must receive unique=true, tree=true: {r:?}"
+            );
+        }
+        let bad_rep = img_reports
+            .iter()
+            .find(|r| r.function_name == "violatingUpdate")
+            .expect("violatingUpdate report");
+        assert!(
+            !bad_rep.declared_granted(),
+            "violatingUpdate must fail declared_granted(): {bad_rep:?}"
+        );
+        assert!(
+            bad_rep
+                .issues
+                .iter()
+                .any(|i| { i.kind == PerceusIssueKind::ParameterEscape && i.span.line > 0 }),
+            "expected ParameterEscape with source span: {bad_rep:?}"
+        );
+        let non_lin_rep = img_reports
+            .iter()
+            .find(|r| r.function_name == "nonLinearUpdate")
+            .expect("nonLinearUpdate report");
+        assert!(
+            !non_lin_rep.granted_unique && !non_lin_rep.declared_granted(),
+            "nonLinearUpdate must fail TreeUniqueInOut: {non_lin_rep:?}"
+        );
+        assert!(
+            non_lin_rep.issues.iter().any(|i| {
+                i.kind == PerceusIssueKind::DeclaredOwnershipNotGranted && i.span.line > 0
+            }),
+            "expected DeclaredOwnershipNotGranted with source span: {non_lin_rep:?}"
+        );
+
+        let runtime = Runtime::new();
+        runtime.set_gc_policy(GcPolicy::Manual).unwrap();
+        let context = runtime.context();
+        let mut opts = EvalOptions::new("board_shallow.ts").typescript();
+        for (name, own) in &declared {
+            opts = opts.declare_ownership(name.clone(), *own);
+        }
+        context.eval_with_options(src, &opts).unwrap();
+
+        let global = context.global_object().unwrap();
+        let init_val = context.eval("initBoard()").unwrap();
+        let bump_obj: quickjs_oxide::ObjectRef = context.get(&global, "bumpNextId").unwrap();
+        let filter_obj: quickjs_oxide::ObjectRef = context.get(&global, "setFilterDone").unwrap();
+        let clear_obj: quickjs_oxide::ObjectRef = context.get(&global, "clearOwner").unwrap();
+        let read_obj: quickjs_oxide::ObjectRef = context.get(&global, "readBoard").unwrap();
+        let bump_fn = runtime.as_callable(&bump_obj).unwrap().unwrap();
+        let filter_fn = runtime.as_callable(&filter_obj).unwrap().unwrap();
+        let clear_fn = runtime.as_callable(&clear_obj).unwrap().unwrap();
+        let read_fn = runtime.as_callable(&read_obj).unwrap().unwrap();
+
+        context.set_linear_state_cloned(&init_val).unwrap();
+        drop(init_val);
+        runtime.run_gc().unwrap();
+
+        // Warm 1 call, then verify 100 shallow scalar updates allocate ZERO records and ZERO bytes!
+        context.step_linear(&bump_fn, ()).unwrap();
+        runtime.reset_telemetry().unwrap();
+        for _ in 0..100 {
+            context.step_linear(&bump_fn, ()).unwrap();
+        }
+        let snap = runtime.telemetry().unwrap();
+        assert_eq!(
+            snap.alloc_count, 0,
+            "100 E14 shallow tree updates must perform 0 heap allocations: {snap:?}"
+        );
+        assert_eq!(snap.alloc_bytes, 0);
+        assert_eq!(snap.perceus_saturations, 0);
+
+        context.step_linear(&filter_fn, ()).unwrap();
+        assert_eq!(context.borrow_linear::<i32, _>(&read_fn, ()).unwrap(), 204);
+        // Clearing `s.owner` to `null` eagerly frees the unique `OwnerInfo` child struct!
+        let packed_before_clear = runtime.telemetry().unwrap().live_packed_structs;
+        context.step_linear(&clear_fn, ()).unwrap();
+        let packed_after_clear = runtime.telemetry().unwrap().live_packed_structs;
+        assert_eq!(
+            packed_after_clear + 1,
+            packed_before_clear,
+            "setting `owner: null` on a tree-unique model must eagerly free the old OwnerInfo child struct"
+        );
+        assert_eq!(context.borrow_linear::<i32, _>(&read_fn, ()).unwrap(), 104);
+    }
+
+    #[test]
+    fn perceus_ui_v1_recoverable_and_atomic_step_linear() {
+        use quickjs_oxide::EvalOptions;
+
+        let runtime = Runtime::new();
+        let context = runtime.context();
+        let src = r#"
+            interface Entry {
+                id: number;
+                tag: string;
+            }
+            interface DocState {
+                version: number;
+                title: string;
+                entries: Entry[];
+            }
+
+            function initDoc(): DocState {
+                return {
+                    version: 10,
+                    title: "clean-initial-document-title-long-string",
+                    entries: [
+                        { id: 1, tag: "alpha-entry-long-heap-tag" },
+                        { id: 2, tag: "beta-entry-long-heap-tag" },
+                    ],
+                };
+            }
+
+            function recoverDoc(reason: string): DocState {
+                return {
+                    version: 1,
+                    title: `recovered:${reason}`,
+                    entries: [{ id: 99, tag: "recovered-entry-long-heap-tag" }],
+                };
+            }
+
+            function stepMutateThenThrow(s: DocState, mode: number): DocState {
+                const mutatedEntries = [...s.entries, { id: 3, tag: "corrupt-partial-entry-tag" }];
+                if (mode === 1) {
+                    throw new Error("boom-after-partial-mutation");
+                }
+                if (mode === 2) {
+                    // Throw a unique child directly out of `s` to stress unwind saturation!
+                    throw mutatedEntries[0];
+                }
+                return {
+                    ...s,
+                    version: s.version + 1,
+                    title: `committed-v${s.version + 1}-document-title`,
+                    entries: mutatedEntries,
+                };
+            }
+
+            function inspectDoc(s: DocState): string {
+                return `${s.version}|${s.title}|${s.entries.length}|${s.entries[0].tag}`;
+            }
+        "#;
+        context
+            .eval_with_options(src, &EvalOptions::new("atomic_step.ts").typescript())
+            .unwrap();
+
+        let global = context.global_object().unwrap();
+        let init_val = context.eval("initDoc()").unwrap();
+        let step_obj: quickjs_oxide::ObjectRef =
+            context.get(&global, "stepMutateThenThrow").unwrap();
+        let inspect_obj: quickjs_oxide::ObjectRef = context.get(&global, "inspectDoc").unwrap();
+        let step_fn = runtime.as_callable(&step_obj).unwrap().unwrap();
+        let inspect_fn = runtime.as_callable(&inspect_obj).unwrap().unwrap();
+
+        context.set_linear_state_unique(&init_val).unwrap();
+        assert!(context.has_linear_state().unwrap());
+
+        // 1. Atomic rollback when `step` throws `new Error(...)` mid-mutation:
+        let err1 = context
+            .step_linear_atomic(&step_fn, (1i32,))
+            .expect_err("mode=1 must throw");
+        let quickjs_oxide::RuntimeError::Exception(exc1) = err1 else {
+            panic!("expected RuntimeError::Exception, got {err1:?}");
+        };
+        let msg1: String = context
+            .get(exc1.as_object().expect("Error object"), "message")
+            .unwrap();
+        assert_eq!(msg1, "boom-after-partial-mutation");
+        assert!(
+            context.has_linear_state().unwrap(),
+            "step_linear_atomic must preserve linear state root on throw"
+        );
+        let snap1: String = context.borrow_linear(&inspect_fn, ()).unwrap();
+        assert_eq!(
+            snap1,
+            "10|clean-initial-document-title-long-string|2|alpha-entry-long-heap-tag"
+        );
+
+        // 2. Atomic rollback when `step` throws a unique child object (`mutatedEntries[0]`):
+        let _err2 = context
+            .step_linear_atomic(&step_fn, (2i32,))
+            .expect_err("mode=2 must throw");
+        assert!(context.has_linear_state().unwrap());
+        let snap2: String = context.borrow_linear(&inspect_fn, ()).unwrap();
+        assert_eq!(
+            snap2,
+            "10|clean-initial-document-title-long-string|2|alpha-entry-long-heap-tag"
+        );
+
+        // 3. Atomic commit when `step` succeeds (`mode = 0`):
+        context.step_linear_atomic(&step_fn, (0i32,)).unwrap();
+        let snap3: String = context.borrow_linear(&inspect_fn, ()).unwrap();
+        assert_eq!(
+            snap3,
+            "11|committed-v11-document-title|3|alpha-entry-long-heap-tag"
+        );
+
+        // 4. Non-atomic `step_linear` throwing both `Error` and a unique child leaves
+        //    `has_linear_state() == false` cleanly with zero broken RC invariants,
+        //    ready for `recoverDoc` + `set_linear_state_unique`!
+        let _err_non_atomic = context
+            .step_linear(&step_fn, (2i32,))
+            .expect_err("non-atomic mode=2 must throw");
+        assert!(
+            !context.has_linear_state().unwrap(),
+            "non-atomic step_linear throw must clear linear root cleanly"
+        );
+        runtime.run_gc().unwrap();
+
+        let recovered = context.eval("recoverDoc('rollback')").unwrap();
+        context.set_linear_state_unique(&recovered).unwrap();
+        assert!(context.has_linear_state().unwrap());
+        context.step_linear(&step_fn, (0i32,)).unwrap();
+        let snap_recovered: String = context.borrow_linear(&inspect_fn, ()).unwrap();
+        assert_eq!(
+            snap_recovered,
+            "2|committed-v2-document-title|2|recovered-entry-long-heap-tag"
+        );
+    }
+
+    #[test]
+    fn perceus_ui_v1_linear_array_ops_zero_copy_and_differential_equivalence() {
+        use quickjs_oxide::{EvalOptions, GcPolicy};
+
+        // Part A: Zero-copy in-place E4 array operations (`push`, `pop`, `insert`,
+        // `removeAt`, `swap`, `truncate`) under manual GC with eager child deallocation!
+        let runtime = Runtime::new();
+        runtime.set_gc_policy(GcPolicy::Manual).unwrap();
+        let context = runtime.context();
+        let ts_src = r#"
+            interface TaskNode {
+                id: number;
+                score: number;
+            }
+            interface QueueModel {
+                tasks: TaskNode[];
+            }
+
+            function initQueue(): QueueModel {
+                return {
+                    tasks: [
+                        { id: 1, score: 10 },
+                        { id: 2, score: 20 },
+                    ],
+                };
+            }
+
+            function pushTask(s: QueueModel, id: number, score: number): QueueModel {
+                return { ...s, tasks: [...s.tasks, { id, score }] };
+            }
+
+            function popTask(s: QueueModel): QueueModel {
+                return { ...s, tasks: s.tasks.slice(0, -1) };
+            }
+
+            function insertTask(s: QueueModel, idx: number, id: number, score: number): QueueModel {
+                return { ...s, tasks: s.tasks.toSpliced(idx, 0, { id, score }) };
+            }
+
+            function removeTaskAt(s: QueueModel, idx: number): QueueModel {
+                return { ...s, tasks: s.tasks.toSpliced(idx, 1) };
+            }
+
+            function swapTasks(s: QueueModel, i: number, j: number): QueueModel {
+                return { ...s, tasks: s.tasks.with(i, s.tasks[j]).with(j, s.tasks[i]) };
+            }
+
+            function truncateTasks(s: QueueModel, n: number): QueueModel {
+                return { ...s, tasks: s.tasks.slice(0, n) };
+            }
+
+            function digestQueue(s: QueueModel): string {
+                let out = "";
+                for (let i = 0; i < s.tasks.length; i = i + 1) {
+                    if (i > 0) out = out + ",";
+                    out = out + `${s.tasks[i].id}:${s.tasks[i].score}`;
+                }
+                return out;
+            }
+        "#;
+        let disasm = runtime
+            .disassemble(ts_src.as_bytes(), "queue_e4.ts")
+            .unwrap();
+        assert!(
+            disasm.contains("ReuseArrayOp"),
+            "expected E4 patterns to lower to ReuseArrayOp:\n{disasm}"
+        );
+        context
+            .eval_with_options(ts_src, &EvalOptions::new("queue_e4.ts").typescript())
+            .unwrap();
+
+        let global = context.global_object().unwrap();
+        let get_fn = |name: &str| -> quickjs_oxide::CallableRef {
+            let obj: quickjs_oxide::ObjectRef = context.get(&global, name).unwrap();
+            runtime.as_callable(&obj).unwrap().unwrap()
+        };
+        let push_fn = get_fn("pushTask");
+        let pop_fn = get_fn("popTask");
+        let insert_fn = get_fn("insertTask");
+        let remove_fn = get_fn("removeTaskAt");
+        let swap_fn = get_fn("swapTasks");
+        let trunc_fn = get_fn("truncateTasks");
+        let digest_fn = get_fn("digestQueue");
+
+        let init_val = context.eval("initQueue()").unwrap();
+        context.set_linear_state_unique(&init_val).unwrap();
+        drop(init_val);
+        runtime.run_gc().unwrap();
+
+        let base_snap = runtime.telemetry().unwrap();
+        let base_objects = base_snap.live_objects;
+        // 1 QueueModel + 2 TaskNode PackedStructs = 3 live PackedStructs initially
+        let base_packed = base_snap.live_packed_structs;
+        runtime.reset_telemetry().unwrap();
+
+        // Execute 40 full cycles of push -> insert -> swap -> removeAt -> pop -> push*2 -> truncate(2)
+        for cycle in 0..40i32 {
+            context.step_linear(&push_fn, (3i32, 30 + cycle)).unwrap(); // len 3
+            context
+                .step_linear(&insert_fn, (1i32, 4i32, 40 + cycle))
+                .unwrap(); // [1, 4, 2, 3], len 4
+            context.step_linear(&swap_fn, (0i32, 3i32)).unwrap(); // [3, 4, 2, 1]
+            context.step_linear(&remove_fn, (1i32,)).unwrap(); // [3, 2, 1], len 3
+            context.step_linear(&pop_fn, ()).unwrap(); // [3, 2], len 2
+            context.step_linear(&push_fn, (5i32, 50)).unwrap(); // len 3
+            context.step_linear(&push_fn, (6i32, 60)).unwrap(); // len 4
+            context.step_linear(&trunc_fn, (2i32,)).unwrap(); // [3, 2], len 2
+            context.step_linear(&swap_fn, (0i32, 1i32)).unwrap(); // [2, 3], len 2
+        }
+
+        let after_snap = runtime.telemetry().unwrap();
+        #[cfg(not(feature = "gc-stress"))]
+        assert_eq!(after_snap.gc_collections, 0);
+        assert_eq!(
+            after_snap.saturated_allocs, 0,
+            "E4 linear array ops must allocate 0 saturated arrays/elements: {after_snap:?}"
+        );
+        assert_eq!(after_snap.perceus_saturations, 0);
+        assert_eq!(
+            after_snap.live_objects, base_objects,
+            "backing Array must be mutated in place with 0 array copies!"
+        );
+        assert_eq!(
+            after_snap.live_packed_structs, base_packed,
+            "pop, removeAt, and truncate must eagerly free removed unique TaskNode structs without GC!"
+        );
+        let final_digest: String = context.borrow_linear(&digest_fn, ()).unwrap();
+        assert_eq!(final_digest, "3:68,3:69");
+
+        // Part B: Perceus ON vs OFF differential equivalence across shared COW fallback,
+        // `===` identity, `WeakMap`/`WeakRef`, `Proxy`, prototype accessors, custom iterators,
+        // `async`/`await` thenables, negative/OOB indices, exception unwinding, and eval order!
+        let diff_src = r#"
+            interface Cell { k: number; v: string; }
+
+            function opPush(a: Cell[], c: Cell): Cell[] { return [...a, c]; }
+            function opPop(a: Cell[]): Cell[] { return a.slice(0, -1); }
+            function opInsert(a: Cell[], i: number, c: Cell): Cell[] { return a.toSpliced(i, 0, c); }
+            function opRemove(a: Cell[], i: number): Cell[] { return a.toSpliced(i, 1); }
+            function opSwap(a: Cell[], i: number, j: number): Cell[] { return a.with(i, a[j]).with(j, a[i]); }
+            function opTrunc(a: Cell[], n: number): Cell[] { return a.slice(0, n); }
+
+            const log: string[] = [];
+
+            // 1. Shared COW fallback + `===` identity + `WeakMap`/`WeakRef` preservation
+            const wm = new WeakMap();
+            const shared: Cell[] = [{ k: 1, v: "a" }, { k: 2, v: "b" }, { k: 3, v: "c" }];
+            wm.set(shared, "orig-array");
+            wm.set(shared[0], "orig-cell0");
+            const wr = new WeakRef(shared);
+            const p1 = opPush(shared, { k: 4, v: "d" });
+            const p2 = opPop(shared);
+            const p3 = opInsert(shared, -1, { k: 9, v: "z" });
+            const p4 = opRemove(shared, 1);
+            const p5 = opSwap(shared, 0, 2);
+            const p6 = opTrunc(shared, -1);
+            log.push(`cow:${p1 !== shared},${p2 !== shared},${p3 !== shared},${p4 !== shared},${p5 !== shared},${p6 !== shared}`);
+            log.push(`orig:${shared.map(c => c.k).join(",")}|wm:${wm.get(shared)},${wm.get(p1[0])}|wr:${wr.deref() === shared}`);
+            log.push(`res:${p1.map(c => c.k).join(",")}|${p2.map(c => c.k).join(",")}|${p3.map(c => c.k).join(",")}|${p4.map(c => c.k).join(",")}|${p5.map(c => c.k).join(",")}|${p6.map(c => c.k).join(",")}`);
+
+            // 2. Boundary / negative / OOB indices on unique arrays
+            log.push(`emptyPop:${opPop([]).length}|emptyRem:${opRemove([], 0).length}|oobIns:${opInsert([{ k: 1, v: "x" }], 99, { k: 2, v: "y" }).map(c => c.k).join(",")}`);
+            try {
+                opSwap([{ k: 1, v: "x" }], 0, 5);
+                log.push("oobSwap:no-throw");
+            } catch (e: any) {
+                log.push(`oobSwap:${e.name}`);
+            }
+
+            // 3. Proxy receiver & custom Symbol.iterator fallback
+            const proxyHits: string[] = [];
+            const proxied = new Proxy([{ k: 7, v: "p" }, { k: 8, v: "q" }], {
+                get(target, prop, recv) {
+                    proxyHits.push(String(prop));
+                    return Reflect.get(target, prop, recv);
+                }
+            });
+            const viaProxy = opPop(proxied as Cell[]);
+            log.push(`proxy:${viaProxy.map(c => c.k).join(",")}|hits:${proxyHits.includes("slice")}`);
+
+            const customIterArr: any = [{ k: 1, v: "a" }];
+            customIterArr[Symbol.iterator] = function* () {
+                yield { k: 100, v: "custom1" };
+                yield { k: 200, v: "custom2" };
+            };
+            const spreadCustom = opPush(customIterArr, { k: 300, v: "end" });
+            log.push(`iter:${spreadCustom.map((c: Cell) => c.k).join(",")}`);
+
+            // 4. Prototype accessor on Array.prototype index (sparse/holey vs dense)
+            Object.defineProperty(Array.prototype, "1", {
+                configurable: true,
+                get() { return { k: 555, v: "proto" }; }
+            });
+            const holey: any = [{ k: 1, v: "h0" }, , { k: 3, v: "h2" }];
+            log.push(`holey:${opPop(holey).map((c: Cell) => c.k).join(",")}`);
+            delete (Array.prototype as any)["1"];
+
+            // 5. Exception unwinding & evaluation order in `[...arr, sideEffect()]`
+            const order: string[] = [];
+            function mkArr(): Cell[] { order.push("arr"); return [{ k: 1, v: "a" }]; }
+            function mkElem(fail: boolean): Cell {
+                order.push("elem");
+                if (fail) throw new Error("elem-fail");
+                return { k: 2, v: "b" };
+            }
+            const okOrder = opPush(mkArr(), mkElem(false));
+            try {
+                opPush(mkArr(), mkElem(true));
+            } catch (e: any) {
+                order.push(`caught:${e.message}`);
+            }
+            log.push(`order:${order.join(">")}|len:${okOrder.length}`);
+
+            // 6. async/await thenable interleaving unique array mutations
+            const resultBox = { sync: log.join("|"), asyncOut: "" };
+            async function runAsyncPipeline() {
+                let acc: Cell[] = [{ k: 10, v: "s0" }];
+                acc = opPush(acc, await Promise.resolve({ k: 20, v: "s1" }));
+                acc = opInsert(acc, 1, await ({ then(r: any) { r({ k: 15, v: "mid" }); } } as any));
+                acc = opSwap(acc, 0, 2);
+                resultBox.asyncOut = acc.map(c => `${c.k}:${c.v}`).join(",");
+            }
+            runAsyncPipeline();
+            resultBox
+        "#;
+        let rendered = assert_perceus_on_off_equal("perceus_ui_v1_e4_diff.ts", diff_src);
+        assert!(
+            rendered.contains("20:s1,15:mid,10:s0"),
+            "expected async pipeline output in:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn perceus_ui_v1_telemetry_instruction_counter_and_oxc_fingerprint() {
+        use quickjs_oxide::engine::api::image::{
+            DebugInfoMode, ImageError, compile_script_image_with_reports, image_engine_fingerprint,
+            peek_image_fingerprint,
+        };
+
+        // 1. E7 & E9: TelemetrySnapshot and executed_instructions counter
+        let runtime = Runtime::new();
+        let context = runtime.context();
+
+        runtime.reset_telemetry().unwrap();
+        assert_eq!(runtime.executed_instructions().unwrap(), 0);
+        assert_eq!(runtime.telemetry().unwrap().executed_instructions, 0);
+
+        let sum: i32 = context
+            .eval_as(
+                "function work(n) {\n\
+                     let acc = 0;\n\
+                     for (let i = 0; i < n; i = i + 1) {\n\
+                         acc = acc + (i % 2 === 0 ? i : -1);\n\
+                     }\n\
+                     return acc;\n\
+                 }\n\
+                 work(50);",
+            )
+            .unwrap();
+        assert_eq!(sum, 575);
+
+        let insns_50 = runtime.executed_instructions().unwrap();
+        let snap_50 = runtime.telemetry().unwrap();
+        assert!(
+            insns_50 > 150,
+            "expected >150 executed bytecode instructions for 50-iteration loop, got {insns_50}"
+        );
+        assert_eq!(snap_50.executed_instructions, insns_50);
+        assert!(snap_50.alloc_count > 0 && snap_50.alloc_bytes > 0);
+        assert!(snap_50.live_bytes > 0 && snap_50.reserved_bytes >= snap_50.live_bytes);
+
+        runtime.reset_executed_instructions().unwrap();
+        assert_eq!(runtime.executed_instructions().unwrap(), 0);
+        let _: i32 = context.eval_as("work(100)").unwrap();
+        let insns_100 = runtime.executed_instructions().unwrap();
+        assert!(
+            insns_100 > insns_50 / 2,
+            "100-iteration loop must record proportional instructions: {insns_100}"
+        );
+
+        // 2. E10: 32-byte `.oxc` semantic format fingerprint + `peek_image_fingerprint`
+        let fp = image_engine_fingerprint();
+        assert_ne!(
+            fp, [0u8; 32],
+            "32-byte fingerprint must be non-zero SHA-256"
+        );
+
+        let (bytes, _diags, _reports) = compile_script_image_with_reports(
+            b"interface S { n: number; }\nfunction inc(s: S): S { return { n: s.n + 1 }; }\ninc({ n: 41 }).n;",
+            "fp_bundle.ts",
+            DebugInfoMode::StripSource,
+            true,
+            false,
+            false,
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(peek_image_fingerprint(&bytes), Ok(fp));
+
+        // Load & execute on a fresh `oxide_core::Runtime`
+        let mut core_rt = oxide_core::Runtime::new(oxide_core::RuntimeOptions::default()).unwrap();
+        let ans = core_rt
+            .run_image(&bytes)
+            .expect("load_image")
+            .expect("run_script");
+        assert_eq!(ans.as_int32(), Some(42));
+
+        // Corrupt 1 byte in `[12..44]` (fingerprint): `peek_image_fingerprint` reports the
+        // mismatched 32-byte array before admission, and `ScriptImage::decode` rejects with `Fingerprint`!
+        let mut wrong_fp = bytes.clone();
+        wrong_fp[12] ^= 0xff;
+        let peeked_wrong = peek_image_fingerprint(&wrong_fp).unwrap();
+        assert_ne!(peeked_wrong, fp);
+        assert_eq!(
+            oxide_core::bytecode::image::ScriptImage::decode(&wrong_fp).err(),
+            Some(ImageError::Fingerprint)
+        );
+
+        // Corrupt version `[4..6]`: rejected with `ImageError::Version`!
+        let mut wrong_ver = bytes.clone();
+        wrong_ver[4] = 4;
+        wrong_ver[5] = 0;
+        assert_eq!(
+            peek_image_fingerprint(&wrong_ver),
+            Err(ImageError::Version(4))
+        );
+    }
 }
 
 #[test]

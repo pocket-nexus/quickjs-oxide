@@ -21,6 +21,7 @@ pub mod host;
 pub mod runtime;
 pub mod shape;
 pub mod snapshot;
+pub mod ui_host;
 pub mod value;
 pub mod vm;
 
@@ -32,7 +33,7 @@ pub use heap::gc::{Handle, HeapLimits, RootMark};
 pub use heap::hash::{FxHashMap, FxHashSet, FxHasher};
 pub use heap::object::ObjectKind;
 pub use heap::packed::{PackedFieldType, PackedSchemaDesc};
-pub use heap::report::{MemoryReport, PerceusStats};
+pub use heap::report::{MemoryReport, PerceusStats, TelemetrySnapshot};
 pub use heap::{AtomMode, BytecodeTemplate, Heap, HeapError};
 pub use runtime::{Intrinsic, Realm, Runtime, RuntimeOptions, ThrownSummary};
 pub use shape::PropertyFlags;

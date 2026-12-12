@@ -1,0 +1,40 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022"],
+    "strict": true,
+    "noImplicitAny": true,
+    "strictNullChecks": true,
+    "strictFunctionTypes": true,
+    "strictBindCallApply": true,
+    "noImplicitThis": true,
+    "alwaysStrict": true,
+    "noUncheckedIndexedAccess": false,
+    "exactOptionalPropertyTypes": false,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "verbatimModuleSyntax": false,
+    "jsx": "react-jsx",
+    "jsxImportSource": "perceus-ui",
+    "paths": {
+      "perceus-ui": ["./src/index.ts"],
+      "perceus-ui/nav": ["./src/nav.tsx"],
+      "perceus-ui/kit": ["./src/kit.tsx"],
+      "perceus-ui/test": ["./src/test.ts"],
+      "perceus-ui/kernel": ["./src/kernel/index.ts"],
+      "perceus-ui/jsx-runtime": ["./src/jsx-runtime.ts"],
+      "perceus-ui/jsx-dev-runtime": ["./src/jsx-dev-runtime.ts"]
+    }
+  },
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.tsx",
+    "tests/**/*.ts",
+    "tests/**/*.tsx",
+    "../../examples/perceus-ui/**/*.ts",
+    "../../examples/perceus-ui/**/*.tsx"
+  ]
+}

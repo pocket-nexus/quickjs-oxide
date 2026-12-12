@@ -119,6 +119,8 @@ struct Options {
     load_snapshot: Option<String>,
     typescript: bool,
     test262: bool,
+    #[cfg(feature = "ui")]
+    ui_flat_host: bool,
     cannot_block: bool,
 }
 
@@ -233,6 +235,10 @@ fn parse_and_run(args: &[String]) -> Result<ExitCode, String> {
                     return Err("--test262 needs a build with the test262-host feature".into());
                 }
                 options.test262 = true;
+            }
+            #[cfg(feature = "ui")]
+            "--ui-flat-host" => {
+                options.ui_flat_host = true;
             }
             "--cannot-block" => options.cannot_block = true,
             "--low-memory" => options.low_memory = true,
@@ -559,6 +565,8 @@ fn evaluate(request: &EvaluationRequest) -> ExitCode {
         Runtime::with_host(SystemHost::default(), options.runtime_options())
     };
     let mut context = runtime.context();
+    #[cfg(feature = "ui")]
+    let mut ui_flat_drv = None;
     let setup = (|| -> Result<(), RuntimeError> {
         runtime.set_debug_info_mode(options.debug_info)?;
         runtime.set_perceus_diagnostics(options.perceus_warn, options.perceus_report)?;
@@ -582,6 +590,23 @@ fn evaluate(request: &EvaluationRequest) -> ExitCode {
             #[cfg(feature = "test262-host")]
             if options.test262 {
                 context.install_test262_host()?;
+            }
+            #[cfg(feature = "ui")]
+            if options.ui_flat_host || std::env::var_os("OXIDE_UI_FLAT_HOST").is_some() {
+                let styles_opt = if !request.filename.is_empty() {
+                    let fpath = std::path::Path::new(&request.filename);
+                    let sidecar = fpath.with_extension("styles.bin");
+                    if sidecar.is_file() {
+                        std::fs::read(&sidecar).ok()
+                    } else {
+                        fpath
+                            .parent()
+                            .and_then(|p| std::fs::read(p.join("styles.bin")).ok())
+                    }
+                } else {
+                    None
+                };
+                ui_flat_drv = Some(context.install_flat_buffer_ui_host(styles_opt.as_deref())?);
             }
         }
         Ok(())
@@ -658,6 +683,20 @@ fn evaluate(request: &EvaluationRequest) -> ExitCode {
                     }
                 }
             } else {
+                #[cfg(feature = "ui")]
+                if let Some(mut drv) = ui_flat_drv.take() {
+                    match context.drive_and_teardown_flat_buffer_ui_host(&mut drv) {
+                        Ok(Some((ck, ops, frames))) => {
+                            println!("checksum=0x{ck:016x} ops={ops} frames={frames}");
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            report_runtime_error(&error);
+                            report_statistics(&runtime, options);
+                            return ExitCode::from(1);
+                        }
+                    }
+                }
                 if options.print_result {
                     println!("{}", completion_text(&value));
                 }
@@ -665,14 +704,26 @@ fn evaluate(request: &EvaluationRequest) -> ExitCode {
             }
         }
         Err(Failure::Rejected(exception)) => {
+            #[cfg(feature = "ui")]
+            if let Some(ref mut drv) = ui_flat_drv {
+                let _ = context.drive_and_teardown_flat_buffer_ui_host(drv);
+            }
             report_exception(&runtime, &exception);
             ExitCode::from(1)
         }
         Err(Failure::Runtime(RuntimeError::Exception(exception))) => {
+            #[cfg(feature = "ui")]
+            if let Some(ref mut drv) = ui_flat_drv {
+                let _ = context.drive_and_teardown_flat_buffer_ui_host(drv);
+            }
             report_exception(&runtime, &exception);
             ExitCode::from(1)
         }
         Err(Failure::Runtime(error)) => {
+            #[cfg(feature = "ui")]
+            if let Some(ref mut drv) = ui_flat_drv {
+                let _ = context.drive_and_teardown_flat_buffer_ui_host(drv);
+            }
             report_runtime_error(&error);
             ExitCode::from(1)
         }

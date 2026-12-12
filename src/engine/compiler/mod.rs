@@ -92,6 +92,9 @@ mod private_reference;
 mod pseudo_binding;
 pub(crate) mod stack_guard;
 mod template;
+/// Perceus-UI compile stages (see `docs/perceus-ui/implementation.md`).
+#[cfg(feature = "ui")]
+pub(crate) mod ui;
 
 #[cfg(test)]
 use pseudo_binding::{ACTIVE_FUNCTION_LOCAL_NAME, THIS_LOCAL_NAME};

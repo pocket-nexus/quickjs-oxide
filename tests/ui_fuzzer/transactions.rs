@@ -1,0 +1,427 @@
+//! Differential tests for transaction lowering. Replay a generated program with
+//! `PUI_FUZZ_SEED=1 cargo test --features ui --test ui_fuzzer generated_transactions`.
+//! Add `PUI_FUZZ_CASES=100` to explore 100 consecutive seeds starting there.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use super::{DiffHost, DiffPair, Rng};
+use quickjs_oxide::engine::api::ui::{HostEncoding, UiCheckOptions, check_ui_entry};
+
+const A: u32 = 0x0100;
+const B: u32 = 0x0200;
+
+fn app(fields: &str, init: &str, a: &str, b: &str, view: &str) -> String {
+    format!(
+        r#"
+import {{ defineApp, tx, share, View, Text, For, type Draft, type Focus, type Shared, type Sub }} from "perceus-ui";
+interface Row {{ id: number; name: string; }}
+interface Model {{ {fields} n: number; }}
+function init(): Model {{ return {{ {init}, n: 0 }}; }}
+const first = tx((m: Draft<Model>) => {{
+    {a}
+}});
+const second = tx((m: Draft<Model>) => {{
+    {b}
+}});
+function subscriptions(m: Focus<Model>, sub: Sub) {{
+    sub.button("A", () => first(m));
+    sub.button("B", () => second(m));
+}}
+function App(m: Focus<Model>) {{ return {view}; }}
+export default defineApp({{init, view: App, subscriptions}});
+"#
+    )
+}
+
+const LENGTH: &str = "<Text>{m.items.length}</Text>";
+const VALUES: &str = "<View><Text>{m.items.length}</Text><Text>{m.n}</Text></View>";
+const ROWS: &str =
+    r#"<View><For each={m.items} key={(r) => r.id}>{(r) => <Text>{r.name}</Text>}</For></View>"#;
+
+fn numbers(init: &str, a: &str, b: &str, view: &str) -> String {
+    app("items: number[];", &format!("items: [{init}]"), a, b, view)
+}
+
+fn keyed(init: &str, a: &str, b: &str) -> String {
+    app("items: Row[];", &format!("items: [{init}]"), a, b, ROWS)
+}
+
+fn round_trip(host: &mut DiffHost, backend: &str) {
+    let saved = host.encode_model();
+    host.drv
+        .reload_model(&mut host.rt, &saved)
+        .unwrap_or_else(|err| panic!("{backend} cannot reload {saved}: {err:?}"));
+    assert_eq!(host.encode_model(), saved, "{backend} changed on reload");
+}
+
+fn exercise(src: &str, encoding: HostEncoding, buttons: &[u32]) {
+    eprintln!("encoding={encoding:?} buttons={buttons:?}\n{src}");
+    let mut pair = DiffPair::build_and_mount(src, true, encoding);
+    for (i, &button) in buttons.iter().enumerate() {
+        let label = format!("press {i} mask={button:#x}");
+        let (opt, reference) = pair.tick(button, &label);
+        assert!(
+            opt.did_step && reference.did_step,
+            "{label}: subscription did not run"
+        );
+        // Only the out-of-bounds operations intentionally exercise recovery.
+        // A matching exception in both backends must not mask a broken fixture.
+        for (backend, outcome) in [("optimized", opt), ("reference", reference)] {
+            if let Some(error) = outcome.step_error {
+                assert!(
+                    error.starts_with("RangeError:"),
+                    "{label}: unexpected {backend} error: {error}"
+                );
+            }
+        }
+        let (opt, reference) = pair.tick(0, &format!("release {i}"));
+        assert!(
+            opt.step_error.is_none() && reference.step_error.is_none(),
+            "unexpected error on release {i}: opt={opt:?} ref={reference:?}"
+        );
+    }
+    // Check the codecs even when the two backends encoded identical text.
+    round_trip(&mut pair.opt, "optimized");
+    round_trip(&mut pair.ref_, "reference");
+}
+
+// Keep each minimized failure independent of RNG changes and other failing cases.
+macro_rules! number_case {
+    ($name:ident, $body:literal, $view:expr) => {
+        #[test]
+        fn $name() {
+            let src = numbers("1,2,3", $body, "m.n++;", $view);
+            exercise(&src, HostEncoding::Direct, &[A]);
+        }
+    };
+}
+
+number_case!(push_hidden, "const n = m.items.push(9); m.n = n;", LENGTH);
+number_case!(push_visible, "const n = m.items.push(9); m.n = n;", VALUES);
+number_case!(
+    unshift_result,
+    "const n = m.items.unshift(9); m.n = n;",
+    VALUES
+);
+number_case!(
+    splice_result,
+    "const r = m.items.splice(0, 1); m.n = r.length;",
+    VALUES
+);
+number_case!(splice_negative_start, "m.items.splice(-1);", VALUES);
+number_case!(splice_negative_range, "m.items.splice(-1, 1);", VALUES);
+number_case!(splice_fractional_count, "m.items.splice(0, 1.5);", VALUES);
+number_case!(
+    splice_explicit_undefined,
+    "m.items.splice(1, undefined, 9);",
+    VALUES
+);
+number_case!(insert_negative, "m.items.insert(-1, 9);", VALUES);
+number_case!(swap_negative, "m.items.swap(-1, 0);", VALUES);
+number_case!(remove_rollback, "m.n++; m.items.removeAt(8);", VALUES);
+number_case!(move_rollback, "m.n++; m.items.move(-1, 1);", VALUES);
+number_case!(non_finite_number, "m.n = m.n / 0;", LENGTH);
+// DraftArray.reverse is part of the strict dialect (programming model §4.3).
+number_case!(reverse_in_strict_tx, "m.items.reverse();", VALUES);
+
+#[test]
+fn recover_after_successful_tx() {
+    // Seed 39. Starting with the failing operation hides a stale checkpoint.
+    let src = numbers(
+        "1,2,3",
+        "m.n++;",
+        "m.items.swap(-7, m.items.length);",
+        LENGTH,
+    );
+    exercise(&src, HostEncoding::Direct, &[A, B]);
+}
+
+const TWO_ROWS: &str = r#"{id:1, name:"one"}, {id:2, name:"two"}"#;
+
+#[test]
+fn reappend_same_key() {
+    let src = keyed(
+        TWO_ROWS,
+        r#"m.items.pop(); m.items.push({id:2, name:"changed"});"#,
+        "m.n++;",
+    );
+    exercise(&src, HostEncoding::Direct, &[A]);
+}
+
+#[test]
+fn clear_then_reuse_key() {
+    let src = keyed(
+        TWO_ROWS,
+        r#"m.items.clear(); m.items.push({id:1, name:"updated"});"#,
+        "m.n++;",
+    );
+    exercise(&src, HostEncoding::Direct, &[A]);
+}
+
+#[test]
+fn shared_array_index_write() {
+    let src = app(
+        "doc: Shared<number[]>;",
+        "doc: share([1,2,3])",
+        "m.doc[0] = 10;",
+        "m.n++;",
+        "<Text>{m.doc[0]}</Text>",
+    );
+    exercise(&src, HostEncoding::Direct, &[A]);
+}
+
+// Mix constants with indices relative to the length *after* earlier mutations.
+fn index(rng: &mut Rng) -> &'static str {
+    const INDICES: &[&str] = &[
+        "-7",
+        "-1",
+        "0",
+        "1",
+        "m.items.length - 1",
+        "m.items.length",
+        "m.items.length + 1",
+    ];
+    INDICES[rng.range(INDICES.len())]
+}
+
+fn numeric_tx(rng: &mut Rng) -> String {
+    // Make partial commits observable even if a later operation throws.
+    let mut body = String::from("m.n++;");
+    for i in 0..2 + rng.range(4) {
+        let at = index(rng);
+        let value = rng.range(20);
+        let statement = match rng.range(15) {
+            0 => format!("m.items.insert({at}, {value});"),
+            1 => format!("m.items.removeAt({at});"),
+            2 => format!("m.items.move({at}, {});", index(rng)),
+            3 => format!("m.items.swap({at}, {});", index(rng)),
+            4 => format!("m.items.truncate({at});"),
+            5 => "m.items.clear();".to_owned(),
+            6 => format!("if (m.items.length > 0) {{ m.items[0] = {value}; }}"),
+            7 | 8 => {
+                let method = if rng.flip() { "pop" } else { "shift" };
+                if rng.flip() {
+                    format!("const v{i} = m.items.{method}(); m.n = v{i} ?? -1;")
+                } else {
+                    format!("m.items.{method}();")
+                }
+            }
+            9 | 10 => {
+                let method = if rng.flip() { "push" } else { "unshift" };
+                let call = format!("m.items.{method}({value})");
+                if rng.flip() {
+                    format!("const v{i} = {call}; m.n = v{i};")
+                } else {
+                    format!("{call};")
+                }
+            }
+            _ => {
+                let counts = ["undefined", "-1", "0", "1", "1.5", "8", "m.items.length"];
+                let count = counts[rng.range(counts.len())];
+                let args = match rng.range(4) {
+                    0 => at.to_owned(),
+                    1 => format!("{at}, {count}"),
+                    2 => format!("{at}, {count}, {value}"),
+                    _ => format!("{at}, {count}, {value}, 99"),
+                };
+                if rng.flip() {
+                    format!("const v{i} = m.items.splice({args}); m.n = v{i}.length;")
+                } else {
+                    format!("m.items.splice({args});")
+                }
+            }
+        };
+        body.push_str("\n    ");
+        body.push_str(&statement);
+    }
+    body
+}
+
+// Reserve some programs for longer, in-bounds traces. Otherwise a failing
+// boundary case in the first frame can obscure bugs that require prior edits.
+fn guarded_tx(rng: &mut Rng) -> String {
+    const OPS: &[&str] = &[
+        "m.items.push(m.n);",
+        "m.items.unshift(m.n);",
+        "m.items.insert(m.items.length, m.n);",
+        "if (m.items.length > 0) { m.items[0] = m.n; }",
+        "if (m.items.length > 0) { m.items.removeAt(0); }",
+        "if (m.items.length > 1) { m.items.move(0, m.items.length - 1); }",
+        "if (m.items.length > 1) { m.items.swap(m.items.length - 1, 0); }",
+        "m.items.splice(0, 1, m.n);",
+        "m.items.truncate(3);",
+    ];
+    let mut body = String::from("m.n++;");
+    for _ in 0..2 + rng.range(4) {
+        body.push_str("\n    ");
+        body.push_str(OPS[rng.range(OPS.len())]);
+    }
+    body
+}
+
+// Each transaction preserves the key set, even when repeated. Replacing any
+// prefix/suffix in one frame must patch the content of the retained rows.
+fn keyed_tx(rng: &mut Rng, len: usize, tag: char) -> String {
+    let count = 1 + rng.range(len);
+    let front = rng.flip();
+    let offset = if front { 0 } else { len - count };
+    let mut body = if count == len && rng.flip() {
+        "m.items.clear();".to_owned()
+    } else if front {
+        "m.items.shift();".repeat(count)
+    } else if rng.flip() {
+        format!("m.items.truncate({offset});")
+    } else {
+        "m.items.pop();".repeat(count)
+    };
+    let insert = if front { "unshift" } else { "push" };
+    for i in 0..count {
+        let id = if front { count - 1 - i } else { offset + i };
+        let name = rng.range(100);
+        body.push_str(&format!(
+            r#"
+    m.items.{insert}({{id:{id}, name:"{tag}{name}"}});"#
+        ));
+    }
+    body
+}
+
+fn generate(seed: u64) {
+    let mut rng = Rng::new(seed);
+    let src = if seed.is_multiple_of(4) {
+        let len = 1 + rng.range(5);
+        let init = (0..len)
+            .map(|id| format!(r#"{{id:{id}, name:"old{id}"}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        keyed(
+            &init,
+            &keyed_tx(&mut rng, len, 'a'),
+            &keyed_tx(&mut rng, len, 'b'),
+        )
+    } else {
+        let init = (0..rng.range(7))
+            .map(|_| rng.range(20).to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let view = if rng.flip() { VALUES } else { LENGTH };
+        let tx = if seed % 4 == 2 {
+            guarded_tx
+        } else {
+            numeric_tx
+        };
+        numbers(&init, &tx(&mut rng), &tx(&mut rng), view)
+    };
+    let encoding = if rng.flip() {
+        HostEncoding::CommandBuffer
+    } else {
+        HostEncoding::Direct
+    };
+    let mut buttons = vec![A, B];
+    for _ in 0..4 {
+        buttons.push(if rng.flip() { A } else { B });
+    }
+    exercise(&src, encoding, &buttons);
+}
+
+// A single compiler abort or unbounded splice loop must not lose the other
+// seeds. Re-enter just this test, draining its output while polling the child.
+const WORKER: &str = "PUI_FUZZ_WORKER";
+const SEED: &str = "PUI_FUZZ_SEED";
+
+fn isolated(test: &str, seed: u64) -> Result<(), String> {
+    let mut child = Command::new(env::current_exe().unwrap())
+        .args(["--exact", &format!("transactions::{test}")])
+        .env(WORKER, "1")
+        .env(SEED, seed.to_string())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start isolated UI fuzzer");
+    let stdout = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || std::io::read_to_string(stdout).unwrap());
+    let start = Instant::now();
+    let timeout = Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            child.wait().unwrap();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let output = reader.join().unwrap();
+    match status {
+        Some(s) if s.success() && output.contains("1 passed") => Ok(()),
+        Some(s) => Err(format!("worker exited with {s}\n{output}")),
+        None => Err(format!("worker timed out after {timeout:?}\n{output}")),
+    }
+}
+
+#[test]
+fn generated_transactions() {
+    if env::var_os(WORKER).is_some() {
+        generate(env::var(SEED).unwrap().parse().unwrap());
+        return;
+    }
+    let start = env::var(SEED)
+        .ok()
+        .map(|s| s.parse::<u64>().expect("invalid PUI_FUZZ_SEED"));
+    let count = env::var("PUI_FUZZ_CASES").map_or(if start.is_some() { 1 } else { 48 }, |s| {
+        s.parse::<u64>().expect("invalid PUI_FUZZ_CASES")
+    });
+    assert!(count > 0, "PUI_FUZZ_CASES must be positive");
+    let mut failures = Vec::new();
+    for offset in 0..count {
+        let seed = start.unwrap_or(0).wrapping_add(offset);
+        if let Err(error) = isolated("generated_transactions", seed) {
+            // Bound CI output. A single-seed replay always prints the full program.
+            if failures.len() < 4 {
+                eprintln!("{SEED}={seed}: {error}");
+            }
+            failures.push(seed);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "replay with {SEED}=<seed>, failing seeds: {failures:?}"
+    );
+}
+
+#[test]
+fn splice_infinite_count() {
+    if env::var_os(WORKER).is_none() {
+        return isolated("splice_infinite_count", 0).unwrap();
+    }
+    let src = numbers("1,2,3", "m.items.splice(1, Infinity);", "m.n++;", VALUES);
+    exercise(&src, HostEncoding::Direct, &[A]);
+}
+
+#[test]
+fn recursive_model_check_terminates() {
+    if env::var_os(WORKER).is_none() {
+        return isolated("recursive_model_check_terminates", 0).unwrap();
+    }
+    let src = r#"
+import { defineApp, Text, type Focus } from "perceus-ui";
+interface Item { n: number; next: Item | null; }
+interface Model { head: Item; }
+function init(): Model { return {head: {n: 1, next: null}}; }
+function App(m: Focus<Model>) { return <Text>{m.head.n}</Text>; }
+export default defineApp({init, view: App});
+"#;
+    let entry = PathBuf::from("/virtual/app.tsx");
+    let opts = UiCheckOptions {
+        virtual_files: Some(BTreeMap::from([(entry.clone(), src.to_owned())])),
+        strict_mode: true,
+        ..UiCheckOptions::default()
+    };
+    // Either support recursive models or return diagnostics without aborting.
+    let _ = check_ui_entry(&entry, &opts);
+}

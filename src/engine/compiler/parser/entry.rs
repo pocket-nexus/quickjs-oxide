@@ -60,6 +60,21 @@ impl<'source> Parser<'source> {
         )
     }
 
+    #[cfg(feature = "ui")]
+    pub(in crate::engine::compiler) fn parse_ui_module_source(
+        source: &'source SourceText,
+        filename: JsString,
+    ) -> Result<FunctionTree<'source>, Error> {
+        Self::parse_root_with_options(
+            source.carrier(),
+            Some(source),
+            filename,
+            RootCompileContext::Module,
+            true,
+            true,
+        )
+    }
+
     pub(in crate::engine::compiler) fn parse_script_source(
         source: &'source SourceText,
         filename: JsString,
@@ -119,6 +134,17 @@ impl<'source> Parser<'source> {
         filename: JsString,
         context: RootCompileContext,
         typescript: bool,
+    ) -> Result<FunctionTree<'source>, Error> {
+        Self::parse_root_with_options(source, source_text, filename, context, typescript, false)
+    }
+
+    pub(in crate::engine::compiler) fn parse_root_with_options(
+        source: &'source str,
+        source_text: Option<&'source SourceText>,
+        filename: JsString,
+        context: RootCompileContext,
+        typescript: bool,
+        #[cfg_attr(not(feature = "ui"), allow(unused_variables))] ui_mode: bool,
     ) -> Result<FunctionTree<'source>, Error> {
         #[cfg(not(feature = "typescript"))]
         if typescript {
@@ -258,6 +284,10 @@ impl<'source> Parser<'source> {
             },
             &mut names,
         )?;
+        #[cfg(feature = "ui")]
+        let tsx = crate::engine::compiler::ui::jsx::is_tsx_filename(&filename.to_utf8_lossy());
+        #[cfg(feature = "ui")]
+        let typescript = typescript || tsx;
         let mut parser = Self {
             token_context: (
                 lexer.context(),
@@ -279,6 +309,14 @@ impl<'source> Parser<'source> {
             functions: vec![root_function],
             typescript,
             ts_env: Default::default(),
+            #[cfg(feature = "ui")]
+            tsx,
+            #[cfg(feature = "ui")]
+            ui_mode,
+            #[cfg(feature = "ui")]
+            jsx_views: Vec::new(),
+            #[cfg(feature = "ui")]
+            ui_meta: Default::default(),
         };
         if is_module {
             // QuickJS compiles every module root as an async function. The
@@ -326,6 +364,10 @@ impl<'source> Parser<'source> {
             path_scratch: Vec::new(),
             ts_schemas: parser.ts_env.schemas,
             ts_oversized_interfaces: parser.ts_env.oversized_interfaces,
+            #[cfg(feature = "ui")]
+            jsx_views: parser.jsx_views,
+            #[cfg(feature = "ui")]
+            ui_meta: parser.ui_meta,
         })
     }
 }

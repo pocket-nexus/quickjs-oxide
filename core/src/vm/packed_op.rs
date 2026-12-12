@@ -210,6 +210,11 @@ pub(super) fn packed_op(
             cx.heap.vm.registers[base + insn.a as usize] = val;
             Ok(())
         }
+        Opcode::ReuseArrayOp => {
+            let val = reuse_array_op(cx, frame, unit, base, insn)?;
+            cx.heap.vm.registers[base + insn.a as usize] = val;
+            Ok(())
+        }
         Opcode::IsUniqueFieldSpread => {
             let ok = is_unique_field_spread(cx, base, insn);
             cx.heap.vm.registers[base + insn.a as usize] = Value::bool(ok);
@@ -821,17 +826,21 @@ fn exact_i32_index(val: Value) -> Option<i32> {
     None
 }
 
-fn is_intrinsic_array_with(cx: &Cx<'_>, array_proto: crate::value::ObjectId) -> bool {
+fn is_intrinsic_array_method(
+    cx: &Cx<'_>,
+    array_proto: crate::value::ObjectId,
+    name: &[u8],
+    expected: crate::builtins::Native,
+) -> bool {
     use crate::builtins::Native;
-    use crate::heap::object::NONE;
-    let hash = crate::heap::string::content_hash(b"with".iter().map(|&b| u16::from(b)));
-    let Some(with_atom) = cx.heap.atoms.find_one_byte(&cx.heap.strings, b"with", hash) else {
+    let hash = crate::heap::string::content_hash(name.iter().map(|&b| u16::from(b)));
+    let Some(atom) = cx.heap.atoms.find_one_byte(&cx.heap.strings, name, hash) else {
         return false;
     };
     let proto_shape = cx.heap.objects.get(array_proto.index()).shape;
     let Some((slot, pflags)) = cx
         .heap
-        .shape_lookup(proto_shape, crate::PropertyKey::atom(with_atom))
+        .shape_lookup(proto_shape, crate::PropertyKey::atom(atom))
     else {
         return false;
     };
@@ -846,7 +855,21 @@ fn is_intrinsic_array_with(cx: &Cx<'_>, array_proto: crate::value::ObjectId) -> 
         return false;
     }
     let rec = cx.heap.function_record(fn_obj);
-    rec.bytecode == NONE && Native::from_index(rec.native) == Some(Native::ArrayWith)
+    rec.bytecode == NONE && Native::from_index(rec.native) == Some(expected)
+}
+
+#[inline]
+fn is_intrinsic_array_with(cx: &Cx<'_>, array_proto: crate::value::ObjectId) -> bool {
+    is_intrinsic_array_method(cx, array_proto, b"with", crate::builtins::Native::ArrayWith)
+}
+
+#[inline]
+fn clamp_relative_index(raw_idx: i32, len: u32) -> u32 {
+    if raw_idx < 0 {
+        (i64::from(len) + i64::from(raw_idx)).max(0) as u32
+    } else {
+        (raw_idx as u32).min(len)
+    }
 }
 
 /// `TakeUniqueElem a, b, c`: Tree-Perceus linear array element projection.
@@ -951,7 +974,7 @@ fn reuse_array_with(
                     cx.heap.drop_perceus_value(old);
                 }
                 if !keep_unique {
-                    cx.heap.objects.saturate_rc(obj_idx);
+                    cx.heap.saturate_value_rc(Value::object(arr_id));
                 } else if cx.heap.is_unique_value(val) {
                     cx.heap.objects.mark_unique_parent(obj_idx);
                 }
@@ -1022,4 +1045,541 @@ fn reuse_array_with(
     })();
     cx.heap.roots().truncate(mark);
     res
+}
+
+fn call_method_fallback(
+    cx: &mut Cx<'_>,
+    receiver: Value,
+    name: &str,
+    args: &[Value],
+) -> Result<Value, Throw> {
+    let mark = cx.heap.roots().mark();
+    cx.heap.roots().push(receiver);
+    for &arg in args {
+        cx.heap.roots().push(arg);
+    }
+    let res = (|| -> Result<Value, Throw> {
+        let atom = cx.heap.intern(name).map_err(|e| error::heap_error(cx, e))?;
+        let method = property::get(cx, receiver, crate::PropertyKey::atom(atom))?;
+        cx.heap.roots().push(method);
+        let out = super::call(cx, method, receiver, args)?;
+        cx.heap.saturate_value_rc(out);
+        Ok(out)
+    })();
+    cx.heap.roots().truncate(mark);
+    res
+}
+
+#[inline]
+fn clean_plain_array(
+    cx: &mut Cx<'_>,
+    candidate: Value,
+) -> Option<(
+    crate::value::ObjectId,
+    crate::value::ObjectId,
+    u32,
+    crate::heap::values::Range,
+)> {
+    let arr_id = candidate.as_object()?;
+    let array_proto = cx.realm.intrinsic(Intrinsic::ArrayPrototype);
+    let array_root_shape = cx.heap.root_shape(Some(array_proto), ObjectKind::Array);
+    let header = *cx.heap.objects.get(arr_id.index());
+    let len = header.payload;
+    let elements = header.elements();
+    if header.kind == ObjectKind::Array
+        && header.flags == crate::heap::object::flags::EXTENSIBLE
+        && header.shape == array_root_shape
+        && header.slots().len == 0
+        && len <= elements.len
+        && cx.heap.holes_writable()
+    {
+        Some((arr_id, array_proto, len, elements))
+    } else {
+        None
+    }
+}
+
+/// `ReuseArrayOp a, b, c, imm`: Perceus in-place linear array operation
+/// (`PUSH`, `POP`, `INSERT`, `REMOVE_AT`, `SWAP`, `TRUNCATE`).
+#[inline(never)]
+fn reuse_array_op(
+    cx: &mut Cx<'_>,
+    frame: &Frame,
+    unit: &CodeUnit,
+    base: usize,
+    insn: Insn,
+) -> Result<Value, Throw> {
+    use crate::builtins::Native;
+    use crate::bytecode::array_op;
+
+    let a_reg = base + insn.a as usize;
+    let cand_reg = base + insn.b as usize;
+    let c_val = cx.heap.vm.registers[base + insn.c as usize];
+    let a_val = cx.heap.vm.registers[a_reg];
+    let candidate = cx.heap.vm.registers[cand_reg];
+    cx.heap.vm.registers[cand_reg] = Value::UNDEFINED;
+    if matches!(insn.imm, array_op::PUSH | array_op::INSERT) {
+        cx.heap.vm.registers[a_reg] = Value::UNDEFINED;
+    }
+
+    let keep_unique =
+        !unit.has(flags::PERCEUS_UNIQUE) || frame.flags & frame_flags::PERCEUS_CALL != 0;
+
+    match insn.imm {
+        array_op::PUSH => {
+            let val = a_val;
+            if !keep_unique {
+                cx.heap.saturate_value_rc(val);
+            }
+            if let Some((arr_id, array_proto, len, _)) = clean_plain_array(cx, candidate)
+                && super::iter::array_iteration_pristine(cx)
+            {
+                let obj_idx = arr_id.index();
+                if len >= i32::MAX as u32 {
+                    cx.heap.drop_perceus_value(candidate);
+                    cx.heap.drop_perceus_value(val);
+                    return Err(error::range_error(cx, "invalid array length"));
+                }
+                let is_uniq = is_unique_rc(cx.heap.objects.rc(obj_idx));
+                if is_uniq && !cx.heap.holey.contains(&obj_idx) {
+                    let elems = match cx.heap.ensure_element_capacity(arr_id, len + 1, val) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            cx.heap.drop_perceus_value(candidate);
+                            cx.heap.drop_perceus_value(val);
+                            return Err(error::heap_error(cx, e));
+                        }
+                    };
+                    cx.heap.values.set(elems, len, val);
+                    cx.heap.objects.get_mut(obj_idx).payload = len + 1;
+                    if !keep_unique {
+                        cx.heap.saturate_value_rc(Value::object(arr_id));
+                    } else if cx.heap.is_unique_value(val) {
+                        cx.heap.objects.mark_unique_parent(obj_idx);
+                    }
+                    #[cfg(feature = "perceus-stats")]
+                    {
+                        cx.heap.perceus_stats.reuse_spread_hits += 1;
+                    }
+                    return Ok(Value::object(arr_id));
+                }
+                if !is_uniq && !cx.heap.holey.contains(&obj_idx) {
+                    let mark = cx.heap.roots().mark();
+                    cx.heap.roots().push(candidate);
+                    cx.heap.roots().push(val);
+                    let alloc_res = cx.heap.alloc_array(Some(array_proto), len + 1);
+                    cx.heap.roots().truncate(mark);
+                    let new_arr = match alloc_res {
+                        Ok(a) => a,
+                        Err(e) => {
+                            cx.heap.drop_perceus_value(val);
+                            return Err(error::heap_error(cx, e));
+                        }
+                    };
+                    let src_elems = cx.heap.objects.get(obj_idx).elements();
+                    let dst_elems = cx.heap.objects.get(new_arr.index()).elements();
+                    for i in 0..len {
+                        let e = cx.heap.values.get(src_elems, i);
+                        cx.heap.values.set(
+                            dst_elems,
+                            i,
+                            if e.is_empty() { Value::UNDEFINED } else { e },
+                        );
+                    }
+                    cx.heap.values.set(dst_elems, len, val);
+                    cx.heap.set_array_length(new_arr, len + 1);
+                    if keep_unique {
+                        cx.heap.objects.set_unique_rc(new_arr.index());
+                        if cx.heap.is_unique_value(val) {
+                            cx.heap.objects.mark_unique_parent(new_arr.index());
+                        }
+                    }
+                    return Ok(Value::object(new_arr));
+                }
+            }
+            cx.heap.saturate_value_rc(candidate);
+            cx.heap.saturate_value_rc(val);
+            let array_proto = cx.realm.intrinsic(Intrinsic::ArrayPrototype);
+            let mark = cx.heap.roots().mark();
+            cx.heap.roots().push(candidate);
+            cx.heap.roots().push(val);
+            let res = (|| -> Result<Value, Throw> {
+                let out = cx
+                    .heap
+                    .alloc_array(Some(array_proto), 0)
+                    .map_err(|e| error::heap_error(cx, e))?;
+                let out_val = Value::object(out);
+                cx.heap.roots().push(out_val);
+                let next_idx =
+                    super::arguments::append_spread(cx, out_val, Value::int32(0), candidate)?;
+                let idx = next_idx.as_int32().expect("spread index") as u32;
+                cx.heap
+                    .set_element(out, idx, val)
+                    .map_err(|e| error::heap_error(cx, e))?;
+                Ok(out_val)
+            })();
+            cx.heap.roots().truncate(mark);
+            res
+        }
+
+        array_op::POP => {
+            if let Some((arr_id, array_proto, len, elements)) = clean_plain_array(cx, candidate)
+                && is_intrinsic_array_method(cx, array_proto, b"slice", Native::ArraySlice)
+            {
+                let obj_idx = arr_id.index();
+                let new_len = len.saturating_sub(1);
+                let is_uniq = is_unique_rc(cx.heap.objects.rc(obj_idx));
+                if is_uniq && !cx.heap.holey.contains(&obj_idx) {
+                    let removed = if new_len < len {
+                        cx.heap.values.get(elements, new_len)
+                    } else {
+                        Value::UNDEFINED
+                    };
+                    cx.heap.set_array_length(arr_id, new_len);
+                    if cx.heap.is_unique_value(removed) {
+                        cx.heap.drop_perceus_value(removed);
+                    }
+                    if !keep_unique {
+                        cx.heap.saturate_value_rc(Value::object(arr_id));
+                    }
+                    #[cfg(feature = "perceus-stats")]
+                    {
+                        cx.heap.perceus_stats.reuse_spread_hits += 1;
+                    }
+                    return Ok(Value::object(arr_id));
+                }
+                if !is_uniq && !cx.heap.holey.contains(&obj_idx) {
+                    let mark = cx.heap.roots().mark();
+                    cx.heap.roots().push(candidate);
+                    let alloc_res = cx.heap.alloc_array(Some(array_proto), new_len);
+                    cx.heap.roots().truncate(mark);
+                    let new_arr = alloc_res.map_err(|e| error::heap_error(cx, e))?;
+                    let src_elems = cx.heap.objects.get(obj_idx).elements();
+                    let dst_elems = cx.heap.objects.get(new_arr.index()).elements();
+                    for i in 0..new_len {
+                        let e = cx.heap.values.get(src_elems, i);
+                        cx.heap.values.set(
+                            dst_elems,
+                            i,
+                            if e.is_empty() { Value::UNDEFINED } else { e },
+                        );
+                    }
+                    cx.heap.set_array_length(new_arr, new_len);
+                    if keep_unique {
+                        cx.heap.objects.set_unique_rc(new_arr.index());
+                    }
+                    return Ok(Value::object(new_arr));
+                }
+            }
+            cx.heap.saturate_value_rc(candidate);
+            call_method_fallback(cx, candidate, "slice", &[Value::int32(0), Value::int32(-1)])
+        }
+
+        array_op::INSERT => {
+            let val = a_val;
+            let idx_val = c_val;
+            if !keep_unique {
+                cx.heap.saturate_value_rc(val);
+            }
+            if let Some((arr_id, array_proto, len, _)) = clean_plain_array(cx, candidate)
+                && let Some(raw_idx) = exact_i32_index(idx_val)
+                && is_intrinsic_array_method(cx, array_proto, b"toSpliced", Native::ArrayToSpliced)
+            {
+                let obj_idx = arr_id.index();
+                if len >= i32::MAX as u32 {
+                    cx.heap.drop_perceus_value(candidate);
+                    cx.heap.drop_perceus_value(val);
+                    return Err(error::range_error(cx, "invalid array length"));
+                }
+                let actual = clamp_relative_index(raw_idx, len);
+                let is_uniq = is_unique_rc(cx.heap.objects.rc(obj_idx));
+                if is_uniq && !cx.heap.holey.contains(&obj_idx) {
+                    let elems = match cx.heap.ensure_element_capacity(arr_id, len + 1, val) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            cx.heap.drop_perceus_value(candidate);
+                            cx.heap.drop_perceus_value(val);
+                            return Err(error::heap_error(cx, e));
+                        }
+                    };
+                    {
+                        let slice = cx.heap.values.slice_mut(elems);
+                        if actual < len {
+                            slice.copy_within(actual as usize..len as usize, actual as usize + 1);
+                        }
+                        slice[actual as usize] = val;
+                    }
+                    cx.heap.objects.get_mut(obj_idx).payload = len + 1;
+                    if !keep_unique {
+                        cx.heap.saturate_value_rc(Value::object(arr_id));
+                    } else if cx.heap.is_unique_value(val) {
+                        cx.heap.objects.mark_unique_parent(obj_idx);
+                    }
+                    #[cfg(feature = "perceus-stats")]
+                    {
+                        cx.heap.perceus_stats.reuse_spread_hits += 1;
+                    }
+                    return Ok(Value::object(arr_id));
+                }
+                if !is_uniq && !cx.heap.holey.contains(&obj_idx) {
+                    let mark = cx.heap.roots().mark();
+                    cx.heap.roots().push(candidate);
+                    cx.heap.roots().push(val);
+                    let alloc_res = cx.heap.alloc_array(Some(array_proto), len + 1);
+                    cx.heap.roots().truncate(mark);
+                    let new_arr = match alloc_res {
+                        Ok(a) => a,
+                        Err(e) => {
+                            cx.heap.drop_perceus_value(val);
+                            return Err(error::heap_error(cx, e));
+                        }
+                    };
+                    let src_elems = cx.heap.objects.get(obj_idx).elements();
+                    let dst_elems = cx.heap.objects.get(new_arr.index()).elements();
+                    for i in 0..actual {
+                        let e = cx.heap.values.get(src_elems, i);
+                        cx.heap.values.set(
+                            dst_elems,
+                            i,
+                            if e.is_empty() { Value::UNDEFINED } else { e },
+                        );
+                    }
+                    cx.heap.values.set(dst_elems, actual, val);
+                    for i in actual..len {
+                        let e = cx.heap.values.get(src_elems, i);
+                        cx.heap.values.set(
+                            dst_elems,
+                            i + 1,
+                            if e.is_empty() { Value::UNDEFINED } else { e },
+                        );
+                    }
+                    cx.heap.set_array_length(new_arr, len + 1);
+                    if keep_unique {
+                        cx.heap.objects.set_unique_rc(new_arr.index());
+                        if cx.heap.is_unique_value(val) {
+                            cx.heap.objects.mark_unique_parent(new_arr.index());
+                        }
+                    }
+                    return Ok(Value::object(new_arr));
+                }
+            }
+            cx.heap.saturate_value_rc(candidate);
+            cx.heap.saturate_value_rc(val);
+            call_method_fallback(cx, candidate, "toSpliced", &[idx_val, Value::int32(0), val])
+        }
+
+        array_op::REMOVE_AT => {
+            let idx_val = c_val;
+            if let Some((arr_id, array_proto, len, elements)) = clean_plain_array(cx, candidate)
+                && let Some(raw_idx) = exact_i32_index(idx_val)
+                && is_intrinsic_array_method(cx, array_proto, b"toSpliced", Native::ArrayToSpliced)
+            {
+                let obj_idx = arr_id.index();
+                let actual = clamp_relative_index(raw_idx, len);
+                let new_len = if actual < len { len - 1 } else { len };
+                let is_uniq = is_unique_rc(cx.heap.objects.rc(obj_idx));
+                if is_uniq && !cx.heap.holey.contains(&obj_idx) {
+                    let mut removed = Value::UNDEFINED;
+                    if actual < len {
+                        removed = cx.heap.values.get(elements, actual);
+                        if actual + 1 < len {
+                            cx.heap
+                                .values
+                                .slice_mut(elements)
+                                .copy_within(actual as usize + 1..len as usize, actual as usize);
+                        }
+                        cx.heap.set_array_length(arr_id, new_len);
+                    }
+                    if cx.heap.is_unique_value(removed) {
+                        cx.heap.drop_perceus_value(removed);
+                    }
+                    if !keep_unique {
+                        cx.heap.saturate_value_rc(Value::object(arr_id));
+                    }
+                    #[cfg(feature = "perceus-stats")]
+                    {
+                        cx.heap.perceus_stats.reuse_spread_hits += 1;
+                    }
+                    return Ok(Value::object(arr_id));
+                }
+                if !is_uniq && !cx.heap.holey.contains(&obj_idx) {
+                    let mark = cx.heap.roots().mark();
+                    cx.heap.roots().push(candidate);
+                    let alloc_res = cx.heap.alloc_array(Some(array_proto), new_len);
+                    cx.heap.roots().truncate(mark);
+                    let new_arr = alloc_res.map_err(|e| error::heap_error(cx, e))?;
+                    let src_elems = cx.heap.objects.get(obj_idx).elements();
+                    let dst_elems = cx.heap.objects.get(new_arr.index()).elements();
+                    let head = actual.min(len);
+                    for i in 0..head {
+                        let e = cx.heap.values.get(src_elems, i);
+                        cx.heap.values.set(
+                            dst_elems,
+                            i,
+                            if e.is_empty() { Value::UNDEFINED } else { e },
+                        );
+                    }
+                    if actual < len {
+                        for i in (actual + 1)..len {
+                            let e = cx.heap.values.get(src_elems, i);
+                            cx.heap.values.set(
+                                dst_elems,
+                                i - 1,
+                                if e.is_empty() { Value::UNDEFINED } else { e },
+                            );
+                        }
+                    }
+                    cx.heap.set_array_length(new_arr, new_len);
+                    if keep_unique {
+                        cx.heap.objects.set_unique_rc(new_arr.index());
+                    }
+                    return Ok(Value::object(new_arr));
+                }
+            }
+            cx.heap.saturate_value_rc(candidate);
+            call_method_fallback(cx, candidate, "toSpliced", &[idx_val, Value::int32(1)])
+        }
+
+        array_op::SWAP => {
+            let i_val = c_val;
+            let j_val = a_val;
+            if let Some((arr_id, array_proto, len, elements)) = clean_plain_array(cx, candidate)
+                && let (Some(raw_i), Some(raw_j)) = (exact_i32_index(i_val), exact_i32_index(j_val))
+                && raw_i >= 0
+                && raw_j >= 0
+                && (raw_i as u32) < len
+                && (raw_j as u32) < len
+                && is_intrinsic_array_with(cx, array_proto)
+            {
+                let obj_idx = arr_id.index();
+                let (ui, uj) = (raw_i as u32, raw_j as u32);
+                let is_uniq = is_unique_rc(cx.heap.objects.rc(obj_idx));
+                if is_uniq && !cx.heap.holey.contains(&obj_idx) {
+                    if ui != uj {
+                        cx.heap
+                            .values
+                            .slice_mut(elements)
+                            .swap(ui as usize, uj as usize);
+                    }
+                    if !keep_unique {
+                        cx.heap.saturate_value_rc(Value::object(arr_id));
+                    }
+                    #[cfg(feature = "perceus-stats")]
+                    {
+                        cx.heap.perceus_stats.reuse_spread_hits += 1;
+                    }
+                    return Ok(Value::object(arr_id));
+                }
+                if !is_uniq && !cx.heap.holey.contains(&obj_idx) {
+                    let mark = cx.heap.roots().mark();
+                    cx.heap.roots().push(candidate);
+                    let alloc_res = cx.heap.alloc_array(Some(array_proto), len);
+                    cx.heap.roots().truncate(mark);
+                    let new_arr = alloc_res.map_err(|e| error::heap_error(cx, e))?;
+                    let src_elems = cx.heap.objects.get(obj_idx).elements();
+                    let dst_elems = cx.heap.objects.get(new_arr.index()).elements();
+                    for k in 0..len {
+                        let src_k = if k == ui {
+                            uj
+                        } else if k == uj {
+                            ui
+                        } else {
+                            k
+                        };
+                        let e = cx.heap.values.get(src_elems, src_k);
+                        cx.heap.values.set(
+                            dst_elems,
+                            k,
+                            if e.is_empty() { Value::UNDEFINED } else { e },
+                        );
+                    }
+                    cx.heap.set_array_length(new_arr, len);
+                    if keep_unique {
+                        cx.heap.objects.set_unique_rc(new_arr.index());
+                    }
+                    return Ok(Value::object(new_arr));
+                }
+            }
+            cx.heap.saturate_value_rc(candidate);
+            let mark = cx.heap.roots().mark();
+            cx.heap.roots().push(candidate);
+            cx.heap.roots().push(i_val);
+            cx.heap.roots().push(j_val);
+            let res = (|| -> Result<Value, Throw> {
+                let vj = property::get_computed(cx, candidate, j_val)?;
+                cx.heap.saturate_value_rc(vj);
+                cx.heap.roots().push(vj);
+                let mid = call_method_fallback(cx, candidate, "with", &[i_val, vj])?;
+                cx.heap.roots().push(mid);
+                let vi = property::get_computed(cx, candidate, i_val)?;
+                cx.heap.saturate_value_rc(vi);
+                cx.heap.roots().push(vi);
+                call_method_fallback(cx, mid, "with", &[j_val, vi])
+            })();
+            cx.heap.roots().truncate(mark);
+            res
+        }
+
+        array_op::TRUNCATE => {
+            let end_val = c_val;
+            if let Some((arr_id, array_proto, len, elements)) = clean_plain_array(cx, candidate)
+                && (end_val.is_undefined() || exact_i32_index(end_val).is_some())
+                && is_intrinsic_array_method(cx, array_proto, b"slice", Native::ArraySlice)
+            {
+                let obj_idx = arr_id.index();
+                let new_len = match exact_i32_index(end_val) {
+                    Some(raw) => clamp_relative_index(raw, len),
+                    None => len,
+                };
+                let is_uniq = is_unique_rc(cx.heap.objects.rc(obj_idx));
+                if is_uniq && !cx.heap.holey.contains(&obj_idx) {
+                    let mut to_drop = Vec::new();
+                    for k in new_len..len {
+                        let old = cx.heap.values.get(elements, k);
+                        if cx.heap.is_unique_value(old) {
+                            to_drop.push(old);
+                        }
+                    }
+                    cx.heap.set_array_length(arr_id, new_len);
+                    if !to_drop.is_empty() {
+                        cx.heap.drop_perceus_worklist(to_drop);
+                    }
+                    if !keep_unique {
+                        cx.heap.saturate_value_rc(Value::object(arr_id));
+                    }
+                    #[cfg(feature = "perceus-stats")]
+                    {
+                        cx.heap.perceus_stats.reuse_spread_hits += 1;
+                    }
+                    return Ok(Value::object(arr_id));
+                }
+                if !is_uniq && !cx.heap.holey.contains(&obj_idx) {
+                    let mark = cx.heap.roots().mark();
+                    cx.heap.roots().push(candidate);
+                    let alloc_res = cx.heap.alloc_array(Some(array_proto), new_len);
+                    cx.heap.roots().truncate(mark);
+                    let new_arr = alloc_res.map_err(|e| error::heap_error(cx, e))?;
+                    let src_elems = cx.heap.objects.get(obj_idx).elements();
+                    let dst_elems = cx.heap.objects.get(new_arr.index()).elements();
+                    for i in 0..new_len {
+                        let e = cx.heap.values.get(src_elems, i);
+                        cx.heap.values.set(
+                            dst_elems,
+                            i,
+                            if e.is_empty() { Value::UNDEFINED } else { e },
+                        );
+                    }
+                    cx.heap.set_array_length(new_arr, new_len);
+                    if keep_unique {
+                        cx.heap.objects.set_unique_rc(new_arr.index());
+                    }
+                    return Ok(Value::object(new_arr));
+                }
+            }
+            cx.heap.saturate_value_rc(candidate);
+            call_method_fallback(cx, candidate, "slice", &[Value::int32(0), end_val])
+        }
+
+        _ => unreachable!("unknown array_op {}", insn.imm),
+    }
 }

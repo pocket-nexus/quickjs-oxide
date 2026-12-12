@@ -125,6 +125,15 @@ jobs:
           # Unified TypeScript frontend differential oracle (direct TS & .oxc vs Node/tsc).
           node scripts/checks/check-ts-frontend-oracle.mjs --qjs target/debug/qjs --qjsc target/debug/qjsc
 
+      - name: Run Perceus-UI tests
+        run: |
+          cargo test --locked -p quickjs-oxide --features ui --lib compiler::ui
+          cargo test --locked -p quickjs-oxide --features ui \
+            --test ui_compiler --test ui_fuzzer --test ui_host_conformance \
+            --test ui_packages --test ui_replacement --test ui_style
+          cargo test --locked -p quickjs-oxide-cli --features ui --test qjsc_ui
+          cargo test --locked -p quickjs-oxide --features ui,gc-stress --test ui_host_conformance
+
       # The release workflow publishes these; each must build from its
       # packaged sources alone.
       - name: Package the published crates

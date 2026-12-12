@@ -129,6 +129,12 @@ impl<'source> Parser<'source> {
         // QuickJS's `name0` is captured only when the AssignmentExpression
         // starts with the identifier token itself. Parenthesized lvalues are
         // valid References but intentionally do not trigger NamedEvaluation.
+        #[cfg(feature = "ui")]
+        let (assign_start_op, assign_start_span) = if self.ui_mode {
+            (self.current_ir().ops.len(), self.current().span)
+        } else {
+            (0, Span::default())
+        };
         let direct_identifier_start = matches!(self.current().kind, TokenKind::Identifier(_))
             .then_some(self.current().span.start.byte_offset);
         self.parse_conditional()?;
@@ -168,13 +174,63 @@ impl<'source> Parser<'source> {
             _ => None,
         };
         if let Some(logical) = logical {
+            #[cfg(feature = "ui")]
+            let logical_split_op = if self.ui_mode {
+                self.current_ir().ops.len()
+            } else {
+                0
+            };
+            #[cfg(feature = "ui")]
+            let op_span = self.current().span;
             if let Some(target) =
                 self.promote_tail_identifier_get(IdentifierReferenceAccess::Get)?
             {
                 let infer_name = direct_identifier_start == Some(target.span.start.byte_offset);
-                return self.parse_logical_identifier_assignment(target, logical, infer_name);
+                self.parse_logical_identifier_assignment(target, logical, infer_name)?;
+                #[cfg(feature = "ui")]
+                if self.ui_mode {
+                    let op_end = self.current_ir().ops.len();
+                    let fn_id = self.current_function;
+                    self.ui_meta
+                        .push_expr_range(crate::engine::compiler::ui::front_end::UiExprRange {
+                        fn_id,
+                        kind:
+                            crate::engine::compiler::ui::front_end::UiExprMarkKind::LogicalAssign {
+                                is_member: false,
+                            },
+                        op_start: assign_start_op,
+                        split_op: logical_split_op,
+                        op_end,
+                        span: Span {
+                            start: assign_start_span.start,
+                            end: op_span.end,
+                        },
+                    });
+                }
+                return Ok(());
             }
-            return self.parse_logical_member_assignment(logical);
+            self.parse_logical_member_assignment(logical)?;
+            #[cfg(feature = "ui")]
+            if self.ui_mode {
+                let op_end = self.current_ir().ops.len();
+                let fn_id = self.current_function;
+                self.ui_meta
+                    .push_expr_range(crate::engine::compiler::ui::front_end::UiExprRange {
+                        fn_id,
+                        kind:
+                            crate::engine::compiler::ui::front_end::UiExprMarkKind::LogicalAssign {
+                                is_member: true,
+                            },
+                        op_start: assign_start_op,
+                        split_op: logical_split_op,
+                        op_end,
+                        span: Span {
+                            start: assign_start_span.start,
+                            end: op_span.end,
+                        },
+                    });
+            }
+            return Ok(());
         }
 
         let assignment_span = self.current().span;
@@ -201,6 +257,12 @@ impl<'source> Parser<'source> {
             {
                 self.advance()?;
                 self.validate_identifier_assignment_target(&target)?;
+                #[cfg(feature = "ui")]
+                let rhs_start = if self.ui_mode {
+                    self.current_ir().ops.len()
+                } else {
+                    0
+                };
                 self.parse_assignment_rhs()?;
                 self.emit_instruction_at(operation, source_offset(assignment_span)?)?;
                 self.anonymous_function_definition = None;
@@ -219,6 +281,26 @@ impl<'source> Parser<'source> {
                         IdentifierAccess::Set,
                     )?;
                 }
+                #[cfg(feature = "ui")]
+                if self.ui_mode {
+                    let op_end = self.current_ir().ops.len();
+                    let fn_id = self.current_function;
+                    self.ui_meta
+                        .push_expr_range(crate::engine::compiler::ui::front_end::UiExprRange {
+                        fn_id,
+                        kind:
+                            crate::engine::compiler::ui::front_end::UiExprMarkKind::CompoundAssign {
+                                is_member: false,
+                            },
+                        op_start: assign_start_op,
+                        split_op: rhs_start,
+                        op_end,
+                        span: Span {
+                            start: assign_start_span.start,
+                            end: assignment_span.end,
+                        },
+                    });
+                }
                 return Ok(());
             }
             let Some(target) = self.promote_tail_member_get_for_compound()? else {
@@ -229,10 +311,36 @@ impl<'source> Parser<'source> {
                 return Err(self.syntax_here("invalid assignment left-hand side"));
             };
             self.advance()?;
+            #[cfg(feature = "ui")]
+            let rhs_start = if self.ui_mode {
+                self.current_ir().ops.len()
+            } else {
+                0
+            };
             self.parse_assignment_rhs()?;
             self.emit_instruction_at(operation, source_offset(assignment_span)?)?;
             self.anonymous_function_definition = None;
             self.emit_member_put(target)?;
+            #[cfg(feature = "ui")]
+            if self.ui_mode {
+                let op_end = self.current_ir().ops.len();
+                let fn_id = self.current_function;
+                self.ui_meta
+                    .push_expr_range(crate::engine::compiler::ui::front_end::UiExprRange {
+                        fn_id,
+                        kind:
+                            crate::engine::compiler::ui::front_end::UiExprMarkKind::CompoundAssign {
+                                is_member: true,
+                            },
+                        op_start: assign_start_op,
+                        split_op: rhs_start,
+                        op_end,
+                        span: Span {
+                            start: assign_start_span.start,
+                            end: assignment_span.end,
+                        },
+                    });
+            }
             return Ok(());
         }
 
@@ -270,6 +378,25 @@ impl<'source> Parser<'source> {
                 )?;
             }
             self.anonymous_function_definition = None;
+            #[cfg(feature = "ui")]
+            if self.ui_mode {
+                let op_end = self.current_ir().ops.len();
+                let fn_id = self.current_function;
+                self.ui_meta
+                    .push_expr_range(crate::engine::compiler::ui::front_end::UiExprRange {
+                        fn_id,
+                        kind: crate::engine::compiler::ui::front_end::UiExprMarkKind::Assign {
+                            is_member: false,
+                        },
+                        op_start: assign_start_op,
+                        split_op: rhs_start,
+                        op_end,
+                        span: Span {
+                            start: assign_start_span.start,
+                            end: assignment_span.end,
+                        },
+                    });
+            }
             return Ok(());
         }
 
@@ -294,7 +421,27 @@ impl<'source> Parser<'source> {
         // anonymous function marker also must not escape to an enclosing
         // identifier assignment such as `x = obj.p = function(){}`.
         self.anonymous_function_definition = None;
-        self.emit_member_put(target)
+        self.emit_member_put(target)?;
+        #[cfg(feature = "ui")]
+        if self.ui_mode {
+            let op_end = self.current_ir().ops.len();
+            let fn_id = self.current_function;
+            self.ui_meta
+                .push_expr_range(crate::engine::compiler::ui::front_end::UiExprRange {
+                    fn_id,
+                    kind: crate::engine::compiler::ui::front_end::UiExprMarkKind::Assign {
+                        is_member: true,
+                    },
+                    op_start: assign_start_op,
+                    split_op: rhs_start,
+                    op_end,
+                    span: Span {
+                        start: assign_start_span.start,
+                        end: assignment_span.end,
+                    },
+                });
+        }
+        Ok(())
     }
 
     /// Identifier logical assignment is QuickJS's depth-zero lvalue case. The
@@ -644,12 +791,46 @@ impl<'source> Parser<'source> {
         ) {
             let operator_span = self.current().span;
             let increment = self.is_punctuator(Punctuator::Increment);
+            #[cfg(feature = "ui")]
+            let update_start_op = if self.ui_mode {
+                self.current_ir().ops.len()
+            } else {
+                0
+            };
             self.advance()?;
             // QuickJS passes no power flag for a prefix-update operand. This
             // leaves `**` for the outer update expression, so `++x ** 2` is
             // valid while the operand itself must still be an lvalue.
             self.parse_unary_with_power(PowerMode::None)?;
             self.lower_update_expression(operator_span, increment, false)?;
+            #[cfg(feature = "ui")]
+            if self.ui_mode {
+                let op_end = self.current_ir().ops.len();
+                let is_member = matches!(
+                    self.current_ir().ops.last().map(|s| &s.op),
+                    Some(
+                        IrOp::Bytecode(
+                            Instruction::PutField(_)
+                                | Instruction::PutArrayEl
+                                | Instruction::PutSuperValue
+                        ) | IrOp::PrivateField { .. }
+                    )
+                );
+                let fn_id = self.current_function;
+                self.ui_meta
+                    .push_expr_range(crate::engine::compiler::ui::front_end::UiExprRange {
+                        fn_id,
+                        kind: crate::engine::compiler::ui::front_end::UiExprMarkKind::Update {
+                            is_member,
+                            postfix: false,
+                            increment,
+                        },
+                        op_start: update_start_op,
+                        split_op: op_end,
+                        op_end,
+                        span: operator_span,
+                    });
+            }
             return self.parse_power_suffix(power_mode);
         }
         if matches!(self.current().kind, TokenKind::Keyword(Keyword::Await)) {
@@ -834,6 +1015,12 @@ impl<'source> Parser<'source> {
     }
 
     pub(in crate::engine::compiler) fn parse_postfix(&mut self) -> Result<(), Error> {
+        #[cfg(feature = "ui")]
+        let (update_start_op, update_start_span) = if self.ui_mode {
+            (self.current_ir().ops.len(), self.current().span)
+        } else {
+            (0, Span::default())
+        };
         self.parse_left_hand_side_expression()?;
         if !self.current().line_terminator_before
             && matches!(
@@ -844,6 +1031,37 @@ impl<'source> Parser<'source> {
             let operator_span = self.current().span;
             let increment = self.is_punctuator(Punctuator::Increment);
             self.lower_update_expression(operator_span, increment, true)?;
+            #[cfg(feature = "ui")]
+            if self.ui_mode {
+                let op_end = self.current_ir().ops.len();
+                let is_member = matches!(
+                    self.current_ir().ops.last().map(|s| &s.op),
+                    Some(
+                        IrOp::Bytecode(
+                            Instruction::PutField(_)
+                                | Instruction::PutArrayEl
+                                | Instruction::PutSuperValue
+                        ) | IrOp::PrivateField { .. }
+                    )
+                );
+                let fn_id = self.current_function;
+                self.ui_meta
+                    .push_expr_range(crate::engine::compiler::ui::front_end::UiExprRange {
+                        fn_id,
+                        kind: crate::engine::compiler::ui::front_end::UiExprMarkKind::Update {
+                            is_member,
+                            postfix: true,
+                            increment,
+                        },
+                        op_start: update_start_op,
+                        split_op: op_end,
+                        op_end,
+                        span: Span {
+                            start: update_start_span.start,
+                            end: operator_span.end,
+                        },
+                    });
+            }
             self.advance()?;
         }
         Ok(())
@@ -854,6 +1072,12 @@ impl<'source> Parser<'source> {
     pub(in crate::engine::compiler) fn parse_left_hand_side_expression(
         &mut self,
     ) -> Result<(), Error> {
+        #[cfg(feature = "ui")]
+        let (lhs_start_op, lhs_start_span) = if self.ui_mode {
+            (self.current_ir().ops.len(), self.current().span)
+        } else {
+            (0, Span::default())
+        };
         self.parse_primary(true)?;
         let mut optional_chain: Option<PendingOptionalChain> = None;
         loop {
@@ -936,7 +1160,18 @@ impl<'source> Parser<'source> {
                     )?;
                 }
                 self.advance()?;
+                #[cfg(feature = "ui")]
+                let args_start_op = if self.ui_mode {
+                    self.current_ir().ops.len()
+                } else {
+                    0
+                };
                 let arguments = self.parse_call_arguments()?;
+                #[cfg(feature = "ui")]
+                let recorded_arg_count = match arguments {
+                    CallArguments::Fixed(n) => Some(n),
+                    CallArguments::Spread => None,
+                };
                 if let Some(scope) = direct_eval_scope {
                     self.emit_at(
                         IrOp::EvalCall {
@@ -972,6 +1207,33 @@ impl<'source> Parser<'source> {
                             )?;
                         }
                     }
+                }
+                #[cfg(feature = "ui")]
+                if self.ui_mode {
+                    let op_end = self.current_ir().ops.len();
+                    let fn_id = self.current_function;
+                    let kind = if member_method || identifier_method {
+                        crate::engine::compiler::ui::front_end::UiExprMarkKind::MethodCall {
+                            arg_count: recorded_arg_count,
+                        }
+                    } else {
+                        crate::engine::compiler::ui::front_end::UiExprMarkKind::Call {
+                            arg_count: recorded_arg_count,
+                        }
+                    };
+                    self.ui_meta.push_expr_range(
+                        crate::engine::compiler::ui::front_end::UiExprRange {
+                            fn_id,
+                            kind,
+                            op_start: lhs_start_op,
+                            split_op: args_start_op,
+                            op_end,
+                            span: Span {
+                                start: lhs_start_span.start,
+                                end: call_span.end,
+                            },
+                        },
+                    );
                 }
                 self.anonymous_function_definition = None;
                 continue;

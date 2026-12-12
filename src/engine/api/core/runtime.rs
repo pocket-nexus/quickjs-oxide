@@ -25,6 +25,11 @@ use super::property::{
 };
 use super::value::{CallableRef, ObjectRef, Slot, SymbolRef, Value};
 use crate::engine::code::debug::DebugInfoMode;
+#[cfg(feature = "compiler")]
+pub use crate::engine::code::function::metadata::{
+    DeclaredOwnership, PerceusFallbackIssue, PerceusFunctionReport, PerceusIssueKind,
+    PerceusReportSpan,
+};
 use crate::engine::value::JsString;
 
 /// Interrupts a runtime's running script from any thread: the script stops
@@ -87,7 +92,11 @@ pub(crate) struct Shared {
     #[cfg(feature = "compiler")]
     pub(crate) perceus_report: Cell<bool>,
     #[cfg(feature = "compiler")]
+    pub(crate) perceus_collect_reports: Cell<bool>,
+    #[cfg(feature = "compiler")]
     pub(crate) perceus_diagnostics: RefCell<Vec<String>>,
+    #[cfg(feature = "compiler")]
+    pub(crate) perceus_reports: RefCell<Vec<PerceusFunctionReport>>,
     /// Execution turns in progress (`with_execution_turn`).
     turns: Cell<u32>,
 }
@@ -141,9 +150,13 @@ pub(crate) fn current_debug_info() -> Option<DebugInfoMode> {
 }
 
 #[cfg(feature = "compiler")]
-pub(crate) fn current_perceus_diag_flags() -> (bool, bool) {
-    current().map_or((false, false), |shared| {
-        (shared.perceus_warn.get(), shared.perceus_report.get())
+pub(crate) fn current_perceus_diag_flags() -> (bool, bool, bool) {
+    current().map_or((false, false, false), |shared| {
+        (
+            shared.perceus_warn.get(),
+            shared.perceus_report.get(),
+            shared.perceus_collect_reports.get(),
+        )
     })
 }
 
@@ -154,6 +167,16 @@ pub(crate) fn record_perceus_diagnostics(lines: Vec<String>) {
     }
     if let Some(shared) = current() {
         shared.perceus_diagnostics.borrow_mut().extend(lines);
+    }
+}
+
+#[cfg(feature = "compiler")]
+pub(crate) fn record_perceus_reports(reports: Vec<PerceusFunctionReport>) {
+    if reports.is_empty() {
+        return;
+    }
+    if let Some(shared) = current() {
+        shared.perceus_reports.borrow_mut().extend(reports);
     }
 }
 
@@ -265,6 +288,8 @@ pub enum GcPolicy {
 
 /// The collector's statistics.
 pub use oxide_core::heap::gc::GcStats;
+/// Always-on allocation, GC, Perceus, and VM instruction telemetry (`E7`, `E9`).
+pub use oxide_core::heap::report::TelemetrySnapshot;
 
 impl Default for Runtime {
     fn default() -> Self {
@@ -308,7 +333,11 @@ impl Runtime {
                 #[cfg(feature = "compiler")]
                 perceus_report: Cell::new(false),
                 #[cfg(feature = "compiler")]
+                perceus_collect_reports: Cell::new(false),
+                #[cfg(feature = "compiler")]
                 perceus_diagnostics: RefCell::new(Vec::new()),
+                #[cfg(feature = "compiler")]
+                perceus_reports: RefCell::new(Vec::new()),
                 turns: Cell::new(0),
             }),
         }
@@ -345,7 +374,11 @@ impl Runtime {
                 #[cfg(feature = "compiler")]
                 perceus_report: Cell::new(false),
                 #[cfg(feature = "compiler")]
+                perceus_collect_reports: Cell::new(false),
+                #[cfg(feature = "compiler")]
                 perceus_diagnostics: RefCell::new(Vec::new()),
+                #[cfg(feature = "compiler")]
+                perceus_reports: RefCell::new(Vec::new()),
                 turns: Cell::new(0),
             }),
         })
@@ -572,6 +605,35 @@ impl Runtime {
         Ok(self.enter()?.core.memory_report())
     }
 
+    /// Always-on allocation, GC, Perceus, and VM instruction telemetry (`E7`, `E9`).
+    pub fn telemetry(&self) -> Result<TelemetrySnapshot, RuntimeError> {
+        Ok(self.enter()?.core.telemetry())
+    }
+
+    /// Resets cumulative allocation, saturation, GC delta, and instruction counters to zero (`E7`).
+    pub fn reset_telemetry(&self) -> Result<(), RuntimeError> {
+        self.enter()?.core.reset_telemetry();
+        Ok(())
+    }
+
+    /// Cumulative bytecode instructions executed by the VM (`E9`).
+    pub fn executed_instructions(&self) -> Result<u64, RuntimeError> {
+        Ok(self.enter()?.core.executed_instructions())
+    }
+
+    /// Resets the cumulative executed bytecode instruction counter to zero and enables
+    /// instruction counting (`E9`).
+    pub fn reset_executed_instructions(&self) -> Result<(), RuntimeError> {
+        self.enter()?.core.reset_executed_instructions();
+        Ok(())
+    }
+
+    /// Enables or disables development bytecode instruction counting (`E9`).
+    pub fn set_instruction_counting(&self, enabled: bool) -> Result<(), RuntimeError> {
+        self.enter()?.core.set_instruction_counting(enabled);
+        Ok(())
+    }
+
     /// When the collector runs: on heap growth (the default) or only at the
     /// cap and on [`Runtime::run_gc`].
     pub fn set_gc_policy(&self, policy: GcPolicy) -> Result<(), RuntimeError> {
@@ -676,12 +738,29 @@ impl Runtime {
         Ok(())
     }
 
+    /// Configures runtime-wide structured Perceus report collection (`E1`).
+    #[cfg(feature = "compiler")]
+    pub fn set_collect_perceus_reports(&self, collect: bool) -> Result<(), RuntimeError> {
+        let _entry = self.enter()?;
+        self.shared.perceus_collect_reports.set(collect);
+        Ok(())
+    }
+
     /// Drains any Perceus / `PackedStruct` diagnostic lines emitted by compilations on this runtime.
     #[cfg(feature = "compiler")]
     pub fn take_perceus_diagnostics(&self) -> Result<Vec<String>, RuntimeError> {
         let _entry = self.enter()?;
         Ok(std::mem::take(
             &mut *self.shared.perceus_diagnostics.borrow_mut(),
+        ))
+    }
+
+    /// Drains structured per-function Perceus planning reports (`E1`) emitted by compilations on this runtime.
+    #[cfg(feature = "compiler")]
+    pub fn take_perceus_reports(&self) -> Result<Vec<PerceusFunctionReport>, RuntimeError> {
+        let _entry = self.enter()?;
+        Ok(std::mem::take(
+            &mut *self.shared.perceus_reports.borrow_mut(),
         ))
     }
 
@@ -696,9 +775,13 @@ impl Runtime {
         let debug_info = self.shared.debug_info.get();
         let warn = options.perceus_warn || self.shared.perceus_warn.get();
         let report = options.perceus_report || self.shared.perceus_report.get();
+        let collect_reports = warn
+            || report
+            || self.shared.perceus_collect_reports.get()
+            || !options.declared_ownership.is_empty();
         let lowered = {
             let mut compiler = entry.inner.core.compiler();
-            super::compile::compile_script_with_diagnostics(
+            super::compile::compile_script_with_reports(
                 &mut compiler,
                 source,
                 &options.filename,
@@ -707,6 +790,8 @@ impl Runtime {
                 options.perceus,
                 warn,
                 report,
+                collect_reports,
+                &options.declared_ownership,
             )
         };
         let lowered = match lowered {
@@ -723,6 +808,12 @@ impl Runtime {
                 .perceus_diagnostics
                 .borrow_mut()
                 .extend(lowered.diagnostics);
+        }
+        if !lowered.reports.is_empty() {
+            self.shared
+                .perceus_reports
+                .borrow_mut()
+                .extend(lowered.reports);
         }
         let mut text = String::new();
         for unit in entry.core.units().tree(lowered.root) {

@@ -383,8 +383,15 @@ pub(crate) fn append_spread(
     index: Value,
     source: Value,
 ) -> Result<Value, Throw> {
-    let array = array.as_object().expect("a spread target array");
-    let mut next = index.as_int32().expect("a spread index") as u32;
+    let Some(array) = array
+        .as_object()
+        .filter(|&id| cx.heap.object_kind(id) == ObjectKind::Array)
+    else {
+        return Err(error::type_error(cx, "invalid spread target array"));
+    };
+    let Some(mut next) = index.as_int32().and_then(|i| u32::try_from(i).ok()) else {
+        return Err(error::type_error(cx, "invalid spread index"));
+    };
     let mark = cx.heap.roots().mark();
     cx.heap.roots().push(source);
     let result = (|| {

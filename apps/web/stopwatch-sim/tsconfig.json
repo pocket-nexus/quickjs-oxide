@@ -1,0 +1,29 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "jsx": "react-jsx",
+    "jsxImportSource": "perceus-ui",
+    "paths": {
+      "perceus-ui": ["../../../packages/perceus-ui/src/index.ts"],
+      "perceus-ui/browser": ["../../../packages/perceus-ui/src/browser.ts"],
+      "perceus-ui/nav": ["../../../packages/perceus-ui/src/nav.tsx"],
+      "perceus-ui/kit": ["../../../packages/perceus-ui/src/kit.tsx"],
+      "perceus-ui/kernel": ["../../../packages/perceus-ui/src/kernel/index.ts"],
+      "perceus-ui/jsx-runtime": ["../../../packages/perceus-ui/src/jsx-runtime.ts"],
+      "perceus-ui/jsx-dev-runtime": ["../../../packages/perceus-ui/src/jsx-dev-runtime.ts"],
+      "perceus-ui/*": ["../../../packages/perceus-ui/src/*"]
+    }
+  },
+  "include": [
+    "./**/*.ts",
+    "../../../examples/perceus-ui/stopwatch-factory/**/*.ts",
+    "../../../examples/perceus-ui/stopwatch-factory/**/*.tsx"
+  ]
+}

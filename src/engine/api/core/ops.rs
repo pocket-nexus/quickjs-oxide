@@ -83,8 +83,10 @@ impl View<'_> {
                     });
                 match len {
                     Some(len) => {
-                        let core_slot = (len > oxide_core::heap::string::INLINE_ONE_BYTE_MAX)
-                            .then(|| slot(self.shared, self.core.hold(value), value));
+                        let core_slot = (len > oxide_core::heap::string::INLINE_ONE_BYTE_MAX
+                            && !self.core.is_non_retaining()
+                            && !self.core.heap().is_unique_value(value))
+                        .then(|| slot(self.shared, self.core.hold(value), value));
                         let slice = self.core.string_repr(value).expect("a string").as_slice();
                         JsString::from_core_slice(slice, core_slot)?
                     }
@@ -444,6 +446,7 @@ impl View<'_> {
             options.perceus,
             options.perceus_warn,
             options.perceus_report,
+            &options.declared_ownership,
         )?;
         self.execute(&script)
     }
@@ -501,6 +504,7 @@ impl View<'_> {
             options.perceus,
             options.perceus_warn,
             options.perceus_report,
+            &options.declared_ownership,
         )
     }
 
@@ -518,6 +522,7 @@ impl View<'_> {
             true,
             false,
             false,
+            &[],
         )
     }
 
@@ -535,13 +540,21 @@ impl View<'_> {
         perceus: bool,
         perceus_warn: bool,
         perceus_report: bool,
+        declared_ownership: &[(
+            String,
+            crate::engine::code::function::metadata::DeclaredOwnership,
+        )],
     ) -> JsResult<FunctionBytecodeRef> {
         let debug_info = self.shared.debug_info.get();
         let warn = perceus_warn || self.shared.perceus_warn.get();
         let report = perceus_report || self.shared.perceus_report.get();
+        let collect_reports = warn
+            || report
+            || self.shared.perceus_collect_reports.get()
+            || !declared_ownership.is_empty();
         let lowered = {
             let mut compiler = self.core.compiler(transient);
-            super::compile::compile_script_with_diagnostics(
+            super::compile::compile_script_with_reports(
                 &mut compiler,
                 source,
                 filename,
@@ -550,6 +563,8 @@ impl View<'_> {
                 perceus,
                 warn,
                 report,
+                collect_reports,
+                declared_ownership,
             )
         };
         match lowered {
@@ -559,6 +574,12 @@ impl View<'_> {
                         .perceus_diagnostics
                         .borrow_mut()
                         .extend(std::mem::take(&mut lowered.diagnostics));
+                }
+                if !lowered.reports.is_empty() {
+                    self.shared
+                        .perceus_reports
+                        .borrow_mut()
+                        .extend(std::mem::take(&mut lowered.reports));
                 }
                 Ok(FunctionBytecodeRef::new(
                     self.lift_object(lowered.function),
@@ -664,6 +685,7 @@ impl View<'_> {
             options.perceus,
             options.perceus_warn,
             options.perceus_report,
+            &options.declared_ownership,
         )
     }
 
@@ -709,6 +731,7 @@ impl View<'_> {
             perceus,
             false,
             false,
+            &[],
         )
     }
 
@@ -723,6 +746,10 @@ impl View<'_> {
         perceus: bool,
         perceus_warn: bool,
         perceus_report: bool,
+        declared_ownership: &[(
+            String,
+            crate::engine::code::function::metadata::DeclaredOwnership,
+        )],
     ) -> JsResult<ModuleBytecodeRef> {
         self.modules_supported()?;
         let debug_info = self.shared.debug_info.get();
@@ -730,7 +757,7 @@ impl View<'_> {
         let report = perceus_report || self.shared.perceus_report.get();
         let compiled = {
             let mut compiler = self.core.compiler(false);
-            super::compile::compile_module_with_diagnostics(
+            super::compile::compile_module_with_reports(
                 &mut compiler,
                 filename,
                 source,
@@ -739,6 +766,7 @@ impl View<'_> {
                 perceus,
                 warn,
                 report,
+                declared_ownership,
             )
         };
         match compiled {
@@ -836,6 +864,13 @@ impl View<'_> {
             .map_err(|_| RuntimeError::OutOfMemory)
     }
 
+    pub(crate) fn set_linear_state_unique(&mut self, value: &Value) -> JsResult<()> {
+        let raw = self.lower(value)?;
+        self.core
+            .set_linear_state_unique(raw)
+            .map_err(|_| RuntimeError::OutOfMemory)
+    }
+
     pub(crate) fn clear_linear_state(&mut self) -> JsResult<()> {
         self.core.clear_linear_state();
         Ok(())
@@ -852,13 +887,19 @@ impl View<'_> {
     ) -> JsResult<()> {
         let function = self.function(step)?;
         let args = arguments.into_core_args(self)?;
-        let state = self.core.take_linear_state();
-        let result = self
-            .core
-            .call_linear(function, oxide_core::Value::UNDEFINED, state, &args);
-        let next_state = self.complete_with(result)?;
-        self.core.set_linear_state(next_state);
-        Ok(())
+        let result = self.core.step_linear(function, &args);
+        self.complete_with(result)
+    }
+
+    pub(crate) fn step_linear_atomic<Args: IntoJsArgs>(
+        &mut self,
+        step: &CallableRef,
+        arguments: Args,
+    ) -> JsResult<()> {
+        let function = self.function(step)?;
+        let args = arguments.into_core_args(self)?;
+        let result = self.core.step_linear_atomic(function, &args);
+        self.complete_with(result)
     }
 
     pub(crate) fn borrow_linear<R: FromJs, Args: IntoJsArgs>(
@@ -1426,13 +1467,18 @@ impl View<'_> {
     ) -> JsResult<CallableRef> {
         let data = self.lower_all(&options.data)?;
         let body = host_body(self.shared, function);
-        let object = self.core.new_host_function(
-            &options.name,
-            options.length,
-            options.constructor,
-            &data,
-            body,
-        )?;
+        let object = if options.non_retaining && !options.constructor {
+            self.core
+                .new_host_function_non_retaining(&options.name, options.length, &data, body)?
+        } else {
+            self.core.new_host_function(
+                &options.name,
+                options.length,
+                options.constructor,
+                &data,
+                body,
+            )?
+        };
         Ok(CallableRef(self.lift_object(object)))
     }
 
@@ -1832,13 +1878,21 @@ js_ops! {
     /// unaliased `rc == 1` slots and installs it as the runtime's single-owner
     /// linear state root.
     fn set_linear_state_cloned(&mut self, value: &Value) -> JsResult<()>;
+    /// Installs `value` as the runtime's single-owner linear state root,
+    /// preserving uniqueness directly if unaliased or deep-cloning if shared (`E2`).
+    fn set_linear_state_unique(&mut self, value: &Value) -> JsResult<()>;
     /// Drops and clears the runtime's single-owner linear state root.
     fn clear_linear_state(&mut self) -> JsResult<()>;
     /// Whether a single-owner linear state root is currently installed.
     fn has_linear_state(&mut self) -> JsResult<bool>;
     /// Advances the runtime's linear state root in place by calling
     /// `step(linear_state, ...arguments)` via `PERCEUS_CALL` without RC saturation.
+    /// If `step` throws, `has_linear_state()` becomes `false` cleanly (`E2`).
     fn step_linear[Args: IntoJsArgs](&mut self, step: &CallableRef, arguments: Args) -> JsResult<()>;
+    /// Atomically advances the runtime's linear state root by cloning the linear
+    /// tree first and stepping the clone (`E2`); if `step` throws, the original
+    /// linear state root remains untouched.
+    fn step_linear_atomic[Args: IntoJsArgs](&mut self, step: &CallableRef, arguments: Args) -> JsResult<()>;
     /// Invokes `view(linear_state, ...arguments)` borrowing the linear state
     /// root read-only via `PERCEUS_BORROW` without saturating or dropping it.
     fn borrow_linear[R: FromJs, Args: IntoJsArgs](&mut self, view: &CallableRef, arguments: Args) -> JsResult<R>;

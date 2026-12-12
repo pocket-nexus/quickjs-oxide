@@ -140,6 +140,27 @@ geometric means relative to `--reference`, and optionally evaluates `--gate
 zero-tax` (exiting 1 if any `zero-tax` or `polymorphic` workload exceeds
 `--max-instr-ratio`, default `1.02`).
 
+## ui
+
+```sh
+python3 scripts/benchmark/bench.py ui build --output target/ui-bench
+python3 scripts/benchmark/bench.py ui sweep --qjs target/release/qjs \
+  --qjsc target/release/qjsc --output /tmp/oxide-ui-sweep --gate release
+python3 scripts/benchmark/bench.py ui table /tmp/oxide-ui-sweep/results.json --gate release
+```
+
+Generates and runs the Perceus-UI framework comparison (`perceus-ui`, `signals`,
+`vapor`, `vdom`) over one shared integer-handle `ui.*` scene harness across the
+applications group (`hero`, `stats`, `music`), the operations group (`create-100`,
+`create-1000`, `update-10th`, `select-row`, `swap-rows`, `remove-row`,
+`append-100`, `clear-rows`), and the deciding architecture ablations
+(`host-encoding`, `scalar-write`, `dynamic-text`, `dirty-bits`). Every variant of
+a shared workload is verified against an independent oracle to produce the exact
+same 64-bit scene checksum before any sample is timed. `ui sweep` records
+retired instructions (Linux `perf` or macOS `/usr/bin/time -l`), wall time,
+shipped `.oxc` image sizes (with `--qjsc`), and steady-state collector runs, and
+evaluates `--gate release`.
+
 ## fixed-matrix
 
 ```sh
@@ -408,3 +429,33 @@ bytes differ from the first offset variant is reported on stderr;
 `--require-identical` rejects it. Compare identical variants with `run` to
 investigate placement sensitivity, controlling measurement noise separately.
 Use `layout` for both-engine comparisons at finer offsets.
+
+## ui
+
+```sh
+cargo build --release -p quickjs-oxide-cli --features ui
+python3 scripts/benchmark/bench.py ui sweep \
+  --qjs target/release/qjs --qjsc target/release/qjsc \
+  --output /tmp/oxide-ui-sweep --gate release
+```
+
+Compares Perceus-UI applications compiled via `qjsc ui build --strict` against
+six fixed-version framework controls (`solid-js@1.9.14`, `vue@3.6.0-rc.1`
+Vapor, `octane@0.1.26`, `preact@11.0.0-beta.0`, `react@19.3.1`, and
+`svelte@5.59.2`, prepared reproducibly under
+[`fixtures/ui-controls/`](fixtures/ui-controls)) compiled into `.oxc` images of
+the same `quickjs-oxide` build and executed serially against the native Rust
+`FlatBufferUiHost` (`OXIDE_UI_FLAT_HOST=1`).
+
+- `ui build` compiles the `applications` (`hero`, `stats`, `music`),
+  `operations` (`create-100`, `create-1000`, `replace-all`, `update-10th`,
+  `select-row`, `swap-rows`, `remove-row`, `append-100`, `clear-rows`),
+  `cold-start` (`cold-hero`), and `ablations` (`perceus`, `dirty-bits`,
+  `host-encoding`, `scalar-write`, `dynamic-text`) groups into `.oxc` images
+  and checks that every variant of a shared workload produces the exact same
+  64-bit `FlatBufferUiHost` scene checksum before recording `manifest.json`.
+- `ui sweep` runs `ui build`, executes `run` with platform hardware counters,
+  collects `--gc-stats --memory-report` heap and collector telemetry, and writes
+  `results.json` and `summary.md` (checking update, mount, shipped-size, and
+  zero-steady-GC release gates when `--gate release` is given).
+- `ui table` formats `results.json` and evaluates `--gate release` thresholds.

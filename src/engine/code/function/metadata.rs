@@ -166,28 +166,49 @@ pub enum TsFieldType {
     Number,
     /// `boolean`.
     Bool,
+    /// Non-numeric/non-bool primitive (`string`, `null`, `undefined`, string literal unions).
+    Primitive,
     /// Nested known `interface` / object-type schema index in `UnlinkedFunction::ts_schemas`.
     Nested(u16),
+    /// Nullable nested known `interface` (`T | null` / `T | undefined`).
+    Nullable(u16),
+    /// Union of up to 4 known `interface` / object-type schemas (`A | B`).
+    Union { ids: [u16; 4], len: u8 },
     /// Homogeneous array `T[]` / `Array<T>` whose element is a known `TsStructSchema`.
     NestedArray(u16),
     /// Non-struct `Array` (`number[]`, `string[]`, `unknown[]`).
     Array,
-    /// Any other JS type (`string`, `any`, union, class, etc.).
+    /// Homogeneous primitive array (`number[]`, `boolean[]`, `string[]`).
+    PrimitiveArray,
+    /// `Shared<T>` island holding permanently shared (`rc == 255`) plain data (`D18`).
+    Shared,
+    /// Any other JS type (`any`, unknown union, class, etc.).
     Any,
 }
 
 impl TsFieldType {
+    /// Unboxed scalar (`Number` or `Bool`) with no heap RC identity; safe for
+    /// `GetPackedSlot` `is_prim = true` (`STATE_SAFE`).
     #[inline]
     pub const fn is_primitive(self) -> bool {
         matches!(self, TsFieldType::Number | TsFieldType::Bool)
     }
 
+    /// Guaranteed non-object JS primitive (`number`, `boolean`, `string`, `null`, `undefined`).
+    /// `EscapeReg` on such a read cannot escape an object/struct/array subtree (`PUI801`).
     #[inline]
-    pub const fn is_nested_heap_tree(self) -> bool {
+    pub const fn is_non_object_primitive(self) -> bool {
         matches!(
             self,
-            TsFieldType::Nested(_) | TsFieldType::NestedArray(_) | TsFieldType::Array
+            TsFieldType::Number | TsFieldType::Bool | TsFieldType::Primitive
         )
+    }
+
+    /// Whether a slot of this type may hold a unique heap allocation (`StringRecord`,
+    /// `PackedStruct`, or `ObjectId`) requiring `TREE_PARAM0` / `REUSE_TREE_FLAG`.
+    #[inline]
+    pub const fn may_hold_unique_heap(self) -> bool {
+        !self.is_primitive()
     }
 
     #[inline]
@@ -195,9 +216,14 @@ impl TsFieldType {
         match self {
             TsFieldType::Number => oxide_core::PackedFieldType::Number,
             TsFieldType::Bool => oxide_core::PackedFieldType::Bool,
-            TsFieldType::Nested(_)
+            TsFieldType::Primitive
+            | TsFieldType::Nested(_)
+            | TsFieldType::Nullable(_)
+            | TsFieldType::Union { .. }
             | TsFieldType::NestedArray(_)
+            | TsFieldType::PrimitiveArray
             | TsFieldType::Array
+            | TsFieldType::Shared
             | TsFieldType::Any => oxide_core::PackedFieldType::Any,
         }
     }
@@ -228,10 +254,18 @@ pub enum TsTypeHint {
     /// Statically annotated `interface` / object type schema index (`0..`)
     /// into `UnlinkedFunction::ts_schemas`.
     Struct(u16),
+    /// Statically annotated nullable struct (`T | null` / `T | undefined`).
+    NullableStruct(u16),
+    /// Statically annotated union of `1..=4` struct schemas (`A | B`).
+    StructUnion { ids: [u16; 4], len: u8 },
     /// Statically annotated homogeneous struct array `T[]` / `Array<T>`.
     StructArray(u16),
-    /// Statically annotated non-struct array `number[]`, `string[]`, etc.
+    /// Statically annotated homogeneous primitive array `number[]`, `boolean[]`, `string[]`.
+    PrimitiveArray,
+    /// Statically annotated non-struct array `(T | null)[]`, `unknown[][]`, etc.
     Array,
+    /// Statically annotated `Shared<T>` island (`D18`).
+    Shared,
     /// Statically annotated `Float32Array` view.
     Float32Array,
 }
@@ -251,12 +285,15 @@ impl TsTypeHint {
         match self {
             TsTypeHint::Number | TsTypeHint::Float32 => TsFieldType::Number,
             TsTypeHint::Bool => TsFieldType::Bool,
+            TsTypeHint::Primitive => TsFieldType::Primitive,
             TsTypeHint::Struct(id) => TsFieldType::Nested(id),
+            TsTypeHint::NullableStruct(id) => TsFieldType::Nullable(id),
+            TsTypeHint::StructUnion { ids, len } => TsFieldType::Union { ids, len },
             TsTypeHint::StructArray(id) => TsFieldType::NestedArray(id),
+            TsTypeHint::PrimitiveArray => TsFieldType::PrimitiveArray,
             TsTypeHint::Array => TsFieldType::Array,
-            TsTypeHint::Float32Array | TsTypeHint::Primitive | TsTypeHint::Unknown => {
-                TsFieldType::Any
-            }
+            TsTypeHint::Shared => TsFieldType::Shared,
+            TsTypeHint::Float32Array | TsTypeHint::Unknown => TsFieldType::Any,
         }
     }
 
@@ -273,6 +310,121 @@ impl TsTypeHint {
         match self {
             TsTypeHint::StructArray(id) => Some(id),
             _ => None,
+        }
+    }
+}
+
+/// Expected parameter 0 ownership contract declared by the caller or pragma (`E1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DeclaredOwnership {
+    #[default]
+    Inferred,
+    /// Parameter 0 must enter and return as a unique tree (`PERCEUS_UNIQUE` + `TREE_PARAM0`)
+    /// without escaping object subtrees or falling back to whole-object copies.
+    TreeUniqueInOut,
+    /// Parameter 0 must be read-only tree-borrowed (`borrow_args & 1 != 0` + `TREE_BORROW`)
+    /// without escaping object subtrees.
+    TreeBorrow,
+}
+
+/// One-based source location attached to a [`PerceusFunctionReport`] or [`PerceusFallbackIssue`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PerceusReportSpan {
+    pub line: u32,
+    pub column: u32,
+}
+
+/// Category of Perceus ownership/reuse fallback or escape diagnostic (`E1` / `E13.2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PerceusIssueKind {
+    /// Declared `TreeUniqueInOut` or `TreeBorrow` contract was not granted.
+    DeclaredOwnershipNotGranted,
+    /// Parameter 0 or a borrowed struct/array parameter escaped or was captured.
+    ParameterEscape,
+    /// A potentially non-primitive/object read from a tree receiver required `EscapeReg` (`PUI801` / `I8`).
+    SubtreeEscape,
+    /// Nested struct/array parameter could not be granted `TREE_BORROW`.
+    TreeBorrowDisqualified,
+    /// Spread update fell back to `CopyData` allocation instead of `ReuseSpreadLit`.
+    SpreadCopyFallback,
+    /// Plain object literal fell back to ordinary `NewObject` instead of `PackedStruct` / `ReuseObjectLit` / SROA.
+    ObjectAllocFallback,
+    /// `arr.with(...)` or linear array update fell back to ordinary method call / copy.
+    ArrayCopyFallback,
+    /// Frame spilled past 256-register window or exceeded liveness table limit.
+    FrameLimitExceeded,
+}
+
+/// One structured fallback or escape issue inside a [`PerceusFunctionReport`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PerceusFallbackIssue {
+    pub kind: PerceusIssueKind,
+    pub span: PerceusReportSpan,
+    pub message: String,
+}
+
+/// Structured per-function Perceus & `PackedStruct` planning report (`E1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PerceusFunctionReport {
+    pub function_name: String,
+    pub filename: String,
+    pub span: PerceusReportSpan,
+    pub is_root: bool,
+    pub declared_ownership: DeclaredOwnership,
+    pub granted_unique: bool,
+    pub granted_tree_unique: bool,
+    pub borrow_args: u8,
+    pub granted_tree_borrow: bool,
+    pub packed_new: usize,
+    pub packed_reuse: usize,
+    pub reuse_spread: usize,
+    pub array_ops: usize,
+    pub sroa_elided: usize,
+    pub escaped_reads: usize,
+    pub subtree_object_escapes: usize,
+    pub fallback_obj: usize,
+    pub fallback_spread: usize,
+    pub issues: Vec<PerceusFallbackIssue>,
+}
+
+impl PerceusFunctionReport {
+    /// Whether the function satisfied its [`DeclaredOwnership`] without object-subtree escapes or copy fallbacks.
+    #[must_use]
+    pub fn declared_granted(&self) -> bool {
+        match self.declared_ownership {
+            DeclaredOwnership::Inferred => true,
+            DeclaredOwnership::TreeUniqueInOut => {
+                self.granted_unique
+                    && self.granted_tree_unique
+                    && self.subtree_object_escapes == 0
+                    && self.fallback_spread == 0
+                    && !self.issues.iter().any(|i| {
+                        matches!(
+                            i.kind,
+                            PerceusIssueKind::DeclaredOwnershipNotGranted
+                                | PerceusIssueKind::ParameterEscape
+                                | PerceusIssueKind::SubtreeEscape
+                                | PerceusIssueKind::SpreadCopyFallback
+                                | PerceusIssueKind::ArrayCopyFallback
+                                | PerceusIssueKind::FrameLimitExceeded
+                        )
+                    })
+            }
+            DeclaredOwnership::TreeBorrow => {
+                (self.borrow_args & 1) != 0
+                    && self.granted_tree_borrow
+                    && self.subtree_object_escapes == 0
+                    && !self.issues.iter().any(|i| {
+                        matches!(
+                            i.kind,
+                            PerceusIssueKind::DeclaredOwnershipNotGranted
+                                | PerceusIssueKind::ParameterEscape
+                                | PerceusIssueKind::SubtreeEscape
+                                | PerceusIssueKind::TreeBorrowDisqualified
+                                | PerceusIssueKind::FrameLimitExceeded
+                        )
+                    })
+            }
         }
     }
 }

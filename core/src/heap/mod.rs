@@ -35,6 +35,7 @@ use self::object::{
     ObjectKind, PayloadArenas, flags,
 };
 use self::packed::PackedStore;
+pub use self::report::TelemetrySnapshot;
 use self::string::{AtomKeep, StringRecord, StringRepr};
 use self::symbol::SymbolRecord;
 use self::values::{Range, ValueHeap};
@@ -394,6 +395,54 @@ impl Heap {
         &self.atoms
     }
 
+    /// Always-on allocation, GC, Perceus, and VM instruction telemetry (`E7`, `E9`).
+    pub fn telemetry(&self) -> TelemetrySnapshot {
+        TelemetrySnapshot {
+            alloc_count: self.gc.total_alloc_count,
+            alloc_bytes: self.gc.total_alloc_bytes,
+            gc_collections: self
+                .gc
+                .stats
+                .collections
+                .saturating_sub(self.gc.gc_collections_baseline),
+            saturated_allocs: self.objects.saturated_count()
+                + self.strings.saturated_count()
+                + self.packed.saturated_count(),
+            perceus_saturations: self.objects.perceus_saturations()
+                + self.strings.perceus_saturations()
+                + self.packed.perceus_saturations(),
+            live_objects: self.objects.live_count(),
+            live_packed_structs: self.packed.live_count(),
+            live_strings: self.strings.live_count(),
+            live_bytes: self.used_bytes(),
+            reserved_bytes: self.bytes(),
+            executed_instructions: self.vm.executed_instructions,
+        }
+    }
+
+    /// Resets cumulative allocation, saturation, GC delta, and instruction counters to zero,
+    /// and enables development instruction counting (`E9`).
+    pub fn reset_telemetry(&mut self) {
+        self.gc.total_alloc_count = 0;
+        self.gc.total_alloc_bytes = 0;
+        self.gc.gc_collections_baseline = self.gc.stats.collections;
+        self.objects.reset_telemetry();
+        self.strings.reset_telemetry();
+        self.packed.reset_telemetry();
+        self.vm.executed_instructions = 0;
+        self.vm.count_instructions = true;
+    }
+
+    /// Enables or disables development bytecode instruction counting (`E9`).
+    pub fn set_instruction_counting(&mut self, enabled: bool) {
+        self.vm.count_instructions = enabled;
+    }
+
+    /// Whether development bytecode instruction counting (`E9`) is enabled.
+    pub fn instruction_counting_enabled(&self) -> bool {
+        self.vm.count_instructions
+    }
+
     pub fn live_objects(&self) -> usize {
         self.objects.live_count()
     }
@@ -413,7 +462,8 @@ impl Heap {
     /// True while any Perceus-tracked object, string, or packed struct holds `rc < RC_SATURATED`.
     #[inline(always)]
     pub fn has_unique(&self) -> bool {
-        self.objects.has_unique() || self.strings.has_unique() || self.packed.has_unique()
+        (self.objects.unique_count() | self.strings.unique_count() | self.packed.unique_count())
+            != 0
     }
 
     pub fn is_live(&self, value: Value) -> bool {
@@ -448,30 +498,86 @@ impl Heap {
             ..Need::default()
         };
         self.safepoint(&need, keep)?;
-        Ok(self.packed.alloc_in(schema, initial_rc, &mut self.gc.room))
+        let allocated = self.packed.alloc_in(schema, initial_rc, &mut self.gc.room);
+        if allocated.is_some() {
+            self.gc.total_alloc_count += 1;
+        }
+        Ok(allocated)
     }
 
-    /// Deep-clones a clean `PackedStruct` or plain dense `Array` tree into
-    /// brand-new unaliased `RC_UNIQUE_LEAF` / `RC_UNIQUE_PARENT` slots and
-    /// arrays, saturating any non-packed/non-plain-array leaf values.
+    /// Deep-clones a clean `PackedStruct`, plain `Ordinary` data object, plain
+    /// dense `Array`, or non-atom `String` tree into brand-new unaliased
+    /// `RC_UNIQUE_LEAF` / `RC_UNIQUE_PARENT` records, saturating `root` and any
+    /// non-packed/non-plain leaf values.
     pub(crate) fn clone_unique_packed_tree(
         &mut self,
         root: Value,
+        object_proto: ObjectId,
         array_proto: ObjectId,
     ) -> Result<Value, HeapError> {
         self.saturate_value_rc(root);
-        self.clone_unique_packed_inner(root, array_proto, 0)
+        self.clone_unique_packed_inner(root, object_proto, array_proto, 0)
+    }
+
+    /// Deep-clones `root` into a brand-new unaliased `RC_UNIQUE_LEAF` /
+    /// `RC_UNIQUE_PARENT` tree **without** saturating `root`'s own `PackedStruct`,
+    /// plain `Ordinary` object, plain `Array`, or non-atom `String` nodes (`E2`
+    /// `step_linear_atomic`). Only shared opaque leaves are saturated.
+    pub(crate) fn clone_unique_packed_tree_preserving_src(
+        &mut self,
+        root: Value,
+        object_proto: ObjectId,
+        array_proto: ObjectId,
+    ) -> Result<Value, HeapError> {
+        self.clone_unique_packed_inner(root, object_proto, array_proto, 0)
+    }
+
+    fn is_pure_ordinary_data_shape(&self, object_proto: ObjectId, shape_id: ShapeId) -> bool {
+        let shape = self.shape(shape_id);
+        if shape.is_dictionary()
+            || shape.kind != ObjectKind::Ordinary
+            || shape.prototype != Some(object_proto)
+        {
+            return false;
+        }
+        let mut cur = shape;
+        while cur.count > 0 {
+            if cur.flags != crate::shape::PropertyFlags::DEFAULT {
+                return false;
+            }
+            cur = self.shape(cur.parent.expect("non-root shape has a parent"));
+        }
+        true
     }
 
     fn clone_unique_packed_inner(
         &mut self,
         value: Value,
+        object_proto: ObjectId,
         array_proto: ObjectId,
         depth: u8,
     ) -> Result<Value, HeapError> {
+        if !value.is_heap() {
+            return Ok(value);
+        }
         if depth >= 16 {
             self.saturate_value_rc(value);
             return Ok(value);
+        }
+        if let Some(str_id) = value.as_string() {
+            if self.strings.get(str_id.0).is_atom {
+                return Ok(value);
+            }
+            let mark = self.roots.stack.mark();
+            self.roots.stack.push(value);
+            let repr = self.string(str_id).repr().clone();
+            let alloc_res = self.alloc_string_repr(repr);
+            self.roots.stack.truncate(mark);
+            let new_str = alloc_res?;
+            if !self.strings.get(new_str.0).is_atom {
+                self.strings.set_unique_rc(new_str.0);
+            }
+            return Ok(Value::string(new_str));
         }
         if let Some(sid) = value.as_struct() {
             let schema = sid.schema();
@@ -490,7 +596,12 @@ impl Heap {
             let mut has_unique_child = false;
             for i in 0..count {
                 let orig_field = self.packed.slab(schema).get_field(sid.slot(), i);
-                match self.clone_unique_packed_inner(orig_field, array_proto, depth + 1) {
+                match self.clone_unique_packed_inner(
+                    orig_field,
+                    object_proto,
+                    array_proto,
+                    depth + 1,
+                ) {
                     Ok(cf) => {
                         if self.is_unique_value(cf) {
                             has_unique_child = true;
@@ -538,9 +649,9 @@ impl Heap {
             };
         }
 
-        if let Some(arr_id) = value.as_object() {
+        if let Some(obj_id) = value.as_object() {
             let array_root_shape = self.root_shape(Some(array_proto), ObjectKind::Array);
-            let header = *self.objects.get(arr_id.index());
+            let header = *self.objects.get(obj_id.index());
             let len = header.payload;
             let elements = header.elements();
             if header.kind == ObjectKind::Array
@@ -550,7 +661,7 @@ impl Heap {
                 && len <= elements.len
                 && len <= 4096
                 && self.holes_writable()
-                && !self.holey.contains(&arr_id.index())
+                && !self.holey.contains(&obj_id.index())
                 && (0..len).all(|i| !self.values.get(elements, i).is_empty())
             {
                 let count = len as usize;
@@ -559,9 +670,14 @@ impl Heap {
                 let mut cloned_elems = alloc::vec::Vec::with_capacity(count);
                 let mut has_unique_child = false;
                 for i in 0..count {
-                    let cur_elems = self.objects.get(arr_id.index()).elements();
+                    let cur_elems = self.objects.get(obj_id.index()).elements();
                     let orig_elem = self.values.get(cur_elems, i as u32);
-                    match self.clone_unique_packed_inner(orig_elem, array_proto, depth + 1) {
+                    match self.clone_unique_packed_inner(
+                        orig_elem,
+                        object_proto,
+                        array_proto,
+                        depth + 1,
+                    ) {
                         Ok(ce) => {
                             if self.is_unique_value(ce) {
                                 has_unique_child = true;
@@ -600,6 +716,71 @@ impl Heap {
                         Err(err)
                     }
                 };
+            }
+
+            if header.kind == ObjectKind::Ordinary
+                && header.flags == object::flags::EXTENSIBLE
+                && header.elements().len == 0
+                && self.is_pure_ordinary_data_shape(object_proto, header.shape)
+            {
+                let target_shape = header.shape;
+                let width = self.shape(target_shape).width as usize;
+                if width <= crate::bytecode::MAX_PACKED_FIELDS
+                    && header.slots().len as usize >= width
+                {
+                    let mark = self.roots.stack.mark();
+                    self.roots.stack.push(value);
+                    let mut cloned_slots = [Value::UNDEFINED; crate::bytecode::MAX_PACKED_FIELDS];
+                    let mut has_unique_child = false;
+                    for i in 0..width {
+                        let cur_slots = self.objects.get(obj_id.index()).slots();
+                        let orig_slot = self.values.get(cur_slots, i as u32);
+                        match self.clone_unique_packed_inner(
+                            orig_slot,
+                            object_proto,
+                            array_proto,
+                            depth + 1,
+                        ) {
+                            Ok(cs) => {
+                                if self.is_unique_value(cs) {
+                                    has_unique_child = true;
+                                }
+                                cloned_slots[i] = cs;
+                                self.roots.stack.push(cs);
+                            }
+                            Err(err) => {
+                                self.roots.stack.truncate(mark);
+                                for &prev in &cloned_slots[..i] {
+                                    self.drop_perceus_value(prev);
+                                }
+                                return Err(err);
+                            }
+                        }
+                    }
+                    let alloc_res =
+                        self.alloc_object(ObjectKind::Ordinary, Some(object_proto), width as u32);
+                    self.roots.stack.truncate(mark);
+                    return match alloc_res {
+                        Ok(new_obj) => {
+                            self.objects.get_mut(new_obj.index()).shape = target_shape;
+                            let new_slots = self.objects.get(new_obj.index()).slots();
+                            for (i, &cs) in cloned_slots[..width].iter().enumerate() {
+                                self.values.set(new_slots, i as u32, cs);
+                            }
+                            self.objects.set_unique_rc(new_obj.index());
+                            if has_unique_child {
+                                self.objects.mark_unique_parent(new_obj.index());
+                            }
+                            Ok(Value::object(new_obj))
+                        }
+                        Err(err) => {
+                            for &cs in &cloned_slots[..width] {
+                                self.drop_perceus_value(cs);
+                            }
+                            Err(err)
+                        }
+                    };
+                }
             }
         }
 
@@ -778,12 +959,14 @@ impl Heap {
 
     #[inline]
     pub fn set_internal_slot(&mut self, object: ObjectId, slot: usize, value: Value) {
+        self.saturate_value_rc(value);
         self.internal_mut(object).slots[slot] = value;
     }
 
     /// Appends `value` to the internal slots of `object` (a collection's
     /// entries, a promise's reactions), charging the growth to the trigger.
     pub fn push_internal_slot(&mut self, object: ObjectId, value: Value) -> Result<(), HeapError> {
+        self.saturate_value_rc(value);
         let internal = self.internal(object);
         if internal.slots.len() == internal.slots.capacity() {
             let extra = internal.slots.capacity().max(4) * 8;
@@ -833,6 +1016,7 @@ impl Heap {
             kind,
             flags: flags::EXTENSIBLE,
         };
+        self.gc.total_alloc_count += 1;
         Ok(ObjectId(self.objects.alloc(header, &mut self.gc.room)))
     }
 
@@ -873,6 +1057,7 @@ impl Heap {
             object_flags |= flags::CALLABLE;
         }
         let header = ObjectHeader::new(kind, shape, slots, elements, payload, object_flags);
+        self.gc.total_alloc_count += 1;
         Ok(ObjectId(self.objects.alloc(header, &mut self.gc.room)))
     }
 
@@ -1054,6 +1239,38 @@ impl Heap {
     #[inline]
     pub fn holes_writable(&self) -> bool {
         self.holes_writable
+    }
+
+    /// Ensures `object`'s dense elements buffer has capacity for at least
+    /// `min_cap` slots without changing `payload` (`length`), rooting `object`
+    /// and `extra_keep` across any collection without saturating Perceus RCs.
+    pub(crate) fn ensure_element_capacity(
+        &mut self,
+        object: ObjectId,
+        min_cap: u32,
+        extra_keep: Value,
+    ) -> Result<Range, HeapError> {
+        let elements = self.objects.get(object.0).elements();
+        if min_cap <= elements.len {
+            return Ok(elements);
+        }
+        let grown = if elements.len < 1024 {
+            elements.len * 2
+        } else {
+            values::next_class_len(elements.len)
+        };
+        let new_len = grown.max(min_cap).max(4);
+        self.safepoint(
+            &Need {
+                values: [new_len, 0],
+                ..Need::default()
+            },
+            &[Value::object(object), extra_keep],
+        )?;
+        let current = self.objects.get(object.0).elements();
+        let grown_range = self.values.grow(current, new_len, &mut self.gc.room);
+        self.objects.get_mut(object.0).set_elements(grown_range);
+        Ok(grown_range)
     }
 
     pub fn push_element(&mut self, array: ObjectId, value: Value) -> Result<(), HeapError> {
@@ -1388,6 +1605,7 @@ impl Heap {
             ..Need::default()
         };
         self.safepoint(&need, &[])?;
+        self.gc.total_alloc_count += 1;
         Ok(StringId(self.strings.alloc(record, &mut self.gc.room)))
     }
 
@@ -1493,6 +1711,7 @@ impl Heap {
             ..Need::default()
         };
         self.safepoint(&need, &[Value::string(left), Value::string(right)])?;
+        self.gc.total_alloc_count += 1;
         let record = StringRecord::rope(len as u32, one_byte);
         let id = self.strings.alloc(record, &mut self.gc.room);
         self.ropes.insert(id, (left, right));
@@ -1681,6 +1900,7 @@ impl Heap {
             self.symbols.free(id);
             return Err(HeapError::OutOfMemory);
         }
+        self.gc.total_alloc_count += 1;
         Ok(SymbolId(id))
     }
 
@@ -1706,6 +1926,7 @@ impl Heap {
             negative: negative && !limbs.is_empty(),
             limbs,
         };
+        self.gc.total_alloc_count += 1;
         Ok(BigIntId(self.bigints.alloc(record, &mut self.gc.room)))
     }
 

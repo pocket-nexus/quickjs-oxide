@@ -1655,7 +1655,12 @@ fn own_keys_with_arguments(heap: &Heap, object: ObjectId) -> Vec<PropertyKey> {
 /// the keys seen.
 #[inline(never)]
 pub(crate) fn for_in_next(cx: &mut Cx<'_>, iterator: Value) -> Result<Option<Value>, Throw> {
-    let iterator = iterator.as_object().expect("a for-in enumeration");
+    let Some(iterator) = iterator
+        .as_object()
+        .filter(|&id| cx.heap.object_kind(id) == ObjectKind::ForInIterator)
+    else {
+        return Err(error::type_error(cx, "invalid for-in iterator"));
+    };
     loop {
         let heap = &mut *cx.heap;
         let cursor = heap.header(iterator).payload;

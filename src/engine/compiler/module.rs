@@ -42,10 +42,10 @@ use crate::engine::code::module::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) struct ModuleBindingId(pub(super) usize);
+pub(in crate::engine::compiler) struct ModuleBindingId(pub(in crate::engine::compiler) usize);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ModuleDeclarationOrigin {
+pub(in crate::engine::compiler) enum ModuleDeclarationOrigin {
     Var,
     Lexical {
         is_const: bool,
@@ -57,45 +57,45 @@ pub(super) enum ModuleDeclarationOrigin {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ModuleImportKind {
+pub(in crate::engine::compiler) enum ModuleImportKind {
     Named,
     Namespace,
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct IrModuleBinding {
-    pub(super) name: NameId,
-    pub(super) declaration: Option<ModuleDeclarationOrigin>,
-    pub(super) declaration_scope: Option<ScopeId>,
-    pub(super) import: Option<ModuleImportKind>,
-    pub(super) is_import_meta: bool,
-    pub(super) closure_index: Option<u16>,
+pub(in crate::engine::compiler) struct IrModuleBinding {
+    pub(in crate::engine::compiler) name: NameId,
+    pub(in crate::engine::compiler) declaration: Option<ModuleDeclarationOrigin>,
+    pub(in crate::engine::compiler) declaration_scope: Option<ScopeId>,
+    pub(in crate::engine::compiler) import: Option<ModuleImportKind>,
+    pub(in crate::engine::compiler) is_import_meta: bool,
+    pub(in crate::engine::compiler) closure_index: Option<u16>,
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct IrModuleLocalExport {
-    local_name: NameId,
-    export_name: JsString,
-    span: Span,
-    binding: Option<ModuleBindingId>,
+pub(in crate::engine::compiler) struct IrModuleLocalExport {
+    pub(in crate::engine::compiler) local_name: NameId,
+    pub(in crate::engine::compiler) export_name: JsString,
+    pub(in crate::engine::compiler) span: Span,
+    pub(in crate::engine::compiler) binding: Option<ModuleBindingId>,
 }
 
 #[derive(Clone, Debug)]
-struct IrModuleImport {
-    request: crate::engine::code::module::ModuleRequestIndex,
-    import_name: ModuleImportName,
-    binding: ModuleBindingId,
+pub(in crate::engine::compiler) struct IrModuleImport {
+    pub(in crate::engine::compiler) request: crate::engine::code::module::ModuleRequestIndex,
+    pub(in crate::engine::compiler) import_name: ModuleImportName,
+    pub(in crate::engine::compiler) binding: ModuleBindingId,
 }
 
 #[derive(Debug, Default)]
-pub(super) struct IrModule {
-    pub(super) bindings: Vec<IrModuleBinding>,
-    pub(super) declaration_order: Vec<ModuleBindingId>,
-    requested_modules: Vec<ModuleRequest>,
-    imports: Vec<IrModuleImport>,
-    local_exports: Vec<IrModuleLocalExport>,
-    exports: Vec<ModuleExport>,
-    star_exports: Vec<ModuleStarExport>,
+pub(in crate::engine::compiler) struct IrModule {
+    pub(in crate::engine::compiler) bindings: Vec<IrModuleBinding>,
+    pub(in crate::engine::compiler) declaration_order: Vec<ModuleBindingId>,
+    pub(in crate::engine::compiler) requested_modules: Vec<ModuleRequest>,
+    pub(in crate::engine::compiler) imports: Vec<IrModuleImport>,
+    pub(in crate::engine::compiler) local_exports: Vec<IrModuleLocalExport>,
+    pub(in crate::engine::compiler) exports: Vec<ModuleExport>,
+    pub(in crate::engine::compiler) star_exports: Vec<ModuleStarExport>,
 }
 
 impl IrModule {
@@ -219,8 +219,8 @@ impl<'source> Parser<'source> {
         let export_span = self.current().span;
         self.advance()?;
         if self.typescript {
-            // `export declare ...`
-            if self.is_ts_contextual("declare")
+            // `export declare ...` or `export namespace Name { ... }`
+            if (self.is_ts_contextual("declare") || self.is_ts_contextual("namespace"))
                 && let Some(next) = self.peek_next_div_token()
                 && !next.line_terminator_before
                 && self.try_parse_ts_statement(
@@ -235,7 +235,9 @@ impl<'source> Parser<'source> {
                     !n.line_terminator_before && matches!(n.kind, TokenKind::Identifier(_))
                 })
             {
-                return self.parse_ts_interface_declaration();
+                return self.with_module_declaration_export(ModuleDeclarationExport::Named, |p| {
+                    p.parse_ts_interface_declaration()
+                });
             }
             // `export type { A, B } [from '...'];` or `export type Alias = ...;`
             if self.is_ts_contextual("type")
@@ -249,44 +251,85 @@ impl<'source> Parser<'source> {
                     self.advance()?; // `type`
                     if self.is_punctuator(Punctuator::Multiply) {
                         self.advance()?;
+                        let mut star_as = String::new();
                         if self.is_contextual_keyword("as") {
                             self.advance()?;
-                            let _ = self.module_identifier_name()?;
+                            let (nid, _) = self.module_identifier_name()?;
+                            star_as = self.names.name(nid).to_owned();
                         }
                         if !self.is_contextual_keyword("from") {
                             return Err(self.syntax_here("from clause expected"));
                         }
                         self.advance()?;
-                        let _ = self.parse_module_specifier()?;
+                        let spec = self.parse_module_specifier()?;
                         let _ = self.parse_module_import_attributes()?;
+                        #[cfg(feature = "ui")]
+                        if self.ui_mode {
+                            self.ui_meta.type_exports.push(
+                                crate::engine::compiler::ui::front_end::UiTypeExport {
+                                    specifier: Some(spec.specifier.to_utf8_lossy()),
+                                    local: "*".to_owned(),
+                                    exported: star_as,
+                                    is_star: true,
+                                    span: export_span,
+                                },
+                            );
+                        }
+                        #[cfg(not(feature = "ui"))]
+                        let _ = (star_as, spec);
                         return self.consume_statement_terminator();
                     }
                     self.expect_punctuator(Punctuator::LeftBrace)?;
+                    let mut pairs = Vec::new();
                     while !self.is_punctuator(Punctuator::RightBrace) {
-                        let _ = self.module_export_name()?;
-                        if self.is_contextual_keyword("as") {
+                        let local = self.module_export_name()?.to_utf8_lossy();
+                        let exported = if self.is_contextual_keyword("as") {
                             self.advance()?;
-                            let _ = self.module_export_name()?;
-                        }
+                            self.module_export_name()?.to_utf8_lossy()
+                        } else {
+                            local.clone()
+                        };
+                        pairs.push((local, exported));
                         if !self.consume_punctuator(Punctuator::Comma)? {
                             break;
                         }
                     }
                     self.expect_punctuator(Punctuator::RightBrace)?;
+                    let mut from_spec = None;
                     if self.is_contextual_keyword("from") {
                         self.advance()?;
                         let attrs = {
-                            let _ = self.parse_module_specifier()?;
+                            let spec = self.parse_module_specifier()?;
+                            from_spec = Some(spec.specifier.to_utf8_lossy());
                             self.parse_module_import_attributes()?
                         };
                         if matches!(attrs, ModuleImportAttributes::Present(_)) {
                             self.expect_punctuator(Punctuator::RightBrace)?;
                         }
                     }
+                    #[cfg(feature = "ui")]
+                    if self.ui_mode {
+                        for (local, exported) in pairs {
+                            self.ui_meta.type_exports.push(
+                                crate::engine::compiler::ui::front_end::UiTypeExport {
+                                    specifier: from_spec.clone(),
+                                    local,
+                                    exported,
+                                    is_star: false,
+                                    span: export_span,
+                                },
+                            );
+                        }
+                    }
+                    #[cfg(not(feature = "ui"))]
+                    let _ = (pairs, from_spec);
                     return self.consume_statement_terminator();
                 }
                 if matches!(next.kind, TokenKind::Identifier(_)) {
-                    return self.parse_ts_type_alias_declaration();
+                    return self
+                        .with_module_declaration_export(ModuleDeclarationExport::Named, |p| {
+                            p.parse_ts_type_alias_declaration()
+                        });
                 }
             }
             // `export const enum Name { ... }`
@@ -296,7 +339,9 @@ impl<'source> Parser<'source> {
                 })
             {
                 self.advance()?;
-                return self.parse_ts_enum_declaration(true);
+                return self.with_module_declaration_export(ModuleDeclarationExport::Named, |p| {
+                    p.parse_ts_enum_declaration(true)
+                });
             }
             // `export enum Name { ... }`
             if matches!(self.current().kind, TokenKind::Keyword(Keyword::Enum)) {
@@ -363,22 +408,33 @@ impl<'source> Parser<'source> {
                         && !matches!(&n.kind, TokenKind::Identifier(id) if id.raw == "from")))
             })
         {
+            let import_span = self.current().span;
             self.advance()?; // `type`
-            if matches!(self.current().kind, TokenKind::Identifier(_)) {
+            let mut items: Vec<(String, String, bool, Span)> = Vec::new();
+            if let TokenKind::Identifier(id) = self.current().kind {
+                let local = self.identifier_text(&id).into_owned();
+                let sp = self.current().span;
                 self.advance()?;
+                items.push(("default".to_owned(), local, false, sp));
             } else if self.consume_punctuator(Punctuator::Multiply)? {
                 if !self.is_contextual_keyword("as") {
                     return Err(self.syntax_here("expecting 'as'"));
                 }
                 self.advance()?;
-                let _ = self.module_binding_identifier()?;
+                let (nid, sp) = self.module_binding_identifier()?;
+                items.push(("*".to_owned(), self.names.name(nid).to_owned(), true, sp));
             } else if self.consume_punctuator(Punctuator::LeftBrace)? {
                 while !self.is_punctuator(Punctuator::RightBrace) {
-                    let _ = self.module_export_name()?;
-                    if self.is_contextual_keyword("as") {
+                    let sp = self.current().span;
+                    let imported = self.module_export_name()?.to_utf8_lossy();
+                    let local = if self.is_contextual_keyword("as") {
                         self.advance()?;
-                        let _ = self.module_binding_identifier()?;
-                    }
+                        let (nid, _) = self.module_binding_identifier()?;
+                        self.names.name(nid).to_owned()
+                    } else {
+                        imported.clone()
+                    };
+                    items.push((imported, local, false, sp));
                     if !self.consume_punctuator(Punctuator::Comma)? {
                         break;
                     }
@@ -389,11 +445,30 @@ impl<'source> Parser<'source> {
                 return Err(self.syntax_here("from clause expected"));
             }
             self.advance()?;
-            let _ = self.parse_module_specifier()?;
+            let spec = self.parse_module_specifier()?;
             let attrs = self.parse_module_import_attributes()?;
             if matches!(attrs, ModuleImportAttributes::Present(_)) {
                 self.expect_punctuator(Punctuator::RightBrace)?;
             }
+            #[cfg(feature = "ui")]
+            if self.ui_mode {
+                let spec_str = spec.specifier.to_utf8_lossy();
+                for (imported, local, is_namespace, sp) in items {
+                    self.ui_meta.type_imports.push(
+                        crate::engine::compiler::ui::front_end::UiTypeImport {
+                            specifier: spec_str.clone(),
+                            imported,
+                            local,
+                            is_namespace,
+                            span: sp,
+                        },
+                    );
+                }
+            }
+            #[cfg(not(feature = "ui"))]
+            let _ = (import_span, items, spec);
+            #[cfg(feature = "ui")]
+            let _ = import_span;
             return self.consume_statement_terminator();
         }
 
@@ -403,6 +478,8 @@ impl<'source> Parser<'source> {
         }
 
         let mut imports = Vec::new();
+        #[cfg(feature = "ui")]
+        let mut inline_type_imports: Vec<(String, String, Span)> = Vec::new();
         let parse_secondary_clause = if matches!(self.current().kind, TokenKind::Identifier(_)) {
             let (local_name, local_span) = self.module_binding_identifier()?;
             let binding = self.register_module_import_binding(local_name, local_span, false)?;
@@ -464,6 +541,15 @@ impl<'source> Parser<'source> {
                     let binding =
                         self.register_module_import_binding(local_name, local_span, false)?;
                     imports.push((binding, ModuleImportName::Name(import_name)));
+                } else {
+                    #[cfg(feature = "ui")]
+                    if self.ui_mode {
+                        inline_type_imports.push((
+                            import_name.to_utf8_lossy(),
+                            self.names.name(local_name).to_owned(),
+                            local_span,
+                        ));
+                    }
                 }
                 if !self.consume_punctuator(Punctuator::Comma)? {
                     break;
@@ -474,6 +560,25 @@ impl<'source> Parser<'source> {
             return Err(self.syntax_here("default, namespace, or named imports expected"));
         }
         let request_index = self.parse_module_from_clause()?;
+        #[cfg(feature = "ui")]
+        if self.ui_mode && !inline_type_imports.is_empty() {
+            let spec_str = self
+                .module_ir_mut()?
+                .requested_modules
+                .get(request_index.0 as usize)
+                .map_or_else(String::new, |r| r.specifier.to_utf8_lossy());
+            for (imported, local, sp) in inline_type_imports {
+                self.ui_meta.type_imports.push(
+                    crate::engine::compiler::ui::front_end::UiTypeImport {
+                        specifier: spec_str.clone(),
+                        imported,
+                        local,
+                        is_namespace: false,
+                        span: sp,
+                    },
+                );
+            }
+        }
         let module = self.module_ir_mut()?;
         module.imports.extend(
             imports

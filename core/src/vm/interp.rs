@@ -321,16 +321,41 @@ fn rare_op(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn) -> Result<(), Throw> {
     let (register, value) = match insn.op {
         Opcode::NewSpill => (insn.a, new_spill(cx, insn.imm)?),
         Opcode::ClearCell => {
-            let cell = cell(reg(cx, insn.a));
+            let cell = checked_scope(cx, reg(cx, insn.a), 0)?;
             cx.heap.scope_set(cell, 0, 0, Value::EMPTY);
             return Ok(());
         }
+        Opcode::CloseCell => {
+            let old = checked_scope(cx, reg(cx, insn.a), 0)?;
+            let value = cx.heap.scope_get(old, 0, 0);
+            (insn.a, new_cell(cx, value)?)
+        }
+        Opcode::DefineField => {
+            let (object, value) = (reg(cx, insn.a), reg(cx, insn.b));
+            let Some(object) = object.as_object() else {
+                return Err(invalid_bytecode_operand(cx, "expected an object"));
+            };
+            property::define(cx, object, insn.key(), value)?;
+            return Ok(());
+        }
+        Opcode::DefineElem => {
+            let (object, key, value) = (reg(cx, insn.a), reg(cx, insn.b), reg(cx, insn.c));
+            let Some(object) = object.as_object() else {
+                return Err(invalid_bytecode_operand(cx, "expected an object"));
+            };
+            let key = ops::to_property_key(cx, key)?;
+            property::define(cx, object, key, value)?;
+            return Ok(());
+        }
         Opcode::LoadSlot => {
-            let spill = cell(reg(cx, insn.b));
+            let spill = checked_scope(cx, reg(cx, insn.b), insn.imm)?;
             (insn.a, cx.heap.scope_get(spill, 0, insn.imm))
         }
         Opcode::StoreSlot => {
-            let (value, spill) = (reg(cx, insn.a), cell(reg(cx, insn.b)));
+            let (value, spill) = (
+                reg(cx, insn.a),
+                checked_scope(cx, reg(cx, insn.b), insn.imm)?,
+            );
             cx.heap.scope_set(spill, 0, insn.imm, value);
             return Ok(());
         }
@@ -370,7 +395,9 @@ fn rare_op(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn) -> Result<(), Throw> {
         Opcode::InitField => {
             let object = reg(cx, insn.a);
             let value = reg(cx, insn.b);
-            let id = object.as_object().expect("a literal object");
+            let Some(id) = object.as_object() else {
+                return Err(invalid_bytecode_operand(cx, "expected a literal object"));
+            };
             if cx.heap.is_unique_value(value) {
                 if crate::heap::arena::is_unique_rc(cx.heap.objects.rc(id.0)) {
                     cx.heap.objects.mark_unique_parent(id.0);
@@ -388,7 +415,9 @@ fn rare_op(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn) -> Result<(), Throw> {
         }
         Opcode::FinishObjectLit => {
             let value = reg(cx, insn.a);
-            let object = value.as_object().expect("a literal object");
+            let Some(object) = value.as_object() else {
+                return Err(invalid_bytecode_operand(cx, "expected a literal object"));
+            };
             let creator = unit.code[insn.imm as usize];
             let site = unit.ic_base as usize + creator.c as usize;
             let shape = cx.heap.shape_of(object).index();
@@ -435,7 +464,9 @@ fn rare_op(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn) -> Result<(), Throw> {
         }
         Opcode::SetProto => {
             let (object, prototype) = (reg(cx, insn.a), reg(cx, insn.b));
-            let object = object.as_object().expect("an object");
+            let Some(object) = object.as_object() else {
+                return Err(invalid_bytecode_operand(cx, "expected an object"));
+            };
             if prototype.is_any_object() || prototype.is_null() {
                 super::object::ordinary_set_prototype_of(cx, object, prototype)?;
             }
@@ -443,12 +474,16 @@ fn rare_op(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn) -> Result<(), Throw> {
         }
         Opcode::DefineMethod => {
             let (object, function) = (reg(cx, insn.a), reg(cx, insn.b));
-            let object = object.as_object().expect("an object");
+            let Some(object) = object.as_object() else {
+                return Err(invalid_bytecode_operand(cx, "expected an object"));
+            };
             return define_method(cx, object, insn.key(), function, u32::from(insn.c));
         }
         Opcode::DefineMethodComputed => {
             let (object, key, function) = (reg(cx, insn.a), reg(cx, insn.b), reg(cx, insn.c));
-            let object = object.as_object().expect("an object");
+            let Some(object) = object.as_object() else {
+                return Err(invalid_bytecode_operand(cx, "expected an object"));
+            };
             let key = ops::to_property_key(cx, key)?;
             return define_method(cx, object, key, function, insn.imm);
         }
@@ -515,6 +550,7 @@ fn rare_op(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn) -> Result<(), Throw> {
         | Opcode::TakeUniqueSlot
         | Opcode::TakeUniqueElem
         | Opcode::ReuseArrayWith
+        | Opcode::ReuseArrayOp
         | Opcode::IsUniqueFieldSpread => {
             return super::packed_op::packed_op(cx, frame, unit, insn);
         }
@@ -535,7 +571,9 @@ pub(super) fn define_method(
     method_flags: u32,
 ) -> Result<(), Throw> {
     use crate::bytecode::opcode::method;
-    let function_object = function.as_object().expect("a method closure");
+    let Some(function_object) = function.as_object() else {
+        return Err(invalid_bytecode_operand(cx, "expected a method closure"));
+    };
     if cx.heap.object_kind(function_object) == ObjectKind::Function {
         cx.heap.function_record_mut(function_object).home_object = object.index();
     }
@@ -946,6 +984,12 @@ pub(super) fn call_from_rust(
     base: usize,
     argc: usize,
 ) -> Result<Value, Throw> {
+    if cx.heap.vm.non_retaining_depth != 0 {
+        return Err(error::type_error(
+            cx,
+            "non-retaining host function must not re-enter JavaScript",
+        ));
+    }
     match callee(cx.heap, function) {
         Callee::Bytecode(object, bytecode) => {
             cx.heap.vm.frameless_native = false;
@@ -996,6 +1040,17 @@ pub(super) fn call_linear_from_rust(
     base: usize,
     argc: usize,
 ) -> Result<Value, Throw> {
+    if cx.heap.vm.non_retaining_depth != 0 {
+        if argc >= 1 {
+            let leftover = cx.heap.vm.registers[base + 1];
+            cx.heap.vm.registers[base + 1] = Value::UNDEFINED;
+            cx.heap.drop_perceus_value(leftover);
+        }
+        return Err(error::type_error(
+            cx,
+            "non-retaining host function must not re-enter JavaScript",
+        ));
+    }
     match callee(cx.heap, function) {
         Callee::Bytecode(object, bytecode) => {
             cx.heap.vm.frameless_native = false;
@@ -1065,6 +1120,15 @@ pub(super) fn call_borrow_from_rust(
     base: usize,
     argc: usize,
 ) -> Result<Value, Throw> {
+    if cx.heap.vm.non_retaining_depth != 0 {
+        if argc >= 1 {
+            cx.heap.vm.registers[base + 1] = Value::UNDEFINED;
+        }
+        return Err(error::type_error(
+            cx,
+            "non-retaining host function must not re-enter JavaScript",
+        ));
+    }
     match callee(cx.heap, function) {
         Callee::Bytecode(object, bytecode) => {
             cx.heap.vm.frameless_native = false;
@@ -1106,6 +1170,15 @@ pub(super) fn call_borrow_from_rust(
             };
             cx.heap.vm.leave_native();
             result
+        }
+        Callee::Native(Native::HostFunction)
+            if native::is_non_retaining_host_fn(cx.heap, function) =>
+        {
+            let res = call_from_rust(cx, function, base, argc);
+            if argc >= 1 {
+                cx.heap.vm.registers[base + 1] = Value::UNDEFINED;
+            }
+            res
         }
         _ => {
             if argc >= 1 {
@@ -1186,6 +1259,12 @@ pub(super) fn construct_from_rust(
     argc: usize,
     new_target: Value,
 ) -> Result<Value, Throw> {
+    if cx.heap.vm.non_retaining_depth != 0 {
+        return Err(error::type_error(
+            cx,
+            "non-retaining host function must not re-enter JavaScript",
+        ));
+    }
     match callee(cx.heap, function) {
         Callee::Bytecode(object, bytecode) => {
             let unit_id = cx.heap.bytecode_unit(bytecode);
@@ -1337,26 +1416,73 @@ fn new_spill(cx: &mut Cx<'_>, slots: u32) -> Result<Value, Throw> {
     Ok(Value::object(spill.object()))
 }
 
-#[inline]
-fn cell(value: Value) -> ScopeId {
-    ScopeId(value.as_object().expect("a cell").index())
+#[cold]
+#[inline(never)]
+fn invalid_bytecode_operand(cx: &mut Cx<'_>, message: &str) -> Throw {
+    error::type_error(cx, message)
 }
 
-/// The cell of capture `index` of the running function.
+#[cold]
+#[inline(never)]
+fn invalid_cell_operand(cx: &mut Cx<'_>) -> Throw {
+    error::type_error(cx, "invalid scope cell")
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_return_target(cx: &mut Cx<'_>) -> Throw {
+    error::type_error(cx, "invalid return target")
+}
+
 #[inline(always)]
-fn captured_cell(
+fn try_scope_slot0(objects: &Arena<ObjectHeader>, value: Value) -> Option<u32> {
+    let obj = value.as_object()?;
+    let header = objects.get(obj.index());
+    if header.kind == ObjectKind::Scope && header.slots_log != u8::MAX {
+        return Some(header.slots_start);
+    }
+    None
+}
+
+fn checked_scope(cx: &mut Cx<'_>, value: Value, slot: u32) -> Result<ScopeId, Throw> {
+    if let Some(obj) = value.as_object() {
+        let header = cx.heap.objects.get(obj.index());
+        if header.kind == ObjectKind::Scope && slot < header.slots().len {
+            return Ok(ScopeId(obj.index()));
+        }
+    }
+    Err(invalid_bytecode_operand(cx, "invalid scope cell"))
+}
+
+/// Value-heap slot 0 of capture `index` of the running bytecode function.
+///
+/// Closure creation (`make_closure`, `closure_over_captures`, and `vm::module`)
+/// allocates `FunctionRecord::scope` with at least `unit.captures.len()` slots
+/// and validates every non-placeholder entry as a `Scope` cell with `>= 1` slot,
+/// while `validate` guarantees `index < unit.captures.len()`.
+#[inline(always)]
+fn try_captured_cell_slot0(
     objects: &Arena<ObjectHeader>,
     functions: &Arena<FunctionRecord>,
     values: &ValueHeap,
     function: ObjectId,
     index: u32,
-) -> ScopeId {
+) -> Option<u32> {
     let function = objects.get(function.index());
     debug_assert_eq!(function.kind, ObjectKind::Function);
     let captures = functions.get(function.payload).scope;
-    debug_assert_ne!(captures, NONE, "a closure with captures");
-    let captures = objects.get(captures).slots();
-    cell(values.get(captures, index))
+    if captures == NONE {
+        return None;
+    }
+    let captures_header = objects.get(captures);
+    debug_assert!(index < captures_header.slots_len());
+    let cell = values
+        .get_at(captures_header.slots_start + index)
+        .as_object()?;
+    let cell_header = objects.get(cell.index());
+    debug_assert_eq!(cell_header.kind, ObjectKind::Scope);
+    debug_assert_ne!(cell_header.slots_log, u8::MAX);
+    Some(cell_header.slots_start)
 }
 
 /// `MakeClosure`: a function over child `index` of the running unit, with the
@@ -1381,16 +1507,29 @@ fn make_closure(cx: &mut Cx<'_>, unit: &CodeUnit, index: u32) -> Result<Value, T
                 let value = match *capture {
                     Capture::None => Value::UNDEFINED,
                     Capture::Register(register) => {
-                        cx.heap.vm.registers[frame.base as usize + register as usize]
+                        let val = cx.heap.vm.registers[frame.base as usize + register as usize];
+                        checked_scope(cx, val, 0)?;
+                        val
                     }
                     Capture::Slot(slot) => {
-                        let spill = cx.heap.vm.registers
+                        let spill_val = cx.heap.vm.registers
                             [frame.base as usize + unit.spill_register as usize];
-                        cx.heap.scope_get(cell(spill), 0, u32::from(slot))
+                        let spill = checked_scope(cx, spill_val, u32::from(slot))?;
+                        let val = cx.heap.scope_get(spill, 0, u32::from(slot));
+                        checked_scope(cx, val, 0)?;
+                        val
                     }
                     Capture::Outer(outer) => {
-                        let captures = cx.heap.function_scope(frame.function).expect("captures");
-                        cx.heap.scope_get(captures, 0, u32::from(outer))
+                        let Some(captures) = cx.heap.function_scope(frame.function) else {
+                            return Err(invalid_bytecode_operand(cx, "missing closure scope"));
+                        };
+                        let captures =
+                            checked_scope(cx, Value::object(captures.object()), u32::from(outer))?;
+                        let val = cx.heap.scope_get(captures, 0, u32::from(outer));
+                        if !val.is_undefined() && !val.is_empty() {
+                            checked_scope(cx, val, 0)?;
+                        }
+                        val
                     }
                 };
                 cx.heap.scope_set(scope, 0, slot as u32, value);
@@ -1611,7 +1750,13 @@ pub(crate) fn closure_over_captures(
             for (slot, capture) in child_unit.captures.iter().enumerate() {
                 let value = match (*capture, captures) {
                     (Capture::Outer(outer), Some(captures)) => {
-                        cx.heap.scope_get(captures, 0, u32::from(outer))
+                        let captures =
+                            checked_scope(cx, Value::object(captures.object()), u32::from(outer))?;
+                        let val = cx.heap.scope_get(captures, 0, u32::from(outer));
+                        if !val.is_undefined() && !val.is_empty() {
+                            checked_scope(cx, val, 0)?;
+                        }
+                        val
                     }
                     (Capture::None, _) => Value::UNDEFINED,
                     _ => {
@@ -2110,6 +2255,9 @@ fn clear_dynamic_unit(held: &mut Option<Rc<CodeUnit>>) {
 /// Starts a resumed entry frame by throwing `thrown` at the instruction before
 /// `pc`: its handler takes it, or the frame is popped and the throw returned.
 pub(super) fn run_throwing(cx: &mut Cx<'_>, pc: usize, thrown: Value) -> Result<Value, Throw> {
+    if cx.heap.has_unique() {
+        cx.heap.saturate_value_rc(thrown);
+    }
     let frame = *cx.heap.vm.frames.last().expect("an entry frame");
     let unit = cx.unit(frame.unit);
     let at = pc.saturating_sub(1);
@@ -2292,10 +2440,19 @@ fn special_call<'a>(
             )
         }
         Opcode::CallPerceus => {
-            let function = cx.heap.vm.registers[base + b];
+            let method = (insn.imm & perceus_call::METHOD) != 0;
+            let at = b + usize::from(method);
+            let this = if method {
+                cx.heap.vm.registers[base + b]
+            } else {
+                Value::UNDEFINED
+            };
+            let function = cx.heap.vm.registers[base + at];
             let target = callee(cx.heap, function);
             let argc = insn.c as usize;
             let borrow_mask = (insn.imm & perceus_call::BORROW_MASK) as u8;
+            let drop_mask =
+                ((insn.imm & perceus_call::DROP_MASK) >> perceus_call::DROP_SHIFT) as u8;
             let borrow_only = (insn.imm & perceus_call::BORROW_ONLY) != 0;
             if let Callee::Bytecode(object, bytecode) = target {
                 let id = cx.heap.bytecode_unit(bytecode);
@@ -2312,11 +2469,10 @@ fn special_call<'a>(
                             && matches!(plan, crate::bytecode::call_plan::CallPlan::None)
                             && !cx
                                 .heap
-                                .is_unique_parent_value(cx.heap.vm.registers[base + b + 1])
+                                .is_unique_parent_value(cx.heap.vm.registers[base + at + 1])
                         {
-                            let next_base = base + b;
-                            match prepare_frame(cx, next, next_base, argc, Value::UNDEFINED, object)
-                            {
+                            let next_base = base + at;
+                            match prepare_frame(cx, next, next_base, argc, this, object) {
                                 Ok(end) => {
                                     let next_frame = Frame {
                                         unit: id,
@@ -2349,7 +2505,7 @@ fn special_call<'a>(
                         }
                     } else if borrow_only {
                         let (next, plan) = cx.static_code.call_entry(id);
-                        let next_base = base + b;
+                        let next_base = base + at;
                         let mut any_unique_borrow = false;
                         if cx.heap.has_unique() && borrow_mask != 0 {
                             let unsatisfied = borrow_mask & !next.borrow_args;
@@ -2359,7 +2515,7 @@ fn special_call<'a>(
                             for k in 0..argc.min(8) {
                                 if (borrow_mask & (1 << k)) != 0 {
                                     let arg = cx.heap.vm.registers[next_base + 1 + k];
-                                    if (unsatisfied & (1 << k)) != 0
+                                    if ((unsatisfied | drop_mask) & (1 << k)) != 0
                                         || (!callee_tree && cx.heap.is_unique_parent_value(arg))
                                     {
                                         cx.heap.saturate_value_rc(arg);
@@ -2370,15 +2526,8 @@ fn special_call<'a>(
                             }
                         }
                         if !matches!(plan, crate::bytecode::call_plan::CallPlan::None) {
-                            let value = call_plan::value(
-                                cx,
-                                next,
-                                plan,
-                                next_base,
-                                argc,
-                                Value::UNDEFINED,
-                                object,
-                            );
+                            let value =
+                                call_plan::value(cx, next, plan, next_base, argc, this, object);
                             if !value.is_empty() {
                                 if any_unique_borrow {
                                     for k in 0..argc {
@@ -2393,14 +2542,7 @@ fn special_call<'a>(
                         } else {
                             0
                         };
-                        return match prepare_frame(
-                            cx,
-                            next,
-                            next_base,
-                            argc,
-                            Value::UNDEFINED,
-                            object,
-                        ) {
+                        return match prepare_frame(cx, next, next_base, argc, this, object) {
                             Ok(end) => {
                                 let next_frame = Frame {
                                     unit: id,
@@ -2439,6 +2581,14 @@ fn special_call<'a>(
                     let u = cx.unit(cx.heap.bytecode_unit(bytecode));
                     (u.has(flags::PERCEUS_UNIQUE), u.borrow_args, u.perceus_flags)
                 }
+                Callee::Native(Native::StringConcat) => {
+                    (false, u8::MAX, crate::bytecode::perceus_flags::TREE_BORROW)
+                }
+                Callee::Native(Native::HostFunction)
+                    if native::is_non_retaining_host_fn(cx.heap, function) =>
+                {
+                    (false, u8::MAX, crate::bytecode::perceus_flags::TREE_BORROW)
+                }
                 _ => (false, 0u8, 0u8),
             };
             let callee_tree_param0 =
@@ -2452,17 +2602,19 @@ fn special_call<'a>(
                 && perceus_unique
                 && (!callee_tree_param0 || tree_return);
             if linear_arg0 && cx.heap.has_unique() {
-                let arg0 = cx.heap.vm.registers[base + b + 1];
+                let arg0 = cx.heap.vm.registers[base + at + 1];
                 if !linear_ok || (!callee_tree_param0 && cx.heap.is_unique_parent_value(arg0)) {
                     cx.heap.saturate_value_rc(arg0);
                 }
             }
             let mut active_borrows = false;
+            let is_bytecode_callee = matches!(target, Callee::Bytecode(..));
             if cx.heap.has_unique() && borrow_mask != 0 {
-                let unsatisfied_borrows = borrow_mask & !callee_borrow;
+                let unsatisfied_borrows =
+                    (borrow_mask & !callee_borrow) | if is_bytecode_callee { drop_mask } else { 0 };
                 for k in 0..argc.min(8) {
                     if (borrow_mask & (1 << k)) != 0 {
-                        let arg = cx.heap.vm.registers[base + b + 1 + k];
+                        let arg = cx.heap.vm.registers[base + at + 1 + k];
                         if (unsatisfied_borrows & (1 << k)) != 0
                             || (!callee_tree_borrow && cx.heap.is_unique_parent_value(arg))
                         {
@@ -2473,19 +2625,22 @@ fn special_call<'a>(
                     }
                 }
             }
-            let called = invoke::<false, false>(
-                cx,
-                frame,
-                unit,
-                function,
-                target,
-                b,
-                Value::UNDEFINED,
-                argc,
-                pc,
-                insn.a,
-                None,
-            );
+            let is_string_concat = matches!(target, Callee::Native(Native::StringConcat));
+            let unique_ret = (insn.imm & perceus_call::UNIQUE_RETURN) != 0;
+            let mut fast_concat_fresh = true;
+            let called = if is_string_concat && let Some(first_sid) = this.as_string() {
+                let res =
+                    ops::string_method_concat_fast(cx, first_sid, base + at + 1, argc, unique_ret)
+                        .map(|(v, fresh)| {
+                            fast_concat_fresh = fresh;
+                            v
+                        });
+                complete_call(cx, frame_end(frame, unit), res, false)
+            } else {
+                invoke::<false, false>(
+                    cx, frame, unit, function, target, at, this, argc, pc, insn.a, None,
+                )
+            };
             match called {
                 Called::Entered(_) => {
                     let mut extra_flags = 0u8;
@@ -2503,14 +2658,41 @@ fn special_call<'a>(
                     }
                 }
                 _ => {
+                    if unique_ret
+                        && is_string_concat
+                        && fast_concat_fresh
+                        && let Called::Value(val) = called
+                        && let Some(sid) = val.as_string()
+                        && !cx.heap.strings.get(sid.0).is_atom
+                    {
+                        let keep_u = !unit.has(flags::PERCEUS_UNIQUE)
+                            || frame.flags & frame_flags::PERCEUS_CALL != 0;
+                        if keep_u {
+                            cx.heap.strings.set_unique_rc(sid.0);
+                        }
+                    }
                     if linear_ok {
-                        let leftover = cx.heap.vm.registers[base + b + 1];
-                        cx.heap.vm.registers[base + b + 1] = Value::UNDEFINED;
+                        let leftover = cx.heap.vm.registers[base + at + 1];
+                        cx.heap.vm.registers[base + at + 1] = Value::UNDEFINED;
                         cx.heap.drop_perceus_value(leftover);
+                    }
+                    if drop_mask != 0 && cx.heap.has_unique() {
+                        for k in 0..argc.min(8) {
+                            if (drop_mask & (1 << k)) != 0 {
+                                let slot = base + at + 1 + k;
+                                let v = cx.heap.vm.registers[slot];
+                                cx.heap.vm.registers[slot] = Value::UNDEFINED;
+                                if !matches!(called, Called::Value(ret) if ret == v)
+                                    && !matches!(called, Called::Threw(Throw(th)) if th == v)
+                                {
+                                    cx.heap.drop_perceus_value(v);
+                                }
+                            }
+                        }
                     }
                     if linear_ok || active_borrows {
                         for k in 0..argc {
-                            cx.heap.vm.registers[base + b + 1 + k] = Value::UNDEFINED;
+                            cx.heap.vm.registers[base + at + 1 + k] = Value::UNDEFINED;
                         }
                     }
                 }
@@ -2580,6 +2762,20 @@ fn local_binding_error(cx: &mut Cx<'_>, insn: Insn) -> Throw {
 /// every arm that calls into the heap copies its operands out first and
 /// takes the window again afterwards (`set!`, `write!`, and the common tail).
 pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
+    if cx.heap.vm.count_instructions {
+        return run_at_counted(cx, start);
+    }
+    run_loop::<false>(cx, start)
+}
+
+#[cold]
+#[inline(never)]
+fn run_at_counted(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
+    run_loop::<true>(cx, start)
+}
+
+#[inline(always)]
+fn run_loop<const COUNT_INSNS: bool>(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
     let entry = top_frame(&cx.heap.vm.frames);
 
     // The running unit: borrowed from the code store, or from `held`, which
@@ -2721,6 +2917,9 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
         // locally so their inputs can be decoded together.
         let insn = &code[pc];
         pc += 1;
+        if COUNT_INSNS {
+            cx.heap.vm.executed_instructions += 1;
+        }
         let resume = 'restore: {
             let outcome: Result<(), Throw> = 'op: {
                 match insn.op {
@@ -3098,8 +3297,15 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         continue 'dispatch;
                     }
                     Opcode::Ret => {
-                        pc = reg!(insn.a).as_int32().expect("a gosub return index") as usize;
-                        continue 'dispatch;
+                        if let Some(next_pc) = reg!(insn.a)
+                            .as_int32()
+                            .and_then(|idx| usize::try_from(idx).ok())
+                            .filter(|&idx| idx < code.len())
+                        {
+                            pc = next_pc;
+                            continue 'dispatch;
+                        }
+                        Err(invalid_return_target(cx))
                     }
                     Opcode::JLt
                     | Opcode::JLte
@@ -3204,11 +3410,6 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             fill,
                         )
                     }
-                    Opcode::DefineField => {
-                        let (object, value) = (reg!(insn.a), reg!(insn.b));
-                        let object = object.as_object().expect("an object");
-                        property::define(cx, object, insn.key(), value)
-                    }
                     Opcode::GetElem => {
                         let insn = *insn;
                         let (object, key) = (reg!(insn.b), reg!(insn.c));
@@ -3285,12 +3486,6 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             property::set(cx, object, key, value, unit.has(flags::STRICT))
                         })
                     }
-                    Opcode::DefineElem => {
-                        let (object, key, value) = (reg!(insn.a), reg!(insn.b), reg!(insn.c));
-                        let object = object.as_object().expect("an object");
-                        ops::to_property_key(cx, key)
-                            .and_then(|key| property::define(cx, object, key, value))
-                    }
                     Opcode::DeleteElem => {
                         let (object, key) = (reg!(insn.b), reg!(insn.c));
                         let result = ops::to_property_key(cx, key).and_then(|key| {
@@ -3346,55 +3541,56 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         write!('dispatch, insn.a, new_cell(cx, value))
                     }
                     Opcode::NewCellEmpty => write!('dispatch, insn.a, new_cell(cx, Value::EMPTY)),
-                    Opcode::CloseCell => {
-                        let old = cell(reg!(insn.a));
-                        let value = cx.heap.scope_get(old, 0, 0);
-                        write!('dispatch, insn.a, new_cell(cx, value))
-                    }
                     Opcode::LoadCell => {
-                        let cell = cell(reg!(insn.b));
-                        let slots = cx.heap.objects.get(cell.index()).slots();
-                        reg!(insn.a) = cx.heap.values.get(slots, 0);
-                        continue 'dispatch;
-                    }
-                    Opcode::StoreCell => {
-                        let (cell, value) = (cell(reg!(insn.a)), reg!(insn.b));
-                        let slots = cx.heap.objects.get(cell.index()).slots();
-                        cx.heap.values.set(slots, 0, value);
-                        continue 'dispatch;
-                    }
-                    Opcode::CheckCellInit => {
-                        let cell = cell(reg!(insn.a));
-                        let slots = cx.heap.objects.get(cell.index()).slots();
-                        if !cx.heap.values.get(slots, 0).is_empty() {
+                        if let Some(slot) = try_scope_slot0(&cx.heap.objects, reg!(insn.b)) {
+                            reg!(insn.a) = cx.heap.values.get_at(slot);
                             continue 'dispatch;
                         }
-                        Err(local_binding_error(cx, *insn))
+                        Err(invalid_cell_operand(cx))
+                    }
+                    Opcode::StoreCell => {
+                        if let Some(slot) = try_scope_slot0(&cx.heap.objects, reg!(insn.a)) {
+                            cx.heap.values.set_at(slot, reg!(insn.b));
+                            continue 'dispatch;
+                        }
+                        Err(invalid_cell_operand(cx))
+                    }
+                    Opcode::CheckCellInit => {
+                        if let Some(slot) = try_scope_slot0(&cx.heap.objects, reg!(insn.a)) {
+                            if !cx.heap.values.get_at(slot).is_empty() {
+                                continue 'dispatch;
+                            }
+                            Err(local_binding_error(cx, *insn))
+                        } else {
+                            Err(invalid_cell_operand(cx))
+                        }
                     }
                     Opcode::LoadCaptured => {
-                        let cell = captured_cell(
+                        if let Some(slot) = try_captured_cell_slot0(
                             &cx.heap.objects,
                             &cx.heap.payloads.functions,
                             &cx.heap.values,
                             current_frame!().function,
                             insn.imm,
-                        );
-                        let slots = cx.heap.objects.get(cell.index()).slots();
-                        reg!(insn.a) = cx.heap.values.get(slots, 0);
-                        continue 'dispatch;
+                        ) {
+                            reg!(insn.a) = cx.heap.values.get_at(slot);
+                            continue 'dispatch;
+                        }
+                        Err(invalid_cell_operand(cx))
                     }
                     Opcode::StoreCaptured => {
                         let value = reg!(insn.a);
-                        let cell = captured_cell(
+                        if let Some(slot) = try_captured_cell_slot0(
                             &cx.heap.objects,
                             &cx.heap.payloads.functions,
                             &cx.heap.values,
                             current_frame!().function,
                             insn.imm,
-                        );
-                        let slots = cx.heap.objects.get(cell.index()).slots();
-                        cx.heap.values.set(slots, 0, value);
-                        continue 'dispatch;
+                        ) {
+                            cx.heap.values.set_at(slot, value);
+                            continue 'dispatch;
+                        }
+                        Err(invalid_cell_operand(cx))
                     }
 
                     Opcode::GetPackedSlot => {
@@ -3457,6 +3653,9 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     // ---- rare forms, out of line ----
                     Opcode::NewSpill
                     | Opcode::ClearCell
+                    | Opcode::CloseCell
+                    | Opcode::DefineField
+                    | Opcode::DefineElem
                     | Opcode::LoadSlot
                     | Opcode::StoreSlot
                     | Opcode::NewArguments
@@ -3488,6 +3687,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     | Opcode::TakeUniqueSlot
                     | Opcode::TakeUniqueElem
                     | Opcode::ReuseArrayWith
+                    | Opcode::ReuseArrayOp
                     | Opcode::IsUniqueFieldSpread => rare_op(cx, unit, *insn),
                     Opcode::IterStart
                     | Opcode::IterNext
@@ -3743,6 +3943,9 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
 #[cold]
 #[inline(never)]
 fn unwind_catchable(cx: &mut Cx<'_>, thrown: Value, mut at: usize) -> Result<Resume, Throw> {
+    if cx.heap.has_unique() {
+        cx.heap.saturate_value_rc(thrown);
+    }
     loop {
         let frame = top_frame(&cx.heap.vm.frames);
         let unit = cx.unit(frame.unit);
@@ -3799,6 +4002,9 @@ fn unwind_catchable(cx: &mut Cx<'_>, thrown: Value, mut at: usize) -> Result<Res
 #[cold]
 #[inline(never)]
 fn unwind_uncatchable(cx: &mut Cx<'_>, thrown: Value) -> Throw {
+    if cx.heap.has_unique() {
+        cx.heap.saturate_value_rc(thrown);
+    }
     while let Some(done) = cx.heap.vm.pop_frame() {
         if done.flags & frame_flags::PERCEUS_CALL != 0 {
             let slot = done.base as usize + 1;
@@ -4881,7 +5087,12 @@ fn suspend_op(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn, pc: usize) -> Result
             }))
         }
         Opcode::Yield | Opcode::YieldStar => {
-            let record = *cx.heap.vm.active.last().expect("a running generator");
+            let Some(&record) = cx.heap.vm.active.last() else {
+                return Err(invalid_bytecode_operand(
+                    cx,
+                    "yield outside active generator",
+                ));
+            };
             let value = cx.heap.vm.registers[frame.base as usize + insn.a as usize];
             suspend::save_frame(cx, frame, unit, pc as u32, record, suspend::YIELD);
             Ok(finish_return(cx, value))
@@ -4889,12 +5100,12 @@ fn suspend_op(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn, pc: usize) -> Result
         _ => {
             let value = cx.heap.vm.registers[frame.base as usize + insn.a as usize];
             suspend::await_value(cx, value)?;
-            let record = *cx
-                .heap
-                .vm
-                .active
-                .last()
-                .expect("a running async activation");
+            let Some(&record) = cx.heap.vm.active.last() else {
+                return Err(invalid_bytecode_operand(
+                    cx,
+                    "await outside active async frame",
+                ));
+            };
             suspend::save_frame(cx, frame, unit, pc as u32, record, suspend::AWAIT);
             Ok(finish_return(cx, Value::UNDEFINED))
         }

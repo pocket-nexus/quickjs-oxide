@@ -8,6 +8,9 @@ use quickjs_oxide_web_host::WebHost;
 
 use wasm_bindgen::prelude::*;
 
+mod ui_wasm;
+pub use ui_wasm::UiSession;
+
 const SCRIPT_FILENAME: &str = "<input>";
 const WEB_CAN_BLOCK: bool = false;
 /// Nested re-entries the engine may make. A WebAssembly host's machine stack
