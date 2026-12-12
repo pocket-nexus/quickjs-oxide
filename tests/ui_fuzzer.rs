@@ -1,7 +1,9 @@
 #![cfg(feature = "ui")]
-//! Adversarial Differential Matrices & True Recursive JSX/Model/Tx Grammar Fuzzer
-//! (`Optimized` vs `Reference` on `TreeUiHost` with `canonical_f64_bits` checksums,
-//! exact `live_node_count()` / `mounted_node_count()` leak detection, and zero silent drops).
+//! Differential tests for generated JSX, transactions and adversarial UI programs.
+//! Compare the optimized backend with the reference backend on `TreeUiHost`.
+
+#[path = "ui_fuzzer/transactions.rs"]
+mod transactions;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -61,11 +63,11 @@ impl DiffHost {
         self.drv.backend().collect_visible_text()
     }
 
-    fn run_tick(&mut self, buttons: u32) {
+    fn run_tick(&mut self, buttons: u32) -> ui_host::TickOutcome {
         let t = self.tick;
         self.tick += 1;
         let inp = ui_host::TickInput::buttons(t, buttons);
-        self.drv.tick(&mut self.rt, inp).unwrap();
+        self.drv.tick(&mut self.rt, inp).unwrap()
     }
 
     fn find_debug_nodes(&mut self, name: &str) -> Vec<u32> {
@@ -117,13 +119,17 @@ impl DiffHost {
         }
         .pack();
         let inp_down = ui_host::TickInput::with_touches(t_down, 0, vec![down], vec![nid as i32]);
-        self.drv.tick(&mut self.rt, inp_down).unwrap();
-
         let t_up = self.tick;
         self.tick += 1;
         // Protocol v1 touch UP edge is signaled by the contact being absent on the next tick.
         let inp_up = ui_host::TickInput::buttons(t_up, 0);
-        self.drv.tick(&mut self.rt, inp_up).unwrap();
+        for input in [inp_down, inp_up] {
+            let out = self.drv.tick(&mut self.rt, input).unwrap();
+            assert!(
+                out.step_error.is_none() && out.view_error.is_none(),
+                "unexpected error pressing {name}[{nth}]: {out:?}"
+            );
+        }
         true
     }
 }
@@ -232,10 +238,25 @@ impl DiffPair {
         a
     }
 
-    fn tick(&mut self, buttons: u32, label: &str) {
-        self.opt.run_tick(buttons);
-        self.ref_.run_tick(buttons);
+    fn tick(&mut self, buttons: u32, label: &str) -> (ui_host::TickOutcome, ui_host::TickOutcome) {
+        let opt = self.opt.run_tick(buttons);
+        let reference = self.ref_.run_tick(buttons);
+        // A recovered exception still returns Ok and may leave the scene unchanged.
+        // Compare error presence, since the two backends can format errors differently.
+        assert_eq!(
+            (opt.step_error.is_some(), opt.recovered_from_error),
+            (
+                reference.step_error.is_some(),
+                reference.recovered_from_error
+            ),
+            "{label}: step outcome divergence! opt={opt:?} ref={reference:?}"
+        );
+        assert!(
+            opt.view_error.is_none() && reference.view_error.is_none(),
+            "{label}: view failed! opt={opt:?} ref={reference:?}"
+        );
         self.assert_sync(label);
+        (opt, reference)
     }
 }
 
@@ -1660,25 +1681,40 @@ fn adversarial_matrix_6_direct_vs_cmdbuf_and_perceus_on_off_differential() {
         let mut rng = Rng::new(seed ^ 0xCAFE_BABE);
         for step in 0..15usize {
             let pick = rng.range(10);
-            if pick < 6 {
-                let b = global_btns[rng.range(global_btns.len())];
-                h_don.press_debug_name(b);
-                h_con.press_debug_name(b);
-                h_doff.press_debug_name(b);
-            } else if pick < 8 && !extra_btns.is_empty() {
-                let b = &extra_btns[rng.range(extra_btns.len())];
-                h_don.press_debug_name(b);
-                h_con.press_debug_name(b);
-                h_doff.press_debug_name(b);
+            let label = format!("seed {seed} step {step}");
+            if pick < 6 || (pick < 8 && !extra_btns.is_empty()) {
+                let b = if pick < 6 {
+                    global_btns[rng.range(global_btns.len())]
+                } else {
+                    &extra_btns[rng.range(extra_btns.len())]
+                };
+                let found = h_don.press_debug_name(b);
+                assert!(found || pick >= 6, "{label}: missing global button {b}");
+                assert_eq!(found, h_con.press_debug_name(b), "{label}: CmdBuf {b}");
+                assert_eq!(
+                    found,
+                    h_doff.press_debug_name(b),
+                    "{label}: Perceus OFF {b}"
+                );
             } else {
-                h_don.run_tick(0);
-                h_con.run_tick(0);
-                h_doff.run_tick(0);
+                for host in [&mut h_don, &mut h_con, &mut h_doff] {
+                    let out = host.run_tick(0);
+                    assert!(
+                        out.step_error.is_none() && out.view_error.is_none(),
+                        "{label}: unexpected idle error: {out:?}"
+                    );
+                }
             }
+            let model = h_don.encode_model();
             assert_eq!(
-                h_don.encode_model(),
+                model,
+                h_con.encode_model(),
+                "{label} model Direct vs CmdBuf"
+            );
+            assert_eq!(
+                model,
                 h_doff.encode_model(),
-                "seed {seed} step {step} model Perceus ON vs OFF"
+                "{label} model Perceus ON vs OFF"
             );
             assert_eq!(
                 h_don.checksum(),
@@ -1718,8 +1754,14 @@ fn grammar_fuzzer_100_recursive_random_jsx_apps_differential() {
             let pick = rng.range(10);
             if pick < 6 {
                 let b = global_btns[rng.range(global_btns.len())];
-                let _ = dp.opt.press_debug_name(b);
-                let _ = dp.ref_.press_debug_name(b);
+                assert!(
+                    dp.opt.press_debug_name(b),
+                    "seed {seed} step {step}: missing {b} in opt"
+                );
+                assert!(
+                    dp.ref_.press_debug_name(b),
+                    "seed {seed} step {step}: missing {b} in ref"
+                );
                 dp.assert_sync(&format!("seed{seed}-step{step}-press({b})\nSRC:\n{src}"));
             } else if pick < 8 && !extra_btns.is_empty() {
                 let b = &extra_btns[rng.range(extra_btns.len())];
