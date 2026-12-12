@@ -68,6 +68,12 @@ explained instruction change.
 
 ## Perceus & PackedStruct verification
 
+When reviewing changes to Perceus rules or their Lean proofs, use the
+[formal audit skill](.agents/skills/perceus-formal-audit/SKILL.md) and
+[claim map](tests/formal/coverage.toml) to trace affected assumptions into
+Rust, including fallback and error paths. The opt-in counterexamples run
+separately from the required checks below.
+
 Perceus ownership analysis, side-RC tracking, and `PackedStruct` (`0xFFFF`)
 are not gated in CI for formal proofs or exhaustive fuzzing; any agent
 modifying related code **must** run the full local verification suite below

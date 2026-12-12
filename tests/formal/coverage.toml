@@ -1,0 +1,63 @@
+# Review entry points. A mapping makes no claim that the theorem proves the contract.
+# Use Rust function names and Lean declarations so line numbers can move.
+model = "tests/formal/PerceusMemory.lean"
+
+[[obligation]]
+id = "side-rc"
+lean = ["incRc", "decRc", "saturate_sticky_inc", "saturate_sticky_dec", "isUniqueRc"]
+rust = ["core/src/heap/arena.rs::inc_rc", "core/src/heap/arena.rs::dec_rc", "core/src/heap/arena.rs::is_unique_rc", "core/src/heap/gc.rs::drop_perceus_value"]
+check = "Distinguish free entries, leaf and parent tags, saturation and live counts. Which bytes reach arithmetic?"
+
+[[obligation]]
+id = "ownership-join"
+lean = ["OwnState11", "joinState11", "joinState11_sound", "maybeUnfreeze11_sound"]
+rust = ["core/src/bytecode/validate.rs::join_state", "core/src/bytecode/validate.rs::verify_ownership", "core/src/bytecode/validate.rs::step_ownership"]
+check = "Compare all codes in both tree-borrow modes. Trace normal and exceptional joins and the last borrow on overwrite."
+
+[[obligation]]
+id = "ownership-forest"
+lean = ["TreeHeapConsistent", "ValidReg11", "take_unique_slot_removes_heap_edge", "escape_borrowedTree_subtree_sound"]
+rust = ["core/src/heap/verify.rs::verify_perceus_invariants", "core/src/heap/gc.rs::saturate_value_rc_slow", "core/src/vm/packed_op.rs::take_unique_slot"]
+check = "Count individual owner locations, include the linear root and distinguish borrows. Check cycles, cleared edges and closure under saturation."
+
+[[obligation]]
+id = "packed-identity"
+lean = ["PackedHandle", "coldInflate", "cold_inflate_maps_target", "cold_inflate_preserves_strict_identity"]
+rust = ["core/src/value.rs::packed_struct", "core/src/heap/mod.rs::inflate_struct", "core/src/heap/packed.rs::record_inflated", "core/src/heap/mod.rs::value_of_object", "core/src/vm/object.rs::as_object_or_inflate", "core/src/builtins/object.rs::enumerable_own", "core/src/vm/object.rs::get", "core/src/vm/ops.rs::strict_eq"]
+check = "Trace first and repeated inflation, reverse lookup and exposure of the original tagged value. Compare getter receivers and WeakMap identity through enumeration."
+
+[[obligation]]
+id = "object-reuse"
+lean = ["drop_reuse_observational_equivalence", "spread_delta_reuse_observational_equivalence"]
+rust = ["src/engine/compiler/register/mod.rs::lower_reuse_spread", "core/src/vm/interp.rs::is_unique_spread", "core/src/vm/interp.rs::reuse_spread_literal", "core/src/vm/interp.rs::reuse_object_literal"]
+check = "Check donor aliases, weak and prototype observability, freshness, spread effects and fallback behavior."
+
+[[obligation]]
+id = "array-reuse"
+lean = ["array_add_elem_preserves_tree", "array_push_in_place_preserves_tree", "array_swap_in_place_preserves_tree", "array_op_cow_fallback_preserves_tree", "reuse_array_with_in_place_preserves_tree"]
+rust = ["src/engine/compiler/register/perceus.rs::scan_linear_array_op_core", "src/engine/compiler/register/mod.rs::lower_array_op_core", "core/src/bytecode/validate.rs::step_ownership", "core/src/vm/packed_op.rs::reuse_array_op", "core/src/vm/packed_op.rs::reuse_array_with", "core/src/vm/packed_op.rs::call_method_fallback"]
+check = "Compare evaluation order, operand roles and multiplicity across unique, copy and generic paths. Try negative indices, method replacement and Proxy getters."
+
+[[obligation]]
+id = "call-and-unwind"
+lean = ["Frame", "ValidStack", "call_perceus_push_frame_sound", "return_pop_unfreeze_sound", "unwind_pop_frame_sound"]
+rust = ["src/engine/compiler/register/mod.rs::call_perceus", "core/src/bytecode/validate.rs::step_ownership", "core/src/vm/interp.rs::special_call", "core/src/vm/interp.rs::unwind_catchable", "core/src/vm/interp.rs::unwind_uncatchable"]
+check = "Match masks, overlapping windows, tree arguments and returns to the frame model. Check cleanup on failed entry and throw."
+
+[[obligation]]
+id = "non-retaining-host"
+lean = ["non_retaining_host_call_sound", "write_reg11_sound"]
+rust = ["core/src/vm/native.rs::host_call", "src/engine/api/core/function.rs::arg", "src/engine/api/core/ops.rs::lift", "core/src/embed.rs::hold"]
+check = "Inspect implicit handle creation during argument conversion, re-entry and exceptional returns in addition to the result register."
+
+[[obligation]]
+id = "atomic-rollback"
+lean = ["LinearRootValid", "linear_root_cross_turn_sound", "step_linear_atomic_rollback_and_commit_sound"]
+rust = ["core/src/embed.rs::step_linear_atomic", "core/src/heap/mod.rs::clone_unique_packed_tree_preserving_src", "core/src/heap/mod.rs::clone_unique_packed_inner", "src/engine/api/core/ops.rs::step_linear_atomic", "core/src/vm/interp.rs::call_borrow_from_rust"]
+check = "Find who establishes original-tree preservation. Try writable fallbacks, aliases, depth and size cutoffs, failed allocation and throwing after a write."
+
+[[obligation]]
+id = "compaction"
+lean = ["SortedDisjointFrom", "slide_write_le_read", "slideCompact_preserves_all_values"]
+rust = ["core/src/heap/gc.rs::compact_values_keep", "core/src/heap/values.rs::slide_compact_keep"]
+check = "Trace range completeness, sorting and non-overlap, machine bounds, copying and updates to all owners."
