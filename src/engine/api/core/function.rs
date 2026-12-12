@@ -19,6 +19,7 @@ pub struct Scope<'a> {
     pub(crate) core: NativeCx<'a>,
     pub(crate) shared: Rc<Shared>,
     call: NativeCall,
+    non_retaining_error: Option<&'static str>,
 }
 
 impl Scope<'_> {
@@ -28,9 +29,19 @@ impl Scope<'_> {
     }
 
     fn lift(&mut self, value: oxide_core::Value) -> Value {
-        // Lifting fails only when a string cannot be copied out (the heap
-        // cap), which a read of the call reports as `undefined`.
-        self.view().lift(value).unwrap_or(Value::Undefined)
+        let lifted = self.view().lift(value);
+        match lifted {
+            Ok(v) => v,
+            Err(RuntimeError::Invariant(msg)) if self.core.is_non_retaining() => {
+                if self.non_retaining_error.is_none() {
+                    self.non_retaining_error = Some(msg);
+                }
+                Value::Undefined
+            }
+            // Lifting otherwise fails only when a string cannot be copied out
+            // (the heap cap), which a read of the call reports as `undefined`.
+            Err(_) => Value::Undefined,
+        }
     }
 
     /// The receiver: `this` of the call.
@@ -206,17 +217,23 @@ pub(crate) fn host_body<Args>(
             core: core.reborrow(),
             shared: Rc::clone(&shared),
             call,
+            non_retaining_error: None,
         };
         let result = function.call(&mut scope);
+        let non_retaining_error = scope.non_retaining_error;
         drop(scope);
         let mut view = View::new(core.reborrow(), &shared);
-        let completion = match result {
+        let completion = match (result, non_retaining_error) {
+            (Ok(_), Some(msg)) => match view.core.new_error(oxide_core::ErrorKind::Type, msg) {
+                Ok(err) => Err(oxide_core::Throw(err)),
+                Err(_) => Err(out_of_memory(&view)),
+            },
             // A constructor's non-object result passes through, as QuickJS
             // passes it.
-            Ok(value) => view
+            (Ok(value), None) => view
                 .lower(&value)
                 .map_err(|error| error_throw(&mut view, error)),
-            Err(error) => Err(error_throw(&mut view, error)),
+            (Err(error), _) => Err(error_throw(&mut view, error)),
         };
         drop(view);
         // Handles the closure dropped wait for nothing: a script that calls

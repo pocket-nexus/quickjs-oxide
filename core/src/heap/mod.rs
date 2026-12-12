@@ -226,6 +226,24 @@ impl Default for Heap {
     }
 }
 
+/// Iterative worklist frame for [`Heap::clone_unique_packed_tree_preserving_src`].
+enum CloneTask {
+    PackedStruct {
+        src: crate::value::StructId,
+        dst: Value,
+        next_field: usize,
+        field_count: usize,
+    },
+    Object {
+        src: ObjectId,
+        dst: ObjectId,
+        next_slot: u32,
+        slot_count: u32,
+        next_elem: u32,
+        elem_count: u32,
+    },
+}
+
 impl Heap {
     pub fn new(limits: HeapLimits) -> Self {
         let mut heap = Heap {
@@ -516,20 +534,159 @@ impl Heap {
         array_proto: ObjectId,
     ) -> Result<Value, HeapError> {
         self.saturate_value_rc(root);
-        self.clone_unique_packed_inner(root, object_proto, array_proto, 0)
+        self.clone_unique_packed_tree_preserving_src(root, object_proto, array_proto)
     }
 
     /// Deep-clones `root` into a brand-new unaliased `RC_UNIQUE_LEAF` /
     /// `RC_UNIQUE_PARENT` tree **without** saturating `root`'s own `PackedStruct`,
     /// plain `Ordinary` object, plain `Array`, or non-atom `String` nodes (`E2`
-    /// `step_linear_atomic`). Only shared opaque leaves are saturated.
+    /// `step_linear_atomic`).
+    ///
+    /// Runs iteratively (no recursion depth limit), handles arbitrary array
+    /// lengths (dense and sparse/holey), general ordinary/dictionary objects,
+    /// inflated packed structs, slab-full fallbacks, and DAGs/cycles without
+    /// ever sharing a mutable container with the original root.
     pub(crate) fn clone_unique_packed_tree_preserving_src(
         &mut self,
         root: Value,
         object_proto: ObjectId,
         array_proto: ObjectId,
     ) -> Result<Value, HeapError> {
-        self.clone_unique_packed_inner(root, object_proto, array_proto, 0)
+        let mark = self.roots.stack.mark();
+        self.roots.stack.push(root);
+        let mut memo: hash::FxHashMap<u64, Value> = hash::FxHashMap::default();
+        let mut stack: alloc::vec::Vec<CloneTask> = alloc::vec::Vec::new();
+
+        let res = (|| -> Result<Value, HeapError> {
+            let root_clone = self.clone_unique_packed_inner(
+                root,
+                object_proto,
+                array_proto,
+                &mut memo,
+                &mut stack,
+            )?;
+            while let Some(task) = stack.last_mut() {
+                match task {
+                    CloneTask::PackedStruct {
+                        src,
+                        dst,
+                        next_field,
+                        field_count,
+                    } => {
+                        if *next_field >= *field_count {
+                            stack.pop();
+                            continue;
+                        }
+                        let idx = *next_field;
+                        *next_field += 1;
+                        let src_sid = *src;
+                        let dst_val = *dst;
+                        let orig_field = self
+                            .packed
+                            .slab(src_sid.schema())
+                            .get_field(src_sid.slot(), idx);
+                        let cloned = self.clone_unique_packed_inner(
+                            orig_field,
+                            object_proto,
+                            array_proto,
+                            &mut memo,
+                            &mut stack,
+                        )?;
+                        let dst_is_unique = self.is_unique_value(dst_val);
+                        if !dst_is_unique {
+                            self.saturate_value_rc(cloned);
+                        } else if self.is_unique_value(cloned) {
+                            if let Some(dsid) = dst_val.as_struct() {
+                                self.packed.mark_unique_parent(dsid);
+                            } else if let Some(dobj) = dst_val.as_object() {
+                                self.objects.mark_unique_parent(dobj.index());
+                            }
+                        }
+                        if let Some(dsid) = dst_val.as_struct() {
+                            self.packed
+                                .slab_mut(dsid.schema())
+                                .set_field(dsid.slot(), idx, cloned);
+                        } else if let Some(dobj) = dst_val.as_object() {
+                            let slots = self.objects.get(dobj.index()).slots();
+                            self.values.set(slots, idx as u32, cloned);
+                        }
+                    }
+                    CloneTask::Object {
+                        src,
+                        dst,
+                        next_slot,
+                        slot_count,
+                        next_elem,
+                        elem_count,
+                    } => {
+                        if *next_slot < *slot_count {
+                            let idx = *next_slot;
+                            *next_slot += 1;
+                            let src_obj = *src;
+                            let dst_obj = *dst;
+                            let cur_slots = self.objects.get(src_obj.index()).slots();
+                            let orig_val = self.values.get(cur_slots, idx);
+                            if orig_val.is_empty() {
+                                let dst_slots = self.objects.get(dst_obj.index()).slots();
+                                self.values.set(dst_slots, idx, Value::EMPTY);
+                                continue;
+                            }
+                            let cloned = self.clone_unique_packed_inner(
+                                orig_val,
+                                object_proto,
+                                array_proto,
+                                &mut memo,
+                                &mut stack,
+                            )?;
+                            if !self.is_unique_value(Value::object(dst_obj)) {
+                                self.saturate_value_rc(cloned);
+                            } else if self.is_unique_value(cloned) {
+                                self.objects.mark_unique_parent(dst_obj.index());
+                            }
+                            let dst_slots = self.objects.get(dst_obj.index()).slots();
+                            self.values.set(dst_slots, idx, cloned);
+                        } else if *next_elem < *elem_count {
+                            let idx = *next_elem;
+                            *next_elem += 1;
+                            let src_obj = *src;
+                            let dst_obj = *dst;
+                            let cur_elems = self.objects.get(src_obj.index()).elements();
+                            let orig_val = self.values.get(cur_elems, idx);
+                            if orig_val.is_empty() {
+                                let dst_elems = self.objects.get(dst_obj.index()).elements();
+                                self.values.set(dst_elems, idx, Value::EMPTY);
+                                continue;
+                            }
+                            let cloned = self.clone_unique_packed_inner(
+                                orig_val,
+                                object_proto,
+                                array_proto,
+                                &mut memo,
+                                &mut stack,
+                            )?;
+                            if !self.is_unique_value(Value::object(dst_obj)) {
+                                self.saturate_value_rc(cloned);
+                            } else if self.is_unique_value(cloned) {
+                                self.objects.mark_unique_parent(dst_obj.index());
+                            }
+                            let dst_elems = self.objects.get(dst_obj.index()).elements();
+                            self.values.set(dst_elems, idx, cloned);
+                        } else {
+                            stack.pop();
+                        }
+                    }
+                }
+            }
+            Ok(root_clone)
+        })();
+
+        self.roots.stack.truncate(mark);
+        if res.is_err() {
+            for &cloned in memo.values() {
+                self.saturate_value_rc(cloned);
+            }
+        }
+        res
     }
 
     fn is_pure_ordinary_data_shape(&self, object_proto: ObjectId, shape_id: ShapeId) -> bool {
@@ -555,13 +712,10 @@ impl Heap {
         value: Value,
         object_proto: ObjectId,
         array_proto: ObjectId,
-        depth: u8,
+        memo: &mut hash::FxHashMap<u64, Value>,
+        stack: &mut alloc::vec::Vec<CloneTask>,
     ) -> Result<Value, HeapError> {
         if !value.is_heap() {
-            return Ok(value);
-        }
-        if depth >= 16 {
-            self.saturate_value_rc(value);
             return Ok(value);
         }
         if let Some(str_id) = value.as_string() {
@@ -579,208 +733,210 @@ impl Heap {
             }
             return Ok(Value::string(new_str));
         }
+
+        if let Some(&existing) = memo.get(&value.bits()) {
+            // Re-encountered in a DAG or cycle: saturate the cloned target so
+            // multi-parent / cyclic references preserve `TreeHeapConsistent`.
+            self.saturate_value_rc(existing);
+            return Ok(existing);
+        }
+
         if let Some(sid) = value.as_struct() {
             let schema = sid.schema();
-            if self.packed.slab(schema).is_inflated(sid.slot()) {
-                self.saturate_value_rc(value);
-                return Ok(value);
-            }
-            let count = self.packed.slab(schema).field_count();
-            if count > crate::bytecode::MAX_PACKED_FIELDS {
-                self.saturate_value_rc(value);
-                return Ok(value);
-            }
-            let mark = self.roots.stack.mark();
-            self.roots.stack.push(value);
-            let mut cloned_fields = [Value::UNDEFINED; crate::bytecode::MAX_PACKED_FIELDS];
-            let mut has_unique_child = false;
-            for i in 0..count {
-                let orig_field = self.packed.slab(schema).get_field(sid.slot(), i);
-                match self.clone_unique_packed_inner(
-                    orig_field,
+            if let Some(backing) = self.packed.inflated_object(sid) {
+                let cloned = self.clone_unique_packed_inner(
+                    Value::object(backing),
                     object_proto,
                     array_proto,
-                    depth + 1,
-                ) {
-                    Ok(cf) => {
-                        if self.is_unique_value(cf) {
-                            has_unique_child = true;
-                        }
-                        cloned_fields[i] = cf;
-                        self.roots.stack.push(cf);
+                    memo,
+                    stack,
+                )?;
+                memo.insert(value.bits(), cloned);
+                return Ok(cloned);
+            }
+            let count = self.packed.slab(schema).field_count();
+            let mark = self.roots.stack.mark();
+            self.roots.stack.push(value);
+            let alloc_res = self.alloc_packed_struct(schema, arena::RC_UNIQUE_LEAF, &[]);
+            self.roots.stack.truncate(mark);
+            match alloc_res? {
+                Some(new_sid) => {
+                    let slab = self.packed.slab_mut(schema);
+                    slab.clone_slot_bytes(new_sid.slot(), sid.slot());
+                    slab.clear_any_fields(new_sid.slot());
+                    let has_heap = slab.has_heap_fields();
+                    let cloned_val = Value::packed_struct(new_sid);
+                    self.roots.stack.push(cloned_val);
+                    memo.insert(value.bits(), cloned_val);
+                    if has_heap {
+                        stack.push(CloneTask::PackedStruct {
+                            src: sid,
+                            dst: cloned_val,
+                            next_field: 0,
+                            field_count: count,
+                        });
                     }
-                    Err(err) => {
-                        self.roots.stack.truncate(mark);
-                        for &prev in &cloned_fields[..i] {
-                            self.drop_perceus_value(prev);
-                        }
-                        return Err(err);
+                    return Ok(cloned_val);
+                }
+                None => {
+                    // Slab full: materialize an isolated Ordinary object clone so the
+                    // original PackedStruct is never mutated through a shared alias.
+                    let mark = self.roots.stack.mark();
+                    self.roots.stack.push(value);
+                    let keys: alloc::vec::Vec<crate::value::StringId> = (0..count)
+                        .map(|i| self.packed.slab(schema).key(i))
+                        .collect();
+                    let new_obj =
+                        self.alloc_object(ObjectKind::Ordinary, Some(object_proto), count as u32)?;
+                    self.roots.stack.push(Value::object(new_obj));
+                    for &key in &keys {
+                        let pk = crate::PropertyKey::atom(key);
+                        self.add_property(
+                            new_obj,
+                            pk,
+                            crate::shape::PropertyFlags::DEFAULT,
+                            Value::UNDEFINED,
+                        )?;
                     }
+                    self.roots.stack.truncate(mark);
+                    let cloned_val = Value::object(new_obj);
+                    self.roots.stack.push(cloned_val);
+                    memo.insert(value.bits(), cloned_val);
+                    stack.push(CloneTask::PackedStruct {
+                        src: sid,
+                        dst: cloned_val,
+                        next_field: 0,
+                        field_count: count,
+                    });
+                    return Ok(cloned_val);
                 }
             }
-            let initial_rc = if has_unique_child {
-                arena::RC_UNIQUE_PARENT
-            } else {
-                arena::RC_UNIQUE_LEAF
-            };
-            let alloc_res = self.alloc_packed_struct(schema, initial_rc, &[]);
-            self.roots.stack.truncate(mark);
-            return match alloc_res {
-                Ok(Some(new_sid)) => {
-                    let slab = self.packed.slab_mut(schema);
-                    for (i, &cf) in cloned_fields[..count].iter().enumerate() {
-                        slab.set_field(new_sid.slot(), i, cf);
-                    }
-                    Ok(Value::packed_struct(new_sid))
-                }
-                Ok(None) => {
-                    for &cf in &cloned_fields[..count] {
-                        self.saturate_value_rc(cf);
-                    }
-                    self.saturate_value_rc(value);
-                    Ok(value)
-                }
-                Err(err) => {
-                    for &cf in &cloned_fields[..count] {
-                        self.drop_perceus_value(cf);
-                    }
-                    Err(err)
-                }
-            };
         }
 
         if let Some(obj_id) = value.as_object() {
-            let array_root_shape = self.root_shape(Some(array_proto), ObjectKind::Array);
             let header = *self.objects.get(obj_id.index());
-            let len = header.payload;
-            let elements = header.elements();
-            if header.kind == ObjectKind::Array
-                && header.flags == object::flags::EXTENSIBLE
-                && header.shape == array_root_shape
-                && header.slots().len == 0
-                && len <= elements.len
-                && len <= 4096
-                && self.holes_writable()
-                && !self.holey.contains(&obj_id.index())
-                && (0..len).all(|i| !self.values.get(elements, i).is_empty())
-            {
-                let count = len as usize;
+            if header.kind == ObjectKind::Array {
+                let array_root_shape = self.root_shape(Some(array_proto), ObjectKind::Array);
+                let len = header.payload;
+                let elem_cap = header.elements().len;
+                let slot_cap = header.slots().len;
+                let orig_shape = header.shape;
+                let is_dict = self.shape(orig_shape).is_dictionary();
+                let proto = self.shape(orig_shape).prototype;
+                let elem_count = elem_cap.min(len);
+                let is_holey = self.holey.contains(&obj_id.index())
+                    || len > elem_cap
+                    || (0..elem_count).any(|i| self.values.get(header.elements(), i).is_empty());
+                let is_plain_dense = !is_holey
+                    && !is_dict
+                    && header.flags == object::flags::EXTENSIBLE
+                    && orig_shape == array_root_shape
+                    && slot_cap == 0
+                    && len <= elem_cap
+                    && self.holes_writable();
+
                 let mark = self.roots.stack.mark();
                 self.roots.stack.push(value);
-                let mut cloned_elems = alloc::vec::Vec::with_capacity(count);
-                let mut has_unique_child = false;
-                for i in 0..count {
-                    let cur_elems = self.objects.get(obj_id.index()).elements();
-                    let orig_elem = self.values.get(cur_elems, i as u32);
-                    match self.clone_unique_packed_inner(
-                        orig_elem,
-                        object_proto,
-                        array_proto,
-                        depth + 1,
-                    ) {
-                        Ok(ce) => {
-                            if self.is_unique_value(ce) {
-                                has_unique_child = true;
-                            }
-                            cloned_elems.push(ce);
-                            self.roots.stack.push(ce);
-                        }
-                        Err(err) => {
-                            self.roots.stack.truncate(mark);
-                            for prev in cloned_elems {
-                                self.drop_perceus_value(prev);
-                            }
-                            return Err(err);
-                        }
+                let new_arr = self.alloc_object_with(
+                    ObjectKind::Array,
+                    proto,
+                    slot_cap,
+                    elem_cap,
+                    len,
+                    Need::default(),
+                )?;
+                self.roots.stack.push(Value::object(new_arr));
+                let target_shape = if is_dict {
+                    self.clone_dictionary_shape(orig_shape)?
+                } else {
+                    orig_shape
+                };
+                self.roots.stack.truncate(mark);
+
+                let new_header = self.objects.get_mut(new_arr.index());
+                new_header.shape = target_shape;
+                new_header.flags = header.flags;
+                let new_elems = new_header.elements();
+                if is_holey {
+                    self.holey.insert(new_arr.index());
+                } else {
+                    for i in 0..elem_count {
+                        self.values.set(new_elems, i, Value::UNDEFINED);
                     }
                 }
-                let alloc_res = self.alloc_array(Some(array_proto), len);
-                self.roots.stack.truncate(mark);
-                return match alloc_res {
-                    Ok(new_arr) => {
-                        let new_elems = self.objects.get(new_arr.index()).elements();
-                        for (i, &ce) in cloned_elems.iter().enumerate() {
-                            self.values.set(new_elems, i as u32, ce);
-                        }
-                        self.objects.get_mut(new_arr.index()).payload = len;
-                        self.objects.set_unique_rc(new_arr.index());
-                        if has_unique_child {
-                            self.objects.mark_unique_parent(new_arr.index());
-                        }
-                        Ok(Value::object(new_arr))
-                    }
-                    Err(err) => {
-                        for ce in cloned_elems {
-                            self.drop_perceus_value(ce);
-                        }
-                        Err(err)
-                    }
-                };
+                if is_plain_dense {
+                    self.objects.set_unique_rc(new_arr.index());
+                }
+                let cloned_val = Value::object(new_arr);
+                self.roots.stack.push(cloned_val);
+                memo.insert(value.bits(), cloned_val);
+                if slot_cap > 0 || elem_count > 0 {
+                    stack.push(CloneTask::Object {
+                        src: obj_id,
+                        dst: new_arr,
+                        next_slot: 0,
+                        slot_count: slot_cap,
+                        next_elem: 0,
+                        elem_count,
+                    });
+                }
+                return Ok(cloned_val);
             }
 
-            if header.kind == ObjectKind::Ordinary
-                && header.flags == object::flags::EXTENSIBLE
-                && header.elements().len == 0
-                && self.is_pure_ordinary_data_shape(object_proto, header.shape)
-            {
-                let target_shape = header.shape;
-                let width = self.shape(target_shape).width as usize;
-                if width <= crate::bytecode::MAX_PACKED_FIELDS
-                    && header.slots().len as usize >= width
-                {
-                    let mark = self.roots.stack.mark();
-                    self.roots.stack.push(value);
-                    let mut cloned_slots = [Value::UNDEFINED; crate::bytecode::MAX_PACKED_FIELDS];
-                    let mut has_unique_child = false;
-                    for i in 0..width {
-                        let cur_slots = self.objects.get(obj_id.index()).slots();
-                        let orig_slot = self.values.get(cur_slots, i as u32);
-                        match self.clone_unique_packed_inner(
-                            orig_slot,
-                            object_proto,
-                            array_proto,
-                            depth + 1,
-                        ) {
-                            Ok(cs) => {
-                                if self.is_unique_value(cs) {
-                                    has_unique_child = true;
-                                }
-                                cloned_slots[i] = cs;
-                                self.roots.stack.push(cs);
-                            }
-                            Err(err) => {
-                                self.roots.stack.truncate(mark);
-                                for &prev in &cloned_slots[..i] {
-                                    self.drop_perceus_value(prev);
-                                }
-                                return Err(err);
-                            }
-                        }
-                    }
-                    let alloc_res =
-                        self.alloc_object(ObjectKind::Ordinary, Some(object_proto), width as u32);
-                    self.roots.stack.truncate(mark);
-                    return match alloc_res {
-                        Ok(new_obj) => {
-                            self.objects.get_mut(new_obj.index()).shape = target_shape;
-                            let new_slots = self.objects.get(new_obj.index()).slots();
-                            for (i, &cs) in cloned_slots[..width].iter().enumerate() {
-                                self.values.set(new_slots, i as u32, cs);
-                            }
-                            self.objects.set_unique_rc(new_obj.index());
-                            if has_unique_child {
-                                self.objects.mark_unique_parent(new_obj.index());
-                            }
-                            Ok(Value::object(new_obj))
-                        }
-                        Err(err) => {
-                            for &cs in &cloned_slots[..width] {
-                                self.drop_perceus_value(cs);
-                            }
-                            Err(err)
-                        }
-                    };
+            if header.kind == ObjectKind::Ordinary {
+                let orig_shape = header.shape;
+                let is_dict = self.shape(orig_shape).is_dictionary();
+                let proto = self.shape(orig_shape).prototype;
+                let width = self.shape(orig_shape).width;
+                let slot_cap = header.slots().len;
+                let elem_cap = header.elements().len;
+                let is_pure_plain = !is_dict
+                    && header.flags == object::flags::EXTENSIBLE
+                    && elem_cap == 0
+                    && self.is_pure_ordinary_data_shape(object_proto, orig_shape)
+                    && (width as usize) <= crate::bytecode::MAX_PACKED_FIELDS
+                    && slot_cap >= width;
+                let alloc_slots = if is_pure_plain { width } else { slot_cap };
+
+                let mark = self.roots.stack.mark();
+                self.roots.stack.push(value);
+                let new_obj = self.alloc_object_with(
+                    ObjectKind::Ordinary,
+                    proto,
+                    alloc_slots,
+                    elem_cap,
+                    0,
+                    Need::default(),
+                )?;
+                self.roots.stack.push(Value::object(new_obj));
+                let target_shape = if is_dict {
+                    self.clone_dictionary_shape(orig_shape)?
+                } else {
+                    orig_shape
+                };
+                self.roots.stack.truncate(mark);
+
+                let new_header = self.objects.get_mut(new_obj.index());
+                new_header.shape = target_shape;
+                new_header.flags = header.flags;
+                if is_pure_plain {
+                    self.objects.set_unique_rc(new_obj.index());
                 }
+                let cloned_val = Value::object(new_obj);
+                self.roots.stack.push(cloned_val);
+                memo.insert(value.bits(), cloned_val);
+                let slot_count = if is_pure_plain { width } else { slot_cap };
+                if slot_count > 0 || elem_cap > 0 {
+                    stack.push(CloneTask::Object {
+                        src: obj_id,
+                        dst: new_obj,
+                        next_slot: 0,
+                        slot_count,
+                        next_elem: 0,
+                        elem_count: elem_cap,
+                    });
+                }
+                return Ok(cloned_val);
             }
         }
 

@@ -214,6 +214,155 @@ pub struct HeadlessSmokeOutcome {
     pub encoded_model: String,
 }
 
+fn canonicalize_json(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut pos = 0usize;
+
+    fn skip_ws(b: &[u8], pos: &mut usize) {
+        while *pos < b.len() && matches!(b[*pos], b' ' | b'\t' | b'\r' | b'\n') {
+            *pos += 1;
+        }
+    }
+
+    fn parse_str(b: &[u8], pos: &mut usize) -> Result<String, String> {
+        let start = *pos;
+        if b.get(*pos) != Some(&b'"') {
+            return Err(format!("expected '\"' at byte {start}"));
+        }
+        *pos += 1;
+        while *pos < b.len() {
+            match b[*pos] {
+                b'\\' => {
+                    *pos += 2;
+                }
+                b'"' => {
+                    *pos += 1;
+                    return Ok(std::str::from_utf8(&b[start..*pos])
+                        .map_err(|e| e.to_string())?
+                        .to_owned());
+                }
+                _ => *pos += 1,
+            }
+        }
+        Err("unterminated JSON string".to_owned())
+    }
+
+    fn parse_val(b: &[u8], pos: &mut usize) -> Result<String, String> {
+        skip_ws(b, pos);
+        match b.get(*pos).copied() {
+            Some(b'"') => parse_str(b, pos),
+            Some(b'{') => {
+                *pos += 1;
+                skip_ws(b, pos);
+                let mut entries: Vec<(String, String)> = Vec::new();
+                if b.get(*pos) != Some(&b'}') {
+                    loop {
+                        skip_ws(b, pos);
+                        let key = parse_str(b, pos)?;
+                        skip_ws(b, pos);
+                        if b.get(*pos) != Some(&b':') {
+                            return Err(format!("expected ':' at byte {}", *pos));
+                        }
+                        *pos += 1;
+                        let val = parse_val(b, pos)?;
+                        entries.push((key, val));
+                        skip_ws(b, pos);
+                        if b.get(*pos) == Some(&b',') {
+                            *pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if b.get(*pos) != Some(&b'}') {
+                    return Err(format!("expected '}}' at byte {}", *pos));
+                }
+                *pos += 1;
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut out = String::from("{");
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(k);
+                    out.push(':');
+                    out.push_str(v);
+                }
+                out.push('}');
+                Ok(out)
+            }
+            Some(b'[') => {
+                *pos += 1;
+                skip_ws(b, pos);
+                let mut out = String::from("[");
+                let mut first = true;
+                if b.get(*pos) != Some(&b']') {
+                    loop {
+                        if !first {
+                            out.push(',');
+                        }
+                        first = false;
+                        out.push_str(&parse_val(b, pos)?);
+                        skip_ws(b, pos);
+                        if b.get(*pos) == Some(&b',') {
+                            *pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if b.get(*pos) != Some(&b']') {
+                    return Err(format!("expected ']' at byte {}", *pos));
+                }
+                *pos += 1;
+                out.push(']');
+                Ok(out)
+            }
+            Some(b't') if b[*pos..].starts_with(b"true") => {
+                *pos += 4;
+                Ok("true".to_owned())
+            }
+            Some(b'f') if b[*pos..].starts_with(b"false") => {
+                *pos += 5;
+                Ok("false".to_owned())
+            }
+            Some(b'n') if b[*pos..].starts_with(b"null") => {
+                *pos += 4;
+                Ok("null".to_owned())
+            }
+            Some(b'-' | b'0'..=b'9') => {
+                let start = *pos;
+                while *pos < b.len()
+                    && matches!(b[*pos], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                {
+                    *pos += 1;
+                }
+                Ok(std::str::from_utf8(&b[start..*pos])
+                    .map_err(|e| e.to_string())?
+                    .to_owned())
+            }
+            other => Err(format!("unexpected JSON token {other:?} at byte {}", *pos)),
+        }
+    }
+
+    let out = parse_val(bytes, &mut pos)?;
+    skip_ws(bytes, &mut pos);
+    if pos != bytes.len() {
+        return Err(format!("trailing JSON bytes at {pos}"));
+    }
+    Ok(out)
+}
+
+fn models_equal_json(opt_m: &str, ref_m: &str) -> bool {
+    if opt_m == ref_m {
+        return true;
+    }
+    match (canonicalize_json(opt_m), canonicalize_json(ref_m)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 fn boot_oxc_driver(
     oxc_bytes: &[u8],
     styles_bin: Option<&[u8]>,
@@ -285,11 +434,13 @@ pub fn run_headless_oxc_smoke(
     };
 
     let mount_checksum = drv.scene_checksum();
-    if let Some((_, ref rdrv)) = ref_pair {
+    if let Some((ref mut rrt, ref mut rdrv)) = ref_pair {
         let ref_ck = rdrv.scene_checksum();
-        if mount_checksum != ref_ck {
+        let opt_m = drv.encode_model(&mut rt).unwrap_or_default();
+        let ref_m = rdrv.encode_model(rrt).unwrap_or_default();
+        if mount_checksum != ref_ck || !models_equal_json(&opt_m, &ref_m) {
             return Err(format!(
-                "Layer 3 differential mismatch at mount: optimized=0x{mount_checksum:016x} vs reference=0x{ref_ck:016x}\n--- OPTIMIZED ---\n{}--- REFERENCE ---\n{}",
+                "Layer 3 differential mismatch at mount: optimized=0x{mount_checksum:016x} vs reference=0x{ref_ck:016x}\nopt_model={opt_m}\nref_model={ref_m}\n--- OPTIMIZED ---\n{}--- REFERENCE ---\n{}",
                 drv.backend().debug_dump(),
                 rdrv.backend().debug_dump()
             ));
@@ -318,8 +469,16 @@ pub fn run_headless_oxc_smoke(
         }
 
         if let Some((ref mut rrt, ref mut rdrv)) = ref_pair {
-            rdrv.tick(rrt, input)
+            let ref_out = rdrv
+                .tick(rrt, input)
                 .map_err(|e| format!("reference tick {tick} failed: {e}"))?;
+            if (out.step_error.is_some(), out.recovered_from_error)
+                != (ref_out.step_error.is_some(), ref_out.recovered_from_error)
+            {
+                return Err(format!(
+                    "Layer 3 differential step outcome mismatch at tick {tick}: optimized={out:?} vs reference={ref_out:?}"
+                ));
+            }
             let opt_ck = drv.scene_checksum();
             let ref_ck = rdrv.scene_checksum();
             if opt_ck != ref_ck {
@@ -341,6 +500,18 @@ pub fn run_headless_oxc_smoke(
     let encoded_model = drv
         .encode_model(&mut rt)
         .map_err(|e| format!("encode_model failed: {e}"))?;
+    if let Some((ref mut rrt, ref mut rdrv)) = ref_pair {
+        let ref_model = rdrv
+            .encode_model(rrt)
+            .map_err(|e| format!("reference encode_model failed: {e}"))?;
+        if !models_equal_json(&encoded_model, &ref_model) {
+            return Err(format!(
+                "Layer 3 differential model mismatch after {frames} frames:\nopt_model={encoded_model}\nref_model={ref_model}"
+            ));
+        }
+    }
+    drv.reload_model(&mut rt, &encoded_model)
+        .map_err(|e| format!("reload_model round-trip failed for {encoded_model}: {e}"))?;
     drv.teardown(&mut rt);
     if let Some((mut rrt, mut rdrv)) = ref_pair {
         rdrv.teardown(&mut rrt);

@@ -1110,7 +1110,8 @@ impl Serializer {
         holder: ObjectId,
         key: PropertyKey,
     ) -> Result<Prepared, Throw> {
-        let mut value = internal::get(cx, holder, key, Value::object(holder))?;
+        let holder_val = cx.heap.value_of_object(holder);
+        let mut value = internal::get(cx, holder, key, holder_val)?;
         cx.heap.roots().push(value);
         if matches!(value.kind(), Kind::Object | Kind::Struct | Kind::BigInt) {
             let to_json = Names::key(cx.realm.names.to_json);
@@ -1125,7 +1126,7 @@ impl Serializer {
         if let Some(replacer) = self.replacer {
             let name = super::object::key_string(cx, key)?;
             cx.heap.roots().push(name);
-            value = crate::vm::call(cx, replacer, Value::object(holder), &[name, value])?;
+            value = crate::vm::call(cx, replacer, holder_val, &[name, value])?;
             cx.heap.roots().push(value);
         }
         if let Some(object) = value.as_object() {

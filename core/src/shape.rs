@@ -471,6 +471,30 @@ impl Heap {
         ShapeId(self.shapes.alloc(shape, &mut self.gc.room))
     }
 
+    /// Allocates an unshared copy of a dictionary `ShapeId` for deep-cloning.
+    pub(crate) fn clone_dictionary_shape(
+        &mut self,
+        shape_id: ShapeId,
+    ) -> Result<ShapeId, HeapError> {
+        let need = Need {
+            shapes: 1,
+            ..Need::default()
+        };
+        self.safepoint(&need, &[])?;
+        let src = self.shapes.get(shape_id.0);
+        let proto = src.prototype;
+        let kind = src.kind;
+        let entries: Vec<(PropertyKey, PropertyFlags, u32)> = src
+            .dictionary
+            .as_ref()
+            .expect("clone_dictionary_shape requires a dictionary shape")
+            .entries()
+            .map(|e| (e.key, e.flags, e.slot))
+            .collect();
+        let dict = Dictionary::from_entries(entries);
+        Ok(self.dictionary_shape(proto, kind, dict))
+    }
+
     fn transition(&mut self, shape: ShapeId, key: PropertyKey, flags: PropertyFlags) -> ShapeId {
         let parent = self.shapes.get(shape.0);
         if let Some(child) = parent.transitions.find(key, flags) {

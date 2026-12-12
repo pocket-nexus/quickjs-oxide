@@ -607,6 +607,15 @@ fn fnv1a_32(bytes: &[u8]) -> u32 {
 }
 
 fn format_structural_signature(ty: &ModelType, structs: &[ModelStruct]) -> String {
+    let mut visiting = BTreeSet::new();
+    format_structural_signature_inner(ty, structs, &mut visiting)
+}
+
+fn format_structural_signature_inner(
+    ty: &ModelType,
+    structs: &[ModelStruct],
+    visiting: &mut BTreeSet<ModelStructId>,
+) -> String {
     match ty {
         ModelType::Number => "n".to_owned(),
         ModelType::Boolean => "b".to_owned(),
@@ -614,14 +623,30 @@ fn format_structural_signature(ty: &ModelType, structs: &[ModelStruct]) -> Strin
         ModelType::StringEnum(vals) => format!("e({})", vals.join("|")),
         ModelType::Shared => "shared".to_owned(),
         ModelType::PermissivePlain => "plain".to_owned(),
-        ModelType::Nullable(inner) => format!("?{}", format_structural_signature(inner, structs)),
-        ModelType::Array(elem) => format!("[{}]", format_structural_signature(elem, structs)),
+        ModelType::Nullable(inner) => format!(
+            "?{}",
+            format_structural_signature_inner(inner, structs, visiting)
+        ),
+        ModelType::Array(elem) => format!(
+            "[{}]",
+            format_structural_signature_inner(elem, structs, visiting)
+        ),
         ModelType::Struct(sid) => {
+            if !visiting.insert(*sid) {
+                return format!("$rec({})", structs[*sid].original_name);
+            }
             let parts: Vec<String> = structs[*sid]
                 .fields
                 .iter()
-                .map(|f| format!("{}:{}", f.name, format_structural_signature(&f.ty, structs)))
+                .map(|f| {
+                    format!(
+                        "{}:{}",
+                        f.name,
+                        format_structural_signature_inner(&f.ty, structs, visiting)
+                    )
+                })
                 .collect();
+            visiting.remove(sid);
             format!("{{{}}}", parts.join(","))
         }
         ModelType::DiscriminatedUnion {
@@ -633,7 +658,11 @@ fn format_structural_signature(ty: &ModelType, structs: &[ModelStruct]) -> Strin
                 .map(|(tag, sid)| {
                     format!(
                         "{tag}=>{}",
-                        format_structural_signature(&ModelType::Struct(*sid), structs)
+                        format_structural_signature_inner(
+                            &ModelType::Struct(*sid),
+                            structs,
+                            visiting
+                        )
                     )
                 })
                 .collect();
@@ -2268,7 +2297,8 @@ pub fn synthesize_model_codecs(
     for (cid, ty) in all_types.iter().enumerate() {
         if matches!(
             ty,
-            ModelType::Struct(_)
+            ModelType::Number
+                | ModelType::Struct(_)
                 | ModelType::Array(_)
                 | ModelType::DiscriminatedUnion { .. }
                 | ModelType::Nullable(_)
@@ -2280,16 +2310,18 @@ pub fn synthesize_model_codecs(
             out.encode_locals
                 .insert(ty.clone(), (enc_name.clone(), enc_loc));
 
-            let cln_name = format!("$C{cid}");
-            let cln_loc = linker
-                .bundle
-                .alloc_local(None, false, false, TsTypeHint::Unknown)?;
-            out.clone_locals
-                .insert(ty.clone(), (cln_name.clone(), cln_loc));
+            if !matches!(ty, ModelType::Number) {
+                let cln_name = format!("$C{cid}");
+                let cln_loc = linker
+                    .bundle
+                    .alloc_local(None, false, false, TsTypeHint::Unknown)?;
+                out.clone_locals
+                    .insert(ty.clone(), (cln_name.clone(), cln_loc));
 
-            if ty.is_linear_heap() {
-                out.borrow_fn_names.push(enc_name);
-                out.borrow_fn_names.push(cln_name);
+                if ty.is_linear_heap() {
+                    out.borrow_fn_names.push(enc_name);
+                    out.borrow_fn_names.push(cln_name);
+                }
             }
         }
         let dec_v_name = format!("$V{cid}");
@@ -2412,7 +2444,7 @@ fn emit_encode_value_expr(
     json_parent_gcv: u16,
 ) -> Result<(), String> {
     match ty {
-        ModelType::Number | ModelType::Boolean => {
+        ModelType::Boolean => {
             b.push_str("")?;
             emit_val(b)?;
             b.emit(Instruction::Add);
@@ -2451,6 +2483,24 @@ fn build_encode_fn(
     b.set_return_hint(TsTypeHint::Primitive);
 
     match ty {
+        ModelType::Number => {
+            // Non-finite numbers (`NaN`, `Infinity`, `-Infinity`) encode as `"null"` to match
+            // `JSON.stringify` / Reference `encodeValue`; `(v - v) === 0` is true iff finite.
+            let non_finite_lbl = b.new_label();
+            b.emit(Instruction::GetArg(0));
+            b.emit(Instruction::GetArg(0));
+            b.emit(Instruction::Sub);
+            b.push_i32(0);
+            b.emit(Instruction::StrictEq);
+            b.emit_jump(JumpOp::IfFalse, non_finite_lbl);
+            b.push_str("")?;
+            b.emit(Instruction::GetArg(0));
+            b.emit(Instruction::Add);
+            b.emit(Instruction::Return);
+            b.bind_label(non_finite_lbl)?;
+            b.push_str("null")?;
+            b.emit(Instruction::Return);
+        }
         ModelType::Struct(sid) => {
             let fields = &layout.structs[*sid].fields;
             if fields.is_empty() {
@@ -2804,11 +2854,22 @@ fn build_decode_val_fn(
     match ty {
         ModelType::Number => {
             let ok = b.new_label();
+            let not_null = b.new_label();
             b.emit(Instruction::GetArg(0));
             b.emit(Instruction::TypeOf);
             b.push_str("number")?;
             b.emit(Instruction::StrictEq);
             b.emit_jump(JumpOp::IfTrue, ok);
+            // Non-finite numbers encode as JSON `null`; decode `null` back to `NaN`.
+            b.emit(Instruction::GetArg(0));
+            b.emit(Instruction::Null);
+            b.emit(Instruction::StrictEq);
+            b.emit_jump(JumpOp::IfFalse, not_null);
+            b.push_i32(0);
+            b.push_i32(0);
+            b.emit(Instruction::Div);
+            b.emit(Instruction::Return);
+            b.bind_label(not_null)?;
             emit_throw(&mut b, "PUI106")?;
             b.bind_label(ok)?;
             b.emit(Instruction::GetArg(0));
@@ -2885,7 +2946,6 @@ fn build_decode_val_fn(
 
             for f in &layout.structs[*sid].fields {
                 let prim_typeof = match f.ty {
-                    ModelType::Number => Some("number"),
                     ModelType::Boolean => Some("boolean"),
                     ModelType::String | ModelType::StringEnum(_) => Some("string"),
                     _ => None,
@@ -2905,10 +2965,7 @@ fn build_decode_val_fn(
             for f in &layout.structs[*sid].fields {
                 if matches!(
                     f.ty,
-                    ModelType::Number
-                        | ModelType::Boolean
-                        | ModelType::String
-                        | ModelType::StringEnum(_)
+                    ModelType::Boolean | ModelType::String | ModelType::StringEnum(_)
                 ) {
                     b.emit(Instruction::GetArg(0));
                     b.get_field(&f.name)?;

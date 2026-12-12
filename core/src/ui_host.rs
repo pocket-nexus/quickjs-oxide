@@ -3208,6 +3208,7 @@ pub struct LinearAppDriver<B: UiBackend> {
     viewport: (i32, i32),
     tick_hz: u32,
     dev_atomic_mode: bool,
+    dev_atomic_override: Option<bool>,
     installed: bool,
     mounted: bool,
     schema: String,
@@ -3267,6 +3268,7 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
             viewport,
             tick_hz: tick_hz.max(1),
             dev_atomic_mode: false,
+            dev_atomic_override: None,
             installed: false,
             mounted: false,
             schema: String::new(),
@@ -3312,6 +3314,7 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
     #[inline]
     pub fn set_dev_atomic_mode(&mut self, enabled: bool) {
         self.dev_atomic_mode = enabled;
+        self.dev_atomic_override = Some(enabled);
     }
 
     #[inline]
@@ -4203,6 +4206,15 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
                     .map_err(|t| throw_to_driver_error_cx(scope.cx(), "mount.schema", t))?;
                 scope.cx().string_lossy(s_val).unwrap_or_default()
             };
+
+            if self.dev_atomic_override.is_none() {
+                let dev_atomic_val = scope
+                    .get_str(rooted_app.get(), "devAtomic")
+                    .map_err(|t| throw_to_driver_error_cx(scope.cx(), "mount.devAtomic", t))?;
+                if let Some(enabled) = dev_atomic_val.get().as_bool() {
+                    self.dev_atomic_mode = enabled;
+                }
+            }
 
             self.fn_init = Some(extract_required_method(scope, rooted_app.get(), "init")?);
             self.fn_pre = Some(extract_required_method(scope, rooted_app.get(), "pre")?);

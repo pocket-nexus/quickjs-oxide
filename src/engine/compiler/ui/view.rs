@@ -4070,6 +4070,16 @@ impl<'a> ViewEmitter<'a> {
                         b.push_i32(0);
                         b.emit(Instruction::StrictNeq);
                         b.emit_jump(JumpOp::IfTrue, hit_lbl);
+                        let sf_cv = b.capture_parent_local(
+                            self.dirty_slots.array_struct_flags_local,
+                            "__pui_arr_sf",
+                            false,
+                            false,
+                        )?;
+                        b.emit(Instruction::GetVarRef(sf_cv));
+                        b.push_i32(3);
+                        b.emit(Instruction::StrictEq);
+                        b.emit_jump(JumpOp::IfTrue, hit_lbl);
                         self.emit_dirty_mask_jump_if_hit(b, 0, &combined_m, hit_lbl)?;
                         b.push_bool(false);
                         b.emit(Instruction::PutLocal(ps_loc));

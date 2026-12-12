@@ -603,6 +603,64 @@ fn is_allowed_expr_insn_inner(
     )
 }
 
+/// Checks that `[expr_start..expr_end)` is strictly pure, non-throwing, and
+/// non-observing, so evaluating it ahead of `cand[Symbol.iterator]` or method
+/// lookup (`cand.slice`, `cand.toSpliced`) preserves exact JS evaluation order
+/// and exception precedence.
+fn is_pure_non_throwing_expr(
+    code: &[Instruction],
+    analysis: &Analysis,
+    expr_start: usize,
+    expr_end: usize,
+    min_depth: u32,
+    allow_alloc: bool,
+) -> bool {
+    if expr_start >= expr_end || expr_end >= code.len() {
+        return false;
+    }
+    for (p, insn) in code.iter().enumerate().take(expr_end).skip(expr_start) {
+        let Some(d) = analysis.depth[p] else {
+            return false;
+        };
+        if d < min_depth {
+            return false;
+        }
+        let allowed = matches!(
+            insn,
+            Instruction::Nop
+                | Instruction::Undefined
+                | Instruction::Null
+                | Instruction::PushTrue
+                | Instruction::PushFalse
+                | Instruction::PushI32(_)
+                | Instruction::PushConst(_)
+                | Instruction::GetLocal(_)
+                | Instruction::GetArg(_)
+                | Instruction::Dup
+                | Instruction::Drop
+                | Instruction::Swap
+                | Instruction::Goto(_)
+                | Instruction::IfTrue(_)
+                | Instruction::IfFalse(_)
+                | Instruction::StrictEq
+                | Instruction::StrictNeq
+                | Instruction::TypeOf
+                | Instruction::IsUndefinedOrNull
+        ) || (allow_alloc
+            && matches!(
+                insn,
+                Instruction::Object
+                    | Instruction::DefineField(_)
+                    | Instruction::ArrayFrom(_)
+                    | Instruction::DefineArrayEl
+            ));
+        if !allowed {
+            return false;
+        }
+    }
+    jumps_confined_to(code, analysis, expr_start, expr_end, false)
+}
+
 /// Checks that `[expr_start..expr_end)` is a self-contained value expression
 /// staying at `depth >= min_depth` (allowing internal ternaries / short-circuit branches).
 fn is_self_contained_expr(
@@ -826,10 +884,7 @@ fn same_pure_index_expr(
     }
     match (&code[a_start], &code[b_start]) {
         (Instruction::PushI32(x), Instruction::PushI32(y)) => x == y,
-        (
-            Instruction::GetLocal(x) | Instruction::GetLocalCheck(x),
-            Instruction::GetLocal(y) | Instruction::GetLocalCheck(y),
-        ) if x == y => {
+        (Instruction::GetLocal(x), Instruction::GetLocal(y)) if x == y => {
             let loc = *x;
             !((a_start + 1)..b_end).any(|p| {
                 insn_touches_local(&code[p], loc)
@@ -1090,7 +1145,7 @@ fn scan_linear_array_op_core(
     analysis: &Analysis,
     start_pc: usize,
     end_pc: usize,
-    source: PerceusSource,
+    _source: PerceusSource,
     forbid_cand_read_in_subexpr: impl Fn(usize, usize) -> bool,
     matches_arr_expr: impl Fn(usize) -> Option<usize>,
 ) -> Option<(usize, LinearArrayOpKind)> {
@@ -1119,14 +1174,12 @@ fn scan_linear_array_op_core(
         && fusible(end_pc)
         && matches!(code[end_pc], Instruction::Drop)
         && !forbid_cand_read_in_subexpr(append_pc + 1, end_pc - 2)
-        && is_self_contained_expr_with_alloc(
+        && is_pure_non_throwing_expr(
             code,
             analysis,
             append_pc + 1,
             end_pc - 2,
             arr_base + 2,
-            Some(source),
-            false,
             true,
         )
     {
@@ -1223,15 +1276,7 @@ fn scan_linear_array_op_core(
         }
         let len_start_pc = get_m_pc + 2;
         if !forbid_cand_read_in_subexpr(len_start_pc, end_pc)
-            && is_self_contained_expr(
-                code,
-                analysis,
-                len_start_pc,
-                end_pc,
-                arr_base + 3,
-                Some(source),
-                false,
-            )
+            && is_pure_non_throwing_expr(code, analysis, len_start_pc, end_pc, arr_base + 3, false)
         {
             return Some((
                 start_pc,
@@ -1255,13 +1300,12 @@ fn scan_linear_array_op_core(
             let idx_start_pc = get_m_pc + 1;
             let idx_end_pc = end_pc - 2;
             if !forbid_cand_read_in_subexpr(idx_start_pc, end_pc - 1)
-                && is_self_contained_expr(
+                && is_pure_non_throwing_expr(
                     code,
                     analysis,
                     idx_start_pc,
                     end_pc - 1,
                     arr_base + 2,
-                    Some(source),
                     false,
                 )
             {
@@ -1296,23 +1340,20 @@ fn scan_linear_array_op_core(
                 let val_start_pc = zero_pc + 1;
                 if !forbid_cand_read_in_subexpr(idx_start_pc, zero_pc)
                     && !forbid_cand_read_in_subexpr(val_start_pc, end_pc)
-                    && is_self_contained_expr(
+                    && is_pure_non_throwing_expr(
                         code,
                         analysis,
                         idx_start_pc,
                         zero_pc,
                         arr_base + 2,
-                        Some(source),
                         false,
                     )
-                    && is_self_contained_expr_with_alloc(
+                    && is_pure_non_throwing_expr(
                         code,
                         analysis,
                         val_start_pc,
                         end_pc,
                         arr_base + 4,
-                        Some(source),
-                        false,
                         true,
                     )
                 {

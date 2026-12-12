@@ -6017,12 +6017,12 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             } => {
                 pad_to_pc(self, idx_i_pc);
                 self.lower_subrange(idx_i_pc, idx_i_pc + 1)?;
-                self.pop_into_park(scratch_val, false)?;
+                self.pop_into_park(scratch_idx, false)?;
                 self.stack.truncate(arr_base);
 
                 pad_to_pc(self, idx_j_pc);
                 self.lower_subrange(idx_j_pc, idx_j_pc + 1)?;
-                self.pop_into_park(scratch_idx, false)?;
+                self.pop_into_park(scratch_val, false)?;
                 self.stack.truncate(arr_base);
                 (idx_reg, array_op::SWAP, end_pc)
             }

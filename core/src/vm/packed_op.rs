@@ -1506,15 +1506,27 @@ fn reuse_array_op(
             cx.heap.roots().push(i_val);
             cx.heap.roots().push(j_val);
             let res = (|| -> Result<Value, Throw> {
+                let with_atom = cx
+                    .heap
+                    .intern("with")
+                    .map_err(|e| error::heap_error(cx, e))?;
+                let with_key = crate::PropertyKey::atom(with_atom);
+                let first_with = property::get(cx, candidate, with_key)?;
+                cx.heap.roots().push(first_with);
                 let vj = property::get_computed(cx, candidate, j_val)?;
                 cx.heap.saturate_value_rc(vj);
                 cx.heap.roots().push(vj);
-                let mid = call_method_fallback(cx, candidate, "with", &[i_val, vj])?;
+                let mid = super::call(cx, first_with, candidate, &[i_val, vj])?;
+                cx.heap.saturate_value_rc(mid);
                 cx.heap.roots().push(mid);
+                let second_with = property::get(cx, mid, with_key)?;
+                cx.heap.roots().push(second_with);
                 let vi = property::get_computed(cx, candidate, i_val)?;
                 cx.heap.saturate_value_rc(vi);
                 cx.heap.roots().push(vi);
-                call_method_fallback(cx, mid, "with", &[j_val, vi])
+                let out = super::call(cx, second_with, mid, &[j_val, vi])?;
+                cx.heap.saturate_value_rc(out);
+                Ok(out)
             })();
             cx.heap.roots().truncate(mark);
             res

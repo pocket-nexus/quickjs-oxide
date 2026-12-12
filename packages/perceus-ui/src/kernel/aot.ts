@@ -600,6 +600,7 @@ export function __pui_bootAot<M>(spec: AotCompiledBootSpec<M>): PuiMountedApp<M>
   };
 
   const extApp = protocolApp as unknown as Record<string, unknown>;
+  extApp.devAtomic = savedAppCfg?.devAtomic !== false;
   if (bh.snapshotWorkspacesJson) {
     extApp.snapshotWorkspaces = bh.snapshotWorkspacesJson;
   }
@@ -844,6 +845,8 @@ export function __pui_boot<M>(spec: AotBootSpec<M>): PuiMountedApp<M> {
     encode: encodeFn,
 
     decode: decodeFn,
+
+    devAtomic: savedAppCfg?.devAtomic !== false,
 
     ...(snapWsFn
       ? {

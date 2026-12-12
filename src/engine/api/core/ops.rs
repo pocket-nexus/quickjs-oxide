@@ -101,17 +101,32 @@ impl View<'_> {
                 if let Some(short) = short {
                     Value::BigInt(JsBigInt::from_short_i64(short))
                 } else {
-                    let core_slot = slot(self.shared, self.core.hold(value), value);
+                    let core_slot = (!self.core.is_non_retaining())
+                        .then(|| slot(self.shared, self.core.hold(value), value));
                     let (_, limbs) = self.core.bigint_parts(value).expect("a BigInt");
-                    Value::BigInt(JsBigInt::from_core_parts(negative, limbs, Some(core_slot)))
+                    Value::BigInt(JsBigInt::from_core_parts(negative, limbs, core_slot))
                 }
             }
-            Kind::Symbol => Value::Symbol(SymbolRef {
-                slot: slot(self.shared, self.core.hold(value), value),
-            }),
-            Kind::Object | Kind::Struct => Value::Object(ObjectRef {
-                slot: slot(self.shared, self.core.hold(value), value),
-            }),
+            Kind::Symbol => {
+                if self.core.is_non_retaining() {
+                    return Err(RuntimeError::Invariant(
+                        "non-retaining host function cannot retain a Symbol handle",
+                    ));
+                }
+                Value::Symbol(SymbolRef {
+                    slot: slot(self.shared, self.core.hold(value), value),
+                })
+            }
+            Kind::Object | Kind::Struct => {
+                if self.core.is_non_retaining() {
+                    return Err(RuntimeError::Invariant(
+                        "non-retaining host function cannot retain an Object handle",
+                    ));
+                }
+                Value::Object(ObjectRef {
+                    slot: slot(self.shared, self.core.hold(value), value),
+                })
+            }
             _ => Value::Undefined,
         })
     }

@@ -370,7 +370,9 @@ fn define_properties_from(
     properties: Value,
 ) -> Result<(), Throw> {
     let properties = internal::to_object(cx, properties)?;
+    let properties_val = cx.heap.value_of_object(properties);
     root(cx, Value::object(properties));
+    root(cx, properties_val);
     // ObjectDefineProperties (20.1.2.3.1): every key's descriptor is read
     // and converted before any is defined.
     let mut descriptors = Vec::new();
@@ -382,7 +384,7 @@ fn define_properties_from(
         if own.enumerable != Some(true) {
             continue;
         }
-        let value = internal::get(cx, properties, key, Value::object(properties))?;
+        let value = internal::get(cx, properties, key, properties_val)?;
         root(cx, value);
         let descriptor = internal::to_property_descriptor(cx, value)?;
         for field in [descriptor.value, descriptor.get, descriptor.set]
@@ -462,7 +464,9 @@ fn enumerable_own(cx: &mut Cx<'_>, site: CallSite, kind: Enumerate) -> Result<Va
         return internal::array_from_list(cx, &list).map(Value::object);
     }
     let object = internal::to_object(cx, value)?;
+    let receiver = cx.heap.value_of_object(object);
     root(cx, Value::object(object));
+    root(cx, receiver);
     let mut list = Vec::new();
     for key in internal::own_property_keys(cx, object)? {
         if matches!(key.kind(), KeyKind::Symbol(_)) {
@@ -479,7 +483,7 @@ fn enumerable_own(cx: &mut Cx<'_>, site: CallSite, kind: Enumerate) -> Result<Va
         let entry = match kind {
             Enumerate::Keys => key_value,
             Enumerate::Values | Enumerate::Entries => {
-                let value = internal::get(cx, object, key, Value::object(object))?;
+                let value = internal::get(cx, object, key, receiver)?;
                 if kind == Enumerate::Values {
                     value
                 } else {

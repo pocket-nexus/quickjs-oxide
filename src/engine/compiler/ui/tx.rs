@@ -134,6 +134,9 @@ pub struct DirtyRuntimeSlots {
     pub array_path_regions: BTreeMap<Vec<String>, (usize, u16)>,
     /// Synthesized helper `__pui_notify_array_dirty_row(regs: number[], rowIdx: number): void`.
     pub notify_dirty_row_local: u16,
+    /// Per-frame bitmask tracking whether structural array removals (bit 0) and additions (bit 1)
+    /// both occurred in the same tick (`=== 3` means a removed key may have been re-added with new data).
+    pub array_struct_flags_local: u16,
 }
 
 impl DirtyRuntimeSlots {
@@ -206,11 +209,21 @@ impl DirtyRuntimeSlots {
         let notify_fn = nb.finish("__pui_tx.ts", schemas)?;
         let notify_c = linker.bundle.add_child(notify_fn)?;
 
+        let array_struct_flags_local =
+            linker
+                .bundle
+                .alloc_local(Some("__pui_arr_sf"), false, false, TsTypeHint::Number)?;
+        linker.bundle.push_i32(0);
+        linker
+            .bundle
+            .emit(Instruction::PutLocal(array_struct_flags_local));
+
         Ok((
             Self {
                 domain_words,
                 array_path_regions: BTreeMap::new(),
                 notify_dirty_row_local: notify_loc,
+                array_struct_flags_local,
             },
             vec![(notify_loc, notify_c)],
         ))
@@ -246,6 +259,10 @@ impl DirtyRuntimeSlots {
                 b.emit(Instruction::PutVarRef(cv));
             }
         }
+        let sf_cv =
+            b.capture_parent_local(self.array_struct_flags_local, "__pui_arr_sf", false, false)?;
+        b.push_i32(0);
+        b.emit(Instruction::PutVarRef(sf_cv));
         Ok(())
     }
 
@@ -271,6 +288,10 @@ impl DirtyRuntimeSlots {
                 }
             }
         }
+        let sf_cv =
+            b.capture_parent_local(self.array_struct_flags_local, "__pui_arr_sf", false, false)?;
+        b.push_i32(3);
+        b.emit(Instruction::PutVarRef(sf_cv));
         Ok(())
     }
 }
@@ -576,7 +597,7 @@ impl<'a> UpdaterCache<'a> {
         let arr_hint = self.layout.ts_hint_for(arr_ty);
         let extra_hints: Vec<TsTypeHint> = match op {
             "push" | "unshift" => vec![TsTypeHint::Unknown],
-            "pop" | "shift" | "clear" => vec![],
+            "pop" | "shift" | "clear" | "reverse" => vec![],
             "truncate" | "removeAt" => vec![TsTypeHint::Number],
             "insert" | "set" => vec![TsTypeHint::Number, TsTypeHint::Unknown],
             "swap" | "move" => vec![TsTypeHint::Number, TsTypeHint::Number],
@@ -584,7 +605,7 @@ impl<'a> UpdaterCache<'a> {
             _ => return Err(format!("unsupported 1-step linear array op `{op}`")),
         };
 
-        let key = (elem_ty.clone(), op.to_owned());
+        let key = (arr_ty.clone(), op.to_owned());
         if let Some((n, l)) = self.array_ops.get(&key) {
             return Ok((n.clone(), *l, extra_hints));
         }
@@ -595,9 +616,22 @@ impl<'a> UpdaterCache<'a> {
         } else {
             None
         };
-        // If `move`, ensure `swap` exists first so `move` shifts via linear adjacent swaps!
-        let swap_dep = if op == "move" {
+        // If `move` or `reverse`, ensure `swap` exists first so it shifts via linear in-place swaps!
+        let swap_dep = if matches!(op, "move" | "reverse") {
             Some(self.ensure_1step_array_op(arr_ty, "swap", mod_id, span)?)
+        } else {
+            None
+        };
+        let range_err_gcv = if matches!(op, "removeAt" | "swap" | "move") {
+            Some(self.linker.ensure_global("RangeError")?)
+        } else {
+            None
+        };
+        let shared_globals = if matches!(arr_ty, ModelType::Shared) && op == "set" {
+            Some((
+                self.linker.ensure_global("Array")?,
+                self.linker.ensure_global("Object")?,
+            ))
         } else {
             None
         };
@@ -611,6 +645,7 @@ impl<'a> UpdaterCache<'a> {
             b.add_param(&format!("a{i}"), h)?;
         }
         b.set_return_hint(arr_hint);
+        let _ = elem_ty;
 
         match op {
             "push" => {
@@ -691,13 +726,39 @@ impl<'a> UpdaterCache<'a> {
                 b.emit(Instruction::Return);
             }
             "insert" => {
+                // Match Reference `Math.max(0, Math.min(a.length, index | 0))`!
+                let cl_loc = b.alloc_local(Some("cl"), false, false, TsTypeHint::Number)?;
+                let len_loc = b.alloc_local(Some("len"), false, false, TsTypeHint::Number)?;
+                b.emit(Instruction::GetArg(0));
+                b.get_field("length")?;
+                b.emit(Instruction::PutLocal(len_loc));
+                b.emit(Instruction::GetArg(1));
+                b.push_i32(0);
+                b.emit(Instruction::BitOr);
+                b.emit(Instruction::PutLocal(cl_loc));
+                let non_neg = b.new_label();
+                b.emit(Instruction::GetLocal(cl_loc));
+                b.push_i32(0);
+                b.emit(Instruction::Lt);
+                b.emit_jump(JumpOp::IfFalse, non_neg);
+                b.push_i32(0);
+                b.emit(Instruction::PutLocal(cl_loc));
+                b.bind_label(non_neg)?;
+                let in_cap = b.new_label();
+                b.emit(Instruction::GetLocal(cl_loc));
+                b.emit(Instruction::GetLocal(len_loc));
+                b.emit(Instruction::Gt);
+                b.emit_jump(JumpOp::IfFalse, in_cap);
+                b.emit(Instruction::GetLocal(len_loc));
+                b.emit(Instruction::PutLocal(cl_loc));
+                b.bind_label(in_cap)?;
                 b.emit_reuse_array_insert(
                     |b2| {
                         b2.emit(Instruction::GetArg(0));
                         Ok(())
                     },
                     |b2| {
-                        b2.emit(Instruction::GetArg(1));
+                        b2.emit(Instruction::GetLocal(cl_loc));
                         Ok(())
                     },
                     |b2| {
@@ -725,16 +786,18 @@ impl<'a> UpdaterCache<'a> {
                 b.emit(Instruction::Return);
             }
             "removeAt" => {
+                let re_cv =
+                    b.capture_parent_global(range_err_gcv.expect("RangeError"), "RangeError")?;
                 let oob = b.new_label();
                 b.emit(Instruction::GetArg(1));
                 b.push_i32(0);
-                b.emit(Instruction::Lt);
-                b.emit_jump(JumpOp::IfTrue, oob);
+                b.emit(Instruction::Gte);
+                b.emit_jump(JumpOp::IfFalse, oob);
                 b.emit(Instruction::GetArg(1));
                 b.emit(Instruction::GetArg(0));
                 b.get_field("length")?;
-                b.emit(Instruction::Gte);
-                b.emit_jump(JumpOp::IfTrue, oob);
+                b.emit(Instruction::Lt);
+                b.emit_jump(JumpOp::IfFalse, oob);
                 b.emit_reuse_array_remove_at(
                     |b2| {
                         b2.emit(Instruction::GetArg(0));
@@ -747,8 +810,10 @@ impl<'a> UpdaterCache<'a> {
                 )?;
                 b.emit(Instruction::Return);
                 b.bind_label(oob)?;
-                b.emit(Instruction::GetArg(0));
-                b.emit(Instruction::Return);
+                b.emit(Instruction::GetVar(re_cv));
+                b.push_str("Perceus-UI: removeAt out of bounds")?;
+                b.emit(Instruction::Call(1));
+                b.emit(Instruction::Throw);
             }
             "shift" => {
                 let empty_lbl = b.new_label();
@@ -773,28 +838,93 @@ impl<'a> UpdaterCache<'a> {
                 b.emit(Instruction::Return);
             }
             "set" => {
-                b.emit_reuse_array_with(
-                    |b2| {
-                        b2.emit(Instruction::GetArg(0));
-                        Ok(())
-                    },
-                    |b2| {
-                        b2.emit(Instruction::GetArg(1));
-                        Ok(())
-                    },
-                    |b2| {
-                        b2.emit(Instruction::GetArg(2));
-                        Ok(())
-                    },
-                )?;
-                b.emit(Instruction::Return);
+                if let Some((arr_g, obj_g)) = shared_globals {
+                    // Copy-on-write index write for `Shared<T>` islands (`programming-model.md` §3.6).
+                    let arr_cv = b.capture_parent_global(arr_g, "Array")?;
+                    let obj_cv = b.capture_parent_global(obj_g, "Object")?;
+                    let copy_loc = b.alloc_local(Some("cp"), false, false, TsTypeHint::Unknown)?;
+                    let not_arr = b.new_label();
+                    let do_set = b.new_label();
+
+                    b.emit(Instruction::GetVar(arr_cv));
+                    b.get_field2("isArray")?;
+                    b.emit(Instruction::GetArg(0));
+                    b.emit(Instruction::CallMethod(1));
+                    b.emit_jump(JumpOp::IfFalse, not_arr);
+
+                    b.emit(Instruction::GetArg(0));
+                    b.get_field2("slice")?;
+                    b.emit(Instruction::CallMethod(0));
+                    b.emit(Instruction::PutLocal(copy_loc));
+                    b.emit_jump(JumpOp::Goto, do_set);
+
+                    b.bind_label(not_arr)?;
+                    b.emit(Instruction::GetVar(obj_cv));
+                    b.get_field2("assign")?;
+                    b.emit(Instruction::Object);
+                    b.emit(Instruction::GetArg(0));
+                    b.emit(Instruction::CallMethod(2));
+                    b.emit(Instruction::PutLocal(copy_loc));
+
+                    b.bind_label(do_set)?;
+                    b.emit(Instruction::GetLocal(copy_loc));
+                    b.emit(Instruction::GetArg(1));
+                    b.emit(Instruction::GetArg(2));
+                    b.emit(Instruction::PutArrayEl);
+                    b.emit(Instruction::GetLocal(copy_loc));
+                    b.emit(Instruction::Return);
+                } else {
+                    b.emit_reuse_array_with(
+                        |b2| {
+                            b2.emit(Instruction::GetArg(0));
+                            Ok(())
+                        },
+                        |b2| {
+                            b2.emit(Instruction::GetArg(1));
+                            Ok(())
+                        },
+                        |b2| {
+                            b2.emit(Instruction::GetArg(2));
+                            Ok(())
+                        },
+                    )?;
+                    b.emit(Instruction::Return);
+                }
             }
             "swap" => {
-                let same_or_oob = b.new_label();
+                let re_cv =
+                    b.capture_parent_global(range_err_gcv.expect("RangeError"), "RangeError")?;
+                let len_loc = b.alloc_local(Some("len"), false, false, TsTypeHint::Number)?;
+                let oob = b.new_label();
+                let same = b.new_label();
+
+                b.emit(Instruction::GetArg(0));
+                b.get_field("length")?;
+                b.emit(Instruction::PutLocal(len_loc));
+
+                // Strict bounds check before `i === j` short-circuit (matches Reference `RangeError`).
+                b.emit(Instruction::GetArg(1));
+                b.push_i32(0);
+                b.emit(Instruction::Gte);
+                b.emit_jump(JumpOp::IfFalse, oob);
+                b.emit(Instruction::GetArg(1));
+                b.emit(Instruction::GetLocal(len_loc));
+                b.emit(Instruction::Lt);
+                b.emit_jump(JumpOp::IfFalse, oob);
+                b.emit(Instruction::GetArg(2));
+                b.push_i32(0);
+                b.emit(Instruction::Gte);
+                b.emit_jump(JumpOp::IfFalse, oob);
+                b.emit(Instruction::GetArg(2));
+                b.emit(Instruction::GetLocal(len_loc));
+                b.emit(Instruction::Lt);
+                b.emit_jump(JumpOp::IfFalse, oob);
+
                 b.emit(Instruction::GetArg(1));
                 b.emit(Instruction::GetArg(2));
                 b.emit(Instruction::StrictEq);
-                b.emit_jump(JumpOp::IfTrue, same_or_oob);
+                b.emit_jump(JumpOp::IfTrue, same);
+
                 b.emit_reuse_array_swap(
                     |b2| {
                         b2.emit(Instruction::GetArg(0));
@@ -804,16 +934,69 @@ impl<'a> UpdaterCache<'a> {
                     Instruction::GetArg(2),
                 )?;
                 b.emit(Instruction::Return);
-                b.bind_label(same_or_oob)?;
+
+                b.bind_label(same)?;
+                b.emit(Instruction::GetArg(0));
+                b.emit(Instruction::Return);
+
+                b.bind_label(oob)?;
+                b.emit(Instruction::GetVar(re_cv));
+                b.push_str("Perceus-UI: swap out of bounds")?;
+                b.emit(Instruction::Call(1));
+                b.emit(Instruction::Throw);
+            }
+            "reverse" => {
+                let (swap_name, swap_loc, _) = swap_dep.expect("swap synthesized");
+                let swap_cv = b.capture_parent_local(swap_loc, &swap_name, false, false)?;
+                let lo_loc = b.alloc_local(Some("lo"), false, false, TsTypeHint::Number)?;
+                let hi_loc = b.alloc_local(Some("hi"), false, false, TsTypeHint::Number)?;
+                let top = b.new_label();
+                let done = b.new_label();
+
+                b.push_i32(0);
+                b.emit(Instruction::PutLocal(lo_loc));
+                b.emit(Instruction::GetArg(0));
+                b.get_field("length")?;
+                b.push_i32(1);
+                b.emit(Instruction::Sub);
+                b.emit(Instruction::PutLocal(hi_loc));
+
+                b.bind_label(top)?;
+                b.emit(Instruction::GetLocal(lo_loc));
+                b.emit(Instruction::GetLocal(hi_loc));
+                b.emit(Instruction::Lt);
+                b.emit_jump(JumpOp::IfFalse, done);
+
+                b.emit(Instruction::GetVarRef(swap_cv));
+                b.emit(Instruction::GetArg(0));
+                b.emit(Instruction::GetLocal(lo_loc));
+                b.emit(Instruction::GetLocal(hi_loc));
+                b.emit(Instruction::Call(3));
+                b.emit(Instruction::PutArg(0));
+
+                b.emit(Instruction::GetLocal(lo_loc));
+                b.push_i32(1);
+                b.emit(Instruction::Add);
+                b.emit(Instruction::PutLocal(lo_loc));
+                b.emit(Instruction::GetLocal(hi_loc));
+                b.push_i32(1);
+                b.emit(Instruction::Sub);
+                b.emit(Instruction::PutLocal(hi_loc));
+                b.emit_jump(JumpOp::Goto, top);
+
+                b.bind_label(done)?;
                 b.emit(Instruction::GetArg(0));
                 b.emit(Instruction::Return);
             }
             "move" => {
+                let re_cv =
+                    b.capture_parent_global(range_err_gcv.expect("RangeError"), "RangeError")?;
                 let (swap_name, swap_loc, _) = swap_dep.expect("swap synthesized");
                 let swap_cv = b.capture_parent_local(swap_loc, &swap_name, false, false)?;
                 let len_loc = b.alloc_local(Some("len"), false, false, TsTypeHint::Number)?;
                 let k_loc = b.alloc_local(Some("k"), false, false, TsTypeHint::Number)?;
 
+                let oob = b.new_label();
                 let done = b.new_label();
                 let fwd_top = b.new_label();
                 let bwd_top = b.new_label();
@@ -822,30 +1005,27 @@ impl<'a> UpdaterCache<'a> {
                 b.get_field("length")?;
                 b.emit(Instruction::PutLocal(len_loc));
 
-                // Guard `from === to || from < 0 || from >= len || to < 0 || to >= len`
+                // Strict bounds check before `from === to` short-circuit (matches Reference `RangeError`).
+                b.emit(Instruction::GetArg(1));
+                b.push_i32(0);
+                b.emit(Instruction::Gte);
+                b.emit_jump(JumpOp::IfFalse, oob);
+                b.emit(Instruction::GetArg(1));
+                b.emit(Instruction::GetLocal(len_loc));
+                b.emit(Instruction::Lt);
+                b.emit_jump(JumpOp::IfFalse, oob);
+                b.emit(Instruction::GetArg(2));
+                b.push_i32(0);
+                b.emit(Instruction::Gte);
+                b.emit_jump(JumpOp::IfFalse, oob);
+                b.emit(Instruction::GetArg(2));
+                b.emit(Instruction::GetLocal(len_loc));
+                b.emit(Instruction::Lt);
+                b.emit_jump(JumpOp::IfFalse, oob);
+
                 b.emit(Instruction::GetArg(1));
                 b.emit(Instruction::GetArg(2));
                 b.emit(Instruction::StrictEq);
-                b.emit_jump(JumpOp::IfTrue, done);
-
-                b.emit(Instruction::GetArg(1));
-                b.push_i32(0);
-                b.emit(Instruction::Lt);
-                b.emit_jump(JumpOp::IfTrue, done);
-
-                b.emit(Instruction::GetArg(1));
-                b.emit(Instruction::GetLocal(len_loc));
-                b.emit(Instruction::Gte);
-                b.emit_jump(JumpOp::IfTrue, done);
-
-                b.emit(Instruction::GetArg(2));
-                b.push_i32(0);
-                b.emit(Instruction::Lt);
-                b.emit_jump(JumpOp::IfTrue, done);
-
-                b.emit(Instruction::GetArg(2));
-                b.emit(Instruction::GetLocal(len_loc));
-                b.emit(Instruction::Gte);
                 b.emit_jump(JumpOp::IfTrue, done);
 
                 b.emit(Instruction::GetArg(1));
@@ -903,6 +1083,12 @@ impl<'a> UpdaterCache<'a> {
                 b.bind_label(done)?;
                 b.emit(Instruction::GetArg(0));
                 b.emit(Instruction::Return);
+
+                b.bind_label(oob)?;
+                b.emit(Instruction::GetVar(re_cv));
+                b.push_str("Perceus-UI: move out of bounds")?;
+                b.emit(Instruction::Call(1));
+                b.emit(Instruction::Throw);
             }
             "removeWhere" => {
                 let (rem_name, rem_loc, _) = remove_at_dep.expect("removeAt synthesized");
@@ -952,7 +1138,8 @@ impl<'a> UpdaterCache<'a> {
         }
 
         let uf = b.finish("__pui_tx.ts", self.schemas.clone())?;
-        let (reg_name, reg_loc) = self.register_fn(fn_name, uf, mod_id, span, true)?;
+        let (reg_name, reg_loc) =
+            self.register_fn(fn_name, uf, mod_id, span, arr_ty.is_linear_heap())?;
         self.array_ops.insert(key, (reg_name.clone(), reg_loc));
         Ok((reg_name, reg_loc, extra_hints))
     }
@@ -5658,6 +5845,7 @@ fn try_rewrite_draft_mutation_at(
                 | "removeWhere"
                 | "swap"
                 | "move"
+                | "reverse"
         ) && let Some(next_c) = try_rewrite_draft_array_method(
             prog,
             layout,
@@ -5781,7 +5969,7 @@ fn try_rewrite_draft_mutation_at(
 
     // ---- Case C: Indexed array element / element-field mutation `d.f0...a[idx]...` ----
     let arr_ty_opt = layout.resolve_field_chain(slice_ty, &prefix_names);
-    if matches!(arr_ty_opt, Some(ModelType::Array(_)))
+    if matches!(arr_ty_opt, Some(ModelType::Array(_) | ModelType::Shared))
         && let Some(next_c) = try_rewrite_array_index_mutation(
             prog,
             layout,
@@ -5980,7 +6168,12 @@ fn try_rewrite_draft_array_method(
                 upd_loc,
                 &upd_name,
             )?;
-            for &at in &arg_tmps {
+            let ordered_args: Vec<u16> = if method_name == "unshift" {
+                arg_tmps.iter().copied().rev().collect()
+            } else {
+                arg_tmps.clone()
+            };
+            for at in ordered_args {
                 rep.push(SpannedIrOp {
                     op: IrOp::Bytecode(Instruction::GetVarRef(upd_cv)),
                     pc_site: None,
@@ -6002,9 +6195,36 @@ fn try_rewrite_draft_array_method(
                     pc_site: None,
                 });
             }
+            if !is_dropped {
+                let len_c = ensure_ir_string_const(
+                    &mut prog.modules[mod_id].tree.functions[fn_id],
+                    JsString::from_static("length"),
+                )
+                .map_err(|e| e.to_string())?;
+                let rt = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetArg(0)),
+                    pc_site: None,
+                });
+                for &kc in prefix_keys {
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetField(kc)),
+                        pc_site: None,
+                    });
+                }
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetField(len_c)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutLocal(rt)),
+                    pc_site: None,
+                });
+                ret_tmp = Some(rt);
+            }
             shapes_emitted.push(format!("array-{method_name}:{upd_name}"));
         }
-        "pop" | "shift" | "clear" => {
+        "pop" | "shift" | "clear" | "reverse" => {
             let (upd_name, upd_loc) =
                 cache.ensure_nested_array_op(slice_ty, prefix_names, method_name, mod_id, span)?;
             let upd_cv = bind_bundle_local_in_module_fn(
@@ -6281,49 +6501,22 @@ fn try_rewrite_draft_array_method(
             shapes_emitted.push(format!("array-{method_name}:{upd_name}"));
         }
         "splice" => {
+            // Exact ES `Array.prototype.splice(start, deleteCount?, ...items)` clamping + return value!
             if arg_tmps.is_empty() {
-                return Ok(None);
-            }
-            if arg_tmps.len() == 1 {
-                // `arr.splice(start)` == `arr.truncate(start)`!
-                let (upd_name, upd_loc) = cache.ensure_nested_array_op(
-                    slice_ty,
-                    prefix_names,
-                    "truncate",
-                    mod_id,
-                    span,
-                )?;
-                let upd_cv = bind_bundle_local_in_module_fn(
-                    prog,
-                    extra_closures,
-                    mod_id,
-                    fn_id,
-                    upd_loc,
-                    &upd_name,
-                )?;
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::GetVarRef(upd_cv)),
-                    pc_site: None,
-                });
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::GetArg(0)),
-                    pc_site: None,
-                });
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[0])),
-                    pc_site: None,
-                });
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::Call(2)),
-                    pc_site: None,
-                });
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::PutArg(0)),
-                    pc_site: None,
-                });
-                shapes_emitted.push(format!("array-splice-trunc:{upd_name}"));
+                if !is_dropped {
+                    let rt = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::ArrayFrom(0)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::PutLocal(rt)),
+                        pc_site: None,
+                    });
+                    ret_tmp = Some(rt);
+                }
+                shapes_emitted.push("array-splice:noop".to_owned());
             } else {
-                // `arr.splice(start, delCount, ...items)` -> loop `delCount` times calling `removeAt(start)`, then `insert(start + k, item_k)`
                 let (rem_name, rem_loc) = cache.ensure_nested_array_op(
                     slice_ty,
                     prefix_names,
@@ -6339,7 +6532,320 @@ fn try_rewrite_draft_array_method(
                     rem_loc,
                     &rem_name,
                 )?;
+                let len_c = ensure_ir_string_const(
+                    &mut prog.modules[mod_id].tree.functions[fn_id],
+                    JsString::from_static("length"),
+                )
+                .map_err(|e| e.to_string())?;
+                let len_tmp = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+                let start_tmp =
+                    alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+                let max_del_tmp =
+                    alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+                let del_tmp = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
                 let cnt_tmp = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+                let removed_tmp = if !is_dropped {
+                    let rt = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::ArrayFrom(0)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::PutLocal(rt)),
+                        pc_site: None,
+                    });
+                    ret_tmp = Some(rt);
+                    Some(rt)
+                } else {
+                    None
+                };
+
+                // `len_tmp = d.f0...arr.length`
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetArg(0)),
+                    pc_site: None,
+                });
+                for &kc in prefix_keys {
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetField(kc)),
+                        pc_site: None,
+                    });
+                }
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetField(len_c)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutLocal(len_tmp)),
+                    pc_site: None,
+                });
+
+                // Compute `start_tmp = actualStart` in `0..=len_tmp`:
+                //   start_tmp = 0;
+                //   if (raw < 0) { if (raw > -len) start_tmp = len + (raw | 0); }
+                //   else if (raw > 0) { start_tmp = (raw >= len) ? len : (raw | 0); }
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PushI32(0)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutLocal(start_tmp)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[0])),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PushI32(0)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Lt),
+                    pc_site: None,
+                });
+                let jf_not_neg = rep.len();
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::IfFalse(0)),
+                    pc_site: None,
+                });
+                // raw < 0: if (raw > -len) start_tmp = len + (raw | 0)
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[0])),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(len_tmp)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Neg),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Gt),
+                    pc_site: None,
+                });
+                let jf_neg_clamped = rep.len();
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::IfFalse(0)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(len_tmp)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[0])),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PushI32(0)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::BitOr),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Add),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutLocal(start_tmp)),
+                    pc_site: None,
+                });
+                let jmp_start_done_1 = rep.len();
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Goto(0)),
+                    pc_site: None,
+                });
+
+                let pos_branch = rep.len();
+                rep[jf_not_neg].op = IrOp::Bytecode(Instruction::IfFalse(pos_branch as u32));
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[0])),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PushI32(0)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Gt),
+                    pc_site: None,
+                });
+                let jf_not_pos = rep.len();
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::IfFalse(0)),
+                    pc_site: None,
+                });
+                // raw > 0: if (raw >= len) start_tmp = len else start_tmp = raw | 0
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[0])),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(len_tmp)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Gte),
+                    pc_site: None,
+                });
+                let jf_pos_lt_len = rep.len();
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::IfFalse(0)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(len_tmp)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutLocal(start_tmp)),
+                    pc_site: None,
+                });
+                let jmp_start_done_2 = rep.len();
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Goto(0)),
+                    pc_site: None,
+                });
+                let pos_lt_len = rep.len();
+                rep[jf_pos_lt_len].op = IrOp::Bytecode(Instruction::IfFalse(pos_lt_len as u32));
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[0])),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PushI32(0)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::BitOr),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutLocal(start_tmp)),
+                    pc_site: None,
+                });
+
+                let start_done = rep.len();
+                rep[jf_neg_clamped].op = IrOp::Bytecode(Instruction::IfFalse(start_done as u32));
+                rep[jmp_start_done_1].op = IrOp::Bytecode(Instruction::Goto(start_done as u32));
+                rep[jf_not_pos].op = IrOp::Bytecode(Instruction::IfFalse(start_done as u32));
+                rep[jmp_start_done_2].op = IrOp::Bytecode(Instruction::Goto(start_done as u32));
+
+                // `max_del_tmp = len_tmp - start_tmp`
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(len_tmp)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(start_tmp)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Sub),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutLocal(max_del_tmp)),
+                    pc_site: None,
+                });
+
+                // Compute `del_tmp = actualDeleteCount` in `0..=max_del_tmp`:
+                if arg_tmps.len() == 1 {
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetLocal(max_del_tmp)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::PutLocal(del_tmp)),
+                        pc_site: None,
+                    });
+                } else {
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::PushI32(0)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::PutLocal(del_tmp)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[1])),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetLocal(max_del_tmp)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::Gte),
+                        pc_site: None,
+                    });
+                    let jf_del_lt_max = rep.len();
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::IfFalse(0)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetLocal(max_del_tmp)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::PutLocal(del_tmp)),
+                        pc_site: None,
+                    });
+                    let jmp_del_done = rep.len();
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::Goto(0)),
+                        pc_site: None,
+                    });
+
+                    let del_lt_max = rep.len();
+                    rep[jf_del_lt_max].op = IrOp::Bytecode(Instruction::IfFalse(del_lt_max as u32));
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[1])),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::PushI32(0)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::Gt),
+                        pc_site: None,
+                    });
+                    let jf_del_nonpos = rep.len();
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::IfFalse(0)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[1])),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::PushI32(0)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::BitOr),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::PutLocal(del_tmp)),
+                        pc_site: None,
+                    });
+
+                    let del_done = rep.len();
+                    rep[jmp_del_done].op = IrOp::Bytecode(Instruction::Goto(del_done as u32));
+                    rep[jf_del_nonpos].op = IrOp::Bytecode(Instruction::IfFalse(del_done as u32));
+                }
+
+                // Loop `cnt = 0 .. del_tmp`: optionally record `removed[cnt] = arr[start_tmp]`, then `removeAt(start_tmp)`.
                 rep.push(SpannedIrOp {
                     op: IrOp::Bytecode(Instruction::PushI32(0)),
                     pc_site: None,
@@ -6354,7 +6860,7 @@ fn try_rewrite_draft_array_method(
                     pc_site: None,
                 });
                 rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[1])),
+                    op: IrOp::Bytecode(Instruction::GetLocal(del_tmp)),
                     pc_site: None,
                 });
                 rep.push(SpannedIrOp {
@@ -6366,6 +6872,38 @@ fn try_rewrite_draft_array_method(
                     op: IrOp::Bytecode(Instruction::IfFalse(0)),
                     pc_site: None,
                 });
+                if let Some(rt) = removed_tmp {
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetLocal(rt)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetLocal(cnt_tmp)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetArg(0)),
+                        pc_site: None,
+                    });
+                    for &kc in prefix_keys {
+                        rep.push(SpannedIrOp {
+                            op: IrOp::Bytecode(Instruction::GetField(kc)),
+                            pc_site: None,
+                        });
+                    }
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetLocal(start_tmp)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetArrayEl),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::PutArrayEl),
+                        pc_site: None,
+                    });
+                }
                 rep.push(SpannedIrOp {
                     op: IrOp::Bytecode(Instruction::GetVarRef(rem_cv)),
                     pc_site: None,
@@ -6375,7 +6913,7 @@ fn try_rewrite_draft_array_method(
                     pc_site: None,
                 });
                 rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[0])),
+                    op: IrOp::Bytecode(Instruction::GetLocal(start_tmp)),
                     pc_site: None,
                 });
                 rep.push(SpannedIrOp {
@@ -6435,7 +6973,7 @@ fn try_rewrite_draft_array_method(
                             pc_site: None,
                         });
                         rep.push(SpannedIrOp {
-                            op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[0])),
+                            op: IrOp::Bytecode(Instruction::GetLocal(start_tmp)),
                             pc_site: None,
                         });
                         if k > 0 {
@@ -6468,16 +7006,20 @@ fn try_rewrite_draft_array_method(
         _ => return Ok(None),
     }
 
-    // Structure-only array ops (`push`, `pop`, `shift`, `unshift`, `clear`, `truncate`, `insert`,
-    // `removeAt`, `removeWhere`, `swap`, `splice`) dirty `ArrayStructure(prefix_names)` without
-    // falsely marking surviving keyed elements dirty; `.set(idx, val)` dirties both.
+    // In-place replacement ops (`set`, `splice` with inserted items) dirty both `ArrayStructure`
+    // and `ArrayElements`. Pure append/insert (`push`/`unshift`/`insert`) and pure removal
+    // (`pop`/`shift`/`clear`/`truncate`/`removeAt`/`removeWhere`/`splice` without inserts) only
+    // dirty `ArrayStructure` so pure appends/removals skip patching untouched surviving `<For>` rows,
+    // while setting bit 1 (add) / bit 0 (remove) in `__pui_arr_sf` so same-frame key reuse
+    // (`__pui_arr_sf === 3`) forces surviving-row patching.
     let spath = ModelPath::ArrayStructure(prefix_names.to_vec());
     let epath = ModelPath::ArrayElements(prefix_names.to_vec());
+    let replaces_elements = method_name == "set" || (method_name == "splice" && arg_tmps.len() > 2);
     let mask = dirty
         .domains
         .get(dom_id)
         .map(|d| {
-            if method_name == "set" {
+            if replaces_elements {
                 d.write_mask_for([&spath, &epath])
             } else {
                 d.write_mask_for([&spath])
@@ -6494,6 +7036,38 @@ fn try_rewrite_draft_array_method(
         &mask,
         &mut rep,
     )?;
+    let struct_flag_bit: i32 = match method_name {
+        "pop" | "shift" | "clear" | "truncate" | "removeAt" | "removeWhere" => 1,
+        "splice" if arg_tmps.len() <= 2 => 1,
+        "push" | "unshift" | "insert" => 2,
+        _ => 0,
+    };
+    if struct_flag_bit != 0 {
+        let sf_cv = bind_bundle_local_in_module_fn(
+            prog,
+            extra_closures,
+            mod_id,
+            fn_id,
+            dirty_slots.array_struct_flags_local,
+            "__pui_arr_sf",
+        )?;
+        rep.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::GetVarRef(sf_cv)),
+            pc_site: None,
+        });
+        rep.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::PushI32(struct_flag_bit)),
+            pc_site: None,
+        });
+        rep.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::BitOr),
+            pc_site: None,
+        });
+        rep.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::PutVarRef(sf_cv)),
+            pc_site: None,
+        });
+    }
 
     if !is_dropped {
         if let Some(rt) = ret_tmp {
@@ -7289,12 +7863,18 @@ fn try_rewrite_array_index_mutation(
         pc_site: None,
     });
 
-    // Dirty mask in `dom_id` (`ArrayElements`) AND element-domain write mask + O(1) dirty-row notify!
-    let epath = ModelPath::ArrayElements(prefix_names.to_vec());
+    // Dirty mask in `dom_id`: `Shared<T>` islands dirty `Field(prefix_names)` as one unit;
+    // linear arrays dirty `ArrayElements(prefix_names)` plus element-domain write mask & dirty-row notify!
+    let resolved_arr_ty = layout.resolve_field_chain(slice_ty, prefix_names);
+    let wpath = if matches!(resolved_arr_ty, Some(ModelType::Shared)) {
+        ModelPath::Field(prefix_names.to_vec())
+    } else {
+        ModelPath::ArrayElements(prefix_names.to_vec())
+    };
     let mask = dirty
         .domains
         .get(dom_id)
-        .map(|d| d.write_mask_for([&epath]))
+        .map(|d| d.write_mask_for([&wpath]))
         .unwrap_or_default();
     append_dirty_mask_or_ir(
         prog,
@@ -7307,8 +7887,8 @@ fn try_rewrite_array_index_mutation(
         &mut rep,
     )?;
 
-    if let Some(ModelType::Array(elem_ty)) = layout.resolve_field_chain(slice_ty, prefix_names)
-        && let Some(&elem_dom_id) = layout.elem_type_to_domain.get(&elem_ty)
+    if let Some(ModelType::Array(elem_ty)) = &resolved_arr_ty
+        && let Some(&elem_dom_id) = layout.elem_type_to_domain.get(elem_ty.as_ref())
     {
         let fpath = ModelPath::Field(elem_field_chain);
         let emask = dirty
@@ -7328,7 +7908,7 @@ fn try_rewrite_array_index_mutation(
         )?;
     }
 
-    if dom_id == 0 {
+    if dom_id == 0 && matches!(resolved_arr_ty, Some(ModelType::Array(_))) {
         let (_, regs_loc) = dirty_slots.ensure_array_path_regions(prefix_names, cache.linker)?;
         let notify_cv = bind_bundle_local_in_module_fn(
             prog,

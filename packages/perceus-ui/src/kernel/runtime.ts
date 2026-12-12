@@ -768,13 +768,16 @@ function createDraftArrayProxy<T>(
       const unwrapped = vals.map((v) => unwrapModelTree(v) as T);
       return a.unshift(...unwrapped);
     },
-    splice(start: number, deleteCount?: number, ...items: Array<T | Draft<T>>) {
+    splice(...args: unknown[]) {
       const a = ensureActive();
-      if (deleteCount === undefined) {
-        return a.splice(start);
+      if (args.length === 0) {
+        return [];
       }
-      const cleanItems = items.map((it) => unwrapModelTree(it) as T);
-      return a.splice(start, deleteCount, ...cleanItems);
+      if (args.length === 1) {
+        return a.splice(args[0] as number);
+      }
+      const cleanItems = args.slice(2).map((it) => unwrapModelTree(it) as T);
+      return a.splice(args[0] as number, args[1] as number, ...cleanItems);
     },
     reverse() {
       ensureActive().reverse();

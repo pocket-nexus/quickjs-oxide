@@ -811,6 +811,11 @@ pub(crate) fn get(
     key: PropertyKey,
     receiver: Value,
 ) -> Result<Value, Throw> {
+    let receiver = if let Some(obj) = receiver.as_object() {
+        cx.heap.value_of_object(obj)
+    } else {
+        receiver
+    };
     let mut current = object;
     loop {
         materialize_for(cx, current, key)?;
@@ -859,6 +864,11 @@ pub(crate) fn set(
     value: Value,
     receiver: Value,
 ) -> Result<bool, Throw> {
+    let receiver = if let Some(obj) = receiver.as_object() {
+        cx.heap.value_of_object(obj)
+    } else {
+        receiver
+    };
     let mut current = object;
     let own = loop {
         materialize_for(cx, current, key)?;
@@ -1926,7 +1936,7 @@ pub(crate) fn copy_own_enumerable(
         if !get_own_property(cx, from, key)?.is_some_and(|d| d.enumerable == Some(true)) {
             continue;
         }
-        let value = get(cx, from, key, Value::object(from))?;
+        let value = get(cx, from, key, cx.heap.value_of_object(from))?;
         root(cx, value);
         store(cx, key, value)?;
     }
