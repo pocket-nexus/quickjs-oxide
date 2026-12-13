@@ -5417,3 +5417,197 @@ fn perceus_array_with_eval_order_matches_off() {
     assert_eq!(on, off, "Array.with() eval order diverged under Perceus");
     assert_eq!(on, "get-with,idx,val|99,200,30");
 }
+
+#[test]
+fn typed_array_inline_cache_all_kinds_offsets_oob_and_inc_get() {
+    let (_rt, ctx) = runtime();
+    let out: String = ctx
+        .eval_as(
+            r#"
+            (function () {
+                const buf = new ArrayBuffer(64);
+                const i8 = new Int8Array(buf, 0, 8);
+                const u8 = new Uint8Array(buf, 8, 8);
+                const u8c = new Uint8ClampedArray(buf, 16, 8);
+                const i16 = new Int16Array(buf, 24, 4);
+                const u16 = new Uint16Array(buf, 32, 4);
+                const i32 = new Int32Array(buf, 40, 2);
+                const u32 = new Uint32Array(buf, 48, 2);
+                const f32 = new Float32Array(buf, 16, 6);
+                const f64 = new Float64Array(buf, 0, 4);
+
+                i8[0] = -128; i8[7] = 127;
+                u8[0] = 255; u8[7] = 42;
+                u8c[0] = -5; u8c[1] = 300; u8c[2] = 128.5;
+                i16[0] = -32768; i16[3] = 32767;
+                u16[0] = 65535; u16[3] = 1000;
+                i32[0] = -2147483648; i32[1] = 123456789;
+                u32[0] = 4294967295; u32[1] = 7;
+
+                if (i8[0] !== -128 || i8[7] !== 127) return "fail-i8";
+                if (u8[0] !== 255 || u8[7] !== 42) return "fail-u8";
+                if (u8c[0] !== 0 || u8c[1] !== 255 || u8c[2] !== 128) return "fail-u8c";
+                if (i16[0] !== -32768 || i16[3] !== 32767) return "fail-i16";
+                if (u16[0] !== 65535 || u16[3] !== 1000) return "fail-u16";
+                if (i32[0] !== -2147483648 || i32[1] !== 123456789) return "fail-i32";
+                if (u32[0] !== 4294967295 || u32[1] !== 7) return "fail-u32";
+
+                // Float16Array, BigInt64Array, BigUint64Array
+                const f16 = new Float16Array(4);
+                f16[0] = 1.5; f16[3] = -2.25;
+                if (f16[0] !== 1.5 || f16[3] !== -2.25) return "fail-f16";
+
+                const bi64 = new BigInt64Array(4);
+                bi64[0] = -9007199254740993n; bi64[3] = 123n;
+                if (bi64[0] !== -9007199254740993n || bi64[3] !== 123n) return "fail-bi64";
+
+                const bu64 = new BigUint64Array(4);
+                bu64[0] = 18446744073709551615n; bu64[2] = 42n;
+                if (bu64[0] !== 18446744073709551615n || bu64[2] !== 42n) return "fail-bu64";
+
+                // Subview with non-zero byteOffset + OOB read/write isolation
+                const raw = new Float32Array(10);
+                for (let i = 0; i < 10; i++) raw[i] = i + 1;
+                const sub = raw.subarray(3, 7); // elements [4, 5, 6, 7]
+                if (sub[-1] !== undefined || sub[4] !== undefined || sub[100] !== undefined) {
+                    return "fail-oob-read";
+                }
+                sub[-1] = 999;
+                sub[4] = 888;
+                if (raw[2] !== 3 || raw[7] !== 8) return "fail-oob-write-clobber";
+                sub[0] = 40;
+                sub[3] = 70;
+                if (raw[3] !== 40 || raw[6] !== 70) return "fail-sub-write";
+
+                // Float32 hot arithmetic loop (exercises GetF32Elem/SetF32Elem under --features f32)
+                const src = new Float32Array(64);
+                const dst = new Float32Array(64);
+                for (let i = 0; i < 64; i++) src[i] = i * 0.5;
+                for (let i = 0; i < 64; i++) dst[i] = src[i] * 2.0 + 1.0;
+                if (dst[0] !== 1 || dst[63] !== 64) return "fail-f32-loop";
+
+                // IncGetElem (`ta[i++]`) over multiple element kinds including OOB step
+                let f32Sum = 0;
+                let idx = 0;
+                while (idx < 4) f32Sum += sub[idx++];
+                if (f32Sum !== 40 + 5 + 6 + 70) return "fail-inc-get-f32:" + f32Sum;
+                if (sub[idx++] !== undefined) return "fail-inc-get-oob";
+
+                let u8Sum = 0;
+                let j = 0;
+                while (j < u8.length) u8Sum += u8[j++];
+                if (u8Sum !== 255 + 42) return "fail-inc-get-u8:" + u8Sum;
+
+                let biSum = 0n;
+                let k = 0;
+                while (k < bi64.length) biSum += bi64[k++];
+                if (biSum !== -9007199254740993n + 123n) return "fail-inc-get-bi64";
+
+                // Float64 write/read
+                f64[0] = Math.PI;
+                f64[3] = -0.125;
+                if (f64[0] !== Math.PI || f64[3] !== -0.125) return "fail-f64";
+
+                // Silence unused-var lint on f32
+                f32[0] = 3.5;
+                if (f32[0] !== 3.5) return "fail-f32-sub";
+
+                return "ok";
+            })()
+            "#,
+        )
+        .unwrap();
+    assert_eq!(out, "ok");
+}
+
+#[test]
+fn typed_array_inline_cache_detach_transfer_resize_and_rewarm() {
+    let (_rt, ctx) = runtime();
+    let out: String = ctx
+        .eval_as(
+            r#"
+            (function () {
+                // 1. transfer() invalidates View cache immediately (GetElem, SetElem, IncGetElem)
+                const b1 = new ArrayBuffer(16);
+                const v1 = new Float32Array(b1);
+                v1[0] = 1.5; v1[1] = 2.5; v1[2] = 3.5; v1[3] = 4.5;
+                if (v1[0] !== 1.5 || v1[3] !== 4.5) return "fail-v1-init";
+
+                // A completely unrelated live TypedArray to verify re-warming after buffer_epoch bump
+                const liveBuf = new ArrayBuffer(32);
+                const liveView = new Float32Array(liveBuf, 4, 6);
+                for (let i = 0; i < liveView.length; i++) liveView[i] = i + 10;
+
+                const moved = b1.transfer();
+                if (v1[0] !== undefined || v1[1] !== undefined) return "fail-detached-read";
+                v1[0] = 99;
+                let p = 0;
+                if (v1[p++] !== undefined) return "fail-detached-inc-get";
+                const movedView = new Float32Array(moved);
+                if (movedView[0] !== 1.5 || movedView[3] !== 4.5) return "fail-moved-read";
+
+                // transferToFixedLength also detaches moved
+                const fixed = moved.transferToFixedLength(16);
+                if (movedView[0] !== undefined) return "fail-transfer-fixed-detach";
+                if (new Float32Array(fixed)[1] !== 2.5) return "fail-fixed-read";
+
+                // Unrelated liveView misses cache once due to buffer_epoch bump, re-warms, and keeps working
+                let sum = 0;
+                for (let r = 0; r < 10; r++) {
+                    for (let i = 0; i < liveView.length; i++) {
+                        liveView[i] = liveView[i] + 1;
+                        sum += liveView[i];
+                    }
+                }
+                if (liveView[0] !== 20 || liveView[5] !== 25 || !(sum > 0)) {
+                    return "fail-live-rewarm";
+                }
+
+                // 2. Resizable ArrayBuffer: fixed-length view + length-tracking view
+                const rab = new ArrayBuffer(32, { maxByteLength: 64 });
+                const fixedSub = new Float32Array(rab, 8, 4); // bytes [8..24)
+                const autoSub = new Float32Array(rab, 8);     // length-tracking from byte 8
+                for (let i = 0; i < 4; i++) fixedSub[i] = (i + 1) * 10;
+                if (autoSub.length !== 6 || autoSub[0] !== 10 || autoSub[3] !== 40) {
+                    return "fail-rab-init";
+                }
+
+                // Shrink below fixedSub's end (byte 24): fixedSub becomes OOB; autoSub shrinks to 2
+                rab.resize(16);
+                if (fixedSub[0] !== undefined || fixedSub[3] !== undefined) {
+                    return "fail-rab-shrink-fixed-read";
+                }
+                fixedSub[0] = 777; // OOB write must be ignored
+                if (autoSub.length !== 2 || autoSub[0] !== 10 || autoSub[1] !== 20 || autoSub[2] !== undefined) {
+                    return "fail-rab-shrink-auto";
+                }
+
+                // Grow back above byte 24: fixedSub comes back in-bounds and re-warms!
+                rab.resize(40);
+                if (fixedSub[0] !== 10 || fixedSub[1] !== 20 || fixedSub[2] !== 0 || fixedSub[3] !== 0) {
+                    return "fail-rab-grow-fixed-read";
+                }
+                fixedSub[2] = 33;
+                fixedSub[3] = 44;
+                if (autoSub.length !== 8 || autoSub[2] !== 33 || autoSub[3] !== 44) {
+                    return "fail-rab-grow-auto";
+                }
+
+                // 3. SharedArrayBuffer (never cached as non-shared): fixed & growable
+                const sab = new SharedArrayBuffer(16, { maxByteLength: 32 });
+                const si32 = new Int32Array(sab);
+                si32[0] = 11; si32[3] = 44;
+                if (si32[0] !== 11 || si32[3] !== 44 || si32[4] !== undefined) {
+                    return "fail-sab-init";
+                }
+                sab.grow(24);
+                si32[5] = 66;
+                if (si32.length !== 6 || si32[5] !== 66) return "fail-sab-grow";
+
+                return "ok";
+            })()
+            "#,
+        )
+        .unwrap();
+    assert_eq!(out, "ok");
+}

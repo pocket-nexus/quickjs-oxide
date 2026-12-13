@@ -1112,7 +1112,7 @@ impl<'a> NativeCx<'a> {
         let (view, buffer) = crate::vm::typed::view(self.heap, object);
         let store = crate::vm::typed::buffer(self.heap, buffer);
         let len = view.current_length(store.len(), store.detached, 1);
-        Some((buffer, view.byte_offset, len))
+        Some((buffer, view.byte_offset(), len))
     }
 
     /// A typed array's element kind, buffer, byte offset and current
@@ -1134,7 +1134,7 @@ impl<'a> NativeCx<'a> {
         Some((
             view.kind,
             buffer,
-            view.byte_offset,
+            view.byte_offset(),
             crate::vm::typed::length(self.heap, object),
         ))
     }
@@ -1664,7 +1664,7 @@ impl Runtime {
         let (view, buffer) = crate::vm::typed::view(&self.heap, object);
         let store = crate::vm::typed::buffer(&self.heap, buffer);
         let len = view.current_length(store.len(), store.detached, 1);
-        Some((buffer, view.byte_offset, len))
+        Some((buffer, view.byte_offset(), len))
     }
 
     /// [`NativeCx::typed_array_view`].
@@ -1684,7 +1684,7 @@ impl Runtime {
         Some((
             view.kind,
             buffer,
-            view.byte_offset,
+            view.byte_offset(),
             crate::vm::typed::length(&self.heap, object),
         ))
     }

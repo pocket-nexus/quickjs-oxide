@@ -63,38 +63,53 @@ pub enum Store {
     Static(&'static [u8]),
 }
 
-/// An `ArrayBuffer` or `SharedArrayBuffer` record.
+/// An `ArrayBuffer` or `SharedArrayBuffer` record, stored inline in
+/// `InternalData::Buffer` to avoid a `Box<Buffer>` heap indirection on every
+/// `TypedArray` access.
 #[derive(Debug)]
 pub struct Buffer {
     pub store: Store,
     pub detached: bool,
-    /// `maxByteLength` of a resizable or growable buffer.
-    pub max: Option<usize>,
+    /// `maxByteLength` of a resizable or growable buffer (`u32::MAX` = none).
+    raw_max: u32,
 }
 
 impl Buffer {
-    pub fn owned(len: usize, max: Option<usize>) -> Buffer {
+    #[inline]
+    pub fn new(store: Store, detached: bool, max: Option<usize>) -> Buffer {
+        let raw_max = match max {
+            Some(m) => {
+                debug_assert!(m <= MAX_BUFFER_LENGTH);
+                m as u32
+            }
+            None => u32::MAX,
+        };
         Buffer {
-            store: Store::Owned(vec![0; len]),
-            detached: false,
-            max,
+            store,
+            detached,
+            raw_max,
         }
+    }
+
+    #[inline]
+    pub fn max(&self) -> Option<usize> {
+        (self.raw_max != u32::MAX).then_some(self.raw_max as usize)
+    }
+
+    pub fn owned(len: usize, max: Option<usize>) -> Buffer {
+        Buffer::new(Store::Owned(vec![0; len]), false, max)
     }
 
     pub fn from_static(bytes: &'static [u8]) -> Buffer {
-        Buffer {
-            store: Store::Static(bytes),
-            detached: false,
-            max: None,
-        }
+        Buffer::new(Store::Static(bytes), false, None)
     }
 
     pub fn shared(len: usize, max: Option<usize>) -> Buffer {
-        Buffer {
-            store: Store::Shared(SharedBytes::new(len, max.unwrap_or(len))),
-            detached: false,
+        Buffer::new(
+            Store::Shared(SharedBytes::new(len, max.unwrap_or(len))),
+            false,
             max,
-        }
+        )
     }
 
     pub fn is_shared(&self) -> bool {
@@ -176,6 +191,7 @@ impl Buffer {
     }
 
     /// The contiguous readable bytes, for bulk work (`None` for a shared buffer).
+    #[inline(always)]
     pub fn owned_slice(&self) -> Option<&[u8]> {
         match &self.store {
             Store::Owned(bytes) => Some(bytes),
@@ -184,10 +200,19 @@ impl Buffer {
         }
     }
 
+    #[inline(always)]
     pub fn owned_slice_mut(&mut self) -> Option<&mut Vec<u8>> {
         match &mut self.store {
             Store::Owned(bytes) => Some(bytes),
             Store::Static(_) | Store::Shared(_) => None,
+        }
+    }
+
+    /// Resizes an owned buffer's storage. Callers MUST bump `Heap::buffer_epoch`
+    /// beforehand.
+    pub fn resize_owned(&mut self, new_len: usize) {
+        if let Store::Owned(bytes) = &mut self.store {
+            bytes.resize(new_len, 0);
         }
     }
 
@@ -270,17 +295,143 @@ impl ElementKind {
     }
 }
 
-/// A typed array's or a `DataView`'s window on its buffer.
+/// Sentinel for `View::raw_length` indicating a length-tracking view over a
+/// resizable or growable buffer (`length() == None`).
+pub const VIEW_LEN_AUTO: u32 = u32::MAX;
+
+/// A typed array's or a `DataView`'s window on its buffer, together with an
+/// inline 100%-safe cache of its backing `Buffer` arena index (`buf_payload`)
+/// validated against `Heap::buffer_epoch`.
+///
+/// Fits in 20 bytes on both 64-bit and 32-bit targets (smaller than the
+/// previous 24-byte `View`), eliminating `slots[0]` `Vec<Value>`, `objects[buf_id]`,
+/// `Box<Buffer>`, and `current_length()` overhead on every hot element access.
 #[derive(Clone, Copy, Debug)]
 pub struct View {
+    buf_payload: u32,
+    cache_epoch: u32,
+    byte_offset: u32,
+    raw_length: u32,
     pub kind: ElementKind,
-    pub byte_offset: usize,
-    /// The length in elements (bytes for a `DataView`); `None` tracks the
-    /// buffer's length.
-    pub length: Option<usize>,
+    cache_writable: bool,
 }
 
+const _: () = assert!(core::mem::size_of::<View>() <= 20);
+
 impl View {
+    #[inline]
+    pub fn new(kind: ElementKind, byte_offset: usize, length: Option<usize>) -> Self {
+        debug_assert!(byte_offset <= MAX_BUFFER_LENGTH);
+        let raw_length = match length {
+            Some(len) => {
+                debug_assert!(len < VIEW_LEN_AUTO as usize);
+                len as u32
+            }
+            None => VIEW_LEN_AUTO,
+        };
+        Self {
+            buf_payload: u32::MAX,
+            cache_epoch: 0,
+            byte_offset: byte_offset as u32,
+            raw_length,
+            kind,
+            cache_writable: false,
+        }
+    }
+
+    #[inline]
+    pub fn new_cached(
+        kind: ElementKind,
+        byte_offset: usize,
+        length: Option<usize>,
+        buf_payload: u32,
+        buffer: &Buffer,
+        buffer_epoch: u32,
+    ) -> Self {
+        let mut view = Self::new(kind, byte_offset, length);
+        view.refresh_cache(buf_payload, buffer, buffer_epoch);
+        view
+    }
+
+    #[inline(always)]
+    pub fn byte_offset(&self) -> usize {
+        self.byte_offset as usize
+    }
+
+    #[inline(always)]
+    pub fn length(&self) -> Option<usize> {
+        (self.raw_length != VIEW_LEN_AUTO).then_some(self.raw_length as usize)
+    }
+
+    #[inline(always)]
+    pub fn cache_epoch(&self) -> u32 {
+        self.cache_epoch
+    }
+
+    #[inline]
+    pub fn invalidate_cache(&mut self) {
+        self.buf_payload = u32::MAX;
+        self.cache_epoch = 0;
+        self.cache_writable = false;
+    }
+
+    /// Populates the inline fast-path cache when this is a fixed-length view
+    /// over an attached, contiguous (`Owned` or `Static`) buffer whose byte
+    /// range fits within `buffer.len()`.
+    #[inline]
+    pub fn refresh_cache(&mut self, buf_payload: u32, buffer: &Buffer, buffer_epoch: u32) {
+        if buffer_epoch == 0 || buffer.detached || self.raw_length == VIEW_LEN_AUTO {
+            self.invalidate_cache();
+            return;
+        }
+        let elem_size = self.kind.size();
+        let Some(byte_len) = (self.raw_length as usize).checked_mul(elem_size) else {
+            self.invalidate_cache();
+            return;
+        };
+        let Some(end) = (self.byte_offset as usize).checked_add(byte_len) else {
+            self.invalidate_cache();
+            return;
+        };
+        if end > buffer.len() {
+            self.invalidate_cache();
+            return;
+        }
+        let writable = match &buffer.store {
+            Store::Owned(_) => true,
+            Store::Static(_) => false,
+            Store::Shared(_) => {
+                self.invalidate_cache();
+                return;
+            }
+        };
+        self.buf_payload = buf_payload;
+        self.cache_epoch = buffer_epoch;
+        self.cache_writable = writable;
+    }
+
+    /// Returns `(buf_payload, byte_offset, element_len)` iff the cache matches
+    /// `buffer_epoch` (guaranteed non-zero on every live `Heap`).
+    #[inline(always)]
+    pub fn cached_read(&self, buffer_epoch: u32) -> Option<(u32, usize, u32)> {
+        if self.cache_epoch == buffer_epoch {
+            Some((self.buf_payload, self.byte_offset as usize, self.raw_length))
+        } else {
+            None
+        }
+    }
+
+    /// Returns `(buf_payload, byte_offset, element_len)` iff the cache matches
+    /// `buffer_epoch` and the backing buffer is mutable (`Store::Owned`).
+    #[inline(always)]
+    pub fn cached_write(&self, buffer_epoch: u32) -> Option<(u32, usize, u32)> {
+        if self.cache_epoch == buffer_epoch && self.cache_writable {
+            Some((self.buf_payload, self.byte_offset as usize, self.raw_length))
+        } else {
+            None
+        }
+    }
+
     /// The current length in elements, or `None` when the view is out of
     /// bounds of a buffer `buffer_len` bytes long (or detached).
     #[inline]
@@ -290,12 +441,13 @@ impl View {
         detached: bool,
         element: usize,
     ) -> Option<usize> {
-        if detached || self.byte_offset > buffer_len {
+        let off = self.byte_offset as usize;
+        if detached || off > buffer_len {
             return None;
         }
-        match self.length {
-            Some(length) => (self.byte_offset + length * element <= buffer_len).then_some(length),
-            None => Some((buffer_len - self.byte_offset) / element),
+        match self.length() {
+            Some(length) => (off + length * element <= buffer_len).then_some(length),
+            None => Some((buffer_len - off) / element),
         }
     }
 }

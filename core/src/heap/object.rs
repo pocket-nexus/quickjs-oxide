@@ -354,8 +354,9 @@ pub enum InternalData {
     Table(Box<super::table::Table>),
     /// A collection iterator's position, moved by compactions.
     Cursor(alloc::rc::Rc<core::cell::Cell<u32>>),
-    /// An `ArrayBuffer` or `SharedArrayBuffer`.
-    Buffer(Box<super::buffer::Buffer>),
+    /// An `ArrayBuffer` or `SharedArrayBuffer` (stored inline to eliminate
+    /// `Box<Buffer>` indirection on every `TypedArray` element access).
+    Buffer(super::buffer::Buffer),
     /// A typed array's or `DataView`'s window; slot 0 is the buffer.
     View(super::buffer::View),
     /// A module record's state.

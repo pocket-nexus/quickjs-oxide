@@ -3,7 +3,6 @@
 //! `DataView` (tag `DataView`) holds the buffer in slot 0 and a byte [`View`].
 //! `Symbol.species` is not consulted: `slice` makes an intrinsic buffer.
 
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use super::bigint::to_index;
@@ -165,7 +164,7 @@ pub(crate) fn alloc_buffer(
             Some(prototype),
             0,
             &[],
-            InternalData::Buffer(Box::new(buffer)),
+            InternalData::Buffer(buffer),
             0,
         )
         .map_err(|error| error::heap_error(cx, error))?;
@@ -196,7 +195,7 @@ pub(crate) fn new_static_array_buffer(
             Some(prototype),
             0,
             &[],
-            InternalData::Buffer(Box::new(Buffer::from_static(bytes))),
+            InternalData::Buffer(Buffer::from_static(bytes)),
             0,
         )
         .map_err(|error| error::heap_error(cx, error))?;
@@ -221,6 +220,7 @@ pub(crate) fn detach(cx: &mut Cx<'_>, value: Value) -> Result<(), Throw> {
             if typed::buffer(cx.heap, object).is_immutable() {
                 return Err(error::type_error(cx, "ArrayBuffer is immutable"));
             }
+            cx.heap.bump_buffer_epoch();
             let buffer = typed::buffer_mut(cx.heap, object);
             buffer.store = Store::Owned(Vec::new());
             buffer.detached = true;
@@ -326,13 +326,13 @@ pub(super) fn max_byte_length(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, 
     if buffer.detached {
         return Ok(Value::int32(0));
     }
-    let max = buffer.max.unwrap_or(buffer.len());
+    let max = buffer.max().unwrap_or(buffer.len());
     Ok(Value::number(max as f64))
 }
 
 pub(super) fn resizable(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let object = this_buffer(cx, &site, InternalTag::ArrayBuffer)?;
-    Ok(Value::bool(typed::buffer(cx.heap, object).max.is_some()))
+    Ok(Value::bool(typed::buffer(cx.heap, object).max().is_some()))
 }
 
 pub(super) fn detached(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
@@ -344,7 +344,7 @@ pub(super) fn resize(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let object = this_buffer(cx, &site, InternalTag::ArrayBuffer)?;
     // 25.1.6.6: the [[ArrayBufferMaxByteLength]] slot (a fixed-length buffer
     // has none), the length by `ToIndex`, then the detached check.
-    let Some(max) = typed::buffer(cx.heap, object).max else {
+    let Some(max) = typed::buffer(cx.heap, object).max() else {
         return Err(error::type_error(cx, "array buffer is not resizable"));
     };
     let length = site.arg(cx, 0);
@@ -360,9 +360,8 @@ pub(super) fn resize(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     cx.heap
         .charge(grow, &[Value::object(object)])
         .map_err(|error| error::heap_error(cx, error))?;
-    if let Some(bytes) = typed::buffer_mut(cx.heap, object).owned_slice_mut() {
-        bytes.resize(len as usize, 0);
-    }
+    cx.heap.bump_buffer_epoch();
+    typed::buffer_mut(cx.heap, object).resize_owned(len as usize);
     Ok(Value::UNDEFINED)
 }
 
@@ -416,7 +415,7 @@ fn transfer_buffer(cx: &mut Cx<'_>, site: CallSite, preserve: bool) -> Result<Va
     if buffer.is_immutable() {
         return Err(error::type_error(cx, "ArrayBuffer is immutable"));
     }
-    let max = if preserve { buffer.max } else { None };
+    let max = if preserve { buffer.max() } else { None };
     // AllocateArrayBuffer: past the maximum is a RangeError.
     if max.is_some_and(|max| len > max as u64) {
         return Err(error::range_error(cx, "invalid array buffer length"));
@@ -426,6 +425,7 @@ fn transfer_buffer(cx: &mut Cx<'_>, site: CallSite, preserve: bool) -> Result<Va
     }
     let prototype = cx.ensure_intrinsic_throw(Intrinsic::ArrayBufferPrototype)?;
     let result = alloc_buffer(cx, prototype, 0, max, false)?;
+    cx.heap.bump_buffer_epoch();
     let source = typed::buffer_mut(cx.heap, object);
     let mut bytes = match core::mem::replace(&mut source.store, Store::Owned(Vec::new())) {
         Store::Owned(bytes) => bytes,
@@ -454,19 +454,19 @@ pub(super) fn shared_byte_length(cx: &mut Cx<'_>, site: CallSite) -> Result<Valu
 
 pub(super) fn growable(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let object = this_buffer(cx, &site, InternalTag::SharedArrayBuffer)?;
-    Ok(Value::bool(typed::buffer(cx.heap, object).max.is_some()))
+    Ok(Value::bool(typed::buffer(cx.heap, object).max().is_some()))
 }
 
 pub(super) fn shared_max_byte_length(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let object = this_buffer(cx, &site, InternalTag::SharedArrayBuffer)?;
     let buffer = typed::buffer(cx.heap, object);
-    Ok(Value::number(buffer.max.unwrap_or(buffer.len()) as f64))
+    Ok(Value::number(buffer.max().unwrap_or(buffer.len()) as f64))
 }
 
 pub(super) fn grow(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let object = this_buffer(cx, &site, InternalTag::SharedArrayBuffer)?;
     // 25.2.5.3: the [[ArrayBufferMaxByteLength]] slot, then `ToIndex`.
-    if typed::buffer(cx.heap, object).max.is_none() {
+    if typed::buffer(cx.heap, object).max().is_none() {
         return Err(error::type_error(cx, "array buffer is not resizable"));
     }
     let length = site.arg(cx, 0);
@@ -475,7 +475,7 @@ pub(super) fn grow(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let Store::Shared(shared) = &buffer.store else {
         unreachable!("a shared buffer");
     };
-    if len > buffer.max.unwrap() as u64
+    if len > buffer.max().unwrap() as u64
         || (len as usize) < shared.len()
         || !shared.grow(len as usize)
     {
@@ -518,7 +518,7 @@ pub(super) fn data_view_constructor(cx: &mut Cx<'_>, site: CallSite) -> Result<V
     }
     let fixed = {
         let buffer = typed::buffer(cx.heap, store);
-        buffer.max.is_none() || buffer.is_shared()
+        buffer.max().is_none() || buffer.is_shared()
     };
     let byte_length = site.arg(cx, 2);
     let length = if byte_length.is_undefined() {
@@ -541,11 +541,7 @@ pub(super) fn data_view_constructor(cx: &mut Cx<'_>, site: CallSite) -> Result<V
     if offset > len || length.is_some_and(|length| offset + length > len) {
         return Err(error::range_error(cx, "invalid byteOffset or byteLength"));
     }
-    let view = View {
-        kind: ElementKind::Uint8,
-        byte_offset: offset,
-        length,
-    };
+    let view = View::new(ElementKind::Uint8, offset, length);
     cx.heap
         .alloc_internal(
             ObjectKind::Builtin,
@@ -601,7 +597,7 @@ pub(super) fn data_view_byte_offset(cx: &mut Cx<'_>, site: CallSite) -> Result<V
     let object = this_view(cx, &site)?;
     view_length(cx, object)?;
     let (view, _) = typed::view(cx.heap, object);
-    Ok(Value::number(view.byte_offset as f64))
+    Ok(Value::number(view.byte_offset() as f64))
 }
 
 /// `GetViewValue(view, requestIndex, isLittleEndian, type)`.
@@ -619,7 +615,7 @@ fn get_value(cx: &mut Cx<'_>, site: CallSite, kind: ElementKind) -> Result<Value
     }
     let (view, store) = typed::view(cx.heap, object);
     let mut bytes = [0u8; 8];
-    typed::buffer(cx.heap, store).read(view.byte_offset + index, &mut bytes[..size]);
+    typed::buffer(cx.heap, store).read(view.byte_offset() + index, &mut bytes[..size]);
     if !little {
         bytes[..size].reverse();
     }
@@ -648,7 +644,7 @@ fn set_value(cx: &mut Cx<'_>, site: CallSite, kind: ElementKind) -> Result<Value
     if typed::buffer(cx.heap, store).is_immutable() {
         return Err(error::type_error(cx, "ArrayBuffer is immutable"));
     }
-    typed::buffer_mut(cx.heap, store).write(view.byte_offset + index, &bytes[..size]);
+    typed::buffer_mut(cx.heap, store).write(view.byte_offset() + index, &bytes[..size]);
     Ok(Value::UNDEFINED)
 }
 

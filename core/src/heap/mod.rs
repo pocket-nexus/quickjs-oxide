@@ -174,6 +174,10 @@ pub struct Heap {
     /// remove and reflag of its properties, never by a value write. A global
     /// cache entry hits while it is unchanged.
     pub(crate) global_generation: u32,
+    /// Monotonic non-zero epoch bumped whenever any `ArrayBuffer` is detached,
+    /// transferred, or resized. `TypedArray` [`buffer::View`] records cache a
+    /// direct pointer to their backing bytes valid while `cache_epoch == buffer_epoch`.
+    pub(crate) buffer_epoch: u32,
     /// No object used as a prototype has an index property or is exotic: a
     /// write into an element hole cannot meet an inherited setter or read-only
     /// index, so the loop's dense write may fill it. Cleared for good the first
@@ -283,6 +287,7 @@ impl Heap {
             vm: VmStack::default(),
             ics: IcStore::default(),
             global_generation: 0,
+            buffer_epoch: 1,
             holes_writable: true,
             closure_shapes: [None; CLOSURE_SHAPES],
             pending_closure_shapes: [None; CLOSURE_SHAPES],
@@ -311,6 +316,24 @@ impl Heap {
 
     pub fn handles_ref(&self) -> &Handles {
         &self.roots.handles
+    }
+
+    /// Invalidates all cached `TypedArray` direct buffer pointers before any
+    /// `ArrayBuffer` detach, transfer, or resize mutates/frees backing storage.
+    #[inline]
+    pub(crate) fn bump_buffer_epoch(&mut self) {
+        self.buffer_epoch = self.buffer_epoch.wrapping_add(1);
+        if self.buffer_epoch == 0 {
+            self.buffer_epoch = 1;
+            let count = self.payloads.internals.slot_count() as u32;
+            for idx in 0..count {
+                if self.payloads.internals.is_live(idx)
+                    && let InternalData::View(view) = &mut self.payloads.internals.get_mut(idx).data
+                {
+                    view.invalidate_cache();
+                }
+            }
+        }
     }
 
     /// Adds a runtime root; returns its slot.
@@ -1091,10 +1114,11 @@ impl Heap {
                 }
                 ObjectKind::TypedArray => {
                     let slot_cap = header.slots().len;
-                    let view = match self.internal(obj_id).data {
+                    let mut view = match self.internal(obj_id).data {
                         InternalData::View(v) => v,
                         _ => unreachable!("TypedArray must carry InternalData::View"),
                     };
+                    view.invalidate_cache();
                     let orig_buf = self.internal_slot(obj_id, 0);
                     let mark = self.roots.stack.mark();
                     self.roots.stack.push(value);
@@ -1120,6 +1144,12 @@ impl Heap {
                     )?;
                     self.saturate_value_rc(cloned_buf);
                     self.roots.stack.push(cloned_buf);
+                    if let Some(buf_obj) = cloned_buf.as_object() {
+                        let buf_payload = self.objects.get(buf_obj.index()).payload;
+                        if let InternalData::Buffer(buf) = &self.internal(buf_obj).data {
+                            view.refresh_cache(buf_payload, buf, self.buffer_epoch);
+                        }
+                    }
                     let new_ta = self.alloc_internal(
                         ObjectKind::TypedArray,
                         InternalTag::TypedArray,
@@ -1167,11 +1197,7 @@ impl Heap {
                                         buffer::Store::Shared(alloc::sync::Arc::clone(s))
                                     }
                                 };
-                                Box::new(buffer::Buffer {
-                                    store,
-                                    detached: b.detached,
-                                    max: b.max,
-                                })
+                                buffer::Buffer::new(store, b.detached, b.max())
                             }
                             _ => unreachable!("ArrayBuffer must carry InternalData::Buffer"),
                         };
@@ -1227,10 +1253,11 @@ impl Heap {
                     InternalTag::DataView => {
                         let slot_cap = header.slots().len;
                         let elem_cap = header.elements().len;
-                        let view = match self.internal(obj_id).data {
+                        let mut view = match self.internal(obj_id).data {
                             InternalData::View(v) => v,
                             _ => unreachable!("DataView must carry InternalData::View"),
                         };
+                        view.invalidate_cache();
                         let orig_buf = self.internal_slot(obj_id, 0);
                         let mark = self.roots.stack.mark();
                         self.roots.stack.push(value);

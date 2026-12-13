@@ -3018,6 +3018,17 @@ fn run_loop<const COUNT_INSNS: bool>(cx: &mut Cx<'_>, start: usize) -> Result<Va
                                         reg!(read.a) = element;
                                         continue 'dispatch;
                                     }
+                                } else if header.kind == ObjectKind::TypedArray
+                                    && let Some(element) = typed::fast_get_outline(
+                                        &cx.heap.payloads.internals,
+                                        header.payload,
+                                        cx.heap.buffer_epoch,
+                                        index as u32,
+                                    )
+                                {
+                                    pc += 1;
+                                    reg!(read.a) = element;
+                                    continue 'dispatch;
                                 }
                             }
                             continue 'dispatch;
@@ -3200,6 +3211,7 @@ fn run_loop<const COUNT_INSNS: bool>(cx: &mut Cx<'_>, start: usize) -> Result<Va
                         if let Some(bits) = fast_get_f32_elem(
                             &cx.heap.objects,
                             &cx.heap.payloads.internals,
+                            cx.heap.buffer_epoch,
                             reg!(insn.b),
                             reg!(insn.c),
                         ) {
@@ -3213,6 +3225,7 @@ fn run_loop<const COUNT_INSNS: bool>(cx: &mut Cx<'_>, start: usize) -> Result<Va
                         if fast_set_f32_elem(
                             &cx.heap.objects,
                             &mut cx.heap.payloads.internals,
+                            cx.heap.buffer_epoch,
                             reg!(insn.a),
                             reg!(insn.b),
                             reg!(insn.c),
@@ -3431,9 +3444,9 @@ fn run_loop<const COUNT_INSNS: bool>(cx: &mut Cx<'_>, start: usize) -> Result<Va
                             // A typed array's element.
                             if header.kind == ObjectKind::TypedArray
                                 && let Some(element) = typed::fast_get(
-                                    &cx.heap.objects,
                                     &cx.heap.payloads.internals,
-                                    target,
+                                    header.payload,
+                                    cx.heap.buffer_epoch,
                                     index as u32,
                                 )
                             {
@@ -3457,9 +3470,9 @@ fn run_loop<const COUNT_INSNS: bool>(cx: &mut Cx<'_>, start: usize) -> Result<Va
                             // dense write.
                             if header.kind == ObjectKind::TypedArray {
                                 if typed::fast_set(
-                                    &cx.heap.objects,
                                     &mut cx.heap.payloads.internals,
-                                    target,
+                                    header.payload,
+                                    cx.heap.buffer_epoch,
                                     index as u32,
                                     value,
                                 ) {
@@ -4858,16 +4871,21 @@ fn fast_to_f32(x: Value) -> Option<Value> {
 fn fast_get_f32_elem(
     objects: &crate::heap::arena::Arena<crate::heap::object::ObjectHeader>,
     internals: &crate::heap::arena::Arena<crate::heap::object::Internal>,
+    buffer_epoch: u32,
     object: Value,
     key: Value,
 ) -> Option<Value> {
     let (Some(target), Some(index)) = (object.as_object(), key.as_int32()) else {
         return None;
     };
-    if index < 0 || objects.get(target.index()).kind != ObjectKind::TypedArray {
+    if index < 0 {
         return None;
     }
-    typed::fast_get_f32_bits(objects, internals, target, index as u32)
+    let header = objects.get(target.index());
+    if header.kind != ObjectKind::TypedArray {
+        return None;
+    }
+    typed::fast_get_f32_bits(internals, header.payload, buffer_epoch, index as u32)
 }
 
 #[cfg(feature = "f32")]
@@ -4875,6 +4893,7 @@ fn fast_get_f32_elem(
 fn fast_set_f32_elem(
     objects: &crate::heap::arena::Arena<crate::heap::object::ObjectHeader>,
     internals: &mut crate::heap::arena::Arena<crate::heap::object::Internal>,
+    buffer_epoch: u32,
     object: Value,
     key: Value,
     value: Value,
@@ -4882,13 +4901,17 @@ fn fast_set_f32_elem(
     let (Some(target), Some(index)) = (object.as_object(), key.as_int32()) else {
         return false;
     };
-    if index < 0 || objects.get(target.index()).kind != ObjectKind::TypedArray {
+    if index < 0 {
         return false;
-    };
+    }
+    let header = objects.get(target.index());
+    if header.kind != ObjectKind::TypedArray {
+        return false;
+    }
     typed::fast_set_f32_bits(
-        objects,
         internals,
-        target,
+        header.payload,
+        buffer_epoch,
         index as u32,
         value.bits() as u32,
     )

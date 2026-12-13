@@ -225,11 +225,15 @@ fn alloc_view(
     byte_offset: usize,
     length: Option<usize>,
 ) -> Result<ObjectId, Throw> {
-    let view = View {
+    let buf_payload = cx.heap.objects.get(buffer.index()).payload;
+    let view = View::new_cached(
         kind,
         byte_offset,
         length,
-    };
+        buf_payload,
+        typed::buffer(cx.heap, buffer),
+        cx.heap.buffer_epoch,
+    );
     let object = cx
         .heap
         .alloc_internal(
@@ -457,9 +461,9 @@ fn copy_elements(
     if source_view.kind == target_view.kind {
         let size = source_view.kind.size();
         let bytes = typed::buffer(cx.heap, source_buffer)
-            .to_vec(source_view.byte_offset + from * size, count * size);
+            .to_vec(source_view.byte_offset() + from * size, count * size);
         typed::buffer_mut(cx.heap, target_buffer)
-            .write(target_view.byte_offset + to * size, &bytes);
+            .write(target_view.byte_offset() + to * size, &bytes);
         return Ok(());
     }
     let mut values = Vec::with_capacity(count);
@@ -499,7 +503,7 @@ fn from_buffer(
     }
     let buffer_length = record.len();
     // `IsFixedLengthArrayBuffer`: a growable shared buffer is not.
-    let fixed = record.max.is_none();
+    let fixed = record.max().is_none();
     let length = match new_length {
         None if !fixed => {
             if offset > buffer_length {
@@ -651,7 +655,7 @@ pub(super) fn byte_offset(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Thro
         return Ok(Value::int32(0));
     }
     Ok(Value::number(
-        typed::view(cx.heap, object).0.byte_offset as f64,
+        typed::view(cx.heap, object).0.byte_offset() as f64
     ))
 }
 
@@ -730,8 +734,8 @@ pub(super) fn copy_within(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Thro
             .min(length.saturating_sub(to));
         if count > 0 {
             typed::buffer_mut(cx.heap, buffer).copy_within(
-                view.byte_offset + from * size,
-                view.byte_offset + to * size,
+                view.byte_offset() + from * size,
+                view.byte_offset() + to * size,
                 count * size,
             );
         }
@@ -862,7 +866,7 @@ pub(super) fn fill(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let size = kind.size();
     let store = typed::buffer_mut(cx.heap, buffer);
     for index in first..last {
-        store.write(view.byte_offset + index * size, &bytes[..size]);
+        store.write(view.byte_offset() + index * size, &bytes[..size]);
     }
     Ok(Value::object(object))
 }
@@ -1059,10 +1063,10 @@ pub(super) fn reverse(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let mut b = [0u8; 8];
     while low + 1 < high {
         high -= 1;
-        store.read(view.byte_offset + low * size, &mut a[..size]);
-        store.read(view.byte_offset + high * size, &mut b[..size]);
-        store.write(view.byte_offset + low * size, &b[..size]);
-        store.write(view.byte_offset + high * size, &a[..size]);
+        store.read(view.byte_offset() + low * size, &mut a[..size]);
+        store.read(view.byte_offset() + high * size, &mut b[..size]);
+        store.write(view.byte_offset() + low * size, &b[..size]);
+        store.write(view.byte_offset() + high * size, &a[..size]);
         low += 1;
     }
     Ok(Value::object(object))
@@ -1262,10 +1266,10 @@ pub(super) fn subarray(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> 
     let length = typed::length(cx.heap, object).unwrap_or(0);
     let (start, end) = (site.arg(cx, 0), site.arg(cx, 1));
     let first = relative(cx, start, length, 0)?;
-    let tracking = view.length.is_none() && end.is_undefined();
+    let tracking = view.length().is_none() && end.is_undefined();
     let last = relative(cx, end, length, length)?;
     let size = view.kind.size();
-    let begin = view.byte_offset + first * size;
+    let begin = view.byte_offset() + first * size;
     let mut args = vec![Value::object(buffer), Value::number(begin as f64)];
     if !tracking {
         args.push(Value::number(last.saturating_sub(first) as f64));
@@ -1317,7 +1321,7 @@ fn this_uint8(cx: &mut Cx<'_>, site: &CallSite) -> Result<ObjectId, Throw> {
 
 fn bytes_of(cx: &Cx<'_>, object: ObjectId, length: usize) -> Vec<u8> {
     let (view, buffer) = typed::view(cx.heap, object);
-    typed::buffer(cx.heap, buffer).to_vec(view.byte_offset, length)
+    typed::buffer(cx.heap, buffer).to_vec(view.byte_offset(), length)
 }
 
 /// A string option of `options` (`alphabet`, `lastChunkHandling`).
@@ -1424,7 +1428,7 @@ fn write_decoded(cx: &mut Cx<'_>, object: ObjectId, bytes: &[u8]) -> Result<(), 
     if typed::buffer(cx.heap, buffer).is_immutable() {
         return Err(error::type_error(cx, "ArrayBuffer is immutable"));
     }
-    typed::buffer_mut(cx.heap, buffer).write(view.byte_offset, bytes);
+    typed::buffer_mut(cx.heap, buffer).write(view.byte_offset(), bytes);
     Ok(())
 }
 

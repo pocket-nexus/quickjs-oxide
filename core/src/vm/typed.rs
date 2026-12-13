@@ -7,7 +7,7 @@ use super::{Cx, Throw, error, number, ops};
 use crate::heap::Heap;
 use crate::heap::arena::Arena;
 use crate::heap::buffer::{Buffer, ElementKind, View};
-use crate::heap::object::{Internal, InternalData, ObjectHeader};
+use crate::heap::object::{Internal, InternalData};
 use crate::value::{ObjectId, Value};
 use crate::vm::bigint::Big;
 use crate::{KeyKind, PropertyKey};
@@ -51,7 +51,31 @@ pub(crate) fn length(heap: &Heap, object: ObjectId) -> Option<usize> {
 pub(crate) fn fixed_length(heap: &Heap, object: ObjectId) -> bool {
     let (view, store) = view(heap, object);
     let buffer = buffer(heap, store);
-    view.length.is_some() && (buffer.max.is_none() || buffer.is_shared())
+    view.length().is_some() && (buffer.max().is_none() || buffer.is_shared())
+}
+
+/// Refreshes a `TypedArray` view's inline direct-pointer cache against the
+/// current `heap.buffer_epoch` if it is stale.
+#[inline]
+pub(crate) fn refresh_view_cache(heap: &mut Heap, object: ObjectId) {
+    let epoch = heap.buffer_epoch;
+    let payload = heap.objects.get(object.index()).payload;
+    let internal = heap.payloads.internals.get(payload);
+    let InternalData::View(view) = internal.data else {
+        return;
+    };
+    if view.cache_epoch() == epoch || view.length().is_none() {
+        return;
+    }
+    let Some(store) = internal.slots[0].as_object() else {
+        return;
+    };
+    let buf_payload = heap.objects.get(store.index()).payload;
+    let mut refreshed = view;
+    if let InternalData::Buffer(buf) = &heap.payloads.internals.get(buf_payload).data {
+        refreshed.refresh_cache(buf_payload, buf, epoch);
+    }
+    heap.payloads.internals.get_mut(payload).data = InternalData::View(refreshed);
 }
 
 /// `CanonicalNumericIndexString` of a key: the number it names, if any.
@@ -211,13 +235,14 @@ pub(crate) fn get_element(
     object: ObjectId,
     index: f64,
 ) -> Result<Option<Value>, Throw> {
+    refresh_view_cache(cx.heap, object);
     let Some(position) = valid_index(cx.heap, object, index) else {
         return Ok(None);
     };
     let (view, store) = view(cx.heap, object);
     let size = view.kind.size();
     let mut bytes = [0u8; 8];
-    buffer(cx.heap, store).read(view.byte_offset + position * size, &mut bytes[..size]);
+    buffer(cx.heap, store).read(view.byte_offset() + position * size, &mut bytes[..size]);
     decode(cx, view.kind, &bytes[..size]).map(Some)
 }
 
@@ -229,6 +254,7 @@ pub(crate) fn set_element(
     index: f64,
     value: Value,
 ) -> Result<(), Throw> {
+    refresh_view_cache(cx.heap, object);
     let (view, store) = view(cx.heap, object);
     if buffer(cx.heap, store).is_immutable() {
         return Err(super::error::type_error(cx, "ArrayBuffer is immutable"));
@@ -245,133 +271,210 @@ pub(crate) fn write_converted(heap: &mut Heap, object: ObjectId, index: f64, byt
     };
     let (view, store) = view(heap, object);
     let size = view.kind.size();
-    buffer_mut(heap, store).write(view.byte_offset + position * size, &bytes[..size]);
+    buffer_mut(heap, store).write(view.byte_offset() + position * size, &bytes[..size]);
 }
 
 // ---- the loop's inline paths ----
 
-/// The fast paths borrow no register storage and perform no allocation or
-/// JavaScript call. The loop can keep its register window across a hit.
-#[inline(always)]
-fn fast_internal<'a>(
-    objects: &Arena<ObjectHeader>,
-    internals: &'a Arena<Internal>,
-    object: ObjectId,
-) -> &'a Internal {
-    let header = objects.get(object.index());
-    debug_assert!(header.kind.has_internal(), "{:?}", header.kind);
-    internals.get(header.payload)
+#[inline(never)]
+fn fast_get_cold(kind: ElementKind, bytes: &[u8], byte_offset: usize, idx: usize) -> Option<Value> {
+    Some(match kind {
+        ElementKind::Int8 => Value::int32(i32::from(*bytes.get(byte_offset + idx)? as i8)),
+        ElementKind::Uint16 => {
+            let at = byte_offset + (idx << 1);
+            let s = bytes.get(at..at + 2)?;
+            Value::int32(i32::from(u16::from_le_bytes([s[0], s[1]])))
+        }
+        ElementKind::Int16 => {
+            let at = byte_offset + (idx << 1);
+            let s = bytes.get(at..at + 2)?;
+            Value::int32(i32::from(i16::from_le_bytes([s[0], s[1]])))
+        }
+        ElementKind::Uint32 => {
+            let at = byte_offset + (idx << 2);
+            let s = bytes.get(at..at + 4)?;
+            number::number(f64::from(u32::from_le_bytes([s[0], s[1], s[2], s[3]])))
+        }
+        ElementKind::Float16 => {
+            let at = byte_offset + (idx << 1);
+            let s = bytes.get(at..at + 2)?;
+            number::number(number::from_float16_bits(u16::from_le_bytes([s[0], s[1]])))
+        }
+        ElementKind::BigInt64 | ElementKind::BigUint64 => return None,
+        ElementKind::Float32
+        | ElementKind::Float64
+        | ElementKind::Int32
+        | ElementKind::Uint8
+        | ElementKind::Uint8Clamped => unreachable!(),
+    })
 }
 
-/// `a[i]` for a typed array and an int32 index: the element, or `None` to
-/// take the slow path (BigInt kinds, out-of-range or detached reads, which
-/// give `undefined` there).
-#[inline(never)]
+/// `a[i]` for a typed array and a non-negative int32 index: the element, or
+/// `None` to take the slow path (BigInt kinds, stale epoch / resizable /
+/// detached / shared buffers).
+#[inline(always)]
 pub(crate) fn fast_get(
-    objects: &Arena<ObjectHeader>,
     internals: &Arena<Internal>,
-    object: ObjectId,
+    payload: u32,
+    buffer_epoch: u32,
     index: u32,
 ) -> Option<Value> {
-    let internal = fast_internal(objects, internals, object);
-    let InternalData::View(view) = internal.data else {
+    let InternalData::View(view) = &internals.get(payload).data else {
         return None;
     };
-    let InternalData::Buffer(store) =
-        &fast_internal(objects, internals, internal.slots[0].as_object()?).data
-    else {
-        unreachable!("a buffer");
-    };
-    let size = view.kind.size();
-    let length = view.current_length(store.len(), store.detached, size)?;
-    if index as usize >= length {
-        return None;
+    let (buf_payload, byte_offset, len) = view.cached_read(buffer_epoch)?;
+    if index >= len {
+        return Some(Value::UNDEFINED);
     }
-    let at = view.byte_offset + index as usize * size;
-    let bytes = &store.owned_slice()?[at..at + size];
-    Some(match view.kind {
-        ElementKind::Int8 => Value::int32(i32::from(bytes[0] as i8)),
-        ElementKind::Uint8 | ElementKind::Uint8Clamped => Value::int32(i32::from(bytes[0])),
-        ElementKind::Int16 => Value::int32(i32::from(i16::from_le_bytes([bytes[0], bytes[1]]))),
-        ElementKind::Uint16 => Value::int32(i32::from(u16::from_le_bytes([bytes[0], bytes[1]]))),
-        ElementKind::Int32 => {
-            Value::int32(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    let InternalData::Buffer(buf) = &internals.get(buf_payload).data else {
+        return None;
+    };
+    let bytes = buf.owned_slice()?;
+    let idx = index as usize;
+    match view.kind {
+        ElementKind::Float32 => {
+            let at = byte_offset + (idx << 2);
+            let s = bytes.get(at..at + 4)?;
+            Some(Value::number(f64::from(f32::from_le_bytes([
+                s[0], s[1], s[2], s[3],
+            ]))))
         }
-        ElementKind::Uint32 => number::number(f64::from(u32::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3],
-        ]))),
-        ElementKind::Float32 => Value::number(f64::from(f32::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3],
-        ]))),
-        ElementKind::Float64 => Value::number(f64::from_le_bytes(bytes.try_into().ok()?)),
-        ElementKind::Float16 => number::number(number::from_float16_bits(u16::from_le_bytes([
-            bytes[0], bytes[1],
-        ]))),
-        ElementKind::BigInt64 | ElementKind::BigUint64 => return None,
-    })
+        ElementKind::Float64 => {
+            let at = byte_offset + (idx << 3);
+            let s = bytes.get(at..at + 8)?;
+            Some(Value::number(f64::from_le_bytes([
+                s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+            ])))
+        }
+        ElementKind::Int32 => {
+            let at = byte_offset + (idx << 2);
+            let s = bytes.get(at..at + 4)?;
+            Some(Value::int32(i32::from_le_bytes([s[0], s[1], s[2], s[3]])))
+        }
+        ElementKind::Uint8 | ElementKind::Uint8Clamped => {
+            Some(Value::int32(i32::from(*bytes.get(byte_offset + idx)?)))
+        }
+        kind => fast_get_cold(kind, bytes, byte_offset, idx),
+    }
+}
+
+#[inline(never)]
+pub(crate) fn fast_get_outline(
+    internals: &Arena<Internal>,
+    payload: u32,
+    buffer_epoch: u32,
+    index: u32,
+) -> Option<Value> {
+    fast_get(internals, payload, buffer_epoch, index)
+}
+
+#[inline(never)]
+fn fast_set_cold(
+    kind: ElementKind,
+    bytes: &mut [u8],
+    byte_offset: usize,
+    idx: usize,
+    value: Value,
+    number: f64,
+) -> bool {
+    match kind {
+        ElementKind::Uint8Clamped => {
+            let Some(dst) = bytes.get_mut(byte_offset + idx) else {
+                return false;
+            };
+            *dst = uint8_clamp(number);
+        }
+        ElementKind::Int16 | ElementKind::Uint16 => {
+            let at = byte_offset + (idx << 1);
+            let Some(dst) = bytes.get_mut(at..at + 2) else {
+                return false;
+            };
+            let short = value.as_int32().unwrap_or_else(|| number::to_int32(number)) as u16;
+            dst.copy_from_slice(&short.to_le_bytes());
+        }
+        ElementKind::Float16 => {
+            let at = byte_offset + (idx << 1);
+            let Some(dst) = bytes.get_mut(at..at + 2) else {
+                return false;
+            };
+            dst.copy_from_slice(&number::to_float16_bits(number).to_le_bytes());
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// `a[i] = v` for a typed array, an int32 index and a number: whether it
 /// was done (otherwise the slow path converts and writes).
-#[inline(never)]
+#[inline(always)]
 pub(crate) fn fast_set(
-    objects: &Arena<ObjectHeader>,
     internals: &mut Arena<Internal>,
-    object: ObjectId,
+    payload: u32,
+    buffer_epoch: u32,
     index: u32,
     value: Value,
 ) -> bool {
     let Some(number) = value.as_f64() else {
         return false;
     };
-    let internal = fast_internal(objects, internals, object);
-    let InternalData::View(view) = internal.data else {
+    let InternalData::View(view) = internals.get(payload).data else {
         return false;
     };
     if view.kind.is_bigint() {
         return false;
     }
-    let Some(store) = internal.slots[0].as_object() else {
+    let Some((buf_payload, byte_offset, len)) = view.cached_write(buffer_epoch) else {
         return false;
     };
-    let header = objects.get(store.index());
-    debug_assert!(header.kind.has_internal(), "{:?}", header.kind);
-    let InternalData::Buffer(buffer) = &mut internals.get_mut(header.payload).data else {
-        unreachable!("a buffer");
-    };
-    let size = view.kind.size();
-    let Some(length) = view.current_length(buffer.len(), buffer.detached, size) else {
-        // A write to an out-of-bounds view is dropped, after `ToNumber`,
-        // which a number needs none of.
-        return true;
-    };
-    if index as usize >= length {
+    if index >= len {
+        // Out-of-bounds write after `ToNumber` (which a number already is) is a no-op.
         return true;
     }
-    let at = view.byte_offset + index as usize * size;
-    let Some(bytes) = buffer.owned_slice_mut() else {
+    let InternalData::Buffer(buf) = &mut internals.get_mut(buf_payload).data else {
         return false;
     };
+    let Some(bytes) = buf.owned_slice_mut() else {
+        return false;
+    };
+    let idx = index as usize;
     match view.kind {
-        ElementKind::Uint8 | ElementKind::Int8 => {
-            bytes[at] = match value.as_int32() {
-                Some(int) => int as u8,
-                None => number::to_int32(number) as u8,
-            }
+        ElementKind::Float32 => {
+            let at = byte_offset + (idx << 2);
+            let Some(dst) = bytes.get_mut(at..at + 4) else {
+                return false;
+            };
+            dst.copy_from_slice(&(number as f32).to_le_bytes());
+            true
+        }
+        ElementKind::Float64 => {
+            let at = byte_offset + (idx << 3);
+            let Some(dst) = bytes.get_mut(at..at + 8) else {
+                return false;
+            };
+            dst.copy_from_slice(&number.to_le_bytes());
+            true
         }
         ElementKind::Int32 | ElementKind::Uint32 => {
+            let at = byte_offset + (idx << 2);
+            let Some(dst) = bytes.get_mut(at..at + 4) else {
+                return false;
+            };
             let int = value.as_int32().unwrap_or_else(|| number::to_int32(number));
-            bytes[at..at + 4].copy_from_slice(&int.to_le_bytes());
+            dst.copy_from_slice(&int.to_le_bytes());
+            true
         }
-        ElementKind::Float64 => bytes[at..at + 8].copy_from_slice(&number.to_le_bytes()),
-        ElementKind::Float32 => bytes[at..at + 4].copy_from_slice(&(number as f32).to_le_bytes()),
-        kind => {
-            let mut out = [0u8; 8];
-            let size = encode_number(kind, number, &mut out);
-            bytes[at..at + size].copy_from_slice(&out[..size]);
+        ElementKind::Uint8 | ElementKind::Int8 => {
+            let Some(dst) = bytes.get_mut(byte_offset + idx) else {
+                return false;
+            };
+            *dst = match value.as_int32() {
+                Some(int) => int as u8,
+                None => number::to_int32(number) as u8,
+            };
+            true
         }
+        kind => fast_set_cold(kind, bytes, byte_offset, idx, value, number),
     }
-    true
 }
 
 /// `a[i]` for a typed array and a non-negative `i32` index, returning unboxed
@@ -380,38 +483,52 @@ pub(crate) fn fast_set(
 #[cfg(feature = "f32")]
 #[inline(never)]
 pub(crate) fn fast_get_f32_bits(
-    objects: &Arena<ObjectHeader>,
     internals: &Arena<Internal>,
-    object: ObjectId,
+    payload: u32,
+    buffer_epoch: u32,
     index: u32,
 ) -> Option<Value> {
-    let internal = fast_internal(objects, internals, object);
-    let InternalData::View(view) = internal.data else {
+    let InternalData::View(view) = &internals.get(payload).data else {
         return None;
     };
-    let InternalData::Buffer(store) =
-        &fast_internal(objects, internals, internal.slots[0].as_object()?).data
-    else {
-        unreachable!("a buffer");
-    };
-    let size = view.kind.size();
-    let length = view.current_length(store.len(), store.detached, size)?;
-    if index as usize >= length {
+    let (buf_payload, byte_offset, len) = view.cached_read(buffer_epoch)?;
+    if index >= len {
         return None;
     }
-    let at = view.byte_offset + index as usize * size;
-    let bytes = &store.owned_slice()?[at..at + size];
+    let InternalData::Buffer(buf) = &internals.get(buf_payload).data else {
+        unreachable!("a buffer");
+    };
+    let bytes = buf.owned_slice()?;
+    let idx = index as usize;
     let bits: u32 = match view.kind {
-        ElementKind::Float32 => u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-        ElementKind::Int8 => (f32::from(bytes[0] as i8)).to_bits(),
-        ElementKind::Uint8 | ElementKind::Uint8Clamped => (f32::from(bytes[0])).to_bits(),
-        ElementKind::Int16 => (f32::from(i16::from_le_bytes([bytes[0], bytes[1]]))).to_bits(),
-        ElementKind::Uint16 => (f32::from(u16::from_le_bytes([bytes[0], bytes[1]]))).to_bits(),
+        ElementKind::Float32 => {
+            let at = byte_offset + (idx << 2);
+            let b: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;
+            u32::from_le_bytes(b)
+        }
+        ElementKind::Int8 => f32::from(*bytes.get(byte_offset + idx)? as i8).to_bits(),
+        ElementKind::Uint8 | ElementKind::Uint8Clamped => {
+            f32::from(*bytes.get(byte_offset + idx)?).to_bits()
+        }
+        ElementKind::Int16 => {
+            let at = byte_offset + (idx << 1);
+            let b: [u8; 2] = bytes.get(at..at + 2)?.try_into().ok()?;
+            f32::from(i16::from_le_bytes(b)).to_bits()
+        }
+        ElementKind::Uint16 => {
+            let at = byte_offset + (idx << 1);
+            let b: [u8; 2] = bytes.get(at..at + 2)?.try_into().ok()?;
+            f32::from(u16::from_le_bytes(b)).to_bits()
+        }
         ElementKind::Int32 => {
-            (i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32).to_bits()
+            let at = byte_offset + (idx << 2);
+            let b: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;
+            (i32::from_le_bytes(b) as f32).to_bits()
         }
         ElementKind::Uint32 => {
-            (u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32).to_bits()
+            let at = byte_offset + (idx << 2);
+            let b: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;
+            (u32::from_le_bytes(b) as f32).to_bits()
         }
         ElementKind::Float64
         | ElementKind::Float16
@@ -427,55 +544,60 @@ pub(crate) fn fast_get_f32_bits(
 #[cfg(feature = "f32")]
 #[inline(never)]
 pub(crate) fn fast_set_f32_bits(
-    objects: &Arena<ObjectHeader>,
     internals: &mut Arena<Internal>,
-    object: ObjectId,
+    payload: u32,
+    buffer_epoch: u32,
     index: u32,
     raw_bits: u32,
 ) -> bool {
-    let internal = fast_internal(objects, internals, object);
-    let InternalData::View(view) = internal.data else {
+    let InternalData::View(view) = internals.get(payload).data else {
         return false;
     };
     if view.kind.is_bigint() {
         return false;
     }
-    let Some(store) = internal.slots[0].as_object() else {
+    let Some((buf_payload, byte_offset, len)) = view.cached_write(buffer_epoch) else {
         return false;
     };
-    let header = objects.get(store.index());
-    debug_assert!(header.kind.has_internal(), "{:?}", header.kind);
-    let InternalData::Buffer(buffer) = &mut internals.get_mut(header.payload).data else {
+    if index >= len {
+        return true;
+    }
+    let InternalData::Buffer(buf) = &mut internals.get_mut(buf_payload).data else {
         unreachable!("a buffer");
     };
-    if buffer.is_immutable() {
-        return false;
-    }
-    let size = view.kind.size();
-    let Some(length) = view.current_length(buffer.len(), buffer.detached, size) else {
-        return true;
-    };
-    if index as usize >= length {
-        return true;
-    }
-    let at = view.byte_offset + index as usize * size;
-    let Some(bytes) = buffer.owned_slice_mut() else {
+    let Some(bytes) = buf.owned_slice_mut() else {
         return false;
     };
+    let idx = index as usize;
     match view.kind {
         ElementKind::Float32 => {
-            bytes[at..at + 4].copy_from_slice(&raw_bits.to_le_bytes());
+            let at = byte_offset + (idx << 2);
+            let Some(dst) = bytes.get_mut(at..at + 4) else {
+                return false;
+            };
+            dst.copy_from_slice(&raw_bits.to_le_bytes());
         }
         ElementKind::Int32 | ElementKind::Uint32 => {
+            let at = byte_offset + (idx << 2);
+            let Some(dst) = bytes.get_mut(at..at + 4) else {
+                return false;
+            };
             let int = crate::float::f32_to_int32(f32::from_bits(raw_bits));
-            bytes[at..at + 4].copy_from_slice(&int.to_le_bytes());
+            dst.copy_from_slice(&int.to_le_bytes());
         }
         ElementKind::Uint8 | ElementKind::Int8 => {
-            bytes[at] = crate::float::f32_to_int32(f32::from_bits(raw_bits)) as u8;
+            let Some(dst) = bytes.get_mut(byte_offset + idx) else {
+                return false;
+            };
+            *dst = crate::float::f32_to_int32(f32::from_bits(raw_bits)) as u8;
         }
         ElementKind::Int16 | ElementKind::Uint16 => {
+            let at = byte_offset + (idx << 1);
+            let Some(dst) = bytes.get_mut(at..at + 2) else {
+                return false;
+            };
             let short = crate::float::f32_to_int32(f32::from_bits(raw_bits)) as u16;
-            bytes[at..at + 2].copy_from_slice(&short.to_le_bytes());
+            dst.copy_from_slice(&short.to_le_bytes());
         }
         _ => return false,
     }

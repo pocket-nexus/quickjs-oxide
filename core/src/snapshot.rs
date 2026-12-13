@@ -624,7 +624,7 @@ fn write_internal(w: &mut Writer, internal: &Internal) -> Result<(), SnapshotErr
             w.u8(5);
             w.bool(buffer.detached);
             w.bool(buffer.is_shared());
-            w.opt_u32(buffer.max.map(|m| m as u32));
+            w.opt_u32(buffer.max().map(|m| m as u32));
             match &buffer.store {
                 BufferStore::Owned(bytes) => w.blob(bytes)?,
                 BufferStore::Static(bytes) => w.blob(bytes)?,
@@ -640,8 +640,8 @@ fn write_internal(w: &mut Writer, internal: &Internal) -> Result<(), SnapshotErr
         InternalData::View(view) => {
             w.u8(6);
             w.u8(view.kind as u8);
-            w.u32(view.byte_offset as u32);
-            w.opt_u32(view.length.map(|l| l as u32));
+            w.u32(view.byte_offset() as u32);
+            w.opt_u32(view.length().map(|l| l as u32));
         }
         InternalData::Exports(keys) => {
             w.u8(7);
@@ -705,11 +705,7 @@ fn read_internal(r: &mut Reader<'_>) -> Result<Internal, SnapshotError> {
             } else {
                 BufferStore::Owned(bytes.to_vec())
             };
-            InternalData::Buffer(Box::new(Buffer {
-                store,
-                detached,
-                max,
-            }))
+            InternalData::Buffer(Buffer::new(store, detached, max))
         }
         6 => {
             let kind_idx = r.u8()?;
@@ -719,11 +715,7 @@ fn read_internal(r: &mut Reader<'_>) -> Result<Internal, SnapshotError> {
             let kind = ElementKind::from_index(kind_idx);
             let byte_offset = r.u32()? as usize;
             let length = r.opt_u32()?.map(|l| l as usize);
-            InternalData::View(View {
-                kind,
-                byte_offset,
-                length,
-            })
+            InternalData::View(View::new(kind, byte_offset, length))
         }
         7 => {
             let len = r.count(4)?;
@@ -1550,6 +1542,7 @@ impl Runtime {
             vm,
             ics,
             global_generation,
+            buffer_epoch: 1,
             holes_writable,
             closure_shapes,
             pending_closure_shapes,
@@ -1629,5 +1622,35 @@ mod tests {
                 "flip at {offset} must fail"
             );
         }
+    }
+
+    #[test]
+    fn typed_array_snapshot_round_trips_and_rewarms_cache() {
+        let mut r1 = Runtime::new(RuntimeOptions::default()).unwrap();
+        let global = r1.global_object();
+        let f32_ctor = r1.get_str(global, "Float32Array").unwrap();
+        let view = r1
+            .construct(f32_ctor, &[Value::int32(4)], f32_ctor)
+            .unwrap();
+        assert!(r1.set_str(global, "savedTa", view).unwrap());
+        let view_obj = view.as_object().unwrap();
+        assert!(r1.set_str(view_obj, "0", Value::number(1.5)).unwrap());
+        assert!(r1.set_str(view_obj, "3", Value::number(4.25)).unwrap());
+
+        let snap = r1.snapshot(SnapshotOptions::default()).unwrap();
+        let mut loaded = Runtime::from_snapshot(&snap, None, RuntimeOptions::default()).unwrap();
+        loaded.run_gc();
+
+        let loaded_global = loaded.global_object();
+        let loaded_ta = loaded
+            .get_str(loaded_global, "savedTa")
+            .unwrap()
+            .as_object()
+            .unwrap();
+        assert_eq!(loaded.get_str(loaded_ta, "0").unwrap(), Value::number(1.5));
+        assert_eq!(loaded.get_str(loaded_ta, "3").unwrap(), Value::number(4.25));
+        // Writing after snapshot restore must re-warm and persist cleanly.
+        assert!(loaded.set_str(loaded_ta, "1", Value::number(-3.5)).unwrap());
+        assert_eq!(loaded.get_str(loaded_ta, "1").unwrap(), Value::number(-3.5));
     }
 }

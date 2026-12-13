@@ -2,7 +2,6 @@
 //! implements it. The embedder supplies the agent execution capability; the
 //! core marshals shared buffers, reports and rooted broadcast callbacks.
 
-use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 
@@ -114,7 +113,7 @@ pub(super) fn broadcast(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw>
         Some(object) if cx.heap.internal_tag(object) == InternalTag::SharedArrayBuffer => {
             let record = typed::buffer(cx.heap, object);
             match &record.store {
-                Store::Shared(bytes) => (bytes.clone(), record.max),
+                Store::Shared(bytes) => (bytes.clone(), record.max()),
                 Store::Owned(_) | Store::Static(_) => unreachable!("a shared buffer"),
             }
         }
@@ -260,11 +259,7 @@ impl Runtime {
     ) -> Result<(), Throw> {
         let mut cx = self.cx();
         let prototype = cx.ensure_intrinsic_throw(Intrinsic::SharedArrayBufferPrototype)?;
-        let buffer = Buffer {
-            store: Store::Shared(bytes),
-            detached: false,
-            max,
-        };
+        let buffer = Buffer::new(Store::Shared(bytes), false, max);
         let object = cx
             .heap
             .alloc_internal(
@@ -273,7 +268,7 @@ impl Runtime {
                 Some(prototype),
                 0,
                 &[],
-                InternalData::Buffer(Box::new(buffer)),
+                InternalData::Buffer(buffer),
                 0,
             )
             .map_err(|error| error::heap_error(&cx, error))?;
