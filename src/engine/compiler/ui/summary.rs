@@ -2369,7 +2369,7 @@ impl<'a> SummaryAnalyzer<'a> {
                                     self.strict_mode,
                                     sp,
                                     "`new Proxy(...)` is not supported on linear model structs.",
-                                    "Use plain `Model` data or move custom object wrappers into `*.plain.ts`.",
+                                    "Store custom or proxy-wrapped objects in a `Shared<T>` island or build them in an ordinary `.ts` helper module.",
                                 ));
                             }
                         }

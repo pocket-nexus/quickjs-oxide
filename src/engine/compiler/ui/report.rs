@@ -33,7 +33,7 @@ pub struct CrossingReportEntry {
     pub col: u32,
 }
 
-/// Record of a direct call to an ordinary module (`*.plain.ts` / package) with its dependent model paths (`D18`).
+/// Record of a direct call to an ordinary module (external package or legacy `*.plain.ts`) with its dependent model paths (`D18`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrdinaryCallReportEntry {
     pub callee: String,

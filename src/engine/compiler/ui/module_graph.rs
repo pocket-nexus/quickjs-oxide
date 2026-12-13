@@ -119,9 +119,9 @@ pub const EMBEDDED_PERCEUS_UI_FILES: &[(&str, &str)] = &[
 pub enum ModuleRole {
     /// `packages/perceus-ui/src/**` framework kernel, `nav.tsx`, `kit.tsx`, `test.ts`.
     Framework,
-    /// `*.host.ts` / `*.host.js` host simulator / port mock module (exempt from `PUI701` and purity checks).
+    /// `*.host.ts` / `*.host.js` optional JS port provider module.
     Host,
-    /// `*.plain.ts` / `*.plain.js` or external package module (exempt from dialect rules, pure by promise, verified by Layer 7 replay).
+    /// External package module (`node_modules`, `.cjs`, `.mjs`, or legacy `*.plain.ts` / `*.plain.js`); ordinary app helpers should use regular `.ts` files under D18–D21.
     Ordinary,
     /// Application `.ts` / `.tsx` dialect module.
     App,
