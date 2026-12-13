@@ -181,15 +181,17 @@ python3 scripts/benchmark/bench.py sweep --base /tmp/oxide-base-target/release/q
   --candidate target/release/qjs --output /tmp/oxide-sweep
 ```
 
-The default check of a change. Runs `run --linux-counters` over the 20 fixed
-probes and over the eight V8 v7 programs of `--suite` (default
-`target/suite-matrix/manifest.json`), base against candidate, `--repeat 4`
-(even) in ABBA order on `--cpu 2`, then prints both `suite table`s and
-evaluates the instruction gate (each V8 v7 program's candidate/base
-`instructions:u` at most 1.02) and the loop-size gate (the candidate's
-`vm::interp::run_at` below 16,384 bytes, read with `nm`). Fixed probes above
-1.02 are listed without failing. Writes `fixed/`, `v8/` and `summary.md`
-under `--output`; exits 1 when a sample or a gate fails. Linux only.
+The default check of a change. Runs `run` with hardware instruction counters
+(`--linux-counters` on `--cpu 2` on Linux via `perf`; `--darwin-counters` on
+macOS via `/usr/bin/time -l`) over the 20 fixed probes and over the eight V8 v7
+programs of `--suite` (default `target/suite-matrix/manifest.json`), base
+against candidate, `--repeat 4` (even) in ABBA order, then prints both
+`suite table`s and evaluates the instruction gate (each V8 v7 program's
+candidate/base retired instructions at most 1.02) and the loop-size gate (the
+candidate's `vm::interp::run_at` below 16,384 bytes, read with `nm -C -S` on
+ELF or address span from `nm -C -n --defined-only` on Mach-O). Fixed probes
+above 1.02 are listed without failing. Writes `fixed/`, `v8/` and `summary.md`
+under `--output`; exits 1 when a sample or a gate fails. Linux and macOS.
 
 ## run
 

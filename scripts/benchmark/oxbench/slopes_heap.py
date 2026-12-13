@@ -15,10 +15,13 @@ the Rust workload and `old` its JavaScript counterpart.
 """
 import argparse
 import json
+import platform
 import statistics
 import subprocess
 import tempfile
 from pathlib import Path
+
+from . import runner
 
 JS = {
     "empty": "function work(n){ var s; for (var i=0;i<n;i++){ s=i; } return s; }\n"
@@ -49,6 +52,11 @@ PAIRS = [
 
 
 def instructions(command, cpu):
+    if platform.system() == "Darwin":
+        result = subprocess.run(
+            ["/usr/bin/time", "-l", *command],
+            capture_output=True, text=True, check=True)
+        return runner.parse_darwin_counters(result.stderr)["instructions_retired"]
     result = subprocess.run(
         ["perf", "stat", "-x,", "-e", "instructions:u", "--", "taskset", "-c", str(cpu), *command],
         capture_output=True, text=True, check=True)

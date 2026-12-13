@@ -169,6 +169,16 @@ def build(args):
     print(f"{len(workloads)} workloads in {output}")
 
 
+def _counter_value(values, field):
+    if field in values:
+        return values[field]
+    if field == "instructions" and "instructions_retired" in values:
+        return values["instructions_retired"]
+    if field == "cycles" and "cycles_elapsed" in values:
+        return values["cycles_elapsed"]
+    raise KeyError(field)
+
+
 def medians(results, field):
     """Median of one per-sample value for every (case, engine) whose samples all passed."""
     groups = {}
@@ -181,7 +191,7 @@ def medians(results, field):
         elif field == "wall":
             values[key] = statistics.median(s["process_wall_ns"] for s in group) / 1e6
         else:
-            values[key] = statistics.median(s["hardware_counters"]["values"][field] for s in group)
+            values[key] = statistics.median(_counter_value(s["hardware_counters"]["values"], field) for s in group)
     return values
 
 

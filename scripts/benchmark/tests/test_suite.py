@@ -80,6 +80,18 @@ class TableTests(unittest.TestCase):
         self.assertIn("time, geometric mean over 1 workloads: 3.68", text)
         self.assertIn("instructions, geometric mean over 1 workloads: 4.0000", text)
 
+    def test_medians_accepts_darwin_retired_instructions(self):
+        results = {"samples": [
+            {"case": "a", "engine": "base", "status": "ok", "process_wall_ns": 1e8,
+             "hardware_counters": {"values": {"instructions_retired": 1000, "cycles_elapsed": 500}}},
+            {"case": "a", "engine": "candidate", "status": "ok", "process_wall_ns": 1e8,
+             "hardware_counters": {"values": {"instructions_retired": 1010, "cycles_elapsed": 505}}},
+        ]}
+        self.assertEqual(suite_matrix.medians(results, "instructions"),
+                         {("a", "base"): 1000, ("a", "candidate"): 1010})
+        self.assertEqual(suite_matrix.medians(results, "cycles"),
+                         {("a", "base"): 500, ("a", "candidate"): 505})
+
 
 if __name__ == "__main__":
     unittest.main()
