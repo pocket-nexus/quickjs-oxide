@@ -680,7 +680,7 @@ function App(m: Focus<Model>) {
 export default defineApp({ init, view: App, subscriptions });
 "#
     } else {
-        r#"import { defineApp, tx, type Draft, type Focus } from "perceus-ui";
+        r#"import { defineApp, tx, View, Text, type Draft, type Focus } from "perceus-ui";
 
 interface Model {
   count: number;

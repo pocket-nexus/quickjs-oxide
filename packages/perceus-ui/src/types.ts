@@ -687,6 +687,7 @@ export interface AppConfig<M> {
   readonly onError?: (error: Error, info: ErrorInfo) => void;
   readonly schema?: number | string;
   readonly migrate?: (oldVersion: number | string, data: unknown) => M;
+  /** Opt into cloning the model before each step. Defaults to checkpoint recovery. */
   readonly devAtomic?: boolean;
   readonly maxQueueSize?: number;
   readonly queueOverflow?: "drop-oldest" | "stop";
@@ -714,6 +715,7 @@ export type PortImplementation = Record<
 export interface PuiMountedApp<M = unknown> {
   readonly version: 1;
   readonly schema: string;
+  readonly devAtomic?: boolean;
   init(): M;
   pre(
     tick: number,
@@ -729,6 +731,8 @@ export interface PuiMountedApp<M = unknown> {
   deliver(request: number, ok: boolean, value: unknown): void;
   encode(model: M): string;
   decode(text: string): M;
+  snapshotWorkspaces?(): string;
+  restoreWorkspaces?(rawJson: string): void;
   migrate?(oldSchema: string, encodedText: string): M;
   __pui_devtoolsSnapshot?(): string;
 }
@@ -759,6 +763,8 @@ export interface PuiHostUi {
   __buttons?: Readonly<Record<string, number>>;
   __viewport: { readonly w: number; readonly h: number };
   __tickHz: number;
+  /** Default to atomic recovery in test hosts unless the app opts out. */
+  __pui_devAtomic?: boolean;
 }
 
 declare global {

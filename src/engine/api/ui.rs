@@ -368,8 +368,6 @@ fn boot_oxc_driver(
     styles_bin: Option<&[u8]>,
     viewport: (i32, i32),
     tick_hz: u32,
-    dev_atomic: bool,
-    encoded_model: Option<&str>,
 ) -> Result<
     (
         oxide_core::Runtime,
@@ -381,10 +379,23 @@ fn boot_oxc_driver(
         .map_err(|e| format!("failed to create core runtime: {e:?}"))?;
     let host = ui_host::TreeUiHost::with_viewport(viewport.0, viewport.1);
     let mut driver = ui_host::LinearAppDriver::with_config(host, viewport, tick_hz);
-    driver.set_dev_atomic_mode(dev_atomic);
     driver
         .install(&mut runtime)
         .map_err(|e| format!("failed to install globalThis.ui: {e}"))?;
+    // Let the app select the rollback mechanism. AOT requests a host clone,
+    // while the reference kernel snapshots each transaction independently.
+    // Wrapping both in a frame-wide rollback would hide multi-message failures.
+    let ui = runtime
+        .get_str(runtime.global_object(), "ui")
+        .map_err(|_| "failed to read test UI host")?
+        .as_object()
+        .ok_or("missing test UI host")?;
+    if !runtime
+        .set_str(ui, "__pui_devAtomic", oxide_core::Value::bool(true))
+        .map_err(|_| "failed to configure atomic test transactions")?
+    {
+        return Err("test host rejected atomic transactions".into());
+    }
     if let Some(dcst) = styles_bin {
         driver
             .backend_mut()
@@ -403,16 +414,43 @@ fn boot_oxc_driver(
     runtime
         .run_jobs()
         .map_err(|_| "promise job failed after evaluating application image".to_owned())?;
-    if let Some(model_str) = encoded_model {
-        driver
-            .mount_with_encoded_model(&mut runtime, model_str)
-            .map_err(|e| format!("mount_with_encoded_model failed: {e}"))?;
-    } else {
-        driver
-            .mount(&mut runtime)
-            .map_err(|e| format!("Protocol v1 mount failed: {e}"))?;
-    }
+    driver
+        .mount(&mut runtime)
+        .map_err(|e| format!("Protocol v1 mount failed: {e}"))?;
     Ok((runtime, driver))
+}
+
+fn compare_frame(
+    rt: &mut oxide_core::Runtime,
+    drv: &mut ui_host::LinearAppDriver<ui_host::TreeUiHost>,
+    rrt: &mut oxide_core::Runtime,
+    rdrv: &mut ui_host::LinearAppDriver<ui_host::TreeUiHost>,
+    at: &str,
+) -> Result<String, String> {
+    let opt = drv
+        .capture_replacement_snapshot(rt)
+        .map_err(|e| format!("optimized snapshot failed at {at}: {e}"))?;
+    let reference = rdrv
+        .capture_replacement_snapshot(rrt)
+        .map_err(|e| format!("reference snapshot failed at {at}: {e}"))?;
+    // A kernel with no buffers may omit the workspace hooks altogether.
+    let opt_ws = opt.workspaces_json.as_deref().unwrap_or("[]");
+    let ref_ws = reference.workspaces_json.as_deref().unwrap_or("[]");
+    let opt_ck = drv.scene_checksum();
+    let ref_ck = rdrv.scene_checksum();
+    if opt_ck != ref_ck
+        || !models_equal_json(&opt.encoded_model, &reference.encoded_model)
+        || !models_equal_json(opt_ws, ref_ws)
+    {
+        return Err(format!(
+            "Layer 3 differential mismatch at {at}: optimized=0x{opt_ck:016x} vs reference=0x{ref_ck:016x}\nopt_model={}\nref_model={}\nopt_workspaces={opt_ws}\nref_workspaces={ref_ws}\n--- OPTIMIZED ---\n{}--- REFERENCE ---\n{}",
+            opt.encoded_model,
+            reference.encoded_model,
+            drv.backend().debug_dump(),
+            rdrv.backend().debug_dump()
+        ));
+    }
+    Ok(opt.encoded_model)
 }
 
 /// Run a compiled `.oxc` image on [`ui_host::TreeUiHost`] for `frames` scripted ticks, optionally
@@ -425,27 +463,17 @@ pub fn run_headless_oxc_smoke(
 ) -> Result<HeadlessSmokeOutcome, String> {
     let viewport = (ui_host::DEFAULT_VIEWPORT_W, ui_host::DEFAULT_VIEWPORT_H);
     let tick_hz = ui_host::DEFAULT_TICK_HZ;
-    let (mut rt, mut drv) = boot_oxc_driver(oxc_bytes, styles_bin, viewport, tick_hz, true, None)?;
+    let (mut rt, mut drv) = boot_oxc_driver(oxc_bytes, styles_bin, viewport, tick_hz)?;
     let mut ref_pair = match reference_oxc {
-        Some(ref_bytes) => Some(boot_oxc_driver(
-            ref_bytes, styles_bin, viewport, tick_hz, true, None,
-        )?),
+        Some(ref_bytes) => Some(boot_oxc_driver(ref_bytes, styles_bin, viewport, tick_hz)?),
         None => None,
     };
 
     let mount_checksum = drv.scene_checksum();
-    if let Some((ref mut rrt, ref mut rdrv)) = ref_pair {
-        let ref_ck = rdrv.scene_checksum();
-        let opt_m = drv.encode_model(&mut rt).unwrap_or_default();
-        let ref_m = rdrv.encode_model(rrt).unwrap_or_default();
-        if mount_checksum != ref_ck || !models_equal_json(&opt_m, &ref_m) {
-            return Err(format!(
-                "Layer 3 differential mismatch at mount: optimized=0x{mount_checksum:016x} vs reference=0x{ref_ck:016x}\nopt_model={opt_m}\nref_model={ref_m}\n--- OPTIMIZED ---\n{}--- REFERENCE ---\n{}",
-                drv.backend().debug_dump(),
-                rdrv.backend().debug_dump()
-            ));
-        }
-    }
+    let mut last_model = match &mut ref_pair {
+        Some((rrt, rdrv)) => Some(compare_frame(&mut rt, &mut drv, rrt, rdrv, "mount")?),
+        None => None,
+    };
 
     let gc_before = rt.telemetry().gc_collections;
     let mut idle_skipped = 0usize;
@@ -468,28 +496,30 @@ pub fn run_headless_oxc_smoke(
             idle_skipped += 1;
         }
 
-        if let Some((ref mut rrt, ref mut rdrv)) = ref_pair {
+        if let Some((rrt, rdrv)) = &mut ref_pair {
             let ref_out = rdrv
                 .tick(rrt, input)
                 .map_err(|e| format!("reference tick {tick} failed: {e}"))?;
-            if (out.step_error.is_some(), out.recovered_from_error)
-                != (ref_out.step_error.is_some(), ref_out.recovered_from_error)
-            {
+            if (
+                out.step_error.is_some(),
+                out.recovered_from_error,
+                out.view_error.is_some(),
+            ) != (
+                ref_out.step_error.is_some(),
+                ref_out.recovered_from_error,
+                ref_out.view_error.is_some(),
+            ) {
                 return Err(format!(
-                    "Layer 3 differential step outcome mismatch at tick {tick}: optimized={out:?} vs reference={ref_out:?}"
+                    "Layer 3 differential outcome mismatch at tick {tick}: optimized={out:?} vs reference={ref_out:?}"
                 ));
             }
-            let opt_ck = drv.scene_checksum();
-            let ref_ck = rdrv.scene_checksum();
-            if opt_ck != ref_ck {
-                let opt_m = drv.encode_model(&mut rt).unwrap_or_default();
-                let ref_m = rdrv.encode_model(rrt).unwrap_or_default();
-                return Err(format!(
-                    "Layer 3 differential mismatch at tick {tick}: optimized=0x{opt_ck:016x} vs reference=0x{ref_ck:016x}\nopt_model={opt_m}\nref_model={ref_m}\n--- OPTIMIZED ---\n{}--- REFERENCE ---\n{}",
-                    drv.backend().debug_dump(),
-                    rdrv.backend().debug_dump()
-                ));
-            }
+            last_model = Some(compare_frame(
+                &mut rt,
+                &mut drv,
+                rrt,
+                rdrv,
+                &format!("tick {tick}"),
+            )?);
         }
     }
 
@@ -497,19 +527,12 @@ pub fn run_headless_oxc_smoke(
     let final_checksum = drv.scene_checksum();
     let host_ops = drv.host_op_count();
     let schema = drv.schema().to_owned();
-    let encoded_model = drv
-        .encode_model(&mut rt)
-        .map_err(|e| format!("encode_model failed: {e}"))?;
-    if let Some((ref mut rrt, ref mut rdrv)) = ref_pair {
-        let ref_model = rdrv
-            .encode_model(rrt)
-            .map_err(|e| format!("reference encode_model failed: {e}"))?;
-        if !models_equal_json(&encoded_model, &ref_model) {
-            return Err(format!(
-                "Layer 3 differential model mismatch after {frames} frames:\nopt_model={encoded_model}\nref_model={ref_model}"
-            ));
-        }
-    }
+    let encoded_model = match last_model {
+        Some(model) => model,
+        None => drv
+            .encode_model(&mut rt)
+            .map_err(|e| format!("encode_model failed: {e}"))?,
+    };
     drv.reload_model(&mut rt, &encoded_model)
         .map_err(|e| format!("reload_model round-trip failed for {encoded_model}: {e}"))?;
     drv.teardown(&mut rt);

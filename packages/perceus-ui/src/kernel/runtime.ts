@@ -2673,6 +2673,7 @@ function advancePendingDefers(): boolean {
 export function createMountedProtocolApp<M>(appDef: AppDefinition<M>): PuiMountedApp<M> {
   __pui_installHostDriver(__pui_withDispatchPhase);
   const cfg = appDef.config;
+  const devAtomic = cfg.devAtomic ?? globalThis.ui?.__pui_devAtomic ?? false;
   session.onError = cfg.onError;
   session.appConfig = cfg;
 
@@ -2768,7 +2769,6 @@ export function createMountedProtocolApp<M>(appDef: AppDefinition<M>): PuiMounte
       if (toDrain === 0) return model;
 
       __pui_recordMessages(toDrain);
-      const devAtomic = cfg.devAtomic !== false;
       const prevPhase = __pui_setPhase("step");
       let curModel: M = model;
 

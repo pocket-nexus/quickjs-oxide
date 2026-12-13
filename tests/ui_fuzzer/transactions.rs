@@ -1,6 +1,8 @@
 //! Differential tests for transaction lowering. Replay a generated program with
 //! `PUI_FUZZ_SEED=1 cargo test --features ui --test ui_fuzzer generated_transactions`.
 //! Add `PUI_FUZZ_CASES=100` to explore 100 consecutive seeds starting there.
+//! Replay fractional starts, message batches and workspace rollback with
+//! `PUI_FUZZ_SEED=2 cargo test --features ui --test ui_fuzzer generated_boundaries`.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -137,7 +139,32 @@ fn recover_after_successful_tx() {
         "m.items.swap(-7, m.items.length);",
         LENGTH,
     );
-    exercise(&src, HostEncoding::Direct, &[A, B]);
+    for (config, expected) in [("", 0), (", devAtomic: false", 0), (", devAtomic: true", 1)] {
+        let program = src.replace(
+            "view: App, subscriptions",
+            &format!("view: App, subscriptions{config}"),
+        );
+        let mut pair = DiffPair::build_and_mount(&program, true, HostEncoding::Direct);
+        assert_eq!(pair.opt.drv.dev_atomic_mode(), expected == 1);
+        let (first, _) = pair.tick(A, "commit");
+        assert!(first.did_step && first.step_error.is_none());
+        pair.tick(0, "release");
+        let (second, _) = pair.tick(B, "recover");
+        assert!(second.recovered_from_error);
+        assert!(
+            second
+                .step_error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("RangeError:"))
+        );
+        pair.tick(0, "release after recovery");
+        assert_eq!(
+            pair.opt.encode_model(),
+            format!(r#"{{"items":[1,2,3],"n":{expected}}}"#)
+        );
+        round_trip(&mut pair.opt, "optimized");
+        round_trip(&mut pair.ref_, "reference");
+    }
 }
 
 const TWO_ROWS: &str = r#"{id:1, name:"one"}, {id:2, name:"two"}"#;
@@ -328,6 +355,94 @@ fn generate(seed: u64) {
     exercise(&src, encoding, &buttons);
 }
 
+// Keep the original seed stream stable. Split the edge cases across workers
+// so a failing splice cannot prevent either rollback scenario from running.
+fn generate_boundary(seed: u64) {
+    let mut rng = Rng::new(seed);
+    let encoding = if rng.flip() {
+        HostEncoding::Direct
+    } else {
+        HostEncoding::CommandBuffer
+    };
+    let len = 2 + rng.range(5);
+    if seed.is_multiple_of(3) {
+        let init = (0..len)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let starts = ["-0.5", "-0.25", "-0.99", "-1.5", "0.5"];
+        let start = starts[rng.range(starts.len())];
+        let count = 1 + rng.range(len);
+        let args = match rng.range(3) {
+            0 => start.to_owned(),
+            1 => format!("{start}, {count}"),
+            _ => format!("{start}, {count}, 99"),
+        };
+        let op = format!("m.items.splice({args});");
+        let src = numbers(&init, &op, "m.n++;", "<Text>{m.n}</Text>");
+        return exercise(&src, encoding, &[A, B]);
+    }
+
+    let amount = 1 + rng.range(20);
+    let slot = rng.range(len);
+    let mut buttons = vec![A; 1 + rng.range(3)];
+    let same_frame = if seed % 3 == 1 { 1 + rng.range(3) } else { 0 };
+    let saves = "save(m);".repeat(same_frame);
+    let expected = amount * (buttons.len() + same_frame);
+    buttons.push(B);
+    let src = format!(
+        r#"
+import {{defineApp, tx, buffer, Text, type Draft, type Focus, type Sub}} from "perceus-ui";
+interface Model {{ n: number }}
+const levels = buffer(Float32Array, {len});
+function init(): Model {{ return {{n: 0}}; }}
+const save = tx((m: Draft<Model>) => {{ m.n += {amount}; levels[{slot}] = m.n; }});
+const fail = tx((m: Draft<Model>) => {{
+    m.n = -1;
+    levels[{slot}] = -1;
+    throw new Error("rollback probe");
+}});
+function subscriptions(m: Focus<Model>, sub: Sub) {{
+    sub.button("A", () => save(m));
+    sub.button("B", () => {{ {saves}fail(m); }});
+}}
+function App(m: Focus<Model>) {{ return <Text>constant</Text>; }}
+export default defineApp({{init, view: App, subscriptions, devAtomic: true}});
+"#
+    );
+    eprintln!("encoding={encoding:?} buttons={buttons:?}\n{src}");
+    let mut pair = DiffPair::build_and_mount(&src, true, encoding);
+    for (i, button) in buttons.into_iter().enumerate() {
+        let (opt, reference) = pair.tick(button, &format!("press {i} mask={button:#x}"));
+        for out in [opt, reference] {
+            assert!(out.did_step);
+            assert_eq!(out.recovered_from_error, button == B, "{out:?}");
+            if button == B {
+                assert!(
+                    out.step_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("rollback probe")),
+                    "{out:?}"
+                );
+            }
+        }
+        pair.tick(0, "release");
+    }
+    // Neither backend may erase a committed write, even if both agree.
+    let state = pair
+        .opt
+        .drv
+        .capture_replacement_snapshot(&mut pair.opt.rt)
+        .unwrap();
+    let mut levels = vec!["0".to_owned(); len];
+    levels[slot] = expected.to_string();
+    assert_eq!(state.encoded_model, format!(r#"{{"n":{expected}}}"#));
+    assert_eq!(
+        state.workspaces_json.unwrap(),
+        format!("[[{}]]", levels.join(","))
+    );
+}
+
 // A single compiler abort or unbounded splice loop must not lose the other
 // seeds. Re-enter just this test, draining its output while polling the child.
 const WORKER: &str = "PUI_FUZZ_WORKER";
@@ -366,21 +481,31 @@ fn isolated(test: &str, seed: u64) -> Result<(), String> {
 
 #[test]
 fn generated_transactions() {
+    run_seeds("generated_transactions", generate, 48);
+}
+
+#[test]
+fn generated_boundaries() {
+    run_seeds("generated_boundaries", generate_boundary, 24);
+}
+
+fn run_seeds(test: &str, worker: fn(u64), default_cases: u64) {
     if env::var_os(WORKER).is_some() {
-        generate(env::var(SEED).unwrap().parse().unwrap());
+        worker(env::var(SEED).unwrap().parse().unwrap());
         return;
     }
     let start = env::var(SEED)
         .ok()
         .map(|s| s.parse::<u64>().expect("invalid PUI_FUZZ_SEED"));
-    let count = env::var("PUI_FUZZ_CASES").map_or(if start.is_some() { 1 } else { 48 }, |s| {
-        s.parse::<u64>().expect("invalid PUI_FUZZ_CASES")
-    });
+    let count = env::var("PUI_FUZZ_CASES")
+        .map_or(if start.is_some() { 1 } else { default_cases }, |s| {
+            s.parse::<u64>().expect("invalid PUI_FUZZ_CASES")
+        });
     assert!(count > 0, "PUI_FUZZ_CASES must be positive");
     let mut failures = Vec::new();
     for offset in 0..count {
         let seed = start.unwrap_or(0).wrapping_add(offset);
-        if let Err(error) = isolated("generated_transactions", seed) {
+        if let Err(error) = isolated(test, seed) {
             // Bound CI output. A single-seed replay always prints the full program.
             if failures.len() < 4 {
                 eprintln!("{SEED}={seed}: {error}");
@@ -390,7 +515,7 @@ fn generated_transactions() {
     }
     assert!(
         failures.is_empty(),
-        "replay with {SEED}=<seed>, failing seeds: {failures:?}"
+        "replay {test} with {SEED}=<seed>, failing seeds: {failures:?}"
     );
 }
 

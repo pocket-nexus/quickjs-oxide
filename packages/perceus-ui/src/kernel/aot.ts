@@ -495,6 +495,7 @@ export function __pui_bootAot<M>(spec: AotCompiledBootSpec<M>): PuiMountedApp<M>
   const protocolApp: PuiMountedApp<M> = {
     version: 1,
     schema: spec.schema,
+    devAtomic: savedAppCfg?.devAtomic ?? host?.__pui_devAtomic ?? false,
     init: spec.init,
 
     pre(tick, buttons, touches, hits): number {
@@ -599,13 +600,11 @@ export function __pui_bootAot<M>(spec: AotCompiledBootSpec<M>): PuiMountedApp<M>
     decode: spec.decode,
   };
 
-  const extApp = protocolApp as unknown as Record<string, unknown>;
-  extApp.devAtomic = savedAppCfg?.devAtomic !== false;
   if (bh.snapshotWorkspacesJson) {
-    extApp.snapshotWorkspaces = bh.snapshotWorkspacesJson;
+    protocolApp.snapshotWorkspaces = bh.snapshotWorkspacesJson;
   }
   if (bh.restoreWorkspacesJson) {
-    extApp.restoreWorkspaces = bh.restoreWorkspacesJson;
+    protocolApp.restoreWorkspaces = bh.restoreWorkspacesJson;
   }
   if (devtoolsOn || Boolean(host?.__pui_testHarness)) {
     protocolApp.__pui_devtoolsSnapshot = drainDevtoolsJson;
@@ -846,7 +845,7 @@ export function __pui_boot<M>(spec: AotBootSpec<M>): PuiMountedApp<M> {
 
     decode: decodeFn,
 
-    devAtomic: savedAppCfg?.devAtomic !== false,
+    devAtomic: savedAppCfg?.devAtomic ?? host?.__pui_devAtomic ?? false,
 
     ...(snapWsFn
       ? {

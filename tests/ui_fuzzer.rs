@@ -174,10 +174,24 @@ impl DiffPair {
     }
 
     fn assert_sync(&mut self, step: &str) {
+        let opt = self
+            .opt
+            .drv
+            .capture_replacement_snapshot(&mut self.opt.rt)
+            .unwrap();
+        let reference = self
+            .ref_
+            .drv
+            .capture_replacement_snapshot(&mut self.ref_.rt)
+            .unwrap();
         assert_eq!(
-            self.opt.encode_model(),
-            self.ref_.encode_model(),
+            opt.encoded_model, reference.encoded_model,
             "{step}: model divergence!"
+        );
+        assert_eq!(
+            opt.workspaces_json.as_deref().unwrap_or("[]"),
+            reference.workspaces_json.as_deref().unwrap_or("[]"),
+            "{step}: workspace divergence!"
         );
         assert_eq!(
             self.opt.checksum(),
@@ -258,6 +272,44 @@ impl DiffPair {
         self.assert_sync(label);
         (opt, reference)
     }
+}
+
+#[test]
+fn compiled_frame_step_defaults_to_zero_allocations() {
+    let rows = (0..64)
+        .map(|n| format!("{{n:{n}}}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let src = format!(
+        r#"
+import {{defineApp, tx, Text, type Draft, type Focus, type Sub}} from "perceus-ui";
+interface Row {{n: number}}
+interface Model {{items: Row[]; n: number}}
+function init(): Model {{return {{n: 0, items: [{rows}]}};}}
+const next = tx((m: Draft<Model>) => {{m.n++;}});
+function subscriptions(m: Focus<Model>, sub: Sub) {{sub.frame(() => next(m));}}
+function App(m: Focus<Model>) {{return <Text>{{m.items.length}}</Text>;}}
+export default defineApp({{init, view: App, subscriptions}});
+"#
+    );
+    let entry = PathBuf::from("/virtual/app.tsx");
+    let mut opts = UiBuildOptions::default();
+    opts.check.virtual_files = Some(BTreeMap::from([(entry.clone(), src)]));
+    let image = build_ui_entry(&entry, &opts).unwrap();
+    let mut host = DiffHost::mount(&image.oxc_bytes);
+    assert!(!host.drv.dev_atomic_mode());
+    for _ in 0..10 {
+        host.run_tick(0);
+    }
+    let before = host.rt.telemetry();
+    for _ in 0..500 {
+        let tick = host.run_tick(0);
+        assert!(tick.did_step && tick.step_error.is_none() && tick.view_error.is_none());
+    }
+    let after = host.rt.telemetry();
+    assert_eq!(after.alloc_count, before.alloc_count);
+    assert_eq!(after.gc_collections, before.gc_collections);
+    assert!(host.encode_model().contains(r#""n":510"#));
 }
 
 // ============================================================================

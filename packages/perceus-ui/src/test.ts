@@ -375,6 +375,7 @@ export function createHeadlessTreeHost(options?: {
 
   const ui: PuiHostUi & { readonly __pui_testHarness: true } = {
     __pui_testHarness: true,
+    __pui_devAtomic: true,
     __viewport: viewport,
     __tickHz: tickHz,
     __pui_ports: options?.ports ?? {},

@@ -30,6 +30,68 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 #[test]
+fn blank_starter_mounts_on_both_backends() {
+    let dir = temp_dir("blank");
+    for args in [vec!["ui", "new"], vec!["ui", "test", "--strict"]] {
+        let out = Command::new(qjsc_bin())
+            .args(&args)
+            .arg(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn smoke_reports_transient_hidden_state_before_reset() {
+    use quickjs_oxide::engine::api::ui::{
+        UiBuildOptions, build_ui_entry, build_ui_reference_entry, run_headless_oxc_smoke,
+    };
+
+    // Deliberately different images keep this test independent of compiler bugs.
+    // A writes a hidden value, B resets it before the final frame.
+    let dir = temp_dir("transient");
+    let entry = dir.join("app.tsx");
+    let source = r#"
+import {defineApp, tx, buffer, Text, type Sub, type Draft, type Focus} from "perceus-ui";
+interface Model { n: number }
+const buf = buffer(Float32Array, 1);
+function init(): Model { return {n: 0}; }
+const write = tx((m: Draft<Model>) => { m.n = 1; buf[0] = 1; });
+const reset = tx((m: Draft<Model>) => { m.n = 0; buf[0] = 0; });
+function subscriptions(m: Focus<Model>, sub: Sub) {
+    sub.button("A", () => write(m));
+    sub.button("B", () => reset(m));
+}
+function App(m: Focus<Model>) { return <Text>constant</Text>; }
+export default defineApp({init, view: App, subscriptions});
+"#;
+    let opts = UiBuildOptions::default();
+    std::fs::write(&entry, source).unwrap();
+    let opt = build_ui_entry(&entry, &opts).unwrap();
+    for (target, detail) in [
+        ("m.n", r#"ref_model={"n":2}"#),
+        ("buf[0]", "ref_workspaces=[[2]]"),
+    ] {
+        let other = source.replace(&format!("{target} = 1"), &format!("{target} = 2"));
+        std::fs::write(&entry, other).unwrap();
+        let reference = build_ui_reference_entry(&entry, &opts).unwrap();
+        let compare = |frames| {
+            run_headless_oxc_smoke(&opt.oxc_bytes, None, Some(&reference.oxc_bytes), frames)
+        };
+        compare(2).unwrap();
+        let err = compare(8).unwrap_err();
+        assert!(err.contains("tick 3") && err.contains(detail), "{err}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn qjsc_ui_end_to_end_new_check_build_inspect_test_and_dev() {
     let dir = temp_dir("e2e");
     let proj_dir = dir.join("watch-starter");

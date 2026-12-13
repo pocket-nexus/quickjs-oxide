@@ -2489,7 +2489,7 @@ function V(m: Focus<Model>) {
   );
 }
 
-export default defineApp({ init, view: V });
+export default defineApp({ init, view: V, devAtomic: true });
 "#;
     let mut cow_files = BTreeMap::new();
     cow_files.insert(PathBuf::from("/app/stash.plain.ts"), stash_plain.to_owned());
