@@ -85,7 +85,7 @@ export function decode<T>(text: string): T;
 export function clone<T>(slice: Focus<T> | Draft<T>): T;
 export function share<T>(value: T | Focus<T> | Draft<T>): Shared<T>;   // adopt an ordinary value, or copy a linear slice out
 export function pack<T>(value: unknown): T;                            // copy into a new, uniquely owned linear value
-export function nextRandom(seedHolder: { seed: number }): number;
+export function nextRandom(seedHolder: { seed: number }): number;       // optional seeded PRNG; ordinary `Math.random()` is also allowed (D20)
 export function cx(...parts: Array<string | false | null | undefined>): string;
 export function defineTheme(theme: ThemeSpec): ThemeSpec;
 
@@ -149,6 +149,7 @@ export function Tabs<K extends string>(props: { active: K; keepAlive?: boolean; 
 ## 3. Styles, best practices & CLI quick reference
 
 - **Best practices checklist** (full guide: [best-practices.md](best-practices.md)):
+  - Write ordinary TS helper modules as regular `.ts` files — do **not** use legacy `.plain.ts` suffixes (ownership lives on data via `Shared<T>`, not on filenames).
   - Narrow `Draft<Slice>` / `Draft<Item>` tx params; mutate scalar fields in place on 60 Hz ticks instead of allocating replacement sub-structs.
   - Keep 60 Hz numeric arrays in `buffer(Float32Array, N)` + `<Index>`; keep immutable trig/geometry LUTs in plain `const Float32Array` so they do not spend dirty-bit budget (`PUI810`).
   - Give every `<For>` array a monotonic `nextId` counter; do not call `pack<T>` on primitive strings/numbers.

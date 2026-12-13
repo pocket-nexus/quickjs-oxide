@@ -9,7 +9,7 @@ Perceus-UI uses standard TypeScript, TSX, and Tailwind utility classes, so your 
 | Need | React | Solid | Svelte 5 | Perceus-UI |
 | --- | --- | --- | --- | --- |
 | Persistent app state | `useReducer` / Zustand / Redux | `createStore` | `$state` in module | One root `interface Model` + `tx(...)` transactions |
-| Ephemeral UI state (open, draft, scroll) | `useState` | `createSignal` | `$state` in component | `const ui = local({ open: false })` (scalars & strings only) |
+| Ephemeral UI state (open, draft, scroll) | `useState` | `createSignal` | `$state` in component | `const ui = local({ open: false })` (scalars & strings in typed slots; any non-model value allowed) |
 | High-rate numeric buffers (FFT, IMU, particles) | `useRef(new Float32Array)` | mutable ref | plain typed array | `export const bins = buffer(Float32Array, 64)` |
 | Derived values | `useMemo` | `createMemo` | `$derived` | Plain `const left = count(m.items, ...)` in component body; any value, including the result of an ordinary function |
 | Side effects & I/O | `useEffect` | `createEffect` / `createResource` | `$effect` | Called directly in handlers, callbacks and transactions (`await`, timers, host APIs); typed `port(...)` and `subscriptions(m, sub)` for sources with a lifetime |

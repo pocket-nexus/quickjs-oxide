@@ -24,6 +24,7 @@ Perceus-UI intentionally gives different kinds of state different storage instea
 
 ### Rules of thumb
 
+- **Write ordinary helper modules as regular `.ts` files — do not use `.plain.ts`.** Under D18–D21, ordinary TypeScript (`Map`, `RegExp`, `.filter`/`.map`/`.sort`, hardware bridge caches) lives in standard `.ts` files (see `examples/perceus-ui/tutorials/08-shared-helpers.ts` and `examples/perceus-ui/stopwatch-factory/pak_bridge.ts`). The legacy `.plain.ts` filename suffix is deprecated and unnecessary because ownership is declared on the data (`Shared<T>` vs linear tree), not on filenames.
 - **If it mutates at 60 Hz and has N numeric elements**, put it in a top-level `buffer(Float32Array, N)` workspace — never inside `Model` (`PUI107`).
 - **If it is a read-only constant table** (such as precomputed radial bar angles/unit vectors in `stopwatch-factory/workspaces.ts`), use a plain `const Float32Array` rather than `buffer(...)` so it does not consume dirty-bit budget (`PUI810`) or checkpoint bytes.
 - **If an npm package or ordinary TS helper needs to walk or retain a collection**, declare that field `Shared<T>` instead of calling `share(...)` on a linear slice every frame.
@@ -132,7 +133,7 @@ Never call standard mutating/copying JS array methods (`filter`, `map`, `slice`,
 
 - **Persistence**: Always use `encode(slice)` and `decode<T>(text)` — never `JSON.stringify(m)` (`PUI120`), which inflates `PackedStruct` instances into dictionary objects permanently.
 - **Scalars and strings do not need `pack`**: `string`, `number`, and `boolean` are already immutable/scalar values; reserve `pack<T>(x)` for structured objects or arrays coming from ordinary JavaScript (`parseBatchLines`, npm libraries) into the linear tree.
-- **Keep `tx` synchronous and exception-free**: Never use `async`/`await` (`PUI211`) or `try`/`catch` (`PUI210`) inside `tx`. Validate preconditions with `if`, move fallible async I/O into `fx.request` or `sub.task`, and model outcomes with `Result<T, E>` and `AsyncData<T>`.
+- **Keep `tx` synchronous and exception-free**: Never use `async`/`await` (`PUI211`) or `try`/`catch` (`PUI210`) inside `tx`. Validate preconditions with `if`, move fallible async I/O into `fx.request` or `sub.task`, and model outcomes with `Result<T, E>` and `AsyncData<T>`. `Date.now()` and `Math.random()` are allowed directly (D20); `nextRandom` is purely optional when you want a deterministic seeded sequence for benchmarks or tests.
 
 ---
 

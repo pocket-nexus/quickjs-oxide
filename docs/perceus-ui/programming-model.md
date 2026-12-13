@@ -90,11 +90,11 @@ No closure in this code exists at run time and no object is allocated in a stead
 
 ## 2. Modules and the entry point
 
-- **Application modules** (`.ts`, `.tsx`) follow every rule on this page. They use ESM `import` and `export`, including `import type`, default exports and namespace imports. An `import()` with a literal specifier is compiled into the application and resolves at once. `eval` and the `Function` constructor are not available: the device has no compiler.
-- **Host modules** (file names ending in `.host.ts`) implement ports. The dialect's rules do not apply to them and in-place update is not required of them. An application module may import a host module's port declarations, never its mutable state.
+- **Application and helper modules** (`.ts`, `.tsx`) use standard ESM `import` and `export`, including `import type`, default exports and namespace imports. Ordinary TypeScript helper modules (such as parsers, formatters or hardware bridges) are regular `.ts` files and need **no special filename suffix** (in particular, legacy `.plain.ts` naming is not needed and not recommended). An `import()` with a literal specifier is compiled into the application and resolves at once. `eval` and the `Function` constructor are not available: the device has no compiler.
+- **Host modules** (optional `.host.ts` convention) implement JS port providers and register on `ui.__pui_ports`. The dialect's in-place rules do not apply to them.
 - **Packages.** Any npm package that needs no DOM can be imported. `qjsc` resolves it from `node_modules` (the `exports`, `module` and `main` fields, ES modules and CommonJS, cyclic imports) and compiles it into the application. Its functions are called directly ([section 6.5](#65-calling-ordinary-javascript)).
 - **The entry point** is the default export `defineApp({ init, view, subscriptions?, onError?, schema?, migrate? })`.
-- Package subpaths: `perceus-ui` (core), `perceus-ui/nav` (navigation), `perceus-ui/kit` (components), `perceus-ui/test` (testing).
+- Package subpaths: `perceus-ui` (core), `perceus-ui/nav` (navigation), `perceus-ui/kit` (components), `perceus-ui/browser` (DOM/Canvas2D simulator & WASM host), `perceus-ui/test` (testing).
 
 **Module-level variables are ordinary JavaScript.** A module may keep a cache, a device handle or an instance of a library at top level. What the framework does not do is watch them: a view that reads one gets a note that the interface will not update when it changes (`PUI301`), and they are not saved. State the interface shows belongs in the model, in a local transient or in a numeric workspace.
 

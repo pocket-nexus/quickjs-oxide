@@ -39,7 +39,7 @@ The authors met four needs the API had no answer for, and went around the archit
 3. **device commands and peripheral events** (hardware calls, sensor streams);
 4. **entering and leaving a page** (routing).
 
-v1's [kinds of state](design.md#6-kinds-of-state), ports and navigation answer these four directly, and one acceptance criterion is that the StopWatch factory application, written in v1, has **no module-level mutable state**.
+v1's [kinds of state](design.md#6-kinds-of-state), ports and navigation answer these four directly. *(Note: the initial draft required zero module-level mutable state; the 2026-12-09 revision in [D20](design.md#d20-nothing-is-asked-of-an-application-for-the-sake-of-determinism) relaxed that rule so untracked caches and hardware bridges such as `pak_bridge.ts` may live in ordinary `.ts` modules, while all UI-driving state still lives in `Model`, `local`, or `buffer`.)*
 
 ## 4. Other structural problems
 
