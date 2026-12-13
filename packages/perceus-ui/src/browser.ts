@@ -1149,6 +1149,7 @@ export interface WasmUiBackendCallbacks {
   setProp(id: number, propId: number, value: number): void;
   setText(id: number, text: string): void;
   setImage(id: number, texture: number): void;
+  setMesh?(id: number, texture: number, data: ArrayBufferView | ArrayBuffer | null | undefined): void;
   setFocus(id: number): void;
   setActive(id: number, on: number): void;
   setDebugName(id: number, name: string): void;
@@ -1176,6 +1177,34 @@ export interface BrowserDomHost {
   reset(): void;
 }
 
+interface BrowserCanvas2DContext {
+  clearRect(x: number, y: number, w: number, h: number): void;
+  save(): void;
+  restore(): void;
+  beginPath(): void;
+  moveTo(x: number, y: number): void;
+  lineTo(x: number, y: number): void;
+  closePath(): void;
+  clip(): void;
+  transform(a: number, b: number, c: number, d: number, e: number, f: number): void;
+  drawImage(image: BrowserImageElement, dx: number, dy: number): void;
+}
+
+interface BrowserCanvasElement extends BrowserDomElement {
+  width: number;
+  height: number;
+  getContext(contextId: "2d"): BrowserCanvas2DContext | null;
+}
+
+interface BrowserImageElement {
+  crossOrigin: string | null;
+  src: string;
+  readonly complete: boolean;
+  readonly naturalWidth: number;
+  readonly naturalHeight: number;
+  addEventListener(type: string, listener: () => void, options?: { once?: boolean }): void;
+}
+
 interface DomNodeRecord {
   readonly id: number;
   readonly type: number;
@@ -1185,6 +1214,11 @@ interface DomNodeRecord {
   styleId: number;
   text: string;
   imageTexture: number;
+  meshTexture: number;
+  meshLen: number;
+  meshHash: bigint;
+  meshCanvas?: BrowserCanvasElement;
+  meshPending?: { texture: number; bytes: Uint8Array };
   active: boolean;
   debugName: string | undefined;
   readonly props: Map<number, number>;
@@ -1363,6 +1397,9 @@ export function createBrowserDomHost(options: BrowserDomHostOptions): BrowserDom
       styleId: -1,
       text: "",
       imageTexture: -1,
+      meshTexture: -1,
+      meshLen: 0,
+      meshHash: 0n,
       active: false,
       debugName: undefined,
       props: new Map(),
@@ -1732,6 +1769,9 @@ export function createBrowserDomHost(options: BrowserDomHostOptions): BrowserDom
       styleId: -1,
       text: "",
       imageTexture: -1,
+      meshTexture: -1,
+      meshLen: 0,
+      meshHash: 0n,
       active: false,
       debugName: undefined,
       props: new Map(),
@@ -1764,6 +1804,13 @@ export function createBrowserDomHost(options: BrowserDomHostOptions): BrowserDom
       destroySubtree(kids[i]!);
     }
     if (focusedId === id) focusedId = 0;
+    rec.meshPending = undefined;
+    if (rec.meshCanvas) {
+      if (rec.meshCanvas.parentNode === rec.el || rec.meshCanvas.parentElement === rec.el) {
+        rec.el.removeChild(rec.meshCanvas);
+      }
+      rec.meshCanvas = undefined;
+    }
     rec.destroyed = true;
     nodes.delete(id);
   };
@@ -1842,6 +1889,196 @@ export function createBrowserDomHost(options: BrowserDomHostOptions): BrowserDom
     if (!rec || rec.destroyed) return;
     rec.text = text;
     rec.el.textContent = text;
+  };
+
+  const meshImageCache = new Map<number, BrowserImageElement>();
+
+  const getMeshImage = (texture: number, onReady: () => void): BrowserImageElement | null => {
+    const existing = meshImageCache.get(texture);
+    if (existing) {
+      if (!existing.complete) {
+        existing.addEventListener("load", onReady, { once: true });
+        return null;
+      }
+      return existing.naturalWidth > 0 ? existing : null;
+    }
+    const url = textureIdToPath.get(texture);
+    const ImageCtor = (globalThis as { Image?: new () => BrowserImageElement }).Image;
+    if (!url || typeof ImageCtor !== "function") return null;
+    const img = new ImageCtor();
+    img.crossOrigin = "anonymous";
+    img.addEventListener("load", onReady, { once: true });
+    img.src = url;
+    meshImageCache.set(texture, img);
+    return img.complete && img.naturalWidth > 0 ? img : null;
+  };
+
+  const fnv1a64Bytes = (bytes: Uint8Array): bigint => {
+    let h = FNV64_OFFSET_BASIS;
+    for (let i = 0; i < bytes.length; i++) {
+      h = ((h ^ BigInt(bytes[i]!)) * FNV64_PRIME) & FNV64_MASK;
+    }
+    return h;
+  };
+
+  const renderMeshToNode = (rec: DomNodeRecord, texture: number, bytes: Uint8Array): void => {
+    if (texture < 0 || bytes.byteLength < 8) {
+      rec.meshPending = undefined;
+      if (rec.meshCanvas) {
+        const ctx = rec.meshCanvas.getContext("2d");
+        ctx?.clearRect(0, 0, rec.meshCanvas.width, rec.meshCanvas.height);
+        rec.meshCanvas.style.setProperty("display", "none");
+      }
+      return;
+    }
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const vcount = dv.getUint16(0, true);
+    const icount = dv.getUint16(2, true);
+    if (vcount === 0 || icount === 0 || icount % 3 !== 0) return;
+    const vertBytes = vcount * 16;
+    const idxBytes = icount * 2;
+    if (bytes.byteLength !== 8 + vertBytes + idxBytes) return;
+
+    const img = getMeshImage(texture, () => {
+      if (!rec.destroyed && rec.meshPending && rec.meshPending.texture === texture) {
+        renderMeshToNode(rec, rec.meshPending.texture, rec.meshPending.bytes);
+      }
+    });
+    if (!img) {
+      rec.meshPending = { texture, bytes: bytes.slice() };
+      return;
+    }
+    rec.meshPending = undefined;
+
+    let canvas = rec.meshCanvas;
+    if (!canvas) {
+      canvas = doc.createElement("canvas") as unknown as BrowserCanvasElement;
+      canvas.style.setProperty("position", "absolute");
+      canvas.style.setProperty("left", "0px");
+      canvas.style.setProperty("top", "0px");
+      canvas.style.setProperty("pointer-events", "none");
+      rec.el.appendChild(canvas);
+      rec.meshCanvas = canvas;
+    }
+    const htmlEl = rec.el as BrowserDomElement & { offsetWidth?: number; offsetHeight?: number };
+    const w = Math.max(
+      1,
+      Math.round(htmlEl.offsetWidth || parseFloat(htmlEl.style.getPropertyValue("width")) || viewport.w),
+    );
+    const h = Math.max(
+      1,
+      Math.round(htmlEl.offsetHeight || parseFloat(htmlEl.style.getPropertyValue("height")) || viewport.h),
+    );
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+      canvas.style.setProperty("width", `${w}px`);
+      canvas.style.setProperty("height", `${h}px`);
+    }
+    canvas.style.setProperty("display", "block");
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, w, h);
+
+    const iw = img.naturalWidth;
+    const ih = img.naturalHeight;
+    const idxBase = 8 + vertBytes;
+
+    for (let t = 0; t < icount; t += 3) {
+      const i0 = dv.getUint16(idxBase + t * 2, true);
+      const i1 = dv.getUint16(idxBase + (t + 1) * 2, true);
+      const i2 = dv.getUint16(idxBase + (t + 2) * 2, true);
+      if (i0 >= vcount || i1 >= vcount || i2 >= vcount) continue;
+      const o0 = 8 + i0 * 16;
+      const o1 = 8 + i1 * 16;
+      const o2 = 8 + i2 * 16;
+      const x0 = dv.getFloat32(o0, true);
+      const y0 = dv.getFloat32(o0 + 4, true);
+      const u0 = dv.getFloat32(o0 + 8, true) * iw;
+      const v0 = dv.getFloat32(o0 + 12, true) * ih;
+      const x1 = dv.getFloat32(o1, true);
+      const y1 = dv.getFloat32(o1 + 4, true);
+      const u1 = dv.getFloat32(o1 + 8, true) * iw;
+      const v1 = dv.getFloat32(o1 + 12, true) * ih;
+      const x2 = dv.getFloat32(o2, true);
+      const y2 = dv.getFloat32(o2 + 4, true);
+      const u2 = dv.getFloat32(o2 + 8, true) * iw;
+      const v2 = dv.getFloat32(o2 + 12, true) * ih;
+
+      const du1 = u1 - u0;
+      const dv1 = v1 - v0;
+      const du2 = u2 - u0;
+      const dv2 = v2 - v0;
+      const det = du1 * dv2 - du2 * dv1;
+      if (Math.abs(det) < 1e-4) continue;
+      const invDet = 1 / det;
+      const dx1 = x1 - x0;
+      const dy1 = y1 - y0;
+      const dx2 = x2 - x0;
+      const dy2 = y2 - y0;
+      const a = (dx1 * dv2 - dx2 * dv1) * invDet;
+      const b = (dy1 * dv2 - dy2 * dv1) * invDet;
+      const c = (dx2 * du1 - dx1 * du2) * invDet;
+      const d = (dy2 * du1 - dy1 * du2) * invDet;
+      const e = x0 - a * u0 - c * v0;
+      const f = y0 - b * u0 - d * v0;
+
+      // Slight outward centroid expansion eliminates hairline AA seams in Canvas2D.
+      const cx = (x0 + x1 + x2) / 3;
+      const cy = (y0 + y1 + y2) / 3;
+      const expand = (px: number, py: number): [number, number] => {
+        const vx = px - cx;
+        const vy = py - cy;
+        const len = Math.hypot(vx, vy);
+        if (len < 1e-4) return [px, py];
+        const s = 0.4 / len;
+        return [px + vx * s, py + vy * s];
+      };
+      const [ex0, ey0] = expand(x0, y0);
+      const [ex1, ey1] = expand(x1, y1);
+      const [ex2, ey2] = expand(x2, y2);
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(ex0, ey0);
+      ctx.lineTo(ex1, ey1);
+      ctx.lineTo(ex2, ey2);
+      ctx.closePath();
+      ctx.clip();
+      ctx.transform(a, b, c, d, e, f);
+      ctx.drawImage(img, 0, 0);
+      ctx.restore();
+    }
+  };
+
+  const setMesh = (
+    id: number,
+    texture: number,
+    data: ArrayBufferView | ArrayBuffer | null | undefined,
+  ): void => {
+    frameHostOps += 1;
+    const rec = nodes.get(id);
+    if (!rec || rec.destroyed) return;
+    let bytes: Uint8Array;
+    if (data == null) {
+      bytes = new Uint8Array(0);
+    } else if (data instanceof Uint8Array) {
+      bytes = data;
+    } else if (ArrayBuffer.isView(data)) {
+      bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    } else {
+      bytes = new Uint8Array(data);
+    }
+    if (texture < 0 || bytes.byteLength === 0) {
+      rec.meshTexture = -1;
+      rec.meshLen = 0;
+      rec.meshHash = 0n;
+    } else {
+      rec.meshTexture = texture;
+      rec.meshLen = bytes.byteLength;
+      rec.meshHash = fnv1a64Bytes(bytes);
+    }
+    renderMeshToNode(rec, texture, bytes);
   };
 
   const setImage = (id: number, texture: number): void => {
@@ -2094,9 +2331,13 @@ export function createBrowserDomHost(options: BrowserDomHostOptions): BrowserDom
         propStr += `${k}=${normV};`;
       }
     }
+    const meshPart =
+      rec.meshTexture >= 0 || rec.meshLen > 0
+        ? `|m:${rec.meshTexture}:${rec.meshLen}:${rec.meshHash.toString(16)}`
+        : "";
     let h = fnv1a64UpdateStr(
       seed,
-      `(${rec.type}|${cls}|${propStr}|${JSON.stringify(rec.text)}|${rec.imageTexture}|${focusedId === rec.id ? 1 : 0}|${rec.active ? 1 : 0}[`,
+      `(${rec.type}|${cls}|${propStr}|${JSON.stringify(rec.text)}|${rec.imageTexture}|${focusedId === rec.id ? 1 : 0}|${rec.active ? 1 : 0}${meshPart}[`,
     );
     for (let i = 0; i < rec.children.length; i++) {
       h = hashSubtree(rec.children[i]!, h);
@@ -2144,6 +2385,7 @@ export function createBrowserDomHost(options: BrowserDomHostOptions): BrowserDom
     setText,
     replaceText: setText,
     setImage,
+    setMesh,
     setFocus,
     setActive,
     hitTest,
@@ -2296,6 +2538,7 @@ export function createBrowserDomHost(options: BrowserDomHostOptions): BrowserDom
     setProp,
     setText,
     setImage,
+    setMesh,
     setFocus,
     setActive,
     setDebugName,

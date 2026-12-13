@@ -465,6 +465,16 @@ pub trait UiBackend {
     /// Binds texture handle `texture` on `id` (negative handles clear to `-1`).
     fn set_image(&mut self, id: u32, texture: i32) -> Result<(), UiHostError>;
 
+    /// Binds an indexed 2D textured triangle mesh on `id` (PocketJS `OP.setMesh`).
+    ///
+    /// Passing a negative `texture` handle or an empty `data` slice clears any
+    /// attached mesh on `id`. Binary payload format (little-endian):
+    /// 8-byte header (`u16 vcount`, `u16 icount`, `u32 reserved`), followed by
+    /// `vcount * 16` vertex bytes (`f32 x, y, u, v`) and `icount * 2` index bytes (`u16`).
+    fn set_mesh(&mut self, _id: u32, _texture: i32, _data: &[u8]) -> Result<(), UiHostError> {
+        Ok(())
+    }
+
     /// Switches native focus state to `id` (`0` clears focus).
     fn set_focus(&mut self, id: u32) -> Result<(), UiHostError>;
 
@@ -824,6 +834,9 @@ struct TreeNode {
     props: BTreeMap<u16, f64>,
     text: String,
     image: i32,
+    mesh_texture: i32,
+    mesh_len: u32,
+    mesh_hash: u64,
     active: bool,
     explicit_bounds: Option<(i32, i32, i32, i32)>,
     debug_name: Option<String>,
@@ -841,6 +854,9 @@ impl TreeNode {
             props: BTreeMap::new(),
             text: String::new(),
             image: -1,
+            mesh_texture: -1,
+            mesh_len: 0,
+            mesh_hash: 0,
             active: false,
             explicit_bounds: None,
             debug_name: None,
@@ -858,6 +874,9 @@ impl TreeNode {
             props: BTreeMap::new(),
             text: String::new(),
             image: -1,
+            mesh_texture: -1,
+            mesh_len: 0,
+            mesh_hash: 0,
             active: false,
             explicit_bounds: None,
             debug_name: None,
@@ -1305,6 +1324,12 @@ impl TreeUiHost {
         fnv1a_bytes(hash, &node.image.to_le_bytes());
         let state_bits = u8::from(self.focused == id) | (u8::from(node.active) << 1);
         fnv1a_byte(hash, state_bits);
+        if node.mesh_texture >= 0 || node.mesh_len != 0 {
+            fnv1a_byte(hash, 0x02);
+            fnv1a_bytes(hash, &node.mesh_texture.to_le_bytes());
+            fnv1a_bytes(hash, &node.mesh_len.to_le_bytes());
+            fnv1a_bytes(hash, &node.mesh_hash.to_le_bytes());
+        }
         for &child_id in &node.children {
             self.hash_subtree(child_id, hash);
         }
@@ -1494,6 +1519,24 @@ impl UiBackend for TreeUiHost {
         Ok(())
     }
 
+    fn set_mesh(&mut self, id: u32, texture: i32, data: &[u8]) -> Result<(), UiHostError> {
+        let slot = self.resolve_slot(id)?;
+        self.op_count += 1;
+        let node = &mut self.nodes[slot];
+        if texture < 0 || data.is_empty() {
+            node.mesh_texture = -1;
+            node.mesh_len = 0;
+            node.mesh_hash = 0;
+        } else {
+            let mut h = FNV_OFFSET_BASIS;
+            fnv1a_bytes(&mut h, data);
+            node.mesh_texture = texture;
+            node.mesh_len = data.len() as u32;
+            node.mesh_hash = h;
+        }
+        Ok(())
+    }
+
     fn set_focus(&mut self, id: u32) -> Result<(), UiHostError> {
         if id != 0 {
             let _ = self.resolve_slot(id)?;
@@ -1620,6 +1663,9 @@ pub struct FlatBufferUiHost {
     next_sibling: Vec<u32>,
     style_ids: Vec<i32>,
     images: Vec<i32>,
+    mesh_textures: Vec<i32>,
+    mesh_lens: Vec<u32>,
+    mesh_hashes: Vec<u64>,
     active_flags: Vec<u8>,
     has_bounds: Vec<u8>,
     bounds: Vec<[i32; 4]>,
@@ -1669,6 +1715,9 @@ impl FlatBufferUiHost {
             next_sibling: Vec::with_capacity(cap),
             style_ids: Vec::with_capacity(cap),
             images: Vec::with_capacity(cap),
+            mesh_textures: Vec::with_capacity(cap),
+            mesh_lens: Vec::with_capacity(cap),
+            mesh_hashes: Vec::with_capacity(cap),
             active_flags: Vec::with_capacity(cap),
             has_bounds: Vec::with_capacity(cap),
             bounds: Vec::with_capacity(cap),
@@ -1728,6 +1777,9 @@ impl FlatBufferUiHost {
         self.next_sibling.push(0);
         self.style_ids.push(-1);
         self.images.push(-1);
+        self.mesh_textures.push(-1);
+        self.mesh_lens.push(0);
+        self.mesh_hashes.push(0);
         self.active_flags.push(0);
         self.has_bounds.push(0);
         self.bounds.push([0; 4]);
@@ -1752,6 +1804,9 @@ impl FlatBufferUiHost {
         self.next_sibling[slot] = 0;
         self.style_ids[slot] = -1;
         self.images[slot] = -1;
+        self.mesh_textures[slot] = -1;
+        self.mesh_lens[slot] = 0;
+        self.mesh_hashes[slot] = 0;
         self.active_flags[slot] = 0;
         self.has_bounds[slot] = 0;
         self.bounds[slot] = [0; 4];
@@ -1837,6 +1892,14 @@ impl FlatBufferUiHost {
         let is_active = self.active_flags[slot] != 0;
         let state_bits = u8::from(is_focused) | (u8::from(is_active) << 1);
         fnv1a_byte(hash, state_bits);
+        let mesh_tex = self.mesh_textures[slot];
+        let mesh_len = self.mesh_lens[slot];
+        if mesh_tex >= 0 || mesh_len != 0 {
+            fnv1a_byte(hash, 0x02);
+            fnv1a_bytes(hash, &mesh_tex.to_le_bytes());
+            fnv1a_bytes(hash, &mesh_len.to_le_bytes());
+            fnv1a_bytes(hash, &self.mesh_hashes[slot].to_le_bytes());
+        }
     }
 
     fn leaf_weight_slot(&self, slot: usize) -> i32 {
@@ -2182,6 +2245,23 @@ impl UiBackend for FlatBufferUiHost {
         Ok(())
     }
 
+    fn set_mesh(&mut self, id: u32, texture: i32, data: &[u8]) -> Result<(), UiHostError> {
+        let slot = self.resolve_slot(id)?;
+        self.op_count += 1;
+        if texture < 0 || data.is_empty() {
+            self.mesh_textures[slot] = -1;
+            self.mesh_lens[slot] = 0;
+            self.mesh_hashes[slot] = 0;
+        } else {
+            let mut h = FNV_OFFSET_BASIS;
+            fnv1a_bytes(&mut h, data);
+            self.mesh_textures[slot] = texture;
+            self.mesh_lens[slot] = data.len() as u32;
+            self.mesh_hashes[slot] = h;
+        }
+        Ok(())
+    }
+
     fn set_focus(&mut self, id: u32) -> Result<(), UiHostError> {
         if id == 0 {
             self.op_count += 1;
@@ -2310,6 +2390,9 @@ impl UiBackend for FlatBufferUiHost {
         self.next_sibling.truncate(2);
         self.style_ids.truncate(2);
         self.images.truncate(2);
+        self.mesh_textures.truncate(2);
+        self.mesh_lens.truncate(2);
+        self.mesh_hashes.truncate(2);
         self.active_flags.truncate(2);
         self.has_bounds.truncate(2);
         self.bounds.truncate(2);
@@ -3661,6 +3744,94 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
                         let id = arg_to_u32(cx, call, 0)?;
                         let texture = arg_to_i32(cx, call, 1)?;
                         let res = s.borrow_mut().backend.set_image(id, texture);
+                        res.map(|()| Value::UNDEFINED)
+                            .map_err(|e| host_err_throw(cx, e))
+                    }
+                })?;
+
+                bind_ui_fn(scope, ui_obj.get(), "setMesh", 3, {
+                    let s = Rc::clone(&shared);
+                    move |cx, call| {
+                        let id = arg_to_u32(cx, call, 0)?;
+                        let texture = arg_to_i32(cx, call, 1)?;
+                        let arg = call.arg(cx, 2);
+                        let res = if arg.is_undefined() || arg.is_null() {
+                            s.borrow_mut().backend.set_mesh(id, texture, &[])
+                        } else {
+                            let Some(obj) = arg.as_object() else {
+                                return Err(type_err_throw(
+                                    cx,
+                                    "setMesh expects an ArrayBuffer or buffer view",
+                                ));
+                            };
+                            if let Some(bytes) = cx.array_buffer_bytes(obj) {
+                                s.borrow_mut().backend.set_mesh(id, texture, bytes)
+                            } else if let Some((kind, buf_id, byte_offset, len_opt)) =
+                                cx.typed_array_view(obj)
+                            {
+                                let Some(bytes) = cx.array_buffer_bytes(buf_id) else {
+                                    return Err(type_err_throw(cx, "setMesh buffer is detached"));
+                                };
+                                let byte_len = match len_opt {
+                                    Some(len) => len.saturating_mul(kind.size()),
+                                    None => {
+                                        let Some(rem) = bytes.len().checked_sub(byte_offset) else {
+                                            return Err(range_err_throw(
+                                                cx,
+                                                "setMesh view out of bounds",
+                                            ));
+                                        };
+                                        rem - (rem % kind.size())
+                                    }
+                                };
+                                let Some(end) = byte_offset.checked_add(byte_len) else {
+                                    return Err(range_err_throw(cx, "setMesh view out of bounds"));
+                                };
+                                let Some(slice) = bytes.get(byte_offset..end) else {
+                                    return Err(range_err_throw(cx, "setMesh view out of bounds"));
+                                };
+                                s.borrow_mut().backend.set_mesh(id, texture, slice)
+                            } else if let Some((buf_id, byte_offset, len_opt)) =
+                                cx.data_view_view(obj)
+                            {
+                                let Some(bytes) = cx.array_buffer_bytes(buf_id) else {
+                                    return Err(type_err_throw(
+                                        cx,
+                                        "setMesh DataView buffer is detached",
+                                    ));
+                                };
+                                let byte_len = match len_opt {
+                                    Some(len) => len,
+                                    None => {
+                                        let Some(rem) = bytes.len().checked_sub(byte_offset) else {
+                                            return Err(range_err_throw(
+                                                cx,
+                                                "setMesh DataView out of bounds",
+                                            ));
+                                        };
+                                        rem
+                                    }
+                                };
+                                let Some(end) = byte_offset.checked_add(byte_len) else {
+                                    return Err(range_err_throw(
+                                        cx,
+                                        "setMesh DataView out of bounds",
+                                    ));
+                                };
+                                let Some(slice) = bytes.get(byte_offset..end) else {
+                                    return Err(range_err_throw(
+                                        cx,
+                                        "setMesh DataView out of bounds",
+                                    ));
+                                };
+                                s.borrow_mut().backend.set_mesh(id, texture, slice)
+                            } else {
+                                return Err(type_err_throw(
+                                    cx,
+                                    "setMesh expects an ArrayBuffer or buffer view",
+                                ));
+                            }
+                        };
                         res.map(|()| Value::UNDEFINED)
                             .map_err(|e| host_err_throw(cx, e))
                     }

@@ -461,6 +461,22 @@ describe("perceus-ui/browser — createBrowserDomHost", () => {
     expect(host.collectVisibleText()).toBe("OK!");
     expect((host.getNodeElement(10) as MockElement).style.getPropertyValue("width")).toBe("240px");
     expect(host.checksumHex()).not.toBe(c1);
+
+    // Test OP.setMesh via both ui.setMesh and wasmCallbacks.setMesh, checksum tracking, and clear
+    const cBeforeMesh = host.checksumHex();
+    const meshBuf = new ArrayBuffer(8 + 3 * 16 + 3 * 2);
+    const meshDv = new DataView(meshBuf);
+    meshDv.setUint16(0, 3, true);
+    meshDv.setUint16(2, 3, true);
+    host.wasmCallbacks.setMesh!(10, 0, new Uint8Array(meshBuf));
+    const cWithMesh = host.checksumHex();
+    expect(cWithMesh).not.toBe(cBeforeMesh);
+
+    host.ui.setMesh!(10, 0, meshDv);
+    expect(host.checksumHex()).toBe(cWithMesh);
+
+    host.ui.setMesh!(10, -1, null);
+    expect(host.checksumHex()).toBe(cBeforeMesh);
   });
 });
 

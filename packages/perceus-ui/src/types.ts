@@ -791,6 +791,8 @@ export interface PuiHostUi {
   setText(id: number, text: string): void;
   replaceText?(id: number, text: string): void;
   setImage(id: number, texture: number): void;
+  /** Binds (or clears with `texture < 0` or `null`/`undefined`/empty bytes) an indexed 2D textured triangle mesh (`OP.setMesh`). */
+  setMesh?(id: number, texture: number, data: ArrayBufferView | ArrayBuffer | null | undefined): void;
   setFocus(id: number): void;
   setActive(id: number, on: number): void;
   hitTest(x: number, y: number): number;

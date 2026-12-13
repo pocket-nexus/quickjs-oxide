@@ -1604,3 +1604,131 @@ fn e3_non_retaining_host_functions_are_leaf_only_and_reject_js_reentry() {
     assert_eq!(got, "true:true:0:caught:ok:ok!");
     drv.teardown(&mut rt);
 }
+
+#[test]
+fn op_set_mesh_tree_and_flat_host_parity_and_validation() {
+    let src = r#"
+        interface MeshApp { step: number; }
+        let card = 0;
+        const fullBuf = new ArrayBuffer(8 + 3 * 16 + 3 * 2);
+        const dv = new DataView(fullBuf);
+        dv.setUint16(0, 3, true);
+        dv.setUint16(2, 3, true);
+        const subWrap = new ArrayBuffer(fullBuf.byteLength + 16);
+        const subU8 = new Uint8Array(subWrap, 8, fullBuf.byteLength);
+        subU8.set(new Uint8Array(fullBuf));
+        const subDv = new DataView(subWrap, 8, fullBuf.byteLength);
+
+        let errBadType = false;
+        let errDetached = false;
+        const detachedBuf = new ArrayBuffer(16);
+        const detachedView = new Uint8Array(detachedBuf);
+        (detachedBuf as any).transfer();
+
+        function init(): MeshApp { return { step: 0 }; }
+        function pre(_tick: number, buttons: number): number { return buttons > 0 ? 1 : 0; }
+        function step(m: MeshApp): MeshApp { return { step: m.step + 1 }; }
+        function view(m: MeshApp): void {
+            if (card === 0) {
+                card = ui.createNode(0);
+                ui.insertBefore(1, card, 0);
+                try { (ui as any).setMesh(card, 1, 123); } catch (_e) { errBadType = true; }
+                try { ui.setMesh!(card, 1, detachedView); } catch (_e) { errDetached = true; }
+                if (!errBadType || !errDetached) {
+                    throw new Error(`validation failed: bad=${errBadType} det=${errDetached}`);
+                }
+            }
+            if (m.step === 0) {
+                // No mesh set on initial mount: checksum must match clean node
+            } else if (m.step === 1) {
+                ui.setMesh!(card, 7, fullBuf);
+            } else if (m.step === 2) {
+                // Identical bytes via sub-slice Uint8Array -> identical checksum
+                ui.setMesh!(card, 7, subU8);
+            } else if (m.step === 3) {
+                // Identical bytes via DataView -> identical checksum
+                ui.setMesh!(card, 7, subDv);
+            } else if (m.step === 4) {
+                // Mutate one vertex byte -> checksum changes
+                dv.setFloat32(8, 42.5, true);
+                ui.setMesh!(card, 7, fullBuf);
+            } else if (m.step === 5) {
+                // Clear mesh via null -> checksum returns to initial step-0 checksum
+                ui.setMesh!(card, -1, null);
+            }
+        }
+        function post(): number { return -1; }
+        function encode(m: MeshApp): string { return JSON.stringify(m); }
+        function decode(s: string): MeshApp { return JSON.parse(s); }
+
+        ui.__pui_mount({ version: 1, schema: "mesh:1", init, pre, step, view, post, encode, decode });
+    "#;
+
+    let (image, _) = compile_ts_image(src, "op_set_mesh.ts");
+
+    let mut rt_tree = Runtime::new(RuntimeOptions::default()).unwrap();
+    let mut drv_tree = LinearAppDriver::new(TreeUiHost::new());
+    drv_tree.install(&mut rt_tree).unwrap();
+    let script_tree = rt_tree.load_image(&image).unwrap();
+    rt_tree.run_script(script_tree).unwrap();
+    drv_tree.mount(&mut rt_tree).unwrap();
+
+    let mut rt_flat = Runtime::new(RuntimeOptions::default()).unwrap();
+    let mut drv_flat = LinearAppDriver::new(FlatBufferUiHost::new());
+    drv_flat.install(&mut rt_flat).unwrap();
+    let script_flat = rt_flat.load_image(&image).unwrap();
+    rt_flat.run_script(script_flat).unwrap();
+    drv_flat.mount(&mut rt_flat).unwrap();
+
+    let c0_tree = drv_tree.scene_checksum();
+    let c0_flat = drv_flat.scene_checksum();
+    assert_eq!(c0_tree, c0_flat);
+
+    let fp_before = drv_flat.backend().buffer_allocation_fingerprint();
+    let mut checksums = vec![c0_tree];
+    for tick in 1..=5u64 {
+        drv_tree
+            .tick(&mut rt_tree, TickInput::buttons(tick, 1))
+            .unwrap();
+        drv_flat
+            .tick(&mut rt_flat, TickInput::buttons(tick, 1))
+            .unwrap();
+        let ct = drv_tree.scene_checksum();
+        let cf = drv_flat.scene_checksum();
+        assert_eq!(
+            ct, cf,
+            "TreeUiHost vs FlatBufferUiHost checksum diverged at tick {tick}"
+        );
+        assert_eq!(drv_tree.host_op_count(), drv_flat.host_op_count());
+        checksums.push(ct);
+    }
+    assert_eq!(
+        drv_flat.backend().buffer_allocation_fingerprint(),
+        fp_before,
+        "FlatBufferUiHost::set_mesh must not grow host buffers in steady state"
+    );
+
+    assert_ne!(
+        checksums[1], checksums[0],
+        "setting mesh must change scene checksum"
+    );
+    assert_eq!(
+        checksums[2], checksums[1],
+        "Uint8Array subview with same bytes must match ArrayBuffer"
+    );
+    assert_eq!(
+        checksums[3], checksums[1],
+        "DataView with same bytes must match ArrayBuffer"
+    );
+    assert_ne!(
+        checksums[4], checksums[1],
+        "mutated vertex payload must change checksum"
+    );
+    assert_eq!(
+        checksums[5], checksums[0],
+        "clearing mesh must restore clean checksum"
+    );
+
+    drv_tree.teardown(&mut rt_tree);
+    drv_flat.teardown(&mut rt_flat);
+}

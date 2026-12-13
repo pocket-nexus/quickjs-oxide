@@ -239,6 +239,18 @@ impl UiBackend for JsCallbackUiBackend {
         Ok(())
     }
 
+    fn set_mesh(&mut self, id: u32, texture: i32, data: &[u8]) -> Result<(), UiHostError> {
+        self.inner.set_mesh(id, texture, data)?;
+        let arr = js_sys::Uint8Array::from(data);
+        let _ = call_js_method(
+            &self.js_host,
+            "setMesh",
+            &[JsValue::from(id), JsValue::from(texture), arr.into()],
+        );
+        self.host_ops += 1;
+        Ok(())
+    }
+
     fn set_focus(&mut self, id: u32) -> Result<(), UiHostError> {
         self.inner.set_focus(id)?;
         let _ = call_js_method(&self.js_host, "setFocus", &[JsValue::from(id)]);
