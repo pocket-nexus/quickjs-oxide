@@ -77,8 +77,8 @@ export function FactoryDialog(props: {
         <View
           class={
             props.tone === "danger"
-              ? "absolute left-[36px] top-[106px] w-[148px] h-[63px] rounded-[32px] bg-[#EA5858] items-center justify-center"
-              : "absolute left-[36px] top-[106px] w-[148px] h-[63px] rounded-[32px] bg-[#4AD78C] items-center justify-center"
+              ? "absolute left-[36px] top-[106px] w-[148px] h-[63px] rounded-[32px] bg-[#EA5858] flex items-center justify-center"
+              : "absolute left-[36px] top-[106px] w-[148px] h-[63px] rounded-[32px] bg-[#4AD78C] flex items-center justify-center"
           }
           focusable
           onPress={props.onConfirm}

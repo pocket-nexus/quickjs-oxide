@@ -7,7 +7,7 @@
  * numbers or `-1` sentinels.
  */
 
-import { pack, type Draft } from "perceus-ui";
+import type { Draft } from "perceus-ui";
 import {
   bootPakTextures,
   hwApMessage,
@@ -332,7 +332,7 @@ export function init(): Model {
     imu: { accel: readAccel(), orbitX: 0, orbitY: -214, showLabels: true },
     fft: { peakHz: 0, scale: 1, showLabels: true },
     wheel: { screen: "options", options: 5, angle: 0, velocity: 0, winner: null },
-    badge: { image: readBadgeImage(), mode: "view", message: pack<string>(hwApMessage()) },
+    badge: { image: readBadgeImage(), mode: "view", message: hwApMessage() },
     setup: { screen: "menu", draft: readDateTimeDraft(), bsodPct: 0 },
   };
 }

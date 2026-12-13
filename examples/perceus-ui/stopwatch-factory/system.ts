@@ -4,8 +4,21 @@
  */
 
 import { tx, type Draft } from "perceus-ui";
-import { click, readClock, readPower, type Clock, type Model } from "./model";
-import { hwBridged, pollBoardBridge, sendBoardRequest } from "./pak_bridge";
+import { click, type Clock, type Model } from "./model";
+import {
+  hwBatteryPct,
+  hwBridged,
+  hwCharging,
+  hwDay,
+  hwHour,
+  hwMinute,
+  hwMonth,
+  hwSecond,
+  hwWeekday,
+  hwYear,
+  pollBoardBridge,
+  sendBoardRequest,
+} from "./pak_bridge";
 
 /** Leaves the current app for the launcher, undoing what entering it started. */
 export const goHome = tx((m: Draft<Model>) => {
@@ -27,7 +40,8 @@ export const goHome = tx((m: Draft<Model>) => {
 
 export const showStatusBar = tx((m: Draft<Model>) => {
   pollBoardBridge();
-  m.power = readPower();
+  m.power.batteryPct = hwBatteryPct();
+  m.power.charging = hwCharging();
   m.launcher.statusVisible = true;
   m.launcher.statusCountdownSec = 6;
 });
@@ -57,8 +71,15 @@ const advanceClock = tx((c: Draft<Clock>) => {
 export const onSecondTick = tx((m: Draft<Model>) => {
   pollBoardBridge();
   if (hwBridged()) {
-    m.clock = readClock();
-    m.power = readPower();
+    m.clock.year = hwYear();
+    m.clock.month = hwMonth();
+    m.clock.day = hwDay();
+    m.clock.weekday = hwWeekday();
+    m.clock.hour = hwHour();
+    m.clock.minute = hwMinute();
+    m.clock.second = hwSecond();
+    m.power.batteryPct = hwBatteryPct();
+    m.power.charging = hwCharging();
   } else {
     advanceClock(m.clock);
   }

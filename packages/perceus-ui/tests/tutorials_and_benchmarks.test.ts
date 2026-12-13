@@ -31,7 +31,7 @@ import musicBenchApp, {
   eqBars,
 } from "../../../examples/perceus-ui/benchmarks/music";
 
-describe("Graded Tutorials (01..07)", () => {
+describe("Graded Tutorials (01..08)", () => {
   test("01-counter: pure tx run, conditional styles, and step multiplier", () => {
     const pure = run(increment, initCounter());
     expect(pure.model.count).toBe(1);
@@ -227,6 +227,12 @@ describe("Graded Tutorials (01..07)", () => {
     expect(app.model().directory.length).toBe(4);
     expect(app.model().notes.length).toBe(3);
     expect(app.text()).toContain("SOME PINNED");
+
+    // Repeated batch import must allocate unique `<For>` keys with no collisions.
+    app.press("btn-import-batch");
+    expect(app.model().notes.length).toBe(5);
+    const noteIds = app.model().notes.map((n) => n.id);
+    expect(new Set(noteIds).size).toBe(noteIds.length);
   });
 });
 

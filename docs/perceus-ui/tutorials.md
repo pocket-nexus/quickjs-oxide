@@ -1,56 +1,58 @@
 # Perceus-UI tutorials
 
-This guide walks through the graded tutorials in `examples/perceus-ui/tutorials/` and the complete **M5Stack StopWatch factory application** in `examples/perceus-ui/stopwatch-factory/`. Every example compiles with `qjsc ui build`, passes `qjsc ui check` with zero errors, and runs deterministically on the Rust headless hosts and the StopWatch guest.
+This guide walks through the graded tutorials in `examples/perceus-ui/tutorials/`, the benchmark workloads in `examples/perceus-ui/benchmarks/`, and the complete **M5Stack StopWatch factory application** in `examples/perceus-ui/stopwatch-factory/`. Every example passes `qjsc ui check --strict` and `qjsc ui build` with zero findings (`mode=strict, backend=optimized`), and runs on the Rust headless hosts, `perceus-ui/browser`, and the StopWatch guest. See [Best practices](best-practices.md) for the principles behind these patterns.
 
 ---
 
 ## 1. Counter (`01-counter.tsx`)
 
-The minimal application: one `Model` interface, three `tx` transactions, and a pure `View` projection.
+The minimal application: one `CounterModel` interface with a typed literal union (`StepSize`), named `tx` transactions, reusable pure components (`ActionButton`, `StepButton`), `cx(...)` conditional classes, and `debugName` test hooks.
 
 ```tsx
-import { defineApp, tx, type Draft, type Focus, View, Text } from "perceus-ui";
+/** @jsxImportSource perceus-ui */
+import { Text, View, cx, defineApp, tx, type Draft, type Focus } from "perceus-ui";
 
-interface Model {
+export type StepSize = 1 | 5 | 10;
+
+export interface CounterModel {
   count: number;
+  stepSize: StepSize;
 }
 
-export const init = (): Model => ({ count: 0 });
+export const init = (): CounterModel => ({ count: 0, stepSize: 1 });
 
-export const increment = tx((m: Draft<Model>) => { m.count += 1; });
-export const decrement = tx((m: Draft<Model>) => { m.count -= 1; });
-export const reset = tx((m: Draft<Model>) => { m.count = 0; });
+export const increment = tx((m: Draft<CounterModel>) => { m.count += m.stepSize; });
+export const decrement = tx((m: Draft<CounterModel>) => { m.count -= m.stepSize; });
+export const setStepSize = tx((m: Draft<CounterModel>, nextStep: StepSize) => { m.stepSize = nextStep; });
+export const reset = tx((m: Draft<CounterModel>) => { m.count = 0; m.stepSize = 1; });
 
-function App(m: Focus<Model>) {
+function CounterView(m: Focus<CounterModel>) {
+  const toneClass =
+    m.count > 0
+      ? "text-4xl font-bold text-[#22c55e]"
+      : m.count < 0
+        ? "text-4xl font-bold text-[#ef4444]"
+        : "text-4xl font-bold text-white";
+
   return (
-    <View class="flex flex-col items-center justify-center w-full h-full bg-slate-950 gap-4">
-      <Text class={m.count >= 0 ? "text-4xl font-bold text-emerald-400" : "text-4xl font-bold text-rose-400"}>
-        {`${m.count}`}
-      </Text>
-      <View class="flex flex-row gap-3">
-        <View class="px-4 py-2 rounded-lg bg-slate-800 active:bg-slate-700" onPress={() => decrement(m)}>
-          <Text class="text-white">-</Text>
-        </View>
-        <View class="px-4 py-2 rounded-lg bg-slate-800 active:bg-slate-700" onPress={() => reset(m)}>
-          <Text class="text-slate-300">Reset</Text>
-        </View>
-        <View class="px-4 py-2 rounded-lg bg-emerald-600 active:bg-emerald-500" onPress={() => increment(m)}>
-          <Text class="text-white">+</Text>
-        </View>
-      </View>
+    <View class="w-full h-full p-6 bg-[#020617] flex-col items-center justify-center gap-4">
+      <Text class="text-sm text-[#94a3b8]">Perceus-UI Counter</Text>
+      <Text class={toneClass} debugName="counter-value">{`Count: ${m.count}`}</Text>
+      <Text class="text-xs text-[#64748b]">{`Step: ±${m.stepSize}`}</Text>
+      {/* ActionButton and StepButton components dispatch decrement / increment / reset / setStepSize */}
     </View>
   );
 }
 
-export default defineApp({ init, view: App });
+export default defineApp({ init, view: CounterView });
 ```
 
 ### What happens under the hood
 
-- `Model` becomes a 1-slot `PackedStruct`.
+- `CounterModel` becomes a 2-slot `PackedStruct` (`count`, `stepSize`).
 - `increment` compiles to an in-place reuse update; no heap object is allocated per press.
-- Both branches of the conditional `class={m.count >= 0 ? ... : ...}` are numbered at compile time; at run time only an integer `styleId` slot is compared and sent via `ui.setStyle`.
-- `{`${m.count}`}` caches `m.count` in a `Float64Array` number slot (`NUMS`), formatting and calling `ui.setText` only when the number actually changes.
+- Every static branch of `toneClass` and `cx(...)` is numbered once at compile time; at run time only an integer `styleId` slot is compared and sent via `ui.setStyle`.
+- `{`Count: ${m.count}`}` caches `m.count` in a `Float64Array` number slot (`NUMS`), formatting and calling `ui.setText` only when `m.count` actually changes.
 
 ---
 
@@ -115,8 +117,8 @@ Demonstrates `export const spectrum = buffer(Float32Array, 32)` paired with `<In
 
 Demonstrates the three D18 outlets between the linear model tree and ordinary TypeScript (`08-shared-helpers.ts`):
 - `Shared<DirectoryEntry[]>` and `Json` fields stay collector-managed outside `PackedStruct`, so `searchDirectory` calls standard `.filter()`, `.map()`, and `.sort()` directly with no special file suffix.
-- `share(...)` crosses from plain data into a `Shared<T>` island; `pack<PinnedNote[]>(...)` validates and packs plain data into a linear `Model` array.
-- `<For each={matches} key={(m) => m.id}>` renders a derived array returned by an ordinary module alongside linear `<For each={m.notes}>` rows.
+- `share(...)` crosses from plain data into a `Shared<T>` island; `pack<PinnedNote[]>(...)` validates and packs plain data into a linear `Model` array while assigning fresh monotonic `nextNoteId` keys so repeated batch imports never collide in `<For key={(n) => n.id}>`.
+- `<For each={matches} key={(m) => m.id}>` renders a derived array returned by an ordinary module alongside linear `<For each={m.notes}>` rows and borrow-only combinators (`some`, `every`, `find`, `reduce`).
 
 ---
 
@@ -125,11 +127,11 @@ Demonstrates the three D18 outlets between the linear model tree and ordinary Ty
 Located at `examples/perceus-ui/stopwatch-factory/`, built for the 466×466 round AMOLED StopWatch:
 - Apps: Launcher with status bar, FluidBox, Alarm Clock, four Watch Faces, 60 Hz Stopwatch with split laps, Badge, IMU, FFT spectrum, Lucky Wheel and Setup.
 - `model.ts` declares one slice per concern (`clock`, `settings`, `stopwatch`, `alarm`, ...), with string-literal unions for every finite state and `T | null` for optional values.
-- `system.ts` holds the app-wide transactions (going home, the 1 Hz tick, the alarm screen); each file in `apps/` holds one app's transactions, view, and per-page subscriptions; `app.tsx` routes pages with a `switch` and delegates `subscriptions` to each app.
-- Particles and spectrum bars live in `buffer(Float32Array, n)` workspaces (`workspaces.ts`) drawn with `<Index>`; hardware is reached through the ordinary TypeScript `pak_bridge.ts` module.
-- Build, test, and pack in three commands:
+- `system.ts` holds the app-wide transactions (going home, the 1 Hz tick, the alarm screen), updating nested `clock` and `power` scalar fields in place without allocating replacement structs; each file in `apps/` holds one app's transactions, view, and per-page subscriptions; `app.tsx` routes pages with a `switch` and delegates `subscriptions` to each app so 60 Hz `sub.frame` loops run only while active.
+- Mutable particle and spectrum buffers live in `buffer(Float32Array, n)` workspaces (`workspaces.ts`) drawn with `<Index>`, while constant radial FFT unit vectors (`fftAngle`, `fftUnitX`, `fftUnitY`) live in plain `const Float32Array` lookup tables so they consume neither per-frame trigonometry nor dirty-bit budget; hardware is reached through the ordinary TypeScript `pak_bridge.ts` module.
+- Build, strict-check, and test in three commands:
   ```sh
-  qjsc ui check examples/perceus-ui/stopwatch-factory/app.tsx
+  qjsc ui check --strict examples/perceus-ui/stopwatch-factory/app.tsx
   qjsc ui test examples/perceus-ui/stopwatch-factory
   qjsc ui build examples/perceus-ui/stopwatch-factory/app.tsx -o target/stopwatch-ui
   ```

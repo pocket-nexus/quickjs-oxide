@@ -19,7 +19,13 @@ export const fluidLevel = buffer(Float32Array, FLUID_PARTICLES);
 
 export const FFT_BARS = 40;
 
-export const fftAngle = buffer(Float32Array, FFT_BARS);
+const DEG = Math.PI / 180;
+
+/** Static radial bar geometry (constant after init, so kept out of dirty-bit tracking). */
+export const fftAngle = new Float32Array(FFT_BARS);
+export const fftUnitX = new Float32Array(FFT_BARS);
+export const fftUnitY = new Float32Array(FFT_BARS);
+
 export const fftLen = buffer(Float32Array, FFT_BARS);
 /** Energy bucket `0..7` used to pick the bar colour. */
 export const fftLevel = buffer(Float32Array, FFT_BARS);
@@ -38,7 +44,11 @@ export function resetFluid(): void {
 /** Spreads the bars evenly around the circle, starting at 12 o'clock. */
 export function resetFft(): void {
   for (let i = 0; i < FFT_BARS; i++) {
-    fftAngle[i] = i * (360 / FFT_BARS) - 90;
+    const angle = i * (360 / FFT_BARS) - 90;
+    const rad = angle * DEG;
+    fftAngle[i] = angle;
+    fftUnitX[i] = 0.5 * (Math.cos(rad) - 1);
+    fftUnitY[i] = 0.5 * Math.sin(rad);
     fftLen[i] = 76;
     fftLevel[i] = 0;
   }

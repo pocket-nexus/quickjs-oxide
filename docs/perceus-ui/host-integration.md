@@ -7,8 +7,8 @@ A Perceus-UI application compiles to a portable `.oxc` bytecode image and a list
 ## 1. Using the built-in `no_std` Rust driver (`oxide_core::ui_host`)
 
 `quickjs-oxide-core` provides a ready-made `#![no_std]` + `alloc` protocol driver (`LinearAppDriver<B: UiBackend>`) and two reference headless backends:
-- `TreeUiHost`: retained node tree with strict handle/anchor validation, text and `debugName` queries, hit-testing, and 64-bit FNV-1a `scene_checksum()`.
-- `FlatBufferUiHost`: zero-allocation parallel-vector host for benchmarks and multi-hour steady-state soak verification.
+- `TreeUiHost`: retained node tree with strict handle/anchor validation, text and `debugName` queries, hit-testing, `set_mesh` metadata tracking, and 64-bit FNV-1a `scene_checksum()`.
+- `FlatBufferUiHost`: zero-allocation parallel-vector host for benchmarks and multi-hour steady-state soak verification (including zero-allocation `set_mesh` checksum parity with `TreeUiHost`).
 
 ### Driving an application in Rust
 
@@ -44,7 +44,8 @@ let checksum = driver.backend().scene_checksum();
 If you connect Perceus-UI to your own retained scene engine (such as PocketJS's strip rasterizer):
 
 1. **Root node `1`:** Create the root container with integer handle `1` before mounting. All `createNode(type)` calls return positive integers `>= 2`.
-2. **Non-retaining host functions (E3):** Register `ui.*` operations (`setText`, `replaceText`, `setStyle`, `setProp`, `insertBefore`, etc.) with the **non-retaining** host flag so passing a borrowed or temporary string from `view(model)` does not saturate Perceus reference counts.
+2. **Non-retaining host functions (E3):** Register `ui.*` operations (`setText`, `replaceText`, `setStyle`, `setProp`, `setImage`, `setMesh`, `insertBefore`, etc.) with the **non-retaining** host flag so passing a borrowed or temporary string/buffer from `view(model)` does not saturate Perceus reference counts.
+   - `UiBackend::set_mesh(&mut self, id: u32, texture: i32, data: &[u8])` defaults to `Ok(())` for hosts without mesh rendering; `TreeUiHost`, `FlatBufferUiHost`, and `BrowserDomHost` all track `(mesh_texture, mesh_len, mesh_hash)` in their scene checksums whenever a mesh is attached (`mesh_texture >= 0 || mesh_len != 0`) while leaving checksums of non-mesh scenes unchanged.
 3. **Ownership discipline:**
    - Never retain or expose `model` outside the engine's `Roots::linear` slot.
    - Call `app.step` **only** through an owning linear call (`call_linear` / `step_linear`, or `step_linear_atomic` in development builds).
@@ -57,7 +58,16 @@ If you connect Perceus-UI to your own retained scene engine (such as PocketJS's 
 
 ---
 
-## 3. Passing the host conformance suite
+## 3. Browser simulator and WebAssembly host (`perceus-ui/browser`)
+
+For web previews and desktop browser simulators, `packages/perceus-ui/src/browser.ts` (`perceus-ui/browser`) provides a DOM + Canvas2D host adapter and pointer/keyboard controller:
+
+- `createBrowserDomHost({ root, width, height, tickHz, styles, textures })`: implements the complete `ui` host surface (`createNode`, `setStyle`, `setProp`, `setText`, `setImage`, `setMesh` via affine Canvas2D triangle rendering, `flushCommands`, `hitTest`, `checksumHex()`), and exposes `wasmCallbacks` for `apps/web/src/ui_wasm.rs`'s `JsCallbackUiBackend`.
+- `BrowserInputController`: translates pointer/wheel/keyboard events into packed PocketJS touch words and hardware button masks for `pre(tick, buttons, touches, hits)`.
+
+---
+
+## 4. Passing the host conformance suite
 
 Every new host implementation must pass the host conformance scripts:
 1. Mount & initial checkpoint checksum parity against `TreeUiHost`;

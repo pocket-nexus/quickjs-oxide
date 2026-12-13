@@ -16,6 +16,7 @@ The host installs an object `ui` on the global object before the application scr
 | `ui.setProp(id, propId, value)` | set one property; `value` is a number, colours and enumerations travel as their integer bits |
 | `ui.setText(id, text)`, `ui.replaceText(id, text)` | set the text of a text node |
 | `ui.setImage(id, texture)` | bind a texture handle; a negative handle clears |
+| `ui.setMesh(id, texture, data)` | attach or update a textured 2D triangle mesh (`data`: `ArrayBuffer`, `TypedArray`, `DataView`, or `null`/`undefined` to clear; binary payload: `u16 vertCount`, `u16 triCount`, `f32[vertCount*4]` interleaved `[x, y, u, v]`, `u16[triCount*3]` indices, little-endian); non-retaining E3 host call |
 | `ui.setFocus(id)`, `ui.setActive(id, on)` | switch the native `focus` and `active` style variants; `setFocus(0)` clears |
 | `ui.hitTest(x, y)`, `ui.hitTestBounds(x, y)` → id | hit queries; 0 when nothing is hit |
 | `ui.measureText(text, fontSlot)` → number | text width |

@@ -47,6 +47,7 @@ export interface PinnedNote {
 export interface SharedOutletsModel {
   directory: Shared<DirectoryEntry[]>;
   manifestMeta: Shared<Json>;
+  nextNoteId: number;
   notes: PinnedNote[];
   selectedEntryId: number | null;
 }
@@ -60,6 +61,7 @@ const INITIAL_DIRECTORY: readonly DirectoryEntry[] = [
 export const init = (): SharedOutletsModel => ({
   directory: share([...INITIAL_DIRECTORY]),
   manifestMeta: share<Json>({ version: 1, source: "local-seed" }),
+  nextNoteId: 2,
   notes: [{ id: 1, text: "Check zero-GC loop", pinned: true }],
   selectedEntryId: 1,
 });
@@ -84,7 +86,12 @@ export const appendDirectoryMember = tx(
 export const importNotesBatch = tx((m: Draft<SharedOutletsModel>, rawLine: string) => {
   const parsed = pack<PinnedNote[]>(parseBatchLines(rawLine));
   for (const note of parsed) {
-    m.notes.push(note);
+    m.notes.push({
+      id: m.nextNoteId,
+      text: note.text,
+      pinned: note.pinned,
+    });
+    m.nextNoteId += 1;
   }
 });
 

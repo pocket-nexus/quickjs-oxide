@@ -10,8 +10,8 @@
 
 import { Show, Text, View, tx, type Draft, type Focus, type Sub } from "perceus-ui";
 import { clamp, formatSignedG } from "../format";
-import { click, readAccel, type Model } from "../model";
-import { pollBoardBridge } from "../pak_bridge";
+import { click, type Model } from "../model";
+import { hwAx, hwAy, hwAz, pollBoardBridge } from "../pak_bridge";
 import { goHome } from "../system";
 
 const ORBIT_RADIUS = 214;
@@ -24,9 +24,12 @@ export const toggleImuLabels = tx((m: Draft<Model>) => {
 export const sampleImu = tx((m: Draft<Model>) => {
   pollBoardBridge();
   const imu = m.imu;
-  imu.accel = readAccel();
-  const x = imu.accel.x;
-  const y = imu.accel.y;
+  const x = hwAx();
+  const y = hwAy();
+  const z = hwAz();
+  imu.accel.x = x;
+  imu.accel.y = y;
+  imu.accel.z = z;
   const mag = Math.sqrt(x * x + y * y);
   if (mag > 0.04) {
     imu.orbitX = Math.round((x / mag) * ORBIT_RADIUS);

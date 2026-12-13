@@ -83,8 +83,8 @@ export function StopwatchPage(props: { m: Focus<Model> }) {
       <View
         class={
           running
-            ? "absolute left-[253px] top-[54px] w-[105px] h-[72px] rounded-[34px] items-center justify-center bg-[#FF9EAB]"
-            : "absolute left-[253px] top-[54px] w-[105px] h-[72px] rounded-[34px] items-center justify-center bg-[#9CF1B6]"
+            ? "absolute left-[253px] top-[54px] w-[105px] h-[72px] rounded-[34px] flex items-center justify-center bg-[#FF9EAB]"
+            : "absolute left-[253px] top-[54px] w-[105px] h-[72px] rounded-[34px] flex items-center justify-center bg-[#9CF1B6]"
         }
         focusable
         debugName="sw-btn-right"

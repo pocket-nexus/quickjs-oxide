@@ -138,18 +138,28 @@ export function Tabs<K extends string>(props: { active: K; keepAlive?: boolean; 
 ### `"perceus-ui/kit"`
 `Button`, `Toggle`, `Slider`, `Progress`, `ListItem`, `Card`, `Badge`, `Dialog`, `Modal`, `Toast`, `ActionBar`, `VirtualList`, `FocusScope`, `FocusGrid`, `OnScreenKeyboard`.
 
+### `"perceus-ui/browser"`
+`createBrowserDomHost`, `BrowserInputController`, `mapTailwindClass`, `abgrToCss` (DOM/Canvas2D simulator & WASM callback adapter, including `ui.setMesh`).
+
 ### `"perceus-ui/test"`
 `run(tx, model, ...args)`, `mountTest(app, { ports?, viewport?, tickHz? })`.
 
 ---
 
-## 3. Styles & CLI quick reference
+## 3. Styles, best practices & CLI quick reference
 
+- **Best practices checklist** (full guide: [best-practices.md](best-practices.md)):
+  - Narrow `Draft<Slice>` / `Draft<Item>` tx params; mutate scalar fields in place on 60 Hz ticks instead of allocating replacement sub-structs.
+  - Keep 60 Hz numeric arrays in `buffer(Float32Array, N)` + `<Index>`; keep immutable trig/geometry LUTs in plain `const Float32Array` so they do not spend dirty-bit budget (`PUI810`).
+  - Give every `<For>` array a monotonic `nextId` counter; do not call `pack<T>` on primitive strings/numbers.
+  - Guard `sub.every` / `sub.frame` behind `if (m.running)` so idle frames sleep with `wake = -1` (0 JS instructions).
+  - Always include `flex` alongside `items-center` / `justify-center` in every branch of conditional `class` strings.
+  - For deformed 2D textured meshes, use `ui.setMesh(nodeId, texture, buffer)` instead of hundreds of `<View>` nodes.
 - **Tailwind subset:** flex (`flex`, `flex-row`, `flex-col`, `items-*`, `justify-*`, `gap-*`, `grow`, `shrink`), position (`relative`, `absolute`, `inset-*`, `top-*`..), sizing (`w-*`, `h-*`, `w-full`, `h-full`, `w-[120px]`), spacing (`p-*`, `px-*`, `py-*`, `m-*`), colors (`bg-slate-900`, `text-emerald-400`, `bg-[#112233]`, `/50` alpha), borders & radius (`border`, `rounded-lg`, `rounded-full` when `w` and `h` are pinned), typography (`text-2xs`..`text-5xl`, `font-bold`, `font-mono`, `text-center`), transitions (`transition-all`, `duration-150`), animations (`animate-pulse`, `animate-spin`), variants (`focus:*`, `active:*` ONLY — never `hover:*`, `PUI501`).
 - **Dynamic numeric styles:** `style={{ translateX: m.x, translateY: m.y, opacity: ui.alpha, width: barW }}`.
 - **CLI workflow:**
   ```sh
   qjsc ui check --strict --json app.tsx   # structured diagnostics + edits; --strict makes findings errors
-  qjsc ui build app.tsx -o dist/          # strict by default: app.oxc, styles.json, report.json
+  qjsc ui build app.tsx -o dist/          # strict by default: app.oxc, styles.json, build-report.txt
   qjsc ui test tests/                     # run pure + headless scene tests
   ```

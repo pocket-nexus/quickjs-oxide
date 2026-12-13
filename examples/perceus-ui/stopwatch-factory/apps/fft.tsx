@@ -12,10 +12,9 @@ import { clamp } from "../format";
 import { click, type FftState, type Model } from "../model";
 import { hwPeakHz, hwSpecBand, pollBoardBridge, sendBoardRequest } from "../pak_bridge";
 import { goHome } from "../system";
-import { FFT_BARS, fftAngle, fftLen, fftLevel } from "../workspaces";
+import { FFT_BARS, fftAngle, fftLen, fftLevel, fftUnitX, fftUnitY } from "../workspaces";
 
 const BANDS = FFT_BARS / 2;
-const DEG = Math.PI / 180;
 
 /** Entering the app turns the microphone on; `goHome` turns it off. */
 export const enterFft = tx((_fft: Draft<FftState>) => {
@@ -90,8 +89,8 @@ export function FftPage(props: { m: Focus<Model> }) {
               }
               style={{
                 width: len,
-                translateX: len * 0.5 * (Math.cos(angle * DEG) - 1),
-                translateY: len * 0.5 * Math.sin(angle * DEG),
+                translateX: len * fftUnitX[i]!,
+                translateY: len * fftUnitY[i]!,
                 rotate: angle,
               }}
             />
