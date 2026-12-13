@@ -48,6 +48,58 @@ fn blank_starter_mounts_on_both_backends() {
 }
 
 #[test]
+fn ui_new_refuses_overwrite_without_force() {
+    let dir = temp_dir("no-overwrite");
+    let first = Command::new(qjsc_bin())
+        .args(["ui", "new"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(first.status.success());
+
+    let app_path = dir.join("app.tsx");
+    std::fs::write(&app_path, "// user custom app\n").unwrap();
+
+    // Without `--force`, `ui new` must fail and preserve existing `app.tsx`.
+    let second = Command::new(qjsc_bin())
+        .args(["ui", "new"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        !second.status.success(),
+        "expected ui new to refuse overwriting existing app.tsx"
+    );
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        stderr.contains("refusing to overwrite") && stderr.contains("--force"),
+        "unexpected stderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&app_path).unwrap(),
+        "// user custom app\n"
+    );
+
+    // With `--force`, `ui new` overwrites cleanly.
+    let forced = Command::new(qjsc_bin())
+        .args(["ui", "new", "--force"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        forced.status.success(),
+        "ui new --force failed: {}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    assert!(
+        std::fs::read_to_string(&app_path)
+            .unwrap()
+            .contains("defineApp")
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn smoke_reports_transient_hidden_state_before_reset() {
     use quickjs_oxide::engine::api::ui::{
         UiBuildOptions, build_ui_entry, build_ui_reference_entry, run_headless_oxc_smoke,

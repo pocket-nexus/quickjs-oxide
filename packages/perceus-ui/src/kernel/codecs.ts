@@ -78,6 +78,12 @@ function encodeValue(raw: unknown): string {
     out += "]";
     return out;
   }
+  if (v instanceof Date) {
+    return JSON.stringify(v);
+  }
+  if (v instanceof Map || v instanceof Set || v instanceof RegExp) {
+    return "{}";
+  }
   if (t === "object") {
     const rec = v as Record<string, unknown>;
     const keys = Object.keys(rec).sort();
@@ -113,6 +119,8 @@ export function decode<T>(text: string): Owned<T> {
   return JSON.parse(text) as Owned<T>;
 }
 
+const sharedIslandValues = new WeakSet<object>();
+
 /**
  * Explicitly clone a model value into an independent uniquely owned tree (`Section 3.3`).
  */
@@ -121,20 +129,56 @@ export function clone<T>(value: T | Focus<T> | Draft<T>): Owned<T> {
   if (raw === null || typeof raw !== "object") {
     return raw as Owned<T>;
   }
+  const isShared = sharedIslandValues.has(raw as object);
+  if (raw instanceof Map) {
+    const copy = new Map<unknown, unknown>();
+    raw.forEach((v, k) => {
+      copy.set(clone(k), clone(v));
+    });
+    if (isShared) sharedIslandValues.add(copy);
+    return copy as unknown as Owned<T>;
+  }
+  if (raw instanceof Set) {
+    const copy = new Set<unknown>();
+    raw.forEach((v) => {
+      copy.add(clone(v));
+    });
+    if (isShared) sharedIslandValues.add(copy);
+    return copy as unknown as Owned<T>;
+  }
+  if (raw instanceof Date) {
+    const copy = new Date(raw.getTime());
+    if (isShared) sharedIslandValues.add(copy);
+    return copy as unknown as Owned<T>;
+  }
+  if (raw instanceof RegExp) {
+    const copy = new RegExp(raw.source, raw.flags);
+    copy.lastIndex = raw.lastIndex;
+    if (isShared) sharedIslandValues.add(copy);
+    return copy as unknown as Owned<T>;
+  }
   if (Array.isArray(raw)) {
     const copy = new Array(raw.length);
     for (let i = 0; i < raw.length; i++) {
       copy[i] = clone(raw[i]);
     }
+    if (isShared) sharedIslandValues.add(copy);
     return copy as unknown as Owned<T>;
+  }
+  const proto = Object.getPrototypeOf(raw);
+  if (proto !== null && proto !== Object.prototype) {
+    // Non-plain class instance inside a `Shared<T>` island: preserve reference.
+    if (isShared) sharedIslandValues.add(raw as object);
+    return raw as unknown as Owned<T>;
   }
   const src = raw as Record<string, unknown>;
   const keys = Object.keys(src);
-  const dst: Record<string, unknown> = {};
+  const dst: Record<string, unknown> = proto === null ? Object.create(null) : {};
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i]!;
     dst[k] = clone(src[k]);
   }
+  if (isShared) sharedIslandValues.add(dst);
   return dst as Owned<T>;
 }
 
@@ -152,6 +196,9 @@ export function assertPlainData(value: unknown, context: string, seen?: Set<obje
   }
   if (t !== "object") return;
   const obj = raw as object;
+  if (sharedIslandValues.has(obj)) {
+    return;
+  }
   if (
     obj instanceof Map ||
     obj instanceof Set ||
@@ -197,7 +244,14 @@ export function deepFreezePlain<T>(value: T): T {
   if (value === null || value === undefined || typeof value !== "object") {
     return value;
   }
-  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+  if (
+    ArrayBuffer.isView(value) ||
+    value instanceof ArrayBuffer ||
+    value instanceof Map ||
+    value instanceof Set ||
+    value instanceof Date ||
+    value instanceof RegExp
+  ) {
     return value;
   }
   if (Array.isArray(value)) {
@@ -205,6 +259,10 @@ export function deepFreezePlain<T>(value: T): T {
       deepFreezePlain(value[i]);
     }
     return Object.freeze(value);
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== null && proto !== Object.prototype) {
+    return value;
   }
   const rec = value as Record<string, unknown>;
   const keys = Object.keys(rec);
@@ -219,8 +277,12 @@ export function share<T>(value: T | Focus<T> | Draft<T>): Shared<T> {
   if (value === null || value === undefined || typeof value !== "object") {
     return value as Shared<T>;
   }
-  assertPlainData(value, "share() value");
-  return deepFreezePlain(clone<T>(value as T)) as Shared<T>;
+  const cloned = clone<T>(value as T);
+  const frozen = deepFreezePlain(cloned);
+  if (frozen !== null && typeof frozen === "object") {
+    sharedIslandValues.add(frozen as object);
+  }
+  return frozen as Shared<T>;
 }
 
 /**

@@ -265,6 +265,9 @@ impl MountRoot {
 pub(crate) enum DirectTextChunk {
     Static(String),
     Expr(Range<usize>),
+    /// Expression inside a template literal or string `+` concatenation:
+    /// uses JS string coercion (`"" + v`), preserving `"false"`, `"true"`, `"null"`, `"undefined"`.
+    StrExpr(Range<usize>),
     Cond {
         cond: Range<usize>,
         then_parts: Vec<DirectTextChunk>,
@@ -2250,7 +2253,7 @@ impl<'a> ViewPlanner<'a> {
             for ch in &chunks {
                 match ch {
                     DirectTextChunk::Static(_) => {}
-                    DirectTextChunk::Expr(r) => {
+                    DirectTextChunk::Expr(r) | DirectTextChunk::StrExpr(r) => {
                         dyn_val_slots.push(unit.alloc_val_slot());
                         self.analyze_expr_reads_and_locals(
                             unit,
@@ -2279,7 +2282,7 @@ impl<'a> ViewPlanner<'a> {
                             0,
                         );
                         for p in then_parts.iter().chain(else_parts.iter()) {
-                            if let DirectTextChunk::Expr(r) = p {
+                            if let DirectTextChunk::Expr(r) | DirectTextChunk::StrExpr(r) = p {
                                 self.analyze_expr_reads_and_locals(
                                     unit,
                                     mod_id,
@@ -6359,7 +6362,7 @@ impl<'a> ViewAnalysis<'a> {
                         *eid,
                     )?;
                     let r = self.trim_ir_range(mod_id, owner_fn, raw);
-                    self.decompose_text_expr_range(mod_id, owner_fn, r, 0, &mut raw_chunks);
+                    self.decompose_text_expr_range(mod_id, owner_fn, r, 0, false, &mut raw_chunks);
                 }
                 _ => return None,
             }
@@ -6389,7 +6392,7 @@ impl<'a> ViewAnalysis<'a> {
         for ch in &merged {
             match ch {
                 DirectTextChunk::Static(_) => concat_ops += 1,
-                DirectTextChunk::Expr(_) => {
+                DirectTextChunk::Expr(_) | DirectTextChunk::StrExpr(_) => {
                     dyn_slots += 1;
                     concat_ops += 1;
                 }
@@ -6423,6 +6426,7 @@ impl<'a> ViewAnalysis<'a> {
         owner_fn: FunctionId,
         raw_range: Range<usize>,
         depth: usize,
+        in_string_expr: bool,
         out: &mut Vec<DirectTextChunk>,
     ) {
         let r = self.trim_ir_range(mod_id, owner_fn, raw_range);
@@ -6441,12 +6445,28 @@ impl<'a> ViewAnalysis<'a> {
                         return;
                     }
                 }
-                IrOp::Bytecode(
-                    Instruction::Undefined
-                    | Instruction::Null
-                    | Instruction::PushTrue
-                    | Instruction::PushFalse,
-                ) => {
+                IrOp::Bytecode(Instruction::Undefined) => {
+                    if in_string_expr {
+                        out.push(DirectTextChunk::Static("undefined".to_owned()));
+                    }
+                    return;
+                }
+                IrOp::Bytecode(Instruction::Null) => {
+                    if in_string_expr {
+                        out.push(DirectTextChunk::Static("null".to_owned()));
+                    }
+                    return;
+                }
+                IrOp::Bytecode(Instruction::PushTrue) => {
+                    if in_string_expr {
+                        out.push(DirectTextChunk::Static("true".to_owned()));
+                    }
+                    return;
+                }
+                IrOp::Bytecode(Instruction::PushFalse) => {
+                    if in_string_expr {
+                        out.push(DirectTextChunk::Static("false".to_owned()));
+                    }
                     return;
                 }
                 _ => {}
@@ -6454,7 +6474,11 @@ impl<'a> ViewAnalysis<'a> {
         }
 
         if depth >= 4 {
-            out.push(DirectTextChunk::Expr(r));
+            out.push(if in_string_expr {
+                DirectTextChunk::StrExpr(r)
+            } else {
+                DirectTextChunk::Expr(r)
+            });
             return;
         }
 
@@ -6476,7 +6500,7 @@ impl<'a> ViewAnalysis<'a> {
                 out.push(DirectTextChunk::Static(prefix_s));
             }
             for ar in arg_slices {
-                self.decompose_text_expr_range(mod_id, owner_fn, ar, depth + 1, out);
+                self.decompose_text_expr_range(mod_id, owner_fn, ar, depth + 1, true, out);
             }
             return;
         }
@@ -6499,8 +6523,8 @@ impl<'a> ViewAnalysis<'a> {
                         || matches!(ops[sr.end - 1].op, IrOp::TemplateCall { method: true, .. }))
             };
             if side_is_str(&l_r) || side_is_str(&r_r) {
-                self.decompose_text_expr_range(mod_id, owner_fn, l_r, depth + 1, out);
-                self.decompose_text_expr_range(mod_id, owner_fn, r_r, depth + 1, out);
+                self.decompose_text_expr_range(mod_id, owner_fn, l_r, depth + 1, true, out);
+                self.decompose_text_expr_range(mod_id, owner_fn, r_r, depth + 1, true, out);
                 return;
             }
         }
@@ -6526,6 +6550,7 @@ impl<'a> ViewAnalysis<'a> {
                                 owner_fn,
                                 (idx + 1)..(else_pc - 1),
                                 depth + 1,
+                                in_string_expr,
                                 &mut t_parts,
                             );
                             self.decompose_text_expr_range(
@@ -6533,6 +6558,7 @@ impl<'a> ViewAnalysis<'a> {
                                 owner_fn,
                                 else_pc..r.end,
                                 depth + 1,
+                                in_string_expr,
                                 &mut e_parts,
                             );
                             let flat_only = |ps: &[DirectTextChunk]| {
@@ -6564,7 +6590,11 @@ impl<'a> ViewAnalysis<'a> {
             }
         }
 
-        out.push(DirectTextChunk::Expr(r));
+        out.push(if in_string_expr {
+            DirectTextChunk::StrExpr(r)
+        } else {
+            DirectTextChunk::Expr(r)
+        });
     }
 
     pub(crate) fn try_peek_preamble_linear_find(

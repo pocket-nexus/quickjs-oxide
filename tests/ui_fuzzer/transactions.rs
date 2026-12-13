@@ -201,6 +201,176 @@ fn shared_array_index_write() {
     exercise(&src, HostEncoding::Direct, &[A]);
 }
 
+#[test]
+fn move_fractional_index() {
+    let src = numbers(
+        "1,2,3",
+        "m.items.move(0, 1.5);",
+        "m.n++;",
+        "<Text>{m.n}</Text>",
+    );
+    exercise(&src, HostEncoding::Direct, &[A, B]);
+    exercise(&src, HostEncoding::CommandBuffer, &[A, B]);
+}
+
+#[test]
+fn boolean_template_literal_interpolation() {
+    let src = app(
+        "ready: boolean; opt: string | null;",
+        "ready: false, opt: null",
+        "m.ready = !m.ready; m.opt = m.ready ? 'yes' : null;",
+        "m.n++;",
+        "<Text>{`ready=${m.ready},opt=${m.opt},lit=${false}`}</Text>",
+    );
+    let mut pair = DiffPair::build_and_mount(&src, true, HostEncoding::Direct);
+    assert_eq!(pair.opt.visible_text(), "ready=false,opt=null,lit=false");
+    pair.tick(A, "toggle true");
+    assert_eq!(pair.opt.visible_text(), "ready=true,opt=yes,lit=false");
+    pair.tick(0, "release");
+    pair.tick(A, "toggle false");
+    assert_eq!(pair.opt.visible_text(), "ready=false,opt=null,lit=false");
+}
+
+#[test]
+fn init_infinity_preserved() {
+    let src = app(
+        "hi: number; lo: number;",
+        "hi: Infinity, lo: -Infinity",
+        "m.n++;",
+        "m.hi = 42;",
+        "<Text>{`${m.hi}:${m.lo}:${m.n}`}</Text>",
+    );
+    let mut pair = DiffPair::build_and_mount(&src, true, HostEncoding::Direct);
+    assert_eq!(pair.opt.visible_text(), "Infinity:-Infinity:0");
+    pair.tick(A, "inc n");
+    assert_eq!(pair.opt.visible_text(), "Infinity:-Infinity:1");
+    pair.tick(0, "release");
+    pair.tick(B, "set finite");
+    assert_eq!(pair.opt.visible_text(), "42:-Infinity:1");
+}
+
+#[test]
+fn render_throw_shows_error_screen_and_recovers() {
+    let src = r#"
+import { defineApp, tx, Text, type Draft, type Focus, type Sub } from "perceus-ui";
+interface Model { boom: boolean; n: number; }
+function init(): Model { return { boom: false, n: 0 }; }
+const trigger = tx((m: Draft<Model>) => { m.boom = true; m.n++; });
+const heal = tx((m: Draft<Model>) => { m.boom = false; m.n++; });
+function subscriptions(m: Focus<Model>, sub: Sub) {
+    sub.button("A", () => trigger(m));
+    sub.button("B", () => heal(m));
+}
+function App(m: Focus<Model>) {
+    if (m.boom) {
+        throw new Error("render boom");
+    }
+    return <Text>{`ok:${m.n}`}</Text>;
+}
+export default defineApp({ init, view: App, subscriptions });
+"#;
+    for encoding in [HostEncoding::Direct, HostEncoding::CommandBuffer] {
+        let mut pair = DiffPair::build_and_mount(src, true, encoding);
+        assert_eq!(pair.opt.visible_text(), "ok:0");
+        pair.tick(A, "trigger render throw");
+        assert_eq!(pair.opt.visible_text(), "Error: render boom");
+        assert_eq!(pair.ref_.visible_text(), "Error: render boom");
+        pair.tick(0, "release");
+        pair.tick(B, "recover from render error");
+        assert_eq!(pair.opt.visible_text(), "ok:2");
+        assert_eq!(pair.ref_.visible_text(), "ok:2");
+    }
+}
+
+#[test]
+fn sort_by_strict_numeric_and_stable() {
+    let src = r#"
+import { defineApp, tx, View, Text, For, type Draft, type Focus, type Sub } from "perceus-ui";
+interface Row { id: number; score: number; name: string; }
+interface Model { items: Row[]; n: number; }
+function init(): Model {
+    return {
+        items: [
+            { id: 1, score: 30, name: "c" },
+            { id: 2, score: 10, name: "a1" },
+            { id: 3, score: 20, name: "b" },
+            { id: 4, score: 10, name: "a2" },
+        ],
+        n: 0,
+    };
+}
+const sortNum = tx((m: Draft<Model>) => {
+    m.items.sortBy((it) => it.score);
+    m.n++;
+});
+const sortName = tx((m: Draft<Model>) => {
+    m.items.sortBy((it) => it.name);
+    m.n++;
+});
+function subscriptions(m: Focus<Model>, sub: Sub) {
+    sub.button("A", () => sortNum(m));
+    sub.button("B", () => sortName(m));
+}
+function App(m: Focus<Model>) {
+    return (
+        <View>
+            <For each={m.items} key={(r) => r.id}>
+                {(r) => <Text>{`${r.id}:${r.name}`}</Text>}
+            </For>
+        </View>
+    );
+}
+export default defineApp({ init, view: App, subscriptions });
+"#;
+    for encoding in [HostEncoding::Direct, HostEncoding::CommandBuffer] {
+        let mut pair = DiffPair::build_and_mount(src, true, encoding);
+        pair.tick(A, "sortBy score");
+        assert_eq!(pair.opt.visible_text(), "2:a1\n4:a2\n3:b\n1:c");
+        pair.tick(0, "release");
+        pair.tick(B, "sortBy name");
+        assert_eq!(pair.opt.visible_text(), "2:a1\n4:a2\n3:b\n1:c");
+    }
+}
+
+#[test]
+fn shared_map_and_shared_object_draft_write_strict() {
+    let src = r#"
+import { defineApp, tx, share, Text, type Draft, type Focus, type Shared, type Sub } from "perceus-ui";
+interface Doc { title: string; rev: number; }
+interface Model {
+    lookup: Shared<Map<string, number>>;
+    doc: Shared<Doc>;
+    n: number;
+}
+function init(): Model {
+    return {
+        lookup: share(new Map([["a", 1]])),
+        doc: share({ title: "v1", rev: 1 }),
+        n: 0,
+    };
+}
+const mutate = tx((m: Draft<Model>) => {
+    m.doc.title = "v2";
+    m.doc.rev = 2;
+    m.lookup = share(new Map([["a", 9]]));
+    m.n++;
+});
+function subscriptions(m: Focus<Model>, sub: Sub) {
+    sub.button("A", () => mutate(m));
+}
+function App(m: Focus<Model>) {
+    return <Text>{`${m.doc.title}:${m.doc.rev}:${m.lookup.get("a") ?? 0}:${m.n}`}</Text>;
+}
+export default defineApp({ init, view: App, subscriptions });
+"#;
+    for encoding in [HostEncoding::Direct, HostEncoding::CommandBuffer] {
+        let mut pair = DiffPair::build_and_mount(src, true, encoding);
+        assert_eq!(pair.opt.visible_text(), "v1:1:1:0");
+        pair.tick(A, "mutate shared fields");
+        assert_eq!(pair.opt.visible_text(), "v2:2:9:1");
+    }
+}
+
 // Mix constants with indices relative to the length *after* earlier mutations.
 fn index(rng: &mut Rng) -> &'static str {
     const INDICES: &[&str] = &[

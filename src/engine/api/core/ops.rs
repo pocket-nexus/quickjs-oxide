@@ -131,10 +131,22 @@ impl View<'_> {
         })
     }
 
-    pub(crate) fn lift_object(&mut self, object: oxide_core::ObjectId) -> ObjectRef {
+    pub(crate) fn lift_object(&mut self, object: oxide_core::ObjectId) -> JsResult<ObjectRef> {
+        if self.core.is_non_retaining() {
+            return Err(RuntimeError::Invariant(
+                "non-retaining host function cannot retain an Object handle",
+            ));
+        }
+        let value = oxide_core::Value::object(object);
+        Ok(ObjectRef {
+            slot: slot(self.shared, self.core.hold(value), value),
+        })
+    }
+
+    pub(crate) fn lift_saturated_object(&mut self, object: oxide_core::ObjectId) -> ObjectRef {
         let value = oxide_core::Value::object(object);
         ObjectRef {
-            slot: slot(self.shared, self.core.hold(value), value),
+            slot: slot(self.shared, self.core.hold_saturated(value), value),
         }
     }
 
@@ -267,7 +279,8 @@ impl View<'_> {
             Key::Index(index) => (*index).into_core_key(self),
             Key::String(text) => {
                 let core_key = self.key_js_string(text)?;
-                if prop_key.cached.get().is_none()
+                if !self.core.is_non_retaining()
+                    && prop_key.cached.get().is_none()
                     && let Some(atom_val) = core_key.heap_value()
                 {
                     let handle_slot = slot(self.shared, self.core.hold(atom_val), atom_val);
@@ -291,14 +304,18 @@ impl View<'_> {
                 let atom_val = oxide_core::Value::string(id);
                 let slice = self.core.heap().string(id).repr().as_slice();
                 let text = JsString::from_core_slice(slice, None)?;
-                let handle_slot = slot(self.shared, self.core.hold(atom_val), atom_val);
-                PropertyKey::with_cache(
-                    Key::String(text),
-                    CachedKey {
-                        key,
-                        slot: handle_slot,
-                    },
-                )
+                if self.core.is_non_retaining() {
+                    PropertyKey::uncached(Key::String(text))
+                } else {
+                    let handle_slot = slot(self.shared, self.core.hold(atom_val), atom_val);
+                    PropertyKey::with_cache(
+                        Key::String(text),
+                        CachedKey {
+                            key,
+                            slot: handle_slot,
+                        },
+                    )
+                }
             }
             KeyKind::Symbol(id) => match self.lift(oxide_core::Value::symbol(id))? {
                 Value::Symbol(symbol) => PropertyKey::uncached(Key::Symbol(symbol)),
@@ -597,7 +614,7 @@ impl View<'_> {
                         .extend(std::mem::take(&mut lowered.reports));
                 }
                 Ok(FunctionBytecodeRef::new(
-                    self.lift_object(lowered.function),
+                    self.lift_object(lowered.function)?,
                     #[cfg(test)]
                     source,
                     #[cfg(test)]
@@ -791,7 +808,7 @@ impl View<'_> {
                 },
                 _,
             )) => {
-                let function = self.lift_object(function);
+                let function = self.lift_object(function)?;
                 // A second module of the same name replaces the first for
                 // later imports, as a fresh `JS_Eval` does.
                 self.core.forget_module(filename);
@@ -963,7 +980,7 @@ impl View<'_> {
 
     pub(crate) fn new_object(&mut self) -> JsResult<ObjectRef> {
         let object = self.core.new_object()?;
-        Ok(self.lift_object(object))
+        self.lift_object(object)
     }
 
     pub(crate) fn new_object_with_prototype(
@@ -972,7 +989,7 @@ impl View<'_> {
     ) -> JsResult<ObjectRef> {
         let prototype = prototype.map(|p| self.object(p)).transpose()?;
         let object = self.core.new_object_with_prototype(prototype)?;
-        Ok(self.lift_object(object))
+        self.lift_object(object)
     }
 
     pub(crate) fn new_array(&mut self) -> JsResult<ObjectRef> {
@@ -983,7 +1000,7 @@ impl View<'_> {
         let values = self.lower_all(&values)?;
         let result = self.core.new_array_from(&values);
         let array = self.complete_with(result)?;
-        Ok(self.lift_object(array))
+        self.lift_object(array)
     }
 
     pub(crate) fn get_own_property<K: IntoPropertyKey>(
@@ -1133,7 +1150,9 @@ impl View<'_> {
         let id = self.object(object)?;
         let result = self.core.get_prototype_of(id);
         let prototype = self.complete_with(result)?;
-        Ok(prototype.map(|prototype| self.lift_object(prototype)))
+        prototype
+            .map(|prototype| self.lift_object(prototype))
+            .transpose()
     }
 
     pub(crate) fn set_prototype_of(
@@ -1269,9 +1288,9 @@ impl View<'_> {
         let result = self.core.new_promise_capability();
         let (promise, resolve, reject) = self.complete_with(result)?;
         Ok(PromiseCapability {
-            promise: self.lift_object(promise),
-            resolve: CallableRef(self.lift_object(resolve)),
-            reject: CallableRef(self.lift_object(reject)),
+            promise: self.lift_object(promise)?,
+            resolve: CallableRef(self.lift_object(resolve)?),
+            reject: CallableRef(self.lift_object(reject)?),
         })
     }
 
@@ -1306,7 +1325,7 @@ impl View<'_> {
     pub(crate) fn new_array_buffer(&mut self, bytes: &[u8]) -> JsResult<ObjectRef> {
         let result = self.core.new_array_buffer(bytes.len());
         let id = self.complete_with(result)?;
-        let buffer = self.lift_object(id);
+        let buffer = self.lift_object(id)?;
         let result = self.core.array_buffer_write(id, 0, bytes);
         self.complete_with(result)?;
         Ok(buffer)
@@ -1361,7 +1380,7 @@ impl View<'_> {
         };
         Ok(Some(TypedArrayView {
             kind,
-            buffer: self.lift_object(buffer),
+            buffer: self.lift_object(buffer)?,
             byte_offset,
             length,
         }))
@@ -1392,12 +1411,12 @@ impl View<'_> {
 
     fn intrinsic(&mut self, intrinsic: Intrinsic) -> JsResult<ObjectRef> {
         let object = self.core.ensure_intrinsic(intrinsic)?;
-        Ok(self.lift_object(object))
+        self.lift_object(object)
     }
 
     pub(crate) fn global_object(&mut self) -> JsResult<ObjectRef> {
         let object = self.core.global_object();
-        Ok(self.lift_object(object))
+        self.lift_object(object)
     }
 
     pub(crate) fn object_prototype(&mut self) -> JsResult<ObjectRef> {
@@ -1494,7 +1513,7 @@ impl View<'_> {
                 body,
             )?
         };
-        Ok(CallableRef(self.lift_object(object)))
+        Ok(CallableRef(self.lift_object(object)?))
     }
 
     pub(crate) fn define_function<Args>(
@@ -1525,7 +1544,7 @@ impl View<'_> {
     ) -> JsResult<ObjectRef> {
         let prototype = prototype.map(|p| self.object(p)).transpose()?;
         let object = self.core.new_host_object(prototype, Rc::new(value))?;
-        Ok(self.lift_object(object))
+        self.lift_object(object)
     }
 
     pub(crate) fn host_data<T: 'static>(&mut self, object: &ObjectRef) -> JsResult<Option<Rc<T>>> {

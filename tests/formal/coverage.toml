@@ -52,9 +52,9 @@ check = "Inspect implicit handle creation during argument conversion, re-entry a
 
 [[obligation]]
 id = "atomic-rollback"
-lean = ["LinearRootValid", "linear_root_cross_turn_sound", "step_linear_atomic_rollback_and_commit_sound"]
-rust = ["core/src/embed.rs::step_linear_atomic", "core/src/heap/mod.rs::clone_unique_packed_tree_preserving_src", "core/src/heap/mod.rs::clone_unique_packed_inner", "src/engine/api/core/ops.rs::step_linear_atomic", "core/src/vm/interp.rs::call_borrow_from_rust"]
-check = "Find who establishes original-tree preservation. Try writable fallbacks, aliases, depth and size cutoffs, failed allocation and throwing after a write."
+lean = ["LinearRootValid", "linear_root_cross_turn_sound", "step_linear_atomic_rollback_and_commit_sound", "cloneSteps_preserves_inv", "deep_clone_then_step_rollback_sound"]
+rust = ["core/src/embed.rs::step_linear_atomic", "core/src/heap/mod.rs::clone_unique_packed_tree_preserving_src", "core/src/heap/mod.rs::clone_unique_packed_inner", "core/src/heap/mod.rs::clone_prototype_if_custom", "src/engine/api/core/ops.rs::step_linear_atomic", "core/src/vm/interp.rs::call_borrow_from_rust"]
+check = "Find who establishes original-tree preservation. Try writable fallbacks, aliases, TypedArray/ArrayBuffer/Map/Set, custom prototypes, depth and size cutoffs, failed allocation and throwing after a write."
 
 [[obligation]]
 id = "compaction"

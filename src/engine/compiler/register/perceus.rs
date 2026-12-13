@@ -948,13 +948,12 @@ fn scan_array_with_core(
         }
     }
     let idx_end_pc = idx_end_pc?;
-    if !is_self_contained_expr(
+    if !is_pure_non_throwing_expr(
         code,
         analysis,
         idx_start,
         idx_end_pc + 1,
         arr_base + 2,
-        Some(source),
         false,
     ) {
         return None;
@@ -1069,16 +1068,7 @@ fn scan_array_with_core(
 
     // Subcase C: general value expression `cand.with(idx, expr)` (without linear `TakeUniqueElem`)
     if !((val_start)..call_pc).any(|q| insn_reads_or_writes_source(&code[q], source))
-        && is_self_contained_expr_with_alloc(
-            code,
-            analysis,
-            val_start,
-            call_pc,
-            arr_base + 3,
-            Some(source),
-            false,
-            true,
-        )
+        && is_pure_non_throwing_expr(code, analysis, val_start, call_pc, arr_base + 3, true)
     {
         return Some((idx_end_pc, None));
     }

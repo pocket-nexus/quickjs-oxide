@@ -371,9 +371,10 @@ impl<'a> NativeCx<'a> {
     pub fn set_linear_state_cloned(&mut self, value: Value) -> Result<(), HeapError> {
         let object_proto = self.realm.intrinsic(crate::Intrinsic::ObjectPrototype);
         let array_proto = self.realm.intrinsic(crate::Intrinsic::ArrayPrototype);
-        let cloned = self
-            .heap
-            .clone_unique_packed_tree(value, object_proto, array_proto)?;
+        let intrinsics = self.realm.intrinsics_raw();
+        let cloned =
+            self.heap
+                .clone_unique_packed_tree(value, object_proto, array_proto, &intrinsics)?;
         self.set_linear_state(cloned);
         Ok(())
     }
@@ -407,10 +408,16 @@ impl<'a> NativeCx<'a> {
     pub fn step_linear_atomic(&mut self, step: Value, rest_args: &[Value]) -> Result<(), Throw> {
         let object_proto = self.realm.intrinsic(crate::Intrinsic::ObjectPrototype);
         let array_proto = self.realm.intrinsic(crate::Intrinsic::ArrayPrototype);
+        let intrinsics = self.realm.intrinsics_raw();
         let cloned_state = match self.heap.roots.linear {
             Some(orig) => self
                 .heap
-                .clone_unique_packed_tree_preserving_src(orig, object_proto, array_proto)
+                .clone_unique_packed_tree_preserving_src(
+                    orig,
+                    object_proto,
+                    array_proto,
+                    &intrinsics,
+                )
                 .map_err(|err| crate::vm::error::heap_error(&self.cx(), err))?,
             None => Value::UNDEFINED,
         };
@@ -494,6 +501,17 @@ impl<'a> NativeCx<'a> {
             "non-retaining host function must not retain a Handle"
         );
         self.heap.saturate_value_rc(value);
+        self.heap.handles().create(value)
+    }
+
+    /// Holds an already-saturated value (such as the host function `callee`)
+    /// without mutating any Perceus reference count.
+    #[doc(hidden)]
+    pub fn hold_saturated(&mut self, value: Value) -> crate::Handle {
+        assert!(
+            !self.heap.is_unique_value(value),
+            "hold_saturated requires an already-saturated value"
+        );
         self.heap.handles().create(value)
     }
 

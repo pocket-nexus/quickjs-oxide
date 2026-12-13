@@ -29,7 +29,7 @@ subcommands:
       run headless Protocol v1 smoke and Layer 3 semantic differential tests (permissive by default)
   inspect <build-dir|app.oxc|styles.json> [--json]
       summarize bytecode image, styles.json, and capabilities
-  new <dir> [--template blank|stopwatch]
+  new <dir> [--template blank|stopwatch] [--force]
       scaffold a Perceus-UI v1 project from a built-in template
   dev <entry.tsx> [--strict|--no-strict] [--once] [--poll-ms N] [--frames N] [--devtools] [--devtools-jsonl FILE|-] [--push DIR]
       watch source files, rebuild incrementally, hand artifacts to simulator/device tools, and hot-reload preserving/migrating Model";
@@ -578,6 +578,7 @@ fn cmd_inspect(args: &[String]) -> Result<ExitCode, String> {
 
 fn cmd_new(args: &[String]) -> Result<ExitCode, String> {
     let mut template = "blank";
+    let mut force = false;
     let mut dir: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
@@ -588,6 +589,9 @@ fn cmd_new(args: &[String]) -> Result<ExitCode, String> {
                     .get(i)
                     .ok_or("--template requires `blank` or `stopwatch`")?
                     .as_str();
+            }
+            "--force" | "-f" => {
+                force = true;
             }
             "-h" | "--help" => {
                 println!("{UI_USAGE}");
@@ -610,6 +614,13 @@ fn cmd_new(args: &[String]) -> Result<ExitCode, String> {
     if !matches!(template, "blank" | "stopwatch") {
         return Err(format!(
             "ui new: unknown template `{template}` (expected `blank` or `stopwatch`)"
+        ));
+    }
+    let app_path = dir.join("app.tsx");
+    if app_path.exists() && !force {
+        return Err(format!(
+            "ui new: refusing to overwrite existing {} (pass --force to overwrite)",
+            app_path.display()
         ));
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -718,7 +729,7 @@ export default defineApp({ init, view: App });
 "#
     };
 
-    std::fs::write(dir.join("app.tsx"), app_tsx).map_err(|e| e.to_string())?;
+    std::fs::write(&app_path, app_tsx).map_err(|e| e.to_string())?;
     println!(
         "qjsc ui new: created `{template}` project in {}",
         dir.display()

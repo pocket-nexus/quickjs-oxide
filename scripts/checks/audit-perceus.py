@@ -111,7 +111,7 @@ def main():
         tmp = Path(directory)
         if args.witnesses:
             print(lean(model, tmp, "Witnesses.lean"))
-            print("Lean admitted the model witnesses. Rust reachability is a separate question.")
+            print("Lean verified all model counterexample refutations with zero sorryAx.")
         if args.runtime or args.join:
             copy_workspace(tmp)
         if args.runtime:

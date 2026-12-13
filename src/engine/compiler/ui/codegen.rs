@@ -148,14 +148,27 @@ pub fn assemble_and_compile_oxc(
             return None;
         }
     };
-    let (codecs, codec_inits) = match synthesize_model_codecs(layout, &mut linker, Some(share_loc))
-    {
-        Ok(c) => c,
-        Err(e) => {
-            report_internal_err(prog, e);
-            return None;
-        }
+    let needs_shared_encode = layout.structs.iter().any(|s| {
+        s.fields
+            .iter()
+            .any(|f| matches!(f.ty, ModelType::Shared | ModelType::PermissivePlain))
+    }) || matches!(
+        layout.root_type,
+        Some(ModelType::Shared | ModelType::PermissivePlain)
+    );
+    let encode_plain_loc = if needs_shared_encode {
+        links.lookup_framework_export(prog, "encode").ok()
+    } else {
+        None
     };
+    let (codecs, codec_inits) =
+        match synthesize_model_codecs(layout, &mut linker, Some(share_loc), encode_plain_loc) {
+            Ok(c) => c,
+            Err(e) => {
+                report_internal_err(prog, e);
+                return None;
+            }
+        };
 
     let schemas = layout.shared_ts_schemas();
     let (mut dirty_slots, dirty_inits) =
@@ -471,6 +484,7 @@ pub fn assemble_and_compile_oxc(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_protocol_boot_tail(
     prog: &LinkedProgram,
     layout: &ModelLayout,
@@ -589,7 +603,8 @@ fn emit_protocol_boot_tail(
         None
     };
 
-    // 1. `$bi(): Model` (encodes initial checkpoint and tail-returns `rc == 1` `Unique` decoded `PackedStruct` tree!)
+    // 1. `$bi(): Model` (encodes initial checkpoint and tail-returns `rc == 1` `Unique` cloned `PackedStruct` tree,
+    // preserving non-finite floats like `Infinity` and non-JSON `Shared<T>` values like `Shared<Map>`!)
     let app_init_loc = linker
         .bundle
         .alloc_local(None, false, false, TsTypeHint::Unknown)?;
@@ -602,7 +617,6 @@ fn emit_protocol_boot_tail(
         let mo_cv =
             ib.capture_parent_local(mounted_once_loc, "__pui_mounted_once", false, false)?;
         let enc_cv = ib.capture_parent_local(root_enc_loc, &root_enc_name, false, false)?;
-        let dec_cv = ib.capture_parent_local(root_dec_loc, &root_dec_name, false, false)?;
         let ct_cv = ib.capture_parent_local(ckpt_text_loc, "__pui_ckpt_text", false, false)?;
 
         ib.push_bool(false);
@@ -618,9 +632,6 @@ fn emit_protocol_boot_tail(
         ib.emit(Instruction::Call(1));
         ib.emit(Instruction::PutVarRef(ct_cv));
 
-        ib.emit(Instruction::Undefined);
-        ib.emit(Instruction::PutLocal(m_loc));
-
         if let Some(cwl) = ckpt_ws_loc {
             let sw_cv =
                 ib.capture_parent_local(snap_ws_loc, "__pui_snapshotWorkspaces", false, false)?;
@@ -630,10 +641,20 @@ fn emit_protocol_boot_tail(
             ib.emit(Instruction::PutVarRef(cw_cv));
         }
 
-        ib.emit(Instruction::GetVarRef(dec_cv));
-        ib.emit(Instruction::GetVarRef(ct_cv));
-        ib.emit(Instruction::Call(1));
-        ib.emit(Instruction::Return);
+        if let Some((dv_name, dv_loc)) = codecs.decode_val_locals.get(&root_ty) {
+            let dv_cv = ib.capture_parent_local(*dv_loc, dv_name, false, false)?;
+            ib.emit(Instruction::GetVarRef(dv_cv));
+            ib.emit(Instruction::GetLocal(m_loc));
+            ib.emit(Instruction::Undefined);
+            ib.emit(Instruction::PutLocal(m_loc));
+            ib.emit(Instruction::Call(1));
+            ib.emit(Instruction::Return);
+        } else {
+            ib.emit(Instruction::GetLocal(m_loc));
+            ib.emit(Instruction::Undefined);
+            ib.emit(Instruction::PutLocal(m_loc));
+            ib.emit(Instruction::Return);
+        }
         let iuf = ib.finish("__pui_boot.ts", schemas.clone())?;
         let ic = linker.bundle.add_child(iuf)?;
         linker.bundle.emit(Instruction::FClosure(ic));
@@ -686,6 +707,7 @@ fn emit_protocol_boot_tail(
     {
         let mut vb = StackFnBuilder::new(Some("$bv"));
         vb.add_param("m", root_hint)?;
+        let err_loc = vb.alloc_local(Some("viewErr"), false, false, TsTypeHint::Unknown)?;
         let mo_cv =
             vb.capture_parent_local(mounted_once_loc, "__pui_mounted_once", false, false)?;
         let sb_cv = vb.capture_parent_local(sub_begin_loc, "__pui_subBegin", false, false)?;
@@ -693,10 +715,14 @@ fn emit_protocol_boot_tail(
 
         let patch_branch = vb.new_label();
         let after_render = vb.new_label();
+        let catch_lbl = vb.new_label();
+
+        vb.emit_jump(JumpOp::Catch, catch_lbl);
+
         vb.emit(Instruction::GetVarRef(mo_cv));
         vb.emit_jump(JumpOp::IfTrue, patch_branch);
 
-        // First mount
+        // First mount (or remount after view error / recovery)
         vb.push_bool(true);
         vb.emit(Instruction::PutVarRef(mo_cv));
         if let Some(rm_loc) = view_out.root_mount_local {
@@ -776,6 +802,7 @@ fn emit_protocol_boot_tail(
         }
 
         vb.bind_label(after_render)?;
+        vb.emit(Instruction::DropCatch);
         let has_any_local_state = view_out
             .view_plan
             .units
@@ -792,6 +819,36 @@ fn emit_protocol_boot_tail(
         dirty_slots.emit_clear_all_words(&mut vb)?;
         vb.emit(Instruction::Undefined);
         vb.emit(Instruction::Return);
+
+        // View error boundary: unmount stale root, reset mount state, rethrow to host
+        vb.bind_label(catch_lbl)?;
+        vb.emit(Instruction::PutLocal(err_loc));
+        if let Some(ru_loc) = view_out.root_unmount_local {
+            let skip_unmount = vb.new_label();
+            let ri_cv =
+                vb.capture_parent_local(view_out.root_inst_local, "__pui_root_inst", false, false)?;
+            vb.emit(Instruction::GetVarRef(mo_cv));
+            vb.emit_jump(JumpOp::IfFalse, skip_unmount);
+            vb.emit(Instruction::GetVarRef(ri_cv));
+            vb.push_i32(0);
+            vb.emit(Instruction::Gt);
+            vb.emit_jump(JumpOp::IfFalse, skip_unmount);
+
+            let ru_cv = vb.capture_parent_local(ru_loc, "__pui_root_unmount", false, false)?;
+            vb.emit(Instruction::GetVarRef(ru_cv));
+            vb.emit(Instruction::GetVarRef(ri_cv));
+            vb.push_i32(1); // destroyHost = 1
+            vb.emit(Instruction::Call(2));
+            vb.emit(Instruction::Drop);
+            vb.push_i32(0);
+            vb.emit(Instruction::PutVarRef(ri_cv));
+            vb.bind_label(skip_unmount)?;
+        }
+        vb.push_bool(false);
+        vb.emit(Instruction::PutVarRef(mo_cv));
+        dirty_slots.emit_mark_all_words_dirty(dirty, &mut vb)?;
+        vb.emit(Instruction::GetLocal(err_loc));
+        vb.emit(Instruction::Throw);
 
         let vuf = vb.finish("__pui_boot.ts", schemas.clone())?;
         let vc = linker.bundle.add_child(vuf)?;

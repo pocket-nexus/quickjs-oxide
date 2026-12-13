@@ -10,9 +10,10 @@ declare const __puiElemTarget: unique symbol;
 declare const __puiFxBrand: unique symbol;
 declare const __puiIndexViewBrand: unique symbol;
 declare const __puiSharedBrand: unique symbol;
+declare const __puiSharedTarget: unique symbol;
 
 // ---------------------------------------------------------------------------
-// Shared<T> & Json: Shared islands of deeply read-only plain data (`D18`)
+// Shared<T> & Json: Shared islands of deeply read-only ordinary data (`D18`)
 // ---------------------------------------------------------------------------
 
 /** Plain JSON-compatible acyclic data (`programming-model.md` Section 3.6). */
@@ -24,23 +25,58 @@ export type Json =
   | readonly Json[]
   | { readonly [key: string]: Json };
 
-type DeepReadonlyPlain<T> = T extends number | boolean | string | null | undefined
+type SharedBuiltInLeaf =
+  | number
+  | boolean
+  | string
+  | null
+  | undefined
+  | symbol
+  | bigint
+  | ((...args: any[]) => any)
+  | Date
+  | RegExp
+  | TypedArrayInstance
+  | ArrayBuffer;
+
+type DeepReadonlyPlain<T> = T extends SharedBuiltInLeaf
   ? T
-  : T extends readonly (infer U)[]
-    ? readonly DeepReadonlyPlain<U>[]
-    : T extends object
-      ? { readonly [K in keyof T]: DeepReadonlyPlain<T[K]> }
-      : T;
+  : T extends Map<infer K, infer V>
+    ? ReadonlyMap<DeepReadonlyPlain<K>, DeepReadonlyPlain<V>>
+    : T extends ReadonlyMap<infer K, infer V>
+      ? ReadonlyMap<DeepReadonlyPlain<K>, DeepReadonlyPlain<V>>
+      : T extends Set<infer V>
+        ? ReadonlySet<DeepReadonlyPlain<V>>
+        : T extends ReadonlySet<infer V>
+          ? ReadonlySet<DeepReadonlyPlain<V>>
+          : T extends readonly (infer U)[]
+            ? readonly DeepReadonlyPlain<U>[]
+            : T extends object
+              ? { readonly [K in keyof T]: DeepReadonlyPlain<T[K]> }
+              : T;
+
+type DraftSharedView<T> = T extends SharedBuiltInLeaf
+  ? T
+  : T extends ReadonlyMap<any, any> | ReadonlySet<any>
+    ? T
+    : T extends readonly (infer U)[]
+      ? readonly DraftSharedView<U>[]
+      : T extends object
+        ? { -readonly [K in keyof T]: DraftSharedView<T[K]> }
+        : T;
 
 /**
  * A shared island in `Model` (`D18`, `programming-model.md` Section 3.6):
  * ordinary immutable data managed by the collector, outside `PackedStruct` layout
  * and in-place update. Any code (ordinary TypeScript modules and external packages)
- * may read it, call standard array methods on it, and retain references to it.
+ * may read it, call standard methods on it, and retain references to it.
  */
 export type Shared<T> = T extends number | boolean | string | null | undefined
   ? T
-  : DeepReadonlyPlain<T> & { readonly [__puiSharedBrand]: true };
+  : DeepReadonlyPlain<T> & {
+      readonly [__puiSharedBrand]: true;
+      readonly [__puiSharedTarget]?: T;
+    };
 
 // ---------------------------------------------------------------------------
 // Focus<T>: Deeply read-only borrowed view of the model or a slice (I2)
@@ -138,13 +174,19 @@ export type Draft<T> = T extends
   | undefined
   | ((...args: any[]) => any)
   ? T
-  : T extends { readonly [__puiSharedBrand]: true }
-    ? T
-    : T extends readonly (infer U)[]
-      ? DraftArray<U>
-      : T extends object
-        ? { -readonly [K in keyof T]: Draft<T[K]> } & { readonly [__puiDraftTarget]?: T }
-        : T;
+  : T extends { readonly [__puiSharedBrand]: true; readonly [__puiSharedTarget]?: infer U }
+    ? [U] extends [never]
+      ? T
+      : U extends readonly any[] | Map<any, any> | ReadonlyMap<any, any> | Set<any> | ReadonlySet<any>
+        ? T
+        : DraftSharedView<U>
+    : T extends { readonly [__puiSharedBrand]: true }
+      ? T
+      : T extends readonly (infer U)[]
+        ? DraftArray<U>
+        : T extends object
+          ? { -readonly [K in keyof T]: Draft<T[K]> } & { readonly [__puiDraftTarget]?: T }
+          : T;
 
 /** Recover the underlying model/slice type `T` from `Draft<T>`. */
 export type UnwrapDraft<D> = D extends { readonly [__puiDraftTarget]?: infer T }
@@ -723,7 +765,7 @@ export interface PuiMountedApp<M = unknown> {
     touches: Uint32Array | null,
     hits: Int32Array | null,
   ): number;
-  step(model: M): M;
+  step(model: M, limit?: number): M;
   view(model: M): void;
   checkpoint(model: M): void;
   post(): number;
@@ -735,6 +777,8 @@ export interface PuiMountedApp<M = unknown> {
   restoreWorkspaces?(rawJson: string): void;
   migrate?(oldSchema: string, encodedText: string): M;
   __pui_devtoolsSnapshot?(): string;
+  __pui_qLen?(): number;
+  __pui_onViewErr?(message: string, isView?: boolean): void;
 }
 
 export interface PuiHostUi {

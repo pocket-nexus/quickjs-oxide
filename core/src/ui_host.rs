@@ -3233,6 +3233,9 @@ pub struct LinearAppDriver<B: UiBackend> {
     fn_snapshot_workspaces: Option<Handle>,
     fn_restore_workspaces: Option<Handle>,
     fn_devtools: Option<Handle>,
+    fn_q_len: Option<Handle>,
+    fn_on_view_err: Option<Handle>,
+    active_view_error_node: Option<u32>,
     touch_cache: [Option<CachedTouchArrays>; MAX_CACHED_TOUCH_ARITY],
 
     // Pre-install native ports and inter-tick port completions.
@@ -3291,6 +3294,9 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
             fn_snapshot_workspaces: None,
             fn_restore_workspaces: None,
             fn_devtools: None,
+            fn_q_len: None,
+            fn_on_view_err: None,
+            active_view_error_node: None,
             touch_cache: [None; MAX_CACHED_TOUCH_ARITY],
             queued_ports: Vec::new(),
             pending_deliveries: VecDeque::new(),
@@ -4233,6 +4239,10 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
                 extract_optional_method(scope, rooted_app.get(), "restoreWorkspaces")?;
             self.fn_devtools =
                 extract_optional_method(scope, rooted_app.get(), "__pui_devtoolsSnapshot")?;
+            self.fn_q_len = extract_optional_method(scope, rooted_app.get(), "__pui_qLen")?;
+            self.fn_on_view_err =
+                extract_optional_method(scope, rooted_app.get(), "__pui_onViewErr")?;
+            self.active_view_error_node = None;
 
             // Step 2: build initial model (`init()`, `decode(encoded)`, or `migrate(prev_schema, encoded)`),
             // root it across `set_linear_state_cloned`, and install as linear root.
@@ -4300,9 +4310,25 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
             // Step 3: `app.view(root)`, borrowing.
             let view_fn = scope.cx().held(self.fn_view.expect("checked"));
             let root = scope.linear_state();
-            scope
-                .call_borrow(view_fn, Value::UNDEFINED, root)
-                .map_err(|t| throw_to_driver_error_cx(scope.cx(), "mount.view", t))?;
+            if let Err(v_throw) = scope.call_borrow(view_fn, Value::UNDEFINED, root) {
+                if self.fn_q_len.is_some() {
+                    let msg = extract_view_error_message_cx(scope.cx(), v_throw.0);
+                    let has_cb = if let Some(cb_h) = self.fn_on_view_err {
+                        let cb_fn = scope.cx().held(cb_h);
+                        let msg_v = scope.new_string(&msg)?;
+                        let _ = scope.call(cb_fn, app_val, &[msg_v.get(), Value::TRUE]);
+                        true
+                    } else {
+                        false
+                    };
+                    if !has_cb && is_pui_error_code(&msg) {
+                        return Err(throw_to_driver_error_cx(scope.cx(), "mount.view", v_throw));
+                    }
+                    self.paint_view_error_screen(&msg);
+                } else {
+                    return Err(throw_to_driver_error_cx(scope.cx(), "mount.view", v_throw));
+                }
+            }
 
             // Step 4: `app.checkpoint(root)`, borrowing.
             if let Some(cp_h) = self.fn_checkpoint {
@@ -4485,32 +4511,111 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
             let step_fn = runtime.held(self.fn_step.expect("mounted"));
 
             if self.dev_atomic_mode {
-                // Atomic dev mode (E2): deep-clones the unique linear root without
-                // saturating the original, steps on the clone, and automatically
-                // restores the untouched original linear root if `step` throws!
-                if let Err(throw) = runtime.step_linear_atomic(step_fn, &[]) {
-                    let err_msg = format_thrown_value(runtime, throw.0);
-                    // Notify `app.recover(err_msg)` for error reporting only;
-                    // discard its returned model so zero state since checkpoint is lost.
-                    if let Some(recover_h) = self.fn_recover {
-                        runtime.scope(|scope| -> Result<(), DriverError> {
-                            let recover_fn = scope.cx().held(recover_h);
-                            let msg_val = scope.new_string(&err_msg)?;
-                            let _ = scope
-                                .call(recover_fn, app_val, &[msg_val.get()])
-                                .map_err(|t| throw_to_driver_error_cx(scope.cx(), "recover", t))?;
-                            Ok(())
+                let snapshot_workspaces_now =
+                    |runtime: &mut Runtime,
+                     snap_h: Option<Handle>|
+                     -> Result<Option<String>, DriverError> {
+                        let Some(snap_h) = snap_h else {
+                            return Ok(None);
+                        };
+                        runtime.scope(|scope| -> Result<Option<String>, DriverError> {
+                            let snap_fn = scope.cx().held(snap_h);
+                            let raw = scope.call(snap_fn, app_val, &[]).map_err(|t| {
+                                throw_to_driver_error_cx(scope.cx(), "snapshotWorkspaces", t)
+                            })?;
+                            let s = scope.cx().to_string(raw.get()).map_err(|t| {
+                                throw_to_driver_error_cx(scope.cx(), "snapshotWorkspaces", t)
+                            })?;
+                            Ok(Some(scope.cx().string_lossy(s).unwrap_or_default()))
+                        })
+                    };
+                let restore_workspaces_now = |runtime: &mut Runtime,
+                                              rest_h: Option<Handle>,
+                                              ws_json: Option<&str>|
+                 -> Result<(), DriverError> {
+                    let (Some(rest_h), Some(ws_json)) = (rest_h, ws_json) else {
+                        return Ok(());
+                    };
+                    runtime.scope(|scope| -> Result<(), DriverError> {
+                        let rest_fn = scope.cx().held(rest_h);
+                        let arg = scope.new_string(ws_json)?;
+                        let _ = scope.call(rest_fn, app_val, &[arg.get()]).map_err(|t| {
+                            throw_to_driver_error_cx(scope.cx(), "restoreWorkspaces", t)
                         })?;
+                        Ok(())
+                    })
+                };
+
+                if let Some(qlen_h) = self.fn_q_len {
+                    // Per-transaction atomic mode for AOT apps: each queued transaction
+                    // snapshots workspaces + deep-clones the linear root independently so
+                    // an earlier committed same-frame transaction is preserved when a
+                    // later transaction in the same tick throws.
+                    let qlen_fn = runtime.held(qlen_h);
+                    let to_drain_raw = runtime
+                        .call(qlen_fn, app_val, &[])
+                        .map_err(|t| throw_to_driver_error(runtime, "qLen", t))?;
+                    let to_drain = value_to_u32_flags(runtime, to_drain_raw)?;
+
+                    for _ in 0..to_drain {
+                        let ws_backup =
+                            snapshot_workspaces_now(runtime, self.fn_snapshot_workspaces)?;
+                        if let Err(throw) = runtime.step_linear_atomic(step_fn, &[Value::int32(1)])
+                        {
+                            let err_msg = format_thrown_value(runtime, throw.0);
+                            if let Some(recover_h) = self.fn_recover {
+                                runtime.scope(|scope| -> Result<(), DriverError> {
+                                    let recover_fn = scope.cx().held(recover_h);
+                                    let msg_val = scope.new_string(&err_msg)?;
+                                    let _ =
+                                        scope.call(recover_fn, app_val, &[msg_val.get()]).map_err(
+                                            |t| throw_to_driver_error_cx(scope.cx(), "recover", t),
+                                        )?;
+                                    Ok(())
+                                })?;
+                            }
+                            restore_workspaces_now(
+                                runtime,
+                                self.fn_restore_workspaces,
+                                ws_backup.as_deref(),
+                            )?;
+                            view_error = self.call_view_with_boundary(runtime, app_val);
+                            did_view = true;
+                            recovered_from_error = true;
+                            painted_by_recovery = true;
+                            step_error = Some(err_msg);
+                            break;
+                        }
                     }
-                    let view_fn = runtime.held(self.fn_view.expect("mounted"));
-                    let root = runtime.linear_state();
-                    if let Err(v_throw) = runtime.call_borrow(view_fn, Value::UNDEFINED, root) {
-                        view_error = Some(format_thrown_value(runtime, v_throw.0));
+                } else {
+                    // Atomic dev mode (E2) for non-AOT apps: deep-clones the unique linear
+                    // root and snapshots workspaces before stepping, restoring both on throw.
+                    let ws_backup = snapshot_workspaces_now(runtime, self.fn_snapshot_workspaces)?;
+                    if let Err(throw) = runtime.step_linear_atomic(step_fn, &[]) {
+                        let err_msg = format_thrown_value(runtime, throw.0);
+                        // Notify `app.recover(err_msg)` for error reporting only;
+                        // discard its returned model so zero state since checkpoint is lost.
+                        if let Some(recover_h) = self.fn_recover {
+                            runtime.scope(|scope| -> Result<(), DriverError> {
+                                let recover_fn = scope.cx().held(recover_h);
+                                let msg_val = scope.new_string(&err_msg)?;
+                                let _ = scope.call(recover_fn, app_val, &[msg_val.get()]).map_err(
+                                    |t| throw_to_driver_error_cx(scope.cx(), "recover", t),
+                                )?;
+                                Ok(())
+                            })?;
+                        }
+                        restore_workspaces_now(
+                            runtime,
+                            self.fn_restore_workspaces,
+                            ws_backup.as_deref(),
+                        )?;
+                        view_error = self.call_view_with_boundary(runtime, app_val);
+                        did_view = true;
+                        recovered_from_error = true;
+                        painted_by_recovery = true;
+                        step_error = Some(err_msg);
                     }
-                    did_view = true;
-                    recovered_from_error = true;
-                    painted_by_recovery = true;
-                    step_error = Some(err_msg);
                 }
             } else {
                 let state = runtime.take_linear_state();
@@ -4533,11 +4638,7 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
                             Ok(())
                         })?;
 
-                        let view_fn = runtime.held(self.fn_view.expect("mounted"));
-                        let root = runtime.linear_state();
-                        if let Err(v_throw) = runtime.call_borrow(view_fn, Value::UNDEFINED, root) {
-                            view_error = Some(format_thrown_value(runtime, v_throw.0));
-                        }
+                        view_error = self.call_view_with_boundary(runtime, app_val);
                         did_view = true;
                         recovered_from_error = true;
                         painted_by_recovery = true;
@@ -4552,11 +4653,7 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
         // and execution continues with Step 5!
         if ((flags & (PRE_FLAG_STEP | PRE_FLAG_VIEW)) != 0) && !painted_by_recovery {
             did_view = true;
-            let view_fn = runtime.held(self.fn_view.expect("mounted"));
-            let root = runtime.linear_state();
-            if let Err(v_throw) = runtime.call_borrow(view_fn, Value::UNDEFINED, root) {
-                view_error = Some(format_thrown_value(runtime, v_throw.0));
-            }
+            view_error = self.call_view_with_boundary(runtime, app_val);
         }
 
         // Step 5: if bit 2, `app.checkpoint(root)` (borrowing).
@@ -4677,12 +4774,59 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
         if !self.mounted {
             return Err(DriverError::NotMounted);
         }
+        self.clear_view_error_screen();
         let view_fn = runtime.held(self.fn_view.expect("mounted"));
         let root = runtime.linear_state();
         runtime
             .call_borrow(view_fn, Value::UNDEFINED, root)
             .map_err(|t| throw_to_driver_error(runtime, "view", t))?;
         Ok(())
+    }
+
+    fn clear_view_error_screen(&mut self) {
+        if let Some(id) = self.active_view_error_node.take() {
+            let _ = self.shared.borrow_mut().backend.destroy_node(id);
+        }
+    }
+
+    fn paint_view_error_screen(&mut self, msg: &str) {
+        self.clear_view_error_screen();
+        let mut st = self.shared.borrow_mut();
+        let err_node = st.backend.create_node(NODE_VIEW);
+        let _ = st.backend.insert_before(ROOT_NODE_ID, err_node, 0);
+        let err_txt = st.backend.create_node(NODE_TEXT);
+        let _ = st.backend.insert_before(err_node, err_txt, 0);
+        let _ = st.backend.set_text(err_txt, &format!("Error: {msg}"));
+        self.active_view_error_node = Some(err_node);
+    }
+
+    fn call_view_with_boundary(&mut self, runtime: &mut Runtime, app_val: Value) -> Option<String> {
+        self.clear_view_error_screen();
+        let view_fn = runtime.held(self.fn_view.expect("mounted"));
+        let root = runtime.linear_state();
+        let Err(v_throw) = runtime.call_borrow(view_fn, Value::UNDEFINED, root) else {
+            return None;
+        };
+        if self.fn_q_len.is_none() {
+            return Some(format_thrown_value(runtime, v_throw.0));
+        }
+        let msg = extract_view_error_message(runtime, v_throw.0);
+        let has_cb = if let Some(cb_h) = self.fn_on_view_err {
+            let _ = runtime.scope(|scope| -> Result<(), DriverError> {
+                let cb_fn = scope.cx().held(cb_h);
+                let msg_v = scope.new_string(&msg)?;
+                let _ = scope.call(cb_fn, app_val, &[msg_v.get(), Value::TRUE]);
+                Ok(())
+            });
+            true
+        } else {
+            false
+        };
+        if !has_cb && is_pui_error_code(&msg) {
+            return Some(format_thrown_value(runtime, v_throw.0));
+        }
+        self.paint_view_error_screen(&msg);
+        None
     }
 
     /// Replays every frame of `tape` against this mounted driver, verifying
@@ -4796,11 +4940,14 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
             &mut self.fn_snapshot_workspaces,
             &mut self.fn_restore_workspaces,
             &mut self.fn_devtools,
+            &mut self.fn_q_len,
+            &mut self.fn_on_view_err,
         ] {
             if let Some(h) = slot.take() {
                 runtime.release(h);
             }
         }
+        self.active_view_error_node = None;
         if let Some(app_h) = self.shared.borrow_mut().app_handle.take() {
             runtime.release(app_h);
         }
@@ -5161,6 +5308,46 @@ fn range_err_throw(cx: &mut NativeCx<'_>, msg: &str) -> Throw {
 fn heap_err_throw(cx: &NativeCx<'_>, err: HeapError) -> Throw {
     let _ = err;
     Throw(Value::object(cx.intrinsic(Intrinsic::OutOfMemoryError)))
+}
+
+fn is_pui_error_code(msg: &str) -> bool {
+    let b = msg.as_bytes();
+    b.len() >= 7
+        && b[0] == b'P'
+        && b[1] == b'U'
+        && b[2] == b'I'
+        && b[3].is_ascii_digit()
+        && b[4].is_ascii_digit()
+        && b[5].is_ascii_digit()
+        && b[6] == b':'
+}
+
+fn extract_view_error_message(runtime: &mut Runtime, thrown: Value) -> String {
+    if let Some(s) = runtime.string_lossy(thrown) {
+        return s;
+    }
+    if let Some(summary) = runtime.thrown_summary(thrown)
+        && let Some(msg) = summary.message
+    {
+        return msg;
+    }
+    format_thrown_value(runtime, thrown)
+}
+
+fn extract_view_error_message_cx(cx: &mut NativeCx<'_>, thrown: Value) -> String {
+    if let Some(s) = cx.string_lossy(thrown) {
+        return s;
+    }
+    let found = cx.scope(|scope| {
+        let rooted = scope.root(thrown);
+        if let Some(obj) = rooted.get().as_object()
+            && let Ok(msg_val) = scope.get_str(obj, "message")
+        {
+            return scope.cx().string_lossy(msg_val.get());
+        }
+        None
+    });
+    found.unwrap_or_else(|| format_thrown_value_cx(cx, thrown))
 }
 
 fn format_thrown_value(runtime: &mut Runtime, thrown: Value) -> String {

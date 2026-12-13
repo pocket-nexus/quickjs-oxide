@@ -586,8 +586,22 @@ export function createFocusProxy<T>(
   }
   // Unwrap if already a proxy
   const unwrapped = unwrapModelValue(rawVal);
+  if (
+    unwrapped instanceof Map ||
+    unwrapped instanceof Set ||
+    unwrapped instanceof Date ||
+    unwrapped instanceof RegExp ||
+    ArrayBuffer.isView(unwrapped) ||
+    unwrapped instanceof ArrayBuffer
+  ) {
+    return unwrapped as Focus<T>;
+  }
   if (Array.isArray(unwrapped)) {
     return createFocusArrayProxy(unwrapped, lens, carrier) as unknown as Focus<T>;
+  }
+  const proto = Object.getPrototypeOf(unwrapped);
+  if (proto !== null && proto !== Object.prototype) {
+    return unwrapped as Focus<T>;
   }
 
   let holder: Record<string, unknown> | null = unwrapped as Record<string, unknown>;
@@ -903,8 +917,22 @@ export function createDraftProxy<T>(
     return rawVal as Draft<T>;
   }
   const unwrapped = unwrapModelValue(rawVal);
+  if (
+    unwrapped instanceof Map ||
+    unwrapped instanceof Set ||
+    unwrapped instanceof Date ||
+    unwrapped instanceof RegExp ||
+    ArrayBuffer.isView(unwrapped) ||
+    unwrapped instanceof ArrayBuffer
+  ) {
+    return unwrapped as Draft<T>;
+  }
   if (Array.isArray(unwrapped)) {
     return createDraftArrayProxy(unwrapped, lens, carrier) as unknown as Draft<T>;
+  }
+  const proto = Object.getPrototypeOf(unwrapped);
+  if (proto !== null && proto !== Object.prototype) {
+    return unwrapped as Draft<T>;
   }
 
   let holder: Record<string, unknown> | null = unwrapped as Record<string, unknown>;

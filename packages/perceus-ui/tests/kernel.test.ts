@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import type { Shared } from "../src/types";
 import {
   __pui_NODES,
   __pui_NUMS,
@@ -553,12 +554,33 @@ describe("Perceus-UI v1 Kernel Primitives", () => {
   });
 
   test("Reference Backend (D17-D19): frozen Focus PUI311, CoW atomic Draft & PUI215 revocation, permissive speed forms, share/pack PUI103, and Layer 7 impurity catch", () => {
-    // 1. `share` and `pack` enforce plain data (`PUI103`) and deep-freeze `Shared<T>`
+    // 1. `share` allows any type in a `Shared<T>` island (revised `D18`) and deep-freezes plain data,
+    // while `pack` enforces acyclic plain data (`PUI103`) for crossing into the linear tree.
     const frozenIsland = share({ items: [{ id: 1, name: "alpha" }] });
     expect(Object.isFrozen(frozenIsland)).toBe(true);
     expect(Object.isFrozen(frozenIsland.items[0])).toBe(true);
-    expect(() => share(new Date())).toThrow(/PUI103/);
+    const sharedDate = share(new Date(1700000000000));
+    expect(sharedDate instanceof Date).toBe(true);
+    expect(sharedDate.getTime()).toBe(1700000000000);
+    const sharedMap = share(new Map([["a", 1]]));
+    expect(sharedMap.get("a")).toBe(1);
     expect(() => pack(new Set([1, 2]))).toThrow(/PUI103/);
+
+    // Verify TypeScript + runtime support for `Shared<Map>` and `Draft<Shared<T>>` field writes
+    interface SharedDocModel {
+      lookup: Shared<Map<string, number>>;
+      doc: Shared<{ title: string }>;
+    }
+    const updateSharedDoc = tx((m: Draft<SharedDocModel>) => {
+      m.doc.title = "updated";
+      m.lookup = share(new Map([["a", 42]]));
+    });
+    const nextSharedDoc = run(updateSharedDoc, {
+      lookup: share(new Map([["a", 1]])),
+      doc: share({ title: "initial" }),
+    });
+    expect(nextSharedDoc.model.doc.title).toBe("updated");
+    expect(nextSharedDoc.model.lookup.get("a")).toBe(42);
     const cyc: Record<string, unknown> = { a: 1 };
     cyc.self = cyc;
     expect(() => pack(cyc)).toThrow(/PUI103/);

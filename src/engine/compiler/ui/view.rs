@@ -5434,6 +5434,21 @@ impl<'a> ViewEmitter<'a> {
                         op_locs.push(loc);
                         pieces.push(ConcatPiece::Local(loc));
                     }
+                    DirectTextChunk::StrExpr(r) => {
+                        self.emit_expr_slice(unit, is_patch, mod_id, owner_fn, r.clone(), env)?;
+                        let b = if is_patch {
+                            &mut unit.patch
+                        } else {
+                            &mut unit.mount
+                        };
+                        let loc = b.alloc_local(None, false, false, TsTypeHint::Primitive)?;
+                        b.push_str("")?;
+                        b.emit(Instruction::Swap);
+                        b.emit(Instruction::Add);
+                        b.emit(Instruction::PutLocal(loc));
+                        op_locs.push(loc);
+                        pieces.push(ConcatPiece::Local(loc));
+                    }
                     DirectTextChunk::Cond {
                         cond,
                         then_parts,
@@ -5495,6 +5510,25 @@ impl<'a> ViewEmitter<'a> {
                                     b.emit(Instruction::PutLocal(branch_loc));
                                     Self::emit_normalize_text_part_in_local(b, branch_loc)?;
                                 }
+                                Some(DirectTextChunk::StrExpr(r)) => {
+                                    self.emit_expr_slice(
+                                        unit,
+                                        is_patch,
+                                        mod_id,
+                                        owner_fn,
+                                        r.clone(),
+                                        env,
+                                    )?;
+                                    let b = if is_patch {
+                                        &mut unit.patch
+                                    } else {
+                                        &mut unit.mount
+                                    };
+                                    b.push_str("")?;
+                                    b.emit(Instruction::Swap);
+                                    b.emit(Instruction::Add);
+                                    b.emit(Instruction::PutLocal(branch_loc));
+                                }
                                 _ => {
                                     let b = if is_patch {
                                         &mut unit.patch
@@ -5546,6 +5580,25 @@ impl<'a> ViewEmitter<'a> {
                                         b,
                                         branch_locs[slot_i],
                                     )?;
+                                }
+                                Some(DirectTextChunk::StrExpr(r)) => {
+                                    self.emit_expr_slice(
+                                        unit,
+                                        is_patch,
+                                        mod_id,
+                                        owner_fn,
+                                        r.clone(),
+                                        env,
+                                    )?;
+                                    let b = if is_patch {
+                                        &mut unit.patch
+                                    } else {
+                                        &mut unit.mount
+                                    };
+                                    b.push_str("")?;
+                                    b.emit(Instruction::Swap);
+                                    b.emit(Instruction::Add);
+                                    b.emit(Instruction::PutLocal(branch_locs[slot_i]));
                                 }
                                 _ => {
                                     let b = if is_patch {

@@ -85,7 +85,7 @@ impl Scope<'_> {
     /// The function object called.
     pub fn callee(&mut self) -> CallableRef {
         let callee = self.call.callee().as_object().expect("a host function");
-        CallableRef(self.view().lift_object(callee))
+        CallableRef(self.view().lift_saturated_object(callee))
     }
 
     /// Captured value `slot` ([`FunctionOptions::data`]); `undefined` past

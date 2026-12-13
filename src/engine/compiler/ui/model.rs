@@ -2284,6 +2284,7 @@ pub fn synthesize_model_codecs(
     layout: &ModelLayout,
     linker: &mut ModuleIrLinker,
     deep_freeze_bundle_local: Option<u16>,
+    encode_plain_bundle_local: Option<u16>,
 ) -> Result<(SynthesizedCodecs, Vec<(u16, u32)>), String> {
     // Post-order DFS (children before parents) so every child `encode` / `clone` / `decode_val`
     // `UnlinkedFunction` precedes any parent codec that calls it in `linker.bundle.constants`
@@ -2320,7 +2321,6 @@ pub fn synthesize_model_codecs(
 
                 if ty.is_linear_heap() {
                     out.borrow_fn_names.push(enc_name);
-                    out.borrow_fn_names.push(cln_name);
                 }
             }
         }
@@ -2354,6 +2354,7 @@ pub fn synthesize_model_codecs(
                 layout,
                 &out,
                 json_global_cv,
+                encode_plain_bundle_local,
                 shared_schemas.clone(),
             )?;
             let c_idx = linker.bundle.add_child(fn_unlinked)?;
@@ -2442,6 +2443,7 @@ fn emit_encode_value_expr(
     emit_val: impl FnOnce(&mut StackFnBuilder) -> Result<(), String>,
     codecs: &SynthesizedCodecs,
     json_parent_gcv: u16,
+    encode_plain_bundle_local: Option<u16>,
 ) -> Result<(), String> {
     match ty {
         ModelType::Boolean => {
@@ -2449,15 +2451,26 @@ fn emit_encode_value_expr(
             emit_val(b)?;
             b.emit(Instruction::Add);
         }
-        ModelType::String
-        | ModelType::StringEnum(_)
-        | ModelType::Shared
-        | ModelType::PermissivePlain => {
+        ModelType::String | ModelType::StringEnum(_) => {
             let j_cv = b.capture_parent_global(json_parent_gcv, "JSON")?;
             b.emit(Instruction::GetVar(j_cv));
             b.get_field2("stringify")?;
             emit_val(b)?;
             b.emit(Instruction::CallMethod(1));
+        }
+        ModelType::Shared | ModelType::PermissivePlain => {
+            if let Some(ep_loc) = encode_plain_bundle_local {
+                let ep_cv = b.capture_parent_local(ep_loc, "encode", false, false)?;
+                b.emit(Instruction::GetVarRef(ep_cv));
+                emit_val(b)?;
+                b.emit(Instruction::Call(1));
+            } else {
+                let j_cv = b.capture_parent_global(json_parent_gcv, "JSON")?;
+                b.emit(Instruction::GetVar(j_cv));
+                b.get_field2("stringify")?;
+                emit_val(b)?;
+                b.emit(Instruction::CallMethod(1));
+            }
         }
         other => {
             let (fn_name, loc) = &codecs.encode_locals[other];
@@ -2476,6 +2489,7 @@ fn build_encode_fn(
     layout: &ModelLayout,
     codecs: &SynthesizedCodecs,
     json_parent_gcv: u16,
+    encode_plain_bundle_local: Option<u16>,
     schemas: Option<Rc<[TsStructSchema]>>,
 ) -> Result<UnlinkedFunction, String> {
     let mut b = StackFnBuilder::new(Some(fn_name));
@@ -2531,6 +2545,7 @@ fn build_encode_fn(
                         },
                         codecs,
                         json_parent_gcv,
+                        encode_plain_bundle_local,
                     )?;
                     b.emit(Instruction::Add);
                 }
@@ -2582,6 +2597,7 @@ fn build_encode_fn(
                 },
                 codecs,
                 json_parent_gcv,
+                encode_plain_bundle_local,
             )?;
             b.emit(Instruction::Add);
             b.emit(Instruction::PutLocal(out_loc));
@@ -2615,6 +2631,7 @@ fn build_encode_fn(
                 },
                 codecs,
                 json_parent_gcv,
+                encode_plain_bundle_local,
             )?;
             b.emit(Instruction::Return);
         }

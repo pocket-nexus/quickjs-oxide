@@ -5222,3 +5222,198 @@ fn perceus_f32_unboxed_registers_and_float32array() {
     let img_val = ctx2.eval_image_bytes(&image).unwrap();
     assert_eq!(img_val.as_js_string().unwrap().to_utf8_lossy(), out_on);
 }
+
+#[test]
+fn perceus_step_linear_atomic_isolates_typed_array_collections_and_custom_prototype() {
+    use quickjs_oxide::{CallableRef, EvalOptions};
+
+    let (_rt, ctx) = runtime();
+    ctx.eval_with_options(
+        r#"
+        const protoBase = { tag: 0 };
+        const protoMid = Object.create(protoBase);
+        protoMid.mid = 10;
+
+        function makeState() {
+            const rawBuf = new ArrayBuffer(16);
+            const viewA = new Int32Array(rawBuf, 0, 2);
+            const viewB = new Int32Array(rawBuf, 0, 2);
+            const dv = new DataView(rawBuf);
+            viewA[0] = 0;
+            const s = Object.create(protoMid);
+            s.arr = viewA;
+            s.alias = viewB;
+            s.dv = dv;
+            s.map = new Map([["k", 1]]);
+            s.set = new Set([10]);
+            s.date = new Date(1000);
+            s.re = /abc/g;
+            return s;
+        }
+
+        function mutateThenThrow(s) {
+            s.arr[0] = 42;
+            s.dv.setInt32(4, 99, true);
+            s.map.set("k", 777);
+            s.set.add(20);
+            s.date.setTime(9999);
+            s.re.lastIndex = 3;
+            Object.getPrototypeOf(s).mid = 88;
+            Object.getPrototypeOf(Object.getPrototypeOf(s)).tag = 42;
+            throw new Error("atomic rollback probe");
+        }
+
+        function mutateAndCommit(s) {
+            // Two views over the same ArrayBuffer remain aliased in the clone!
+            s.arr[0] = 42;
+            if (s.alias[0] !== 42) throw new Error("buffer alias lost");
+            s.map.set("k", 777);
+            Object.getPrototypeOf(Object.getPrototypeOf(s)).tag = 55;
+            return s;
+        }
+
+        function readState(s) {
+            const pMid = Object.getPrototypeOf(s);
+            const pBase = Object.getPrototypeOf(pMid);
+            return [
+                s.arr[0],
+                s.dv.getInt32(4, true),
+                s.map.get("k"),
+                s.set.size,
+                s.date.getTime(),
+                s.re.lastIndex,
+                pMid.mid,
+                pBase.tag,
+            ].join(",");
+        }
+        "#,
+        &EvalOptions::new("atomic_iso.js").with_perceus(true),
+    )
+    .unwrap();
+
+    let global = ctx.global_object().unwrap();
+    let make_fn: CallableRef = ctx.get(&global, "makeState").unwrap();
+    let throw_fn: CallableRef = ctx.get(&global, "mutateThenThrow").unwrap();
+    let commit_fn: CallableRef = ctx.get(&global, "mutateAndCommit").unwrap();
+    let read_fn: CallableRef = ctx.get(&global, "readState").unwrap();
+
+    let init_val = ctx.call(&make_fn, Value::Undefined, &[]).unwrap();
+    ctx.set_linear_state_cloned(&init_val).unwrap();
+    let before: String = ctx.borrow_linear(&read_fn, ()).unwrap();
+    assert_eq!(before, "0,0,1,1,1000,0,10,0");
+
+    // Step mutates TypedArray, DataView, Map, Set, Date, RegExp, and 2-level custom prototype,
+    // then throws: original linear state must remain completely untouched.
+    assert!(ctx.step_linear_atomic(&throw_fn, ()).is_err());
+    let after_rollback: String = ctx.borrow_linear(&read_fn, ()).unwrap();
+    assert_eq!(
+        after_rollback, "0,0,1,1,1000,0,10,0",
+        "atomic rollback leaked mutations into original state"
+    );
+
+    // Positive control: committing step updates the linear state cleanly.
+    ctx.step_linear_atomic(&commit_fn, ()).unwrap();
+    let after_commit: String = ctx.borrow_linear(&read_fn, ()).unwrap();
+    assert_eq!(after_commit, "42,0,777,1,1000,0,10,55");
+}
+
+#[test]
+fn perceus_non_retaining_host_callee_and_scope_never_panic() {
+    let (_rt, ctx) = runtime();
+    let global = ctx.global_object().unwrap();
+
+    // 1. Calling `scope.callee()` inside a non-retaining host callback must not panic.
+    let callee_fn = ctx
+        .new_function(
+            FunctionOptions::new("inspectCallee")
+                .length(1)
+                .non_retaining(true),
+            |scope: &mut quickjs_oxide::Scope<'_>| {
+                let c = scope.callee();
+                let name: String = scope.get(c.as_object(), "name")?;
+                let arg0 = scope.arg(0);
+                let s = arg0
+                    .as_js_string()
+                    .map(|x| x.to_utf8_lossy())
+                    .unwrap_or_default();
+                Ok(Value::from(
+                    JsString::try_from_utf8(&format!("{name}:{s}")).unwrap(),
+                ))
+            },
+        )
+        .unwrap();
+    ctx.set(&global, "inspectCallee", callee_fn).unwrap();
+
+    // 2. Calling `scope.new_object()` / `scope.global_object()` inside a non-retaining
+    // callback returns an error cleanly instead of panicking on `hold()`.
+    let obj_fn = ctx
+        .new_function(
+            FunctionOptions::new("tryAllocObj").non_retaining(true),
+            |scope: &mut quickjs_oxide::Scope<'_>| {
+                let g = scope.global_object()?;
+                Ok(Value::Object(g))
+            },
+        )
+        .unwrap();
+    ctx.set(&global, "tryAllocObj", obj_fn).unwrap();
+
+    let out: String = ctx
+        .eval_as(
+            r#"
+            const ok = inspectCallee("hello");
+            let caught = "";
+            try { tryAllocObj(); } catch (e) { caught = String(e); }
+            let caughtArg = "";
+            try { inspectCallee({ a: 1 }); } catch (e) { caughtArg = String(e); }
+            `${ok}|${caught.includes("non-retaining")}|${caughtArg.includes("non-retaining")}`
+            "#,
+        )
+        .unwrap();
+    assert_eq!(out, "inspectCallee:hello|true|true");
+}
+
+#[test]
+fn perceus_array_with_eval_order_matches_off() {
+    use quickjs_oxide::EvalOptions;
+
+    let src = r#"
+        function runCase() {
+            const log: string[] = [];
+            const arr = [10, 20, 30];
+            Object.defineProperty(arr, "with", {
+                configurable: true,
+                get() {
+                    log.push("get-with");
+                    return Array.prototype.with;
+                },
+            });
+            function nextIdx() {
+                log.push("idx");
+                return 1;
+            }
+            function nextVal() {
+                log.push("val");
+                arr[0] = 99;
+                return 200;
+            }
+            const out = arr.with(nextIdx(), nextVal());
+            return `${log.join(",")}|${out.join(",")}`;
+        }
+        runCase()
+    "#;
+    let eval = |perceus: bool| -> String {
+        let (_rt, ctx) = runtime();
+        let opts = EvalOptions::new("arr_with_order.ts")
+            .typescript()
+            .with_perceus(perceus);
+        ctx.eval_with_options(src, &opts)
+            .unwrap()
+            .as_js_string()
+            .unwrap()
+            .to_utf8_lossy()
+    };
+    let on = eval(true);
+    let off = eval(false);
+    assert_eq!(on, off, "Array.with() eval order diverged under Perceus");
+    assert_eq!(on, "get-with,idx,val|99,200,30");
+}

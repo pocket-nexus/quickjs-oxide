@@ -192,9 +192,9 @@ export function __pui_resetAllKernelState(): void {
   currentPhase = "idle";
 }
 
-export function __pui_notifyRecoverError(message: string): void {
-  __pui_session.rollbackFx?.();
-  __pui_session.onError?.(new Error(message), { phase: "step", recovered: true });
+export function __pui_notifyRecoverError(message: string, view?: boolean): void {
+  if (!view) __pui_session.rollbackFx?.();
+  __pui_session.onError?.(new Error(message), { phase: view ? "view" : "step", recovered: !view });
 }
 
 export function __pui_setCompiledTxId(txFn: unknown, id: number, name?: string): void {
@@ -364,7 +364,7 @@ export function __pui_txAot<D, Rest extends unknown[]>(
 export interface AotCompiledBootSpec<M> {
   readonly schema: string;
   readonly init: () => M;
-  readonly compiledStep: (model: M) => M;
+  readonly compiledStep: (model: M, limit?: number) => M;
   readonly compiledView: (model: M) => void;
   readonly compiledCheckpoint: (model: M) => void;
   readonly onRecover: (message: string) => M;
@@ -392,7 +392,7 @@ export interface AotBootSpec<M> {
     argStart: number,
     argCount: number,
   ) => M;
-  readonly compiledStep?: (model: M) => M;
+  readonly compiledStep?: (model: M, limit?: number) => M;
   readonly mount?: (model: M) => void;
   readonly patch?: (model: M) => void;
   readonly compiledView?: (model: M) => void;
@@ -598,6 +598,7 @@ export function __pui_bootAot<M>(spec: AotCompiledBootSpec<M>): PuiMountedApp<M>
 
     encode: spec.encode,
     decode: spec.decode,
+    __pui_qLen: __pui_queueSize,
   };
 
   if (bh.snapshotWorkspacesJson) {
@@ -608,6 +609,9 @@ export function __pui_bootAot<M>(spec: AotCompiledBootSpec<M>): PuiMountedApp<M>
   }
   if (devtoolsOn || Boolean(host?.__pui_testHarness)) {
     protocolApp.__pui_devtoolsSnapshot = drainDevtoolsJson;
+  }
+  if (onErrorFn !== undefined) {
+    protocolApp.__pui_onViewErr = __pui_notifyRecoverError;
   }
 
   if (host && typeof host.__pui_mount === "function" && !host.__pui_testHarness) {
@@ -750,9 +754,10 @@ export function __pui_boot<M>(spec: AotBootSpec<M>): PuiMountedApp<M> {
 
     step:
       spec.compiledStep ??
-      ((model: M): M => {
-        const toDrain = __pui_queueSize();
+      ((model: M, limit?: number): M => {
+        let toDrain = __pui_queueSize();
         if (toDrain === 0) return model;
+        if (limit === 1) toDrain = 1;
         __pui_recordMessages(toDrain);
 
         let cur = model;
@@ -889,6 +894,9 @@ export function __pui_boot<M>(spec: AotBootSpec<M>): PuiMountedApp<M> {
           __pui_devtoolsSnapshot: drainDevtoolsJson,
         }
       : {}),
+
+    __pui_qLen: __pui_queueSize,
+    ...(onErrorFn !== undefined ? { __pui_onViewErr: __pui_notifyRecoverError } : {}),
   };
 
   if (host && typeof host.__pui_mount === "function" && !host.__pui_testHarness) {

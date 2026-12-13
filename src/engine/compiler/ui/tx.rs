@@ -1023,6 +1023,16 @@ impl<'a> UpdaterCache<'a> {
                 b.emit(Instruction::Lt);
                 b.emit_jump(JumpOp::IfFalse, oob);
 
+                // Truncate in-bounds fractional indices toward zero (matches Reference `splice`).
+                b.emit(Instruction::GetArg(1));
+                b.push_i32(0);
+                b.emit(Instruction::BitOr);
+                b.emit(Instruction::PutArg(1));
+                b.emit(Instruction::GetArg(2));
+                b.push_i32(0);
+                b.emit(Instruction::BitOr);
+                b.emit(Instruction::PutArg(2));
+
                 b.emit(Instruction::GetArg(1));
                 b.emit(Instruction::GetArg(2));
                 b.emit(Instruction::StrictEq);
@@ -5846,6 +5856,7 @@ fn try_rewrite_draft_mutation_at(
                 | "swap"
                 | "move"
                 | "reverse"
+                | "sortBy"
         ) && let Some(next_c) = try_rewrite_draft_array_method(
             prog,
             layout,
@@ -6036,9 +6047,9 @@ fn try_rewrite_draft_array_method(
     };
     let stmt_end = call_pc + 1 + usize::from(is_dropped);
 
-    // Check if `removeWhere` passes an inline arrow `(t, [idx]) => ...` so we can inline the
-    // reverse `removeAt` loop directly in `fn_id` with zero closure allocation and zero `SubtreeEscape`!
-    let inline_remove_where_fid = if method_name == "removeWhere" && argc == 1 {
+    // Check if `removeWhere` or `sortBy` passes an inline arrow `(t, [idx]) => ...` so we can
+    // inline it directly in `fn_id` with zero closure allocation and zero `SubtreeEscape`!
+    let inline_callback_fid = if matches!(method_name, "removeWhere" | "sortBy") && argc == 1 {
         let func = &prog.modules[mod_id].tree.functions[fn_id];
         let ar = &arg_ranges[0];
         let non_noop: Vec<&IrOp> = func.ops[ar.clone()]
@@ -6066,10 +6077,10 @@ fn try_rewrite_draft_array_method(
         None
     };
 
-    // Evaluate all arguments into scratch locals FIRST (skipping inline `removeWhere` arrow)
+    // Evaluate all arguments into scratch locals FIRST (skipping inline `removeWhere` / `sortBy` arrow)
     let mut rep = Vec::new();
     let mut arg_tmps = Vec::with_capacity(argc);
-    if inline_remove_where_fid.is_none() {
+    if inline_callback_fid.is_none() {
         for ar in &arg_ranges {
             let t = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
             push_relocated_slice(
@@ -6253,8 +6264,8 @@ fn try_rewrite_draft_array_method(
             });
             shapes_emitted.push(format!("array-{method_name}:{upd_name}"));
         }
-        "removeWhere" if inline_remove_where_fid.is_some() => {
-            let pred_fid = inline_remove_where_fid.expect("checked Some");
+        "removeWhere" if inline_callback_fid.is_some() => {
+            let pred_fid = inline_callback_fid.expect("checked Some");
             let (rem_name, rem_loc) =
                 cache.ensure_nested_array_op(slice_ty, prefix_names, "removeAt", mod_id, span)?;
             let rem_cv = bind_bundle_local_in_module_fn(
@@ -6424,6 +6435,465 @@ fn try_rewrite_draft_array_method(
             rep[exit_jf_pos].op = IrOp::Bytecode(Instruction::IfFalse(end_pos as u32));
             shapes_emitted.push(format!("array-removeWhere-inline:{rem_name}"));
         }
+        "sortBy" => {
+            if inline_callback_fid.is_none() && arg_tmps.is_empty() {
+                return Ok(None);
+            }
+            let (swap_name, swap_loc) =
+                cache.ensure_nested_array_op(slice_ty, prefix_names, "swap", mod_id, span)?;
+            let swap_cv = bind_bundle_local_in_module_fn(
+                prog,
+                extra_closures,
+                mod_id,
+                fn_id,
+                swap_loc,
+                &swap_name,
+            )?;
+            let len_c = ensure_ir_string_const(
+                &mut prog.modules[mod_id].tree.functions[fn_id],
+                JsString::from_static("length"),
+            )
+            .map_err(|e| e.to_string())?;
+            let len_tmp = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+            let keys_tmp = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+            let i_tmp = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+            let j_tmp = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+            let key_res_tmp = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+            let ktmp_loc = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+
+            // `len_tmp = d.f0...arr.length`
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetArg(0)),
+                pc_site: None,
+            });
+            for &kc in prefix_keys {
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetField(kc)),
+                    pc_site: None,
+                });
+            }
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetField(len_c)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PutLocal(len_tmp)),
+                pc_site: None,
+            });
+
+            // If `len_tmp <= 1`, nothing to sort.
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(len_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PushI32(1)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::Gt),
+                pc_site: None,
+            });
+            let skip_sort_jf = rep.len();
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::IfFalse(0)),
+                pc_site: None,
+            });
+
+            // `keys_tmp = []; for (i = 0; i < len; i++) keys[i] = keyFn(arr[i]);`
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::ArrayFrom(0)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PutLocal(keys_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PushI32(0)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PutLocal(i_tmp)),
+                pc_site: None,
+            });
+            let k_top = rep.len();
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(i_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(len_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::Lt),
+                pc_site: None,
+            });
+            let k_exit_jf = rep.len();
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::IfFalse(0)),
+                pc_site: None,
+            });
+
+            if let Some(key_fid) = inline_callback_fid {
+                inline_remove_where_predicate_ops(
+                    prog,
+                    mod_id,
+                    fn_id,
+                    key_fid,
+                    prefix_keys,
+                    i_tmp,
+                    key_res_tmp,
+                    &mut rep,
+                )?;
+            } else {
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[0])),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetArg(0)),
+                    pc_site: None,
+                });
+                for &kc in prefix_keys {
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetField(kc)),
+                        pc_site: None,
+                    });
+                }
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(i_tmp)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetArrayEl),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Call(1)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutLocal(key_res_tmp)),
+                    pc_site: None,
+                });
+            }
+
+            // `keys_tmp[i_tmp] = key_res_tmp`
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(keys_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(i_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(key_res_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PutArrayEl),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(i_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PushI32(1)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::Add),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PutLocal(i_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::Goto(k_top as u32)),
+                pc_site: None,
+            });
+
+            // Stable in-place adjacent-swap insertion sort via linear `swap_cv(d, j, j + 1)`:
+            //   for (i = 1; i < len; i++) {
+            //     for (j = i - 1; j >= 0 && keys[j] > keys[j + 1]; j--) {
+            //       swap(keys[j], keys[j + 1]);
+            //       d = swap_cv(d, j, j + 1);
+            //     }
+            //   }
+            let o_init = rep.len();
+            rep[k_exit_jf].op = IrOp::Bytecode(Instruction::IfFalse(o_init as u32));
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PushI32(1)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PutLocal(i_tmp)),
+                pc_site: None,
+            });
+            let o_top = rep.len();
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(i_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(len_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::Lt),
+                pc_site: None,
+            });
+            let o_exit_jf = rep.len();
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::IfFalse(0)),
+                pc_site: None,
+            });
+
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(i_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PushI32(1)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::Sub),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PutLocal(j_tmp)),
+                pc_site: None,
+            });
+
+            let w_top = rep.len();
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(j_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PushI32(0)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::Gte),
+                pc_site: None,
+            });
+            let w_exit_jf1 = rep.len();
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::IfFalse(0)),
+                pc_site: None,
+            });
+
+            // keys[j] > keys[j + 1]
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(keys_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(j_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetArrayEl),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(keys_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(j_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PushI32(1)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::Add),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetArrayEl),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::Gt),
+                pc_site: None,
+            });
+            let w_exit_jf2 = rep.len();
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::IfFalse(0)),
+                pc_site: None,
+            });
+
+            // ktmp = keys[j]; keys[j] = keys[j + 1]; keys[j + 1] = ktmp;
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(keys_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(j_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetArrayEl),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PutLocal(ktmp_loc)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(keys_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(j_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(keys_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(j_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PushI32(1)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::Add),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetArrayEl),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PutArrayEl),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(keys_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(j_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PushI32(1)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::Add),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(ktmp_loc)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PutArrayEl),
+                pc_site: None,
+            });
+
+            // d = swap_cv(d, j, j + 1)
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetVarRef(swap_cv)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetArg(0)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(j_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(j_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PushI32(1)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::Add),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::Call(3)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PutArg(0)),
+                pc_site: None,
+            });
+
+            // j--
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(j_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PushI32(1)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::Sub),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PutLocal(j_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::Goto(w_top as u32)),
+                pc_site: None,
+            });
+
+            let w_done = rep.len();
+            rep[w_exit_jf1].op = IrOp::Bytecode(Instruction::IfFalse(w_done as u32));
+            rep[w_exit_jf2].op = IrOp::Bytecode(Instruction::IfFalse(w_done as u32));
+
+            // i++
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(i_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PushI32(1)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::Add),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PutLocal(i_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::Goto(o_top as u32)),
+                pc_site: None,
+            });
+
+            let sort_done = rep.len();
+            rep[skip_sort_jf].op = IrOp::Bytecode(Instruction::IfFalse(sort_done as u32));
+            rep[o_exit_jf].op = IrOp::Bytecode(Instruction::IfFalse(sort_done as u32));
+            shapes_emitted.push(format!("array-sortBy-inline:{swap_name}"));
+        }
         "truncate" | "removeAt" | "removeWhere" => {
             if arg_tmps.is_empty() {
                 return Ok(None);
@@ -6580,36 +7050,44 @@ fn try_rewrite_draft_array_method(
                     pc_site: None,
                 });
 
-                // Compute `start_tmp = actualStart` in `0..=len_tmp`:
-                //   start_tmp = 0;
-                //   if (raw < 0) { if (raw > -len) start_tmp = len + (raw | 0); }
-                //   else if (raw > 0) { start_tmp = (raw >= len) ? len : (raw | 0); }
+                // Compute `start_tmp = actualStart` in `0..=len_tmp` using exact ES
+                // `ToIntegerOrInfinity(raw)` semantics (so e.g. `-0.5` truncates to `0`, NOT `len`):
+                //   if (raw >= len) start_tmp = len;
+                //   else if (raw <= -len) start_tmp = 0;
+                //   else { let t = raw | 0; start_tmp = (t < 0) ? (len + t) : t; }
                 rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::PushI32(0)),
+                    op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[0])),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(len_tmp)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Gte),
+                    pc_site: None,
+                });
+                let jf_lt_len = rep.len();
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::IfFalse(0)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(len_tmp)),
                     pc_site: None,
                 });
                 rep.push(SpannedIrOp {
                     op: IrOp::Bytecode(Instruction::PutLocal(start_tmp)),
                     pc_site: None,
                 });
+                let jmp_start_done_1 = rep.len();
                 rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[0])),
+                    op: IrOp::Bytecode(Instruction::Goto(0)),
                     pc_site: None,
                 });
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::PushI32(0)),
-                    pc_site: None,
-                });
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::Lt),
-                    pc_site: None,
-                });
-                let jf_not_neg = rep.len();
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::IfFalse(0)),
-                    pc_site: None,
-                });
-                // raw < 0: if (raw > -len) start_tmp = len + (raw | 0)
+
+                let check_neg_clamp = rep.len();
+                rep[jf_lt_len].op = IrOp::Bytecode(Instruction::IfFalse(check_neg_clamp as u32));
                 rep.push(SpannedIrOp {
                     op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[0])),
                     pc_site: None,
@@ -6623,83 +7101,16 @@ fn try_rewrite_draft_array_method(
                     pc_site: None,
                 });
                 rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::Gt),
+                    op: IrOp::Bytecode(Instruction::Lte),
                     pc_site: None,
                 });
-                let jf_neg_clamped = rep.len();
+                let jf_in_range = rep.len();
                 rep.push(SpannedIrOp {
                     op: IrOp::Bytecode(Instruction::IfFalse(0)),
-                    pc_site: None,
-                });
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::GetLocal(len_tmp)),
-                    pc_site: None,
-                });
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[0])),
                     pc_site: None,
                 });
                 rep.push(SpannedIrOp {
                     op: IrOp::Bytecode(Instruction::PushI32(0)),
-                    pc_site: None,
-                });
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::BitOr),
-                    pc_site: None,
-                });
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::Add),
-                    pc_site: None,
-                });
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::PutLocal(start_tmp)),
-                    pc_site: None,
-                });
-                let jmp_start_done_1 = rep.len();
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::Goto(0)),
-                    pc_site: None,
-                });
-
-                let pos_branch = rep.len();
-                rep[jf_not_neg].op = IrOp::Bytecode(Instruction::IfFalse(pos_branch as u32));
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[0])),
-                    pc_site: None,
-                });
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::PushI32(0)),
-                    pc_site: None,
-                });
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::Gt),
-                    pc_site: None,
-                });
-                let jf_not_pos = rep.len();
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::IfFalse(0)),
-                    pc_site: None,
-                });
-                // raw > 0: if (raw >= len) start_tmp = len else start_tmp = raw | 0
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[0])),
-                    pc_site: None,
-                });
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::GetLocal(len_tmp)),
-                    pc_site: None,
-                });
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::Gte),
-                    pc_site: None,
-                });
-                let jf_pos_lt_len = rep.len();
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::IfFalse(0)),
-                    pc_site: None,
-                });
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::GetLocal(len_tmp)),
                     pc_site: None,
                 });
                 rep.push(SpannedIrOp {
@@ -6711,8 +7122,10 @@ fn try_rewrite_draft_array_method(
                     op: IrOp::Bytecode(Instruction::Goto(0)),
                     pc_site: None,
                 });
-                let pos_lt_len = rep.len();
-                rep[jf_pos_lt_len].op = IrOp::Bytecode(Instruction::IfFalse(pos_lt_len as u32));
+
+                // `-len < raw < len` (or `NaN`): `t = raw | 0` truncates toward zero (`NaN | 0 === 0`).
+                let in_range_branch = rep.len();
+                rep[jf_in_range].op = IrOp::Bytecode(Instruction::IfFalse(in_range_branch as u32));
                 rep.push(SpannedIrOp {
                     op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[0])),
                     pc_site: None,
@@ -6729,12 +7142,44 @@ fn try_rewrite_draft_array_method(
                     op: IrOp::Bytecode(Instruction::PutLocal(start_tmp)),
                     pc_site: None,
                 });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(start_tmp)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PushI32(0)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Lt),
+                    pc_site: None,
+                });
+                let jf_trunc_nonneg = rep.len();
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::IfFalse(0)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(len_tmp)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(start_tmp)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Add),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutLocal(start_tmp)),
+                    pc_site: None,
+                });
 
                 let start_done = rep.len();
-                rep[jf_neg_clamped].op = IrOp::Bytecode(Instruction::IfFalse(start_done as u32));
                 rep[jmp_start_done_1].op = IrOp::Bytecode(Instruction::Goto(start_done as u32));
-                rep[jf_not_pos].op = IrOp::Bytecode(Instruction::IfFalse(start_done as u32));
                 rep[jmp_start_done_2].op = IrOp::Bytecode(Instruction::Goto(start_done as u32));
+                rep[jf_trunc_nonneg].op = IrOp::Bytecode(Instruction::IfFalse(start_done as u32));
 
                 // `max_del_tmp = len_tmp - start_tmp`
                 rep.push(SpannedIrOp {
@@ -9540,6 +9985,7 @@ pub(crate) fn synthesize_step_pipeline(
             .alloc_local(Some("__pui_app_step"), false, false, TsTypeHint::Unknown)?;
     let mut ab = StackFnBuilder::new(Some("__pui_app_step"));
     ab.add_param("m", root_hint)?;
+    ab.add_param("limit", TsTypeHint::Unknown)?;
     ab.set_return_hint(root_hint);
 
     let to_drain_loc = ab.alloc_local(Some("toDrain"), false, false, TsTypeHint::Number)?;
@@ -9634,6 +10080,15 @@ pub(crate) fn synthesize_step_pipeline(
     ab.emit(Instruction::Return);
 
     ab.bind_label(has_work_lbl)?;
+    let no_limit_lbl = ab.new_label();
+    ab.emit(Instruction::GetArg(1));
+    ab.push_i32(1);
+    ab.emit(Instruction::StrictEq);
+    ab.emit_jump(JumpOp::IfFalse, no_limit_lbl);
+    ab.push_i32(1);
+    ab.emit(Instruction::PutLocal(to_drain_loc));
+    ab.bind_label(no_limit_lbl)?;
+
     ab.emit(Instruction::GetVarRef(rm_cv));
     ab.emit(Instruction::GetLocal(to_drain_loc));
     ab.emit(Instruction::Call(1));

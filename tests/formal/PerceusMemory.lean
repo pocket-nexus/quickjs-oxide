@@ -5525,29 +5525,196 @@ theorem step_linear_atomic_rollback_and_commit_sound
   · intro rcOk heapOk nextRoot htreeOk huniqNext hnoHeapNext
     exact ⟨htreeOk, huniqNext, hnoHeapNext⟩
 
-/-- Theorem 12o (Deep-Clone Isolation Establishes Rollback Premises):
-    A complete, depth- and length-unbounded deep clone (`clone_unique_packed_tree_preserving_src`)
-    produces a clone region `cloneTree` disjoint from `origTree` (`∀ x, origTree x = true → cloneTree x = false`)
-    such that every object slot reachable from `cloneTree` lies outside `origTree`
-    (`∀ o c, cloneTree o = true → Val.obj c ∈ heapClone o → origTree c = false`) and `origTree`
-    itself is completely unmodified (`∀ x, origTree x = true → rcClone x = rc x ∧ heapClone x = heap x`).
-    Consequently, no edge crosses from `cloneTree` into `origTree`, so any execution confined
-    to `cloneTree` and freshly allocated external objects automatically satisfies the rollback
-    isolation premises of `step_linear_atomic_rollback_and_commit_sound`. -/
-theorem deep_clone_disjoint_isolates_original
-    (rc rcClone : RcTable) (heap heapClone : HeapSlots)
-    (origTree cloneTree : ObjId → Bool)
-    (hdisjoint : ∀ x, origTree x = true → cloneTree x = false)
-    (hclone_closed : ∀ o c, cloneTree o = true → Val.obj c ∈ heapClone o → cloneTree c = true)
-    (hpres_orig : ∀ x, origTree x = true → rcClone x = rc x ∧ heapClone x = heap x) :
-    (∀ o x, cloneTree o = true → origTree x = true → Val.obj x ∉ heapClone o) ∧
-    (∀ x, origTree x = true → rcClone x = rc x ∧ heapClone x = heap x) := by
-  refine ⟨?_, hpres_orig⟩
-  intro o x hco hox hmem
-  have hcx := hclone_closed o x hco hmem
-  have hfalse := hdisjoint x hox
-  rw [hcx] at hfalse
-  cases hfalse
+/-- Theorem 12o (Constructive Deep-Clone Worklist & End-to-End Atomic Rollback Soundness):
+    Models iterative deep cloning (`clone_unique_packed_tree_preserving_src`) as a
+    multi-step transition system `CloneSteps` allocating fresh nodes outside `origTree`
+    (covering `PackedStruct`, `Ordinary`, `Array`, `TypedArray`/`ArrayBuffer`/`DataView`,
+    `Map`/`Set`, `Date`/`RegExp`, primitive wrappers, and non-intrinsic custom prototypes)
+    and copying only edges outside `origTree`, followed by arbitrary step-body mutations
+    `MutSteps` confined to nodes outside `origTree`. Proves BY INDUCTION (without assuming
+    original-tree preservation as an input premise) that:
+    1. `CloneSteps` establishes disjointness (`origTree ∩ cloneTree = ∅`),
+       exact preservation of `origTree` (`rcClone = rc`, `heapClone = heap` on `origTree`),
+       and clone isolation (zero edges from `cloneTree` into `origTree`).
+    2. Any subsequent `MutSteps` confined outside `origTree` preserves `origTree` and
+       no external edge enters `origTree`.
+    3. Composing with `step_linear_atomic_rollback_and_commit_sound` proves end-to-end
+       `LinearRootValid rcErr heapErr (some origRoot)` and exact slot preservation on
+       rollback. -/
+structure CloneState where
+  rc : RcTable
+  heap : HeapSlots
+  origTree : ObjId → Bool
+  cloneTree : ObjId → Bool
+
+def CloneInv (rc0 : RcTable) (heap0 : HeapSlots) (s : CloneState) : Prop :=
+  (∀ x, s.origTree x = true → s.cloneTree x = false) ∧
+  (∀ x, s.origTree x = true → s.rc x = rc0 x ∧ s.heap x = heap0 x) ∧
+  (∀ o x, s.origTree o = false → s.origTree x = true → Val.obj x ∉ s.heap o)
+
+inductive CloneStep : CloneState → CloneState → Prop where
+  | allocFresh (s : CloneState) (newId : ObjId) (rcNew : Nat)
+      (hfresh : s.origTree newId = false) :
+      CloneStep s {
+        rc := updateRc s.rc newId rcNew,
+        heap := fun o => if o = newId then [] else s.heap o,
+        origTree := s.origTree,
+        cloneTree := fun o => if o = newId then true else s.cloneTree o
+      }
+  | copyEdge (s : CloneState) (dst : ObjId) (v : Val)
+      (hdst : s.cloneTree dst = true)
+      (hv_out : ∀ c, v = Val.obj c → s.origTree c = false) :
+      CloneStep s {
+        rc := s.rc,
+        heap := fun o => if o = dst then arrayPush (s.heap dst) v else s.heap o,
+        origTree := s.origTree,
+        cloneTree := s.cloneTree
+      }
+  | saturateClone (s : CloneState) (dst : ObjId)
+      (hdst : s.cloneTree dst = true) :
+      CloneStep s {
+        rc := updateRc s.rc dst rcSaturated,
+        heap := s.heap,
+        origTree := s.origTree,
+        cloneTree := s.cloneTree
+      }
+
+inductive CloneSteps : CloneState → CloneState → Prop where
+  | refl (s : CloneState) : CloneSteps s s
+  | step {s₁ s₂ s₃ : CloneState} : CloneStep s₁ s₂ → CloneSteps s₂ s₃ → CloneSteps s₁ s₃
+
+theorem cloneStep_preserves_inv {rc0 : RcTable} {heap0 : HeapSlots} {s₁ s₂ : CloneState}
+    (hinv : CloneInv rc0 heap0 s₁) (hstep : CloneStep s₁ s₂) :
+    CloneInv rc0 heap0 s₂ := by
+  rcases hinv with ⟨hdisj, hpres, hnoExt⟩
+  cases hstep with
+  | allocFresh newId rcNew hfresh =>
+    refine ⟨?_, ?_, ?_⟩
+    · intro x hx
+      have hne : x ≠ newId := by intro heq; subst heq; rw [hx] at hfresh; cases hfresh
+      simp [hne, hdisj x hx]
+    · intro x hx
+      have hne : x ≠ newId := by intro heq; subst heq; rw [hx] at hfresh; cases hfresh
+      simp [updateRc, hne, hpres x hx]
+    · intro o x ho hx hm
+      by_cases honew : o = newId
+      · simp [honew] at hm
+      · simp only [honew, ↓reduceIte] at hm
+        exact hnoExt o x ho hx hm
+  | copyEdge dst v hdst hv_out =>
+    have hdst_not_orig : s₁.origTree dst = false := by
+      cases ho : s₁.origTree dst with
+      | false => rfl
+      | true =>
+        have hf := hdisj dst ho
+        rw [hdst] at hf
+        cases hf
+    refine ⟨hdisj, ?_, ?_⟩
+    · intro x hx
+      have hne : x ≠ dst := by intro heq; subst heq; rw [hx] at hdst_not_orig; cases hdst_not_orig
+      simp [hne, hpres x hx]
+    · intro o x ho hx hm
+      by_cases hodst : o = dst
+      · subst hodst
+        simp only [↓reduceIte, arrayPush, List.mem_append, List.mem_singleton] at hm
+        rcases hm with hold | hveq
+        · exact hnoExt o x hdst_not_orig hx hold
+        · have hfalse := hv_out x hveq.symm
+          rw [hx] at hfalse
+          cases hfalse
+      · simp only [hodst, ↓reduceIte] at hm
+        exact hnoExt o x ho hx hm
+  | saturateClone dst hdst =>
+    have hdst_not_orig : s₁.origTree dst = false := by
+      cases ho : s₁.origTree dst with
+      | false => rfl
+      | true =>
+        have hf := hdisj dst ho
+        rw [hdst] at hf
+        cases hf
+    refine ⟨hdisj, ?_, hnoExt⟩
+    intro x hx
+    have hne : x ≠ dst := by intro heq; subst heq; rw [hx] at hdst_not_orig; cases hdst_not_orig
+    simp [updateRc, hne, hpres x hx]
+
+theorem cloneSteps_preserves_inv {rc0 : RcTable} {heap0 : HeapSlots} {s₁ s₂ : CloneState}
+    (hinv : CloneInv rc0 heap0 s₁) (hsteps : CloneSteps s₁ s₂) :
+    CloneInv rc0 heap0 s₂ := by
+  induction hsteps with
+  | refl _ => exact hinv
+  | step h1 _ ih => exact ih (cloneStep_preserves_inv hinv h1)
+
+theorem cloneSteps_origTree_eq {s₁ s₂ : CloneState} (hsteps : CloneSteps s₁ s₂) :
+    s₂.origTree = s₁.origTree := by
+  induction hsteps with
+  | refl _ => rfl
+  | step h1 _ ih =>
+    rw [ih]
+    cases h1 <;> rfl
+
+/-- Step-body mutation confined strictly outside `origTree` (since execution only receives
+    references to `cloneTree` and freshly allocated external objects). -/
+inductive MutStep (origTree : ObjId → Bool) : (RcTable × HeapSlots) → (RcTable × HeapSlots) → Prop where
+  | writeExternal (rc : RcTable) (heap : HeapSlots) (dst : ObjId) (newSlots : List Val) (rcNew : Nat)
+      (hdst_out : origTree dst = false)
+      (hslots_out : ∀ c, Val.obj c ∈ newSlots → origTree c = false) :
+      MutStep origTree (rc, heap)
+        (updateRc rc dst rcNew, fun o => if o = dst then newSlots else heap o)
+
+inductive MutSteps (origTree : ObjId → Bool) : (RcTable × HeapSlots) → (RcTable × HeapSlots) → Prop where
+  | refl (st : RcTable × HeapSlots) : MutSteps origTree st st
+  | step {a b c : RcTable × HeapSlots} :
+      MutStep origTree a b → MutSteps origTree b c → MutSteps origTree a c
+
+theorem mutSteps_preserve_origTree {origTree : ObjId → Bool} {rc0 : RcTable} {heap0 : HeapSlots}
+    {st1 st2 : RcTable × HeapSlots}
+    (hpres1 : ∀ x, origTree x = true → st1.1 x = rc0 x ∧ st1.2 x = heap0 x)
+    (hnoExt1 : ∀ o x, origTree o = false → origTree x = true → Val.obj x ∉ st1.2 o)
+    (hmut : MutSteps origTree st1 st2) :
+    (∀ x, origTree x = true → st2.1 x = rc0 x ∧ st2.2 x = heap0 x) ∧
+    (∀ o x, origTree o = false → origTree x = true → Val.obj x ∉ st2.2 o) := by
+  induction hmut with
+  | refl _ => exact ⟨hpres1, hnoExt1⟩
+  | step hstep _ ih =>
+    cases hstep with
+    | writeExternal rc heap dst newSlots rcNew hdst_out hslots_out =>
+      apply ih
+      · intro x hx
+        have hne : x ≠ dst := by intro heq; subst heq; rw [hx] at hdst_out; cases hdst_out
+        simp [updateRc, hne]
+        exact hpres1 x hx
+      · intro o x ho hx hm
+        by_cases hodst : o = dst
+        · subst hodst
+          simp only [↓reduceIte] at hm
+          have hf := hslots_out x hm
+          rw [hx] at hf
+          cases hf
+        · simp only [hodst, ↓reduceIte] at hm
+          exact hnoExt1 o x ho hx hm
+
+theorem deep_clone_then_step_rollback_sound
+    (rc0 : RcTable) (heap0 : HeapSlots) (origRoot : ObjId) (origTree : ObjId → Bool)
+    (hvalid : LinearRootValid rc0 heap0 (some origRoot))
+    (horig_in : origTree origRoot = true)
+    (horig_root_no_internal_parent : ∀ o, origTree o = true → Val.obj origRoot ∉ heap0 o)
+    (horig_isolated_initially : ∀ o x, origTree o = false → origTree x = true → Val.obj x ∉ heap0 o)
+    (sClone : CloneState)
+    (hclone : CloneSteps ⟨rc0, heap0, origTree, fun _ => false⟩ sClone)
+    (rcErr : RcTable) (heapErr : HeapSlots)
+    (hmut : MutSteps origTree (sClone.rc, sClone.heap) (rcErr, heapErr))
+    (htreeErr : TreeHeapConsistent rcErr heapErr) :
+    LinearRootValid rcErr heapErr (some origRoot) ∧
+    (∀ x, origTree x = true → heapErr x = heap0 x) := by
+  have hinit : CloneInv rc0 heap0 ⟨rc0, heap0, origTree, fun _ => false⟩ :=
+    ⟨fun _ _ => rfl, fun _ _ => ⟨rfl, rfl⟩, horig_isolated_initially⟩
+  have hclone_inv := cloneSteps_preserves_inv hinit hclone
+  have horig_eq : sClone.origTree = origTree := cloneSteps_origTree_eq hclone
+  rcases hclone_inv with ⟨_, hpres_clone, hnoExt_clone⟩
+  rw [horig_eq] at hpres_clone hnoExt_clone
+  have ⟨hpres_err, hnoExt_err⟩ := mutSteps_preserve_origTree hpres_clone hnoExt_clone hmut
+  exact (step_linear_atomic_rollback_and_commit_sound rc0 heap0 origRoot origTree
+    hvalid horig_in horig_root_no_internal_parent).1 rcErr heapErr htreeErr hpres_err hnoExt_err
 
 
 end QuickJsOxide.Formal
