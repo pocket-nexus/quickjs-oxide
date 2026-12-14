@@ -217,6 +217,53 @@ impl UiBackend for JsCallbackUiBackend {
         Ok(())
     }
 
+    fn animate(
+        &mut self,
+        id: u32,
+        prop_id: u16,
+        to: f64,
+        dur_ms: u32,
+        easing: u8,
+        delay_ms: u32,
+    ) -> Result<i32, UiHostError> {
+        self.inner.set_prop(id, prop_id, to)?;
+        self.host_ops += 1;
+        if let Some(val) = call_js_method(
+            &self.js_host,
+            "animate",
+            &[
+                JsValue::from(id),
+                JsValue::from(prop_id),
+                JsValue::from_f64(to),
+                JsValue::from(dur_ms),
+                JsValue::from(easing),
+                JsValue::from(delay_ms),
+            ],
+        ) {
+            if let Some(anim_id) = val.as_f64()
+                && anim_id.is_finite()
+            {
+                return Ok(anim_id as i32);
+            }
+            return Ok(1);
+        }
+        let _ = call_js_method(
+            &self.js_host,
+            "setProp",
+            &[
+                JsValue::from(id),
+                JsValue::from(prop_id),
+                JsValue::from_f64(to),
+            ],
+        );
+        Ok(1)
+    }
+
+    fn cancel_anim(&mut self, anim_id: i32) -> Result<(), UiHostError> {
+        let _ = call_js_method(&self.js_host, "cancelAnim", &[JsValue::from(anim_id)]);
+        Ok(())
+    }
+
     fn set_text(&mut self, id: u32, text: &str) -> Result<(), UiHostError> {
         self.inner.set_text(id, text)?;
         let _ = call_js_method(

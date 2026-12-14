@@ -228,6 +228,170 @@ pub struct EnumeratedClassCombination {
     pub style_id: i32,
 }
 
+/// Pre-parsed PocketJS transition parameters for a canonical class literal (`contracts/spec/spec.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StyleTransitionSpec {
+    /// Bitmask over `ANIMATABLE` indices `0..=38` (`prop_anim_bit`).
+    pub mask: u64,
+    /// Duration in milliseconds (`duration-0` -> `0`, default `150`).
+    pub dur_ms: u16,
+    /// PocketJS `Easing` ordinal (`0` Linear, `1` EaseIn, `2` EaseOut, `3` EaseInOut, `4` OutBack, `5` Spring, `6` SpringBouncy).
+    pub easing: u8,
+    /// Delay in milliseconds (default `0`).
+    pub delay_ms: u16,
+}
+
+/// PocketJS `ANIMATABLE` bit index (`0..=38`) for `prop_id`, matching `contracts/spec/spec.ts::ANIMATABLE` 1:1.
+#[must_use]
+pub const fn prop_anim_bit(prop_id: i32) -> Option<u8> {
+    Some(match prop_id {
+        1 => 0,    // width
+        2 => 1,    // height
+        8 => 2,    // paddingT
+        9 => 3,    // paddingR
+        10 => 4,   // paddingB
+        11 => 5,   // paddingL
+        12 => 6,   // marginT
+        13 => 7,   // marginR
+        14 => 8,   // marginB
+        15 => 9,   // marginL
+        16 => 10,  // gap
+        22 => 11,  // basis
+        25 => 12,  // insetT
+        26 => 13,  // insetR
+        27 => 14,  // insetB
+        28 => 15,  // insetL
+        64 => 16,  // bgColor
+        65 => 17,  // gradFrom
+        66 => 18,  // gradTo
+        68 => 19,  // radius
+        69 => 20,  // opacity
+        70 => 21,  // borderColor
+        71 => 22,  // borderWidth
+        96 => 23,  // textColor
+        99 => 24,  // lineHeight
+        100 => 25, // tracking
+        128 => 26, // translateX
+        129 => 27, // translateY
+        130 => 28, // scale
+        131 => 29, // rotate
+        132 => 30, // scaleX
+        133 => 31, // scaleY
+        136 => 32, // rotateX
+        137 => 33, // rotateY
+        138 => 34, // translateZ
+        140 => 35, // arcStart
+        141 => 36, // arcSweep
+        142 => 37, // arcWidth
+        143 => 38, // skewX
+        _ => return None,
+    })
+}
+
+const ANIM_COLOR_MASK: u64 = (1 << 16) | (1 << 17) | (1 << 18) | (1 << 21) | (1 << 23);
+const ANIM_OPACITY_MASK: u64 = 1 << 20;
+const ANIM_TRANSFORM_MASK: u64 = (1 << 26)
+    | (1 << 27)
+    | (1 << 28)
+    | (1 << 29)
+    | (1 << 30)
+    | (1 << 31)
+    | (1 << 32)
+    | (1 << 33)
+    | (1 << 34)
+    | (1 << 38);
+const ANIM_DEFAULT_MASK: u64 = ANIM_COLOR_MASK | ANIM_OPACITY_MASK | ANIM_TRANSFORM_MASK;
+const ANIM_ALL_MASK: u64 = (1u64 << 39) - 1;
+
+/// Parse base-variant Tailwind motion tokens (`transition*`, `duration-*`, `delay-*`, `ease-*`)
+/// from a class string, matching PocketJS `tailwind.ts::parseMotion` 1:1.
+#[must_use]
+pub fn parse_class_transition(literal: &str) -> Option<StyleTransitionSpec> {
+    let mut saw_motion = false;
+    let mut mask_opt: Option<u64> = None;
+    let mut dur_opt: Option<u16> = None;
+    let mut delay_opt: Option<u16> = None;
+    let mut easing_opt: Option<u8> = None;
+
+    for tok in literal.split_ascii_whitespace() {
+        let (prefixes, base) = split_variant_prefixes(tok);
+        if !prefixes.is_empty() {
+            continue;
+        }
+        match base {
+            "transition" => {
+                saw_motion = true;
+                mask_opt = Some(ANIM_DEFAULT_MASK);
+                continue;
+            }
+            "transition-all" => {
+                saw_motion = true;
+                mask_opt = Some(ANIM_ALL_MASK);
+                continue;
+            }
+            "transition-colors" => {
+                saw_motion = true;
+                mask_opt = Some(ANIM_COLOR_MASK);
+                continue;
+            }
+            "transition-opacity" => {
+                saw_motion = true;
+                mask_opt = Some(ANIM_OPACITY_MASK);
+                continue;
+            }
+            "transition-transform" => {
+                saw_motion = true;
+                mask_opt = Some(ANIM_TRANSFORM_MASK);
+                continue;
+            }
+            _ => {}
+        }
+        let Some(dash) = base.find('-') else {
+            continue;
+        };
+        if dash == 0 {
+            continue;
+        }
+        let head = &base[..dash];
+        let rest = &base[dash + 1..];
+        if head == "duration" || head == "delay" {
+            if !rest.is_empty()
+                && rest.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(v) = rest.parse::<u16>()
+            {
+                saw_motion = true;
+                if head == "duration" {
+                    dur_opt = Some(v);
+                } else {
+                    delay_opt = Some(v);
+                }
+            }
+        } else if head == "ease" {
+            let e = match rest {
+                "linear" => Some(0),
+                "in" => Some(1),
+                "out" => Some(2),
+                "in-out" => Some(3),
+                "out-back" => Some(4),
+                "spring" => Some(5),
+                "spring-bouncy" => Some(6),
+                _ => None,
+            };
+            if let Some(code) = e {
+                saw_motion = true;
+                easing_opt = Some(code);
+            }
+        }
+    }
+
+    saw_motion.then(|| StyleTransitionSpec {
+        mask: mask_opt.unwrap_or(ANIM_ALL_MASK),
+        dur_ms: dur_opt.unwrap_or(150),
+        easing: easing_opt.unwrap_or(3),
+        delay_ms: delay_opt.unwrap_or(0),
+    })
+}
+
 /// One numbered canonical class-name entry written to `styles.json`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NumberedStyleEntry {
@@ -235,6 +399,7 @@ pub struct NumberedStyleEntry {
     pub classes: String,
     pub tokens: Vec<String>,
     pub locations: Vec<StyleLocation>,
+    pub transition: Option<StyleTransitionSpec>,
 }
 
 /// Finalized output of [`StyleNumberer`].
@@ -450,12 +615,14 @@ impl StyleNumberer {
             .split_ascii_whitespace()
             .map(str::to_owned)
             .collect();
+        let transition = parse_class_transition(&canonical);
         let locations = location.into_iter().collect();
         self.entries.push(NumberedStyleEntry {
             id: next_id,
             classes: canonical.clone(),
             tokens,
             locations,
+            transition,
         });
         self.canonical_to_id.insert(canonical, next_id);
         Ok(i32::from(next_id))

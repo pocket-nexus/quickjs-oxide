@@ -454,6 +454,30 @@ pub trait UiBackend {
     /// Sets numeric property `prop_id` on `id` (colors and enums travel as integer bits).
     fn set_prop(&mut self, id: u32, prop_id: u16, value: f64) -> Result<(), UiHostError>;
 
+    /// Animates numeric property `prop_id` on `id` toward `to` over `dur_ms` with `easing` and
+    /// `delay_ms` (PocketJS `OP.animate`), returning an animation handle (`>= 0`, or `< 0` when
+    /// the host declines to animate and expects a `set_prop` fallback).
+    ///
+    /// Headless backends settle immediately to `to` via [`UiBackend::set_prop`].
+    fn animate(
+        &mut self,
+        id: u32,
+        prop_id: u16,
+        to: f64,
+        _dur_ms: u32,
+        _easing: u8,
+        _delay_ms: u32,
+    ) -> Result<i32, UiHostError> {
+        self.set_prop(id, prop_id, to)?;
+        Ok(1)
+    }
+
+    /// Cancels an active property animation handle returned by [`UiBackend::animate`]
+    /// (PocketJS `OP.cancelAnim`).
+    fn cancel_anim(&mut self, _anim_id: i32) -> Result<(), UiHostError> {
+        Ok(())
+    }
+
     /// Sets the text content of `id`.
     fn set_text(&mut self, id: u32, text: &str) -> Result<(), UiHostError>;
 
@@ -3711,6 +3735,47 @@ impl<B: UiBackend + 'static> LinearAppDriver<B> {
                         let prop_id = u16::try_from(raw_prop)
                             .map_err(|_| range_err_throw(cx, "propId out of u16 range"))?;
                         let res = s.borrow_mut().backend.set_prop(id, prop_id, value);
+                        res.map(|()| Value::UNDEFINED)
+                            .map_err(|e| host_err_throw(cx, e))
+                    }
+                })?;
+
+                bind_ui_fn(scope, ui_obj.get(), "animate", 6, {
+                    let s = Rc::clone(&shared);
+                    move |cx, call| {
+                        let id = arg_to_u32(cx, call, 0)?;
+                        let raw_prop = arg_to_u32(cx, call, 1)?;
+                        let to = arg_to_f64(cx, call, 2)?;
+                        let dur_ms = if call.argc() > 3 && !call.arg(cx, 3).is_undefined() {
+                            arg_to_u32(cx, call, 3)?
+                        } else {
+                            150
+                        };
+                        let easing = if call.argc() > 4 && !call.arg(cx, 4).is_undefined() {
+                            u8::try_from(arg_to_u32(cx, call, 4)?).unwrap_or(3)
+                        } else {
+                            3
+                        };
+                        let delay_ms = if call.argc() > 5 && !call.arg(cx, 5).is_undefined() {
+                            arg_to_u32(cx, call, 5)?
+                        } else {
+                            0
+                        };
+                        let prop_id = u16::try_from(raw_prop)
+                            .map_err(|_| range_err_throw(cx, "propId out of u16 range"))?;
+                        let res = s
+                            .borrow_mut()
+                            .backend
+                            .animate(id, prop_id, to, dur_ms, easing, delay_ms);
+                        res.map(Value::int32).map_err(|e| host_err_throw(cx, e))
+                    }
+                })?;
+
+                bind_ui_fn(scope, ui_obj.get(), "cancelAnim", 1, {
+                    let s = Rc::clone(&shared);
+                    move |cx, call| {
+                        let anim_id = arg_to_i32(cx, call, 0)?;
+                        let res = s.borrow_mut().backend.cancel_anim(anim_id);
                         res.map(|()| Value::UNDEFINED)
                             .map_err(|e| host_err_throw(cx, e))
                     }

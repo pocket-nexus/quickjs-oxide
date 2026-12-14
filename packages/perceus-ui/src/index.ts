@@ -194,6 +194,7 @@ export { __pui_flushOps } from "./kernel/cmd_buf";
 export {
   __pui_COST,
   __pui_active,
+  __pui_animProp,
   __pui_commitFrameCost,
   __pui_create,
   __pui_destroy,
@@ -210,6 +211,7 @@ export {
   __pui_setOpEncoding,
   __pui_style,
   __pui_styleId,
+  __pui_styleProp,
   __pui_text,
 } from "./kernel/host_ops";
 

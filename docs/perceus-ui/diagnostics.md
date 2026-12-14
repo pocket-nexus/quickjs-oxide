@@ -265,13 +265,18 @@ Under a finding, **Rejected** shows what a strict build rejects. The same code i
 
 ### `PUI312` — Model reference stored in local transient state or captured by a closure
 
-- **Kind:** finding. Listed by a permissive build; a strict build fails.
-- **Cause:** In a strict build no reference into the linear tree outlives the borrowing `view` call. A reference that does is a reference to an immutable value — out of date at worst — and makes that object shared.
+- **Kind:** finding. Listed by a permissive build; a strict build fails (and impossible runtime `Focus` escapes inside hoisted event closures fail every build).
+- **Cause:** No reference into the linear tree outlives the borrowing `view` call (`pre()` holds no `Model` reference when event closures fire). Inside an event handler closure, the compiler automatically hoists any pure, total scalar or string expression over `Focus<T>` that does not depend on the event parameter (such as `m.items.length`, `m.tab === "list"`, `count(m.items, ...)`, or a pure total scalar helper) and evaluates it during `view()`. Non-total expressions (`m.items[0].id`, nullable `m.sel.id` behind a runtime `if`), storing a non-scalar `Focus` slice in a handler variable or `local(...)`, or reading `Focus` after `await` cannot be safely hoisted and trigger `PUI312`.
 - **Rejected:**
   ```tsx
   const ui = local({ selectedItem: null }); // storing m.items[0]
+  <View onPress={() => { if (m.items.length > 0) pick(m, m.items[0].id); }} />
   ```
-- **Write instead:** Store the item's scalar key or ID (`selectedId: -1`) and look it up during view evaluation with `find(m.items, (it) => it.id === ui.selectedId)`.
+- **Write instead:** Store scalar IDs in `local({ selectedId: -1 })`, and compute guarded scalar values in the component body before JSX:
+  ```tsx
+  const firstId = m.items.length > 0 ? m.items[0].id : -1;
+  <View onPress={() => { if (firstId >= 0) pick(m, firstId); }} />
+  ```
 
 ### `PUI330` — An interface built as values
 
@@ -372,6 +377,22 @@ Under a finding, **Rejected** shows what a strict build rejects. The same code i
 ---
 
 ## Modules (`PUI7xx`)
+
+### `PUI705` — Application lifecycle hook (`subscriptions` or `migrate`) not wired into `defineApp`
+
+- **Kind:** finding. Listed by a permissive build; a strict build fails.
+- **Cause:** An application module exports (or defines alongside `defineApp`) a `subscriptions` or `migrate` function, yet `defineApp({ ... })` omits it and nothing calls it. Timers, frame loops, and hardware button listeners declared in an unwired `subscriptions` function would otherwise silently never execute.
+- **Rejected:**
+  ```ts
+  // src/App.tsx exports `subscriptions`, while src/main.tsx omits it:
+  import { App, init } from "./App";
+  export default defineApp({ init, view: App });
+  ```
+- **Write instead:**
+  ```ts
+  import { App, init, subscriptions } from "./App";
+  export default defineApp({ init, view: App, subscriptions });
+  ```
 
 ### `PUI710` — An import that cannot be resolved
 

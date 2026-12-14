@@ -35,8 +35,8 @@ pub fn diagnostic_kind_for_code(code: &str) -> UiDiagnosticKind {
     match code {
         "PUI130" | "PUI301" | "PUI610" | "PUI730" | "PUI810" => UiDiagnosticKind::Note,
         "PUI101" | "PUI102" | "PUI103" | "PUI104" | "PUI105" | "PUI107" | "PUI110" | "PUI111"
-        | "PUI120" | "PUI210" | "PUI212" | "PUI213" | "PUI310" | "PUI312" | "PUI502" | "PUI801"
-        | "PUI802" => UiDiagnosticKind::Finding,
+        | "PUI120" | "PUI210" | "PUI212" | "PUI213" | "PUI310" | "PUI312" | "PUI502" | "PUI705"
+        | "PUI801" | "PUI802" => UiDiagnosticKind::Finding,
         _ => UiDiagnosticKind::Error,
     }
 }

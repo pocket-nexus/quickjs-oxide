@@ -15,7 +15,7 @@ use crate::engine::compiler::lexer::{Position, Span};
 use crate::engine::compiler::model::ir::function::FunctionTree;
 use crate::engine::compiler::model::ir::{FunctionId, IrConstant, IrOp, SpannedIrOp};
 use crate::engine::compiler::module::{ModuleBindingId, ModuleDeclarationOrigin};
-use crate::engine::compiler::ui::diag::{UiDiagnostic, UiSpan};
+use crate::engine::compiler::ui::diag::{UiDiagnostic, UiRelatedSpan, UiSpan};
 use crate::engine::compiler::ui::front_end::{
     UiMarkKind, UiTypeExpr, parse_and_resolve_ui_module_owned,
 };
@@ -415,6 +415,7 @@ pub struct LinkedApp {
     pub init_sym: Option<ResolvedSymbol>,
     pub view_sym: Option<ResolvedSymbol>,
     pub subscriptions_sym: Option<ResolvedSymbol>,
+    pub migrate_sym: Option<ResolvedSymbol>,
     pub on_error_sym: Option<ResolvedSymbol>,
     pub schema_override: Option<String>,
     pub queue_capacity: Option<usize>,
@@ -697,6 +698,9 @@ pub(crate) fn link_module_graph(
 
     // 5. Compute reachable helpers, components, and transactions from `defineApp`
     compute_reachability(&mut prog);
+
+    // 6. Check `PUI705` (exported or top-level `subscriptions` / `migrate` in App modules not wired into `defineApp`)
+    check_unwired_app_lifecycle_exports(&mut prog, strict_mode);
 
     prog
 }
@@ -2627,6 +2631,7 @@ fn extract_define_app(
     let mut init_sym = None;
     let mut view_sym = None;
     let mut subscriptions_sym = None;
+    let mut migrate_sym = None;
     let mut on_error_sym = None;
     let mut schema_override = None;
     let mut queue_capacity = None;
@@ -2652,6 +2657,15 @@ fn extract_define_app(
                     mod_id,
                     &val_range,
                     "__pui_subs_fn",
+                    false,
+                );
+            }
+            "migrate" => {
+                migrate_sym = resolve_or_register_app_callback(
+                    prog,
+                    mod_id,
+                    &val_range,
+                    "__pui_migrate_fn",
                     false,
                 );
             }
@@ -2683,6 +2697,7 @@ fn extract_define_app(
         init_sym,
         view_sym,
         subscriptions_sym,
+        migrate_sym,
         on_error_sym,
         schema_override,
         queue_capacity,
@@ -2810,6 +2825,7 @@ fn compute_reachability(prog: &mut LinkedProgram) {
             app.init_sym,
             app.view_sym,
             app.subscriptions_sym,
+            app.migrate_sym,
             app.on_error_sym,
         ]
         .into_iter()
@@ -2881,6 +2897,82 @@ fn compute_reachability(prog: &mut LinkedProgram) {
             .collect();
         for tid in inline_tids {
             enqueue_sym(ResolvedSymbol::Tx(tid), prog, &mut fn_queue);
+        }
+    }
+}
+
+fn check_unwired_app_lifecycle_exports(prog: &mut LinkedProgram, strict_mode: bool) {
+    let Some(app) = prog.app.clone() else {
+        return;
+    };
+    let app_span = prog.span_of(app.module_id, app.span);
+    let mut reported_helpers: BTreeSet<usize> = BTreeSet::new();
+
+    for (hook_name, is_wired, effect_desc) in [
+        (
+            "subscriptions",
+            app.subscriptions_sym.is_some(),
+            "timers, frame ticks, and button listeners declared in it will never run",
+        ),
+        (
+            "migrate",
+            app.migrate_sym.is_some(),
+            "schema upgrades during state-preserving reload will fall back to `init()`",
+        ),
+    ] {
+        if is_wired {
+            continue;
+        }
+        let mut candidate_hids: Vec<usize> = Vec::new();
+        for (mid, m) in prog.modules.iter().enumerate() {
+            if m.role != ModuleRole::App {
+                continue;
+            }
+            if let Some(&ResolvedSymbol::Helper(hid)) = m.value_exports.get(hook_name)
+                && prog.helpers.get(hid).is_some_and(|h| {
+                    h.role == ModuleRole::App && !prog.reachable_helpers.contains(&hid)
+                })
+                && !candidate_hids.contains(&hid)
+            {
+                candidate_hids.push(hid);
+            }
+            if mid == app.module_id {
+                for h in &prog.helpers {
+                    if h.module_id == mid
+                        && h.role == ModuleRole::App
+                        && h.local_name == hook_name
+                        && !prog.reachable_helpers.contains(&h.helper_id)
+                        && !candidate_hids.contains(&h.helper_id)
+                    {
+                        candidate_hids.push(h.helper_id);
+                    }
+                }
+            }
+        }
+
+        for hid in candidate_hids {
+            if !reported_helpers.insert(hid) {
+                continue;
+            }
+            let h = prog.helpers[hid].clone();
+            let decl_file = prog.modules[h.module_id].logical_path.clone();
+            let decl_span = prog.span_of(h.module_id, h.span);
+            let mut diag = UiDiagnostic::for_code(
+                "PUI705",
+                strict_mode,
+                app_span.clone(),
+                format!(
+                    "`{hook_name}` is defined in `{decl_file}` but is not wired into `defineApp({{ ... }})`; {effect_desc}."
+                ),
+                format!(
+                    "Pass `{hook_name}` to `defineApp({{ init, view, {hook_name} }})`, or remove/rename the unused `{hook_name}` function."
+                ),
+            );
+            diag.related.push(UiRelatedSpan {
+                message: format!("Unwired `{hook_name}` function is declared here."),
+                span: decl_span,
+            });
+            prog.diagnostics.push(diag);
         }
     }
 }

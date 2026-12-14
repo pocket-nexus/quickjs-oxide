@@ -788,6 +788,15 @@ export interface PuiHostUi {
   removeChild(parent: number, child: number): void;
   setStyle(id: number, styleId: number): void;
   setProp(id: number, propId: number, value: number): void;
+  animate?(
+    id: number,
+    propId: number,
+    to: number,
+    durMs: number,
+    easing: number,
+    delayMs: number,
+  ): number;
+  cancelAnim?(animId: number): void;
   setText(id: number, text: string): void;
   replaceText?(id: number, text: string): void;
   setImage(id: number, texture: number): void;
@@ -818,6 +827,8 @@ declare global {
   var ui: PuiHostUi | undefined;
   // eslint-disable-next-line no-var
   var __pui_style_map: Record<string, number> | undefined;
+  // eslint-disable-next-line no-var
+  var __pui_style_transitions: readonly number[] | undefined;
   // eslint-disable-next-line no-var
   var __pui_compiled_schema: string | undefined;
   // eslint-disable-next-line no-var

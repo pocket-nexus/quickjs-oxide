@@ -104,14 +104,15 @@ pub fn assemble_and_compile_oxc(
     };
 
     let has_migrate = prog.app.as_ref().is_some_and(|a| {
-        prog.modules[a.module_id]
-            .tree
-            .functions
-            .first()
-            .is_some_and(|f| {
-                f.string_constants
-                    .contains_key(&crate::engine::value::JsString::from_static("migrate"))
-            })
+        a.migrate_sym.is_some()
+            || prog.modules[a.module_id]
+                .tree
+                .functions
+                .first()
+                .is_some_and(|f| {
+                    f.string_constants
+                        .contains_key(&crate::engine::value::JsString::from_static("migrate"))
+                })
     });
     let needs_copy_fallback = !strict_mode
         && summaries.tx_plans.iter().any(|p| {

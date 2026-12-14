@@ -43,8 +43,8 @@ use crate::engine::compiler::ui::tx::{
 };
 use crate::engine::compiler::ui::view_planner::{
     AnchorTarget, BoundValue, DirectTextChunk, LocalFieldSlot, ModelAccessStep, MountRoot,
-    ParentTarget, PlannedHandlerArm, PlannedOp, PlannedUnitBody, SlotPayload, ViewAnalysis,
-    ViewEnv, plan_views,
+    ParentTarget, PlannedHandlerArm, PlannedOp, PlannedUnitBody, SlotPayload, StylePropPatchMode,
+    ViewAnalysis, ViewEnv, plan_views,
 };
 use crate::engine::value::{JsString, PrimitiveValue};
 
@@ -145,6 +145,8 @@ struct KernelLocals {
     style: u16,
     style_id: u16,
     prop: u16,
+    anim_prop: u16,
+    style_prop: u16,
     text: u16,
     image: u16,
     record_binding_eval: u16,
@@ -266,6 +268,8 @@ impl KernelLocals {
             style: g("__pui_style")?,
             style_id: g("__pui_styleId")?,
             prop: g("__pui_prop")?,
+            anim_prop: g("__pui_animProp")?,
+            style_prop: g("__pui_styleProp")?,
             text: g("__pui_text")?,
             image: g("__pui_image")?,
             record_binding_eval: g("__pui_recordBindingEval")?,
@@ -5004,10 +5008,10 @@ impl<'a> ViewEmitter<'a> {
         eff_mod: ModuleId,
         eff_fn: FunctionId,
         node_slot: usize,
-        fields: &[(i32, usize, Range<usize>)],
+        fields: &[(i32, usize, Range<usize>, StylePropPatchMode)],
         eff_env: &mut ViewEnv,
     ) -> Result<(), String> {
-        for &(prop_id, num_slot, ref val_range) in fields {
+        for &(prop_id, num_slot, ref val_range, patch_mode) in fields {
             for is_patch in [false, true] {
                 self.emit_expr_slice(unit, is_patch, eff_mod, eff_fn, val_range.clone(), eff_env)?;
                 let b = if is_patch {
@@ -5055,19 +5059,64 @@ impl<'a> ViewEmitter<'a> {
                     b2.emit(Instruction::GetLocal(v_loc));
                     Ok(())
                 })?;
-                if let Some(dh) = self.direct_host {
-                    Self::emit_bump_cost(b, self.k.cost, 2, 1)?;
-                    let pr_cv = b.capture_parent_local(dh.prop, "__pui_h_prop", false, false)?;
-                    b.emit(Instruction::GetVarRef(pr_cv));
-                } else {
-                    let pr_cv = b.capture_parent_local(self.k.prop, "__pui_prop", false, false)?;
-                    b.emit(Instruction::GetVarRef(pr_cv));
+                match (is_patch, patch_mode) {
+                    (
+                        true,
+                        StylePropPatchMode::Animate {
+                            dur_ms,
+                            easing,
+                            delay_ms,
+                        },
+                    ) => {
+                        let ap_cv = b.capture_parent_local(
+                            self.k.anim_prop,
+                            "__pui_animProp",
+                            false,
+                            false,
+                        )?;
+                        b.emit(Instruction::GetVarRef(ap_cv));
+                        Self::emit_read_nodes_slot(b, self.k.nodes, nb_loc, node_slot)?;
+                        b.push_i32(prop_id);
+                        b.emit(Instruction::GetLocal(v_loc));
+                        b.push_i32(i32::from(dur_ms));
+                        b.push_i32(i32::from(easing));
+                        b.push_i32(i32::from(delay_ms));
+                        b.emit(Instruction::Call(6));
+                        b.emit(Instruction::Drop);
+                    }
+                    (true, StylePropPatchMode::DynamicStyle { style_num_slot }) => {
+                        let sp_cv = b.capture_parent_local(
+                            self.k.style_prop,
+                            "__pui_styleProp",
+                            false,
+                            false,
+                        )?;
+                        b.emit(Instruction::GetVarRef(sp_cv));
+                        Self::emit_read_nodes_slot(b, self.k.nodes, nb_loc, node_slot)?;
+                        b.push_i32(prop_id);
+                        b.emit(Instruction::GetLocal(v_loc));
+                        Self::emit_read_nums_slot(b, self.k.nums, qb_loc, style_num_slot)?;
+                        b.emit(Instruction::Call(4));
+                        b.emit(Instruction::Drop);
+                    }
+                    _ => {
+                        if let Some(dh) = self.direct_host {
+                            Self::emit_bump_cost(b, self.k.cost, 2, 1)?;
+                            let pr_cv =
+                                b.capture_parent_local(dh.prop, "__pui_h_prop", false, false)?;
+                            b.emit(Instruction::GetVarRef(pr_cv));
+                        } else {
+                            let pr_cv =
+                                b.capture_parent_local(self.k.prop, "__pui_prop", false, false)?;
+                            b.emit(Instruction::GetVarRef(pr_cv));
+                        }
+                        Self::emit_read_nodes_slot(b, self.k.nodes, nb_loc, node_slot)?;
+                        b.push_i32(prop_id);
+                        b.emit(Instruction::GetLocal(v_loc));
+                        b.emit(Instruction::Call(3));
+                        b.emit(Instruction::Drop);
+                    }
                 }
-                Self::emit_read_nodes_slot(b, self.k.nodes, nb_loc, node_slot)?;
-                b.push_i32(prop_id);
-                b.emit(Instruction::GetLocal(v_loc));
-                b.emit(Instruction::Call(3));
-                b.emit(Instruction::Drop);
                 b.bind_label(same_lbl)?;
             }
         }

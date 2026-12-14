@@ -1147,6 +1147,15 @@ export interface WasmUiBackendCallbacks {
   removeChild(parent: number, child: number): void;
   setStyle(id: number, styleId: number): void;
   setProp(id: number, propId: number, value: number): void;
+  animate?(
+    id: number,
+    propId: number,
+    to: number,
+    durMs: number,
+    easing: number,
+    delayMs: number,
+  ): number;
+  cancelAnim?(animId: number): void;
   setText(id: number, text: string): void;
   setImage(id: number, texture: number): void;
   setMesh?(id: number, texture: number, data: ArrayBufferView | ArrayBuffer | null | undefined): void;
@@ -1883,6 +1892,20 @@ export function createBrowserDomHost(options: BrowserDomHostOptions): BrowserDom
     applyNodeStyles(rec);
   };
 
+  const animate = (
+    id: number,
+    propId: number,
+    to: number,
+    _durMs: number,
+    _easing: number,
+    _delayMs: number,
+  ): number => {
+    setProp(id, propId, to);
+    return 1;
+  };
+
+  const cancelAnim = (_animId: number): void => {};
+
   const setText = (id: number, text: string): void => {
     frameHostOps += 1;
     const rec = nodes.get(id);
@@ -2382,6 +2405,8 @@ export function createBrowserDomHost(options: BrowserDomHostOptions): BrowserDom
     removeChild,
     setStyle,
     setProp,
+    animate,
+    cancelAnim,
     setText,
     replaceText: setText,
     setImage,
@@ -2536,6 +2561,8 @@ export function createBrowserDomHost(options: BrowserDomHostOptions): BrowserDom
     removeChild,
     setStyle,
     setProp,
+    animate,
+    cancelAnim,
     setText,
     setImage,
     setMesh,

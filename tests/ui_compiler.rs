@@ -96,6 +96,8 @@ struct RetainedSceneState {
     interned_styles: Vec<String>,
     style_to_id: BTreeMap<String, i32>,
     counters: HostCounters,
+    anim_log: Vec<String>,
+    prop_log: Vec<String>,
 }
 
 impl RetainedSceneState {
@@ -123,6 +125,8 @@ impl RetainedSceneState {
             interned_styles: Vec::new(),
             style_to_id: BTreeMap::new(),
             counters: HostCounters::default(),
+            anim_log: Vec::new(),
+            prop_log: Vec::new(),
         }
     }
 
@@ -245,6 +249,20 @@ impl RetainedSceneState {
         let bits = quickjs_oxide::engine::api::ui::ui_host::canonical_f64_bits(val);
         n.props.insert(prop_id, bits);
         self.counters.prop_calls += 1;
+        self.prop_log.push(format!("{prop_id}:{val}"));
+    }
+
+    fn animate(&mut self, id: i32, prop_id: i32, to: f64, dur_ms: i32, easing: i32, delay_ms: i32) {
+        let n = self
+            .nodes
+            .get_mut(&id)
+            .filter(|n| n.alive)
+            .unwrap_or_else(|| panic!("animate on dead/unknown node {id}"));
+        let bits = quickjs_oxide::engine::api::ui::ui_host::canonical_f64_bits(to);
+        n.props.insert(prop_id, bits);
+        self.counters.prop_calls += 1;
+        self.anim_log
+            .push(format!("{prop_id}:{to}:{dur_ms}:{easing}:{delay_ms}"));
     }
 
     fn set_text(&mut self, id: i32, text: String) {
@@ -453,6 +471,29 @@ impl HeadlessProtocolHost {
                     let pid = scope_arg_i32(scope, 1)?;
                     let val = scope_arg_f64(scope, 2)?;
                     sc.borrow_mut().set_prop(id, pid, val);
+                    Ok(Value::Undefined)
+                })
+                .unwrap();
+        }
+        {
+            let sc = Rc::clone(&scene);
+            context
+                .define_function(&ui_obj, "animate", 6, move |scope: &mut Scope<'_>| {
+                    let id = scope_arg_i32(scope, 0)?;
+                    let pid = scope_arg_i32(scope, 1)?;
+                    let to = scope_arg_f64(scope, 2)?;
+                    let dur_ms = scope_arg_i32(scope, 3)?;
+                    let easing = scope_arg_i32(scope, 4)?;
+                    let delay_ms = scope_arg_i32(scope, 5)?;
+                    sc.borrow_mut()
+                        .animate(id, pid, to, dur_ms, easing, delay_ms);
+                    Ok(Value::Int(1))
+                })
+                .unwrap();
+        }
+        {
+            context
+                .define_function(&ui_obj, "cancelAnim", 1, move |_scope: &mut Scope<'_>| {
                     Ok(Value::Undefined)
                 })
                 .unwrap();
@@ -5877,4 +5918,230 @@ export default defineApp({ init: (): Model => ({ items: [1], count: 1 }), view: 
     let mut perm_host = HeadlessProtocolHost::mount(&perm_built.oxc_bytes, None);
     perm_host.press_debug_name("btn-perm");
     assert_eq!(perm_host.visible_text().trim(), "cnt=2");
+}
+
+#[test]
+fn native_style_transitions_animate_on_patch_and_snap_during_drag() {
+    let src = r#"
+/** @jsxImportSource perceus-ui */
+import { defineApp, View, Text, tx, type Draft, type Focus } from "perceus-ui";
+
+interface Model {
+  x: number;
+  y: number;
+  z: number;
+  dragging: boolean;
+}
+
+const moveStatic = tx((d: Draft<Model>) => {
+  d.x += 120;
+  d.z += 1;
+});
+
+const dragStep = tx((d: Draft<Model>) => {
+  d.dragging = true;
+  d.y = 88;
+});
+
+const releaseSnap = tx((d: Draft<Model>) => {
+  d.dragging = false;
+  d.y = 0;
+});
+
+function App(m: Focus<Model>) {
+  return (
+    <View class="flex flex-col w-full h-full">
+      <View
+        debugName="btn-static"
+        class="w-20 h-10 transition-all duration-200 ease-out"
+        style={{ translateX: m.x, zIndex: m.z }}
+        onPress={() => moveStatic(m)}
+      >
+        <Text>{`x=${m.x},z=${m.z}`}</Text>
+      </View>
+      <View
+        debugName="btn-drag"
+        class={m.dragging ? "w-20 h-10" : "w-20 h-10 transition-transform duration-150 ease-spring"}
+        style={{ translateY: m.y }}
+        onPress={() => dragStep(m)}
+      />
+      <View
+        debugName="btn-release"
+        class="w-20 h-10"
+        onPress={() => releaseSnap(m)}
+      />
+    </View>
+  );
+}
+
+export default defineApp({
+  init: (): Model => ({ x: 10, y: 0, z: 1, dragging: false }),
+  view: App,
+});
+"#;
+
+    let entry = PathBuf::from("/virtual/transitions.tsx");
+    let mut files = BTreeMap::new();
+    files.insert(entry.clone(), src.to_owned());
+
+    let mut opts_on = UiBuildOptions::default();
+    opts_on.check.strict_mode = true;
+    opts_on.check.virtual_files = Some(files.clone());
+    let art_on = build_ui_entry(&entry, &opts_on).expect("transition app should compile cleanly");
+
+    let mut opts_off = opts_on.clone();
+    opts_off.dirty_bits_enabled = false;
+    let art_off =
+        build_ui_entry(&entry, &opts_off).expect("transition app dirty-off should compile");
+
+    let ref_oracle =
+        build_virtual_reference_single(src).expect("transition app reference oracle should build");
+
+    let mut h_on = HeadlessProtocolHost::mount(&art_on.oxc_bytes, None);
+    let mut h_off = HeadlessProtocolHost::mount(&art_off.oxc_bytes, None);
+    let mut h_ref = HeadlessProtocolHost::mount(&ref_oracle.oxc_bytes, None);
+
+    // Initial mount MUST use `setProp` (`anim_log` empty) so nodes never animate from (0,0) on first paint!
+    assert!(h_on.scene.borrow().anim_log.is_empty());
+    assert!(h_off.scene.borrow().anim_log.is_empty());
+    assert!(h_ref.scene.borrow().anim_log.is_empty());
+    assert_eq!(h_on.scene_checksum(), h_off.scene_checksum());
+    assert_eq!(h_on.scene_checksum(), h_ref.scene_checksum());
+
+    // Step 1: Patch static `transition-all duration-200 ease-out`:
+    // `translateX` (128) MUST call `ui.animate(..., 200, 2, 0)`, while non-animatable `zIndex` (31) MUST snap via `setProp`!
+    for h in [&mut h_on, &mut h_off, &mut h_ref] {
+        h.press_debug_name("btn-static");
+    }
+    assert_eq!(h_on.scene.borrow().anim_log, vec!["128:130:200:2:0"]);
+    assert_eq!(h_off.scene.borrow().anim_log, vec!["128:130:200:2:0"]);
+    assert_eq!(h_ref.scene.borrow().anim_log, vec!["128:130:200:2:0"]);
+    assert!(
+        h_on.scene.borrow().prop_log.iter().any(|e| e == "31:2"),
+        "non-animatable zIndex should snap via setProp"
+    );
+    assert_eq!(h_on.scene_checksum(), h_off.scene_checksum());
+    assert_eq!(h_on.scene_checksum(), h_ref.scene_checksum());
+
+    // Step 2: Live drag (`m.dragging = true`) strips `transition-transform`, so `translateY` (129) snaps 1:1 via `setProp`!
+    for h in [&mut h_on, &mut h_off, &mut h_ref] {
+        h.press_debug_name("btn-drag");
+    }
+    assert_eq!(
+        h_on.scene.borrow().anim_log,
+        vec!["128:130:200:2:0"],
+        "live drag without transition-* must NOT spawn animate()"
+    );
+    assert_eq!(h_off.scene.borrow().anim_log, vec!["128:130:200:2:0"]);
+    assert_eq!(h_ref.scene.borrow().anim_log, vec!["128:130:200:2:0"]);
+    assert!(
+        h_on.scene.borrow().prop_log.iter().any(|e| e == "129:88"),
+        "live drag must update translateY via setProp"
+    );
+    assert_eq!(h_on.scene_checksum(), h_off.scene_checksum());
+    assert_eq!(h_on.scene_checksum(), h_ref.scene_checksum());
+
+    // Step 3: Release (`m.dragging = false; m.y = 0` on the same frame!) restores `transition-transform duration-150 ease-spring` (easing=5)
+    // and animates `translateY` back to 0 via `ui.animate`!
+    for h in [&mut h_on, &mut h_off, &mut h_ref] {
+        h.press_debug_name("btn-release");
+    }
+    let expected_anims = vec!["128:130:200:2:0", "129:0:150:5:0"];
+    assert_eq!(h_on.scene.borrow().anim_log, expected_anims);
+    assert_eq!(h_off.scene.borrow().anim_log, expected_anims);
+    assert_eq!(h_ref.scene.borrow().anim_log, expected_anims);
+    assert_eq!(h_on.scene_checksum(), h_off.scene_checksum());
+    assert_eq!(h_on.scene_checksum(), h_ref.scene_checksum());
+}
+
+#[test]
+fn pui705_rejects_unwired_subscriptions_and_migrate_in_strict_mode() {
+    let app_tsx = r#"
+/** @jsxImportSource perceus-ui */
+import { View, Text, tx, type Draft, type Focus, type Sub } from "perceus-ui";
+
+export interface Model { ticks: number; }
+export const init = (): Model => ({ ticks: 0 });
+const step = tx((d: Draft<Model>) => { d.ticks += 1; });
+
+export function subscriptions(m: Focus<Model>, sub: Sub): void {
+  sub.button("CIRCLE", () => step(m));
+}
+
+export function App(m: Focus<Model>) {
+  return <View><Text>{"" + m.ticks}</Text></View>;
+}
+"#;
+    let unwired_main = r#"
+import { defineApp } from "perceus-ui";
+import { App, init } from "./App";
+export default defineApp({ init, view: App });
+"#;
+    let wired_main = r#"
+import { defineApp } from "perceus-ui";
+import { App, init, subscriptions } from "./App";
+export default defineApp({ init, view: App, subscriptions });
+"#;
+
+    let entry = PathBuf::from("/virtual/main.tsx");
+    let app_path = PathBuf::from("/virtual/App.tsx");
+
+    // 1. Strict check fails with `PUI705` and attaches related span pointing at `App.tsx`
+    let mut unwired_files = BTreeMap::new();
+    unwired_files.insert(entry.clone(), unwired_main.to_owned());
+    unwired_files.insert(app_path.clone(), app_tsx.to_owned());
+
+    let strict_opts = UiCheckOptions {
+        strict_mode: true,
+        virtual_files: Some(unwired_files.clone()),
+        ..UiCheckOptions::default()
+    };
+    let strict_diags = check_ui_entry(&entry, &strict_opts);
+    assert_has_diag_code(&strict_diags, "PUI705");
+    let p705 = strict_diags
+        .iter()
+        .find(|d| d.code == "PUI705")
+        .expect("PUI705 present");
+    assert_eq!(
+        p705.severity,
+        quickjs_oxide::engine::api::ui::UiSeverity::Error
+    );
+    assert!(
+        p705.related
+            .iter()
+            .any(|r| r.span.file.ends_with("App.tsx")),
+        "expected related span pointing at App.tsx, got: {:?}",
+        p705.related
+    );
+
+    // 2. Permissive check reports `PUI705` as a Warning (Finding)
+    let perm_opts = UiCheckOptions {
+        strict_mode: false,
+        virtual_files: Some(unwired_files),
+        ..UiCheckOptions::default()
+    };
+    let perm_diags = check_ui_entry(&entry, &perm_opts);
+    let p705_perm = perm_diags
+        .iter()
+        .find(|d| d.code == "PUI705")
+        .expect("PUI705 present in permissive check");
+    assert_eq!(
+        p705_perm.severity,
+        quickjs_oxide::engine::api::ui::UiSeverity::Warning
+    );
+
+    // 3. Once wired into `defineApp({ init, view: App, subscriptions })`, zero diagnostics!
+    let mut wired_files = BTreeMap::new();
+    wired_files.insert(entry.clone(), wired_main.to_owned());
+    wired_files.insert(app_path, app_tsx.to_owned());
+    let wired_opts = UiCheckOptions {
+        strict_mode: true,
+        virtual_files: Some(wired_files),
+        ..UiCheckOptions::default()
+    };
+    let wired_diags = check_ui_entry(&entry, &wired_opts);
+    assert!(
+        wired_diags.is_empty(),
+        "expected zero diagnostics once subscriptions is wired, got: {wired_diags:?}"
+    );
 }

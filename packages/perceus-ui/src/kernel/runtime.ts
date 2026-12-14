@@ -86,6 +86,7 @@ import {
 } from "./constants";
 import { __pui_flushOps } from "./cmd_buf";
 import {
+  __pui_animProp,
   __pui_commitFrameCost,
   __pui_create,
   __pui_createNodeOnly,
@@ -103,7 +104,9 @@ import {
   __pui_setOpEncoding,
   __pui_style,
   __pui_styleId,
+  __pui_styleProp,
   __pui_text,
+  parseClassTransitionForProp,
 } from "./host_ops";
 import {
   __pui_nextInputWakeMs,
@@ -1628,6 +1631,7 @@ function applyElementCommonProps(
   __pui_recordBindingEval();
 
   // 1. Style class -> integer styleId slot cache
+  const isMount = v.lastStyleId === -2 && v.lastStyleProps === null;
   const cls = props.class as string | undefined;
   const sid = cls ? __pui_styleId(cls) : STYLE_NONE;
   if (v.lastStyleId !== sid) {
@@ -1649,7 +1653,18 @@ function applyElementCommonProps(
       if (propId !== undefined && typeof nextVal === "number") {
         if (!Object.is(v.lastStyleProps[k], nextVal)) {
           v.lastStyleProps[k] = nextVal;
-          __pui_prop(nodeId, propId, nextVal);
+          if (isMount) {
+            __pui_prop(nodeId, propId, nextVal);
+          } else if (globalThis.__pui_style_transitions !== undefined) {
+            __pui_styleProp(nodeId, propId, nextVal, sid);
+          } else {
+            const tr = parseClassTransitionForProp(cls, propId);
+            if (tr !== null && tr.durMs > 0) {
+              __pui_animProp(nodeId, propId, nextVal, tr.durMs, tr.easing, tr.delayMs);
+            } else {
+              __pui_prop(nodeId, propId, nextVal);
+            }
+          }
         }
       }
     }

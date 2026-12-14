@@ -308,6 +308,32 @@ pub(crate) struct PlannedHandlerArm {
     pub val_slots: Vec<usize>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StylePropPatchMode {
+    /// Immediate `setProp` on both mount and patch.
+    Snap,
+    /// `setProp` on mount, static `ui.animate(id, propId, v, durMs, easing, delayMs)` on patch.
+    Animate {
+        dur_ms: u16,
+        easing: u8,
+        delay_ms: u16,
+    },
+    /// `setProp` on mount, runtime `__pui_styleProp(id, propId, v, currentStyleId)` on patch.
+    DynamicStyle { style_num_slot: usize },
+}
+
+#[derive(Clone, Debug)]
+enum NodeStyleBindingInfo {
+    Static(i32),
+    Cartesian {
+        style_num_slot: usize,
+        combo_style_ids: Vec<i32>,
+    },
+    DynamicExpr {
+        style_num_slot: usize,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum PlannedOp {
     PreambleLocalFieldInit {
@@ -361,7 +387,7 @@ pub(crate) enum PlannedOp {
         node_slot: usize,
         eff_mod: ModuleId,
         eff_fn: FunctionId,
-        fields: Vec<(i32, usize, Range<usize>)>,
+        fields: Vec<(i32, usize, Range<usize>, StylePropPatchMode)>,
         env: ViewEnv,
     },
     DebugName {
@@ -1768,6 +1794,8 @@ impl<'a> ViewPlanner<'a> {
         });
 
         // Dynamic `class`
+        let mut node_style_info =
+            NodeStyleBindingInfo::Static(static_style_id.unwrap_or(STYLE_ID_NONE));
         if static_style_id.is_none()
             && let Some(c_attr) = compiled_class
         {
@@ -1775,6 +1803,18 @@ impl<'a> ViewPlanner<'a> {
             let before_nums = unit.num_slots;
             let before_vals = unit.val_slots;
             let style_num_slot = unit.alloc_num_slot();
+            node_style_info = match &c_attr {
+                CompiledClassAttr::Static(sid) => NodeStyleBindingInfo::Static(*sid),
+                CompiledClassAttr::Cartesian {
+                    combo_style_ids, ..
+                } => NodeStyleBindingInfo::Cartesian {
+                    style_num_slot,
+                    combo_style_ids: combo_style_ids.clone(),
+                },
+                CompiledClassAttr::DynamicExpr { .. } => {
+                    NodeStyleBindingInfo::DynamicExpr { style_num_slot }
+                }
+            };
             self.analyze_dynamic_class_reads(unit, mod_id, &c_attr, env);
             unit.ops.push(PlannedOp::DynamicClass {
                 node_slot,
@@ -1819,7 +1859,15 @@ impl<'a> ViewPlanner<'a> {
                     let before_reads = unit.read_paths_d0.clone();
                     let before_nums = unit.num_slots;
                     let before_vals = unit.val_slots;
-                    self.plan_style_object_attr(unit, mod_id, owner_fn, node_slot, value, env)?;
+                    self.plan_style_object_attr(
+                        unit,
+                        mod_id,
+                        owner_fn,
+                        node_slot,
+                        &node_style_info,
+                        value,
+                        env,
+                    )?;
                     if unit.num_slots > before_nums
                         || unit.val_slots > before_vals
                         || unit.read_paths_d0.len() > before_reads.len()
@@ -2106,12 +2154,66 @@ impl<'a> ViewPlanner<'a> {
         Ok(node_slot)
     }
 
+    fn resolve_style_prop_patch_mode(
+        &self,
+        node_style_info: &NodeStyleBindingInfo,
+        prop_id: i32,
+    ) -> StylePropPatchMode {
+        if crate::engine::compiler::ui::style::prop_anim_bit(prop_id).is_none()
+            || !self.styles.has_active_transitions()
+        {
+            return StylePropPatchMode::Snap;
+        }
+        match node_style_info {
+            NodeStyleBindingInfo::Static(sid) => match self.styles.transition_for(*sid, prop_id) {
+                Some((dur_ms, easing, delay_ms)) => StylePropPatchMode::Animate {
+                    dur_ms,
+                    easing,
+                    delay_ms,
+                },
+                None => StylePropPatchMode::Snap,
+            },
+            NodeStyleBindingInfo::Cartesian {
+                style_num_slot,
+                combo_style_ids,
+            } => {
+                if combo_style_ids.is_empty() {
+                    return StylePropPatchMode::Snap;
+                }
+                let first = self.styles.transition_for(combo_style_ids[0], prop_id);
+                let uniform = combo_style_ids[1..]
+                    .iter()
+                    .all(|&sid| self.styles.transition_for(sid, prop_id) == first);
+                if uniform {
+                    match first {
+                        Some((dur_ms, easing, delay_ms)) => StylePropPatchMode::Animate {
+                            dur_ms,
+                            easing,
+                            delay_ms,
+                        },
+                        None => StylePropPatchMode::Snap,
+                    }
+                } else {
+                    StylePropPatchMode::DynamicStyle {
+                        style_num_slot: *style_num_slot,
+                    }
+                }
+            }
+            NodeStyleBindingInfo::DynamicExpr { style_num_slot } => {
+                StylePropPatchMode::DynamicStyle {
+                    style_num_slot: *style_num_slot,
+                }
+            }
+        }
+    }
+
     fn plan_style_object_attr(
         &mut self,
         unit: &mut UnitPlanBuilder,
         mod_id: ModuleId,
         owner_fn: FunctionId,
         node_slot: usize,
+        node_style_info: &NodeStyleBindingInfo,
         val: &FrontEndJsxAttrValue,
         env: &ViewEnv,
     ) -> Result<(), String> {
@@ -2207,7 +2309,8 @@ impl<'a> ViewPlanner<'a> {
                 &mut eff_env,
                 0,
             );
-            planned_fields.push((prop_id, num_slot, val_range));
+            let patch_mode = self.resolve_style_prop_patch_mode(node_style_info, prop_id);
+            planned_fields.push((prop_id, num_slot, val_range, patch_mode));
         }
 
         if !planned_fields.is_empty() {

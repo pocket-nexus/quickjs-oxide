@@ -33,8 +33,8 @@ use crate::engine::compiler::ui::report::{
     DirtyClassReport, DirtyDomainReport, TxReportEntry, UiBuildReport,
 };
 use crate::engine::compiler::ui::style::{
-    ClassSegment, STYLE_ID_NONE, StyleDiagnostic, StyleLocation, StyleNumberer, StyleVocabulary,
-    canonicalize_class_tokens,
+    ClassSegment, STYLE_ID_NONE, StyleDiagnostic, StyleLocation, StyleNumberer,
+    StyleTransitionSpec, StyleVocabulary, canonicalize_class_tokens, prop_anim_bit,
 };
 use crate::engine::compiler::ui::summary::ProgramSummaries;
 use crate::engine::value::JsString;
@@ -97,6 +97,8 @@ pub struct ProgramStyles {
     pub record_count: usize,
     /// Representative canonical class string per `style_id` `0..record_count` in exact `0..N` order.
     pub ordered_representatives: Vec<String>,
+    /// Pre-parsed PocketJS transition parameters per `style_id` `0..record_count`.
+    pub style_transitions: Vec<Option<StyleTransitionSpec>>,
     /// All canonical/raw class strings mapped to their integer `style_id` (`0..record_count`).
     pub style_map_entries: Vec<(String, i32)>,
     /// Pre-compiled `class` attribute per `(ModuleId, jsx_node_id)`.
@@ -104,6 +106,30 @@ pub struct ProgramStyles {
     /// Interned static `<Image src="...">` asset paths (`0..K`).
     pub image_paths: Vec<String>,
     pub image_ids: BTreeMap<String, i32>,
+}
+
+impl ProgramStyles {
+    /// True if at least one numbered style entry defines an active transition (`dur_ms > 0`).
+    #[must_use]
+    pub fn has_active_transitions(&self) -> bool {
+        self.style_transitions
+            .iter()
+            .any(|t| t.is_some_and(|s| s.dur_ms > 0))
+    }
+
+    /// Return `(dur_ms, easing, delay_ms)` when `style_id` actively transitions `prop_id` (`dur_ms > 0`).
+    #[must_use]
+    pub fn transition_for(&self, style_id: i32, prop_id: i32) -> Option<(u16, u8, u16)> {
+        if style_id < 0 {
+            return None;
+        }
+        let bit = prop_anim_bit(prop_id)?;
+        let spec = (*self.style_transitions.get(style_id as usize)?)?;
+        if spec.dur_ms == 0 || (spec.mask & (1u64 << bit)) == 0 {
+            return None;
+        }
+        Some((spec.dur_ms, spec.easing, spec.delay_ms))
+    }
 }
 
 fn style_location_of(prog: &LinkedProgram, mod_id: ModuleId, span: Span) -> StyleLocation {
@@ -389,6 +415,11 @@ pub(crate) fn compile_program_styles(
         .iter()
         .map(|entry| entry.classes.clone())
         .collect();
+    let style_transitions: Vec<Option<StyleTransitionSpec>> = finished
+        .entries
+        .iter()
+        .map(|entry| entry.transition)
+        .collect();
 
     let style_map_entries: Vec<(String, i32)> = extra_style_map.into_iter().collect();
 
@@ -396,6 +427,7 @@ pub(crate) fn compile_program_styles(
         styles_json: finished.styles_json,
         record_count,
         ordered_representatives,
+        style_transitions,
         style_map_entries,
         node_classes,
         image_paths,
@@ -2863,6 +2895,40 @@ pub(crate) fn emit_bundle_global_preseed(
             linker.bundle.define_field(cls)?;
         }
         linker.bundle.put_field("__pui_style_map")?;
+    }
+
+    // Emit `globalThis.__pui_style_transitions = [maskLo0, maskHi0, durEase0, delay0, ...]`
+    // whenever any numbered style record carries an active `transition-*` (`dur_ms > 0`).
+    if styles.has_active_transitions() {
+        let mut words: Vec<i32> = Vec::with_capacity(styles.style_transitions.len() * 4);
+        for tr_opt in &styles.style_transitions {
+            if let Some(tr) = tr_opt
+                && tr.dur_ms > 0
+            {
+                let lo = (tr.mask & 0xFFFF_FFFF) as u32 as i32;
+                let hi = ((tr.mask >> 32) & 0xFFFF_FFFF) as u32 as i32;
+                let dur_ease = i32::from(tr.dur_ms) | (i32::from(tr.easing) << 16);
+                let delay = i32::from(tr.delay_ms);
+                words.extend_from_slice(&[lo, hi, dur_ease, delay]);
+            } else {
+                words.extend_from_slice(&[0, 0, 0, 0]);
+            }
+        }
+        let arr_loc =
+            linker
+                .bundle
+                .alloc_local(Some("__tr_tbl"), false, false, TsTypeHint::Unknown)?;
+        linker.bundle.emit(Instruction::ArrayFrom(0));
+        linker.bundle.emit(Instruction::PutLocal(arr_loc));
+        for (idx, &w) in words.iter().enumerate() {
+            linker.bundle.emit(Instruction::GetLocal(arr_loc));
+            linker.bundle.push_i32(idx as i32);
+            linker.bundle.push_i32(w);
+            linker.bundle.emit(Instruction::PutArrayEl);
+        }
+        linker.bundle.emit(Instruction::GetVar(gt_cv));
+        linker.bundle.emit(Instruction::GetLocal(arr_loc));
+        linker.bundle.put_field("__pui_style_transitions")?;
     }
 
     // Pre-seed `if (globalThis.ui && typeof globalThis.ui.__styleId === "function") { ui.__styleId(repr_0); ... }`
