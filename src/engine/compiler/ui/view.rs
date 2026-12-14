@@ -522,6 +522,8 @@ pub(crate) struct ViewEmitter<'a> {
     preamble_relay_locs: BTreeMap<(usize, usize, u16), u16>,
     /// Pre-allocated bundle relay local per `(owner_unit_id, find_id)` linear-find index.
     find_relay_locs: BTreeMap<(usize, usize), u16>,
+    /// Pre-allocated bundle relay local per `owner_unit_id` holding active `inst` of a `local({...})` owner unit.
+    local_owner_inst_locs: BTreeMap<usize, u16>,
     /// `(unit_id, region_num_slot) -> arr_regs_bundle_local` for `<For>` dirty-row unregister on unmount.
     list_region_arr_regs: BTreeMap<(usize, usize), u16>,
 }
@@ -660,6 +662,19 @@ pub(crate) fn compile_views(
         find_relay_locs.insert((uid, fid), rloc);
     }
 
+    let mut local_owner_inst_locs: BTreeMap<usize, u16> = BTreeMap::new();
+    for body in &planned.unit_bodies {
+        if body.has_local_state {
+            let rname = format!("__pui_linst_u{}", body.unit_id);
+            let rloc = linker
+                .bundle
+                .alloc_local(Some(&rname), false, false, TsTypeHint::Number)?;
+            linker.bundle.push_i32(0);
+            linker.bundle.emit(Instruction::PutLocal(rloc));
+            local_owner_inst_locs.insert(body.unit_id, rloc);
+        }
+    }
+
     let mut vc = ViewEmitter {
         prog,
         layout,
@@ -686,6 +701,7 @@ pub(crate) fn compile_views(
         unit_unmount_fns,
         preamble_relay_locs,
         find_relay_locs,
+        local_owner_inst_locs,
         list_region_arr_regs: BTreeMap::new(),
     };
 
@@ -1099,6 +1115,14 @@ impl<'a> ViewEmitter<'a> {
 
         // Emit `mount` base-array loads ONLY for base locals actually read by `unit.mount`!
         unit.mount.bind_label(unit.mount_loads_lbl)?;
+        if let Some(&r_loc) = self.local_owner_inst_locs.get(&unit.unit_id) {
+            let rname = format!("__pui_linst_u{}", unit.unit_id);
+            let rcv = unit
+                .mount
+                .capture_parent_local(r_loc, &rname, false, false)?;
+            unit.mount.emit(Instruction::GetLocal(unit.m_inst));
+            unit.mount.emit(Instruction::PutVarRef(rcv));
+        }
         for (arr_loc, arr_name, dst_loc) in [
             (self.k.inst_nb, "__pui_INST_NB", unit.m_nb),
             (self.k.inst_qb, "__pui_INST_QB", unit.m_qb),
@@ -1168,6 +1192,14 @@ impl<'a> ViewEmitter<'a> {
         }
 
         unit.patch.bind_label(patch_loads_lbl)?;
+        if let Some(&r_loc) = self.local_owner_inst_locs.get(&unit.unit_id) {
+            let rname = format!("__pui_linst_u{}", unit.unit_id);
+            let rcv = unit
+                .patch
+                .capture_parent_local(r_loc, &rname, false, false)?;
+            unit.patch.emit(Instruction::GetArg(unit.p_inst_arg));
+            unit.patch.emit(Instruction::PutVarRef(rcv));
+        }
         for (arr_loc, arr_name, dst_loc) in [
             (self.k.inst_nb, "__pui_INST_NB", unit.p_nb),
             (self.k.inst_qb, "__pui_INST_QB", unit.p_qb),
@@ -6721,7 +6753,16 @@ impl<'a> ViewEmitter<'a> {
                 self.emit_bound_value(unit, is_patch, &val_bv)?;
                 Ok(Some(cursor + 2))
             }
-            BoundValue::LocalRecord { fields } => {
+            BoundValue::LocalRecord {
+                owner_unit_id,
+                fields,
+            } => {
+                let is_same_unit = unit.unit_id == owner_unit_id;
+                let owner_relay = if !is_same_unit {
+                    self.local_owner_inst_locs.get(&owner_unit_id).copied()
+                } else {
+                    None
+                };
                 let b = if is_patch {
                     &mut unit.patch
                 } else {
@@ -6729,11 +6770,25 @@ impl<'a> ViewEmitter<'a> {
                 };
                 match fields.get(&fname) {
                     Some(LocalFieldSlot::Num { off, is_bool }) => {
-                        let lnb = if is_patch { unit.p_lnb } else { unit.m_lnb };
                         let ln_cv =
                             b.capture_parent_local(self.k.loc_nums, "__pui_LOC_NUMS", true, false)?;
                         b.emit(Instruction::GetVarRef(ln_cv));
-                        b.emit(Instruction::GetLocal(lnb));
+                        if let Some(rloc) = owner_relay {
+                            let rname = format!("__pui_linst_u{owner_unit_id}");
+                            let rcv = b.capture_parent_local(rloc, &rname, false, false)?;
+                            let ilnb_cv = b.capture_parent_local(
+                                self.k.inst_lnb,
+                                "__pui_INST_LNB",
+                                true,
+                                false,
+                            )?;
+                            b.emit(Instruction::GetVarRef(ilnb_cv));
+                            b.emit(Instruction::GetVarRef(rcv));
+                            b.emit(Instruction::GetArrayEl);
+                        } else {
+                            let lnb = if is_patch { unit.p_lnb } else { unit.m_lnb };
+                            b.emit(Instruction::GetLocal(lnb));
+                        }
                         if *off > 0 {
                             b.push_i32(*off as i32);
                             b.emit(Instruction::Add);
@@ -6745,11 +6800,25 @@ impl<'a> ViewEmitter<'a> {
                         }
                     }
                     Some(LocalFieldSlot::Str { off }) => {
-                        let lsb = if is_patch { unit.p_lsb } else { unit.m_lsb };
                         let ls_cv =
                             b.capture_parent_local(self.k.loc_strs, "__pui_LOC_STRS", true, true)?;
                         b.emit(Instruction::GetVarRef(ls_cv));
-                        b.emit(Instruction::GetLocal(lsb));
+                        if let Some(rloc) = owner_relay {
+                            let rname = format!("__pui_linst_u{owner_unit_id}");
+                            let rcv = b.capture_parent_local(rloc, &rname, false, false)?;
+                            let ilsb_cv = b.capture_parent_local(
+                                self.k.inst_lsb,
+                                "__pui_INST_LSB",
+                                true,
+                                false,
+                            )?;
+                            b.emit(Instruction::GetVarRef(ilsb_cv));
+                            b.emit(Instruction::GetVarRef(rcv));
+                            b.emit(Instruction::GetArrayEl);
+                        } else {
+                            let lsb = if is_patch { unit.p_lsb } else { unit.m_lsb };
+                            b.emit(Instruction::GetLocal(lsb));
+                        }
                         if *off > 0 {
                             b.push_i32(*off as i32);
                             b.emit(Instruction::Add);
@@ -6757,8 +6826,30 @@ impl<'a> ViewEmitter<'a> {
                         b.emit(Instruction::GetArrayEl);
                     }
                     Some(LocalFieldSlot::Val { off }) => {
-                        let vb = if is_patch { unit.p_vb } else { unit.m_vb };
-                        Self::emit_read_vals_slot(b, self.k.vals, vb, *off)?;
+                        if let Some(rloc) = owner_relay {
+                            let vals_cv =
+                                b.capture_parent_local(self.k.vals, "__pui_VALS", true, true)?;
+                            let rname = format!("__pui_linst_u{owner_unit_id}");
+                            let rcv = b.capture_parent_local(rloc, &rname, false, false)?;
+                            let ivb_cv = b.capture_parent_local(
+                                self.k.inst_vb,
+                                "__pui_INST_VB",
+                                true,
+                                false,
+                            )?;
+                            b.emit(Instruction::GetVarRef(vals_cv));
+                            b.emit(Instruction::GetVarRef(ivb_cv));
+                            b.emit(Instruction::GetVarRef(rcv));
+                            b.emit(Instruction::GetArrayEl);
+                            if *off > 0 {
+                                b.push_i32(*off as i32);
+                                b.emit(Instruction::Add);
+                            }
+                            b.emit(Instruction::GetArrayEl);
+                        } else {
+                            let vb = if is_patch { unit.p_vb } else { unit.m_vb };
+                            Self::emit_read_vals_slot(b, self.k.vals, vb, *off)?;
+                        }
                     }
                     None => b.emit(Instruction::Undefined),
                 }
@@ -7572,7 +7663,101 @@ impl<'a> ViewEmitter<'a> {
                     b.emit(Instruction::PutVarRef(rcv));
                     b.emit(Instruction::GetLocal(dst_loc));
                 }
-                Instruction::SetLocalUninitialized(_) | Instruction::CloseLocal(_) => {}
+                Instruction::SetLocalUninitialized(_)
+                | Instruction::CloseLocal(_)
+                | Instruction::SetName(_) => {}
+
+                Instruction::PutVarRef(cv) | Instruction::PutVarRefCheck(cv) => {
+                    if let Some((b_loc, is_lex, b_name)) =
+                        self.resolve_closure_to_bundle_local(mod_id, fn_id, cv)
+                    {
+                        let b = if is_patch {
+                            &mut unit.patch
+                        } else {
+                            &mut unit.mount
+                        };
+                        let mapped_cv = b.capture_parent_local(b_loc, &b_name, is_lex, false)?;
+                        b.emit(if is_lex {
+                            Instruction::PutVarRefCheck(mapped_cv)
+                        } else {
+                            Instruction::PutVarRef(mapped_cv)
+                        });
+                    } else if let Some(gname) = self.prog.resolve_fn_global_name(mod_id, fn_id, cv)
+                    {
+                        let g_cv = self.linker.ensure_global(&gname)?;
+                        let b = if is_patch {
+                            &mut unit.patch
+                        } else {
+                            &mut unit.mount
+                        };
+                        let mapped_g = b.capture_parent_global(g_cv, &gname)?;
+                        b.emit(Instruction::PutVar(mapped_g));
+                    } else {
+                        let b = if is_patch {
+                            &mut unit.patch
+                        } else {
+                            &mut unit.mount
+                        };
+                        b.emit(Instruction::Drop);
+                    }
+                }
+                Instruction::SetVarRef(cv) => {
+                    if let Some((b_loc, is_lex, b_name)) =
+                        self.resolve_closure_to_bundle_local(mod_id, fn_id, cv)
+                    {
+                        let b = if is_patch {
+                            &mut unit.patch
+                        } else {
+                            &mut unit.mount
+                        };
+                        let mapped_cv = b.capture_parent_local(b_loc, &b_name, is_lex, false)?;
+                        b.emit(Instruction::SetVarRef(mapped_cv));
+                    } else if let Some(gname) = self.prog.resolve_fn_global_name(mod_id, fn_id, cv)
+                    {
+                        let g_cv = self.linker.ensure_global(&gname)?;
+                        let b = if is_patch {
+                            &mut unit.patch
+                        } else {
+                            &mut unit.mount
+                        };
+                        let mapped_g = b.capture_parent_global(g_cv, &gname)?;
+                        b.emit(Instruction::Dup);
+                        b.emit(Instruction::PutVar(mapped_g));
+                    }
+                }
+                Instruction::PutVar(cv) | Instruction::PutVarInit(cv) => {
+                    if let Some(gname) = self.prog.resolve_fn_global_name(mod_id, fn_id, cv) {
+                        let g_cv = self.linker.ensure_global(&gname)?;
+                        let b = if is_patch {
+                            &mut unit.patch
+                        } else {
+                            &mut unit.mount
+                        };
+                        let mapped_g = b.capture_parent_global(g_cv, &gname)?;
+                        b.emit(Instruction::PutVar(mapped_g));
+                    } else {
+                        let b = if is_patch {
+                            &mut unit.patch
+                        } else {
+                            &mut unit.mount
+                        };
+                        b.emit(Instruction::Drop);
+                    }
+                }
+                Instruction::DeleteVar(cv) => {
+                    let b = if is_patch {
+                        &mut unit.patch
+                    } else {
+                        &mut unit.mount
+                    };
+                    if let Some(gname) = self.prog.resolve_fn_global_name(mod_id, fn_id, cv) {
+                        let g_cv = self.linker.ensure_global(&gname)?;
+                        let mapped_g = b.capture_parent_global(g_cv, &gname)?;
+                        b.emit(Instruction::DeleteVar(mapped_g));
+                    } else {
+                        b.push_bool(false);
+                    }
+                }
 
                 Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv) => {
                     if let Some(bv) = env.closures.get(&cv).cloned() {
@@ -7738,7 +7923,7 @@ impl<'a> ViewEmitter<'a> {
                     }
                 }
 
-                other => {
+                other if is_unindexed_stack_insn(&other) => {
                     let b = if is_patch {
                         &mut unit.patch
                     } else {
@@ -7746,6 +7931,7 @@ impl<'a> ViewEmitter<'a> {
                     };
                     b.emit(other);
                 }
+                _ => {}
             },
             IrOp::UiJsx(_) => {
                 let b = if is_patch {
@@ -7922,6 +8108,34 @@ impl<'a> ViewEmitter<'a> {
                     };
                     cb.emit(Instruction::PutLocal(sl));
                 }
+                IrOp::Bytecode(Instruction::SetLocal(l) | Instruction::SetLocalCheck(l)) => {
+                    let sl = if let Some(&s) = local_slots.get(&l) {
+                        s
+                    } else {
+                        let s = cb.alloc_local(None, false, false, TsTypeHint::Unknown)?;
+                        local_slots.insert(l, s);
+                        s
+                    };
+                    cb.emit(Instruction::SetLocal(sl));
+                }
+                IrOp::MakeClosure(c_idx) => {
+                    let cfid = match self.prog.modules[mod_id].tree.functions[child_fid]
+                        .constants
+                        .get(c_idx as usize)
+                    {
+                        Some(IrConstant::Child(fid)) => Some(*fid),
+                        _ => None,
+                    };
+                    if let Some(nested_fid) = cfid {
+                        let (h_name, h_loc) = self.compile_plain_helper_closure(
+                            unit, is_patch, mod_id, nested_fid, &sub_env,
+                        )?;
+                        let h_cv = cb.capture_parent_local(h_loc, &h_name, false, false)?;
+                        cb.emit(Instruction::GetVarRef(h_cv));
+                    } else {
+                        cb.emit(Instruction::Undefined);
+                    }
+                }
                 IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) => {
                     match sub_env.closures.get(&cv) {
                         Some(BoundValue::ModelPath { steps, .. }) => {
@@ -8055,6 +8269,59 @@ impl<'a> ViewEmitter<'a> {
                         cb.emit(Instruction::Undefined);
                     }
                 }
+                IrOp::Bytecode(Instruction::PutVarRef(cv) | Instruction::PutVarRefCheck(cv)) => {
+                    if let Some((b_loc, is_lex, b_name)) =
+                        self.resolve_closure_to_bundle_local(mod_id, child_fid, cv)
+                    {
+                        let mcv = cb.capture_parent_local(b_loc, &b_name, is_lex, false)?;
+                        cb.emit(if is_lex {
+                            Instruction::PutVarRefCheck(mcv)
+                        } else {
+                            Instruction::PutVarRef(mcv)
+                        });
+                    } else if let Some(gname) =
+                        self.prog.resolve_fn_global_name(mod_id, child_fid, cv)
+                    {
+                        let g_cv = self.linker.ensure_global(&gname)?;
+                        let mg = cb.capture_parent_global(g_cv, &gname)?;
+                        cb.emit(Instruction::PutVar(mg));
+                    } else {
+                        cb.emit(Instruction::Drop);
+                    }
+                }
+                IrOp::Bytecode(Instruction::SetVarRef(cv)) => {
+                    if let Some((b_loc, is_lex, b_name)) =
+                        self.resolve_closure_to_bundle_local(mod_id, child_fid, cv)
+                    {
+                        let mcv = cb.capture_parent_local(b_loc, &b_name, is_lex, false)?;
+                        cb.emit(Instruction::SetVarRef(mcv));
+                    } else if let Some(gname) =
+                        self.prog.resolve_fn_global_name(mod_id, child_fid, cv)
+                    {
+                        let g_cv = self.linker.ensure_global(&gname)?;
+                        let mg = cb.capture_parent_global(g_cv, &gname)?;
+                        cb.emit(Instruction::Dup);
+                        cb.emit(Instruction::PutVar(mg));
+                    }
+                }
+                IrOp::Bytecode(Instruction::PutVar(cv) | Instruction::PutVarInit(cv)) => {
+                    if let Some(gname) = self.prog.resolve_fn_global_name(mod_id, child_fid, cv) {
+                        let g_cv = self.linker.ensure_global(&gname)?;
+                        let mg = cb.capture_parent_global(g_cv, &gname)?;
+                        cb.emit(Instruction::PutVar(mg));
+                    } else {
+                        cb.emit(Instruction::Drop);
+                    }
+                }
+                IrOp::Bytecode(Instruction::DeleteVar(cv)) => {
+                    if let Some(gname) = self.prog.resolve_fn_global_name(mod_id, child_fid, cv) {
+                        let g_cv = self.linker.ensure_global(&gname)?;
+                        let mg = cb.capture_parent_global(g_cv, &gname)?;
+                        cb.emit(Instruction::DeleteVar(mg));
+                    } else {
+                        cb.push_bool(false);
+                    }
+                }
                 IrOp::TemplateCall {
                     argument_count,
                     method: _,
@@ -8076,7 +8343,7 @@ impl<'a> ViewEmitter<'a> {
                         cb.emit_jump(JumpOp::Goto, lbl);
                     }
                 }
-                IrOp::PushConstant(kc) => {
+                IrOp::PushConstant(kc) | IrOp::Bytecode(Instruction::PushConst(kc)) => {
                     match &self.prog.modules[mod_id].tree.functions[child_fid].constants
                         [kc as usize]
                     {
@@ -8089,12 +8356,7 @@ impl<'a> ViewEmitter<'a> {
                         _ => cb.emit(Instruction::Undefined),
                     }
                 }
-                IrOp::Bytecode(insn)
-                    if !matches!(
-                        insn,
-                        Instruction::SetLocalUninitialized(_) | Instruction::CloseLocal(_)
-                    ) =>
-                {
+                IrOp::Bytecode(insn) if is_unindexed_stack_insn(&insn) => {
                     cb.emit(insn);
                 }
                 _ => {}
@@ -8105,6 +8367,314 @@ impl<'a> ViewEmitter<'a> {
             cb.bind_label(lbl)?;
         }
         let uf = cb.finish("__pui_closure.ts", self.schemas.clone())?;
+        let loc =
+            self.linker
+                .bundle
+                .alloc_local(Some(&fn_name), false, false, TsTypeHint::Unknown)?;
+        let c = self.linker.bundle.add_child(uf)?;
+        self.fn_inits.push((loc, c));
+        Ok((fn_name, loc))
+    }
+
+    fn compile_handler_helper_closure(
+        &mut self,
+        mod_id: ModuleId,
+        child_fid: FunctionId,
+        outer_env: &ViewEnv,
+        depth: usize,
+    ) -> Result<(String, u16), String> {
+        let fn_name = format!(
+            "__pui_hclos_m{mod_id}_f{child_fid}_n{}",
+            self.fn_inits.len()
+        );
+        let mut cb = StackFnBuilder::new(Some(&fn_name));
+        let param_cnt = self.prog.modules[mod_id].tree.functions[child_fid]
+            .parameters
+            .len();
+        for p in 0..param_cnt {
+            cb.add_param(&format!("a{p}"), TsTypeHint::Unknown)?;
+        }
+        if depth > 16 {
+            cb.emit(Instruction::Undefined);
+            cb.emit(Instruction::Return);
+            let uf = cb.finish("__pui_hclosure.ts", self.schemas.clone())?;
+            let loc = self.linker.bundle.alloc_local(
+                Some(&fn_name),
+                false,
+                false,
+                TsTypeHint::Unknown,
+            )?;
+            let c = self.linker.bundle.add_child(uf)?;
+            self.fn_inits.push((loc, c));
+            return Ok((fn_name, loc));
+        }
+
+        let mut sub_env = self
+            .analysis()
+            .derive_child_closure_env(mod_id, child_fid, outer_env);
+        for p in 0..param_cnt {
+            sub_env.args.insert(
+                p as u16,
+                BoundValue::UnitArg {
+                    arg_idx: p as u16,
+                    is_string: false,
+                },
+            );
+        }
+        self.analysis()
+            .bind_function_param_locals(mod_id, child_fid, &mut sub_env);
+
+        let ops_len = self.prog.modules[mod_id].tree.functions[child_fid]
+            .ops
+            .len();
+        let mut op_labels = BTreeMap::new();
+        {
+            let ops = &self.prog.modules[mod_id].tree.functions[child_fid].ops;
+            for sop in ops.iter().take(ops_len) {
+                if let IrOp::Bytecode(
+                    Instruction::IfFalse(t) | Instruction::IfTrue(t) | Instruction::Goto(t),
+                ) = sop.op
+                {
+                    let tu = t as usize;
+                    if tu <= ops_len && !op_labels.contains_key(&tu) {
+                        op_labels.insert(tu, cb.new_label());
+                    }
+                }
+            }
+        }
+
+        let mut local_slots: BTreeMap<u16, u16> = BTreeMap::new();
+        let mut idx = 0usize;
+        while idx < ops_len {
+            if let Some(&lbl) = op_labels.get(&idx) {
+                cb.bind_label(lbl)?;
+            }
+            let op_clone = crate::engine::compiler::ui::emitter::clone_spanned_ir_op(
+                &self.prog.modules[mod_id].tree.functions[child_fid].ops[idx],
+            )
+            .op;
+            match op_clone {
+                IrOp::Bytecode(Instruction::GetArg(a)) => {
+                    cb.emit(Instruction::GetArg(a));
+                }
+                IrOp::Bytecode(Instruction::GetLocal(l) | Instruction::GetLocalCheck(l)) => {
+                    if let Some(&sl) = local_slots.get(&l) {
+                        cb.emit(Instruction::GetLocal(sl));
+                    } else if let Some(BoundValue::UnitArg { arg_idx, .. }) = sub_env.locals.get(&l)
+                    {
+                        cb.emit(Instruction::GetArg(*arg_idx));
+                    } else {
+                        cb.emit(Instruction::Undefined);
+                    }
+                }
+                IrOp::Bytecode(
+                    Instruction::PutLocal(l)
+                    | Instruction::PutLocalCheck(l)
+                    | Instruction::InitializeLocal(l),
+                ) => {
+                    let sl = if let Some(&s) = local_slots.get(&l) {
+                        s
+                    } else {
+                        let s = cb.alloc_local(None, false, false, TsTypeHint::Unknown)?;
+                        local_slots.insert(l, s);
+                        s
+                    };
+                    cb.emit(Instruction::PutLocal(sl));
+                }
+                IrOp::Bytecode(Instruction::SetLocal(l) | Instruction::SetLocalCheck(l)) => {
+                    let sl = if let Some(&s) = local_slots.get(&l) {
+                        s
+                    } else {
+                        let s = cb.alloc_local(None, false, false, TsTypeHint::Unknown)?;
+                        local_slots.insert(l, s);
+                        s
+                    };
+                    cb.emit(Instruction::SetLocal(sl));
+                }
+                IrOp::MakeClosure(c_idx) => {
+                    let cfid = match self.prog.modules[mod_id].tree.functions[child_fid]
+                        .constants
+                        .get(c_idx as usize)
+                    {
+                        Some(IrConstant::Child(fid)) => Some(*fid),
+                        _ => None,
+                    };
+                    if let Some(nested_fid) = cfid {
+                        let (h_name, h_loc) = self.compile_handler_helper_closure(
+                            mod_id,
+                            nested_fid,
+                            &sub_env,
+                            depth + 1,
+                        )?;
+                        let h_cv = cb.capture_parent_local(h_loc, &h_name, false, false)?;
+                        cb.emit(Instruction::GetVarRef(h_cv));
+                    } else {
+                        cb.emit(Instruction::Undefined);
+                    }
+                }
+                IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) => {
+                    match sub_env.closures.get(&cv) {
+                        Some(BoundValue::ConstNum(n)) => cb.push_f64(*n)?,
+                        Some(BoundValue::ConstBool(v)) => cb.push_bool(*v),
+                        Some(BoundValue::ConstStr(s)) => cb.push_str(s)?,
+                        Some(BoundValue::ConstUndefined) => cb.emit(Instruction::Undefined),
+                        _ => {
+                            if let Some((b_loc, is_lex, b_name)) =
+                                self.resolve_closure_to_bundle_local(mod_id, child_fid, cv)
+                            {
+                                let mcv = cb.capture_parent_local(b_loc, &b_name, is_lex, false)?;
+                                cb.emit(if is_lex {
+                                    Instruction::GetVarRefCheck(mcv)
+                                } else {
+                                    Instruction::GetVarRef(mcv)
+                                });
+                            } else if let Some(gname) =
+                                self.prog.resolve_fn_global_name(mod_id, child_fid, cv)
+                            {
+                                let g_cv = self.linker.ensure_global(&gname)?;
+                                let mg = cb.capture_parent_global(g_cv, &gname)?;
+                                cb.emit(Instruction::GetVar(mg));
+                            } else {
+                                cb.emit(Instruction::Undefined);
+                            }
+                        }
+                    }
+                }
+                IrOp::Bytecode(Instruction::PutVarRef(cv) | Instruction::PutVarRefCheck(cv)) => {
+                    if let Some((b_loc, is_lex, b_name)) =
+                        self.resolve_closure_to_bundle_local(mod_id, child_fid, cv)
+                    {
+                        let mcv = cb.capture_parent_local(b_loc, &b_name, is_lex, false)?;
+                        cb.emit(if is_lex {
+                            Instruction::PutVarRefCheck(mcv)
+                        } else {
+                            Instruction::PutVarRef(mcv)
+                        });
+                    } else if let Some(gname) =
+                        self.prog.resolve_fn_global_name(mod_id, child_fid, cv)
+                    {
+                        let g_cv = self.linker.ensure_global(&gname)?;
+                        let mg = cb.capture_parent_global(g_cv, &gname)?;
+                        cb.emit(Instruction::PutVar(mg));
+                    } else {
+                        cb.emit(Instruction::Drop);
+                    }
+                }
+                IrOp::Bytecode(Instruction::SetVarRef(cv)) => {
+                    if let Some((b_loc, is_lex, b_name)) =
+                        self.resolve_closure_to_bundle_local(mod_id, child_fid, cv)
+                    {
+                        let mcv = cb.capture_parent_local(b_loc, &b_name, is_lex, false)?;
+                        cb.emit(Instruction::SetVarRef(mcv));
+                    } else if let Some(gname) =
+                        self.prog.resolve_fn_global_name(mod_id, child_fid, cv)
+                    {
+                        let g_cv = self.linker.ensure_global(&gname)?;
+                        let mg = cb.capture_parent_global(g_cv, &gname)?;
+                        cb.emit(Instruction::Dup);
+                        cb.emit(Instruction::PutVar(mg));
+                    }
+                }
+                IrOp::Bytecode(Instruction::GetVar(cv) | Instruction::GetVarUndef(cv)) => {
+                    if let Some(gname) = self.prog.resolve_fn_global_name(mod_id, child_fid, cv) {
+                        let g_cv = self.linker.ensure_global(&gname)?;
+                        let mg = cb.capture_parent_global(g_cv, &gname)?;
+                        cb.emit(Instruction::GetVar(mg));
+                    } else {
+                        cb.emit(Instruction::Undefined);
+                    }
+                }
+                IrOp::Bytecode(Instruction::PutVar(cv) | Instruction::PutVarInit(cv)) => {
+                    if let Some(gname) = self.prog.resolve_fn_global_name(mod_id, child_fid, cv) {
+                        let g_cv = self.linker.ensure_global(&gname)?;
+                        let mg = cb.capture_parent_global(g_cv, &gname)?;
+                        cb.emit(Instruction::PutVar(mg));
+                    } else {
+                        cb.emit(Instruction::Drop);
+                    }
+                }
+                IrOp::Bytecode(Instruction::DeleteVar(cv)) => {
+                    if let Some(gname) = self.prog.resolve_fn_global_name(mod_id, child_fid, cv) {
+                        let g_cv = self.linker.ensure_global(&gname)?;
+                        let mg = cb.capture_parent_global(g_cv, &gname)?;
+                        cb.emit(Instruction::DeleteVar(mg));
+                    } else {
+                        cb.push_bool(false);
+                    }
+                }
+                IrOp::Bytecode(Instruction::GetField(kc)) => {
+                    if let Some(fnm) =
+                        ir_const_string(&self.prog.modules[mod_id].tree.functions[child_fid], kc)
+                    {
+                        cb.get_field(&fnm)?;
+                    }
+                }
+                IrOp::Bytecode(Instruction::GetField2(kc)) => {
+                    if let Some(fnm) =
+                        ir_const_string(&self.prog.modules[mod_id].tree.functions[child_fid], kc)
+                    {
+                        cb.get_field2(&fnm)?;
+                    }
+                }
+                IrOp::Bytecode(Instruction::PutField(kc)) => {
+                    if let Some(fnm) =
+                        ir_const_string(&self.prog.modules[mod_id].tree.functions[child_fid], kc)
+                    {
+                        cb.put_field(&fnm)?;
+                    }
+                }
+                IrOp::Bytecode(Instruction::DefineField(kc)) => {
+                    if let Some(fnm) =
+                        ir_const_string(&self.prog.modules[mod_id].tree.functions[child_fid], kc)
+                    {
+                        cb.define_field(&fnm)?;
+                    }
+                }
+                IrOp::TemplateCall {
+                    argument_count,
+                    method: _,
+                } => {
+                    cb.emit(Instruction::CallMethod(argument_count as u16));
+                }
+                IrOp::Bytecode(Instruction::IfFalse(t)) => {
+                    if let Some(&lbl) = op_labels.get(&(t as usize)) {
+                        cb.emit_jump(JumpOp::IfFalse, lbl);
+                    }
+                }
+                IrOp::Bytecode(Instruction::IfTrue(t)) => {
+                    if let Some(&lbl) = op_labels.get(&(t as usize)) {
+                        cb.emit_jump(JumpOp::IfTrue, lbl);
+                    }
+                }
+                IrOp::Bytecode(Instruction::Goto(t)) => {
+                    if let Some(&lbl) = op_labels.get(&(t as usize)) {
+                        cb.emit_jump(JumpOp::Goto, lbl);
+                    }
+                }
+                IrOp::PushConstant(kc) | IrOp::Bytecode(Instruction::PushConst(kc)) => {
+                    match &self.prog.modules[mod_id].tree.functions[child_fid].constants
+                        [kc as usize]
+                    {
+                        IrConstant::Primitive(PrimitiveValue::String(s))
+                        | IrConstant::AtomString(s) => {
+                            cb.push_str(&s.to_utf8_lossy())?;
+                        }
+                        IrConstant::Primitive(PrimitiveValue::Float(f)) => cb.push_f64(*f)?,
+                        IrConstant::Primitive(PrimitiveValue::Int(n)) => cb.push_i32(*n),
+                        _ => cb.emit(Instruction::Undefined),
+                    }
+                }
+                IrOp::Bytecode(insn) if is_unindexed_stack_insn(&insn) => {
+                    cb.emit(insn);
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+        if let Some(&lbl) = op_labels.get(&ops_len) {
+            cb.bind_label(lbl)?;
+        }
+        let uf = cb.finish("__pui_hclosure.ts", self.schemas.clone())?;
         let loc =
             self.linker
                 .bundle
@@ -8289,16 +8859,29 @@ impl<'a> ViewEmitter<'a> {
             // 4. `local` transient field read (`ui.open`, `ui.hits`, `ui.text`)
             if idx + 1 < range.end
                 && !op_labels.contains_key(&(idx + 1))
-                && let Some(BoundValue::LocalRecord { fields }) = self
-                    .analysis()
-                    .resolve_bound_value_of_slice(mod_id, fn_id, idx..(idx + 1), h_env)
+                && let Some(BoundValue::LocalRecord {
+                    owner_unit_id,
+                    fields,
+                }) = self.analysis().resolve_bound_value_of_slice(
+                    mod_id,
+                    fn_id,
+                    idx..(idx + 1),
+                    h_env,
+                )
                 && let IrOp::Bytecode(Instruction::GetField(kc)) =
                     self.prog.modules[mod_id].tree.functions[fn_id].ops[idx + 1].op
                 && let Some(fnm) =
                     ir_const_string(&self.prog.modules[mod_id].tree.functions[fn_id], kc)
                 && let Some(slot) = fields.get(&fnm)
             {
-                self.emit_handler_local_slot_read(hb, slot)?;
+                let owner_inst_cap = if owner_unit_id != unit.unit_id
+                    && !matches!(slot, LocalFieldSlot::Val { .. })
+                {
+                    Some(self.capture_owner_inst_in_cap_slot(unit, slot_cursor, owner_unit_id)?)
+                } else {
+                    None
+                };
+                self.emit_handler_local_slot_read(hb, slot, owner_inst_cap)?;
                 idx += 2;
                 continue;
             }
@@ -8415,6 +8998,78 @@ impl<'a> ViewEmitter<'a> {
                         hb.emit(Instruction::Undefined);
                     }
                 }
+                IrOp::Bytecode(Instruction::PutVarRef(cv) | Instruction::PutVarRefCheck(cv)) => {
+                    if let Some((b_loc, is_lex, b_name)) =
+                        self.resolve_closure_to_bundle_local(mod_id, fn_id, cv)
+                    {
+                        let mcv = hb.capture_parent_local(b_loc, &b_name, is_lex, false)?;
+                        hb.emit(if is_lex {
+                            Instruction::PutVarRefCheck(mcv)
+                        } else {
+                            Instruction::PutVarRef(mcv)
+                        });
+                    } else if let Some(gname) = self.prog.resolve_fn_global_name(mod_id, fn_id, cv)
+                    {
+                        let g_cv = self.linker.ensure_global(&gname)?;
+                        let mg = hb.capture_parent_global(g_cv, &gname)?;
+                        hb.emit(Instruction::PutVar(mg));
+                    } else {
+                        hb.emit(Instruction::Drop);
+                    }
+                }
+                IrOp::Bytecode(Instruction::SetVarRef(cv)) => {
+                    if let Some((b_loc, is_lex, b_name)) =
+                        self.resolve_closure_to_bundle_local(mod_id, fn_id, cv)
+                    {
+                        let mcv = hb.capture_parent_local(b_loc, &b_name, is_lex, false)?;
+                        hb.emit(Instruction::SetVarRef(mcv));
+                    } else if let Some(gname) = self.prog.resolve_fn_global_name(mod_id, fn_id, cv)
+                    {
+                        let g_cv = self.linker.ensure_global(&gname)?;
+                        let mg = hb.capture_parent_global(g_cv, &gname)?;
+                        hb.emit(Instruction::Dup);
+                        hb.emit(Instruction::PutVar(mg));
+                    }
+                }
+                IrOp::Bytecode(Instruction::PutVar(cv) | Instruction::PutVarInit(cv)) => {
+                    if let Some(gname) = self.prog.resolve_fn_global_name(mod_id, fn_id, cv) {
+                        let g_cv = self.linker.ensure_global(&gname)?;
+                        let mg = hb.capture_parent_global(g_cv, &gname)?;
+                        hb.emit(Instruction::PutVar(mg));
+                    } else {
+                        hb.emit(Instruction::Drop);
+                    }
+                }
+                IrOp::Bytecode(Instruction::DeleteVar(cv)) => {
+                    if let Some(gname) = self.prog.resolve_fn_global_name(mod_id, fn_id, cv) {
+                        let g_cv = self.linker.ensure_global(&gname)?;
+                        let mg = hb.capture_parent_global(g_cv, &gname)?;
+                        hb.emit(Instruction::DeleteVar(mg));
+                    } else {
+                        hb.push_bool(false);
+                    }
+                }
+                IrOp::MakeClosure(c_idx) => {
+                    let cfid = match self.prog.modules[mod_id].tree.functions[fn_id]
+                        .constants
+                        .get(c_idx as usize)
+                    {
+                        Some(IrConstant::Child(fid)) => Some(*fid),
+                        _ => None,
+                    };
+                    if let Some(child_fid) = cfid {
+                        let (h_name, h_loc) = self.compile_handler_helper_closure(
+                            mod_id,
+                            child_fid,
+                            h_env,
+                            depth + 1,
+                        )?;
+                        let h_cv = hb.capture_parent_local(h_loc, &h_name, false, false)?;
+                        hb.emit(Instruction::GetVarRef(h_cv));
+                    } else {
+                        hb.emit(Instruction::Undefined);
+                    }
+                }
                 IrOp::Bytecode(Instruction::GetField(kc)) => {
                     if let Some(fnm) =
                         ir_const_string(&self.prog.modules[mod_id].tree.functions[fn_id], kc)
@@ -8472,7 +9127,7 @@ impl<'a> ViewEmitter<'a> {
                 } => {
                     hb.emit(Instruction::CallMethod(argument_count as u16));
                 }
-                IrOp::PushConstant(kc) => {
+                IrOp::PushConstant(kc) | IrOp::Bytecode(Instruction::PushConst(kc)) => {
                     match &self.prog.modules[mod_id].tree.functions[fn_id].constants[kc as usize] {
                         IrConstant::Primitive(PrimitiveValue::String(s))
                         | IrConstant::AtomString(s) => {
@@ -8483,12 +9138,7 @@ impl<'a> ViewEmitter<'a> {
                         _ => hb.emit(Instruction::Undefined),
                     }
                 }
-                IrOp::Bytecode(insn)
-                    if !matches!(
-                        insn,
-                        Instruction::SetLocalUninitialized(_) | Instruction::CloseLocal(_)
-                    ) =>
-                {
+                IrOp::Bytecode(insn) if is_unindexed_stack_insn(&insn) => {
                     hb.emit(insn);
                 }
                 _ => {}
@@ -8583,19 +9233,15 @@ impl<'a> ViewEmitter<'a> {
             &txm.slice_type,
         )?;
 
-        // Check whether every user payload argument is a flat scalar (or inferred scalar)
-        let mut scalar_kinds = Vec::with_capacity(argc - 1);
-        let mut all_scalar = true;
-        for (ai, ar) in arg_slices[1..argc].iter().enumerate() {
-            match txm.user_arg_shapes.get(ai).and_then(|s| s.as_ref()) {
-                Some(FlatArgShape::Scalar(k)) => scalar_kinds.push(*k),
-                None => scalar_kinds.push(self.analysis().infer_handler_arg_scalar_kind(
-                    mod_id,
-                    fn_id,
-                    ar.clone(),
-                    h_env,
-                )),
-                _ => {
+        // Check whether every user payload argument is a flat scalar matching `tx.rs` (`__pui_step_one`)!
+        let user_argc = argc.saturating_sub(1);
+        let mut scalar_kinds = Vec::with_capacity(user_argc);
+        let mut all_scalar = txm.user_arg_shapes.len() == user_argc;
+        if all_scalar {
+            for sh_opt in &txm.user_arg_shapes {
+                if let Some(FlatArgShape::Scalar(k)) = sh_opt {
+                    scalar_kinds.push(*k);
+                } else {
                     all_scalar = false;
                     break;
                 }
@@ -8691,27 +9337,69 @@ impl<'a> ViewEmitter<'a> {
             hb.emit(Instruction::Call(6));
             hb.emit(Instruction::Drop);
         } else {
-            // Non-scalar (`FlatRecord`, e.g. `{ x: 1, y: 2 }` or `Result`): synthesize a zero-capture
-            // argument-builder function and dispatch via `__pui_dispatch`!
-            let (fb_name, fb_loc) = self.synthesize_handler_complex_args_fn(
-                unit,
-                slot_cursor,
-                mod_id,
-                fn_id,
-                &arg_slices[1..],
-                h_env,
-            )?;
-            let disp_cv =
-                hb.capture_parent_local(self.k.dispatch_generic, "__pui_dispatch", false, false)?;
-            let fb_cv = hb.capture_parent_local(fb_loc, &fb_name, false, false)?;
-            hb.emit(Instruction::GetVarRef(disp_cv));
-            hb.push_i32(i32::from(txm.tx_id));
-            hb.emit(Instruction::ArrayFrom(0));
-            hb.emit(Instruction::GetVarRef(fb_cv));
-            hb.emit(Instruction::GetArg(0)); // `inst`
-            hb.emit(Instruction::Call(1));
-            hb.emit(Instruction::Call(3));
-            hb.emit(Instruction::Drop);
+            let uses_handler_runtime = arg_slices[1..argc].iter().any(|ar| {
+                self.analysis()
+                    .slice_uses_handler_event_arg(mod_id, fn_id, ar.clone(), h_env)
+                    || self
+                        .analysis()
+                        .slice_uses_handler_local(mod_id, fn_id, ar.clone(), h_env)
+            });
+            if uses_handler_runtime {
+                let disp_cv = hb.capture_parent_local(
+                    self.k.dispatch_generic,
+                    "__pui_dispatch",
+                    false,
+                    false,
+                )?;
+                hb.emit(Instruction::GetVarRef(disp_cv));
+                hb.push_i32(i32::from(txm.tx_id));
+                hb.emit(Instruction::ArrayFrom(0));
+                for ar in &arg_slices[1..argc] {
+                    self.emit_handler_ir_slice(
+                        unit,
+                        slot_cursor,
+                        hb,
+                        mod_id,
+                        fn_id,
+                        ar.clone(),
+                        h_env,
+                        local_slots,
+                        ev_mask,
+                        None,
+                        None,
+                        depth + 1,
+                    )?;
+                }
+                hb.emit(Instruction::ArrayFrom(user_argc as u16));
+                hb.emit(Instruction::Call(3));
+                hb.emit(Instruction::Drop);
+            } else {
+                // Non-scalar (`FlatRecord`, e.g. `{ x: 1, y: 2 }` or `Result`): synthesize a zero-capture
+                // argument-builder function and dispatch via `__pui_dispatch`!
+                let (fb_name, fb_loc) = self.synthesize_handler_complex_args_fn(
+                    unit,
+                    slot_cursor,
+                    mod_id,
+                    fn_id,
+                    &arg_slices[1..],
+                    h_env,
+                )?;
+                let disp_cv = hb.capture_parent_local(
+                    self.k.dispatch_generic,
+                    "__pui_dispatch",
+                    false,
+                    false,
+                )?;
+                let fb_cv = hb.capture_parent_local(fb_loc, &fb_name, false, false)?;
+                hb.emit(Instruction::GetVarRef(disp_cv));
+                hb.push_i32(i32::from(txm.tx_id));
+                hb.emit(Instruction::ArrayFrom(0));
+                hb.emit(Instruction::GetVarRef(fb_cv));
+                hb.emit(Instruction::GetArg(0)); // `inst`
+                hb.emit(Instruction::Call(1));
+                hb.emit(Instruction::Call(3));
+                hb.emit(Instruction::Drop);
+            }
         }
 
         let consume_drop = call_pc + 1 < limit
@@ -8908,14 +9596,20 @@ impl<'a> ViewEmitter<'a> {
         op_labels: &BTreeMap<usize, LabelId>,
         depth: usize,
     ) -> Result<Option<usize>, String> {
-        let base_fields = {
-            let Some(BoundValue::LocalRecord { fields }) = self
-                .analysis()
-                .resolve_bound_value_of_slice(mod_id, fn_id, cursor..(cursor + 1), h_env)
+        let (owner_unit_id, base_fields) = {
+            let Some(BoundValue::LocalRecord {
+                owner_unit_id,
+                fields,
+            }) = self.analysis().resolve_bound_value_of_slice(
+                mod_id,
+                fn_id,
+                cursor..(cursor + 1),
+                h_env,
+            )
             else {
                 return Ok(None);
             };
-            fields
+            (owner_unit_id, fields)
         };
 
         // Match postfix update `ui.x++` / `ui.x--` (`<local>; GetField2(kc); PostInc|PostDec; Perm3; PutField(kc); [Drop]`)
@@ -8944,9 +9638,14 @@ impl<'a> ViewEmitter<'a> {
         if let Some((prop_name, is_inc, has_drop, stmt_end)) = postfix_match
             && let Some(slot @ LocalFieldSlot::Num { off, .. }) = base_fields.get(&prop_name)
         {
+            let owner_inst_cap = if owner_unit_id != unit.unit_id {
+                Some(self.capture_owner_inst_in_cap_slot(unit, slot_cursor, owner_unit_id)?)
+            } else {
+                None
+            };
             let old_tmp = hb.alloc_local(None, false, false, TsTypeHint::Number)?;
             let new_tmp = hb.alloc_local(None, false, false, TsTypeHint::Number)?;
-            self.emit_handler_local_slot_read(hb, slot)?;
+            self.emit_handler_local_slot_read(hb, slot, owner_inst_cap)?;
             hb.emit(Instruction::PutLocal(old_tmp));
             hb.emit(Instruction::GetLocal(old_tmp));
             hb.push_i32(1);
@@ -8956,7 +9655,7 @@ impl<'a> ViewEmitter<'a> {
                 Instruction::Sub
             });
             hb.emit(Instruction::PutLocal(new_tmp));
-            self.emit_handler_local_slot_write(hb, *off, false, new_tmp)?;
+            self.emit_handler_local_slot_write(hb, *off, false, new_tmp, owner_inst_cap)?;
             if !has_drop {
                 hb.emit(Instruction::GetLocal(old_tmp));
             }
@@ -9053,9 +9752,15 @@ impl<'a> ViewEmitter<'a> {
             LocalFieldSlot::Val { .. } => return Ok(None),
         };
 
+        let owner_inst_cap = if owner_unit_id != unit.unit_id {
+            Some(self.capture_owner_inst_in_cap_slot(unit, slot_cursor, owner_unit_id)?)
+        } else {
+            None
+        };
+
         if is_compound {
             // Push the current local slot value, then emit `<modify>` ops directly on top of it!
-            self.emit_handler_local_slot_read(hb, slot)?;
+            self.emit_handler_local_slot_read(hb, slot, owner_inst_cap)?;
             self.emit_handler_ir_slice(
                 unit,
                 slot_cursor,
@@ -9089,7 +9794,7 @@ impl<'a> ViewEmitter<'a> {
 
         let val_tmp = hb.alloc_local(None, false, false, TsTypeHint::Unknown)?;
         hb.emit(Instruction::PutLocal(val_tmp));
-        self.emit_handler_local_slot_write(hb, off, is_str, val_tmp)?;
+        self.emit_handler_local_slot_write(hb, off, is_str, val_tmp, owner_inst_cap)?;
         if !has_drop {
             hb.emit(Instruction::GetLocal(val_tmp));
         }
@@ -9446,17 +10151,62 @@ impl<'a> ViewEmitter<'a> {
         Ok(())
     }
 
+    fn capture_owner_inst_in_cap_slot(
+        &self,
+        unit: &mut UnitEmitter,
+        slot_cursor: &mut HandlerSlotCursor,
+        owner_unit_id: usize,
+    ) -> Result<usize, String> {
+        let cap_off = slot_cursor.next_cap_num()?;
+        let r_loc = self
+            .local_owner_inst_locs
+            .get(&owner_unit_id)
+            .copied()
+            .ok_or_else(|| {
+                format!("ViewEmitter: missing local_owner_inst_locs for unit {owner_unit_id}")
+            })?;
+        let rname = format!("__pui_linst_u{owner_unit_id}");
+        for is_patch in [false, true] {
+            let b = if is_patch {
+                &mut unit.patch
+            } else {
+                &mut unit.mount
+            };
+            let cnb = if is_patch { unit.p_cnb } else { unit.m_cnb };
+            let cn_cv = b.capture_parent_local(self.k.cap_nums, "__pui_CAP_NUMS", true, false)?;
+            let rcv = b.capture_parent_local(r_loc, &rname, false, false)?;
+            b.emit(Instruction::GetVarRef(cn_cv));
+            b.emit(Instruction::GetLocal(cnb));
+            if cap_off > 0 {
+                b.push_i32(cap_off as i32);
+                b.emit(Instruction::Add);
+            }
+            b.emit(Instruction::GetVarRef(rcv));
+            b.emit(Instruction::PutArrayEl);
+        }
+        Ok(cap_off)
+    }
+
     fn emit_handler_local_slot_read(
         &self,
         hb: &mut StackFnBuilder,
         slot: &LocalFieldSlot,
+        owner_inst_cap: Option<usize>,
     ) -> Result<(), String> {
         match slot {
             LocalFieldSlot::Num { off, is_bool } => {
                 let ln_cv =
                     hb.capture_parent_local(self.k.loc_nums, "__pui_LOC_NUMS", true, false)?;
                 hb.emit(Instruction::GetVarRef(ln_cv));
-                hb.emit(Instruction::GetArg(3)); // `lnb`
+                if let Some(cap_off) = owner_inst_cap {
+                    let ilnb_cv =
+                        hb.capture_parent_local(self.k.inst_lnb, "__pui_INST_LNB", true, false)?;
+                    hb.emit(Instruction::GetVarRef(ilnb_cv));
+                    self.emit_handler_cap_slot_read(hb, FlatScalarKind::Number, cap_off)?;
+                    hb.emit(Instruction::GetArrayEl);
+                } else {
+                    hb.emit(Instruction::GetArg(3)); // `lnb`
+                }
                 if *off > 0 {
                     hb.push_i32(*off as i32);
                     hb.emit(Instruction::Add);
@@ -9471,7 +10221,15 @@ impl<'a> ViewEmitter<'a> {
                 let ls_cv =
                     hb.capture_parent_local(self.k.loc_strs, "__pui_LOC_STRS", true, true)?;
                 hb.emit(Instruction::GetVarRef(ls_cv));
-                hb.emit(Instruction::GetArg(4)); // `lsb`
+                if let Some(cap_off) = owner_inst_cap {
+                    let ilsb_cv =
+                        hb.capture_parent_local(self.k.inst_lsb, "__pui_INST_LSB", true, false)?;
+                    hb.emit(Instruction::GetVarRef(ilsb_cv));
+                    self.emit_handler_cap_slot_read(hb, FlatScalarKind::Number, cap_off)?;
+                    hb.emit(Instruction::GetArrayEl);
+                } else {
+                    hb.emit(Instruction::GetArg(4)); // `lsb`
+                }
                 if *off > 0 {
                     hb.push_i32(*off as i32);
                     hb.emit(Instruction::Add);
@@ -9491,11 +10249,20 @@ impl<'a> ViewEmitter<'a> {
         off: usize,
         is_str: bool,
         val_tmp: u16,
+        owner_inst_cap: Option<usize>,
     ) -> Result<(), String> {
         if is_str {
             let ls_cv = hb.capture_parent_local(self.k.loc_strs, "__pui_LOC_STRS", true, true)?;
             hb.emit(Instruction::GetVarRef(ls_cv));
-            hb.emit(Instruction::GetArg(4)); // `lsb`
+            if let Some(cap_off) = owner_inst_cap {
+                let ilsb_cv =
+                    hb.capture_parent_local(self.k.inst_lsb, "__pui_INST_LSB", true, false)?;
+                hb.emit(Instruction::GetVarRef(ilsb_cv));
+                self.emit_handler_cap_slot_read(hb, FlatScalarKind::Number, cap_off)?;
+                hb.emit(Instruction::GetArrayEl);
+            } else {
+                hb.emit(Instruction::GetArg(4)); // `lsb`
+            }
             if off > 0 {
                 hb.push_i32(off as i32);
                 hb.emit(Instruction::Add);
@@ -9507,7 +10274,15 @@ impl<'a> ViewEmitter<'a> {
         } else {
             let ln_cv = hb.capture_parent_local(self.k.loc_nums, "__pui_LOC_NUMS", true, false)?;
             hb.emit(Instruction::GetVarRef(ln_cv));
-            hb.emit(Instruction::GetArg(3)); // `lnb`
+            if let Some(cap_off) = owner_inst_cap {
+                let ilnb_cv =
+                    hb.capture_parent_local(self.k.inst_lnb, "__pui_INST_LNB", true, false)?;
+                hb.emit(Instruction::GetVarRef(ilnb_cv));
+                self.emit_handler_cap_slot_read(hb, FlatScalarKind::Number, cap_off)?;
+                hb.emit(Instruction::GetArrayEl);
+            } else {
+                hb.emit(Instruction::GetArg(3)); // `lnb`
+            }
             if off > 0 {
                 hb.push_i32(off as i32);
                 hb.emit(Instruction::Add);
@@ -9523,7 +10298,11 @@ impl<'a> ViewEmitter<'a> {
             false,
         )?;
         hb.emit(Instruction::GetVarRef(mld_cv));
-        hb.emit(Instruction::GetArg(0)); // `inst`
+        if let Some(cap_off) = owner_inst_cap {
+            self.emit_handler_cap_slot_read(hb, FlatScalarKind::Number, cap_off)?;
+        } else {
+            hb.emit(Instruction::GetArg(0)); // `inst`
+        }
         hb.push_i32(1);
         hb.emit(Instruction::Call(2));
         hb.emit(Instruction::Drop);
@@ -11207,4 +11986,62 @@ impl<'a> ViewEmitter<'a> {
 
         Ok(Some(sub_cb_cv))
     }
+}
+
+/// Returns `true` iff `insn` carries no `FunctionIr`-specific constant-pool index, local slot,
+/// argument slot, closure-variable slot, or raw PC jump target (cf. `emitter.rs::relocate_instruction`).
+fn is_unindexed_stack_insn(insn: &Instruction) -> bool {
+    !matches!(
+        insn,
+        Instruction::PushConst(_)
+            | Instruction::FClosure(_)
+            | Instruction::RegExp(_)
+            | Instruction::SetName(_)
+            | Instruction::ThrowReadOnly(_)
+            | Instruction::ThrowRedeclaration(_)
+            | Instruction::GetRefValue(_)
+            | Instruction::GetRefValueUndef(_)
+            | Instruction::PutRefValue(_)
+            | Instruction::GetField(_)
+            | Instruction::GetField2(_)
+            | Instruction::PutField(_)
+            | Instruction::DefineField(_)
+            | Instruction::DefineMethod { .. }
+            | Instruction::DefineClass { .. }
+            | Instruction::GetArg(_)
+            | Instruction::PutArg(_)
+            | Instruction::SetArg(_)
+            | Instruction::GetLocal(_)
+            | Instruction::PutLocal(_)
+            | Instruction::SetLocal(_)
+            | Instruction::SetLocalUninitialized(_)
+            | Instruction::GetLocalCheck(_)
+            | Instruction::InitializeLocal(_)
+            | Instruction::InitializeDerivedLocal(_)
+            | Instruction::PutLocalCheck(_)
+            | Instruction::SetLocalCheck(_)
+            | Instruction::CloseLocal(_)
+            | Instruction::InitializePrivateName(_)
+            | Instruction::InitializePrivateMethod(_)
+            | Instruction::InitializePrivateAccessor(_)
+            | Instruction::ReturnDerived(_)
+            | Instruction::GetVarRef(_)
+            | Instruction::GetVarRefCheck(_)
+            | Instruction::PutVarRef(_)
+            | Instruction::SetVarRef(_)
+            | Instruction::PutVarRefCheck(_)
+            | Instruction::InitializeVarRef(_)
+            | Instruction::InitializeModuleImportCollision(_)
+            | Instruction::GetVar(_)
+            | Instruction::GetVarUndef(_)
+            | Instruction::DeleteVar(_)
+            | Instruction::PutVar(_)
+            | Instruction::PutVarInit(_)
+            | Instruction::GlobalReference(_)
+            | Instruction::IfFalse(_)
+            | Instruction::IfTrue(_)
+            | Instruction::Goto(_)
+            | Instruction::Catch(_)
+            | Instruction::Gosub(_)
+    )
 }

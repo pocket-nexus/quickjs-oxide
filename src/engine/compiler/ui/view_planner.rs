@@ -111,8 +111,9 @@ pub(crate) enum BoundValue {
         find_id: usize,
         deps_d0: BTreeSet<ModelPath>,
     },
-    /// Component-local `local({ ... })` transient record fields on `instId`.
+    /// Component-local `local({ ... })` transient record fields on `owner_unit_id`'s `instId`.
     LocalRecord {
+        owner_unit_id: usize,
         fields: BTreeMap<String, LocalFieldSlot>,
     },
     /// Inline expression slice from a caller module/function (e.g. `props.label` specialized at call site).
@@ -3501,8 +3502,13 @@ impl<'a> ViewPlanner<'a> {
                     });
                     field_map.insert(fname, field_slot);
                 }
-                env.locals
-                    .insert(dst_loc, BoundValue::LocalRecord { fields: field_map });
+                env.locals.insert(
+                    dst_loc,
+                    BoundValue::LocalRecord {
+                        owner_unit_id: unit.unit_id,
+                        fields: field_map,
+                    },
+                );
                 skip_ranges.push(cursor..stmt_end);
                 cursor = stmt_end;
                 continue;
@@ -4528,15 +4534,21 @@ impl<'a> ViewPlanner<'a> {
             // Local field read
             if idx + 1 < range.end
                 && !op_labels.contains(&(idx + 1))
-                && let Some(BoundValue::LocalRecord { fields }) = self
+                && let Some(BoundValue::LocalRecord {
+                    owner_unit_id,
+                    fields,
+                }) = self
                     .a
                     .resolve_bound_value_of_slice(mod_id, fn_id, idx..(idx + 1), h_env)
                 && let IrOp::Bytecode(Instruction::GetField(kc)) =
                     self.a.prog.modules[mod_id].tree.functions[fn_id].ops[idx + 1].op
                 && let Some(fnm) =
                     ir_const_string(&self.a.prog.modules[mod_id].tree.functions[fn_id], kc)
-                && fields.contains_key(&fnm)
+                && let Some(slot) = fields.get(&fnm)
             {
+                if owner_unit_id != unit.unit_id && !matches!(slot, LocalFieldSlot::Val { .. }) {
+                    arm.cap_num_slots.push(unit.alloc_cap_num_slot());
+                }
                 idx += 2;
                 continue;
             }
@@ -4724,18 +4736,14 @@ impl<'a> ViewPlanner<'a> {
                 .resolve_bound_value_of_slice(mod_id, fn_id, arg_slices[0].clone(), h_env);
         self.plan_handler_target_lens_slots(unit, arm, target_bv.as_ref());
 
-        let mut scalar_kinds = Vec::with_capacity(argc - 1);
-        let mut all_scalar = true;
-        for (ai, ar) in arg_slices[1..argc].iter().enumerate() {
-            match txm.user_arg_shapes.get(ai).and_then(|s| s.as_ref()) {
-                Some(FlatArgShape::Scalar(k)) => scalar_kinds.push(*k),
-                None => scalar_kinds.push(self.a.infer_handler_arg_scalar_kind(
-                    mod_id,
-                    fn_id,
-                    ar.clone(),
-                    h_env,
-                )),
-                _ => {
+        let user_argc = argc.saturating_sub(1);
+        let mut scalar_kinds = Vec::with_capacity(user_argc);
+        let mut all_scalar = txm.user_arg_shapes.len() == user_argc;
+        if all_scalar {
+            for sh_opt in &txm.user_arg_shapes {
+                if let Some(FlatArgShape::Scalar(k)) = sh_opt {
+                    scalar_kinds.push(*k);
+                } else {
                     all_scalar = false;
                     break;
                 }
@@ -4758,9 +4766,33 @@ impl<'a> ViewPlanner<'a> {
                 );
             }
         } else {
-            arm.val_slots.push(unit.alloc_val_slot());
-            for ar in &arg_slices[1..] {
-                self.analyze_expr_reads_and_locals(unit, mod_id, fn_id, ar.clone(), h_env, 0);
+            let uses_handler_runtime = arg_slices[1..argc].iter().any(|ar| {
+                self.a
+                    .slice_uses_handler_event_arg(mod_id, fn_id, ar.clone(), h_env)
+                    || self
+                        .a
+                        .slice_uses_handler_local(mod_id, fn_id, ar.clone(), h_env)
+            });
+            if uses_handler_runtime {
+                for ar in &arg_slices[1..argc] {
+                    self.plan_handler_ir_slice(
+                        unit,
+                        arm,
+                        mod_id,
+                        fn_id,
+                        ar.clone(),
+                        h_env,
+                        local_slots,
+                        ev_mask,
+                        None,
+                        depth + 1,
+                    );
+                }
+            } else {
+                arm.val_slots.push(unit.alloc_val_slot());
+                for ar in &arg_slices[1..] {
+                    self.analyze_expr_reads_and_locals(unit, mod_id, fn_id, ar.clone(), h_env, 0);
+                }
             }
         }
 
@@ -4916,14 +4948,17 @@ impl<'a> ViewPlanner<'a> {
         op_labels: &BTreeSet<usize>,
         depth: usize,
     ) -> Option<usize> {
-        let base_fields = {
-            let BoundValue::LocalRecord { fields } =
-                self.a
-                    .resolve_bound_value_of_slice(mod_id, fn_id, cursor..(cursor + 1), h_env)?
+        let (owner_unit_id, base_fields) = {
+            let BoundValue::LocalRecord {
+                owner_unit_id,
+                fields,
+            } = self
+                .a
+                .resolve_bound_value_of_slice(mod_id, fn_id, cursor..(cursor + 1), h_env)?
             else {
                 return None;
             };
-            fields
+            (owner_unit_id, fields)
         };
 
         let postfix_match = {
@@ -4953,6 +4988,9 @@ impl<'a> ViewPlanner<'a> {
                 Some(LocalFieldSlot::Num { .. })
             )
         {
+            if owner_unit_id != unit.unit_id {
+                arm.cap_num_slots.push(unit.alloc_cap_num_slot());
+            }
             return Some(stmt_end);
         }
 
@@ -5023,6 +5061,9 @@ impl<'a> ViewPlanner<'a> {
             LocalFieldSlot::Str { .. } => FlatScalarKind::String,
             LocalFieldSlot::Val { .. } => return None,
         };
+        if owner_unit_id != unit.unit_id {
+            arm.cap_num_slots.push(unit.alloc_cap_num_slot());
+        }
         self.plan_handler_ir_slice(
             unit,
             arm,
@@ -5496,7 +5537,9 @@ impl<'a> ViewAnalysis<'a> {
                     | IrOp::EnterScope(_)
                     | IrOp::LeaveScope(_)
                     | IrOp::ParameterInitializationEnd
-                    | IrOp::Bytecode(Instruction::SetLocalUninitialized(_))
+                    | IrOp::Bytecode(
+                        Instruction::SetLocalUninitialized(_) | Instruction::SetName(_)
+                    )
             )
         {
             range.end -= 1;

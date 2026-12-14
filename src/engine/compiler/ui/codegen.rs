@@ -10,9 +10,11 @@ use std::collections::BTreeMap;
 
 use crate::engine::api::image::{DeclaredOwnership, PerceusFunctionReport};
 use crate::engine::code::bytecode::Instruction;
-use crate::engine::code::function::metadata::TsTypeHint;
+use crate::engine::code::function::metadata::{PerceusIssueKind, TsTypeHint};
 use crate::engine::compiler::lexer::Span;
-use crate::engine::compiler::ui::diag::{UiDiagnostic, UiDiagnosticKind, UiSeverity, UiSpan};
+use crate::engine::compiler::ui::diag::{
+    UiDiagnostic, UiDiagnosticKind, UiRelatedSpan, UiSeverity, UiSpan,
+};
 use crate::engine::compiler::ui::dirty::DirtyAllocation;
 use crate::engine::compiler::ui::emitter::{
     JumpOp, ModuleClosureTarget, ModuleIrLinker, StackFnBuilder, compile_bundle_fn_to_oxc,
@@ -376,7 +378,7 @@ pub fn assemble_and_compile_oxc(
         }
     };
 
-    // `PUI801` Ownership Qualification Gate (`Implementation §2.8`):
+    // `PUI801` / `PUI802` Ownership & Frame-Window Qualification Gate (`Implementation §2.8`):
     // Check every `TreeUniqueInOut` (`tx`, `step`, path setters, lens updaters) and
     // `TreeBorrow` (`view`, `encode`, `clone`, `checkpoint`, `subscriptions`) function
     // against its structured `PerceusFunctionReport` (`E1`).
@@ -386,49 +388,147 @@ pub fn assemble_and_compile_oxc(
             reports_by_name.insert(rep.function_name.as_str(), rep);
         }
 
+        let mut view_unit_labels: BTreeMap<String, String> = BTreeMap::new();
+        for u in &view_out.view_plan.units {
+            view_unit_labels.insert(
+                format!("$M{}", u.unit_id),
+                format!("`{}` (mount unit `$M{}`)", u.label, u.unit_id),
+            );
+            view_unit_labels.insert(
+                format!("$P{}", u.unit_id),
+                format!("`{}` (patch unit `$P{}`)", u.label, u.unit_id),
+            );
+        }
+
         for (fn_name, orig_mod, orig_span, expect_unique) in &all_obligations {
             if let Some(rep) = reports_by_name.get(fn_name.as_str())
                 && !rep.declared_granted()
             {
-                let first_issue = rep
+                let primary_issue = rep
                     .issues
-                    .first()
-                    .map(|i| i.message.clone())
-                    .unwrap_or_else(|| {
-                        if *expect_unique {
-                            "Perceus planner could not prove unique in-place tree reuse".to_owned()
-                        } else {
-                            "model/focus parameter escaped tree-borrow analysis".to_owned()
-                        }
-                    });
-                let sp = prog.span_of(*orig_mod, *orig_span);
-                if *expect_unique {
-                    prog.diagnostics.push(UiDiagnostic::for_code(
-                            "PUI801",
-                            strict_mode,
-                            sp,
-                            format!(
-                                "Transaction/step function `{fn_name}` failed Perceus in-place ownership qualification (`unique={}`, `tree_unique={}`, `subtree_escapes={}`: {first_issue}).",
-                                rep.granted_unique,
-                                rep.granted_tree_unique,
-                                rep.subtree_object_escapes,
-                            ),
-                            "Ensure every path mutates or returns the draft linearly without sharing non-scalar references or falling back to whole-object copies.",
-                        ));
+                    .iter()
+                    .find(|i| i.kind != PerceusIssueKind::DeclaredOwnershipNotGranted)
+                    .or_else(|| rep.issues.first());
+                let is_frame_limit = rep
+                    .issues
+                    .iter()
+                    .any(|i| i.kind == PerceusIssueKind::FrameLimitExceeded);
+                let first_issue = primary_issue.map(|i| i.message.clone()).unwrap_or_else(|| {
+                    if *expect_unique {
+                        "Perceus planner could not prove unique in-place tree reuse".to_owned()
+                    } else {
+                        "model/focus parameter escaped tree-borrow analysis".to_owned()
+                    }
+                });
+
+                let display_fn = if let Some(lbl) = view_unit_labels.get(fn_name.as_str()) {
+                    lbl.clone()
+                } else if fn_name == "__pui_reconcile_subs" {
+                    "`subscriptions` (`__pui_reconcile_subs`)".to_owned()
+                } else if let Some(rest) = fn_name.strip_prefix("__pui_tx_")
+                    && let Some((_, tx_label)) = rest.split_once('_')
+                {
+                    format!("`{tx_label}` (`{fn_name}`)")
                 } else {
-                    prog.diagnostics.push(UiDiagnostic::for_code(
-                            "PUI801",
+                    format!("`{fn_name}`")
+                };
+
+                let outer_sp = prog.span_of(*orig_mod, *orig_span);
+                let (sp, related) = if let Some(issue) = primary_issue
+                    && (issue.span.line > 1 || issue.span.column > 1)
+                    && issue.span.line >= outer_sp.start_line
+                {
+                    let inner_sp = resolve_line_col_span_in_module(
+                        prog,
+                        *orig_mod,
+                        &outer_sp.file,
+                        issue.span.line,
+                        issue.span.column,
+                    );
+                    let rel = if inner_sp.start_line != outer_sp.start_line {
+                        vec![UiRelatedSpan {
+                            message: format!("within {display_fn} declared here"),
+                            span: outer_sp,
+                        }]
+                    } else {
+                        Vec::new()
+                    };
+                    (inner_sp, rel)
+                } else {
+                    (outer_sp, Vec::new())
+                };
+
+                let mut diag = if is_frame_limit {
+                    if *expect_unique {
+                        UiDiagnostic::for_code(
+                            "PUI802",
                             strict_mode,
                             sp,
                             format!(
-                                "View/borrowing function `{fn_name}` failed Perceus read-only borrow qualification (`borrow=0x{:x}`, `tree_borrow={}`, `subtree_escapes={}`: {first_issue}).",
-                                rep.borrow_args,
-                                rep.granted_tree_borrow,
-                                rep.subtree_object_escapes,
+                                "Transaction/step function {display_fn} exceeded the Perceus register/liveness frame budget ({first_issue}).",
                             ),
-                            "Ensure the function only reads fields of `Focus<T>` (or `Shared<T>` islands) and never stores, destructures, or captures linear model subtrees.",
-                        ));
+                            "Split this transaction into smaller helper transactions or target a narrower `Draft<Slice>`.",
+                        )
+                    } else {
+                        UiDiagnostic::for_code(
+                            "PUI802",
+                            strict_mode,
+                            sp,
+                            format!(
+                                "View/subscription unit {display_fn} exceeded the Perceus register/liveness frame budget ({first_issue}).",
+                            ),
+                            "Extract large sections of JSX (such as modals, tabs, sidebars, or complex `<Show>`/`<For>` branches) into smaller child components (`function ChildPanel(props: { ... })`).",
+                        )
+                    }
+                } else if *expect_unique {
+                    let hint = match primary_issue.map(|i| i.kind) {
+                        Some(PerceusIssueKind::SubtreeEscape) => {
+                            "Access or mutate linear `Draft` paths directly (or finish read-only local slice reads before mutating), use linear `Draft<T[]>` methods (`push`, `removeAt`, `move`, `swap`), or copy out explicitly with `clone(slice)` / `share(slice)`."
+                        }
+                        _ => {
+                            "Ensure every path mutates or returns the draft linearly without sharing non-scalar references or falling back to whole-object copies."
+                        }
+                    };
+                    UiDiagnostic::for_code(
+                        "PUI801",
+                        strict_mode,
+                        sp,
+                        format!(
+                            "Transaction/step function {display_fn} failed Perceus in-place ownership qualification (`unique={}`, `tree_unique={}`, `subtree_escapes={}`: {first_issue}).",
+                            rep.granted_unique, rep.granted_tree_unique, rep.subtree_object_escapes,
+                        ),
+                        hint,
+                    )
+                } else {
+                    let hint = match primary_issue.map(|i| i.kind) {
+                        Some(PerceusIssueKind::SubtreeEscape) => {
+                            "Read scalar fields directly from `Focus<T>`, use borrow-only array helpers (`find`, `count`, `some`, `select`), or copy out explicitly with `clone(slice)` / `share(slice)` instead of passing or storing linear subtrees as values."
+                        }
+                        Some(
+                            PerceusIssueKind::ParameterEscape
+                            | PerceusIssueKind::TreeBorrowDisqualified,
+                        ) => {
+                            "Ensure helper functions receiving `m` / `Focus<T>` annotate their parameter as `Focus<Slice>` and only borrow fields without storing or returning linear subtrees (if an inner child unit or helper failed above, fix it first)."
+                        }
+                        _ => {
+                            "Ensure the function only reads fields of `Focus<T>` (or `Shared<T>` islands) and never stores, destructures, or captures linear model subtrees."
+                        }
+                    };
+                    UiDiagnostic::for_code(
+                        "PUI801",
+                        strict_mode,
+                        sp,
+                        format!(
+                            "View/borrowing function {display_fn} failed Perceus read-only borrow qualification (`borrow=0x{:x}`, `tree_borrow={}`, `subtree_escapes={}`: {first_issue}).",
+                            rep.borrow_args, rep.granted_tree_borrow, rep.subtree_object_escapes,
+                        ),
+                        hint,
+                    )
+                };
+                if !related.is_empty() {
+                    diag.related = related;
                 }
+                prog.diagnostics.push(diag);
             }
         }
     }
@@ -1285,4 +1385,50 @@ fn format_ir_debug_summary(
         }
     }
     out
+}
+
+fn resolve_line_col_span_in_module(
+    prog: &LinkedProgram,
+    mod_id: ModuleId,
+    fallback_file: &str,
+    line_1based: u32,
+    col_1based: u32,
+) -> UiSpan {
+    let target_line = line_1based.max(1) as usize;
+    let target_col = col_1based.max(1) as usize;
+    if let Some(m) = prog.modules.get(mod_id) {
+        let src = m.raw_source.as_str();
+        let mut cur_line = 1usize;
+        let mut line_start = 0usize;
+        for (idx, b) in src.bytes().enumerate() {
+            if cur_line == target_line {
+                break;
+            }
+            if b == b'\n' {
+                cur_line += 1;
+                line_start = idx + 1;
+            }
+        }
+        if cur_line == target_line {
+            let line_end = src[line_start..]
+                .find('\n')
+                .map_or(src.len(), |rel| line_start + rel);
+            let mut col_off = 0usize;
+            for (ci, (bi, _)) in src[line_start..line_end].char_indices().enumerate() {
+                if ci + 1 == target_col {
+                    col_off = bi;
+                    break;
+                }
+                col_off = bi;
+            }
+            let byte_pos = (line_start + col_off).min(line_end);
+            let end_pos = src[byte_pos..line_end]
+                .chars()
+                .next()
+                .map_or(byte_pos, |ch| byte_pos + ch.len_utf8());
+            return UiSpan::from_bytes(&m.logical_path, src, byte_pos, end_pos);
+        }
+        return UiSpan::point(&m.logical_path, line_1based, col_1based);
+    }
+    UiSpan::point(fallback_file, line_1based, col_1based)
 }

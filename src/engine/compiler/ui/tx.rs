@@ -365,6 +365,9 @@ struct UpdaterCache<'a> {
     /// `(root_type, arr_chain, elem_field_chain) -> (fn_name, bundle_local)` for `(root, idx, val) => root`
     #[allow(clippy::type_complexity)]
     array_elem_field_setters: BTreeMap<(ModelType, Vec<String>, Vec<String>), (String, u16)>,
+    /// `(root_type, arr_chain, elem_updater_name) -> (fn_name, bundle_local)` for `(root, idx, ...args) => root`
+    #[allow(clippy::type_complexity)]
+    wrapped_elem_updaters: BTreeMap<(ModelType, Vec<String>, String), (String, u16)>,
     /// Lazy in-place `DraftArray` method helpers (`clear`, `truncate`, `insert`, `removeAt`, `removeWhere`, `swap`, `move`, `set`)
     /// synthesized only when used inside `App` helpers or unrewritten alias expressions (0 bytes when unused).
     draft_array_helpers: BTreeMap<String, (String, u16)>,
@@ -388,6 +391,7 @@ impl<'a> UpdaterCache<'a> {
             array_ops: BTreeMap::new(),
             nested_array_ops: BTreeMap::new(),
             array_elem_field_setters: BTreeMap::new(),
+            wrapped_elem_updaters: BTreeMap::new(),
             draft_array_helpers: BTreeMap::new(),
             next_uid: 0,
         }
@@ -1639,6 +1643,82 @@ impl<'a> UpdaterCache<'a> {
         self.array_elem_field_setters.insert(key, pair.clone());
         Ok(pair)
     }
+
+    /// Lift any `TreeUniqueInOut` element updater `(elem, a1..aK) => elem` onto `root.f0...a[idx]`,
+    /// producing `(root, idx, a1..aK) => root` (`TreeUniqueInOut`) via `ReuseArrayWith`!
+    pub fn wrap_updater_at_array_elem(
+        &mut self,
+        root_ty: &ModelType,
+        arr_chain: &[String],
+        elem_fn_name: &str,
+        elem_fn_loc: u16,
+        elem_extra_hints: &[TsTypeHint],
+        mod_id: ModuleId,
+        span: Span,
+    ) -> Result<(String, u16), String> {
+        let key = (root_ty.clone(), arr_chain.to_vec(), elem_fn_name.to_owned());
+        if let Some(existing) = self.wrapped_elem_updaters.get(&key) {
+            return Ok(existing.clone());
+        }
+        let arr_ty = self
+            .layout
+            .resolve_field_chain(root_ty, arr_chain)
+            .unwrap_or_else(|| ModelType::Array(Box::new(ModelType::PermissivePlain)));
+        let arr_hint = self.layout.ts_hint_for(&arr_ty);
+
+        let uid = self.next_uid;
+        self.next_uid += 1;
+        let arr_with_name = format!("$ea{uid}");
+        let mut ab = StackFnBuilder::new(Some(&arr_with_name));
+        ab.add_param("arr", arr_hint)?;
+        ab.add_param("idx", TsTypeHint::Number)?;
+        for (i, &eh) in elem_extra_hints.iter().enumerate() {
+            ab.add_param(&format!("e{i}"), eh)?;
+        }
+        ab.set_return_hint(arr_hint);
+        let es_cv = ab.capture_parent_local(elem_fn_loc, elem_fn_name, false, false)?;
+        let extra_len = elem_extra_hints.len();
+        ab.emit_reuse_array_with(
+            |b2| {
+                b2.emit(Instruction::GetArg(0));
+                Ok(())
+            },
+            |b2| {
+                b2.emit(Instruction::GetArg(1));
+                Ok(())
+            },
+            |b2| {
+                b2.emit(Instruction::GetVarRef(es_cv));
+                b2.emit(Instruction::GetArg(0));
+                b2.emit(Instruction::GetArg(1));
+                b2.emit(Instruction::GetArrayEl);
+                for i in 0..extra_len {
+                    b2.emit(Instruction::GetArg((2 + i) as u16));
+                }
+                b2.emit(Instruction::Call((1 + extra_len) as u16));
+                Ok(())
+            },
+        )?;
+        ab.emit(Instruction::Return);
+        let arr_uf = ab.finish("__pui_tx.ts", self.schemas.clone())?;
+        let (arr_fn_name, arr_fn_loc) =
+            self.register_fn(arr_with_name, arr_uf, mod_id, span, arr_ty.is_linear_heap())?;
+
+        let mut lifted_hints = Vec::with_capacity(1 + extra_len);
+        lifted_hints.push(TsTypeHint::Number);
+        lifted_hints.extend_from_slice(elem_extra_hints);
+        let pair = self.wrap_updater_along_struct_chain(
+            root_ty,
+            arr_chain,
+            &arr_fn_name,
+            arr_fn_loc,
+            &lifted_hints,
+            mod_id,
+            span,
+        )?;
+        self.wrapped_elem_updaters.insert(key, pair.clone());
+        Ok(pair)
+    }
 }
 
 // ============================================================================
@@ -2112,10 +2192,12 @@ fn emit_authored_tx_from_plan(
     // `for...of` over linear arrays, decouple `fx.request` callbacks, and specialize codec intrinsics)
     let pre_norm_ops_len = prog.modules[mod_id].tree.functions[fn_id].ops.len();
     inline_nav_read_helpers_in_fn(prog, mod_id, fn_id)?;
-    inline_linear_slice_local_aliases(prog, layout, mod_id, fn_id, slice_ty)?;
+    let mut inlined_any_alias =
+        inline_linear_slice_local_aliases(prog, layout, mod_id, fn_id, slice_ty)?;
     let lowered_for_of = lower_for_of_model_arrays_in_fn(prog, layout, mod_id, fn_id, slice_ty)?;
     if lowered_for_of {
-        inline_linear_slice_local_aliases(prog, layout, mod_id, fn_id, slice_ty)?;
+        inlined_any_alias |=
+            inline_linear_slice_local_aliases(prog, layout, mod_id, fn_id, slice_ty)?;
     }
     decouple_tx_fx_callbacks_from_param0(
         prog,
@@ -2135,7 +2217,7 @@ fn emit_authored_tx_from_plan(
         Some(slice_ty),
     )?;
     let ops_len = prog.modules[mod_id].tree.functions[fn_id].ops.len();
-    let step1_shifted_ops = lowered_for_of || ops_len != pre_norm_ops_len;
+    let step1_shifted_ops = lowered_for_of || inlined_any_alias || ops_len != pre_norm_ops_len;
 
     // Step 2: Single forward pass over `orig_ops` driven strictly by `TxPlan::write_sites`
     // and parser-marked `op_range`s (`Implementation §2.12`) into a fresh `ForwardIrBuilder`.
@@ -2407,6 +2489,7 @@ fn emit_authored_tx_from_plan(
                 prog,
                 layout,
                 dirty,
+                codecs,
                 dirty_slots,
                 cache,
                 extra_closures,
@@ -4455,27 +4538,43 @@ fn inline_linear_slice_local_aliases(
     mod_id: ModuleId,
     fn_id: FunctionId,
     slice_ty: &ModelType,
-) -> Result<(), String> {
-    let const_locals: Vec<u16> = prog.modules[mod_id].tree.functions[fn_id]
+) -> Result<bool, String> {
+    let mut changed_any = false;
+    for _ in 0..4 {
+        let hoisted = hoist_pure_scalar_indices_in_alias_inits(prog, mod_id, fn_id)?;
+        let inlined =
+            inline_linear_slice_local_aliases_once(prog, layout, mod_id, fn_id, slice_ty)?;
+        changed_any |= hoisted || inlined;
+        if !inlined {
+            break;
+        }
+    }
+    Ok(changed_any)
+}
+
+/// Pre-pass for `inline_linear_slice_local_aliases`: when a single-write local `l` is initialized
+/// by a `GetArg(0)` chain containing `[<pure_scalar_expr>]` (`GetArrayEl`) where `<pure_scalar_expr>`
+/// has more than 1 op (such as `m.lists[m.activeListIndex]` or `m.items[m.items.length - 1]`),
+/// hoist `<pure_scalar_expr>` into a fresh single-write temp local `tmp_idx` immediately before
+/// `GetArg(0)` so JavaScript evaluation-order semantics are preserved even if fields read inside
+/// `<pure_scalar_expr>` are mutated later in the transaction!
+fn hoist_pure_scalar_indices_in_alias_inits(
+    prog: &mut LinkedProgram,
+    mod_id: ModuleId,
+    fn_id: FunctionId,
+) -> Result<bool, String> {
+    let candidate_locals: Vec<u16> = prog.modules[mod_id].tree.functions[fn_id]
         .bindings
         .iter()
         .filter_map(|b| match (b.kind, b.storage) {
-            (BindingKind::Lexical { .. }, BindingStorage::Local(l)) => Some(l),
+            (BindingKind::Lexical { .. } | BindingKind::Normal, BindingStorage::Local(l)) => {
+                Some(l)
+            }
             _ => None,
         })
         .collect();
-    if const_locals.is_empty() {
-        return Ok(());
-    }
-
-    enum LinearSliceAlias {
-        FieldChain {
-            key_consts: Vec<u32>,
-        },
-        ArrayElem {
-            key_consts: Vec<u32>,
-            idx_op: Instruction,
-        },
+    if candidate_locals.is_empty() {
+        return Ok(false);
     }
 
     let is_local_write = |op: &IrOp, target: u16| -> bool {
@@ -4490,10 +4589,36 @@ fn inline_linear_slice_local_aliases(
             ) if *x == target
         )
     };
+    let is_pure_scalar_op = |op: &IrOp| -> bool {
+        matches!(
+            op,
+            IrOp::UiMark(_)
+                | IrOp::PushConstant(_)
+                | IrOp::Bytecode(
+                    Instruction::GetArg(_)
+                        | Instruction::GetLocal(_)
+                        | Instruction::GetLocalCheck(_)
+                        | Instruction::GetField(_)
+                        | Instruction::PushI32(_)
+                        | Instruction::Add
+                        | Instruction::Sub
+                        | Instruction::Mul
+                        | Instruction::Div
+                        | Instruction::Mod
+                        | Instruction::BitOr
+                        | Instruction::BitAnd
+                        | Instruction::BitXor
+                        | Instruction::Shl
+                        | Instruction::Sar
+                        | Instruction::Shr
+                        | Instruction::Plus
+                        | Instruction::Neg
+                )
+        )
+    };
 
-    // Find `GetArg(0); GetField(c0); ...; [GetLocal(idx_loc); GetArrayEl]; (InitializeLocal(l) | PutLocal(l))`
-    // where resolved type `is_linear_heap()`
-    let mut aliases: BTreeMap<u16, LinearSliceAlias> = BTreeMap::new();
+    // Plan non-overlapping edits: `(chain_start, idx_ranges_within_chain)`
+    let mut plans: Vec<(usize, usize, Vec<Range<usize>>)> = Vec::new();
     {
         let func = &prog.modules[mod_id].tree.functions[fn_id];
         let ops = &func.ops;
@@ -4501,8 +4626,215 @@ fn inline_linear_slice_local_aliases(
         while i < ops.len() {
             if matches!(ops[i].op, IrOp::Bytecode(Instruction::GetArg(0))) {
                 let mut j = i + 1;
-                let mut key_consts = Vec::new();
-                let mut field_names = Vec::new();
+                let mut multi_op_idx_ranges: Vec<Range<usize>> = Vec::new();
+                let mut chain_ok = true;
+                while j < ops.len() {
+                    if matches!(ops[j].op, IrOp::UiMark(_)) {
+                        j += 1;
+                        continue;
+                    }
+                    if matches!(ops[j].op, IrOp::Bytecode(Instruction::GetField(_))) {
+                        j += 1;
+                        continue;
+                    }
+                    if matches!(
+                        ops[j].op,
+                        IrOp::Bytecode(Instruction::InitializeLocal(_) | Instruction::PutLocal(_))
+                    ) {
+                        break;
+                    }
+                    // Try matching `<pure_idx_expr>; GetArrayEl`
+                    if let Some(ie) = find_n_values_end_until(ops, j, ops.len(), 1, |end_p| {
+                        end_p < ops.len()
+                            && matches!(ops[end_p].op, IrOp::Bytecode(Instruction::GetArrayEl))
+                    }) {
+                        let non_mark_cnt = ops[j..ie]
+                            .iter()
+                            .filter(|s| !matches!(s.op, IrOp::UiMark(_)))
+                            .count();
+                        let all_pure = ops[j..ie].iter().all(|s| is_pure_scalar_op(&s.op));
+                        if !all_pure || non_mark_cnt == 0 {
+                            chain_ok = false;
+                            break;
+                        }
+                        if non_mark_cnt > 1 {
+                            multi_op_idx_ranges.push(j..ie);
+                        }
+                        j = ie + 1;
+                    } else {
+                        chain_ok = false;
+                        break;
+                    }
+                }
+                if chain_ok
+                    && !multi_op_idx_ranges.is_empty()
+                    && j < ops.len()
+                    && let IrOp::Bytecode(
+                        Instruction::InitializeLocal(l) | Instruction::PutLocal(l),
+                    ) = ops[j].op
+                    && candidate_locals.contains(&l)
+                    && !has_external_jump_into(ops, i..(j + 1))
+                    && ops.iter().filter(|s| is_local_write(&s.op, l)).count() == 1
+                {
+                    plans.push((i, j + 1, multi_op_idx_ranges));
+                    i = j + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    if plans.is_empty() {
+        return Ok(false);
+    }
+
+    let ops_len = prog.modules[mod_id].tree.functions[fn_id].ops.len();
+    let mut plan_by_start: BTreeMap<usize, (usize, Vec<Range<usize>>)> = BTreeMap::new();
+    for (st, en, ranges) in plans {
+        plan_by_start.insert(st, (en, ranges));
+    }
+
+    let mut fb = ForwardIrBuilder::new(ops_len);
+    let mut idx = 0usize;
+    while idx < ops_len {
+        if let Some((end_excl, idx_ranges)) = plan_by_start.remove(&idx) {
+            let mut rep = Vec::new();
+            let mut hoisted_tmps = Vec::with_capacity(idx_ranges.len());
+            for r in &idx_ranges {
+                let tmp = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+                push_relocated_slice(
+                    &mut rep,
+                    &prog.modules[mod_id].tree.functions[fn_id].ops,
+                    r.clone(),
+                );
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutLocal(tmp)),
+                    pc_site: None,
+                });
+                hoisted_tmps.push((r.clone(), tmp));
+            }
+            let mut cur = idx;
+            let mut h_cursor = 0usize;
+            while cur < end_excl {
+                if h_cursor < hoisted_tmps.len() && cur == hoisted_tmps[h_cursor].0.start {
+                    let (ref hr, tmp) = hoisted_tmps[h_cursor];
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetLocal(tmp)),
+                        pc_site: None,
+                    });
+                    cur = hr.end;
+                    h_cursor += 1;
+                } else {
+                    rep.push(clone_spanned_ir_op(
+                        &prog.modules[mod_id].tree.functions[fn_id].ops[cur],
+                    ));
+                    cur += 1;
+                }
+            }
+            fb.emit_replacement(idx..end_excl, rep)
+                .map_err(|e| e.to_string())?;
+            idx = end_excl;
+            continue;
+        }
+        let op_copy = clone_spanned_ir_op(&prog.modules[mod_id].tree.functions[fn_id].ops[idx]);
+        fb.copy_op(idx, op_copy);
+        idx += 1;
+    }
+    fb.finish(&mut prog.modules[mod_id].tree.functions[fn_id])
+        .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+fn inline_linear_slice_local_aliases_once(
+    prog: &mut LinkedProgram,
+    layout: &ModelLayout,
+    mod_id: ModuleId,
+    fn_id: FunctionId,
+    slice_ty: &ModelType,
+) -> Result<bool, String> {
+    let const_locals: Vec<u16> = prog.modules[mod_id].tree.functions[fn_id]
+        .bindings
+        .iter()
+        .filter_map(|b| match (b.kind, b.storage) {
+            (BindingKind::Lexical { .. } | BindingKind::Normal, BindingStorage::Local(l)) => {
+                Some(l)
+            }
+            _ => None,
+        })
+        .collect();
+    if const_locals.is_empty() {
+        return Ok(false);
+    }
+
+    #[derive(Clone)]
+    enum AliasIndexOp {
+        Bytecode(Instruction),
+        PushConstant(u32),
+    }
+
+    #[derive(Clone)]
+    enum AliasSeg {
+        Field(u32),
+        Index(AliasIndexOp),
+    }
+
+    let is_local_write = |op: &IrOp, target: u16| -> bool {
+        matches!(
+            op,
+            IrOp::Bytecode(
+                Instruction::InitializeLocal(x)
+                    | Instruction::PutLocal(x)
+                    | Instruction::PutLocalCheck(x)
+                    | Instruction::SetLocal(x)
+                    | Instruction::SetLocalCheck(x)
+            ) if *x == target
+        )
+    };
+    let is_structural_array_mut_op =
+        |func: &FunctionIr, op: &IrOp, arr_field_names: &[String]| -> bool {
+            match op {
+                IrOp::Bytecode(Instruction::GetField2(kc)) => ir_const_string(func, *kc)
+                    .is_some_and(|m| {
+                        matches!(
+                            m.as_str(),
+                            "pop"
+                                | "shift"
+                                | "unshift"
+                                | "insert"
+                                | "removeAt"
+                                | "removeWhere"
+                                | "splice"
+                                | "clear"
+                                | "truncate"
+                                | "sortBy"
+                                | "reverse"
+                                | "swap"
+                                | "move"
+                        )
+                    }),
+                IrOp::Bytecode(Instruction::PutField(kc)) => ir_const_string(func, *kc)
+                    .is_some_and(|f| f == "length" || arr_field_names.iter().any(|af| af == &f)),
+                _ => false,
+            }
+        };
+
+    // Match arbitrary-depth `GetArg(0); (GetField(k) | <1-op scalar idx>; GetArrayEl)+; (InitializeLocal(l) | PutLocal(l))`
+    // where the resolved `ModelType` `is_linear_heap()`.
+    let mut aliases: BTreeMap<u16, (usize, usize, Vec<AliasSeg>)> = BTreeMap::new();
+    {
+        let func = &prog.modules[mod_id].tree.functions[fn_id];
+        let ops = &func.ops;
+        let mut i = 0usize;
+        while i < ops.len() {
+            if matches!(ops[i].op, IrOp::Bytecode(Instruction::GetArg(0))) {
+                let mut j = i + 1;
+                let mut segs: Vec<AliasSeg> = Vec::new();
+                let mut cur_ty: Option<ModelType> = Some(slice_ty.clone());
+                let mut idx_locals_used: Vec<u16> = Vec::new();
+                let mut indexed_arr_fields: Vec<String> = Vec::new();
+                let mut last_field_name: Option<String> = None;
+
                 while j < ops.len() {
                     if matches!(ops[j].op, IrOp::UiMark(_)) {
                         j += 1;
@@ -4511,93 +4843,98 @@ fn inline_linear_slice_local_aliases(
                     if let IrOp::Bytecode(Instruction::GetField(kc)) = ops[j].op
                         && let Some(fname) = ir_const_string(func, kc)
                     {
-                        key_consts.push(kc);
-                        field_names.push(fname);
+                        cur_ty = cur_ty
+                            .as_ref()
+                            .and_then(|t| layout.resolve_single_field(t, &fname));
+                        last_field_name = Some(fname);
+                        segs.push(AliasSeg::Field(kc));
                         j += 1;
-                    } else {
-                        break;
+                        continue;
                     }
+                    let idx_op_opt: Option<(AliasIndexOp, Option<u16>)> = match &ops[j].op {
+                        IrOp::Bytecode(
+                            ins @ (Instruction::GetLocal(il) | Instruction::GetLocalCheck(il)),
+                        ) => Some((AliasIndexOp::Bytecode(ins.clone()), Some(*il))),
+                        IrOp::Bytecode(ins @ Instruction::GetArg(a)) if *a > 0 => {
+                            Some((AliasIndexOp::Bytecode(ins.clone()), None))
+                        }
+                        IrOp::Bytecode(ins @ Instruction::PushI32(_)) => {
+                            Some((AliasIndexOp::Bytecode(ins.clone()), None))
+                        }
+                        IrOp::PushConstant(c) => Some((AliasIndexOp::PushConstant(*c), None)),
+                        _ => None,
+                    };
+                    if let Some((idx_op, idx_loc_opt)) = idx_op_opt {
+                        let mut k = j + 1;
+                        while k < ops.len() && matches!(ops[k].op, IrOp::UiMark(_)) {
+                            k += 1;
+                        }
+                        if k < ops.len()
+                            && matches!(ops[k].op, IrOp::Bytecode(Instruction::GetArrayEl))
+                        {
+                            cur_ty = match cur_ty {
+                                Some(ModelType::Array(inner)) => Some(*inner),
+                                _ => None,
+                            };
+                            if let Some(il) = idx_loc_opt {
+                                idx_locals_used.push(il);
+                            }
+                            if let Some(af) = last_field_name.take() {
+                                indexed_arr_fields.push(af);
+                            }
+                            segs.push(AliasSeg::Index(idx_op));
+                            j = k + 1;
+                            continue;
+                        }
+                    }
+                    break;
                 }
+
                 while j < ops.len() && matches!(ops[j].op, IrOp::UiMark(_)) {
                     j += 1;
                 }
-                if j < ops.len()
+                if !segs.is_empty()
+                    && j < ops.len()
                     && let IrOp::Bytecode(
                         Instruction::InitializeLocal(l) | Instruction::PutLocal(l),
                     ) = ops[j].op
                     && const_locals.contains(&l)
+                    && !idx_locals_used.contains(&l)
                     && !has_external_jump_into(ops, i..(j + 1))
+                    && cur_ty.as_ref().is_some_and(ModelType::is_linear_heap)
+                    && ops.iter().filter(|s| is_local_write(&s.op, l)).count() == 1
                 {
-                    let resolved = layout.resolve_field_chain(slice_ty, &field_names);
-                    if resolved.as_ref().is_some_and(ModelType::is_linear_heap) {
-                        let write_cnt = ops.iter().filter(|s| is_local_write(&s.op, l)).count();
-                        if write_cnt == 1 {
-                            aliases.insert(l, LinearSliceAlias::FieldChain { key_consts });
+                    let mut min_read = usize::MAX;
+                    let mut max_read = 0usize;
+                    let mut has_read = false;
+                    for (ridx, sop) in ops.iter().enumerate() {
+                        if matches!(
+                            sop.op,
+                            IrOp::Bytecode(
+                                Instruction::GetLocal(x) | Instruction::GetLocalCheck(x)
+                            ) if x == l
+                        ) {
+                            has_read = true;
+                            min_read = min_read.min(ridx);
+                            max_read = max_read.max(ridx);
                         }
                     }
-                } else if j < ops.len()
-                    && let IrOp::Bytecode(
-                        ref idx_op @ (Instruction::GetLocal(idx_loc)
-                        | Instruction::GetLocalCheck(idx_loc)),
-                    ) = ops[j].op
-                {
-                    let mut k = j + 1;
-                    while k < ops.len() && matches!(ops[k].op, IrOp::UiMark(_)) {
-                        k += 1;
-                    }
-                    if k < ops.len() && matches!(ops[k].op, IrOp::Bytecode(Instruction::GetArrayEl))
-                    {
-                        let mut m = k + 1;
-                        while m < ops.len() && matches!(ops[m].op, IrOp::UiMark(_)) {
-                            m += 1;
-                        }
-                        if m < ops.len()
-                            && let IrOp::Bytecode(
-                                Instruction::InitializeLocal(l) | Instruction::PutLocal(l),
-                            ) = ops[m].op
-                            && const_locals.contains(&l)
-                            && l != idx_loc
-                            && !has_external_jump_into(ops, i..(m + 1))
-                        {
-                            let resolved = layout.resolve_field_chain(slice_ty, &field_names);
-                            if matches!(
-                                resolved,
-                                Some(ModelType::Array(ref inner)) if inner.is_linear_heap()
-                            ) {
-                                let write_cnt =
-                                    ops.iter().filter(|s| is_local_write(&s.op, l)).count();
-                                let mut min_read = usize::MAX;
-                                let mut max_read = 0usize;
-                                let mut has_read = false;
-                                for (ridx, sop) in ops.iter().enumerate() {
-                                    if matches!(
-                                        sop.op,
-                                        IrOp::Bytecode(
-                                            Instruction::GetLocal(x)
-                                                | Instruction::GetLocalCheck(x)
-                                        ) if x == l
-                                    ) {
-                                        has_read = true;
-                                        min_read = min_read.min(ridx);
-                                        max_read = max_read.max(ridx);
-                                    }
-                                }
-                                let idx_stable = !has_read
-                                    || (min_read > m
-                                        && !ops[(m + 1)..=max_read]
-                                            .iter()
-                                            .any(|s| is_local_write(&s.op, idx_loc)));
-                                if write_cnt == 1 && idx_stable {
-                                    aliases.insert(
-                                        l,
-                                        LinearSliceAlias::ArrayElem {
-                                            key_consts,
-                                            idx_op: idx_op.clone(),
-                                        },
-                                    );
-                                }
-                            }
-                        }
+                    let has_index_seg = segs.iter().any(|s| matches!(s, AliasSeg::Index(_)));
+                    let range_safe = !has_read
+                        || (min_read > j
+                            && idx_locals_used.iter().all(|&il| {
+                                !ops[(j + 1)..=max_read]
+                                    .iter()
+                                    .any(|s| is_local_write(&s.op, il))
+                            })
+                            && (!has_index_seg
+                                || !ops[(j + 1)..=max_read].iter().any(|s| {
+                                    is_structural_array_mut_op(func, &s.op, &indexed_arr_fields)
+                                })));
+                    if range_safe {
+                        aliases.insert(l, (i, j + 1, segs));
+                        i = j + 1;
+                        continue;
                     }
                 }
             }
@@ -4606,32 +4943,17 @@ fn inline_linear_slice_local_aliases(
     }
 
     if aliases.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
     // Replace every alias initializer with `Undefined; InitializeLocal(l)` and every
-    // `GetLocal(l)` / `GetLocalCheck(l)` with `GetArg(0); GetField(...)` in one forward pass.
+    // `GetLocal(l)` / `GetLocalCheck(l)` with `GetArg(0); <segs>` in one forward pass.
     let ops_len = prog.modules[mod_id].tree.functions[fn_id].ops.len();
     let mut init_ranges: BTreeMap<usize, (usize, SpannedIrOp)> = BTreeMap::new();
     {
         let ops = &prog.modules[mod_id].tree.functions[fn_id].ops;
-        for &loc in aliases.keys() {
-            if let Some(end_p) = ops.iter().position(|s| {
-                matches!(
-                    s.op,
-                    IrOp::Bytecode(Instruction::InitializeLocal(x) | Instruction::PutLocal(x))
-                        if x == loc
-                )
-            }) {
-                let mut start_p = end_p;
-                while start_p > 0 {
-                    start_p -= 1;
-                    if matches!(ops[start_p].op, IrOp::Bytecode(Instruction::GetArg(0))) {
-                        break;
-                    }
-                }
-                init_ranges.insert(start_p, (end_p + 1, clone_spanned_ir_op(&ops[end_p])));
-            }
+        for &(start_p, end_excl, _) in aliases.values() {
+            init_ranges.insert(start_p, (end_excl, clone_spanned_ir_op(&ops[end_excl - 1])));
         }
     }
 
@@ -4651,42 +4973,40 @@ fn inline_linear_slice_local_aliases(
             idx = end_excl;
             continue;
         }
-        let alias_opt = match prog.modules[mod_id].tree.functions[fn_id].ops[idx].op {
+        let segs_opt = match prog.modules[mod_id].tree.functions[fn_id].ops[idx].op {
             IrOp::Bytecode(Instruction::GetLocal(x) | Instruction::GetLocalCheck(x)) => {
-                aliases.get(&x)
+                aliases.get(&x).map(|(_, _, s)| s)
             }
             _ => None,
         };
-        if let Some(alias) = alias_opt {
-            let mut rep = Vec::new();
+        if let Some(segs) = segs_opt {
+            let mut rep = Vec::with_capacity(1 + segs.len() * 2);
             rep.push(SpannedIrOp {
                 op: IrOp::Bytecode(Instruction::GetArg(0)),
                 pc_site: None,
             });
-            match alias {
-                LinearSliceAlias::FieldChain { key_consts } => {
-                    for &kc in key_consts {
+            for seg in segs {
+                match seg {
+                    AliasSeg::Field(kc) => {
                         rep.push(SpannedIrOp {
-                            op: IrOp::Bytecode(Instruction::GetField(kc)),
+                            op: IrOp::Bytecode(Instruction::GetField(*kc)),
                             pc_site: None,
                         });
                     }
-                }
-                LinearSliceAlias::ArrayElem { key_consts, idx_op } => {
-                    for &kc in key_consts {
+                    AliasSeg::Index(idx_op) => {
+                        let ir_idx = match idx_op {
+                            AliasIndexOp::Bytecode(ins) => IrOp::Bytecode(ins.clone()),
+                            AliasIndexOp::PushConstant(c) => IrOp::PushConstant(*c),
+                        };
                         rep.push(SpannedIrOp {
-                            op: IrOp::Bytecode(Instruction::GetField(kc)),
+                            op: ir_idx,
+                            pc_site: None,
+                        });
+                        rep.push(SpannedIrOp {
+                            op: IrOp::Bytecode(Instruction::GetArrayEl),
                             pc_site: None,
                         });
                     }
-                    rep.push(SpannedIrOp {
-                        op: IrOp::Bytecode(idx_op.clone()),
-                        pc_site: None,
-                    });
-                    rep.push(SpannedIrOp {
-                        op: IrOp::Bytecode(Instruction::GetArrayEl),
-                        pc_site: None,
-                    });
                 }
             }
             fb.emit_replacement(idx..(idx + 1), rep)
@@ -4701,7 +5021,7 @@ fn inline_linear_slice_local_aliases(
     fb.finish(&mut prog.modules[mod_id].tree.functions[fn_id])
         .map_err(|e| e.to_string())?;
 
-    Ok(())
+    Ok(true)
 }
 
 fn clone_relocated_ir_slice(src: &[SpannedIrOp], range: Range<usize>) -> Vec<SpannedIrOp> {
@@ -5022,18 +5342,32 @@ fn rewrite_codec_intrinsics_in_fn(
                         return None;
                     }
                     p += 1;
-                    let mut fields = Vec::new();
+                    let mut cur_ty = base_ty.clone();
                     while p < arg_end {
                         match ops[p].op {
                             IrOp::UiMark(_) => p += 1,
                             IrOp::Bytecode(Instruction::GetField(kc)) => {
-                                fields.push(ir_const_string(func, kc)?);
+                                let fname = ir_const_string(func, kc)?;
+                                cur_ty = layout.resolve_single_field(&cur_ty, &fname)?;
                                 p += 1;
                             }
-                            _ => return None,
+                            _ => {
+                                let ie = find_n_values_end_until(ops, p, arg_end, 1, |end_p| {
+                                    end_p < arg_end
+                                        && matches!(
+                                            ops[end_p].op,
+                                            IrOp::Bytecode(Instruction::GetArrayEl)
+                                        )
+                                })?;
+                                cur_ty = match cur_ty {
+                                    ModelType::Array(inner) => *inner,
+                                    _ => return None,
+                                };
+                                p = ie + 1;
+                            }
                         }
                     }
-                    layout.resolve_field_chain(base_ty, &fields)
+                    Some(cur_ty)
                 });
                 inferred_ty.and_then(|ty| {
                     if ik == IntrinsicKind::Encode {
@@ -5570,6 +5904,7 @@ fn try_rewrite_draft_mutation_at(
     prog: &mut LinkedProgram,
     layout: &ModelLayout,
     dirty: &DirtyAllocation,
+    codecs: &SynthesizedCodecs,
     dirty_slots: &mut DirtyRuntimeSlots,
     cache: &mut UpdaterCache<'_>,
     extra_closures: &mut BTreeMap<ModuleId, Vec<(u16, ModuleClosureTarget)>>,
@@ -5861,6 +6196,7 @@ fn try_rewrite_draft_mutation_at(
             prog,
             layout,
             dirty,
+            codecs,
             dirty_slots,
             cache,
             extra_closures,
@@ -5985,6 +6321,7 @@ fn try_rewrite_draft_mutation_at(
             prog,
             layout,
             dirty,
+            codecs,
             dirty_slots,
             cache,
             extra_closures,
@@ -6007,8 +6344,9 @@ fn try_rewrite_draft_mutation_at(
 
 fn try_rewrite_draft_array_method(
     prog: &mut LinkedProgram,
-    _layout: &ModelLayout,
+    layout: &ModelLayout,
     dirty: &DirtyAllocation,
+    codecs: &SynthesizedCodecs,
     dirty_slots: &mut DirtyRuntimeSlots,
     cache: &mut UpdaterCache<'_>,
     extra_closures: &mut BTreeMap<ModuleId, Vec<(u16, ModuleClosureTarget)>>,
@@ -6097,70 +6435,235 @@ fn try_rewrite_draft_array_method(
     }
 
     // If `!is_dropped` on `pop`, `shift`, `removeAt`, grab return value into `ret_tmp` before mutating!
+    // When the element type is a linear heap struct/array, borrow-clone it via `codecs.clone_locals`
+    // (`TreeBorrow` -> fresh `rc == 1` `PackedStruct`) before `REMOVE_AT`/`POP` eagerly frees the old
+    // slot, avoiding any `EscapeReg` / `PUI801` `SubtreeEscape` and preserving single-owner `I1`!
     let mut ret_tmp = if !is_dropped && matches!(method_name, "pop" | "shift" | "removeAt") {
         let rt = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
-        rep.push(SpannedIrOp {
-            op: IrOp::Bytecode(Instruction::GetArg(0)),
-            pc_site: None,
-        });
-        for &kc in prefix_keys {
-            rep.push(SpannedIrOp {
-                op: IrOp::Bytecode(Instruction::GetField(kc)),
-                pc_site: None,
-            });
-        }
-        match method_name {
-            "pop" => {
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::GetArg(0)),
-                    pc_site: None,
+        let elem_clone_opt =
+            layout
+                .resolve_field_chain(slice_ty, prefix_names)
+                .and_then(|t| match t {
+                    ModelType::Array(inner) if inner.is_linear_heap() => {
+                        codecs.clone_locals.get(inner.as_ref()).cloned()
+                    }
+                    _ => None,
                 });
-                for &kc in prefix_keys {
+        if let Some((clone_name, clone_loc)) = elem_clone_opt {
+            let clone_cv = bind_bundle_local_in_module_fn(
+                prog,
+                extra_closures,
+                mod_id,
+                fn_id,
+                clone_loc,
+                &clone_name,
+            )?;
+            let idx_tmp = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+            let len_c = ensure_ir_string_const(
+                &mut prog.modules[mod_id].tree.functions[fn_id],
+                JsString::from_static("length"),
+            )
+            .map_err(|e| e.to_string())?;
+            match method_name {
+                "pop" => {
                     rep.push(SpannedIrOp {
-                        op: IrOp::Bytecode(Instruction::GetField(kc)),
+                        op: IrOp::Bytecode(Instruction::GetArg(0)),
+                        pc_site: None,
+                    });
+                    for &kc in prefix_keys {
+                        rep.push(SpannedIrOp {
+                            op: IrOp::Bytecode(Instruction::GetField(kc)),
+                            pc_site: None,
+                        });
+                    }
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetField(len_c)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::PushI32(1)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::Sub),
                         pc_site: None,
                     });
                 }
-                let len_c = ensure_ir_string_const(
-                    &mut prog.modules[mod_id].tree.functions[fn_id],
-                    JsString::from_static("length"),
-                )
-                .map_err(|e| e.to_string())?;
+                "shift" => {
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::PushI32(0)),
+                        pc_site: None,
+                    });
+                }
+                "removeAt" => {
+                    if arg_tmps.is_empty() {
+                        return Ok(None);
+                    }
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[0])),
+                        pc_site: None,
+                    });
+                }
+                _ => unreachable!(),
+            }
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PutLocal(idx_tmp)),
+                pc_site: None,
+            });
+
+            // Default `rt = undefined`; if `0 <= idx_tmp && idx_tmp < arr.length`, `rt = clone_cv(arr[idx_tmp])`.
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::Undefined),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PutLocal(rt)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(idx_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PushI32(0)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::Gte),
+                pc_site: None,
+            });
+            let skip_jf1 = rep.len();
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::IfFalse(0)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(idx_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetArg(0)),
+                pc_site: None,
+            });
+            for &kc in prefix_keys {
                 rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::GetField(len_c)),
-                    pc_site: None,
-                });
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::PushI32(1)),
-                    pc_site: None,
-                });
-                rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::Sub),
+                    op: IrOp::Bytecode(Instruction::GetField(kc)),
                     pc_site: None,
                 });
             }
-            "shift" => {
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetField(len_c)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::Lt),
+                pc_site: None,
+            });
+            let skip_jf2 = rep.len();
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::IfFalse(0)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetVarRef(clone_cv)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetArg(0)),
+                pc_site: None,
+            });
+            for &kc in prefix_keys {
                 rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::PushI32(0)),
+                    op: IrOp::Bytecode(Instruction::GetField(kc)),
                     pc_site: None,
                 });
             }
-            "removeAt" => {
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(idx_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetArrayEl),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::Call(1)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PutLocal(rt)),
+                pc_site: None,
+            });
+            let after_clone = rep.len() as u32;
+            rep[skip_jf1].op = IrOp::Bytecode(Instruction::IfFalse(after_clone));
+            rep[skip_jf2].op = IrOp::Bytecode(Instruction::IfFalse(after_clone));
+        } else {
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetArg(0)),
+                pc_site: None,
+            });
+            for &kc in prefix_keys {
                 rep.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[0])),
+                    op: IrOp::Bytecode(Instruction::GetField(kc)),
                     pc_site: None,
                 });
             }
-            _ => unreachable!(),
+            match method_name {
+                "pop" => {
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetArg(0)),
+                        pc_site: None,
+                    });
+                    for &kc in prefix_keys {
+                        rep.push(SpannedIrOp {
+                            op: IrOp::Bytecode(Instruction::GetField(kc)),
+                            pc_site: None,
+                        });
+                    }
+                    let len_c = ensure_ir_string_const(
+                        &mut prog.modules[mod_id].tree.functions[fn_id],
+                        JsString::from_static("length"),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetField(len_c)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::PushI32(1)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::Sub),
+                        pc_site: None,
+                    });
+                }
+                "shift" => {
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::PushI32(0)),
+                        pc_site: None,
+                    });
+                }
+                "removeAt" => {
+                    if arg_tmps.is_empty() {
+                        return Ok(None);
+                    }
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[0])),
+                        pc_site: None,
+                    });
+                }
+                _ => unreachable!(),
+            }
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetArrayEl),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PutLocal(rt)),
+                pc_site: None,
+            });
         }
-        rep.push(SpannedIrOp {
-            op: IrOp::Bytecode(Instruction::GetArrayEl),
-            pc_site: None,
-        });
-        rep.push(SpannedIrOp {
-            op: IrOp::Bytecode(Instruction::PutLocal(rt)),
-            pc_site: None,
-        });
         Some(rt)
     } else {
         None
@@ -6355,6 +6858,7 @@ fn try_rewrite_draft_array_method(
                 fn_id,
                 pred_fid,
                 prefix_keys,
+                None,
                 i_tmp,
                 pred_res_tmp,
                 &mut rep,
@@ -6543,6 +7047,7 @@ fn try_rewrite_draft_array_method(
                     fn_id,
                     key_fid,
                     prefix_keys,
+                    None,
                     i_tmp,
                     key_res_tmp,
                     &mut rep,
@@ -7537,6 +8042,7 @@ fn inline_remove_where_predicate_ops(
     fn_id: FunctionId,
     pred_fid: FunctionId,
     prefix_keys: &[u32],
+    outer_idx_and_inner_keys: Option<(u16, &[u32])>,
     i_tmp: u16,
     pred_res_tmp: u16,
     rep: &mut Vec<SpannedIrOp>,
@@ -7632,6 +8138,22 @@ fn inline_remove_where_predicate_ops(
                 op: IrOp::Bytecode(Instruction::GetField(kc)),
                 pc_site: None,
             });
+        }
+        if let Some((outer_idx_tmp, inner_keys)) = outer_idx_and_inner_keys {
+            dst.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(outer_idx_tmp)),
+                pc_site: None,
+            });
+            dst.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetArrayEl),
+                pc_site: None,
+            });
+            for &ik in inner_keys {
+                dst.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetField(ik)),
+                    pc_site: None,
+                });
+            }
         }
         dst.push(SpannedIrOp {
             op: IrOp::Bytecode(Instruction::GetLocal(i_tmp)),
@@ -7838,6 +8360,7 @@ fn try_rewrite_array_index_mutation(
     prog: &mut LinkedProgram,
     layout: &ModelLayout,
     dirty: &DirtyAllocation,
+    codecs: &SynthesizedCodecs,
     dirty_slots: &mut DirtyRuntimeSlots,
     cache: &mut UpdaterCache<'_>,
     extra_closures: &mut BTreeMap<ModuleId, Vec<(u16, ModuleClosureTarget)>>,
@@ -7852,6 +8375,28 @@ fn try_rewrite_array_index_mutation(
     shapes_emitted: &mut Vec<String>,
 ) -> Result<Option<(usize, Vec<SpannedIrOp>)>, String> {
     let span = prog.modules[mod_id].tree.functions[fn_id].source.span;
+
+    // 0. Check for 2D nested linear array method or 2D nested array element write:
+    //    `d.f0...a[idx].g0...b.<method>(...args)` or `d.f0...a[idx].g0...b[idx2](.h0...hk)? = val`!
+    if let Some(res_2d) = try_rewrite_nested_2d_array_mutation(
+        prog,
+        layout,
+        dirty,
+        codecs,
+        dirty_slots,
+        cache,
+        extra_closures,
+        mod_id,
+        fn_id,
+        dom_id,
+        slice_ty,
+        after_prefix,
+        prefix_keys,
+        prefix_names,
+        shapes_emitted,
+    )? {
+        return Ok(Some(res_2d));
+    }
 
     // 1. Direct element write `d.a[idx] = val;` (`<idx>; <val>; Insert3; PutArrayEl; [Drop]`)
     //    or compound `d.a[idx] += val;` (`<idx>; GetArrayEl3; <modify>; Insert3; PutArrayEl; [Drop]`)
@@ -8401,6 +8946,1413 @@ fn try_rewrite_array_index_mutation(
     }
 
     shapes_emitted.push(format!("array-with:{upd_name}"));
+    Ok(Some((stmt_end, rep)))
+}
+
+#[allow(clippy::too_many_lines)]
+fn try_rewrite_nested_2d_array_mutation(
+    prog: &mut LinkedProgram,
+    layout: &ModelLayout,
+    dirty: &DirtyAllocation,
+    codecs: &SynthesizedCodecs,
+    dirty_slots: &mut DirtyRuntimeSlots,
+    cache: &mut UpdaterCache<'_>,
+    extra_closures: &mut BTreeMap<ModuleId, Vec<(u16, ModuleClosureTarget)>>,
+    mod_id: ModuleId,
+    fn_id: FunctionId,
+    dom_id: DomainId,
+    slice_ty: &ModelType,
+    after_prefix: usize,
+    prefix_keys: &[u32],
+    prefix_names: &[String],
+    shapes_emitted: &mut Vec<String>,
+) -> Result<Option<(usize, Vec<SpannedIrOp>)>, String> {
+    let Some(ModelType::Array(outer_elem_box)) = layout.resolve_field_chain(slice_ty, prefix_names)
+    else {
+        return Ok(None);
+    };
+    let outer_elem_ty = (*outer_elem_box).clone();
+    let span = prog.modules[mod_id].tree.functions[fn_id].source.span;
+
+    // Parse `<outer_idx>; GetArrayEl; GetField(g0)...` where `g0...` resolves to `ModelType::Array(inner_elem)`
+    let header_opt = {
+        let func = &prog.modules[mod_id].tree.functions[fn_id];
+        let ops = &func.ops;
+        let Some(outer_ie) = find_n_values_end_until(ops, after_prefix, ops.len(), 1, |ie| {
+            ie < ops.len() && matches!(ops[ie].op, IrOp::Bytecode(Instruction::GetArrayEl))
+        }) else {
+            return Ok(None);
+        };
+        let outer_idx_range = after_prefix..outer_ie;
+        let mut p = outer_ie + 1;
+        let mut inner_keys = Vec::new();
+        let mut inner_names = Vec::new();
+        while p < ops.len() {
+            if let IrOp::Bytecode(Instruction::GetField(kc)) = ops[p].op
+                && let Some(gn) = ir_const_string(func, kc)
+            {
+                inner_keys.push(kc);
+                inner_names.push(gn);
+                p += 1;
+                if matches!(
+                    layout.resolve_field_chain(&outer_elem_ty, &inner_names),
+                    Some(ModelType::Array(_))
+                ) {
+                    // Keep consuming only if the array isn't immediately indexed/method-called here
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if inner_names.is_empty() {
+            None
+        } else if let Some(ModelType::Array(inner_elem_box)) =
+            layout.resolve_field_chain(&outer_elem_ty, &inner_names)
+        {
+            Some((
+                outer_idx_range,
+                inner_keys,
+                inner_names,
+                (*inner_elem_box).clone(),
+                p,
+            ))
+        } else {
+            None
+        }
+    };
+    let Some((outer_idx_range, inner_keys, inner_names, inner_elem_ty, after_inner_arr)) =
+        header_opt
+    else {
+        return Ok(None);
+    };
+
+    let emit_2d_arr_get = |dst: &mut Vec<SpannedIrOp>, outer_idx_loc: u16| {
+        dst.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::GetArg(0)),
+            pc_site: None,
+        });
+        for &kc in prefix_keys {
+            dst.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetField(kc)),
+                pc_site: None,
+            });
+        }
+        dst.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::GetLocal(outer_idx_loc)),
+            pc_site: None,
+        });
+        dst.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::GetArrayEl),
+            pc_site: None,
+        });
+        for &ik in &inner_keys {
+            dst.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetField(ik)),
+                pc_site: None,
+            });
+        }
+    };
+
+    // ---- Case 2D-A: Nested array method `d.f0...a[outer_idx].g0...b.<method>(...args)` ----
+    let method_opt = {
+        let func = &prog.modules[mod_id].tree.functions[fn_id];
+        let ops = &func.ops;
+        if after_inner_arr < ops.len()
+            && let IrOp::Bytecode(Instruction::GetField2(mkc)) = ops[after_inner_arr].op
+            && let Some(mname) = ir_const_string(func, mkc)
+            && matches!(
+                mname.as_str(),
+                "push"
+                    | "unshift"
+                    | "pop"
+                    | "shift"
+                    | "clear"
+                    | "reverse"
+                    | "truncate"
+                    | "removeAt"
+                    | "insert"
+                    | "swap"
+                    | "move"
+                    | "set"
+                    | "removeWhere"
+            )
+        {
+            let mut found = None;
+            for cand in (after_inner_arr + 1)..ops.len() {
+                if let IrOp::Bytecode(Instruction::CallMethod(argc_u16)) = ops[cand].op {
+                    let ac = usize::from(argc_u16);
+                    if let Some(ranges) =
+                        split_balanced_arg_slices(ops, (after_inner_arr + 1)..cand, ac)
+                    {
+                        let dropped = cand + 1 < ops.len()
+                            && matches!(ops[cand + 1].op, IrOp::Bytecode(Instruction::Drop));
+                        found = Some((mname, cand, ac, ranges, dropped));
+                        break;
+                    }
+                }
+            }
+            found
+        } else {
+            None
+        }
+    };
+
+    if let Some((method_name, call_pc, argc, arg_ranges, is_dropped)) = method_opt {
+        let stmt_end = call_pc + 1 + usize::from(is_dropped);
+        let inline_callback_fid = if method_name == "removeWhere" && argc == 1 {
+            let func = &prog.modules[mod_id].tree.functions[fn_id];
+            let ar = &arg_ranges[0];
+            let non_noop: Vec<&IrOp> = func.ops[ar.clone()]
+                .iter()
+                .map(|s| &s.op)
+                .filter(|op| {
+                    !matches!(
+                        op,
+                        IrOp::UiMark(_)
+                            | IrOp::EnterScope(_)
+                            | IrOp::LeaveScope(_)
+                            | IrOp::Bytecode(
+                                Instruction::SetName(_) | Instruction::SetNameComputed
+                            )
+                    )
+                })
+                .collect();
+            if non_noop.len() == 1
+                && let IrOp::MakeClosure(mc) = *non_noop[0]
+                && let Some(IrConstant::Child(pfid)) = func.constants.get(mc as usize)
+            {
+                Some(*pfid)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let outer_idx_tmp = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+        let mut rep = Vec::new();
+        push_relocated_slice(
+            &mut rep,
+            &prog.modules[mod_id].tree.functions[fn_id].ops,
+            outer_idx_range,
+        );
+        rep.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::PutLocal(outer_idx_tmp)),
+            pc_site: None,
+        });
+
+        let mut arg_tmps = Vec::with_capacity(argc);
+        if inline_callback_fid.is_none() {
+            for ar in &arg_ranges {
+                let t = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+                push_relocated_slice(
+                    &mut rep,
+                    &prog.modules[mod_id].tree.functions[fn_id].ops,
+                    ar.clone(),
+                );
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutLocal(t)),
+                    pc_site: None,
+                });
+                arg_tmps.push(t);
+            }
+        }
+
+        let len_c = ensure_ir_string_const(
+            &mut prog.modules[mod_id].tree.functions[fn_id],
+            JsString::from_static("length"),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let mut ret_tmp =
+            if !is_dropped && matches!(method_name.as_str(), "pop" | "shift" | "removeAt") {
+                let rt = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+                let idx_tmp = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+                match method_name.as_str() {
+                    "pop" => {
+                        emit_2d_arr_get(&mut rep, outer_idx_tmp);
+                        rep.push(SpannedIrOp {
+                            op: IrOp::Bytecode(Instruction::GetField(len_c)),
+                            pc_site: None,
+                        });
+                        rep.push(SpannedIrOp {
+                            op: IrOp::Bytecode(Instruction::PushI32(1)),
+                            pc_site: None,
+                        });
+                        rep.push(SpannedIrOp {
+                            op: IrOp::Bytecode(Instruction::Sub),
+                            pc_site: None,
+                        });
+                    }
+                    "shift" => {
+                        rep.push(SpannedIrOp {
+                            op: IrOp::Bytecode(Instruction::PushI32(0)),
+                            pc_site: None,
+                        });
+                    }
+                    "removeAt" => {
+                        if arg_tmps.is_empty() {
+                            return Ok(None);
+                        }
+                        rep.push(SpannedIrOp {
+                            op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[0])),
+                            pc_site: None,
+                        });
+                    }
+                    _ => unreachable!(),
+                }
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutLocal(idx_tmp)),
+                    pc_site: None,
+                });
+                if inner_elem_ty.is_linear_heap()
+                    && let Some((clone_name, clone_loc)) =
+                        codecs.clone_locals.get(&inner_elem_ty).cloned()
+                {
+                    let clone_cv = bind_bundle_local_in_module_fn(
+                        prog,
+                        extra_closures,
+                        mod_id,
+                        fn_id,
+                        clone_loc,
+                        &clone_name,
+                    )?;
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::Undefined),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::PutLocal(rt)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetLocal(idx_tmp)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::PushI32(0)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::Gte),
+                        pc_site: None,
+                    });
+                    let jf1 = rep.len();
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::IfFalse(0)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetLocal(idx_tmp)),
+                        pc_site: None,
+                    });
+                    emit_2d_arr_get(&mut rep, outer_idx_tmp);
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetField(len_c)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::Lt),
+                        pc_site: None,
+                    });
+                    let jf2 = rep.len();
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::IfFalse(0)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetVarRef(clone_cv)),
+                        pc_site: None,
+                    });
+                    emit_2d_arr_get(&mut rep, outer_idx_tmp);
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetLocal(idx_tmp)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetArrayEl),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::Call(1)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::PutLocal(rt)),
+                        pc_site: None,
+                    });
+                    let end_clone = rep.len() as u32;
+                    rep[jf1].op = IrOp::Bytecode(Instruction::IfFalse(end_clone));
+                    rep[jf2].op = IrOp::Bytecode(Instruction::IfFalse(end_clone));
+                } else {
+                    emit_2d_arr_get(&mut rep, outer_idx_tmp);
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetLocal(idx_tmp)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetArrayEl),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::PutLocal(rt)),
+                        pc_site: None,
+                    });
+                }
+                Some(rt)
+            } else {
+                None
+            };
+
+        let lift_inner_op = |cache_mut: &mut UpdaterCache<'_>,
+                             op_tag: &str,
+                             hints: &[TsTypeHint]|
+         -> Result<(String, u16), String> {
+            let (elem_upd_name, elem_upd_loc) = cache_mut.ensure_nested_array_op(
+                &outer_elem_ty,
+                &inner_names,
+                op_tag,
+                mod_id,
+                span,
+            )?;
+            cache_mut.wrap_updater_at_array_elem(
+                slice_ty,
+                prefix_names,
+                &elem_upd_name,
+                elem_upd_loc,
+                hints,
+                mod_id,
+                span,
+            )
+        };
+
+        match method_name.as_str() {
+            "push" | "unshift" => {
+                let (upd_name, upd_loc) =
+                    lift_inner_op(cache, &method_name, &[TsTypeHint::Unknown])?;
+                let upd_cv = bind_bundle_local_in_module_fn(
+                    prog,
+                    extra_closures,
+                    mod_id,
+                    fn_id,
+                    upd_loc,
+                    &upd_name,
+                )?;
+                let ordered: Vec<u16> = if method_name == "unshift" {
+                    arg_tmps.iter().copied().rev().collect()
+                } else {
+                    arg_tmps.clone()
+                };
+                for at in ordered {
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetVarRef(upd_cv)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetArg(0)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetLocal(outer_idx_tmp)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetLocal(at)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::Call(3)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::PutArg(0)),
+                        pc_site: None,
+                    });
+                }
+                if !is_dropped {
+                    let rt = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+                    emit_2d_arr_get(&mut rep, outer_idx_tmp);
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetField(len_c)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::PutLocal(rt)),
+                        pc_site: None,
+                    });
+                    ret_tmp = Some(rt);
+                }
+                shapes_emitted.push(format!("array2d-{method_name}:{upd_name}"));
+            }
+            "pop" | "shift" | "clear" | "reverse" => {
+                let (upd_name, upd_loc) = lift_inner_op(cache, &method_name, &[])?;
+                let upd_cv = bind_bundle_local_in_module_fn(
+                    prog,
+                    extra_closures,
+                    mod_id,
+                    fn_id,
+                    upd_loc,
+                    &upd_name,
+                )?;
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetVarRef(upd_cv)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetArg(0)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(outer_idx_tmp)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Call(2)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutArg(0)),
+                    pc_site: None,
+                });
+                shapes_emitted.push(format!("array2d-{method_name}:{upd_name}"));
+            }
+            "removeWhere" if inline_callback_fid.is_some() => {
+                let pred_fid = inline_callback_fid.expect("checked Some");
+                let (rem_name, rem_loc) = lift_inner_op(cache, "removeAt", &[TsTypeHint::Number])?;
+                let rem_cv = bind_bundle_local_in_module_fn(
+                    prog,
+                    extra_closures,
+                    mod_id,
+                    fn_id,
+                    rem_loc,
+                    &rem_name,
+                )?;
+                let i_tmp = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+                let pred_res_tmp =
+                    alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+                let removed_cnt_tmp = if !is_dropped {
+                    let c = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::PushI32(0)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::PutLocal(c)),
+                        pc_site: None,
+                    });
+                    ret_tmp = Some(c);
+                    Some(c)
+                } else {
+                    None
+                };
+                emit_2d_arr_get(&mut rep, outer_idx_tmp);
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetField(len_c)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PushI32(1)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Sub),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutLocal(i_tmp)),
+                    pc_site: None,
+                });
+                let loop_top = rep.len();
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(i_tmp)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PushI32(0)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Gte),
+                    pc_site: None,
+                });
+                let exit_jf = rep.len();
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::IfFalse(0)),
+                    pc_site: None,
+                });
+                inline_remove_where_predicate_ops(
+                    prog,
+                    mod_id,
+                    fn_id,
+                    pred_fid,
+                    prefix_keys,
+                    Some((outer_idx_tmp, &inner_keys)),
+                    i_tmp,
+                    pred_res_tmp,
+                    &mut rep,
+                )?;
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(pred_res_tmp)),
+                    pc_site: None,
+                });
+                let keep_jf = rep.len();
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::IfFalse(0)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetVarRef(rem_cv)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetArg(0)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(outer_idx_tmp)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(i_tmp)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Call(3)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutArg(0)),
+                    pc_site: None,
+                });
+                if let Some(cnt_loc) = removed_cnt_tmp {
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::GetLocal(cnt_loc)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::PushI32(1)),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::Add),
+                        pc_site: None,
+                    });
+                    rep.push(SpannedIrOp {
+                        op: IrOp::Bytecode(Instruction::PutLocal(cnt_loc)),
+                        pc_site: None,
+                    });
+                }
+                let after_rem = rep.len();
+                rep[keep_jf].op = IrOp::Bytecode(Instruction::IfFalse(after_rem as u32));
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(i_tmp)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PushI32(1)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Sub),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutLocal(i_tmp)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Goto(loop_top as u32)),
+                    pc_site: None,
+                });
+                let loop_end = rep.len();
+                rep[exit_jf].op = IrOp::Bytecode(Instruction::IfFalse(loop_end as u32));
+                shapes_emitted.push(format!("array2d-removeWhere-inline:{rem_name}"));
+            }
+            "truncate" | "removeAt" | "removeWhere" => {
+                if arg_tmps.is_empty() {
+                    return Ok(None);
+                }
+                let ah = if method_name == "removeWhere" {
+                    TsTypeHint::Unknown
+                } else {
+                    TsTypeHint::Number
+                };
+                let (upd_name, upd_loc) = lift_inner_op(cache, &method_name, &[ah])?;
+                let upd_cv = bind_bundle_local_in_module_fn(
+                    prog,
+                    extra_closures,
+                    mod_id,
+                    fn_id,
+                    upd_loc,
+                    &upd_name,
+                )?;
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetVarRef(upd_cv)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetArg(0)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(outer_idx_tmp)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[0])),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Call(3)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutArg(0)),
+                    pc_site: None,
+                });
+                shapes_emitted.push(format!("array2d-{method_name}:{upd_name}"));
+            }
+            "insert" | "swap" | "move" | "set" => {
+                if arg_tmps.len() < 2 {
+                    return Ok(None);
+                }
+                let second_h = if matches!(method_name.as_str(), "insert" | "set") {
+                    TsTypeHint::Unknown
+                } else {
+                    TsTypeHint::Number
+                };
+                let (upd_name, upd_loc) =
+                    lift_inner_op(cache, &method_name, &[TsTypeHint::Number, second_h])?;
+                let upd_cv = bind_bundle_local_in_module_fn(
+                    prog,
+                    extra_closures,
+                    mod_id,
+                    fn_id,
+                    upd_loc,
+                    &upd_name,
+                )?;
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetVarRef(upd_cv)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetArg(0)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(outer_idx_tmp)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[0])),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(arg_tmps[1])),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Call(4)),
+                    pc_site: None,
+                });
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::PutArg(0)),
+                    pc_site: None,
+                });
+                shapes_emitted.push(format!("array2d-{method_name}:{upd_name}"));
+            }
+            _ => return Ok(None),
+        }
+
+        // Dirty masks: `dom_id` (`ArrayElements(prefix_names)`), `outer_elem_dom_id` (`ArrayStructure` / `ArrayElements`),
+        // `inner_elem_dom_id` (if `set`), `array_struct_flags_local`, and `__pui_notify_dirty_row`!
+        let outer_wpath = ModelPath::ArrayElements(prefix_names.to_vec());
+        let mask = dirty
+            .domains
+            .get(dom_id)
+            .map(|d| d.write_mask_for([&outer_wpath]))
+            .unwrap_or_default();
+        append_dirty_mask_or_ir(
+            prog,
+            extra_closures,
+            dirty_slots,
+            mod_id,
+            fn_id,
+            dom_id,
+            &mask,
+            &mut rep,
+        )?;
+        if let Some(&outer_edom) = layout.elem_type_to_domain.get(&outer_elem_ty) {
+            let p_struct = ModelPath::ArrayStructure(inner_names.clone());
+            let p_elems = ModelPath::ArrayElements(inner_names);
+            let emask = dirty
+                .domains
+                .get(outer_edom)
+                .map(|d| {
+                    if method_name == "set" {
+                        d.write_mask_for([&p_elems])
+                    } else {
+                        d.write_mask_for([&p_struct, &p_elems])
+                    }
+                })
+                .unwrap_or_default();
+            append_dirty_mask_or_ir(
+                prog,
+                extra_closures,
+                dirty_slots,
+                mod_id,
+                fn_id,
+                outer_edom,
+                &emask,
+                &mut rep,
+            )?;
+        }
+        if method_name == "set"
+            && let Some(&inner_edom) = layout.elem_type_to_domain.get(&inner_elem_ty)
+        {
+            let f_all = ModelPath::Field(Vec::new());
+            let imask = dirty
+                .domains
+                .get(inner_edom)
+                .map(|d| d.write_mask_for([&f_all]))
+                .unwrap_or_default();
+            append_dirty_mask_or_ir(
+                prog,
+                extra_closures,
+                dirty_slots,
+                mod_id,
+                fn_id,
+                inner_edom,
+                &imask,
+                &mut rep,
+            )?;
+        }
+        let struct_flag_bit: i32 = match method_name.as_str() {
+            "pop" | "shift" | "clear" | "truncate" | "removeAt" | "removeWhere" => 1,
+            "push" | "unshift" | "insert" => 2,
+            _ => 0,
+        };
+        if struct_flag_bit != 0 {
+            let sf_cv = bind_bundle_local_in_module_fn(
+                prog,
+                extra_closures,
+                mod_id,
+                fn_id,
+                dirty_slots.array_struct_flags_local,
+                "__pui_arr_sf",
+            )?;
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetVarRef(sf_cv)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PushI32(struct_flag_bit)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::BitOr),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PutVarRef(sf_cv)),
+                pc_site: None,
+            });
+        }
+        if dom_id == 0 {
+            let (_, regs_loc) =
+                dirty_slots.ensure_array_path_regions(prefix_names, cache.linker)?;
+            let notify_cv = bind_bundle_local_in_module_fn(
+                prog,
+                extra_closures,
+                mod_id,
+                fn_id,
+                dirty_slots.notify_dirty_row_local,
+                "__pui_notify_dirty_row",
+            )?;
+            let regs_cv = bind_bundle_local_in_module_fn(
+                prog,
+                extra_closures,
+                mod_id,
+                fn_id,
+                regs_loc,
+                "__pui_arr_regs",
+            )?;
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetVarRef(notify_cv)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetVarRef(regs_cv)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(outer_idx_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::Call(2)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::Drop),
+                pc_site: None,
+            });
+        }
+        if !is_dropped {
+            if let Some(rt) = ret_tmp {
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetLocal(rt)),
+                    pc_site: None,
+                });
+            } else {
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::Undefined),
+                    pc_site: None,
+                });
+            }
+        }
+        return Ok(Some((stmt_end, rep)));
+    }
+
+    // ---- Case 2D-B: Nested array element write `d.f0...a[outer_idx].g0...b[inner_idx](.h0...hk)? = val` / `+=` / `++` ----
+    enum Elem2dWriteMode {
+        Direct {
+            val_range: Range<usize>,
+            stmt_end: usize,
+            has_drop: bool,
+        },
+        Compound {
+            mod_range: Range<usize>,
+            stmt_end: usize,
+            has_drop: bool,
+        },
+        Postfix {
+            inc_op: Instruction,
+            stmt_end: usize,
+            has_drop: bool,
+        },
+        FieldDirect {
+            leaf_names: Vec<String>,
+            val_range: Range<usize>,
+            stmt_end: usize,
+            has_drop: bool,
+        },
+        FieldCompound {
+            leaf_keys: Vec<u32>,
+            leaf_names: Vec<String>,
+            last_kc: u32,
+            mod_range: Range<usize>,
+            stmt_end: usize,
+            has_drop: bool,
+        },
+        FieldPostfix {
+            leaf_keys: Vec<u32>,
+            leaf_names: Vec<String>,
+            last_kc: u32,
+            inc_op: Instruction,
+            stmt_end: usize,
+            has_drop: bool,
+        },
+    }
+
+    let parsed_2d_opt: Option<(Range<usize>, Elem2dWriteMode)> = {
+        let func = &prog.modules[mod_id].tree.functions[fn_id];
+        let ops = &func.ops;
+        if let Some(idx2_end) = find_n_values_end_until(ops, after_inner_arr, ops.len(), 1, |ie| {
+            ie < ops.len()
+                && matches!(
+                    ops[ie].op,
+                    IrOp::Bytecode(Instruction::GetArrayEl3 | Instruction::GetArrayEl)
+                )
+        }) {
+            let idx2_range = after_inner_arr..idx2_end;
+            if matches!(ops[idx2_end].op, IrOp::Bytecode(Instruction::GetArrayEl3)) {
+                if idx2_end + 3 < ops.len()
+                    && matches!(ops[idx2_end + 2].op, IrOp::Bytecode(Instruction::Perm4))
+                    && matches!(
+                        ops[idx2_end + 3].op,
+                        IrOp::Bytecode(Instruction::PutArrayEl)
+                    )
+                    && let IrOp::Bytecode(
+                        ref post_i @ (Instruction::PostInc | Instruction::PostDec),
+                    ) = ops[idx2_end + 1].op
+                {
+                    let inc_op = if matches!(post_i, Instruction::PostInc) {
+                        Instruction::Inc
+                    } else {
+                        Instruction::Dec
+                    };
+                    let hd = idx2_end + 4 < ops.len()
+                        && matches!(ops[idx2_end + 4].op, IrOp::Bytecode(Instruction::Drop));
+                    Some((
+                        idx2_range,
+                        Elem2dWriteMode::Postfix {
+                            inc_op,
+                            stmt_end: idx2_end + 4 + usize::from(hd),
+                            has_drop: hd,
+                        },
+                    ))
+                } else if let Some(mend) = find_compound_modify_end(ops, idx2_end + 1, true) {
+                    let hd = mend + 2 < ops.len()
+                        && matches!(ops[mend + 2].op, IrOp::Bytecode(Instruction::Drop));
+                    Some((
+                        idx2_range,
+                        Elem2dWriteMode::Compound {
+                            mod_range: (idx2_end + 1)..mend,
+                            stmt_end: mend + 2 + usize::from(hd),
+                            has_drop: hd,
+                        },
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                let mut p = idx2_end + 1;
+                let mut l_keys = Vec::new();
+                let mut l_names = Vec::new();
+                while p < ops.len() {
+                    if let IrOp::Bytecode(Instruction::GetField(kc)) = ops[p].op
+                        && let Some(gn) = ir_const_string(func, kc)
+                    {
+                        l_keys.push(kc);
+                        l_names.push(gn);
+                        p += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if p < ops.len()
+                    && let IrOp::Bytecode(Instruction::GetField2(last_kc)) = ops[p].op
+                    && let Some(last_gn) = ir_const_string(func, last_kc)
+                {
+                    let mut full_lnames = l_names.clone();
+                    full_lnames.push(last_gn);
+                    if p + 3 < ops.len()
+                        && matches!(ops[p + 2].op, IrOp::Bytecode(Instruction::Perm3))
+                        && matches!(ops[p + 3].op, IrOp::Bytecode(Instruction::PutField(k)) if k == last_kc)
+                        && let IrOp::Bytecode(
+                            ref post_i @ (Instruction::PostInc | Instruction::PostDec),
+                        ) = ops[p + 1].op
+                    {
+                        let inc_op = if matches!(post_i, Instruction::PostInc) {
+                            Instruction::Inc
+                        } else {
+                            Instruction::Dec
+                        };
+                        let hd = p + 4 < ops.len()
+                            && matches!(ops[p + 4].op, IrOp::Bytecode(Instruction::Drop));
+                        Some((
+                            idx2_range,
+                            Elem2dWriteMode::FieldPostfix {
+                                leaf_keys: l_keys,
+                                leaf_names: full_lnames,
+                                last_kc,
+                                inc_op,
+                                stmt_end: p + 4 + usize::from(hd),
+                                has_drop: hd,
+                            },
+                        ))
+                    } else if let Some(mend) = find_compound_modify_end(ops, p + 1, false)
+                        && matches!(ops[mend + 1].op, IrOp::Bytecode(Instruction::PutField(k)) if k == last_kc)
+                    {
+                        let hd = mend + 2 < ops.len()
+                            && matches!(ops[mend + 2].op, IrOp::Bytecode(Instruction::Drop));
+                        Some((
+                            idx2_range,
+                            Elem2dWriteMode::FieldCompound {
+                                leaf_keys: l_keys,
+                                leaf_names: full_lnames,
+                                last_kc,
+                                mod_range: (p + 1)..mend,
+                                stmt_end: mend + 2 + usize::from(hd),
+                                has_drop: hd,
+                            },
+                        ))
+                    } else {
+                        None
+                    }
+                } else if let Some(vend) = find_n_values_end_until(ops, p, ops.len(), 1, |ve| {
+                    ve + 1 < ops.len()
+                        && matches!(ops[ve].op, IrOp::Bytecode(Instruction::Insert2))
+                        && matches!(ops[ve + 1].op, IrOp::Bytecode(Instruction::PutField(_)))
+                }) && let IrOp::Bytecode(Instruction::PutField(last_kc)) =
+                    ops[vend + 1].op
+                    && let Some(last_gn) = ir_const_string(func, last_kc)
+                {
+                    let mut full_lnames = l_names;
+                    full_lnames.push(last_gn);
+                    let hd = vend + 2 < ops.len()
+                        && matches!(ops[vend + 2].op, IrOp::Bytecode(Instruction::Drop));
+                    Some((
+                        idx2_range,
+                        Elem2dWriteMode::FieldDirect {
+                            leaf_names: full_lnames,
+                            val_range: p..vend,
+                            stmt_end: vend + 2 + usize::from(hd),
+                            has_drop: hd,
+                        },
+                    ))
+                } else {
+                    None
+                }
+            }
+        } else if let Some(vend) =
+            find_n_values_end_until(ops, after_inner_arr, ops.len(), 2, |ve| {
+                ve + 1 < ops.len()
+                    && matches!(ops[ve].op, IrOp::Bytecode(Instruction::Insert3))
+                    && matches!(ops[ve + 1].op, IrOp::Bytecode(Instruction::PutArrayEl))
+            })
+            && let Some(parts) = split_balanced_arg_slices(ops, after_inner_arr..vend, 2)
+        {
+            let hd = vend + 2 < ops.len()
+                && matches!(ops[vend + 2].op, IrOp::Bytecode(Instruction::Drop));
+            Some((
+                parts[0].clone(),
+                Elem2dWriteMode::Direct {
+                    val_range: parts[1].clone(),
+                    stmt_end: vend + 2 + usize::from(hd),
+                    has_drop: hd,
+                },
+            ))
+        } else {
+            None
+        }
+    };
+
+    let Some((inner_idx_range, mode_2d)) = parsed_2d_opt else {
+        return Ok(None);
+    };
+
+    let outer_idx_tmp = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+    let inner_idx_tmp = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+    let tmp_val = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+    let mut rep = Vec::new();
+    push_relocated_slice(
+        &mut rep,
+        &prog.modules[mod_id].tree.functions[fn_id].ops,
+        outer_idx_range,
+    );
+    rep.push(SpannedIrOp {
+        op: IrOp::Bytecode(Instruction::PutLocal(outer_idx_tmp)),
+        pc_site: None,
+    });
+    push_relocated_slice(
+        &mut rep,
+        &prog.modules[mod_id].tree.functions[fn_id].ops,
+        inner_idx_range,
+    );
+    rep.push(SpannedIrOp {
+        op: IrOp::Bytecode(Instruction::PutLocal(inner_idx_tmp)),
+        pc_site: None,
+    });
+
+    let (stmt_end, has_drop, leaf_field_chain) = match mode_2d {
+        Elem2dWriteMode::Direct {
+            val_range,
+            stmt_end,
+            has_drop,
+        } => {
+            push_relocated_slice(
+                &mut rep,
+                &prog.modules[mod_id].tree.functions[fn_id].ops,
+                val_range,
+            );
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PutLocal(tmp_val)),
+                pc_site: None,
+            });
+            (stmt_end, has_drop, Vec::new())
+        }
+        Elem2dWriteMode::Compound {
+            mod_range,
+            stmt_end,
+            has_drop,
+        } => {
+            emit_2d_arr_get(&mut rep, outer_idx_tmp);
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(inner_idx_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetArrayEl),
+                pc_site: None,
+            });
+            push_relocated_slice(
+                &mut rep,
+                &prog.modules[mod_id].tree.functions[fn_id].ops,
+                mod_range,
+            );
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PutLocal(tmp_val)),
+                pc_site: None,
+            });
+            (stmt_end, has_drop, Vec::new())
+        }
+        Elem2dWriteMode::Postfix {
+            inc_op,
+            stmt_end,
+            has_drop,
+        } => {
+            emit_2d_arr_get(&mut rep, outer_idx_tmp);
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(inner_idx_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetArrayEl),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(inc_op),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PutLocal(tmp_val)),
+                pc_site: None,
+            });
+            (stmt_end, has_drop, Vec::new())
+        }
+        Elem2dWriteMode::FieldDirect {
+            leaf_names,
+            val_range,
+            stmt_end,
+            has_drop,
+        } => {
+            push_relocated_slice(
+                &mut rep,
+                &prog.modules[mod_id].tree.functions[fn_id].ops,
+                val_range,
+            );
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PutLocal(tmp_val)),
+                pc_site: None,
+            });
+            (stmt_end, has_drop, leaf_names)
+        }
+        Elem2dWriteMode::FieldCompound {
+            leaf_keys,
+            leaf_names,
+            last_kc,
+            mod_range,
+            stmt_end,
+            has_drop,
+        } => {
+            emit_2d_arr_get(&mut rep, outer_idx_tmp);
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(inner_idx_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetArrayEl),
+                pc_site: None,
+            });
+            for &lk in &leaf_keys {
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetField(lk)),
+                    pc_site: None,
+                });
+            }
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetField(last_kc)),
+                pc_site: None,
+            });
+            push_relocated_slice(
+                &mut rep,
+                &prog.modules[mod_id].tree.functions[fn_id].ops,
+                mod_range,
+            );
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PutLocal(tmp_val)),
+                pc_site: None,
+            });
+            (stmt_end, has_drop, leaf_names)
+        }
+        Elem2dWriteMode::FieldPostfix {
+            leaf_keys,
+            leaf_names,
+            last_kc,
+            inc_op,
+            stmt_end,
+            has_drop,
+        } => {
+            emit_2d_arr_get(&mut rep, outer_idx_tmp);
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetLocal(inner_idx_tmp)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetArrayEl),
+                pc_site: None,
+            });
+            for &lk in &leaf_keys {
+                rep.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetField(lk)),
+                    pc_site: None,
+                });
+            }
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetField(last_kc)),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(inc_op),
+                pc_site: None,
+            });
+            rep.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PutLocal(tmp_val)),
+                pc_site: None,
+            });
+            (stmt_end, has_drop, leaf_names)
+        }
+    };
+
+    let (elem_upd_name, elem_upd_loc) = cache.ensure_array_elem_field_setter(
+        &outer_elem_ty,
+        &inner_names,
+        &leaf_field_chain,
+        mod_id,
+        span,
+    )?;
+    let (upd_name, upd_loc) = cache.wrap_updater_at_array_elem(
+        slice_ty,
+        prefix_names,
+        &elem_upd_name,
+        elem_upd_loc,
+        &[TsTypeHint::Number, TsTypeHint::Unknown],
+        mod_id,
+        span,
+    )?;
+    let upd_cv =
+        bind_bundle_local_in_module_fn(prog, extra_closures, mod_id, fn_id, upd_loc, &upd_name)?;
+
+    rep.push(SpannedIrOp {
+        op: IrOp::Bytecode(Instruction::GetVarRef(upd_cv)),
+        pc_site: None,
+    });
+    rep.push(SpannedIrOp {
+        op: IrOp::Bytecode(Instruction::GetArg(0)),
+        pc_site: None,
+    });
+    rep.push(SpannedIrOp {
+        op: IrOp::Bytecode(Instruction::GetLocal(outer_idx_tmp)),
+        pc_site: None,
+    });
+    rep.push(SpannedIrOp {
+        op: IrOp::Bytecode(Instruction::GetLocal(inner_idx_tmp)),
+        pc_site: None,
+    });
+    rep.push(SpannedIrOp {
+        op: IrOp::Bytecode(Instruction::GetLocal(tmp_val)),
+        pc_site: None,
+    });
+    rep.push(SpannedIrOp {
+        op: IrOp::Bytecode(Instruction::Call(4)),
+        pc_site: None,
+    });
+    rep.push(SpannedIrOp {
+        op: IrOp::Bytecode(Instruction::PutArg(0)),
+        pc_site: None,
+    });
+
+    let outer_wpath = ModelPath::ArrayElements(prefix_names.to_vec());
+    let mask = dirty
+        .domains
+        .get(dom_id)
+        .map(|d| d.write_mask_for([&outer_wpath]))
+        .unwrap_or_default();
+    append_dirty_mask_or_ir(
+        prog,
+        extra_closures,
+        dirty_slots,
+        mod_id,
+        fn_id,
+        dom_id,
+        &mask,
+        &mut rep,
+    )?;
+    if let Some(&outer_edom) = layout.elem_type_to_domain.get(&outer_elem_ty) {
+        let p_elems = ModelPath::ArrayElements(inner_names);
+        let emask = dirty
+            .domains
+            .get(outer_edom)
+            .map(|d| d.write_mask_for([&p_elems]))
+            .unwrap_or_default();
+        append_dirty_mask_or_ir(
+            prog,
+            extra_closures,
+            dirty_slots,
+            mod_id,
+            fn_id,
+            outer_edom,
+            &emask,
+            &mut rep,
+        )?;
+    }
+    if let Some(&inner_edom) = layout.elem_type_to_domain.get(&inner_elem_ty) {
+        let fpath = ModelPath::Field(leaf_field_chain);
+        let imask = dirty
+            .domains
+            .get(inner_edom)
+            .map(|d| d.write_mask_for([&fpath]))
+            .unwrap_or_default();
+        append_dirty_mask_or_ir(
+            prog,
+            extra_closures,
+            dirty_slots,
+            mod_id,
+            fn_id,
+            inner_edom,
+            &imask,
+            &mut rep,
+        )?;
+    }
+    if dom_id == 0 {
+        let (_, regs_loc) = dirty_slots.ensure_array_path_regions(prefix_names, cache.linker)?;
+        let notify_cv = bind_bundle_local_in_module_fn(
+            prog,
+            extra_closures,
+            mod_id,
+            fn_id,
+            dirty_slots.notify_dirty_row_local,
+            "__pui_notify_dirty_row",
+        )?;
+        let regs_cv = bind_bundle_local_in_module_fn(
+            prog,
+            extra_closures,
+            mod_id,
+            fn_id,
+            regs_loc,
+            "__pui_arr_regs",
+        )?;
+        rep.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::GetVarRef(notify_cv)),
+            pc_site: None,
+        });
+        rep.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::GetVarRef(regs_cv)),
+            pc_site: None,
+        });
+        rep.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::GetLocal(outer_idx_tmp)),
+            pc_site: None,
+        });
+        rep.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::Call(2)),
+            pc_site: None,
+        });
+        rep.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::Drop),
+            pc_site: None,
+        });
+    }
+    if !has_drop {
+        rep.push(SpannedIrOp {
+            op: IrOp::Bytecode(Instruction::GetLocal(tmp_val)),
+            pc_site: None,
+        });
+    }
+    shapes_emitted.push(format!("array2d-with:{upd_name}"));
     Ok(Some((stmt_end, rep)))
 }
 

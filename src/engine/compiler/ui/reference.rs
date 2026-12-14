@@ -166,17 +166,48 @@ pub(crate) fn compile_program_styles(
                 continue;
             }
             for attr in &node.attributes {
-                if let FrontEndJsxAttr::Named {
-                    name,
-                    value: FrontEndJsxAttrValue::String { value: lit, .. },
-                    ..
-                } = attr
-                    && (name == "class" || name.ends_with("Class"))
-                {
-                    let trimmed = lit.trim().to_owned();
-                    if !trimmed.is_empty() && !prop_class_candidates.contains(&trimmed) {
-                        prop_class_candidates.push(trimmed);
+                let FrontEndJsxAttr::Named { name, value, .. } = attr else {
+                    continue;
+                };
+                if name != "class" && !name.ends_with("Class") {
+                    continue;
+                }
+                match value {
+                    FrontEndJsxAttrValue::String { value: lit, .. } => {
+                        let trimmed = lit.trim().to_owned();
+                        if !trimmed.is_empty() && !prop_class_candidates.contains(&trimmed) {
+                            prop_class_candidates.push(trimmed);
+                        }
                     }
+                    FrontEndJsxAttrValue::Expr {
+                        mark_expr_id: Some(eid),
+                        ..
+                    } => {
+                        if let Some(er) = prog.modules[mod_id].tree.ui_meta.locate_jsx_expr_ops(
+                            &prog.modules[mod_id].tree.functions[node.owner_function].ops,
+                            *eid,
+                        ) && let Some((seg, _)) =
+                            classify_class_segment(prog, mod_id, node.owner_function, er)
+                        {
+                            let push_cand = |s: &str, out: &mut Vec<String>| {
+                                let t = s.trim().to_owned();
+                                if !t.is_empty() && !out.contains(&t) {
+                                    out.push(t);
+                                }
+                            };
+                            match seg {
+                                ClassSegment::Static(s) | ClassSegment::Optional(s) => {
+                                    push_cand(&s, &mut prop_class_candidates);
+                                }
+                                ClassSegment::Branches(bs) => {
+                                    for s in bs {
+                                        push_cand(&s, &mut prop_class_candidates);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1033,29 +1064,7 @@ fn match_strict_string_const(
     owner_fn: FunctionId,
     range: Range<usize>,
 ) -> Option<String> {
-    let unwrapped = unwrap_const_local_init_range(prog, mod_id, owner_fn, range);
-    let r = trim_noop_marks(prog, mod_id, owner_fn, unwrapped);
-    if r.len() != 1 {
-        return None;
-    }
-    let func = &prog.modules[mod_id].tree.functions[owner_fn];
-    match func.ops[r.start].op {
-        IrOp::PushConstant(c) | IrOp::Bytecode(Instruction::PushConst(c)) => {
-            ir_const_string(func, c)
-        }
-        IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) => {
-            if let Some(ResolvedSymbol::Const(cidx)) =
-                prog.resolve_fn_closure_symbol(mod_id, owner_fn, cv)
-                && let Some(lc) = prog.consts.get(cidx)
-                && let Some(init_r) = lc.init_ops.clone()
-                && (lc.module_id != mod_id || owner_fn != 0 || init_r != r)
-            {
-                return match_strict_string_const(prog, lc.module_id, 0, init_r);
-            }
-            None
-        }
-        _ => None,
-    }
+    resolve_static_string_const(prog, mod_id, owner_fn, range, false, 0)
 }
 
 fn match_strict_string_ternary(
@@ -1248,6 +1257,114 @@ fn collect_pushed_string_literals_in_slice(
     out
 }
 
+fn local_derives_from_param0(
+    func: &crate::engine::compiler::model::ir::function::FunctionIr,
+    target_loc: u16,
+) -> bool {
+    let mut saw_arg0 = false;
+    for sop in &func.ops {
+        match sop.op {
+            IrOp::Bytecode(Instruction::GetArg(0)) => saw_arg0 = true,
+            IrOp::Bytecode(
+                Instruction::InitializeLocal(dst)
+                | Instruction::PutLocal(dst)
+                | Instruction::PutLocalCheck(dst)
+                | Instruction::SetLocal(dst)
+                | Instruction::SetLocalCheck(dst),
+            ) => {
+                if dst == target_loc && saw_arg0 {
+                    return true;
+                }
+                saw_arg0 = false;
+            }
+            IrOp::UiMark(_) | IrOp::EnterScope(_) | IrOp::LeaveScope(_) => {}
+            _ => saw_arg0 = false,
+        }
+    }
+    false
+}
+
+fn is_destructured_class_local(
+    prog: &LinkedProgram,
+    mod_id: ModuleId,
+    owner_fn: FunctionId,
+    range: Range<usize>,
+) -> bool {
+    let tree = &prog.modules[mod_id].tree;
+    let func = &tree.functions[owner_fn];
+    let r = trim_noop_marks(prog, mod_id, owner_fn, range);
+    if r.is_empty() {
+        return false;
+    }
+    // Check direct local read (including `cls ?? "fallback"` / `cls || ""`)
+    let mut candidate_locs = Vec::new();
+    for idx in r {
+        match func.ops[idx].op {
+            IrOp::Bytecode(Instruction::GetLocal(loc) | Instruction::GetLocalCheck(loc)) => {
+                if !candidate_locs.contains(&loc) {
+                    candidate_locs.push(loc);
+                }
+            }
+            IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) => {
+                // Destructured class local captured inside a nested `<For>` / `<Show>` closure
+                if prog
+                    .resolve_fn_closure_symbol(mod_id, owner_fn, cv)
+                    .is_none()
+                    && prog.resolve_fn_global_name(mod_id, owner_fn, cv).is_none()
+                    && let Some(cvar) = func.closure_variables.get(usize::from(cv))
+                    && let Some(cname) = closure_name_string(func, cvar.name)
+                    && (cname == "class" || cname == "cls" || cname.ends_with("Class"))
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    for target_loc in candidate_locs {
+        let mut saw_class_get = false;
+        let mut any_class_get = false;
+        for sop in &func.ops {
+            match sop.op {
+                IrOp::Bytecode(Instruction::GetField(kc) | Instruction::GetField2(kc))
+                    if ir_const_string(func, kc)
+                        .is_some_and(|n| n == "class" || n.ends_with("Class")) =>
+                {
+                    saw_class_get = true;
+                    any_class_get = true;
+                }
+                IrOp::Bytecode(
+                    Instruction::InitializeLocal(dst)
+                    | Instruction::PutLocal(dst)
+                    | Instruction::PutLocalCheck(dst)
+                    | Instruction::SetLocal(dst)
+                    | Instruction::SetLocalCheck(dst),
+                ) => {
+                    if dst == target_loc && saw_class_get {
+                        return true;
+                    }
+                    saw_class_get = false;
+                }
+                _ => {}
+            }
+        }
+        if any_class_get {
+            let is_named_class = func.bindings.iter().any(|b| {
+                b.storage
+                    == crate::engine::compiler::model::bindings::BindingStorage::Local(target_loc)
+                    && {
+                        let nm = tree.names.name(b.name);
+                        nm == "class" || nm.ends_with("Class")
+                    }
+            });
+            if is_named_class {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn slice_forwards_class_prop(
     prog: &LinkedProgram,
     mod_id: ModuleId,
@@ -1256,15 +1373,48 @@ fn slice_forwards_class_prop(
 ) -> bool {
     let range = unwrap_const_local_init_range(prog, mod_id, owner_fn, raw_range);
     let func = &prog.modules[mod_id].tree.functions[owner_fn];
-    for sop in &func.ops[range] {
-        if let IrOp::Bytecode(Instruction::GetField(kc)) = sop.op
+    for idx in range.clone() {
+        if let IrOp::Bytecode(Instruction::GetField(kc)) = func.ops[idx].op
             && let Some(fnm) = ir_const_string(func, kc)
             && (fnm == "class" || fnm.ends_with("Class"))
         {
-            return true;
+            if prog.modules[mod_id].role != ModuleRole::App {
+                return true;
+            }
+            // Verify receiver of `.class` / `.*Class` is `props` (`Arg(0)` or an enclosing component prop),
+            // not a module-level variable or global object.
+            let mut prev = idx;
+            while prev > range.start
+                && matches!(
+                    func.ops[prev - 1].op,
+                    IrOp::UiMark(_) | IrOp::EnterScope(_) | IrOp::LeaveScope(_)
+                )
+            {
+                prev -= 1;
+            }
+            if prev > range.start {
+                match func.ops[prev - 1].op {
+                    IrOp::Bytecode(Instruction::GetArg(0)) => return true,
+                    IrOp::Bytecode(Instruction::GetLocal(l) | Instruction::GetLocalCheck(l))
+                        if local_derives_from_param0(func, l) =>
+                    {
+                        return true;
+                    }
+                    IrOp::Bytecode(
+                        Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv),
+                    ) if prog
+                        .resolve_fn_closure_symbol(mod_id, owner_fn, cv)
+                        .is_none()
+                        && prog.resolve_fn_global_name(mod_id, owner_fn, cv).is_none() =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
         }
     }
-    false
+    is_destructured_class_local(prog, mod_id, owner_fn, range)
 }
 
 fn precompile_string_literals_in_slice(
@@ -1367,7 +1517,7 @@ fn is_allowed_prop_class_forward(
     }
 
     // Reject template literals (`TemplateCall`), concatenation (`Add`), method calls, or arbitrary function calls.
-    for sop in &tree.functions[owner_fn].ops[range] {
+    for sop in &tree.functions[owner_fn].ops[range.clone()] {
         if matches!(
             sop.op,
             IrOp::TemplateCall { .. }
@@ -1381,7 +1531,7 @@ fn is_allowed_prop_class_forward(
             return false;
         }
     }
-    true
+    slice_forwards_class_prop(prog, mod_id, owner_fn, range)
 }
 
 fn trim_noop_marks(
@@ -1410,38 +1560,298 @@ fn trim_noop_marks(
     range
 }
 
+fn trim_const_expr_range(
+    prog: &LinkedProgram,
+    mod_id: ModuleId,
+    owner_fn: FunctionId,
+    range: Range<usize>,
+) -> Range<usize> {
+    let mut r = trim_noop_marks(prog, mod_id, owner_fn, range);
+    let ops = &prog.modules[mod_id].tree.functions[owner_fn].ops;
+    while r.end > r.start
+        && matches!(
+            ops[r.end - 1].op,
+            IrOp::UiMark(_)
+                | IrOp::EnterScope(_)
+                | IrOp::LeaveScope(_)
+                | IrOp::Bytecode(Instruction::SetName(_))
+        )
+    {
+        r.end -= 1;
+    }
+    r
+}
+
+fn extract_static_object_field_range(
+    prog: &LinkedProgram,
+    mod_id: ModuleId,
+    owner_fn: FunctionId,
+    obj_range: Range<usize>,
+    field_name: &str,
+    depth: usize,
+) -> Option<(ModuleId, FunctionId, Range<usize>)> {
+    if depth > 8 {
+        return None;
+    }
+    let unwrapped = unwrap_const_local_init_range(prog, mod_id, owner_fn, obj_range);
+    let r = trim_const_expr_range(prog, mod_id, owner_fn, unwrapped);
+    if r.is_empty() {
+        return None;
+    }
+    let func = &prog.modules[mod_id].tree.functions[owner_fn];
+    let ops = &func.ops;
+
+    if r.len() == 1
+        && let IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) =
+            ops[r.start].op
+    {
+        if let Some(ResolvedSymbol::Const(cidx)) =
+            prog.resolve_fn_closure_symbol(mod_id, owner_fn, cv)
+            && let Some(lc) = prog.consts.get(cidx)
+            && lc.is_const_decl
+            && let Some(init_r) = lc.init_ops.clone()
+            && (lc.module_id != mod_id || owner_fn != 0 || init_r != r)
+        {
+            return extract_static_object_field_range(
+                prog,
+                lc.module_id,
+                0,
+                init_r,
+                field_name,
+                depth + 1,
+            );
+        }
+        return None;
+    }
+
+    // Nested static object projection (`THEME.button.primary`): resolve parent object first.
+    if r.len() >= 2
+        && let IrOp::Bytecode(Instruction::GetField(parent_kc)) = ops[r.end - 1].op
+    {
+        let parent_name = ir_const_string(func, parent_kc)?;
+        let (pm, pf, pr) = extract_static_object_field_range(
+            prog,
+            mod_id,
+            owner_fn,
+            r.start..(r.end - 1),
+            &parent_name,
+            depth + 1,
+        )?;
+        return extract_static_object_field_range(prog, pm, pf, pr, field_name, depth + 1);
+    }
+
+    // `defineTheme({ ... })` 1-arg wrapper call
+    if r.len() >= 3
+        && matches!(ops[r.end - 1].op, IrOp::Bytecode(Instruction::Call(1)))
+        && let IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) =
+            ops[r.start].op
+        && prog.resolve_fn_closure_symbol(mod_id, owner_fn, cv)
+            == Some(ResolvedSymbol::Intrinsic(IntrinsicKind::DefineTheme))
+    {
+        return extract_static_object_field_range(
+            prog,
+            mod_id,
+            owner_fn,
+            (r.start + 1)..(r.end - 1),
+            field_name,
+            depth + 1,
+        );
+    }
+
+    // `Object.freeze({ ... })` 1-arg wrapper call
+    if r.len() >= 4
+        && matches!(
+            ops[r.end - 1].op,
+            IrOp::Bytecode(Instruction::CallMethod(1))
+        )
+        && let IrOp::Bytecode(Instruction::GetField2(fk)) = ops[r.start + 1].op
+        && ir_const_string(func, fk).as_deref() == Some("freeze")
+    {
+        return extract_static_object_field_range(
+            prog,
+            mod_id,
+            owner_fn,
+            (r.start + 2)..(r.end - 1),
+            field_name,
+            depth + 1,
+        );
+    }
+
+    // Plain object literal `{ k0: v0, ...base, k1: v1 }`
+    if !matches!(ops[r.start].op, IrOp::Bytecode(Instruction::Object)) {
+        return None;
+    }
+    let mut matched = None;
+    let mut p = r.start + 1;
+    while p < r.end {
+        while p < r.end
+            && matches!(
+                ops[p].op,
+                IrOp::UiMark(_)
+                    | IrOp::EnterScope(_)
+                    | IrOp::LeaveScope(_)
+                    | IrOp::Bytecode(Instruction::SetName(_))
+            )
+        {
+            p += 1;
+        }
+        if p >= r.end {
+            break;
+        }
+        let ve = find_n_values_end_until(ops, p, r.end, 1, |ve| {
+            ve < r.end
+                && matches!(
+                    ops[ve].op,
+                    IrOp::Bytecode(Instruction::DefineField(_) | Instruction::CopyDataProperties)
+                )
+        })?;
+        match ops[ve].op {
+            IrOp::Bytecode(Instruction::DefineField(kc)) => {
+                if ir_const_string(func, kc).as_deref() == Some(field_name) {
+                    matched = Some((mod_id, owner_fn, p..ve));
+                }
+            }
+            IrOp::Bytecode(Instruction::CopyDataProperties) => {
+                if let Some(spread_found) = extract_static_object_field_range(
+                    prog,
+                    mod_id,
+                    owner_fn,
+                    p..ve,
+                    field_name,
+                    depth + 1,
+                ) {
+                    matched = Some(spread_found);
+                }
+            }
+            _ => return None,
+        }
+        p = ve + 1;
+    }
+    matched
+}
+
+fn resolve_static_string_const(
+    prog: &LinkedProgram,
+    mod_id: ModuleId,
+    owner_fn: FunctionId,
+    range: Range<usize>,
+    allow_falsy_empty: bool,
+    depth: usize,
+) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    let unwrapped = unwrap_const_local_init_range(prog, mod_id, owner_fn, range);
+    let r = trim_const_expr_range(prog, mod_id, owner_fn, unwrapped);
+    if r.is_empty() {
+        return None;
+    }
+    let func = &prog.modules[mod_id].tree.functions[owner_fn];
+    let ops = &func.ops;
+
+    if r.len() == 1 {
+        return match ops[r.start].op {
+            IrOp::PushConstant(c) | IrOp::Bytecode(Instruction::PushConst(c)) => {
+                ir_const_string(func, c)
+            }
+            IrOp::Bytecode(Instruction::PushFalse | Instruction::Null | Instruction::Undefined)
+                if allow_falsy_empty =>
+            {
+                Some(String::new())
+            }
+            IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) => {
+                if let Some(ResolvedSymbol::Const(cidx)) =
+                    prog.resolve_fn_closure_symbol(mod_id, owner_fn, cv)
+                    && let Some(lc) = prog.consts.get(cidx)
+                    && lc.is_const_decl
+                    && let Some(init_r) = lc.init_ops.clone()
+                    && (lc.module_id != mod_id || owner_fn != 0 || init_r != r)
+                {
+                    return resolve_static_string_const(
+                        prog,
+                        lc.module_id,
+                        0,
+                        init_r,
+                        allow_falsy_empty,
+                        depth + 1,
+                    );
+                }
+                None
+            }
+            _ => None,
+        };
+    }
+
+    // Static object property access: `WIN98.btn`, `THEME.button.primary`
+    if r.len() >= 2
+        && let IrOp::Bytecode(Instruction::GetField(kc)) = ops[r.end - 1].op
+    {
+        let fname = ir_const_string(func, kc)?;
+        let (fm, ff, fr) = extract_static_object_field_range(
+            prog,
+            mod_id,
+            owner_fn,
+            r.start..(r.end - 1),
+            &fname,
+            depth + 1,
+        )?;
+        return resolve_static_string_const(prog, fm, ff, fr, false, depth + 1);
+    }
+
+    // Static string `+` concatenation: `BASE + " px-2"`
+    if r.len() >= 3
+        && matches!(ops[r.end - 1].op, IrOp::Bytecode(Instruction::Add))
+        && let Some(parts) = split_balanced_arg_slices(ops, r.start..(r.end - 1), 2)
+    {
+        let s0 = resolve_static_string_const(
+            prog,
+            mod_id,
+            owner_fn,
+            parts[0].clone(),
+            false,
+            depth + 1,
+        )?;
+        let s1 = resolve_static_string_const(
+            prog,
+            mod_id,
+            owner_fn,
+            parts[1].clone(),
+            false,
+            depth + 1,
+        )?;
+        return Some(format!("{s0}{s1}"));
+    }
+
+    // Static untagged template literal: `` `${WIN98.btn} px-2` ``
+    if r.len() >= 3
+        && let IrOp::TemplateCall {
+            argument_count,
+            method: true,
+        } = ops[r.end - 1].op
+        && let IrOp::PushConstant(pc) | IrOp::Bytecode(Instruction::PushConst(pc)) = ops[r.start].op
+        && let IrOp::Bytecode(Instruction::GetField2(ck)) = ops[r.start + 1].op
+        && ir_const_string(func, ck).as_deref() == Some("concat")
+    {
+        let mut out = ir_const_string(func, pc)?;
+        let arg_slices =
+            split_balanced_arg_slices(ops, (r.start + 2)..(r.end - 1), argument_count as usize)?;
+        for ar in arg_slices {
+            let piece = resolve_static_string_const(prog, mod_id, owner_fn, ar, false, depth + 1)?;
+            out.push_str(&piece);
+        }
+        return Some(out);
+    }
+
+    None
+}
+
 fn match_single_string_const(
     prog: &LinkedProgram,
     mod_id: ModuleId,
     owner_fn: FunctionId,
     range: Range<usize>,
 ) -> Option<String> {
-    let unwrapped = unwrap_const_local_init_range(prog, mod_id, owner_fn, range);
-    let r = trim_noop_marks(prog, mod_id, owner_fn, unwrapped);
-    if r.len() != 1 {
-        return None;
-    }
-    let func = &prog.modules[mod_id].tree.functions[owner_fn];
-    match func.ops[r.start].op {
-        IrOp::PushConstant(c) | IrOp::Bytecode(Instruction::PushConst(c)) => {
-            ir_const_string(func, c)
-        }
-        IrOp::Bytecode(Instruction::PushFalse | Instruction::Null | Instruction::Undefined) => {
-            Some(String::new())
-        }
-        IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) => {
-            if let Some(ResolvedSymbol::Const(cidx)) =
-                prog.resolve_fn_closure_symbol(mod_id, owner_fn, cv)
-                && let Some(lc) = prog.consts.get(cidx)
-                && let Some(init_r) = lc.init_ops.clone()
-                && (lc.module_id != mod_id || owner_fn != 0 || init_r != r)
-            {
-                return match_single_string_const(prog, lc.module_id, 0, init_r);
-            }
-            None
-        }
-        _ => None,
-    }
+    resolve_static_string_const(prog, mod_id, owner_fn, range, true, 0)
 }
 
 fn classify_class_segment(
@@ -2694,7 +3104,7 @@ pub(crate) fn expand_jsx_and_prepare_modules(
             }
         }
         let lowered_root =
-            lower_ui_module_tree_with_debug(tree, strip_line_debug).map_err(|e| e.to_string())?;
+            lower_ui_module_tree_with_debug(tree, strip_all_debug).map_err(|e| e.to_string())?;
         prepared.push(PreparedLinkModule {
             logical_path,
             lowered_root,

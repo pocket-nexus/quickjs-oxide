@@ -106,7 +106,7 @@ export function select<T>(arr: Focus<T[]>, opts: {
   order?: (a: Focus<T>, b: Focus<T>) => number;
 }): IndexView<T>;
 
-// Built-in elements & regions
+// Built-in elements & regions (JSX Fragment `<>...</>` is also supported for multi-root child components)
 export function View(props: ViewProps): JSX.Element;
 export function Text(props: TextProps): JSX.Element;
 export function Image(props: ImageProps): JSX.Element;
@@ -154,7 +154,8 @@ export function Tabs<K extends string>(props: { active: K; keepAlive?: boolean; 
   - Keep 60 Hz numeric arrays in `buffer(Float32Array, N)` + `<Index>`; keep immutable trig/geometry LUTs in plain `const Float32Array` so they do not spend dirty-bit budget (`PUI810`).
   - Give every `<For>` array a monotonic `nextId` counter; do not call `pack<T>` on primitive strings/numbers.
   - Guard `sub.every` / `sub.frame` behind `if (m.running)` so idle frames sleep with `wake = -1` (0 JS instructions).
-  - Always include `flex` alongside `items-center` / `justify-center` in every branch of conditional `class` strings.
+  - Always include `flex` alongside `items-center` / `justify-center` in every branch of conditional `class` strings. Static `const` theme token objects (`export const THEME = { btn: "..." } as const`) work directly in `class={THEME.btn}` and `cx(THEME.btn, cond && "...")`.
+  - Group multi-element child components with `<>...</>` (`Fragment`) rather than wrapping positioned siblings in a full-screen `<View class="absolute">` container (which intercepts touch hit-testing over underlying siblings).
   - For deformed 2D textured meshes, use `ui.setMesh(nodeId, texture, buffer)` instead of hundreds of `<View>` nodes.
 - **Tailwind subset:** flex (`flex`, `flex-row`, `flex-col`, `items-*`, `justify-*`, `gap-*`, `grow`, `shrink`), position (`relative`, `absolute`, `inset-*`, `top-*`..), sizing (`w-*`, `h-*`, `w-full`, `h-full`, `w-[120px]`), spacing (`p-*`, `px-*`, `py-*`, `m-*`), colors (`bg-slate-900`, `text-emerald-400`, `bg-[#112233]`, `/50` alpha), borders & radius (`border`, `rounded-lg`, `rounded-full` when `w` and `h` are pinned), typography (`text-2xs`..`text-5xl`, `font-bold`, `font-mono`, `text-center`), transitions (`transition-all`, `duration-150`), animations (`animate-pulse`, `animate-spin`), variants (`focus:*`, `active:*` ONLY — never `hover:*`, `PUI501`).
 - **Dynamic numeric styles:** `style={{ translateX: m.x, translateY: m.y, opacity: ui.alpha, width: barW }}`.

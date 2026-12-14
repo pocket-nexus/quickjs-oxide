@@ -4935,3 +4935,483 @@ export default defineApp({
         opt.build_report.transactions
     );
 }
+
+// Regression test for AX333 `PUI801` fixes (`string.length` / char indexing, 2A generalized
+// multi-hop & field-indexed draft slice aliases, 2D nested `DraftArray` methods/element writes,
+// value-returning `removeAt`/`pop` linear clone, and 2B read-only `SubLocal` borrow intervals
+// inside `TreeUniqueInOut` transactions).
+#[test]
+fn ax_pui801_string_length_2d_nested_arrays_aliases_and_remove_move_differential() {
+    let src = r##"
+import { defineApp, View, Text, For, tx, type Draft, type Focus } from "perceus-ui";
+
+interface TodoItem {
+  id: number;
+  text: string;
+  done: boolean;
+  votes: number;
+}
+
+interface TodoList {
+  id: number;
+  title: string;
+  todos: TodoItem[];
+}
+
+interface Model {
+  activeListIndex: number;
+  nextTodoId: number;
+  draftText: string;
+  totalVotes: number;
+  tags: string[];
+  lists: TodoList[];
+  archive: TodoItem[];
+}
+
+// 1. `string.length`, `string[i]`, and `string` method borrow in `tx` (`0` `SubtreeEscape`)
+const appendKey = tx((m: Draft<Model>, ch: string) => {
+  if (m.draftText.length >= 24) return;
+  const prefix = m.draftText.length > 0 ? m.draftText[0] : "";
+  m.draftText = m.draftText + ch;
+  if (prefix === "#" && m.draftText.length >= 3) {
+    m.tags.push(m.draftText.slice(1));
+  }
+});
+
+// 2. 2A: Field-indexed alias (`m.lists[m.activeListIndex]`) + chained alias (`list.todos`)
+//    + JS evaluation-order preservation when `m.activeListIndex` mutates mid-transaction!
+const commitDraftToActiveAndAdvance = tx((m: Draft<Model>) => {
+  if (m.lists.length === 0 || m.draftText.length === 0) return;
+  const list = m.lists[m.activeListIndex];
+  const todos = list.todos;
+  const id = m.nextTodoId;
+  m.nextTodoId = id + 1;
+  // Mutate `m.activeListIndex` BEFORE writing through `todos` / `list`: hoisted index temp
+  // must still target the list that was active when `const list = ...` executed!
+  m.activeListIndex = (m.activeListIndex + 1) % m.lists.length;
+  todos.push({ id, text: m.draftText, done: false, votes: 1 });
+  list.title = list.title + "!";
+  m.draftText = "";
+});
+
+// 3. 2A: 3-level chained alias + 2D nested array element field direct/compound/postfix writes
+//    + 2D nested `removeWhere` inline predicate!
+const toggleVoteAndPrune = tx((m: Draft<Model>, listIdx: number) => {
+  if (listIdx < 0 || listIdx >= m.lists.length) return;
+  const list = m.lists[listIdx];
+  const todos = list.todos;
+  if (todos.length > 0) {
+    const first = todos[0];
+    first.done = !first.done;
+    first.votes += 2;
+    first.votes++;
+  }
+  todos.removeWhere((t) => t.done && t.votes > 5);
+});
+
+// 4. 2A + 2B: Value-returning `removeAt` / `pop` (`bringToFront` & cross-array archive move)
+//    + loop read-only `SubLocal` borrow scan before mutating `m.totalVotes`!
+const rotateListAndArchiveLast = tx((m: Draft<Model>) => {
+  if (m.lists.length > 1) {
+    const front = m.lists.removeAt(0);
+    m.lists.push(front);
+  }
+  if (m.lists.length > 0 && m.lists[0].todos.length > 0) {
+    const popped = m.lists[0].todos.pop();
+    if (popped) {
+      m.archive.push(popped);
+    }
+  }
+  // 2B: Read-only `SubLocal` inside a loop (`const a = i === 0 ? ... : ...` cannot be statically
+  // path-inlined by 2A, so Perceus 2B borrows `a` across the read interval and clears before write!)
+  let sum = 0;
+  for (let i = 0; i < m.archive.length; i++) {
+    const a = i >= 0 ? m.archive[i] : m.archive[0];
+    sum += a.votes + a.text.length;
+  }
+  m.totalVotes = sum;
+});
+
+function init(): Model {
+  return {
+    activeListIndex: 0,
+    nextTodoId: 10,
+    draftText: "#hi",
+    totalVotes: 0,
+    tags: ["boot"],
+    lists: [
+      {
+        id: 1,
+        title: "Work",
+        todos: [
+          { id: 1, text: "Ship PUI", done: false, votes: 1 },
+          { id: 2, text: "Test Tab5", done: false, votes: 2 },
+        ],
+      },
+      {
+        id: 2,
+        title: "Home",
+        todos: [{ id: 3, text: "Coffee", done: false, votes: 4 }],
+      },
+    ],
+    archive: [],
+  };
+}
+
+function App(m: Focus<Model>) {
+  const tag0Len = m.tags.length > 0 ? m.tags[0].length : 0;
+  return (
+    <View>
+      <Text>{`draft=${m.draftText}(${m.draftText.length}) active=${m.activeListIndex} votes=${m.totalVotes} t0=${tag0Len} arch=${m.archive.length}`}</Text>
+      <For each={m.lists} key={(l) => l.id}>
+        {(l) => (
+          <View>
+            <Text>{`${l.title}:${l.todos.length}`}</Text>
+            <For each={l.todos} key={(t) => t.id}>
+              {(t) => <Text>{`${t.id}=${t.text}(${t.text.length})/${t.done ? "Y" : "N"}/${t.votes}`}</Text>}
+            </For>
+          </View>
+        )}
+      </For>
+      <View debugName="b-key" onPress={() => appendKey(m, "x")}><Text>k</Text></View>
+      <View debugName="b-commit" onPress={() => commitDraftToActiveAndAdvance(m)}><Text>c</Text></View>
+      <View debugName="b-vote0" onPress={() => toggleVoteAndPrune(m, 0)}><Text>v</Text></View>
+      <View debugName="b-rot" onPress={() => rotateListAndArchiveLast(m)}><Text>r</Text></View>
+    </View>
+  );
+}
+
+export default defineApp({ init, view: App });
+"##;
+
+    run_aot_vs_ref_differential(
+        "ax_pui801_string_length_2d_nested_arrays_aliases_and_remove_move_differential",
+        src,
+        &[
+            DiffAction::Press("b-key"),
+            DiffAction::Press("b-commit"),
+            DiffAction::Press("b-vote0"),
+            DiffAction::Press("b-vote0"),
+            DiffAction::Press("b-rot"),
+            DiffAction::Press("b-key"),
+            DiffAction::Press("b-commit"),
+            DiffAction::Press("b-rot"),
+        ],
+        true,
+    )
+    .expect("strict AOT build and differential execution must succeed with 0 PUI801 diagnostics");
+}
+
+/// Regression test for 1A (large single-component view & subscriptions exceeding the old 16,384-word
+/// liveness cap without spilling the 256-register window) and 1C (human-readable unit/tx names,
+/// inner statement line spans, and soundness rejection when a non-inlinable `SubLocal` genuinely
+/// lives across a destructive array mutation).
+#[test]
+fn ax_pui801_large_view_liveness_1a_and_precise_diagnostics_1c() {
+    // 1. 1A: Build a single large component with 140 derived local bindings and 90 conditional/text
+    //    bindings (> 20,000 liveness bitset words, previously failing `$M1` with `liveness table exceeded limit`).
+    let mut derived = String::new();
+    let mut jsx_rows = String::new();
+    for i in 0..140 {
+        derived.push_str(&format!(
+            "  const d{i} = (m.count + {i}) * 2 + m.title.length;\n"
+        ));
+    }
+    for i in 0..90 {
+        jsx_rows.push_str(&format!(
+            "      <Show when={{m.count >= 0}}><Text>{{`r{i}=${{d{i}}}+${{d{}}}`}}</Text></Show>\n",
+            (i + 50) % 140
+        ));
+    }
+    let large_view_src = format!(
+        r#"
+import {{ defineApp, View, Text, Show, tx, type Draft, type Focus, type Sub }} from "perceus-ui";
+interface Item {{ id: number; label: string; }}
+interface Model {{ count: number; title: string; items: Item[]; }}
+const inc = tx((m: Draft<Model>) => {{ m.count += 1; }});
+function subscriptions(m: Focus<Model>, sub: Sub): void {{
+  if (m.count > 1000) {{
+    sub.after(500, () => inc(m), {{ restartOn: m.count }});
+  }}
+}}
+function MegaDashboard(m: Focus<Model>) {{
+{derived}
+  return (
+    <View debugName="mega-inc" onPress={{() => inc(m)}}>
+{jsx_rows}
+    </View>
+  );
+}}
+export default defineApp({{
+  init: (): Model => ({{ count: 1, title: "linear", items: [{{ id: 1, label: "a" }}] }}),
+  view: MegaDashboard,
+  subscriptions,
+}});
+"#
+    );
+    let large_built = build_virtual_single(&large_view_src)
+        .expect("1A: large single-component view (>16,384 liveness words) must pass strict Perceus qualification");
+    let mut host = HeadlessProtocolHost::mount(&large_built.oxc_bytes, None);
+    host.press_debug_name("mega-inc");
+    assert!(
+        host.visible_text().contains("r0=10+110"),
+        "unexpected rendered text after patch: {}",
+        host.visible_text()
+    );
+
+    // 2. 1C + 2B Soundness: Holding a non-inlinable `SubLocal` (`cond ? m.items[0] : m.items[1]`)
+    //    LIVE across `m.items.clear()` MUST still be rejected in strict mode with `PUI801`,
+    //    naming transaction `holdAcrossClear` and pointing to the inner escape line (not line 1)!
+    let unsafe_across_clear = r#"
+import { defineApp, View, Text, tx, type Draft, type Focus } from "perceus-ui";
+interface Item { id: number; score: number; }
+interface Model { flag: boolean; saved: number; items: Item[]; }
+const holdAcrossClear = tx((m: Draft<Model>) => {
+  const n = m.items.length;
+  if (n < 2) return;
+  const victim = m.flag ? m.items[0] : m.items[1];
+  m.items.clear();
+  m.saved = victim.score;
+});
+function App(m: Focus<Model>) {
+  return <View onPress={() => holdAcrossClear(m)}><Text>{m.saved}</Text></View>;
+}
+export default defineApp({
+  init: (): Model => ({ flag: true, saved: 0, items: [{ id: 1, score: 7 }, { id: 2, score: 9 }] }),
+  view: App,
+});
+"#;
+    let diags = check_virtual_single(unsafe_across_clear);
+    let p801 = assert_has_diag_code(&diags, "PUI801");
+    assert!(
+        p801.message.contains("`holdAcrossClear`"),
+        "1C: PUI801 must display human-readable transaction name `holdAcrossClear`, got: {}",
+        p801.message
+    );
+    assert!(
+        p801.span.start_line >= 7 && p801.span.start_line <= 9,
+        "1C: PUI801 span must point directly to the inner escaping read line (8), got line {}: {:?}",
+        p801.span.start_line,
+        p801.span
+    );
+}
+
+#[test]
+fn ax333_v2_theme_consts_large_local_closures_many_args_tx_and_fragment() {
+    // 1. Multi-module static theme object resolution (`WIN98.*` & nested `WIN98.button.primary`),
+    //    `local({...})` with 30 fields mutated inside named preamble closures (`const settle = () => ...`),
+    //    sub-`tx` composition with >8 arguments (`argc = 11`), and multi-root `<>...</>` Fragment child components!
+    let theme_ts = r#"
+export const BASE_ROW = "flex flex-row items-center";
+export const WIN98 = {
+  desktop: "bg-[#008080] relative overflow-hidden",
+  panel: "bg-[#c0c0c0] bevel-[#ffffff,#404040,#dfdfdf,#808080]",
+  btn: `${BASE_ROW} justify-center bg-[#c0c0c0] bevel-[#ffffff,#404040,#dfdfdf,#808080]`,
+  btnPressed: `${BASE_ROW} justify-center bg-[#b5b5b5] bevel-[#404040,#ffffff,#808080,#dfdfdf]`,
+  nested: {
+    badge: "px-2 py-1 bg-[#000080]",
+  },
+} as const;
+"#;
+
+    let app_tsx = r#"
+import { defineApp, View, Text, Show, tx, local, cx, type Draft, type Focus } from "perceus-ui";
+import { WIN98 } from "./theme";
+
+interface Row {
+  id: number;
+  status: number;
+  prio: number;
+  sum: number;
+}
+
+interface Model {
+  active: boolean;
+  total: number;
+  rows: Row[];
+}
+
+const applyManyArgs = tx((
+  m: Draft<Model>,
+  rowIdx: number,
+  a1: number,
+  a2: number,
+  a3: number,
+  a4: number,
+  a5: number,
+  a6: number,
+  a7: number,
+  a8: number,
+  a9: number,
+) => {
+  const s = a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9;
+  m.total = s;
+  if (rowIdx >= 0 && rowIdx < m.rows.length) {
+    m.rows[rowIdx].status = a1;
+    m.rows[rowIdx].prio = a2;
+    m.rows[rowIdx].sum = s;
+  }
+});
+
+const commitAll = tx((m: Draft<Model>, base: number) => {
+  applyManyArgs(m, 0, base + 1, base + 2, 3, 4, 5, 6, 7, 8, 9);
+  m.active = !m.active;
+});
+
+function ChromeBtn(props: { debugName?: string; label: string; active: boolean; class?: string; onTap: () => void }) {
+  return (
+    <View
+      debugName={props.debugName}
+      class={cx(props.active ? WIN98.btnPressed : WIN98.btn, props.class)}
+      onPress={props.onTap}
+    >
+      <Text class="text-xs text-black">{props.label}</Text>
+    </View>
+  );
+}
+
+function MultiPaneFragment(props: { total: number; active: boolean; onCommit: () => void }) {
+  return (
+    <>
+      <View class={cx(WIN98.panel, "absolute flex flex-col")} style={{ insetL: 8, insetT: 8, width: 120, height: 40 }}>
+        <Text class="text-xs text-black">{"total=" + props.total}</Text>
+      </View>
+      <View class="absolute" style={{ insetL: 140, insetT: 8, width: 90, height: 32 }}>
+        <ChromeBtn
+          debugName="btn-frag-commit"
+          label="Commit10"
+          active={props.active}
+          class={WIN98.nested.badge}
+          onTap={props.onCommit}
+        />
+      </View>
+    </>
+  );
+}
+
+function App(m: Focus<Model>) {
+  const ui = local({
+    a1: 0, a2: 0, a3: 0, a4: 0, a5: 0, a6: 0, a7: 0, a8: 0, a9: 0, a10: 0,
+    a11: 0, a12: 0, a13: 0, a14: 0, a15: 0, a16: 0, a17: 0, a18: 0, a19: 0, a20: 0,
+    a21: 0, a22: 0, a23: 0, a24: 0, a25: 0, a26: 0, a27: 0, a28: 0, a29: 0, a30: 0,
+  });
+
+  const settle = () => {
+    ui.a1 = ui.a1 + 10;
+    ui.a12 = 2;
+    ui.a30 = 5;
+    commitAll(m, ui.a1);
+  };
+
+  return (
+    <View class={cx(WIN98.desktop, "w-[480px] h-[272px]")}>
+      <MultiPaneFragment total={m.total + ui.a30} active={m.active} onCommit={() => { settle(); }} />
+      <Show when={m.active}>
+        <View debugName="btn-direct-settle" class={WIN98.btn} onPress={settle}>
+          <Text>{"row0=" + m.rows[0].sum + "/" + ui.a12}</Text>
+        </View>
+      </Show>
+    </View>
+  );
+}
+
+export default defineApp({
+  init: (): Model => ({
+    active: false,
+    total: 0,
+    rows: [{ id: 1, status: 0, prio: 0, sum: 0 }],
+  }),
+  view: App,
+});
+"#;
+
+    let mut strict_opts = UiBuildOptions::default();
+    strict_opts.check.strict_mode = true;
+    let built = build_virtual_files(
+        "/virtual/app.tsx",
+        &[("/virtual/theme.ts", theme_ts), ("/virtual/app.tsx", app_tsx)],
+        strict_opts,
+    )
+    .expect("strict multi-module build with WIN98 const theme, 30-field local closure, 10-arg sub-tx, and Fragment must succeed");
+
+    // Verify `styles.json` actually contains the resolved WIN98 bevel & desktop tokens!
+    assert!(
+        built.styles_json.contains("bg-[#008080]")
+            && built
+                .styles_json
+                .contains("bevel-[#ffffff,#404040,#dfdfdf,#808080]"),
+        "styles.json must include statically resolved WIN98 theme tokens! got:\n{}",
+        built.styles_json
+    );
+    assert!(
+        built.styles_json.contains("bg-[#000080]"),
+        "styles.json must include nested WIN98.nested.badge forwarded via props.class! got:\n{}",
+        built.styles_json
+    );
+
+    // Execute in HeadlessProtocolHost and verify Fragment children + 30-field local + 10-arg sub-tx!
+    let mut host = HeadlessProtocolHost::mount(&built.oxc_bytes, None);
+    assert!(
+        host.visible_text().contains("total=0"),
+        "initial render mismatch: {}",
+        host.visible_text()
+    );
+    host.press_debug_name("btn-frag-commit");
+    // base = 10 -> s = 11 + 12 + 3 + 4 + 5 + 6 + 7 + 8 + 9 = 65; total + ui.a30 (5) = 70
+    assert!(
+        host.visible_text().contains("total=70") && host.visible_text().contains("row0=65/2"),
+        "after press_debug_name(btn-frag-commit): {}",
+        host.visible_text()
+    );
+    host.press_debug_name("btn-direct-settle");
+    // base = 20 -> s = 21 + 22 + 3 + 4 + 5 + 6 + 7 + 8 + 9 = 85; total + ui.a30 (5) = 90
+    assert!(
+        host.visible_text().contains("total=90"),
+        "after press_debug_name(btn-direct-settle): {}",
+        host.visible_text()
+    );
+
+    // 2. Soundness: Mutable `let` object or runtime variable in `cx(...)` inside a child component
+    //    MUST NOT slip through `is_allowed_prop_class_forward` — it MUST emit `PUI502`!
+    let illegal_dynamic_class_src = r#"
+import { defineApp, View, Text, cx, type Focus } from "perceus-ui";
+interface Model { n: number; }
+let MUTABLE_THEME = { btn: "bg-[#ff0000]" };
+function Child(props: { label: string }) {
+  return <View class={cx(MUTABLE_THEME.btn, "flex")}><Text>{props.label}</Text></View>;
+}
+function App(m: Focus<Model>) {
+  return <View><Child label={"" + m.n} /></View>;
+}
+export default defineApp({ init: (): Model => ({ n: 1 }), view: App });
+"#;
+    let dyn_diags = check_virtual_single(illegal_dynamic_class_src);
+    assert_has_diag_code(&dyn_diags, "PUI502");
+
+    // 3. Handler nested closure regression (`eff(m, () => {})`): must compile without bytecode stack underflow!
+    let handler_closure_src = r#"
+import { defineApp, View, Text, tx, type Draft, type Focus } from "perceus-ui";
+interface PM { n: number; }
+const eff = tx((m: Draft<PM>, _tag: number) => { m.n = m.n + 2; });
+function App(m: Focus<PM>) {
+  return (
+    <View debugName="btn-clos" onPress={() => {
+      const pick = [1, 3, 5].find((x) => x > 2) ?? 0;
+      eff(m, pick);
+    }}>
+      <Text>{"n=" + m.n}</Text>
+    </View>
+  );
+}
+export default defineApp({ init: (): PM => ({ n: 0 }), view: App });
+"#;
+    let clos_built = build_virtual_single(handler_closure_src)
+        .expect("inline closure inside event handler must compile with balanced bytecode stack");
+    let mut clos_host = HeadlessProtocolHost::mount(&clos_built.oxc_bytes, None);
+    clos_host.press_debug_name("btn-clos");
+    assert!(
+        clos_host.visible_text().contains("n=2"),
+        "expected n=2 after handler closure press, got: {}",
+        clos_host.visible_text()
+    );
+}

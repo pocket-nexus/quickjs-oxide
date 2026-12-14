@@ -80,9 +80,9 @@ fn or_into(dst: &mut [u64], src: &[u64]) -> bool {
     changed
 }
 
-/// Maximum bitset buffer size (`len * words`, ~128 KiB per bitset vector) for
-/// exact per-PC liveness; giant generated mega-scripts fall back in `O(L)`.
-const MAX_EXACT_LIVENESS_WORDS: usize = 16_384;
+/// Maximum bitset buffer size (`len * words`, ~2 MiB per reused scratch bitset vector on the
+/// host compiler) for exact per-PC liveness; only extreme mega-scripts fall back in `O(L)`.
+const MAX_EXACT_LIVENESS_WORDS: usize = 262_144;
 
 impl Liveness {
     #[inline]

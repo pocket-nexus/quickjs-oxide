@@ -496,7 +496,6 @@ impl Realm {
         self.in_lazy_install.get()
     }
 
-    #[cfg(feature = "snapshot-encode")]
     pub(crate) fn intrinsics_raw(&self) -> [ObjectId; Intrinsic::COUNT] {
         core::array::from_fn(|i| self.intrinsics[i].get())
     }

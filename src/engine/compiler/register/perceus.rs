@@ -63,7 +63,7 @@ const MAX_BORROW_SCAN_LEN: usize = 512;
 
 /// Extended stack bytecode length limit when at least one formal parameter carries
 /// a TypeScript struct or array schema annotation (`PackedStruct` / `TREE_BORROW` views).
-const MAX_TS_BORROW_SCAN_LEN: usize = 8192;
+const MAX_TS_BORROW_SCAN_LEN: usize = 32_768;
 
 /// A plain object literal `{ k0: e0, ..., k_{N-1}: e_{N-1} }` (`1..=8` fields)
 /// lowered into `ReuseObjectLit`.
@@ -1027,7 +1027,7 @@ fn scan_array_with_core(
     if call_pc >= val_start + 3
         && fusible(call_pc)
         && let Instruction::Call(inner_argc) = code[call_pc - 1]
-        && (1..=8).contains(&inner_argc)
+        && (1..=255).contains(&inner_argc)
         && analysis.depth[call_pc - 1] == Some(arr_base + 3 + 1 + u32::from(inner_argc))
     {
         let inner_call_pc = call_pc - 1;
@@ -1740,7 +1740,7 @@ fn scan_spread_reuse_literal(
             && field_pc >= expr_start + 2
             && fusible(field_pc)
             && let Instruction::Call(argc) = code[field_pc - 1]
-            && (1..=8).contains(&argc)
+            && (1..=255).contains(&argc)
             && analysis.depth[field_pc - 1] == Some(base + 1 + 1 + u32::from(argc))
         {
             let call_pc = field_pc - 1;
@@ -2749,7 +2749,10 @@ pub(super) fn preview_borrow_args(
         }
     }
     let empty_locals = FxHashMap::default();
-    let mut dummy = PerceusPlan::default();
+    let mut dummy = PerceusPlan {
+        declared_ownership: inline_decl,
+        ..PerceusPlan::default()
+    };
     try_plan_borrowed_params(
         function,
         analysis,
@@ -2762,7 +2765,7 @@ pub(super) fn preview_borrow_args(
         &mut dummy,
     );
     let mut mask = dummy.unit_borrow_args;
-    if (mask & 1) != 0 {
+    if (mask & 1) != 0 && inline_decl != DeclaredOwnership::TreeBorrow {
         let might_return_linear = code.iter().enumerate().any(|(pc, insn)| {
             matches!(insn, Instruction::Return)
                 && pc > 0
@@ -3432,7 +3435,7 @@ pub(super) fn plan_function(
                 }
             }
             Instruction::CallMethod(argc)
-                if no_spilled_temps && (1..=8).contains(&argc) && fusible(pc) =>
+                if no_spilled_temps && (1..=255).contains(&argc) && fusible(pc) =>
             {
                 let store_pc = pc + 1;
                 if let Some(l) = consuming_target(store_pc)
@@ -3699,9 +3702,12 @@ fn plan_inline_tracked_strings(
     }
 
     if tree_field_sinks.is_empty()
-        && !code
-            .iter()
-            .any(|i| matches!(i, Instruction::Call(1..=8) | Instruction::CallMethod(1..=8)))
+        && !code.iter().any(|i| {
+            matches!(
+                i,
+                Instruction::Call(1..=255) | Instruction::CallMethod(1..=255)
+            )
+        })
     {
         return;
     }
@@ -3724,7 +3730,10 @@ fn plan_inline_tracked_strings(
         }
         match code[cons_pc] {
             Instruction::Call(argc)
-                if (1..=8).contains(&argc) && rel >= 1 && rel <= u32::from(argc) =>
+                if (1..=255).contains(&argc)
+                    && rel >= 1
+                    && rel <= u32::from(argc)
+                    && (u32::from(argc) - rel) < 8 =>
             {
                 let arg_k = (u32::from(argc) - rel) as u8;
                 if plan
@@ -3745,7 +3754,10 @@ fn plan_inline_tracked_strings(
                 false
             }
             Instruction::CallMethod(argc)
-                if (1..=8).contains(&argc) && rel >= 1 && rel <= u32::from(argc) =>
+                if (1..=255).contains(&argc)
+                    && rel >= 1
+                    && rel <= u32::from(argc)
+                    && (u32::from(argc) - rel) < 8 =>
             {
                 let arg_k = (u32::from(argc) - rel) as u8;
                 if can_merge_method_borrow_call(plan, cons_pc, arg_k) {
@@ -3826,7 +3838,7 @@ fn plan_inline_tracked_strings(
                 }
             }
             Instruction::CallMethod(argc)
-                if (1..=8).contains(&argc) && analysis.depth[pc].is_some() =>
+                if (1..=255).contains(&argc) && analysis.depth[pc].is_some() =>
             {
                 if plan
                     .perceus_method_calls
@@ -4034,6 +4046,144 @@ fn resolve_tree_field_step(
     }
 }
 
+/// Matches straight-line `const sub = <chain>;` (`fusible(step_pc + 1)`) or branched/ternary
+/// `const sub = cond ? <chain1> : <chain2>;` (or `cond ? <chain> : null`) landing on a single
+/// `InitializeLocal(sub)` / `PutLocal(sub)` join where no incoming branch can push a
+/// `STATE_UNIQUE*` allocation (`validate.rs` `join_state` invariant).
+fn match_sub_local_init_target(
+    code: &[Instruction],
+    analysis: &Analysis,
+    step_pc: usize,
+    no_spilled_temps: bool,
+) -> Option<u16> {
+    let len = code.len();
+    let fusible = |at: usize| at < len && analysis.depth[at].is_some() && !analysis.label[at];
+    if fusible(step_pc + 1)
+        && let Instruction::InitializeLocal(sub) | Instruction::PutLocal(sub) = code[step_pc + 1]
+    {
+        return Some(sub);
+    }
+    if !no_spilled_temps || step_pc + 1 >= len || analysis.depth[step_pc + 1].is_none() {
+        return None;
+    }
+    let expected_depth = analysis.depth[step_pc + 1]?;
+    let join_pc = if analysis.label[step_pc + 1] {
+        step_pc + 1
+    } else if let Instruction::Goto(t1) = code[step_pc + 1] {
+        let mut cur = t1 as usize;
+        if cur <= step_pc + 1 || cur >= len || analysis.depth[cur] != Some(expected_depth) {
+            return None;
+        }
+        if let Instruction::Goto(t2) = code[cur] {
+            let next = t2 as usize;
+            if next <= cur || next >= len || analysis.depth[next] != Some(expected_depth) {
+                return None;
+            }
+            cur = next;
+        }
+        cur
+    } else {
+        return None;
+    };
+    let (Instruction::InitializeLocal(sub) | Instruction::PutLocal(sub)) = code[join_pc] else {
+        return None;
+    };
+    let is_uncond_term = |insn: &Instruction| {
+        matches!(
+            *insn,
+            Instruction::Goto(_)
+                | Instruction::Return
+                | Instruction::ReturnDerived(_)
+                | Instruction::Throw
+                | Instruction::ThrowDeleteSuper
+                | Instruction::ThrowReadOnly(_)
+                | Instruction::ThrowRedeclaration(_)
+                | Instruction::ThrowIteratorMissingThrow
+                | Instruction::Ret
+        )
+    };
+    let is_safe_or_borrow_producer = |insn: &Instruction| {
+        matches!(
+            *insn,
+            Instruction::GetField(_)
+                | Instruction::GetArrayEl
+                | Instruction::Null
+                | Instruction::Undefined
+                | Instruction::PushTrue
+                | Instruction::PushFalse
+                | Instruction::PushI32(_)
+                | Instruction::PushConst(_)
+        )
+    };
+    if join_pc > 0
+        && analysis.depth[join_pc - 1].is_some()
+        && !is_uncond_term(&code[join_pc - 1])
+        && !is_safe_or_borrow_producer(&code[join_pc - 1])
+    {
+        return None;
+    }
+    for (p, insn) in code.iter().enumerate() {
+        if analysis.depth[p].is_none() {
+            continue;
+        }
+        let jumps_here = match *insn {
+            Instruction::Goto(t)
+            | Instruction::IfTrue(t)
+            | Instruction::IfFalse(t)
+            | Instruction::Catch(t)
+            | Instruction::Gosub(t) => (t as usize) == join_pc,
+            _ => false,
+        };
+        if !jumps_here {
+            continue;
+        }
+        if !matches!(*insn, Instruction::Goto(_))
+            || p >= join_pc
+            || p == 0
+            || analysis.depth[p] != Some(expected_depth)
+        {
+            return None;
+        }
+        if !analysis.label[p] {
+            if analysis.depth[p - 1].is_none() || !is_safe_or_borrow_producer(&code[p - 1]) {
+                return None;
+            }
+        } else {
+            if analysis.depth[p - 1].is_some()
+                && !is_uncond_term(&code[p - 1])
+                && !is_safe_or_borrow_producer(&code[p - 1])
+            {
+                return None;
+            }
+            for (q, q_insn) in code.iter().enumerate() {
+                if analysis.depth[q].is_none() {
+                    continue;
+                }
+                let jumps_to_relay = match *q_insn {
+                    Instruction::Goto(t)
+                    | Instruction::IfTrue(t)
+                    | Instruction::IfFalse(t)
+                    | Instruction::Catch(t)
+                    | Instruction::Gosub(t) => (t as usize) == p,
+                    _ => false,
+                };
+                if jumps_to_relay
+                    && (!matches!(*q_insn, Instruction::Goto(_))
+                        || q >= p
+                        || q == 0
+                        || analysis.label[q]
+                        || analysis.depth[q] != Some(expected_depth)
+                        || analysis.depth[q - 1].is_none()
+                        || !is_safe_or_borrow_producer(&code[q - 1]))
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(sub)
+}
+
 /// Walks a property/element read chain starting at `start_use_pc` (`GetField` or
 /// `GetArrayEl`) on a tree-borrowed or tree-unique receiver (`E13` Layers 3.1–3.4).
 #[allow(clippy::too_many_arguments)]
@@ -4052,22 +4202,33 @@ fn plan_tree_read_chain(
     let fusible = |at: usize| at < len && analysis.depth[at].is_some() && !analysis.label[at];
     let mut clear_drops = Vec::new();
     let mut cur_sym = recv_sym;
+    let mut cur_is_non_obj_prim = false;
     let mut step_pc = start_use_pc;
 
     for _ in 0..16 {
         let (safe_scalar, is_non_obj_prim, is_shared_island, next_sym, field_key) =
             match code[step_pc] {
                 Instruction::GetField(fk) => {
-                    let (s, nop, shared, ns) = resolve_tree_field_step(function, cur_sym, fk);
-                    (s, nop, shared, ns, Some(fk))
+                    if cur_is_non_obj_prim {
+                        let is_len =
+                            const_string(function, fk).is_some_and(|s| js_str_eq_str(s, "length"));
+                        (false, is_len, false, None, Some(fk))
+                    } else {
+                        let (s, nop, shared, ns) = resolve_tree_field_step(function, cur_sym, fk);
+                        (s, nop, shared, ns, Some(fk))
+                    }
                 }
                 Instruction::GetArrayEl => {
-                    let ns = match cur_sym {
-                        Some(SymType::StructArray(esid)) => Some(SymType::Struct(esid)),
-                        _ => None,
-                    };
-                    let elem_is_prim = matches!(cur_sym, Some(SymType::PrimitiveArray));
-                    (false, elem_is_prim, false, ns, None)
+                    if cur_is_non_obj_prim {
+                        (false, true, false, None, None)
+                    } else {
+                        let ns = match cur_sym {
+                            Some(SymType::StructArray(esid)) => Some(SymType::Struct(esid)),
+                            _ => None,
+                        };
+                        let elem_is_prim = matches!(cur_sym, Some(SymType::PrimitiveArray));
+                        (false, elem_is_prim, false, ns, None)
+                    }
                 }
                 _ => {
                     return TreeReadChainPlan {
@@ -4125,6 +4286,7 @@ fn plan_tree_read_chain(
         // Layer 3.3 navigation: `.nextField`
         if fusible(step_pc + 1) && matches!(code[step_pc + 1], Instruction::GetField(_)) {
             cur_sym = next_sym;
+            cur_is_non_obj_prim = is_non_obj_prim;
             step_pc += 1;
             continue;
         }
@@ -4150,6 +4312,7 @@ fn plan_tree_read_chain(
         {
             clear_drops.push(step_pc + 4);
             cur_sym = next_sym;
+            cur_is_non_obj_prim = is_non_obj_prim;
             step_pc = target;
             continue;
         }
@@ -4161,15 +4324,16 @@ fn plan_tree_read_chain(
             && !((step_pc + 1)..=el_pc).any(|q| analysis.label[q])
         {
             cur_sym = next_sym;
+            cur_is_non_obj_prim = is_non_obj_prim;
             step_pc = el_pc;
             continue;
         }
 
         // Layer 3.3 single-write borrowed sub-local: `const sub = <chain>;`
+        // (including ternary/branched initializers `const sub = cond ? c1 : c2;`)
         if allow_sub_local_init
-            && fusible(step_pc + 1)
-            && let Instruction::InitializeLocal(sub) | Instruction::PutLocal(sub) =
-                code[step_pc + 1]
+            && let Some(sub) =
+                match_sub_local_init_target(code, analysis, step_pc, no_spilled_temps)
         {
             return TreeReadChainPlan {
                 clear_drops,
@@ -4275,9 +4439,10 @@ fn plan_tree_read_chain(
                 (&Instruction::CallMethod(argc), r)
                     if is_non_obj_prim
                         && no_spilled_temps
-                        && (1..=8).contains(&argc)
+                        && (1..=255).contains(&argc)
                         && r >= 1
-                        && r <= u32::from(argc) =>
+                        && r <= u32::from(argc)
+                        && (u32::from(argc) - r) < 8 =>
                 {
                     return TreeReadChainPlan {
                         clear_drops,
@@ -4453,7 +4618,7 @@ fn collect_param0_field_aliases(
                             (Instruction::CopyDataProperties, 1)
                                 | (Instruction::PutArrayEl, 1)
                                 | (Instruction::CallMethod(2), 1)
-                        ) || matches!(&code[cons_pc], Instruction::Call(argc) if (1..=8).contains(argc) && cons_rel == u32::from(*argc)))
+                        ) || matches!(&code[cons_pc], Instruction::Call(argc) if (1..=255).contains(argc) && cons_rel == u32::from(*argc)))
                     {
                         continue;
                     }
@@ -4776,7 +4941,7 @@ fn try_plan_perceus_unique_param0(
                     && pc >= 3
                     && fusible(pc)
                     && let Instruction::Call(argc) = code[pc - 1]
-                    && (1..=8).contains(&argc)
+                    && (1..=255).contains(&argc)
                 {
                     let call_pc = pc - 1;
                     if !lit_ranges.iter().any(|r| r.contains(&call_pc))
@@ -4868,6 +5033,11 @@ fn try_plan_perceus_unique_param0(
     let mut borrow_calls: Vec<(usize, u8, PerceusSource, Option<usize>)> = Vec::new();
     let mut method_borrow_calls: Vec<(usize, u8, PerceusSource)> = Vec::new();
     let mut escape_after_reads: Vec<(usize, Option<u32>, bool)> = Vec::new();
+    let mut tx_borrowed_subs: Vec<u16> = Vec::new();
+    let mut tx_accepted_subs: Vec<(u16, Option<SymType>)> = Vec::new();
+    let mut tx_rejected_subs: Vec<u16> = Vec::new();
+    let mut tx_borrowed_local_types: Vec<(u16, SymType)> = Vec::new();
+    let mut packed_write_pcs: Vec<(usize, usize)> = Vec::new();
     let mut tree_reads_ok = true;
 
     let param0_packed_sid = param0_type.and_then(SymType::as_struct_or_nullable);
@@ -4920,6 +5090,7 @@ fn try_plan_perceus_unique_param0(
                                 });
                             if valid_packed_write {
                                 saw_object_read = true;
+                                packed_write_pcs.push((pc, use_pc));
                                 continue;
                             }
                             if in_reuse_lit
@@ -4943,7 +5114,7 @@ fn try_plan_perceus_unique_param0(
                                     param0_type,
                                     use_pc,
                                     no_spilled_temps,
-                                    false,
+                                    true,
                                     borrow_callee_locals,
                                     borrow_callee_closures,
                                 );
@@ -4996,16 +5167,137 @@ fn try_plan_perceus_unique_param0(
                                         }
                                     }
                                     TreeReadOutcome::SubLocal {
+                                        local: sub,
+                                        sub_sym,
                                         fallback_term_pc,
                                         fallback_key,
                                         fallback_may_be_object,
-                                        ..
                                     } => {
-                                        escape_after_reads.push((
-                                            fallback_term_pc,
-                                            fallback_key,
-                                            fallback_may_be_object,
-                                        ));
+                                        let existing_calls_3: Vec<(usize, u8, PerceusSource)> =
+                                            borrow_calls
+                                                .iter()
+                                                .map(|&(c, k, s, _)| (c, k, s))
+                                                .collect();
+                                        let is_sole_phys = |sl: u16| -> bool {
+                                            coalesced_slot_of.get(usize::from(sl)).is_some_and(
+                                                |&ps| {
+                                                    coalesced_slot_of
+                                                        .iter()
+                                                        .filter(|&&s| s == ps)
+                                                        .count()
+                                                        == 1
+                                                },
+                                            )
+                                        };
+                                        let live_in_range =
+                                            |sl: u16, start_q: usize, end_q: usize| -> bool {
+                                                (start_q..=end_q).any(|q| {
+                                                    liveness.is_local_live_in(q, sl)
+                                                        || liveness.is_local_live_out(q, sl)
+                                                })
+                                            };
+                                        let disjoint_from_mutations = |sl: u16| -> bool {
+                                            !reuse_lits.iter().any(|(obj_pc, rp)| {
+                                                let end_pc =
+                                                    rp.field_pcs.last().copied().unwrap_or(*obj_pc);
+                                                live_in_range(sl, *obj_pc, end_pc)
+                                            }) && !reuse_spreads.iter().any(|(obj_pc, sp)| {
+                                                live_in_range(sl, *obj_pc, sp.last_pc)
+                                            }) && !reuse_array_withs.iter().any(|(cg_pc, aw)| {
+                                                live_in_range(sl, *cg_pc, aw.call_pc)
+                                            }) && !reuse_array_ops.iter().any(|(st_pc, aop)| {
+                                                live_in_range(sl, *st_pc, aop.end_pc())
+                                            }) && !linear_calls.iter().any(|&(c_pc, e_pc)| {
+                                                live_in_range(sl, e_pc.unwrap_or(c_pc), c_pc)
+                                            })
+                                        };
+                                        if !in_reuse_lit
+                                            && let Some(pos) =
+                                                tx_accepted_subs.iter().position(|&(s, _)| s == sub)
+                                        {
+                                            if tx_accepted_subs[pos].1 != sub_sym {
+                                                tx_accepted_subs[pos].1 = None;
+                                                tx_borrowed_local_types.retain(|&(s, _)| s != sub);
+                                                if verify_borrowed_sub_local(
+                                                    function,
+                                                    analysis,
+                                                    liveness,
+                                                    captured_locals,
+                                                    window_locals,
+                                                    no_spilled_temps,
+                                                    coalesced_slot_of,
+                                                    local_writes,
+                                                    borrow_callee_locals,
+                                                    borrow_callee_closures,
+                                                    plan,
+                                                    &[],
+                                                    &[],
+                                                    sub,
+                                                    None,
+                                                    true,
+                                                    2,
+                                                )
+                                                .is_none()
+                                                {
+                                                    return false;
+                                                }
+                                            }
+                                        } else if !in_reuse_lit
+                                            && !tx_rejected_subs.contains(&sub)
+                                            && local_writes.get(usize::from(sub)).copied()
+                                                == Some(1)
+                                            && let Some(res) = verify_borrowed_sub_local(
+                                                function,
+                                                analysis,
+                                                liveness,
+                                                captured_locals,
+                                                window_locals,
+                                                no_spilled_temps,
+                                                coalesced_slot_of,
+                                                local_writes,
+                                                borrow_callee_locals,
+                                                borrow_callee_closures,
+                                                plan,
+                                                &existing_calls_3,
+                                                &method_borrow_calls,
+                                                sub,
+                                                sub_sym,
+                                                fallback_may_be_object,
+                                                2,
+                                            )
+                                            && res.found_subs.iter().all(|&sl| {
+                                                is_sole_phys(sl) && disjoint_from_mutations(sl)
+                                            })
+                                            && !res.sub_calls.iter().any(|&(c, _, _)| {
+                                                linear_calls.iter().any(|&(lc, _)| lc == c)
+                                            })
+                                        {
+                                            tx_accepted_subs.push((sub, sub_sym));
+                                            if let Some(st) = sub_sym {
+                                                tx_borrowed_local_types.push((sub, st));
+                                            }
+                                            tx_borrowed_local_types.extend(res.typed_subs);
+                                            for (c_pc, arg_k, src) in res.sub_calls {
+                                                borrow_calls.push((c_pc, arg_k, src, None));
+                                            }
+                                            method_borrow_calls.extend(res.sub_method_calls);
+                                            clear_drops.extend(res.clear_drops);
+                                            escape_after_reads.extend(res.escape_reads);
+                                            for sl in res.found_subs {
+                                                if !tx_borrowed_subs.contains(&sl) {
+                                                    tx_borrowed_subs.push(sl);
+                                                }
+                                            }
+                                        } else {
+                                            if !tx_rejected_subs.contains(&sub) {
+                                                tx_rejected_subs.push(sub);
+                                            }
+                                            escape_after_reads.push((
+                                                fallback_term_pc,
+                                                fallback_key,
+                                                fallback_may_be_object,
+                                            ));
+                                        }
                                     }
                                     TreeReadOutcome::EscapeAfterRead {
                                         term_pc,
@@ -5102,6 +5394,21 @@ fn try_plan_perceus_unique_param0(
         return false;
     }
 
+    if !tx_borrowed_subs.is_empty()
+        && tx_borrowed_subs.iter().any(|&sl| {
+            escape_gets
+                .iter()
+                .any(|&ep| liveness.is_local_live_in(ep, sl) || liveness.is_local_live_out(ep, sl))
+                || packed_write_pcs.iter().any(|&(pw_s, pw_e)| {
+                    (pw_s..=pw_e).any(|q| {
+                        liveness.is_local_live_in(q, sl) || liveness.is_local_live_out(q, sl)
+                    })
+                })
+        })
+    {
+        return false;
+    }
+
     if needs_tree_param0 && !tree_reads_ok {
         return false;
     }
@@ -5150,7 +5457,7 @@ fn try_plan_perceus_unique_param0(
     if needs_tree_param0 {
         plan.unit_perceus_flags |= oxide_core::bytecode::perceus_flags::TREE_PARAM0;
     }
-    for (al, sym) in alias_local_types {
+    for (al, sym) in alias_local_types.into_iter().chain(tx_borrowed_local_types) {
         if let Some(slot) = local_types.get_mut(usize::from(al))
             && slot.is_none()
         {
@@ -5193,6 +5500,54 @@ fn try_plan_perceus_unique_param0(
                 .entry(eager_pc.unwrap_or(call_pc))
                 .or_default()
                 .extend_from_slice(&alias_list);
+        }
+    }
+    if !tx_borrowed_subs.is_empty() {
+        for &sl in &tx_borrowed_subs {
+            if !plan.clear_borrowed_before_return.contains(&sl) {
+                plan.clear_borrowed_before_return.push(sl);
+            }
+        }
+        let push_clear = |map: &mut FxHashMap<usize, Vec<u16>>, at_pc: usize, subs: &[u16]| {
+            let entry = map.entry(at_pc).or_default();
+            for &sl in subs {
+                if !entry.contains(&sl) {
+                    entry.push(sl);
+                }
+            }
+        };
+        for &esc_pc in &escape_gets {
+            push_clear(&mut plan.clear_locals_before_pc, esc_pc, &tx_borrowed_subs);
+        }
+        for &(pw_pc, _) in &packed_write_pcs {
+            push_clear(&mut plan.clear_locals_before_pc, pw_pc, &tx_borrowed_subs);
+        }
+        for &(obj_pc, _) in &reuse_lits {
+            push_clear(&mut plan.clear_locals_before_pc, obj_pc, &tx_borrowed_subs);
+        }
+        for &(obj_pc, _) in &reuse_spreads {
+            push_clear(&mut plan.clear_locals_before_pc, obj_pc, &tx_borrowed_subs);
+        }
+        for &(cand_get_pc, _) in &reuse_array_withs {
+            push_clear(
+                &mut plan.clear_locals_before_pc,
+                cand_get_pc,
+                &tx_borrowed_subs,
+            );
+        }
+        for &(start_pc, _) in &reuse_array_ops {
+            push_clear(
+                &mut plan.clear_locals_before_pc,
+                start_pc,
+                &tx_borrowed_subs,
+            );
+        }
+        for &(call_pc, eager_pc) in &linear_calls {
+            push_clear(
+                &mut plan.clear_locals_before_pc,
+                eager_pc.unwrap_or(call_pc),
+                &tx_borrowed_subs,
+            );
         }
     }
     plan.escape_param0_at_get_arg = escape_gets;
@@ -6138,13 +6493,13 @@ fn try_plan_state_reuse_local(
                 }
             }
 
-            // Case 2: Preceded by `Call(argc)` (`1..=8`) with `local` passed linearly as arg 0.
+            // Case 2: Preceded by `Call(argc)` (`1..=255`) with `local` passed linearly as arg 0.
             if !matched
                 && no_spilled_temps
                 && pc >= 3
                 && fusible(pc)
                 && let Instruction::Call(argc) = code[pc - 1]
-                && (1..=8).contains(&argc)
+                && (1..=255).contains(&argc)
             {
                 let call_pc = pc - 1;
                 if !spread_ranges.iter().any(|r| r.contains(&call_pc))
@@ -7129,6 +7484,8 @@ fn plan_ts_packed_and_slots(
         let mut all_borrowed_tree_safe = true;
         let mut saw_nested_param = plan.declared_ownership == DeclaredOwnership::TreeBorrow;
         let mut clear_subs: Vec<u16> = Vec::new();
+        let mut accepted_subs: Vec<(u16, Option<SymType>)> = Vec::new();
+        let mut rejected_subs: Vec<u16> = Vec::new();
         let mut pending_local_types: Vec<(u16, SymType)> = Vec::new();
         let mut extra_borrow_calls: Vec<(usize, u8, PerceusSource)> = Vec::new();
         let mut extra_method_borrow_calls: Vec<(usize, u8, PerceusSource)> = Vec::new();
@@ -7235,6 +7592,39 @@ fn plan_ts_packed_and_slots(
                                 fallback_may_be_object,
                             } => {
                                 if allow_sub_locals
+                                    && let Some(pos) =
+                                        accepted_subs.iter().position(|&(s, _)| s == sub)
+                                {
+                                    if accepted_subs[pos].1 != sub_sym {
+                                        accepted_subs[pos].1 = None;
+                                        pending_local_types.retain(|&(s, _)| s != sub);
+                                        if verify_borrowed_sub_local(
+                                            function,
+                                            analysis,
+                                            liveness,
+                                            captured_locals,
+                                            window_locals,
+                                            no_spilled_temps,
+                                            coalesced_slot_of,
+                                            local_writes,
+                                            borrow_callee_locals,
+                                            borrow_callee_closures,
+                                            plan,
+                                            &[],
+                                            &[],
+                                            sub,
+                                            None,
+                                            true,
+                                            2,
+                                        )
+                                        .is_none()
+                                        {
+                                            all_borrowed_tree_safe = false;
+                                            break;
+                                        }
+                                    }
+                                } else if allow_sub_locals
+                                    && !rejected_subs.contains(&sub)
                                     && local_writes.get(usize::from(sub)).copied() == Some(1)
                                     && let Some(res) = verify_borrowed_sub_local(
                                         function,
@@ -7256,6 +7646,7 @@ fn plan_ts_packed_and_slots(
                                         2,
                                     )
                                 {
+                                    accepted_subs.push((sub, sub_sym));
                                     if param_type.is_some() {
                                         saw_nested_param = true;
                                     }
@@ -7273,6 +7664,9 @@ fn plan_ts_packed_and_slots(
                                         }
                                     }
                                 } else {
+                                    if !rejected_subs.contains(&sub) {
+                                        rejected_subs.push(sub);
+                                    }
                                     extra_escape_reads.push((
                                         fallback_term_pc,
                                         fallback_key,
@@ -7523,6 +7917,8 @@ fn verify_borrowed_sub_local(
         clear_drops: Vec::new(),
         escape_reads: Vec::new(),
     };
+    let mut nested_accepted: Vec<(u16, Option<SymType>)> = Vec::new();
+    let mut nested_rejected: Vec<u16> = Vec::new();
 
     for k in 0..len {
         if analysis.depth[k].is_none() {
@@ -7610,7 +8006,32 @@ fn verify_borrowed_sub_local(
                         combined_calls.extend_from_slice(&res.sub_calls);
                         let mut combined_method_calls = existing_method_calls.to_vec();
                         combined_method_calls.extend_from_slice(&res.sub_method_calls);
-                        if depth_left > 0
+                        if let Some(pos) = nested_accepted.iter().position(|&(s, _)| s == sub2) {
+                            if nested_accepted[pos].1 != sub2_sym {
+                                nested_accepted[pos].1 = None;
+                                res.typed_subs.retain(|&(s, _)| s != sub2);
+                                verify_borrowed_sub_local(
+                                    function,
+                                    analysis,
+                                    liveness,
+                                    captured_locals,
+                                    window_locals,
+                                    no_spilled_temps,
+                                    coalesced_slot_of,
+                                    local_writes,
+                                    borrow_callee_locals,
+                                    borrow_callee_closures,
+                                    plan,
+                                    &[],
+                                    &[],
+                                    sub2,
+                                    None,
+                                    true,
+                                    depth_left.saturating_sub(1),
+                                )?;
+                            }
+                        } else if depth_left > 0
+                            && !nested_rejected.contains(&sub2)
                             && local_writes.get(usize::from(sub2)).copied() == Some(1)
                             && let Some(nested) = verify_borrowed_sub_local(
                                 function,
@@ -7632,16 +8053,24 @@ fn verify_borrowed_sub_local(
                                 depth_left - 1,
                             )
                         {
+                            nested_accepted.push((sub2, sub2_sym));
                             if let Some(st) = sub2_sym {
                                 res.typed_subs.push((sub2, st));
                             }
                             res.typed_subs.extend(nested.typed_subs);
-                            res.found_subs.extend(nested.found_subs);
+                            for nsl in nested.found_subs {
+                                if !res.found_subs.contains(&nsl) {
+                                    res.found_subs.push(nsl);
+                                }
+                            }
                             res.sub_calls.extend(nested.sub_calls);
                             res.sub_method_calls.extend(nested.sub_method_calls);
                             res.clear_drops.extend(nested.clear_drops);
                             res.escape_reads.extend(nested.escape_reads);
                         } else {
+                            if !nested_rejected.contains(&sub2) {
+                                nested_rejected.push(sub2);
+                            }
                             res.escape_reads.push((
                                 fallback_term_pc,
                                 fallback_key,

@@ -2321,6 +2321,7 @@ pub fn synthesize_model_codecs(
 
                 if ty.is_linear_heap() {
                     out.borrow_fn_names.push(enc_name);
+                    out.borrow_fn_names.push(cln_name);
                 }
             }
         }
