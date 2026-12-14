@@ -1350,6 +1350,31 @@ fn perceus_verifier_fuzz_under_gc_stress() {
         helper_handles.push(rt.hold(v));
         helper_fns.push(v);
     }
+    // Helper 4: Non-retaining host function (`E3` + `E13.4`) reading string/object args without saturating!
+    {
+        let nr = rt
+            .new_host_function_non_retaining(
+                "nrInspect",
+                2,
+                &[],
+                std::rc::Rc::new(|cx, call| {
+                    let args = call.args(cx);
+                    let mut acc = args.len() as i32;
+                    for &arg in args {
+                        if let Some(sid) = arg.as_string() {
+                            acc += cx.heap().string(sid).len() as i32;
+                        } else if let Some(n) = arg.as_int32() {
+                            acc = acc.wrapping_add(n);
+                        }
+                    }
+                    Ok(Value::int32(acc))
+                }),
+            )
+            .unwrap();
+        let v = Value::object(nr);
+        helper_handles.push(rt.hold(v));
+        helper_fns.push(v);
+    }
 
     let mut rng = Rng(0x5EED_CAFE_BEEF_1234);
     let mut validated_and_ran = 0usize;
@@ -1391,7 +1416,7 @@ fn perceus_verifier_fuzz_under_gc_stress() {
             let rb = 1 + rng.u8(regs - 1);
             let rc = 1 + rng.u8(regs - 1);
             let key = if rng.range(2) == 0 { key_a } else { key_b };
-            match rng.range(29) {
+            match rng.range(33) {
                 0 => {
                     b.raw(Insn::new(Opcode::NewObjectLit, a, rng.u8(2), 0, 2));
                 }
@@ -1493,17 +1518,25 @@ fn perceus_verifier_fuzz_under_gc_stress() {
                     b.a(Opcode::LoadUndefined, a);
                 }
                 22 => {
-                    // Load one of the helper functions and call via `CallPerceus`!
+                    // Load one of the helper functions (including non-retaining host fn #5) and call via `CallPerceus`!
                     let callee_reg = 1 + rng.u8(regs - 3);
-                    let helper_const = 1 + rng.u8(4) as u32;
+                    let helper_const = 1 + rng.u8(5) as u32;
                     b.a_const(Opcode::LoadConst, callee_reg, helper_const);
                     let argc = 1 + rng.u8(2);
                     if callee_reg + 1 + argc <= regs {
-                        let mode = match rng.range(4) {
+                        let drop_bits = u32::from(rng.u8(4)) << perceus_call::DROP_SHIFT;
+                        let mode = match rng.range(6) {
                             0 => 0u32,
                             1 => perceus_call::TREE_RETURN,
                             2 => perceus_call::BORROW_ONLY | 0b01,
-                            _ => 0b10,
+                            3 => perceus_call::BORROW_ONLY | 0b11 | drop_bits,
+                            4 => {
+                                perceus_call::BORROW_ONLY
+                                    | perceus_call::UNIQUE_RETURN
+                                    | 0b01
+                                    | drop_bits
+                            }
+                            _ => 0b10 | drop_bits,
                         };
                         b.raw(Insn::new(Opcode::CallPerceus, a, callee_reg, argc, mode));
                     }
@@ -1535,6 +1568,34 @@ fn perceus_verifier_fuzz_under_gc_stress() {
                     // O(1) Array.length fast slot (`c = 0xff`)
                     b.raw(Insn::new(Opcode::GetPackedSlot, a, rb, 0xff, key.raw()));
                 }
+                28 => {
+                    // E4: `ReuseArrayOp` across all 6 sub-opcodes (+ invalid sub-opcode 6 to test rejection)
+                    let op_kind = rng.u8(7) as u32;
+                    if a != rb {
+                        b.raw(Insn::new(Opcode::ReuseArrayOp, a, rb, rc, op_kind));
+                    }
+                }
+                29 => {
+                    // E13.4: `ConcatN` (`c = 0` safe or `c = 1` unique) over 1..=2 operands
+                    let count = 1 + rng.u8(2);
+                    if rb + count <= regs {
+                        b.raw(Insn::new(
+                            Opcode::ConcatN,
+                            a,
+                            rb,
+                            rng.u8(2),
+                            u32::from(count),
+                        ));
+                    }
+                }
+                30 => {
+                    // E13.4: `Add` allowing borrowed string/number registers
+                    b.abc(Opcode::Add, a, rb, rc);
+                }
+                31 => {
+                    // E13.4: `AddI` allowing borrowed string/number registers
+                    b.raw(Insn::new(Opcode::AddI, a, rb, 0, 1));
+                }
                 _ => {
                     b.a(Opcode::Throw, a);
                 }
@@ -1558,7 +1619,7 @@ fn perceus_verifier_fuzz_under_gc_stress() {
         let unit = b.finish(UnitLayout {
             register_count: u16::from(regs),
             local_count: 2,
-            constant_count: 5,
+            constant_count: 6,
             packed_schemas: schemas.clone(),
             ..UnitLayout::default()
         });
@@ -1771,5 +1832,258 @@ fn validator_checks_array_with_64_field_packed_and_reborrow_tree() {
         }))
         .is_err(),
         "BorrowReg clobbering live UniqueTree must fail validation"
+    );
+}
+
+#[test]
+fn validator_checks_perceus_ui_v1_array_ops_borrow_concat_and_poison_unfreeze() {
+    use oxide_core::bytecode::{array_op, perceus_call, perceus_flags};
+
+    let mut rt = Runtime::new(HeapLimits::default()).unwrap();
+    let atom_a = rt.heap_mut().intern_pinned("a").unwrap();
+    let key_a = PropertyKey::atom(atom_a);
+
+    // 1. Borrowed registers (`BorrowedParam` / `BorrowedTree`) are accepted by `Add`, `AddI`,
+    //    and `ConcatN`, while unborrowed `MaybeUnique` / `UniqueTree` are REJECTED!
+    let mut b_borrow_concat_ok = CodeBuilder::new();
+    b_borrow_concat_ok.ab_key(Opcode::GetField, 2, 1, key_a); // r2 = BorrowedTree
+    b_borrow_concat_ok.raw(Insn::new(Opcode::AddI, 3, 2, 0, 1)); // r3 = Safe
+    b_borrow_concat_ok.abc(Opcode::Add, 4, 2, 3); // r4 = Safe
+    b_borrow_concat_ok.raw(Insn::new(Opcode::ConcatN, 5, 2, 1, 2)); // r5 = MaybeUnique (concat r2, r3)
+    b_borrow_concat_ok.a(Opcode::DropReg, 5); // drop temporary unique string
+    b_borrow_concat_ok.a(Opcode::LoadUndefined, 2);
+    b_borrow_concat_ok.a(Opcode::Return, 4);
+    let unit_borrow_concat_ok = b_borrow_concat_ok.finish(UnitLayout {
+        register_count: 7,
+        parameter_count: 1,
+        borrow_args: 0b1,
+        perceus_flags: perceus_flags::TREE_BORROW,
+        ..UnitLayout::default()
+    });
+    assert_eq!(validate(&unit_borrow_concat_ok), Ok(()));
+
+    // Negative: unborrowed `MaybeUnique` passed directly to `Add` or `ConcatN` is rejected!
+    for use_concat in [false, true] {
+        let mut b_bad = CodeBuilder::new();
+        b_bad.raw(Insn::new(Opcode::NewObjectLit, 1, 1, 0, 1)); // r1 = MaybeUnique
+        b_bad.a_int(Opcode::LoadInt, 2, 1);
+        if use_concat {
+            b_bad.raw(Insn::new(Opcode::ConcatN, 3, 1, 0, 2));
+        } else {
+            b_bad.abc(Opcode::Add, 3, 1, 2);
+        }
+        b_bad.a(Opcode::DropReg, 1);
+        b_bad.a(Opcode::Return, 3);
+        assert_eq!(
+            validate(&b_bad.finish(UnitLayout {
+                register_count: 5,
+                ..UnitLayout::default()
+            })),
+            Err(ValidateErrorKind::UnescapedUnique(1))
+        );
+    }
+
+    // 2. E4 `ReuseArrayOp`: positive round-trip execution under `gc-stress` for all 6 ops,
+    //    plus negative rejection tests for invalid sub-op, unescaped index, and active borrow!
+    let mut b_arr_ops = CodeBuilder::new();
+    b_arr_ops.a_int(Opcode::LoadInt, 2, 10);
+    b_arr_ops.raw(Insn::new(Opcode::NewArray, 1, 2, 2, 1)); // r1 = [10] (UniqueTree)
+    // PUSH 20 -> [10, 20] in r2
+    b_arr_ops.a_int(Opcode::LoadInt, 2, 20);
+    b_arr_ops.raw(Insn::new(Opcode::ReuseArrayOp, 2, 1, 0, array_op::PUSH));
+    // INSERT(1, 15) -> [10, 15, 20] in r1
+    b_arr_ops.a_int(Opcode::LoadInt, 3, 1);
+    b_arr_ops.a_int(Opcode::LoadInt, 1, 15);
+    b_arr_ops.raw(Insn::new(Opcode::ReuseArrayOp, 1, 2, 3, array_op::INSERT));
+    // SWAP(0, 2) -> [20, 15, 10] in r2
+    b_arr_ops.a_int(Opcode::LoadInt, 3, 0);
+    b_arr_ops.a_int(Opcode::LoadInt, 2, 2);
+    b_arr_ops.raw(Insn::new(Opcode::ReuseArrayOp, 2, 1, 3, array_op::SWAP));
+    // REMOVE_AT(1) -> [20, 10] in r1
+    b_arr_ops.a_int(Opcode::LoadInt, 3, 1);
+    b_arr_ops.a(Opcode::LoadUndefined, 1);
+    b_arr_ops.raw(Insn::new(
+        Opcode::ReuseArrayOp,
+        1,
+        2,
+        3,
+        array_op::REMOVE_AT,
+    ));
+    // POP -> [20] in r2
+    b_arr_ops.a(Opcode::LoadUndefined, 2);
+    b_arr_ops.raw(Insn::new(Opcode::ReuseArrayOp, 2, 1, 0, array_op::POP));
+    // PUSH 99 -> [20, 99] in r1, then TRUNCATE(1) -> [20] in r2
+    b_arr_ops.a_int(Opcode::LoadInt, 1, 99);
+    b_arr_ops.raw(Insn::new(Opcode::ReuseArrayOp, 1, 2, 0, array_op::PUSH));
+    b_arr_ops.a_int(Opcode::LoadInt, 3, 1);
+    b_arr_ops.a(Opcode::LoadUndefined, 2);
+    b_arr_ops.raw(Insn::new(Opcode::ReuseArrayOp, 2, 1, 3, array_op::TRUNCATE));
+    // Read elem 0 and drop r2
+    b_arr_ops.a_int(Opcode::LoadInt, 3, 0);
+    b_arr_ops.abc(Opcode::GetElem, 4, 2, 3); // r4 = BorrowedTree (holds 20)
+    b_arr_ops.a(Opcode::EscapeReg, 4);
+    b_arr_ops.a(Opcode::DropReg, 2);
+    b_arr_ops.a(Opcode::Return, 4);
+    let unit_arr_ops = b_arr_ops.finish(UnitLayout {
+        register_count: 6,
+        ..UnitLayout::default()
+    });
+    assert_eq!(validate(&unit_arr_ops), Ok(()));
+    let uid_arr = rt.compiler().publish(unit_arr_ops).unwrap();
+    let fn_arr = rt.compiler().instantiate(uid_arr, &[&[]]).unwrap();
+    let h_arr = rt.hold(Value::object(fn_arr));
+    let res_arr = rt
+        .call(Value::object(fn_arr), Value::UNDEFINED, &[])
+        .unwrap();
+    assert_eq!(res_arr.as_int32(), Some(20));
+    rt.release(h_arr);
+
+    // Negative: invalid `ReuseArrayOp` sub-opcode
+    let mut b_bad_subop = CodeBuilder::new();
+    b_bad_subop.a_int(Opcode::LoadInt, 2, 1);
+    b_bad_subop.raw(Insn::new(Opcode::NewArray, 1, 2, 2, 1));
+    b_bad_subop.a(Opcode::LoadUndefined, 2);
+    b_bad_subop.raw(Insn::new(Opcode::ReuseArrayOp, 2, 1, 0, 99));
+    b_bad_subop.a(Opcode::EscapeReg, 2);
+    b_bad_subop.a(Opcode::Return, 2);
+    assert_eq!(
+        validate(&b_bad_subop.finish(UnitLayout {
+            register_count: 4,
+            ..UnitLayout::default()
+        })),
+        Err(ValidateErrorKind::Flags)
+    );
+
+    // Negative: `ReuseArrayOp(POP)` on `UniqueTree` while a `BorrowedTree` register is live!
+    let mut b_bad_pop_borrow = CodeBuilder::new();
+    b_bad_pop_borrow.raw(Insn::new(Opcode::NewObjectLit, 2, 1, 0, 1));
+    b_bad_pop_borrow.raw(Insn::new(Opcode::NewArray, 1, 2, 2, 1)); // r1 = UniqueTree
+    b_bad_pop_borrow.a_int(Opcode::LoadInt, 3, 0);
+    b_bad_pop_borrow.abc(Opcode::GetElem, 4, 1, 3); // r4 = BorrowedTree
+    b_bad_pop_borrow.a(Opcode::LoadUndefined, 2);
+    b_bad_pop_borrow.raw(Insn::new(Opcode::ReuseArrayOp, 2, 1, 0, array_op::POP)); // UAF hazard on r4!
+    b_bad_pop_borrow.a(Opcode::LoadUndefined, 4);
+    b_bad_pop_borrow.a(Opcode::DropReg, 2);
+    b_bad_pop_borrow.a(Opcode::Return, 0);
+    assert_eq!(
+        validate(&b_bad_pop_borrow.finish(UnitLayout {
+            register_count: 6,
+            ..UnitLayout::default()
+        })),
+        Err(ValidateErrorKind::UnescapedUnique(4))
+    );
+
+    // 3. Negative: `CallPerceus(METHOD)` with `b + 1 >= register_count` is rejected!
+    let mut b_bad_method = CodeBuilder::new();
+    b_bad_method.a(Opcode::LoadUndefined, 2);
+    b_bad_method.raw(Insn::new(
+        Opcode::CallPerceus,
+        1,
+        2,
+        0,
+        perceus_call::BORROW_ONLY | perceus_call::METHOD,
+    ));
+    b_bad_method.a(Opcode::Return, 1);
+    assert!(
+        validate(&b_bad_method.finish(UnitLayout {
+            register_count: 3,
+            ..UnitLayout::default()
+        }))
+        .is_err()
+    );
+
+    // 4. Negative (caught by Lean 4 Theorem 12b!): `STATE_POISON` register joined from
+    //    `BorrowedLocal` and `UniqueFrozen` MUST block `maybe_unfreeze` on `UniqueFrozen` `r1`!
+    let mut b_poison_unfreeze = CodeBuilder::new();
+    b_poison_unfreeze.raw(Insn::new(Opcode::NewObjectLit, 1, 1, 0, 1)); // pc 0: r1 = MaybeUnique
+    b_poison_unfreeze.ab(Opcode::BorrowReg, 3, 1); // pc 1: r1 = UniqueFrozen, r3 = BorrowedLocal
+    b_poison_unfreeze.a_jump(Opcode::JFalse, 0, 5); // pc 2 -> pc 5
+    b_poison_unfreeze.ab(Opcode::BorrowReg, 2, 1); // pc 3: branch A sets r2 = BorrowedLocal (aliasing r1!)
+    b_poison_unfreeze.jump(Opcode::Jmp, 7); // pc 4 -> pc 7
+    b_poison_unfreeze.raw(Insn::new(Opcode::NewObjectLit, 2, 1, 0, 1)); // pc 5: branch B sets r2 = MaybeUnique
+    b_poison_unfreeze.ab(Opcode::BorrowReg, 4, 2); // pc 6: r2 = UniqueFrozen, r4 = BorrowedLocal
+    // pc 7 (join): r1 = UniqueFrozen, r2 = join(BorrowedLocal, UniqueFrozen) = POISON,
+    //              r3 = BorrowedLocal, r4 = BorrowedLocal!
+    b_poison_unfreeze.a(Opcode::LoadUndefined, 3); // pc 7: clears r3
+    b_poison_unfreeze.a(Opcode::LoadUndefined, 4); // pc 8: clears r4, but r2 is STILL POISON!
+    b_poison_unfreeze.a(Opcode::DropReg, 1); // pc 9: MUST FAIL because r1 is still UniqueFrozen!
+    b_poison_unfreeze.a(Opcode::Return, 0);
+    assert_eq!(
+        validate(&b_poison_unfreeze.finish(UnitLayout {
+            register_count: 6,
+            ..UnitLayout::default()
+        })),
+        Err(ValidateErrorKind::UnescapedUnique(1))
+    );
+
+    // 5. Negative (caught by Lean 4 Theorem 12a!): under `TREE_BORROW`, joining
+    //    `BorrowedParam` (`r1`) with `BorrowedLocal` (`r3`) produces `BorrowedTree`
+    //    (NOT `BorrowedLocal`), so `GetField` on the joined register cannot escape via
+    //    `SetGlobal` without `EscapeReg` (whereas without `TREE_BORROW`, `r1` is a leaf
+    //    borrow so `r4` is `Safe` and `validate` accepts it!).
+    let build_param_local_join = |perceus_flags_val: u8| {
+        let mut b = CodeBuilder::new();
+        b.raw(Insn::new(Opcode::NewObjectLit, 2, 1, 0, 1)); // pc 0: r2 = MaybeUnique
+        b.a_jump(Opcode::JFalse, 0, 4); // pc 1 -> pc 4
+        b.ab(Opcode::BorrowReg, 3, 1); // pc 2: r3 = BorrowedParam
+        b.jump(Opcode::Jmp, 5); // pc 3 -> pc 5
+        b.ab(Opcode::BorrowReg, 3, 2); // pc 4: r3 = BorrowedLocal (r2 -> UniqueFrozen)
+        b.ab_key(Opcode::GetField, 4, 3, key_a); // pc 5: Safe if leaf, BorrowedTree if TREE_BORROW!
+        b.a_key(Opcode::SetGlobal, 4, key_a); // pc 6: requires r4 <= Safe!
+        b.a(Opcode::LoadUndefined, 4);
+        b.a(Opcode::LoadUndefined, 3);
+        b.a(Opcode::DropReg, 2);
+        b.a(Opcode::Return, 0);
+        b.finish(UnitLayout {
+            register_count: 6,
+            parameter_count: 1,
+            borrow_args: 0b1,
+            perceus_flags: perceus_flags_val,
+            ..UnitLayout::default()
+        })
+    };
+    assert_eq!(validate(&build_param_local_join(0)), Ok(()));
+    assert_eq!(
+        validate(&build_param_local_join(perceus_flags::TREE_BORROW)),
+        Err(ValidateErrorKind::UnescapedUnique(4))
+    );
+
+    // 6. Positive: distinct `Gosub`/`Ret` subroutines do not cross-pollute each other's
+    //    return PCs with `STATE_CLOBBERED` temporaries from later `Call` windows.
+    let mut b_multi_gosub = CodeBuilder::new();
+    b_multi_gosub.a_jump(Opcode::JFalse, 0, 6); // pc 0 -> pc 6
+    b_multi_gosub.a(Opcode::LoadUndefined, 3); // pc 1: r3 = Safe
+    b_multi_gosub.a_jump(Opcode::Gosub, 4, 5); // pc 2 -> finally_1 at pc 5, returns to pc 3
+    b_multi_gosub.a(Opcode::Throw, 3); // pc 3: reads r3 (must not receive clobber from finally_2!)
+    b_multi_gosub.jump(Opcode::Jmp, 6); // pc 4 -> pc 6
+    b_multi_gosub.a(Opcode::Ret, 4); // pc 5: finally_1 returns via r4
+    b_multi_gosub.call(Opcode::Call, 2, 2, 0); // pc 6: clobbers r2..r5 (`r3 = STATE_CLOBBERED`)
+    b_multi_gosub.a_jump(Opcode::Gosub, 2, 9); // pc 7 -> finally_2 at pc 9, returns to pc 8
+    b_multi_gosub.a(Opcode::Return, 0); // pc 8
+    b_multi_gosub.a(Opcode::Ret, 2); // pc 9: finally_2 returns via r2
+    assert_eq!(
+        validate(&b_multi_gosub.finish(UnitLayout {
+            register_count: 6,
+            parameter_count: 1,
+            borrow_args: 0b1,
+            ..UnitLayout::default()
+        })),
+        Ok(())
+    );
+
+    // 7. Negative soundness check: `LoadInt` + `Ret` without `Gosub` cannot bypass `EscapeReg`.
+    let mut b_forged_ret = CodeBuilder::new();
+    b_forged_ret.raw(Insn::new(Opcode::NewObjectLit, 2, 1, 0, 1)); // pc 0: r2 = MaybeUnique
+    b_forged_ret.a_int(Opcode::LoadInt, 3, 4); // pc 1: forge return PC = 4
+    b_forged_ret.a(Opcode::Ret, 3); // pc 2: jumps to pc 4, skipping EscapeReg at pc 3!
+    b_forged_ret.a(Opcode::EscapeReg, 2); // pc 3
+    b_forged_ret.a_key(Opcode::SetGlobal, 2, key_a); // pc 4: MUST reject UnescapedUnique(2)!
+    b_forged_ret.a(Opcode::Return, 0); // pc 5
+    assert_eq!(
+        validate(&b_forged_ret.finish(UnitLayout {
+            register_count: 5,
+            ..UnitLayout::default()
+        })),
+        Err(ValidateErrorKind::UnescapedUnique(2))
     );
 }

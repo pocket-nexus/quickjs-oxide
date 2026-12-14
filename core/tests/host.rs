@@ -376,3 +376,44 @@ fn root_scope_and_str_helpers_keep_values_live_and_truncate_on_exit() {
     assert_eq!(text, "scoped-handle");
     assert_eq!(runtime.heap().handles_ref().live_count(), handles_before);
 }
+
+#[test]
+fn static_array_buffer_typed_array_cache_reads_and_ignores_writes() {
+    static BYTES: [u8; 8] = [
+        0x00, 0x00, 0x80, 0x3f, // 1.0f32
+        0x00, 0x00, 0x20, 0x40, // 2.5f32
+    ];
+    let mut runtime = runtime();
+    let static_buf = runtime.native_cx().new_static_array_buffer(&BYTES).unwrap();
+    let buf_handle = runtime.hold(Value::object(static_buf));
+    let global = runtime.global_object();
+
+    let f32_ctor = runtime.get_str(global, "Float32Array").unwrap();
+    let f32_view = runtime
+        .construct(f32_ctor, &[Value::object(static_buf)], f32_ctor)
+        .unwrap();
+    let f32_handle = runtime.hold(f32_view);
+
+    let u8_ctor = runtime.get_str(global, "Uint8Array").unwrap();
+    let u8_view = runtime
+        .construct(u8_ctor, &[Value::object(static_buf)], u8_ctor)
+        .unwrap();
+    let u8_handle = runtime.hold(u8_view);
+
+    let f32_obj = runtime.held(f32_handle).as_object().unwrap();
+    let u8_obj = runtime.held(u8_handle).as_object().unwrap();
+    assert_eq!(runtime.get_str(f32_obj, "0").unwrap(), Value::number(1.0));
+    assert_eq!(runtime.get_str(f32_obj, "1").unwrap(), Value::number(2.5));
+    assert_eq!(runtime.get_str(u8_obj, "2").unwrap(), Value::int32(0x80));
+
+    // Attempting to write to a Store::Static buffer must not panic or corrupt the static slice.
+    let _ = runtime.set_str(f32_obj, "0", Value::number(99.0));
+    let _ = runtime.set_str(u8_obj, "2", Value::int32(0x11));
+    assert_eq!(runtime.get_str(f32_obj, "0").unwrap(), Value::number(1.0));
+    assert_eq!(runtime.get_str(u8_obj, "2").unwrap(), Value::int32(0x80));
+    assert_eq!(BYTES[2], 0x80);
+
+    runtime.release(u8_handle);
+    runtime.release(f32_handle);
+    runtime.release(buf_handle);
+}

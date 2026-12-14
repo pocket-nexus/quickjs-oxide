@@ -9,7 +9,7 @@ use crate::engine::compiler::model::ir::function::FunctionIr;
 use crate::engine::compiler::model::ir::{IrOp, SpannedIrOp};
 use std::ops::Range;
 
-pub(super) fn relocate_ir_fragment(
+pub(in crate::engine::compiler) fn relocate_ir_fragment(
     operations: &mut [SpannedIrOp],
     old_range: Range<usize>,
     new_start: usize,

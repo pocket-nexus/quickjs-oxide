@@ -10,12 +10,12 @@ from unittest import mock
 from oxbench import sweep
 
 
-def results(cases, ratio):
+def results(cases, ratio, key="instructions"):
     samples = []
     for case in cases:
         for engine, instructions in (("base", 1000), ("candidate", 1000 * ratio.get(case, 1.0))):
             samples.append({"case": case, "engine": engine, "status": "ok", "process_wall_ns": 3e8,
-                            "hardware_counters": {"values": {"instructions": instructions}}})
+                            "hardware_counters": {"values": {key: instructions}}})
     return {"samples": samples}
 
 
@@ -28,6 +28,48 @@ class SweepTests(unittest.TestCase):
         with mock.patch.object(sweep.subprocess, "run", return_value=mock.Mock(stdout="")), \
                 self.assertRaisesRegex(ValueError, "no vm::interp::run_at"):
             sweep.loop_size("qjs")
+
+    def test_loop_size_falls_back_to_macho_symbol_span(self):
+        zero_sizes = "000000010004a340 0000000000000000 t oxide_core::vm::interp::run_at\n"
+        ordered = ("000000010004a340 t oxide_core::vm::interp::run_at\n"
+                   "000000010004a340 t alias_at_same_address\n"
+                   "000000010004cfa0 t oxide_core::vm::jobs::settle\n")
+        with mock.patch.object(
+            sweep.subprocess, "run",
+            side_effect=[mock.Mock(stdout=zero_sizes), mock.Mock(stdout=ordered)],
+        ):
+            self.assertEqual(sweep.loop_size("qjs"), 0x10004cfa0 - 0x10004a340)
+
+    def test_darwin_sweep_uses_darwin_counters(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = root / "manifest.json"
+            manifest.write_text("{}")
+            seen_argvs = []
+
+            def run(argv):
+                seen_argvs.append(argv)
+                output = Path(argv[argv.index("--output") + 1])
+                output.mkdir()
+                fixed = "--workload-dir" in argv
+                cases = ["empty_loop"] if fixed else [f"v8-v7-{case}" for case in sweep.V8_CASES]
+                (output / "results.json").write_text(
+                    json.dumps(results(cases, {"v8-v7-richards": 1.01}, key="instructions_retired"))
+                )
+                return 0
+
+            with mock.patch.object(sweep.runner, "main", side_effect=run), \
+                    mock.patch.object(sweep, "loop_size", return_value=11_360), \
+                    mock.patch.object(sweep.platform, "system", return_value="Darwin"), \
+                    mock.patch.object(sweep.os, "access", return_value=True), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                code = sweep.main(["--base", "base", "--candidate", "candidate", "--suite", str(manifest),
+                                   "--output", str(root / "out")])
+            summary = (root / "out" / "summary.md").read_text()
+            self.assertEqual(code, 0)
+            self.assertTrue(all("--darwin-counters" in a and "--cpu" not in a for a in seen_argvs))
+            self.assertIn("Instruction gate (eight V8 v7 programs, at most ×1.02): pass", summary)
+            self.assertIn("11360 bytes, pass", summary)
 
     def sweep(self, v8_ratio, fixed_ratio=None, size=0x3b6a, status=0):
         with tempfile.TemporaryDirectory() as directory:

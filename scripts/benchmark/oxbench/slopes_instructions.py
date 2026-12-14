@@ -18,11 +18,14 @@ or any engine run as `PATH FILE` (each named column):
 """
 import argparse
 import json
+import platform
 import re
 import statistics
 import subprocess
 import tempfile
 from pathlib import Path
+
+from . import runner
 
 ROOT = Path(__file__).resolve().parents[3]
 FIXED = ROOT / "docs/performance/probes/fixed"
@@ -97,13 +100,17 @@ def sources() -> dict:
 
 
 def instructions(command: list, env: dict, cpu: int, path: Path) -> int:
-    """`instructions:u` of one run of `command` on `path`, pinned to `cpu`."""
-    full = ["perf", "stat", "-x,", "-e", "instructions:u", "taskset", "-c", str(cpu),
-            *[str(path) if part == "{file}" else part for part in command]]
+    """Retired instructions of one run of `command` on `path`."""
+    expanded = [str(path) if part == "{file}" else part for part in command]
     if "{file}" not in command:
-        full.append(str(path))
+        expanded.append(str(path))
     run_env = {"PATH": "/usr/bin:/bin", **{key: (str(path) if value == "{file}" else value)
                                            for key, value in env.items()}}
+    if platform.system() == "Darwin":
+        result = subprocess.run(["/usr/bin/time", "-l", *expanded], env=run_env,
+                                capture_output=True, text=True, check=True)
+        return runner.parse_darwin_counters(result.stderr)["instructions_retired"]
+    full = ["perf", "stat", "-x,", "-e", "instructions:u", "taskset", "-c", str(cpu), *expanded]
     result = subprocess.run(full, env=run_env, capture_output=True, text=True, check=True)
     for line in result.stderr.splitlines():
         fields = line.split(",")

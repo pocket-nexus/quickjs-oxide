@@ -27,6 +27,34 @@ pub struct PerceusStats {
     pub packed_inflations: u64,
 }
 
+/// Always-on lightweight allocation, GC, Perceus, and instruction telemetry
+/// snapshot (`E7`, `E9`), maintained without disabling any inline fast paths.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TelemetrySnapshot {
+    /// Cumulative heap record allocations (`Object`, `PackedStruct`, `String`, `BigInt`, `Symbol`).
+    pub alloc_count: u64,
+    /// Cumulative nominal heap bytes allocated across all allocations and value-slot growths.
+    pub alloc_bytes: u64,
+    /// Cumulative full mark-sweep GC collections completed since creation or `reset_telemetry`.
+    pub gc_collections: u64,
+    /// Cumulative `Object`, `PackedStruct`, and `String` records managed by GC (`RC_SATURATED`).
+    pub saturated_allocs: u64,
+    /// Cumulative transitions of Perceus-unique (`rc == 1`) records into `RC_SATURATED`.
+    pub perceus_saturations: u64,
+    /// Currently live `Object` headers in the object arena.
+    pub live_objects: usize,
+    /// Currently live `PackedStruct` instances across all packed slabs.
+    pub live_packed_structs: usize,
+    /// Currently live `String` records (including atoms) in the string arena.
+    pub live_strings: usize,
+    /// Currently used bytes across all arenas, packed slabs, and live value slots.
+    pub live_bytes: usize,
+    /// Currently reserved heap bytes compared against `HeapLimits::max_bytes`.
+    pub reserved_bytes: usize,
+    /// Cumulative bytecode instructions executed by the VM (`E9`).
+    pub executed_instructions: u64,
+}
+
 /// One typed arena's records and storage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ArenaReport {

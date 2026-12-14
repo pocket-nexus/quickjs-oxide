@@ -40,6 +40,8 @@ ic-stats = ["quickjs-oxide/ic-stats"]
 register-stress = ["quickjs-oxide/register-stress"]
 # Unboxed single-precision `f32` register instructions and TypeScript `: f32` specialization.
 f32 = ["quickjs-oxide/f32"]
+# Perceus-UI: TSX parsing and the `qjsc ui` subcommands.
+ui = ["quickjs-oxide/ui"]
 
 # `cargo binstall` fetches the archives that .github/workflows/release.yml
 # attaches to each `v*` GitHub Release.

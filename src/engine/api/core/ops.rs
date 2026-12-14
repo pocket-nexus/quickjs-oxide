@@ -83,8 +83,10 @@ impl View<'_> {
                     });
                 match len {
                     Some(len) => {
-                        let core_slot = (len > oxide_core::heap::string::INLINE_ONE_BYTE_MAX)
-                            .then(|| slot(self.shared, self.core.hold(value), value));
+                        let core_slot = (len > oxide_core::heap::string::INLINE_ONE_BYTE_MAX
+                            && !self.core.is_non_retaining()
+                            && !self.core.heap().is_unique_value(value))
+                        .then(|| slot(self.shared, self.core.hold(value), value));
                         let slice = self.core.string_repr(value).expect("a string").as_slice();
                         JsString::from_core_slice(slice, core_slot)?
                     }
@@ -99,25 +101,52 @@ impl View<'_> {
                 if let Some(short) = short {
                     Value::BigInt(JsBigInt::from_short_i64(short))
                 } else {
-                    let core_slot = slot(self.shared, self.core.hold(value), value);
+                    let core_slot = (!self.core.is_non_retaining())
+                        .then(|| slot(self.shared, self.core.hold(value), value));
                     let (_, limbs) = self.core.bigint_parts(value).expect("a BigInt");
-                    Value::BigInt(JsBigInt::from_core_parts(negative, limbs, Some(core_slot)))
+                    Value::BigInt(JsBigInt::from_core_parts(negative, limbs, core_slot))
                 }
             }
-            Kind::Symbol => Value::Symbol(SymbolRef {
-                slot: slot(self.shared, self.core.hold(value), value),
-            }),
-            Kind::Object | Kind::Struct => Value::Object(ObjectRef {
-                slot: slot(self.shared, self.core.hold(value), value),
-            }),
+            Kind::Symbol => {
+                if self.core.is_non_retaining() {
+                    return Err(RuntimeError::Invariant(
+                        "non-retaining host function cannot retain a Symbol handle",
+                    ));
+                }
+                Value::Symbol(SymbolRef {
+                    slot: slot(self.shared, self.core.hold(value), value),
+                })
+            }
+            Kind::Object | Kind::Struct => {
+                if self.core.is_non_retaining() {
+                    return Err(RuntimeError::Invariant(
+                        "non-retaining host function cannot retain an Object handle",
+                    ));
+                }
+                Value::Object(ObjectRef {
+                    slot: slot(self.shared, self.core.hold(value), value),
+                })
+            }
             _ => Value::Undefined,
         })
     }
 
-    pub(crate) fn lift_object(&mut self, object: oxide_core::ObjectId) -> ObjectRef {
+    pub(crate) fn lift_object(&mut self, object: oxide_core::ObjectId) -> JsResult<ObjectRef> {
+        if self.core.is_non_retaining() {
+            return Err(RuntimeError::Invariant(
+                "non-retaining host function cannot retain an Object handle",
+            ));
+        }
+        let value = oxide_core::Value::object(object);
+        Ok(ObjectRef {
+            slot: slot(self.shared, self.core.hold(value), value),
+        })
+    }
+
+    pub(crate) fn lift_saturated_object(&mut self, object: oxide_core::ObjectId) -> ObjectRef {
         let value = oxide_core::Value::object(object);
         ObjectRef {
-            slot: slot(self.shared, self.core.hold(value), value),
+            slot: slot(self.shared, self.core.hold_saturated(value), value),
         }
     }
 
@@ -250,7 +279,8 @@ impl View<'_> {
             Key::Index(index) => (*index).into_core_key(self),
             Key::String(text) => {
                 let core_key = self.key_js_string(text)?;
-                if prop_key.cached.get().is_none()
+                if !self.core.is_non_retaining()
+                    && prop_key.cached.get().is_none()
                     && let Some(atom_val) = core_key.heap_value()
                 {
                     let handle_slot = slot(self.shared, self.core.hold(atom_val), atom_val);
@@ -274,14 +304,18 @@ impl View<'_> {
                 let atom_val = oxide_core::Value::string(id);
                 let slice = self.core.heap().string(id).repr().as_slice();
                 let text = JsString::from_core_slice(slice, None)?;
-                let handle_slot = slot(self.shared, self.core.hold(atom_val), atom_val);
-                PropertyKey::with_cache(
-                    Key::String(text),
-                    CachedKey {
-                        key,
-                        slot: handle_slot,
-                    },
-                )
+                if self.core.is_non_retaining() {
+                    PropertyKey::uncached(Key::String(text))
+                } else {
+                    let handle_slot = slot(self.shared, self.core.hold(atom_val), atom_val);
+                    PropertyKey::with_cache(
+                        Key::String(text),
+                        CachedKey {
+                            key,
+                            slot: handle_slot,
+                        },
+                    )
+                }
             }
             KeyKind::Symbol(id) => match self.lift(oxide_core::Value::symbol(id))? {
                 Value::Symbol(symbol) => PropertyKey::uncached(Key::Symbol(symbol)),
@@ -444,6 +478,7 @@ impl View<'_> {
             options.perceus,
             options.perceus_warn,
             options.perceus_report,
+            &options.declared_ownership,
         )?;
         self.execute(&script)
     }
@@ -501,6 +536,7 @@ impl View<'_> {
             options.perceus,
             options.perceus_warn,
             options.perceus_report,
+            &options.declared_ownership,
         )
     }
 
@@ -518,6 +554,7 @@ impl View<'_> {
             true,
             false,
             false,
+            &[],
         )
     }
 
@@ -535,13 +572,21 @@ impl View<'_> {
         perceus: bool,
         perceus_warn: bool,
         perceus_report: bool,
+        declared_ownership: &[(
+            String,
+            crate::engine::code::function::metadata::DeclaredOwnership,
+        )],
     ) -> JsResult<FunctionBytecodeRef> {
         let debug_info = self.shared.debug_info.get();
         let warn = perceus_warn || self.shared.perceus_warn.get();
         let report = perceus_report || self.shared.perceus_report.get();
+        let collect_reports = warn
+            || report
+            || self.shared.perceus_collect_reports.get()
+            || !declared_ownership.is_empty();
         let lowered = {
             let mut compiler = self.core.compiler(transient);
-            super::compile::compile_script_with_diagnostics(
+            super::compile::compile_script_with_reports(
                 &mut compiler,
                 source,
                 filename,
@@ -550,6 +595,8 @@ impl View<'_> {
                 perceus,
                 warn,
                 report,
+                collect_reports,
+                declared_ownership,
             )
         };
         match lowered {
@@ -560,8 +607,14 @@ impl View<'_> {
                         .borrow_mut()
                         .extend(std::mem::take(&mut lowered.diagnostics));
                 }
+                if !lowered.reports.is_empty() {
+                    self.shared
+                        .perceus_reports
+                        .borrow_mut()
+                        .extend(std::mem::take(&mut lowered.reports));
+                }
                 Ok(FunctionBytecodeRef::new(
-                    self.lift_object(lowered.function),
+                    self.lift_object(lowered.function)?,
                     #[cfg(test)]
                     source,
                     #[cfg(test)]
@@ -664,6 +717,7 @@ impl View<'_> {
             options.perceus,
             options.perceus_warn,
             options.perceus_report,
+            &options.declared_ownership,
         )
     }
 
@@ -709,6 +763,7 @@ impl View<'_> {
             perceus,
             false,
             false,
+            &[],
         )
     }
 
@@ -723,6 +778,10 @@ impl View<'_> {
         perceus: bool,
         perceus_warn: bool,
         perceus_report: bool,
+        declared_ownership: &[(
+            String,
+            crate::engine::code::function::metadata::DeclaredOwnership,
+        )],
     ) -> JsResult<ModuleBytecodeRef> {
         self.modules_supported()?;
         let debug_info = self.shared.debug_info.get();
@@ -730,7 +789,7 @@ impl View<'_> {
         let report = perceus_report || self.shared.perceus_report.get();
         let compiled = {
             let mut compiler = self.core.compiler(false);
-            super::compile::compile_module_with_diagnostics(
+            super::compile::compile_module_with_reports(
                 &mut compiler,
                 filename,
                 source,
@@ -739,6 +798,7 @@ impl View<'_> {
                 perceus,
                 warn,
                 report,
+                declared_ownership,
             )
         };
         match compiled {
@@ -748,7 +808,7 @@ impl View<'_> {
                 },
                 _,
             )) => {
-                let function = self.lift_object(function);
+                let function = self.lift_object(function)?;
                 // A second module of the same name replaces the first for
                 // later imports, as a fresh `JS_Eval` does.
                 self.core.forget_module(filename);
@@ -836,6 +896,13 @@ impl View<'_> {
             .map_err(|_| RuntimeError::OutOfMemory)
     }
 
+    pub(crate) fn set_linear_state_unique(&mut self, value: &Value) -> JsResult<()> {
+        let raw = self.lower(value)?;
+        self.core
+            .set_linear_state_unique(raw)
+            .map_err(|_| RuntimeError::OutOfMemory)
+    }
+
     pub(crate) fn clear_linear_state(&mut self) -> JsResult<()> {
         self.core.clear_linear_state();
         Ok(())
@@ -852,13 +919,19 @@ impl View<'_> {
     ) -> JsResult<()> {
         let function = self.function(step)?;
         let args = arguments.into_core_args(self)?;
-        let state = self.core.take_linear_state();
-        let result = self
-            .core
-            .call_linear(function, oxide_core::Value::UNDEFINED, state, &args);
-        let next_state = self.complete_with(result)?;
-        self.core.set_linear_state(next_state);
-        Ok(())
+        let result = self.core.step_linear(function, &args);
+        self.complete_with(result)
+    }
+
+    pub(crate) fn step_linear_atomic<Args: IntoJsArgs>(
+        &mut self,
+        step: &CallableRef,
+        arguments: Args,
+    ) -> JsResult<()> {
+        let function = self.function(step)?;
+        let args = arguments.into_core_args(self)?;
+        let result = self.core.step_linear_atomic(function, &args);
+        self.complete_with(result)
     }
 
     pub(crate) fn borrow_linear<R: FromJs, Args: IntoJsArgs>(
@@ -907,7 +980,7 @@ impl View<'_> {
 
     pub(crate) fn new_object(&mut self) -> JsResult<ObjectRef> {
         let object = self.core.new_object()?;
-        Ok(self.lift_object(object))
+        self.lift_object(object)
     }
 
     pub(crate) fn new_object_with_prototype(
@@ -916,7 +989,7 @@ impl View<'_> {
     ) -> JsResult<ObjectRef> {
         let prototype = prototype.map(|p| self.object(p)).transpose()?;
         let object = self.core.new_object_with_prototype(prototype)?;
-        Ok(self.lift_object(object))
+        self.lift_object(object)
     }
 
     pub(crate) fn new_array(&mut self) -> JsResult<ObjectRef> {
@@ -927,7 +1000,7 @@ impl View<'_> {
         let values = self.lower_all(&values)?;
         let result = self.core.new_array_from(&values);
         let array = self.complete_with(result)?;
-        Ok(self.lift_object(array))
+        self.lift_object(array)
     }
 
     pub(crate) fn get_own_property<K: IntoPropertyKey>(
@@ -1077,7 +1150,9 @@ impl View<'_> {
         let id = self.object(object)?;
         let result = self.core.get_prototype_of(id);
         let prototype = self.complete_with(result)?;
-        Ok(prototype.map(|prototype| self.lift_object(prototype)))
+        prototype
+            .map(|prototype| self.lift_object(prototype))
+            .transpose()
     }
 
     pub(crate) fn set_prototype_of(
@@ -1213,9 +1288,9 @@ impl View<'_> {
         let result = self.core.new_promise_capability();
         let (promise, resolve, reject) = self.complete_with(result)?;
         Ok(PromiseCapability {
-            promise: self.lift_object(promise),
-            resolve: CallableRef(self.lift_object(resolve)),
-            reject: CallableRef(self.lift_object(reject)),
+            promise: self.lift_object(promise)?,
+            resolve: CallableRef(self.lift_object(resolve)?),
+            reject: CallableRef(self.lift_object(reject)?),
         })
     }
 
@@ -1250,7 +1325,7 @@ impl View<'_> {
     pub(crate) fn new_array_buffer(&mut self, bytes: &[u8]) -> JsResult<ObjectRef> {
         let result = self.core.new_array_buffer(bytes.len());
         let id = self.complete_with(result)?;
-        let buffer = self.lift_object(id);
+        let buffer = self.lift_object(id)?;
         let result = self.core.array_buffer_write(id, 0, bytes);
         self.complete_with(result)?;
         Ok(buffer)
@@ -1305,7 +1380,7 @@ impl View<'_> {
         };
         Ok(Some(TypedArrayView {
             kind,
-            buffer: self.lift_object(buffer),
+            buffer: self.lift_object(buffer)?,
             byte_offset,
             length,
         }))
@@ -1336,12 +1411,12 @@ impl View<'_> {
 
     fn intrinsic(&mut self, intrinsic: Intrinsic) -> JsResult<ObjectRef> {
         let object = self.core.ensure_intrinsic(intrinsic)?;
-        Ok(self.lift_object(object))
+        self.lift_object(object)
     }
 
     pub(crate) fn global_object(&mut self) -> JsResult<ObjectRef> {
         let object = self.core.global_object();
-        Ok(self.lift_object(object))
+        self.lift_object(object)
     }
 
     pub(crate) fn object_prototype(&mut self) -> JsResult<ObjectRef> {
@@ -1426,14 +1501,19 @@ impl View<'_> {
     ) -> JsResult<CallableRef> {
         let data = self.lower_all(&options.data)?;
         let body = host_body(self.shared, function);
-        let object = self.core.new_host_function(
-            &options.name,
-            options.length,
-            options.constructor,
-            &data,
-            body,
-        )?;
-        Ok(CallableRef(self.lift_object(object)))
+        let object = if options.non_retaining && !options.constructor {
+            self.core
+                .new_host_function_non_retaining(&options.name, options.length, &data, body)?
+        } else {
+            self.core.new_host_function(
+                &options.name,
+                options.length,
+                options.constructor,
+                &data,
+                body,
+            )?
+        };
+        Ok(CallableRef(self.lift_object(object)?))
     }
 
     pub(crate) fn define_function<Args>(
@@ -1464,7 +1544,7 @@ impl View<'_> {
     ) -> JsResult<ObjectRef> {
         let prototype = prototype.map(|p| self.object(p)).transpose()?;
         let object = self.core.new_host_object(prototype, Rc::new(value))?;
-        Ok(self.lift_object(object))
+        self.lift_object(object)
     }
 
     pub(crate) fn host_data<T: 'static>(&mut self, object: &ObjectRef) -> JsResult<Option<Rc<T>>> {
@@ -1832,13 +1912,21 @@ js_ops! {
     /// unaliased `rc == 1` slots and installs it as the runtime's single-owner
     /// linear state root.
     fn set_linear_state_cloned(&mut self, value: &Value) -> JsResult<()>;
+    /// Installs `value` as the runtime's single-owner linear state root,
+    /// preserving uniqueness directly if unaliased or deep-cloning if shared (`E2`).
+    fn set_linear_state_unique(&mut self, value: &Value) -> JsResult<()>;
     /// Drops and clears the runtime's single-owner linear state root.
     fn clear_linear_state(&mut self) -> JsResult<()>;
     /// Whether a single-owner linear state root is currently installed.
     fn has_linear_state(&mut self) -> JsResult<bool>;
     /// Advances the runtime's linear state root in place by calling
     /// `step(linear_state, ...arguments)` via `PERCEUS_CALL` without RC saturation.
+    /// If `step` throws, `has_linear_state()` becomes `false` cleanly (`E2`).
     fn step_linear[Args: IntoJsArgs](&mut self, step: &CallableRef, arguments: Args) -> JsResult<()>;
+    /// Atomically advances the runtime's linear state root by cloning the linear
+    /// tree first and stepping the clone (`E2`); if `step` throws, the original
+    /// linear state root remains untouched.
+    fn step_linear_atomic[Args: IntoJsArgs](&mut self, step: &CallableRef, arguments: Args) -> JsResult<()>;
     /// Invokes `view(linear_state, ...arguments)` borrowing the linear state
     /// root read-only via `PERCEUS_BORROW` without saturating or dropping it.
     fn borrow_linear[R: FromJs, Args: IntoJsArgs](&mut self, view: &CallableRef, arguments: Args) -> JsResult<R>;

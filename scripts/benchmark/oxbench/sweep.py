@@ -1,10 +1,12 @@
 """The default check of a change: every fixed probe and the eight V8 v7
 programs, base against candidate, with the merge gates evaluated.
 
-Runs `bench.py run` twice with `--linux-counters` (the 20 fixed probes, then
-the eight V8 v7 suite programs), prints both tables, and checks:
+Runs `bench.py run` twice with hardware instruction counters (`--linux-counters`
+on Linux via `perf`, `--darwin-counters` on macOS via `/usr/bin/time -l`) over
+the 20 fixed probes and the eight V8 v7 suite programs, prints both tables, and
+checks:
 
-- the instruction gate: each V8 v7 program's candidate/base `instructions:u`
+- the instruction gate: each V8 v7 program's candidate/base retired instructions
   is at most 1.02;
 - the loop-size gate: the candidate's `run_at` is below 16,384 bytes.
 
@@ -15,6 +17,7 @@ import argparse
 import contextlib
 import io
 import json
+import os
 import platform
 import re
 import subprocess
@@ -33,9 +36,36 @@ LOOP_SIZE_GATE = 16_384
 def loop_size(binary):
     """Size in bytes of `vm::interp::run_at` in the binary's symbol table."""
     symbols = subprocess.run(["nm", "-C", "-S", str(binary)], capture_output=True, text=True, check=True).stdout
+    found_zero = False
     for line in symbols.splitlines():
         if re.search(r"\bvm::interp::run_at$", line):
-            return int(line.split()[1], 16)
+            parts = line.split()
+            if len(parts) >= 4:
+                size = int(parts[1], 16)
+                if size > 0:
+                    return size
+                found_zero = True
+    if found_zero:
+        # Mach-O nlist entries carry no explicit symbol size; compute span to the
+        # next higher-addressed defined symbol in address-sorted `nm` output.
+        ordered = subprocess.run(
+            ["nm", "-C", "-n", "--defined-only", str(binary)],
+            capture_output=True, text=True, check=True,
+        ).stdout.splitlines()
+        start = None
+        for line in ordered:
+            parts = line.split(None, 2)
+            if len(parts) < 3:
+                continue
+            try:
+                addr = int(parts[0], 16)
+            except ValueError:
+                continue
+            if start is None:
+                if re.search(r"\bvm::interp::run_at$", parts[2]):
+                    start = addr
+            elif addr > start:
+                return addr - start
     raise ValueError(f"no vm::interp::run_at symbol in {binary}")
 
 
@@ -60,8 +90,13 @@ def main(argv=None):
     parser.add_argument("--cpu", type=int, default=2)
     parser.add_argument("--output", type=Path, required=True, help="new result directory")
     args = parser.parse_args(argv)
-    if platform.system() != "Linux":
-        parser.error("sweep reads instructions:u through Linux perf")
+    system = platform.system()
+    if system == "Linux":
+        counter_args = ["--cpu", str(args.cpu), "--linux-counters"]
+    elif system == "Darwin" and os.access("/usr/bin/time", os.X_OK):
+        counter_args = ["--darwin-counters"]
+    else:
+        parser.error("sweep requires Linux perf or macOS /usr/bin/time")
     if not args.suite.is_file():
         parser.error(f"{args.suite} is missing; generate it with `bench.py suite build` "
                      "(docs/performance/benchmarking.md#prepare)")
@@ -70,7 +105,7 @@ def main(argv=None):
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     common = ["--engine", f"base={args.base.resolve()}", "--engine", f"candidate={args.candidate.resolve()}",
-              "--repeat", str(args.repeat), "--order", "abba", "--cpu", str(args.cpu), "--linux-counters"]
+              "--repeat", str(args.repeat), "--order", "abba", *counter_args]
     runs = {
         "fixed": ["--manifest", str(FIXED / "manifest.json"), "--workload-dir", str(FIXED)],
         "v8": ["--manifest", str(args.suite), *(arg for case in V8_CASES for arg in ("--case", f"v8-v7-{case}"))],

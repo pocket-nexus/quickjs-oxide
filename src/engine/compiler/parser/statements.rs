@@ -90,6 +90,14 @@ impl<'source> Parser<'source> {
             return Ok(());
         }
 
+        #[cfg(feature = "ui")]
+        if self.ui_mode {
+            let mid = self.ui_meta.push_mark(
+                crate::engine::compiler::ui::front_end::UiMarkKind::StmtStart(self.current().span),
+            );
+            self.emit(IrOp::UiMark(mid))?;
+        }
+
         if self.lexical_declaration_ahead(position.allows_other_declaration())? {
             return match position {
                 StatementPosition::FunctionBody => self.parse_lexical_statement(),
@@ -904,6 +912,8 @@ impl<'source> Parser<'source> {
                     self.advance()?;
                 }
                 let local_hint = self.maybe_parse_ts_type_annotation()?;
+                #[cfg(feature = "ui")]
+                self.record_ui_binding_type(name, token.span);
                 if local_hint != crate::engine::code::function::metadata::TsTypeHint::Unknown {
                     let scope = self.current_ir().context.current_scope;
                     if let Some(binding_id) = self.current_ir().binding_id_in_scope(scope, name) {
@@ -997,6 +1007,8 @@ impl<'source> Parser<'source> {
                     self.advance()?;
                 }
                 let local_hint = self.maybe_parse_ts_type_annotation()?;
+                #[cfg(feature = "ui")]
+                self.record_ui_binding_type(name, token.span);
                 if local_hint != crate::engine::code::function::metadata::TsTypeHint::Unknown {
                     let scope = self.current_ir().context.current_scope;
                     if let Some(binding_id) = self.current_ir().binding_id_in_scope(scope, name) {

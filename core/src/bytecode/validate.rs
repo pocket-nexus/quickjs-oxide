@@ -95,6 +95,11 @@ pub fn validate<'a>(
     if unit.temp_base() > registers {
         return fail(None, E::LayoutOverflow);
     }
+    if unit.spill_register != NO_SPILL
+        && (u32::from(unit.spill_register) >= registers || unit.spill_slots == 0)
+    {
+        return fail(None, E::Spill);
+    }
     if unit.has(flags::ARROW) && unit.has(flags::CONSTRUCTOR) {
         return fail(None, E::Flags);
     }
@@ -217,10 +222,11 @@ pub fn validate<'a>(
             }
             Format::Call => {
                 register(insn.a)?;
-                // Call and CallPerceus: callee, arguments. The others:
+                // Call and non-method CallPerceus: callee, arguments. The others:
                 // receiver or callee, then callee or new.target, then arguments.
                 let operands = match insn.op {
-                    Opcode::Call | Opcode::CallPerceus => 1,
+                    Opcode::Call => 1,
+                    Opcode::CallPerceus if (insn.imm & perceus_call::METHOD) == 0 => 1,
                     Opcode::CallSpread | Opcode::NewSpread => 3,
                     _ => 2,
                 };
@@ -238,6 +244,42 @@ pub fn validate<'a>(
                 register(insn.b)?;
                 target(insn.imm)?;
             }
+        }
+        // Multi-register operands beyond the single-register format checks.
+        match insn.op {
+            Opcode::IterStart
+            | Opcode::IterStartAsync
+            | Opcode::IterClose
+            | Opcode::IterCloseThrow => {
+                if u32::from(insn.a) + 3 > registers {
+                    return fail(at, E::RegisterRange);
+                }
+            }
+            Opcode::IterNext
+            | Opcode::IterResult
+            | Opcode::IterCallNext
+            | Opcode::IterNextRaw
+            | Opcode::GetSuperValue => {
+                if u32::from(insn.b) + 3 > registers {
+                    return fail(at, E::RegisterRange);
+                }
+            }
+            Opcode::IterCall => {
+                if u32::from(insn.a) + 2 > registers || u32::from(insn.b) + 3 > registers {
+                    return fail(at, E::RegisterRange);
+                }
+            }
+            Opcode::PutSuperValue => {
+                if u32::from(insn.a) + 4 > registers {
+                    return fail(at, E::RegisterRange);
+                }
+            }
+            Opcode::Yield | Opcode::YieldStar => {
+                if u32::from(insn.a) + 2 > registers {
+                    return fail(at, E::RegisterRange);
+                }
+            }
+            _ => {}
         }
         if insn.op == Opcode::FinishObjectLit
             && !unit
@@ -355,6 +397,28 @@ pub fn validate<'a>(
         if insn.op == Opcode::ReuseArrayWith && (insn.a == insn.b || insn.a == insn.c) {
             return fail(at, E::ReuseRange);
         }
+        if insn.op == Opcode::ReuseArrayOp {
+            if insn.imm > super::array_op::MAX_OP {
+                return fail(at, E::Flags);
+            }
+            let uses_c = matches!(
+                insn.imm,
+                super::array_op::INSERT
+                    | super::array_op::REMOVE_AT
+                    | super::array_op::SWAP
+                    | super::array_op::TRUNCATE
+            );
+            let c_conflicts_a = matches!(
+                insn.imm,
+                super::array_op::INSERT | super::array_op::REMOVE_AT | super::array_op::TRUNCATE
+            );
+            if insn.a == insn.b
+                || (uses_c && insn.b == insn.c)
+                || (c_conflicts_a && insn.a == insn.c)
+            {
+                return fail(at, E::ReuseRange);
+            }
+        }
         if insn.op == Opcode::NewArray && insn.c > 2 {
             return fail(at, E::ReuseRange);
         }
@@ -362,12 +426,26 @@ pub fn validate<'a>(
             if insn.imm
                 & !(perceus_call::BORROW_MASK
                     | perceus_call::BORROW_ONLY
-                    | perceus_call::TREE_RETURN)
+                    | perceus_call::TREE_RETURN
+                    | perceus_call::METHOD
+                    | perceus_call::UNIQUE_RETURN
+                    | perceus_call::DROP_MASK)
                 != 0
             {
                 return fail(at, E::Flags);
             }
+            let drop_mask =
+                ((insn.imm & perceus_call::DROP_MASK) >> perceus_call::DROP_SHIFT) as u8;
+            if ((insn.imm & (perceus_call::METHOD | perceus_call::UNIQUE_RETURN)) != 0
+                || drop_mask != 0)
+                && (insn.imm & perceus_call::BORROW_ONLY) == 0
+            {
+                return fail(at, E::Flags);
+            }
             let borrow_mask = (insn.imm & perceus_call::BORROW_MASK) as u8;
+            if (drop_mask & !borrow_mask) != 0 {
+                return fail(at, E::Flags);
+            }
             let valid_mask = if insn.c >= 8 {
                 0xffu8
             } else {
@@ -481,7 +559,12 @@ const fn is_local_borrow(s: u8) -> bool {
 }
 
 #[inline]
-fn join_state(a: u8, b: u8) -> u8 {
+const fn is_local_borrow_or_poison(s: u8) -> bool {
+    is_local_borrow(s) || s == STATE_POISON
+}
+
+#[inline]
+fn join_state(a: u8, b: u8, tree_borrow: bool) -> u8 {
     if a == b {
         return a;
     }
@@ -511,7 +594,13 @@ fn join_state(a: u8, b: u8) -> u8 {
             STATE_UNIQUE_TREE
         }
         (STATE_BORROWED_PARAM, STATE_BORROWED_LOCAL)
-        | (STATE_BORROWED_LOCAL, STATE_BORROWED_PARAM) => STATE_BORROWED_LOCAL,
+        | (STATE_BORROWED_LOCAL, STATE_BORROWED_PARAM) => {
+            if tree_borrow {
+                STATE_BORROWED_TREE
+            } else {
+                STATE_BORROWED_LOCAL
+            }
+        }
         (STATE_BORROWED_PARAM, STATE_BORROWED_TREE)
         | (STATE_BORROWED_TREE, STATE_BORROWED_PARAM)
         | (STATE_BORROWED_LOCAL, STATE_BORROWED_TREE)
@@ -536,6 +625,7 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
                         | Opcode::TakeUniqueSlot
                         | Opcode::TakeUniqueElem
                         | Opcode::ReuseArrayWith
+                        | Opcode::ReuseArrayOp
                         | Opcode::CallPerceus
                         | Opcode::NewPerceus
                         | Opcode::BorrowReg
@@ -548,10 +638,23 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
         return Ok(());
     }
 
+    const MAX_OWNERSHIP_CELLS: usize = 16 * 1024 * 1024;
+    const MAX_RET_CELLS: usize = 2 * 1024 * 1024;
+
     let len = unit.code.len();
     let regs = unit.register_count as usize;
+    let Some(cells) = len.checked_mul(regs) else {
+        return fail(None, ValidateErrorKind::LayoutOverflow);
+    };
+    if cells > MAX_OWNERSHIP_CELLS {
+        return fail(None, ValidateErrorKind::LayoutOverflow);
+    }
+    let has_ret = unit.code.iter().any(|insn| insn.op == Opcode::Ret);
+    if has_ret && cells > MAX_RET_CELLS {
+        return fail(None, ValidateErrorKind::LayoutOverflow);
+    }
     let mut visited = vec![false; len];
-    let mut states = vec![STATE_PRIMITIVE; len * regs];
+    let mut states = vec![STATE_PRIMITIVE; cells];
     let mut current = vec![STATE_PRIMITIVE; regs];
 
     // Entry state at PC 0: `this` and formal parameters start `Safe`, refined by:
@@ -581,14 +684,31 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
         }
     }
 
-    // Pre-collect Gosub return PCs so `Ret` propagates abstract states soundly.
-    let gosub_returns: Vec<usize> = unit
-        .code
-        .iter()
-        .enumerate()
-        .filter_map(|(pc, insn)| (insn.op == Opcode::Gosub && pc + 1 < len).then_some(pc + 1))
-        .collect();
+    // Pre-collect Gosub sites (`pc -> gosub_index`, `gosub_index -> pc + 1`) so `Ret`
+    // propagates abstract states along exact return-address registers (and soundly falls
+    // back to all PCs if an arbitrary `int32` ever reaches `Ret`).
+    let mut gosub_returns: Vec<usize> = Vec::new();
+    let mut gosub_index_at: Vec<u32> = if has_ret {
+        vec![u32::MAX; len]
+    } else {
+        Vec::new()
+    };
+    if has_ret {
+        for (pc, insn) in unit.code.iter().enumerate() {
+            if insn.op == Opcode::Gosub && pc + 1 < len {
+                gosub_index_at[pc] = gosub_returns.len() as u32;
+                gosub_returns.push(pc + 1);
+            }
+        }
+    }
+    let mut ret_states: Vec<u64> = if has_ret { vec![0; cells] } else { Vec::new() };
+    let mut spill_ret_states: Vec<u64> = if has_ret { vec![0; len] } else { Vec::new() };
+    let mut current_ret: Vec<u64> = if has_ret { vec![0; regs] } else { Vec::new() };
+    if has_ret {
+        ret_states[..bound].fill(RET_UNKNOWN);
+    }
 
+    let tree_borrow = (unit.perceus_flags & perceus_flags::TREE_BORROW) != 0;
     let mut changed = true;
     while changed {
         changed = false;
@@ -598,6 +718,11 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
             }
             let base = pc * regs;
             current.copy_from_slice(&states[base..base + regs]);
+            let mut current_spill_ret = 0u64;
+            if has_ret {
+                current_ret.copy_from_slice(&ret_states[base..base + regs]);
+                current_spill_ret = spill_ret_states[pc];
+            }
 
             // Propagate pre-instruction state along any covering exception handlers
             // (an instruction might throw before completing its destination write).
@@ -614,9 +739,28 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
                         } else {
                             current[r]
                         };
-                        let joined = join_state(states[tbase + r], incoming);
+                        let joined = join_state(states[tbase + r], incoming, tree_borrow);
                         if joined != states[tbase + r] {
                             states[tbase + r] = joined;
+                            h_changed = true;
+                        }
+                    }
+                    if has_ret {
+                        for r in 0..regs {
+                            let incoming_ret = if r == handler.register as usize {
+                                RET_UNKNOWN
+                            } else {
+                                current_ret[r]
+                            };
+                            let joined_ret = ret_states[tbase + r] | incoming_ret;
+                            if joined_ret != ret_states[tbase + r] {
+                                ret_states[tbase + r] = joined_ret;
+                                h_changed = true;
+                            }
+                        }
+                        let joined_spill = spill_ret_states[t] | current_spill_ret;
+                        if joined_spill != spill_ret_states[t] {
+                            spill_ret_states[t] = joined_spill;
                             h_changed = true;
                         }
                     }
@@ -627,8 +771,16 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
             }
 
             step_ownership(unit, pc, &unit.code[pc], &mut current)?;
+            if has_ret {
+                step_ret_targets(
+                    &unit.code[pc],
+                    gosub_index_at[pc],
+                    &mut current_ret,
+                    &mut current_spill_ret,
+                );
+            }
 
-            let mut merge = |target: usize, state: &[u8]| {
+            let mut merge = |target: usize, state: &[u8], ret_state: &[u64], spill_ret: u64| {
                 if target >= len {
                     return;
                 }
@@ -636,9 +788,23 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
                 let mut t_changed = !visited[target];
                 visited[target] = true;
                 for r in 0..regs {
-                    let joined = join_state(states[tbase + r], state[r]);
+                    let joined = join_state(states[tbase + r], state[r], tree_borrow);
                     if joined != states[tbase + r] {
                         states[tbase + r] = joined;
+                        t_changed = true;
+                    }
+                }
+                if has_ret {
+                    for r in 0..regs {
+                        let joined_ret = ret_states[tbase + r] | ret_state[r];
+                        if joined_ret != ret_states[tbase + r] {
+                            ret_states[tbase + r] = joined_ret;
+                            t_changed = true;
+                        }
+                    }
+                    let joined_spill = spill_ret_states[target] | spill_ret;
+                    if joined_spill != spill_ret_states[target] {
+                        spill_ret_states[target] = joined_spill;
                         t_changed = true;
                     }
                 }
@@ -649,27 +815,46 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
 
             let insn = unit.code[pc];
             match insn.op {
-                Opcode::Jmp | Opcode::JmpBack => merge(insn.imm as usize, &current),
+                Opcode::Jmp | Opcode::JmpBack => {
+                    merge(insn.imm as usize, &current, &current_ret, current_spill_ret)
+                }
                 Opcode::Gosub => {
-                    merge(insn.imm as usize, &current);
+                    merge(insn.imm as usize, &current, &current_ret, current_spill_ret);
                 }
                 Opcode::Ret => {
-                    for &ret_pc in &gosub_returns {
-                        merge(ret_pc, &current);
+                    let mask = current_ret[insn.a as usize];
+                    if (mask & RET_UNKNOWN) != 0 {
+                        for target in 0..len {
+                            merge(target, &current, &current_ret, current_spill_ret);
+                        }
+                    } else {
+                        let mut bits = mask & !(RET_UNKNOWN | RET_OVERFLOW_GOSUB);
+                        while bits != 0 {
+                            let idx = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            if let Some(&ret_pc) = gosub_returns.get(idx) {
+                                merge(ret_pc, &current, &current_ret, current_spill_ret);
+                            }
+                        }
+                        if (mask & RET_OVERFLOW_GOSUB) != 0 {
+                            for &ret_pc in gosub_returns.iter().skip(62) {
+                                merge(ret_pc, &current, &current_ret, current_spill_ret);
+                            }
+                        }
                     }
                 }
                 Opcode::ForInNext => {
                     // Exhausted enumeration falls through without writing `insn.a`.
                     if pc + 1 < len {
-                        merge(pc + 1, &current);
+                        merge(pc + 1, &current, &current_ret, current_spill_ret);
                     }
                     // Non-exhausted enumeration writes the string key to `insn.a` and jumps to `imm`.
                     let mut taken = current.clone();
                     let dst = insn.a as usize;
                     if dst < taken.len() {
-                        let was_bl = is_local_borrow(taken[dst]);
+                        let was_bl = is_local_borrow_or_poison(taken[dst]);
                         taken[dst] = STATE_SAFE;
-                        if was_bl && !taken.iter().any(|&s| is_local_borrow(s)) {
+                        if was_bl && !taken.iter().any(|&s| is_local_borrow_or_poison(s)) {
                             for s in &mut taken {
                                 if *s == STATE_UNIQUE_FROZEN {
                                     *s = STATE_MAYBE_UNIQUE;
@@ -677,7 +862,15 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
                             }
                         }
                     }
-                    merge(insn.imm as usize, &taken);
+                    if has_ret {
+                        let mut taken_ret = current_ret.clone();
+                        if dst < taken_ret.len() {
+                            taken_ret[dst] = 0;
+                        }
+                        merge(insn.imm as usize, &taken, &taken_ret, current_spill_ret);
+                    } else {
+                        merge(insn.imm as usize, &taken, &current_ret, current_spill_ret);
+                    }
                 }
                 Opcode::Return
                 | Opcode::Throw
@@ -685,10 +878,10 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
                 | Opcode::ThrowReference => {}
                 _ => {
                     if insn.has_target() {
-                        merge(insn.imm as usize, &current);
+                        merge(insn.imm as usize, &current, &current_ret, current_spill_ret);
                     }
                     if pc + 1 < len {
-                        merge(pc + 1, &current);
+                        merge(pc + 1, &current, &current_ret, current_spill_ret);
                     }
                 }
             }
@@ -708,6 +901,202 @@ fn verify_ownership(unit: &CodeUnit) -> Result<(), ValidateError> {
     Ok(())
 }
 
+/// Bit 62: `Gosub` site at index `>= 62` in `gosub_returns`.
+const RET_OVERFLOW_GOSUB: u64 = 1u64 << 62;
+/// Bit 63: register may hold an arbitrary `int32` not originating from `Gosub`.
+const RET_UNKNOWN: u64 = 1u64 << 63;
+
+fn step_ret_targets(insn: &Insn, gosub_idx: u32, ret_mask: &mut [u64], spill_ret: &mut u64) {
+    use Opcode as O;
+    let a = insn.a as usize;
+    let b = insn.b as usize;
+    let c = insn.c as usize;
+    if insn.op.format() == Format::Call {
+        if b < ret_mask.len() {
+            ret_mask[b..].fill(RET_UNKNOWN);
+        }
+        if a < ret_mask.len() {
+            ret_mask[a] = RET_UNKNOWN;
+        }
+        return;
+    }
+    match insn.op {
+        O::Gosub => {
+            if a < ret_mask.len() {
+                ret_mask[a] = if gosub_idx < 62 {
+                    1u64 << gosub_idx
+                } else {
+                    RET_OVERFLOW_GOSUB
+                };
+            }
+        }
+        O::Mov | O::BorrowReg => {
+            if a < ret_mask.len() && b < ret_mask.len() {
+                ret_mask[a] = ret_mask[b];
+            }
+        }
+        O::MoveUnique => {
+            if a < ret_mask.len() && b < ret_mask.len() {
+                let v = ret_mask[b];
+                if a != b {
+                    ret_mask[b] = 0;
+                }
+                ret_mask[a] = v;
+            }
+        }
+        O::Swap => {
+            if a < ret_mask.len() && b < ret_mask.len() {
+                ret_mask.swap(a, b);
+            }
+        }
+        O::StoreSlot => {
+            if a < ret_mask.len() {
+                *spill_ret |= ret_mask[a];
+            }
+        }
+        O::LoadSlot => {
+            if a < ret_mask.len() {
+                ret_mask[a] = *spill_ret;
+            }
+        }
+        O::LoadUndefined
+        | O::LoadNull
+        | O::LoadTrue
+        | O::LoadFalse
+        | O::LoadEmpty
+        | O::DropReg
+        | O::NewObjectLit
+        | O::NewObject
+        | O::NewArray
+        | O::NewArrayK
+        | O::NewPackedStruct
+        | O::NewRegExp
+        | O::MakeClosure
+        | O::ConcatN => {
+            if a < ret_mask.len() {
+                ret_mask[a] = 0;
+            }
+        }
+        O::ReuseObjectLit
+        | O::ReuseSpreadLit
+        | O::ReusePackedStruct
+        | O::ReuseArrayWith
+        | O::ReuseArrayOp => {
+            if b < ret_mask.len() {
+                ret_mask[b] = 0;
+            }
+            if a < ret_mask.len() {
+                ret_mask[a] = 0;
+            }
+        }
+        O::TakeUniqueSlot | O::TakeUniqueElem => {
+            if b < ret_mask.len() {
+                ret_mask[b] = 0;
+            }
+            if a < ret_mask.len() {
+                ret_mask[a] = RET_UNKNOWN;
+            }
+        }
+        O::EscapeReg
+        | O::CheckInit
+        | O::CheckCellInit
+        | O::CheckCtor
+        | O::FinishObjectLit
+        | O::InitField
+        | O::SetPackedSlot
+        | O::Jmp
+        | O::JmpBack
+        | O::InitialYield
+        | O::AsyncStart
+        | O::Return
+        | O::Ret
+        | O::ForInNext
+        | O::SetField
+        | O::DefineField
+        | O::SetElem
+        | O::DefineElem
+        | O::SetGlobal
+        | O::DefineGlobal
+        | O::DeclareGlobal
+        | O::DeclareGlobalLet
+        | O::DeclareGlobalConst
+        | O::CheckGlobalVar
+        | O::CheckGlobalLexical
+        | O::StoreCell
+        | O::StoreCaptured
+        | O::ClearCell
+        | O::SetProto
+        | O::DefineMethod
+        | O::DefineMethodComputed
+        | O::SetFunctionName
+        | O::ThrowType
+        | O::ThrowReference
+        | O::ThrowConstAssign
+        | O::IterClose
+        | O::IterCloseThrow
+        | O::IterCheckObject
+        | O::InstallFields
+        | O::InitFields
+        | O::RunStaticInit
+        | O::CallStaticBlock
+        | O::PutSuperValue
+        | O::InitThisCell
+        | O::InitThisCaptured
+        | O::SetHomeObject
+        | O::NamePrivateMethod
+        | O::PutPrivate
+        | O::DefinePrivate
+        | O::CallPrivateSetter
+        | O::CopyData
+        | O::CopyDataExcluded
+        | O::PutRef
+        | O::Throw => {}
+        #[cfg(feature = "f32")]
+        O::SetF32Elem => {}
+        O::AppendSpread => {
+            if b < ret_mask.len() {
+                ret_mask[b] = RET_UNKNOWN;
+            }
+        }
+        O::IterStart | O::IterStartAsync => {
+            for off in 0..3 {
+                if a + off < ret_mask.len() {
+                    ret_mask[a + off] = 0;
+                }
+            }
+        }
+        O::IterNext | O::IterResult => {
+            if a < ret_mask.len() {
+                ret_mask[a] = RET_UNKNOWN;
+            }
+            if c < ret_mask.len() {
+                ret_mask[c] = 0;
+            }
+        }
+        O::IterCall | O::Yield | O::YieldStar => {
+            if a < ret_mask.len() {
+                ret_mask[a] = RET_UNKNOWN;
+            }
+            if a + 1 < ret_mask.len() {
+                ret_mask[a + 1] = 0;
+            }
+        }
+        O::MakeClass => {
+            if a < ret_mask.len() {
+                ret_mask[a] = 0;
+            }
+            if b < ret_mask.len() {
+                ret_mask[b] = 0;
+            }
+        }
+        _ => {
+            if !insn.has_target() && a < ret_mask.len() {
+                ret_mask[a] = RET_UNKNOWN;
+            }
+        }
+    }
+}
+
 fn step_ownership(
     unit: &CodeUnit,
     pc: usize,
@@ -724,6 +1113,20 @@ fn step_ownership(
             Ok(())
         }
     };
+    let check_safe_or_borrowed = |state: &[u8], r: usize| -> Result<(), ValidateError> {
+        if matches!(
+            state[r],
+            STATE_PRIMITIVE
+                | STATE_SAFE
+                | STATE_BORROWED_PARAM
+                | STATE_BORROWED_LOCAL
+                | STATE_BORROWED_TREE
+        ) {
+            Ok(())
+        } else {
+            fail(at, E::UnescapedUnique(r as u32))
+        }
+    };
     let check_not_poison = |state: &[u8], r: usize| -> Result<(), ValidateError> {
         if state[r] >= STATE_CLOBBERED {
             fail(at, E::UnescapedUnique(r as u32))
@@ -733,14 +1136,14 @@ fn step_ownership(
     };
     let check_no_borrowed_local = |state: &[u8], skip: usize| -> Result<(), ValidateError> {
         for (r, &s) in state.iter().enumerate() {
-            if r != skip && (is_local_borrow(s) || s == STATE_POISON) {
+            if r != skip && is_local_borrow_or_poison(s) {
                 return fail(at, E::UnescapedUnique(r as u32));
             }
         }
         Ok(())
     };
     let maybe_unfreeze = |state: &mut [u8]| {
-        if !state.iter().any(|&s| is_local_borrow(s)) {
+        if !state.iter().any(|&s| is_local_borrow_or_poison(s)) {
             for s in state.iter_mut() {
                 if *s == STATE_UNIQUE_FROZEN {
                     *s = STATE_MAYBE_UNIQUE;
@@ -750,9 +1153,9 @@ fn step_ownership(
     };
     let set = |state: &mut [u8], r: u8, s: u8| {
         if (r as usize) < state.len() {
-            let was_borrowed_local = is_local_borrow(state[r as usize]);
+            let was_borrowed_local = is_local_borrow_or_poison(state[r as usize]);
             state[r as usize] = s;
-            if was_borrowed_local && !is_local_borrow(s) {
+            if was_borrowed_local && !is_local_borrow_or_poison(s) {
                 maybe_unfreeze(state);
             }
         }
@@ -1120,11 +1523,78 @@ fn step_ownership(
             set(state, insn.b, STATE_PRIMITIVE);
             set(state, insn.a, STATE_UNIQUE_TREE);
         }
+        O::ReuseArrayOp => {
+            let cand = state[insn.b as usize];
+            if !matches!(
+                cand,
+                STATE_PRIMITIVE
+                    | STATE_SAFE
+                    | STATE_MAYBE_UNIQUE
+                    | STATE_UNIQUE_PARENT
+                    | STATE_UNIQUE_TREE
+            ) {
+                return fail(at, E::UnescapedUnique(insn.b as u32));
+            }
+            if is_parent_or_tree(cand) {
+                check_no_borrowed_local(state, insn.b as usize)?;
+            }
+            match insn.imm {
+                super::array_op::PUSH => {
+                    let val = state[insn.a as usize];
+                    if !matches!(
+                        val,
+                        STATE_PRIMITIVE
+                            | STATE_SAFE
+                            | STATE_MAYBE_UNIQUE
+                            | STATE_UNIQUE_PARENT
+                            | STATE_UNIQUE_TREE
+                    ) {
+                        return fail(at, E::UnescapedUnique(insn.a as u32));
+                    }
+                    if is_parent_or_tree(val) {
+                        check_no_borrowed_local(state, insn.a as usize)?;
+                    }
+                }
+                super::array_op::POP => {
+                    check_safe(state, insn.a as usize)?;
+                }
+                super::array_op::INSERT => {
+                    check_safe(state, insn.c as usize)?;
+                    let val = state[insn.a as usize];
+                    if !matches!(
+                        val,
+                        STATE_PRIMITIVE
+                            | STATE_SAFE
+                            | STATE_MAYBE_UNIQUE
+                            | STATE_UNIQUE_PARENT
+                            | STATE_UNIQUE_TREE
+                    ) {
+                        return fail(at, E::UnescapedUnique(insn.a as u32));
+                    }
+                    if is_parent_or_tree(val) {
+                        check_no_borrowed_local(state, insn.a as usize)?;
+                    }
+                }
+                super::array_op::REMOVE_AT | super::array_op::TRUNCATE | super::array_op::SWAP => {
+                    check_safe(state, insn.c as usize)?;
+                    check_safe(state, insn.a as usize)?;
+                }
+                _ => return fail(at, E::Flags),
+            }
+            set(state, insn.b, STATE_PRIMITIVE);
+            set(state, insn.a, STATE_UNIQUE_TREE);
+        }
         O::CallPerceus => {
-            let callee = insn.b as usize;
+            let method = (insn.imm & perceus_call::METHOD) != 0;
+            if method {
+                check_safe(state, insn.b as usize)?;
+            }
+            let callee = insn.b as usize + usize::from(method);
             check_safe(state, callee)?;
             let argc = insn.c as usize;
             let borrow_mask = (insn.imm & perceus_call::BORROW_MASK) as u8;
+            let drop_mask =
+                ((insn.imm & perceus_call::DROP_MASK) >> perceus_call::DROP_SHIFT) as u8;
             let borrow_only = (insn.imm & perceus_call::BORROW_ONLY) != 0;
             let tree_return = (insn.imm & perceus_call::TREE_RETURN) != 0;
             let linear_arg0 = !borrow_only && argc >= 1 && (borrow_mask & 1) == 0;
@@ -1144,29 +1614,25 @@ fn step_ownership(
                     if is_parent_or_tree(state[r]) {
                         check_no_borrowed_local(state, r)?;
                     }
-                } else if k < 8 && (borrow_mask & (1 << k)) != 0 {
-                    if !matches!(
-                        state[r],
-                        STATE_PRIMITIVE
-                            | STATE_SAFE
-                            | STATE_BORROWED_PARAM
-                            | STATE_BORROWED_LOCAL
-                            | STATE_BORROWED_TREE
-                    ) {
+                } else if k < 8 && (drop_mask & (1 << k)) != 0 {
+                    if !matches!(state[r], STATE_PRIMITIVE | STATE_SAFE | STATE_MAYBE_UNIQUE) {
                         return fail(at, E::UnescapedUnique(r as u32));
                     }
+                } else if k < 8 && (borrow_mask & (1 << k)) != 0 {
+                    check_safe_or_borrowed(state, r)?;
                 } else {
                     check_safe(state, r)?;
                 }
             }
-            state[callee..].fill(STATE_CLOBBERED);
+            let unique_return = (insn.imm & perceus_call::UNIQUE_RETURN) != 0;
+            state[insn.b as usize..].fill(STATE_CLOBBERED);
             maybe_unfreeze(state);
             set(
                 state,
                 insn.a,
-                if borrow_only {
+                if borrow_only && !unique_return {
                     STATE_SAFE
-                } else if tree_return {
+                } else if !borrow_only && tree_return {
                     STATE_UNIQUE_TREE
                 } else {
                     STATE_MAYBE_UNIQUE
@@ -1266,7 +1732,7 @@ fn step_ownership(
         }
         O::ConcatN => {
             for offset in 0..(insn.imm as usize) {
-                check_safe(state, insn.b as usize + offset)?;
+                check_safe_or_borrowed(state, insn.b as usize + offset)?;
             }
             set(
                 state,
@@ -1278,6 +1744,15 @@ fn step_ownership(
                 },
             );
         }
+        O::Add => {
+            check_safe_or_borrowed(state, insn.b as usize)?;
+            check_safe_or_borrowed(state, insn.c as usize)?;
+            set(state, insn.a, STATE_SAFE);
+        }
+        O::AddI => {
+            check_safe_or_borrowed(state, insn.b as usize)?;
+            set(state, insn.a, STATE_SAFE);
+        }
 
         // ---- Moves and constants ----
         O::Mov => {
@@ -1286,8 +1761,15 @@ fn step_ownership(
             set(state, insn.a, src);
         }
         O::Swap => {
-            check_safe(state, insn.a as usize)?;
-            check_safe(state, insn.b as usize)?;
+            if (unit.has(flags::PERCEUS_UNIQUE) && (insn.a == 1 || insn.b == 1))
+                || (unit.has(flags::PERCEUS_CTOR) && (insn.a == 0 || insn.b == 0))
+            {
+                check_safe(state, insn.a as usize)?;
+                check_safe(state, insn.b as usize)?;
+            } else {
+                check_not_poison(state, insn.a as usize)?;
+                check_not_poison(state, insn.b as usize)?;
+            }
             state.swap(insn.a as usize, insn.b as usize);
         }
         O::LoadInt | O::LoadUndefined | O::LoadNull | O::LoadTrue | O::LoadFalse | O::LoadEmpty => {
@@ -1509,7 +1991,13 @@ fn step_ownership(
                             | O::Await
                             | O::Throw
                     ) {
-                        let count = if insn.op == O::PutSuperValue { 4 } else { 1 };
+                        let count = if insn.op == O::PutSuperValue {
+                            4
+                        } else if insn.op == O::IterClose {
+                            3
+                        } else {
+                            1
+                        };
                         for offset in 0..count {
                             if (insn.a as usize + offset) < state.len() {
                                 check_safe(state, insn.a as usize + offset)?;
@@ -1522,29 +2010,35 @@ fn step_ownership(
                 }
                 Format::AB | Format::ABInt | Format::ABKey => {
                     // Opcodes that also read `a` (as target object/cell/value):
-                    if matches!(
-                        insn.op,
-                        O::SetField
-                            | O::DefineField
-                            | O::StoreCell
-                            | O::StoreSlot
-                            | O::SetProto
-                            | O::DefineMethod
-                            | O::SetFunctionName
-                            | O::IterCloseThrow
-                            | O::MakeClass
-                            | O::InitFields
-                            | O::RunStaticInit
-                            | O::InitThis
-                            | O::InitThisCell
-                            | O::CheckDerivedReturn
-                            | O::SetHomeObject
-                            | O::CopyData
-                            | O::PutRef
-                    ) {
+                    if insn.op == O::IterCloseThrow {
+                        for offset in 0..3 {
+                            if (insn.a as usize + offset) < state.len() {
+                                check_safe(state, insn.a as usize + offset)?;
+                            }
+                        }
+                    } else if (insn.op == O::MakeClass && insn.c != 0)
+                        || matches!(
+                            insn.op,
+                            O::SetField
+                                | O::DefineField
+                                | O::StoreCell
+                                | O::StoreSlot
+                                | O::SetProto
+                                | O::DefineMethod
+                                | O::SetFunctionName
+                                | O::InitFields
+                                | O::RunStaticInit
+                                | O::InitThis
+                                | O::InitThisCell
+                                | O::CheckDerivedReturn
+                                | O::SetHomeObject
+                                | O::CopyData
+                                | O::PutRef
+                        )
+                    {
                         check_safe(state, insn.a as usize)?;
                     }
-                    if insn.op == O::GetSuperValue {
+                    if matches!(insn.op, O::GetSuperValue | O::IterNextRaw) {
                         for offset in 0..3 {
                             if (insn.b as usize + offset) < state.len() {
                                 check_safe(state, insn.b as usize + offset)?;
@@ -1574,8 +2068,21 @@ fn step_ownership(
                     ) {
                         check_safe(state, insn.a as usize)?;
                     }
-                    check_safe(state, insn.b as usize)?;
-                    check_safe(state, insn.c as usize)?;
+                    if matches!(
+                        insn.op,
+                        O::IterNext | O::IterResult | O::IterCallNext | O::IterCall
+                    ) {
+                        for offset in 0..3 {
+                            if (insn.b as usize + offset) < state.len() {
+                                check_safe(state, insn.b as usize + offset)?;
+                            }
+                        }
+                    } else {
+                        check_safe(state, insn.b as usize)?;
+                    }
+                    if !matches!(insn.op, O::IterNext | O::IterResult) {
+                        check_safe(state, insn.c as usize)?;
+                    }
                 }
                 Format::ABRange => {
                     for offset in 0..(insn.imm as usize) {

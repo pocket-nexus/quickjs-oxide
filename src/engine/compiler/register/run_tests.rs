@@ -236,6 +236,7 @@ const NOT_EMITTED: &[Opcode] = &[
     Opcode::TakeUniqueSlot,
     Opcode::TakeUniqueElem,
     Opcode::ReuseArrayWith,
+    Opcode::ReuseArrayOp,
     // TypeScript `: f32` / `: Float32Array` specialized single-precision opcodes
     // are only emitted for `.ts`/`.mts` sources when `--features f32` is enabled;
     // `ts_f32_corpus_covers_every_f32_opcode` below verifies every one of them.

@@ -175,6 +175,13 @@ pub(in crate::engine::compiler) enum IrOp {
         scope: ScopeId,
         access: PrivateFieldAccess,
     },
+    /// JSX View Description expression root (`FrontEndJsxNode` index in `FunctionTree::jsx_views`).
+    #[cfg(feature = "ui")]
+    #[allow(dead_code)]
+    UiJsx(u32),
+    /// Zero-instruction UI dialect marker (`UiMarkKind` index in `UiModuleMeta::marks`).
+    #[cfg(feature = "ui")]
+    UiMark(u32),
 }
 
 #[derive(Debug)]
@@ -244,6 +251,10 @@ impl IrOp {
                 PrivateFieldAccess::Put => (2, 0),
                 PrivateFieldAccess::Define => (2, 1),
             },
+            #[cfg(feature = "ui")]
+            Self::UiJsx(_) => (0, 1),
+            #[cfg(feature = "ui")]
+            Self::UiMark(_) => (0, 0),
         }
     }
 }

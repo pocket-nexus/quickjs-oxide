@@ -1,0 +1,396 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Perceus-UI · M5Stack StopWatch Factory Simulator</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="workbench">
+      <!-- Top Studio Header Bar -->
+      <header class="topbar">
+        <div class="topbar-brand">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <div class="brand-copy">
+            <h1>Perceus-UI · M5Stack StopWatch Factory</h1>
+            <span class="brand-sub">C152 466×466 Circular AMOLED · Dual-Mode Runtime Bench</span>
+          </div>
+        </div>
+
+        <div class="topbar-controls">
+          <div class="segmented" role="group" aria-label="Runtime Mode">
+            <button id="mode-js-btn" class="seg-btn is-active" type="button">
+              <span class="seg-tag">Route 1</span>
+              <span>Pure Browser JS</span>
+            </button>
+            <button id="mode-wasm-btn" class="seg-btn" type="button">
+              <span class="seg-tag">Route 2</span>
+              <span>WASM Simulator (.oxc)</span>
+            </button>
+          </div>
+
+          <label class="checkbox-pill" title="Encode Model JSON before switching engines and mount the new engine with it">
+            <input id="preserve-model-toggle" type="checkbox" checked />
+            <span>Preserve Model on Switch</span>
+          </label>
+
+          <div class="action-group">
+            <button id="btn-cold-reset" class="btn btn-subtle" type="button">Cold Reset</button>
+            <button id="btn-pause-resume" class="btn btn-subtle" type="button">Pause</button>
+            <button id="btn-step-once" class="btn btn-subtle" type="button" disabled>Step 1 Frame</button>
+          </div>
+        </div>
+
+        <div class="status-pill" aria-live="polite">
+          <span id="status-engine-badge" class="engine-badge engine-js">JS Runtime</span>
+          <span class="status-sep">·</span>
+          <span class="status-meta">schema <code id="status-schema">v1</code></span>
+          <span class="status-sep">·</span>
+          <span class="status-meta">scene <code id="status-checksum">0x00000000</code></span>
+        </div>
+      </header>
+
+      <!-- Main 3-Column Studio Workspace -->
+      <main class="studio-grid">
+        <!-- Left Column: Hardware Peripherals -->
+        <aside class="panel panel-hw" aria-label="Hardware Peripherals">
+          <div class="panel-header">
+            <h2>Hardware Peripherals</h2>
+            <span class="panel-badge">C152 Board</span>
+          </div>
+
+          <!-- Physical Button Deck -->
+          <section class="hw-card">
+            <div class="card-title-row">
+              <h3>Physical Buttons</h3>
+              <span class="hint-text">Hold or keys A / B / H / Esc</span>
+            </div>
+            <div class="button-deck">
+              <button class="hw-btn hw-btn-a" type="button" data-hw-btn="KEY_A">
+                <span class="hw-btn-label">KEY A</span>
+                <span class="hw-btn-kbd">A</span>
+              </button>
+              <button class="hw-btn hw-btn-b" type="button" data-hw-btn="KEY_B">
+                <span class="hw-btn-label">KEY B</span>
+                <span class="hw-btn-kbd">B</span>
+              </button>
+              <button class="hw-btn hw-btn-home" type="button" data-hw-btn="HOME">
+                <span class="hw-btn-label">A + B (Home)</span>
+                <span class="hw-btn-kbd">H</span>
+              </button>
+              <button class="hw-btn hw-btn-back" type="button" data-hw-btn="BACK">
+                <span class="hw-btn-label">Back</span>
+                <span class="hw-btn-kbd">Esc</span>
+              </button>
+            </div>
+          </section>
+
+          <!-- BMI270 6-Axis IMU -->
+          <section class="hw-card">
+            <div class="card-title-row">
+              <h3>BMI270 6-Axis IMU</h3>
+              <span id="imu-stream-badge" class="stream-badge is-idle">IDLE</span>
+            </div>
+            <div class="hw-row-between">
+              <label class="toggle-inline">
+                <input id="imu-auto-wave" type="checkbox" checked />
+                <span>Auto-Wave Motion (60 Hz)</span>
+              </label>
+              <span id="imu-sample-count" class="mono-muted">0 samples</span>
+            </div>
+            <div class="slider-field">
+              <div class="slider-label-row">
+                <label for="imu-tilt-x">Tilt X (ax)</label>
+                <code id="imu-tilt-x-val">0.00g</code>
+              </div>
+              <input id="imu-tilt-x" type="range" min="-1" max="1" step="0.02" value="0" />
+            </div>
+            <div class="slider-field">
+              <div class="slider-label-row">
+                <label for="imu-tilt-y">Tilt Y (ay)</label>
+                <code id="imu-tilt-y-val">0.00g</code>
+              </div>
+              <input id="imu-tilt-y" type="range" min="-1" max="1" step="0.02" value="0" />
+            </div>
+          </section>
+
+          <!-- M5PM1 PMIC Power -->
+          <section class="hw-card">
+            <div class="card-title-row">
+              <h3>M5PM1 PMIC Power</h3>
+              <span id="power-stream-badge" class="stream-badge is-idle">IDLE</span>
+            </div>
+            <div class="slider-field">
+              <div class="slider-label-row">
+                <label for="pmic-battery">Battery SoC</label>
+                <code id="pmic-battery-val">96% · 4158 mV</code>
+              </div>
+              <input id="pmic-battery" type="range" min="5" max="100" step="1" value="96" />
+            </div>
+            <label class="toggle-inline">
+              <input id="pmic-charging" type="checkbox" />
+              <span>USB-C Charging Connected</span>
+            </label>
+
+            <div class="meter-group">
+              <div class="meter-row">
+                <span>AMOLED Brightness</span>
+                <code id="pmic-brightness-val">80%</code>
+              </div>
+              <div class="meter-track">
+                <div id="pmic-brightness-bar" class="meter-fill meter-cyan" style="width: 80%"></div>
+              </div>
+              <div class="meter-row">
+                <span>ES8311 Volume</span>
+                <code id="pmic-volume-val">70%</code>
+              </div>
+              <div class="meter-track">
+                <div id="pmic-volume-bar" class="meter-fill meter-amber" style="width: 70%"></div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Audio & Haptics -->
+          <section class="hw-card">
+            <div class="card-title-row">
+              <h3>Audio &amp; Haptics</h3>
+              <span class="hint-text">ES8311 + M5IOE1</span>
+            </div>
+            <label class="toggle-inline">
+              <input id="hw-audio-toggle" type="checkbox" />
+              <span>WebAudio Buzzer Output</span>
+            </label>
+            <div class="indicator-grid">
+              <div class="indicator-box">
+                <span id="hw-buzzer-led" class="led"></span>
+                <div class="indicator-copy">
+                  <span class="indicator-name">Buzzer</span>
+                  <code id="hw-buzzer-status" class="indicator-val">Idle</code>
+                </div>
+              </div>
+              <div class="indicator-box">
+                <span id="hw-vibe-led" class="led"></span>
+                <div class="indicator-copy">
+                  <span class="indicator-name">Haptic Motor</span>
+                  <code id="hw-vibe-status" class="indicator-val">Idle</code>
+                </div>
+              </div>
+            </div>
+          </section>
+        </aside>
+
+        <!-- Center Column: 466x466 Circular M5Stack StopWatch Casing -->
+        <section class="watch-stage" aria-label="M5Stack StopWatch Display">
+          <div class="bezel-wrapper">
+            <div id="watch-bezel" class="watch-bezel">
+              <!-- Side Hardware Button Accents on the Casing -->
+              <button
+                class="bezel-nub bezel-nub-a"
+                type="button"
+                data-hw-btn="KEY_A"
+                title="Physical KEY A (Yellow · shortcut A)"
+              >
+                <span>KEY A</span>
+              </button>
+              <button
+                class="bezel-nub bezel-nub-b"
+                type="button"
+                data-hw-btn="KEY_B"
+                title="Physical KEY B (Blue · shortcut B)"
+              >
+                <span>KEY B</span>
+              </button>
+
+              <!-- Outer Bezel Markings -->
+              <div class="bezel-ring" aria-hidden="true">
+                <span class="bezel-brand">M5STACK · STOPWATCH C152</span>
+                <span class="bezel-res">466×466 AMOLED</span>
+              </div>
+
+              <!-- Exact 466x466 Perceus-UI Mount Surface -->
+              <div class="screen-housing">
+                <div id="screen" class="watch-screen" aria-label="466x466 Watch AMOLED"></div>
+                <div id="screen-overlay" class="screen-overlay is-hidden" role="status">
+                  <div id="screen-overlay-msg" class="overlay-card"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="gesture-strip">
+            <span><strong>Touch:</strong> Tap controls · Drag sliders &amp; Settings scroll · Swipe Launcher ←/→ or ↓ for Status Drawer</span>
+            <span class="gesture-sep">·</span>
+            <span><strong>Keys:</strong> <kbd>A</kbd> Key A · <kbd>B</kbd> Key B · <kbd>H</kbd> Home (A+B) · <kbd>Esc</kbd> Back</span>
+          </div>
+        </section>
+
+        <!-- Right Column: Live Perceus-UI DevTools -->
+        <aside class="panel panel-devtools" aria-label="Perceus-UI DevTools">
+          <div class="panel-header">
+            <h2>Perceus-UI DevTools</h2>
+            <span id="kpi-clock-state" class="panel-badge badge-live">60 Hz LIVE</span>
+          </div>
+
+          <!-- Telemetry KPI Cards -->
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <span class="kpi-label">Tick</span>
+              <code id="kpi-tick" class="kpi-value">0</code>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">Wake / Idle-Skip</span>
+              <div class="kpi-wake-wrap">
+                <span id="kpi-wake-badge" class="wake-pill wake-active">ACTIVE</span>
+                <code id="kpi-wake-detail" class="kpi-sub">wake 0</code>
+              </div>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">Host Ops / Frame</span>
+              <div class="kpi-inline">
+                <code id="kpi-host-ops" class="kpi-value">0</code>
+                <span id="kpi-last-active-ops" class="kpi-sub">last active: 0</span>
+              </div>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">Live DOM Nodes</span>
+              <code id="kpi-live-nodes" class="kpi-value">0</code>
+            </div>
+          </div>
+
+          <!-- WASM VM Telemetry Strip -->
+          <div id="wasm-kpi-section" class="wasm-kpi-strip is-inactive">
+            <div class="wasm-kpi-header">
+              <span>quickjs-oxide WASM VM</span>
+              <span id="kpi-gc-badge" class="gc-badge">N/A (JS Mode)</span>
+            </div>
+            <div class="wasm-kpi-row">
+              <div class="wasm-metric">
+                <span>Instructions</span>
+                <code id="kpi-insns">—</code>
+              </div>
+              <div class="wasm-metric">
+                <span>Alloc Bytes</span>
+                <code id="kpi-alloc-bytes">—</code>
+              </div>
+              <div class="wasm-metric">
+                <span>GC Cycles</span>
+                <code id="kpi-gc-count">—</code>
+              </div>
+            </div>
+          </div>
+
+          <!-- DevTools Tabs -->
+          <div class="tabs-bar" role="tablist">
+            <button class="tab-btn is-active" type="button" role="tab" data-tab="model" aria-selected="true">
+              Model
+            </button>
+            <button class="tab-btn" type="button" role="tab" data-tab="frame-cost" aria-selected="false">
+              Frame Cost
+            </button>
+            <button class="tab-btn" type="button" role="tab" data-tab="ports" aria-selected="false">
+              Ports &amp; HW
+            </button>
+            <button class="tab-btn" type="button" role="tab" data-tab="artifacts" aria-selected="false">
+              Artifacts
+            </button>
+          </div>
+
+          <!-- Tab Content Area -->
+          <div class="tab-body">
+            <!-- Model Tab -->
+            <section id="panel-model" class="tab-panel is-active" role="tabpanel">
+              <div class="tab-toolbar">
+                <span class="hint-text">Live snapshot from <code>encodeModel()</code></span>
+                <button id="btn-copy-model" class="btn btn-xs" type="button">Copy JSON</button>
+              </div>
+              <pre id="model-json-view" class="code-view">{}</pre>
+            </section>
+
+            <!-- Frame Cost Tab -->
+            <section id="panel-frame-cost" class="tab-panel" role="tabpanel">
+              <div class="tab-toolbar">
+                <span class="hint-text">Recent active frames (idle-skipped frames cost 0 ops)</span>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Tick</th>
+                      <th>Ops</th>
+                      <th>Msgs</th>
+                      <th>Binds</th>
+                      <th>Insns</th>
+                      <th>GC</th>
+                    </tr>
+                  </thead>
+                  <tbody id="frame-cost-list">
+                    <tr>
+                      <td colspan="6" class="empty-cell">Waiting for active frames…</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="sub-section-title">Recent Transactions</div>
+              <div id="tx-msg-list" class="log-list compact-log"></div>
+            </section>
+
+            <!-- Ports & HW Tab -->
+            <section id="panel-ports" class="tab-panel" role="tabpanel">
+              <div class="tab-toolbar">
+                <span class="hint-text">Commands, requests &amp; stream lifecycles</span>
+                <button id="btn-clear-ports" class="btn btn-xs" type="button">Clear</button>
+              </div>
+              <div id="ports-log-list" class="log-list"></div>
+            </section>
+
+            <!-- Artifacts Tab -->
+            <section id="panel-artifacts" class="tab-panel" role="tabpanel">
+              <div class="artifact-meta-grid">
+                <div class="artifact-row">
+                  <span>Active Route</span>
+                  <code id="artifact-route">Route 1 · Pure Browser JS</code>
+                </div>
+                <div class="artifact-row">
+                  <span>Bytecode (.oxc)</span>
+                  <code id="artifact-oxc-size">Not loaded yet</code>
+                </div>
+                <div class="artifact-row">
+                  <span>Compiled Styles</span>
+                  <code id="artifact-styles-count">—</code>
+                </div>
+                <div class="artifact-row">
+                  <span>Schema Hash</span>
+                  <code id="artifact-schema-hash">v1</code>
+                </div>
+                <div class="artifact-row">
+                  <span>Scene Checksum</span>
+                  <code id="artifact-checksum">0x00000000</code>
+                </div>
+              </div>
+
+              <div class="route-explainer">
+                <h4>Dual-Mode Equivalence</h4>
+                <p>
+                  <strong>Route 1 (Pure Browser JS)</strong> executes the TypeScript/TSX StopWatch
+                  Factory app directly inside your browser using <code>perceus-ui/browser</code>.
+                </p>
+                <p>
+                  <strong>Route 2 (WASM Simulator)</strong> loads the AOT-compiled
+                  <code>app.oxc</code> bytecode image from <code>qjsc ui build</code> inside
+                  <code>quickjs-oxide</code> WebAssembly, driving the exact same DOM renderer and
+                  hardware ports while reporting retired VM instructions and zero steady-state GC.
+                </p>
+              </div>
+
+              <div class="sub-section-title">manifest.json</div>
+              <pre id="artifact-manifest-view" class="code-view code-view-sm">Loading manifest…</pre>
+            </section>
+          </div>
+        </aside>
+      </main>
+    </div>
+
+    <script type="module" src="./dist/main.js"></script>
+  </body>
+</html>

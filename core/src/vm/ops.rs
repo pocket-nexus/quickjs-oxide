@@ -158,21 +158,22 @@ pub(crate) fn concat(cx: &mut Cx<'_>, a: StringId, b: StringId) -> Result<Value,
 /// Like [`concat`], also reporting whether the returned [`Value`] is a freshly
 /// allocated string record (as opposed to an existing operand returned as-is).
 fn concat_checked(cx: &mut Cx<'_>, a: StringId, b: StringId) -> Result<(Value, bool), Throw> {
+    let any_unique = cx.heap.strings.has_unique()
+        && (cx.heap.strings.rc(a.0) < crate::heap::arena::RC_SATURATED
+            || cx.heap.strings.rc(b.0) < crate::heap::arena::RC_SATURATED);
     let (left_len, right_len) = (cx.heap.string_len(a), cx.heap.string_len(b));
-    if right_len == 0 {
-        let v = Value::string(a);
-        cx.heap.saturate_value_rc(v);
-        return Ok((v, false));
-    }
-    if left_len == 0 {
-        let v = Value::string(b);
-        cx.heap.saturate_value_rc(v);
-        return Ok((v, false));
-    }
-    if left_len + right_len >= ROPE_MIN {
-        if left_len + right_len > MAX_STRING_LEN {
-            return Err(error::string_too_long(cx));
+    if !any_unique {
+        if right_len == 0 {
+            return Ok((Value::string(a), false));
         }
+        if left_len == 0 {
+            return Ok((Value::string(b), false));
+        }
+    }
+    if left_len + right_len > MAX_STRING_LEN {
+        return Err(error::string_too_long(cx));
+    }
+    if !any_unique && left_len + right_len >= ROPE_MIN {
         return cx
             .heap
             .alloc_rope(a, b)
@@ -209,10 +210,11 @@ fn concat_checked(cx: &mut Cx<'_>, a: StringId, b: StringId) -> Result<(Value, b
     alloc_units(cx, &joined).map(|v| (v, true))
 }
 
-/// One operand of a [`concat_n`] join: a string, or a number's digits,
-/// which need no string record of their own.
+/// One operand of a [`concat_n`] join: a string, a static ASCII literal, or
+/// a number's digits, which need no string record of their own.
 enum Piece {
     String(StringId),
+    Static(&'static str),
     Digits(String),
 }
 
@@ -227,6 +229,7 @@ pub(crate) fn concat_n(cx: &mut Cx<'_>, operands: &[Value]) -> Result<(Value, bo
         let mut newly_allocated = false;
         while sum.as_string().is_none() {
             let Some((&next, tail)) = rest.split_first() else {
+                cx.heap.saturate_value_rc(sum);
                 return Ok((sum, newly_allocated));
             };
             sum = add(cx, sum, next)?;
@@ -254,6 +257,7 @@ pub(crate) fn concat_n(cx: &mut Cx<'_>, operands: &[Value]) -> Result<(Value, bo
             };
             len += match &piece {
                 Piece::String(id) => cx.heap.string_len(*id),
+                Piece::Static(text) => text.len(),
                 Piece::Digits(digits) => digits.len(),
             };
             if len > MAX_STRING_LEN {
@@ -262,7 +266,7 @@ pub(crate) fn concat_n(cx: &mut Cx<'_>, operands: &[Value]) -> Result<(Value, bo
             pieces.push(piece);
         }
         let first_len = cx.heap.string_len(first);
-        if len < ROPE_MIN {
+        if len < ROPE_MIN || cx.heap.strings.has_unique() {
             return join(cx, Some(first), &pieces).map(|v| (v, true));
         }
         if len - first_len < ROPE_MIN {
@@ -276,6 +280,7 @@ pub(crate) fn concat_n(cx: &mut Cx<'_>, operands: &[Value]) -> Result<(Value, bo
         for piece in &pieces {
             let next = match piece {
                 Piece::String(id) => *id,
+                Piece::Static(text) => alloc_text(cx, text)?.as_string().unwrap(),
                 Piece::Digits(digits) => alloc_text(cx, digits)?.as_string().unwrap(),
             };
             root(cx, Value::string(next));
@@ -343,7 +348,7 @@ fn join(cx: &mut Cx<'_>, first: Option<StringId>, pieces: &[Piece]) -> Result<Va
         .into_iter()
         .chain(pieces.iter().filter_map(|piece| match piece {
             Piece::String(id) => Some(*id),
-            Piece::Digits(_) => None,
+            Piece::Static(_) | Piece::Digits(_) => None,
         }));
     let one_byte = strings.clone().all(|id| heap.string_is_one_byte(id));
     let (mut bytes, mut units): (Vec<u8>, Vec<u16>) = (Vec::new(), Vec::new());
@@ -354,6 +359,8 @@ fn join(cx: &mut Cx<'_>, first: Option<StringId>, pieces: &[Piece]) -> Result<Va
                 Some(part) if one_byte => bytes.extend_from_slice(part),
                 _ => units.extend(heap.string(*id).repr().units()),
             },
+            Piece::Static(text) if one_byte => bytes.extend_from_slice(text.as_bytes()),
+            Piece::Static(text) => units.extend(text.bytes().map(u16::from)),
             Piece::Digits(digits) if one_byte => bytes.extend_from_slice(digits.as_bytes()),
             Piece::Digits(digits) => units.extend(digits.bytes().map(u16::from)),
         }
@@ -368,6 +375,82 @@ fn join(cx: &mut Cx<'_>, first: Option<StringId>, pieces: &[Piece]) -> Result<Va
     }
 }
 
+/// Fast `String.prototype.concat` for `CallPerceus` template literals when `this`
+/// is already a `StringId`: formats primitive numbers, booleans, `null`, and
+/// `undefined` directly without allocating intermediate heap `String` records,
+/// and guarantees an independent fresh buffer (`newly_allocated = true`) whenever
+/// `force_fresh` is set.
+#[inline(never)]
+pub(crate) fn string_method_concat_fast(
+    cx: &mut Cx<'_>,
+    first: StringId,
+    arg_start: usize,
+    argc: usize,
+    force_fresh: bool,
+) -> Result<(Value, bool), Throw> {
+    scoped(cx, |cx| {
+        root(cx, Value::string(first));
+        let mut pieces = Vec::with_capacity(argc);
+        let first_len = cx.heap.string_len(first);
+        let mut len = first_len;
+        for k in 0..argc {
+            let operand = cx.heap.vm.registers[arg_start + k];
+            let piece = match operand.kind() {
+                Kind::String => Piece::String(operand.as_string().unwrap()),
+                Kind::Int32 => Piece::Digits(operand.as_int32().unwrap().to_string()),
+                Kind::Number => Piece::Digits(number::to_string(operand.as_f64().unwrap())),
+                Kind::Bool => Piece::Static(if operand.as_bool().unwrap() {
+                    "true"
+                } else {
+                    "false"
+                }),
+                Kind::Undefined => Piece::Static("undefined"),
+                Kind::Null => Piece::Static("null"),
+                _ => {
+                    let s = to_string(cx, operand)?;
+                    root(cx, s);
+                    Piece::String(s.as_string().unwrap())
+                }
+            };
+            len += match &piece {
+                Piece::String(id) => cx.heap.string_len(*id),
+                Piece::Static(text) => text.len(),
+                Piece::Digits(digits) => digits.len(),
+            };
+            if len > MAX_STRING_LEN {
+                return Err(error::string_too_long(cx));
+            }
+            pieces.push(piece);
+        }
+        if pieces.is_empty() && !force_fresh {
+            return Ok((Value::string(first), false));
+        }
+        if len < ROPE_MIN || force_fresh {
+            return join(cx, Some(first), &pieces).map(|v| (v, true));
+        }
+        if len - first_len < ROPE_MIN {
+            let tail = join(cx, None, &pieces)?;
+            return concat_checked(cx, first, tail.as_string().unwrap());
+        }
+        let mut sum = first;
+        let mut sum_fresh = false;
+        for piece in &pieces {
+            let next = match piece {
+                Piece::String(id) => *id,
+                Piece::Static(text) => alloc_text(cx, text)?.as_string().unwrap(),
+                Piece::Digits(digits) => alloc_text(cx, digits)?.as_string().unwrap(),
+            };
+            root(cx, Value::string(next));
+            let (combined, step_fresh) = concat_checked(cx, sum, next)?;
+            let next_id = combined.as_string().unwrap();
+            sum_fresh = step_fresh || (sum_fresh && next_id == sum);
+            sum = next_id;
+            root(cx, Value::string(sum));
+        }
+        Ok((Value::string(sum), sum_fresh))
+    })
+}
+
 // ---- conversions ----
 
 /// `ToPrimitive`: `valueOf` then `toString` (or the reverse for a string
@@ -376,6 +459,7 @@ pub(crate) fn to_primitive(cx: &mut Cx<'_>, value: Value, hint: Hint) -> Result<
     let Some(object) = super::object::as_object_or_inflate(cx, value)? else {
         return Ok(value);
     };
+    cx.heap.saturate_value_rc(value);
     if !cx.heap.vm.enter_native() {
         return Err(error::stack_overflow(cx));
     }

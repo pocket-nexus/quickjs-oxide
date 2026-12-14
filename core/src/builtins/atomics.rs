@@ -113,7 +113,7 @@ fn index_in(
         return Err(error::range_error(cx, "out-of-bound access"));
     }
     let view = typed::view(cx.heap, object).0;
-    Ok(view.byte_offset + index * view.kind.size())
+    Ok(view.byte_offset() + index * view.kind.size())
 }
 
 /// `RevalidateAtomicAccess` after the conversions ran; `message` is the
@@ -128,7 +128,7 @@ fn revalidate(
         return Err(error::type_error(cx, message));
     };
     let view = typed::view(cx.heap, object).0;
-    if byte_index >= view.byte_offset + length * view.kind.size() {
+    if byte_index >= view.byte_offset() + length * view.kind.size() {
         return Err(error::range_error(cx, "out-of-bound access"));
     }
     Ok(())

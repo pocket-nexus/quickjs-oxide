@@ -1,0 +1,24 @@
+{
+  "name": "perceus-ui-benchmark-controls",
+  "private": true,
+  "type": "module",
+  "description": "Pinned-version upstream UI framework control bundles for bench.py ui (Quality & Tooling §7.2).",
+  "scripts": {
+    "prepare-bundles": "bun prepare.ts"
+  },
+  "dependencies": {
+    "@babel/core": "7.29.7",
+    "@babel/preset-typescript": "7.29.7",
+    "@vue-jsx-vapor/runtime": "3.2.19",
+    "babel-preset-solid": "1.9.12",
+    "octane": "0.1.26",
+    "preact": "11.0.0-beta.0",
+    "react": "19.3.1",
+    "react-reconciler": "0.34.0",
+    "solid-js": "1.9.14",
+    "svelte": "5.59.2",
+    "typescript": "5.9.3",
+    "vue": "3.6.0-rc.1",
+    "vue-jsx-vapor": "3.2.19"
+  }
+}

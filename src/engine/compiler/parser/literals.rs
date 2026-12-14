@@ -251,6 +251,10 @@ impl<'source> Parser<'source> {
                     Error::from_native_message(ErrorKind::Syntax, message).with_span(token.span)
                 );
             }
+            #[cfg(feature = "ui")]
+            TokenKind::Punctuator(Punctuator::Less) if self.tsx => {
+                self.parse_jsx_primary()?;
+            }
             TokenKind::Punctuator(punctuator) => {
                 return Err(self.syntax_here(format!(
                     "unexpected token in expression: '{}'",

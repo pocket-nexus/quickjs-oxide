@@ -94,6 +94,8 @@ pub struct Arena<T> {
     /// Count of live slots currently holding a non-saturated Perceus RC (`1..254`),
     /// allowing `O(1)` fast-path skipping of saturation barriers when zero.
     unique_count: u32,
+    saturated_count: u64,
+    perceus_saturations: u64,
     live: Vec<u64>,
     marks: Vec<u64>,
     /// Slots below `records.len()` that are free and reusable.
@@ -127,6 +129,8 @@ impl<T: Record> Arena<T> {
             rc: Vec::new(),
             rc_active: false,
             unique_count: 0,
+            saturated_count: 0,
+            perceus_saturations: 0,
             live: Vec::new(),
             marks: Vec::new(),
             free_count: 0,
@@ -154,8 +158,12 @@ impl<T: Record> Arena<T> {
         }
         self.extra += value.extra_bytes();
         self.live_count += 1;
-        if T::TRACK_RC && initial_rc < RC_SATURATED {
-            self.unique_count += 1;
+        if T::TRACK_RC {
+            if initial_rc < RC_SATURATED {
+                self.unique_count += 1;
+            } else {
+                self.saturated_count += 1;
+            }
         }
         if self.free_count != 0 {
             let index = self.take_free();
@@ -603,7 +611,10 @@ impl<T: Record> Arena<T> {
             self.activate_rc();
         }
         let c = &mut self.rc[index as usize];
-        if *c == 0 || *c == RC_SATURATED {
+        if *c == RC_SATURATED {
+            self.unique_count += 1;
+            self.saturated_count = self.saturated_count.saturating_sub(1);
+        } else if *c == 0 {
             self.unique_count += 1;
         }
         *c = RC_UNIQUE_LEAF;
@@ -635,6 +646,8 @@ impl<T: Record> Arena<T> {
             *c += 1;
             if *c == RC_SATURATED {
                 self.unique_count -= 1;
+                self.saturated_count += 1;
+                self.perceus_saturations += 1;
             }
         }
     }
@@ -669,9 +682,27 @@ impl<T: Record> Arena<T> {
             let c = &mut self.rc[index as usize];
             if *c > 0 && *c < RC_SATURATED {
                 self.unique_count -= 1;
+                self.saturated_count += 1;
+                self.perceus_saturations += 1;
                 *c = RC_SATURATED;
             }
         }
+    }
+
+    #[inline]
+    pub fn saturated_count(&self) -> u64 {
+        self.saturated_count
+    }
+
+    #[inline]
+    pub fn perceus_saturations(&self) -> u64 {
+        self.perceus_saturations
+    }
+
+    #[inline]
+    pub fn reset_telemetry(&mut self) {
+        self.saturated_count = 0;
+        self.perceus_saturations = 0;
     }
 
     /// Live bitmap words, for heap snapshot serialization.
@@ -704,6 +735,8 @@ impl<T: Record> Arena<T> {
             rc: Vec::new(),
             rc_active: false,
             unique_count: 0,
+            saturated_count: 0,
+            perceus_saturations: 0,
             live,
             marks: alloc::vec![0; words],
             free_count,

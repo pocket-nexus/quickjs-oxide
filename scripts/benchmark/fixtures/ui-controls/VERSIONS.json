@@ -1,0 +1,59 @@
+{
+  "schema": 1,
+  "controls": {
+    "solid": {
+      "package": "solid-js",
+      "version": "1.9.14",
+      "compiler": "babel-preset-solid@1.9.12",
+      "renderingPath": "idiomatic non-DOM universal renderer (solid-js/universal)",
+      "bundle": "dist/solid.min.js",
+      "minifiedBytes": 26868,
+      "sha256": "003b125b2d67283e4c55fd0814d37eae665c8f8d4404676d021e52ef4914965f"
+    },
+    "vue-vapor": {
+      "package": "vue",
+      "version": "3.6.0-rc.1",
+      "compiler": "vue-jsx-vapor@3.2.19",
+      "renderingPath": "Vue 3.6 Vapor mode (createVaporApp + createFor + minimal template shim)",
+      "bundle": "dist/vue-vapor.min.js",
+      "minifiedBytes": 120237,
+      "sha256": "69c230b1dcda0a508e2e65a2504deb4f0ab1ba5b2eae00a82c4dd82682ba02e7"
+    },
+    "octane": {
+      "package": "octane",
+      "version": "0.1.26",
+      "compiler": "octane/compiler@0.1.26",
+      "renderingPath": "idiomatic non-DOM universal renderer (octane/universal/native)",
+      "bundle": "dist/octane.min.js",
+      "minifiedBytes": 121366,
+      "sha256": "e9be72eb44836ca96260c94947930fbd058c2ef525800f612d135fbf20998fb3"
+    },
+    "preact": {
+      "package": "preact",
+      "version": "11.0.0-beta.0",
+      "compiler": "Bun JSX (preact/jsx-runtime)",
+      "renderingPath": "minimal DOM shim (no official universal non-DOM renderer)",
+      "bundle": "dist/preact.min.js",
+      "minifiedBytes": 24677,
+      "sha256": "27c23aaf14284bffc0096b8e2874bfa46ec0096a6657eff2ab8c9b7580ae0c93"
+    },
+    "react": {
+      "package": "react",
+      "version": "19.3.1",
+      "compiler": "react-reconciler@0.34.0",
+      "renderingPath": "idiomatic non-DOM custom host reconciler (react-reconciler)",
+      "bundle": "dist/react.min.js",
+      "minifiedBytes": 157591,
+      "sha256": "5ca2b1ff42805f6164bdca24546decf403826ef43ccb51b2acbb681dc4ca51d7"
+    },
+    "svelte": {
+      "package": "svelte",
+      "version": "5.59.2",
+      "compiler": "svelte/compiler@5.59.2",
+      "renderingPath": "Svelte 5 custom renderer (svelte/renderer, runes mode)",
+      "bundle": "dist/svelte.min.js",
+      "minifiedBytes": 80965,
+      "sha256": "574135de3cd32f882aa8029b45cc83c5183ad869a82f37b1a1d96bf0676f4df6"
+    }
+  }
+}

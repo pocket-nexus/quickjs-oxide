@@ -801,4 +801,13 @@ pub(in crate::engine::compiler) struct FunctionTree<'source> {
     /// Interfaces exceeding `MAX_PACKED_FIELDS` (`(name_id, byte_offset, field_count)`).
     pub(in crate::engine::compiler) ts_oversized_interfaces:
         Vec<(crate::engine::compiler::names::NameId, usize, usize)>,
+    /// Recorded JSX View Description nodes from `.tsx` files (`feature = "ui"`).
+    #[cfg(feature = "ui")]
+    #[allow(dead_code)]
+    pub(in crate::engine::compiler) jsx_views:
+        Vec<crate::engine::compiler::ui::jsx::FrontEndJsxNode>,
+    /// Recorded UI dialect & TypeScript metadata when `Parser::ui_mode` is active (`feature = "ui"`).
+    #[cfg(feature = "ui")]
+    #[allow(dead_code)]
+    pub(in crate::engine::compiler) ui_meta: crate::engine::compiler::ui::front_end::UiModuleMeta,
 }

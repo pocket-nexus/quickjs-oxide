@@ -112,6 +112,19 @@ impl<'a> Compiler<'a> {
         crate::embed::host_function(self.heap, self.realm, name, length, constructor, data, body)
     }
 
+    /// [`NativeCx::new_host_function_non_retaining`](crate::NativeCx::new_host_function_non_retaining).
+    pub fn new_host_function_non_retaining(
+        &mut self,
+        name: &str,
+        length: u32,
+        data: &[Value],
+        body: alloc::rc::Rc<super::native::HostFn>,
+    ) -> Result<ObjectId, HeapError> {
+        crate::embed::host_function_with_options(
+            self.heap, self.realm, name, length, false, true, data, body,
+        )
+    }
+
     /// [`NativeCx::new_host_object`](crate::NativeCx::new_host_object).
     pub fn new_host_object(
         &mut self,

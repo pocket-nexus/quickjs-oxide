@@ -277,8 +277,12 @@ pub(crate) fn new_regexp(
 ) -> Result<Value, Throw> {
     let source = cx.heap.bytecode_constant(bytecode, constant);
     let flags = cx.heap.bytecode_constant(bytecode, constant + 1);
-    let source = source.as_string().expect("a source atom");
-    let flags = flags.as_string().expect("a flags atom");
+    let Some(source) = source.as_string() else {
+        return Err(error::type_error(cx, "invalid regular expression source"));
+    };
+    let Some(flags) = flags.as_string() else {
+        return Err(error::type_error(cx, "invalid regular expression flags"));
+    };
     regexp_object(cx, source, flags)
 }
 

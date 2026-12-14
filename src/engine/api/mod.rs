@@ -2,6 +2,9 @@
 pub mod core;
 pub mod error;
 pub mod image;
+/// Perceus-UI compile entry points (see `docs/perceus-ui/implementation.md`).
+#[cfg(feature = "ui")]
+pub mod ui;
 
 #[cfg(feature = "compiler")]
 pub use crate::engine::compiler::lexer::quickjs_detect_module_bytes;

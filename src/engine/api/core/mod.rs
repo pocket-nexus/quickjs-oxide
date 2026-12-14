@@ -37,8 +37,14 @@ pub use property::{
     AccessorValue, CompleteOrdinaryPropertyDescriptor, DescriptorField, IntoPropertyKey,
     OrdinaryPropertyDescriptor, PropertyKey, WellKnownSymbol,
 };
+#[cfg(feature = "compiler")]
+pub use runtime::{
+    DeclaredOwnership, PerceusFallbackIssue, PerceusFunctionReport, PerceusIssueKind,
+    PerceusReportSpan,
+};
 pub use runtime::{
     GcPolicy, GcStats, InterruptHandle, PendingJobOutcome, PromiseSnapshot, PromiseState, Runtime,
+    TelemetrySnapshot,
 };
 pub use value::{CallableRef, ObjectRef, SymbolRef, Value};
 

@@ -471,6 +471,61 @@ impl Heap {
         ShapeId(self.shapes.alloc(shape, &mut self.gc.room))
     }
 
+    /// Returns a shape with the same kind, property layout, and slot indices
+    /// as `shape_id`, rooted at `prototype`. Dictionary shapes are always
+    /// freshly cloned so mutations on the clone never share dictionary state
+    /// with the source.
+    pub(crate) fn clone_shape_with_prototype(
+        &mut self,
+        shape_id: ShapeId,
+        prototype: Option<ObjectId>,
+    ) -> Result<ShapeId, HeapError> {
+        let src = self.shapes.get(shape_id.0);
+        let is_dict = src.is_dictionary();
+        let kind = src.kind;
+        if !is_dict && src.prototype == prototype {
+            return Ok(shape_id);
+        }
+        let proto_val = prototype.map_or(Value::UNDEFINED, Value::object);
+        if is_dict {
+            let need = Need {
+                shapes: 1,
+                ..Need::default()
+            };
+            self.safepoint(&need, &[proto_val])?;
+            let entries: Vec<(PropertyKey, PropertyFlags, u32)> = self
+                .shapes
+                .get(shape_id.0)
+                .dictionary
+                .as_ref()
+                .expect("clone_shape_with_prototype requires a dictionary shape")
+                .entries()
+                .map(|e| (e.key, e.flags, e.slot))
+                .collect();
+            let dict = Dictionary::from_entries(entries);
+            return Ok(self.dictionary_shape(prototype, kind, dict));
+        }
+        let count = src.count as usize;
+        let need = Need {
+            shapes: count + 1,
+            ..Need::default()
+        };
+        self.safepoint(&need, &[proto_val])?;
+        let mut chain = Vec::with_capacity(count);
+        let mut cur = self.shapes.get(shape_id.0);
+        while cur.count > 0 {
+            chain.push((cur.key, cur.flags));
+            cur = self
+                .shapes
+                .get(cur.parent.expect("non-root shape has a parent").0);
+        }
+        let mut target = self.root_shape(prototype, kind);
+        for (key, flags) in chain.into_iter().rev() {
+            target = self.transition(target, key, flags);
+        }
+        Ok(target)
+    }
+
     fn transition(&mut self, shape: ShapeId, key: PropertyKey, flags: PropertyFlags) -> ShapeId {
         let parent = self.shapes.get(shape.0);
         if let Some(child) = parent.transitions.find(key, flags) {

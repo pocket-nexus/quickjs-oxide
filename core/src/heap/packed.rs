@@ -887,6 +887,10 @@ pub struct PackedStore {
     pub(crate) inflated_reverse: FxHashMap<ObjectId, StructId>,
     /// Total live unique (`rc < 255`) instances across all slabs.
     unique_count: u32,
+    /// Cumulative `PackedStruct` instances allocated as or transitioned into `RC_SATURATED` (`E7`).
+    saturated_count: u64,
+    /// Cumulative unique `PackedStruct` instances transitioned into `RC_SATURATED` (`E7`).
+    perceus_saturations: u64,
 }
 
 impl Default for PackedStore {
@@ -899,6 +903,8 @@ impl Default for PackedStore {
             inflated: FxHashMap::default(),
             inflated_reverse: FxHashMap::default(),
             unique_count: 0,
+            saturated_count: 0,
+            perceus_saturations: 0,
         }
     }
 }
@@ -1058,6 +1064,8 @@ impl PackedStore {
             *rc = RC_SATURATED;
             slab.unique_count -= 1;
             self.unique_count -= 1;
+            self.saturated_count += 1;
+            self.perceus_saturations += 1;
         }
     }
 
@@ -1174,6 +1182,8 @@ impl PackedStore {
         let slot = self.slabs[schema as usize].alloc(initial_rc, room)?;
         if initial_rc < RC_SATURATED {
             self.unique_count += 1;
+        } else {
+            self.saturated_count += 1;
         }
         Some(StructId::new(schema, slot))
     }
@@ -1183,6 +1193,7 @@ impl PackedStore {
         let delta = self.slabs[id.schema() as usize].set_unique_rc(id.slot());
         if delta > 0 {
             self.unique_count += 1;
+            self.saturated_count = self.saturated_count.saturating_sub(1);
         }
     }
 
@@ -1200,6 +1211,8 @@ impl PackedStore {
         let prev = slab.rc(id.slot());
         if slab.saturate_rc(id.slot()) {
             self.unique_count -= 1;
+            self.saturated_count += 1;
+            self.perceus_saturations += 1;
         }
         prev
     }
@@ -1221,6 +1234,8 @@ impl PackedStore {
         if slab.is_inflated(id.slot()) {
             if slab.saturate_rc(id.slot()) {
                 self.unique_count -= 1;
+                self.saturated_count += 1;
+                self.perceus_saturations += 1;
             }
             return false;
         }
@@ -1238,10 +1253,28 @@ impl PackedStore {
         let slab = &mut self.slabs[id.schema() as usize];
         if slab.mark_inflated(id.slot()) {
             self.unique_count -= 1;
+            self.saturated_count += 1;
+            self.perceus_saturations += 1;
         }
         slab.clear_any_fields(id.slot());
         self.inflated.insert(id, obj_id);
         self.inflated_reverse.insert(obj_id, id);
+    }
+
+    #[inline]
+    pub fn saturated_count(&self) -> u64 {
+        self.saturated_count
+    }
+
+    #[inline]
+    pub fn perceus_saturations(&self) -> u64 {
+        self.perceus_saturations
+    }
+
+    #[inline]
+    pub fn reset_telemetry(&mut self) {
+        self.saturated_count = 0;
+        self.perceus_saturations = 0;
     }
 
     #[inline(always)]
