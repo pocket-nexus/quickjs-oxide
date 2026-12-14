@@ -105,6 +105,13 @@ fn is_prefix(short: &[String], long: &[String]) -> bool {
     short.len() <= long.len() && long[..short.len()] == *short
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelperScalarKind {
+    Number,
+    Boolean,
+    String,
+}
+
 #[derive(Clone, Debug)]
 pub struct HelperSummary {
     pub helper_id: usize,
@@ -128,6 +135,11 @@ pub struct HelperSummary {
     pub may_write_unknown: bool,
     pub is_pure: bool,
     pub impure_site: Option<(ModuleId, usize, String)>,
+    /// Statically verified primitive return kind (`number | boolean | string`) when provable.
+    pub return_scalar_kind: Option<HelperScalarKind>,
+    /// True when this helper is synchronous, pure, read-only, and guaranteed never to throw on valid
+    /// model values (safe for render-time scalar hoisting out of event handlers).
+    pub is_total_for_handler_hoist: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -280,7 +292,7 @@ pub fn is_impure_global_call(global_name: &str, method: Option<&str>) -> bool {
 enum SymVal {
     Unknown,
     Scalar,
-    Closure(FunctionId),
+    Closure(FunctionId, BTreeMap<u16, SymVal>),
     Symbol(ResolvedSymbol),
     Global(String),
     GlobalMethod {
@@ -346,6 +358,82 @@ fn collect_model_slices_from_sym<'a>(val: &'a SymVal, out: &mut Vec<&'a SymVal>)
         }
         _ => {}
     }
+}
+
+fn sym_has_any_model_slice(val: &SymVal) -> bool {
+    let mut slices = Vec::new();
+    collect_model_slices_from_sym(val, &mut slices);
+    !slices.is_empty()
+}
+
+fn sym_has_linear_non_scalar_slice(val: &SymVal) -> bool {
+    let mut slices = Vec::new();
+    collect_model_slices_from_sym(val, &mut slices);
+    slices.into_iter().any(|sl| match sl {
+        SymVal::ModelSlice { ty, .. } => ty
+            .as_ref()
+            .is_none_or(|t| !t.is_scalar_or_string() && t.is_linear_heap()),
+        _ => false,
+    })
+}
+
+fn sym_has_nullable_model_slice(val: &SymVal) -> bool {
+    let mut slices = Vec::new();
+    collect_model_slices_from_sym(val, &mut slices);
+    slices.into_iter().any(|sl| {
+        matches!(
+            sl,
+            SymVal::ModelSlice {
+                ty: Some(ModelType::Nullable(_)),
+                ..
+            }
+        )
+    })
+}
+
+fn compute_reachable_from_await(
+    ops: &[crate::engine::compiler::model::ir::SpannedIrOp],
+) -> Vec<bool> {
+    let n = ops.len();
+    let mut reached = vec![false; n];
+    let mut queue = std::collections::VecDeque::new();
+    for (i, sop) in ops.iter().enumerate() {
+        if matches!(
+            sop.op,
+            IrOp::Bytecode(
+                Instruction::Await | Instruction::ForAwaitOfStart | Instruction::ForAwaitOfNext
+            )
+        ) && i + 1 < n
+            && !reached[i + 1]
+        {
+            reached[i + 1] = true;
+            queue.push_back(i + 1);
+        }
+    }
+    while let Some(pc) = queue.pop_front() {
+        let mut push_succ = |t: usize| {
+            if t < n && !reached[t] {
+                reached[t] = true;
+                queue.push_back(t);
+            }
+        };
+        match ops[pc].op {
+            IrOp::Bytecode(Instruction::Goto(t)) => {
+                push_succ(t as usize);
+            }
+            IrOp::Bytecode(
+                Instruction::IfFalse(t) | Instruction::IfTrue(t) | Instruction::Catch(t),
+            ) => {
+                push_succ(t as usize);
+                push_succ(pc + 1);
+            }
+            IrOp::Bytecode(Instruction::Return | Instruction::Throw) => {}
+            _ => {
+                push_succ(pc + 1);
+            }
+        }
+    }
+    reached
 }
 
 fn same_model_slice(a: &SymVal, b: &SymVal) -> bool {
@@ -579,6 +667,8 @@ pub(crate) fn compute_summaries(
         active_tx_write_sites: Vec::new(),
         active_tx_unclassified: Vec::new(),
         tx_called_helpers: BTreeSet::new(),
+        scanned_handler_closures: BTreeSet::new(),
+        pending_closure_call_args: None,
     };
 
     // Check port capabilities (`PUI620`)
@@ -701,6 +791,8 @@ struct SummaryAnalyzer<'a> {
     active_tx_write_sites: Vec<TxWriteSite>,
     active_tx_unclassified: Vec<UnclassifiedDraftUse>,
     tx_called_helpers: BTreeSet<usize>,
+    scanned_handler_closures: BTreeSet<(ModuleId, FunctionId)>,
+    pending_closure_call_args: Option<Vec<SymVal>>,
 }
 
 impl<'a> SummaryAnalyzer<'a> {
@@ -715,6 +807,360 @@ impl<'a> SummaryAnalyzer<'a> {
             .ui_meta
             .find_expr_range_for_op(fn_id, op_idx)
             .map(|r| r.op_start..r.op_end)
+    }
+
+    fn infer_helper_return_scalar_kind(
+        &self,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+    ) -> Option<HelperScalarKind> {
+        let tree = &self.prog.modules[mod_id].tree;
+        if let Some((_, rty)) = tree.ui_meta.return_types.iter().find(|(f, _)| *f == fn_id) {
+            return match resolve_type_for_hint(self.prog, self.layout, mod_id, rty)? {
+                ModelType::Number => Some(HelperScalarKind::Number),
+                ModelType::Boolean => Some(HelperScalarKind::Boolean),
+                ModelType::String | ModelType::StringEnum(_) => Some(HelperScalarKind::String),
+                _ => None,
+            };
+        }
+
+        let func = &tree.functions[fn_id];
+        let ops = &func.ops;
+        if ops.is_empty() {
+            return None;
+        }
+        let classify_producer = |prod_idx: usize| -> Option<HelperScalarKind> {
+            let mut p = prod_idx + 1;
+            while p > 0
+                && matches!(
+                    ops[p - 1].op,
+                    IrOp::UiMark(_)
+                        | IrOp::LeaveScope(_)
+                        | IrOp::EnterScope(_)
+                        | IrOp::Bytecode(
+                            Instruction::CloseLocal(_) | Instruction::SetName(_) | Instruction::Dup
+                        )
+                )
+            {
+                p -= 1;
+            }
+            if p == 0 {
+                return None;
+            }
+            let at = p - 1;
+            match &ops[at].op {
+                IrOp::Bytecode(
+                    Instruction::PushTrue
+                    | Instruction::PushFalse
+                    | Instruction::Not
+                    | Instruction::StrictEq
+                    | Instruction::StrictNeq
+                    | Instruction::Eq
+                    | Instruction::Neq
+                    | Instruction::Lt
+                    | Instruction::Lte
+                    | Instruction::Gt
+                    | Instruction::Gte
+                    | Instruction::IsUndefinedOrNull,
+                ) => Some(HelperScalarKind::Boolean),
+                IrOp::TemplateCall { .. } => Some(HelperScalarKind::String),
+                IrOp::PushConstant(kc) | IrOp::Bytecode(Instruction::PushConst(kc)) => {
+                    match func.constants.get(*kc as usize)? {
+                        IrConstant::Primitive(crate::engine::value::PrimitiveValue::String(_))
+                        | IrConstant::AtomString(_) => Some(HelperScalarKind::String),
+                        IrConstant::Primitive(
+                            crate::engine::value::PrimitiveValue::Int(_)
+                            | crate::engine::value::PrimitiveValue::Float(_),
+                        ) => Some(HelperScalarKind::Number),
+                        _ => None,
+                    }
+                }
+                IrOp::Bytecode(
+                    Instruction::PushI32(_)
+                    | Instruction::Sub
+                    | Instruction::Mul
+                    | Instruction::Div
+                    | Instruction::Mod
+                    | Instruction::Pow
+                    | Instruction::Neg
+                    | Instruction::Plus
+                    | Instruction::BitAnd
+                    | Instruction::BitOr
+                    | Instruction::BitXor
+                    | Instruction::BitNot
+                    | Instruction::Shl
+                    | Instruction::Sar
+                    | Instruction::Shr,
+                ) => Some(HelperScalarKind::Number),
+                IrOp::Bytecode(Instruction::CallMethod(_)) => {
+                    let er = tree.ui_meta.find_expr_range_for_op(fn_id, at)?;
+                    let mut mp = er.split_op;
+                    while mp > er.op_start && matches!(ops[mp - 1].op, IrOp::UiMark(_)) {
+                        mp -= 1;
+                    }
+                    if mp <= er.op_start {
+                        return None;
+                    }
+                    let IrOp::Bytecode(Instruction::GetField2(kc)) = ops[mp - 1].op else {
+                        return None;
+                    };
+                    let mname = ir_const_string(func, kc)?;
+                    match mname.as_str() {
+                        "includes" | "startsWith" | "endsWith" | "isFinite" | "isInteger"
+                        | "isNaN" | "isSafeInteger" => Some(HelperScalarKind::Boolean),
+                        "slice" | "substring" | "trim" | "trimStart" | "trimEnd"
+                        | "toLowerCase" | "toUpperCase" | "charAt" => {
+                            Some(HelperScalarKind::String)
+                        }
+                        _ if is_pure_total_method_name(&mname) => Some(HelperScalarKind::Number),
+                        _ => None,
+                    }
+                }
+                IrOp::Bytecode(Instruction::Call(_)) => {
+                    let er = tree.ui_meta.find_expr_range_for_op(fn_id, at)?;
+                    let mut cp = er.op_start;
+                    while cp < er.split_op && matches!(ops[cp].op, IrOp::UiMark(_)) {
+                        cp += 1;
+                    }
+                    if cp >= er.split_op {
+                        return None;
+                    }
+                    let IrOp::Bytecode(
+                        Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv),
+                    ) = ops[cp].op
+                    else {
+                        return None;
+                    };
+                    match self.prog.resolve_fn_closure_symbol(mod_id, fn_id, cv)? {
+                        ResolvedSymbol::Intrinsic(
+                            IntrinsicKind::Includes | IntrinsicKind::Some | IntrinsicKind::Every,
+                        ) => Some(HelperScalarKind::Boolean),
+                        ResolvedSymbol::Intrinsic(
+                            IntrinsicKind::Count
+                            | IntrinsicKind::Sum
+                            | IntrinsicKind::Min
+                            | IntrinsicKind::Max
+                            | IntrinsicKind::IndexOf
+                            | IntrinsicKind::FindIndex,
+                        ) => Some(HelperScalarKind::Number),
+                        _ => None,
+                    }
+                }
+                IrOp::Bytecode(Instruction::GetField(kc)) => {
+                    let fname = ir_const_string(func, *kc)?;
+                    if fname == "length" {
+                        Some(HelperScalarKind::Number)
+                    } else {
+                        let mut uniq: Option<HelperScalarKind> = None;
+                        for st in &self.layout.structs {
+                            for f in &st.fields {
+                                if f.name == fname {
+                                    let fk = match f.ty {
+                                        ModelType::Number => HelperScalarKind::Number,
+                                        ModelType::Boolean => HelperScalarKind::Boolean,
+                                        ModelType::String | ModelType::StringEnum(_) => {
+                                            HelperScalarKind::String
+                                        }
+                                        _ => return None,
+                                    };
+                                    if let Some(prev_fk) = uniq {
+                                        if prev_fk != fk {
+                                            return None;
+                                        }
+                                    } else {
+                                        uniq = Some(fk);
+                                    }
+                                }
+                            }
+                        }
+                        uniq
+                    }
+                }
+                _ => None,
+            }
+        };
+
+        let mut agreed: Option<HelperScalarKind> = None;
+        for (idx, sop) in ops.iter().enumerate() {
+            if !matches!(sop.op, IrOp::Bytecode(Instruction::Return)) {
+                continue;
+            }
+            if idx >= 2
+                && matches!(ops[idx - 1].op, IrOp::Bytecode(Instruction::Undefined))
+                && matches!(ops[idx - 2].op, IrOp::Bytecode(Instruction::Return))
+            {
+                continue;
+            }
+            if idx == 0 {
+                return None;
+            }
+            let kind = classify_producer(idx - 1)?;
+            if let Some(prev_kind) = agreed {
+                if prev_kind != kind {
+                    return None;
+                }
+            } else {
+                agreed = Some(kind);
+            }
+            // Also verify any short-circuit / ternary jump targeting `idx` (`Return`) agrees on `kind`!
+            for (j_idx, jsop) in ops.iter().enumerate().take(idx) {
+                if let IrOp::Bytecode(
+                    Instruction::IfFalse(t) | Instruction::IfTrue(t) | Instruction::Goto(t),
+                ) = jsop.op
+                    && t as usize == idx
+                    && (j_idx == 0 || classify_producer(j_idx - 1) != Some(kind))
+                {
+                    return None;
+                }
+            }
+        }
+        agreed
+    }
+
+    fn is_helper_directly_total(
+        &self,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+        role: ModuleRole,
+    ) -> bool {
+        if !matches!(role, ModuleRole::App | ModuleRole::Ordinary) {
+            return false;
+        }
+        let func = &self.prog.modules[mod_id].tree.functions[fn_id];
+        if func.execution_kind != BytecodeFunctionKind::Normal {
+            return false;
+        }
+        let nullable_fields: BTreeSet<&str> = self
+            .layout
+            .structs
+            .iter()
+            .flat_map(|s| s.fields.iter())
+            .filter_map(|f| {
+                if matches!(f.ty, ModelType::Nullable(_)) {
+                    Some(f.name.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let ops = &func.ops;
+        let mut saw_nullable_field_unguarded = false;
+        for (idx, sop) in ops.iter().enumerate() {
+            match &sop.op {
+                IrOp::Bytecode(
+                    Instruction::Throw
+                    | Instruction::GetArrayEl
+                    | Instruction::GetArrayEl2
+                    | Instruction::PutArrayEl
+                    | Instruction::PutField(_)
+                    | Instruction::PutVar(_)
+                    | Instruction::PutVarInit(_)
+                    | Instruction::PutVarRef(_)
+                    | Instruction::PutVarRefCheck(_)
+                    | Instruction::SetVarRef(_)
+                    | Instruction::Delete
+                    | Instruction::DeleteVar(_)
+                    | Instruction::ForInStart
+                    | Instruction::ForOfStart
+                    | Instruction::ForAwaitOfStart
+                    | Instruction::ForAwaitOfNext
+                    | Instruction::Await
+                    | Instruction::Construct(_),
+                ) => return false,
+                IrOp::Bytecode(Instruction::GetField(kc)) => {
+                    if let Some(fnm) = ir_const_string(func, *kc) {
+                        if saw_nullable_field_unguarded {
+                            return false;
+                        }
+                        if nullable_fields.contains(fnm.as_str()) {
+                            saw_nullable_field_unguarded = true;
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+                IrOp::Bytecode(
+                    Instruction::IsUndefinedOrNull
+                    | Instruction::StrictEq
+                    | Instruction::StrictNeq
+                    | Instruction::Eq
+                    | Instruction::Neq
+                    | Instruction::Not,
+                ) => {
+                    saw_nullable_field_unguarded = false;
+                }
+                IrOp::Bytecode(Instruction::Call(_)) => {
+                    saw_nullable_field_unguarded = false;
+                    let Some(er) = self.prog.modules[mod_id]
+                        .tree
+                        .ui_meta
+                        .find_expr_range_for_op(fn_id, idx)
+                    else {
+                        return false;
+                    };
+                    let mut cp = er.op_start;
+                    while cp < er.split_op && matches!(ops[cp].op, IrOp::UiMark(_)) {
+                        cp += 1;
+                    }
+                    if cp >= er.split_op {
+                        return false;
+                    }
+                    let IrOp::Bytecode(
+                        Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv),
+                    ) = ops[cp].op
+                    else {
+                        return false;
+                    };
+                    match self.prog.resolve_fn_closure_symbol(mod_id, fn_id, cv) {
+                        Some(
+                            ResolvedSymbol::Helper(_)
+                            | ResolvedSymbol::Intrinsic(
+                                IntrinsicKind::Count
+                                | IntrinsicKind::Sum
+                                | IntrinsicKind::Min
+                                | IntrinsicKind::Max
+                                | IntrinsicKind::Includes
+                                | IntrinsicKind::IndexOf
+                                | IntrinsicKind::Some
+                                | IntrinsicKind::Every
+                                | IntrinsicKind::FindIndex
+                                | IntrinsicKind::Reduce,
+                            ),
+                        ) => {}
+                        _ => return false,
+                    }
+                }
+                IrOp::Bytecode(Instruction::CallMethod(_)) => {
+                    saw_nullable_field_unguarded = false;
+                    let Some(er) = self.prog.modules[mod_id]
+                        .tree
+                        .ui_meta
+                        .find_expr_range_for_op(fn_id, idx)
+                    else {
+                        return false;
+                    };
+                    let mut mp = er.split_op;
+                    while mp > er.op_start && matches!(ops[mp - 1].op, IrOp::UiMark(_)) {
+                        mp -= 1;
+                    }
+                    if mp <= er.op_start {
+                        return false;
+                    }
+                    let IrOp::Bytecode(Instruction::GetField2(kc)) = ops[mp - 1].op else {
+                        return false;
+                    };
+                    let Some(mname) = ir_const_string(func, kc) else {
+                        return false;
+                    };
+                    if !is_pure_total_method_name(&mname) {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
     }
     fn check_port_capabilities(&mut self) {
         let ports: Vec<(ModuleId, Span, String)> = self
@@ -808,6 +1254,12 @@ impl<'a> SummaryAnalyzer<'a> {
                     may_write_unknown: false,
                     is_pure: true,
                     impure_site: None,
+                    return_scalar_kind: self.infer_helper_return_scalar_kind(h.module_id, h.fn_id),
+                    is_total_for_handler_hoist: self.is_helper_directly_total(
+                        h.module_id,
+                        h.fn_id,
+                        h.role,
+                    ),
                 }
             })
             .collect();
@@ -889,9 +1341,18 @@ impl<'a> SummaryAnalyzer<'a> {
                 summaries[hid].is_pure = false;
                 summaries[hid].impure_site = Some(site);
             }
+            if !summaries[hid].is_pure
+                || summaries[hid].first_mutation_site.is_some()
+                || summaries[hid].may_write_unknown
+                || !summaries[hid].calls_sub_tx.is_empty()
+                || !summaries[hid].buffer_writes.is_empty()
+                || summaries[hid].param_writes.iter().any(|w| !w.is_empty())
+            {
+                summaries[hid].is_total_for_handler_hoist = false;
+            }
         }
 
-        // Propagate impurity, buffer reads/writes, `param_reads`, `param_writes`,
+        // Propagate impurity, totality, buffer reads/writes, `param_reads`, `param_writes`,
         // `param_elem_domain_writes`, and `calls_sub_tx` transitively across `App` helper call graph!
         for _ in 0..(count + 2) {
             let mut changed = false;
@@ -900,6 +1361,13 @@ impl<'a> SummaryAnalyzer<'a> {
                     if !summaries[callee].is_pure && summaries[hid].is_pure {
                         summaries[hid].is_pure = false;
                         summaries[hid].impure_site = summaries[callee].impure_site.clone();
+                        summaries[hid].is_total_for_handler_hoist = false;
+                        changed = true;
+                    }
+                    if !summaries[callee].is_total_for_handler_hoist
+                        && summaries[hid].is_total_for_handler_hoist
+                    {
+                        summaries[hid].is_total_for_handler_hoist = false;
                         changed = true;
                     }
                     if summaries[callee].may_write_unknown && !summaries[hid].may_write_unknown {
@@ -1485,7 +1953,16 @@ impl<'a> SummaryAnalyzer<'a> {
 
         // Seed initial argument symbolic values
         let mut arg_syms: Vec<SymVal> = vec![SymVal::Unknown; arg_count.max(4)];
-        if matches!(role, ScanRole::Helper) {
+        if let Some(call_args) = self.pending_closure_call_args.take() {
+            for slot in arg_syms.iter_mut().take(arg_count) {
+                *slot = SymVal::Scalar;
+            }
+            for (i, a) in call_args.into_iter().enumerate() {
+                if let Some(slot) = arg_syms.get_mut(i) {
+                    *slot = a;
+                }
+            }
+        } else if matches!(role, ScanRole::Helper) {
             for (pi, slot) in arg_syms.iter_mut().enumerate().take(arg_count) {
                 let resolved = self.infer_fn_param_model_type(mod_id, fn_id, pi as u16);
                 if resolved
@@ -1550,6 +2027,31 @@ impl<'a> SummaryAnalyzer<'a> {
         }
 
         let mut local_syms: Vec<SymVal> = vec![SymVal::Unknown; local_count + 8];
+        // Mirror formal parameter symbols onto parameter storage locals so child closures
+        // capturing a parameter via `ClosureSource::ParentLocal(pl)` see `arg_syms[pidx]`!
+        {
+            let tree = &self.prog.modules[mod_id].tree;
+            let func = &tree.functions[fn_id];
+            for (pidx, pname_opt) in func.parameters.iter().enumerate() {
+                let Some(arg_sv) = arg_syms.get(pidx).cloned() else {
+                    continue;
+                };
+                if matches!(arg_sv, SymVal::Unknown) {
+                    continue;
+                }
+                if let Some(pnid) = *pname_opt {
+                    let pname = tree.names.name(pnid);
+                    for b in &func.bindings {
+                        if tree.names.name(b.name) == pname
+                            && let BindingStorage::Local(loc) = b.storage
+                            && let Some(slot) = local_syms.get_mut(usize::from(loc))
+                        {
+                            *slot = arg_sv.clone();
+                        }
+                    }
+                }
+            }
+        }
         // Track fresh uncloned object `alloc_id` store counts for `PUI110`!
         let mut next_alloc_id = 1usize;
         let mut alloc_store_count: BTreeMap<usize, usize> = BTreeMap::new();
@@ -1677,6 +2179,14 @@ impl<'a> SummaryAnalyzer<'a> {
             }
         }
 
+        let reachable_from_await = if matches!(role, ScanRole::EventHandler { .. }) {
+            compute_reachable_from_await(&self.prog.modules[mod_id].tree.functions[fn_id].ops)
+        } else {
+            Vec::new()
+        };
+        let is_app_event_handler = matches!(role, ScanRole::EventHandler { .. })
+            && self.prog.modules[mod_id].role == ModuleRole::App;
+
         let mut stack: Vec<SymVal> = Vec::with_capacity(32);
         let mut join_stacks: BTreeMap<usize, Vec<SymVal>> = BTreeMap::new();
         let mut unreachable_fallthrough = false;
@@ -1727,6 +2237,41 @@ impl<'a> SummaryAnalyzer<'a> {
                 | IrOp::ParameterInitializationEnd => {}
 
                 IrOp::UiJsx(jsx_id) => {
+                    // Refresh preamble closures in `local_syms` so forward-referenced sibling
+                    // helpers/locals (`const a = () => b(); const b = () => ...`) see final bindings.
+                    let closure_slots: Vec<(usize, FunctionId)> = local_syms
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(li, sv)| match sv {
+                            SymVal::Closure(cfid, _)
+                                if self.prog.modules[mod_id].tree.functions[*cfid]
+                                    .parent
+                                    .is_some_and(|p| p.function == fn_id) =>
+                            {
+                                Some((li, *cfid))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if !closure_slots.is_empty() {
+                        let passes = closure_slots.len().clamp(1, 3);
+                        for _ in 0..passes {
+                            let snap = local_syms.clone();
+                            for &(li, cfid) in &closure_slots {
+                                let mut snap_no_self = snap.clone();
+                                if let Some(self_slot) = snap_no_self.get_mut(li) {
+                                    *self_slot = SymVal::Scalar;
+                                }
+                                let refreshed = self.derive_child_closure_syms(
+                                    mod_id,
+                                    cfid,
+                                    &arg_syms,
+                                    &snap_no_self,
+                                );
+                                local_syms[li] = SymVal::Closure(cfid, refreshed);
+                            }
+                        }
+                    }
                     self.scan_jsx_subtree(
                         mod_id,
                         fn_id,
@@ -1761,7 +2306,49 @@ impl<'a> SummaryAnalyzer<'a> {
                     {
                         self.check_tx_closure_capture(mod_id, fn_id, cfid, op_idx, pc_off);
                     }
-                    stack.push(child_fid.map_or(SymVal::Unknown, SymVal::Closure));
+                    let closure_sym = child_fid.map_or(SymVal::Unknown, |cfid| {
+                        let c_env =
+                            self.derive_child_closure_syms(mod_id, cfid, &arg_syms, &local_syms);
+                        if matches!(role, ScanRole::EventHandler { .. })
+                            && self.closure_env_stack.len() < 16
+                            && self.scanned_handler_closures.insert((mod_id, cfid))
+                        {
+                            let mut ch_reads = vec![BTreeSet::new(); 1];
+                            let mut ch_bufs = BTreeSet::new();
+                            let mut ch_impure = None;
+                            let mut ch_w = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+                            let mut ch_c = BTreeSet::new();
+                            let mut ch_l = Vec::new();
+                            let mut ch_v = 0usize;
+                            self.closure_env_stack.push(c_env.clone());
+                            self.scan_function_ir(
+                                mod_id,
+                                cfid,
+                                caller_name,
+                                role,
+                                domain_id,
+                                None,
+                                helpers,
+                                &mut ch_reads,
+                                &mut ch_bufs,
+                                &mut ch_impure,
+                                &mut ch_w,
+                                &mut ch_c,
+                                &mut ch_l,
+                                &mut ch_v,
+                            );
+                            self.closure_env_stack.pop();
+                            if let Some(r0) = param_reads.first_mut()
+                                && let Some(chr0) = ch_reads.into_iter().next()
+                            {
+                                r0.extend(chr0);
+                            }
+                            buffer_reads.extend(ch_bufs);
+                            child_components.extend(ch_c);
+                        }
+                        SymVal::Closure(cfid, c_env)
+                    });
+                    stack.push(closure_sym);
                 }
 
                 IrOp::Bytecode(insn) => match insn {
@@ -1824,6 +2411,18 @@ impl<'a> SummaryAnalyzer<'a> {
                                 "Return JSX directly from a component or place it inside `<For>`, `<Show>`, or `<Switch>`.",
                             ));
                         }
+                        if is_app_event_handler
+                            && sym_has_linear_non_scalar_slice(&v)
+                            && self.is_user_named_local(mod_id, fn_id, l)
+                        {
+                            let sp = self.prog.span_at_offset(mod_id, pc_off);
+                            self.prog.diagnostics.push(UiDiagnostic::error(
+                                "PUI312",
+                                sp,
+                                "Event handler cannot store a non-scalar `Focus` object or array in a local variable because linear model references do not outlive `view()`.",
+                                "Read scalar values directly (e.g. `const len = m.items.length`), compute derived values at the top of `view()`, or inspect objects inside `tx((d) => ...)`.",
+                            ));
+                        }
                         if matches!(role, ScanRole::View { .. })
                             && const_locals.contains(&l)
                             && !matches!(v, SymVal::Scalar | SymVal::LocalTransient)
@@ -1850,6 +2449,18 @@ impl<'a> SummaryAnalyzer<'a> {
                                 sp,
                                 "JSX elements are not runtime values and cannot be assigned to a variable.",
                                 "Return JSX directly from a component or place it inside `<For>`, `<Show>`, or `<Switch>`.",
+                            ));
+                        }
+                        if is_app_event_handler
+                            && sym_has_linear_non_scalar_slice(&v)
+                            && self.is_user_named_local(mod_id, fn_id, l)
+                        {
+                            let sp = self.prog.span_at_offset(mod_id, pc_off);
+                            self.prog.diagnostics.push(UiDiagnostic::error(
+                                "PUI312",
+                                sp,
+                                "Event handler cannot store a non-scalar `Focus` object or array in a local variable because linear model references do not outlive `view()`.",
+                                "Read scalar values directly (e.g. `const len = m.items.length`), compute derived values at the top of `view()`, or inspect objects inside `tx((d) => ...)`.",
                             ));
                         }
                         if let Some(slot) = local_syms.get_mut(usize::from(l)) {
@@ -1914,6 +2525,15 @@ impl<'a> SummaryAnalyzer<'a> {
                     Instruction::ArrayFrom(cnt) => {
                         for _ in 0..cnt {
                             let elem = stack.pop().unwrap_or(SymVal::Unknown);
+                            if is_app_event_handler && sym_has_linear_non_scalar_slice(&elem) {
+                                let sp = self.prog.span_at_offset(mod_id, pc_off);
+                                self.prog.diagnostics.push(UiDiagnostic::error(
+                                    "PUI312",
+                                    sp,
+                                    "Event handler cannot embed a non-scalar `Focus` object or array inside an array literal.",
+                                    "Extract primitive scalar fields first or perform array construction inside `tx((d) => ...)`.",
+                                ));
+                            }
                             if matches!(elem, SymVal::JsxElement(_))
                                 && self.prog.modules[mod_id].role == ModuleRole::App
                             {
@@ -1977,6 +2597,15 @@ impl<'a> SummaryAnalyzer<'a> {
 
                     Instruction::DefineField(_key_c) => {
                         let val = stack.pop().unwrap_or(SymVal::Unknown);
+                        if is_app_event_handler && sym_has_linear_non_scalar_slice(&val) {
+                            let sp = self.prog.span_at_offset(mod_id, pc_off);
+                            self.prog.diagnostics.push(UiDiagnostic::error(
+                                "PUI312",
+                                sp,
+                                "Event handler cannot embed a non-scalar `Focus` object or array inside an object literal.",
+                                "Extract primitive scalar fields first or perform object construction inside `tx((d) => ...)`.",
+                            ));
+                        }
                         self.record_value_stored_in_container(
                             &val,
                             role,
@@ -1987,6 +2616,15 @@ impl<'a> SummaryAnalyzer<'a> {
                     }
                     Instruction::DefineArrayEl => {
                         let val = stack.pop().unwrap_or(SymVal::Unknown);
+                        if is_app_event_handler && sym_has_linear_non_scalar_slice(&val) {
+                            let sp = self.prog.span_at_offset(mod_id, pc_off);
+                            self.prog.diagnostics.push(UiDiagnostic::error(
+                                "PUI312",
+                                sp,
+                                "Event handler cannot embed a non-scalar `Focus` object or array inside an array literal.",
+                                "Extract primitive scalar fields first or perform array construction inside `tx((d) => ...)`.",
+                            ));
+                        }
                         self.record_value_stored_in_container(
                             &val,
                             role,
@@ -2003,6 +2641,31 @@ impl<'a> SummaryAnalyzer<'a> {
                             key_c,
                         )
                         .unwrap_or_default();
+                        if is_app_event_handler {
+                            if reachable_from_await.get(op_idx).copied().unwrap_or(false)
+                                && sym_has_any_model_slice(&base)
+                            {
+                                let sp = self.prog.span_at_offset(mod_id, pc_off);
+                                self.prog.diagnostics.push(UiDiagnostic::error(
+                                    "PUI312",
+                                    sp,
+                                    "Borrowed `Focus<T>` cannot be read after `await` in an `async` event handler because later ticks may have mutated the model.",
+                                    "Snapshot needed scalar values into `const` locals before `await`, or read live state inside `tx((d) => ...)`.",
+                                ));
+                            } else if sym_has_nullable_model_slice(&base) {
+                                let sp = self.prog.span_at_offset(mod_id, pc_off);
+                                self.prog.diagnostics.push(UiDiagnostic::error(
+                                    "PUI312",
+                                    sp,
+                                    format!(
+                                        "Property `.{fname}` on a nullable `Focus` value inside an event handler cannot be eagerly hoisted to render time without changing null-throw semantics."
+                                    ),
+                                    format!(
+                                        "Compute `const val = m...?.{fname} ?? fallback` at the top of `view()` before JSX, or read inside `tx((d) => ...)`."
+                                    ),
+                                ));
+                            }
+                        }
                         let next_sym =
                             self.step_get_field(base, &fname, &handler_prop_names, param_reads);
                         stack.push(next_sym);
@@ -2010,6 +2673,27 @@ impl<'a> SummaryAnalyzer<'a> {
 
                     Instruction::GetField2(key_c) => {
                         let base = stack.last().cloned().unwrap_or(SymVal::Unknown);
+                        if is_app_event_handler {
+                            if reachable_from_await.get(op_idx).copied().unwrap_or(false)
+                                && sym_has_any_model_slice(&base)
+                            {
+                                let sp = self.prog.span_at_offset(mod_id, pc_off);
+                                self.prog.diagnostics.push(UiDiagnostic::error(
+                                    "PUI312",
+                                    sp,
+                                    "Borrowed `Focus<T>` cannot be read after `await` in an `async` event handler because later ticks may have mutated the model.",
+                                    "Snapshot needed scalar values into `const` locals before `await`, or read live state inside `tx((d) => ...)`.",
+                                ));
+                            } else if sym_has_nullable_model_slice(&base) {
+                                let sp = self.prog.span_at_offset(mod_id, pc_off);
+                                self.prog.diagnostics.push(UiDiagnostic::error(
+                                    "PUI312",
+                                    sp,
+                                    "Method/property read on a nullable `Focus` value inside an event handler cannot be eagerly hoisted to render time.",
+                                    "Compute the derived scalar at the top of `view()` before JSX, or read inside `tx((d) => ...)`.",
+                                ));
+                            }
+                        }
                         let fname = ir_const_string(
                             &self.prog.modules[mod_id].tree.functions[fn_id],
                             key_c,
@@ -2070,6 +2754,15 @@ impl<'a> SummaryAnalyzer<'a> {
                     Instruction::GetArrayEl => {
                         let _idx = stack.pop().unwrap_or(SymVal::Unknown);
                         let base = stack.pop().unwrap_or(SymVal::Unknown);
+                        if is_app_event_handler && sym_has_linear_non_scalar_slice(&base) {
+                            let sp = self.prog.span_at_offset(mod_id, pc_off);
+                            self.prog.diagnostics.push(UiDiagnostic::error(
+                                "PUI312",
+                                sp,
+                                "Indexing a `Focus` array (`arr[i]`) inside an event handler cannot be eagerly hoisted to render time without changing bounds/short-circuit semantics.",
+                                "Compute the scalar at the top of `view()` before JSX (e.g. `const v = m.items[0]?.id ?? -1`), or pass the index into `tx((d, idx) => ...)`.",
+                            ));
+                        }
                         match base {
                             SymVal::ModelSlice {
                                 param_idx,
@@ -2144,6 +2837,15 @@ impl<'a> SummaryAnalyzer<'a> {
                     Instruction::GetArrayEl2 => {
                         let _idx = stack.pop().unwrap_or(SymVal::Unknown);
                         let base = stack.last().cloned().unwrap_or(SymVal::Unknown);
+                        if is_app_event_handler && sym_has_linear_non_scalar_slice(&base) {
+                            let sp = self.prog.span_at_offset(mod_id, pc_off);
+                            self.prog.diagnostics.push(UiDiagnostic::error(
+                                "PUI312",
+                                sp,
+                                "Indexing a `Focus` array (`arr[i]`) inside an event handler cannot be eagerly hoisted to render time without changing bounds/short-circuit semantics.",
+                                "Compute the scalar at the top of `view()` before JSX (e.g. `const v = m.items[0]?.id ?? -1`), or pass the index into `tx((d, idx) => ...)`.",
+                            ));
+                        }
                         let mut slices = Vec::new();
                         collect_model_slices_from_sym(&base, &mut slices);
                         for sl in slices {
@@ -2378,6 +3080,15 @@ impl<'a> SummaryAnalyzer<'a> {
 
                     Instruction::Return => {
                         let ret_val = stack.pop().unwrap_or(SymVal::Unknown);
+                        if is_app_event_handler && sym_has_linear_non_scalar_slice(&ret_val) {
+                            let sp = self.prog.span_at_offset(mod_id, pc_off);
+                            self.prog.diagnostics.push(UiDiagnostic::error(
+                                "PUI312",
+                                sp,
+                                "Event handler cannot return a non-scalar `Focus` object or array reference.",
+                                "Return `void` or a primitive scalar from event handlers.",
+                            ));
+                        }
                         if matches!(role, ScanRole::Tx { .. })
                             && matches!(ret_val, SymVal::ModelSlice { .. })
                         {
@@ -3307,8 +4018,8 @@ impl<'a> SummaryAnalyzer<'a> {
         role: ScanRole,
         callee: SymVal,
         args: &[SymVal],
-        arg_syms: &[SymVal],
-        local_syms: &[SymVal],
+        _arg_syms: &[SymVal],
+        _local_syms: &[SymVal],
         helpers: &[HelperSummary],
         param_reads: &mut [BTreeSet<ModelPath>],
         buffer_reads: &mut BTreeSet<u16>,
@@ -3334,8 +4045,8 @@ impl<'a> SummaryAnalyzer<'a> {
                     role,
                     c,
                     args,
-                    arg_syms,
-                    local_syms,
+                    _arg_syms,
+                    _local_syms,
                     helpers,
                     param_reads,
                     buffer_reads,
@@ -3349,8 +4060,74 @@ impl<'a> SummaryAnalyzer<'a> {
             }
             return acc;
         }
+        if matches!(role, ScanRole::EventHandler { .. })
+            && self.prog.modules[mod_id].role == ModuleRole::App
+            && compute_reachable_from_await(&self.prog.modules[mod_id].tree.functions[fn_id].ops)
+                .get(op_idx)
+                .copied()
+                .unwrap_or(false)
+            && args.iter().any(sym_has_any_model_slice)
+        {
+            let sp = self.prog.span_at_offset(mod_id, pc_off);
+            self.prog.diagnostics.push(UiDiagnostic::error(
+                "PUI312",
+                sp,
+                "Borrowed `Focus<T>` cannot be used after `await` in an `async` event handler because later ticks may have mutated or unmounted the target.",
+                "Dispatch transactions using scalar arguments snapshotted before `await`, or use `fx.request(...)` inside `tx(...)`.",
+            ));
+        }
+
         match callee {
+            SymVal::Closure(cfid, c_env) => {
+                if matches!(role, ScanRole::EventHandler { .. } | ScanRole::View { .. })
+                    && self.closure_env_stack.len() < 16
+                {
+                    let mut c_reads = vec![BTreeSet::new(); param_reads.len().max(1)];
+                    let mut c_w = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+                    let mut c_c = BTreeSet::new();
+                    let mut c_l = Vec::new();
+                    let mut c_v = 0usize;
+                    self.closure_env_stack.push(c_env);
+                    self.pending_closure_call_args = Some(args.to_vec());
+                    self.scan_function_ir(
+                        mod_id,
+                        cfid,
+                        caller_name,
+                        role,
+                        0,
+                        None,
+                        helpers,
+                        &mut c_reads,
+                        buffer_reads,
+                        impure_site,
+                        &mut c_w,
+                        &mut c_c,
+                        &mut c_l,
+                        &mut c_v,
+                    );
+                    self.pending_closure_call_args = None;
+                    self.closure_env_stack.pop();
+                    for (dst, src) in param_reads.iter_mut().zip(c_reads) {
+                        dst.extend(src);
+                    }
+                }
+                SymVal::Unknown
+            }
             SymVal::Global(g) => {
+                if matches!(role, ScanRole::EventHandler { .. })
+                    && self.prog.modules[mod_id].role == ModuleRole::App
+                    && args.iter().any(sym_has_linear_non_scalar_slice)
+                {
+                    let sp = self.prog.span_at_offset(mod_id, pc_off);
+                    self.prog.diagnostics.push(UiDiagnostic::error(
+                        "PUI312",
+                        sp,
+                        format!(
+                            "Global function `{g}(...)` cannot receive a non-scalar `Focus` object or array inside an event handler."
+                        ),
+                        "Pass primitive scalar properties or move the logic inside `tx((d) => ...)`.",
+                    ));
+                }
                 if is_impure_global_call(&g, None) && impure_site.is_none() {
                     *impure_site = Some((mod_id, pc_off, format!("`{g}(...)`")));
                 }
@@ -3442,6 +4219,21 @@ impl<'a> SummaryAnalyzer<'a> {
                             }
                         }
                     }
+                }
+                if matches!(role, ScanRole::EventHandler { .. })
+                    && self.prog.modules[mod_id].role == ModuleRole::App
+                    && args.iter().skip(1).any(sym_has_linear_non_scalar_slice)
+                {
+                    let sp = self.prog.span_at_offset(mod_id, pc_off);
+                    let tx_name = &self.prog.txs[target_tid].local_name;
+                    self.prog.diagnostics.push(UiDiagnostic::error(
+                        "PUI312",
+                        sp,
+                        format!(
+                            "Transaction `{tx_name}` argument cannot capture a non-scalar `Focus` object or array from `view()`."
+                        ),
+                        "Pass scalar IDs/indices/strings as transaction arguments and read the object from `d` inside `tx((d, ...) => ...)`.",
+                    ));
                 }
                 SymVal::Scalar
             }
@@ -3855,10 +4647,54 @@ impl<'a> SummaryAnalyzer<'a> {
                         is_array_elem: true,
                     };
                 }
+                if matches!(role, ScanRole::EventHandler { .. })
+                    && self.prog.modules[mod_id].role == ModuleRole::App
+                    && h.role != ModuleRole::Framework
+                    && args.iter().any(sym_has_linear_non_scalar_slice)
+                {
+                    let ok_hoist = helpers.get(hid).is_some_and(|hs| {
+                        hs.is_pure
+                            && hs.is_total_for_handler_hoist
+                            && hs.return_scalar_kind.is_some()
+                    });
+                    if !ok_hoist {
+                        let sp = self.prog.span_at_offset(mod_id, pc_off);
+                        self.prog.diagnostics.push(UiDiagnostic::error(
+                            "PUI312",
+                            sp,
+                            format!(
+                                "Helper `{}` called on `Focus` inside an event handler must be pure, total (no array indexing or throws), and return a primitive scalar (`number | boolean | string`).",
+                                h.local_name
+                            ),
+                            format!(
+                                "Annotate `{}` with a primitive return type (`: number | boolean | string`) and avoid array indexing inside it, or call it at the top of `view()` before JSX.",
+                                h.local_name
+                            ),
+                        ));
+                    }
+                }
+                if helpers
+                    .get(hid)
+                    .is_some_and(|hs| hs.return_scalar_kind.is_some())
+                {
+                    return SymVal::Scalar;
+                }
                 SymVal::Unknown
             }
             SymVal::Symbol(ResolvedSymbol::Intrinsic(ik)) => match ik {
                 IntrinsicKind::Update => {
+                    if matches!(role, ScanRole::EventHandler { .. })
+                        && self.prog.modules[mod_id].role == ModuleRole::App
+                        && args.iter().skip(1).any(sym_has_linear_non_scalar_slice)
+                    {
+                        let sp = self.prog.span_at_offset(mod_id, pc_off);
+                        self.prog.diagnostics.push(UiDiagnostic::error(
+                            "PUI312",
+                            sp,
+                            "Inline `update(...)` callback cannot capture a non-scalar `Focus` object or array.",
+                            "Read non-scalar objects through the `Draft` parameter of `update(m, (d) => ...)`.",
+                        ));
+                    }
                     if matches!(role, ScanRole::View { .. }) {
                         let sp = self.prog.span_at_offset(mod_id, pc_off);
                         self.prog.diagnostics.push(UiDiagnostic::error(
@@ -3948,16 +4784,13 @@ impl<'a> SummaryAnalyzer<'a> {
                             _ => None,
                         };
                         for cb_arg in args.iter().skip(1) {
-                            if let SymVal::Closure(cb_fid) = cb_arg {
+                            if let SymVal::Closure(cb_fid, c_env) = cb_arg {
                                 let mut cb_reads = vec![BTreeSet::new(); param_reads.len().max(1)];
                                 let mut cb_w = (BTreeSet::new(), BTreeSet::new(), Vec::new());
                                 let mut cb_c = BTreeSet::new();
                                 let mut cb_l = Vec::new();
                                 let mut cb_v = 0usize;
-                                let c_env = self.derive_child_closure_syms(
-                                    mod_id, *cb_fid, arg_syms, local_syms,
-                                );
-                                self.closure_env_stack.push(c_env);
+                                self.closure_env_stack.push(c_env.clone());
                                 self.scan_function_ir(
                                     mod_id,
                                     *cb_fid,
@@ -4116,6 +4949,20 @@ impl<'a> SummaryAnalyzer<'a> {
             method: mname,
         } = &method
         {
+            if matches!(role, ScanRole::EventHandler { .. })
+                && self.prog.modules[mod_id].role == ModuleRole::App
+                && args.iter().any(sym_has_linear_non_scalar_slice)
+            {
+                let sp = self.prog.span_at_offset(mod_id, pc_off);
+                self.prog.diagnostics.push(UiDiagnostic::error(
+                    "PUI312",
+                    sp,
+                    format!(
+                        "`{global}.{mname}(...)` cannot receive a non-scalar `Focus` object or array inside an event handler."
+                    ),
+                    "Pass primitive scalar properties or move the logic inside `tx((d) => ...)`.",
+                ));
+            }
             if is_impure_global_call(global, Some(mname)) && impure_site.is_none() {
                 *impure_site = Some((mod_id, pc_off, format!("`{global}.{mname}(...)`")));
             }
@@ -4154,7 +5001,7 @@ impl<'a> SummaryAnalyzer<'a> {
         if let SymVal::FxMethod(mname) = &method {
             if mname == "run" {
                 // Check `PUI215` if the closure passed to `fx.run(cb)` captures the transaction's `Draft`!
-                if let Some(SymVal::Closure(cb_fid)) = args.first()
+                if let Some(SymVal::Closure(cb_fid, _)) = args.first()
                     && self.closure_captures_param0(mod_id, *cb_fid)
                 {
                     let sp2 = self.prog.span_at_offset(mod_id, pc_off);
@@ -4167,7 +5014,7 @@ impl<'a> SummaryAnalyzer<'a> {
                     ));
                 }
             } else if mname == "request"
-                && let Some(SymVal::Closure(cb_fid)) = args.get(1)
+                && let Some(SymVal::Closure(cb_fid, _)) = args.get(1)
                 && self.closure_mutates_captured_param0_directly(mod_id, *cb_fid)
             {
                 let sp2 = self.prog.span_at_offset(mod_id, pc_off);
@@ -4220,7 +5067,7 @@ impl<'a> SummaryAnalyzer<'a> {
                 _ => None,
             };
             if mname_any == Some("map")
-                && let Some(SymVal::Closure(cb_fid)) = args.first()
+                && let Some(SymVal::Closure(cb_fid, _)) = args.first()
                 && self.prog.modules[mod_id]
                     .tree
                     .jsx_views
@@ -4944,6 +5791,13 @@ impl<'a> SummaryAnalyzer<'a> {
                     &mut h_v,
                 );
                 self.closure_env_stack.pop();
+                if let Some(r0) = param_reads.first_mut()
+                    && let Some(hr0) = h_reads.into_iter().next()
+                {
+                    r0.extend(hr0);
+                }
+                buffer_reads.extend(h_bufs);
+                child_components.extend(h_c);
                 return;
             }
         }
@@ -5056,14 +5910,18 @@ impl<'a> SummaryAnalyzer<'a> {
                             &mut c_v,
                         );
                         self.closure_env_stack.pop();
-                        if !is_event_attr
-                            && let Some(r0) = param_reads.first_mut()
+                        if let Some(r0) = param_reads.first_mut()
                             && let Some(cr0) = c_reads.into_iter().next()
                         {
                             r0.extend(cr0);
                         }
                     }
-                    stack.push(cfid.map_or(SymVal::Unknown, SymVal::Closure));
+                    let closure_sym = cfid.map_or(SymVal::Unknown, |child_fn| {
+                        let c_env =
+                            self.derive_child_closure_syms(mod_id, child_fn, arg_syms, local_syms);
+                        SymVal::Closure(child_fn, c_env)
+                    });
+                    stack.push(closure_sym);
                 }
                 IrOp::PushConstant(_) => stack.push(SymVal::Scalar),
                 IrOp::Bytecode(insn) => match insn {
@@ -5273,6 +6131,47 @@ impl<'a> SummaryAnalyzer<'a> {
                     }
                 }
             }
+        }
+
+        // If an event attribute resolved to a preamble closure reference (`onPress={settle}`),
+        // scan that closure as `ScanRole::EventHandler` so its reads and checks are included!
+        if is_event_attr && let Some(SymVal::Closure(handler_fid, c_env)) = stack.last().cloned() {
+            let comp_id = match role {
+                ScanRole::View { comp_id } | ScanRole::EventHandler { comp_id } => comp_id,
+                _ => 0,
+            };
+            let mut h_reads = vec![BTreeSet::new(); 1];
+            let mut h_bufs = BTreeSet::new();
+            let mut h_impure = None;
+            let mut h_w = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+            let mut h_c = BTreeSet::new();
+            let mut h_l = Vec::new();
+            let mut h_v = 0usize;
+            self.closure_env_stack.push(c_env);
+            self.scan_function_ir(
+                mod_id,
+                handler_fid,
+                caller_name,
+                ScanRole::EventHandler { comp_id },
+                domain_id,
+                None,
+                helpers,
+                &mut h_reads,
+                &mut h_bufs,
+                &mut h_impure,
+                &mut h_w,
+                &mut h_c,
+                &mut h_l,
+                &mut h_v,
+            );
+            self.closure_env_stack.pop();
+            if let Some(r0) = param_reads.first_mut()
+                && let Some(hr0) = h_reads.into_iter().next()
+            {
+                r0.extend(hr0);
+            }
+            buffer_reads.extend(h_bufs);
+            child_components.extend(h_c);
         }
     }
 }
@@ -5525,4 +6424,66 @@ fn build_map_to_for_fix(
         ),
         replacement,
     })
+}
+
+#[must_use]
+pub(crate) fn is_pure_total_method_name(name: &str) -> bool {
+    matches!(
+        name,
+        // Math.* (excluding `random`)
+        "abs"
+            | "acos"
+            | "acosh"
+            | "asin"
+            | "asinh"
+            | "atan"
+            | "atan2"
+            | "atanh"
+            | "cbrt"
+            | "ceil"
+            | "clz32"
+            | "cos"
+            | "cosh"
+            | "exp"
+            | "expm1"
+            | "floor"
+            | "fround"
+            | "hypot"
+            | "imul"
+            | "log"
+            | "log10"
+            | "log1p"
+            | "log2"
+            | "max"
+            | "min"
+            | "pow"
+            | "round"
+            | "sign"
+            | "sin"
+            | "sinh"
+            | "sqrt"
+            | "tan"
+            | "tanh"
+            | "trunc"
+            // Number.*
+            | "isFinite"
+            | "isInteger"
+            | "isNaN"
+            | "isSafeInteger"
+            // String.prototype.* & scalar Array.prototype.{includes, indexOf, lastIndexOf}
+            | "slice"
+            | "substring"
+            | "trim"
+            | "trimStart"
+            | "trimEnd"
+            | "toLowerCase"
+            | "toUpperCase"
+            | "includes"
+            | "startsWith"
+            | "endsWith"
+            | "indexOf"
+            | "lastIndexOf"
+            | "charAt"
+            | "charCodeAt"
+    )
 }

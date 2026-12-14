@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::rc::Rc;
 
 use crate::engine::code::bytecode::Instruction;
 use crate::engine::code::function::metadata::{ClosureSource, TsTypeHint};
@@ -36,7 +37,9 @@ use crate::engine::compiler::ui::reference::{
     split_balanced_arg_slices,
 };
 use crate::engine::compiler::ui::style::STYLE_ID_NONE;
-use crate::engine::compiler::ui::summary::{ModelPath, ProgramSummaries};
+use crate::engine::compiler::ui::summary::{
+    HelperScalarKind, ModelPath, ProgramSummaries, is_pure_total_method_name,
+};
 use crate::engine::compiler::ui::tx::CompiledTransactions;
 use crate::engine::compiler::ui::view::{
     EVT_INPUT, EVT_SUBMIT, EVT_SWIPE, HostEncoding, event_attr_mask, host_style_prop_id,
@@ -94,6 +97,7 @@ pub(crate) enum BoundValue {
         scope_id: usize,
         ir_loc: u16,
         val_off: usize,
+        scalar_kind: Option<FlatScalarKind>,
         deps_d0: BTreeSet<ModelPath>,
     },
     /// Cached derived value in `__pui_VALS[vBase + val_off]`.
@@ -106,7 +110,7 @@ pub(crate) enum BoundValue {
         mod_id: ModuleId,
         fn_id: FunctionId,
         arr_range: Range<usize>,
-        env: Box<ViewEnv>,
+        env: Rc<ViewEnv>,
         owner_unit_id: usize,
         find_id: usize,
         deps_d0: BTreeSet<ModelPath>,
@@ -121,7 +125,7 @@ pub(crate) enum BoundValue {
         mod_id: ModuleId,
         fn_id: FunctionId,
         range: Range<usize>,
-        env: Box<ViewEnv>,
+        env: Rc<ViewEnv>,
     },
     /// Indexed element `arr_expr[Arg(idx_arg)]` (for `<Index each={nonModelArr}>` without mutating `prog`).
     IndexedCallerExpr {
@@ -129,7 +133,7 @@ pub(crate) enum BoundValue {
         fn_id: FunctionId,
         arr_range: Range<usize>,
         idx_arg: u16,
-        env: Box<ViewEnv>,
+        env: Rc<ViewEnv>,
     },
     /// Constant literal value (e.g. `props.variant = "primary"`, `props.keepAlive = 2`, omitted `undefined`).
     ConstNum(f64),
@@ -142,12 +146,15 @@ pub(crate) enum BoundValue {
     CallbackArrow {
         mod_id: ModuleId,
         arrow_fn_id: FunctionId,
-        env: Box<ViewEnv>,
+        env: Rc<ViewEnv>,
     },
     /// Props object mapping `prop_name -> BoundValue` when specializing a child component!
     PropsObject(BTreeMap<String, BoundValue>),
-    /// Local slot on the hoisted event handler function currently being compiled (used when inlining prop callbacks).
-    HandlerLocal(u16),
+    /// Local slot `(frame_depth, slot)` on a hoisted event handler builder frame.
+    HandlerLocal {
+        frame_depth: u16,
+        slot: u16,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -168,18 +175,18 @@ pub(crate) enum SlotPayload {
         mod_id: ModuleId,
         owner_fn: FunctionId,
         children: Vec<FrontEndJsxChild>,
-        env: Box<ViewEnv>,
+        env: Rc<ViewEnv>,
     },
     JsxNode {
         mod_id: ModuleId,
         owner_fn: FunctionId,
         node_id: usize,
-        env: Box<ViewEnv>,
+        env: Rc<ViewEnv>,
     },
     RenderArrow {
         mod_id: ModuleId,
         arrow_fn_id: FunctionId,
-        env: Box<ViewEnv>,
+        env: Rc<ViewEnv>,
     },
 }
 
@@ -197,6 +204,8 @@ pub(crate) struct ViewEnv {
     /// Enclosing focus scope metadata (`scopeId`, `gridCols`).
     pub focus_scope_arg: Option<BoundValue>,
     pub focus_grid_cols: i32,
+    /// True when lowering inside a nested JS closure (`IrOp::MakeClosure`) within an event handler.
+    pub in_handler_closure: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -568,6 +577,7 @@ pub(crate) struct PlannedViews {
     pub root_meta: Option<PlannedRootMeta>,
     pub unit_bodies: Vec<PlannedUnitBody>,
     pub preamble_local_keys: BTreeSet<(usize, usize, u16)>,
+    pub preamble_scalar_kinds: BTreeMap<(usize, usize, u16), FlatScalarKind>,
     pub linear_find_keys: BTreeSet<(usize, usize)>,
     pub next_unit_id: usize,
 }
@@ -675,6 +685,7 @@ struct ViewPlanner<'a> {
     view_plan: ViewPlan,
     unit_bodies: Vec<PlannedUnitBody>,
     preamble_local_keys: BTreeSet<(usize, usize, u16)>,
+    preamble_scalar_kinds: BTreeMap<(usize, usize, u16), FlatScalarKind>,
     linear_find_keys: BTreeSet<(usize, usize)>,
 }
 
@@ -710,6 +721,7 @@ pub(crate) fn plan_views(
         view_plan: ViewPlan::default(),
         unit_bodies: Vec::new(),
         preamble_local_keys: BTreeSet::new(),
+        preamble_scalar_kinds: BTreeMap::new(),
         linear_find_keys: BTreeSet::new(),
     };
 
@@ -751,6 +763,7 @@ pub(crate) fn plan_views(
         root_meta,
         unit_bodies: planner.unit_bodies,
         preamble_local_keys: planner.preamble_local_keys,
+        preamble_scalar_kinds: planner.preamble_scalar_kinds,
         linear_find_keys: planner.linear_find_keys,
         next_unit_id: planner.next_unit_id,
     })
@@ -1116,7 +1129,7 @@ impl<'a> ViewPlanner<'a> {
                 mod_id,
                 owner_fn: fn_id,
                 node_id: jsx_node_id,
-                env: Box::new(env.clone()),
+                env: Rc::new(env.clone()),
             };
             let b_label = format!("retbr{b_idx}_n{jsx_node_id}");
             let buid = self.plan_jsx_payload_unit(
@@ -1399,7 +1412,7 @@ impl<'a> ViewPlanner<'a> {
                 mod_id,
                 owner_fn,
                 node_id: then_jsx_id,
-                env: Box::new(env.clone()),
+                env: Rc::new(env.clone()),
             };
             return self.plan_inline_conditional_region(
                 unit,
@@ -1648,7 +1661,7 @@ impl<'a> ViewPlanner<'a> {
                             mod_id,
                             fn_id: owner_fn,
                             range: ar,
-                            env: Box::new(env.clone()),
+                            env: Rc::new(env.clone()),
                         });
                     call_bvs.push(bv);
                 }
@@ -2142,7 +2155,7 @@ impl<'a> ViewPlanner<'a> {
                     eff_mod = cm;
                     eff_fn = cf;
                     r = self.a.trim_ir_range(cm, cf, cr);
-                    eff_env = *cenv;
+                    eff_env = (*cenv).clone();
                 }
                 _ => break,
             }
@@ -2405,7 +2418,7 @@ impl<'a> ViewPlanner<'a> {
                         mod_id,
                         fn_id: owner_fn,
                         range: when_trimmed.clone(),
-                        env: Box::new(env.clone()),
+                        env: Rc::new(env.clone()),
                     });
                 vec![(0u16, when_bv)]
             }
@@ -2766,7 +2779,7 @@ impl<'a> ViewPlanner<'a> {
                             mod_id,
                             fn_id: owner_fn,
                             range: w_trim.clone(),
-                            env: Box::new(env.clone()),
+                            env: Rc::new(env.clone()),
                         });
                     vec![(0u16, wbv)]
                 }
@@ -3219,7 +3232,7 @@ impl<'a> ViewPlanner<'a> {
                 fn_id: owner_fn,
                 arr_range: each_range.clone(),
                 idx_arg,
-                env: Box::new(env.clone()),
+                env: Rc::new(env.clone()),
             }
         };
 
@@ -3377,6 +3390,7 @@ impl<'a> ViewPlanner<'a> {
             closures: BTreeMap::new(),
             focus_scope_arg: caller_env.focus_scope_arg.clone(),
             focus_grid_cols: caller_env.focus_grid_cols,
+            in_handler_closure: false,
         };
         let takes_direct_focus = comp_takes_direct_focus_param(self.a.prog, &comp)
             && props_map.len() == 1
@@ -3516,6 +3530,7 @@ impl<'a> ViewPlanner<'a> {
             cursor += 1;
         }
 
+        let mut preamble_arrow_locs: Vec<u16> = Vec::new();
         let mut p = range.start;
         while p < range.end {
             if let Some(sr) = skip_ranges.iter().find(|r| r.start == p) {
@@ -3570,7 +3585,7 @@ impl<'a> ViewPlanner<'a> {
                         mod_id,
                         fn_id,
                         arr_range,
-                        env: Box::new(snap_env),
+                        env: Rc::new(snap_env),
                         owner_unit_id: unit.unit_id,
                         find_id,
                         deps_d0,
@@ -3584,6 +3599,11 @@ impl<'a> ViewPlanner<'a> {
                 .a
                 .try_match_symbolic_preamble_alias(mod_id, fn_id, p, range.end, env)
             {
+                if matches!(alias_bv, BoundValue::CallbackArrow { .. })
+                    && !preamble_arrow_locs.contains(&dst_loc)
+                {
+                    preamble_arrow_locs.push(dst_loc);
+                }
                 env.locals.insert(dst_loc, alias_bv);
                 p = alias_end;
                 continue;
@@ -3656,6 +3676,27 @@ impl<'a> ViewPlanner<'a> {
                     deps_d0.extend(preamble_deps.iter().cloned());
                 }
                 _ => {}
+            }
+        }
+        // Reconcile lexical sibling bindings across preamble arrow closures (`const a = () => b(); const b = () => ...`)
+        // using a finite layered DAG (excluding self-reference) so forward-referenced helpers and later `const`s
+        // resolve identically to JavaScript lexical scoping without forming `Rc` cycles.
+        if !preamble_arrow_locs.is_empty() {
+            let passes = preamble_arrow_locs.len().clamp(1, 4);
+            for _ in 0..passes {
+                let snap_locals = env.locals.clone();
+                for &arrow_loc in &preamble_arrow_locs {
+                    if let Some(BoundValue::CallbackArrow { env: cb_env, .. }) =
+                        env.locals.get_mut(&arrow_loc)
+                    {
+                        let inner = Rc::make_mut(cb_env);
+                        for (&k, v) in &snap_locals {
+                            if k != arrow_loc {
+                                inner.locals.insert(k, v.clone());
+                            }
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -3827,18 +3868,26 @@ impl<'a> ViewPlanner<'a> {
         &mut self,
         unit: &mut UnitPlanBuilder,
         ir_loc: u16,
+        inferred_sk: Option<FlatScalarKind>,
         env: &mut ViewEnv,
     ) -> usize {
+        let full_key = (unit.unit_id, env.scope_id, ir_loc);
         if let Some(BoundValue::PreambleLocal {
             owner_unit_id,
             scope_id,
             val_off,
+            scalar_kind,
             ..
-        }) = env.locals.get(&ir_loc)
+        }) = env.locals.get_mut(&ir_loc)
             && *owner_unit_id == unit.unit_id
             && *scope_id == env.scope_id
         {
-            return *val_off;
+            let vo = *val_off;
+            if *scalar_kind != inferred_sk {
+                *scalar_kind = None;
+                self.preamble_scalar_kinds.remove(&full_key);
+            }
+            return vo;
         }
         let key = (env.scope_id, ir_loc);
         let val_off = if let Some(&existing) = unit.preamble_val_offs.get(&key) {
@@ -3848,8 +3897,10 @@ impl<'a> ViewPlanner<'a> {
             unit.preamble_val_offs.insert(key, v);
             v
         };
-        self.preamble_local_keys
-            .insert((unit.unit_id, env.scope_id, ir_loc));
+        self.preamble_local_keys.insert(full_key);
+        if let Some(sk) = inferred_sk {
+            self.preamble_scalar_kinds.insert(full_key, sk);
+        }
         env.locals.insert(
             ir_loc,
             BoundValue::PreambleLocal {
@@ -3857,6 +3908,7 @@ impl<'a> ViewPlanner<'a> {
                 scope_id: env.scope_id,
                 ir_loc,
                 val_off,
+                scalar_kind: inferred_sk,
                 deps_d0: unit.read_paths_d0.clone(),
             },
         );
@@ -3937,7 +3989,15 @@ impl<'a> ViewPlanner<'a> {
                     | Instruction::SetLocalCheck(l),
                 ) => {
                     let l = *l;
-                    self.ensure_preamble_local_planned(unit, l, env);
+                    let sk = self.a.infer_slice_scalar_kind(
+                        self.summaries,
+                        mod_id,
+                        fn_id,
+                        range.start..idx,
+                        env,
+                        0,
+                    );
+                    self.ensure_preamble_local_planned(unit, l, sk, env);
                 }
                 IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) => {
                     let cv = *cv;
@@ -4029,7 +4089,7 @@ impl<'a> ViewPlanner<'a> {
                     mod_id,
                     fn_id,
                     range: ar.clone(),
-                    env: Box::new(env.clone()),
+                    env: Rc::new(env.clone()),
                 });
             sub_env.args.insert(ai as u16, bv);
         }
@@ -4129,7 +4189,14 @@ impl<'a> ViewPlanner<'a> {
             if unit.unit_id != owner_unit_id {
                 unit.read_paths_d0.extend(deps_d0);
             }
-            self.analyze_expr_reads_and_locals(unit, fm, ff, arr_range, &mut fenv, depth + 1);
+            self.analyze_expr_reads_and_locals(
+                unit,
+                fm,
+                ff,
+                arr_range,
+                Rc::make_mut(&mut fenv),
+                depth + 1,
+            );
             return Some(opt_end);
         }
 
@@ -4169,7 +4236,14 @@ impl<'a> ViewPlanner<'a> {
                 if unit.unit_id != owner_unit_id {
                     unit.read_paths_d0.extend(deps_d0);
                 }
-                self.analyze_expr_reads_and_locals(unit, fm, ff, arr_range, &mut fenv, depth + 1);
+                self.analyze_expr_reads_and_locals(
+                    unit,
+                    fm,
+                    ff,
+                    arr_range,
+                    Rc::make_mut(&mut fenv),
+                    depth + 1,
+                );
                 Some(next_pc)
             }
             BoundValue::PropsObject(pmap) => {
@@ -4570,6 +4644,59 @@ impl<'a> ViewPlanner<'a> {
                 continue;
             }
 
+            if let IrOp::MakeClosure(c_idx) =
+                self.a.prog.modules[mod_id].tree.functions[fn_id].ops[idx].op
+                && let Some(&IrConstant::Child(child_fid)) =
+                    self.a.prog.modules[mod_id].tree.functions[fn_id]
+                        .constants
+                        .get(c_idx as usize)
+            {
+                let mut parent_env_for_child = h_env.clone();
+                for &l in local_slots.iter() {
+                    parent_env_for_child.locals.insert(
+                        l,
+                        BoundValue::HandlerLocal {
+                            frame_depth: 0,
+                            slot: 0,
+                        },
+                    );
+                }
+                let mut child_env =
+                    self.a
+                        .derive_child_closure_env(mod_id, child_fid, &parent_env_for_child);
+                child_env.in_handler_closure = true;
+                let param_cnt = self.a.prog.modules[mod_id].tree.functions[child_fid]
+                    .parameters
+                    .len();
+                for p in 0..param_cnt {
+                    child_env.args.insert(
+                        p as u16,
+                        BoundValue::HandlerLocal {
+                            frame_depth: 1,
+                            slot: 0,
+                        },
+                    );
+                }
+                self.a
+                    .bind_function_param_locals(mod_id, child_fid, &mut child_env);
+                let child_len = self.a.prog.modules[mod_id].tree.functions[child_fid]
+                    .ops
+                    .len();
+                let mut child_locals = BTreeSet::new();
+                self.plan_handler_ir_slice(
+                    unit,
+                    arm,
+                    mod_id,
+                    child_fid,
+                    0..child_len,
+                    &mut child_env,
+                    &mut child_locals,
+                    ev_mask,
+                    None,
+                    depth + 1,
+                );
+            }
+
             if let IrOp::Bytecode(
                 Instruction::PutLocal(l)
                 | Instruction::PutLocalCheck(l)
@@ -4766,13 +4893,24 @@ impl<'a> ViewPlanner<'a> {
                 );
             }
         } else {
-            let uses_handler_runtime = arg_slices[1..argc].iter().any(|ar| {
-                self.a
-                    .slice_uses_handler_event_arg(mod_id, fn_id, ar.clone(), h_env)
-                    || self
-                        .a
-                        .slice_uses_handler_local(mod_id, fn_id, ar.clone(), h_env)
-            });
+            let uses_handler_runtime = h_env.in_handler_closure
+                || arg_slices[1..argc].iter().any(|ar| {
+                    self.a
+                        .slice_uses_handler_event_arg(mod_id, fn_id, ar.clone(), h_env)
+                        || self
+                            .a
+                            .slice_uses_handler_local(mod_id, fn_id, ar.clone(), h_env)
+                        || self.a.prog.modules[mod_id].tree.functions[fn_id].ops[ar.clone()]
+                            .iter()
+                            .any(|s| {
+                                matches!(
+                                    s.op,
+                                    IrOp::Bytecode(
+                                        Instruction::GetLocal(l) | Instruction::GetLocalCheck(l)
+                                    ) if local_slots.contains(&l)
+                                )
+                            })
+                });
             if uses_handler_runtime {
                 for ar in &arg_slices[1..argc] {
                     self.plan_handler_ir_slice(
@@ -4910,9 +5048,13 @@ impl<'a> ViewPlanner<'a> {
                     None,
                     depth + 1,
                 );
-                sub_h_env
-                    .args
-                    .insert(ai as u16, BoundValue::HandlerLocal(0));
+                sub_h_env.args.insert(
+                    ai as u16,
+                    BoundValue::HandlerLocal {
+                        frame_depth: 0,
+                        slot: 0,
+                    },
+                );
             }
         }
         self.a
@@ -5104,145 +5246,1594 @@ impl<'a> ViewPlanner<'a> {
                     | Instruction::GetVarRefCheck(_)
             )
         );
-        if !is_ident_start {
-            return None;
-        }
-        if let IrOp::Bytecode(Instruction::GetLocal(l) | Instruction::GetLocalCheck(l)) =
-            self.a.prog.modules[mod_id].tree.functions[fn_id].ops[cursor].op
-            && local_slots.contains(&l)
-        {
-            return None;
+        if is_ident_start {
+            if let IrOp::Bytecode(Instruction::GetLocal(l) | Instruction::GetLocalCheck(l)) =
+                self.a.prog.modules[mod_id].tree.functions[fn_id].ops[cursor].op
+                && local_slots.contains(&l)
+            {
+                return None;
+            }
+            if let Some(single_bv) =
+                self.a
+                    .resolve_bound_value_of_slice(mod_id, fn_id, cursor..(cursor + 1), h_env)
+            {
+                match single_bv {
+                    BoundValue::UnitArg { arg_idx: 1000, .. }
+                    | BoundValue::UnitArg { arg_idx: 1001, .. }
+                    | BoundValue::HandlerLocal { .. } => return Some(cursor + 1),
+                    BoundValue::CallerExpr {
+                        mod_id: cm,
+                        fn_id: cf,
+                        range: cr,
+                        env: cenv,
+                    } => {
+                        let mut sub_env = (*cenv).clone();
+                        if self
+                            .a
+                            .slice_uses_handler_event_arg(cm, cf, cr.clone(), &sub_env)
+                            || self
+                                .a
+                                .slice_uses_handler_local(cm, cf, cr.clone(), &sub_env)
+                        {
+                            let mut sub_locals = BTreeSet::new();
+                            self.plan_handler_ir_slice(
+                                unit,
+                                arm,
+                                cm,
+                                cf,
+                                cr,
+                                &mut sub_env,
+                                &mut sub_locals,
+                                ev_mask,
+                                expected_kind,
+                                depth + 1,
+                            );
+                            return Some(cursor + 1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
 
-        let mut best: Option<(usize, BoundValue, bool)> = None;
+        if let Some((slice_end, sk)) = self.a.match_pure_total_handler_scalar_slice(
+            self.summaries,
+            mod_id,
+            fn_id,
+            cursor,
+            limit,
+            h_env,
+            &|l| local_slots.contains(&l),
+            &|pc| op_labels.contains(&pc),
+            expected_kind,
+        ) {
+            self.plan_capture_handler_expr_slot(
+                unit,
+                arm,
+                mod_id,
+                fn_id,
+                cursor..slice_end,
+                sk,
+                h_env,
+            );
+            return Some(slice_end);
+        }
+
+        if is_ident_start
+            && let Some((chain_end, const_bv)) = self.a.resolve_static_const_bound_chain(
+                mod_id,
+                fn_id,
+                cursor,
+                limit,
+                h_env,
+                &|pc| op_labels.contains(&pc),
+            )
+        {
+            let _ = const_bv;
+            return Some(chain_end);
+        }
+
+        None
+    }
+}
+
+#[derive(Clone, Debug)]
+enum HandlerHoistVal {
+    Scalar {
+        kind: FlatScalarKind,
+        touches_view: bool,
+    },
+    PreambleVal {
+        kind: FlatScalarKind,
+        touches_view: bool,
+    },
+    NullOrUndef {
+        touches_view: bool,
+    },
+    Model {
+        ty: ModelType,
+        touches_view: bool,
+    },
+    Props(BTreeMap<String, BoundValue>),
+    GlobalObj(String),
+    MethodName(String),
+    PureHelper(FlatScalarKind),
+    BorrowIntrinsic(IntrinsicKind),
+    InlineArrow(FunctionId),
+}
+
+impl HandlerHoistVal {
+    fn scalar_kind_and_tv(&self) -> Option<(FlatScalarKind, bool)> {
+        match self {
+            Self::Scalar { kind, touches_view } | Self::PreambleVal { kind, touches_view } => {
+                Some((*kind, *touches_view))
+            }
+            _ => None,
+        }
+    }
+
+    fn scalar_or_null_touches_view(&self) -> Option<bool> {
+        match self {
+            Self::Scalar { touches_view, .. }
+            | Self::PreambleVal { touches_view, .. }
+            | Self::NullOrUndef { touches_view } => Some(*touches_view),
+            _ => None,
+        }
+    }
+
+    fn any_value_touches_view(&self) -> Option<bool> {
+        match self {
+            Self::Scalar { touches_view, .. }
+            | Self::PreambleVal { touches_view, .. }
+            | Self::NullOrUndef { touches_view }
+            | Self::Model { touches_view, .. } => Some(*touches_view),
+            _ => None,
+        }
+    }
+}
+
+impl<'a> ViewAnalysis<'a> {
+    pub(crate) fn resolve_static_const_bound_chain(
+        &self,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+        cursor: usize,
+        limit: usize,
+        h_env: &ViewEnv,
+        is_label: &dyn Fn(usize) -> bool,
+    ) -> Option<(usize, BoundValue)> {
+        let mut best: Option<(usize, BoundValue)> = None;
         let mut end = cursor + 1;
         while end <= limit {
-            if end > cursor + 1 && op_labels.contains(&(end - 1)) {
+            if end > cursor + 1 && is_label(end - 1) {
                 break;
             }
-            if let Some(bv) = self
-                .a
-                .resolve_bound_value_of_slice(mod_id, fn_id, cursor..end, h_env)
-            {
-                best = Some((end, bv, false));
+            if let Some(bv) = self.resolve_bound_value_of_slice(mod_id, fn_id, cursor..end, h_env) {
+                best = Some((end, bv));
                 if end < limit
-                    && !op_labels.contains(&end)
+                    && !is_label(end)
                     && matches!(
-                        self.a.prog.modules[mod_id].tree.functions[fn_id].ops[end].op,
+                        self.prog.modules[mod_id].tree.functions[fn_id].ops[end].op,
                         IrOp::Bytecode(Instruction::GetField(_))
                     )
                 {
                     end += 1;
                     continue;
                 }
-            } else if let Some((
-                prev_end,
-                BoundValue::ModelPath {
-                    ty: Some(ModelType::Array(_)),
-                    ..
-                },
-                false,
-            )) = &best
-                && *prev_end == end - 1
-                && let IrOp::Bytecode(Instruction::GetField(kc)) =
-                    self.a.prog.modules[mod_id].tree.functions[fn_id].ops[end - 1].op
-                && ir_const_string(&self.a.prog.modules[mod_id].tree.functions[fn_id], kc)
-                    .as_deref()
-                    == Some("length")
-            {
-                let prev_bv = best.as_ref().unwrap().1.clone();
-                best = Some((end, prev_bv, true));
             }
             break;
         }
-
-        let (chain_end, bv, is_array_length) = best?;
+        let (chain_end, bv) = best?;
         match bv {
             BoundValue::ConstNum(_)
             | BoundValue::ConstBool(_)
             | BoundValue::ConstStr(_)
-            | BoundValue::ConstUndefined
-            | BoundValue::UnitArg { arg_idx: 1000, .. }
-            | BoundValue::UnitArg { arg_idx: 1001, .. }
-            | BoundValue::HandlerLocal(_) => Some(chain_end),
+            | BoundValue::ConstUndefined => Some((chain_end, bv)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn infer_slice_scalar_kind(
+        &self,
+        summaries: &ProgramSummaries,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+        range: Range<usize>,
+        env: &ViewEnv,
+        depth: usize,
+    ) -> Option<FlatScalarKind> {
+        if depth > 8 {
+            return None;
+        }
+        let r = self.trim_ir_range(mod_id, fn_id, range);
+        if r.is_empty() {
+            return None;
+        }
+        if let Some(bv) = self.resolve_bound_value_of_slice(mod_id, fn_id, r.clone(), env) {
+            match bv {
+                BoundValue::ConstBool(_) => return Some(FlatScalarKind::Boolean),
+                BoundValue::ConstStr(_) => return Some(FlatScalarKind::String),
+                BoundValue::ConstNum(_) => return Some(FlatScalarKind::Number),
+                BoundValue::UnitArg { is_string, .. }
+                | BoundValue::BuilderLocal { is_string, .. } => {
+                    return Some(if is_string {
+                        FlatScalarKind::String
+                    } else {
+                        FlatScalarKind::Number
+                    });
+                }
+                BoundValue::FocusScopeLocal { .. } => return Some(FlatScalarKind::Number),
+                BoundValue::ModelPath { ty: Some(t), .. } => {
+                    return match t {
+                        ModelType::Number => Some(FlatScalarKind::Number),
+                        ModelType::Boolean => Some(FlatScalarKind::Boolean),
+                        ModelType::String | ModelType::StringEnum(_) => {
+                            Some(FlatScalarKind::String)
+                        }
+                        _ => None,
+                    };
+                }
+                BoundValue::PreambleLocal { scalar_kind, .. } => return scalar_kind,
+                BoundValue::CallerExpr {
+                    mod_id: cm,
+                    fn_id: cf,
+                    range: cr,
+                    env: cenv,
+                } => {
+                    return self.infer_slice_scalar_kind(summaries, cm, cf, cr, &cenv, depth + 1);
+                }
+                _ => {}
+            }
+        }
+
+        let tree = &self.prog.modules[mod_id].tree;
+        let func = &tree.functions[fn_id];
+        let ops = &func.ops;
+
+        let classify_at = |end_excl: usize| -> Option<FlatScalarKind> {
+            if end_excl <= r.start || end_excl > ops.len() {
+                return None;
+            }
+            let mut p = end_excl - 1;
+            while p > r.start
+                && matches!(
+                    ops[p].op,
+                    IrOp::UiMark(_)
+                        | IrOp::LeaveScope(_)
+                        | IrOp::EnterScope(_)
+                        | IrOp::Bytecode(
+                            Instruction::CloseLocal(_) | Instruction::SetName(_) | Instruction::Dup
+                        )
+                )
+            {
+                p -= 1;
+            }
+            match &ops[p].op {
+                IrOp::Bytecode(
+                    Instruction::PushTrue
+                    | Instruction::PushFalse
+                    | Instruction::Not
+                    | Instruction::StrictEq
+                    | Instruction::StrictNeq
+                    | Instruction::Eq
+                    | Instruction::Neq
+                    | Instruction::Lt
+                    | Instruction::Lte
+                    | Instruction::Gt
+                    | Instruction::Gte
+                    | Instruction::In
+                    | Instruction::InstanceOf
+                    | Instruction::IsUndefinedOrNull,
+                ) => Some(FlatScalarKind::Boolean),
+                IrOp::Bytecode(
+                    Instruction::PushI32(_)
+                    | Instruction::Sub
+                    | Instruction::Mul
+                    | Instruction::Div
+                    | Instruction::Mod
+                    | Instruction::Pow
+                    | Instruction::Shl
+                    | Instruction::Sar
+                    | Instruction::Shr
+                    | Instruction::BitAnd
+                    | Instruction::BitOr
+                    | Instruction::BitXor
+                    | Instruction::BitNot
+                    | Instruction::Plus
+                    | Instruction::Neg
+                    | Instruction::Inc
+                    | Instruction::Dec
+                    | Instruction::PostInc
+                    | Instruction::PostDec,
+                ) => Some(FlatScalarKind::Number),
+                IrOp::TemplateCall { .. } => Some(FlatScalarKind::String),
+                IrOp::PushConstant(kc) | IrOp::Bytecode(Instruction::PushConst(kc)) => {
+                    match func.constants.get(*kc as usize)? {
+                        IrConstant::Primitive(PrimitiveValue::String(_))
+                        | IrConstant::AtomString(_) => Some(FlatScalarKind::String),
+                        IrConstant::Primitive(
+                            PrimitiveValue::Int(_) | PrimitiveValue::Float(_),
+                        ) => Some(FlatScalarKind::Number),
+                        _ => None,
+                    }
+                }
+                IrOp::Bytecode(
+                    Instruction::GetArg(_)
+                    | Instruction::GetLocal(_)
+                    | Instruction::GetLocalCheck(_)
+                    | Instruction::GetVarRef(_)
+                    | Instruction::GetVarRefCheck(_),
+                ) => {
+                    if let Some((_, cbv)) =
+                        self.resolve_static_const_bound_chain(mod_id, fn_id, p, p + 1, env, &|_| {
+                            false
+                        })
+                    {
+                        match cbv {
+                            BoundValue::ConstBool(_) => return Some(FlatScalarKind::Boolean),
+                            BoundValue::ConstStr(_) => return Some(FlatScalarKind::String),
+                            BoundValue::ConstNum(_) => return Some(FlatScalarKind::Number),
+                            _ => {}
+                        }
+                    }
+                    match self.resolve_bound_value_of_slice(mod_id, fn_id, p..(p + 1), env)? {
+                        BoundValue::ConstBool(_) => Some(FlatScalarKind::Boolean),
+                        BoundValue::ConstStr(_) => Some(FlatScalarKind::String),
+                        BoundValue::ConstNum(_) => Some(FlatScalarKind::Number),
+                        BoundValue::PreambleLocal { scalar_kind, .. } => scalar_kind,
+                        BoundValue::ModelPath { ty: Some(t), .. } => match t {
+                            ModelType::Number => Some(FlatScalarKind::Number),
+                            ModelType::Boolean => Some(FlatScalarKind::Boolean),
+                            ModelType::String | ModelType::StringEnum(_) => {
+                                Some(FlatScalarKind::String)
+                            }
+                            _ => None,
+                        },
+                        BoundValue::CallerExpr {
+                            mod_id: cm,
+                            fn_id: cf,
+                            range: cr,
+                            env: cenv,
+                        } => self.infer_slice_scalar_kind(summaries, cm, cf, cr, &cenv, depth + 1),
+                        _ => None,
+                    }
+                }
+                IrOp::Bytecode(Instruction::GetField(kc)) => {
+                    let fnm = ir_const_string(func, *kc)?;
+                    if let Some(er) = tree.ui_meta.find_expr_range_for_op(fn_id, p) {
+                        if let Some((_, cbv)) = self.resolve_static_const_bound_chain(
+                            mod_id,
+                            fn_id,
+                            er.op_start,
+                            p + 1,
+                            env,
+                            &|_| false,
+                        ) {
+                            match cbv {
+                                BoundValue::ConstBool(_) => return Some(FlatScalarKind::Boolean),
+                                BoundValue::ConstStr(_) => return Some(FlatScalarKind::String),
+                                BoundValue::ConstNum(_) => return Some(FlatScalarKind::Number),
+                                _ => {}
+                            }
+                        }
+                        if let Some(bv) = self.resolve_bound_value_of_slice(
+                            mod_id,
+                            fn_id,
+                            er.op_start..(p + 1),
+                            env,
+                        ) {
+                            match bv {
+                                BoundValue::ModelPath { ty: Some(t), .. } => match t {
+                                    ModelType::Number => return Some(FlatScalarKind::Number),
+                                    ModelType::Boolean => return Some(FlatScalarKind::Boolean),
+                                    ModelType::String | ModelType::StringEnum(_) => {
+                                        return Some(FlatScalarKind::String);
+                                    }
+                                    _ => {}
+                                },
+                                BoundValue::ConstBool(_) => return Some(FlatScalarKind::Boolean),
+                                BoundValue::ConstStr(_) => return Some(FlatScalarKind::String),
+                                BoundValue::ConstNum(_) => return Some(FlatScalarKind::Number),
+                                _ => {}
+                            }
+                        }
+                    }
+                    if fnm == "length" {
+                        return Some(FlatScalarKind::Number);
+                    }
+                    let mut struct_sk: Option<FlatScalarKind> = None;
+                    for s in &self.layout.structs {
+                        for f in &s.fields {
+                            if f.name == fnm {
+                                let fk = match f.ty {
+                                    ModelType::Number => FlatScalarKind::Number,
+                                    ModelType::Boolean => FlatScalarKind::Boolean,
+                                    ModelType::String | ModelType::StringEnum(_) => {
+                                        FlatScalarKind::String
+                                    }
+                                    _ => return None,
+                                };
+                                if let Some(prev) = struct_sk {
+                                    if prev != fk {
+                                        return None;
+                                    }
+                                } else {
+                                    struct_sk = Some(fk);
+                                }
+                            }
+                        }
+                    }
+                    struct_sk
+                }
+                IrOp::Bytecode(Instruction::Add) => {
+                    for sop in &ops[r.start..p] {
+                        match &sop.op {
+                            IrOp::TemplateCall { .. } => return Some(FlatScalarKind::String),
+                            IrOp::PushConstant(kc) | IrOp::Bytecode(Instruction::PushConst(kc)) => {
+                                if matches!(
+                                    func.constants.get(*kc as usize),
+                                    Some(
+                                        IrConstant::Primitive(PrimitiveValue::String(_))
+                                            | IrConstant::AtomString(_)
+                                    )
+                                ) {
+                                    return Some(FlatScalarKind::String);
+                                }
+                            }
+                            IrOp::Bytecode(
+                                Instruction::GetLocal(l) | Instruction::GetLocalCheck(l),
+                            ) => {
+                                if matches!(
+                                    env.locals.get(l),
+                                    Some(BoundValue::PreambleLocal {
+                                        scalar_kind: Some(FlatScalarKind::String),
+                                        ..
+                                    })
+                                ) {
+                                    return Some(FlatScalarKind::String);
+                                }
+                            }
+                            IrOp::Bytecode(Instruction::GetField(kc)) => {
+                                if let Some(fnm) = ir_const_string(func, *kc)
+                                    && self.layout.structs.iter().any(|s| {
+                                        s.fields.iter().any(|f| {
+                                            f.name == fnm
+                                                && matches!(
+                                                    f.ty,
+                                                    ModelType::String | ModelType::StringEnum(_)
+                                                )
+                                        })
+                                    })
+                                {
+                                    return Some(FlatScalarKind::String);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(FlatScalarKind::Number)
+                }
+                IrOp::Bytecode(Instruction::Call(_)) => {
+                    let er = tree.ui_meta.find_expr_range_for_op(fn_id, p)?;
+                    let mut cp = er.op_start;
+                    while cp < er.split_op && matches!(ops[cp].op, IrOp::UiMark(_)) {
+                        cp += 1;
+                    }
+                    if cp >= er.split_op {
+                        return None;
+                    }
+                    match ops[cp].op {
+                        IrOp::Bytecode(
+                            Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv),
+                        ) => match self.prog.resolve_fn_closure_symbol(mod_id, fn_id, cv)? {
+                            ResolvedSymbol::Helper(hid) => {
+                                match summaries.helpers.get(hid)?.return_scalar_kind? {
+                                    HelperScalarKind::Number => Some(FlatScalarKind::Number),
+                                    HelperScalarKind::Boolean => Some(FlatScalarKind::Boolean),
+                                    HelperScalarKind::String => Some(FlatScalarKind::String),
+                                }
+                            }
+                            ResolvedSymbol::Intrinsic(ik) => match ik {
+                                IntrinsicKind::Count
+                                | IntrinsicKind::Sum
+                                | IntrinsicKind::Min
+                                | IntrinsicKind::Max
+                                | IntrinsicKind::IndexOf
+                                | IntrinsicKind::FindIndex => Some(FlatScalarKind::Number),
+                                IntrinsicKind::Includes
+                                | IntrinsicKind::Some
+                                | IntrinsicKind::Every => Some(FlatScalarKind::Boolean),
+                                IntrinsicKind::Cx => Some(FlatScalarKind::String),
+                                _ => None,
+                            },
+                            _ => None,
+                        },
+                        IrOp::Bytecode(Instruction::GetVar(cv) | Instruction::GetVarUndef(cv)) => {
+                            match self
+                                .prog
+                                .resolve_fn_global_name(mod_id, fn_id, cv)?
+                                .as_str()
+                            {
+                                "String" => Some(FlatScalarKind::String),
+                                "Number" | "parseInt" | "parseFloat" => {
+                                    Some(FlatScalarKind::Number)
+                                }
+                                "Boolean" | "isNaN" | "isFinite" => Some(FlatScalarKind::Boolean),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    }
+                }
+                IrOp::Bytecode(Instruction::CallMethod(_)) => {
+                    let er = tree.ui_meta.find_expr_range_for_op(fn_id, p)?;
+                    let mut mp = er.split_op;
+                    while mp < p && matches!(ops[mp].op, IrOp::UiMark(_)) {
+                        mp += 1;
+                    }
+                    let IrOp::Bytecode(Instruction::GetField2(mkc)) = ops.get(mp)?.op else {
+                        return None;
+                    };
+                    let mname = ir_const_string(func, mkc)?;
+                    match mname.as_str() {
+                        "trim" | "trimStart" | "trimEnd" | "slice" | "substring"
+                        | "toLowerCase" | "toUpperCase" | "padStart" | "padEnd" | "repeat"
+                        | "replace" | "replaceAll" | "charAt" | "toFixed" | "toString" | "join" => {
+                            Some(FlatScalarKind::String)
+                        }
+                        "startsWith" | "endsWith" | "includes" | "isFinite" | "isInteger"
+                        | "isNaN" | "isSafeInteger" => Some(FlatScalarKind::Boolean),
+                        "indexOf" | "lastIndexOf" | "charCodeAt" | "codePointAt" | "abs"
+                        | "min" | "max" | "floor" | "ceil" | "round" | "trunc" | "sign"
+                        | "sqrt" | "pow" | "hypot" | "clz32" | "imul" | "fround" | "sin"
+                        | "cos" | "tan" | "atan2" | "log" | "exp" => Some(FlatScalarKind::Number),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+
+        let tail_sk = classify_at(r.end)?;
+        for (j_idx, jsop) in ops.iter().enumerate().take(r.end).skip(r.start) {
+            if let IrOp::Bytecode(
+                Instruction::IfFalse(t) | Instruction::IfTrue(t) | Instruction::Goto(t),
+            ) = jsop.op
+                && t as usize == r.end
+                && classify_at(j_idx) != Some(tail_sk)
+            {
+                return None;
+            }
+        }
+        Some(tail_sk)
+    }
+
+    fn bound_value_to_hoist_val(
+        &self,
+        summaries: &ProgramSummaries,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+        op_idx: usize,
+        bv: &BoundValue,
+        h_env: &ViewEnv,
+        expected_kind: Option<FlatScalarKind>,
+    ) -> Option<HandlerHoistVal> {
+        match bv {
+            BoundValue::UnitArg { arg_idx, .. } if *arg_idx >= 1000 => None,
+            BoundValue::HandlerLocal { .. }
+            | BoundValue::LocalRecord { .. }
+            | BoundValue::CallbackArrow { .. }
+            | BoundValue::SlotTemplate(_) => None,
+            BoundValue::ConstNum(_) => Some(HandlerHoistVal::Scalar {
+                kind: FlatScalarKind::Number,
+                touches_view: false,
+            }),
+            BoundValue::ConstBool(_) => Some(HandlerHoistVal::Scalar {
+                kind: FlatScalarKind::Boolean,
+                touches_view: false,
+            }),
+            BoundValue::ConstStr(_) => Some(HandlerHoistVal::Scalar {
+                kind: FlatScalarKind::String,
+                touches_view: false,
+            }),
+            BoundValue::ConstUndefined => Some(HandlerHoistVal::NullOrUndef {
+                touches_view: false,
+            }),
+            BoundValue::PropsObject(pmap) => Some(HandlerHoistVal::Props(pmap.clone())),
+            BoundValue::UnitArg { is_string, .. } | BoundValue::BuilderLocal { is_string, .. } => {
+                Some(HandlerHoistVal::Scalar {
+                    kind: if *is_string {
+                        FlatScalarKind::String
+                    } else {
+                        FlatScalarKind::Number
+                    },
+                    touches_view: true,
+                })
+            }
+            BoundValue::FocusScopeLocal { .. } => Some(HandlerHoistVal::Scalar {
+                kind: FlatScalarKind::Number,
+                touches_view: true,
+            }),
+            BoundValue::ModelPath { ty: Some(t), .. } => match t {
+                ModelType::Number => Some(HandlerHoistVal::Scalar {
+                    kind: FlatScalarKind::Number,
+                    touches_view: true,
+                }),
+                ModelType::Boolean => Some(HandlerHoistVal::Scalar {
+                    kind: FlatScalarKind::Boolean,
+                    touches_view: true,
+                }),
+                ModelType::String | ModelType::StringEnum(_) => Some(HandlerHoistVal::Scalar {
+                    kind: FlatScalarKind::String,
+                    touches_view: true,
+                }),
+                other => Some(HandlerHoistVal::Model {
+                    ty: other.clone(),
+                    touches_view: true,
+                }),
+            },
+            BoundValue::ModelPath { ty: None, .. } => None,
+            BoundValue::FoundLinearElem {
+                mod_id: fm,
+                fn_id: ff,
+                arr_range,
+                env: fenv,
+                ..
+            } => {
+                if let Some(BoundValue::ModelPath {
+                    ty: Some(ModelType::Array(inner)),
+                    ..
+                }) = self.resolve_bound_value_of_slice(*fm, *ff, arr_range.clone(), fenv)
+                {
+                    Some(HandlerHoistVal::Model {
+                        ty: ModelType::Nullable(inner),
+                        touches_view: true,
+                    })
+                } else {
+                    None
+                }
+            }
             BoundValue::CallerExpr {
                 mod_id: cm,
                 fn_id: cf,
                 range: cr,
                 env: cenv,
             } => {
-                let mut sub_env = (*cenv).clone();
-                if self
-                    .a
-                    .slice_uses_handler_event_arg(cm, cf, cr.clone(), &sub_env)
-                    || self
-                        .a
-                        .slice_uses_handler_local(cm, cf, cr.clone(), &sub_env)
+                if self.slice_uses_handler_event_arg(*cm, *cf, cr.clone(), cenv)
+                    || self.slice_uses_handler_local(*cm, *cf, cr.clone(), cenv)
                 {
-                    let mut sub_locals = BTreeSet::new();
-                    self.plan_handler_ir_slice(
-                        unit,
-                        arm,
-                        cm,
-                        cf,
-                        cr,
-                        &mut sub_env,
-                        &mut sub_locals,
-                        ev_mask,
-                        expected_kind,
-                        depth + 1,
-                    );
+                    None
+                } else if let Some(sk) =
+                    self.infer_slice_scalar_kind(summaries, *cm, *cf, cr.clone(), cenv, 0)
+                {
+                    Some(HandlerHoistVal::Scalar {
+                        kind: sk,
+                        touches_view: true,
+                    })
                 } else {
-                    let sk = self.a.infer_handler_bound_scalar_kind(
-                        cm,
-                        cf,
+                    let sk = self.infer_handler_bound_scalar_kind(
+                        *cm,
+                        *cf,
                         cr.clone(),
-                        &sub_env,
+                        cenv,
                         expected_kind,
                     );
-                    self.plan_capture_handler_expr_slot(unit, arm, cm, cf, cr, sk, &mut sub_env);
+                    Some(HandlerHoistVal::PreambleVal {
+                        kind: sk,
+                        touches_view: true,
+                    })
                 }
-                Some(chain_end)
             }
-            BoundValue::ModelPath { .. }
-            | BoundValue::UnitArg { .. }
-            | BoundValue::SharedArrayElem { .. }
-            | BoundValue::BuilderLocal { .. }
-            | BoundValue::FocusScopeLocal { .. }
-            | BoundValue::IndexedCallerExpr { .. }
-            | BoundValue::PreambleLocal { .. }
-            | BoundValue::ValSlot { .. }
-            | BoundValue::FoundLinearElem { .. } => {
-                let sk = if is_array_length {
-                    FlatScalarKind::Number
+            BoundValue::PreambleLocal {
+                scalar_kind: Some(sk),
+                ..
+            } => Some(HandlerHoistVal::Scalar {
+                kind: *sk,
+                touches_view: true,
+            }),
+            BoundValue::PreambleLocal {
+                scalar_kind: None, ..
+            } => {
+                if let Some(ek) = expected_kind {
+                    Some(HandlerHoistVal::PreambleVal {
+                        kind: ek,
+                        touches_view: true,
+                    })
                 } else {
-                    self.a.infer_handler_bound_scalar_kind(
-                        mod_id,
-                        fn_id,
-                        cursor..chain_end,
-                        h_env,
-                        expected_kind,
-                    )
-                };
-                self.plan_capture_handler_expr_slot(
-                    unit,
-                    arm,
+                    Some(HandlerHoistVal::NullOrUndef { touches_view: true })
+                }
+            }
+            BoundValue::ValSlot { .. }
+            | BoundValue::SharedArrayElem { .. }
+            | BoundValue::IndexedCallerExpr { .. } => {
+                let sk = self.infer_handler_bound_scalar_kind(
                     mod_id,
                     fn_id,
-                    cursor..chain_end,
-                    sk,
+                    op_idx..(op_idx + 1),
                     h_env,
+                    expected_kind,
                 );
-                Some(chain_end)
+                Some(HandlerHoistVal::PreambleVal {
+                    kind: sk,
+                    touches_view: true,
+                })
             }
-            BoundValue::PropsObject(_)
-            | BoundValue::LocalRecord { .. }
-            | BoundValue::SlotTemplate(_)
-            | BoundValue::CallbackArrow { .. } => None,
         }
     }
-}
-impl<'a> ViewAnalysis<'a> {
+
+    fn is_inline_arrow_pure_total(&self, mod_id: ModuleId, arrow_fid: FunctionId) -> bool {
+        let func = &self.prog.modules[mod_id].tree.functions[arrow_fid];
+        if func.execution_kind != crate::engine::code::function::metadata::FunctionKind::Normal {
+            return false;
+        }
+        for sop in &func.ops {
+            if let IrOp::Bytecode(
+                Instruction::Throw
+                | Instruction::GetArrayEl
+                | Instruction::GetArrayEl2
+                | Instruction::PutArrayEl
+                | Instruction::PutField(_)
+                | Instruction::PutVar(_)
+                | Instruction::PutVarInit(_)
+                | Instruction::PutVarRef(_)
+                | Instruction::PutVarRefCheck(_)
+                | Instruction::SetVarRef(_)
+                | Instruction::Delete
+                | Instruction::DeleteVar(_)
+                | Instruction::ForInStart
+                | Instruction::ForOfStart
+                | Instruction::ForAwaitOfStart
+                | Instruction::ForAwaitOfNext
+                | Instruction::Await
+                | Instruction::Construct(_)
+                | Instruction::Call(_)
+                | Instruction::CallMethod(_),
+            ) = &sop.op
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Match the longest balanced, branchless, pure & total render-time sub-expression starting
+    /// at `cursor` within `cursor..limit` whose static exit value is a primitive scalar
+    /// (`number | boolean | string`) and depends on at least one borrowed view binding.
+    pub(crate) fn match_pure_total_handler_scalar_slice(
+        &self,
+        summaries: &ProgramSummaries,
+        mod_id: ModuleId,
+        fn_id: FunctionId,
+        cursor: usize,
+        limit: usize,
+        h_env: &ViewEnv,
+        is_handler_local: &dyn Fn(u16) -> bool,
+        is_label: &dyn Fn(usize) -> bool,
+        expected_kind: Option<FlatScalarKind>,
+    ) -> Option<(usize, FlatScalarKind)> {
+        let func = &self.prog.modules[mod_id].tree.functions[fn_id];
+        let ops = &func.ops;
+        if cursor >= limit || cursor >= ops.len() {
+            return None;
+        }
+
+        let can_start = matches!(
+            ops[cursor].op,
+            IrOp::PushConstant(_)
+                | IrOp::Bytecode(
+                    Instruction::GetArg(_)
+                        | Instruction::GetLocal(_)
+                        | Instruction::GetLocalCheck(_)
+                        | Instruction::GetVarRef(_)
+                        | Instruction::GetVarRefCheck(_)
+                        | Instruction::GetVar(_)
+                        | Instruction::GetVarUndef(_)
+                        | Instruction::PushI32(_)
+                        | Instruction::PushConst(_)
+                        | Instruction::PushTrue
+                        | Instruction::PushFalse
+                        | Instruction::Null
+                        | Instruction::Undefined
+                )
+        );
+        if !can_start {
+            return None;
+        }
+
+        let mut stack: Vec<HandlerHoistVal> = Vec::with_capacity(8);
+        let mut best: Option<(usize, FlatScalarKind)> = None;
+
+        for (idx, sop) in ops
+            .iter()
+            .enumerate()
+            .take(limit.min(ops.len()))
+            .skip(cursor)
+        {
+            if idx > cursor && is_label(idx) {
+                break;
+            }
+            match &sop.op {
+                IrOp::UiMark(_)
+                | IrOp::EnterScope(_)
+                | IrOp::LeaveScope(_)
+                | IrOp::ParameterInitializationEnd
+                | IrOp::Bytecode(
+                    Instruction::SetName(_)
+                    | Instruction::CloseLocal(_)
+                    | Instruction::SetLocalUninitialized(_),
+                ) => {}
+                IrOp::Bytecode(Instruction::PushI32(_)) => {
+                    stack.push(HandlerHoistVal::Scalar {
+                        kind: FlatScalarKind::Number,
+                        touches_view: false,
+                    });
+                }
+                IrOp::Bytecode(Instruction::PushTrue | Instruction::PushFalse) => {
+                    stack.push(HandlerHoistVal::Scalar {
+                        kind: FlatScalarKind::Boolean,
+                        touches_view: false,
+                    });
+                }
+                IrOp::Bytecode(Instruction::Null | Instruction::Undefined) => {
+                    stack.push(HandlerHoistVal::NullOrUndef {
+                        touches_view: false,
+                    });
+                }
+                IrOp::PushConstant(kc) | IrOp::Bytecode(Instruction::PushConst(kc)) => {
+                    match func.constants.get(*kc as usize)? {
+                        IrConstant::Primitive(PrimitiveValue::String(_))
+                        | IrConstant::AtomString(_) => {
+                            stack.push(HandlerHoistVal::Scalar {
+                                kind: FlatScalarKind::String,
+                                touches_view: false,
+                            });
+                        }
+                        IrConstant::Primitive(
+                            PrimitiveValue::Float(_) | PrimitiveValue::Int(_),
+                        ) => {
+                            stack.push(HandlerHoistVal::Scalar {
+                                kind: FlatScalarKind::Number,
+                                touches_view: false,
+                            });
+                        }
+                        _ => break,
+                    }
+                }
+                IrOp::MakeClosure(mc) => {
+                    if let Some(IrConstant::Child(cfid)) = func.constants.get(*mc as usize) {
+                        stack.push(HandlerHoistVal::InlineArrow(*cfid));
+                    } else {
+                        break;
+                    }
+                }
+                IrOp::Bytecode(Instruction::GetLocal(l) | Instruction::GetLocalCheck(l)) => {
+                    if is_handler_local(*l) {
+                        break;
+                    }
+                    let Some(bv) =
+                        self.resolve_bound_value_of_slice(mod_id, fn_id, idx..(idx + 1), h_env)
+                    else {
+                        break;
+                    };
+                    let Some(hv) = self.bound_value_to_hoist_val(
+                        summaries,
+                        mod_id,
+                        fn_id,
+                        idx,
+                        &bv,
+                        h_env,
+                        expected_kind,
+                    ) else {
+                        break;
+                    };
+                    stack.push(hv);
+                }
+                IrOp::Bytecode(Instruction::GetArg(_)) => {
+                    let Some(bv) =
+                        self.resolve_bound_value_of_slice(mod_id, fn_id, idx..(idx + 1), h_env)
+                    else {
+                        break;
+                    };
+                    let Some(hv) = self.bound_value_to_hoist_val(
+                        summaries,
+                        mod_id,
+                        fn_id,
+                        idx,
+                        &bv,
+                        h_env,
+                        expected_kind,
+                    ) else {
+                        break;
+                    };
+                    stack.push(hv);
+                }
+                IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) => {
+                    if let Some(bv) =
+                        self.resolve_bound_value_of_slice(mod_id, fn_id, idx..(idx + 1), h_env)
+                    {
+                        let Some(hv) = self.bound_value_to_hoist_val(
+                            summaries,
+                            mod_id,
+                            fn_id,
+                            idx,
+                            &bv,
+                            h_env,
+                            expected_kind,
+                        ) else {
+                            break;
+                        };
+                        stack.push(hv);
+                    } else if let Some(sym) =
+                        self.prog.resolve_fn_closure_symbol(mod_id, fn_id, *cv)
+                    {
+                        match sym {
+                            ResolvedSymbol::Helper(hid) => {
+                                let Some(hs) = summaries.helpers.get(hid) else {
+                                    break;
+                                };
+                                if !hs.is_pure || !hs.is_total_for_handler_hoist {
+                                    break;
+                                }
+                                let Some(rsk) = hs.return_scalar_kind else {
+                                    break;
+                                };
+                                let sk = match rsk {
+                                    HelperScalarKind::Number => FlatScalarKind::Number,
+                                    HelperScalarKind::Boolean => FlatScalarKind::Boolean,
+                                    HelperScalarKind::String => FlatScalarKind::String,
+                                };
+                                stack.push(HandlerHoistVal::PureHelper(sk));
+                            }
+                            ResolvedSymbol::Intrinsic(ik)
+                                if matches!(
+                                    ik,
+                                    IntrinsicKind::Count
+                                        | IntrinsicKind::Sum
+                                        | IntrinsicKind::Min
+                                        | IntrinsicKind::Max
+                                        | IntrinsicKind::Includes
+                                        | IntrinsicKind::IndexOf
+                                        | IntrinsicKind::Some
+                                        | IntrinsicKind::Every
+                                        | IntrinsicKind::FindIndex
+                                        | IntrinsicKind::Reduce
+                                ) =>
+                            {
+                                stack.push(HandlerHoistVal::BorrowIntrinsic(ik));
+                            }
+                            ResolvedSymbol::Const(cid) => {
+                                let cmeta = &self.prog.consts[cid];
+                                if !cmeta.is_const_decl {
+                                    break;
+                                }
+                                let Some(ref init_r) = cmeta.init_ops else {
+                                    break;
+                                };
+                                let empty_env = ViewEnv::default();
+                                if let Some(n) = self.try_eval_static_number_range(
+                                    cmeta.module_id,
+                                    0,
+                                    init_r.clone(),
+                                    &empty_env,
+                                    0,
+                                ) {
+                                    let _ = n;
+                                    stack.push(HandlerHoistVal::Scalar {
+                                        kind: FlatScalarKind::Number,
+                                        touches_view: false,
+                                    });
+                                } else if let Some(BoundValue::ConstStr(_)) = self
+                                    .resolve_bound_value_of_slice(
+                                        cmeta.module_id,
+                                        0,
+                                        init_r.clone(),
+                                        &empty_env,
+                                    )
+                                {
+                                    stack.push(HandlerHoistVal::Scalar {
+                                        kind: FlatScalarKind::String,
+                                        touches_view: false,
+                                    });
+                                } else if let Some(BoundValue::ConstBool(_)) = self
+                                    .resolve_bound_value_of_slice(
+                                        cmeta.module_id,
+                                        0,
+                                        init_r.clone(),
+                                        &empty_env,
+                                    )
+                                {
+                                    stack.push(HandlerHoistVal::Scalar {
+                                        kind: FlatScalarKind::Boolean,
+                                        touches_view: false,
+                                    });
+                                } else {
+                                    break;
+                                }
+                            }
+                            _ => break,
+                        }
+                    } else if let Some(g) = self.prog.resolve_fn_global_name(mod_id, fn_id, *cv)
+                        && matches!(g.as_str(), "Math" | "Number" | "String" | "Boolean")
+                    {
+                        stack.push(HandlerHoistVal::GlobalObj(g));
+                    } else {
+                        break;
+                    }
+                }
+                IrOp::Bytecode(Instruction::GetVar(gv) | Instruction::GetVarUndef(gv)) => {
+                    if let Some(g) = self.prog.resolve_fn_global_name(mod_id, fn_id, *gv)
+                        && matches!(g.as_str(), "Math" | "Number" | "String" | "Boolean")
+                    {
+                        stack.push(HandlerHoistVal::GlobalObj(g));
+                    } else {
+                        break;
+                    }
+                }
+                IrOp::Bytecode(Instruction::GetField(kc)) => {
+                    let Some(fname) = ir_const_string(func, *kc) else {
+                        break;
+                    };
+                    let Some(base) = stack.pop() else {
+                        break;
+                    };
+                    match base {
+                        HandlerHoistVal::Props(pmap) => {
+                            let bv = pmap
+                                .get(&fname)
+                                .cloned()
+                                .unwrap_or(BoundValue::ConstUndefined);
+                            let Some(hv) = self.bound_value_to_hoist_val(
+                                summaries,
+                                mod_id,
+                                fn_id,
+                                idx,
+                                &bv,
+                                h_env,
+                                expected_kind,
+                            ) else {
+                                break;
+                            };
+                            stack.push(hv);
+                        }
+                        HandlerHoistVal::Model { ty, touches_view } => match ty {
+                            ModelType::Array(_) if fname == "length" => {
+                                stack.push(HandlerHoistVal::Scalar {
+                                    kind: FlatScalarKind::Number,
+                                    touches_view,
+                                });
+                            }
+                            ModelType::Struct(_) | ModelType::DiscriminatedUnion { .. } => {
+                                let Some(next_ty) = self.layout.resolve_single_field(&ty, &fname)
+                                else {
+                                    break;
+                                };
+                                match next_ty {
+                                    ModelType::Number => stack.push(HandlerHoistVal::Scalar {
+                                        kind: FlatScalarKind::Number,
+                                        touches_view,
+                                    }),
+                                    ModelType::Boolean => stack.push(HandlerHoistVal::Scalar {
+                                        kind: FlatScalarKind::Boolean,
+                                        touches_view,
+                                    }),
+                                    ModelType::String | ModelType::StringEnum(_) => {
+                                        stack.push(HandlerHoistVal::Scalar {
+                                            kind: FlatScalarKind::String,
+                                            touches_view,
+                                        });
+                                    }
+                                    other => stack.push(HandlerHoistVal::Model {
+                                        ty: other,
+                                        touches_view,
+                                    }),
+                                }
+                            }
+                            ModelType::Shared | ModelType::PermissivePlain if fname == "length" => {
+                                stack.push(HandlerHoistVal::Scalar {
+                                    kind: FlatScalarKind::Number,
+                                    touches_view,
+                                });
+                            }
+                            _ => break,
+                        },
+                        HandlerHoistVal::Scalar {
+                            kind: FlatScalarKind::String,
+                            touches_view,
+                        } if fname == "length" => {
+                            stack.push(HandlerHoistVal::Scalar {
+                                kind: FlatScalarKind::Number,
+                                touches_view,
+                            });
+                        }
+                        HandlerHoistVal::PreambleVal { touches_view, .. } => {
+                            if fname == "length" {
+                                stack.push(HandlerHoistVal::Scalar {
+                                    kind: FlatScalarKind::Number,
+                                    touches_view,
+                                });
+                            } else {
+                                stack.push(HandlerHoistVal::PreambleVal {
+                                    kind: expected_kind.unwrap_or(FlatScalarKind::Number),
+                                    touches_view,
+                                });
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                IrOp::Bytecode(Instruction::GetField2(kc)) => {
+                    let Some(fname) = ir_const_string(func, *kc) else {
+                        break;
+                    };
+                    if !is_pure_total_method_name(&fname) {
+                        break;
+                    }
+                    let ok_recv = matches!(
+                        stack.last(),
+                        Some(
+                            HandlerHoistVal::GlobalObj(_)
+                                | HandlerHoistVal::Scalar {
+                                    kind: FlatScalarKind::String,
+                                    ..
+                                }
+                                | HandlerHoistVal::Model {
+                                    ty: ModelType::Shared | ModelType::PermissivePlain,
+                                    ..
+                                }
+                                | HandlerHoistVal::PreambleVal { .. }
+                        )
+                    );
+                    if !ok_recv {
+                        break;
+                    }
+                    stack.push(HandlerHoistVal::MethodName(fname));
+                }
+                IrOp::Bytecode(Instruction::CallMethod(argc_u16)) => {
+                    let argc = usize::from(*argc_u16);
+                    if stack.len() < argc + 2 {
+                        break;
+                    }
+                    let mut args = Vec::with_capacity(argc);
+                    let mut args_tv = false;
+                    let mut args_ok = true;
+                    for _ in 0..argc {
+                        match stack.pop().unwrap() {
+                            HandlerHoistVal::Scalar { kind, touches_view }
+                            | HandlerHoistVal::PreambleVal { kind, touches_view } => {
+                                args_tv |= touches_view;
+                                args.push(kind);
+                            }
+                            _ => {
+                                args_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !args_ok {
+                        break;
+                    }
+                    args.reverse();
+                    let Some(HandlerHoistVal::MethodName(mname)) = stack.pop() else {
+                        break;
+                    };
+                    let Some(recv) = stack.pop() else {
+                        break;
+                    };
+                    match recv {
+                        HandlerHoistVal::GlobalObj(g) if g == "Math" => {
+                            stack.push(HandlerHoistVal::Scalar {
+                                kind: FlatScalarKind::Number,
+                                touches_view: args_tv,
+                            });
+                        }
+                        HandlerHoistVal::GlobalObj(g)
+                            if g == "Number"
+                                && argc == 1
+                                && matches!(
+                                    mname.as_str(),
+                                    "isFinite" | "isInteger" | "isNaN" | "isSafeInteger"
+                                ) =>
+                        {
+                            stack.push(HandlerHoistVal::Scalar {
+                                kind: FlatScalarKind::Boolean,
+                                touches_view: args_tv,
+                            });
+                        }
+                        HandlerHoistVal::Scalar {
+                            kind: FlatScalarKind::String,
+                            touches_view: rtv,
+                        }
+                        | HandlerHoistVal::PreambleVal {
+                            kind: FlatScalarKind::String,
+                            touches_view: rtv,
+                        } => {
+                            let tv = rtv || args_tv;
+                            match mname.as_str() {
+                                "trim" | "trimStart" | "trimEnd" | "toLowerCase"
+                                | "toUpperCase"
+                                    if argc == 0 =>
+                                {
+                                    stack.push(HandlerHoistVal::Scalar {
+                                        kind: FlatScalarKind::String,
+                                        touches_view: tv,
+                                    });
+                                }
+                                "slice" | "substring" if (1..=2).contains(&argc) => {
+                                    stack.push(HandlerHoistVal::Scalar {
+                                        kind: FlatScalarKind::String,
+                                        touches_view: tv,
+                                    });
+                                }
+                                "charAt" if argc <= 1 => {
+                                    stack.push(HandlerHoistVal::Scalar {
+                                        kind: FlatScalarKind::String,
+                                        touches_view: tv,
+                                    });
+                                }
+                                "charCodeAt" if argc <= 1 => {
+                                    stack.push(HandlerHoistVal::Scalar {
+                                        kind: FlatScalarKind::Number,
+                                        touches_view: tv,
+                                    });
+                                }
+                                "includes" | "startsWith" | "endsWith"
+                                    if (1..=2).contains(&argc)
+                                        && args.first() == Some(&FlatScalarKind::String) =>
+                                {
+                                    stack.push(HandlerHoistVal::Scalar {
+                                        kind: FlatScalarKind::Boolean,
+                                        touches_view: tv,
+                                    });
+                                }
+                                "indexOf" | "lastIndexOf"
+                                    if (1..=2).contains(&argc)
+                                        && args.first() == Some(&FlatScalarKind::String) =>
+                                {
+                                    stack.push(HandlerHoistVal::Scalar {
+                                        kind: FlatScalarKind::Number,
+                                        touches_view: tv,
+                                    });
+                                }
+                                _ => break,
+                            }
+                        }
+                        HandlerHoistVal::Model {
+                            ty: ModelType::Shared | ModelType::PermissivePlain,
+                            touches_view: rtv,
+                        } => match mname.as_str() {
+                            "includes" if (1..=2).contains(&argc) => {
+                                stack.push(HandlerHoistVal::Scalar {
+                                    kind: FlatScalarKind::Boolean,
+                                    touches_view: rtv || args_tv,
+                                });
+                            }
+                            "indexOf" | "lastIndexOf" if (1..=2).contains(&argc) => {
+                                stack.push(HandlerHoistVal::Scalar {
+                                    kind: FlatScalarKind::Number,
+                                    touches_view: rtv || args_tv,
+                                });
+                            }
+                            _ => break,
+                        },
+                        _ => break,
+                    }
+                }
+                IrOp::Bytecode(Instruction::Call(argc_u16)) => {
+                    let argc = usize::from(*argc_u16);
+                    if stack.len() < argc + 1 {
+                        break;
+                    }
+                    let mut args = Vec::with_capacity(argc);
+                    for _ in 0..argc {
+                        args.push(stack.pop().unwrap());
+                    }
+                    args.reverse();
+                    let callee = stack.pop().unwrap();
+                    match callee {
+                        HandlerHoistVal::PureHelper(ret_sk) => {
+                            let mut tv = false;
+                            let ok = args.iter().all(|a| match a {
+                                HandlerHoistVal::Scalar { touches_view, .. }
+                                | HandlerHoistVal::NullOrUndef { touches_view }
+                                | HandlerHoistVal::Model { touches_view, .. }
+                                | HandlerHoistVal::PreambleVal { touches_view, .. } => {
+                                    tv |= *touches_view;
+                                    true
+                                }
+                                _ => false,
+                            });
+                            if !ok {
+                                break;
+                            }
+                            stack.push(HandlerHoistVal::Scalar {
+                                kind: ret_sk,
+                                touches_view: tv,
+                            });
+                        }
+                        HandlerHoistVal::GlobalObj(g) if argc == 1 => {
+                            let Some(tv) = args[0].scalar_or_null_touches_view() else {
+                                break;
+                            };
+                            let sk = match g.as_str() {
+                                "Number" => FlatScalarKind::Number,
+                                "String" => FlatScalarKind::String,
+                                "Boolean" => FlatScalarKind::Boolean,
+                                _ => break,
+                            };
+                            stack.push(HandlerHoistVal::Scalar {
+                                kind: sk,
+                                touches_view: tv,
+                            });
+                        }
+                        HandlerHoistVal::BorrowIntrinsic(ik) => {
+                            let Some(HandlerHoistVal::Model {
+                                ty: ModelType::Array(_),
+                                touches_view: rtv,
+                            }) = args.first()
+                            else {
+                                break;
+                            };
+                            match ik {
+                                IntrinsicKind::Count
+                                | IntrinsicKind::Sum
+                                | IntrinsicKind::Min
+                                | IntrinsicKind::Max
+                                    if argc == 1 =>
+                                {
+                                    stack.push(HandlerHoistVal::Scalar {
+                                        kind: FlatScalarKind::Number,
+                                        touches_view: *rtv,
+                                    });
+                                }
+                                IntrinsicKind::Includes if argc == 2 => {
+                                    let Some(tv1) = args[1].scalar_or_null_touches_view() else {
+                                        break;
+                                    };
+                                    stack.push(HandlerHoistVal::Scalar {
+                                        kind: FlatScalarKind::Boolean,
+                                        touches_view: *rtv || tv1,
+                                    });
+                                }
+                                IntrinsicKind::IndexOf if argc == 2 => {
+                                    let Some(tv1) = args[1].scalar_or_null_touches_view() else {
+                                        break;
+                                    };
+                                    stack.push(HandlerHoistVal::Scalar {
+                                        kind: FlatScalarKind::Number,
+                                        touches_view: *rtv || tv1,
+                                    });
+                                }
+                                IntrinsicKind::Count
+                                | IntrinsicKind::Sum
+                                | IntrinsicKind::Min
+                                | IntrinsicKind::Max
+                                | IntrinsicKind::Some
+                                | IntrinsicKind::Every
+                                | IntrinsicKind::FindIndex
+                                    if argc == 2 =>
+                                {
+                                    let HandlerHoistVal::InlineArrow(afid) = args[1] else {
+                                        break;
+                                    };
+                                    if !self.is_inline_arrow_pure_total(mod_id, afid) {
+                                        break;
+                                    }
+                                    let sk =
+                                        if matches!(ik, IntrinsicKind::Some | IntrinsicKind::Every)
+                                        {
+                                            FlatScalarKind::Boolean
+                                        } else {
+                                            FlatScalarKind::Number
+                                        };
+                                    stack.push(HandlerHoistVal::Scalar {
+                                        kind: sk,
+                                        touches_view: true,
+                                    });
+                                }
+                                _ => break,
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                IrOp::TemplateCall {
+                    argument_count,
+                    method,
+                } => {
+                    let pops = *argument_count as usize + usize::from(*method) + 1;
+                    if stack.len() < pops {
+                        break;
+                    }
+                    let mut tv = false;
+                    let mut ok = true;
+                    for k in 0..(*argument_count as usize) {
+                        let _ = k;
+                        match stack.pop().unwrap() {
+                            HandlerHoistVal::Scalar { touches_view, .. }
+                            | HandlerHoistVal::NullOrUndef { touches_view }
+                            | HandlerHoistVal::PreambleVal { touches_view, .. } => {
+                                tv |= touches_view;
+                            }
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                    for _ in 0..(usize::from(*method) + 1) {
+                        let _ = stack.pop();
+                    }
+                    stack.push(HandlerHoistVal::Scalar {
+                        kind: FlatScalarKind::String,
+                        touches_view: tv,
+                    });
+                }
+                IrOp::Bytecode(Instruction::Not) => {
+                    let Some(v) = stack.pop() else {
+                        break;
+                    };
+                    let Some(tv) = v.any_value_touches_view() else {
+                        break;
+                    };
+                    stack.push(HandlerHoistVal::Scalar {
+                        kind: FlatScalarKind::Boolean,
+                        touches_view: tv,
+                    });
+                }
+                IrOp::Bytecode(Instruction::TypeOf) => {
+                    let Some(v) = stack.pop() else {
+                        break;
+                    };
+                    let Some(tv) = v.any_value_touches_view() else {
+                        break;
+                    };
+                    stack.push(HandlerHoistVal::Scalar {
+                        kind: FlatScalarKind::String,
+                        touches_view: tv,
+                    });
+                }
+                IrOp::Bytecode(Instruction::Neg | Instruction::Plus | Instruction::BitNot) => {
+                    let Some(v) = stack.pop() else {
+                        break;
+                    };
+                    let Some(tv) = v.scalar_or_null_touches_view() else {
+                        break;
+                    };
+                    stack.push(HandlerHoistVal::Scalar {
+                        kind: FlatScalarKind::Number,
+                        touches_view: tv,
+                    });
+                }
+                IrOp::Bytecode(Instruction::Add) => {
+                    if stack.len() < 2 {
+                        break;
+                    }
+                    let rhs = stack.pop().unwrap();
+                    let lhs = stack.pop().unwrap();
+                    let (Some((lk, ltv)), Some((rk, rtv))) =
+                        (lhs.scalar_kind_and_tv(), rhs.scalar_kind_and_tv())
+                    else {
+                        break;
+                    };
+                    let sk = if lk == FlatScalarKind::String || rk == FlatScalarKind::String {
+                        FlatScalarKind::String
+                    } else {
+                        FlatScalarKind::Number
+                    };
+                    stack.push(HandlerHoistVal::Scalar {
+                        kind: sk,
+                        touches_view: ltv || rtv,
+                    });
+                }
+                IrOp::Bytecode(
+                    Instruction::Sub
+                    | Instruction::Mul
+                    | Instruction::Div
+                    | Instruction::Mod
+                    | Instruction::Pow
+                    | Instruction::BitAnd
+                    | Instruction::BitOr
+                    | Instruction::BitXor
+                    | Instruction::Shl
+                    | Instruction::Sar
+                    | Instruction::Shr,
+                ) => {
+                    if stack.len() < 2 {
+                        break;
+                    }
+                    let rhs = stack.pop().unwrap();
+                    let lhs = stack.pop().unwrap();
+                    let (Some(ltv), Some(rtv)) = (
+                        lhs.scalar_or_null_touches_view(),
+                        rhs.scalar_or_null_touches_view(),
+                    ) else {
+                        break;
+                    };
+                    stack.push(HandlerHoistVal::Scalar {
+                        kind: FlatScalarKind::Number,
+                        touches_view: ltv || rtv,
+                    });
+                }
+                IrOp::Bytecode(
+                    Instruction::Lt | Instruction::Lte | Instruction::Gt | Instruction::Gte,
+                ) => {
+                    if stack.len() < 2 {
+                        break;
+                    }
+                    let rhs = stack.pop().unwrap();
+                    let lhs = stack.pop().unwrap();
+                    let (Some(ltv), Some(rtv)) = (
+                        lhs.scalar_or_null_touches_view(),
+                        rhs.scalar_or_null_touches_view(),
+                    ) else {
+                        break;
+                    };
+                    stack.push(HandlerHoistVal::Scalar {
+                        kind: FlatScalarKind::Boolean,
+                        touches_view: ltv || rtv,
+                    });
+                }
+                IrOp::Bytecode(
+                    Instruction::StrictEq
+                    | Instruction::StrictNeq
+                    | Instruction::Eq
+                    | Instruction::Neq
+                    | Instruction::IsUndefinedOrNull,
+                ) => {
+                    let is_unary = matches!(sop.op, IrOp::Bytecode(Instruction::IsUndefinedOrNull));
+                    if is_unary {
+                        let Some(v) = stack.pop() else {
+                            break;
+                        };
+                        let Some(tv) = v.any_value_touches_view() else {
+                            break;
+                        };
+                        stack.push(HandlerHoistVal::Scalar {
+                            kind: FlatScalarKind::Boolean,
+                            touches_view: tv,
+                        });
+                    } else {
+                        if stack.len() < 2 {
+                            break;
+                        }
+                        let rhs = stack.pop().unwrap();
+                        let lhs = stack.pop().unwrap();
+                        let (Some(ltv), Some(rtv)) =
+                            (lhs.any_value_touches_view(), rhs.any_value_touches_view())
+                        else {
+                            break;
+                        };
+                        stack.push(HandlerHoistVal::Scalar {
+                            kind: FlatScalarKind::Boolean,
+                            touches_view: ltv || rtv,
+                        });
+                    }
+                }
+                _ => break,
+            }
+
+            if stack.len() == 1 {
+                match stack[0] {
+                    HandlerHoistVal::Scalar {
+                        kind,
+                        touches_view: true,
+                    }
+                    | HandlerHoistVal::PreambleVal {
+                        kind,
+                        touches_view: true,
+                    } => {
+                        best = Some((idx + 1, kind));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        best
+    }
     pub(crate) fn derive_child_closure_env(
         &self,
         mod_id: ModuleId,
@@ -5256,6 +6847,7 @@ impl<'a> ViewAnalysis<'a> {
             closures: BTreeMap::new(),
             focus_scope_arg: parent_env.focus_scope_arg.clone(),
             focus_grid_cols: parent_env.focus_grid_cols,
+            in_handler_closure: parent_env.in_handler_closure,
         };
         let tree = &self.prog.modules[mod_id].tree;
         let parent_fn_id = tree.functions[child_fn_id].parent.map(|p| p.function);
@@ -5394,7 +6986,7 @@ impl<'a> ViewAnalysis<'a> {
                                 mod_id,
                                 fn_id,
                                 range: (i + 6)..hv,
-                                env: Box::new(env.clone()),
+                                env: Rc::new(env.clone()),
                             },
                         };
                         env.locals.insert(dst, val);
@@ -5564,7 +7156,7 @@ impl<'a> ViewAnalysis<'a> {
                         mod_id,
                         owner_fn,
                         node_id: *cid,
-                        env: Box::new(env.clone()),
+                        env: Rc::new(env.clone()),
                     });
                 }
                 FrontEndJsxChild::Expr {
@@ -5585,7 +7177,7 @@ impl<'a> ViewAnalysis<'a> {
                             return Some(SlotPayload::RenderArrow {
                                 mod_id,
                                 arrow_fn_id: *cfid,
-                                env: Box::new(env.clone()),
+                                env: Rc::new(env.clone()),
                             });
                         }
                         if let Some(BoundValue::SlotTemplate(pl)) =
@@ -5602,7 +7194,7 @@ impl<'a> ViewAnalysis<'a> {
             mod_id,
             owner_fn,
             children: children.to_vec(),
-            env: Box::new(env.clone()),
+            env: Rc::new(env.clone()),
         })
     }
 
@@ -5618,7 +7210,7 @@ impl<'a> ViewAnalysis<'a> {
                 mod_id,
                 owner_fn,
                 node_id: *cid,
-                env: Box::new(env.clone()),
+                env: Rc::new(env.clone()),
             }),
             FrontEndJsxAttrValue::Expr {
                 mark_expr_id: Some(eid),
@@ -5642,7 +7234,7 @@ impl<'a> ViewAnalysis<'a> {
                                 mod_id,
                                 owner_fn,
                                 node_id: jid as usize,
-                                env: Box::new(env.clone()),
+                                env: Rc::new(env.clone()),
                             });
                         }
                         IrOp::MakeClosure(c_idx) => {
@@ -5652,7 +7244,7 @@ impl<'a> ViewAnalysis<'a> {
                                 return Some(SlotPayload::RenderArrow {
                                     mod_id,
                                     arrow_fn_id: *cfid,
-                                    env: Box::new(env.clone()),
+                                    env: Rc::new(env.clone()),
                                 });
                             }
                         }
@@ -5666,7 +7258,7 @@ impl<'a> ViewAnalysis<'a> {
                         mod_id,
                         owner_fn,
                         node_id: jid as usize,
-                        env: Box::new(env.clone()),
+                        env: Rc::new(env.clone()),
                     });
                 }
                 None
@@ -5963,7 +7555,7 @@ impl<'a> ViewAnalysis<'a> {
                 mod_id,
                 owner_fn,
                 node_id: jid as usize,
-                env: Box::new(env.clone()),
+                env: Rc::new(env.clone()),
             }));
         }
         None
@@ -5984,7 +7576,7 @@ impl<'a> ViewAnalysis<'a> {
                 mod_id,
                 owner_fn,
                 node_id: *cid,
-                env: Box::new(env.clone()),
+                env: Rc::new(env.clone()),
             }),
             FrontEndJsxAttrValue::Expr {
                 mark_expr_id: Some(eid),
@@ -6020,7 +7612,7 @@ impl<'a> ViewAnalysis<'a> {
                         mod_id,
                         owner_fn,
                         node_id: cid as usize,
-                        env: Box::new(env.clone()),
+                        env: Rc::new(env.clone()),
                     });
                 }
                 if r.len() == 1
@@ -6031,20 +7623,20 @@ impl<'a> ViewAnalysis<'a> {
                         return BoundValue::CallbackArrow {
                             mod_id,
                             arrow_fn_id: *cfid,
-                            env: Box::new(env.clone()),
+                            env: Rc::new(env.clone()),
                         };
                     }
                     return BoundValue::SlotTemplate(SlotPayload::RenderArrow {
                         mod_id,
                         arrow_fn_id: *cfid,
-                        env: Box::new(env.clone()),
+                        env: Rc::new(env.clone()),
                     });
                 }
                 BoundValue::CallerExpr {
                     mod_id,
                     fn_id: owner_fn,
                     range: r,
-                    env: Box::new(env.clone()),
+                    env: Rc::new(env.clone()),
                 }
             }
             FrontEndJsxAttrValue::Expr { .. } => BoundValue::ConstUndefined,
@@ -6936,7 +8528,7 @@ impl<'a> ViewAnalysis<'a> {
                     mod_id,
                     fn_id,
                     range: r,
-                    env: Box::new(env.clone()),
+                    env: Rc::new(env.clone()),
                 },
             ));
         }
@@ -6950,7 +8542,7 @@ impl<'a> ViewAnalysis<'a> {
                 BoundValue::CallbackArrow {
                     mod_id,
                     arrow_fn_id: *cfid,
-                    env: Box::new(env.clone()),
+                    env: Rc::new(env.clone()),
                 },
             ));
         }
@@ -6968,7 +8560,7 @@ impl<'a> ViewAnalysis<'a> {
                     mod_id,
                     fn_id,
                     range: r,
-                    env: Box::new(env.clone()),
+                    env: Rc::new(env.clone()),
                 },
             ));
         }
@@ -7000,7 +8592,7 @@ impl<'a> ViewAnalysis<'a> {
             env: cenv,
         }) = self.resolve_bound_value_of_slice(mod_id, owner_fn, r.clone(), env)
         {
-            return Some((cm, cf, *cenv));
+            return Some((cm, cf, (*cenv).clone()));
         }
         // Check ternary `props.disabled ? undefined : props.onPress` / `props.disabled ? undefined : () => ...`!
         let func = &self.prog.modules[mod_id].tree.functions[owner_fn];
@@ -7023,7 +8615,7 @@ impl<'a> ViewAnalysis<'a> {
                         env: cenv,
                     }) = self.resolve_bound_value_of_slice(mod_id, owner_fn, sub_r.clone(), env)
                     {
-                        return Some((cm, cf, *cenv));
+                        return Some((cm, cf, (*cenv).clone()));
                     }
                     if sub_r.len() == 1
                         && let IrOp::MakeClosure(mc) = func.ops[sub_r.start].op
@@ -7072,6 +8664,10 @@ impl<'a> ViewAnalysis<'a> {
                 ModelType::Number => return FlatScalarKind::Number,
                 _ => {}
             },
+            Some(BoundValue::PreambleLocal {
+                scalar_kind: Some(sk),
+                ..
+            }) => return sk,
             Some(BoundValue::CallerExpr {
                 mod_id: cm,
                 fn_id: cf,
@@ -7107,6 +8703,10 @@ impl<'a> ViewAnalysis<'a> {
                     FlatScalarKind::Number
                 };
             }
+            Some(BoundValue::PreambleLocal {
+                scalar_kind: Some(sk),
+                ..
+            }) => return sk,
             Some(BoundValue::ModelPath {
                 ty: Some(ref t), ..
             }) => match t {
@@ -7186,17 +8786,20 @@ impl<'a> ViewAnalysis<'a> {
         for idx in range {
             match ops[idx].op {
                 IrOp::Bytecode(Instruction::GetArg(a)) => {
-                    if matches!(h_env.args.get(&a), Some(BoundValue::HandlerLocal(_))) {
+                    if matches!(h_env.args.get(&a), Some(BoundValue::HandlerLocal { .. })) {
                         return true;
                     }
                 }
                 IrOp::Bytecode(Instruction::GetLocal(l) | Instruction::GetLocalCheck(l)) => {
-                    if matches!(h_env.locals.get(&l), Some(BoundValue::HandlerLocal(_))) {
+                    if matches!(h_env.locals.get(&l), Some(BoundValue::HandlerLocal { .. })) {
                         return true;
                     }
                 }
                 IrOp::Bytecode(Instruction::GetVarRef(cv) | Instruction::GetVarRefCheck(cv)) => {
-                    if matches!(h_env.closures.get(&cv), Some(BoundValue::HandlerLocal(_))) {
+                    if matches!(
+                        h_env.closures.get(&cv),
+                        Some(BoundValue::HandlerLocal { .. })
+                    ) {
                         return true;
                     }
                 }

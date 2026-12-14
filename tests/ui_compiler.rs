@@ -5415,3 +5415,466 @@ export default defineApp({ init: (): PM => ({ n: 0 }), view: App });
         clos_host.visible_text()
     );
 }
+
+#[test]
+fn monotonic_strictness_pure_total_handler_hoist_3way_differential_and_pui312_rejections() {
+    // 1. 3-way lockstep differential verification:
+    //    (a) Optimized AOT `.oxc` (Perceus ON + Dirty Bits ON + Pure-Total Handler Scalar Hoisting)
+    //    (b) Optimized AOT `.oxc` (Perceus ON + Dirty Bits OFF — catches any missing handler read-set dirty bits!)
+    //    (c) Pure Standard JS Lexical Closure Oracle (`build_ui_reference_entry`, zero fake capture proxy!)
+    //
+    //    Specifically includes `undoStack: number[]` which is NEVER rendered anywhere in JSX —
+    //    ONLY read inside event handlers (`m.undoStack.length > 0`, `Math.max(0, m.undoStack.length - 1)`)!
+    let app_src = r#"
+import {
+  defineApp, View, Text, For, tx, count, includes, indexOf, find,
+  type Draft, type Focus
+} from "perceus-ui";
+
+interface NodeBox {
+  id: number;
+  title: string;
+  locked: boolean;
+}
+
+interface Selection {
+  id: number;
+}
+
+interface Model {
+  count: number;
+  title: string;
+  tags: string[];
+  nodes: NodeBox[];
+  undoStack: number[];
+  selected: Selection | null;
+  lastSummary: string;
+}
+
+function init(): Model {
+  return {
+    count: 2,
+    title: "  affine-board  ",
+    tags: ["grid", "snap"],
+    nodes: [
+      { id: 1, title: "A", locked: false },
+      { id: 2, title: "B", locked: true },
+      { id: 3, title: "CC", locked: false },
+    ],
+    undoStack: [],
+    selected: null,
+    lastSummary: "boot",
+  };
+}
+
+function calcStep(m: Focus<Model>, mult: number): number {
+  return Math.max(1, (m.nodes.length + m.title.trim().length) * mult - m.undoStack.length);
+}
+
+const canUndoReady = (m: Focus<Model>) =>
+  m.undoStack.length > 0 && m.title.trim().startsWith("affine");
+
+const formatDigest = (m: Focus<Model>): string =>
+  m.title.trim().toUpperCase().slice(0, 6) + "/" + m.undoStack.length;
+
+function joinUnlockedTitles(m: Focus<Model>): string {
+  let out = "";
+  for (let i = 0; i < m.nodes.length; i++) {
+    if (!m.nodes[i]!.locked) {
+      out = out === "" ? m.nodes[i]!.title : out + "," + m.nodes[i]!.title;
+    }
+  }
+  return out;
+}
+
+const deferredCbs: Array<(mult: number) => void> = [];
+function enqueueDeferred(cb: (mult: number) => void): void {
+  deferredCbs.push(cb);
+}
+function drainDeferred(mult: number): void {
+  const batch = deferredCbs.splice(0, deferredCbs.length);
+  for (let i = 0; i < batch.length; i++) {
+    batch[i]!(mult);
+  }
+}
+
+const pushAction = tx((d: Draft<Model>, delta: number, summary: string) => {
+  d.undoStack.push(d.count);
+  d.count = d.count + delta;
+  d.lastSummary = summary;
+});
+
+const popUndo = tx((d: Draft<Model>, remainingAfter: number) => {
+  const prev = d.undoStack.pop();
+  if (prev !== undefined) {
+    d.count = prev;
+    d.lastSummary = "undo-rem-" + remainingAfter;
+  }
+});
+
+const toggleTag = tx((d: Draft<Model>, hasUrgent: boolean, snapIdx: number) => {
+  if (hasUrgent) {
+    d.tags.removeWhere((t) => t === "urgent");
+  } else {
+    d.tags.push("urgent");
+  }
+  d.lastSummary = "tag-" + snapIdx;
+});
+
+const toggleSelect = tx((d: Draft<Model>, wasNull: boolean, unlockedCnt: number) => {
+  d.selected = wasNull ? { id: unlockedCnt } : null;
+});
+
+const renameTitle = tx((d: Draft<Model>, next: string) => {
+  d.title = next;
+});
+
+function App(m: Focus<Model>) {
+  const firstUnlocked = find(m.nodes, (n) => !n.locked);
+  const hasUnlocked = firstUnlocked !== null;
+  const firstTitle = firstUnlocked === null ? "?" : firstUnlocked.title;
+  const csv = joinUnlockedTitles(m);
+
+  const quickUndo = () => {
+    if (canUndoReady(m)) {
+      popUndo(m, Math.max(0, m.undoStack.length - 1));
+    }
+  };
+
+  const scheduleBatch = (prefix: string) => {
+    if (!hasUnlocked || csv === "") return;
+    const snapHead = m.title.trim();
+    // Mutate `m.title` immediately BEFORE deferred callbacks fire on a later tick,
+    // verifying render-time cap slots (`firstTitle`, `m.undoStack.length`) are snapshotted
+    // at closure-creation time and `for`-loop `const part` bindings close per iteration!
+    renameTitle(m, "  mutated-after-click  ");
+    const parts = csv.split(",");
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i]!;
+      enqueueDeferred((mult) => {
+        pushAction(
+          m,
+          part.length * mult + m.undoStack.length,
+          `${prefix}:${part}:${firstTitle}:${snapHead}`,
+        );
+      });
+    }
+  };
+
+  // Forward-referenced sibling preamble helper + later `const` (mirrors `ConflictModal` `useServer -> txAdoptServerLocal`)!
+  const forwardUseServer = () => {
+    if (firstTitle === "none") return;
+    forwardAdopt();
+  };
+  const forwardLabel = `fwd:${firstTitle}`;
+  const forwardAdopt = () => {
+    pushAction(m, 1, forwardLabel);
+  };
+
+  return (
+    <View class="flex flex-col p-2">
+      <Text>{`c=${m.count}|sum=${m.lastSummary}|tags=${m.tags.length}|sel=${m.selected === null ? "none" : "yes"}`}</Text>
+      <View
+        debugName="btn-push"
+        onPress={() => {
+          const delta = 3 + calcStep(m, 2);
+          const digest = `${formatDigest(m)}:${m.title.trim().length}`;
+          pushAction(m, delta, digest);
+        }}
+      >
+        <Text>push</Text>
+      </View>
+      <View debugName="btn-undo-direct" onPress={quickUndo}>
+        <Text>undo1</Text>
+      </View>
+      <View
+        debugName="btn-undo-inline"
+        onPress={() => {
+          if (m.undoStack.length > 0 && m.title.includes("board")) {
+            popUndo(m, m.undoStack.length - 1);
+          }
+        }}
+      >
+        <Text>undo2</Text>
+      </View>
+      <View
+        debugName="btn-tag"
+        onPress={() => {
+          toggleTag(m, includes(m.tags, "urgent"), indexOf(m.tags, "snap"));
+        }}
+      >
+        <Text>tag</Text>
+      </View>
+      <View
+        debugName="btn-sel"
+        onPress={() => {
+          toggleSelect(m, m.selected === null, count(m.nodes, (n) => !n.locked));
+        }}
+      >
+        <Text>sel</Text>
+      </View>
+      <View
+        debugName="btn-rename"
+        onPress={() => {
+          renameTitle(m, m.title.trim() === "affine-board" ? "  other-doc  " : "  affine-board  ");
+        }}
+      >
+        <Text>ren</Text>
+      </View>
+      <View debugName="btn-batch" onPress={() => scheduleBatch("B")}>
+        <Text>batch</Text>
+      </View>
+      <View debugName="btn-drain" onPress={() => drainDeferred(2)}>
+        <Text>drain</Text>
+      </View>
+      <View debugName="btn-forward" onPress={() => forwardUseServer()}>
+        <Text>fwd</Text>
+      </View>
+      <For each={m.nodes} key={(n) => n.id}>
+        {(node) => (
+          <View
+            debugName="row-node"
+            onPress={() => {
+              if (!node.locked && m.undoStack.length >= 0) {
+                pushAction(m, node.title.length + m.undoStack.length, "node-" + node.title);
+              }
+            }}
+          >
+            <Text>{node.title}</Text>
+          </View>
+        )}
+      </For>
+    </View>
+  );
+}
+
+export default defineApp({ init, view: App });
+"#;
+
+    let entry = PathBuf::from("/virtual/app.tsx");
+    let mut files = BTreeMap::new();
+    files.insert(entry.clone(), app_src.to_owned());
+
+    let mut opt_on_cfg = UiBuildOptions::default();
+    opt_on_cfg.check.virtual_files = Some(files.clone());
+    opt_on_cfg.dirty_bits_enabled = true;
+    let opt_on = build_ui_entry(&entry, &opt_on_cfg).expect("strict build (dirty bits ON)");
+
+    let mut opt_off_cfg = UiBuildOptions::default();
+    opt_off_cfg.check.virtual_files = Some(files.clone());
+    opt_off_cfg.dirty_bits_enabled = false;
+    let opt_off = build_ui_entry(&entry, &opt_off_cfg).expect("strict build (dirty bits OFF)");
+
+    let ref_oracle =
+        build_virtual_reference_single(app_src).expect("pure JS lexical reference oracle build");
+
+    let mut h_on = HeadlessProtocolHost::mount(&opt_on.oxc_bytes, None);
+    let mut h_off = HeadlessProtocolHost::mount(&opt_off.oxc_bytes, None);
+    let mut h_ref = HeadlessProtocolHost::mount(&ref_oracle.oxc_bytes, None);
+
+    let assert_3way = |step_label: &str,
+                       a: &mut HeadlessProtocolHost,
+                       b: &mut HeadlessProtocolHost,
+                       r: &mut HeadlessProtocolHost| {
+        let ma = a.encode_model();
+        let mb = b.encode_model();
+        let mr = r.encode_model();
+        assert_eq!(
+            ma, mr,
+            "[{step_label}] Dirty-ON vs Pure-JS Oracle model mismatch"
+        );
+        assert_eq!(
+            mb, mr,
+            "[{step_label}] Dirty-OFF vs Pure-JS Oracle model mismatch"
+        );
+        assert_eq!(
+            a.scene_checksum(),
+            r.scene_checksum(),
+            "[{step_label}] Dirty-ON vs Pure-JS Oracle scene mismatch:\nON:\n{}\nJS:\n{}",
+            a.dump_tree(),
+            r.dump_tree()
+        );
+        assert_eq!(
+            b.scene_checksum(),
+            r.scene_checksum(),
+            "[{step_label}] Dirty-OFF vs Pure-JS Oracle scene mismatch"
+        );
+    };
+
+    assert_3way("mount", &mut h_on, &mut h_off, &mut h_ref);
+
+    let tape = [
+        "btn-undo-direct", // undo on empty stack -> no-op!
+        "btn-undo-inline", // undo on empty stack -> no-op!
+        "btn-push",        // undoStack becomes [2], count updated!
+        "btn-push",        // undoStack becomes [2, ...], digest uses updated undoStack.length!
+        "btn-tag",         // adds "urgent"
+        "btn-tag",         // removes "urgent"
+        "btn-sel",         // null -> { id: 1 }
+        "btn-sel",         // { id: 1 } -> null
+        "btn-undo-inline", // pops 1 undo entry (tests handler-only `undoStack` dirty bit!)
+        "btn-rename",      // changes title so `startsWith("affine")` becomes false
+        "btn-undo-direct", // blocked by `startsWith("affine")` == false!
+        "btn-rename",      // restores `"  affine-board  "`
+        "btn-undo-direct", // now succeeds and pops remaining undo entry to empty!
+        "btn-undo-direct", // empty again -> no-op!
+        "btn-batch", // enqueues 2 per-iteration deferred closures & mutates title immediately!
+        "btn-drain", // fires deferred closures on later tick with snapshotted lexical captures!
+        "btn-rename", // `"  mutated-after-click  "` -> `"  affine-board  "` so quickUndo is enabled
+        "btn-undo-direct", // pops 2nd batch action
+        "btn-undo-direct", // pops 1st batch action back to count=2!
+        "btn-forward", // forward-referenced sibling preamble helper (`forwardUseServer -> forwardAdopt`)!
+        "btn-undo-direct", // pops forward action back to count=2!
+    ];
+    for (i, btn) in tape.iter().enumerate() {
+        h_on.press_debug_name(btn);
+        h_off.press_debug_name(btn);
+        h_ref.press_debug_name(btn);
+        assert_3way(
+            &format!("step-{i}:{btn}"),
+            &mut h_on,
+            &mut h_off,
+            &mut h_ref,
+        );
+    }
+    assert!(
+        h_on.visible_text().contains("c=2|"),
+        "expected full undo back to initial count=2, got: {}",
+        h_on.visible_text()
+    );
+
+    // 2. Monotonic-Strictness Compile-Time Rejections (`PUI312` in `--strict`, never silent behavioral drift!):
+    // (2a) Non-total array indexing `m.items[0].id` inside event handler
+    let bad_index_in_handler = r#"
+import { defineApp, View, Text, tx, type Draft, type Focus } from "perceus-ui";
+interface Item { id: number; }
+interface Model { items: Item[]; picked: number; }
+const pick = tx((d: Draft<Model>, id: number) => { d.picked = id; });
+function App(m: Focus<Model>) {
+  return (
+    <View onPress={() => { if (m.items.length > 0) pick(m, m.items[0].id); }}>
+      <Text>{"" + m.picked}</Text>
+    </View>
+  );
+}
+export default defineApp({ init: (): Model => ({ items: [], picked: 0 }), view: App });
+"#;
+    assert_has_diag_code(&check_virtual_single(bad_index_in_handler), "PUI312");
+
+    // (2b) Non-total nullable dereference `m.sel.id` inside event handler
+    let bad_nullable_in_handler = r#"
+import { defineApp, View, Text, tx, type Draft, type Focus } from "perceus-ui";
+interface Sel { id: number; }
+interface Model { sel: Sel | null; picked: number; }
+const pick = tx((d: Draft<Model>, id: number) => { d.picked = id; });
+function App(m: Focus<Model>) {
+  return (
+    <View onPress={() => { if (m.sel !== null) pick(m, m.sel.id); }}>
+      <Text>{"" + m.picked}</Text>
+    </View>
+  );
+}
+export default defineApp({ init: (): Model => ({ sel: null, picked: 0 }), view: App });
+"#;
+    assert_has_diag_code(&check_virtual_single(bad_nullable_in_handler), "PUI312");
+
+    // (2c) Storing non-scalar `Focus` array/object into a handler local variable (`const arr = m.items`)
+    let bad_local_capture_in_handler = r#"
+import { defineApp, View, Text, tx, type Draft, type Focus } from "perceus-ui";
+interface Model { items: number[]; n: number; }
+const bump = tx((d: Draft<Model>) => { d.n += 1; });
+function App(m: Focus<Model>) {
+  return (
+    <View onPress={() => { const arr = m.items; if (arr.length > 0) bump(m); }}>
+      <Text>{"" + m.n}</Text>
+    </View>
+  );
+}
+export default defineApp({ init: (): Model => ({ items: [1], n: 0 }), view: App });
+"#;
+    assert_has_diag_code(
+        &check_virtual_single(bad_local_capture_in_handler),
+        "PUI312",
+    );
+
+    // (2d) Reading `Focus` after `await` in an `async` event handler
+    let bad_async_await_focus = r#"
+import { defineApp, View, Text, tx, type Draft, type Focus } from "perceus-ui";
+interface Model { count: number; }
+const inc = tx((d: Draft<Model>, dlt: number) => { d.count += dlt; });
+function App(m: Focus<Model>) {
+  return (
+    <View onPress={async () => { await Promise.resolve(); if (m.count > 0) inc(m, 1); }}>
+      <Text>{"" + m.count}</Text>
+    </View>
+  );
+}
+export default defineApp({ init: (): Model => ({ count: 1 }), view: App });
+"#;
+    assert_has_diag_code(&check_virtual_single(bad_async_await_focus), "PUI312");
+
+    // (2e) Calling a non-total helper (containing `m.items[0].id`) on `Focus` inside an event handler
+    let bad_nontotal_helper_in_handler = r#"
+import { defineApp, View, Text, tx, type Draft, type Focus } from "perceus-ui";
+interface Item { id: number; }
+interface Model { items: Item[]; picked: number; }
+function firstIdUnsafe(m: Focus<Model>): number { return m.items[0].id; }
+const pick = tx((d: Draft<Model>, id: number) => { d.picked = id; });
+function App(m: Focus<Model>) {
+  return (
+    <View onPress={() => { if (m.items.length > 0) pick(m, firstIdUnsafe(m)); }}>
+      <Text>{"" + m.picked}</Text>
+    </View>
+  );
+}
+export default defineApp({ init: (): Model => ({ items: [], picked: 0 }), view: App });
+"#;
+    assert_has_diag_code(
+        &check_virtual_single(bad_nontotal_helper_in_handler),
+        "PUI312",
+    );
+
+    // (2f) Because `pre()` holds no `Model` reference in the single compiled backend (`D17`),
+    //      impossible handler `Focus` escapes (`bad_index_in_handler`) are hard errors even in
+    //      `--permissive` mode, whereas real permissive speed findings (`[...d.items]` in `tx` +
+    //      pure-total handler hoisting) still compile and run cleanly under `--permissive`!
+    let mut bad_perm_files = BTreeMap::new();
+    let bad_perm_entry = PathBuf::from("/virtual/bad_perm.tsx");
+    bad_perm_files.insert(bad_perm_entry.clone(), bad_index_in_handler.to_owned());
+    let mut bad_perm_opts = UiBuildOptions::default();
+    bad_perm_opts.check.strict_mode = false;
+    bad_perm_opts.check.virtual_files = Some(bad_perm_files);
+    assert!(
+        build_ui_entry(&bad_perm_entry, &bad_perm_opts).is_err(),
+        "non-total handler Focus indexing must fail even in permissive mode rather than emitting broken bytecode"
+    );
+
+    let valid_permissive_app = r#"
+import { defineApp, View, Text, tx, type Draft, type Focus } from "perceus-ui";
+interface Model { items: number[]; count: number; }
+const copyPush = tx((d: Draft<Model>, v: number) => {
+  d.items = [...d.items, v];
+  d.count = d.items.length;
+});
+function App(m: Focus<Model>) {
+  return (
+    <View debugName="btn-perm" onPress={() => { if (m.items.length < 5) copyPush(m, m.items.length + 1); }}>
+      <Text>{`cnt=${m.count}`}</Text>
+    </View>
+  );
+}
+export default defineApp({ init: (): Model => ({ items: [1], count: 1 }), view: App });
+"#;
+    let mut perm_files = BTreeMap::new();
+    let perm_entry = PathBuf::from("/virtual/perm.tsx");
+    perm_files.insert(perm_entry.clone(), valid_permissive_app.to_owned());
+    let mut perm_opts = UiBuildOptions::default();
+    perm_opts.check.strict_mode = false;
+    perm_opts.check.virtual_files = Some(perm_files);
+    let perm_built =
+        build_ui_entry(&perm_entry, &perm_opts).expect("permissive speed finding must still build");
+    assert!(perm_built.build_report.finding_count >= 1);
+    let mut perm_host = HeadlessProtocolHost::mount(&perm_built.oxc_bytes, None);
+    perm_host.press_debug_name("btn-perm");
+    assert_eq!(perm_host.visible_text().trim(), "cnt=2");
+}

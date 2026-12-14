@@ -331,15 +331,36 @@ impl UiBackend for JsCallbackUiBackend {
     fn hit_test_bounds(&self, x: i32, y: i32) -> u32 {
         if let Some(val) = call_js_method(
             &self.js_host,
-            "hitTest",
+            "hitTestBounds",
             &[JsValue::from(x), JsValue::from(y)],
-        ) && let Some(hit) = val.as_f64()
+        )
+        .or_else(|| {
+            call_js_method(
+                &self.js_host,
+                "hitTest",
+                &[JsValue::from(x), JsValue::from(y)],
+            )
+        }) && let Some(hit) = val.as_f64()
             && hit.is_finite()
             && hit >= 0.0
         {
             return hit as u32;
         }
         self.inner.hit_test_bounds(x, y)
+    }
+
+    fn measure_text(&self, text: &str, font_slot: u16) -> f64 {
+        if let Some(val) = call_js_method(
+            &self.js_host,
+            "measureText",
+            &[JsValue::from_str(text), JsValue::from(font_slot)],
+        ) && let Some(w) = val.as_f64()
+            && w.is_finite()
+            && w >= 0.0
+        {
+            return w;
+        }
+        self.inner.measure_text(text, font_slot)
     }
 
     fn load_styles(&mut self, dcst_bytes: &[u8]) -> Result<(), UiHostError> {
@@ -845,6 +866,22 @@ impl UiSession {
             Ok(state) => state.driver.schema().to_owned(),
             Err(_) => String::new(),
         }
+    }
+
+    #[wasm_bindgen(js_name = "setDevtoolsEnabled")]
+    pub fn set_devtools_enabled(&self, enabled: bool) -> Result<(), JsValue> {
+        let mut state = self.borrow_state_mut()?;
+        state.devtools_enabled = enabled;
+        state
+            .runtime
+            .scope(|scope| {
+                let global = scope.global_object();
+                scope
+                    .set_str(global, "__pui_devtools_enabled", Value::bool(enabled))
+                    .map(|_| ())
+                    .map_err(|t| format_throw_cx(scope.cx(), t.0))
+            })
+            .map_err(|e| JsValue::from_str(&e))
     }
 
     #[wasm_bindgen(js_name = "teardown")]

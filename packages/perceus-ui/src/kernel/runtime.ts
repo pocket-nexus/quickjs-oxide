@@ -397,17 +397,6 @@ function createFocusArrayProxy<T>(
   lens: LensPath,
   carrier: RootCarrier,
 ): FocusArray<T> {
-  // Keep `holder` inside a revocable slot so once `carrier.active` is false, zero reference remains!
-  let holder: readonly T[] | null = rawArr;
-
-  const ensureFocusActive = (): readonly T[] => {
-    if (!carrier.active || !holder) {
-      holder = null;
-      throw new Error("PUI312: Borrowed Focus<T[]> cannot be read after view/subscription finishes");
-    }
-    return holder;
-  };
-
   const buildFocusedSnapshot = (arr: readonly T[]): Focus<T>[] => {
     const out = new Array<Focus<T>>(arr.length);
     for (let i = 0; i < arr.length; i++) {
@@ -419,21 +408,19 @@ function createFocusArrayProxy<T>(
   return new Proxy([] as unknown as FocusArray<T>, {
     get(_target, prop) {
       if (prop === LENS_PATH_SYMBOL) return lens;
-      const arr = ensureFocusActive();
-      if (prop === RAW_TARGET_SYMBOL) return arr;
-      if (prop === "length") return arr.length;
+      if (prop === RAW_TARGET_SYMBOL) return rawArr;
+      if (prop === "length") return rawArr.length;
       if (prop === Symbol.iterator) {
         return function* () {
-          const live = ensureFocusActive();
-          for (let i = 0; i < live.length; i++) {
-            yield createFocusProxy(live[i]!, [...lens, { kind: "index", index: i }], carrier);
+          for (let i = 0; i < rawArr.length; i++) {
+            yield createFocusProxy(rawArr[i]!, [...lens, { kind: "index", index: i }], carrier);
           }
         };
       }
       if (typeof prop === "string") {
         const idx = Number(prop);
-        if (Number.isInteger(idx) && idx >= 0 && idx < arr.length) {
-          return createFocusProxy(arr[idx]!, [...lens, { kind: "index", index: idx }], carrier);
+        if (Number.isInteger(idx) && idx >= 0 && idx < rawArr.length) {
+          return createFocusProxy(rawArr[idx]!, [...lens, { kind: "index", index: idx }], carrier);
         }
         if (MUTATING_ARRAY_METHODS.has(prop)) {
           return () => {
@@ -444,34 +431,31 @@ function createFocusArrayProxy<T>(
         }
         if (prop === "includes") {
           return (search: T, fromIndex = 0) => {
-            const live = ensureFocusActive();
             const target = unwrapModelValue(search);
-            for (let i = Math.max(0, fromIndex | 0); i < live.length; i++) {
-              if (Object.is(live[i], target)) return true;
+            for (let i = Math.max(0, fromIndex | 0); i < rawArr.length; i++) {
+              if (Object.is(rawArr[i], target)) return true;
             }
             return false;
           };
         }
         if (prop === "indexOf") {
           return (search: T, fromIndex = 0) => {
-            const live = ensureFocusActive();
             const target = unwrapModelValue(search);
-            for (let i = Math.max(0, fromIndex | 0); i < live.length; i++) {
-              if (Object.is(live[i], target)) return i;
+            for (let i = Math.max(0, fromIndex | 0); i < rawArr.length; i++) {
+              if (Object.is(rawArr[i], target)) return i;
             }
             return -1;
           };
         }
         if (prop === "lastIndexOf") {
           return (search: T, fromIndex?: number) => {
-            const live = ensureFocusActive();
             const target = unwrapModelValue(search);
             const start =
               fromIndex === undefined
-                ? live.length - 1
-                : Math.min(live.length - 1, fromIndex | 0);
+                ? rawArr.length - 1
+                : Math.min(rawArr.length - 1, fromIndex | 0);
             for (let i = start; i >= 0; i--) {
-              if (Object.is(live[i], target)) return i;
+              if (Object.is(rawArr[i], target)) return i;
             }
             return -1;
           };
@@ -479,17 +463,16 @@ function createFocusArrayProxy<T>(
         if (prop === "join" || prop === "toString" || prop === "toLocaleString") {
           return (...callArgs: unknown[]) =>
             ((Array.prototype as unknown as Record<string, (...a: unknown[]) => unknown>)[prop]!).apply(
-              ensureFocusActive(),
+              rawArr,
               callArgs,
             );
         }
         const protoFn = (Array.prototype as unknown as Record<string, unknown>)[prop];
         if (typeof protoFn === "function") {
           // Reference Backend (`Implementation §2.11` & `D19`): standard non-mutating
-          // Array.prototype methods keep their ordinary JS meaning on permissive builds!
+          // Array.prototype methods keep their ordinary JS meaning on reference/permissive builds!
           return (...callArgs: unknown[]) => {
-            const live = ensureFocusActive();
-            const focusedView = buildFocusedSnapshot(live);
+            const focusedView = buildFocusedSnapshot(rawArr);
             return (protoFn as (...a: unknown[]) => unknown).apply(focusedView, callArgs);
           };
         }
@@ -506,74 +489,6 @@ function createFocusArrayProxy<T>(
       throw new TypeError("PUI311: Cannot define property through read-only Focus<T[]>");
     },
   }) as unknown as FocusArray<T>;
-}
-
-type CapturedScalarNode =
-  | number
-  | boolean
-  | string
-  | null
-  | { [k: string]: CapturedScalarNode };
-
-function snapshotScalarTree(
-  obj: Record<string, unknown>,
-  depth: number,
-): Record<string, CapturedScalarNode> {
-  const out: Record<string, CapturedScalarNode> = {};
-  const keys = Object.keys(obj);
-  for (let i = 0; i < keys.length; i++) {
-    const k = keys[i]!;
-    const v = obj[k];
-    if (typeof v === "number" || typeof v === "boolean" || typeof v === "string" || v === null) {
-      out[k] = v;
-    } else if (
-      depth > 0 &&
-      v !== undefined &&
-      typeof v === "object" &&
-      !Array.isArray(v) &&
-      !ArrayBuffer.isView(v)
-    ) {
-      out[k] = snapshotScalarTree(unwrapModelValue(v) as Record<string, unknown>, depth - 1);
-    }
-  }
-  return out;
-}
-
-function createDispatchLensOnlyProxy(
-  lens: LensPath,
-  captured?: Record<string, CapturedScalarNode>,
-): unknown {
-  return new Proxy({} as Record<string, unknown>, {
-    get(_t, prop) {
-      if (prop === LENS_PATH_SYMBOL) return lens;
-      if (currentPhase !== "dispatch") {
-        throw new Error("PUI312: Borrowed Focus<T> reference escaped view/subscription scope");
-      }
-      if (typeof prop === "string") {
-        if (captured && Object.prototype.hasOwnProperty.call(captured, prop)) {
-          const val = captured[prop];
-          if (val === null || typeof val !== "object") {
-            return val;
-          }
-          return createDispatchLensOnlyProxy(
-            [...lens, { kind: "field", prop }],
-            val as Record<string, CapturedScalarNode>,
-          );
-        }
-        return createDispatchLensOnlyProxy([...lens, { kind: "field", prop }]);
-      }
-      return undefined;
-    },
-    set() {
-      throw new TypeError("PUI311: Cannot write through read-only Focus<T>");
-    },
-    deleteProperty() {
-      throw new TypeError("PUI311: Cannot delete property through read-only Focus<T>");
-    },
-    defineProperty() {
-      throw new TypeError("PUI311: Cannot define property through read-only Focus<T>");
-    },
-  });
 }
 
 export function createFocusProxy<T>(
@@ -604,38 +519,20 @@ export function createFocusProxy<T>(
     return unwrapped as Focus<T>;
   }
 
-  let holder: Record<string, unknown> | null = unwrapped as Record<string, unknown>;
-  // Snapshot scalar/string primitives (including nested struct fields) into plain capture slots
-  // (mirrors AOT `__pui_CAP_NUMS`/`__pui_CAP_STRS`/`__pui_subcap_*`) while releasing `holder`
-  // as soon as `view`/`subs` finishes so zero live model objects are retained (I1)!
-  const capturedScalars = snapshotScalarTree(holder, 6);
+  // Reference / Permissive JS Oracle: preserves 100% standard JS lexical closure semantics
+  // over the immutable `deepFreezePlain` frame snapshot while attaching `[LENS_PATH_SYMBOL]`
+  // for `tx(...)` dispatch and enforcing `PUI311` read-only protection.
+  const holder = unwrapped as Record<string, unknown>;
 
   return new Proxy({} as Record<string, unknown>, {
     get(_target, prop) {
       if (prop === LENS_PATH_SYMBOL) return lens;
-      if (!carrier.active) {
-        holder = null;
-        if (currentPhase === "dispatch" && typeof prop === "string") {
-          if (Object.prototype.hasOwnProperty.call(capturedScalars, prop)) {
-            const val = capturedScalars[prop];
-            if (val === null || typeof val !== "object") {
-              return val;
-            }
-            return createDispatchLensOnlyProxy(
-              [...lens, { kind: "field", prop }],
-              val as Record<string, CapturedScalarNode>,
-            );
-          }
-          return createDispatchLensOnlyProxy([...lens, { kind: "field", prop }]);
-        }
-        throw new Error("PUI312: Borrowed Focus<T> reference escaped view/subscription scope");
-      }
       if (prop === RAW_TARGET_SYMBOL) return holder;
       if (typeof prop === "string") {
-        const val = holder![prop];
+        const val = holder[prop];
         return createFocusProxy(val, [...lens, { kind: "field", prop }], carrier);
       }
-      return undefined;
+      return (holder as Record<PropertyKey, unknown>)[prop];
     },
     set() {
       throw new TypeError("PUI311: Cannot write through read-only Focus<T>");
@@ -647,11 +544,9 @@ export function createFocusProxy<T>(
       throw new TypeError("PUI311: Cannot define property through read-only Focus<T>");
     },
     ownKeys() {
-      if (!carrier.active || !holder) return [];
       return Reflect.ownKeys(holder);
     },
     getOwnPropertyDescriptor(_target, prop) {
-      if (!carrier.active || !holder) return undefined;
       if (typeof prop === "string" && Object.prototype.hasOwnProperty.call(holder, prop)) {
         return {
           configurable: true,

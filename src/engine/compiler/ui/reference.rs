@@ -3600,6 +3600,7 @@ interface Model {{
   modalOpen: boolean;
   sub: SubState;
   items: Item[];
+  undoLog: number[];
   nextId: number;
 }}
 
@@ -3612,12 +3613,27 @@ function init(): Model {{
     modalOpen: false,
     sub: {{ flag: {init_flag}, level: {init_level} }},
     items: [{items}],
+    undoLog: [],
     nextId: {next_id},
   }};
 }}
 
+function calcBonus(m: Focus<Model>): number {{
+  return Math.max(1, m.items.length + m.title.trim().length - m.sub.level);
+}}
+
+const canUndoLog = (m: Focus<Model>) => m.undoLog.length > 0 && m.title.includes("seed");
+
 const inc = tx((d: Draft<Model>, delta: number) => {{
+  d.undoLog.push(d.count);
   d.count = d.count + delta;
+}});
+
+const popUndo = tx((d: Draft<Model>) => {{
+  const prev = d.undoLog.pop();
+  if (prev !== undefined) {{
+    d.count = prev;
+  }}
 }});
 
 const cycleMode = tx((d: Draft<Model>) => {{
@@ -3690,7 +3706,8 @@ function AppView(m: Focus<Model>) {{
         {badge_use}
       </View>
       <View class="flex flex-row gap-2">
-        <View class="p-2 rounded bg-blue-600" debugName="btn-inc" onPress={{() => inc(m, {step_delta})}}><Text>+</Text></View>
+        <View class="p-2 rounded bg-blue-600" debugName="btn-inc" onPress={{() => inc(m, {step_delta} + calcBonus(m))}}><Text>+</Text></View>
+        <View class="p-2 rounded bg-purple-600" debugName="btn-undo" onPress={{() => {{ if (canUndoLog(m)) popUndo(m); }}}}><Text>undo</Text></View>
         <View class="p-2 rounded bg-indigo-600" debugName="btn-mode" onPress={{() => cycleMode(m)}}><Text>mode</Text></View>
         <View class="p-2 rounded bg-teal-600" debugName="btn-sub" onPress={{() => flipSub(m.sub)}}><Text>sub</Text></View>
         <View class="p-2 rounded bg-green-600" debugName="btn-add" onPress={{() => addItem(m)}}><Text>add</Text></View>
@@ -3736,6 +3753,7 @@ export default defineApp({{
 
     let button_names = [
         "btn-inc",
+        "btn-undo",
         "btn-mode",
         "btn-sub",
         "btn-add",
