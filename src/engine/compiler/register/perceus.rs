@@ -2697,6 +2697,8 @@ pub(super) fn preview_borrow_args(
     captured_arguments: &[bool],
     no_spilled_temps: bool,
     known_borrow_names: &FxHashMap<JsString, u8>,
+    parent_closure_borrows: &FxHashMap<u16, u8>,
+    parent_local_borrows: &FxHashMap<u16, u8>,
 ) -> u8 {
     let metadata = function.metadata();
     let code = function.code();
@@ -2734,21 +2736,60 @@ pub(super) fn preview_borrow_args(
         return 0;
     }
     let mut preview_closures = FxHashMap::default();
-    if !known_borrow_names.is_empty() {
-        for (cv_idx, cv) in function.closure_variables().iter().enumerate() {
-            if let ClosureVariableName::Constant(c) = cv.name
-                && let Some(PrimitiveValue::String(s)) = function
-                    .constants()
-                    .get(c as usize)
-                    .and_then(|v| v.as_primitive())
-                && let Some(&mask) = known_borrow_names.get(s)
-                && mask != 0
-            {
-                preview_closures.insert(cv_idx as u16, mask);
+    let mut preview_locals = FxHashMap::default();
+    for (cv_idx, cv) in function.closure_variables().iter().enumerate() {
+        match cv.source {
+            ClosureSource::ParentClosure(parent_cv) => {
+                if let Some(&mask) = parent_closure_borrows.get(&parent_cv)
+                    && mask != 0
+                {
+                    preview_closures.insert(cv_idx as u16, mask);
+                    continue;
+                }
             }
+            ClosureSource::ParentLocal(parent_l) => {
+                if let Some(&mask) = parent_local_borrows.get(&parent_l)
+                    && mask != 0
+                {
+                    preview_closures.insert(cv_idx as u16, mask);
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        if !known_borrow_names.is_empty()
+            && let ClosureVariableName::Constant(c) = cv.name
+            && let Some(PrimitiveValue::String(s)) = function
+                .constants()
+                .get(c as usize)
+                .and_then(|v| v.as_primitive())
+            && let Some(&mask) = known_borrow_names.get(s)
+            && mask != 0
+        {
+            preview_closures.insert(cv_idx as u16, mask);
         }
     }
-    let empty_locals = FxHashMap::default();
+    if inline_decl == DeclaredOwnership::TreeBorrow {
+        if let Some(fn_name) = function
+            .func_name()
+            .filter(|n| !n.is_empty())
+            .or(inferred_name)
+        {
+            for (cv_idx, cv) in function.closure_variables().iter().enumerate() {
+                if let ClosureVariableName::Constant(c) = cv.name
+                    && matches!(
+                        function.constants().get(c as usize).and_then(|v| v.as_primitive()),
+                        Some(PrimitiveValue::String(s)) if s == fn_name
+                    )
+                {
+                    preview_closures.entry(cv_idx as u16).or_insert(0x01);
+                }
+            }
+        }
+        if let Some(fn_local) = metadata.function_name_local {
+            preview_locals.entry(fn_local).or_insert(0x01);
+        }
+    }
     let mut dummy = PerceusPlan {
         declared_ownership: inline_decl,
         ..PerceusPlan::default()
@@ -2760,26 +2801,49 @@ pub(super) fn preview_borrow_args(
         captured_arguments,
         no_spilled_temps,
         &[],
-        &empty_locals,
+        &preview_locals,
         &preview_closures,
         &mut dummy,
     );
     let mut mask = dummy.unit_borrow_args;
-    if (mask & 1) != 0 && inline_decl != DeclaredOwnership::TreeBorrow {
+    if (mask & 1) != 0
+        && inline_decl != DeclaredOwnership::TreeBorrow
+        && !metadata.ts_return_hint.is_guaranteed_primitive()
+        && metadata.ts_return_hint != TsTypeHint::Shared
+    {
+        let entry_acc_local =
+            detect_entry_param0_to_local(function, analysis, liveness, captured_arguments)
+                .map(|(_, _, l)| l);
+        let same_linear_ret_type = SymType::from_hint(metadata.ts_param_hints[0]).is_some()
+            && SymType::from_hint(metadata.ts_return_hint)
+                == SymType::from_hint(metadata.ts_param_hints[0]);
         let might_return_linear = code.iter().enumerate().any(|(pc, insn)| {
-            matches!(insn, Instruction::Return)
-                && pc > 0
-                && analysis.depth[pc].is_some()
-                && !analysis.label[pc]
-                && matches!(
-                    code[pc - 1],
-                    Instruction::DefineField(_)
-                        | Instruction::CopyDataProperties
-                        | Instruction::CallMethod(2)
-                        | Instruction::GetArg(0)
-                        | Instruction::GetLocal(_)
-                        | Instruction::GetLocalCheck(_)
-                )
+            if !matches!(insn, Instruction::Return)
+                || pc == 0
+                || analysis.depth[pc].is_none()
+                || analysis.label[pc]
+            {
+                return false;
+            }
+            match code[pc - 1] {
+                Instruction::DefineField(_)
+                | Instruction::CopyDataProperties
+                | Instruction::GetArg(0) => true,
+                Instruction::GetLocal(l) | Instruction::GetLocalCheck(l) => {
+                    entry_acc_local == Some(l)
+                }
+                Instruction::CallMethod(2 | 3) => (0..pc - 1).rev().take(24).any(|q| {
+                    matches!(
+                        code[q],
+                        Instruction::GetField2(k)
+                            if const_string(function, k).is_some_and(|s| {
+                                js_str_eq_str(s, "with") || js_str_eq_str(s, "toSpliced")
+                            })
+                    )
+                }),
+                Instruction::Call(_) => same_linear_ret_type,
+                _ => false,
+            }
         });
         if might_return_linear {
             mask &= !1;
@@ -3035,7 +3099,9 @@ pub(super) fn plan_function(
             };
             if fusible(next) {
                 match code[next] {
-                    Instruction::PutLocal(l) | Instruction::InitializeLocal(l) => {
+                    Instruction::PutLocal(l)
+                    | Instruction::InitializeLocal(l)
+                    | Instruction::PutLocalCheck(l) => {
                         if local_writes.get(usize::from(l)).copied() == Some(1) {
                             borrow_callee_locals.insert(l, mask);
                         }
@@ -3043,7 +3109,8 @@ pub(super) fn plan_function(
                     Instruction::PutVar(cv)
                     | Instruction::PutVarInit(cv)
                     | Instruction::PutVarRef(cv)
-                    | Instruction::InitializeVarRef(cv) => {
+                    | Instruction::InitializeVarRef(cv)
+                    | Instruction::PutVarRefCheck(cv) => {
                         if var_writes.get(usize::from(cv)).copied() == Some(1) {
                             borrow_callee_closures.insert(cv, mask);
                         }
@@ -3112,6 +3179,35 @@ pub(super) fn plan_function(
         && metadata.argument_count >= 1
         && (plan.unit_perceus_unique || code.len() <= borrow_scan_limit)
     {
+        let mut seeded_self_cvs: Vec<u16> = Vec::new();
+        let mut seeded_self_local: Option<u16> = None;
+        if declared_ownership == DeclaredOwnership::TreeBorrow {
+            if let Some(fn_name) = function
+                .func_name()
+                .filter(|n| !n.is_empty())
+                .or(inferred_name)
+            {
+                for (cv_idx, cv) in function.closure_variables().iter().enumerate() {
+                    let cv_u16 = cv_idx as u16;
+                    if !borrow_callee_closures.contains_key(&cv_u16)
+                        && let ClosureVariableName::Constant(c) = cv.name
+                        && matches!(
+                            function.constants().get(c as usize).and_then(|v| v.as_primitive()),
+                            Some(PrimitiveValue::String(s)) if s == fn_name
+                        )
+                    {
+                        borrow_callee_closures.insert(cv_u16, 0x01);
+                        seeded_self_cvs.push(cv_u16);
+                    }
+                }
+            }
+            if let Some(fn_local) = metadata.function_name_local
+                && !borrow_callee_locals.contains_key(&fn_local)
+            {
+                borrow_callee_locals.insert(fn_local, 0x01);
+                seeded_self_local = Some(fn_local);
+            }
+        }
         try_plan_borrowed_params(
             function,
             analysis,
@@ -3123,6 +3219,14 @@ pub(super) fn plan_function(
             &borrow_callee_closures,
             &mut plan,
         );
+        if (plan.unit_borrow_args & 1) == 0 {
+            for cv_u16 in seeded_self_cvs {
+                borrow_callee_closures.remove(&cv_u16);
+            }
+            if let Some(fn_local) = seeded_self_local {
+                borrow_callee_locals.remove(&fn_local);
+            }
+        }
     }
 
     if plan.unit_borrow_args != 0 {
@@ -4738,6 +4842,9 @@ fn try_plan_perceus_unique_param0(
     };
 
     let mut satisfied_put_arg_pcs: FxHashSet<usize> = FxHashSet::default();
+    let allow_linear_tail_return = declared_tree_unique
+        || (param0_type.is_some()
+            && SymType::from_hint(function.metadata().ts_return_hint) == param0_type);
 
     for (pc, insn) in code.iter().enumerate() {
         if analysis.depth[pc].is_none() {
@@ -4749,6 +4856,12 @@ fn try_plan_perceus_unique_param0(
                     scan_plain_reuse_literal(function, analysis, pc, max_reuse)
                     && let Some(&last_f) = field_pcs.last()
                     && is_param0_sink(last_f + 1)
+                    && param0_schema.is_none_or(|p_sid| {
+                        match_ts_schema(function, &keys, Some(p_sid)) == Some(p_sid)
+                    })
+                    && !(param0_schema.is_none()
+                        && matches!(code[last_f + 1], Instruction::Return)
+                        && function.metadata().ts_return_hint.as_struct().is_some())
                 {
                     if matches!(
                         code[last_f + 1],
@@ -4964,6 +5077,42 @@ fn try_plan_perceus_unique_param0(
                     }
                 } else {
                     return false;
+                }
+            }
+            Instruction::Return
+                if allow_linear_tail_return
+                    && no_spilled_temps
+                    && pc >= 3
+                    && is_param0_sink(pc) =>
+            {
+                if let Instruction::Call(argc) = code[pc - 1]
+                    && (1..=255).contains(&argc)
+                {
+                    let call_pc = pc - 1;
+                    if !lit_ranges.iter().any(|r| r.contains(&call_pc))
+                        && !known_callee_borrows_arg(
+                            code,
+                            analysis,
+                            call_pc,
+                            argc,
+                            0,
+                            borrow_callee_locals,
+                            borrow_callee_closures,
+                        )
+                        && can_merge_linear_call(plan, call_pc, PerceusSource::Param(0))
+                        && let Some((get_s_pc, needs_eager)) = find_perceus_call_arg0_source(
+                            code,
+                            analysis,
+                            call_pc,
+                            argc,
+                            PerceusSource::Param(0),
+                        )
+                        && !((get_s_pc + 1)..pc)
+                            .any(|k| insn_writes_source(&code[k], PerceusSource::Param(0)))
+                    {
+                        consumed_get_pcs.insert(get_s_pc);
+                        linear_calls.push((call_pc, needs_eager.then_some(get_s_pc)));
+                    }
                 }
             }
             _ => {}
@@ -5447,7 +5596,15 @@ fn try_plan_perceus_unique_param0(
             let from_arr_op = reuse_array_ops
                 .iter()
                 .any(|(_, aop)| aop.end_pc() + 1 == pc);
-            if !from_get_arg0 && !from_reuse && !from_spread && !from_arr_with && !from_arr_op {
+            let from_linear_call =
+                fusible(pc) && linear_calls.iter().any(|&(c_pc, _)| c_pc + 1 == pc);
+            if !from_get_arg0
+                && !from_reuse
+                && !from_spread
+                && !from_arr_with
+                && !from_arr_op
+                && !from_linear_call
+            {
                 drop_returns.insert(pc);
             }
         }
@@ -5786,9 +5943,15 @@ fn try_plan_borrowed_params(
                             ok = false;
                             break;
                         };
+                        let param_is_non_obj_prim = metadata
+                            .ts_param_hints
+                            .get(arg_idx)
+                            .is_some_and(|h| h.is_guaranteed_primitive());
                         if in_spread
                             || !no_spilled_temps
-                            || (!has_param_sym
+                            || ((!has_param_sym
+                                || (plan.declared_ownership == DeclaredOwnership::TreeBorrow
+                                    && !param_is_non_obj_prim))
                                 && !plan.unit_perceus_unique
                                 && !known_callee_borrows_arg(
                                     code,
@@ -5823,9 +5986,15 @@ fn try_plan_borrowed_params(
                         call_pc,
                         arg_idx: call_arg,
                     } => {
+                        let param_is_non_obj_prim = metadata
+                            .ts_param_hints
+                            .get(arg_idx)
+                            .is_some_and(|h| h.is_guaranteed_primitive());
                         if in_spread
                             || !no_spilled_temps
                             || (!has_param_sym && !plan.unit_perceus_unique)
+                            || (plan.declared_ownership == DeclaredOwnership::TreeBorrow
+                                && !param_is_non_obj_prim)
                             || !can_merge_method_borrow_call(plan, call_pc, call_arg)
                             || pending_method_calls
                                 .iter()
@@ -6253,6 +6422,11 @@ fn try_plan_state_reuse_local(
     let mut consumed_get_pcs = FxHashSet::default();
     let mut has_nested_spread = false;
     let source = PerceusSource::Local(local);
+    let is_entry_param0 = entry_param0.is_some();
+    let allow_linear_tail_return = is_entry_param0
+        && (plan.declared_ownership == DeclaredOwnership::TreeUniqueInOut
+            || (local_type.is_some()
+                && SymType::from_hint(function.metadata().ts_return_hint) == local_type));
 
     for (pc, insn) in code.iter().enumerate() {
         if analysis.depth[pc].is_none() {
@@ -6308,6 +6482,9 @@ fn try_plan_state_reuse_local(
                     scan_plain_reuse_literal(function, analysis, cand_obj, max_reuse)
                     && field_pcs.last() == Some(&(pc - 1))
                     && catch_safe
+                    && local_type.and_then(SymType::as_struct).is_none_or(|l_sid| {
+                        match_ts_schema(function, &keys, Some(l_sid)) == Some(l_sid)
+                    })
                 {
                     self_reuse_lits.push((
                         cand_obj,
@@ -6517,6 +6694,37 @@ fn try_plan_state_reuse_local(
 
             if !matched {
                 return false;
+            }
+        } else if allow_linear_tail_return
+            && matches!(*insn, Instruction::Return)
+            && no_spilled_temps
+            && pc >= 3
+            && fusible(pc)
+            && !liveness.is_local_live_out(pc - 1, local)
+        {
+            if let Instruction::Call(argc) = code[pc - 1]
+                && (1..=255).contains(&argc)
+            {
+                let call_pc = pc - 1;
+                if !spread_ranges.iter().any(|r| r.contains(&call_pc))
+                    && !known_callee_borrows_arg(
+                        code,
+                        analysis,
+                        call_pc,
+                        argc,
+                        0,
+                        borrow_callee_locals,
+                        borrow_callee_closures,
+                    )
+                    && can_merge_linear_call(plan, call_pc, source)
+                    && let Some((get_s_pc, needs_eager)) =
+                        find_perceus_call_arg0_source(code, analysis, call_pc, argc, source)
+                    && !(get_s_pc..=pc).any(|k| liveness.is_local_catch_live(k, local))
+                    && !((get_s_pc + 1)..pc).any(|k| insn_writes_source(&code[k], source))
+                {
+                    consumed_get_pcs.insert(get_s_pc);
+                    linear_calls.push((call_pc, needs_eager.then_some(get_s_pc)));
+                }
             }
         } else if matches!(
             *insn,
@@ -6773,7 +6981,10 @@ fn try_plan_state_reuse_local(
     if has_nested_spread && !tree_reads_ok {
         return false;
     }
-    if from_param0 && linear_return_gets.is_empty() {
+    let has_linear_tail_return = linear_calls
+        .iter()
+        .any(|&(c, _)| fusible(c + 1) && matches!(code[c + 1], Instruction::Return));
+    if from_param0 && linear_return_gets.is_empty() && !has_linear_tail_return {
         return false;
     }
 
@@ -6807,7 +7018,10 @@ fn try_plan_state_reuse_local(
         for (pc, insn) in code.iter().enumerate() {
             if analysis.depth[pc].is_some()
                 && matches!(insn, Instruction::Return)
-                && !(pc > 0 && linear_return_gets.contains(&(pc - 1)))
+                && !(pc > 0
+                    && fusible(pc)
+                    && (linear_return_gets.contains(&(pc - 1))
+                        || linear_calls.iter().any(|&(c, _)| c + 1 == pc)))
             {
                 plan.drop_local_before_return.insert(pc, local);
             }
@@ -8345,8 +8559,17 @@ pub(super) fn collect_perceus_diagnostics(
                     format!("struct parameter '{arg_name}' {reason}; causes RC saturation"),
                     out,
                 );
-            } else if is_unique_p0 && !plan.escape_param0_at_get_arg.is_empty() {
-                let esc_pc = plan.escape_param0_at_get_arg.iter().copied().min();
+            } else if is_unique_p0
+                && (!plan.escape_param0_at_get_arg.is_empty()
+                    || (plan.move_param0_to_local.is_some()
+                        && !plan.escape_local_at_get.is_empty()))
+            {
+                let esc_pc = plan
+                    .escape_param0_at_get_arg
+                    .iter()
+                    .chain(plan.escape_local_at_get.iter())
+                    .copied()
+                    .min();
                 record_issue(
                     PerceusIssueKind::ParameterEscape,
                     esc_pc,

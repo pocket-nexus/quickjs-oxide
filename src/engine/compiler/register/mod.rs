@@ -566,30 +566,13 @@ fn lower_tree(
                     );
                 }
                 let c_layout = Layout::of_with_liveness(child, &c_analysis, &c_liveness)?;
-                if !tree.disable_perceus {
-                    let c_inferred = names.get(index).copied().flatten();
-                    let c_name = child.func_name().filter(|n| !n.is_empty()).or(c_inferred);
-                    let (c_cap_args, _) = captured_bindings(child)?;
-                    let preview_mask = preview_borrow_args(
-                        child,
-                        c_inferred,
-                        &tree.declared_ownership,
-                        &c_analysis,
-                        &c_liveness,
-                        &c_cap_args,
-                        c_layout.temp_registers == u32::MAX,
-                        &tree.perceus_borrow_names,
-                    );
-                    child_preview_by_const[index] = preview_mask;
-                    if preview_mask != 0
-                        && let Some(fn_name) = c_name
-                        && !fn_name.is_empty()
-                    {
-                        tree.perceus_borrow_names
-                            .insert(fn_name.clone(), preview_mask);
-                    }
-                }
-                prepared_children.push((index, child, c_analysis, c_liveness, c_layout));
+                let c_cap_args = if !tree.disable_perceus {
+                    captured_bindings(child)?.0
+                } else {
+                    Vec::new()
+                };
+                prepared_children
+                    .push((index, child, c_analysis, c_liveness, c_layout, c_cap_args));
             }
         }
 
@@ -618,18 +601,12 @@ fn lower_tree(
                     }
                 }
             }
-            // Module top-level `export function f(...)` / `function f(...)` link initializers.
-            if parent.is_none() && function.metadata().is_module {
-                for (&const_idx, &closure_idx) in &tree.module_link_functions {
-                    if let Some(&m) = child_preview_by_const.get(const_idx as usize)
-                        && m != 0
-                    {
-                        my_closure_borrows.insert(closure_idx, m);
-                    }
-                }
-            }
-            // Single-write `FClosure(c_idx); InitializeLocal/PutLocal/InitializeVarRef/PutVar` bindings.
-            if child_preview_by_const.iter().any(|&m| m != 0) {
+
+            // Pre-index single-write `FClosure(c_idx) -> PutLocal/PutVar` bindings in `function`
+            // so forward-declared and multi-hop sibling borrow callees converge in fixed-point passes.
+            let mut fclosure_local_targets: Vec<(usize, u16)> = Vec::new();
+            let mut fclosure_var_targets: Vec<(usize, u16)> = Vec::new();
+            {
                 let code = function.code();
                 let metadata = function.metadata();
                 let mut l_writes = vec![0u32; usize::from(metadata.local_count)];
@@ -666,13 +643,6 @@ fn lower_tree(
                         continue;
                     }
                     if let Instruction::FClosure(c_idx) = *insn {
-                        let mask = child_preview_by_const
-                            .get(c_idx as usize)
-                            .copied()
-                            .unwrap_or(0);
-                        if mask == 0 {
-                            continue;
-                        }
                         let next =
                             if fusible(pc + 1) && matches!(code[pc + 1], Instruction::SetName(_)) {
                                 pc + 2
@@ -681,17 +651,20 @@ fn lower_tree(
                             };
                         if fusible(next) {
                             match code[next] {
-                                Instruction::PutLocal(l) | Instruction::InitializeLocal(l) => {
+                                Instruction::PutLocal(l)
+                                | Instruction::InitializeLocal(l)
+                                | Instruction::PutLocalCheck(l) => {
                                     if l_writes.get(usize::from(l)).copied() == Some(1) {
-                                        my_local_borrows.insert(l, mask);
+                                        fclosure_local_targets.push((c_idx as usize, l));
                                     }
                                 }
                                 Instruction::PutVar(cv)
                                 | Instruction::PutVarInit(cv)
                                 | Instruction::PutVarRef(cv)
-                                | Instruction::InitializeVarRef(cv) => {
+                                | Instruction::InitializeVarRef(cv)
+                                | Instruction::PutVarRefCheck(cv) => {
                                     if v_writes.get(usize::from(cv)).copied() == Some(1) {
-                                        my_closure_borrows.insert(cv, mask);
+                                        fclosure_var_targets.push((c_idx as usize, cv));
                                     }
                                 }
                                 _ => {}
@@ -700,9 +673,63 @@ fn lower_tree(
                     }
                 }
             }
+
+            let is_top_module = parent.is_none() && function.metadata().is_module;
+            for _pass in 0..4 {
+                let mut changed = false;
+                for (index, child, c_analysis, c_liveness, c_layout, c_cap_args) in
+                    &prepared_children
+                {
+                    let c_inferred = names.get(*index).copied().flatten();
+                    let c_name = child.func_name().filter(|n| !n.is_empty()).or(c_inferred);
+                    let preview_mask = preview_borrow_args(
+                        child,
+                        c_inferred,
+                        &tree.declared_ownership,
+                        c_analysis,
+                        c_liveness,
+                        c_cap_args,
+                        c_layout.temp_registers == u32::MAX,
+                        &tree.perceus_borrow_names,
+                        &my_closure_borrows,
+                        &my_local_borrows,
+                    );
+                    if preview_mask != child_preview_by_const[*index] {
+                        child_preview_by_const[*index] = preview_mask;
+                        changed = true;
+                        if preview_mask != 0 {
+                            if let Some(fn_name) = c_name
+                                && !fn_name.is_empty()
+                            {
+                                tree.perceus_borrow_names
+                                    .insert(fn_name.clone(), preview_mask);
+                            }
+                            if is_top_module
+                                && let Some(&closure_idx) =
+                                    tree.module_link_functions.get(&(*index as u32))
+                            {
+                                my_closure_borrows.insert(closure_idx, preview_mask);
+                            }
+                            for &(fc_idx, l) in &fclosure_local_targets {
+                                if fc_idx == *index {
+                                    my_local_borrows.insert(l, preview_mask);
+                                }
+                            }
+                            for &(fc_idx, cv) in &fclosure_var_targets {
+                                if fc_idx == *index {
+                                    my_closure_borrows.insert(cv, preview_mask);
+                                }
+                            }
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
         }
 
-        for (index, child, c_analysis, c_liveness, c_layout) in prepared_children {
+        for (index, child, c_analysis, c_liveness, c_layout, _) in prepared_children {
             let name = names.get(index).copied().flatten();
             children.push(lower_tree(
                 runtime,

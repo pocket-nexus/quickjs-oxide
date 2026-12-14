@@ -32,7 +32,7 @@ use crate::engine::compiler::ui::emitter::{
 use crate::engine::compiler::ui::front_end::{UiMarkKind, UiTypeExpr};
 use crate::engine::compiler::ui::model::{
     DomainId, FlatArgShape, FlatScalarKind, ModelLayout, ModelType, SynthesizedCodecs,
-    TxArgClassification, classify_tx_arg_type,
+    TxArgClassification, classify_tx_arg_type, resolve_type_for_hint, unwrap_focus_or_draft,
 };
 use crate::engine::compiler::ui::module_graph::{
     IntrinsicKind, LinkedProgram, ModuleId, ModuleRole, ResolvedSymbol, ir_const_string,
@@ -1908,6 +1908,22 @@ pub(crate) fn compile_transactions(
         .iter()
         .map(|t| (t.module_id, t.body_fn_id))
         .collect();
+    let component_fns: std::collections::BTreeSet<(ModuleId, FunctionId)> = prog
+        .components
+        .iter()
+        .map(|c| (c.module_id, c.fn_id))
+        .collect();
+    let subs_fn_key: Option<(ModuleId, FunctionId)> = prog
+        .app
+        .as_ref()
+        .and_then(|a| a.subscriptions_sym)
+        .and_then(|sym| match sym {
+            ResolvedSymbol::Helper(hid) => {
+                let h = prog.helpers.get(hid)?;
+                Some((h.module_id, h.fn_id))
+            }
+            _ => None,
+        });
     for mid in 0..prog.modules.len() {
         if prog.modules[mid].role != ModuleRole::App {
             continue;
@@ -1917,6 +1933,18 @@ pub(crate) fn compile_transactions(
             if tx_body_fns.contains(&(mid, fid)) {
                 continue;
             }
+            let (p0_slice_ty, is_focus_p0) = prog.modules[mid]
+                .tree
+                .ui_meta
+                .param_types
+                .iter()
+                .find(|(f, pidx, _)| *f == fid && *pidx == 0)
+                .map(|(_, _, p0_ty)| {
+                    let (_, wrapper) = unwrap_focus_or_draft(p0_ty);
+                    let is_focus = matches!(wrapper, Some("Focus" | "Readonly"));
+                    (resolve_type_for_hint(prog, layout, mid, p0_ty), is_focus)
+                })
+                .unwrap_or((None, false));
             rewrite_codec_intrinsics_in_fn(
                 prog,
                 layout,
@@ -1924,8 +1952,16 @@ pub(crate) fn compile_transactions(
                 &mut extra_module_closures,
                 mid,
                 fid,
-                None,
+                p0_slice_ty.as_ref(),
             )?;
+            if is_focus_p0
+                && fid != 0
+                && !component_fns.contains(&(mid, fid))
+                && subs_fn_key != Some((mid, fid))
+                && let Some(ref slice_ty) = p0_slice_ty
+            {
+                decouple_focus_helper_child_closures_from_param0(prog, layout, mid, fid, slice_ty)?;
+            }
         }
     }
 
@@ -5261,6 +5297,331 @@ pub(crate) fn decouple_tx_fx_callbacks_from_param0(
         .finish(&mut prog.modules[mod_id].tree.functions[fn_id])
         .map_err(|e| e.to_string())?;
 
+    Ok(())
+}
+
+fn is_scalar_or_shared_focus_chain(
+    layout: &ModelLayout,
+    base_ty: &ModelType,
+    fields: &[String],
+) -> bool {
+    if fields.is_empty() {
+        return false;
+    }
+    if let Some(ty) = layout.resolve_field_chain(base_ty, fields) {
+        return !ty.is_linear_heap();
+    }
+    if fields.last().map(String::as_str) == Some("length") {
+        let prefix = &fields[..fields.len() - 1];
+        let parent_ty = if prefix.is_empty() {
+            Some(base_ty.clone())
+        } else {
+            layout.resolve_field_chain(base_ty, prefix)
+        };
+        return matches!(
+            parent_ty,
+            Some(ModelType::Array(_) | ModelType::String | ModelType::StringEnum(_))
+        );
+    }
+    false
+}
+
+/// Decouple child arrow/function closures inside a read-only `Focus<S>` helper `(mod_id, fn_id)`
+/// (such as `find(m.issues, (it) => it.id === m.selectedId)` or `inScope(m): (it) => ... m.view`)
+/// when every `Param(0)` reference in the child closure projects to a scalar / `.length` / `Shared`
+/// value (`!is_linear_heap()`), snapshotting those scalar values into local cells of `fn_id` right
+/// before `MakeClosure` so `Param(0)` stays uncaptured (`borrow_args |= 1`, zero RC saturation).
+fn decouple_focus_helper_child_closures_from_param0(
+    prog: &mut LinkedProgram,
+    layout: &ModelLayout,
+    mod_id: ModuleId,
+    fn_id: FunctionId,
+    slice_ty: &ModelType,
+) -> Result<(), String> {
+    {
+        let tree = &prog.modules[mod_id].tree;
+        let func = &tree.functions[fn_id];
+        let p0_name = func
+            .parameters
+            .first()
+            .and_then(|n| *n)
+            .map(|nid| tree.names.name(nid));
+        let has_p0_local = p0_name.is_some_and(|pn| {
+            func.bindings.iter().any(|b| {
+                matches!(b.storage, BindingStorage::Local(_)) && tree.names.name(b.name) == pn
+            })
+        });
+        if has_p0_local
+            || func.ops.iter().any(|sop| {
+                matches!(
+                    sop.op,
+                    IrOp::Bytecode(Instruction::PutArg(0) | Instruction::SetArg(0))
+                )
+            })
+        {
+            return Ok(());
+        }
+    }
+
+    let ops_len = prog.modules[mod_id].tree.functions[fn_id].ops.len();
+    let mut any_changed = false;
+    let mut fn_fb = ForwardIrBuilder::new(ops_len);
+
+    for cursor in 0..ops_len {
+        let cb_fid_opt = {
+            let func = &prog.modules[mod_id].tree.functions[fn_id];
+            if let IrOp::MakeClosure(mc) = func.ops[cursor].op
+                && let Some(IrConstant::Child(cfid)) = func.constants.get(mc as usize)
+            {
+                Some(*cfid)
+            } else {
+                None
+            }
+        };
+        let Some(cb_fid) = cb_fid_opt else {
+            let op_copy =
+                clone_spanned_ir_op(&prog.modules[mod_id].tree.functions[fn_id].ops[cursor]);
+            fn_fb.copy_op(cursor, op_copy);
+            continue;
+        };
+
+        let m_cv_opt = prog.modules[mod_id].tree.functions[cb_fid]
+            .closure_variables
+            .iter()
+            .position(|cv| matches!(cv.source, ClosureSource::ParentArgument(0)))
+            .map(|i| i as u16);
+        let Some(m_cv) = m_cv_opt else {
+            let op_copy =
+                clone_spanned_ir_op(&prog.modules[mod_id].tree.functions[fn_id].ops[cursor]);
+            fn_fb.copy_op(cursor, op_copy);
+            continue;
+        };
+
+        // Bail out if any nested grandchild closure relays `m_cv`.
+        let relayed_by_grandchild =
+            prog.modules[mod_id]
+                .tree
+                .functions
+                .iter()
+                .enumerate()
+                .any(|(gfid, gfn)| {
+                    if gfid == cb_fid || gfn.parent.map(|p| p.function) != Some(cb_fid) {
+                        return false;
+                    }
+                    gfn.closure_variables.iter().any(
+                        |gcv| matches!(gcv.source, ClosureSource::ParentClosure(c) if c == m_cv),
+                    )
+                });
+        if relayed_by_grandchild {
+            let op_copy =
+                clone_spanned_ir_op(&prog.modules[mod_id].tree.functions[fn_id].ops[cursor]);
+            fn_fb.copy_op(cursor, op_copy);
+            continue;
+        }
+
+        // Verify every access to `m_cv` inside `cb_fid` is a scalar / `.length` / `Shared` read chain.
+        let verified_sites: Option<Vec<(Range<usize>, Vec<String>)>> = (|| {
+            let cb_func = &prog.modules[mod_id].tree.functions[cb_fid];
+            let cb_ops = &cb_func.ops;
+            let mut jump_targets = std::collections::BTreeSet::new();
+            for sop in cb_ops {
+                let mut tmp = clone_spanned_ir_op(sop);
+                if let IrOp::Bytecode(ref mut insn) = tmp.op
+                    && let Some(t) = instruction_jump_target_mut(insn)
+                {
+                    jump_targets.insert(*t as usize);
+                }
+            }
+
+            let mut sites = Vec::new();
+            let mut idx = 0usize;
+            while idx < cb_ops.len() {
+                match cb_ops[idx].op {
+                    IrOp::Bytecode(
+                        Instruction::PutVar(c)
+                        | Instruction::PutVarInit(c)
+                        | Instruction::PutVarRef(c)
+                        | Instruction::InitializeVarRef(c)
+                        | Instruction::SetVarRef(c)
+                        | Instruction::PutVarRefCheck(c)
+                        | Instruction::InitializeModuleImportCollision(c)
+                        | Instruction::InitializeDerivedVarRef(c)
+                        | Instruction::DeleteVar(c)
+                        | Instruction::GlobalReference(c),
+                    ) if c == m_cv => {
+                        return None;
+                    }
+                    IrOp::Bytecode(Instruction::GetVar(c) | Instruction::GetVarUndef(c))
+                        if c == m_cv =>
+                    {
+                        return None;
+                    }
+                    IrOp::Bytecode(Instruction::GetVarRef(c) | Instruction::GetVarRefCheck(c))
+                        if c == m_cv =>
+                    {
+                        let mut fields = Vec::new();
+                        let mut p = idx + 1;
+                        while p < cb_ops.len() && !jump_targets.contains(&p) {
+                            match cb_ops[p].op {
+                                IrOp::UiMark(_) => p += 1,
+                                IrOp::Bytecode(Instruction::GetField(kc)) => {
+                                    let fnm = ir_const_string(cb_func, kc)?;
+                                    fields.push(fnm);
+                                    p += 1;
+                                }
+                                _ => break,
+                            }
+                        }
+                        if !is_scalar_or_shared_focus_chain(layout, slice_ty, &fields) {
+                            return None;
+                        }
+                        sites.push((idx..p, fields));
+                        idx = p;
+                        continue;
+                    }
+                    _ => {}
+                }
+                idx += 1;
+            }
+            Some(sites)
+        })();
+
+        let Some(sites) = verified_sites else {
+            let op_copy =
+                clone_spanned_ir_op(&prog.modules[mod_id].tree.functions[fn_id].ops[cursor]);
+            fn_fb.copy_op(cursor, op_copy);
+            continue;
+        };
+
+        any_changed = true;
+        if sites.is_empty() {
+            // `m_cv` was unused in `cb_fid`: point it at a dummy local of `fn_id`.
+            let dummy_loc = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+            let cv_entry = &mut prog.modules[mod_id].tree.functions[cb_fid].closure_variables
+                [usize::from(m_cv)];
+            cv_entry.source = ClosureSource::ParentLocal(dummy_loc);
+            cv_entry.is_lexical = false;
+            cv_entry.is_const = false;
+            let op_copy =
+                clone_spanned_ir_op(&prog.modules[mod_id].tree.functions[fn_id].ops[cursor]);
+            fn_fb.copy_op(cursor, op_copy);
+            continue;
+        }
+
+        let mut unique_chains: Vec<Vec<String>> = Vec::new();
+        for (_, ch) in &sites {
+            if !unique_chains.contains(ch) {
+                unique_chains.push(ch.clone());
+            }
+        }
+
+        let mut chain_to_cb_cv: Vec<u16> = Vec::with_capacity(unique_chains.len());
+        let mut pre_capture_ops: Vec<SpannedIrOp> = Vec::new();
+        for (c_idx, chain) in unique_chains.iter().enumerate() {
+            let snap_loc = alloc_ir_temp_local(&mut prog.modules[mod_id].tree.functions[fn_id])?;
+            pre_capture_ops.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::GetArg(0)),
+                pc_site: None,
+            });
+            for fnm in chain {
+                let fc = ensure_ir_string_const(
+                    &mut prog.modules[mod_id].tree.functions[fn_id],
+                    JsString::try_from_utf8(fnm).map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+                pre_capture_ops.push(SpannedIrOp {
+                    op: IrOp::Bytecode(Instruction::GetField(fc)),
+                    pc_site: None,
+                });
+            }
+            pre_capture_ops.push(SpannedIrOp {
+                op: IrOp::Bytecode(Instruction::PutLocal(snap_loc)),
+                pc_site: None,
+            });
+
+            if c_idx == 0 {
+                let cv_entry = &mut prog.modules[mod_id].tree.functions[cb_fid].closure_variables
+                    [usize::from(m_cv)];
+                cv_entry.source = ClosureSource::ParentLocal(snap_loc);
+                cv_entry.is_lexical = false;
+                cv_entry.is_const = false;
+                cv_entry.kind = ClosureVariableKind::Normal;
+                chain_to_cb_cv.push(m_cv);
+            } else {
+                let name_c = ensure_ir_string_const(
+                    &mut prog.modules[mod_id].tree.functions[cb_fid],
+                    JsString::try_from_utf8(&format!("__pui_fcap_{c_idx}"))
+                        .map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+                let new_cv = u16::try_from(
+                    prog.modules[mod_id].tree.functions[cb_fid]
+                        .closure_variables
+                        .len(),
+                )
+                .map_err(|_| "closure variable overflow in Focus helper".to_owned())?;
+                prog.modules[mod_id].tree.functions[cb_fid]
+                    .closure_variables
+                    .push(ClosureVariable {
+                        source: ClosureSource::ParentLocal(snap_loc),
+                        name: ClosureVariableName::Constant(name_c),
+                        is_lexical: false,
+                        is_const: false,
+                        kind: ClosureVariableKind::Normal,
+                    });
+                chain_to_cb_cv.push(new_cv);
+            }
+        }
+
+        let cb_len = prog.modules[mod_id].tree.functions[cb_fid].ops.len();
+        let mut cb_fb = ForwardIrBuilder::new(cb_len);
+        let mut site_iter = sites.into_iter().peekable();
+        let mut idx = 0usize;
+        while idx < cb_len {
+            if let Some((range, _)) = site_iter.peek()
+                && range.start == idx
+            {
+                let (range, chain) = site_iter.next().expect("peeked Some");
+                let ch_pos = unique_chains
+                    .iter()
+                    .position(|c| c == &chain)
+                    .expect("registered chain");
+                let cap_cv = chain_to_cb_cv[ch_pos];
+                let pc_site = prog.modules[mod_id].tree.functions[cb_fid].ops[range.start].pc_site;
+                let end = range.end;
+                cb_fb
+                    .emit_replacement(
+                        range,
+                        vec![SpannedIrOp {
+                            op: IrOp::Bytecode(Instruction::GetVarRef(cap_cv)),
+                            pc_site,
+                        }],
+                    )
+                    .map_err(|e| e.to_string())?;
+                idx = end;
+            } else {
+                let op_copy =
+                    clone_spanned_ir_op(&prog.modules[mod_id].tree.functions[cb_fid].ops[idx]);
+                cb_fb.copy_op(idx, op_copy);
+                idx += 1;
+            }
+        }
+        cb_fb
+            .finish(&mut prog.modules[mod_id].tree.functions[cb_fid])
+            .map_err(|e| e.to_string())?;
+
+        fn_fb
+            .emit_insert_before(cursor, pre_capture_ops, true)
+            .map_err(|e| e.to_string())?;
+        let mc_op = clone_spanned_ir_op(&prog.modules[mod_id].tree.functions[fn_id].ops[cursor]);
+        fn_fb.copy_op(cursor, mc_op);
+    }
+
+    if any_changed {
+        fn_fb
+            .finish(&mut prog.modules[mod_id].tree.functions[fn_id])
+            .map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 

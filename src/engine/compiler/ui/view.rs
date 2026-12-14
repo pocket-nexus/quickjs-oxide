@@ -8067,6 +8067,30 @@ impl<'a> ViewEmitter<'a> {
         ) {
             return None;
         }
+        if let Some((b_loc, is_lex)) = self
+            .extra_closures
+            .get(&mod_id)
+            .into_iter()
+            .flatten()
+            .chain(
+                self.tx_out
+                    .extra_module_closures
+                    .get(&mod_id)
+                    .into_iter()
+                    .flatten(),
+            )
+            .find_map(|(c, target)| {
+                (*c == cv_idx).then_some(target).and_then(|t| match t {
+                    ModuleClosureTarget::BundleLocal { local, is_lexical } => {
+                        Some((*local, *is_lexical))
+                    }
+                    ModuleClosureTarget::Global(_) => None,
+                })
+            })
+        {
+            let name = closure_name_string(root_fn, cv.name).unwrap_or_else(|| format!("b{b_loc}"));
+            return Some((b_loc, is_lex, name));
+        }
         let key = m
             .closure_to_canonical_binding
             .get(&cv_idx)

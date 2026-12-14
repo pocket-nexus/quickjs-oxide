@@ -6145,3 +6145,80 @@ export default defineApp({ init, view: App, subscriptions });
         "expected zero diagnostics once subscriptions is wired, got: {wired_diags:?}"
     );
 }
+
+#[test]
+fn pui801_rejects_escaping_call_in_tree_borrow_and_accepts_forward_multi_hop_helpers() {
+    // 1. Passing `m: Focus<Model>` to an escaping helper in `view` must fail `PUI801` in strict mode
+    // (closing the `NonEscapeUse::BorrowCall` hole on `TreeBorrow`).
+    let bad_escape_call = r#"
+import { defineApp, View, Text, type Focus } from "perceus-ui";
+interface SubBox { v: number; }
+interface Model { sub: SubBox; count: number; }
+let leaked: unknown = null;
+function stashModel(x: Focus<Model>): number {
+  leaked = x;
+  return 1;
+}
+function init(): Model { return { sub: { v: 7 }, count: 0 }; }
+function App(m: Focus<Model>) {
+  return <View><Text>{"" + stashModel(m) + ":" + (leaked !== null ? 1 : 0)}</Text></View>;
+}
+export default defineApp({ init, view: App });
+"#;
+    let bad_diags = check_virtual_single(bad_escape_call);
+    assert_has_diag_code(&bad_diags, "PUI801");
+
+    // 2. Forward-declared multi-hop `Focus<Model>` helpers (`outer -> inner` with `Math.max` & local
+    // accumulator `return acc;`), top-level arrow `Focus<Model>` helper, scalar-projecting child
+    // closures (`find(m.nums, ...)` / curried predicate `(n) => n === m.sub.v`), and `encode(m)` must pass!
+    let good_multi_hop = r#"
+import { defineApp, encode, find, View, Text, type Focus } from "perceus-ui";
+interface SubBox { v: number; }
+interface Model { sub: SubBox; nums: number[]; }
+function makeTargetPred(m: Focus<Model>): (n: number) => boolean {
+  return (n) => n === m.sub.v && m.nums.length > 0;
+}
+function lastNum(m: Focus<Model>): number | null {
+  return find(m.nums, (_n, i) => i === m.nums.length - 1);
+}
+function outerRead(m: Focus<Model>): number {
+  const pred = makeTargetPred(m);
+  const last = lastNum(m);
+  return innerRead(m) + sumRead(m) + (last !== null && pred(last) ? 10 : 0);
+}
+function innerRead(m: Focus<Model>): number {
+  return Math.max(1, m.sub.v);
+}
+function sumRead(m: Focus<Model>): number {
+  let acc = 0;
+  for (let i = 0; i < m.nums.length; i++) {
+    acc += m.nums[i]!;
+  }
+  return acc;
+}
+const arrowCheck = (m: Focus<Model>): boolean => outerRead(m) > 0;
+function init(): Model { return { sub: { v: 3 }, nums: [2, 3] }; }
+function App(m: Focus<Model>) {
+  return <View><Text>{(arrowCheck(m) ? outerRead(m) : 0) + ":" + encode(m)}</Text></View>;
+}
+export default defineApp({ init, view: App });
+"#;
+    assert_clean_check(good_multi_hop);
+
+    // 3. A `Focus<Model>` helper whose child closure captures a linear subtree (`m.sub`) must still fail `PUI801`!
+    let bad_subtree_closure = r#"
+import { defineApp, View, Text, type Focus } from "perceus-ui";
+interface SubBox { v: number; }
+interface Model { sub: SubBox; }
+function leakSubClosure(m: Focus<Model>): () => SubBox {
+  return () => m.sub;
+}
+function init(): Model { return { sub: { v: 7 } }; }
+function App(m: Focus<Model>) {
+  const f = leakSubClosure(m);
+  return <View><Text>{"" + f().v}</Text></View>;
+}
+export default defineApp({ init, view: App });
+"#;
+    assert_has_diag_code(&check_virtual_single(bad_subtree_closure), "PUI801");
+}

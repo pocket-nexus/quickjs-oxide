@@ -1732,3 +1732,287 @@ fn op_set_mesh_tree_and_flat_host_parity_and_validation() {
     drv_tree.teardown(&mut rt_tree);
     drv_flat.teardown(&mut rt_flat);
 }
+
+#[cfg(feature = "ui")]
+#[test]
+fn compiled_tsx_app_preserves_zero_saturations_and_in_place_packed_reuse() {
+    use quickjs_oxide::engine::api::ui::{HostEncoding, UiBuildOptions, build_ui_entry};
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    let src = r#"
+import { defineApp, View, Text, For, tx, type Draft, type Focus } from "perceus-ui";
+
+interface RawSeed {
+  id: number;
+  base: number;
+}
+
+interface RowItem {
+  id: number;
+  score: number;
+  active: boolean;
+}
+
+interface CameraState {
+  zoom: number;
+  panX: number;
+}
+
+interface Model {
+  ticks: number;
+  total: number;
+  nextId: number;
+  camera: CameraState;
+  rows: RowItem[];
+}
+
+// Forward-declared multi-hop `Focus<Model>` read helpers + top-level arrow helper
+function outerScore(m: Focus<Model>): number {
+  return innerScore(m) + m.camera.zoom;
+}
+function innerScore(m: Focus<Model>): number {
+  return Math.max(0, m.total + m.rows.length);
+}
+const canOperate = (m: Focus<Model>): boolean => m.rows.length > 0 && m.camera.zoom >= 50;
+
+function init(): Model {
+  const seeds: RawSeed[] = [
+    { id: 1, base: 1 },
+    { id: 2, base: 2 },
+  ];
+  const rows: RowItem[] = seeds.map((s: RawSeed): RowItem => ({
+    id: s.id,
+    score: s.base * 10,
+    active: true,
+  }));
+  return {
+    ticks: 0,
+    total: 30,
+    nextId: 100,
+    camera: { zoom: 100, panX: 0 },
+    rows,
+  };
+}
+
+// 1. `fast_root0` 0-arg root tx (`__pui_app_step` tail call `Call(1); Return`)
+const bumpFast = tx((m: Draft<Model>) => {
+  m.ticks += 1;
+});
+
+// 2. Parameterized root tx (`__pui_step_one` tail call `Call(2); Return`)
+const addDelta = tx((m: Draft<Model>, delta: number) => {
+  m.total += delta;
+});
+
+// 3. Nested struct-slice lens tx (`$w*` tail call `Call(1); Return`)
+const stepCamera = tx((c: Draft<CameraState>) => {
+  c.panX += 4;
+  c.zoom = c.zoom === 100 ? 125 : 100;
+});
+
+// 3b. Child `PackedStruct` replacement tx (eagerly drops previous `rc == 1` `m.camera` in place!)
+const replaceCamera = tx((m: Draft<Model>) => {
+  m.camera = { zoom: 100, panX: m.camera.panX + 1 };
+});
+
+// 4. `<For>` row-by-key lens tx (`__pui_rowkey_*` `ReuseArrayWith` + `ReuseSpreadLit`)
+const bumpRow = tx((r: Draft<RowItem>) => {
+  r.score += 1;
+  r.active = !r.active;
+});
+
+// 5. Linear array `push` + `removeAt` (`ReuseArrayOp` + eager `PackedStruct` drop)
+const pushRow = tx((m: Draft<Model>) => {
+  const id = m.nextId;
+  m.nextId = id + 1;
+  m.rows.push({ id, score: 5, active: true });
+});
+const popAddedRow = tx((m: Draft<Model>) => {
+  if (m.rows.length > 2) {
+    m.rows.removeAt(m.rows.length - 1);
+  }
+});
+
+function App(m: Focus<Model>) {
+  return (
+    <View class="flex flex-col w-[320px] h-[240px]">
+      <Text>{`t=${m.ticks}|s=${outerScore(m)}|p=${m.camera.panX}`}</Text>
+      <View debugName="btn-fast" class="w-[60px] h-[24px]" onPress={() => bumpFast(m)}>
+        <Text>fast</Text>
+      </View>
+      <View
+        debugName="btn-arg"
+        class="w-[60px] h-[24px]"
+        onPress={() => {
+          if (canOperate(m)) addDelta(m, 3);
+        }}
+      >
+        <Text>arg</Text>
+      </View>
+      <View debugName="btn-cam" class="w-[60px] h-[20px]" onPress={() => stepCamera(m.camera)}>
+        <Text>cam</Text>
+      </View>
+      <View debugName="btn-repcam" class="w-[60px] h-[20px]" onPress={() => replaceCamera(m)}>
+        <Text>repcam</Text>
+      </View>
+      <View debugName="btn-push" class="w-[60px] h-[20px]" onPress={() => pushRow(m)}>
+        <Text>push</Text>
+      </View>
+      <View debugName="btn-pop" class="w-[60px] h-[20px]" onPress={() => popAddedRow(m)}>
+        <Text>pop</Text>
+      </View>
+      <For each={m.rows} key={(r) => r.id}>
+        {(row) => (
+          <View
+            debugName={row.id === 1 ? "btn-row1" : "btn-row-other"}
+            class="flex flex-row w-[120px] h-[20px]"
+            onPress={() => bumpRow(row)}
+          >
+            <Text>{row.id === 1 ? "ROW1_TAP" : "ROWX_TAP"}</Text>
+            <Text>{`${row.id}:${row.score}`}</Text>
+          </View>
+        )}
+      </For>
+    </View>
+  );
+}
+
+export default defineApp({ init, view: App });
+"#;
+
+    let entry = PathBuf::from("/virtual/app.tsx");
+    let mut files = BTreeMap::new();
+    files.insert(entry.clone(), src.to_owned());
+    let mut opts = UiBuildOptions::default();
+    opts.check.virtual_files = Some(files);
+    opts.host_encoding = HostEncoding::Direct;
+    let built = build_ui_entry(&entry, &opts).expect("strict Perceus-UI build must succeed");
+
+    let (mut rt, mut driver) =
+        boot_driver(&built.oxc_bytes, LinearAppDriver::new(TreeUiHost::new())).unwrap();
+    driver.mount(&mut rt).unwrap();
+
+    assert!(
+        rt.linear_state().as_struct().is_some(),
+        "mounted root Model must be an un-inflated PackedStruct"
+    );
+    #[cfg(feature = "perceus-stats")]
+    {
+        let boot_stats = rt.perceus_stats();
+        assert_eq!(
+            boot_stats.reuse_packed_misses, 0,
+            "boot decode_val and cross-schema .map() must produce 0 ReusePackedStruct misses (got {boot_stats:?})"
+        );
+        assert_eq!(
+            boot_stats.packed_inflations, 0,
+            "boot must produce 0 PackedStruct cold inflations (got {boot_stats:?})"
+        );
+    }
+
+    let press = |drv: &mut LinearAppDriver<TreeUiHost>,
+                 runtime: &mut Runtime,
+                 tick: &mut u64,
+                 target: &str| {
+        let (_, cx, cy) = drv
+            .backend()
+            .locate_press_target(target)
+            .unwrap_or_else(|| panic!("missing target {target}"));
+        *tick += 1;
+        let down = drv.make_touch_input(*tick, 0, &[TouchContact::down(0, cx as u16, cy as u16)]);
+        drv.tick(runtime, down).unwrap();
+        *tick += 1;
+        let up = drv.make_touch_input(*tick, 0, &[]);
+        drv.tick(runtime, up).unwrap();
+    };
+
+    // Warm one full cycle so any one-time view/text caches settle before steady-state measurement.
+    let mut tick = 0u64;
+    for target in ["fast", "arg", "cam", "repcam", "ROW1_TAP", "push", "pop"] {
+        press(&mut driver, &mut rt, &mut tick, target);
+    }
+    assert!(
+        rt.linear_state().as_struct().is_some(),
+        "root Model must stay an un-inflated PackedStruct after warm-up cycle"
+    );
+
+    rt.heap_mut().collect();
+    let report_before = rt.memory_report();
+    assert_eq!(
+        report_before.packed.live, 4,
+        "exact live PackedStruct tree is 1 Model + 1 CameraState + 2 RowItem = 4"
+    );
+    rt.reset_telemetry();
+    rt.reset_perceus_stats();
+
+    for _ in 0..100 {
+        for target in ["fast", "arg", "cam", "repcam", "ROW1_TAP", "push", "pop"] {
+            press(&mut driver, &mut rt, &mut tick, target);
+        }
+    }
+
+    let tel = rt.telemetry();
+    let report_after = rt.memory_report();
+    assert!(
+        rt.linear_state().as_struct().is_some(),
+        "root Model must remain a PackedStruct across 700 active step transactions"
+    );
+    assert_eq!(
+        tel.perceus_saturations, 0,
+        "expected 0 Perceus RC saturations across fast_root0, step_one, struct lens, row-by-key lens, and array ops (got {tel:?})"
+    );
+    if !cfg!(feature = "gc-stress") {
+        assert_eq!(
+            tel.gc_collections, 0,
+            "expected 0 GC collections over 100 full interaction cycles (got {tel:?})"
+        );
+        assert_eq!(
+            report_after.packed.live,
+            report_before.packed.live + 200,
+            "all 700 transactions must mutate Model, CameraState, and rows in place with 0 parent copies (only replaceCamera + pushRow allocate 1 new leaf PackedStruct each)"
+        );
+        assert_eq!(
+            report_after.objects.live, report_before.objects.live,
+            "live Object count must remain constant"
+        );
+    }
+
+    #[cfg(feature = "perceus-stats")]
+    {
+        let stats = rt.perceus_stats();
+        assert_eq!(
+            stats.reuse_packed_misses, 0,
+            "steady-state ticks must have 0 ReusePackedStruct misses (got {stats:?})"
+        );
+        assert_eq!(
+            stats.reuse_spread_misses, 0,
+            "steady-state ticks must have 0 ReuseSpreadLit misses (got {stats:?})"
+        );
+        assert_eq!(
+            stats.reuse_spread_hits, 800,
+            "expected 800/800 in-place PackedStruct/Array spread reuse hits across 100 cycles, got {stats:?}"
+        );
+        assert_eq!(
+            stats.packed_allocs, 200,
+            "expected only the 200 new leaf structs from replaceCamera + pushRow, got {stats:?}"
+        );
+        assert_eq!(
+            stats.packed_inflations, 0,
+            "steady-state ticks must never cold-inflate a PackedStruct (got {stats:?})"
+        );
+    }
+
+    rt.heap_mut().collect();
+    assert_eq!(
+        rt.memory_report().packed.live,
+        report_before.packed.live,
+        "manual GC must reclaim replaced CameraState and popped RowItem slots back to exact baseline"
+    );
+
+    let vis = driver.backend().collect_visible_text();
+    assert!(
+        vis.contains("t=101|") && vis.contains("1:111"),
+        "unexpected final visible text: {vis}"
+    );
+    driver.teardown(&mut rt);
+}
