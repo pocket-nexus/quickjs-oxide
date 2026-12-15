@@ -2374,20 +2374,50 @@ impl<'source> Parser<'source> {
                         self.emit_identifier(name, span, IdentifierAccess::Put)?;
                     }
                     SimpleAssignmentTarget::StaticMemberExpression(m) => {
-                        let span = self.oxc_span(m.span)?;
-                        let key_str = m.property.name.as_str();
-                        let key = self.add_constant(IrConstant::Primitive(Value::String(
-                            JsString::try_from_utf8(key_str)?,
-                        )))?;
-                        // Need: value obj key → Put
-                        // stack: ... value
-                        // We need the object from the member expression — evaluated first
-                        // but we're in the middle. This is assignment, not normal evaluation.
-                        // For the common case ([a, b] where target is a simple identifier),
-                        // just handle identifiers for now. Members are complex.
-                        let _ = key;
-                        let _ = span;
-                        self.oxc_unsupported(m.span, "member expression as array destructuring target")?;
+                        if self.oxc_is_super_expression(&m.object) {
+                            let span = self.oxc_span(m.span)?;
+                            self.lower_oxc_super_base(span)?;
+                            let key = JsString::try_from_utf8(m.property.name.as_str())?;
+                            self.emit_atom_string_at(key, self.oxc_offset(m.span.start)?)?;
+                            self.emit_instruction(Instruction::Rot4Left)?;
+                            self.emit_instruction(Instruction::PutSuperValue)?;
+                        } else {
+                            self.lower_oxc_expression(&m.object)?;
+                            self.emit_instruction(Instruction::Swap)?;
+                            let key = self.add_constant(IrConstant::Primitive(Value::String(
+                                JsString::try_from_utf8(m.property.name.as_str())?,
+                            )))?;
+                            self.emit_instruction(Instruction::PutField(key))?;
+                        }
+                    }
+                    SimpleAssignmentTarget::ComputedMemberExpression(m) => {
+                        if self.oxc_is_super_expression(&m.object) {
+                            let span = self.oxc_span(m.span)?;
+                            self.lower_oxc_super_base(span)?;
+                            self.lower_oxc_expression(&m.expression)?;
+                            self.emit_instruction(Instruction::Rot4Left)?;
+                            self.emit_instruction(Instruction::PutSuperValue)?;
+                        } else {
+                            self.lower_oxc_expression(&m.object)?;
+                            self.lower_oxc_expression(&m.expression)?;
+                            self.emit_instruction(Instruction::Perm3)?;
+                            self.emit_instruction(Instruction::Swap)?;
+                            self.emit_instruction(Instruction::PutArrayEl)?;
+                        }
+                    }
+                    SimpleAssignmentTarget::PrivateFieldExpression(m) => {
+                        self.lower_oxc_expression(&m.object)?;
+                        self.emit_instruction(Instruction::Swap)?;
+                        let name = self.names.intern(m.field.name.as_str());
+                        let span = self.oxc_span(m.field.span)?;
+                        let scope = self.current_ir().context.current_scope;
+                        let span_idx = self.current_ir_mut().operands.add_span(span)?;
+                        self.emit(IrOp::PrivateField {
+                            name,
+                            span: span_idx,
+                            scope,
+                            access: crate::engine::compiler::model::ir::PrivateFieldAccess::Put,
+                        })?;
                     }
                     _ => {
                         return self.oxc_unsupported(target.span(), "this destructuring assignment target");
@@ -2415,6 +2445,52 @@ impl<'source> Parser<'source> {
             }
             AssignmentTarget::ArrayAssignmentTarget(arr) => {
                 self.lower_oxc_array_assignment_target(arr)?;
+            }
+            AssignmentTarget::StaticMemberExpression(m) => {
+                if self.oxc_is_super_expression(&m.object) {
+                    let span = self.oxc_span(m.span)?;
+                    self.lower_oxc_super_base(span)?;
+                    let key = JsString::try_from_utf8(m.property.name.as_str())?;
+                    self.emit_atom_string_at(key, self.oxc_offset(m.span.start)?)?;
+                    self.emit_instruction(Instruction::Rot4Left)?;
+                    self.emit_instruction(Instruction::PutSuperValue)?;
+                } else {
+                    self.lower_oxc_expression(&m.object)?;
+                    self.emit_instruction(Instruction::Swap)?;
+                    let key = self.add_constant(IrConstant::Primitive(Value::String(
+                        JsString::try_from_utf8(m.property.name.as_str())?,
+                    )))?;
+                    self.emit_instruction(Instruction::PutField(key))?;
+                }
+            }
+            AssignmentTarget::ComputedMemberExpression(m) => {
+                if self.oxc_is_super_expression(&m.object) {
+                    let span = self.oxc_span(m.span)?;
+                    self.lower_oxc_super_base(span)?;
+                    self.lower_oxc_expression(&m.expression)?;
+                    self.emit_instruction(Instruction::Rot4Left)?;
+                    self.emit_instruction(Instruction::PutSuperValue)?;
+                } else {
+                    self.lower_oxc_expression(&m.object)?;
+                    self.lower_oxc_expression(&m.expression)?;
+                    self.emit_instruction(Instruction::Perm3)?;
+                    self.emit_instruction(Instruction::Swap)?;
+                    self.emit_instruction(Instruction::PutArrayEl)?;
+                }
+            }
+            AssignmentTarget::PrivateFieldExpression(m) => {
+                self.lower_oxc_expression(&m.object)?;
+                self.emit_instruction(Instruction::Swap)?;
+                let name = self.names.intern(m.field.name.as_str());
+                let span = self.oxc_span(m.field.span)?;
+                let scope = self.current_ir().context.current_scope;
+                let span_idx = self.current_ir_mut().operands.add_span(span)?;
+                self.emit(IrOp::PrivateField {
+                    name,
+                    span: span_idx,
+                    scope,
+                    access: crate::engine::compiler::model::ir::PrivateFieldAccess::Put,
+                })?;
             }
             other => {
                 return self.oxc_unsupported(other.span(), "this assignment target type");
@@ -2516,6 +2592,7 @@ impl<'source> Parser<'source> {
         lexical: bool,
         is_const: bool,
     ) -> Result<(), Error> {
+        self.emit_instruction(Instruction::ToObject)?;
         let has_rest = obj.rest.is_some();
 
         // Collect static key strings for rest exclusion (computed keys are
@@ -2577,27 +2654,13 @@ impl<'source> Parser<'source> {
 
         if let Some(rest) = &obj.rest {
             // {a, b, ...rest}
+            // CopyDataExcluded reads excluded property keys via own_property_keys(excluded_obj).
             // stack: ... src
-            // 1. Build the exclusion key list on the stack
+            self.emit_instruction(Instruction::Object)?;
             for key in &excluded_key_constants {
-                // push each excluded key string value
-                self.emit_instruction_at(
-                    Instruction::PushI32(0),
-                    self.oxc_offset(rest.span.start)?,
-                )?;
-                let _ = key;
+                self.emit_instruction(Instruction::Undefined)?;
+                self.emit_instruction(Instruction::DefineField(*key))?;
             }
-            // Simple approach: create the rest object directly.
-            // stack: ... src
-            // We use an ArrayFrom-free path: build target with
-            // CopyDataPropertiesExcluded requires an excluded *array* operand,
-            // which we build from the excluded constants.
-            let n = excluded_key_constants.len() as u16;
-            // push keys
-            for key in &excluded_key_constants {
-                self.emit_push_atom_constant(*key)?;
-            }
-            self.emit_instruction(Instruction::ArrayFrom(n))?;
             // stack: ... src excl
             self.emit_instruction(Instruction::Object)?;
             // stack: ... src excl target
@@ -2618,8 +2681,8 @@ impl<'source> Parser<'source> {
     }
 
     /// Push a string constant's value onto the stack (helper for rest exclusion).
-    fn emit_push_atom_constant(&mut self, _key: u32) -> Result<(), Error> {
-        // Placeholder replaced below.
+    fn emit_push_atom_constant(&mut self, key: u32) -> Result<(), Error> {
+        self.emit_instruction(Instruction::PushConst(key))?;
         Ok(())
     }
 
@@ -2920,7 +2983,9 @@ impl<'source> Parser<'source> {
                 Ok(())
             }
             Expression::ThisExpression(expression) => {
-                if self.current_ir().kind == FunctionKind::Arrow {
+                if self.current_ir().kind == FunctionKind::Arrow
+                    || self.current_ir().derived_class_constructor
+                {
                     let span = self.oxc_span(expression.span)?;
                     let name = self.oxc_pseudo_name(
                         crate::engine::compiler::pseudo_binding::THIS_LOCAL_NAME,
@@ -2998,6 +3063,9 @@ impl<'source> Parser<'source> {
                                 "cannot delete a private class field",
                                 self.oxc_span(member.field.span)?,
                             ));
+                        }
+                        Expression::ChainExpression(chain) => {
+                            return self.lower_oxc_chain_expression(chain, true);
                         }
                         Expression::StaticMemberExpression(member) => {
                             if self.oxc_is_super_expression(&member.object) {
@@ -3143,9 +3211,16 @@ impl<'source> Parser<'source> {
                     self.add_constant(crate::engine::compiler::model::ir::IrConstant::Primitive(
                         Value::String(JsString::try_from_utf8(expression.property.name.as_str())?),
                     ))?;
+                let dot_pos = self
+                    .lexer
+                    .source()
+                    .get(expression.object.span().end as usize..expression.property.span.start as usize)
+                    .and_then(|s| s.find('.'))
+                    .map(|i| expression.object.span().end + i as u32)
+                    .unwrap_or(expression.span.start);
                 self.emit_instruction_at(
                     Instruction::GetField(key),
-                    self.oxc_offset(expression.span.start)?,
+                    self.oxc_offset(dot_pos)?,
                 )?;
                 Ok(())
             }
@@ -3162,6 +3237,7 @@ impl<'source> Parser<'source> {
                 Ok(())
             }
             Expression::CallExpression(expression) => self.lower_oxc_call(expression),
+            Expression::ChainExpression(chain) => self.lower_oxc_chain_expression(chain, false),
             Expression::FunctionExpression(function) => {
                 let constant = self.lower_oxc_function(function, FunctionKind::Ordinary)?;
                 self.emit(IrOp::MakeClosure(constant))?;
@@ -3251,17 +3327,75 @@ impl<'source> Parser<'source> {
         if expression.operator == AssignmentOperator::Assign {
             match &expression.left {
                 AssignmentTarget::AssignmentTargetIdentifier(identifier) => {
-                    self.lower_oxc_expression(&expression.right)?;
-                    if expression.span.start == identifier.span.start
-                        && oxc_is_anonymous_function_definition(&expression.right)
-                    {
-                        let name_const = self.add_constant(IrConstant::Primitive(
-                            Value::String(JsString::try_from_utf8(identifier.name.as_str())?),
-                        ))?;
-                        self.emit_instruction(Instruction::SetName(name_const))?;
-                    }
+                    use crate::engine::compiler::model::ir::IdentifierReferenceAccess;
                     let name = self.names.intern(identifier.name.as_str());
-                    self.emit_identifier(name, self.oxc_span(identifier.span)?, IdentifierAccess::Set)?;
+                    let span = self.oxc_span(identifier.span)?;
+                    let scope = self.current_ir().context.current_scope;
+                    let mut is_static_local_or_closure = false;
+                    let mut has_dynamic_env = false;
+                    let mut cur_fn = Some(self.current_function);
+                    let mut cur_scope = Some(scope);
+                    while let (Some(fn_idx), Some(sc)) = (cur_fn, cur_scope) {
+                        if self.functions[fn_idx]
+                            .ir
+                            .ops
+                            .iter()
+                            .any(|op| matches!(op.op, IrOp::EvalCall { .. }))
+                            || self.functions[fn_idx]
+                                .ir
+                                .scopes
+                                .iter()
+                                .any(|s| s.kind == ScopeKind::With)
+                        {
+                            has_dynamic_env = true;
+                        }
+                        if let Some(binding) = self.functions[fn_idx].ir.binding_from_scope(sc, name) {
+                            if !matches!(binding.storage, BindingStorage::Global) {
+                                is_static_local_or_closure = true;
+                            }
+                            break;
+                        }
+                        if let Some(parent) = self.functions[fn_idx].parent {
+                            cur_fn = Some(parent.function);
+                            cur_scope = Some(parent.definition_scope);
+                        } else {
+                            break;
+                        }
+                    }
+                    if is_static_local_or_closure || !has_dynamic_env {
+                        self.lower_oxc_expression(&expression.right)?;
+                        if expression.span.start == identifier.span.start
+                            && oxc_is_anonymous_function_definition(&expression.right)
+                        {
+                            let name_const = self.add_constant(IrConstant::Primitive(
+                                Value::String(JsString::try_from_utf8(identifier.name.as_str())?),
+                            ))?;
+                            self.emit_instruction(Instruction::SetName(name_const))?;
+                        }
+                        self.emit_identifier(name, span, IdentifierAccess::Set)?;
+                    } else {
+                        self.emit_identifier_reference_inherited(
+                            name,
+                            span,
+                            scope,
+                            IdentifierReferenceAccess::Prepare,
+                        )?;
+                        self.lower_oxc_expression(&expression.right)?;
+                        if expression.span.start == identifier.span.start
+                            && oxc_is_anonymous_function_definition(&expression.right)
+                        {
+                            let name_const = self.add_constant(IrConstant::Primitive(
+                                Value::String(JsString::try_from_utf8(identifier.name.as_str())?),
+                            ))?;
+                            self.emit_instruction(Instruction::SetName(name_const))?;
+                        }
+                        self.emit_identifier_reference_inherited(
+                            name,
+                            span,
+                            scope,
+                            IdentifierReferenceAccess::Set,
+                        )?;
+                    }
                     return Ok(());
                 }
                 AssignmentTarget::StaticMemberExpression(member) => {
@@ -3326,6 +3460,22 @@ impl<'source> Parser<'source> {
                     let done_target = self.current_ir().ops.len();
                     self.patch_jump(done_jump, done_target)?;
                     self.current_ir_mut().context.stack_depth = entry_depth + 1;
+                    return Ok(());
+                }
+                AssignmentTarget::PrivateFieldExpression(member) => {
+                    self.lower_oxc_expression(&member.object)?;
+                    self.lower_oxc_expression(&expression.right)?;
+                    self.emit_instruction(Instruction::Insert2)?;
+                    let name = self.names.intern(member.field.name.as_str());
+                    let span = self.oxc_span(member.field.span)?;
+                    let scope = self.current_ir().context.current_scope;
+                    let span_idx = self.current_ir_mut().operands.add_span(span)?;
+                    self.emit(IrOp::PrivateField {
+                        name,
+                        span: span_idx,
+                        scope,
+                        access: crate::engine::compiler::model::ir::PrivateFieldAccess::Put,
+                    })?;
                     return Ok(());
                 }
                 AssignmentTarget::ObjectAssignmentTarget(object) => {
@@ -3527,6 +3677,47 @@ impl<'source> Parser<'source> {
                     self.patch_jump(end_goto, end)?;
                     return Ok(());
                 }
+                AssignmentTarget::PrivateFieldExpression(member) => {
+                    let entry_depth = self.current_ir().context.stack_depth;
+                    self.lower_oxc_expression(&member.object)?;
+                    let name = self.names.intern(member.field.name.as_str());
+                    let span = self.oxc_span(member.field.span)?;
+                    let scope = self.current_ir().context.current_scope;
+                    let span_idx = self.current_ir_mut().operands.add_span(span)?;
+                    self.emit(IrOp::PrivateField {
+                        name,
+                        span: span_idx,
+                        scope,
+                        access: crate::engine::compiler::model::ir::PrivateFieldAccess::GetKeepReceiver,
+                    })?;
+                    self.emit_instruction(Instruction::Dup)?;
+                    let short_circuit_jump = match expression.operator {
+                        AssignmentOperator::LogicalAnd => self.emit_instruction(Instruction::IfFalse(u32::MAX))?,
+                        AssignmentOperator::LogicalOr => self.emit_instruction(Instruction::IfTrue(u32::MAX))?,
+                        AssignmentOperator::LogicalNullish => {
+                            self.emit_instruction(Instruction::IsUndefinedOrNull)?;
+                            self.emit_instruction(Instruction::IfFalse(u32::MAX))?
+                        }
+                        _ => unreachable!(),
+                    };
+                    self.emit_instruction(Instruction::Drop)?;
+                    self.lower_oxc_expression(&expression.right)?;
+                    self.emit_instruction(Instruction::Insert2)?;
+                    self.emit(IrOp::PrivateField {
+                        name,
+                        span: span_idx,
+                        scope,
+                        access: crate::engine::compiler::model::ir::PrivateFieldAccess::Put,
+                    })?;
+                    let end_goto = self.emit_instruction(Instruction::Goto(u32::MAX))?;
+                    let nip_target = self.current_ir().ops.len();
+                    self.patch_jump(short_circuit_jump, nip_target)?;
+                    self.current_ir_mut().context.stack_depth = entry_depth + 2;
+                    self.emit_instruction(Instruction::Nip)?;
+                    let end = self.current_ir().ops.len();
+                    self.patch_jump(end_goto, end)?;
+                    return Ok(());
+                }
                 _ => return self.oxc_unsupported(expression.span, "logical member assignment"),
             }
         }
@@ -3603,6 +3794,29 @@ impl<'source> Parser<'source> {
                 self.emit_instruction(instruction)?;
                 self.emit_instruction(Instruction::Insert3)?;
                 self.emit_instruction(Instruction::PutArrayEl)?;
+                Ok(())
+            }
+            AssignmentTarget::PrivateFieldExpression(member) => {
+                self.lower_oxc_expression(&member.object)?;
+                let name = self.names.intern(member.field.name.as_str());
+                let span = self.oxc_span(member.field.span)?;
+                let scope = self.current_ir().context.current_scope;
+                let span_idx = self.current_ir_mut().operands.add_span(span)?;
+                self.emit(IrOp::PrivateField {
+                    name,
+                    span: span_idx,
+                    scope,
+                    access: crate::engine::compiler::model::ir::PrivateFieldAccess::GetKeepReceiver,
+                })?;
+                self.lower_oxc_expression(&expression.right)?;
+                self.emit_instruction(instruction)?;
+                self.emit_instruction(Instruction::Insert2)?;
+                self.emit(IrOp::PrivateField {
+                    name,
+                    span: span_idx,
+                    scope,
+                    access: crate::engine::compiler::model::ir::PrivateFieldAccess::Put,
+                })?;
                 Ok(())
             }
             _ => self.oxc_unsupported(expression.span(), "this assignment target"),
@@ -3743,6 +3957,305 @@ impl<'source> Parser<'source> {
         Ok(())
     }
 
+    fn lower_oxc_chain_expression(
+        &mut self,
+        chain: &ChainExpression<'_>,
+        is_delete: bool,
+    ) -> Result<(), Error> {
+        let entry_depth = self.current_ir().context.stack_depth;
+        let mut short_circuit_jumps = Vec::new();
+        let mut short_circuit_method_jumps = Vec::new();
+        match &chain.expression {
+            ChainElement::StaticMemberExpression(member) => {
+                self.lower_oxc_chain_inner(&member.object, &mut short_circuit_jumps, &mut short_circuit_method_jumps)?;
+                if member.optional {
+                    self.emit_instruction(Instruction::Dup)?;
+                    self.emit_instruction(Instruction::IsUndefinedOrNull)?;
+                    short_circuit_jumps.push(self.emit_instruction(Instruction::IfTrue(u32::MAX))?);
+                }
+                if is_delete {
+                    let key = JsString::try_from_utf8(member.property.name.as_str())?;
+                    self.emit_atom_string_at(key, self.oxc_offset(member.span.start)?)?;
+                    self.emit_instruction(Instruction::Delete)?;
+                } else {
+                    let key = self.add_constant(IrConstant::Primitive(Value::String(
+                        JsString::try_from_utf8(member.property.name.as_str())?,
+                    )))?;
+                    self.emit_instruction_at(
+                        Instruction::GetField(key),
+                        self.oxc_offset(member.span.start)?,
+                    )?;
+                }
+            }
+            ChainElement::ComputedMemberExpression(member) => {
+                self.lower_oxc_chain_inner(&member.object, &mut short_circuit_jumps, &mut short_circuit_method_jumps)?;
+                if member.optional {
+                    self.emit_instruction(Instruction::Dup)?;
+                    self.emit_instruction(Instruction::IsUndefinedOrNull)?;
+                    short_circuit_jumps.push(self.emit_instruction(Instruction::IfTrue(u32::MAX))?);
+                }
+                self.lower_oxc_expression(&member.expression)?;
+                if is_delete {
+                    self.emit_instruction(Instruction::Delete)?;
+                } else {
+                    self.emit_instruction_at(
+                        Instruction::GetArrayEl,
+                        self.oxc_offset(member.span.start)?,
+                    )?;
+                }
+            }
+            ChainElement::PrivateFieldExpression(member) => {
+                if is_delete {
+                    return Err(Error::syntax(
+                        "cannot delete a private class field",
+                        self.oxc_span(member.field.span)?,
+                    ));
+                }
+                self.lower_oxc_chain_inner(&member.object, &mut short_circuit_jumps, &mut short_circuit_method_jumps)?;
+                if member.optional {
+                    self.emit_instruction(Instruction::Dup)?;
+                    self.emit_instruction(Instruction::IsUndefinedOrNull)?;
+                    short_circuit_jumps.push(self.emit_instruction(Instruction::IfTrue(u32::MAX))?);
+                }
+                let name = self.names.intern(member.field.name.as_str());
+                let span = self.oxc_span(member.field.span)?;
+                let scope = self.current_ir().context.current_scope;
+                let span_idx = self.current_ir_mut().operands.add_span(span)?;
+                self.emit(IrOp::PrivateField {
+                    name,
+                    span: span_idx,
+                    scope,
+                    access: crate::engine::compiler::model::ir::PrivateFieldAccess::Get,
+                })?;
+            }
+            ChainElement::CallExpression(call) => {
+                self.lower_oxc_chain_call(call, &mut short_circuit_jumps, &mut short_circuit_method_jumps)?;
+                if is_delete {
+                    self.emit_instruction(Instruction::Drop)?;
+                    self.emit_instruction(Instruction::PushTrue)?;
+                }
+            }
+            _ => return self.oxc_unsupported(chain.span, "this optional chain element"),
+        }
+        if !short_circuit_jumps.is_empty() || !short_circuit_method_jumps.is_empty() {
+            let end_jump = self.emit_instruction(Instruction::Goto(u32::MAX))?;
+            if !short_circuit_method_jumps.is_empty() {
+                let method_sc = self.current_ir().ops.len();
+                for jump in short_circuit_method_jumps {
+                    self.patch_jump(jump, method_sc)?;
+                }
+                self.current_ir_mut().context.stack_depth = entry_depth + 2;
+                self.emit_instruction(Instruction::Drop)?;
+            }
+            let sc_target = self.current_ir().ops.len();
+            for jump in short_circuit_jumps {
+                self.patch_jump(jump, sc_target)?;
+            }
+            self.current_ir_mut().context.stack_depth = entry_depth + 1;
+            self.emit_instruction(Instruction::Drop)?;
+            self.emit_instruction(if is_delete {
+                Instruction::PushTrue
+            } else {
+                Instruction::Undefined
+            })?;
+            let end = self.current_ir().ops.len();
+            self.patch_jump(end_jump, end)?;
+            self.current_ir_mut().context.stack_depth = entry_depth + 1;
+        }
+        Ok(())
+    }
+
+    fn lower_oxc_chain_inner(
+        &mut self,
+        expression: &Expression<'_>,
+        short_circuit_jumps: &mut Vec<usize>,
+        short_circuit_method_jumps: &mut Vec<usize>,
+    ) -> Result<(), Error> {
+        match expression {
+            Expression::StaticMemberExpression(member) => {
+                self.lower_oxc_chain_inner(&member.object, short_circuit_jumps, short_circuit_method_jumps)?;
+                if member.optional {
+                    self.emit_instruction(Instruction::Dup)?;
+                    self.emit_instruction(Instruction::IsUndefinedOrNull)?;
+                    short_circuit_jumps.push(self.emit_instruction(Instruction::IfTrue(u32::MAX))?);
+                }
+                let key = self.add_constant(IrConstant::Primitive(Value::String(
+                    JsString::try_from_utf8(member.property.name.as_str())?,
+                )))?;
+                self.emit_instruction_at(
+                    Instruction::GetField(key),
+                    self.oxc_offset(member.span.start)?,
+                )?;
+                Ok(())
+            }
+            Expression::ComputedMemberExpression(member) => {
+                self.lower_oxc_chain_inner(&member.object, short_circuit_jumps, short_circuit_method_jumps)?;
+                if member.optional {
+                    self.emit_instruction(Instruction::Dup)?;
+                    self.emit_instruction(Instruction::IsUndefinedOrNull)?;
+                    short_circuit_jumps.push(self.emit_instruction(Instruction::IfTrue(u32::MAX))?);
+                }
+                self.lower_oxc_expression(&member.expression)?;
+                self.emit_instruction_at(
+                    Instruction::GetArrayEl,
+                    self.oxc_offset(member.span.start)?,
+                )?;
+                Ok(())
+            }
+            Expression::PrivateFieldExpression(member) => {
+                self.lower_oxc_chain_inner(&member.object, short_circuit_jumps, short_circuit_method_jumps)?;
+                if member.optional {
+                    self.emit_instruction(Instruction::Dup)?;
+                    self.emit_instruction(Instruction::IsUndefinedOrNull)?;
+                    short_circuit_jumps.push(self.emit_instruction(Instruction::IfTrue(u32::MAX))?);
+                }
+                let name = self.names.intern(member.field.name.as_str());
+                let span = self.oxc_span(member.field.span)?;
+                let scope = self.current_ir().context.current_scope;
+                let span_idx = self.current_ir_mut().operands.add_span(span)?;
+                self.emit(IrOp::PrivateField {
+                    name,
+                    span: span_idx,
+                    scope,
+                    access: crate::engine::compiler::model::ir::PrivateFieldAccess::Get,
+                })?;
+                Ok(())
+            }
+            Expression::CallExpression(call) => {
+                self.lower_oxc_chain_call(call, short_circuit_jumps, short_circuit_method_jumps)
+            }
+            _ => self.lower_oxc_expression(expression),
+        }
+    }
+
+    fn lower_oxc_chain_call(
+        &mut self,
+        expression: &CallExpression<'_>,
+        short_circuit_jumps: &mut Vec<usize>,
+        short_circuit_method_jumps: &mut Vec<usize>,
+    ) -> Result<(), Error> {
+        use crate::engine::code::bytecode::ApplyKind;
+        let is_method = matches!(
+            &expression.callee,
+            Expression::StaticMemberExpression(_)
+                | Expression::ComputedMemberExpression(_)
+                | Expression::PrivateFieldExpression(_)
+        );
+        if is_method {
+            match &expression.callee {
+                Expression::StaticMemberExpression(member) => {
+                    self.lower_oxc_chain_inner(&member.object, short_circuit_jumps, short_circuit_method_jumps)?;
+                    if member.optional {
+                        self.emit_instruction(Instruction::Dup)?;
+                        self.emit_instruction(Instruction::IsUndefinedOrNull)?;
+                        short_circuit_jumps.push(self.emit_instruction(Instruction::IfTrue(u32::MAX))?);
+                    }
+                    let key = self.add_constant(IrConstant::Primitive(Value::String(
+                        JsString::try_from_utf8(member.property.name.as_str())?,
+                    )))?;
+                    self.emit_instruction_at(
+                        Instruction::GetField2(key),
+                        self.oxc_offset(member.span.start)?,
+                    )?;
+                }
+                Expression::ComputedMemberExpression(member) => {
+                    self.lower_oxc_chain_inner(&member.object, short_circuit_jumps, short_circuit_method_jumps)?;
+                    if member.optional {
+                        self.emit_instruction(Instruction::Dup)?;
+                        self.emit_instruction(Instruction::IsUndefinedOrNull)?;
+                        short_circuit_jumps.push(self.emit_instruction(Instruction::IfTrue(u32::MAX))?);
+                    }
+                    self.lower_oxc_expression(&member.expression)?;
+                    self.emit_instruction_at(
+                        Instruction::GetArrayEl2,
+                        self.oxc_offset(member.span.start)?,
+                    )?;
+                }
+                Expression::PrivateFieldExpression(member) => {
+                    self.lower_oxc_chain_inner(&member.object, short_circuit_jumps, short_circuit_method_jumps)?;
+                    if member.optional {
+                        self.emit_instruction(Instruction::Dup)?;
+                        self.emit_instruction(Instruction::IsUndefinedOrNull)?;
+                        short_circuit_jumps.push(self.emit_instruction(Instruction::IfTrue(u32::MAX))?);
+                    }
+                    let name = self.names.intern(member.field.name.as_str());
+                    let span = self.oxc_span(member.field.span)?;
+                    let scope = self.current_ir().context.current_scope;
+                    let span_idx = self.current_ir_mut().operands.add_span(span)?;
+                    self.emit(IrOp::PrivateField {
+                        name,
+                        span: span_idx,
+                        scope,
+                        access: crate::engine::compiler::model::ir::PrivateFieldAccess::GetKeepReceiver,
+                    })?;
+                }
+                _ => unreachable!(),
+            }
+            if expression.optional {
+                self.emit_instruction(Instruction::Dup)?;
+                self.emit_instruction(Instruction::IsUndefinedOrNull)?;
+                short_circuit_method_jumps.push(self.emit_instruction(Instruction::IfTrue(u32::MAX))?);
+            }
+        } else {
+            self.lower_oxc_chain_inner(&expression.callee, short_circuit_jumps, short_circuit_method_jumps)?;
+            if expression.optional {
+                self.emit_instruction(Instruction::Dup)?;
+                self.emit_instruction(Instruction::IsUndefinedOrNull)?;
+                short_circuit_jumps.push(self.emit_instruction(Instruction::IfTrue(u32::MAX))?);
+            }
+        }
+        let has_spread = expression.arguments.iter().any(|a| a.as_expression().is_none());
+        if has_spread {
+            let prefix_count = expression
+                .arguments
+                .iter()
+                .take_while(|a| a.as_expression().is_some())
+                .count();
+            for arg in expression.arguments.iter().take(prefix_count) {
+                self.lower_oxc_expression(arg.as_expression().unwrap())?;
+            }
+            let prefix = u16::try_from(prefix_count)
+                .map_err(|_| Error::internal("too many prefix args before spread"))?;
+            self.emit_instruction(Instruction::ArrayFrom(prefix))?;
+            self.emit_instruction(Instruction::PushI32(prefix as i32))?;
+            for arg in expression.arguments.iter().skip(prefix_count) {
+                if let Some(expr) = arg.as_expression() {
+                    self.lower_oxc_expression(expr)?;
+                    self.emit_instruction(Instruction::DefineArrayEl)?;
+                    self.emit_instruction(Instruction::Inc)?;
+                } else {
+                    let Argument::SpreadElement(spread) = arg else { unreachable!() };
+                    self.lower_oxc_expression(&spread.argument)?;
+                    self.emit_instruction(Instruction::Append)?;
+                }
+            }
+            self.emit_instruction(Instruction::Drop)?;
+            if is_method {
+                self.emit_instruction(Instruction::Perm3)?;
+            } else {
+                self.emit_instruction(Instruction::Undefined)?;
+                self.emit_instruction(Instruction::Swap)?;
+            }
+            self.emit_instruction_at(
+                Instruction::Apply(ApplyKind::Call),
+                self.oxc_offset(expression.span.start)?,
+            )?;
+        } else {
+            let count = u16::try_from(expression.arguments.len())
+                .map_err(|_| Error::syntax("Too many call arguments", self.oxc_span(expression.span).unwrap_or_default()))?;
+            for arg in &expression.arguments {
+                self.lower_oxc_expression(arg.as_expression().unwrap())?;
+            }
+            let inst = if is_method {
+                Instruction::CallMethod(count)
+            } else {
+                Instruction::Call(count)
+            };
+            self.emit_instruction_at(inst, self.oxc_offset(expression.span.start)?)?;
+        }
+        Ok(())
+    }
+
     fn lower_oxc_call(&mut self, expression: &CallExpression<'_>) -> Result<(), Error> {
         use crate::engine::code::bytecode::ApplyKind;
 
@@ -3755,7 +4268,9 @@ impl<'source> Parser<'source> {
         }
         let method = matches!(
             unwrapped_callee,
-            Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_)
+            Expression::StaticMemberExpression(_)
+                | Expression::ComputedMemberExpression(_)
+                | Expression::PrivateFieldExpression(_)
         );
         use crate::engine::compiler::MAX_CALL_ARGUMENTS;
         let first_spread = expression.arguments.iter().position(|a| a.as_expression().is_none());
@@ -3820,6 +4335,12 @@ impl<'source> Parser<'source> {
                 IrOp::Bytecode(Instruction::GetSuperValue) => {
                     self.current_ir_mut().ops[last].op =
                         IrOp::Bytecode(Instruction::GetSuperValueForCall);
+                }
+                IrOp::PrivateField {
+                    access: access @ crate::engine::compiler::model::ir::PrivateFieldAccess::Get,
+                    ..
+                } => {
+                    *access = crate::engine::compiler::model::ir::PrivateFieldAccess::GetKeepReceiver;
                 }
                 _ => return Err(Error::internal("member call did not end in a member read")),
             }
@@ -3895,13 +4416,20 @@ impl<'source> Parser<'source> {
                     self.oxc_offset(expression.span.start)?,
                 )?;
             } else {
+                let paren_pos = self
+                    .lexer
+                    .source()
+                    .get(expression.callee.span().end as usize..expression.span.end as usize)
+                    .and_then(|s| s.find('('))
+                    .map(|i| expression.callee.span().end + i as u32)
+                    .unwrap_or(expression.span.start);
                 self.emit_instruction_at(
                     if method {
                         Instruction::CallMethod(count)
                     } else {
                         Instruction::Call(count)
                     },
-                    self.oxc_offset(expression.span.start)?,
+                    self.oxc_offset(paren_pos)?,
                 )?;
             }
         }
@@ -4160,6 +4688,32 @@ impl<'source> Parser<'source> {
                     self.emit_instruction(Instruction::Perm4)?;
                 }
                 self.emit_instruction(Instruction::PutArrayEl)?;
+                Ok(())
+            }
+            SimpleAssignmentTarget::PrivateFieldExpression(member) => {
+                self.lower_oxc_expression(&member.object)?;
+                let name = self.names.intern(member.field.name.as_str());
+                let span = self.oxc_span(member.field.span)?;
+                let scope = self.current_ir().context.current_scope;
+                let span_idx = self.current_ir_mut().operands.add_span(span)?;
+                self.emit(IrOp::PrivateField {
+                    name,
+                    span: span_idx,
+                    scope,
+                    access: crate::engine::compiler::model::ir::PrivateFieldAccess::GetKeepReceiver,
+                })?;
+                self.emit_instruction(op)?;
+                if expression.prefix {
+                    self.emit_instruction(Instruction::Insert2)?;
+                } else {
+                    self.emit_instruction(Instruction::Perm3)?;
+                }
+                self.emit(IrOp::PrivateField {
+                    name,
+                    span: span_idx,
+                    scope,
+                    access: crate::engine::compiler::model::ir::PrivateFieldAccess::Put,
+                })?;
                 Ok(())
             }
             _ => self.oxc_unsupported(expression.span, "this update expression"),
@@ -4824,9 +5378,6 @@ impl<'source> Parser<'source> {
                     self.oxc_span(private.span)?,
                 ));
             }
-            if method.kind != MethodDefinitionKind::Method {
-                return self.oxc_unsupported(method.span(), "private class accessors");
-            }
             let name = self.names.intern(private.name.as_str());
             let span = self.oxc_span(private.span)?;
             let child = self.functions.len();
@@ -4840,13 +5391,22 @@ impl<'source> Parser<'source> {
             // the callable's HomeObject.
             self.functions[child].needs_home_object = true;
             self.emit(IrOp::MakeClosure(constant))?;
-            let local = self.register_oxc_private_binding(name, span, is_static)?;
+            let (binding_kind, is_accessor) = match method.kind {
+                MethodDefinitionKind::Get => (BindingKind::PrivateGetter { is_static }, true),
+                MethodDefinitionKind::Set => (BindingKind::PrivateSetter { is_static }, true),
+                _ => (BindingKind::PrivateMethod { is_static }, false),
+            };
+            let local = self.register_oxc_private_binding_with_kind(name, span, binding_kind)?;
             let initializer = self.ensure_oxc_class_initializer(elements, is_static, span)?;
             self.functions[initializer].class_private_brand = true;
             // The class stack holds the HomeObject immediately below the
             // closure; initialization consumes the closure and stores the
             // callable into the class-private local cell.
-            self.emit_instruction(Instruction::InitializePrivateMethod(local))?;
+            if is_accessor {
+                self.emit_instruction(Instruction::InitializePrivateAccessor(local))?;
+            } else {
+                self.emit_instruction(Instruction::InitializePrivateMethod(local))?;
+            }
         } else {
             // Computed keys evaluate after the static Swap and before the
             // method closure exists, on the (object, key) operand pair.
@@ -4878,8 +5438,10 @@ impl<'source> Parser<'source> {
             };
             let is_constructor_name = fixed.as_deref() == Some("constructor");
             if !is_static && is_constructor_name {
-                if method.kind != MethodDefinitionKind::Method
-                    || method.value.generator
+                if !matches!(
+                    method.kind,
+                    MethodDefinitionKind::Method | MethodDefinitionKind::Constructor
+                ) || method.value.generator
                     || method.value.r#async
                 {
                     return Err(Error::syntax(
@@ -5159,16 +5721,57 @@ impl<'source> Parser<'source> {
         elements: &mut OxcClassElementState,
     ) -> Result<(), Error> {
         let span = self.oxc_span(block.span)?;
-        let child = self.ensure_oxc_class_initializer(elements, true, span)?;
+        let static_init = self.ensure_oxc_class_initializer(elements, true, span)?;
         let parent = self.current_function;
-        self.current_function = child;
+        self.current_function = static_init;
+        let block_child = self.functions.len();
+        let definition_scope = self.current_ir().context.current_scope;
+        self.functions.push(FunctionBuilder::new(
+            Some(ParentLink {
+                function: static_init,
+                definition_scope,
+            }),
+            FunctionKind::Method,
+            FunctionSourceInfo {
+                span,
+                definition: SourceOffset::try_from_usize(span.start.byte_offset)
+                    .map_err(|error| Error::internal(error.to_string()))?,
+                range: None,
+            },
+            FunctionIrOptions {
+                function_name: None,
+                private_name_binding: false,
+                class_constructor: false,
+                derived_class_constructor: false,
+                parameters: Vec::new(),
+                defined_argument_count: 0,
+                has_simple_parameter_list: true,
+                rest_parameter: None,
+                strict: true,
+                super_capabilities: SuperCapabilities::PROPERTY,
+            },
+            &mut self.names,
+        )?);
+        self.functions[block_child].class_initializer_kind =
+            Some(crate::engine::code::function::metadata::ClassInitializerKind::StaticElements);
+        self.functions[block_child].arguments_forbidden = true;
+        self.functions[block_child].needs_home_object = true;
+        self.current_function = block_child;
         self.current_ir_mut().context.in_function_body = true;
-        let prev_static_block = self.current_ir().context.in_class_static_block;
         self.current_ir_mut().context.in_class_static_block = true;
         let result = self.lower_oxc_statements(&block.body, StatementCompletion::Discard);
-        self.current_ir_mut().context.in_class_static_block = prev_static_block;
+        if let Err(err) = result {
+            self.current_function = parent;
+            return Err(err);
+        }
+        self.emit_instruction(Instruction::Undefined)?;
+        self.emit_instruction(Instruction::Return)?;
+        self.functions[block_child].finish_parsing()?;
+        self.current_function = static_init;
+        let constant = self.add_constant(IrConstant::Child(block_child))?;
+        self.emit(IrOp::MakeClosure(constant))?;
+        self.emit_instruction(Instruction::CallClassStaticBlock)?;
         self.current_function = parent;
-        result?;
         Ok(())
     }
 
@@ -5482,9 +6085,16 @@ impl<'source> Parser<'source> {
             for argument in &expression.arguments {
                 self.lower_oxc_expression(argument.as_expression().unwrap())?;
             }
+            let paren_pos = self
+                .lexer
+                .source()
+                .get(expression.callee.span().end as usize..expression.span.end as usize)
+                .and_then(|s| s.find('('))
+                .map(|i| expression.callee.span().end + i as u32)
+                .unwrap_or(expression.span.start);
             self.emit_instruction_at(
                 Instruction::Construct(count),
-                self.oxc_offset(expression.span.start)?,
+                self.oxc_offset(paren_pos)?,
             )?;
         }
         Ok(())
@@ -5970,6 +6580,7 @@ impl<'source> Parser<'source> {
             BindingKind::Normal,
             Some(declaration_span),
         );
+        function.bindings[binding.0].is_annex_b = true;
         Ok(IrAnnexBinding::Static(binding))
     }
 
@@ -6362,7 +6973,14 @@ impl<'source> Parser<'source> {
                 .ok_or_else(|| Error::internal("OXC function has no body"))?;
             self.lower_oxc_statements(&body.statements, StatementCompletion::Discard)?;
             self.emit_instruction(Instruction::Undefined)?;
-            self.emit_instruction(Instruction::Return)?;
+            if derived_class_constructor {
+                let this_local = self.current_ir().this_local.ok_or_else(|| {
+                    Error::internal("derived constructor has no this binding")
+                })?;
+                self.emit_instruction(Instruction::ReturnDerived(this_local))?;
+            } else {
+                self.emit_instruction(Instruction::Return)?;
+            }
             self.functions[child].finish_parsing()?;
             Ok(())
         })();
@@ -7182,7 +7800,11 @@ impl<'source> Parser<'source> {
                     span,
                 ));
             }
-            if function.ir.binding_in_scope(function.ir.var_scope, name).is_some() {
+            if function
+                .ir
+                .binding_in_scope(function.ir.var_scope, name)
+                .is_some_and(|record| !record.is_annex_b)
+            {
                 return Err(Error::syntax(
                     "invalid redefinition of global identifier",
                     span,
@@ -7660,7 +8282,20 @@ impl<'source> Parser<'source> {
         Ok(())
     }
 
-    pub(in crate::engine::compiler) fn register_rest_identifier_parameter(&mut self, _name: NameId, _span: Span) -> Result<(), Error> {
+    pub(in crate::engine::compiler) fn register_rest_identifier_parameter(&mut self, name: NameId, span: Span) -> Result<(), Error> {
+        let argument = self.append_identifier_parameter(name, span)?;
+        self.current_ir_mut().rest_parameter = Some(argument);
+        self.current_ir_mut().has_simple_parameter_list = false;
+        if self.current_ir().parameter_scope.is_some() {
+            let local = self.allocate_parameter_local(argument, span)?;
+            self.emit_instruction(Instruction::Rest(argument))?;
+            self.emit_instruction(Instruction::Dup)?;
+            self.emit_instruction(Instruction::PutArg(argument))?;
+            self.emit_instruction(Instruction::InitializeLocal(local))?;
+        } else if self.current_ir().pattern_parameter_initialization {
+            self.emit_instruction(Instruction::Rest(argument))?;
+            self.emit_instruction(Instruction::PutArg(argument))?;
+        }
         Ok(())
     }
 

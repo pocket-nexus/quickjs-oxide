@@ -193,6 +193,7 @@ pub(in crate::engine::compiler) struct IrBinding {
     /// but `var` of the same name is explicitly permitted and resolves its
     /// initializer through this nearer cell.
     pub(in crate::engine::compiler) is_catch_parameter: bool,
+    pub(in crate::engine::compiler) is_annex_b: bool,
     pub(in crate::engine::compiler) declaration_span: Option<Span>,
 }
 
