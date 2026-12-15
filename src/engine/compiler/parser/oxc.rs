@@ -1261,7 +1261,22 @@ impl<'source> Parser<'source> {
             finally_gosubs: Vec::new(),
         });
 
-        let result = self.lower_oxc_statement(&statement.body, completion);
+        let result = if let Statement::FunctionDeclaration(function) = &statement.body {
+            if self.current_ir().context.current_scope == self.current_ir().body_scope {
+                if matches!(self.current_ir().kind, FunctionKind::Script) {
+                    self.lower_oxc_program_labelled_function_declaration(function)
+                } else {
+                    let block_scope = self.push_scope(ScopeKind::Block);
+                    let res = self.lower_oxc_function_declaration(function);
+                    self.pop_scope(block_scope)?;
+                    res
+                }
+            } else {
+                self.lower_oxc_function_declaration(function)
+            }
+        } else {
+            self.lower_oxc_statement(&statement.body, completion)
+        };
 
         let control = self.current_ir_mut().context.break_controls.pop()
             .expect("labelled block control");
@@ -1326,8 +1341,12 @@ impl<'source> Parser<'source> {
         &mut self,
         tagged: &TaggedTemplateExpression<'_>,
     ) -> Result<(), Error> {
+        let mut unwrapped_tag = &tagged.tag;
+        while let Expression::ParenthesizedExpression(paren) = unwrapped_tag {
+            unwrapped_tag = &paren.expression;
+        }
         let method = matches!(
-            tagged.tag,
+            unwrapped_tag,
             Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_)
         );
         self.lower_oxc_expression(&tagged.tag)?;
@@ -1827,8 +1846,20 @@ impl<'source> Parser<'source> {
             if let Some(parameter) = &handler.param {
                 match &parameter.pattern.kind {
                     BindingPatternKind::BindingIdentifier(identifier) => {
-                        let name = self.names.intern(identifier.name.as_str());
                         let span = self.oxc_span(identifier.span)?;
+                        if self.current_ir().strict
+                            && matches!(identifier.name.as_str(), "eval" | "arguments")
+                        {
+                            let end_span = self.oxc_span(tachyon_frontend::oxc::span::Span::new(
+                                identifier.span.end,
+                                identifier.span.end,
+                            ))?;
+                            return Err(Error::syntax(
+                                "invalid variable name in strict mode",
+                                end_span,
+                            ));
+                        }
+                        let name = self.names.intern(identifier.name.as_str());
                         self.register_lexical_binding(name, span, span, false, false)?;
                         let binding = self.current_ir().binding_id_in_scope(catch_scope, name)
                             .ok_or_else(|| Error::internal("catch binding missing"))?;
@@ -1895,6 +1926,23 @@ impl<'source> Parser<'source> {
 
         // Every call enters with a pending value plus the Gosub return address.
         self.current_ir_mut().context.stack_depth = entry_depth + 2;
+        let saved_eval_completion = if statement.finalizer.is_some() {
+            if let Some(eval_ret) = self.current_ir().eval_ret_local {
+                let saved = self.functions[self.current_function].add_synthetic_local(
+                    crate::engine::compiler::model::bindings::SyntheticLocalKind::FinallySavedEvalCompletion,
+                    &mut self.names,
+                )?;
+                self.emit_instruction(Instruction::GetLocal(eval_ret))?;
+                self.emit_instruction(Instruction::PutLocal(saved))?;
+                self.emit_instruction(Instruction::Undefined)?;
+                self.emit_instruction(Instruction::PutLocal(eval_ret))?;
+                Some((eval_ret, saved))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if let Some(finalizer) = &statement.finalizer {
             self.push_break_control(BreakControlKind::FinallyBody, None, entry_depth + 2, 2);
             let finally_scope = self.push_scope(ScopeKind::Block);
@@ -1907,6 +1955,10 @@ impl<'source> Parser<'source> {
                 return Err(Error::internal("finally body control is malformed"));
             }
             self.pop_scope(finally_scope)?;
+        }
+        if let Some((eval_ret, saved)) = saved_eval_completion {
+            self.emit_instruction(Instruction::GetLocal(saved))?;
+            self.emit_instruction(Instruction::PutLocal(eval_ret))?;
         }
         // Even a catch-only try owns an empty Ret subroutine: abrupt
         // break/continue/return edges can therefore be emitted while the
@@ -2306,8 +2358,13 @@ impl<'source> Parser<'source> {
     ) -> Result<(), Error> {
         match &pattern.kind {
             BindingPatternKind::BindingIdentifier(id) => {
-                let name = self.names.intern(id.name.as_str());
                 let span = self.oxc_span(id.span)?;
+                if self.current_ir().strict
+                    && matches!(id.name.as_str(), "eval" | "arguments")
+                {
+                    return Err(Error::syntax("invalid destructuring target", span));
+                }
+                let name = self.names.intern(id.name.as_str());
                 if lexical {
                     self.register_lexical_binding(name, span, span, is_const, false)?;
                 } else {
@@ -2809,8 +2866,18 @@ impl<'source> Parser<'source> {
                             return Ok(());
                         }
                         Expression::Identifier(identifier) => {
-                            let name = self.names.intern(identifier.name.as_str());
                             let span = self.oxc_span(identifier.span)?;
+                            if self.current_ir().strict {
+                                let end_span = self.oxc_span(tachyon_frontend::oxc::span::Span::new(
+                                    expression.span.end,
+                                    expression.span.end,
+                                ))?;
+                                return Err(Error::syntax(
+                                    "cannot delete a direct reference in strict mode",
+                                    end_span,
+                                ));
+                            }
+                            let name = self.names.intern(identifier.name.as_str());
                             self.emit_identifier(name, span, IdentifierAccess::Delete)?;
                             return Ok(());
                         }
@@ -2969,12 +3036,24 @@ impl<'source> Parser<'source> {
     }
 
     fn lower_oxc_assignment(&mut self, expression: &AssignmentExpression<'_>) -> Result<(), Error> {
+        if self.current_ir().strict {
+            if let AssignmentTarget::AssignmentTargetIdentifier(identifier) = &expression.left
+                && matches!(identifier.name.as_str(), "eval" | "arguments")
+            {
+                return Err(Error::syntax(
+                    "invalid lvalue in strict mode",
+                    self.oxc_span(identifier.span)?,
+                ));
+            }
+        }
         // Simple assignment
         if expression.operator == AssignmentOperator::Assign {
             match &expression.left {
                 AssignmentTarget::AssignmentTargetIdentifier(identifier) => {
                     self.lower_oxc_expression(&expression.right)?;
-                    if oxc_is_anonymous_function_definition(&expression.right) {
+                    if expression.span.start == identifier.span.start
+                        && oxc_is_anonymous_function_definition(&expression.right)
+                    {
                         let name_const = self.add_constant(IrConstant::Primitive(
                             Value::String(JsString::try_from_utf8(identifier.name.as_str())?),
                         ))?;
@@ -3075,13 +3154,22 @@ impl<'source> Parser<'source> {
                         }
                         _ => unreachable!(),
                     };
-                    // condition branch: drop dup, eval rhs, store, leave value
+                    // condition branch: drop dup, eval rhs, Set leaves value on stack
                     self.emit_instruction(Instruction::Drop)?;
                     self.lower_oxc_expression(&expression.right)?;
-                    self.emit_instruction(Instruction::Dup)?;
-                    self.emit_identifier(name, span, IdentifierAccess::Put)?;
+                    if expression.span.start == identifier.span.start
+                        && oxc_is_anonymous_function_definition(&expression.right)
+                    {
+                        let name_const = self.add_constant(IrConstant::Primitive(
+                            Value::String(JsString::try_from_utf8(identifier.name.as_str())?),
+                        ))?;
+                        self.emit_instruction(Instruction::SetName(name_const))?;
+                    }
+                    self.emit_identifier(name, span, IdentifierAccess::Set)?;
+                    let end_jump = self.emit_instruction(Instruction::Goto(u32::MAX))?;
                     let end = self.current_ir().ops.len();
                     self.patch_jump(jump, end)?;
+                    self.patch_jump(end_jump, end)?;
                     return Ok(());
                 }
                 AssignmentTarget::StaticMemberExpression(member) => {
@@ -3353,8 +3441,12 @@ impl<'source> Parser<'source> {
         if matches!(expression.callee, Expression::Super(_)) {
             return self.lower_oxc_super_call(expression);
         }
+        let mut unwrapped_callee = &expression.callee;
+        while let Expression::ParenthesizedExpression(paren) = unwrapped_callee {
+            unwrapped_callee = &paren.expression;
+        }
         let method = matches!(
-            expression.callee,
+            unwrapped_callee,
             Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_)
         );
         let has_spread = expression.arguments.iter().any(|a| a.as_expression().is_none());
@@ -4989,6 +5081,9 @@ impl<'source> Parser<'source> {
         {
             return Err(Error::syntax("function name expected", span));
         }
+        if self.current_ir().strict && matches!(identifier.name.as_str(), "eval" | "arguments") {
+            return Err(Error::syntax("invalid function name in strict code", span));
+        }
         // Eval-root function declarations follow the eval declaration
         // model (legacy parse_eval_program_function_declaration): the
         // child function lowers first, then Global/Local/Dynamic modes
@@ -4998,13 +5093,21 @@ impl<'source> Parser<'source> {
         {
             return self.lower_oxc_eval_function_declaration(function, name, span);
         }
-        // Block-scoped function declarations inside an eval root follow
-        // the legacy scoped-function model (parse_scoped_function_declaration):
-        // a lexical binding in the block plus an Annex B publish through
-        // the eval's global/dynamic variable environment.
-        if matches!(self.current_ir().kind, FunctionKind::Eval(_))
-            && self.current_ir().context.current_scope != self.current_ir().body_scope
-        {
+        // Block-scoped function declarations in any non-body scope follow
+        // the scoped-function model: a lexical binding in the block plus
+        // an Annex B publish to the enclosing var scope when eligible.
+        if self.current_ir().context.current_scope != self.current_ir().body_scope {
+            let scope = self.current_ir().context.current_scope;
+            if let Some(parent_scope) = self.current_ir().scopes[scope.index()].parent
+                && self.current_ir().scopes[scope.index()].kind == ScopeKind::Block
+                && self.current_ir().scopes[parent_scope.index()].kind == ScopeKind::Catch
+                && self.current_ir().binding_id_in_scope(parent_scope, name).is_some()
+            {
+                return Err(Error::syntax(
+                    "invalid redefinition of lexical identifier",
+                    span,
+                ));
+            }
             return self.lower_oxc_eval_scoped_function_declaration(function, name, span);
         }
         // Annex B.3.2 duplicate rule: a function declaration in a
@@ -5057,10 +5160,56 @@ impl<'source> Parser<'source> {
                 .ok_or_else(|| {
                     Error::internal("OXC function declaration binding was not registered")
                 })?;
-            self.current_ir_mut().hoisted_functions.push(
-                crate::engine::compiler::model::bindings::IrHoistedFunction { binding, constant },
-            );
+            let function = self.current_ir_mut();
+            if let Some(existing) = function
+                .hoisted_functions
+                .iter_mut()
+                .find(|entry| entry.binding == binding)
+            {
+                existing.constant = constant;
+            } else {
+                function.hoisted_functions.push(
+                    crate::engine::compiler::model::bindings::IrHoistedFunction {
+                        binding,
+                        constant,
+                    },
+                );
+            }
         }
+        Ok(())
+    }
+
+    fn lower_oxc_program_labelled_function_declaration(
+        &mut self,
+        function: &Function<'_>,
+    ) -> Result<(), Error> {
+        let identifier = function.id.as_ref().ok_or_else(|| {
+            Error::syntax(
+                "function declaration requires a name",
+                self.oxc_span(function.span).unwrap_or_default(),
+            )
+        })?;
+        let name = self.names.intern(identifier.name.as_str());
+        let span = self.oxc_span(identifier.span)?;
+        let body_scope = self.current_ir().body_scope;
+        let var_scope = self.current_ir().var_scope;
+        let conflicts_body_var = self
+            .current_ir()
+            .binding_in_scope(var_scope, name)
+            .is_some_and(|b| b.declaration_scope == body_scope);
+        let conflicts_body_lex = self.current_ir().binding_in_scope(body_scope, name).is_some();
+        if conflicts_body_var || conflicts_body_lex {
+            return Err(Error::syntax(
+                "invalid redefinition of global identifier",
+                span,
+            ));
+        }
+        self.register_var_binding(name, span, span)?;
+        let constant = self.lower_oxc_function(function, FunctionKind::Ordinary)?;
+        self.emit(IrOp::MakeClosure(constant))?;
+        self.emit_instruction(Instruction::Dup)?;
+        self.emit_identifier(name, span, IdentifierAccess::Put)?;
+        self.emit_identifier(name, span, IdentifierAccess::Put)?;
         Ok(())
     }
 
@@ -5121,6 +5270,15 @@ impl<'source> Parser<'source> {
         use crate::engine::compiler::MAX_LOCAL_VARIABLES;
 
         let scope = self.current_ir().context.current_scope;
+        if let Some(record) = self.current_ir().binding_in_scope(self.current_ir().var_scope, name)
+            && matches!(record.kind, BindingKind::Normal)
+            && self.current_ir().scope_is_within(record.declaration_scope, scope)
+        {
+            return Err(Error::syntax(
+                "invalid redefinition of a variable",
+                declaration_span,
+            ));
+        }
         if let Some(existing) = self.current_ir().binding_id_in_scope(scope, name) {
             let existing = &self.current_ir().bindings[existing.0];
             let duplicate_ordinary_function =
@@ -5532,7 +5690,8 @@ impl<'source> Parser<'source> {
             },
             FunctionIrOptions {
                 function_name,
-                private_name_binding: matches!(kind, FunctionKind::Ordinary)
+                private_name_binding: matches!(function.r#type, FunctionType::FunctionExpression)
+                    && matches!(kind, FunctionKind::Ordinary)
                     && function_name.is_some(),
                 class_constructor,
                 derived_class_constructor,
@@ -6374,6 +6533,33 @@ impl<'source> Parser<'source> {
 
         let function = &mut self.functions[self.current_function];
 
+        // Walk from current_scope up to body_scope checking for conflicting lexical bindings
+        {
+            let mut cursor = function.context.current_scope;
+            loop {
+                if let Some(existing) = function.ir.binding_in_scope(cursor, name)
+                    && matches!(existing.kind, BindingKind::Lexical { .. })
+                    && !existing.is_catch_parameter
+                {
+                    let is_script_body = matches!(function.kind, FunctionKind::Script)
+                        && cursor == function.ir.body_scope;
+                    if !is_script_body {
+                        return Err(Error::syntax(
+                            "invalid redefinition of lexical identifier",
+                            declaration_span,
+                        ));
+                    }
+                }
+                if cursor == function.ir.body_scope {
+                    break;
+                }
+                let Some(parent) = function.ir.scopes[cursor.index()].parent else {
+                    break;
+                };
+                cursor = parent;
+            }
+        }
+
         // Script global: add as Global storage with global_declaration entry
         if matches!(function.kind, FunctionKind::Script) {
             if function.ir.binding_in_scope(function.ir.var_scope, name).is_some() {
@@ -6507,25 +6693,42 @@ impl<'source> Parser<'source> {
             return Ok(());
         }
 
-        // Check for redefinition in the same scope
+        // Check for redefinition in the same scope (or in the enclosing Catch parameter scope)
         if function.ir.binding_id_in_scope(scope, name).is_some() {
             return Err(Error::syntax(
                 "invalid redefinition of lexical identifier",
                 span,
             ));
         }
+        if matches!(scope_kind, ScopeKind::Block)
+            && let Some(parent_scope) = function.ir.scopes[scope.index()].parent
+            && function.ir.scopes[parent_scope.index()].kind == ScopeKind::Catch
+            && function.ir.binding_id_in_scope(parent_scope, name).is_some()
+        {
+            return Err(Error::syntax(
+                "invalid redefinition of lexical identifier",
+                span,
+            ));
+        }
 
-        // A module var hoists into the module's var scope; a lexical
-        // declared at the var's declaration scope or inside it conflicts
-        // (QuickJS module `invalid redefinition of module identifier`).
+        // Check for redefinition of a var/parameter binding whose declaration
+        // is within this lexical scope (or parameter in body_scope).
         if let Some(record) = function.ir.binding_in_scope(function.ir.var_scope, name) {
-            if let (BindingStorage::Module(_), BindingKind::Normal) = (record.storage, record.kind) {
-                if function.scope_is_within(record.declaration_scope, scope) {
-                    return Err(Error::syntax(
-                        "invalid redefinition of module identifier",
-                        span,
-                    ));
-                }
+            if matches!(record.storage, BindingStorage::Argument(_)) && scope == function.ir.body_scope {
+                return Err(Error::syntax(
+                    "invalid redefinition of parameter name",
+                    span,
+                ));
+            }
+            if matches!(record.kind, BindingKind::Normal)
+                && function.scope_is_within(record.declaration_scope, scope)
+            {
+                let msg = if matches!(record.storage, BindingStorage::Module(_)) {
+                    "invalid redefinition of module identifier"
+                } else {
+                    "invalid redefinition of a variable"
+                };
+                return Err(Error::syntax(msg, span));
             }
         }
 

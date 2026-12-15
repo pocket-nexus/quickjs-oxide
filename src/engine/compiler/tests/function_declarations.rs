@@ -209,11 +209,11 @@ fn scoped_function_declarations_keep_entry_and_annex_closures_distinct() {
 fn scoped_function_conflicts_and_global_annex_order_match_quickjs() {
     for (source, message) in [
         (
-            "(function(){{let conflict;function conflict(}})",
+            "(function(){{let conflict;function conflict(){}}})",
             "invalid redefinition of lexical identifier",
         ),
         (
-            "(function(){'use strict';{function duplicate(){}function duplicate(}})",
+            "(function(){'use strict';{function duplicate(){}function duplicate(){}}})",
             "invalid redefinition of lexical identifier",
         ),
         (
