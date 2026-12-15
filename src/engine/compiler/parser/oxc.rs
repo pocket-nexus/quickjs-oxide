@@ -231,6 +231,9 @@ impl<'source> Parser<'source> {
                 self.lower_oxc_variable_declaration(declaration)
             }
             Statement::BlockStatement(block) => {
+                if block.body.is_empty() {
+                    return Ok(());
+                }
                 let scope =
                     self.push_scope(crate::engine::compiler::model::scope::ScopeKind::Block);
                 let result = self.lower_oxc_statements(&block.body, completion);
@@ -238,23 +241,28 @@ impl<'source> Parser<'source> {
                 result
             }
             Statement::IfStatement(statement) => {
-                self.lower_oxc_expression(&statement.test)?;
-                let otherwise = self.emit_instruction_at(
-                    Instruction::IfFalse(u32::MAX),
-                    self.oxc_offset(statement.span.start)?,
-                )?;
-                self.lower_oxc_statement(&statement.consequent, completion)?;
-                if let Some(alternate) = &statement.alternate {
-                    let end = self.emit_instruction(Instruction::Goto(u32::MAX))?;
-                    let alternate_start = self.current_ir().ops.len();
-                    self.patch_jump(otherwise, alternate_start)?;
-                    self.lower_oxc_statement(alternate, completion)?;
-                    let end_target = self.current_ir().ops.len();
-                    self.patch_jump(end, end_target)
-                } else {
-                    let end = self.current_ir().ops.len();
-                    self.patch_jump(otherwise, end)
-                }
+                let if_scope = self.push_scope(ScopeKind::If);
+                let result = (|| {
+                    self.lower_oxc_expression(&statement.test)?;
+                    let otherwise = self.emit_instruction_at(
+                        Instruction::IfFalse(u32::MAX),
+                        self.oxc_offset(statement.span.start)?,
+                    )?;
+                    self.lower_oxc_statement(&statement.consequent, completion)?;
+                    if let Some(alternate) = &statement.alternate {
+                        let end = self.emit_instruction(Instruction::Goto(u32::MAX))?;
+                        let alternate_start = self.current_ir().ops.len();
+                        self.patch_jump(otherwise, alternate_start)?;
+                        self.lower_oxc_statement(alternate, completion)?;
+                        let end_target = self.current_ir().ops.len();
+                        self.patch_jump(end, end_target)
+                    } else {
+                        let end = self.current_ir().ops.len();
+                        self.patch_jump(otherwise, end)
+                    }
+                })();
+                self.pop_scope(if_scope)?;
+                result
             }
             Statement::WhileStatement(statement) => {
                 let entry = self.current_ir().context.stack_depth;
@@ -377,10 +385,42 @@ impl<'source> Parser<'source> {
         }
     }
 
-    /// `import.meta`: the hidden module cell read. OXC produces
-    /// MetaProperty nodes only for `import.meta`.
-    fn lower_oxc_import_meta(&mut self, meta: &MetaProperty<'_>) -> Result<(), Error> {
+    /// `import.meta` and `new.target`.
+    fn lower_oxc_meta_property(&mut self, meta: &MetaProperty<'_>) -> Result<(), Error> {
         let span = self.oxc_span(meta.span)?;
+        if meta.meta.name.as_str() == "new" && meta.property.name.as_str() == "target" {
+            let mut cursor = Some(self.current_function);
+            let allowed = loop {
+                let Some(id) = cursor else {
+                    break false;
+                };
+                let function = &self.functions[id];
+                match function.kind {
+                    FunctionKind::Ordinary | FunctionKind::Method => break true,
+                    FunctionKind::Arrow => cursor = function.parent.map(|parent| parent.function),
+                    FunctionKind::Eval(crate::engine::code::function::metadata::EvalKind::Direct) => {
+                        let nt = self.names.intern(
+                            crate::engine::compiler::pseudo_binding::NEW_TARGET_LOCAL_NAME,
+                        );
+                        break function
+                            .binding_from_scope(function.var_scope, nt)
+                            .is_some();
+                    }
+                    _ => break false,
+                }
+            };
+            if !allowed {
+                return Err(Error::syntax(
+                    "new.target only allowed within functions",
+                    span,
+                ));
+            }
+            let name = self.oxc_pseudo_name(
+                crate::engine::compiler::pseudo_binding::NEW_TARGET_LOCAL_NAME,
+            );
+            self.emit_identifier(name, span, IdentifierAccess::Get)?;
+            return Ok(());
+        }
         // import.meta resolves the module cell from any nesting depth, so the
         // guard tracks the compiled module, not the current function kind.
         if self.module.is_none() {
@@ -1237,43 +1277,112 @@ impl<'source> Parser<'source> {
         &mut self,
         template: &TemplateLiteral<'_>,
     ) -> Result<(), Error> {
-        // Simple approach: "head" + expr0 + "middle0" + expr1 + ... + "tail"
-        // Uses Add instruction for concatenation. Each string pushed with emit_atom_string.
-        // The Add instruction implements String + anything = string concatenation.
         let quasis = &template.quasis;
         let expressions = &template.expressions;
-
-        // Push first quasi (the head, before first substitution)
         let head = &quasis[0];
-        // Use cooked value; if None (invalid escape), use raw
-        let head_cooked = head.value.cooked.as_deref().unwrap_or(head.value.raw.as_str());
-        let head_string = JsString::try_from_utf8(head_cooked)?;
-        self.emit_atom_string(head_string)?;
-
+        let head_cooked = head
+            .value
+            .cooked
+            .as_deref()
+            .ok_or_else(|| {
+                Error::syntax(
+                    "malformed escape sequence in string literal",
+                    self.oxc_span(head.span).unwrap_or_default(),
+                )
+            })?;
+        self.emit_atom_string(JsString::try_from_utf8(head_cooked)?)?;
         if head.tail {
-            // No substitutions — it's just a string
             return Ok(());
         }
 
-        // Interleave expressions and middle/tail quasis
-        // Pattern: head_str + expr0 + middle_str + expr1 + ... + tail_str
-        // Each quasi that is non-empty gets pushed and Added; empty ones are skipped.
+        let concat_key = self.add_constant(IrConstant::Primitive(Value::String(
+            JsString::from_static("concat"),
+        )))?;
+        self.emit_instruction(Instruction::GetField2(concat_key))?;
+        let mut argument_count: u32 = 0;
         for (i, expression) in expressions.iter().enumerate() {
-            // Push the expression value and string-Add to running string
             self.lower_oxc_expression(expression)?;
-            self.emit_instruction(Instruction::Add)?;
-
-            // Push the following quasi and Add if non-empty
+            argument_count += 1;
             let quasi = &quasis[i + 1];
-            let quasi_cooked = quasi.value.cooked.as_deref().unwrap_or(quasi.value.raw.as_str());
+            let quasi_cooked = quasi.value.cooked.as_deref().ok_or_else(|| {
+                Error::syntax(
+                    "malformed escape sequence in string literal",
+                    self.oxc_span(quasi.span).unwrap_or_default(),
+                )
+            })?;
             if !quasi_cooked.is_empty() {
-                let quasi_string = JsString::try_from_utf8(quasi_cooked)?;
-                self.emit_atom_string(quasi_string)?;
-                self.emit_instruction(Instruction::Add)?;
+                self.emit_atom_string(JsString::try_from_utf8(quasi_cooked)?)?;
+                argument_count += 1;
             }
-            // If quasi is empty (whether middle or tail), skip: running string stays as-is
         }
+        self.emit(IrOp::TemplateCall {
+            argument_count,
+            method: true,
+        })?;
+        Ok(())
+    }
 
+    fn lower_oxc_tagged_template(
+        &mut self,
+        tagged: &TaggedTemplateExpression<'_>,
+    ) -> Result<(), Error> {
+        let method = matches!(
+            tagged.tag,
+            Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_)
+        );
+        self.lower_oxc_expression(&tagged.tag)?;
+        if method {
+            let last = self
+                .current_ir()
+                .ops
+                .len()
+                .checked_sub(1)
+                .ok_or_else(|| Error::internal("tagged template member emitted no operation"))?;
+            match &mut self.current_ir_mut().ops[last].op {
+                IrOp::Bytecode(Instruction::GetField(key)) => {
+                    let key = *key;
+                    self.current_ir_mut().ops[last].op =
+                        IrOp::Bytecode(Instruction::GetField2(key));
+                }
+                IrOp::Bytecode(Instruction::GetArrayEl) => {
+                    self.current_ir_mut().ops[last].op = IrOp::Bytecode(Instruction::GetArrayEl2);
+                }
+                IrOp::Bytecode(Instruction::GetSuperValue) => {
+                    self.current_ir_mut().ops[last].op =
+                        IrOp::Bytecode(Instruction::GetSuperValueForCall);
+                }
+                _ => {
+                    return Err(Error::internal(
+                        "tagged template member did not end in a member read",
+                    ));
+                }
+            }
+            self.current_ir_mut().context.stack_depth += 1;
+        }
+        let mut cooked = Vec::with_capacity(tagged.quasi.quasis.len());
+        let mut raw = Vec::with_capacity(tagged.quasi.quasis.len());
+        for quasi in &tagged.quasi.quasis {
+            cooked.push(match quasi.value.cooked.as_deref() {
+                Some(s) => Some(JsString::try_from_utf8(s)?),
+                None => None,
+            });
+            raw.push(JsString::try_from_utf8(quasi.value.raw.as_str())?);
+        }
+        let site = self.add_constant(IrConstant::TemplateObject(Box::new(
+            crate::engine::compiler::model::ir::TemplateSite { cooked, raw },
+        )))?;
+        self.emit(IrOp::PushConstant(site))?;
+        for expression in &tagged.quasi.expressions {
+            self.lower_oxc_expression(expression)?;
+        }
+        let argument_count = (1 + tagged.quasi.expressions.len()) as u32;
+        self.emit_at(
+            IrOp::TemplateCall {
+                argument_count,
+                method,
+            },
+            self.oxc_offset(tagged.span.start)?,
+        )?;
         Ok(())
     }
 
@@ -1396,7 +1505,7 @@ impl<'source> Parser<'source> {
         if !is_for_in {
             self.push_for_of_assignment_fragment_control(entry_depth)?;
         }
-        self.lower_oxc_for_in_of_lhs_assign(left)?;
+        self.lower_oxc_for_in_of_lhs_assign(left, is_for_in)?;
         self.require_stack_depth(entry_depth + retained_slots, "for-in/of assignment target")?;
         if !is_for_in {
             self.pop_for_of_assignment_fragment_control(entry_depth)?;
@@ -1484,14 +1593,27 @@ impl<'source> Parser<'source> {
     fn lower_oxc_for_in_of_lhs_assign(
         &mut self,
         left: &ForStatementLeft<'_>,
+        is_for_in: bool,
     ) -> Result<(), Error> {
-        use crate::engine::compiler::model::scope::ScopeKind;
         match left {
             ForStatementLeft::VariableDeclaration(decl) => {
                 let declarator = match decl.declarations.first() {
                     Some(d) => d,
                     None => return Ok(()),
                 };
+                if let Some(init) = &declarator.init {
+                    let is_sloppy_var_ident = is_for_in
+                        && !self.current_ir().strict
+                        && decl.kind == VariableDeclarationKind::Var
+                        && matches!(declarator.id.kind, BindingPatternKind::BindingIdentifier(_));
+                    if !is_sloppy_var_ident {
+                        let loop_kind = if is_for_in { "in" } else { "of" };
+                        return Err(Error::syntax(
+                            format!("a declaration in the head of a for-{loop_kind} loop can't have an initializer"),
+                            self.oxc_span(init.span())?,
+                        ));
+                    }
+                }
                 match &declarator.id.kind {
                     BindingPatternKind::BindingIdentifier(id) => {
                         let name = self.names.intern(id.name.as_str());
@@ -1822,6 +1944,12 @@ impl<'source> Parser<'source> {
                     }
                     if let Some(initializer) = &declarator.init {
                         self.lower_oxc_expression(initializer)?;
+                        if oxc_is_anonymous_function_definition(initializer) {
+                            let name_const = self.add_constant(IrConstant::Primitive(
+                                Value::String(JsString::try_from_utf8(identifier.name.as_str())?),
+                            ))?;
+                            self.emit_instruction(Instruction::SetName(name_const))?;
+                        }
                         self.emit_identifier_at(
                             name,
                             span,
@@ -2565,6 +2693,18 @@ impl<'source> Parser<'source> {
                 .map(|_| ())
             }
             Expression::Identifier(identifier) => {
+                if identifier.name.as_str() == "yield"
+                    && (self.current_ir().strict
+                        || matches!(
+                            self.current_ir().execution_kind,
+                            BytecodeFunctionKind::Generator | BytecodeFunctionKind::AsyncGenerator
+                        ))
+                {
+                    return Err(Error::syntax(
+                        "unexpected 'yield' keyword",
+                        self.oxc_span(identifier.span)?,
+                    ));
+                }
                 let name = self.names.intern(identifier.name.as_str());
                 self.emit_identifier(name, self.oxc_span(identifier.span)?, IdentifierAccess::Get)?;
                 Ok(())
@@ -2585,18 +2725,43 @@ impl<'source> Parser<'source> {
                 Ok(())
             }
             Expression::LogicalExpression(expression) => {
+                if expression.operator == LogicalOperator::Coalesce {
+                    let mut operands = Vec::new();
+                    let mut current: &Expression<'_> = &expression.left;
+                    operands.push(&expression.right);
+                    while let Expression::LogicalExpression(left_logical) = current {
+                        if left_logical.operator == LogicalOperator::Coalesce {
+                            operands.push(&left_logical.right);
+                            current = &left_logical.left;
+                        } else {
+                            break;
+                        }
+                    }
+                    operands.push(current);
+                    operands.reverse();
+                    let mut jumps = Vec::with_capacity(operands.len() - 1);
+                    for (index, operand) in operands.iter().enumerate() {
+                        self.lower_oxc_expression(operand)?;
+                        if index + 1 < operands.len() {
+                            self.emit_instruction(Instruction::Dup)?;
+                            self.emit_instruction(Instruction::IsUndefinedOrNull)?;
+                            jumps.push(self.emit_instruction(Instruction::IfFalse(u32::MAX))?);
+                            self.emit_instruction(Instruction::Drop)?;
+                        }
+                    }
+                    let end = self.current_ir().ops.len();
+                    for jump in jumps {
+                        self.patch_jump(jump, end)?;
+                    }
+                    return Ok(());
+                }
                 self.lower_oxc_expression(&expression.left)?;
                 self.emit_instruction(Instruction::Dup)?;
-                let jump = if expression.operator == LogicalOperator::Coalesce {
-                    self.emit_instruction(Instruction::IsUndefinedOrNull)?;
-                    self.emit_instruction(Instruction::IfFalse(u32::MAX))?
+                let jump = self.emit_instruction(if expression.operator == LogicalOperator::And {
+                    Instruction::IfFalse(u32::MAX)
                 } else {
-                    self.emit_instruction(if expression.operator == LogicalOperator::And {
-                        Instruction::IfFalse(u32::MAX)
-                    } else {
-                        Instruction::IfTrue(u32::MAX)
-                    })?
-                };
+                    Instruction::IfTrue(u32::MAX)
+                })?;
                 self.emit_instruction(Instruction::Drop)?;
                 self.lower_oxc_expression(&expression.right)?;
                 let end = self.current_ir().ops.len();
@@ -2750,7 +2915,20 @@ impl<'source> Parser<'source> {
                 self.lower_oxc_template_literal(template)
             }
             Expression::TaggedTemplateExpression(template) => {
-                self.oxc_unsupported(template.span(), "tagged templates")
+                self.lower_oxc_tagged_template(template)
+            }
+            Expression::ImportExpression(import) => {
+                self.lower_oxc_expression(&import.source)?;
+                if let Some(options) = &import.options {
+                    self.lower_oxc_expression(options)?;
+                } else {
+                    self.emit_instruction(Instruction::Undefined)?;
+                }
+                self.emit_instruction_at(
+                    Instruction::Import,
+                    self.oxc_offset(import.span.start)?,
+                )?;
+                Ok(())
             }
             Expression::AwaitExpression(expression) => {
                 // QuickJS checks the execution kind at the await token:
@@ -2777,7 +2955,7 @@ impl<'source> Parser<'source> {
                 Ok(())
             }
             Expression::YieldExpression(expression) => self.lower_oxc_yield(expression),
-            Expression::MetaProperty(meta) => self.lower_oxc_import_meta(meta),
+            Expression::MetaProperty(meta) => self.lower_oxc_meta_property(meta),
             Expression::Super(expression) => {
                 // A Super node outside member/call positions is a syntax
                 // error; QuickJS reports it at the token following 'super'.
@@ -2796,6 +2974,12 @@ impl<'source> Parser<'source> {
             match &expression.left {
                 AssignmentTarget::AssignmentTargetIdentifier(identifier) => {
                     self.lower_oxc_expression(&expression.right)?;
+                    if oxc_is_anonymous_function_definition(&expression.right) {
+                        let name_const = self.add_constant(IrConstant::Primitive(
+                            Value::String(JsString::try_from_utf8(identifier.name.as_str())?),
+                        ))?;
+                        self.emit_instruction(Instruction::SetName(name_const))?;
+                    }
                     let name = self.names.intern(identifier.name.as_str());
                     self.emit_identifier(name, self.oxc_span(identifier.span)?, IdentifierAccess::Set)?;
                     return Ok(());
@@ -3480,92 +3664,144 @@ impl<'source> Parser<'source> {
     }
 
     fn lower_oxc_update(&mut self, expression: &UpdateExpression<'_>) -> Result<(), Error> {
-        let SimpleAssignmentTarget::AssignmentTargetIdentifier(identifier) = &expression.argument
-        else {
-            return self.oxc_unsupported(expression.span, "member update expressions");
+        let is_inc = expression.operator == UpdateOperator::Increment;
+        let op = match (expression.prefix, is_inc) {
+            (true, true) => Instruction::Inc,
+            (true, false) => Instruction::Dec,
+            (false, true) => Instruction::PostInc,
+            (false, false) => Instruction::PostDec,
         };
-        let name = self.names.intern(identifier.name.as_str());
-        let span = self.oxc_span(identifier.span)?;
-        
-        // Get the current value
-        self.emit_identifier(name, span, IdentifierAccess::Get)?;
-        
-        if expression.prefix {
-            // Prefix: ++i or --i - returns new value
-            self.emit_instruction(Instruction::PushI32(1))?;
-            self.emit_instruction(if expression.operator == UpdateOperator::Increment {
-                Instruction::Add
-            } else {
-                Instruction::Sub
-            })?;
-            self.emit_identifier(name, span, IdentifierAccess::Set)?;
-        } else {
-            // Postfix: i++ or i-- - returns old value
-            self.emit_instruction(if expression.operator == UpdateOperator::Increment {
-                Instruction::PostInc
-            } else {
-                Instruction::PostDec
-            })?;
-            self.emit_identifier(name, span, IdentifierAccess::Put)?;
+        match &expression.argument {
+            SimpleAssignmentTarget::AssignmentTargetIdentifier(identifier) => {
+                if self.current_ir().strict
+                    && matches!(identifier.name.as_str(), "eval" | "arguments")
+                {
+                    return Err(Error::syntax(
+                        "invalid lvalue in strict mode",
+                        self.oxc_span(identifier.span)?,
+                    ));
+                }
+                let name = self.names.intern(identifier.name.as_str());
+                let span = self.oxc_span(identifier.span)?;
+                self.emit_identifier(name, span, IdentifierAccess::Get)?;
+                self.emit_instruction(op)?;
+                if expression.prefix {
+                    self.emit_identifier(name, span, IdentifierAccess::Set)?;
+                } else {
+                    self.emit_identifier(name, span, IdentifierAccess::Put)?;
+                }
+                Ok(())
+            }
+            SimpleAssignmentTarget::StaticMemberExpression(member) => {
+                self.lower_oxc_expression(&member.object)?;
+                let key = self.add_constant(IrConstant::Primitive(Value::String(
+                    JsString::try_from_utf8(member.property.name.as_str())?,
+                )))?;
+                self.emit_instruction(Instruction::GetField2(key))?;
+                self.emit_instruction(op)?;
+                if expression.prefix {
+                    self.emit_instruction(Instruction::Insert2)?;
+                } else {
+                    self.emit_instruction(Instruction::Perm3)?;
+                }
+                self.emit_instruction(Instruction::PutField(key))?;
+                Ok(())
+            }
+            SimpleAssignmentTarget::ComputedMemberExpression(member) => {
+                self.lower_oxc_expression(&member.object)?;
+                self.lower_oxc_expression(&member.expression)?;
+                self.emit_instruction(Instruction::GetArrayEl3)?;
+                self.emit_instruction(op)?;
+                if expression.prefix {
+                    self.emit_instruction(Instruction::Insert3)?;
+                } else {
+                    self.emit_instruction(Instruction::Perm4)?;
+                }
+                self.emit_instruction(Instruction::PutArrayEl)?;
+                Ok(())
+            }
+            _ => self.oxc_unsupported(expression.span, "this update expression"),
         }
-        
-        Ok(())
     }
 
     fn lower_oxc_array(&mut self, array: &ArrayExpression<'_>) -> Result<(), Error> {
-        if array.elements.len() > u16::MAX as usize {
-            return self.oxc_unsupported(array.span, "oversized arrays");
+        const MAX_DENSE_ARRAY_FROM: usize = 32;
+        let offset = self.oxc_offset(array.span.start)?;
+        let prefix_count = array
+            .elements
+            .iter()
+            .take(MAX_DENSE_ARRAY_FROM)
+            .take_while(|e| e.as_expression().is_some())
+            .count();
+        for element in array.elements.iter().take(prefix_count) {
+            self.lower_oxc_expression(element.as_expression().unwrap())?;
         }
-        // Check if we have any spread elements or holes.
-        let has_spread_or_hole = array.elements.iter().any(|e| e.as_expression().is_none());
+        self.emit_instruction_at(Instruction::ArrayFrom(prefix_count as u16), offset)?;
+        if prefix_count == array.elements.len() {
+            return Ok(());
+        }
 
-        if !has_spread_or_hole {
-            // Simple dense array: all elements are expressions
-            for element in &array.elements {
-                self.lower_oxc_expression(element.as_expression().unwrap())?;
-            }
-            self.emit_instruction_at(
-                Instruction::ArrayFrom(array.elements.len() as u16),
-                self.oxc_offset(array.span.start)?,
-            )?;
-        } else {
-            // Complex array with spread or holes.
-            // Count dense prefix before first spread/hole.
-            let prefix_count = array.elements.iter()
-                .take_while(|e| e.as_expression().is_some())
-                .count();
-            // Emit dense prefix.
-            for element in array.elements.iter().take(prefix_count) {
-                self.lower_oxc_expression(element.as_expression().unwrap())?;
-            }
-            self.emit_instruction_at(
-                Instruction::ArrayFrom(prefix_count as u16),
-                self.oxc_offset(array.span.start)?,
-            )?;
-            // Emit index tracker.
-            self.emit_instruction(Instruction::PushI32(prefix_count as i32))?;
-            // Process remaining elements.
-            for element in array.elements.iter().skip(prefix_count) {
-                match element {
-                    ArrayExpressionElement::Elision(_) => {
-                        // Hole: increment index without defining element.
-                        self.emit_instruction(Instruction::Inc)?;
+        let mut index = prefix_count;
+        let mut dynamic_index = false;
+        let mut needs_length = false;
+
+        for element in array.elements.iter().skip(prefix_count) {
+            match element {
+                ArrayExpressionElement::SpreadElement(spread) => {
+                    if !dynamic_index {
+                        self.emit_instruction(Instruction::PushI32(index as i32))?;
+                        dynamic_index = true;
                     }
-                    ArrayExpressionElement::SpreadElement(spread) => {
-                        // Spread: append iterable.
-                        self.lower_oxc_expression(&spread.argument)?;
-                        self.emit_instruction(Instruction::Append)?;
-                    }
-                    _ => {
-                        // Normal element.
-                        self.lower_oxc_expression(element.as_expression().unwrap())?;
-                        self.emit_instruction(Instruction::DefineArrayEl)?;
+                    self.lower_oxc_expression(&spread.argument)?;
+                    self.emit_instruction(Instruction::Append)?;
+                    needs_length = false;
+                }
+                ArrayExpressionElement::Elision(_) => {
+                    if dynamic_index {
                         self.emit_instruction(Instruction::Inc)?;
+                        needs_length = true;
+                    } else {
+                        index += 1;
+                        needs_length = true;
                     }
                 }
+                _ => {
+                    let expr = element.as_expression().unwrap();
+                    if dynamic_index {
+                        self.lower_oxc_expression(expr)?;
+                        self.emit_instruction(Instruction::DefineArrayEl)?;
+                        self.emit_instruction(Instruction::Inc)?;
+                    } else {
+                        self.lower_oxc_expression(expr)?;
+                        let key = self.add_constant(IrConstant::Primitive(Value::String(
+                            JsString::try_from_utf8(&index.to_string())?,
+                        )))?;
+                        self.emit_instruction(Instruction::DefineField(key))?;
+                        index += 1;
+                    }
+                    needs_length = false;
+                }
             }
-            // Drop index.
-            self.emit_instruction(Instruction::Drop)?;
+        }
+
+        if dynamic_index {
+            if needs_length {
+                let len_key = self.add_constant(IrConstant::Primitive(Value::String(
+                    JsString::from_static("length"),
+                )))?;
+                self.emit_instruction(Instruction::Dup1)?;
+                self.emit_instruction(Instruction::Swap)?;
+                self.emit_instruction(Instruction::PutField(len_key))?;
+            } else {
+                self.emit_instruction(Instruction::Drop)?;
+            }
+        } else if needs_length {
+            let len_key = self.add_constant(IrConstant::Primitive(Value::String(
+                JsString::from_static("length"),
+            )))?;
+            self.emit_instruction(Instruction::Dup)?;
+            self.emit_instruction(Instruction::PushI32(index as i32))?;
+            self.emit_instruction(Instruction::PutField(len_key))?;
         }
         Ok(())
     }

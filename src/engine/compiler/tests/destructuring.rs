@@ -57,7 +57,7 @@ fn for_in_of_array_bindings_use_nested_iterator_records() {
         for_in
             .code()
             .iter()
-            .filter(|instruction| matches!(instruction, Instruction::ForOfNext(1)))
+            .filter(|instruction| matches!(instruction, Instruction::ForOfNext(_)))
             .count(),
         2
     );

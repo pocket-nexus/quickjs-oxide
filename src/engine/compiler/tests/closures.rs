@@ -165,7 +165,11 @@ fn named_function_self_assignment_matches_quickjs_strict_and_sloppy_rules() {
     )
     .unwrap();
     let named = strict.constants()[0].as_child().unwrap();
-    let child = named.constants()[1].as_child().unwrap();
+    let child = named
+        .constants()
+        .iter()
+        .find_map(|constant| constant.as_child())
+        .unwrap();
     assert_eq!(
         child.closure_variables()[0].kind,
         ClosureVariableKind::FunctionName

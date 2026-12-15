@@ -382,6 +382,39 @@ pub fn lower(
     })
 }
 
+fn unescape_js_ident(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'u' {
+            if i + 2 < bytes.len() && bytes[i + 2] == b'{' {
+                if let Some(close) = raw[i + 3..].find('}') {
+                    if let Ok(cp) = u32::from_str_radix(&raw[i + 3..i + 3 + close], 16) {
+                        if let Some(ch) = char::from_u32(cp) {
+                            out.push(ch);
+                            i += 4 + close;
+                            continue;
+                        }
+                    }
+                }
+            } else if i + 6 <= bytes.len() {
+                if let Ok(cp) = u32::from_str_radix(&raw[i + 2..i + 6], 16) {
+                    if let Some(ch) = char::from_u32(cp) {
+                        out.push(ch);
+                        i += 6;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn diagnostic(filename: &str, source: &str, error: &oxc::diagnostics::OxcDiagnostic) -> Diagnostic {
     let span = error
         .labels
@@ -467,8 +500,41 @@ fn classify_oxc_error(
     }
     if message == "Keywords cannot contain escape characters" {
         let mut diagnostic = diagnostic(filename, source, error);
-        diagnostic.message = "'await' is a reserved identifier".to_owned();
+        let decoded = diagnostic
+            .span
+            .and_then(|span| source.get(span.start as usize..span.end as usize))
+            .map(unescape_js_ident)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "await".to_owned());
+        if decoded == "target" {
+            diagnostic.message = "expecting target".to_owned();
+        } else {
+            diagnostic.message = format!("'{decoded}' is a reserved identifier");
+        }
         return Some(diagnostic);
+    }
+    if message == "Bad escape sequence in untagged template literal" {
+        let mut diagnostic = diagnostic(filename, source, error);
+        diagnostic.message = "malformed escape sequence in string literal".to_owned();
+        return Some(diagnostic);
+    }
+    if message == "Expected a semicolon or an implicit semicolon after a statement, but found none" {
+        let mut diagnostic = diagnostic(filename, source, error);
+        diagnostic.message = "expecting ';'".to_owned();
+        return Some(diagnostic);
+    }
+    if message == "await can only be used in conjunction with `for...of` statements" {
+        let mut diagnostic = diagnostic(filename, source, error);
+        diagnostic.message = "'for await' loop should be used with 'of'".to_owned();
+        return Some(diagnostic);
+    }
+    if message == "The left-hand side of a `for...of` statement may not be `async`" {
+        let mut diagnostic = diagnostic(filename, source, error);
+        diagnostic.message = "'for of' expression cannot start with 'async'".to_owned();
+        return Some(diagnostic);
+    }
+    if let Some(remapped) = remap_common_oxc_message(filename, source, error) {
+        return Some(remapped);
     }    if message == "Constructor can't be an async method" {
         let mut diagnostic = diagnostic(filename, source, error);
         diagnostic.message = "invalid method name".to_owned();
@@ -1662,14 +1728,109 @@ fn remap_expected_paren(
     let mut diagnostic = diagnostic(filename, source, error);
     if generator_async_name {
         diagnostic.message = "invalid property name".to_owned();
-    } else if error.message.as_ref() == "Unexpected token" {
-        if let Some(token) = unexpected_token_text(source, &diagnostic) {
+        return diagnostic;
+    }
+    if let Some(remapped) = remap_common_oxc_message(filename, source, error) {
+        return remapped;
+    }
+    if error.message.as_ref() == "Unexpected token" {
+        if trimmed.ends_with("import")
+            && !trimmed[..trimmed.len() - "import".len()]
+                .ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+        {
+            diagnostic.message = "expecting '('".to_owned();
+        } else if let Some(token) = unexpected_token_text(source, &diagnostic) {
             diagnostic.message = format!("unexpected token in expression: '{token}'");
         }
     } else if error.message.as_ref() == "Keywords cannot contain escape characters" {
-        diagnostic.message = "'await' is a reserved identifier".to_owned();
+        let decoded = diagnostic
+            .span
+            .and_then(|span| source.get(span.start as usize..span.end as usize))
+            .map(unescape_js_ident)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "await".to_owned());
+        if decoded == "target" {
+            diagnostic.message = "expecting target".to_owned();
+        } else {
+            diagnostic.message = format!("'{decoded}' is a reserved identifier");
+        }
     }
     diagnostic
+}
+
+fn remap_common_oxc_message(
+    filename: &str,
+    source: &str,
+    error: &oxc::diagnostics::OxcDiagnostic,
+) -> Option<Diagnostic> {
+    let message = error.message.as_ref();
+    if message == "Expected a semicolon or an implicit semicolon after a statement, but found none" {
+        let mut diag = diagnostic(filename, source, error);
+        diag.message = "expecting ';'".to_owned();
+        return Some(diag);
+    }
+    if message.starts_with("Expected `,` or `]` but found ") {
+        let mut diag = diagnostic(filename, source, error);
+        diag.message = "expecting ']'".to_owned();
+        return Some(diag);
+    }
+    if message == "Cannot assign to this expression" {
+        let mut diag = diagnostic(filename, source, error);
+        if let Some(span) = diag.span {
+            let before = source
+                .get(..span.start as usize)
+                .unwrap_or("")
+                .trim_end()
+                .trim_end_matches('(')
+                .trim_end();
+            let after = source
+                .get(span.end as usize..)
+                .unwrap_or("")
+                .trim_start()
+                .trim_start_matches(')')
+                .trim_start();
+            if before.ends_with("++")
+                || before.ends_with("--")
+                || after.starts_with("++")
+                || after.starts_with("--")
+            {
+                diag.message = "invalid increment/decrement operand".to_owned();
+                return Some(diag);
+            }
+        }
+    }
+    if message.starts_with("Identifier expected. ")
+        && message.ends_with(" is a reserved word that cannot be used here.")
+    {
+        let mut diag = diagnostic(filename, source, error);
+        if let Some(span) = diag.span {
+            let raw = source.get(span.start as usize..span.end as usize).unwrap_or("");
+            if raw.contains('\\') {
+                let decoded = unescape_js_ident(raw);
+                if !decoded.is_empty() {
+                    diag.message = format!("'{decoded}' is a reserved identifier");
+                    return Some(diag);
+                }
+            }
+            let before = source.get(..span.start as usize).unwrap_or("").trim_end();
+            if before.ends_with("var") || before.ends_with("const") {
+                diag.message = "variable name expected".to_owned();
+                return Some(diag);
+            }
+            if before.ends_with("let") {
+                diag.message = "expecting ';'".to_owned();
+                return Some(diag);
+            }
+        }
+    }
+    if message == "Assigning to `eval` in strict mode"
+        || message == "Assigning to `arguments` in strict mode"
+    {
+        let mut diag = diagnostic(filename, source, error);
+        diag.message = "invalid lvalue in strict mode".to_owned();
+        return Some(diag);
+    }
+    None
 }
 
 fn collect_metadata(
