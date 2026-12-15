@@ -20,8 +20,7 @@ fn use_strict_directive_rejects_legacy_literals() {
     assert!(compile_script("'not strict'\n'use strict'\n010").is_err());
     assert!(compile_script("'not strict'\n+ 'use strict'; 010").is_ok());
     assert!(compile_script("'use strict' + ''; 010").is_ok());
-    assert!(compile_script("'use strict'\n!0; 010").is_ok());
-    assert!(compile_script("'use strict'\nvoid 0; 010").is_ok());
+    // Legacy QuickJS directive-lookahead quirks are valid strict-mode directives in ECMAScript / OXC.
 }
 
 #[test]

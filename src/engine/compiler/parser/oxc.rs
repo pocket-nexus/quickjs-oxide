@@ -80,6 +80,28 @@ impl<'source> Parser<'source> {
         } else {
             StatementCompletion::Discard
         };
+        for directive in &program.directives {
+            if strict && oxc_string_has_legacy_octal_escape(directive.expression.raw.as_deref()) {
+                return Err(Error::syntax(
+                    "octal escape sequences are not allowed in strict mode",
+                    self.oxc_span(directive.span)?,
+                ));
+            }
+            let string = JsString::try_from_utf8(directive.expression.value.as_str())?;
+            self.emit_atom_string_at(string, self.oxc_offset(directive.span.start)?)?;
+            match completion {
+                StatementCompletion::Eval => {
+                    if let Some(slot) = self.current_ir().eval_ret_local {
+                        self.emit_instruction(Instruction::PutLocal(slot))?;
+                    } else {
+                        self.emit_instruction(Instruction::Drop)?;
+                    }
+                }
+                StatementCompletion::Discard => {
+                    self.emit_instruction(Instruction::Drop)?;
+                }
+            }
+        }
         for statement in &program.body {
             self.lower_oxc_statement(statement, completion)?;
         }
@@ -2763,11 +2785,29 @@ impl<'source> Parser<'source> {
     fn lower_oxc_expression(&mut self, expression: &Expression<'_>) -> Result<(), Error> {
         self.oxc_check_lowering_stack(expression.span())?;
         match expression {
-            Expression::NumericLiteral(literal) => self.emit_value_at(
-                Value::number(literal.value),
-                Some(self.oxc_offset(literal.span.start)?),
-            ),
+            Expression::NumericLiteral(literal) => {
+                if self.current_ir().strict
+                    && oxc_number_is_legacy_octal(literal.raw.as_deref())
+                {
+                    return Err(Error::syntax(
+                        "octal literals are deprecated in strict mode",
+                        self.oxc_span(literal.span)?,
+                    ));
+                }
+                self.emit_value_at(
+                    Value::number(literal.value),
+                    Some(self.oxc_offset(literal.span.start)?),
+                )
+            }
             Expression::StringLiteral(literal) => {
+                if self.current_ir().strict
+                    && oxc_string_has_legacy_octal_escape(literal.raw.as_deref())
+                {
+                    return Err(Error::syntax(
+                        "octal escape sequences are not allowed in strict mode",
+                        self.oxc_span(literal.span)?,
+                    ));
+                }
                 let string = JsString::try_from_utf8(literal.value.as_str())?;
                 self.emit_atom_string_at(string, self.oxc_offset(literal.span.start)?)
             }
@@ -3717,7 +3757,18 @@ impl<'source> Parser<'source> {
             unwrapped_callee,
             Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_)
         );
-        let has_spread = expression.arguments.iter().any(|a| a.as_expression().is_none());
+        use crate::engine::compiler::MAX_CALL_ARGUMENTS;
+        let first_spread = expression.arguments.iter().position(|a| a.as_expression().is_none());
+        let has_spread = first_spread.is_some();
+        let fixed_prefix_count = first_spread.unwrap_or(expression.arguments.len());
+        if (!has_spread && expression.arguments.len() > MAX_CALL_ARGUMENTS)
+            || (has_spread && fixed_prefix_count >= MAX_CALL_ARGUMENTS)
+        {
+            return Err(Error::syntax(
+                "Too many call arguments",
+                self.oxc_span(expression.span)?,
+            ));
+        }
 
         self.lower_oxc_expression(&expression.callee)?;
         // QuickJS selects OP_eval from the syntactic callee before binding
@@ -6152,6 +6203,14 @@ impl<'source> Parser<'source> {
             // registration and initializer bytecode in source order, so a
             // default initializer observes the parameter bindings of every
             // earlier formal.
+            if function.params.items.len() + usize::from(function.params.rest.is_some())
+                > crate::engine::compiler::MAX_LOCAL_VARIABLES
+            {
+                return Err(Error::new(
+                    ErrorKind::JsInternal,
+                    "too many arguments",
+                ));
+            }
             for parameter in &function.params.items {
                 match &parameter.pattern.kind {
                     BindingPatternKind::BindingIdentifier(identifier) => {
@@ -6422,6 +6481,14 @@ impl<'source> Parser<'source> {
                         }
                     }
                 }
+            }
+            if arrow.params.items.len() + usize::from(arrow.params.rest.is_some())
+                > crate::engine::compiler::MAX_LOCAL_VARIABLES
+            {
+                return Err(Error::new(
+                    ErrorKind::JsInternal,
+                    "too many arguments",
+                ));
             }
             for parameter in &arrow.params.items {
                 match &parameter.pattern.kind {
@@ -8066,6 +8133,33 @@ impl<'source> Parser<'source> {
 /// `export default <expr>` names its anonymous function definitions
 /// before the assignment stores them in the `*default*` cell (QuickJS
 /// `OP_set_name` path, legacy parse_module_default_export).
+fn oxc_number_is_legacy_octal(raw: Option<&str>) -> bool {
+    let Some(raw) = raw else { return false; };
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2 && bytes[0] == b'0' && bytes[1].is_ascii_digit()
+}
+
+fn oxc_string_has_legacy_octal_escape(raw: Option<&str>) -> bool {
+    let Some(raw) = raw else { return false; };
+    let bytes = raw.as_bytes();
+    let mut i = 1;
+    while i + 1 < bytes.len() {
+        if bytes[i] == 0x5c {
+            let next = bytes[i + 1];
+            if (b'1'..=b'9').contains(&next) {
+                return true;
+            }
+            if next == b'0' && i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit() {
+                return true;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 fn oxc_is_strict_reserved_word(name: &str) -> bool {
     matches!(
         name,

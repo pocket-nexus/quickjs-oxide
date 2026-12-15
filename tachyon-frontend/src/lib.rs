@@ -260,8 +260,9 @@ pub fn with_ast<T>(
             return Err(error);
         }
     }
-    let metadata = collect_metadata(&program, &semantic);
+    let mut metadata = collect_metadata(&program, &semantic);
     if kind != SourceKind::JavaScript {
+        metadata.transformed = true;
         let scoping = semantic.into_scoping();
         let options = TransformOptions {
             jsx: JsxOptions {
@@ -1877,6 +1878,11 @@ fn remap_common_oxc_message(
     if message == "Redeclaration of __proto__ property" || message.contains("Duplicate __proto__") {
         let mut diag = diagnostic(filename, source, error);
         diag.message = "duplicate __proto__ property name".to_owned();
+        return Some(diag);
+    }
+    if message == "Unterminated string" {
+        let mut diag = diagnostic(filename, source, error);
+        diag.message = "unexpected end of string".to_owned();
         return Some(diag);
     }
     None
