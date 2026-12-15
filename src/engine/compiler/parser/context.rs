@@ -23,6 +23,7 @@ pub(in crate::engine::compiler) struct FunctionParseContext {
     /// YieldExpression is disabled while generator formal initializers parse
     /// and becomes active only after the InitialYield boundary is installed.
     pub(in crate::engine::compiler) in_function_body: bool,
+    pub(in crate::engine::compiler) in_class_static_block: bool,
 }
 
 impl FunctionParseContext {
@@ -35,6 +36,7 @@ impl FunctionParseContext {
             stack_depth: 0,
             current_scope: body_scope,
             in_function_body: false,
+            in_class_static_block: false,
         }
     }
 }

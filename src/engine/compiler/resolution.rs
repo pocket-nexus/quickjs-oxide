@@ -208,10 +208,7 @@ pub(super) fn resolve_identifiers(tree: &mut FunctionTree) -> Result<(), Error> 
                         }
                         UnresolvedAccess::ImportMeta => resolve_import_meta(tree, function_id)?,
                         UnresolvedAccess::PrivateField(access) => {
-                            return Err(Error::syntax(
-                                "private class fields are not supported by the OXC frontend yet",
-                                span,
-                            ))
+                            resolve_private_field(tree, function_id, scope, name, access)?
                         }
                     };
                     tree.functions[function_id].ops[operation_index].op = operation;
@@ -1592,6 +1589,68 @@ pub(super) fn ordered_hoisted_functions(
 
 /// Read back a name the parser prologue interned. Resolution never invents
 /// authored names, so a missing entry is an internal invariant violation.
+fn resolve_private_field(
+    tree: &mut FunctionTree,
+    function_id: FunctionId,
+    start_scope: ScopeId,
+    name: NameId,
+    access: PrivateFieldAccess,
+) -> Result<IrOp, Error> {
+    use crate::engine::code::bytecode::PrivateNameSource;
+    let mut current_fn = Some(function_id);
+    let mut current_scope = Some(start_scope);
+    let mut found = None;
+    while let (Some(fn_id), Some(scope_id)) = (current_fn, current_scope) {
+        if let Some(binding) = tree.functions[fn_id].binding_from_scope(scope_id, name) {
+            if matches!(
+                binding.kind,
+                BindingKind::PrivateField { .. }
+                    | BindingKind::PrivateMethod { .. }
+                    | BindingKind::PrivateGetter { .. }
+                    | BindingKind::PrivateSetter { .. }
+                    | BindingKind::PrivateGetterSetter { .. }
+            ) {
+                found = Some((fn_id, binding));
+                break;
+            }
+        }
+        if let Some(parent) = tree.functions[fn_id].parent {
+            current_fn = Some(parent.function);
+            current_scope = Some(parent.definition_scope);
+        } else {
+            break;
+        }
+    }
+    let Some((defining_fn, binding)) = found else {
+        return Err(Error::new(
+            ErrorKind::Syntax,
+            format!("undefined private field '#{}'", tree.names.name(name)),
+        ));
+    };
+    let source = if defining_fn == function_id {
+        match binding.storage {
+            BindingStorage::Local(local) => PrivateNameSource::Local(local),
+            BindingStorage::External(index) => PrivateNameSource::Closure(index),
+            _ => {
+                return Err(Error::internal(
+                    "private binding has unsupported local storage",
+                ));
+            }
+        }
+    } else {
+        let (closure_index, _) =
+            capture_binding_path(tree, defining_fn, function_id, binding, name, true, false)?;
+        PrivateNameSource::Closure(closure_index)
+    };
+    Ok(IrOp::Bytecode(match access {
+        PrivateFieldAccess::Get => Instruction::GetPrivateField(source),
+        PrivateFieldAccess::GetKeepReceiver => Instruction::GetPrivateField2(source),
+        PrivateFieldAccess::Put => Instruction::PutPrivateField(source),
+        PrivateFieldAccess::Define => Instruction::DefinePrivateField(source),
+        PrivateFieldAccess::In => Instruction::PrivateIn(source),
+    }))
+}
+
 pub(super) fn lookup_interned_name(tree: &FunctionTree, name: &str) -> Result<NameId, Error> {
     tree.names
         .lookup(name)

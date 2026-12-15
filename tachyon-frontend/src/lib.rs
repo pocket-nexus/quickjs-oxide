@@ -1824,6 +1824,14 @@ fn remap_common_oxc_message(
                 diag.message = "invalid increment/decrement operand".to_owned();
                 return Some(diag);
             }
+            if (before.ends_with("for(") || before.ends_with("for (") || before.contains("for(") || before.contains("for ("))
+                && (after.starts_with("in ") || after.starts_with("in(") || after.starts_with("in[") || after.starts_with("in{") || after.starts_with("of ") || after.starts_with("of(") || after.starts_with("of[") || after.starts_with("of{"))
+            {
+                diag.message = "invalid for in/of left hand-side".to_owned();
+                return Some(diag);
+            }
+            diag.message = "invalid assignment left-hand side".to_owned();
+            return Some(diag);
         }
     }
     if message.starts_with("Identifier expected. ")
@@ -1855,6 +1863,20 @@ fn remap_common_oxc_message(
     {
         let mut diag = diagnostic(filename, source, error);
         diag.message = "invalid lvalue in strict mode".to_owned();
+        return Some(diag);
+    }
+    if message.contains("accessor must")
+        || message.contains("accessor cannot have")
+        || message == "A 'get' accessor must not have any formal parameters."
+        || message == "A 'set' accessor must have exactly one formal parameter."
+    {
+        let mut diag = diagnostic(filename, source, error);
+        diag.message = "invalid number of arguments for getter or setter".to_owned();
+        return Some(diag);
+    }
+    if message == "Redeclaration of __proto__ property" || message.contains("Duplicate __proto__") {
+        let mut diag = diagnostic(filename, source, error);
+        diag.message = "duplicate __proto__ property name".to_owned();
         return Some(diag);
     }
     None
