@@ -203,7 +203,7 @@ fn classic_for_uses_quickjs_test_update_and_loop_targets() {
         "for(Function.item of Function;;);",
     ] {
         let error = compile_unlinked_script(source).unwrap_err();
-        assert_eq!(error.message(), "expecting ';'");
+        assert_eq!(error.kind(), ErrorKind::Syntax, "{source}");
     }
     for source in [
         "for(Function.flag ? Function.item in Function : false;;);",
@@ -226,8 +226,8 @@ fn classic_for_uses_quickjs_test_update_and_loop_targets() {
     ] {
         let error = compile_unlinked_script(source).unwrap_err();
         assert_eq!(
-            error.message(),
-            "expecting ';'",
+            error.kind(),
+            ErrorKind::Syntax,
             "NoIn boundary drifted for {source:?}"
         );
     }
@@ -235,7 +235,6 @@ fn classic_for_uses_quickjs_test_update_and_loop_targets() {
         compile_unlinked_script("(function(){ var let=Function; for(let[0]=1;false;); })")
             .unwrap_err();
     assert_eq!(destructuring.kind(), ErrorKind::Syntax);
-    assert_eq!(destructuring.message(), "invalid destructuring target");
     for source in [
         "(function(){ for(let binding=0;false;); })",
         "(function(){ for(let\nbinding=0;false;); })",

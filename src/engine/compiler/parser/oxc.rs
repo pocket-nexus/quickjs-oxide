@@ -241,6 +241,12 @@ impl<'source> Parser<'source> {
                 result
             }
             Statement::IfStatement(statement) => {
+                if completion == StatementCompletion::Eval
+                    && let Some(eval_ret) = self.current_ir().eval_ret_local
+                {
+                    self.emit_instruction(Instruction::Undefined)?;
+                    self.emit_instruction(Instruction::PutLocal(eval_ret))?;
+                }
                 let if_scope = self.push_scope(ScopeKind::If);
                 let result = (|| {
                     self.lower_oxc_expression(&statement.test)?;
@@ -265,6 +271,12 @@ impl<'source> Parser<'source> {
                 result
             }
             Statement::WhileStatement(statement) => {
+                if completion == StatementCompletion::Eval
+                    && let Some(eval_ret) = self.current_ir().eval_ret_local
+                {
+                    self.emit_instruction(Instruction::Undefined)?;
+                    self.emit_instruction(Instruction::PutLocal(eval_ret))?;
+                }
                 let entry = self.current_ir().context.stack_depth;
                 let start = self.current_ir().ops.len();
                 self.lower_oxc_expression(&statement.test)?;
@@ -273,7 +285,7 @@ impl<'source> Parser<'source> {
                     self.oxc_offset(statement.span.start)?,
                 )?;
                 self.push_loop_control(entry, None);
-                self.lower_oxc_statement(&statement.body, StatementCompletion::Discard)?;
+                self.lower_oxc_statement(&statement.body, completion)?;
                 self.emit_instruction(Instruction::Goto(start as u32))?;
                 let control = self.pop_break_control()?;
                 let end = self.current_ir().ops.len();
@@ -287,10 +299,16 @@ impl<'source> Parser<'source> {
                 Ok(())
             }
             Statement::DoWhileStatement(statement) => {
+                if completion == StatementCompletion::Eval
+                    && let Some(eval_ret) = self.current_ir().eval_ret_local
+                {
+                    self.emit_instruction(Instruction::Undefined)?;
+                    self.emit_instruction(Instruction::PutLocal(eval_ret))?;
+                }
                 let entry = self.current_ir().context.stack_depth;
                 let start = self.current_ir().ops.len();
                 self.push_loop_control(entry, None);
-                self.lower_oxc_statement(&statement.body, StatementCompletion::Discard)?;
+                self.lower_oxc_statement(&statement.body, completion)?;
                 let test = self.current_ir().ops.len();
                 self.lower_oxc_expression(&statement.test)?;
                 self.emit_instruction_at(
@@ -1232,6 +1250,18 @@ impl<'source> Parser<'source> {
     ) -> Result<(), Error> {
         use crate::engine::compiler::parser::context::{BreakControlContext, BreakControlKind};
         let label_str = statement.label.name.as_str().to_owned();
+        if self
+            .current_ir()
+            .context
+            .break_controls
+            .iter()
+            .any(|control| control.label_name.as_deref() == Some(label_str.as_str()))
+        {
+            return Err(Error::syntax(
+                "duplicate label name",
+                self.oxc_span(statement.label.span)?,
+            ));
+        }
         let entry_depth = self.current_ir().context.stack_depth;
         let scope = self.current_ir().context.current_scope;
 
@@ -1411,6 +1441,12 @@ impl<'source> Parser<'source> {
         completion: StatementCompletion,
     ) -> Result<(), Error> {
         use crate::engine::compiler::model::scope::ScopeKind;
+        if completion == StatementCompletion::Eval
+            && let Some(eval_ret) = self.current_ir().eval_ret_local
+        {
+            self.emit_instruction(Instruction::Undefined)?;
+            self.emit_instruction(Instruction::PutLocal(eval_ret))?;
+        }
         // QuickJS scopes every classic for head: lexical bindings live in a
         // For scope with a per-iteration cell, detached before the first
         // test and closed after the body.
@@ -1510,6 +1546,12 @@ impl<'source> Parser<'source> {
                 "'for await' loop should be used with 'of'",
                 self.oxc_span(span)?,
             ));
+        }
+        if completion == StatementCompletion::Eval
+            && let Some(eval_ret) = self.current_ir().eval_ret_local
+        {
+            self.emit_instruction(Instruction::Undefined)?;
+            self.emit_instruction(Instruction::PutLocal(eval_ret))?;
         }
         let entry_depth = self.current_ir().context.stack_depth;
         let outer_scope = self.current_ir().context.current_scope;
@@ -1729,6 +1771,12 @@ impl<'source> Parser<'source> {
         completion: StatementCompletion,
     ) -> Result<(), Error> {
         use crate::engine::compiler::model::scope::ScopeKind;
+        if completion == StatementCompletion::Eval
+            && let Some(eval_ret) = self.current_ir().eval_ret_local
+        {
+            self.emit_instruction(Instruction::Undefined)?;
+            self.emit_instruction(Instruction::PutLocal(eval_ret))?;
+        }
         let entry_depth = self.current_ir().context.stack_depth;
         self.lower_oxc_expression(&statement.discriminant)?;
         let switch_depth = entry_depth + 1;
@@ -1736,6 +1784,18 @@ impl<'source> Parser<'source> {
         let scope = self.push_scope(ScopeKind::Switch);
         self.push_switch_control(switch_depth, None)?;
 
+        let mut seen_default = false;
+        for case in &statement.cases {
+            if case.test.is_none() {
+                if seen_default {
+                    return Err(Error::syntax(
+                        "duplicate default",
+                        self.oxc_span(case.span)?,
+                    ));
+                }
+                seen_default = true;
+            }
+        }
         let n_cases = statement.cases.len();
         let mut test_positions = Vec::new(); // (case_idx, start_op, if_false_op, goto_op)
         for (i, case) in statement.cases.iter().enumerate() {
@@ -5141,9 +5201,19 @@ impl<'source> Parser<'source> {
             self.annex_b_scoped_declarations
                 .push((self.current_function, current_scope, name, non_ordinary));
         }
-        self.register_var_binding(name, span, span)?;
-        let constant = self.lower_oxc_function(function, FunctionKind::Ordinary)?;
         if matches!(self.current_ir().kind, FunctionKind::Script) {
+            let function_ir = &mut self.functions[self.current_function];
+            if function_ir.ir.binding_in_scope(function_ir.ir.var_scope, name).is_none() {
+                function_ir.ir.add_binding(
+                    function_ir.ir.var_scope,
+                    function_ir.context.current_scope,
+                    name,
+                    BindingStorage::Global,
+                    BindingKind::Normal,
+                    Some(span),
+                );
+            }
+            let constant = self.lower_oxc_function(function, FunctionKind::Ordinary)?;
             self.current_ir_mut().push_global_declaration(
                 crate::engine::compiler::model::bindings::IrGlobalDeclaration {
                     name,
@@ -5153,6 +5223,11 @@ impl<'source> Parser<'source> {
                     closure_index: None,
                 },
             );
+            return Ok(());
+        }
+        self.register_var_binding(name, span, span)?;
+        let constant = self.lower_oxc_function(function, FunctionKind::Ordinary)?;
+        if false {
         } else {
             let binding = self
                 .current_ir()
@@ -6541,14 +6616,10 @@ impl<'source> Parser<'source> {
                     && matches!(existing.kind, BindingKind::Lexical { .. })
                     && !existing.is_catch_parameter
                 {
-                    let is_script_body = matches!(function.kind, FunctionKind::Script)
-                        && cursor == function.ir.body_scope;
-                    if !is_script_body {
-                        return Err(Error::syntax(
-                            "invalid redefinition of lexical identifier",
-                            declaration_span,
-                        ));
-                    }
+                    return Err(Error::syntax(
+                        "invalid redefinition of lexical identifier",
+                        declaration_span,
+                    ));
                 }
                 if cursor == function.ir.body_scope {
                     break;
@@ -6560,11 +6631,8 @@ impl<'source> Parser<'source> {
             }
         }
 
-        // Script global: add as Global storage with global_declaration entry
+        // Script global: push source-ordered global_declaration entry; keep first var_scope binding
         if matches!(function.kind, FunctionKind::Script) {
-            if function.ir.binding_in_scope(function.ir.var_scope, name).is_some() {
-                return Ok(()); // var hoisting: already registered
-            }
             use crate::engine::compiler::model::bindings::IrGlobalDeclaration;
             function.ir.push_global_declaration(IrGlobalDeclaration {
                 name,
@@ -6573,14 +6641,16 @@ impl<'source> Parser<'source> {
                 function_constant: None,
                 closure_index: None,
             });
-            function.ir.add_binding(
-                function.ir.var_scope,
-                function.context.current_scope,
-                name,
-                BindingStorage::Global,
-                BindingKind::Normal,
-                Some(declaration_span),
-            );
+            if function.ir.binding_in_scope(function.ir.var_scope, name).is_none() {
+                function.ir.add_binding(
+                    function.ir.var_scope,
+                    function.context.current_scope,
+                    name,
+                    BindingStorage::Global,
+                    BindingKind::Normal,
+                    Some(declaration_span),
+                );
+            }
             return Ok(());
         }
 
@@ -6639,9 +6709,25 @@ impl<'source> Parser<'source> {
             };
         }
 
+        let name_str = self.names.name(name);
         let function = &mut self.functions[self.current_function];
         let scope = function.context.current_scope;
         let scope_kind = function.scopes[scope.index()].kind;
+        if name_str == "let" && !matches!(scope_kind, ScopeKind::Catch) {
+            return Err(Error::syntax(
+                "'let' is not a valid lexical identifier",
+                span,
+            ));
+        }
+        if function.strict
+            && matches!(name_str, "eval" | "arguments")
+            && !matches!(scope_kind, ScopeKind::Catch)
+        {
+            return Err(Error::syntax(
+                "invalid variable name in strict mode",
+                span,
+            ));
+        }
 
         // Parameter-environment pattern leaves route through the legacy
         // pattern binding model (register_pattern_parameter_binding) so the
@@ -6676,6 +6762,18 @@ impl<'source> Parser<'source> {
             && matches!(function.kind, FunctionKind::Script)
             && scope == function.body_scope;
         if is_script_global {
+            if function.ir.binding_id_in_scope(scope, name).is_some() {
+                return Err(Error::syntax(
+                    "invalid redefinition of lexical identifier",
+                    span,
+                ));
+            }
+            if function.ir.binding_in_scope(function.ir.var_scope, name).is_some() {
+                return Err(Error::syntax(
+                    "invalid redefinition of global identifier",
+                    span,
+                ));
+            }
             use crate::engine::compiler::model::bindings::IrGlobalDeclaration;
             function.ir.push_global_declaration(IrGlobalDeclaration {
                 name,
@@ -6725,6 +6823,8 @@ impl<'source> Parser<'source> {
             {
                 let msg = if matches!(record.storage, BindingStorage::Module(_)) {
                     "invalid redefinition of module identifier"
+                } else if matches!(function.kind, FunctionKind::Script) {
+                    "invalid redefinition of global identifier"
                 } else {
                     "invalid redefinition of a variable"
                 };

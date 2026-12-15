@@ -1769,6 +1769,33 @@ fn remap_common_oxc_message(
         diag.message = "expecting ';'".to_owned();
         return Some(diag);
     }
+    if message == "Missing initializer in const declaration" {
+        let mut diag = diagnostic(filename, source, error);
+        diag.message = "missing initializer for const variable".to_owned();
+        return Some(diag);
+    }
+    if message == "Lexical declaration cannot appear in a single-statement context" {
+        let mut diag = diagnostic(filename, source, error);
+        diag.message = "lexical declarations can't appear in single-statement context".to_owned();
+        return Some(diag);
+    }
+    if message == "Expected switch clause" {
+        let mut diag = diagnostic(filename, source, error);
+        diag.message = "invalid switch statement".to_owned();
+        return Some(diag);
+    }
+    if message == "A `default` clause cannot appear more than once in a `switch` statement"
+        || message == "Multiple default clauses"
+    {
+        let mut diag = diagnostic(filename, source, error);
+        diag.message = "duplicate default".to_owned();
+        return Some(diag);
+    }
+    if message.starts_with("Expected `:` but found ") {
+        let mut diag = diagnostic(filename, source, error);
+        diag.message = "expecting ':'".to_owned();
+        return Some(diag);
+    }
     if message.starts_with("Expected `,` or `]` but found ") {
         let mut diag = diagnostic(filename, source, error);
         diag.message = "expecting ']'".to_owned();
