@@ -1664,13 +1664,38 @@ pub(crate) fn array_from_list(cx: &mut Cx<'_>, list: &[Value]) -> Result<ObjectI
     Ok(array)
 }
 
+/// How many element slots [`array_create`] reserves up front. A length
+/// says nothing about how many elements will be written (`new Array(2**32 -
+/// 1)` writes none), so the storage only starts at this size.
+pub(crate) const ARRAY_CREATE_RESERVE: u32 = 1 << 16;
+
 /// `ArrayCreate(length)` with `%Array.prototype%`.
+///
+/// The array's length is `length` but its element storage holds only
+/// `min(length, ARRAY_CREATE_RESERVE)` slots; the rest are holes with no
+/// storage behind them. Every write must go through a path that grows the
+/// storage ([`Heap::set_element`](crate::heap::Heap::set_element),
+/// `CreateDataProperty`, ...): a raw `heap.values.set` past the reserve
+/// lands in another object's slots. A caller that knows how many elements
+/// it will write uses [`array_create_with_capacity`] instead.
 pub(crate) fn array_create(cx: &mut Cx<'_>, length: u64) -> Result<ObjectId, Throw> {
+    let capacity = length.min(u64::from(ARRAY_CREATE_RESERVE)) as u32;
+    array_create_with_capacity(cx, length, capacity)
+}
+
+/// `ArrayCreate(length)` with storage for exactly `capacity` elements
+/// (`capacity <= length`), so indices below `capacity` may be written
+/// straight into the element range.
+pub(crate) fn array_create_with_capacity(
+    cx: &mut Cx<'_>,
+    length: u64,
+    capacity: u32,
+) -> Result<ObjectId, Throw> {
     if length > u64::from(u32::MAX) {
         return Err(error::range_error(cx, "invalid array length"));
     }
+    debug_assert!(u64::from(capacity) <= length);
     let prototype = cx.realm.intrinsic(Intrinsic::ArrayPrototype);
-    let capacity = (length as u32).min(1 << 16);
     let array = cx
         .heap
         .alloc_array(Some(prototype), capacity)
