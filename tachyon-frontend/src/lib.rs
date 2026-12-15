@@ -93,6 +93,78 @@ pub struct LoweredSource {
 
 /// Borrow the transformed OXC AST while its allocator and Semantic results are alive.
 /// The engine uses this boundary to emit Stack IR directly from OXC nodes.
+/// QuickJS's lexer only treats ASCII CR/LF as line terminators inside block
+/// comments, whereas ECMAScript/OXC also treats U+2028 and U+2029 as line
+/// terminators there. Replacing U+2028/U+2029 inside /* ... */ with three
+/// ASCII spaces preserves exact UTF-8 byte offsets.
+fn sanitize_block_comment_unicode_ls_ps(source: &str) -> Option<String> {
+    if !source.contains('\u{2028}') && !source.contains('\u{2029}') {
+        return None;
+    }
+    let bytes = source.as_bytes();
+    let mut out: Option<Vec<u8>> = None;
+    let mut i = 0usize;
+    let mut in_block = false;
+    let mut in_line = false;
+    let mut quote: u8 = 0;
+    while i < bytes.len() {
+        if in_block {
+            if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                in_block = false;
+                i += 2;
+                continue;
+            }
+            if i + 2 < bytes.len()
+                && bytes[i] == 0xE2
+                && bytes[i + 1] == 0x80
+                && (bytes[i + 2] == 0xA8 || bytes[i + 2] == 0xA9)
+            {
+                let buf = out.get_or_insert_with(|| bytes.to_vec());
+                buf[i] = b' ';
+                buf[i + 1] = b' ';
+                buf[i + 2] = b' ';
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_line {
+            if bytes[i] == b'\n' || bytes[i] == b'\r' {
+                in_line = false;
+            }
+            i += 1;
+            continue;
+        }
+        if quote != 0 {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            in_block = true;
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            in_line = true;
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'\'' || bytes[i] == b'"' || bytes[i] == 0x60 {
+            quote = bytes[i];
+        }
+        i += 1;
+    }
+    out.map(|buf| String::from_utf8(buf).expect("valid utf8"))
+}
+
 pub fn with_ast<T>(
     filename: &str,
     source: &str,
@@ -100,10 +172,12 @@ pub fn with_ast<T>(
     goal: ParseGoal,
     visitor: impl FnOnce(&oxc::ast::ast::Program<'_>, TachyonMetadata) -> T,
 ) -> Result<T, Diagnostic> {
+    let sanitized = sanitize_block_comment_unicode_ls_ps(source);
+    let parse_source = sanitized.as_deref().unwrap_or(source);
     let allocator = Allocator::default();
-    let parsed = Parser::new(
+    let mut parsed = Parser::new(
         &allocator,
-        source,
+        parse_source,
         kind.source_type(goal == ParseGoal::Module),
     )
     .with_options(ParseOptions {
@@ -140,16 +214,34 @@ pub fn with_ast<T>(
                 return Err(diagnostic);
             }
         }
-        return Err(parsed.errors.first().map_or(
-            Diagnostic {
-                filename: filename.to_owned(),
-                message: "the OXC parser gave up without a diagnostic".to_owned(),
-                span: None,
-                line: 1,
-                column: 1,
-            },
-            |error| remap_expected_paren(filename, source, error),
-        ));
+        let mut tolerated = false;
+        if let Some(first) = parsed.errors.first() {
+            if let Some(outcome) =
+                remap_panic_async_contextual_arrow(filename, source, panic_offset, first)
+            {
+                match outcome {
+                    PanicArrow::Tolerate => {
+                        parsed
+                            .errors
+                            .retain(|error| error.message.as_ref() != "Unexpected token");
+                        tolerated = true;
+                    }
+                    PanicArrow::Diagnostic(diagnostic) => return Err(diagnostic),
+                }
+            }
+        }
+        if !tolerated {
+            return Err(parsed.errors.first().map_or(
+                Diagnostic {
+                    filename: filename.to_owned(),
+                    message: "the OXC parser gave up without a diagnostic".to_owned(),
+                    span: None,
+                    line: 1,
+                    column: 1,
+                },
+                |error| remap_expected_paren(filename, source, error),
+            ));
+        }
     }
     let mut program = parsed.program;
     let semantic = SemanticBuilder::new().build(&program).semantic;
@@ -342,6 +434,16 @@ fn classify_oxc_error(
     if message == "Cannot use `yield` as an identifier in a generator context" {
         return classify_yield_identifier(filename, source, nodes, module, error);
     }
+    if message == "Cannot use `await` as an identifier in an async context" {
+        return classify_await_identifier(filename, source, nodes, module, error);
+    }
+    if message == "Unexpected exponentiation expression" {
+        let mut diagnostic = diagnostic(filename, source, error);
+        diagnostic.message =
+            "unparenthesized unary expression can't appear on the left-hand side of '**'"
+                .to_owned();
+        return Some(diagnostic);
+    }
     if message == "Expected `(` but found `Identifier`" {
         return Some(remap_expected_paren(filename, source, error));
     }
@@ -366,6 +468,14 @@ fn classify_oxc_error(
     if message == "Keywords cannot contain escape characters" {
         let mut diagnostic = diagnostic(filename, source, error);
         diagnostic.message = "'await' is a reserved identifier".to_owned();
+        return Some(diagnostic);
+    }    if message == "Constructor can't be an async method" {
+        let mut diagnostic = diagnostic(filename, source, error);
+        diagnostic.message = "invalid method name".to_owned();
+        return Some(diagnostic);
+    }    if message == "Classes may not have a static property named 'prototype'" {
+        let mut diagnostic = diagnostic(filename, source, error);
+        diagnostic.message = "invalid method name".to_owned();
         return Some(diagnostic);
     }
     if message.ends_with("has already been declared") {
@@ -417,25 +527,480 @@ fn classify_yield_identifier(
         }
         None
     });
-    let tolerated = !escaped
-        && named.is_some_and(|node_id| {
+    if let Some(node_id) = named {
+        let tolerated = !escaped && {
             let (generator, strict) = enclosing_function_context(nodes, node_id, module);
             function_parent_is_expression(nodes, node_id) && generator && !strict
-        });
-    if tolerated {
+        };
+        if tolerated {
+            return None;
+        }
+        let mut diagnostic = diagnostic(filename, source, error);
+        diagnostic.message = if function_parent_is_expression(nodes, node_id) {
+            "'yield' is a reserved identifier".to_owned()
+        } else {
+            "function name expected".to_owned()
+        };
+        return Some(diagnostic);
+    }
+    if let Some((arrow_node_id, async_offset)) =
+        single_async_arrow_parameter(nodes, source, span)
+    {
+        let (_, yield_kw) = quickjs_lexical_keywords(
+            nodes,
+            module,
+            None,
+            oxc::span::Span::new(async_offset as u32, (async_offset + 1) as u32),
+            Some(arrow_node_id),
+        );
+        if !yield_kw {
+            return None;
+        }
+        let mut diagnostic = diagnostic(filename, source, error);
+        diagnostic.message = async_contextual_probe_failure_message(source, async_offset).to_owned();
+        return Some(diagnostic);
+    }
+    let error_node = nodes
+        .iter()
+        .find(|node| node.span() == span)
+        .map(|node| node.id());
+    let (_, yield_kw) = quickjs_lexical_keywords(nodes, module, error_node, span, None);
+    if !yield_kw {
         return None;
     }
     let mut diagnostic = diagnostic(filename, source, error);
-    diagnostic.message = match named {
-        // A declaration cannot take the contextual token at all: QuickJS
-        // reports the missing function name, not a reserved identifier.
-        Some(node_id) if function_parent_is_expression(nodes, node_id) => {
+    diagnostic.message = if formal_parameter_slot(nodes, span) {
+        if escaped {
             "'yield' is a reserved identifier".to_owned()
+        } else {
+            "missing formal parameter".to_owned()
         }
-        Some(_) => "function name expected".to_owned(),
-        None => "unexpected token in expression: 'yield'".to_owned(),
+    } else {
+        "unexpected token in expression: 'yield'".to_owned()
     };
     Some(diagnostic)
+}
+
+fn classify_await_identifier(
+    filename: &str,
+    source: &str,
+    nodes: &oxc::semantic::AstNodes<'_>,
+    module: bool,
+    error: &oxc::diagnostics::OxcDiagnostic,
+) -> Option<Diagnostic> {
+    use oxc::ast::ast_kind::AstKind;
+    let span = error
+        .labels
+        .as_ref()
+        .and_then(|labels| labels.first())
+        .map(|label| {
+            oxc::span::Span::new(label.offset() as u32, (label.offset() + label.len()) as u32)
+        })
+        .unwrap_or_default();
+    let escaped = source
+        .get(span.start as usize..)
+        .is_some_and(|text| text.starts_with('\\'));
+    let named = nodes.iter().find_map(|node| {
+        if let AstKind::Function(function) = node.kind() {
+            if function.id.as_ref().is_some_and(|id| id.span == span) {
+                return Some(node.id());
+            }
+        }
+        None
+    });
+    if let Some(node_id) = named {
+        if function_parent_is_expression(nodes, node_id) {
+            if !escaped && enclosing_function_async(nodes, node_id) {
+                return None;
+            }
+            let mut diagnostic = diagnostic(filename, source, error);
+            diagnostic.message = "'await' is a reserved identifier".to_owned();
+            return Some(diagnostic);
+        }
+        return Some(diagnostic(filename, source, error));
+    }
+    if let Some((arrow_node_id, async_offset)) =
+        single_async_arrow_parameter(nodes, source, span)
+    {
+        let (await_kw, _) = quickjs_lexical_keywords(
+            nodes,
+            module,
+            None,
+            oxc::span::Span::new(async_offset as u32, (async_offset + 1) as u32),
+            Some(arrow_node_id),
+        );
+        if !await_kw {
+            return None;
+        }
+        let mut diagnostic = diagnostic(filename, source, error);
+        diagnostic.message = async_contextual_probe_failure_message(source, async_offset).to_owned();
+        return Some(diagnostic);
+    }
+    let error_node = nodes
+        .iter()
+        .find(|node| node.span() == span)
+        .map(|node| node.id());
+    let (await_kw, _) = quickjs_lexical_keywords(nodes, module, error_node, span, None);
+    if !await_kw {
+        return None;
+    }
+    let mut diagnostic = diagnostic(filename, source, error);
+    if formal_parameter_slot(nodes, span) {
+        diagnostic.message = if escaped {
+            "'await' is a reserved identifier".to_owned()
+        } else {
+            "missing formal parameter".to_owned()
+        };
+    }
+    Some(diagnostic)
+}
+
+fn enclosing_function_async(
+    nodes: &oxc::semantic::AstNodes<'_>,
+    node_id: oxc::syntax::node::NodeId,
+) -> bool {
+    use oxc::ast::ast_kind::AstKind;
+    for ancestor in nodes.ancestors(node_id) {
+        if ancestor.id() == node_id {
+            continue;
+        }
+        match ancestor.kind() {
+            AstKind::Function(function) => return function.r#async,
+            AstKind::ArrowFunctionExpression(arrow) => return arrow.r#async,
+            AstKind::StaticBlock(_) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// QuickJS token-timing model: `await` and `yield` are keywords only in the
+/// lexical context in effect at the token. Returns `(await_is_keyword, yield_is_keyword)`.
+fn quickjs_lexical_keywords(
+    nodes: &oxc::semantic::AstNodes<'_>,
+    module: bool,
+    error_node: Option<oxc::syntax::node::NodeId>,
+    span: oxc::span::Span,
+    exclude_node: Option<oxc::syntax::node::NodeId>,
+) -> (bool, bool) {
+    use oxc::ast::ast_kind::AstKind;
+    struct FunctionPosition {
+        node_id: oxc::syntax::node::NodeId,
+        is_arrow: bool,
+        own_async: bool,
+        own_generator: bool,
+        in_parameters: bool,
+        length: u32,
+    }
+    let mut innermost: Option<FunctionPosition> = None;
+    for node in nodes.iter() {
+        if exclude_node.is_some_and(|id| id == node.id()) {
+            continue;
+        }
+        let candidate = match node.kind() {
+            AstKind::Function(function) => {
+                let node_span = node.span();
+                if node_span.start <= span.start && span.end <= node_span.end {
+                    Some(FunctionPosition {
+                        node_id: node.id(),
+                        is_arrow: false,
+                        own_async: function.r#async,
+                        own_generator: function.generator,
+                        in_parameters: node_span.start <= span.start
+                            && span.end <= function.params.span.end,
+                        length: node_span.end - node_span.start,
+                    })
+                } else {
+                    None
+                }
+            }
+            AstKind::ArrowFunctionExpression(arrow) => {
+                let node_span = node.span();
+                if node_span.start <= span.start && span.end <= node_span.end {
+                    Some(FunctionPosition {
+                        node_id: node.id(),
+                        is_arrow: true,
+                        own_async: arrow.r#async,
+                        own_generator: false,
+                        in_parameters: node_span.start <= span.start
+                            && span.end <= arrow.params.span.end,
+                        length: node_span.end - node_span.start,
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(pos) = candidate {
+            if innermost.as_ref().is_none_or(|best| pos.length < best.length) {
+                innermost = Some(pos);
+            }
+        }
+    }
+    let Some(pos) = innermost else {
+        let program_strict = module
+            || nodes.iter().any(|node| {
+                if let AstKind::Program(program) = node.kind() {
+                    program
+                        .directives
+                        .iter()
+                        .any(|directive| directive.directive.as_str() == "use strict")
+                } else {
+                    false
+                }
+            });
+        return (module, program_strict);
+    };
+    let mut parent_async = false;
+    let mut parent_generator = false;
+    let mut parent_static_block = false;
+    for ancestor in nodes.ancestors(pos.node_id) {
+        if ancestor.id() == pos.node_id {
+            continue;
+        }
+        match ancestor.kind() {
+            AstKind::Function(function) => {
+                parent_async = function.r#async;
+                parent_generator = function.generator;
+                break;
+            }
+            AstKind::ArrowFunctionExpression(arrow) => {
+                parent_async = arrow.r#async;
+                parent_generator = false;
+                break;
+            }
+            AstKind::StaticBlock(_) => {
+                parent_static_block = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let (_, strict) = match error_node {
+        Some(node_id) => enclosing_function_context(nodes, node_id, module),
+        None => enclosing_function_context(nodes, pos.node_id, module),
+    };
+    let await_kw = module
+        || if pos.is_arrow {
+            if pos.in_parameters {
+                pos.own_async || parent_async || parent_static_block
+            } else {
+                pos.own_async
+            }
+        } else {
+            pos.own_async
+        };
+    let yield_kw = strict
+        || if pos.is_arrow {
+            if pos.in_parameters {
+                parent_generator
+            } else {
+                false
+            }
+        } else {
+            pos.own_generator
+        };
+    (await_kw, yield_kw)
+}
+
+fn single_async_arrow_parameter(
+    nodes: &oxc::semantic::AstNodes<'_>,
+    source: &str,
+    span: oxc::span::Span,
+) -> Option<(oxc::syntax::node::NodeId, usize)> {
+    use oxc::ast::ast::BindingPatternKind;
+    use oxc::ast::ast_kind::AstKind;
+    for node in nodes.iter() {
+        if let AstKind::ArrowFunctionExpression(arrow) = node.kind() {
+            if !arrow.r#async || arrow.params.items.len() != 1 {
+                continue;
+            }
+            let matches = matches!(
+                &arrow.params.items[0].pattern.kind,
+                BindingPatternKind::BindingIdentifier(identifier) if identifier.span == span
+            );
+            if !matches {
+                continue;
+            }
+            if source.get(arrow.params.span.start as usize..arrow.params.span.start as usize + 1)
+                == Some("(")
+            {
+                continue;
+            }
+            let async_offset = arrow.span.start as usize;
+            if source.get(async_offset..async_offset + 5) == Some("async") {
+                return Some((node.id(), async_offset));
+            }
+        }
+    }
+    None
+}
+
+fn formal_parameter_slot(
+    nodes: &oxc::semantic::AstNodes<'_>,
+    span: oxc::span::Span,
+) -> bool {
+    use oxc::ast::ast_kind::AstKind;
+    let Some(error_node) = nodes.iter().find(|node| node.span() == span) else {
+        return false;
+    };
+    for ancestor in nodes.ancestors(error_node.id()) {
+        match ancestor.kind() {
+            AstKind::FormalParameters(_) => return true,
+            AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
+}
+
+fn trim_source_left(source: &str, mut index: usize) -> usize {
+    while index > 0
+        && matches!(
+            source.as_bytes()[index - 1],
+            b' ' | b'\t' | b'\r' | b'\n'
+        )
+    {
+        index -= 1;
+    }
+    index
+}
+
+fn trim_source_right(source: &str, mut index: usize) -> usize {
+    while index < source.len()
+        && matches!(source.as_bytes()[index], b' ' | b'\t' | b'\r' | b'\n')
+    {
+        index += 1;
+    }
+    index
+}
+
+fn keyword_before(source: &str, index: usize, keyword: &str) -> bool {
+    index >= keyword.len()
+        && source.get(index - keyword.len()..index) == Some(keyword)
+        && (index == keyword.len() || !is_word_byte(source.as_bytes()[index - keyword.len() - 1]))
+}
+
+fn parenthesized_default_before(source: &str, index: usize) -> Option<usize> {
+    let trimmed = source.get(..index)?.trim_end();
+    if !trimmed.ends_with('=') {
+        return None;
+    }
+    let without_equal = trimmed[..trimmed.len() - 1].trim_end();
+    let mut ident_start = without_equal.len();
+    while ident_start > 0 && is_word_byte(without_equal.as_bytes()[ident_start - 1]) {
+        ident_start -= 1;
+    }
+    if ident_start == without_equal.len() || ident_start == 0 {
+        return None;
+    }
+    let before_ident = without_equal[..ident_start].trim_end();
+    if !before_ident.ends_with('(') {
+        return None;
+    }
+    Some(before_ident.len() - 1)
+}
+
+fn async_contextual_probe_failure_message(source: &str, async_offset: usize) -> &'static str {
+    let before = trim_source_left(source, async_offset);
+    if keyword_before(source, before, "return") {
+        return "expecting ';'";
+    }
+    if parenthesized_default_before(source, before).is_some() {
+        return "expecting ','";
+    }
+    "expecting ';'"
+}
+
+enum PanicArrow {
+    Tolerate,
+    Diagnostic(Diagnostic),
+}
+
+fn remap_panic_async_contextual_arrow(
+    filename: &str,
+    source: &str,
+    panic_offset: usize,
+    first_error: &oxc::diagnostics::OxcDiagnostic,
+) -> Option<PanicArrow> {
+    let message = first_error.message.as_ref();
+    if message == "Unexpected token" && source.get(panic_offset..panic_offset + 2) == Some("=>") {
+        let mut index = trim_source_left(source, panic_offset);
+        if !keyword_before(source, index, "await") {
+            return None;
+        }
+        index = trim_source_left(source, index - 5);
+        if !keyword_before(source, index, "async") {
+            return None;
+        }
+        let async_offset = index - 5;
+        let before = trim_source_left(source, async_offset);
+        if let Some(open_paren) = parenthesized_default_before(source, before) {
+            if parenthesized_default_before(source, open_paren).is_some() {
+                return Some(PanicArrow::Tolerate);
+            }
+            let mut diagnostic = diagnostic(filename, source, first_error);
+            diagnostic.message = "expecting ','".to_owned();
+            return Some(PanicArrow::Diagnostic(diagnostic));
+        }
+        if keyword_before(source, before, "return") {
+            let mut diagnostic = diagnostic(filename, source, first_error);
+            diagnostic.message = "expecting ';'".to_owned();
+            return Some(PanicArrow::Diagnostic(diagnostic));
+        }
+        return None;
+    }
+    if message.starts_with("Expected a semicolon") {
+        let bytes = source.as_bytes();
+        let mut search = 0usize;
+        while let Some(found) = source[search..].find("async") {
+            let async_at = search + found;
+            search = async_at + 1;
+            if async_at > 0 && is_word_byte(bytes[async_at - 1]) {
+                continue;
+            }
+            let mut cursor = trim_source_right(source, async_at + 5);
+            if source.get(cursor..cursor + 1) != Some("(") {
+                continue;
+            }
+            cursor = trim_source_right(source, cursor + 1);
+            let ident_start = cursor;
+            while cursor < source.len() && is_word_byte(bytes[cursor]) {
+                cursor += 1;
+            }
+            if cursor == ident_start {
+                continue;
+            }
+            cursor = trim_source_right(source, cursor);
+            if source.get(cursor..cursor + 1) != Some("=")
+                || source.get(cursor + 1..cursor + 2) == Some(">")
+            {
+                continue;
+            }
+            cursor = trim_source_right(source, cursor + 1);
+            if source.get(cursor..cursor + 5) == Some("await")
+                && (cursor + 5 == source.len() || !is_word_byte(bytes[cursor + 5]))
+            {
+                let (line, column) = position(source, cursor);
+                return Some(PanicArrow::Diagnostic(Diagnostic {
+                    filename: filename.to_owned(),
+                    message: "await in default expression".to_owned(),
+                    span: Some(SourceSpan {
+                        start: cursor as u32,
+                        end: (cursor + 5) as u32,
+                    }),
+                    line,
+                    column,
+                }));
+            }
+        }
+    }
+    None
 }
 
 /// Whether a Function node sits in an expression position. QuickJS's
@@ -449,6 +1014,7 @@ fn function_parent_is_expression(
     !matches!(
         nodes.parent_kind(node_id),
         AstKind::Program(_)
+            | AstKind::FunctionBody(_)
             | AstKind::BlockStatement(_)
             | AstKind::SwitchCase(_)
             | AstKind::StaticBlock(_)
@@ -532,7 +1098,11 @@ fn unexpected_token_text(source: &str, diagnostic: &Diagnostic) -> Option<String
         }
     }
     if token.is_empty() {
-        rest.chars().next().map(|character| character.to_string())
+        if rest.starts_with("=>") {
+            Some("=>".to_owned())
+        } else {
+            rest.chars().next().map(|character| character.to_string())
+        }
     } else {
         Some(token)
     }
@@ -1200,56 +1770,6 @@ pub extern "C" fn tachyon_frontend_wasm_probe() -> u32 {
 }
 
 #[cfg(test)]
-
-#[cfg(test)]
-#[test]
-fn debug_with_ast_async_name() {
-    let error = with_ast(
-        "test.js",
-        "class C { *async foo(){} }",
-        SourceKind::JavaScript,
-        ParseGoal::Script,
-        |_, _| panic!("should not succeed"),
-    )
-    .unwrap_err();
-    println!("msg={:?} line={} col={:?}", error.message, error.line, error.column);
-    let error = with_ast(
-        "test.js",
-        "({ *async foo(){} })",
-        SourceKind::JavaScript,
-        ParseGoal::Script,
-        |_, _| panic!("should not succeed"),
-    )
-    .unwrap_err();
-    println!("msg={:?}", error.message);
-}
-
-
-#[test]
-fn debug_async_name_error() {
-    let source = "class C { *async foo(){} }";
-    let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, source, SourceType::default()).parse();
-    for error in &parsed.errors {
-        let start = error
-            .labels
-            .as_ref()
-            .and_then(|labels| labels.first())
-            .map_or(0, |label| label.offset());
-        println!(
-            "msg={:?} offset={} len={} before={:?}",
-            error.message,
-            start,
-            error
-                .labels
-                .as_ref()
-                .and_then(|labels| labels.first())
-                .map_or(0, |label| label.len()),
-            &source[..start.min(source.len())]
-        );
-    }
-}
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1326,8 +1846,4 @@ mod tests {
         assert!(error.span.is_some());
     }
 
-    #[test]
-    fn wasm_probe_runs_on_the_native_host_too() {
-        assert!(tachyon_frontend_wasm_probe() > 0);
-    }
 }

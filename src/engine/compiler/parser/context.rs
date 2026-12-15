@@ -292,6 +292,10 @@ pub(in crate::engine::compiler) struct Parser<'source> {
     /// Constructor flags must exist before the member body is lowered.
     pub(in crate::engine::compiler) pending_oxc_class_role:
         Option<crate::engine::compiler::parser::oxc::OxcClassFunctionRole>,
+    /// Enclosing member span (MethodDefinition or ObjectProperty) carrying an
+    /// `async` modifier for the next lower_oxc_function call.
+    pub(in crate::engine::compiler) pending_oxc_async_container:
+        Option<tachyon_frontend::oxc::span::Span>,
     /// Block-scoped function declarations seen so far, keyed by
     /// (function, scope, name) with their non-ordinary flag. Drives the
     /// Annex B.3.2 duplicate rule for non-var-scope declarations.

@@ -117,6 +117,67 @@ impl<'source> Parser<'source> {
         SourceOffset::try_from_usize(offset as usize)
             .map_err(|error| Error::internal(error.to_string()))
     }
+    /// Locate the literal async keyword before a function/arrow whose
+    /// OXC span starts after its modifiers. QuickJS FunctionSourceInfo
+    /// (span/definition/range) must point at the keyword itself, but
+    /// OXC MethodDefinition spans start at the static modifier, and an
+    /// inner Function span of a method starts at the open paren. The
+    /// scan skips whitespace, line and block comments, and the static
+    /// modifier, and demands an unescaped async word: an escaped
+    /// backslash-u spelling is not the keyword.
+    fn find_async_keyword(
+        &self,
+        span: tachyon_frontend::oxc::span::Span,
+    ) -> Result<Option<tachyon_frontend::oxc::span::Span>, Error> {
+        let source = self.lexer.source();
+        let mut offset = span.start as usize;
+        loop {
+            // Skip whitespace.
+            while source[offset..].starts_with(|c: char| c.is_whitespace()) {
+                offset += source[offset..].chars().next().map_or(1, |c| c.len_utf8());
+            }
+            // Skip comments.
+            if source[offset..].starts_with("/*") {
+                let Some(end) = source[offset + 2..].find("*/") else {
+                    return Err(Error::internal("unterminated comment before async keyword"));
+                };
+                offset += 2 + end + 2;
+                continue;
+            }
+            if source[offset..].starts_with("//") {
+                let end = source[offset..]
+                    .find(|c: char| c == '\n' || c == '\r')
+                    .unwrap_or(source.len() - offset);
+                offset += end;
+                continue;
+            }
+            // Skip the static modifier (class methods).
+            if source[offset..].starts_with("static")
+                && !source[offset + "static".len()..]
+                    .starts_with(|c: char| {
+                        c.is_ascii_alphanumeric() || c == '_' || c == '$'
+                    })
+            {
+                offset += "static".len();
+                continue;
+            }
+            break;
+        }
+        if source[offset..].starts_with("async")
+            && !source[offset + "async".len()..]
+                .starts_with(|c: char| {
+                    c.is_ascii_alphanumeric() || c == '_' || c == '$'
+                })
+        {
+            let start = offset as u32;
+            Ok(Some(tachyon_frontend::oxc::span::Span::new(
+                start,
+                start + "async".len() as u32,
+            )))
+        } else {
+            Ok(None)
+        }
+    }
 
     fn oxc_unsupported<T>(
         &self,
@@ -253,6 +314,7 @@ impl<'source> Parser<'source> {
                         self.oxc_span(statement.span)?,
                     ));
                 }
+                let statement_depth = self.current_ir().context.stack_depth;
                 let has_value = statement.argument.is_some();
                 if let Some(argument) = &statement.argument {
                     self.lower_oxc_expression(argument)?;
@@ -261,6 +323,7 @@ impl<'source> Parser<'source> {
                 }
                 let span = self.oxc_span(statement.span)?;
                 self.emit_return_completion(span, has_value)?;
+                self.current_ir_mut().context.stack_depth = statement_depth;
                 Ok(())
             }
             Statement::FunctionDeclaration(function) => {
@@ -2540,6 +2603,61 @@ impl<'source> Parser<'source> {
                 self.patch_jump(jump, end)
             }
             Expression::UnaryExpression(expression) => {
+                if expression.operator == UnaryOperator::Delete {
+                    // Delete semantics depend on the argument type without pre-evaluating it.
+                    let mut target = &expression.argument;
+                    while let Expression::ParenthesizedExpression(paren) = target {
+                        target = &paren.expression;
+                    }
+                    match target {
+                        Expression::StaticMemberExpression(member) => {
+                            if self.oxc_is_super_expression(&member.object) {
+                                let span = self.oxc_span(member.span)?;
+                                self.lower_oxc_super_base(span)?;
+                                let key = JsString::try_from_utf8(
+                                    member.property.name.as_str(),
+                                )?;
+                                self.emit_atom_string_at(
+                                    key,
+                                    self.oxc_offset(member.span.start)?,
+                                )?;
+                                self.emit_instruction(Instruction::ThrowDeleteSuper)?;
+                                return Ok(());
+                            }
+                            self.lower_oxc_expression(&member.object)?;
+                            let key = JsString::try_from_utf8(member.property.name.as_str())?;
+                            self.emit_atom_string_at(key, self.oxc_offset(member.span.start)?)?;
+                            self.emit_instruction(Instruction::Delete)?;
+                            return Ok(());
+                        }
+                        Expression::ComputedMemberExpression(member) => {
+                            if self.oxc_is_super_expression(&member.object) {
+                                let span = self.oxc_span(member.span)?;
+                                self.lower_oxc_super_base(span)?;
+                                self.lower_oxc_expression(&member.expression)?;
+                                self.emit_instruction(Instruction::ThrowDeleteSuper)?;
+                                return Ok(());
+                            }
+                            self.lower_oxc_expression(&member.object)?;
+                            self.lower_oxc_expression(&member.expression)?;
+                            self.emit_instruction(Instruction::Delete)?;
+                            return Ok(());
+                        }
+                        Expression::Identifier(identifier) => {
+                            let name = self.names.intern(identifier.name.as_str());
+                            let span = self.oxc_span(identifier.span)?;
+                            self.emit_identifier(name, span, IdentifierAccess::Delete)?;
+                            return Ok(());
+                        }
+                        _ => {
+                            // delete <non-reference> evaluates but always returns true
+                            self.lower_oxc_expression(target)?;
+                            self.emit_instruction(Instruction::Drop)?;
+                            self.emit_instruction(Instruction::PushTrue)?;
+                            return Ok(());
+                        }
+                    }
+                }
                 let typeof_identifier = expression.operator == UnaryOperator::Typeof;
                 let start = self.current_ir().ops.len();
                 self.lower_oxc_expression(&expression.argument)?;
@@ -2557,57 +2675,7 @@ impl<'source> Parser<'source> {
                     UnaryOperator::BitwiseNot => Instruction::BitNot,
                     UnaryOperator::Typeof => Instruction::TypeOf,
                     UnaryOperator::Void => Instruction::Drop,
-                    UnaryOperator::Delete => {
-                        // Delete semantics depend on the argument type
-                        match &expression.argument {
-                            Expression::StaticMemberExpression(member) => {
-                                if self.oxc_is_super_expression(&member.object) {
-                                    let span = self.oxc_span(member.span)?;
-                                    self.lower_oxc_super_base(span)?;
-                                    let key = JsString::try_from_utf8(
-                                        member.property.name.as_str(),
-                                    )?;
-                                    self.emit_atom_string_at(
-                                        key,
-                                        self.oxc_offset(member.span.start)?,
-                                    )?;
-                                    self.emit_instruction(Instruction::ThrowDeleteSuper)?;
-                                    return Ok(());
-                                }
-                                self.lower_oxc_expression(&member.object)?;
-                                let key = JsString::try_from_utf8(member.property.name.as_str())?;
-                                self.emit_atom_string_at(key, self.oxc_offset(member.span.start)?)?;
-                                self.emit_instruction(Instruction::Delete)?;
-                                return Ok(());
-                            }
-                            Expression::ComputedMemberExpression(member) => {
-                                if self.oxc_is_super_expression(&member.object) {
-                                    let span = self.oxc_span(member.span)?;
-                                    self.lower_oxc_super_base(span)?;
-                                    self.lower_oxc_expression(&member.expression)?;
-                                    self.emit_instruction(Instruction::ThrowDeleteSuper)?;
-                                    return Ok(());
-                                }
-                                self.lower_oxc_expression(&member.object)?;
-                                self.lower_oxc_expression(&member.expression)?;
-                                self.emit_instruction(Instruction::Delete)?;
-                                return Ok(());
-                            }
-                            Expression::Identifier(identifier) => {
-                                let name = self.names.intern(identifier.name.as_str());
-                                let span = self.oxc_span(identifier.span)?;
-                                self.emit_identifier(name, span, IdentifierAccess::Delete)?;
-                                return Ok(());
-                            }
-                            _ => {
-                                // delete <non-reference> evaluates but always returns true
-                                self.lower_oxc_expression(&expression.argument)?;
-                                self.emit_instruction(Instruction::Drop)?;
-                                self.emit_instruction(Instruction::PushTrue)?;
-                                return Ok(());
-                            }
-                        }
-                    }
+                    UnaryOperator::Delete => unreachable!(),
                 };
                 self.emit_instruction_at(instruction, self.oxc_offset(expression.span.start)?)?;
                 if expression.operator == UnaryOperator::Void {
@@ -2685,6 +2753,25 @@ impl<'source> Parser<'source> {
                 self.oxc_unsupported(template.span(), "tagged templates")
             }
             Expression::AwaitExpression(expression) => {
+                // QuickJS checks the execution kind at the await token:
+                // a non-async function rejects the keyword outright, and
+                // a parameter default reports the default-expression error
+                // (both at the await token's own span).
+                if !matches!(
+                    self.current_ir().execution_kind,
+                    BytecodeFunctionKind::Async | BytecodeFunctionKind::AsyncGenerator
+                ) {
+                    return Err(Error::syntax(
+                        "unexpected 'await' keyword",
+                        self.oxc_span(expression.span)?,
+                    ));
+                }
+                if !self.current_ir().context.in_function_body {
+                    return Err(Error::syntax(
+                        "await in default expression",
+                        self.oxc_span(expression.span)?,
+                    ));
+                }
                 self.lower_oxc_expression(&expression.argument)?;
                 self.emit_instruction(Instruction::Await)?;
                 Ok(())
@@ -3227,15 +3314,20 @@ impl<'source> Parser<'source> {
     }
 
     fn lower_oxc_yield(&mut self, expression: &YieldExpression<'_>) -> Result<(), Error> {
-        // A generator's parameter defaults are parsed in a non-generator
-        // context: `yield` there is the early error QuickJS reports.
-        if matches!(
+        // QuickJS checks the execution kind at the yield token: a
+        // non-generator rejects the keyword outright, and a parameter
+        // default reports the default-expression error (both at the
+        // yield token's own span).
+        if !matches!(
             self.current_ir().execution_kind,
             BytecodeFunctionKind::Generator | BytecodeFunctionKind::AsyncGenerator
-        ) && !self.current_ir().context.in_function_body
-        {
+        ) {
             let span = self.oxc_span(expression.span)?;
-            return Err(Error::syntax("unexpected token in expression: 'yield'", span));
+            return Err(Error::syntax("unexpected 'yield' keyword", span));
+        }
+        if !self.current_ir().context.in_function_body {
+            let span = self.oxc_span(expression.span)?;
+            return Err(Error::syntax("yield in default expression", span));
         }
         if let Some(argument) = &expression.argument {
             self.lower_oxc_expression(argument)?;
@@ -3516,6 +3608,14 @@ impl<'source> Parser<'source> {
                                     ));
                                 }
                             };
+                            if function.r#async {
+                                let keyword = self
+                                    .find_async_keyword(property.span)?
+                                    .ok_or_else(|| {
+                                        Error::internal("async object method lost its keyword")
+                                    })?;
+                                self.pending_oxc_async_container = Some(keyword);
+                            }
                             let constant =
                                 self.lower_oxc_function(function, FunctionKind::Method)?;
                             self.emit(IrOp::MakeClosure(constant))?;
@@ -3546,6 +3646,16 @@ impl<'source> Parser<'source> {
                                         ));
                                     }
                                 };
+                                if function.r#async {
+                                    let keyword = self
+                                        .find_async_keyword(property.span)?
+                                        .ok_or_else(|| {
+                                            Error::internal(
+                                                "async object method lost its keyword",
+                                            )
+                                        })?;
+                                    self.pending_oxc_async_container = Some(keyword);
+                                }
                                 let constant =
                                     self.lower_oxc_function(function, FunctionKind::Method)?;
                                 self.emit(IrOp::MakeClosure(constant))?;
@@ -3683,7 +3793,34 @@ impl<'source> Parser<'source> {
 
         let mut constructor: Option<(u32, usize)> = None;
         let mut elements = OxcClassElementState::default();
-        for element in &class.body.body {
+        // OXC splits an async method whose key is separated from `async`
+        // by a comment carrying a line terminator (or a raw U+2028/U+2029)
+        // into a field named `async` plus the method. QuickJS's lookahead
+        // skips comments, so it keeps one async method. Re-merge the pair
+        // when no authored line terminator separates them.
+        let mut element_index = 0;
+        while element_index < class.body.body.len() {
+            let element = &class.body.body[element_index];
+            if let ClassElement::PropertyDefinition(field) = element {
+                if self.oxc_async_field_precedes_method(class, element_index, field) {
+                    let ClassElement::MethodDefinition(method) =
+                        &class.body.body[element_index + 1]
+                    else {
+                        return Err(Error::internal(
+                            "async field merge lost its method",
+                        ));
+                    };
+                    self.lower_oxc_class_method_with_async_prefix(
+                        method,
+                        field,
+                        &mut constructor,
+                        &mut elements,
+                        has_heritage,
+                    )?;
+                    element_index += 2;
+                    continue;
+                }
+            }
             match element {
                 ClassElement::MethodDefinition(method) => {
                     self.lower_oxc_class_method(method, &mut constructor, &mut elements, has_heritage)?;
@@ -3701,6 +3838,7 @@ impl<'source> Parser<'source> {
                     );
                 }
             }
+            element_index += 1;
         }
 
         let (constructor_constant, constructor_child) = match constructor {
@@ -3758,6 +3896,190 @@ impl<'source> Parser<'source> {
         Ok(())
     }
 
+    /// Whether a PropertyDefinition is the `async` half of an async
+    /// method OXC split apart: unescaped `async` key, no initializer,
+    /// not computed, immediately followed by a MethodDefinition, and
+    /// no authored line terminator between the two (comments skipped,
+    /// so a U+2028 inside a block comment does not split the pair).
+    fn oxc_async_field_precedes_method(
+        &self,
+        class: &Class<'_>,
+        index: usize,
+        field: &PropertyDefinition<'_>,
+    ) -> bool {
+        if field.computed
+            || field.r#static
+            || field.value.is_some()
+            || index + 1 >= class.body.body.len()
+        {
+            return false;
+        }
+        let PropertyKey::StaticIdentifier(identifier) = &field.key else {
+            return false;
+        };
+        if identifier.name.as_str() != "async" {
+            return false;
+        }
+        let escaped = self
+            .lexer
+            .source()
+            .get(field.key.span().start as usize..)
+            .is_some_and(|text| text.starts_with('\\'));
+        if escaped {
+            return false;
+        }
+        if !matches!(
+            class.body.body[index + 1],
+            ClassElement::MethodDefinition(_),
+        ) {
+            return false;
+        }
+        let method = &class.body.body[index + 1];
+        let gap = &self.lexer.source()[field.span.end as usize..method.span().start as usize];
+        // An authored line terminator outside comments splits the pair;
+        // QuickJS's simple lookahead skips comments entirely.
+        let mut rest = gap;
+        loop {
+            if let Some(comment) = rest.find("/*") {
+                let before = &rest[..comment];
+                if before.contains('\n') || before.contains('\r') {
+                    return false;
+                }
+                let Some(close) = rest[comment + 2..].find("*/") else {
+                    return false;
+                };
+                rest = &rest[comment + 2 + close + 2..];
+            } else {
+                break;
+            }
+        }
+        !(rest.contains('\n') || rest.contains('\r'))
+    }
+
+    /// Lower the merged async method: the field carries the async
+    /// keyword's span; the method carries the grammar. Publication
+    /// mirrors lower_oxc_class_method with the async execution kind.
+    fn lower_oxc_class_method_with_async_prefix(
+        &mut self,
+        method: &MethodDefinition<'_>,
+        field: &PropertyDefinition<'_>,
+        constructor: &mut Option<(u32, usize)>,
+        elements: &mut OxcClassElementState,
+        has_heritage: bool,
+    ) -> Result<(), Error> {
+        use crate::engine::code::bytecode::DefineMethodKind;
+
+        let is_static = method.r#static;
+        if is_static {
+            self.emit_instruction(Instruction::Swap)?;
+        }
+        let computed = method.computed;
+        if let PropertyKey::PrivateIdentifier(private) = &method.key {
+            if private.name == "constructor" {
+                return Err(Error::syntax(
+                    "invalid method name",
+                    self.oxc_span(private.span)?,
+                ));
+            }
+            if method.kind != MethodDefinitionKind::Method {
+                return self.oxc_unsupported(method.span(), "private class accessors");
+            }
+            let name = self.names.intern(private.name.as_str());
+            let span = self.oxc_span(private.span)?;
+            let child = self.functions.len();
+            let keyword = self
+                .find_async_keyword(field.span)?
+                .ok_or_else(|| Error::internal("async field lost its keyword"))?;
+            self.pending_oxc_async_container = Some(keyword);
+            let constant = self.lower_oxc_class_function(
+                &method.value,
+                OxcClassFunctionRole::PrivateClassMethod,
+                method.span(),
+            )?;
+            self.functions[child].needs_home_object = true;
+            self.emit(IrOp::MakeClosure(constant))?;
+            let local = self.register_oxc_private_binding(name, span, is_static)?;
+            let initializer = self.ensure_oxc_class_initializer(elements, is_static, span)?;
+            self.functions[initializer].class_private_brand = true;
+            self.emit_instruction(Instruction::InitializePrivateMethod(local))?;
+        } else {
+            if computed {
+                let key = method
+                    .key
+                    .as_expression()
+                    .ok_or_else(|| Error::internal("computed class key is not an expression"))?;
+                self.lower_oxc_expression(key)?;
+                self.emit_instruction(Instruction::ToPropKey)?;
+            }
+            let fixed = if computed {
+                None
+            } else {
+                Some(match &method.key {
+                    PropertyKey::StaticIdentifier(identifier) => {
+                        identifier.name.as_str().to_owned()
+                    }
+                    PropertyKey::StringLiteral(literal) => literal.value.as_str().to_owned(),
+                    PropertyKey::NumericLiteral(literal) => {
+                        literal.raw.as_deref().unwrap_or("0").to_owned()
+                    }
+                    _ => {
+                        return Err(Error::internal(
+                            "computed class method reached the fixed-key path",
+                        ));
+                    }
+                })
+            };
+            let is_constructor_name = fixed.as_deref() == Some("constructor");
+            if !is_static && is_constructor_name {
+                return Err(Error::syntax(
+                    "invalid method name",
+                    self.oxc_span(method.span())?,
+                ));
+            }
+            if is_static && fixed.as_deref() == Some("prototype") {
+                return Err(Error::syntax(
+                    "invalid method name",
+                    self.oxc_span(method.span())?,
+                ));
+            }
+            let method_kind = match method.kind {
+                MethodDefinitionKind::Get => DefineMethodKind::Getter,
+                MethodDefinitionKind::Set => DefineMethodKind::Setter,
+                _ => DefineMethodKind::Method,
+            };
+            let keyword = self
+                .find_async_keyword(field.span)?
+                .ok_or_else(|| Error::internal("async field lost its keyword"))?;
+            self.pending_oxc_async_container = Some(keyword);
+            let constant = self.lower_oxc_class_function(
+                &method.value,
+                OxcClassFunctionRole::ClassMethod,
+                method.span(),
+            )?;
+            self.emit(IrOp::MakeClosure(constant))?;
+            if computed {
+                self.emit_instruction(Instruction::DefineMethodComputed {
+                    kind: method_kind,
+                    enumerable: false,
+                })?;
+            } else {
+                let key_text = fixed
+                    .ok_or_else(|| Error::internal("fixed class key lost its text"))?;
+                let key = self.add_constant(IrConstant::Primitive(Value::String(
+                    JsString::try_from_utf8(&key_text)?,
+                )))?;
+                self.emit_instruction(Instruction::DefineMethod {
+                    key,
+                    kind: method_kind,
+                    enumerable: false,
+                })?;
+            }
+        }
+        if is_static {
+            self.emit_instruction(Instruction::Swap)?;
+        }
+        Ok(())
+    }
     /// Lower one MethodDefinition element. Static elements wrap publication
     /// in Swap so DefineMethod/InitializePrivateMethod always see (proto,
     /// closure) for instance members and (ctor, closure) for static ones.
@@ -3792,6 +4114,7 @@ impl<'source> Parser<'source> {
             let constant = self.lower_oxc_class_function(
                 &method.value,
                 OxcClassFunctionRole::PrivateClassMethod,
+                method.span(),
             )?;
             // A private method needs HomeObject even when its body never
             // mentions super: the runtime derives its unforgeable brand from
@@ -3856,11 +4179,13 @@ impl<'source> Parser<'source> {
                     self.lower_oxc_class_function(
                         &method.value,
                         OxcClassFunctionRole::DerivedConstructor,
+                        method.span(),
                     )?
                 } else {
                     self.lower_oxc_class_function(
                         &method.value,
                         OxcClassFunctionRole::BaseConstructor,
+                        method.span(),
                     )?
                 };
                 *constructor = Some((constant, child));
@@ -3879,6 +4204,7 @@ impl<'source> Parser<'source> {
                 let constant = self.lower_oxc_class_function(
                     &method.value,
                     OxcClassFunctionRole::ClassMethod,
+                    method.span(),
                 )?;
                 self.emit(IrOp::MakeClosure(constant))?;
                 if computed {
@@ -3911,8 +4237,19 @@ impl<'source> Parser<'source> {
         &mut self,
         function: &Function<'_>,
         role: OxcClassFunctionRole,
+        member_span: tachyon_frontend::oxc::span::Span,
     ) -> Result<u32, Error> {
         self.pending_oxc_class_role = Some(role);
+        // An async value also queues its keyword span: the member span
+        // starts at the static modifier and the inner Function span at
+        // the open paren, so only the source scan can point the source
+        // info at the async keyword.
+        if function.r#async {
+            let keyword = self
+                .find_async_keyword(member_span)?
+                .ok_or_else(|| Error::internal("async class method lost its keyword"))?;
+            self.pending_oxc_async_container = Some(keyword);
+        }
         self.lower_oxc_function(function, FunctionKind::Method)
     }
 
@@ -4153,6 +4490,36 @@ impl<'source> Parser<'source> {
         if let Some(key) = fixed.as_deref() {
             if key == "constructor" || key == "prototype" {
                 return Err(Error::syntax("invalid field name", span));
+            }
+        }
+        // QuickJS commits an unescaped `async` key to the async-method
+        // path whenever the same-line next token is not one of the five
+        // property continuations (`:` `,` `}` `(` `=`), so `async;` and
+        // friends never become a field. OXC parses them as fields; the
+        // same-line scan restores the rejection.
+        if let PropertyKey::StaticIdentifier(identifier) = &field.key {
+            if identifier.name.as_str() == "async" && !field.computed {
+                let escaped = self
+                    .lexer
+                    .source()
+                    .get(field.key.span().start as usize..)
+                    .is_some_and(|text| text.starts_with('\\'));
+                if !escaped {
+                    let rest = &self.lexer.source()[field.key.span().end as usize..];
+                    let same_line = rest.find(|c: char| c == '\n' || c == '\r');
+                    let next = rest.trim_start();
+                    let continues_property = next.starts_with(':')
+                        || next.starts_with(',')
+                        || next.starts_with('}')
+                        || next.starts_with('(')
+                        || next.starts_with('=');
+                    let before_line_end = same_line
+                        .is_some_and(|end| rest[..end].trim().len() > 0)
+                        || (same_line.is_none() && rest.trim().len() > 0);
+                    if !continues_property && before_line_end {
+                        return Err(Error::syntax("invalid property name", span));
+                    }
+                }
             }
         }
 
@@ -4901,6 +5268,19 @@ impl<'source> Parser<'source> {
             FunctionKind::Method => SuperCapabilities::PROPERTY,
             _ => SuperCapabilities::NONE,
         };
+        // A member (MethodDefinition/ObjectProperty) span starts at its
+        // modifiers, while the inner Function span starts at the open
+        // paren. Neither points at the async keyword QuickJS pins the
+        // source info to, so the member lowering queued the keyword
+        // span here. The span field names the keyword alone; the
+        // definition and range start at it.
+        let async_container = self.pending_oxc_async_container.take();
+        let source_start = async_container.map_or(function.span.start, |span| span.start);
+        let source_end = function.span.end;
+        let source_span = match async_container {
+            Some(keyword) => self.oxc_span(keyword)?,
+            None => self.oxc_span(function.span)?,
+        };
         self.functions.push(FunctionBuilder::new(
             Some(ParentLink {
                 function: parent,
@@ -4908,10 +5288,10 @@ impl<'source> Parser<'source> {
             }),
             kind,
             FunctionSourceInfo {
-                span: self.oxc_span(function.span)?,
-                definition: self.oxc_offset(function.span.start)?,
+                span: source_span,
+                definition: self.oxc_offset(source_start)?,
                 range: Some(
-                    self.oxc_offset(function.span.start)?..self.oxc_offset(function.span.end)?,
+                    self.oxc_offset(source_start)?..self.oxc_offset(source_end)?,
                 ),
             },
             FunctionIrOptions {
@@ -5083,10 +5463,15 @@ impl<'source> Parser<'source> {
                 }
             }
             // Legacy duplicate-parameter validation: strict or non-simple
-            // lists reject repeated names across every binding kind.
+            // lists reject repeated names across every binding kind, and
+            // methods enforce the UniqueFormalParameters early error even
+            // in sloppy code (QuickJS reject_duplicate_parameters).
             {
                 let current = self.current_ir();
-                if strict || !current.has_simple_parameter_list {
+                if strict
+                    || !current.has_simple_parameter_list
+                    || matches!(kind, FunctionKind::Method)
+                {
                     for (index, parameter) in current.parameter_names.iter().enumerate() {
                         if current.parameter_names[..index].contains(parameter) {
                             return Err(Error::syntax(
@@ -5127,11 +5512,6 @@ impl<'source> Parser<'source> {
     }
 
     fn lower_oxc_arrow(&mut self, arrow: &ArrowFunctionExpression<'_>) -> Result<(), Error> {
-        if arrow.r#async {
-            return self.oxc_unsupported(arrow.span, "async arrow functions");
-        }
-        // Arrow bodies share the Function layout only after OXC's typed AST
-        // conversion; handle their common parameter/body fields directly.
         let parent = self.current_function;
         let parent_scope = self.current_ir().context.current_scope;
         let child = self.functions.len();
@@ -5141,6 +5521,20 @@ impl<'source> Parser<'source> {
                 .directives
                 .iter()
                 .any(|d| d.directive.as_str() == "use strict");
+        // An async arrow's OXC span starts at the async keyword, so the
+        // QuickJS source info points at it directly. The span field
+        // names the keyword alone; definition and range start at it and
+        // the range ends with the arrow body.
+        let source_span = if arrow.r#async {
+            let keyword = self
+                .find_async_keyword(arrow.span)?
+                .ok_or_else(|| Error::internal("async arrow lost its keyword"))?;
+            self.oxc_span(keyword)?
+        } else {
+            self.oxc_span(arrow.span)?
+        };
+        let source_start = arrow.span.start;
+        let source_end = arrow.span.end;
         self.functions.push(FunctionBuilder::new(
             Some(ParentLink {
                 function: parent,
@@ -5148,9 +5542,11 @@ impl<'source> Parser<'source> {
             }),
             FunctionKind::Arrow,
             FunctionSourceInfo {
-                span: self.oxc_span(arrow.span)?,
-                definition: self.oxc_offset(arrow.span.start)?,
-                range: Some(self.oxc_offset(arrow.span.start)?..self.oxc_offset(arrow.span.end)?),
+                span: source_span,
+                definition: self.oxc_offset(source_start)?,
+                range: Some(
+                    self.oxc_offset(source_start)?..self.oxc_offset(source_end)?,
+                ),
             },
             FunctionIrOptions {
                 function_name: None,
@@ -5172,24 +5568,198 @@ impl<'source> Parser<'source> {
             },
             &mut self.names,
         )?);
+        self.functions[child].execution_kind = if arrow.r#async {
+            BytecodeFunctionKind::Async
+        } else {
+            BytecodeFunctionKind::Normal
+        };
+        self.functions[child].arguments_forbidden = self.functions[parent].arguments_forbidden;
         self.current_function = child;
         let result = (|| {
+            // Legacy pre-scan: one top-level default in the formal list
+            // activates QuickJS's parentless parameter environment before
+            // any formal is registered (parenthesized_parameter_scan).
+            let has_top_level_default = arrow
+                .params
+                .items
+                .iter()
+                .any(|item| matches!(item.pattern.kind, BindingPatternKind::AssignmentPattern(_)));
+            let arrow_span = self.oxc_span(arrow.span)?;
+            if has_top_level_default {
+                let bound_name_count = count_parameter_bound_names(&arrow.params);
+                self.activate_parameter_environment_from_scan(
+                    Some(bound_name_count),
+                    arrow_span,
+                )?;
+            }
+            if arrow.r#async && arrow.params.items.len() == 1 {
+                if let BindingPatternKind::BindingIdentifier(identifier) =
+                    &arrow.params.items[0].pattern.kind
+                {
+                    if identifier.name.as_str() == "yield" {
+                        let source = self.lexer.source();
+                        let parenthesized = source
+                            .get(arrow.params.span.start as usize..arrow.params.span.start as usize + 1)
+                            == Some("(");
+                        let parent_yield_active = self.functions[parent].strict
+                            || matches!(
+                                self.functions[parent].execution_kind,
+                                BytecodeFunctionKind::Generator
+                                    | BytecodeFunctionKind::AsyncGenerator
+                            );
+                        if !parenthesized && parent_yield_active {
+                            let before = source
+                                .get(..arrow.span.start as usize)
+                                .unwrap_or("")
+                                .trim_end();
+                            let message = if before.ends_with('=') {
+                                "expecting ','"
+                            } else {
+                                "expecting ';'"
+                            };
+                            return Err(Error::syntax(message, self.oxc_span(identifier.span)?));
+                        }
+                    }
+                }
+            }
             for parameter in &arrow.params.items {
-                let BindingPatternKind::BindingIdentifier(identifier) = &parameter.pattern.kind
-                else {
-                    return self
-                        .oxc_unsupported(parameter.pattern.span(), "destructuring parameters");
-                };
-                let name = self.names.intern(identifier.name.as_str());
-                self.register_plain_identifier_parameter(name, self.oxc_span(identifier.span)?)?;
+                match &parameter.pattern.kind {
+                    BindingPatternKind::BindingIdentifier(identifier) => {
+                        let name = self.names.intern(identifier.name.as_str());
+                        self.register_plain_identifier_parameter(
+                            name,
+                            self.oxc_span(identifier.span)?,
+                        )?;
+                    }
+                    BindingPatternKind::AssignmentPattern(assignment) => {
+                        match &assignment.left.kind {
+                            BindingPatternKind::BindingIdentifier(identifier) => {
+                                // Legacy parse_default_identifier_parameter:
+                                // the formal registers its argument slot and
+                                // parameter local, then the default check
+                                // emits both paths into one InitializeLocal.
+                                let name = self.names.intern(identifier.name.as_str());
+                                let span = self.oxc_span(identifier.span)?;
+                                self.lower_oxc_default_identifier_parameter(
+                                    name,
+                                    span,
+                                    &assignment.right,
+                                )?;
+                            }
+                            _ => {
+                                // Pattern formal with a top-level default.
+                                self.activate_pattern_parameter_initialization()?;
+                                let argument = self.append_pattern_parameter(
+                                    self.oxc_span(parameter.pattern.span())?,
+                                )?;
+                                self.emit_instruction(Instruction::GetArg(argument))?;
+                                let value_depth = self.current_ir().context.stack_depth;
+                                self.emit_instruction(Instruction::Dup)?;
+                                self.emit_instruction(Instruction::Undefined)?;
+                                self.emit_instruction(Instruction::StrictEq)?;
+                                let use_initializer =
+                                    self.emit_instruction(Instruction::IfTrue(u32::MAX))?;
+                                let assignment_target = self.current_ir().ops.len();
+                                let pattern_lexical =
+                                    self.current_ir().parameter_scope.is_some();
+                                self.lower_oxc_binding_pattern(
+                                    &assignment.left,
+                                    pattern_lexical,
+                                    false,
+                                )?;
+                                // The pattern assignment consumed the value.
+                                self.current_ir_mut().context.stack_depth = value_depth - 1;
+                                let done = self.emit_instruction(Instruction::Goto(u32::MAX))?;
+                                let initializer_target = self.current_ir().ops.len();
+                                self.patch_jump(use_initializer, initializer_target)?;
+                                self.current_ir_mut().context.stack_depth = value_depth;
+                                self.emit_instruction(Instruction::Drop)?;
+                                self.lower_oxc_expression(&assignment.right)?;
+                                self.emit_instruction(Instruction::Goto(
+                                    u32::try_from(assignment_target)
+                                        .map_err(|_| Error::internal("out of memory"))?,
+                                ))?;
+                                let done_target = self.current_ir().ops.len();
+                                self.patch_jump(done, done_target)?;
+                                self.current_ir_mut().context.stack_depth = value_depth - 1;
+                                self.finish_pattern_parameter_length(argument, true)?;
+                            }
+                        }
+                    }
+                    BindingPatternKind::ObjectPattern(_) | BindingPatternKind::ArrayPattern(_) => {
+                        if self.current_ir().parameter_scope.is_some() {
+                            // Pattern formal inside a defaulted parameter
+                            // list: destructuring runs in the parameter
+                            // scope; the finish pass migrates every leaf
+                            // into a body local.
+                            self.activate_pattern_parameter_initialization()?;
+                            let argument = self.append_pattern_parameter(
+                                self.oxc_span(parameter.pattern.span())?,
+                            )?;
+                            self.emit_instruction(Instruction::GetArg(argument))?;
+                            self.lower_oxc_binding_pattern(&parameter.pattern, true, false)?;
+                            self.finish_pattern_parameter_length(argument, false)?;
+                        } else {
+                            // No top-level default anywhere in the list:
+                            // keep the simplified oxc path (destructuring in
+                            // the authored body scope).
+                            let anon_index = self.current_ir().parameters.len();
+                            let anon = self.names.intern(&format!("*param{}*", anon_index));
+                            self.register_plain_identifier_parameter(
+                                anon,
+                                self.oxc_span(parameter.pattern.span())?,
+                            )?;
+                            let argument = u16::try_from(anon_index)
+                                .map_err(|_| Error::internal("param index overflow"))?;
+                            self.emit_instruction(Instruction::GetArg(argument))?;
+                            self.lower_oxc_binding_pattern(&parameter.pattern, false, false)?;
+                        }
+                    }
+                }
             }
             if let Some(rest) = &arrow.params.rest {
-                let BindingPatternKind::BindingIdentifier(identifier) = &rest.argument.kind else {
-                    return self.oxc_unsupported(rest.span, "destructuring rest parameters");
-                };
-                let name = self.names.intern(identifier.name.as_str());
-                self.register_rest_identifier_parameter(name, self.oxc_span(identifier.span)?)?;
+                match &rest.argument.kind {
+                    BindingPatternKind::BindingIdentifier(identifier) => {
+                        let name = self.names.intern(identifier.name.as_str());
+                        self.register_rest_identifier_parameter(
+                            name,
+                            self.oxc_span(rest.span)?,
+                        )?;
+                    }
+                    _ => {
+                        return self.oxc_unsupported(rest.span, "destructuring rest parameters");
+                    }
+                }
             }
+            // Arrows reject repeated parameter names in every mode
+            // (QuickJS parse_arrow_function_with_kind checks the list
+            // unconditionally).
+            {
+                let current = self.current_ir();
+                for (index, parameter) in current.parameter_names.iter().enumerate() {
+                    if current.parameter_names[..index].contains(parameter) {
+                        return Err(Error::syntax(
+                            "duplicate argument names not allowed in this context",
+                            arrow_span,
+                        ));
+                    }
+                }
+            }
+            // A non-simple parameter list cannot carry a use-strict
+            // directive (QuickJS checks once the body starts).
+            let has_simple_parameter_list = self.current_ir().has_simple_parameter_list;
+            let has_use_strict = arrow
+                .body
+                .directives
+                .iter()
+                .any(|d| d.directive.as_str() == "use strict");
+            if has_use_strict && !has_simple_parameter_list {
+                return Err(Error::syntax(
+                    "\"use strict\" not allowed in function with default or destructuring parameter",
+                    arrow_span,
+                ));
+            }
+            self.finish_identifier_parameter_environment()?;
             self.current_ir_mut().context.in_function_body = true;
             if arrow.expression {
                 // Concise body: the arrow returns the expression's value.
@@ -5221,7 +5791,6 @@ impl<'source> Parser<'source> {
         self.emit(IrOp::MakeClosure(constant))?;
         Ok(())
     }
-
     fn emit_value_at(&mut self, value: Value, site: Option<SourceOffset>) -> Result<(), Error> {
         self.emit_value_with_site(value, site)
     }
