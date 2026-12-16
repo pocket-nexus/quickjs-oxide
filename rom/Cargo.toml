@@ -1,0 +1,29 @@
+[package]
+name = "quickjs-oxide-rom"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Build-time generated Flash/ROM-resident initial JavaScript Realm for quickjs-oxide-core"
+homepage.workspace = true
+readme = "README.md"
+
+include = ["/src", "/build.rs", "/README.md", "/LICENSE", "/NOTICE"]
+
+[lib]
+name = "oxide_rom"
+
+[lints]
+workspace = true
+
+[dependencies]
+oxide-core = { workspace = true, features = ["rom-realm"] }
+
+[build-dependencies]
+oxide-core = { workspace = true }
+
+[features]
+default = []
+gc-stress = ["oxide-core/gc-stress"]

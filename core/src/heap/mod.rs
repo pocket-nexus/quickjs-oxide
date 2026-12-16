@@ -24,7 +24,7 @@ mod verify;
 use alloc::{boxed::Box, string::String, vec, vec::Vec};
 use core::fmt;
 
-use self::arena::Arena;
+use self::arena::{Arena, CowArena};
 use self::atom::{AtomTable, KEY_INDEX_LIMIT, PropertyKey};
 use self::bigint::BigIntRecord;
 use self::gc::{GcState, Handles, HeapLimits, RootStack, Roots};
@@ -33,11 +33,15 @@ use self::object::{
     FunctionBytecode, FunctionRecord, Internal, InternalData, InternalTag, NONE, ObjectHeader,
     ObjectKind, PayloadArenas, flags,
 };
-use self::string::{AtomKeep, StringRecord, StringRepr};
+#[cfg(feature = "rom-realm")]
+use self::string::StringRef;
+use self::string::{AtomKeep, StringArena, StringRecord, StringRepr, StringSlice};
 use self::symbol::SymbolRecord;
 use self::values::{Range, ValueHeap};
 use crate::bytecode::CodeUnitId;
-use crate::shape::{Dictionary, PrototypeInfo, STATIC_CELL, Shape, ValidityCell};
+#[cfg(feature = "rom-realm")]
+use crate::rom::RomRealm;
+use crate::shape::{Dictionary, PrototypeInfo, STATIC_CELL, ShapeArena, ValidityCell};
 use crate::value::{BigIntId, BytecodeId, ObjectId, ScopeId, ShapeId, StringId, SymbolId, Value};
 use crate::vm::VmStack;
 use crate::vm::ic::IcStore;
@@ -111,9 +115,13 @@ impl Need {
 }
 
 pub struct Heap {
-    pub(crate) objects: Arena<ObjectHeader>,
-    pub(crate) shapes: Arena<Shape>,
-    pub(crate) strings: Arena<StringRecord>,
+    /// Flash-resident initial Realm backing the read-only region of this heap,
+    /// if booted via [`Runtime::from_rom`](crate::Runtime::from_rom).
+    #[cfg(feature = "rom-realm")]
+    pub(crate) rom: Option<&'static RomRealm>,
+    pub(crate) objects: CowArena<ObjectHeader>,
+    pub(crate) shapes: ShapeArena,
+    pub(crate) strings: StringArena,
     /// `WeakRef` targets kept alive until the current job ends.
     pub(crate) kept: Vec<Value>,
     /// The rejected promises without a handler, in rejection order, while the
@@ -132,9 +140,9 @@ pub struct Heap {
     /// Whether `$262.IsHTMLDDA` exists, so ToBoolean of an object skips
     /// looking for it otherwise.
     pub(crate) html_dda: bool,
-    pub(crate) symbols: Arena<SymbolRecord>,
+    pub(crate) symbols: CowArena<SymbolRecord>,
     pub(crate) bigints: Arena<BigIntRecord>,
-    pub(crate) cells: Arena<ValidityCell>,
+    pub(crate) cells: CowArena<ValidityCell>,
     pub(crate) values: ValueHeap,
     pub(crate) payloads: PayloadArenas,
     pub(crate) atoms: AtomTable,
@@ -219,9 +227,11 @@ impl Default for Heap {
 impl Heap {
     pub fn new(limits: HeapLimits) -> Self {
         let mut heap = Heap {
-            objects: Arena::new(),
-            shapes: Arena::new(),
-            strings: Arena::new(),
+            #[cfg(feature = "rom-realm")]
+            rom: None,
+            objects: CowArena::new(),
+            shapes: ShapeArena::new(),
+            strings: StringArena::new(),
             kept: Vec::new(),
             rejections: Vec::new(),
             holey: Default::default(),
@@ -229,9 +239,9 @@ impl Heap {
             rope_bytes: core::cell::Cell::new(0),
             ropes: FxHashMap::default(),
             html_dda: false,
-            symbols: Arena::new(),
+            symbols: CowArena::new(),
             bigints: Arena::new(),
-            cells: Arena::new(),
+            cells: CowArena::new(),
             values: ValueHeap::new(),
             payloads: PayloadArenas::default(),
             atoms: AtomTable::default(),
@@ -259,6 +269,87 @@ impl Heap {
             .alloc(ValidityCell { valid: true }, &mut heap.gc.room);
         debug_assert_eq!(cell, STATIC_CELL.0);
         heap
+    }
+
+    /// Creates a split ROM/RAM heap backed by a Flash-resident [`RomRealm`].
+    /// Allocates zero heap records or tables in RAM until user code mutates
+    /// or allocates.
+    #[cfg(feature = "rom-realm")]
+    pub(crate) fn from_rom(rom: &'static RomRealm, limits: HeapLimits) -> Self {
+        Heap {
+            rom: Some(rom),
+            objects: CowArena::from_rom(rom.objects),
+            shapes: ShapeArena::from_rom(
+                rom.shapes,
+                rom.shape_transitions,
+                rom.shape_lookups,
+                rom.dict_entries,
+            ),
+            strings: StringArena::from_rom(rom.strings, rom.string_bytes, rom.string_units),
+            kept: Vec::new(),
+            rejections: Vec::new(),
+            holey: Default::default(),
+            modules: Vec::new(),
+            rope_bytes: core::cell::Cell::new(0),
+            ropes: FxHashMap::default(),
+            html_dda: false,
+            symbols: CowArena::from_rom(rom.symbols),
+            bigints: Arena::new(),
+            cells: CowArena::from_rom(rom.cells),
+            values: ValueHeap::from_rom(rom.values),
+            payloads: PayloadArenas {
+                functions: CowArena::from_rom(rom.functions),
+                bytecode: Arena::new(),
+                internals: self::object::InternalArena::from_rom(rom.internals, rom.internal_slots),
+            },
+            atoms: AtomTable::from_rom(rom.atoms),
+            atom_mode: AtomMode::Weak,
+            pinned_atoms: Vec::new(),
+            held_atoms: Vec::new(),
+            code: code::DynamicUnits::default(),
+            regexps: Default::default(),
+            shape_roots: FxHashMap::default(),
+            last_root: None,
+            prototypes: FxHashMap::default(),
+            roots: Roots::default(),
+            gc: GcState::new(limits),
+            vm: VmStack::default(),
+            ics: IcStore::default(),
+            global_generation: 0,
+            holes_writable: rom.holes_writable,
+            closure_shapes: [None; CLOSURE_SHAPES],
+            pending_closure_shapes: [None; CLOSURE_SHAPES],
+            arguments_shapes: [None; 2],
+            jobs: alloc::collections::VecDeque::new(),
+        }
+    }
+
+    /// Ensures `object`'s named-property slots live in writable RAM, performing
+    /// Copy-on-Write if they still reside in Flash ROM.
+    #[inline]
+    pub(crate) fn cow_slots(&mut self, object: ObjectId) -> Range {
+        let slots = self.objects.get(object.0).slots();
+        #[cfg(feature = "rom-realm")]
+        if slots.len > 0 && self.values.is_rom(slots.start) {
+            let new = self.values.cow_copy(slots, true, &mut self.gc.room);
+            self.objects.get_mut(object.0).set_slots(new);
+            return new;
+        }
+        slots
+    }
+
+    /// Ensures `object`'s dense elements live in writable RAM, performing
+    /// Copy-on-Write if they still reside in Flash ROM.
+    #[inline]
+    pub(crate) fn cow_elements(&mut self, object: ObjectId) -> Range {
+        let elements = self.objects.get(object.0).elements();
+        #[cfg(feature = "rom-realm")]
+        if elements.len > 0 && self.values.is_rom(elements.start) {
+            let new = self.values.cow_copy(elements, false, &mut self.gc.room);
+            self.objects.get_mut(object.0).set_elements(new);
+            return new;
+        }
+        elements
     }
 
     // ---- roots ----
@@ -509,7 +600,7 @@ impl Heap {
     pub fn internal_tag(&self, object: ObjectId) -> InternalTag {
         let header = self.objects.get(object.0);
         if header.kind.has_internal() {
-            self.payloads.internals.get(header.payload).tag
+            self.payloads.internals.tag_of(header.payload)
         } else {
             InternalTag::None
         }
@@ -517,7 +608,9 @@ impl Heap {
 
     #[inline]
     pub fn internal_slot(&self, object: ObjectId, slot: usize) -> Value {
-        self.internal(object).slots[slot]
+        let header = self.objects.get(object.0);
+        debug_assert!(header.kind.has_internal(), "{:?}", header.kind);
+        self.payloads.internals.slot_of(header.payload, slot)
     }
 
     #[inline]
@@ -640,7 +733,7 @@ impl Heap {
     /// A slot of the range itself, below any shape (the raw slots of a
     /// `for-in` iterator).
     pub(crate) fn set_raw_slot(&mut self, object: ObjectId, slot: u32, value: Value) {
-        let slots = self.objects.get(object.0).slots();
+        let slots = self.cow_slots(object);
         self.values.set(slots, slot, value);
     }
 
@@ -714,6 +807,8 @@ impl Heap {
             )?;
             elements = self.values.grow(elements, new_len, &mut self.gc.room);
             self.objects.get_mut(object.0).set_elements(elements);
+        } else if self.values.is_rom(elements.start) {
+            elements = self.cow_elements(object);
         }
         // An array that gets a hole stays a "slow" array for the value
         // printer, as QuickJS's does once it leaves the fast form.
@@ -798,6 +893,7 @@ impl Heap {
         let elements = header.elements();
         let cut = length.min(elements.len)..header.payload.min(elements.len);
         if !cut.is_empty() {
+            let elements = self.cow_elements(array);
             self.values.slice_mut(elements)[cut.start as usize..cut.end as usize]
                 .fill(Value::EMPTY);
         }
@@ -1046,7 +1142,7 @@ impl Heap {
         values: &[Value],
     ) {
         let header = self.objects.get_mut(function.0);
-        debug_assert_eq!(self.shapes.get(shape.0).width as usize, values.len());
+        debug_assert_eq!(self.shapes.width_of(shape) as usize, values.len());
         debug_assert!(header.slots().len as usize >= values.len());
         header.shape = shape;
         let slots = header.slots();
@@ -1113,7 +1209,7 @@ impl Heap {
     fn alloc_string_record(&mut self, record: StringRecord) -> Result<StringId, HeapError> {
         let need = Need {
             strings: 1,
-            extra: record.flat().map_or(0, StringRepr::content_bytes),
+            extra: record.flat().map_or(0, StringSlice::content_bytes),
             ..Need::default()
         };
         self.safepoint(&need, &[])?;
@@ -1145,6 +1241,7 @@ impl Heap {
     }
 
     /// The record of `id`, flattened if it was a rope.
+    #[cfg(not(feature = "rom-realm"))]
     #[inline]
     pub fn string(&self, id: StringId) -> &StringRecord {
         let record = self.strings.get(id.0);
@@ -1154,16 +1251,31 @@ impl Heap {
         record
     }
 
+    /// Borrowed view of `id` (from Flash ROM or dynamic RAM), flattened if it
+    /// was a rope.
+    #[cfg(feature = "rom-realm")]
+    #[inline]
+    pub fn string(&self, id: StringId) -> StringRef<'_> {
+        if self.strings.is_rom(id.0) {
+            return self.strings.rom_ref(id.0);
+        }
+        let record = self.strings.get_ram(id.0);
+        if record.flat().is_none() {
+            self.flatten(id, record);
+        }
+        self.strings.ram_ref(record)
+    }
+
     /// The length of `id` without flattening it.
     #[inline]
     pub fn string_len(&self, id: StringId) -> usize {
-        self.strings.get(id.0).len()
+        self.strings.len_of(id.0)
     }
 
     /// Whether every unit of `id` fits in a byte, without flattening it.
     #[inline]
     pub fn string_is_one_byte(&self, id: StringId) -> bool {
-        self.strings.get(id.0).is_one_byte()
+        self.strings.is_one_byte_of(id.0)
     }
 
     /// Flattens a rope in place: an explicit stack walks the tree left to
@@ -1177,10 +1289,9 @@ impl Heap {
         let repr = if record.is_one_byte() {
             let mut bytes = Vec::with_capacity(record.len());
             while let Some(id) = stack.pop() {
-                let part = self.strings.get(id.0);
-                match (part.flat(), halves(id)) {
-                    (Some(StringRepr::OneByte(flat)), _) => bytes.extend_from_slice(flat),
-                    (Some(StringRepr::TwoByte(_)), _) => unreachable!("a one-byte rope"),
+                match (self.strings.flat_of(id.0), halves(id)) {
+                    (Some(StringSlice::OneByte(flat)), _) => bytes.extend_from_slice(flat),
+                    (Some(StringSlice::TwoByte(_)), _) => unreachable!("a one-byte rope"),
                     (None, Some((left, right))) => {
                         stack.push(right);
                         stack.push(left);
@@ -1192,8 +1303,7 @@ impl Heap {
         } else {
             let mut units = Vec::with_capacity(record.len());
             while let Some(id) = stack.pop() {
-                let part = self.strings.get(id.0);
-                match (part.flat(), halves(id)) {
+                match (self.strings.flat_of(id.0), halves(id)) {
                     (Some(flat), _) => units.extend(flat.units()),
                     (None, Some((left, right))) => {
                         stack.push(right);
@@ -1264,8 +1374,15 @@ impl Heap {
     }
 
     /// Keeps atom `id` until the compilation holding it releases it; an atom
-    /// already held (or pinned) is not held twice.
+    /// already held (or pinned, including ROM atoms) is not held twice.
     fn hold_atom(&mut self, id: StringId) {
+        #[cfg(feature = "rom-realm")]
+        if self.strings.is_rom(id.0) {
+            return;
+        }
+        #[cfg(feature = "rom-realm")]
+        let record = self.strings.get_ram_mut(id.0);
+        #[cfg(not(feature = "rom-realm"))]
         let record = self.strings.get_mut(id.0);
         if record.keep == AtomKeep::Weak {
             record.keep = AtomKeep::Held;
@@ -1275,6 +1392,14 @@ impl Heap {
 
     /// Keeps atom `id` for the heap's lifetime.
     pub fn pin_atom(&mut self, id: StringId) {
+        #[cfg(feature = "rom-realm")]
+        if self.strings.is_rom(id.0) {
+            debug_assert!(self.strings.rom_ref(id.0).is_atom);
+            return;
+        }
+        #[cfg(feature = "rom-realm")]
+        let record = self.strings.get_ram_mut(id.0);
+        #[cfg(not(feature = "rom-realm"))]
         let record = self.strings.get_mut(id.0);
         debug_assert!(record.is_atom, "pinning a string that is not an atom");
         if record.keep != AtomKeep::Pinned {
@@ -1318,6 +1443,9 @@ impl Heap {
     pub(crate) fn release_held_atoms(&mut self, mark: usize) {
         for position in mark..self.held_atoms.len() {
             let id = self.held_atoms[position];
+            #[cfg(feature = "rom-realm")]
+            let record = self.strings.get_ram_mut(id.0);
+            #[cfg(not(feature = "rom-realm"))]
             let record = self.strings.get_mut(id.0);
             if record.keep == AtomKeep::Held {
                 record.keep = AtomKeep::Weak;
@@ -1353,7 +1481,7 @@ impl Heap {
             self.retain_atom(string);
             return Ok(string);
         }
-        let repr = record.repr().clone();
+        let repr = record.repr().to_owned_repr();
         self.intern_repr(repr)
     }
 

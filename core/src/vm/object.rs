@@ -567,7 +567,7 @@ pub(crate) fn array_index(heap: &crate::Heap, key: PropertyKey) -> Option<u32> {
         KeyKind::Index(index) => Some(index),
         KeyKind::String(id) => {
             // A key is an atom, never a rope.
-            let index = heap.strings.get(id.0).array_index;
+            let index = heap.strings.array_index_of(id.0);
             (index != NONE).then_some(index)
         }
         KeyKind::Symbol(_) => None,

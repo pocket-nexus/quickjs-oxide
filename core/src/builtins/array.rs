@@ -510,7 +510,7 @@ pub(super) fn shift(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     if plain_writable(cx, object) && length <= u64::from(u32::MAX) {
         // Dense: move the elements down in place.
         let length = length as u32;
-        let elements = cx.heap.header(object).elements();
+        let elements = cx.heap.cow_elements(object);
         let count = length.min(elements.len) as usize;
         let slice = cx.heap.values.slice_mut(elements);
         slice.copy_within(1..count, 0);
@@ -569,6 +569,7 @@ pub(super) fn reverse(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
         let elements = cx.heap.header(object).elements();
         let count = (length as u32).min(elements.len) as usize;
         if count as u64 == length {
+            let elements = cx.heap.cow_elements(object);
             cx.heap.values.slice_mut(elements)[..count].reverse();
             return Ok(Value::object(object));
         }

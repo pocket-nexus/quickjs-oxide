@@ -53,6 +53,7 @@ memory and measurement:
       --stack-limit N   registers the register file may hold
       --gc-stats        print the collector's statistics at exit
       --memory-report   print the memory report at exit
+      --rom-realm       boot from the ROM-resident initial realm (rom-realm build)
       --ic-stats        print the inline-cache report at exit (ic-stats build)
       --gc-stress=N     collect before every N-th allocation (gc-stress build)
       --disassemble     print the register code of FILE and exit
@@ -96,6 +97,7 @@ struct Options {
     stack_limit: Option<u32>,
     gc_stats: bool,
     memory_report: bool,
+    rom_realm: bool,
     ic_stats: bool,
     gc_stress: Option<u32>,
     disassemble: bool,
@@ -173,6 +175,12 @@ fn parse_and_run(args: &[String]) -> Result<ExitCode, String> {
             "--std" => options.std = true,
             "--gc-stats" => options.gc_stats = true,
             "--memory-report" => options.memory_report = true,
+            "--rom-realm" => {
+                if !Runtime::ROM_REALM_AVAILABLE {
+                    return Err("--rom-realm needs a build with the rom-realm feature".into());
+                }
+                options.rom_realm = true;
+            }
             "--ic-stats" => {
                 if !Runtime::IC_STATS_AVAILABLE {
                     return Err("--ic-stats needs a build with the ic-stats feature".into());
@@ -256,7 +264,7 @@ fn parse_and_run(args: &[String]) -> Result<ExitCode, String> {
     }
 
     if quit {
-        let runtime = Runtime::with_host(SystemHost::default(), options.runtime_options());
+        let runtime = make_runtime(&options);
         drop(runtime.context());
         return Ok(ExitCode::SUCCESS);
     }
@@ -411,9 +419,18 @@ fn is_module_file(filename: &str, source: &[u8]) -> bool {
     filename.ends_with(".mjs") || quickjs_detect_module_bytes(source)
 }
 
+fn make_runtime(options: &Options) -> Runtime {
+    #[cfg(feature = "rom-realm")]
+    if options.rom_realm {
+        return Runtime::with_host_from_rom(SystemHost::default(), options.runtime_options());
+    }
+    let _ = options.rom_realm;
+    Runtime::with_host(SystemHost::default(), options.runtime_options())
+}
+
 fn evaluate(request: &EvaluationRequest) -> ExitCode {
     let options = &request.options;
-    let runtime = Runtime::with_host(SystemHost::default(), options.runtime_options());
+    let runtime = make_runtime(options);
     let mut context = runtime.context();
     let setup = (|| -> Result<(), RuntimeError> {
         runtime.set_debug_info_mode(options.debug_info)?;

@@ -12,6 +12,8 @@ use alloc::vec::Vec;
 use core::mem;
 
 use super::gc::Room;
+#[cfg(feature = "rom-realm")]
+use super::hash::FxHashMap;
 
 /// A record stored in an [`Arena`].
 pub trait Record {
@@ -55,6 +57,9 @@ pub fn grown_capacity(mut capacity: usize, needed: usize, unit: usize) -> usize 
 }
 
 pub struct Arena<T> {
+    /// Starting global index of dynamic RAM slots (0 when no ROM prefix).
+    #[cfg(feature = "rom-realm")]
+    base: u32,
     records: Vec<T>,
     live: Vec<u64>,
     marks: Vec<u64>,
@@ -85,6 +90,8 @@ impl<T: Record> Default for Arena<T> {
 impl<T: Record> Arena<T> {
     pub fn new() -> Self {
         Arena {
+            #[cfg(feature = "rom-realm")]
+            base: 0,
             records: Vec::new(),
             live: Vec::new(),
             marks: Vec::new(),
@@ -97,18 +104,67 @@ impl<T: Record> Arena<T> {
         }
     }
 
+    /// Creates a dynamic RAM arena whose indices start after `base` ROM slots.
+    #[cfg(feature = "rom-realm")]
+    pub fn with_base(base: u32) -> Self {
+        Arena {
+            base,
+            ..Self::new()
+        }
+    }
+
+    #[inline(always)]
+    pub const fn base(&self) -> u32 {
+        #[cfg(feature = "rom-realm")]
+        {
+            self.base
+        }
+        #[cfg(not(feature = "rom-realm"))]
+        {
+            0
+        }
+    }
+
+    #[inline(always)]
+    pub const fn is_rom(&self, index: u32) -> bool {
+        #[cfg(feature = "rom-realm")]
+        {
+            index < self.base
+        }
+        #[cfg(not(feature = "rom-realm"))]
+        {
+            let _ = index;
+            false
+        }
+    }
+
+    #[inline(always)]
+    pub const fn is_rom_unmodified(&self, _index: u32) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub const fn rom_len(&self) -> usize {
+        self.base() as usize
+    }
+
+    #[inline(always)]
+    pub const fn cow_count(&self) -> usize {
+        0
+    }
+
     /// Stores `value` in the lowest free slot, or past the last one. Returns
-    /// its index. A growth step is charged to `room`.
+    /// its global index. A growth step is charged to `room`.
     #[inline(always)]
     pub fn alloc(&mut self, value: T, room: &mut Room) -> u32 {
         self.extra += value.extra_bytes();
         self.live_count += 1;
         if self.free_count != 0 {
-            let index = self.take_free();
-            self.records[index as usize] = value;
-            return index;
+            let local = self.take_free();
+            self.records[local as usize] = value;
+            return self.base() + local;
         }
-        self.push(value, room)
+        self.base() + self.push(value, room)
     }
 
     /// The slots of word `word` that are not reusable: live, or quarantined.
@@ -179,7 +235,12 @@ impl<T: Record> Arena<T> {
 
     #[inline]
     pub fn is_live(&self, index: u32) -> bool {
-        let (word, mask) = bit(index);
+        #[cfg(feature = "rom-realm")]
+        if index < self.base {
+            return true;
+        }
+        let local = index - self.base();
+        let (word, mask) = bit(local);
         self.live.get(word).is_some_and(|bits| bits & mask != 0)
     }
 
@@ -199,24 +260,27 @@ impl<T: Record> Arena<T> {
     #[track_caller]
     pub fn get(&self, index: u32) -> &T {
         self.check(index);
-        &self.records[index as usize]
+        &self.records[(index - self.base()) as usize]
     }
 
     #[inline]
     #[track_caller]
     pub fn get_mut(&mut self, index: u32) -> &mut T {
         self.check(index);
-        &mut self.records[index as usize]
+        let local = (index - self.base()) as usize;
+        &mut self.records[local]
     }
 
     /// Frees one record: poisons it, clears its live bit and returns it.
     #[track_caller]
     pub fn free(&mut self, index: u32) -> T {
+        assert!(index >= self.base(), "cannot free ROM index {index}");
         assert!(self.is_live(index), "double free of index {index}");
-        let record = mem::replace(&mut self.records[index as usize], T::vacant());
+        let local = index - self.base();
+        let record = mem::replace(&mut self.records[local as usize], T::vacant());
         self.extra -= record.extra_bytes();
         self.live_count -= 1;
-        let (word, mask) = bit(index);
+        let (word, mask) = bit(local);
         self.live[word] &= !mask;
         self.free_count += 1;
         self.cursor = self.cursor.min(word);
@@ -263,8 +327,13 @@ impl<T: Record> Arena<T> {
     #[inline]
     #[track_caller]
     pub fn mark(&mut self, index: u32) -> bool {
+        #[cfg(feature = "rom-realm")]
+        if index < self.base {
+            return false;
+        }
         self.check(index);
-        let (word, mask) = bit(index);
+        let local = index - self.base();
+        let (word, mask) = bit(local);
         let bits = &mut self.marks[word];
         let fresh = *bits & mask == 0;
         *bits |= mask;
@@ -273,7 +342,12 @@ impl<T: Record> Arena<T> {
 
     #[inline]
     pub fn is_marked(&self, index: u32) -> bool {
-        let (word, mask) = bit(index);
+        #[cfg(feature = "rom-realm")]
+        if index < self.base {
+            return true;
+        }
+        let local = index - self.base();
+        let (word, mask) = bit(local);
         self.marks.get(word).is_some_and(|bits| bits & mask != 0)
     }
 
@@ -303,11 +377,11 @@ impl<T: Record> Arena<T> {
             while garbage != 0 {
                 let high = 63 - garbage.leading_zeros();
                 garbage &= !(1u64 << high);
-                let index = word as u32 * 64 + high;
-                let record = mem::replace(&mut self.records[index as usize], T::vacant());
+                let local = word as u32 * 64 + high;
+                let record = mem::replace(&mut self.records[local as usize], T::vacant());
                 self.extra -= record.extra_bytes();
                 freed += 1;
-                dead(index, record);
+                dead(self.base() + local, record);
             }
         }
         self.live_count -= freed;
@@ -365,9 +439,10 @@ impl<T: Record> Arena<T> {
         self.quarantine.shrink_to(words);
     }
 
-    /// Live indices in ascending order.
+    /// Live RAM indices in ascending order.
     pub fn live_indices(&self) -> impl Iterator<Item = u32> + '_ {
-        self.live.iter().enumerate().flat_map(|(word, &bits)| {
+        let base = self.base();
+        self.live.iter().enumerate().flat_map(move |(word, &bits)| {
             let mut bits = bits;
             core::iter::from_fn(move || {
                 if bits == 0 {
@@ -375,14 +450,17 @@ impl<T: Record> Arena<T> {
                 }
                 let low = bits.trailing_zeros();
                 bits &= bits - 1;
-                Some(word as u32 * 64 + low)
+                Some(base + word as u32 * 64 + low)
             })
         })
     }
 
-    /// Free indices below the last slot, including quarantined ones.
+    /// Free RAM indices below the last slot, including quarantined ones.
     pub fn free_indices(&self) -> impl Iterator<Item = u32> + '_ {
-        (0..self.records.len() as u32).filter(|&index| !self.is_live(index))
+        let base = self.base();
+        (0..self.records.len() as u32)
+            .map(move |local| base + local)
+            .filter(|&index| !self.is_live(index))
     }
 
     /// Debug check: the free count and the cursor agree with the bitmap.
@@ -397,8 +475,9 @@ impl<T: Record> Arena<T> {
                 .map(|bits| bits.count_ones() as usize)
                 .sum::<usize>();
         }
+        let base = self.base();
         let below_cursor = (0..(self.cursor * 64).min(self.records.len()) as u32)
-            .filter(|&index| !self.is_live(index))
+            .filter(|&local| !self.is_live(base + local))
             .count();
         #[cfg(feature = "gc-stress")]
         let below_cursor = below_cursor
@@ -410,14 +489,232 @@ impl<T: Record> Arena<T> {
 
     /// Debug check: the live and mark bitmaps agree.
     pub fn marks_equal_live(&self) -> Option<u32> {
+        let base = self.base();
         self.live
             .iter()
             .zip(&self.marks)
             .enumerate()
             .find_map(|(word, (live, marks))| {
                 let diff = live ^ marks;
-                (diff != 0).then(|| word as u32 * 64 + diff.trailing_zeros())
+                (diff != 0).then(|| base + word as u32 * 64 + diff.trailing_zeros())
             })
+    }
+}
+
+/// Without `rom-realm`, every arena is a plain dynamic [`Arena`].
+#[cfg(not(feature = "rom-realm"))]
+pub type CowArena<T> = Arena<T>;
+
+/// Split ROM + RAM arena with lazy Copy-on-Write for `Copy` records
+/// (`ObjectHeader`, `FunctionRecord`, `SymbolRecord`, `ValidityCell`).
+///
+/// Indices `0..rom.len()` reside in Flash (`.rodata`); indices `>= rom.len()`
+/// reside in the dynamic RAM [`Arena`]. Unmodified ROM entries allocate zero
+/// RAM (even the dirty bitmap is lazily allocated on the first ROM write).
+#[cfg(feature = "rom-realm")]
+pub struct CowArena<T: 'static> {
+    rom: &'static [T],
+    /// Lazily allocated bitset marking which ROM indices have been copied into
+    /// `cow`. Empty while no ROM entry has been modified.
+    dirty: Vec<u64>,
+    cow: FxHashMap<u32, T>,
+    ram: Arena<T>,
+}
+
+#[cfg(feature = "rom-realm")]
+impl<T: Record + Copy + 'static> Default for CowArena<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "rom-realm")]
+impl<T: Record + Copy + 'static> CowArena<T> {
+    pub fn new() -> Self {
+        CowArena {
+            rom: &[],
+            dirty: Vec::new(),
+            cow: FxHashMap::default(),
+            ram: Arena::new(),
+        }
+    }
+
+    pub fn from_rom(rom: &'static [T]) -> Self {
+        let base = u32::try_from(rom.len()).expect("ROM arena overflow");
+        CowArena {
+            rom,
+            dirty: Vec::new(),
+            cow: FxHashMap::default(),
+            ram: Arena::with_base(base),
+        }
+    }
+
+    #[inline(always)]
+    pub fn rom_len(&self) -> usize {
+        self.rom.len()
+    }
+
+    #[inline(always)]
+    pub fn is_rom(&self, index: u32) -> bool {
+        (index as usize) < self.rom.len()
+    }
+
+    #[inline(always)]
+    pub fn is_rom_dirty(&self, index: u32) -> bool {
+        if self.dirty.is_empty() {
+            return false;
+        }
+        let (word, mask) = bit(index);
+        self.dirty[word] & mask != 0
+    }
+
+    #[inline(always)]
+    pub fn is_rom_unmodified(&self, index: u32) -> bool {
+        self.is_rom(index) && !self.is_rom_dirty(index)
+    }
+
+    #[inline(always)]
+    pub fn alloc(&mut self, value: T, room: &mut Room) -> u32 {
+        self.ram.alloc(value, room)
+    }
+
+    pub fn growth_bytes(&self, count: usize) -> usize {
+        self.ram.growth_bytes(count)
+    }
+
+    #[inline]
+    pub fn is_live(&self, index: u32) -> bool {
+        if self.is_rom(index) {
+            true
+        } else {
+            self.ram.is_live(index)
+        }
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn get(&self, index: u32) -> &T {
+        if (index as usize) < self.rom.len() {
+            if self.is_rom_dirty(index) {
+                &self.cow[&index]
+            } else {
+                &self.rom[index as usize]
+            }
+        } else {
+            self.ram.get(index)
+        }
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn get_mut(&mut self, index: u32) -> &mut T {
+        if (index as usize) < self.rom.len() {
+            self.cow_mut(index)
+        } else {
+            self.ram.get_mut(index)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cow_mut(&mut self, index: u32) -> &mut T {
+        if self.dirty.is_empty() {
+            self.dirty.resize(self.rom.len().div_ceil(64), 0);
+        }
+        let (word, mask) = bit(index);
+        if self.dirty[word] & mask == 0 {
+            self.dirty[word] |= mask;
+            self.cow.insert(index, self.rom[index as usize]);
+        }
+        self.cow.get_mut(&index).expect("CoW entry just inserted")
+    }
+
+    #[track_caller]
+    pub fn free(&mut self, index: u32) -> T {
+        self.ram.free(index)
+    }
+
+    pub fn live_count(&self) -> usize {
+        self.rom.len() + self.ram.live_count()
+    }
+
+    pub fn ram_live_count(&self) -> usize {
+        self.ram.live_count()
+    }
+
+    pub fn slot_count(&self) -> usize {
+        self.rom.len() + self.ram.slot_count()
+    }
+
+    pub fn ram_slot_count(&self) -> usize {
+        self.ram.slot_count()
+    }
+
+    pub fn cow_count(&self) -> usize {
+        self.cow.len()
+    }
+
+    pub fn cow_iter(&self) -> impl Iterator<Item = (u32, &T)> + '_ {
+        self.cow.iter().map(|(&index, record)| (index, record))
+    }
+
+    fn cow_bytes(&self) -> usize {
+        self.dirty.capacity() * 8 + self.cow.capacity() * (mem::size_of::<(u32, T)>() + 1)
+    }
+
+    /// Dynamic RAM bytes reserved by this arena (RAM records, bitmaps, and CoW
+    /// overlay). Excludes read-only Flash ROM storage.
+    pub fn bytes(&self) -> usize {
+        self.ram.bytes() + self.cow_bytes()
+    }
+
+    /// Dynamic RAM bytes held by live RAM records and CoW'd ROM records.
+    pub fn used_bytes(&self) -> usize {
+        self.ram.used_bytes() + self.cow.len() * mem::size_of::<T>()
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn mark(&mut self, index: u32) -> bool {
+        if self.is_rom(index) {
+            false
+        } else {
+            self.ram.mark(index)
+        }
+    }
+
+    #[inline]
+    pub fn is_marked(&self, index: u32) -> bool {
+        if self.is_rom(index) {
+            true
+        } else {
+            self.ram.is_marked(index)
+        }
+    }
+
+    pub fn clear_marks(&mut self) {
+        self.ram.clear_marks();
+    }
+
+    pub fn sweep(&mut self, dead: impl FnMut(u32, T)) -> usize {
+        self.ram.sweep(dead)
+    }
+
+    /// Live RAM indices in ascending order (excludes ROM records).
+    pub fn live_indices(&self) -> impl Iterator<Item = u32> + '_ {
+        self.ram.live_indices()
+    }
+
+    pub fn free_indices(&self) -> impl Iterator<Item = u32> + '_ {
+        self.ram.free_indices()
+    }
+
+    pub fn free_count_matches(&self) -> bool {
+        self.ram.free_count_matches()
+    }
+
+    pub fn marks_equal_live(&self) -> Option<u32> {
+        self.ram.marks_equal_live()
     }
 }
 

@@ -16,9 +16,8 @@
 use alloc::{vec, vec::Vec};
 use core::fmt;
 
-use super::arena::Arena;
 use super::hash::FxHashMap;
-use super::string::{StringRecord, StringRepr};
+use super::string::{StringArena, StringRepr, StringSlice};
 use crate::value::{StringId, SymbolId, Value};
 
 const INDEX_TAG: u32 = 1 << 31;
@@ -125,6 +124,9 @@ const OVERFLOW: u32 = 1 << 31;
 /// string; an entry is 8 bytes.
 #[derive(Default)]
 pub struct AtomTable {
+    /// Sorted `(content_hash, id)` table for ROM atoms in Flash (`.rodata`).
+    #[cfg(feature = "rom-realm")]
+    rom: &'static [(u32, StringId)],
     buckets: FxHashMap<u32, u32>,
     collisions: Vec<Vec<StringId>>,
     /// Collision lists no bucket uses.
@@ -133,28 +135,64 @@ pub struct AtomTable {
 }
 
 impl AtomTable {
-    pub fn find(
-        &self,
-        strings: &Arena<StringRecord>,
-        repr: &StringRepr,
-        hash: u32,
-    ) -> Option<StringId> {
-        self.find_by(hash, |id| strings.get(id.0).flat() == Some(repr))
+    #[cfg(feature = "rom-realm")]
+    pub fn from_rom(rom: &'static [(u32, StringId)]) -> Self {
+        AtomTable {
+            rom,
+            ..AtomTable::default()
+        }
+    }
+
+    #[cfg(feature = "rom-realm")]
+    pub fn rom_len(&self) -> usize {
+        self.rom.len()
+    }
+
+    #[cfg(not(feature = "rom-realm"))]
+    pub const fn rom_len(&self) -> usize {
+        0
+    }
+
+    #[cfg(feature = "rom-realm")]
+    #[inline]
+    fn find_rom(&self, hash: u32, matches: impl Fn(&StringId) -> bool) -> Option<StringId> {
+        if self.rom.is_empty() {
+            return None;
+        }
+        let mut pos = self.rom.partition_point(|&(h, _)| h < hash);
+        while pos < self.rom.len() && self.rom[pos].0 == hash {
+            let id = self.rom[pos].1;
+            if matches(&id) {
+                return Some(id);
+            }
+            pos += 1;
+        }
+        None
+    }
+
+    pub fn find(&self, strings: &StringArena, repr: &StringRepr, hash: u32) -> Option<StringId> {
+        let needle = repr.as_slice();
+        self.find_by(hash, |id| strings.flat_of(id.0) == Some(needle))
     }
 
     /// [`Self::find`] for the content of a one-byte representation.
     pub fn find_one_byte(
         &self,
-        strings: &Arena<StringRecord>,
+        strings: &StringArena,
         bytes: &[u8],
         hash: u32,
     ) -> Option<StringId> {
-        self.find_by(hash, |id| {
-            matches!(strings.get(id.0).flat(), Some(StringRepr::OneByte(atom)) if **atom == *bytes)
-        })
+        self.find_by(
+            hash,
+            |id| matches!(strings.flat_of(id.0), Some(StringSlice::OneByte(atom)) if atom == bytes),
+        )
     }
 
     fn find_by(&self, hash: u32, matches: impl Fn(&StringId) -> bool) -> Option<StringId> {
+        #[cfg(feature = "rom-realm")]
+        if let Some(id) = self.find_rom(hash, &matches) {
+            return Some(id);
+        }
         let bucket = *self.buckets.get(&hash)?;
         if bucket & OVERFLOW == 0 {
             let id = StringId(bucket);
@@ -220,15 +258,19 @@ impl AtomTable {
     }
 
     pub fn len(&self) -> usize {
-        self.count
+        self.rom_len() + self.count
     }
 
     pub fn is_empty(&self) -> bool {
-        self.count == 0
+        self.len() == 0
     }
 
     pub fn ids(&self) -> impl Iterator<Item = StringId> + '_ {
-        self.buckets.values().flat_map(move |&bucket| {
+        #[cfg(feature = "rom-realm")]
+        let rom_ids = self.rom.iter().map(|&(_, id)| id);
+        #[cfg(not(feature = "rom-realm"))]
+        let rom_ids = core::iter::empty::<StringId>();
+        rom_ids.chain(self.buckets.values().flat_map(move |&bucket| {
             let ids: &[StringId] = if bucket & OVERFLOW == 0 {
                 &[]
             } else {
@@ -236,7 +278,7 @@ impl AtomTable {
             };
             let single = (bucket & OVERFLOW == 0).then_some(StringId(bucket));
             single.into_iter().chain(ids.iter().copied())
-        })
+        }))
     }
 
     /// Approximate bytes of the table itself (not the string records).

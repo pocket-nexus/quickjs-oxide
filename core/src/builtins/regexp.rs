@@ -20,7 +20,7 @@ use super::{
 };
 use crate::heap::HeapError;
 use crate::heap::object::{InternalTag, ObjectKind};
-use crate::heap::string::StringRepr;
+use crate::heap::string::StringSlice;
 use crate::runtime::{Intrinsic, Names, WellKnown};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, StringId, Value};
@@ -367,16 +367,16 @@ pub(super) fn source(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
 /// each accessor's slot and getter, and the keys.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RegExpFlagCache {
-    shape: crate::value::ShapeId,
-    slots: [u32; 8],
-    getters: [ObjectId; 8],
-    keys: [crate::PropertyKey; 8],
+    pub(crate) shape: crate::value::ShapeId,
+    pub(crate) slots: [u32; 8],
+    pub(crate) getters: [ObjectId; 8],
+    pub(crate) keys: [crate::PropertyKey; 8],
     /// `exec`'s slot and the intrinsic `exec`.
-    exec_slot: u32,
-    exec: ObjectId,
+    pub(crate) exec_slot: u32,
+    pub(crate) exec: ObjectId,
     /// The slots of `@@match`, `@@matchAll`, `@@replace`, `@@search` and
     /// `@@split`.
-    symbol_slots: [(crate::SymbolId, u32); 5],
+    pub(crate) symbol_slots: [(crate::SymbolId, u32); 5],
 }
 
 /// Records the flag accessors once every builtin is installed.
@@ -593,15 +593,15 @@ fn run(
     start: usize,
 ) -> Result<Option<RegExpMatch>, Throw> {
     let compiled = cx.heap.regexps.program(program);
-    let result = match &cx.heap.string(string).repr() {
-        StringRepr::OneByte(bytes) => oxide_regexp::execute_latin1_with_interrupt(
+    let result = match cx.heap.string(string).repr() {
+        StringSlice::OneByte(bytes) => oxide_regexp::execute_latin1_with_interrupt(
             &cx.host.regexp_scratch,
             compiled,
             bytes,
             start,
             || false,
         ),
-        StringRepr::TwoByte(units) => {
+        StringSlice::TwoByte(units) => {
             oxide_regexp::execute(&cx.host.regexp_scratch, compiled, units, start)
         }
     };

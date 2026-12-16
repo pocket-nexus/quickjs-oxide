@@ -27,7 +27,7 @@ use crate::builtins::Native;
 use crate::bytecode::opcode::global as global_flags;
 use crate::bytecode::{Capture, CodeStore, CodeUnit, CodeUnitId, Insn, Opcode, UnitRef, flags};
 use crate::heap::Heap;
-use crate::heap::arena::Arena;
+use crate::heap::arena::CowArena;
 use crate::heap::atom::PropertyKey;
 use crate::heap::object::{FunctionRecord, NONE, ObjectHeader, ObjectKind};
 use crate::heap::values::ValueHeap;
@@ -357,7 +357,7 @@ fn rare_op(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: Insn) -> Resul
             let value = reg(cx, insn.b);
             let id = object.as_object().expect("a literal object");
             let slot = u32::from(insn.c);
-            if cx.heap.shape(cx.heap.shape_of(id)).width > slot {
+            if cx.heap.shape_width(cx.heap.shape_of(id)) > slot {
                 cx.heap.set_slot(id, slot, value);
             } else {
                 property::define(cx, id, insn.key(), value)?;
@@ -1173,8 +1173,8 @@ fn cell(value: Value) -> ScopeId {
 /// The cell of capture `index` of the running function.
 #[inline(always)]
 fn captured_cell(
-    objects: &Arena<ObjectHeader>,
-    functions: &Arena<FunctionRecord>,
+    objects: &CowArena<ObjectHeader>,
+    functions: &CowArena<FunctionRecord>,
     values: &ValueHeap,
     function: ObjectId,
     index: u32,
@@ -1560,7 +1560,7 @@ fn learn_receiver_size(cx: &mut Cx<'_>, done: &Frame) {
     let Some(receiver) = cx.heap.vm.registers[done.base as usize].as_object() else {
         return;
     };
-    let width = cx.heap.shape(cx.heap.shape_of(receiver)).width;
+    let width = cx.heap.shape_width(cx.heap.shape_of(receiver));
     if width <= MIN_OPEN_SLOTS {
         return;
     }
@@ -2793,6 +2793,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                                 // A hole defers to the chain unless no prototype
                                 // can intercept it.
                                 if (index as u32) < elements.len.min(length)
+                                    && !cx.heap.values.is_rom(elements.start)
                                     && (cx.heap.holes_writable
                                         || !cx.heap.values.get(elements, index as u32).is_empty())
                                 {
@@ -2840,9 +2841,11 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             && entry.w2 & u32::from(PropertyFlags::WRITABLE) != 0
                         {
                             let start = cx.heap.objects.get(entry.w3).slots_start;
-                            cx.heap.values.set_at(start + entry.w1, value);
-                            cx.heap.ics.count_hit(IcKind::Global);
-                            continue 'dispatch;
+                            if !cx.heap.values.is_rom(start) {
+                                cx.heap.values.set_at(start + entry.w1, value);
+                                cx.heap.ics.count_hit(IcKind::Global);
+                                continue 'dispatch;
+                            }
                         }
                         set_global(cx, *insn, value, unit.has(flags::STRICT), site)
                     }

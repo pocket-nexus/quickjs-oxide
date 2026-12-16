@@ -250,6 +250,10 @@ impl Default for Runtime {
 }
 
 impl Runtime {
+    /// Whether this build includes the Flash/ROM-resident initial realm
+    /// (`rom-realm` feature).
+    pub const ROM_REALM_AVAILABLE: bool = cfg!(feature = "rom-realm");
+
     /// A runtime with the default host and options.
     pub fn new() -> Self {
         Self::with_options(RuntimeOptions::default())
@@ -259,10 +263,35 @@ impl Runtime {
         Self::with_host(SystemHost, options)
     }
 
+    /// A runtime booted directly from the build-time generated Flash/ROM
+    /// initial realm, with the default host and options.
+    #[cfg(feature = "rom-realm")]
+    pub fn from_rom() -> Self {
+        Self::with_options_from_rom(RuntimeOptions::default())
+    }
+
+    /// [`Runtime::from_rom`] with custom runtime options.
+    #[cfg(feature = "rom-realm")]
+    pub fn with_options_from_rom(options: RuntimeOptions) -> Self {
+        Self::with_host_from_rom(SystemHost, options)
+    }
+
+    /// [`Runtime::from_rom`] over a custom `host` and `options`.
+    #[cfg(feature = "rom-realm")]
+    pub fn with_host_from_rom(host: impl Host + 'static, options: RuntimeOptions) -> Self {
+        let core = oxide_rom::with_host(options, Box::new(Hosted(host)))
+            .expect("the ROM realm fits any heap cap the options allow");
+        Self::finish_init(core)
+    }
+
     /// A runtime over `host` (the clock, the time zone, output, files).
     pub fn with_host(host: impl Host + 'static, options: RuntimeOptions) -> Self {
-        let mut core = oxide_core::Runtime::with_host(options, Box::new(Hosted(host)))
+        let core = oxide_core::Runtime::with_host(options, Box::new(Hosted(host)))
             .expect("the initial realm fits any heap cap the options allow");
+        Self::finish_init(core)
+    }
+
+    fn finish_init(mut core: oxide_core::Runtime) -> Self {
         core.set_waiter(super::waiter::ProcessWaiter::shared());
         core.set_compiler(super::compile::compile_for_core);
         core.set_module_host(oxide_core::vm::module::ModuleHost {

@@ -525,7 +525,7 @@ pub(crate) fn set_cached(
                 Some((slot, property))
                     if !heap.is_dictionary(object)
                         && property == PropertyFlags::DEFAULT
-                        && heap.shape(after).parent == Some(before) =>
+                        && heap.shape_parent(after) == Some(before) =>
                 {
                     // The object is in a register; the cell guards the
                     // chain the write consulted.

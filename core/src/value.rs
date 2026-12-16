@@ -159,6 +159,12 @@ impl Value {
         self.0
     }
 
+    /// Reconstructs a `Value` from raw bits produced by the ROM generator.
+    #[inline]
+    pub(crate) const fn from_raw_bits(bits: u64) -> Value {
+        Value(bits)
+    }
+
     #[inline]
     pub fn kind(self) -> Kind {
         let tag = (self.0 >> TAG_SHIFT) as u32;

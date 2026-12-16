@@ -34,6 +34,8 @@ gc-stress = ["quickjs-oxide/gc-stress"]
 ic-stats = ["quickjs-oxide/ic-stats"]
 # Every function lowered with its temporaries in spill slots past the second.
 register-stress = ["quickjs-oxide/register-stress"]
+# `qjs --rom-realm`: boot from the Flash/ROM-resident initial realm.
+rom-realm = ["quickjs-oxide/rom-realm"]
 
 # `cargo binstall` fetches the archives that .github/workflows/release.yml
 # attaches to each `v*` GitHub Release.

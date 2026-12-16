@@ -2,8 +2,14 @@
 
 use alloc::{boxed::Box, vec::Vec};
 
-use super::arena::{Arena, Record};
+use super::arena::{Arena, CowArena, Record};
+#[cfg(feature = "rom-realm")]
+use super::gc::Room;
+#[cfg(feature = "rom-realm")]
+use super::hash::FxHashMap;
 use super::values::Range;
+#[cfg(feature = "rom-realm")]
+use crate::rom::RomInternal;
 use crate::value::{ShapeId, Value};
 
 /// Sentinel for an absent index in a `u32` payload field.
@@ -415,9 +421,237 @@ impl Internal {
     }
 }
 
+#[cfg(not(feature = "rom-realm"))]
+pub type InternalArena = Arena<Internal>;
+
+#[cfg(not(feature = "rom-realm"))]
+impl Arena<Internal> {
+    #[inline]
+    pub fn tag_of(&self, index: u32) -> InternalTag {
+        self.get(index).tag
+    }
+
+    #[inline]
+    pub fn slot_of(&self, index: u32, slot: usize) -> Value {
+        self.get(index).slots[slot]
+    }
+}
+
+/// Split ROM + RAM internal-payload arena with lazy Copy-on-Write.
+#[cfg(feature = "rom-realm")]
+pub struct InternalArena {
+    rom: &'static [RomInternal],
+    rom_slots: &'static [Value],
+    cow: FxHashMap<u32, Internal>,
+    ram: Arena<Internal>,
+}
+
+#[cfg(feature = "rom-realm")]
+impl Default for InternalArena {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "rom-realm")]
+impl InternalArena {
+    pub fn new() -> Self {
+        InternalArena {
+            rom: &[],
+            rom_slots: &[],
+            cow: FxHashMap::default(),
+            ram: Arena::new(),
+        }
+    }
+
+    pub fn from_rom(rom: &'static [RomInternal], rom_slots: &'static [Value]) -> Self {
+        let base = u32::try_from(rom.len()).expect("ROM internal arena overflow");
+        InternalArena {
+            rom,
+            rom_slots,
+            cow: FxHashMap::default(),
+            ram: Arena::with_base(base),
+        }
+    }
+
+    #[inline(always)]
+    pub fn rom_len(&self) -> usize {
+        self.rom.len()
+    }
+
+    #[inline(always)]
+    pub fn is_rom(&self, index: u32) -> bool {
+        (index as usize) < self.rom.len()
+    }
+
+    #[inline]
+    pub fn tag_of(&self, index: u32) -> InternalTag {
+        if (index as usize) < self.rom.len() {
+            if let Some(record) = self.cow.get(&index) {
+                record.tag
+            } else {
+                self.rom[index as usize].tag
+            }
+        } else {
+            self.ram.get(index).tag
+        }
+    }
+
+    #[inline]
+    pub fn slot_of(&self, index: u32, slot: usize) -> Value {
+        if (index as usize) < self.rom.len() {
+            if let Some(record) = self.cow.get(&index) {
+                record.slots[slot]
+            } else {
+                let r = self.rom[index as usize];
+                self.rom_slots[r.slots_start as usize + slot]
+            }
+        } else {
+            self.ram.get(index).slots[slot]
+        }
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn get(&self, index: u32) -> &Internal {
+        if (index as usize) < self.rom.len() {
+            self.cow
+                .get(&index)
+                .expect("direct &Internal borrow on unmodified ROM internal")
+        } else {
+            self.ram.get(index)
+        }
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn get_mut(&mut self, index: u32) -> &mut Internal {
+        if (index as usize) < self.rom.len() {
+            self.cow_mut(index)
+        } else {
+            self.ram.get_mut(index)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cow_mut(&mut self, index: u32) -> &mut Internal {
+        self.cow.entry(index).or_insert_with(|| {
+            let r = self.rom[index as usize];
+            let start = r.slots_start as usize;
+            let slots = self.rom_slots[start..start + r.slots_len as usize].to_vec();
+            Internal {
+                tag: r.tag,
+                slots,
+                data: InternalData::None,
+            }
+        })
+    }
+
+    #[inline(always)]
+    pub fn alloc(&mut self, value: Internal, room: &mut Room) -> u32 {
+        self.ram.alloc(value, room)
+    }
+
+    pub fn growth_bytes(&self, count: usize) -> usize {
+        self.ram.growth_bytes(count)
+    }
+
+    #[inline]
+    pub fn is_live(&self, index: u32) -> bool {
+        if self.is_rom(index) {
+            true
+        } else {
+            self.ram.is_live(index)
+        }
+    }
+
+    pub fn live_count(&self) -> usize {
+        self.rom.len() + self.ram.live_count()
+    }
+
+    pub fn ram_live_count(&self) -> usize {
+        self.ram.live_count()
+    }
+
+    pub fn slot_count(&self) -> usize {
+        self.rom.len() + self.ram.slot_count()
+    }
+
+    pub fn ram_slot_count(&self) -> usize {
+        self.ram.slot_count()
+    }
+
+    pub fn cow_count(&self) -> usize {
+        self.cow.len()
+    }
+
+    pub fn cow_iter(&self) -> impl Iterator<Item = (u32, &Internal)> + '_ {
+        self.cow.iter().map(|(&index, record)| (index, record))
+    }
+
+    fn cow_bytes(&self) -> usize {
+        self.cow.capacity() * (size_of::<(u32, Internal)>() + 1)
+            + self.cow.values().map(Internal::owned_bytes).sum::<usize>()
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.ram.bytes() + self.cow_bytes()
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.ram.used_bytes()
+            + self.cow.len() * size_of::<Internal>()
+            + self.cow.values().map(Internal::owned_bytes).sum::<usize>()
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn mark(&mut self, index: u32) -> bool {
+        if self.is_rom(index) {
+            false
+        } else {
+            self.ram.mark(index)
+        }
+    }
+
+    #[inline]
+    pub fn is_marked(&self, index: u32) -> bool {
+        if self.is_rom(index) {
+            true
+        } else {
+            self.ram.is_marked(index)
+        }
+    }
+
+    pub fn clear_marks(&mut self) {
+        self.ram.clear_marks();
+    }
+
+    pub fn sweep(&mut self, dead: impl FnMut(u32, Internal)) -> usize {
+        self.ram.sweep(dead)
+    }
+
+    pub fn live_indices(&self) -> impl Iterator<Item = u32> + '_ {
+        self.ram.live_indices()
+    }
+
+    pub fn free_indices(&self) -> impl Iterator<Item = u32> + '_ {
+        self.ram.free_indices()
+    }
+
+    pub fn free_count_matches(&self) -> bool {
+        self.ram.free_count_matches()
+    }
+
+    pub fn marks_equal_live(&self) -> Option<u32> {
+        self.ram.marks_equal_live()
+    }
+}
+
 #[derive(Default)]
 pub struct PayloadArenas {
-    pub functions: Arena<FunctionRecord>,
+    pub functions: CowArena<FunctionRecord>,
     pub bytecode: Arena<FunctionBytecode>,
-    pub internals: Arena<Internal>,
+    pub internals: InternalArena,
 }
