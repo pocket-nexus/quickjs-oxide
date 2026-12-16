@@ -19,9 +19,9 @@
 use alloc::vec::Vec;
 
 use crate::bytecode::{CodeUnit, Opcode};
-use crate::heap::arena::Arena;
+use crate::heap::arena::CowArena;
 use crate::heap::object::{NONE, ObjectHeader, ObjectKind, flags};
-use crate::heap::string::StringRecord;
+use crate::heap::string::StringArena;
 use crate::heap::values::ValueHeap;
 use crate::shape::{STATIC_CELL, ValidityCell};
 use crate::value::{ShapeId, ValidityCellId, Value};
@@ -143,10 +143,10 @@ impl IcEntry {
 /// than the heap, so the loop keeps its register window borrowed across it.
 #[inline(always)]
 pub(crate) fn get_hit(
-    objects: &Arena<ObjectHeader>,
-    cells: &Arena<ValidityCell>,
+    objects: &CowArena<ObjectHeader>,
+    cells: &CowArena<ValidityCell>,
     values: &ValueHeap,
-    strings: &Arena<StringRecord>,
+    strings: &StringArena,
     entry: IcEntry,
     receiver: Value,
 ) -> Option<Value> {
@@ -165,7 +165,7 @@ pub(crate) fn get_hit(
     } else {
         let string = receiver.as_string()?;
         if entry.w0 == LENGTH_TAG {
-            return Some(length_value(strings.get(string.index()).len()));
+            return Some(length_value(strings.len_of(string.index())));
         }
         if entry.w0 != STRING_RECEIVER_TAG {
             return None;
@@ -193,8 +193,8 @@ fn length_value(length: usize) -> Value {
 /// prototype (whose shape change must invalidate).
 #[inline(always)]
 pub(crate) fn set_hit(
-    objects: &mut Arena<ObjectHeader>,
-    cells: &Arena<ValidityCell>,
+    objects: &mut CowArena<ObjectHeader>,
+    cells: &CowArena<ValidityCell>,
     values: &mut ValueHeap,
     entry: IcEntry,
     receiver: Value,
@@ -203,6 +203,10 @@ pub(crate) fn set_hit(
     let Some(object) = receiver.as_object() else {
         return false;
     };
+    #[cfg(feature = "rom-realm")]
+    if objects.is_rom_unmodified(object.0) || values.is_rom(objects.get(object.0).slots_start) {
+        return false;
+    }
     let header = objects.get_mut(object.0);
     if header.shape.0 != entry.w0 {
         return false;

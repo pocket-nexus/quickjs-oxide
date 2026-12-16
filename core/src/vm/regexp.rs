@@ -54,7 +54,7 @@ impl RegExpStore {
     /// `RegExp` object before its next allocation.
     pub(crate) fn intern(
         &mut self,
-        strings: &crate::heap::arena::Arena<crate::heap::string::StringRecord>,
+        strings: &crate::heap::string::StringArena,
         source: StringId,
         flags: StringId,
     ) -> Result<u32, String> {
@@ -63,8 +63,7 @@ impl RegExpStore {
         }
         let units = |id: StringId| -> Vec<u16> {
             strings
-                .get(id.index())
-                .flat()
+                .flat_of(id.index())
                 .expect("an atom is flat")
                 .units()
                 .collect()

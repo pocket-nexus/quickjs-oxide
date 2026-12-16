@@ -12,7 +12,6 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use super::Heap;
-use super::arena::{Arena, Record};
 use super::object::{InternalData, InternalTag, NONE, ObjectKind, SavedFrame};
 use crate::value::{Kind, ObjectId, Value};
 
@@ -40,10 +39,10 @@ fn value(heap: &Heap, value: Value, edge: fmt::Arguments<'_>) {
     }
 }
 
-/// Panics unless `index` is live in `arena`.
+/// Panics unless `live` holds for `index`.
 #[track_caller]
-fn record<T: Record>(arena: &Arena<T>, name: &str, index: u32, edge: fmt::Arguments<'_>) {
-    if !arena.is_live(index) {
+fn check_live(live: bool, name: &str, index: u32, edge: fmt::Arguments<'_>) {
+    if !live {
         panic!("gc verify: {name} {index} ({edge}) is freed");
     }
 }
@@ -60,103 +59,124 @@ impl Heap {
         self.verify_roots();
     }
 
+    fn verify_object(&self, index: u32, header: &super::object::ObjectHeader) {
+        check_live(
+            self.shapes.is_live(header.shape.0),
+            "shape",
+            header.shape.0,
+            format_args!("shape of object {index}"),
+        );
+        for (slot, &v) in self.values.slice(header.slots()).iter().enumerate() {
+            value(self, v, format_args!("slot {slot} of object {index}"));
+        }
+        for (element, &v) in self.values.slice(header.elements()).iter().enumerate() {
+            value(self, v, format_args!("element {element} of object {index}"));
+        }
+        match header.kind {
+            ObjectKind::Scope | ObjectKind::Arguments if header.payload != NONE => {
+                value(
+                    self,
+                    Value::object(ObjectId(header.payload)),
+                    format_args!("scope payload of object {index}"),
+                );
+            }
+            kind if kind.has_internal() => check_live(
+                self.payloads.internals.is_live(header.payload),
+                "internal",
+                header.payload,
+                format_args!("payload of object {index}"),
+            ),
+            ObjectKind::Function => check_live(
+                self.payloads.functions.is_live(header.payload),
+                "function",
+                header.payload,
+                format_args!("payload of object {index}"),
+            ),
+            ObjectKind::RegExp if header.payload != NONE => assert!(
+                self.regexps.is_live(header.payload),
+                "gc verify: regular-expression program {} (payload of object {index}) \
+                 is freed",
+                header.payload
+            ),
+            _ => {}
+        }
+    }
+
     fn verify_objects(&self) {
         for index in self.objects.live_indices() {
-            let header = self.objects.get(index);
-            record(
-                &self.shapes,
-                "shape",
-                header.shape.0,
-                format_args!("shape of object {index}"),
-            );
-            for (slot, &v) in self.values.slice(header.slots()).iter().enumerate() {
-                value(self, v, format_args!("slot {slot} of object {index}"));
-            }
-            for (element, &v) in self.values.slice(header.elements()).iter().enumerate() {
-                value(self, v, format_args!("element {element} of object {index}"));
-            }
-            match header.kind {
-                ObjectKind::Scope | ObjectKind::Arguments if header.payload != NONE => {
-                    value(
-                        self,
-                        Value::object(ObjectId(header.payload)),
-                        format_args!("scope payload of object {index}"),
-                    );
+            self.verify_object(index, self.objects.get(index));
+        }
+        #[cfg(feature = "rom-realm")]
+        for (index, header) in self.objects.cow_iter() {
+            self.verify_object(index, header);
+        }
+    }
+
+    fn verify_internal(&self, index: u32, internal: &super::object::Internal) {
+        for (slot, &v) in internal.slots.iter().enumerate() {
+            value(self, v, format_args!("slot {slot} of internal {index}"));
+        }
+        match &internal.data {
+            InternalData::Exports(keys) => {
+                for key in keys.iter().filter_map(|key| key.heap_value()) {
+                    value(self, key, format_args!("export key of internal {index}"));
                 }
-                kind if kind.has_internal() => record(
-                    &self.payloads.internals,
-                    "internal",
-                    header.payload,
-                    format_args!("payload of object {index}"),
-                ),
-                ObjectKind::Function => record(
-                    &self.payloads.functions,
-                    "function",
-                    header.payload,
-                    format_args!("payload of object {index}"),
-                ),
-                ObjectKind::RegExp if header.payload != NONE => assert!(
-                    self.regexps.is_live(header.payload),
-                    "gc verify: regular-expression program {} (payload of object {index}) \
-                     is freed",
-                    header.payload
-                ),
-                _ => {}
             }
+            InternalData::Module(data) => {
+                for module in data.links() {
+                    self.verify_module(module, format_args!("link of module internal {index}"));
+                }
+            }
+            InternalData::Frame(frame)
+                if matches!(
+                    frame.state,
+                    crate::vm::suspend::YIELD | crate::vm::suspend::AWAIT
+                ) =>
+            {
+                self.verify_saved_frame(index, internal.slots[0], frame);
+            }
+            _ => {}
+        }
+    }
+
+    fn verify_function(&self, index: u32, function: &super::object::FunctionRecord) {
+        for (link, what) in [
+            (function.scope, "scope"),
+            (function.home_object, "home object"),
+            (function.fields, "field initializer"),
+        ] {
+            if link != NONE {
+                value(
+                    self,
+                    Value::object(ObjectId(link)),
+                    format_args!("{what} of function {index}"),
+                );
+            }
+        }
+        if function.bytecode != NONE {
+            check_live(
+                self.payloads.bytecode.is_live(function.bytecode),
+                "bytecode",
+                function.bytecode,
+                format_args!("bytecode of function {index}"),
+            );
         }
     }
 
     fn verify_payloads(&self) {
         for index in self.payloads.internals.live_indices() {
-            let internal = self.payloads.internals.get(index);
-            for (slot, &v) in internal.slots.iter().enumerate() {
-                value(self, v, format_args!("slot {slot} of internal {index}"));
-            }
-            match &internal.data {
-                InternalData::Exports(keys) => {
-                    for key in keys.iter().filter_map(|key| key.heap_value()) {
-                        value(self, key, format_args!("export key of internal {index}"));
-                    }
-                }
-                InternalData::Module(data) => {
-                    for module in data.links() {
-                        self.verify_module(module, format_args!("link of module internal {index}"));
-                    }
-                }
-                InternalData::Frame(frame)
-                    if matches!(
-                        frame.state,
-                        crate::vm::suspend::YIELD | crate::vm::suspend::AWAIT
-                    ) =>
-                {
-                    self.verify_saved_frame(index, internal.slots[0], frame);
-                }
-                _ => {}
-            }
+            self.verify_internal(index, self.payloads.internals.get(index));
+        }
+        #[cfg(feature = "rom-realm")]
+        for (index, internal) in self.payloads.internals.cow_iter() {
+            self.verify_internal(index, internal);
         }
         for index in self.payloads.functions.live_indices() {
-            let function = self.payloads.functions.get(index);
-            for (link, what) in [
-                (function.scope, "scope"),
-                (function.home_object, "home object"),
-                (function.fields, "field initializer"),
-            ] {
-                if link != NONE {
-                    value(
-                        self,
-                        Value::object(ObjectId(link)),
-                        format_args!("{what} of function {index}"),
-                    );
-                }
-            }
-            if function.bytecode != NONE {
-                record(
-                    &self.payloads.bytecode,
-                    "bytecode",
-                    function.bytecode,
-                    format_args!("bytecode of function {index}"),
-                );
-            }
+            self.verify_function(index, self.payloads.functions.get(index));
+        }
+        #[cfg(feature = "rom-realm")]
+        for (index, function) in self.payloads.functions.cow_iter() {
+            self.verify_function(index, function);
         }
         for index in self.payloads.bytecode.live_indices() {
             let bytecode = self.payloads.bytecode.get(index);
@@ -172,8 +192,8 @@ impl Heap {
                 let child = child.as_int32().unwrap_or_else(|| {
                     panic!("gc verify: child {position} of bytecode {index} is not a record index")
                 });
-                record(
-                    &self.payloads.bytecode,
+                check_live(
+                    self.payloads.bytecode.is_live(child as u32),
                     "bytecode",
                     child as u32,
                     format_args!("child {position} of bytecode {index}"),
@@ -189,7 +209,7 @@ impl Heap {
         let header = self.objects.get(module.0);
         assert!(
             header.kind.has_internal()
-                && self.payloads.internals.get(header.payload).tag == InternalTag::Module,
+                && self.payloads.internals.tag_of(header.payload) == InternalTag::Module,
             "gc verify: object {} ({edge}) is not a module record",
             module.0
         );
@@ -237,8 +257,8 @@ impl Heap {
             "gc verify: {frame} runs bytecode {bytecode}, its function {} has {own}",
             function.0
         );
-        record(
-            &self.payloads.bytecode,
+        check_live(
+            self.payloads.bytecode.is_live(bytecode),
             "bytecode",
             bytecode,
             format_args!("bytecode of {frame}"),
@@ -294,10 +314,10 @@ impl Heap {
 
     fn verify_shapes(&self) {
         for index in self.shapes.live_indices() {
-            let shape = self.shapes.get(index);
+            let shape = self.shapes.get_ram(index);
             if let Some(parent) = shape.parent {
-                record(
-                    &self.shapes,
+                check_live(
+                    self.shapes.is_live(parent.0),
                     "shape",
                     parent.0,
                     format_args!("parent of shape {index}"),
@@ -316,8 +336,8 @@ impl Heap {
                 );
             }
             if shape.validity.0 != NONE {
-                record(
-                    &self.cells,
+                check_live(
+                    self.cells.is_live(shape.validity.0),
                     "cell",
                     shape.validity.0,
                     format_args!("validity cell of shape {index}"),
@@ -332,11 +352,22 @@ impl Heap {
                 }
             }
             for child in shape.transitions.children() {
-                record(
-                    &self.shapes,
+                check_live(
+                    self.shapes.is_live(child.0),
                     "shape",
                     child.0,
                     format_args!("transition of shape {index}"),
+                );
+            }
+        }
+        #[cfg(feature = "rom-realm")]
+        for (&parent, transitions) in self.shapes.dyn_transitions() {
+            for child in transitions.children() {
+                check_live(
+                    self.shapes.is_live(child.0),
+                    "shape",
+                    child.0,
+                    format_args!("dynamic transition of ROM shape {}", parent.0),
                 );
             }
         }
@@ -344,7 +375,7 @@ impl Heap {
 
     fn verify_strings(&self) {
         for index in self.strings.live_indices() {
-            let flat = self.strings.get(index).flat().is_some();
+            let flat = self.strings.flat_of(index).is_some();
             match self.ropes.get(&index) {
                 Some(_) if flat => panic!("gc verify: flattened rope {index} keeps its halves"),
                 None if !flat => panic!("gc verify: rope {index} has no halves"),
@@ -364,8 +395,8 @@ impl Heap {
             }
         }
         for &index in self.ropes.keys() {
-            record(
-                &self.strings,
+            check_live(
+                self.strings.is_live(index),
                 "string",
                 index,
                 format_args!("a rope with halves"),
@@ -374,8 +405,8 @@ impl Heap {
         for index in self.symbols.live_indices() {
             let description = self.symbols.get(index).description;
             if description != NONE {
-                record(
-                    &self.strings,
+                check_live(
+                    self.strings.is_live(description),
                     "string",
                     description,
                     format_args!("description of symbol {index}"),
@@ -407,8 +438,8 @@ impl Heap {
                 );
             }
             if let Some(cell) = info.cell {
-                record(
-                    &self.cells,
+                check_live(
+                    self.cells.is_live(cell.0),
                     "cell",
                     cell.0,
                     format_args!("validity cell of prototype {}", object.0),
@@ -423,16 +454,16 @@ impl Heap {
                     format_args!("prototype of the {kind:?} shape root"),
                 );
             }
-            record(
-                &self.shapes,
+            check_live(
+                self.shapes.is_live(shape.0),
                 "shape",
                 shape.0,
                 format_args!("{kind:?} shape root of prototype {prototype}"),
             );
         }
         if let Some((_, shape)) = self.last_root {
-            record(
-                &self.shapes,
+            check_live(
+                self.shapes.is_live(shape.0),
                 "shape",
                 shape.0,
                 format_args!("the last shape root"),
@@ -446,14 +477,14 @@ impl Heap {
             );
         }
         for id in self.atoms.ids() {
-            record(
-                &self.strings,
+            check_live(
+                self.strings.is_live(id.0),
                 "string",
                 id.0,
                 format_args!("in the atom table"),
             );
             assert!(
-                self.strings.get(id.0).is_atom,
+                self.string(id).is_atom,
                 "gc verify: string {} is in the atom table but is no atom",
                 id.0
             );
@@ -504,10 +535,14 @@ impl Heap {
         }
         for (mode, atoms) in [("pinned", &self.pinned_atoms), ("held", &self.held_atoms)] {
             for &id in atoms {
-                record(&self.strings, "string", id.0, format_args!("{mode} atom"));
-                let atom = self.strings.get(id.0);
+                check_live(
+                    self.strings.is_live(id.0),
+                    "string",
+                    id.0,
+                    format_args!("{mode} atom"),
+                );
                 assert!(
-                    atom.is_atom && atom.flat().is_some(),
+                    self.strings.flat_of(id.0).is_some() && self.string(id).is_atom,
                     "gc verify: {mode} string {} is not a flat atom",
                     id.0
                 );
@@ -520,8 +555,8 @@ impl Heap {
             .chain(&self.arguments_shapes)
             .flatten()
         {
-            record(
-                &self.shapes,
+            check_live(
+                self.shapes.is_live(shape.0),
                 "shape",
                 shape.0,
                 format_args!("a cached closure or arguments shape"),

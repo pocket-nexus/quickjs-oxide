@@ -194,8 +194,7 @@ impl Printer<'_, '_> {
         let mut leaves = Vec::new();
         let mut stack = vec![id];
         while let Some(id) = stack.pop() {
-            let record = heap.strings.get(id.0);
-            match (record.flat(), heap.ropes.get(&id.0)) {
+            match (heap.strings.flat_of(id.0), heap.ropes.get(&id.0)) {
                 (Some(flat), _) => leaves.push(flat.units().collect()),
                 (None, Some(&(left, right))) => {
                     stack.push(right);
@@ -766,7 +765,7 @@ impl Printer<'_, '_> {
             Some(
                 crate::vm::property::peek_data(heap, units, names, object, key, (slot, flags))
                     .as_string()
-                    .filter(|id| heap.strings.get(id.0).flat().is_some())
+                    .filter(|id| heap.strings.flat_of(id.0).is_some())
                     .map(|id| heap.string(id).repr().units().collect()),
             )
         };

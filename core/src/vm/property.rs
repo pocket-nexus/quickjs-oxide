@@ -525,7 +525,7 @@ pub(crate) fn set_cached(
                 Some((slot, property))
                     if !heap.is_dictionary(object)
                         && property == PropertyFlags::DEFAULT
-                        && heap.shape(after).parent == Some(before) =>
+                        && heap.shape_parent(after) == Some(before) =>
                 {
                     // The object is in a register; the cell guards the
                     // chain the write consulted.
@@ -735,7 +735,8 @@ pub(crate) fn set_on(
             return call_setter(cx, setter, Value::object(object), value, strict);
         }
         if property.has(PropertyFlags::WRITABLE) {
-            heap.set_slot(object, slot, value);
+            heap.try_set_slot(object, slot, value)
+                .map_err(|_| error::oom(cx.realm))?;
             return Ok(());
         }
         return read_only(cx, key, strict);
@@ -978,7 +979,8 @@ pub(crate) fn define(
     }
     if let Some((slot, property)) = heap.lookup_own(object, key) {
         if property == PropertyFlags::DEFAULT {
-            heap.set_slot(object, slot, value);
+            heap.try_set_slot(object, slot, value)
+                .map_err(|_| error::oom(cx.realm))?;
             return Ok(());
         }
         return define_slow(cx, object, key, value);
@@ -1023,7 +1025,8 @@ pub(crate) fn define_accessor(
     if let Some((slot, property)) = heap.lookup_own(object, key)
         && property.has(PropertyFlags::ACCESSOR)
     {
-        heap.set_slot(object, slot + u32::from(setter), function);
+        heap.try_set_slot(object, slot + u32::from(setter), function)
+            .map_err(|_| error::oom(cx.realm))?;
         return Ok(());
     }
     let mark = heap.roots().mark();

@@ -140,6 +140,8 @@ pub fn next_class_len(len: u32) -> u32 {
 }
 
 pub struct ValueHeap {
+    #[cfg(feature = "rom-realm")]
+    rom: &'static [Value],
     values: Vec<Value>,
     free: [Vec<u32>; CLASSES],
     /// Bit `k` is set while list `k` may hold a range: set by every push,
@@ -151,7 +153,7 @@ pub struct ValueHeap {
     /// The free run requests take from now.
     current: (u32, u32),
     free_slots: usize,
-    /// One bit per slot, set for a free one, during a sweep.
+    /// One bit per RAM slot, set for a free one, during a sweep.
     bits: Vec<u64>,
 }
 
@@ -164,6 +166,8 @@ impl Default for ValueHeap {
 impl ValueHeap {
     pub fn new() -> Self {
         ValueHeap {
+            #[cfg(feature = "rom-realm")]
+            rom: &[],
             values: Vec::new(),
             free: core::array::from_fn(|_| Vec::new()),
             listed: 0,
@@ -171,6 +175,39 @@ impl ValueHeap {
             current: (0, 0),
             free_slots: 0,
             bits: Vec::new(),
+        }
+    }
+
+    /// Creates a split value heap whose indices `0..rom.len()` reside in Flash
+    /// (`.rodata`) and whose dynamic RAM ranges start at `rom.len()`.
+    #[cfg(feature = "rom-realm")]
+    pub fn from_rom(rom: &'static [Value]) -> Self {
+        assert!(rom.len() <= u32::MAX as usize, "ROM value heap overflow");
+        ValueHeap { rom, ..Self::new() }
+    }
+
+    #[inline(always)]
+    pub const fn rom_len(&self) -> u32 {
+        #[cfg(feature = "rom-realm")]
+        {
+            self.rom.len() as u32
+        }
+        #[cfg(not(feature = "rom-realm"))]
+        {
+            0
+        }
+    }
+
+    #[inline(always)]
+    pub const fn is_rom(&self, index: u32) -> bool {
+        #[cfg(feature = "rom-realm")]
+        {
+            index < self.rom.len() as u32
+        }
+        #[cfg(not(feature = "rom-realm"))]
+        {
+            let _ = index;
+            false
         }
     }
 
@@ -276,9 +313,16 @@ impl ValueHeap {
     }
 
     fn alloc_fresh(&mut self, len: u32, room: &mut Room) -> Range {
-        let start = u32::try_from(self.values.len()).expect("value heap overflow");
+        let ram_start = u32::try_from(self.values.len()).expect("value heap overflow");
+        let start = self
+            .rom_len()
+            .checked_add(ram_start)
+            .expect("value heap overflow");
         let end = self.values.len() + len as usize;
-        assert!(end <= u32::MAX as usize, "value heap overflow");
+        assert!(
+            self.rom_len() as usize + end <= u32::MAX as usize,
+            "value heap overflow"
+        );
         if end > self.values.capacity() {
             let before = self.values.capacity();
             let target = grown_capacity(before, end, 8);
@@ -333,43 +377,81 @@ impl ValueHeap {
         self.moved(range, new)
     }
 
-    /// Copies `range`'s values into `new` and frees `range`.
+    /// Copies `range`'s values into `new` and frees `range` (if in RAM).
     fn moved(&mut self, range: Range, new: Range) -> Range {
-        let (from, to) = (range.start as usize, new.start as usize);
-        self.values.copy_within(from..from + range.len as usize, to);
+        let rom_len = self.rom_len();
+        let to = (new.start - rom_len) as usize;
+        let count = range.len as usize;
+        #[cfg(feature = "rom-realm")]
+        if range.start < rom_len {
+            let from = range.start as usize;
+            self.values[to..to + count].copy_from_slice(&self.rom[from..from + count]);
+            return new;
+        }
+        let from = (range.start - rom_len) as usize;
+        self.values.copy_within(from..from + count, to);
         self.free(range);
         new
     }
 
-    /// Returns a range to its class. The slots are poisoned with `EMPTY`.
+    /// Copies a ROM range into dynamic RAM (Copy-on-Write). Returns `range`
+    /// unchanged if it is empty or already in RAM.
+    #[cfg(feature = "rom-realm")]
+    #[cold]
+    #[inline(never)]
+    pub fn cow_copy(&mut self, range: Range, power_of_two: bool, room: &mut Room) -> Range {
+        if range.len == 0 || !self.is_rom(range.start) {
+            return range;
+        }
+        let new = if power_of_two {
+            self.alloc_slots(range.len, room)
+        } else {
+            self.alloc(range.len, room)
+        };
+        let from = range.start as usize;
+        let to = (new.start - self.rom_len()) as usize;
+        let count = range.len as usize;
+        self.values[to..to + count].copy_from_slice(&self.rom[from..from + count]);
+        new
+    }
+
+    /// Returns a RAM range to its class. The slots are poisoned with `EMPTY`.
+    /// ROM ranges are immutable and ignored.
     pub fn free(&mut self, range: Range) {
-        if range.len == 0 {
+        if range.len == 0 || self.is_rom(range.start) {
             return;
         }
         debug_assert_eq!(class_len(range.len), range.len);
-        let start = range.start as usize;
+        let start = (range.start - self.rom_len()) as usize;
         self.values[start..start + range.len as usize].fill(Value::EMPTY);
         self.push(range.start, class_of(range.len));
         self.free_slots += range.len as usize;
     }
 
     /// Starts a collection's sweep: the free space moves into the bitmap of
-    /// free slots, where [`ValueHeap::release`] records the ranges the sweep
-    /// frees, and [`ValueHeap::finish_sweep`] rebuilds it from the bitmap.
+    /// free RAM slots, where [`ValueHeap::release`] records the ranges the
+    /// sweep frees, and [`ValueHeap::finish_sweep`] rebuilds it from the
+    /// bitmap.
     pub fn begin_sweep(&mut self) {
+        let rom_len = self.rom_len();
         let mut bits = core::mem::take(&mut self.bits);
         bits.clear();
         bits.resize(self.values.len().div_ceil(64), 0);
         for (class, list) in self.free.iter_mut().enumerate() {
             for start in list.drain(..) {
-                let end = start as usize + class_size(class as u32) as usize;
-                set_bits(&mut bits, start as usize, end);
+                let ram_start = (start - rom_len) as usize;
+                let end = ram_start + class_size(class as u32) as usize;
+                set_bits(&mut bits, ram_start, end);
             }
         }
         let (start, end) = core::mem::take(&mut self.current);
         for (start, end, _) in self.runs.drain(..).chain([(start, end, 0)]) {
             if start < end {
-                set_bits(&mut bits, start as usize, end as usize);
+                set_bits(
+                    &mut bits,
+                    (start - rom_len) as usize,
+                    (end - rom_len) as usize,
+                );
             }
         }
         self.bits = bits;
@@ -377,13 +459,15 @@ impl ValueHeap {
         self.free_slots = 0;
     }
 
-    /// Frees a range during the sweep: poisons it with `EMPTY` and records it
-    /// in the bitmap of free slots.
+    /// Frees a RAM range during the sweep: poisons it with `EMPTY` and records
+    /// it in the bitmap of free slots. ROM ranges are ignored.
     pub fn release(&mut self, range: Range) {
-        if range.len == 0 {
+        if range.len == 0 || self.is_rom(range.start) {
             return;
         }
-        let (start, end) = (range.start as usize, (range.start + range.len) as usize);
+        let rom_len = self.rom_len();
+        let start = (range.start - rom_len) as usize;
+        let end = start + range.len as usize;
         self.values[start..end].fill(Value::EMPTY);
         set_bits(&mut self.bits, start, end);
     }
@@ -396,6 +480,7 @@ impl ValueHeap {
     /// capacity is cut off instead, and the capacity past one growth step
     /// goes back to the allocator. Lower ranges and runs are reused first.
     pub fn finish_sweep(&mut self) {
+        let rom_len = self.rom_len() as usize;
         let len = self.values.len();
         let bits = core::mem::take(&mut self.bits);
         let mut at = 0;
@@ -409,9 +494,10 @@ impl ValueHeap {
             }
             self.free_slots += stop - start;
             if stop - start < SHORT_RUN {
-                self.push_run(start, stop);
+                self.push_run(rom_len + start, rom_len + stop);
             } else {
-                self.runs.push((start as u32, stop as u32, 0));
+                self.runs
+                    .push(((rom_len + start) as u32, (rom_len + stop) as u32, 0));
             }
             at = stop;
         }
@@ -445,7 +531,7 @@ impl ValueHeap {
             "slot {slot} outside range of {}",
             range.len
         );
-        self.values[(range.start + slot) as usize]
+        self.get_at(range.start + slot)
     }
 
     #[inline]
@@ -456,7 +542,7 @@ impl ValueHeap {
             "slot {slot} outside range of {}",
             range.len
         );
-        self.values[(range.start + slot) as usize] = value;
+        self.set_at(range.start + slot, value);
     }
 
     /// The value at `slot` of `range`, or `Value::EMPTY` past its end.
@@ -472,27 +558,55 @@ impl ValueHeap {
     /// An absolute slot; callers check the range in debug builds.
     #[inline]
     pub fn get_at(&self, index: u32) -> Value {
-        self.values[index as usize]
+        #[cfg(feature = "rom-realm")]
+        if index < self.rom.len() as u32 {
+            return self.rom[index as usize];
+        }
+        self.values[(index - self.rom_len()) as usize]
     }
 
     #[inline]
+    #[track_caller]
     pub fn set_at(&mut self, index: u32, value: Value) {
-        self.values[index as usize] = value;
+        debug_assert!(
+            !self.is_rom(index),
+            "write to ROM value slot {index} without Copy-on-Write"
+        );
+        let ram = (index - self.rom_len()) as usize;
+        self.values[ram] = value;
     }
 
     #[inline]
     pub fn slice(&self, range: Range) -> &[Value] {
-        let start = range.start as usize;
+        if range.len == 0 {
+            return &[];
+        }
+        #[cfg(feature = "rom-realm")]
+        if range.start < self.rom.len() as u32 {
+            let start = range.start as usize;
+            return &self.rom[start..start + range.len as usize];
+        }
+        let start = (range.start - self.rom_len()) as usize;
         &self.values[start..start + range.len as usize]
     }
 
     #[inline]
+    #[track_caller]
     pub fn slice_mut(&mut self, range: Range) -> &mut [Value] {
-        let start = range.start as usize;
+        if range.len == 0 {
+            return &mut [];
+        }
+        debug_assert!(
+            !self.is_rom(range.start),
+            "mutable slice of ROM value range {}..{} without Copy-on-Write",
+            range.start,
+            range.start + range.len
+        );
+        let start = (range.start - self.rom_len()) as usize;
         &mut self.values[start..start + range.len as usize]
     }
 
-    /// Slots handed out, free or in use.
+    /// Dynamic RAM slots handed out, free or in use.
     pub fn total_slots(&self) -> usize {
         self.values.len()
     }

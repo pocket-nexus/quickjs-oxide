@@ -18,7 +18,7 @@ fn symbol_keeps_an_unflattened_rope_description_and_its_halves() {
     // Only the Symbol remains rooted; its unflattened description owns both halves.
     heap.roots().truncate(RootMark(0));
     heap.roots().push(Value::symbol(symbol));
-    assert!(heap.strings.get(rope.index()).flat().is_none());
+    assert!(heap.strings.flat_of(rope.index()).is_none());
     heap.collect();
 
     assert_eq!(
@@ -88,8 +88,8 @@ fn symbol_keeps_a_nested_rope_description_and_every_leaf() {
     // Only the Symbol remains rooted; the leaves are two ropes below it.
     heap.roots().truncate(RootMark(0));
     heap.roots().push(Value::symbol(symbol));
-    assert!(heap.strings.get(outer.index()).flat().is_none());
-    assert!(heap.strings.get(inner.index()).flat().is_none());
+    assert!(heap.strings.flat_of(outer.index()).is_none());
+    assert!(heap.strings.flat_of(inner.index()).is_none());
     heap.collect();
     heap.verify();
 

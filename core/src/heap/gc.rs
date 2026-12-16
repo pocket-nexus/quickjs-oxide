@@ -511,6 +511,22 @@ impl Heap {
         shapes.extend(self.closure_shapes.iter().flatten());
         shapes.extend(self.pending_closure_shapes.iter().flatten());
         shapes.extend(self.arguments_shapes.iter().flatten());
+        // Under `rom-realm`, trace from the ROM realm's fixed roots rather than
+        // keeping CoW overlays pinned as permanent roots. Unreachable ROM
+        // objects (such as deleted builtins) stay unmarked, so their CoW
+        // headers/slots and any RAM objects they solely held are reclaimed.
+        #[cfg(feature = "rom-realm")]
+        if let Some(rom) = self.rom {
+            stack.push(Value::object(rom.global));
+            stack.extend(rom.intrinsics.iter().copied().map(Value::object));
+            stack.extend(
+                rom.symbols_well_known
+                    .iter()
+                    .copied()
+                    .map(|id| Value::symbol(crate::value::SymbolId(id))),
+            );
+            stack.push(Value::symbol(rom.brand));
+        }
         self.mark_shapes(&mut shapes, &mut stack);
         self.gc.shape_stack = shapes;
         self.cells.mark(STATIC_CELL.0);
@@ -593,7 +609,7 @@ impl Heap {
                         }
                         kind if kind.has_internal() => {
                             if self.payloads.internals.mark(header.payload) {
-                                let internal = self.payloads.internals.get(header.payload);
+                                let internal = self.payloads.internals.view(header.payload);
                                 match internal.tag {
                                     // Ephemerons and weak targets.
                                     InternalTag::WeakMap
@@ -610,10 +626,10 @@ impl Heap {
                                         }
                                         self.gc.weak.push(header.payload);
                                     }
-                                    _ => push_heap_values(stack, &internal.slots),
+                                    _ => push_heap_values(stack, internal.slots),
                                 }
                                 // A module namespace's export keys.
-                                if let super::object::InternalData::Exports(keys) = &internal.data {
+                                if let super::object::InternalData::Exports(keys) = internal.data {
                                     stack.extend(keys.iter().filter_map(|key| key.heap_value()));
                                 }
                             }
@@ -644,7 +660,7 @@ impl Heap {
                     let index = value.as_string().unwrap().0;
                     if self.strings.mark(index)
                         && !self.ropes.is_empty()
-                        && self.strings.get(index).flat().is_none()
+                        && self.strings.flat_of(index).is_none()
                         && let Some(&(left, right)) = self.ropes.get(&index)
                     {
                         stack.push(Value::string(left));
@@ -712,7 +728,31 @@ impl Heap {
                 if !self.shapes.mark(id.0) {
                     break;
                 }
-                let shape = self.shapes.get(id.0);
+                #[cfg(feature = "rom-realm")]
+                if self.shapes.is_rom(id.0) {
+                    let shape = *self.shapes.rom_shape(id.0);
+                    if shape.count > 0
+                        && let Some(key) = shape.key.heap_value()
+                    {
+                        stack.push(key);
+                    }
+                    if shape.prototype != NONE {
+                        stack.push(Value::object(crate::ObjectId(shape.prototype)));
+                    }
+                    if shape.is_dictionary {
+                        for entry in self.shapes.rom_dict_entries(&shape) {
+                            if let Some(key) = entry.key.heap_value() {
+                                stack.push(key);
+                            }
+                        }
+                    }
+                    if shape.parent != NONE {
+                        id = ShapeId(shape.parent);
+                        continue;
+                    }
+                    break;
+                }
+                let shape = self.shapes.get_ram(id.0);
                 if shape.count > 0
                     && let Some(key) = shape.key.heap_value()
                 {
@@ -825,7 +865,7 @@ impl Heap {
         // A rope's halves are dropped once it dies or flattens.
         let strings = &self.strings;
         self.ropes
-            .retain(|&index, _| strings.is_marked(index) && strings.get(index).flat().is_none());
+            .retain(|&index, _| strings.is_marked(index) && strings.flat_of(index).is_none());
         let objects = &self.objects;
         self.holey.retain(|&index| objects.is_marked(index));
         if let Some((error, _)) = &self.vm.unpositioned
@@ -850,13 +890,15 @@ impl Heap {
             .filter(|&index| shapes.is_marked(index))
             .collect();
         for index in live {
-            if shapes.get(index).transitions.is_empty() {
+            if shapes.get_ram(index).transitions.is_empty() {
                 continue;
             }
             let mut transitions = mem::take(&mut shapes.get_mut(index).transitions);
             transitions.retain(|child| shapes.is_marked(child.0));
             shapes.get_mut(index).transitions = transitions;
         }
+        #[cfg(feature = "rom-realm")]
+        shapes.prune_dyn_transitions();
     }
 
     /// Clears the cache entries that name a record about to be swept, before
@@ -911,37 +953,64 @@ impl Heap {
     /// without the marking code).
     pub fn verify(&mut self) {
         self.mark_from_roots();
-        fn check<T: super::arena::Record>(name: &str, arena: &super::arena::Arena<T>) {
-            if let Some(index) = arena.marks_equal_live() {
-                panic!(
-                    "gc verify: {name} {index} is {}",
-                    if arena.is_live(index) {
-                        "live but unreachable"
-                    } else {
-                        "reachable but freed"
-                    }
-                );
-            }
-            for index in arena.free_indices() {
+        macro_rules! check_arena {
+            ($name:expr, $arena:expr) => {{
+                let arena = $arena;
+                if let Some(index) = arena.marks_equal_live() {
+                    panic!(
+                        "gc verify: {} {index} is {}",
+                        $name,
+                        if arena.is_live(index) {
+                            "live but unreachable"
+                        } else {
+                            "reachable but freed"
+                        }
+                    );
+                }
+                for index in arena.free_indices() {
+                    assert!(
+                        !arena.is_marked(index),
+                        "gc verify: free {} {index} is marked",
+                        $name
+                    );
+                }
                 assert!(
-                    !arena.is_marked(index),
-                    "gc verify: free {name} {index} is marked"
+                    arena.free_count_matches(),
+                    "gc verify: {}'s free count or cursor disagrees with its bitmap",
+                    $name
+                );
+            }};
+        }
+        check_arena!("object", &self.objects);
+        check_arena!("shape", &self.shapes);
+        check_arena!("string", &self.strings);
+        check_arena!("symbol", &self.symbols);
+        check_arena!("bigint", &self.bigints);
+        check_arena!("cell", &self.cells);
+        check_arena!("function", &self.payloads.functions);
+        check_arena!("bytecode", &self.payloads.bytecode);
+        check_arena!("internal", &self.payloads.internals);
+        #[cfg(feature = "rom-realm")]
+        {
+            for (index, _) in self.objects.cow_iter() {
+                assert!(
+                    self.objects.is_marked(index),
+                    "gc verify: CoW ROM object {index} is unreachable"
                 );
             }
-            assert!(
-                arena.free_count_matches(),
-                "gc verify: {name}'s free count or cursor disagrees with its bitmap"
-            );
+            for (index, _) in self.payloads.functions.cow_iter() {
+                assert!(
+                    self.payloads.functions.is_marked(index),
+                    "gc verify: CoW ROM function {index} is unreachable"
+                );
+            }
+            for (index, _) in self.payloads.internals.cow_iter() {
+                assert!(
+                    self.payloads.internals.is_marked(index),
+                    "gc verify: CoW ROM internal {index} is unreachable"
+                );
+            }
         }
-        check("object", &self.objects);
-        check("shape", &self.shapes);
-        check("string", &self.strings);
-        check("symbol", &self.symbols);
-        check("bigint", &self.bigints);
-        check("cell", &self.cells);
-        check("function", &self.payloads.functions);
-        check("bytecode", &self.payloads.bytecode);
-        check("internal", &self.payloads.internals);
         self.code.verify();
         self.regexps.verify();
         self.ics.verify_free();
@@ -953,20 +1022,30 @@ impl Heap {
             );
         }
 
+        let rom_len = self.values.rom_len();
         let mut owner = vec![false; self.values.total_slots()];
         let mut claim = |range: super::values::Range, what: &str| {
+            if range.len == 0 || self.values.is_rom(range.start) {
+                return;
+            }
             for slot in range.start..range.start + range.len {
+                let ram = (slot - rom_len) as usize;
                 assert!(
-                    !owner[slot as usize],
+                    !owner[ram],
                     "gc verify: value slot {slot} has two owners ({what})"
                 );
-                owner[slot as usize] = true;
+                owner[ram] = true;
             }
         };
         for index in self.objects.live_indices() {
             let header = self.objects.get(index);
             claim(header.slots(), "object slots");
             claim(header.elements(), "object elements");
+        }
+        #[cfg(feature = "rom-realm")]
+        for (_, header) in self.objects.cow_iter() {
+            claim(header.slots(), "CoW ROM object slots");
+            claim(header.elements(), "CoW ROM object elements");
         }
         for index in self.payloads.bytecode.live_indices() {
             let record = self.payloads.bytecode.get(index);
@@ -985,9 +1064,12 @@ impl Heap {
                 "free run",
             );
         }
-        // After a collection's rebuild every slot is owned or free.
-        if let Some(slot) = owner.iter().position(|&owned| !owned) {
-            panic!("gc verify: value slot {slot} is neither owned nor free");
+        // After a collection's rebuild every RAM slot is owned or free.
+        if let Some(ram) = owner.iter().position(|&owned| !owned) {
+            panic!(
+                "gc verify: value slot {} is neither owned nor free",
+                rom_len as usize + ram
+            );
         }
 
         // Every filled cache entry names live records.

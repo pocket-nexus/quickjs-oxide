@@ -5,9 +5,9 @@ use alloc::vec::Vec;
 
 use super::{Cx, Throw, error, number, ops};
 use crate::heap::Heap;
-use crate::heap::arena::Arena;
+use crate::heap::arena::CowArena;
 use crate::heap::buffer::{Buffer, ElementKind, View};
-use crate::heap::object::{Internal, InternalData, ObjectHeader};
+use crate::heap::object::{Internal, InternalArena, InternalData, ObjectHeader};
 use crate::value::{ObjectId, Value};
 use crate::vm::bigint::Big;
 use crate::{KeyKind, PropertyKey};
@@ -251,8 +251,8 @@ pub(crate) fn write_converted(heap: &mut Heap, object: ObjectId, index: f64, byt
 /// JavaScript call. The loop can keep its register window across a hit.
 #[inline(always)]
 fn fast_internal<'a>(
-    objects: &Arena<ObjectHeader>,
-    internals: &'a Arena<Internal>,
+    objects: &CowArena<ObjectHeader>,
+    internals: &'a InternalArena,
     object: ObjectId,
 ) -> &'a Internal {
     let header = objects.get(object.index());
@@ -265,8 +265,8 @@ fn fast_internal<'a>(
 /// give `undefined` there).
 #[inline(never)]
 pub(crate) fn fast_get(
-    objects: &Arena<ObjectHeader>,
-    internals: &Arena<Internal>,
+    objects: &CowArena<ObjectHeader>,
+    internals: &InternalArena,
     object: ObjectId,
     index: u32,
 ) -> Option<Value> {
@@ -312,8 +312,8 @@ pub(crate) fn fast_get(
 /// was done (otherwise the slow path converts and writes).
 #[inline(never)]
 pub(crate) fn fast_set(
-    objects: &Arena<ObjectHeader>,
-    internals: &mut Arena<Internal>,
+    objects: &CowArena<ObjectHeader>,
+    internals: &mut InternalArena,
     object: ObjectId,
     index: u32,
     value: Value,

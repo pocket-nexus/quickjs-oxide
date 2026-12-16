@@ -16,7 +16,7 @@ use core::any::Any;
 use crate::bytecode::CodeStore;
 use crate::heap::atom::{KeyKind, PropertyKey};
 use crate::heap::object::{InternalData, InternalTag, flags};
-use crate::heap::string::StringRepr;
+use crate::heap::string::{StringRepr, StringSlice};
 use crate::runtime::{Realm, Runtime, WellKnown};
 use crate::value::{Kind, ObjectId, Value};
 use crate::vm::native::{HostBody, HostFn};
@@ -759,7 +759,13 @@ impl NativeCx<'_> {
 
     /// A string value's code units, flattened; `None` for any other value.
     pub fn string_repr(&self, value: Value) -> Option<&StringRepr> {
-        value.as_string().map(|id| self.heap.string(id).repr())
+        value.as_string().map(|id| self.heap.string_repr(id))
+    }
+
+    /// Borrowed view of a string value's flattened code units (zero-copy for
+    /// both Flash ROM and dynamic RAM strings); `None` for any other value.
+    pub fn string_slice(&self, value: Value) -> Option<StringSlice<'_>> {
+        value.as_string().map(|id| self.heap.string_slice(id))
     }
 
     /// A string value as Rust text (lone surrogates replaced).
@@ -1099,7 +1105,13 @@ impl Runtime {
 
     /// A string value's code units, flattened; `None` for any other value.
     pub fn string_repr(&self, value: Value) -> Option<&StringRepr> {
-        value.as_string().map(|id| self.heap.string(id).repr())
+        value.as_string().map(|id| self.heap.string_repr(id))
+    }
+
+    /// Borrowed view of a string value's flattened code units (zero-copy for
+    /// both Flash ROM and dynamic RAM strings); `None` for any other value.
+    pub fn string_slice(&self, value: Value) -> Option<StringSlice<'_>> {
+        value.as_string().map(|id| self.heap.string_slice(id))
     }
 
     /// A string value as Rust text (lone surrogates replaced).

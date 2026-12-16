@@ -94,6 +94,7 @@ dependencies = [
  "quickjs-oxide-core",
  "quickjs-oxide-host",
  "quickjs-oxide-regexp",
+ "quickjs-oxide-rom",
 ]
 
 [[package]]
@@ -125,6 +126,13 @@ dependencies = [
 [[package]]
 name = "quickjs-oxide-regexp"
 version = "0.5.0"
+
+[[package]]
+name = "quickjs-oxide-rom"
+version = "0.5.0"
+dependencies = [
+ "quickjs-oxide-core",
+]
 
 [[package]]
 name = "quickjs-oxide-test262"

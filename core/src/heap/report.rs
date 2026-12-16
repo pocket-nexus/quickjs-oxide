@@ -7,7 +7,6 @@ use alloc::{borrow::ToOwned, format, string::String, vec::Vec};
 use core::fmt;
 
 use super::Heap;
-use super::arena::{Arena, Record};
 use super::gc::GcStats;
 
 /// One typed arena's records and storage.
@@ -23,15 +22,16 @@ pub struct ArenaReport {
     pub reserved_bytes: usize,
 }
 
-impl ArenaReport {
-    fn of<T: Record>(arena: &Arena<T>) -> Self {
+macro_rules! arena_report {
+    ($arena:expr) => {{
+        let arena = $arena;
         ArenaReport {
             live: arena.live_count(),
             capacity: arena.slot_count(),
             used_bytes: arena.used_bytes(),
             reserved_bytes: arena.bytes(),
         }
-    }
+    }};
 }
 
 /// The value heap: the ranges of slots that objects' properties and
@@ -115,6 +115,10 @@ pub struct MemoryReport {
     pub table_bytes: usize,
     /// The heap cap in bytes; `usize::MAX` for none.
     pub cap: usize,
+    /// Read-only Flash ROM bytes backing the initial Realm (0 when not ROM-backed).
+    pub rom_bytes: usize,
+    /// Number of ROM objects that have been Copy-on-Written into RAM.
+    pub rom_cow_objects: usize,
 }
 
 impl MemoryReport {
@@ -158,15 +162,15 @@ impl Heap {
             free_by_class[class] += 1;
         }
         MemoryReport {
-            objects: ArenaReport::of(&self.objects),
-            shapes: ArenaReport::of(&self.shapes),
-            strings: ArenaReport::of(&self.strings),
-            symbols: ArenaReport::of(&self.symbols),
-            bigints: ArenaReport::of(&self.bigints),
-            cells: ArenaReport::of(&self.cells),
-            functions: ArenaReport::of(&self.payloads.functions),
-            bytecode: ArenaReport::of(&self.payloads.bytecode),
-            internals: ArenaReport::of(&self.payloads.internals),
+            objects: arena_report!(&self.objects),
+            shapes: arena_report!(&self.shapes),
+            strings: arena_report!(&self.strings),
+            symbols: arena_report!(&self.symbols),
+            bigints: arena_report!(&self.bigints),
+            cells: arena_report!(&self.cells),
+            functions: arena_report!(&self.payloads.functions),
+            bytecode: arena_report!(&self.payloads.bytecode),
+            internals: arena_report!(&self.payloads.internals),
             values: ValueHeapReport {
                 used_slots: self.values.used_slots(),
                 free_by_class,
@@ -181,7 +185,7 @@ impl Heap {
             },
             rope_bytes: self.rope_bytes.get(),
             atoms: self.atoms.len(),
-            pinned_atoms: self.pinned_atoms.len(),
+            pinned_atoms: self.atoms.rom_len() + self.pinned_atoms.len(),
             code: CodeReport {
                 dynamic_units: self.code.len(),
                 dynamic_bytes: self.code.live_bytes(),
@@ -199,6 +203,17 @@ impl Heap {
             budget: self.gc.budget(),
             table_bytes: self.table_bytes(),
             cap: self.gc.limits.max_bytes,
+            rom_bytes: {
+                #[cfg(feature = "rom-realm")]
+                {
+                    self.rom.map_or(0, crate::rom::RomRealm::rom_bytes)
+                }
+                #[cfg(not(feature = "rom-realm"))]
+                {
+                    0
+                }
+            },
+            rom_cow_objects: self.objects.cow_count(),
         }
     }
 }
@@ -280,6 +295,14 @@ impl fmt::Display for MemoryReport {
             "registers: {} high-water, {} capacity; inline caches: {} entries, {} free",
             self.register_high_water, self.register_capacity, self.ic_entries, self.ic_free
         )?;
+        if self.rom_bytes > 0 {
+            writeln!(
+                f,
+                "rom: {} (flash), {} CoW objects in RAM",
+                kib(self.rom_bytes),
+                self.rom_cow_objects
+            )?;
+        }
         writeln!(
             f,
             "gc: {} collections, {} records and {} freed, live {}",

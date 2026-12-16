@@ -18,8 +18,8 @@ text, count = re.subn(r'(?m)^version = "[^"]*"$', f'version = "{version}"',
                       manifest.read_text(), count=1)
 text, members = re.subn(r'(?m)^([\w-]+ = \{ path = "[^"]*", version = ")[^"]*"',
                         rf'\g<1>{version}"', text)
-if count != 1 or members != 5:
-    sys.exit(f"expected 1 package version and 5 member versions, found {count} and {members}")
+if count != 1 or members != 6:
+    sys.exit(f"expected 1 package version and 6 member versions, found {count} and {members}")
 manifest.write_text(text)
 PY
 [[ "$(./scripts/release/workspace-version.sh)" == "${version}" ]] || {

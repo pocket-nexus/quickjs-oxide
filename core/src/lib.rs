@@ -18,6 +18,7 @@ pub mod embed;
 mod float;
 pub mod heap;
 pub mod host;
+pub mod rom;
 pub mod runtime;
 pub mod shape;
 pub mod value;

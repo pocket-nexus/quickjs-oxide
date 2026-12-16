@@ -510,14 +510,19 @@ pub(super) fn shift(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     if plain_writable(cx, object) && length <= u64::from(u32::MAX) {
         // Dense: move the elements down in place.
         let length = length as u32;
-        let elements = cx.heap.header(object).elements();
+        let elements = cx
+            .heap
+            .try_cow_elements(object, &[Value::object(object)])
+            .map_err(|_| error::oom(cx.realm))?;
         let count = length.min(elements.len) as usize;
         let slice = cx.heap.values.slice_mut(elements);
         slice.copy_within(1..count, 0);
         if count > 0 {
             slice[count - 1] = Value::EMPTY;
         }
-        cx.heap.set_array_length(object, length - 1);
+        cx.heap
+            .try_set_array_length(object, length - 1)
+            .map_err(|_| error::oom(cx.realm))?;
         return Ok(first);
     }
     for index in 1..length {
@@ -569,6 +574,10 @@ pub(super) fn reverse(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
         let elements = cx.heap.header(object).elements();
         let count = (length as u32).min(elements.len) as usize;
         if count as u64 == length {
+            let elements = cx
+                .heap
+                .try_cow_elements(object, &[Value::object(object)])
+                .map_err(|_| error::oom(cx.realm))?;
             cx.heap.values.slice_mut(elements)[..count].reverse();
             return Ok(Value::object(object));
         }

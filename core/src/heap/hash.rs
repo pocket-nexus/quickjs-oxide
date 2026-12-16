@@ -56,3 +56,17 @@ impl Hasher for FxHasher {
 
 pub type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 pub type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
+
+/// Upper bound on the reserved byte growth of `map` (under the engine's
+/// `capacity() * (size_of::<(K, V)>() + 1)` accounting) if one new key is
+/// inserted.
+#[cfg(feature = "rom-realm")]
+#[inline]
+pub(crate) fn map_insert_growth_bytes<K, V>(map: &FxHashMap<K, V>) -> usize {
+    let cap = map.capacity();
+    if map.len() < cap {
+        return 0;
+    }
+    let next_cap = if cap < 7 { 7 } else { cap.saturating_mul(2) };
+    next_cap.saturating_sub(cap) * (core::mem::size_of::<(K, V)>() + 1)
+}

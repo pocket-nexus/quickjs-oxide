@@ -21,6 +21,8 @@ workspace = true
 [dependencies]
 # The engine (#122): the lowering's target and the API's runtime.
 oxide-core = { workspace = true }
+# Build-time Flash/ROM-resident initial realm (optional, for embedded targets).
+oxide-rom = { workspace = true, optional = true }
 # The regular-expression engine and Unicode tables.
 oxide-regexp = { workspace = true }
 num-bigint = { workspace = true }
@@ -39,6 +41,8 @@ ic-stats = ["oxide-core/ic-stats"]
 # window, with two temporaries in registers, so the corpora run the spill
 # paths.
 register-stress = []
+# Flash/ROM-resident initial JavaScript Realm with Copy-on-Write split heap.
+rom-realm = ["oxide-core/rom-realm", "dep:oxide-rom"]
 [dev-dependencies]
 # A path without a version: the host depends on this crate, and Cargo drops
 # the dependency from the published manifest.
@@ -52,7 +56,7 @@ name = "main_thread_stack_probe"
 harness = false
 
 [workspace]
-members = ["adapters/native", "adapters/web", ".", "apps/cli", "apps/web", "conformance/test262", "core", "regexp"]
+members = ["adapters/native", "adapters/web", ".", "apps/cli", "apps/web", "conformance/test262", "core", "regexp", "rom"]
 default-members = [".", "apps/cli"]
 resolver = "3"
 
@@ -77,6 +81,7 @@ quickjs-oxide = { path = ".", version = "0.5.0", default-features = false }
 # taken on crates.io); their libraries keep the names `oxide_core` and
 # `oxide_regexp`.
 oxide-core = { path = "core", version = "0.5.0", package = "quickjs-oxide-core" }
+oxide-rom = { path = "rom", version = "0.5.0", package = "quickjs-oxide-rom" }
 oxide-regexp = { path = "regexp", version = "0.5.0", package = "quickjs-oxide-regexp" }
 num-bigint = "=0.5.1"
 num-traits = "=0.2.19"

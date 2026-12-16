@@ -318,7 +318,7 @@ fn native_name(cx: &Cx<'_>, function: ObjectId) -> String {
                 let names = &cx.realm.names;
                 super::property::peek_data(cx.heap, cx.units(), names, object, key, (slot, flags))
                     .as_string()
-                    .filter(|id| cx.heap.strings.get(id.0).flat().is_some())
+                    .filter(|id| cx.heap.strings.flat_of(id.0).is_some())
                     .map(|id| cx.heap.string_text(id))
                     .unwrap_or_default()
             }
@@ -399,7 +399,7 @@ fn locate_line(
     let mark = cx.heap.roots().mark();
     cx.heap.roots().push(Value::object(error));
     if let Ok(located) = cx.heap.alloc_string(&located) {
-        cx.heap.set_slot(error, slot, Value::string(located));
+        let _ = cx.heap.try_set_slot(error, slot, Value::string(located));
     }
     cx.heap.roots().truncate(mark);
 }
@@ -687,7 +687,7 @@ fn function_name_units(cx: &Cx<'_>, value: Value) -> Option<Vec<u16>> {
         Some(
             super::property::peek_data(heap, cx.units(), names, object, key, (slot, flags))
                 .as_string()
-                .filter(|id| heap.strings.get(id.0).flat().is_some())
+                .filter(|id| heap.strings.flat_of(id.0).is_some())
                 .map(|id| heap.string(id).repr().units().collect()),
         )
     };

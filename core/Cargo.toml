@@ -31,3 +31,6 @@ default = []
 gc-stress = []
 # Counts inline-cache hits and misses per kind and site.
 ic-stats = []
+# Enables ROM-resident read-only heap regions with Copy-on-Write for
+# flash-backed initial realms (e.g. ESP32 / embedded targets).
+rom-realm = []

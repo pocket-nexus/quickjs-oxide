@@ -259,7 +259,10 @@ fn class_op_rooted(
             let target = private_target(cx, target)?;
             let key = private_name(cx, name)?;
             match cx.heap.lookup_own(target, key) {
-                Some((slot, _)) => cx.heap.set_slot(target, slot, value),
+                Some((slot, _)) => cx
+                    .heap
+                    .try_set_slot(target, slot, value)
+                    .map_err(|_| error::oom(cx.realm))?,
                 None => return Err(missing_private(cx, key)),
             }
         }

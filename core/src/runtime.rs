@@ -143,10 +143,27 @@ macro_rules! names {
         }
 
         impl Names {
+            pub const COUNT: usize = [$(stringify!($field),)*].len();
+
             fn new(heap: &mut Heap) -> Result<Names, HeapError> {
                 Ok(Names {
                     $($field: heap.intern($text)?,)*
                 })
+            }
+
+            pub(crate) const fn to_array(self) -> [u32; Self::COUNT] {
+                [$(self.$field.0,)*]
+            }
+
+            #[cfg(feature = "rom-realm")]
+            pub(crate) const fn from_array(ids: [u32; Self::COUNT]) -> Names {
+                let mut index = 0usize;
+                $(
+                    let $field = StringId(ids[index]);
+                    index += 1;
+                )*
+                let _ = index;
+                Names { $($field,)* }
             }
         }
     };
@@ -232,6 +249,8 @@ macro_rules! well_known {
         }
 
         impl WellKnown {
+            pub const COUNT: usize = [$(stringify!($field),)*].len();
+
             fn new(heap: &mut Heap) -> Result<WellKnown, HeapError> {
                 Ok(WellKnown {
                     $($field: {
@@ -241,6 +260,21 @@ macro_rules! well_known {
                         symbol
                     },)*
                 })
+            }
+
+            pub(crate) const fn to_array(self) -> [u32; Self::COUNT] {
+                [$(self.$field.0,)*]
+            }
+
+            #[cfg(feature = "rom-realm")]
+            pub(crate) const fn from_array(ids: [u32; Self::COUNT]) -> WellKnown {
+                let mut index = 0usize;
+                $(
+                    let $field = SymbolId(ids[index]);
+                    index += 1;
+                )*
+                let _ = index;
+                WellKnown { $($field,)* }
             }
 
             /// Every well-known symbol with its property name on `Symbol`.
@@ -382,6 +416,85 @@ impl Runtime {
         hooks: Box<dyn crate::host::Host>,
     ) -> Result<Runtime, HeapError> {
         Self::initialize(options.into(), Some(hooks))
+    }
+
+    /// Boots directly from a Flash-resident [`RomRealm`](crate::rom::RomRealm)
+    /// generated at build time, avoiding cold Realm initialization and keeping
+    /// unmodified builtin objects, shapes, strings and value slots in Flash.
+    #[cfg(feature = "rom-realm")]
+    pub fn from_rom(
+        rom: &'static crate::rom::RomRealm,
+        options: impl Into<RuntimeOptions>,
+    ) -> Result<Runtime, HeapError> {
+        Self::initialize_from_rom(rom, options.into(), None)
+    }
+
+    /// [`Runtime::from_rom`] with custom platform host services.
+    #[cfg(feature = "rom-realm")]
+    pub fn with_host_from_rom(
+        rom: &'static crate::rom::RomRealm,
+        options: impl Into<RuntimeOptions>,
+        hooks: Box<dyn crate::host::Host>,
+    ) -> Result<Runtime, HeapError> {
+        Self::initialize_from_rom(rom, options.into(), Some(hooks))
+    }
+
+    #[cfg(feature = "rom-realm")]
+    fn initialize_from_rom(
+        rom: &'static crate::rom::RomRealm,
+        options: RuntimeOptions,
+        mut hooks: Option<Box<dyn crate::host::Host>>,
+    ) -> Result<Runtime, HeapError> {
+        assert_eq!(
+            rom.format_version,
+            crate::rom::FORMAT_VERSION,
+            "ROM realm format version mismatch"
+        );
+        assert_eq!(
+            rom.native_count as usize,
+            crate::builtins::Native::ALL.len(),
+            "ROM realm native table mismatch"
+        );
+        let clock = hooks
+            .as_mut()
+            .map_or(crate::host::Monotonic::NONE, |hooks| hooks.monotonic());
+        let mut heap = Heap::from_rom(rom, options.heap);
+        heap.gc.clock = clock;
+        let reserved = heap.bytes();
+        heap.gc
+            .configure(options.min_heap, options.growth, reserved);
+        heap.vm.limit = options.stack_limit;
+        heap.vm.native_budget = options.native_stack_budget;
+        heap.vm.native_depth = options.native_depth_limit;
+        let regexp_flags = rom.regexp_flags.map(|c| crate::builtins::RegExpFlagCache {
+            shape: c.shape,
+            slots: c.slots,
+            getters: c.getters,
+            keys: c.keys,
+            exec_slot: c.exec_slot,
+            exec: c.exec,
+            symbol_slots: c.symbol_slots,
+        });
+        let realm = Realm {
+            global: rom.global,
+            intrinsics: rom.intrinsics.map(core::cell::Cell::new),
+            names: Names::from_array(rom.names),
+            symbols: WellKnown::from_array(rom.symbols_well_known),
+            brand: rom.brand,
+            regexp_flags: core::cell::Cell::new(regexp_flags),
+            regexp_instance_shape: core::cell::Cell::new(None),
+        };
+        let mut services = Services::default();
+        if let Some(mut hooks) = hooks {
+            services.seed_random(hooks.random_seed());
+            services.hooks = hooks;
+        }
+        Ok(Runtime {
+            heap,
+            code: CodeStore::default(),
+            realm,
+            host: services,
+        })
     }
 
     fn initialize(
