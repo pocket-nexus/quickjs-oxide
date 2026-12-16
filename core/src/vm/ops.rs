@@ -167,7 +167,7 @@ pub(crate) fn concat(cx: &mut Cx<'_>, a: StringId, b: StringId) -> Result<Value,
             .map(Value::string)
             .map_err(|error| heap_error(cx, error));
     }
-    let (left, right) = (cx.heap.string(a).repr(), cx.heap.string(b).repr());
+    let (left, right) = (cx.heap.string_slice(a), cx.heap.string_slice(b));
     // Two one-byte strings join as bytes; the result is canonical as is.
     if let (StringSlice::OneByte(left), StringSlice::OneByte(right)) = (left, right) {
         let mut joined = Vec::with_capacity(left.len() + right.len());
@@ -277,7 +277,7 @@ pub(crate) fn join_short_strings(
     let mut bytes = Vec::with_capacity(len);
     for register in registers {
         let id = heap.vm.registers[register].as_string()?;
-        let Some(StringSlice::OneByte(part)) = heap.string(id).flat() else {
+        let StringSlice::OneByte(part) = heap.string_slice(id) else {
             return None;
         };
         bytes.extend_from_slice(part);
@@ -302,7 +302,7 @@ fn join(cx: &mut Cx<'_>, first: Option<StringId>, pieces: &[Piece]) -> Result<Va
     let first = first.map(Piece::String);
     for piece in first.iter().chain(pieces) {
         match piece {
-            Piece::String(id) => match heap.string(*id).repr() {
+            Piece::String(id) => match heap.string_slice(*id) {
                 StringSlice::OneByte(part) if one_byte => bytes.extend_from_slice(part),
                 repr => units.extend(repr.units()),
             },

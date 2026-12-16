@@ -501,6 +501,20 @@ impl<T: Record> Arena<T> {
     }
 }
 
+#[cfg(not(feature = "rom-realm"))]
+impl<T: Record> Arena<T> {
+    #[inline(always)]
+    pub fn cow_growth_bytes(&self, _index: u32) -> usize {
+        0
+    }
+
+    #[inline(always)]
+    #[track_caller]
+    pub fn get_mut_with_room(&mut self, index: u32, _room: &mut Room) -> &mut T {
+        self.get_mut(index)
+    }
+}
+
 /// Without `rom-realm`, every arena is a plain dynamic [`Arena`].
 #[cfg(not(feature = "rom-realm"))]
 pub type CowArena<T> = Arena<T>;
@@ -518,6 +532,9 @@ pub struct CowArena<T: 'static> {
     /// `cow`. Empty while no ROM entry has been modified.
     dirty: Vec<u64>,
     cow: FxHashMap<u32, T>,
+    /// Lazily allocated GC reachability bitmap for ROM indices (GC scratch;
+    /// not counted in dynamic heap bytes).
+    rom_marks: Vec<u64>,
     ram: Arena<T>,
 }
 
@@ -535,6 +552,7 @@ impl<T: Record + Copy + 'static> CowArena<T> {
             rom: &[],
             dirty: Vec::new(),
             cow: FxHashMap::default(),
+            rom_marks: Vec::new(),
             ram: Arena::new(),
         }
     }
@@ -545,6 +563,7 @@ impl<T: Record + Copy + 'static> CowArena<T> {
             rom,
             dirty: Vec::new(),
             cow: FxHashMap::default(),
+            rom_marks: Vec::new(),
             ram: Arena::with_base(base),
         }
     }
@@ -605,11 +624,37 @@ impl<T: Record + Copy + 'static> CowArena<T> {
         }
     }
 
+    /// Bytes the CoW overlay (`dirty` bitset and `cow` map) would grow by if
+    /// `index` is mutated now. Returns `0` for RAM records and already-CoW'd
+    /// ROM records.
+    #[inline]
+    pub fn cow_growth_bytes(&self, index: u32) -> usize {
+        if !self.is_rom_unmodified(index) {
+            return 0;
+        }
+        let dirty_bytes = if self.dirty.is_empty() {
+            self.rom.len().div_ceil(64) * 8
+        } else {
+            0
+        };
+        dirty_bytes + super::hash::map_insert_growth_bytes(&self.cow)
+    }
+
     #[inline]
     #[track_caller]
     pub fn get_mut(&mut self, index: u32) -> &mut T {
         if (index as usize) < self.rom.len() {
-            self.cow_mut(index)
+            self.cow_mut(index, None)
+        } else {
+            self.ram.get_mut(index)
+        }
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn get_mut_with_room(&mut self, index: u32, room: &mut Room) -> &mut T {
+        if (index as usize) < self.rom.len() {
+            self.cow_mut(index, Some(room))
         } else {
             self.ram.get_mut(index)
         }
@@ -617,14 +662,21 @@ impl<T: Record + Copy + 'static> CowArena<T> {
 
     #[cold]
     #[inline(never)]
-    fn cow_mut(&mut self, index: u32) -> &mut T {
+    fn cow_mut(&mut self, index: u32, room: Option<&mut Room>) -> &mut T {
+        let before = self.cow_bytes();
         if self.dirty.is_empty() {
-            self.dirty.resize(self.rom.len().div_ceil(64), 0);
+            let words = self.rom.len().div_ceil(64);
+            self.dirty.reserve_exact(words);
+            self.dirty.resize(words, 0);
         }
         let (word, mask) = bit(index);
         if self.dirty[word] & mask == 0 {
             self.dirty[word] |= mask;
             self.cow.insert(index, self.rom[index as usize]);
+        }
+        if let Some(room) = room {
+            let after = self.cow_bytes();
+            room.take(after.saturating_sub(before));
         }
         self.cow.get_mut(&index).expect("CoW entry just inserted")
     }
@@ -677,7 +729,13 @@ impl<T: Record + Copy + 'static> CowArena<T> {
     #[track_caller]
     pub fn mark(&mut self, index: u32) -> bool {
         if self.is_rom(index) {
-            false
+            if self.rom_marks.is_empty() {
+                self.rom_marks.resize(self.rom.len().div_ceil(64), 0);
+            }
+            let (word, mask) = bit(index);
+            let fresh = self.rom_marks[word] & mask == 0;
+            self.rom_marks[word] |= mask;
+            fresh
         } else {
             self.ram.mark(index)
         }
@@ -686,7 +744,11 @@ impl<T: Record + Copy + 'static> CowArena<T> {
     #[inline]
     pub fn is_marked(&self, index: u32) -> bool {
         if self.is_rom(index) {
-            true
+            if self.rom_marks.is_empty() {
+                return false;
+            }
+            let (word, mask) = bit(index);
+            self.rom_marks[word] & mask != 0
         } else {
             self.ram.is_marked(index)
         }
@@ -694,10 +756,33 @@ impl<T: Record + Copy + 'static> CowArena<T> {
 
     pub fn clear_marks(&mut self) {
         self.ram.clear_marks();
+        self.rom_marks.fill(0);
     }
 
-    pub fn sweep(&mut self, dead: impl FnMut(u32, T)) -> usize {
-        self.ram.sweep(dead)
+    pub fn sweep(&mut self, mut dead: impl FnMut(u32, T)) -> usize {
+        let mut freed = self.ram.sweep(&mut dead);
+        if !self.cow.is_empty() {
+            let dead_rom: Vec<u32> = self
+                .cow
+                .keys()
+                .copied()
+                .filter(|&index| !self.is_marked(index))
+                .collect();
+            for index in dead_rom {
+                if let Some(record) = self.cow.remove(&index) {
+                    let (word, mask) = bit(index);
+                    self.dirty[word] &= !mask;
+                    dead(index, record);
+                    freed += 1;
+                }
+            }
+            if self.cow.is_empty() {
+                self.cow.shrink_to_fit();
+                self.dirty.clear();
+                self.dirty.shrink_to_fit();
+            }
+        }
+        freed
     }
 
     /// Live RAM indices in ascending order (excludes ROM records).

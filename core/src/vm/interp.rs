@@ -358,7 +358,9 @@ fn rare_op(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: Insn) -> Resul
             let id = object.as_object().expect("a literal object");
             let slot = u32::from(insn.c);
             if cx.heap.shape_width(cx.heap.shape_of(id)) > slot {
-                cx.heap.set_slot(id, slot, value);
+                cx.heap
+                    .try_set_slot(id, slot, value)
+                    .map_err(|_| error::oom(cx.realm))?;
             } else {
                 property::define(cx, id, insn.key(), value)?;
             }
@@ -557,7 +559,9 @@ pub(crate) fn set_function_name(
         && flags == PropertyFlags::data(false, false, true)
         && cx.heap.get_slot(function, slot) == Value::string(names.empty)
     {
-        cx.heap.set_slot(function, slot, Value::string(id));
+        cx.heap
+            .try_set_slot(function, slot, Value::string(id))
+            .map_err(|_| error::oom(cx.realm))?;
         return Ok(());
     }
     if !always {
@@ -1671,7 +1675,9 @@ fn set_global(
             cx.heap.ics.count_miss(site, false);
             return Err(key_error(cx, ErrorKind::Type, insn, "'", "' is read-only"));
         }
-        cx.heap.set_slot(lexical, slot, value);
+        cx.heap
+            .try_set_slot(lexical, slot, value)
+            .map_err(|_| error::oom(cx.realm))?;
         let entry = global_entry(cx.heap, lexical, slot, property);
         let filled = insn.site() != Some(GLOBAL_NO_SITE) && cx.heap.ics.record(site, entry);
         cx.heap.ics.count_miss(site, filled);
@@ -1729,7 +1735,9 @@ fn define_global(
     // that an Annex B or labelled function declared beside it stays the
     // global object's (QuickJS's closure variables of each kind).
     if overwrite && let Some((slot, _)) = cx.heap.lookup_own(lexical, key) {
-        cx.heap.set_slot(lexical, slot, value);
+        cx.heap
+            .try_set_slot(lexical, slot, value)
+            .map_err(|_| error::oom(cx.realm))?;
         return Ok(());
     }
     let global = cx.realm.global();
@@ -1741,7 +1749,8 @@ fn define_global(
                 let descriptor = super::object::Descriptor::data(value, true, true, configurable);
                 super::object::define_property_or_throw(cx, global, key, &descriptor)?;
             } else {
-                heap.set_slot(global, slot, value);
+                heap.try_set_slot(global, slot, value)
+                    .map_err(|_| error::oom(cx.realm))?;
             }
         }
         return Ok(());

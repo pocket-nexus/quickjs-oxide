@@ -14,19 +14,20 @@ expected_packages = {
     "quickjs-oxide", "quickjs-oxide-web-host",
     "quickjs-oxide-host", "quickjs-oxide-cli",
     "quickjs-oxide-web", "quickjs-oxide-test262",
-    # The engine (#122) and the regular-expression engine and Unicode
-    # tables it uses.
+    # The engine (#122), the regular-expression engine and Unicode tables it
+    # uses, and the optional build-time ROM realm crate.
     "quickjs-oxide-core",
     "quickjs-oxide-regexp",
+    "quickjs-oxide-rom",
 }
 if set(packages) != expected_packages:
     fail("workspace package set drifted from the reviewed engine/app split")
 # Candidate A: providers depend on the complete engine, never the reverse.
-# The root crate's edges are to the core and the regular-expression crate;
-# the core's single edge is to the regular-expression crate, which depends
-# on nothing.
+# The root crate's edges are to the core, the regular-expression crate, and the
+# optional ROM realm crate; the core's single edge is to the regular-expression
+# crate, which depends on nothing; the ROM crate depends only on the core.
 expected_dependencies = {
-    "quickjs-oxide": {"quickjs-oxide-core", "quickjs-oxide-regexp"},
+    "quickjs-oxide": {"quickjs-oxide-core", "quickjs-oxide-regexp", "quickjs-oxide-rom"},
     "quickjs-oxide-host": {"quickjs-oxide"},
     "quickjs-oxide-web-host": {"quickjs-oxide"},
     "quickjs-oxide-cli": {"quickjs-oxide", "quickjs-oxide-host"},
@@ -34,6 +35,7 @@ expected_dependencies = {
     "quickjs-oxide-test262": {"quickjs-oxide", "quickjs-oxide-host"},
     "quickjs-oxide-core": {"quickjs-oxide-regexp"},
     "quickjs-oxide-regexp": set(),
+    "quickjs-oxide-rom": {"quickjs-oxide-core"},
 }
 for name, expected in expected_dependencies.items():
     actual = {
@@ -55,9 +57,13 @@ if len(runner) != 1:
 runner_dependencies = [d for d in runner_package["dependencies"] if d["name"] == "quickjs-oxide"]
 if len(runner_dependencies) != 1 or runner_dependencies[0]["features"] != ["test262-host"]:
     fail("runner must explicitly enable the Test262 host")
-# The one reviewed build script: `qjs`'s, which only passes its link order
-# file to the linker. Its package is outside the Test262 runner's graph.
-allowed_build_scripts = {"quickjs-oxide-cli": "apps/cli/build.rs"}
+# The reviewed build scripts: `qjs`'s link-order script and the optional
+# `quickjs-oxide-rom` prebuilt realm generator. Both packages are outside the
+# Test262 runner's dependency graph.
+allowed_build_scripts = {
+    "quickjs-oxide-cli": "apps/cli/build.rs",
+    "quickjs-oxide-rom": "rom/build.rs",
+}
 for package in packages.values():
     for target in package["targets"]:
         if "custom-build" not in target.get("kind", []):
@@ -76,6 +82,7 @@ for name, expected in {
         "json_stack_depth",
         "main_thread_stack_probe",
         "parser_stack_depth",
+        "rom_realm",
         "rust_only",
         "spread_operand",
         "unsupported_diagnostics",

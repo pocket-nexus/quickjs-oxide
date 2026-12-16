@@ -415,11 +415,69 @@ impl Record for Shape {
     }
 }
 
+/// Borrowed view of a [`Shape`] (in Flash ROM or dynamic RAM) that never
+/// allocates or triggers Copy-on-Write.
+#[derive(Clone, Copy, Debug)]
+pub struct ShapeRef<'a> {
+    pub parent: Option<ShapeId>,
+    pub key: PropertyKey,
+    pub flags: PropertyFlags,
+    pub slot: u32,
+    pub count: u32,
+    pub width: u32,
+    pub prototype: Option<ObjectId>,
+    pub kind: ObjectKind,
+    pub validity: ValidityCellId,
+    is_dictionary: bool,
+    has_table: bool,
+    _marker: core::marker::PhantomData<&'a ()>,
+}
+
+impl ShapeRef<'_> {
+    #[inline]
+    pub fn is_dictionary(&self) -> bool {
+        self.is_dictionary
+    }
+
+    #[inline]
+    pub fn has_table(&self) -> bool {
+        self.has_table
+    }
+}
+
 #[cfg(not(feature = "rom-realm"))]
 pub type ShapeArena = Arena<Shape>;
 
 #[cfg(not(feature = "rom-realm"))]
 impl Arena<Shape> {
+    #[inline]
+    pub fn view(&self, shape: ShapeId) -> ShapeRef<'_> {
+        let record = self.get(shape.0);
+        ShapeRef {
+            parent: record.parent,
+            key: record.key,
+            flags: record.flags,
+            slot: record.slot,
+            count: record.count,
+            width: record.width,
+            prototype: record.prototype,
+            kind: record.kind,
+            validity: record.validity,
+            is_dictionary: record.is_dictionary(),
+            has_table: record.has_table(),
+            _marker: core::marker::PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_ram(&self, index: u32) -> &Shape {
+        self.get(index)
+    }
+
+    #[inline(always)]
+    pub fn dyn_transition_growth_bytes(&self, _shape: ShapeId) -> usize {
+        0
+    }
     #[inline]
     pub fn parent_of(&self, shape: ShapeId) -> Option<ShapeId> {
         self.get(shape.0).parent
@@ -533,6 +591,12 @@ pub struct ShapeArena {
     rom_lookups: &'static [RomLookupEntry],
     rom_dict_entries: &'static [DictEntry],
     dyn_transitions: FxHashMap<ShapeId, Transitions>,
+    /// Lazily allocated GC reachability bitmap for ROM indices (GC scratch;
+    /// not counted in dynamic heap bytes).
+    rom_marks: Vec<u64>,
+    /// Lazily materialized `&Shape` cache for legacy `get()` callers on ROM
+    /// shapes. Never touched by internal engine code.
+    rom_cache: OnceCell<Box<[OnceCell<Shape>]>>,
     ram: Arena<Shape>,
 }
 
@@ -552,6 +616,8 @@ impl ShapeArena {
             rom_lookups: &[],
             rom_dict_entries: &[],
             dyn_transitions: FxHashMap::default(),
+            rom_marks: Vec::new(),
+            rom_cache: OnceCell::new(),
             ram: Arena::new(),
         }
     }
@@ -569,7 +635,71 @@ impl ShapeArena {
             rom_lookups,
             rom_dict_entries,
             dyn_transitions: FxHashMap::default(),
+            rom_marks: Vec::new(),
+            rom_cache: OnceCell::new(),
             ram: Arena::with_base(base),
+        }
+    }
+
+    #[inline]
+    pub fn view(&self, shape: ShapeId) -> ShapeRef<'_> {
+        if (shape.0 as usize) < self.rom.len() {
+            let s = self.rom[shape.0 as usize];
+            let prototype = (s.prototype != NONE).then_some(ObjectId(s.prototype));
+            ShapeRef {
+                parent: (s.parent != NONE).then_some(ShapeId(s.parent)),
+                key: s.key,
+                flags: s.flags,
+                slot: s.slot,
+                count: s.count,
+                width: s.width,
+                prototype,
+                kind: s.kind,
+                validity: if prototype.is_none() {
+                    STATIC_CELL
+                } else {
+                    ValidityCellId(NONE)
+                },
+                is_dictionary: s.is_dictionary,
+                has_table: s.lookup_len > 0 && !s.is_dictionary,
+                _marker: core::marker::PhantomData,
+            }
+        } else {
+            let record = self.ram.get(shape.0);
+            ShapeRef {
+                parent: record.parent,
+                key: record.key,
+                flags: record.flags,
+                slot: record.slot,
+                count: record.count,
+                width: record.width,
+                prototype: record.prototype,
+                kind: record.kind,
+                validity: record.validity,
+                is_dictionary: record.is_dictionary(),
+                has_table: record.has_table(),
+                _marker: core::marker::PhantomData,
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn rom_shape(&self, index: u32) -> &RomShape {
+        &self.rom[index as usize]
+    }
+
+    #[inline]
+    pub(crate) fn rom_dict_entries(&self, shape: &RomShape) -> &[DictEntry] {
+        let start = shape.dict_start as usize;
+        &self.rom_dict_entries[start..start + shape.dict_len as usize]
+    }
+
+    #[inline]
+    pub fn dyn_transition_growth_bytes(&self, shape: ShapeId) -> usize {
+        if self.is_rom(shape.0) && !self.dyn_transitions.contains_key(&shape) {
+            crate::heap::hash::map_insert_growth_bytes(&self.dyn_transitions)
+        } else {
+            0
         }
     }
 
@@ -829,8 +959,25 @@ impl ShapeArena {
     pub fn prune_dyn_transitions(&mut self) {
         let ram = &self.ram;
         let rom_len = self.rom.len();
-        self.dyn_transitions.retain(|_, transitions| {
-            transitions.retain(|child| (child.0 as usize) < rom_len || ram.is_marked(child.0));
+        let rom_marks = &self.rom_marks;
+        let is_marked = |idx: u32| {
+            if (idx as usize) < rom_len {
+                if rom_marks.is_empty() {
+                    false
+                } else {
+                    let word = (idx >> 6) as usize;
+                    let mask = 1u64 << (idx & 63);
+                    rom_marks[word] & mask != 0
+                }
+            } else {
+                ram.is_marked(idx)
+            }
+        };
+        self.dyn_transitions.retain(|parent, transitions| {
+            if !is_marked(parent.0) {
+                return false;
+            }
+            transitions.retain(|child| is_marked(child.0));
             !transitions.is_empty()
         });
     }
@@ -838,7 +985,62 @@ impl ShapeArena {
     #[inline]
     #[track_caller]
     pub fn get(&self, index: u32) -> &Shape {
+        if (index as usize) < self.rom.len() {
+            self.rom_materialized(index)
+        } else {
+            self.ram.get(index)
+        }
+    }
+
+    #[inline]
+    #[track_caller]
+    pub(crate) fn get_ram(&self, index: u32) -> &Shape {
         self.ram.get(index)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rom_materialized(&self, index: u32) -> &Shape {
+        let slots = self.rom_cache.get_or_init(|| {
+            (0..self.rom.len())
+                .map(|_| OnceCell::new())
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+        slots[index as usize].get_or_init(|| {
+            let s = self.rom[index as usize];
+            let prototype = (s.prototype != NONE).then_some(ObjectId(s.prototype));
+            let mut shape = Shape::root(prototype, s.kind);
+            shape.parent = (s.parent != NONE).then_some(ShapeId(s.parent));
+            shape.key = s.key;
+            shape.flags = s.flags;
+            shape.slot = s.slot;
+            shape.count = s.count;
+            shape.width = s.width;
+            shape.validity = if prototype.is_none() {
+                STATIC_CELL
+            } else {
+                ValidityCellId(NONE)
+            };
+            let t_start = s.transitions_start as usize;
+            for t in &self.rom_transitions[t_start..t_start + s.transitions_len as usize] {
+                shape.transitions.insert(t.key, t.flags, t.child);
+            }
+            if s.is_dictionary {
+                let d_start = s.dict_start as usize;
+                let entries = &self.rom_dict_entries[d_start..d_start + s.dict_len as usize];
+                shape.dictionary = Some(Box::new(Dictionary::from_rom(entries, s.dict_next_slot)));
+            } else if s.lookup_len > 0 {
+                let l_start = s.lookup_start as usize;
+                let mut table = FxHashMap::default();
+                table.reserve(s.lookup_len as usize);
+                for entry in &self.rom_lookups[l_start..l_start + s.lookup_len as usize] {
+                    table.insert(entry.key, (entry.slot, entry.flags));
+                }
+                let _ = shape.table.set(Box::new(table));
+            }
+            shape
+        })
     }
 
     #[inline]
@@ -897,7 +1099,14 @@ impl ShapeArena {
     #[track_caller]
     pub fn mark(&mut self, index: u32) -> bool {
         if self.is_rom(index) {
-            false
+            if self.rom_marks.is_empty() {
+                self.rom_marks.resize(self.rom.len().div_ceil(64), 0);
+            }
+            let word = (index >> 6) as usize;
+            let mask = 1u64 << (index & 63);
+            let fresh = self.rom_marks[word] & mask == 0;
+            self.rom_marks[word] |= mask;
+            fresh
         } else {
             self.ram.mark(index)
         }
@@ -906,7 +1115,12 @@ impl ShapeArena {
     #[inline]
     pub fn is_marked(&self, index: u32) -> bool {
         if self.is_rom(index) {
-            true
+            if self.rom_marks.is_empty() {
+                return false;
+            }
+            let word = (index >> 6) as usize;
+            let mask = 1u64 << (index & 63);
+            self.rom_marks[word] & mask != 0
         } else {
             self.ram.is_marked(index)
         }
@@ -914,6 +1128,7 @@ impl ShapeArena {
 
     pub fn clear_marks(&mut self) {
         self.ram.clear_marks();
+        self.rom_marks.fill(0);
     }
 
     pub fn sweep(&mut self, dead: impl FnMut(u32, Shape)) -> usize {
@@ -1038,7 +1253,9 @@ impl Heap {
         let (entries, next_slot, prototype, kind) = self.shapes.rom_dict_info(shape);
         let dictionary = Dictionary::from_rom(entries, next_slot);
         let ram_shape = self.dictionary_shape(prototype, kind, dictionary);
-        self.objects.get_mut(object.0).shape = ram_shape;
+        self.objects
+            .get_mut_with_room(object.0, &mut self.gc.room)
+            .shape = ram_shape;
         ram_shape
     }
 
@@ -1075,6 +1292,13 @@ impl Heap {
 
     pub fn shape(&self, shape: ShapeId) -> &Shape {
         self.shapes.get(shape.0)
+    }
+
+    /// Zero-allocation borrowed view of `shape` (works for both ROM and RAM
+    /// shapes).
+    #[inline]
+    pub fn shape_ref(&self, shape: ShapeId) -> ShapeRef<'_> {
+        self.shapes.view(shape)
     }
 
     #[inline]
@@ -1189,6 +1413,22 @@ impl Heap {
         self.values.set_at(slots.start + slot, value);
     }
 
+    /// Writes `value` into `slot`, performing a capped Copy-on-Write safepoint
+    /// first if `object`'s slots or header live in Flash ROM.
+    #[inline]
+    #[track_caller]
+    pub fn try_set_slot(
+        &mut self,
+        object: ObjectId,
+        slot: u32,
+        value: Value,
+    ) -> Result<(), HeapError> {
+        let slots = self.try_cow_slots(object, &[Value::object(object), value])?;
+        debug_assert!(slot < slots.len, "slot {slot} outside the object's range");
+        self.values.set_at(slots.start + slot, value);
+        Ok(())
+    }
+
     /// The value of a named property, following the prototype chain.
     pub fn get_property(&self, object: ObjectId, key: PropertyKey) -> Option<Value> {
         let mut current = object;
@@ -1248,6 +1488,7 @@ impl Heap {
             let width = self.shapes.width_of(header.shape);
             if width + flags.width() <= slots.len
                 && !self.values.is_rom(slots.start)
+                && !self.objects.is_rom_unmodified(object.0)
                 && let Some(next) = self.shapes.find_transition(header.shape, key, flags)
             {
                 let header = self.objects.get_mut(object.0);
@@ -1296,8 +1537,14 @@ impl Heap {
         let grow = needed > slots.len;
         let rom_slots = slots.len > 0 && self.values.is_rom(slots.start);
         let new_len = (slots.len * 2).max(needed).max(4);
+        let extra = self.objects.cow_growth_bytes(object.0)
+            + if known.is_none() {
+                self.shapes.dyn_transition_growth_bytes(header.shape)
+            } else {
+                0
+            };
         let collections = self.gc.stats.collections;
-        if grow || rom_slots || known.is_none() {
+        if grow || rom_slots || known.is_none() || extra > 0 {
             let need = Need {
                 shapes: 1,
                 values: [
@@ -1310,6 +1557,7 @@ impl Heap {
                     },
                     0,
                 ],
+                extra,
                 ..Need::default()
             };
             self.safepoint(&need, &keep)?;
@@ -1327,7 +1575,7 @@ impl Heap {
         } else if rom_slots {
             slots = self.cow_slots(object);
         }
-        let header = self.objects.get_mut(object.0);
+        let header = self.objects.get_mut_with_room(object.0, &mut self.gc.room);
         header.shape = next;
         header.set_slots(slots);
         let prototype = header.has(flags::USED_AS_PROTOTYPE);
@@ -1353,47 +1601,64 @@ impl Heap {
             return Err(HeapError::DuplicateKey);
         }
         let need_cow_shape = self.shapes.is_rom(header.shape.0);
-        if need_cow_shape {
+        let slot = {
+            #[cfg(feature = "rom-realm")]
+            if need_cow_shape {
+                self.shapes.rom_shape(header.shape.0).dict_next_slot
+            } else {
+                self.shapes
+                    .get_ram(header.shape.0)
+                    .dictionary
+                    .as_deref()
+                    .expect("dictionary shape")
+                    .next_slot(flags)
+            }
+            #[cfg(not(feature = "rom-realm"))]
+            {
+                self.shapes
+                    .get(header.shape.0)
+                    .dictionary
+                    .as_deref()
+                    .expect("dictionary shape")
+                    .next_slot(flags)
+            }
+        };
+        let end = slot + flags.width();
+        let slots = header.slots();
+        let grow = end > slots.len;
+        let rom_slots = slots.len > 0 && self.values.is_rom(slots.start);
+        let new_len = (slots.len * 2).max(end).max(4);
+        let extra = self.objects.cow_growth_bytes(object.0);
+        if need_cow_shape || grow || rom_slots || extra > 0 {
+            let need = Need {
+                shapes: usize::from(need_cow_shape),
+                values: [
+                    if grow {
+                        new_len
+                    } else if rom_slots {
+                        slots.len
+                    } else {
+                        0
+                    },
+                    0,
+                ],
+                extra,
+                ..Need::default()
+            };
             let keep = [Value::object(object), key.to_value(), values[0], values[1]];
-            self.safepoint(
-                &Need {
-                    shapes: 1,
-                    ..Need::default()
-                },
-                &keep,
-            )?;
+            self.safepoint(&need, &keep)?;
         }
         let shape_id = self.cow_dictionary_shape(object);
-        let header = *self.objects.get(object.0);
-        let dictionary = self
-            .shapes
-            .get(shape_id.0)
-            .dictionary
-            .as_deref()
-            .expect("dictionary shape");
-        let slot = dictionary.next_slot(flags);
-        let end = slot + flags.width();
-        let mut slots = header.slots();
-        let rom_slots = slots.len > 0 && self.values.is_rom(slots.start);
-        if end > slots.len {
-            let new_len = (slots.len * 2).max(end).max(4);
-            let need = Need {
-                values: [new_len, 0],
-                ..Need::default()
-            };
-            let keep = [Value::object(object), key.to_value(), values[0], values[1]];
-            self.safepoint(&need, &keep)?;
+        let mut slots = self.objects.get(object.0).slots();
+        if grow {
             slots = self.values.grow_slots(slots, new_len, &mut self.gc.room);
-            self.objects.get_mut(object.0).set_slots(slots);
+            self.objects
+                .get_mut_with_room(object.0, &mut self.gc.room)
+                .set_slots(slots);
         } else if rom_slots {
-            let need = Need {
-                values: [slots.len, 0],
-                ..Need::default()
-            };
-            let keep = [Value::object(object), key.to_value(), values[0], values[1]];
-            self.safepoint(&need, &keep)?;
             slots = self.cow_slots(object);
         }
+        let header = *self.objects.get(object.0);
         let dictionary = self
             .shapes
             .get_mut(shape_id.0)
@@ -1433,9 +1698,11 @@ impl Heap {
         debug_assert!(!self.is_pending_closure(object), "a pending closure");
         let mut roots = vec![Value::object(object)];
         roots.extend_from_slice(keep);
+        let extra = self.objects.cow_growth_bytes(object.0);
         self.safepoint(
             &Need {
                 shapes: 1,
+                extra,
                 ..Need::default()
             },
             &roots,
@@ -1445,7 +1712,7 @@ impl Heap {
         let kind = self.shapes.kind_of(header.shape);
         let dictionary = Dictionary::from_entries(self.shape_entries(header.shape));
         let shape = self.dictionary_shape(prototype, kind, dictionary);
-        let header = self.objects.get_mut(object.0);
+        let header = self.objects.get_mut_with_room(object.0, &mut self.gc.room);
         header.shape = shape;
         header.flags |= flags::DICTIONARY;
         Ok(())
@@ -1476,16 +1743,32 @@ impl Heap {
         if self.lookup_own(object, key).is_none() {
             return Ok(false);
         }
-        if !self.is_dictionary(object) {
-            self.enter_dictionary(object, &[])?;
-        } else if self.shapes.is_rom(self.objects.get(object.0).shape.0) {
+        let header = *self.objects.get(object.0);
+        let slots = header.slots();
+        let need_dict = !header.has(flags::DICTIONARY);
+        let need_cow_shape = !need_dict && self.shapes.is_rom(header.shape.0);
+        let rom_slots = slots.len > 0 && self.values.is_rom(slots.start);
+        let extra = self.objects.cow_growth_bytes(object.0);
+        if need_dict || need_cow_shape || rom_slots || extra > 0 {
             self.safepoint(
                 &Need {
-                    shapes: 1,
+                    shapes: usize::from(need_dict || need_cow_shape),
+                    values: [if rom_slots { slots.len } else { 0 }, 0],
+                    extra,
                     ..Need::default()
                 },
                 &[Value::object(object), key.to_value()],
             )?;
+        }
+        if need_dict {
+            let header = *self.objects.get(object.0);
+            let prototype = self.shapes.prototype_of(header.shape);
+            let kind = self.shapes.kind_of(header.shape);
+            let dictionary = Dictionary::from_entries(self.shape_entries(header.shape));
+            let shape = self.dictionary_shape(prototype, kind, dictionary);
+            let header = self.objects.get_mut_with_room(object.0, &mut self.gc.room);
+            header.shape = shape;
+            header.flags |= flags::DICTIONARY;
         }
         let shape_id = self.cow_dictionary_shape(object);
         let slots = self.cow_slots(object);
@@ -1526,10 +1809,13 @@ impl Heap {
         debug_assert_eq!(old.width(), flags.width(), "a data/accessor change");
         let header = *self.objects.get(object.0);
         if header.has(flags::DICTIONARY) {
-            if self.shapes.is_rom(header.shape.0) {
+            let need_cow_shape = self.shapes.is_rom(header.shape.0);
+            let extra = self.objects.cow_growth_bytes(object.0);
+            if need_cow_shape || extra > 0 {
                 self.safepoint(
                     &Need {
-                        shapes: 1,
+                        shapes: usize::from(need_cow_shape),
+                        extra,
                         ..Need::default()
                     },
                     &[Value::object(object), key.to_value()],
@@ -1581,9 +1867,11 @@ impl Heap {
                 if !self.is_dictionary(object) {
                     self.enter_dictionary(object, &[])?;
                 } else if self.shapes.is_rom(self.objects.get(object.0).shape.0) {
+                    let extra = self.objects.cow_growth_bytes(object.0);
                     self.safepoint(
                         &Need {
                             shapes: 1,
+                            extra,
                             ..Need::default()
                         },
                         &[Value::object(object), key.to_value()],
@@ -1602,15 +1890,19 @@ impl Heap {
                 let slots = header.slots();
                 if end > slots.len {
                     let new_len = (slots.len * 2).max(end).max(4);
+                    let extra = self.objects.cow_growth_bytes(object.0);
                     self.safepoint(
                         &Need {
                             values: [new_len, 0],
+                            extra,
                             ..Need::default()
                         },
                         &[Value::object(object)],
                     )?;
                     let slots = self.values.grow_slots(slots, new_len, &mut self.gc.room);
-                    self.objects.get_mut(object.0).set_slots(slots);
+                    self.objects
+                        .get_mut_with_room(object.0, &mut self.gc.room)
+                        .set_slots(slots);
                 }
                 self.dictionary_changed(object);
                 if header.has(flags::USED_AS_PROTOTYPE) {
@@ -1618,9 +1910,9 @@ impl Heap {
                 }
             }
             let (slot, _) = self.lookup_own(object, key).expect("an own property");
-            self.set_slot(object, slot, values[0]);
+            self.try_set_slot(object, slot, values[0])?;
             if flags.width() == 2 {
-                self.set_slot(object, slot + 1, values[1]);
+                self.try_set_slot(object, slot + 1, values[1])?;
             }
             Ok(())
         })();
@@ -1637,8 +1929,10 @@ impl Heap {
         prototype: Option<ObjectId>,
         entries: &[(PropertyKey, PropertyFlags, u32)],
     ) -> Result<(), HeapError> {
+        let extra = self.objects.cow_growth_bytes(object.0);
         let need = Need {
             shapes: entries.len() + 1,
+            extra,
             ..Need::default()
         };
         let proto_value = prototype.map_or(Value::UNDEFINED, Value::object);
@@ -1649,7 +1943,9 @@ impl Heap {
             debug_assert_eq!(slot, self.shapes.width_of(shape));
             shape = self.transition(shape, key, flags);
         }
-        self.objects.get_mut(object.0).shape = shape;
+        self.objects
+            .get_mut_with_room(object.0, &mut self.gc.room)
+            .shape = shape;
         Ok(())
     }
 
@@ -1673,11 +1969,14 @@ impl Heap {
         }
         let header = *self.objects.get(object.0);
         if header.has(flags::DICTIONARY) {
-            if self.shapes.is_rom(header.shape.0) {
+            let need_cow_shape = self.shapes.is_rom(header.shape.0);
+            let extra = self.objects.cow_growth_bytes(object.0);
+            if need_cow_shape || extra > 0 {
                 let proto_val = prototype.map_or(Value::UNDEFINED, Value::object);
                 self.safepoint(
                     &Need {
-                        shapes: 1,
+                        shapes: usize::from(need_cow_shape),
+                        extra,
                         ..Need::default()
                     },
                     &[Value::object(object), proto_val],

@@ -234,3 +234,161 @@ fn rom_boots_under_tiny_heap_cap() {
         "out of memory"
     );
 }
+
+#[test]
+fn cow_slots_and_mutations_respect_heap_cap() {
+    // 512 bytes is smaller than `global`'s CoW slots + object overlay, so CoW
+    // must fail with OutOfMemory before mutating anything.
+    let tiny = RuntimeOptions {
+        heap: HeapLimits { max_bytes: 512 },
+        min_heap: 256,
+        ..RuntimeOptions::default()
+    };
+    let mut rt = oxide_rom::new_runtime(tiny).unwrap();
+    let global = rt.realm().global();
+    let json_key = rt.heap_mut().property_key("JSON").unwrap();
+    let (json_slot, _) = rt.heap().lookup_own(global, json_key).unwrap();
+    let orig_json = rt.heap().get_slot(global, json_slot);
+
+    let err = rt
+        .heap_mut()
+        .try_set_slot(global, json_slot, Value::int32(7))
+        .unwrap_err();
+    assert_eq!(err, oxide_core::HeapError::OutOfMemory);
+    assert!(
+        rt.heap().bytes() <= 512,
+        "reserved bytes {} exceeded cap 512",
+        rt.heap().bytes()
+    );
+    assert_eq!(rt.memory_report().rom_cow_objects, 0);
+    assert_eq!(rt.heap().get_slot(global, json_slot), orig_json);
+
+    let del_err = rt.heap_mut().delete_property(global, json_key).unwrap_err();
+    assert_eq!(del_err, oxide_core::HeapError::OutOfMemory);
+    assert!(rt.heap().bytes() <= 512);
+    assert_eq!(rt.memory_report().rom_cow_objects, 0);
+    assert_eq!(rt.heap().get_slot(global, json_slot), orig_json);
+
+    // Under a 1024-byte cap, whether CoW succeeds or returns OutOfMemory,
+    // reserved bytes must never exceed the configured cap.
+    let cap_1k = RuntimeOptions {
+        heap: HeapLimits { max_bytes: 1024 },
+        min_heap: 512,
+        ..RuntimeOptions::default()
+    };
+    let mut rt = oxide_rom::new_runtime(cap_1k).unwrap();
+    let global = rt.realm().global();
+    let json_key = rt.heap_mut().property_key("JSON").unwrap();
+    let (json_slot, _) = rt.heap().lookup_own(global, json_key).unwrap();
+    let _ = rt
+        .heap_mut()
+        .try_set_slot(global, json_slot, Value::int32(7));
+    assert!(
+        rt.heap().bytes() <= 1024,
+        "reserved bytes {} exceeded cap 1024",
+        rt.heap().bytes()
+    );
+}
+
+#[test]
+fn public_heap_read_apis_work_on_unmodified_rom_records() {
+    let mut rt = oxide_rom::new_runtime(RuntimeOptions::default()).unwrap();
+    let global = rt.realm().global();
+    let obj_proto = rt.realm().intrinsic(Intrinsic::ObjectPrototype);
+    let num_proto = rt.realm().intrinsic(Intrinsic::NumberPrototype);
+    let bool_proto = rt.realm().intrinsic(Intrinsic::BooleanPrototype);
+
+    // Zero-allocation views do not allocate or CoW.
+    let global_shape_ref = rt.heap().shape_ref(rt.heap().shape_of(global));
+    assert!(global_shape_ref.is_dictionary());
+    let num_internal_ref = rt.heap().internal_ref(num_proto);
+    assert_eq!(num_internal_ref.slots, &[Value::int32(0)]);
+    let bool_internal_ref = rt.heap().internal_ref(bool_proto);
+    assert_eq!(bool_internal_ref.slots, &[Value::FALSE]);
+    assert_eq!(rt.memory_report().reserved_bytes(), 0);
+    assert_eq!(rt.memory_report().rom_cow_objects, 0);
+
+    // Legacy `&Shape` and `&Internal` getters work on unmodified ROM objects.
+    let global_shape = rt.heap().shape(rt.heap().shape_of(global));
+    assert!(global_shape.is_dictionary());
+    let obj_proto_shape = rt.heap().shape(rt.heap().shape_of(obj_proto));
+    assert!(obj_proto_shape.count > 0 && obj_proto_shape.width > 0);
+    let num_internal = rt.heap().internal(num_proto);
+    assert_eq!(num_internal.slots.as_slice(), &[Value::int32(0)]);
+    let bool_internal = rt.heap().internal(bool_proto);
+    assert_eq!(bool_internal.slots.as_slice(), &[Value::FALSE]);
+    assert_eq!(rt.memory_report().rom_cow_objects, 0);
+
+    // Legacy `string_repr()` returns `Option<&StringRepr>` and works on ROM strings.
+    let oom = rt.realm().intrinsic(Intrinsic::OutOfMemoryError);
+    let msg_key = rt.heap_mut().property_key("message").unwrap();
+    let msg = rt.heap().get_property(oom, msg_key).unwrap();
+    let repr: &oxide_core::heap::string::StringRepr = rt.string_repr(msg).unwrap();
+    assert_eq!(repr.to_rust_string(), "out of memory");
+    let slice = rt.string_slice(msg).unwrap();
+    assert_eq!(slice.to_rust_string(), "out of memory");
+}
+
+#[test]
+fn export_rom_rust_rejects_rom_backed_runtime() {
+    let mut rt = oxide_rom::new_runtime(RuntimeOptions::default()).unwrap();
+    let err = oxide_core::rom::export_rom_rust(&mut rt, "REEXPORT").unwrap_err();
+    assert!(
+        matches!(err, oxide_core::rom::RomExportError::UnsupportedState(_)),
+        "expected UnsupportedState, got {err:?}"
+    );
+}
+
+#[test]
+fn unreachable_cow_rom_object_reclaims_dynamic_ram() {
+    let mut rt = oxide_rom::new_runtime(RuntimeOptions::default()).unwrap();
+    let global = rt.realm().global();
+    let math_key = rt.heap_mut().property_key("Math").unwrap();
+    let abs_key = rt.heap_mut().property_key("abs").unwrap();
+    let math = rt
+        .heap()
+        .get_property(global, math_key)
+        .unwrap()
+        .as_object()
+        .unwrap();
+    let math_abs = rt
+        .heap()
+        .get_property(math, abs_key)
+        .unwrap()
+        .as_object()
+        .unwrap();
+
+    // Attach a dynamic RAM object to ROM builtin `Math.abs`.
+    let obj_proto = rt.realm().intrinsic(Intrinsic::ObjectPrototype);
+    let payload = rt
+        .heap_mut()
+        .alloc_object(ObjectKind::Ordinary, Some(obj_proto), 4)
+        .unwrap();
+    let handle = rt.hold(Value::object(payload));
+    let payload_key = rt.heap_mut().property_key_pinned("payload").unwrap();
+    rt.heap_mut()
+        .add_property(
+            math_abs,
+            payload_key,
+            PropertyFlags::DEFAULT,
+            Value::object(payload),
+        )
+        .unwrap();
+    rt.release(handle);
+
+    // While `Math.abs` is reachable, GC keeps `payload` alive.
+    rt.run_gc();
+    assert!(rt.heap().is_live(Value::object(payload)));
+    let cow_before_delete = rt.memory_report().rom_cow_objects;
+    assert_eq!(cow_before_delete, 1);
+
+    // Delete `Math.abs` from `Math`: `Math` is CoW'd, `Math.abs` becomes unreachable.
+    assert!(rt.heap_mut().delete_property(math, abs_key).unwrap());
+    rt.run_gc();
+    assert!(
+        !rt.heap().is_live(Value::object(payload)),
+        "dynamic RAM held only by unreachable CoW ROM object must be collected"
+    );
+    // Only `Math` should remain in the CoW overlay; `Math.abs`'s CoW copy was swept.
+    assert_eq!(rt.memory_report().rom_cow_objects, 1);
+}

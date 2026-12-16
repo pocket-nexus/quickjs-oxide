@@ -5,7 +5,7 @@
 
 #![cfg(feature = "rom-realm")]
 
-use quickjs_oxide::engine::api::core::{JsString, Runtime, RuntimeOptions, Value};
+use quickjs_oxide::engine::api::core::{HeapLimits, JsString, Runtime, RuntimeOptions, Value};
 
 fn str_val(s: &'static str) -> Value {
     Value::String(JsString::from_static(s))
@@ -387,4 +387,59 @@ fn rom_realm_works_with_tight_options_and_gc_stress() {
         .unwrap();
     assert_eq!(val, Value::Int(19900));
     assert_eq!(eval_rom("Math.max(1, 2, 3)"), Value::Int(3));
+}
+
+#[test]
+fn cow_global_write_respects_max_bytes_limit() {
+    let runtime = Runtime::with_options_from_rom(RuntimeOptions {
+        heap: HeapLimits { max_bytes: 1024 },
+        min_heap: 512,
+        ..RuntimeOptions::default()
+    });
+    let context = runtime.context();
+    let result = context.eval("JSON = 7");
+    assert!(
+        result.is_err(),
+        "expected OOM when CoW of globalThis exceeds max_bytes=1024, got {result:?}"
+    );
+    let report = runtime.memory_report().unwrap();
+    assert!(
+        report.reserved_bytes() <= 1024,
+        "reserved bytes {} exceeded cap 1024",
+        report.reserved_bytes()
+    );
+    assert_eq!(report.rom_cow_objects, 0);
+}
+
+#[test]
+fn deleted_cow_rom_builtin_collects_ram_payload_and_weakref() {
+    let check = |runtime: Runtime, label: &str| {
+        let context = runtime.context();
+        runtime
+            .with_execution_turn(|| {
+                context.eval(
+                    r#"
+                    Math.abs.payload = new Array(5000).fill(7);
+                    globalThis.weak = new WeakRef(Math.abs.payload);
+                    globalThis.weakFn = new WeakRef(Math.abs);
+                    delete Math.abs;
+                    "#,
+                )
+            })
+            .unwrap();
+        for _ in 0..3 {
+            runtime.run_gc().unwrap();
+        }
+        let result = context
+            .eval(r#"String(weak.deref()?.length) + "|" + String(weakFn.deref())"#)
+            .unwrap();
+        assert_eq!(
+            result,
+            str_val("undefined|undefined"),
+            "unreachable builtin payload or WeakRef leaked in {label} runtime"
+        );
+    };
+
+    check(Runtime::new(), "cold");
+    check(Runtime::from_rom(), "ROM");
 }

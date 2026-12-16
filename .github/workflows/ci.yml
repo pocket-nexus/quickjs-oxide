@@ -70,6 +70,7 @@ jobs:
           rustup target add --toolchain "${RUST_VERSION}" thumbv7em-none-eabi
           cargo check --locked -p quickjs-oxide-core --lib --target thumbv7em-none-eabi
           cargo check --locked -p quickjs-oxide-core --lib --all-features --target thumbv7em-none-eabi
+          cargo check --locked -p quickjs-oxide-rom --lib --target thumbv7em-none-eabi
 
       - name: Check formatting and architecture gates
         run: |
@@ -116,6 +117,10 @@ jobs:
           ./scripts/checks/check-oracle-registry.sh --compiled
           # The core's whole suite again with a collection at every allocation.
           cargo test --locked -p quickjs-oxide-core --features gc-stress
+          # ROM realm integration tests (normal and gc-stress).
+          cargo test --locked -p quickjs-oxide-rom --features gc-stress
+          cargo test --locked --features rom-realm --test rom_realm
+          cargo test --locked --features rom-realm,gc-stress --test rom_realm
           # The lowering and the corpus under stress.
           cargo test --locked -p quickjs-oxide --features gc-stress --lib compiler::register
           # The driver under stress: the fixed probes at smoke size and the corpus.
@@ -127,7 +132,7 @@ jobs:
       - name: Package the published crates
         run: |
           # Each package carries copies of the license and notices.
-          for crate in core regexp adapters/native apps/cli; do
+          for crate in core regexp rom adapters/native apps/cli; do
             for file in LICENSE NOTICE LICENSES/QuickJS-MIT.txt LICENSES/Unicode-3.0.txt LICENSES/Libm.txt; do
               cmp "${file}" "${crate}/${file}"
             done

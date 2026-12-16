@@ -1,6 +1,8 @@
 //! Object headers and the kind-specific payload arenas.
 
 use alloc::{boxed::Box, vec::Vec};
+#[cfg(feature = "rom-realm")]
+use core::cell::OnceCell;
 
 use super::arena::{Arena, CowArena, Record};
 #[cfg(feature = "rom-realm")]
@@ -421,6 +423,15 @@ impl Internal {
     }
 }
 
+/// A borrowed view of an [`Internal`] record (in Flash ROM or dynamic RAM)
+/// that never triggers Copy-on-Write or allocation.
+#[derive(Clone, Copy, Debug)]
+pub struct InternalRef<'a> {
+    pub tag: InternalTag,
+    pub slots: &'a [Value],
+    pub data: &'a InternalData,
+}
+
 #[cfg(not(feature = "rom-realm"))]
 pub type InternalArena = Arena<Internal>;
 
@@ -435,6 +446,26 @@ impl Arena<Internal> {
     pub fn slot_of(&self, index: u32, slot: usize) -> Value {
         self.get(index).slots[slot]
     }
+
+    #[inline]
+    pub fn view(&self, index: u32) -> InternalRef<'_> {
+        let record = self.get(index);
+        InternalRef {
+            tag: record.tag,
+            slots: &record.slots,
+            data: &record.data,
+        }
+    }
+
+    #[inline]
+    pub fn push_slot_growth_bytes(&self, index: u32) -> usize {
+        let record = self.get(index);
+        if record.slots.len() == record.slots.capacity() {
+            record.slots.capacity().max(4) * 8
+        } else {
+            0
+        }
+    }
 }
 
 /// Split ROM + RAM internal-payload arena with lazy Copy-on-Write.
@@ -443,6 +474,14 @@ pub struct InternalArena {
     rom: &'static [RomInternal],
     rom_slots: &'static [Value],
     cow: FxHashMap<u32, Internal>,
+    /// Lazily allocated GC reachability bitmap for ROM indices (GC scratch;
+    /// not counted in dynamic heap bytes).
+    rom_marks: Vec<u64>,
+    /// Lazily materialized `&Internal` cache for legacy `get()` callers on
+    /// unmodified ROM records. Never touched by internal engine code.
+    rom_cache: OnceCell<Box<[OnceCell<Internal>]>>,
+    /// Reusable `InternalData::None` value for zero-allocation `InternalRef`.
+    empty_data: InternalData,
     ram: Arena<Internal>,
 }
 
@@ -460,6 +499,9 @@ impl InternalArena {
             rom: &[],
             rom_slots: &[],
             cow: FxHashMap::default(),
+            rom_marks: Vec::new(),
+            rom_cache: OnceCell::new(),
+            empty_data: InternalData::None,
             ram: Arena::new(),
         }
     }
@@ -470,6 +512,9 @@ impl InternalArena {
             rom,
             rom_slots,
             cow: FxHashMap::default(),
+            rom_marks: Vec::new(),
+            rom_cache: OnceCell::new(),
+            empty_data: InternalData::None,
             ram: Arena::with_base(base),
         }
     }
@@ -511,15 +556,92 @@ impl InternalArena {
         }
     }
 
+    /// Zero-allocation borrowed view of `index` (from Flash ROM, CoW overlay,
+    /// or dynamic RAM).
+    #[inline]
+    pub fn view(&self, index: u32) -> InternalRef<'_> {
+        if (index as usize) < self.rom.len() {
+            if let Some(record) = self.cow.get(&index) {
+                InternalRef {
+                    tag: record.tag,
+                    slots: &record.slots,
+                    data: &record.data,
+                }
+            } else {
+                let r = self.rom[index as usize];
+                let start = r.slots_start as usize;
+                InternalRef {
+                    tag: r.tag,
+                    slots: &self.rom_slots[start..start + r.slots_len as usize],
+                    data: &self.empty_data,
+                }
+            }
+        } else {
+            let record = self.ram.get(index);
+            InternalRef {
+                tag: record.tag,
+                slots: &record.slots,
+                data: &record.data,
+            }
+        }
+    }
+
     #[inline]
     #[track_caller]
     pub fn get(&self, index: u32) -> &Internal {
         if (index as usize) < self.rom.len() {
-            self.cow
-                .get(&index)
-                .expect("direct &Internal borrow on unmodified ROM internal")
+            if let Some(record) = self.cow.get(&index) {
+                return record;
+            }
+            self.rom_materialized(index)
         } else {
             self.ram.get(index)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rom_materialized(&self, index: u32) -> &Internal {
+        let slots = self.rom_cache.get_or_init(|| {
+            (0..self.rom.len())
+                .map(|_| OnceCell::new())
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+        slots[index as usize].get_or_init(|| {
+            let r = self.rom[index as usize];
+            let start = r.slots_start as usize;
+            Internal {
+                tag: r.tag,
+                slots: self.rom_slots[start..start + r.slots_len as usize].to_vec(),
+                data: InternalData::None,
+            }
+        })
+    }
+
+    /// Bytes the CoW overlay and slot vector would grow by if one slot is
+    /// pushed onto `index`.
+    #[inline]
+    pub fn push_slot_growth_bytes(&self, index: u32) -> usize {
+        if (index as usize) < self.rom.len() {
+            if let Some(record) = self.cow.get(&index) {
+                if record.slots.len() == record.slots.capacity() {
+                    record.slots.capacity().max(4) * 8
+                } else {
+                    0
+                }
+            } else {
+                let r = self.rom[index as usize];
+                let new_cap = (r.slots_len as usize + 1).next_power_of_two().max(4);
+                super::hash::map_insert_growth_bytes(&self.cow) + new_cap * 8
+            }
+        } else {
+            let record = self.ram.get(index);
+            if record.slots.len() == record.slots.capacity() {
+                record.slots.capacity().max(4) * 8
+            } else {
+                0
+            }
         }
     }
 
@@ -609,7 +731,14 @@ impl InternalArena {
     #[track_caller]
     pub fn mark(&mut self, index: u32) -> bool {
         if self.is_rom(index) {
-            false
+            if self.rom_marks.is_empty() {
+                self.rom_marks.resize(self.rom.len().div_ceil(64), 0);
+            }
+            let word = (index >> 6) as usize;
+            let mask = 1u64 << (index & 63);
+            let fresh = self.rom_marks[word] & mask == 0;
+            self.rom_marks[word] |= mask;
+            fresh
         } else {
             self.ram.mark(index)
         }
@@ -618,7 +747,12 @@ impl InternalArena {
     #[inline]
     pub fn is_marked(&self, index: u32) -> bool {
         if self.is_rom(index) {
-            true
+            if self.rom_marks.is_empty() {
+                return false;
+            }
+            let word = (index >> 6) as usize;
+            let mask = 1u64 << (index & 63);
+            self.rom_marks[word] & mask != 0
         } else {
             self.ram.is_marked(index)
         }
@@ -626,10 +760,29 @@ impl InternalArena {
 
     pub fn clear_marks(&mut self) {
         self.ram.clear_marks();
+        self.rom_marks.fill(0);
     }
 
-    pub fn sweep(&mut self, dead: impl FnMut(u32, Internal)) -> usize {
-        self.ram.sweep(dead)
+    pub fn sweep(&mut self, mut dead: impl FnMut(u32, Internal)) -> usize {
+        let mut freed = self.ram.sweep(&mut dead);
+        if !self.cow.is_empty() {
+            let dead_rom: Vec<u32> = self
+                .cow
+                .keys()
+                .copied()
+                .filter(|&index| !self.is_marked(index))
+                .collect();
+            for index in dead_rom {
+                if let Some(record) = self.cow.remove(&index) {
+                    dead(index, record);
+                    freed += 1;
+                }
+            }
+            if self.cow.is_empty() {
+                self.cow.shrink_to_fit();
+            }
+        }
+        freed
     }
 
     pub fn live_indices(&self) -> impl Iterator<Item = u32> + '_ {

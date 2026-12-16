@@ -614,7 +614,9 @@ pub(crate) fn array_set_length(
     }
     let old_length = cx.heap.array_length(array);
     if new_length >= old_length {
-        cx.heap.set_array_length(array, new_length);
+        cx.heap
+            .try_set_array_length(array, new_length)
+            .map_err(|error| heap_error(cx, error))?;
         if descriptor.writable == Some(false) {
             set_flag(cx, array, flags::LENGTH_READONLY);
         }
@@ -668,13 +670,16 @@ pub(crate) fn truncate(cx: &mut Cx<'_>, array: ObjectId, length: u32) -> Result<
         if let Some((_, flags)) = heap.lookup_own(array, key)
             && !flags.has(PropertyFlags::CONFIGURABLE)
         {
-            heap.set_array_length(array, index + 1);
+            heap.try_set_array_length(array, index + 1)
+                .map_err(|error| heap_error(cx, error))?;
             return Ok(index + 1);
         }
         heap.delete_property(array, key)
             .map_err(|error| heap_error(cx, error))?;
     }
-    cx.heap.set_array_length(array, length);
+    cx.heap
+        .try_set_array_length(array, length)
+        .map_err(|error| heap_error(cx, error))?;
     Ok(length)
 }
 

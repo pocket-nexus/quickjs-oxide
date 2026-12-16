@@ -573,7 +573,9 @@ fn last_index(cx: &mut Cx<'_>, object: ObjectId) -> Result<u64, Throw> {
 
 fn set_last_index(cx: &mut Cx<'_>, object: ObjectId, value: Value) -> Result<(), Throw> {
     if let Some(slot) = last_index_slot(cx, object) {
-        cx.heap.set_slot(object, slot, value);
+        cx.heap
+            .try_set_slot(object, slot, value)
+            .map_err(|_| error::oom(cx.realm))?;
         return Ok(());
     }
     let names = cx.realm.names;
@@ -593,7 +595,7 @@ fn run(
     start: usize,
 ) -> Result<Option<RegExpMatch>, Throw> {
     let compiled = cx.heap.regexps.program(program);
-    let result = match cx.heap.string(string).repr() {
+    let result = match cx.heap.string_slice(string) {
         StringSlice::OneByte(bytes) => oxide_regexp::execute_latin1_with_interrupt(
             &cx.host.regexp_scratch,
             compiled,

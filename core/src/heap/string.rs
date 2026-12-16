@@ -251,13 +251,20 @@ impl StringRecord {
 
     /// The units. A rope reached through [`super::Heap::string`] is flat.
     #[inline]
-    pub fn repr(&self) -> StringSlice<'_> {
-        self.flat.get().expect("a flattened string").as_slice()
+    pub fn repr(&self) -> &StringRepr {
+        self.flat.get().expect("a flattened string")
+    }
+
+    /// Borrowed view of the units; works identically with or without
+    /// `rom-realm`.
+    #[inline]
+    pub fn slice(&self) -> StringSlice<'_> {
+        self.repr().as_slice()
     }
 
     #[inline]
-    pub(crate) fn flat(&self) -> Option<StringSlice<'_>> {
-        self.flat.get().map(StringRepr::as_slice)
+    pub(crate) fn flat(&self) -> Option<&StringRepr> {
+        self.flat.get()
     }
 
     pub(crate) fn set_flat(&self, repr: StringRepr) {
@@ -334,7 +341,7 @@ impl Arena<StringRecord> {
 
     #[inline]
     pub fn flat_of(&self, index: u32) -> Option<StringSlice<'_>> {
-        self.get(index).flat()
+        self.get(index).flat().map(StringRepr::as_slice)
     }
 }
 
@@ -358,8 +365,8 @@ impl<'a> StringRef<'a> {
     }
 
     #[inline]
-    pub(crate) fn flat(&self) -> Option<StringSlice<'a>> {
-        Some(self.repr)
+    pub fn slice(&self) -> StringSlice<'a> {
+        self.repr
     }
 
     #[inline]
@@ -403,6 +410,9 @@ pub struct StringArena {
     rom: &'static [RomString],
     rom_bytes: &'static [u8],
     rom_units: &'static [u16],
+    /// Lazily materialized `&StringRepr` cache for legacy `string_repr()`
+    /// callers on ROM strings. Never touched by internal engine code.
+    rom_reprs: OnceCell<Box<[OnceCell<StringRepr>]>>,
     ram: Arena<StringRecord>,
 }
 
@@ -420,6 +430,7 @@ impl StringArena {
             rom: &[],
             rom_bytes: &[],
             rom_units: &[],
+            rom_reprs: OnceCell::new(),
             ram: Arena::new(),
         }
     }
@@ -434,6 +445,7 @@ impl StringArena {
             rom,
             rom_bytes,
             rom_units,
+            rom_reprs: OnceCell::new(),
             ram: Arena::with_base(base),
         }
     }
@@ -474,12 +486,25 @@ impl StringArena {
     #[inline]
     pub fn ram_ref<'a>(&'a self, record: &'a StringRecord) -> StringRef<'a> {
         StringRef {
-            repr: record.repr(),
+            repr: record.slice(),
             hash: record.hash.get(),
             ram_hash: Some(&record.hash),
             is_atom: record.is_atom,
             array_index: record.array_index,
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn rom_repr(&self, index: u32) -> &StringRepr {
+        let slots = self.rom_reprs.get_or_init(|| {
+            (0..self.rom.len())
+                .map(|_| OnceCell::new())
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+        slots[index as usize]
+            .get_or_init(|| self.rom_slice(&self.rom[index as usize]).to_owned_repr())
     }
 
     #[inline]
@@ -524,7 +549,7 @@ impl StringArena {
         if (index as usize) < self.rom.len() {
             Some(self.rom_slice(&self.rom[index as usize]))
         } else {
-            self.ram.get(index).flat()
+            self.ram.get(index).flat().map(StringRepr::as_slice)
         }
     }
 

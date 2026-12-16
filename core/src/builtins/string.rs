@@ -159,7 +159,7 @@ pub(crate) fn substring_value(
     if start == 0 && end == length(cx, string) {
         return Ok(Value::string(string));
     }
-    let repr = match cx.heap.string(string).repr() {
+    let repr = match cx.heap.string_slice(string) {
         StringSlice::OneByte(bytes) => StringRepr::OneByte(bytes[start..end].into()),
         StringSlice::TwoByte(units) => StringRepr::from_units(&units[start..end]),
     };
@@ -524,7 +524,7 @@ pub(super) fn repeat(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     if text.len() as f64 * count > MAX_STRING as f64 {
         return Err(error::range_error(cx, "invalid string length"));
     }
-    let repr = cx.heap.string(string).repr();
+    let repr = cx.heap.string_slice(string);
     let repr = match repr {
         StringSlice::OneByte(bytes) => StringRepr::OneByte(bytes.repeat(count as usize).into()),
         StringSlice::TwoByte(units) => StringRepr::from_units(&units.repeat(count as usize)),
@@ -974,7 +974,7 @@ pub(super) fn search(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
 /// Case mapping: an ASCII pass, and the full Unicode mapping for the rest.
 fn map_case(cx: &mut Cx<'_>, site: CallSite, upper: bool) -> Result<Value, Throw> {
     let string = this_string(cx, &site)?;
-    let repr = cx.heap.string(string).repr();
+    let repr = cx.heap.string_slice(string);
     if let StringSlice::OneByte(bytes) = repr
         && bytes.is_ascii()
     {

@@ -30,8 +30,8 @@ use self::bigint::BigIntRecord;
 use self::gc::{GcState, Handles, HeapLimits, RootStack, Roots};
 use self::hash::FxHashMap;
 use self::object::{
-    FunctionBytecode, FunctionRecord, Internal, InternalData, InternalTag, NONE, ObjectHeader,
-    ObjectKind, PayloadArenas, flags,
+    FunctionBytecode, FunctionRecord, Internal, InternalData, InternalRef, InternalTag, NONE,
+    ObjectHeader, ObjectKind, PayloadArenas, flags,
 };
 #[cfg(feature = "rom-realm")]
 use self::string::StringRef;
@@ -326,16 +326,71 @@ impl Heap {
 
     /// Ensures `object`'s named-property slots live in writable RAM, performing
     /// Copy-on-Write if they still reside in Flash ROM.
+    ///
+    /// Callers that have not already checked a [`Heap::safepoint`] for the CoW
+    /// allocation must use [`Heap::try_cow_slots`].
     #[inline]
     pub(crate) fn cow_slots(&mut self, object: ObjectId) -> Range {
         let slots = self.objects.get(object.0).slots();
         #[cfg(feature = "rom-realm")]
         if slots.len > 0 && self.values.is_rom(slots.start) {
             let new = self.values.cow_copy(slots, true, &mut self.gc.room);
-            self.objects.get_mut(object.0).set_slots(new);
+            self.objects
+                .get_mut_with_room(object.0, &mut self.gc.room)
+                .set_slots(new);
             return new;
         }
         slots
+    }
+
+    /// Ensures `object`'s named-property slots live in writable RAM, checking
+    /// [`Heap::safepoint`] for both the value-heap copy and any object-header
+    /// CoW growth before mutating anything.
+    #[inline]
+    pub(crate) fn try_cow_slots(
+        &mut self,
+        object: ObjectId,
+        keep: &[Value],
+    ) -> Result<Range, HeapError> {
+        let slots = self.objects.get(object.0).slots();
+        #[cfg(feature = "rom-realm")]
+        {
+            let need_values = slots.len > 0 && self.values.is_rom(slots.start);
+            let extra = self.objects.cow_growth_bytes(object.0);
+            if need_values || extra > 0 {
+                return self.try_cow_slots_slow(object, slots, need_values, extra, keep);
+            }
+        }
+        let _ = keep;
+        Ok(slots)
+    }
+
+    #[cfg(feature = "rom-realm")]
+    #[cold]
+    #[inline(never)]
+    fn try_cow_slots_slow(
+        &mut self,
+        object: ObjectId,
+        slots: Range,
+        need_values: bool,
+        extra: usize,
+        keep: &[Value],
+    ) -> Result<Range, HeapError> {
+        let need = Need {
+            values: [if need_values { slots.len } else { 0 }, 0],
+            extra,
+            ..Need::default()
+        };
+        self.safepoint(&need, keep)?;
+        let slots = self.objects.get(object.0).slots();
+        if slots.len > 0 && self.values.is_rom(slots.start) {
+            let new = self.values.cow_copy(slots, true, &mut self.gc.room);
+            self.objects
+                .get_mut_with_room(object.0, &mut self.gc.room)
+                .set_slots(new);
+            return Ok(new);
+        }
+        Ok(slots)
     }
 
     /// Ensures `object`'s dense elements live in writable RAM, performing
@@ -346,10 +401,61 @@ impl Heap {
         #[cfg(feature = "rom-realm")]
         if elements.len > 0 && self.values.is_rom(elements.start) {
             let new = self.values.cow_copy(elements, false, &mut self.gc.room);
-            self.objects.get_mut(object.0).set_elements(new);
+            self.objects
+                .get_mut_with_room(object.0, &mut self.gc.room)
+                .set_elements(new);
             return new;
         }
         elements
+    }
+
+    /// Ensures `object`'s dense elements live in writable RAM, checking
+    /// [`Heap::safepoint`] for the CoW allocation before mutating anything.
+    #[inline]
+    pub(crate) fn try_cow_elements(
+        &mut self,
+        object: ObjectId,
+        keep: &[Value],
+    ) -> Result<Range, HeapError> {
+        let elements = self.objects.get(object.0).elements();
+        #[cfg(feature = "rom-realm")]
+        {
+            let need_values = elements.len > 0 && self.values.is_rom(elements.start);
+            let extra = self.objects.cow_growth_bytes(object.0);
+            if need_values || extra > 0 {
+                return self.try_cow_elements_slow(object, elements, need_values, extra, keep);
+            }
+        }
+        let _ = keep;
+        Ok(elements)
+    }
+
+    #[cfg(feature = "rom-realm")]
+    #[cold]
+    #[inline(never)]
+    fn try_cow_elements_slow(
+        &mut self,
+        object: ObjectId,
+        elements: Range,
+        need_values: bool,
+        extra: usize,
+        keep: &[Value],
+    ) -> Result<Range, HeapError> {
+        let need = Need {
+            values: [if need_values { elements.len } else { 0 }, 0],
+            extra,
+            ..Need::default()
+        };
+        self.safepoint(&need, keep)?;
+        let elements = self.objects.get(object.0).elements();
+        if elements.len > 0 && self.values.is_rom(elements.start) {
+            let new = self.values.cow_copy(elements, false, &mut self.gc.room);
+            self.objects
+                .get_mut_with_room(object.0, &mut self.gc.room)
+                .set_elements(new);
+            return Ok(new);
+        }
+        Ok(elements)
     }
 
     // ---- roots ----
@@ -588,6 +694,15 @@ impl Heap {
         self.payloads.internals.get(header.payload)
     }
 
+    /// Zero-allocation borrowed view of an object's internal record (works for
+    /// both unmodified Flash ROM records and dynamic RAM records).
+    #[inline]
+    pub fn internal_ref(&self, object: ObjectId) -> InternalRef<'_> {
+        let header = self.objects.get(object.0);
+        debug_assert!(header.kind.has_internal(), "{:?}", header.kind);
+        self.payloads.internals.view(header.payload)
+    }
+
     #[inline]
     pub fn internal_mut(&mut self, object: ObjectId) -> &mut Internal {
         let header = self.objects.get(object.0);
@@ -621,9 +736,13 @@ impl Heap {
     /// Appends `value` to the internal slots of `object` (a collection's
     /// entries, a promise's reactions), charging the growth to the trigger.
     pub fn push_internal_slot(&mut self, object: ObjectId, value: Value) -> Result<(), HeapError> {
-        let internal = self.internal(object);
-        if internal.slots.len() == internal.slots.capacity() {
-            let extra = internal.slots.capacity().max(4) * 8;
+        let header = self.objects.get(object.0);
+        debug_assert!(header.kind.has_internal(), "{:?}", header.kind);
+        let extra = self
+            .payloads
+            .internals
+            .push_slot_growth_bytes(header.payload);
+        if extra > 0 {
             self.safepoint(
                 &Need {
                     extra,
@@ -798,17 +917,22 @@ impl Heap {
                 values::next_class_len(elements.len)
             };
             let new_len = grown.max(index + 1).max(4);
+            let extra = self.objects.cow_growth_bytes(object.0);
             self.safepoint(
                 &Need {
                     values: [new_len, 0],
+                    extra,
                     ..Need::default()
                 },
                 &[Value::object(object), value],
             )?;
             elements = self.values.grow(elements, new_len, &mut self.gc.room);
-            self.objects.get_mut(object.0).set_elements(elements);
-        } else if self.values.is_rom(elements.start) {
-            elements = self.cow_elements(object);
+            self.objects
+                .get_mut_with_room(object.0, &mut self.gc.room)
+                .set_elements(elements);
+        } else if self.values.is_rom(elements.start) || self.objects.cow_growth_bytes(object.0) > 0
+        {
+            elements = self.try_cow_elements(object, &[Value::object(object), value])?;
         }
         // An array that gets a hole stays a "slow" array for the value
         // printer, as QuickJS's does once it leaves the fast form.
@@ -820,7 +944,7 @@ impl Heap {
             self.holey.insert(object.0);
         }
         self.values.set(elements, index, value);
-        let header = self.objects.get_mut(object.0);
+        let header = self.objects.get_mut_with_room(object.0, &mut self.gc.room);
         if header.kind == ObjectKind::Array && index >= header.payload {
             header.payload = index + 1;
         }
@@ -857,7 +981,17 @@ impl Heap {
             }
             index += 1;
         }
-        let header = self.objects.get_mut(object.0);
+        let extra = self.objects.cow_growth_bytes(object.0);
+        if extra > 0 {
+            self.safepoint(
+                &Need {
+                    extra,
+                    ..Need::default()
+                },
+                &[Value::object(object)],
+            )?;
+        }
+        let header = self.objects.get_mut_with_room(object.0, &mut self.gc.room);
         let elements = header.elements();
         header.set_elements(Range::EMPTY);
         header.flags |= flags::SPARSE;
@@ -897,7 +1031,38 @@ impl Heap {
             self.values.slice_mut(elements)[cut.start as usize..cut.end as usize]
                 .fill(Value::EMPTY);
         }
-        self.objects.get_mut(array.0).payload = length;
+        self.objects
+            .get_mut_with_room(array.0, &mut self.gc.room)
+            .payload = length;
+    }
+
+    /// Sets an array's length, performing a capped Copy-on-Write safepoint
+    /// first if `array` or its elements reside in Flash ROM.
+    pub fn try_set_array_length(&mut self, array: ObjectId, length: u32) -> Result<(), HeapError> {
+        let header = *self.objects.get(array.0);
+        debug_assert_eq!(header.kind, ObjectKind::Array);
+        let elements = header.elements();
+        let cut = length.min(elements.len)..header.payload.min(elements.len);
+        if !cut.is_empty() {
+            let elements = self.try_cow_elements(array, &[Value::object(array)])?;
+            self.values.slice_mut(elements)[cut.start as usize..cut.end as usize]
+                .fill(Value::EMPTY);
+        } else {
+            let extra = self.objects.cow_growth_bytes(array.0);
+            if extra > 0 {
+                self.safepoint(
+                    &Need {
+                        extra,
+                        ..Need::default()
+                    },
+                    &[Value::object(array)],
+                )?;
+            }
+        }
+        self.objects
+            .get_mut_with_room(array.0, &mut self.gc.room)
+            .payload = length;
+        Ok(())
     }
 
     // ---- scopes and functions ----
@@ -1209,7 +1374,7 @@ impl Heap {
     fn alloc_string_record(&mut self, record: StringRecord) -> Result<StringId, HeapError> {
         let need = Need {
             strings: 1,
-            extra: record.flat().map_or(0, StringSlice::content_bytes),
+            extra: record.flat().map_or(0, StringRepr::content_bytes),
             ..Need::default()
         };
         self.safepoint(&need, &[])?;
@@ -1264,6 +1429,30 @@ impl Heap {
             self.flatten(id, record);
         }
         self.strings.ram_ref(record)
+    }
+
+    /// Borrowed view of `id`'s flattened code units (in Flash ROM or dynamic
+    /// RAM), zero-allocation.
+    #[inline]
+    pub fn string_slice(&self, id: StringId) -> StringSlice<'_> {
+        self.string(id).slice()
+    }
+
+    /// The flattened [`StringRepr`] of `id`.
+    #[inline]
+    pub fn string_repr(&self, id: StringId) -> &StringRepr {
+        #[cfg(feature = "rom-realm")]
+        if self.strings.is_rom(id.0) {
+            return self.strings.rom_repr(id.0);
+        }
+        #[cfg(feature = "rom-realm")]
+        let record = self.strings.get_ram(id.0);
+        #[cfg(not(feature = "rom-realm"))]
+        let record = self.strings.get(id.0);
+        if record.flat().is_none() {
+            self.flatten(id, record);
+        }
+        record.repr()
     }
 
     /// The length of `id` without flattening it.
@@ -1481,7 +1670,7 @@ impl Heap {
             self.retain_atom(string);
             return Ok(string);
         }
-        let repr = record.repr().to_owned_repr();
+        let repr = record.slice().to_owned_repr();
         self.intern_repr(repr)
     }
 

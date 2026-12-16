@@ -399,7 +399,7 @@ fn locate_line(
     let mark = cx.heap.roots().mark();
     cx.heap.roots().push(Value::object(error));
     if let Ok(located) = cx.heap.alloc_string(&located) {
-        cx.heap.set_slot(error, slot, Value::string(located));
+        let _ = cx.heap.try_set_slot(error, slot, Value::string(located));
     }
     cx.heap.roots().truncate(mark);
 }

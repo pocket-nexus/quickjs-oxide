@@ -314,7 +314,7 @@ impl Heap {
 
     fn verify_shapes(&self) {
         for index in self.shapes.live_indices() {
-            let shape = self.shapes.get(index);
+            let shape = self.shapes.get_ram(index);
             if let Some(parent) = shape.parent {
                 check_live(
                     self.shapes.is_live(parent.0),

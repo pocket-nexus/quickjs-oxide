@@ -10,7 +10,7 @@ description = "Build-time generated Flash/ROM-resident initial JavaScript Realm 
 homepage.workspace = true
 readme = "README.md"
 
-include = ["/src", "/build.rs", "/README.md", "/LICENSE", "/NOTICE"]
+include = ["/src", "/build.rs", "/README.md", "/LICENSE", "/NOTICE", "/LICENSES"]
 
 [lib]
 name = "oxide_rom"

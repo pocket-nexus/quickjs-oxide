@@ -511,106 +511,21 @@ impl Heap {
         shapes.extend(self.closure_shapes.iter().flatten());
         shapes.extend(self.pending_closure_shapes.iter().flatten());
         shapes.extend(self.arguments_shapes.iter().flatten());
-        // Under `rom-realm`, unmodified ROM records only reference other ROM
-        // records (all immortal). Modified ROM records live in the CoW overlay
-        // and may reference dynamic RAM records, so trace them as roots.
+        // Under `rom-realm`, trace from the ROM realm's fixed roots rather than
+        // keeping CoW overlays pinned as permanent roots. Unreachable ROM
+        // objects (such as deleted builtins) stay unmarked, so their CoW
+        // headers/slots and any RAM objects they solely held are reclaimed.
         #[cfg(feature = "rom-realm")]
-        {
-            let dirty_objects: Vec<super::object::ObjectHeader> =
-                self.objects.cow_iter().map(|(_, &h)| h).collect();
-            for header in dirty_objects {
-                if !self.shapes.is_marked(header.shape.0) {
-                    shapes.push(header.shape);
-                }
-                if !self.values.is_rom(header.slots_start) {
-                    push_heap_values(&mut stack, self.values.slice(header.slots()));
-                }
-                if !self.values.is_rom(header.elements_start) {
-                    push_heap_values(&mut stack, self.values.slice(header.elements()));
-                }
-                match header.kind {
-                    ObjectKind::Scope | ObjectKind::Arguments if header.payload != NONE => {
-                        stack.push(Value::object(crate::ObjectId(header.payload)));
-                    }
-                    kind if kind.has_internal() => {
-                        if self.payloads.internals.mark(header.payload) {
-                            let internal = self.payloads.internals.get(header.payload);
-                            match internal.tag {
-                                InternalTag::WeakMap
-                                | InternalTag::WeakSet
-                                | InternalTag::WeakRef => {
-                                    self.gc.weak.push(header.payload);
-                                }
-                                InternalTag::FinalizationRegistry => {
-                                    stack.push(internal.slots[0]);
-                                    for cell in internal.slots[1..].chunks(3) {
-                                        stack.push(cell[1]);
-                                    }
-                                    self.gc.weak.push(header.payload);
-                                }
-                                _ => push_heap_values(&mut stack, &internal.slots),
-                            }
-                            if let super::object::InternalData::Exports(keys) = &internal.data {
-                                stack.extend(keys.iter().filter_map(|key| key.heap_value()));
-                            }
-                        }
-                    }
-                    ObjectKind::Function => {
-                        if self.payloads.functions.mark(header.payload) {
-                            let record = *self.payloads.functions.get(header.payload);
-                            for link in [record.scope, record.home_object, record.fields] {
-                                if link != NONE {
-                                    stack.push(Value::object(crate::ObjectId(link)));
-                                }
-                            }
-                            if record.bytecode != NONE {
-                                self.mark_bytecode(record.bytecode, &mut stack);
-                            }
-                        }
-                    }
-                    ObjectKind::RegExp if header.payload != NONE => {
-                        if let Some(record) = self.regexps.mark(header.payload) {
-                            stack.push(Value::string(record.source));
-                            stack.push(Value::string(record.flags));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            for (payload, internal) in self.payloads.internals.cow_iter() {
-                match internal.tag {
-                    InternalTag::WeakMap | InternalTag::WeakSet | InternalTag::WeakRef => {
-                        self.gc.weak.push(payload);
-                    }
-                    InternalTag::FinalizationRegistry => {
-                        stack.push(internal.slots[0]);
-                        for cell in internal.slots[1..].chunks(3) {
-                            stack.push(cell[1]);
-                        }
-                        self.gc.weak.push(payload);
-                    }
-                    _ => push_heap_values(&mut stack, &internal.slots),
-                }
-                if let super::object::InternalData::Exports(keys) = &internal.data {
-                    stack.extend(keys.iter().filter_map(|key| key.heap_value()));
-                }
-            }
-            let dirty_functions: Vec<super::object::FunctionRecord> = self
-                .payloads
-                .functions
-                .cow_iter()
-                .map(|(_, &r)| r)
-                .collect();
-            for record in dirty_functions {
-                for link in [record.scope, record.home_object, record.fields] {
-                    if link != NONE {
-                        stack.push(Value::object(crate::ObjectId(link)));
-                    }
-                }
-                if record.bytecode != NONE {
-                    self.mark_bytecode(record.bytecode, &mut stack);
-                }
-            }
+        if let Some(rom) = self.rom {
+            stack.push(Value::object(rom.global));
+            stack.extend(rom.intrinsics.iter().copied().map(Value::object));
+            stack.extend(
+                rom.symbols_well_known
+                    .iter()
+                    .copied()
+                    .map(|id| Value::symbol(crate::value::SymbolId(id))),
+            );
+            stack.push(Value::symbol(rom.brand));
         }
         self.mark_shapes(&mut shapes, &mut stack);
         self.gc.shape_stack = shapes;
@@ -694,7 +609,7 @@ impl Heap {
                         }
                         kind if kind.has_internal() => {
                             if self.payloads.internals.mark(header.payload) {
-                                let internal = self.payloads.internals.get(header.payload);
+                                let internal = self.payloads.internals.view(header.payload);
                                 match internal.tag {
                                     // Ephemerons and weak targets.
                                     InternalTag::WeakMap
@@ -711,10 +626,10 @@ impl Heap {
                                         }
                                         self.gc.weak.push(header.payload);
                                     }
-                                    _ => push_heap_values(stack, &internal.slots),
+                                    _ => push_heap_values(stack, internal.slots),
                                 }
                                 // A module namespace's export keys.
-                                if let super::object::InternalData::Exports(keys) = &internal.data {
+                                if let super::object::InternalData::Exports(keys) = internal.data {
                                     stack.extend(keys.iter().filter_map(|key| key.heap_value()));
                                 }
                             }
@@ -813,7 +728,31 @@ impl Heap {
                 if !self.shapes.mark(id.0) {
                     break;
                 }
-                let shape = self.shapes.get(id.0);
+                #[cfg(feature = "rom-realm")]
+                if self.shapes.is_rom(id.0) {
+                    let shape = *self.shapes.rom_shape(id.0);
+                    if shape.count > 0
+                        && let Some(key) = shape.key.heap_value()
+                    {
+                        stack.push(key);
+                    }
+                    if shape.prototype != NONE {
+                        stack.push(Value::object(crate::ObjectId(shape.prototype)));
+                    }
+                    if shape.is_dictionary {
+                        for entry in self.shapes.rom_dict_entries(&shape) {
+                            if let Some(key) = entry.key.heap_value() {
+                                stack.push(key);
+                            }
+                        }
+                    }
+                    if shape.parent != NONE {
+                        id = ShapeId(shape.parent);
+                        continue;
+                    }
+                    break;
+                }
+                let shape = self.shapes.get_ram(id.0);
                 if shape.count > 0
                     && let Some(key) = shape.key.heap_value()
                 {
@@ -951,7 +890,7 @@ impl Heap {
             .filter(|&index| shapes.is_marked(index))
             .collect();
         for index in live {
-            if shapes.get(index).transitions.is_empty() {
+            if shapes.get_ram(index).transitions.is_empty() {
                 continue;
             }
             let mut transitions = mem::take(&mut shapes.get_mut(index).transitions);
@@ -1051,6 +990,27 @@ impl Heap {
         check_arena!("function", &self.payloads.functions);
         check_arena!("bytecode", &self.payloads.bytecode);
         check_arena!("internal", &self.payloads.internals);
+        #[cfg(feature = "rom-realm")]
+        {
+            for (index, _) in self.objects.cow_iter() {
+                assert!(
+                    self.objects.is_marked(index),
+                    "gc verify: CoW ROM object {index} is unreachable"
+                );
+            }
+            for (index, _) in self.payloads.functions.cow_iter() {
+                assert!(
+                    self.payloads.functions.is_marked(index),
+                    "gc verify: CoW ROM function {index} is unreachable"
+                );
+            }
+            for (index, _) in self.payloads.internals.cow_iter() {
+                assert!(
+                    self.payloads.internals.is_marked(index),
+                    "gc verify: CoW ROM internal {index} is unreachable"
+                );
+            }
+        }
         self.code.verify();
         self.regexps.verify();
         self.ics.verify_free();

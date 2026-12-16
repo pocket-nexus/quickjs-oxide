@@ -310,6 +310,12 @@ impl core::error::Error for RomExportError {}
 /// Intended to be called from a `build.rs` script so the generated `.rs` file
 /// can be `include!`d into a `#![no_std]` crate and placed directly into Flash.
 pub fn export_rom_rust(runtime: &mut Runtime, static_name: &str) -> Result<String, RomExportError> {
+    #[cfg(feature = "rom-realm")]
+    if runtime.heap.rom.is_some() {
+        return Err(RomExportError::UnsupportedState(
+            "cannot re-export a ROM-backed runtime",
+        ));
+    }
     if !runtime.heap.vm.frames.is_empty() {
         return Err(RomExportError::NotQuiescent("active VM frames"));
     }
@@ -649,7 +655,7 @@ pub fn export_rom_rust(runtime: &mut Runtime, static_name: &str) -> Result<Strin
     for (new_idx, &old_idx) in str_live.iter().enumerate() {
         let id = StringId(old_idx);
         let record = runtime.heap.string(id);
-        let (one_byte, data_start, data_len, raw_hash) = match record.repr() {
+        let (one_byte, data_start, data_len, raw_hash) = match record.slice() {
             StringSlice::OneByte(bytes) => {
                 let start = u32::try_from(string_bytes.len())
                     .map_err(|_| RomExportError::LimitExceeded("string byte pool"))?;

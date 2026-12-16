@@ -758,8 +758,14 @@ impl NativeCx<'_> {
     }
 
     /// A string value's code units, flattened; `None` for any other value.
-    pub fn string_repr(&self, value: Value) -> Option<StringSlice<'_>> {
-        value.as_string().map(|id| self.heap.string(id).repr())
+    pub fn string_repr(&self, value: Value) -> Option<&StringRepr> {
+        value.as_string().map(|id| self.heap.string_repr(id))
+    }
+
+    /// Borrowed view of a string value's flattened code units (zero-copy for
+    /// both Flash ROM and dynamic RAM strings); `None` for any other value.
+    pub fn string_slice(&self, value: Value) -> Option<StringSlice<'_>> {
+        value.as_string().map(|id| self.heap.string_slice(id))
     }
 
     /// A string value as Rust text (lone surrogates replaced).
@@ -1098,8 +1104,14 @@ impl Runtime {
     }
 
     /// A string value's code units, flattened; `None` for any other value.
-    pub fn string_repr(&self, value: Value) -> Option<StringSlice<'_>> {
-        value.as_string().map(|id| self.heap.string(id).repr())
+    pub fn string_repr(&self, value: Value) -> Option<&StringRepr> {
+        value.as_string().map(|id| self.heap.string_repr(id))
+    }
+
+    /// Borrowed view of a string value's flattened code units (zero-copy for
+    /// both Flash ROM and dynamic RAM strings); `None` for any other value.
+    pub fn string_slice(&self, value: Value) -> Option<StringSlice<'_>> {
+        value.as_string().map(|id| self.heap.string_slice(id))
     }
 
     /// A string value as Rust text (lone surrogates replaced).
