@@ -378,8 +378,14 @@ impl Heap {
 
     /// Bytes the arenas and the value heap grow by to satisfy `need`.
     pub(crate) fn growth_bytes(&self, need: &Need) -> usize {
-        // Two ranges are approximated as one of the combined size.
-        let values = self.values.growth_bytes(need.values[0] + need.values[1]);
+        // Round ranges independently. Bytecode trees already sum rounded
+        // constant and child ranges before requesting a safepoint.
+        let [a, b] = if need.bytecodes == 0 {
+            need.values.map(super::values::class_len)
+        } else {
+            need.values
+        };
+        let values = self.values.growth_for_slots(a + b);
         self.objects.growth_bytes(need.objects)
             + self.shapes.growth_bytes(need.shapes)
             + self.strings.growth_bytes(need.strings)

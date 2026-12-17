@@ -27,6 +27,91 @@ fn add(heap: &mut Heap, object: ObjectId, key: PropertyKey) {
 }
 
 #[test]
+fn named_slot_reservations_use_the_smallest_class() {
+    let mut heap = Heap::default();
+    for (requested, capacity) in [
+        (0, 0),
+        (1, 1),
+        (2, 2),
+        (3, 3),
+        (4, 4),
+        (5, 6),
+        (6, 6),
+        (7, 8),
+        (8, 8),
+        (9, 12),
+        (12, 12),
+        (13, 16),
+    ] {
+        let object = heap
+            .alloc_object(ObjectKind::Ordinary, None, requested)
+            .unwrap();
+        heap.handles().create(Value::object(object));
+        assert_eq!(
+            heap.header(object).slots().len,
+            capacity,
+            "reserve {requested}"
+        );
+        for n in 0..capacity {
+            add(&mut heap, object, index(n));
+        }
+        heap.collect();
+        assert_eq!(heap.header(object).slots().len, capacity);
+        add(&mut heap, object, index(capacity));
+        assert!(heap.delete_property(object, index(0)).unwrap());
+        heap.collect();
+        assert_eq!(heap.lookup_own(object, index(0)), None);
+        add(&mut heap, object, index(0));
+        heap.collect();
+        for n in 0..=capacity {
+            let (slot, _) = heap.lookup_own(object, index(n)).unwrap();
+            assert_eq!(
+                heap.get_slot(object, slot),
+                Value::int32(index(n).raw() as i32)
+            );
+        }
+    }
+}
+
+#[test]
+fn named_slot_growth_keeps_the_dynamic_capacity_schedule() {
+    let mut heap = Heap::default();
+    for requested in [0, 3, 5, 9] {
+        let object = heap
+            .alloc_object(ObjectKind::Ordinary, None, requested)
+            .unwrap();
+        heap.handles().create(Value::object(object));
+        for n in 1..=17 {
+            add(&mut heap, object, index(n));
+            if n > requested {
+                assert!(heap.header(object).slots().len <= n.max(4).next_power_of_two());
+            }
+        }
+    }
+    // A two-slot accessor may cross the boundary in either a shared shape
+    // or a dictionary reached by deleting a property.
+    for dictionary in [false, true] {
+        let object = heap.alloc_object(ObjectKind::Ordinary, None, 5).unwrap();
+        heap.handles().create(Value::object(object));
+        for n in 0..5 {
+            add(&mut heap, object, index(n));
+        }
+        if dictionary {
+            assert!(heap.delete_property(object, index(0)).unwrap());
+        }
+        assert_eq!(heap.header(object).slots().len, 6);
+        let flags = PropertyFlags::accessor(true, true);
+        heap.add_accessor(object, index(5), flags, Value::TRUE, Value::FALSE)
+            .unwrap();
+        heap.collect();
+        assert_eq!(heap.header(object).slots().len, 8);
+        let (slot, _) = heap.lookup_own(object, index(5)).unwrap();
+        assert_eq!(heap.get_slot(object, slot), Value::TRUE);
+        assert_eq!(heap.get_slot(object, slot + 1), Value::FALSE);
+    }
+}
+
+#[test]
 fn lookup_table_exists_only_above_eight_properties() {
     let mut heap = Heap::default();
     let object = held(&mut heap, None);

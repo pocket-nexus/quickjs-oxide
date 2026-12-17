@@ -117,8 +117,9 @@ check nothing.
   Empty) and bit 2 for the boolean, so `kind()` is a branchless table lookup.
 - Every value-heap range is a power of two or three times one, including
   large ones, so a header stores each range as a start and a `u8` code (an
-  exponent and a mantissa bit); named-property slots are always powers of
-  two.
+  exponent and a mantissa bit). Read named-property capacity through
+  `header.slots().len`. A reservation of five slots occupies six, and
+  adding a seventh property grows that range to eight.
 - `delete_property`, `set_prototype` and `set_property_flags` return
   `Result`: entering dictionary mode or replaying a shape allocates.
 - Array indices from 2^31 to 2^32 − 2 are atoms whose record caches the index.

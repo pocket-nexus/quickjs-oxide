@@ -35,6 +35,13 @@ pub const DICTIONARY_THRESHOLD: u32 = 64;
 /// The always-valid cell of shapes without a prototype.
 pub const STATIC_CELL: ValidityCellId = ValidityCellId(0);
 
+// A compact reservation can be between powers of two. Resume the ordinary
+// growth schedule when it fills, e.g. a seventh property needs eight slots.
+#[inline]
+fn grown_slots(needed: u32) -> u32 {
+    needed.max(4).next_power_of_two()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PropertyFlags(u8);
 
@@ -738,7 +745,7 @@ impl Heap {
         let slots = header.slots();
         let needed = width + flags.width();
         let grow = needed > slots.len;
-        let new_len = (slots.len * 2).max(needed).max(4);
+        let new_len = grown_slots(needed);
         let collections = self.gc.stats.collections;
         if grow || known.is_none() {
             let need = Need {
@@ -794,7 +801,7 @@ impl Heap {
         let end = slot + flags.width();
         let mut slots = header.slots();
         if end > slots.len {
-            let new_len = (slots.len * 2).max(end).max(4);
+            let new_len = grown_slots(end);
             let need = Need {
                 values: [new_len, 0],
                 ..Need::default()
@@ -984,7 +991,7 @@ impl Heap {
                 let end = slot + flags.width();
                 let slots = header.slots();
                 if end > slots.len {
-                    let new_len = (slots.len * 2).max(end).max(4);
+                    let new_len = grown_slots(end);
                     self.safepoint(
                         &Need {
                             values: [new_len, 0],

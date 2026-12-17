@@ -4,6 +4,49 @@ use super::super::object::InternalData;
 use super::super::table::Table;
 use super::*;
 
+fn capped_heap_with_arrays(lengths: &[u32]) -> Heap {
+    let mut heap = Heap::default();
+    heap.set_gc_manual(true);
+    #[cfg(feature = "gc-stress")]
+    {
+        heap.gc.stress = false;
+    }
+    for &len in lengths {
+        let anchor = heap.alloc_array(None, len).unwrap();
+        heap.roots().push(Value::object(anchor));
+    }
+    heap.gc.limits.max_bytes = heap.bytes();
+    heap
+}
+
+#[test]
+fn a_heap_cap_accounts_for_named_slots_and_elements_separately() {
+    // Of 32 slots, twelve remain. Five named properties need six and
+    // seven elements need eight, so the two ranges cannot both fit.
+    let mut heap = capped_heap_with_arrays(&[16, 4]);
+    assert_eq!(
+        heap.alloc_object_with_elements(ObjectKind::Ordinary, None, 5, 7),
+        Err(HeapError::OutOfMemory)
+    );
+    assert_eq!(heap.values.total_slots(), 20);
+    heap.verify();
+}
+
+#[test]
+fn a_heap_cap_does_not_round_the_sum_of_two_ranges_again() {
+    // Nine slots remain. These ranges occupy six and three.
+    let mut heap = capped_heap_with_arrays(&[16, 4, 3]);
+    let object = heap
+        .alloc_object_with_elements(ObjectKind::Ordinary, None, 6, 3)
+        .unwrap();
+    heap.roots().push(Value::object(object));
+    assert_eq!(heap.header(object).slots().len, 6);
+    assert_eq!(heap.header(object).elements().len, 3);
+    assert_eq!(heap.values.total_slots(), 32);
+    assert!(heap.bytes() <= heap.gc.limits.max_bytes);
+    heap.verify();
+}
+
 #[test]
 fn symbol_keeps_an_unflattened_rope_description_and_its_halves() {
     let mut heap = Heap::default();

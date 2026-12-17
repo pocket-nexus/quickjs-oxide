@@ -186,15 +186,10 @@ impl ValueHeap {
         self.alloc_class(len, class, room)
     }
 
-    /// [`ValueHeap::alloc`] rounded to a power of two: an object's named
-    /// property slots, which the header decodes with one shift.
+    /// Reserve the smallest class that fits the named properties.
     #[inline]
     pub fn alloc_slots(&mut self, len: u32, room: &mut Room) -> Range {
-        if len == 0 {
-            return Range::EMPTY;
-        }
-        let len = len.next_power_of_two();
-        self.alloc_class(len, 2 * len.trailing_zeros(), room)
+        self.alloc(len, room)
     }
 
     #[inline]
@@ -291,10 +286,12 @@ impl ValueHeap {
 
     /// Bytes the backing vector grows by if a range of `len` is allocated now.
     pub fn growth_bytes(&self, len: u32) -> usize {
-        // A power of two covers both a slot request (`alloc_slots`) and the
-        // class of an element request, so a free range listed at its class
-        // or above serves either.
-        let len = len.next_power_of_two() * u32::from(len != 0);
+        self.growth_for_slots(class_len(len))
+    }
+
+    /// The sum of already rounded ranges need not be a size class. A single
+    /// free block covering the sum can supply all of them by splitting.
+    pub(super) fn growth_for_slots(&self, len: u32) -> usize {
         let (start, end) = self.current;
         if len == 0
             || end - start >= len
@@ -302,9 +299,10 @@ impl ValueHeap {
                 .runs
                 .last()
                 .is_some_and(|&(_, _, longest)| longest >= len)
-            || self.free[class_of(len) as usize..]
-                .iter()
-                .any(|list| !list.is_empty())
+            || (len <= class_size(LARGEST)
+                && self.free[class_for(len).1 as usize..]
+                    .iter()
+                    .any(|list| !list.is_empty()))
         {
             return 0;
         }
@@ -324,13 +322,10 @@ impl ValueHeap {
         self.moved(range, new)
     }
 
-    /// [`ValueHeap::grow`] for named property slots, to a power of two.
+    /// Grow named property storage to the capacity chosen by the shape.
+    #[inline]
     pub fn grow_slots(&mut self, range: Range, new_len: u32, room: &mut Room) -> Range {
-        if new_len <= range.len {
-            return range;
-        }
-        let new = self.alloc_slots(new_len, room);
-        self.moved(range, new)
+        self.grow(range, new_len, room)
     }
 
     /// Copies `range`'s values into `new` and frees `range`.
