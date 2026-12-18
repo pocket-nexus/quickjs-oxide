@@ -477,15 +477,16 @@ impl Heap {
         let mut keep = Vec::with_capacity(slots.len() + 1);
         keep.push(prototype.map_or(Value::UNDEFINED, Value::object));
         keep.extend_from_slice(slots);
+        let root = self.capped_root_shape(prototype, kind);
         let need = Need {
             objects: 1,
-            shapes: 1,
+            shapes: usize::from(root.is_none()),
             internals: 1,
             values: [slot_capacity, 0],
             extra: slots.len() * 8,
             ..Need::default()
         };
-        self.safepoint(&need, &keep)?;
+        self.safepoint_with_shape(&need, &keep, root)?;
         let shape = self.root_shape(prototype, kind);
         let range = self.values.alloc_slots(slot_capacity, &mut self.gc.room);
         let payload = self.payloads.internals.alloc(
@@ -561,6 +562,16 @@ impl Heap {
         Ok(())
     }
 
+    /// Only a cap needs the exact shape count before allocation. Globals
+    /// have private dictionary shapes and cannot share a transition root.
+    fn capped_root_shape(&self, prototype: Option<ObjectId>, kind: ObjectKind) -> Option<ShapeId> {
+        if self.gc.limits.max_bytes == usize::MAX || kind == ObjectKind::GlobalObject {
+            return None;
+        }
+        let key = (prototype.map_or(NONE, |id| id.0), kind);
+        self.shape_roots.get(&key).copied()
+    }
+
     /// A transition-tree root, no payload, and either slots or elements.
     #[inline]
     fn alloc_plain(
@@ -572,7 +583,7 @@ impl Heap {
     ) -> Result<ObjectId, HeapError> {
         debug_assert!(slot_capacity == 0 || element_capacity == 0);
         let request = values::SlotRequest::new(slot_capacity.max(element_capacity))?;
-        self.safepoint_plain(prototype, request.len())?;
+        self.safepoint_plain(kind, prototype, request.len())?;
         let shape = self.root_shape(prototype, kind);
         let (start, log) = self.values.alloc_with_log(request, &mut self.gc.room);
         let (slots_start, slots_log, elements_start, elements_log) = if element_capacity == 0 {
@@ -604,9 +615,10 @@ impl Heap {
         extra: Need,
     ) -> Result<ObjectId, HeapError> {
         debug_assert!(kind != ObjectKind::Free);
+        let root = self.capped_root_shape(prototype, kind);
         let need = Need {
             objects: 1,
-            shapes: 1,
+            shapes: usize::from(root.is_none()),
             values: [slot_capacity, element_capacity],
             ..extra
         };
@@ -616,7 +628,7 @@ impl Heap {
         } else {
             Value::UNDEFINED
         };
-        self.safepoint(&need, &[proto_value, payload_value])?;
+        self.safepoint_with_shape(&need, &[proto_value, payload_value], root)?;
         let mut object_flags = flags::EXTENSIBLE;
         let shape = if kind == ObjectKind::GlobalObject {
             object_flags |= flags::DICTIONARY;

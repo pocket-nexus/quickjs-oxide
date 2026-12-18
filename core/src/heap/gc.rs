@@ -356,13 +356,25 @@ impl Heap {
     // checks to their constant Need fields and leave collection out of line.
     #[inline(always)]
     pub(crate) fn safepoint(&mut self, need: &Need, keep: &[Value]) -> Result<(), HeapError> {
+        self.safepoint_with_shape(need, keep, None)
+    }
+
+    /// A root shape or property transition selected before allocation is
+    /// weak. Keep it for this safepoint only, including stress verification.
+    #[inline(always)]
+    pub(crate) fn safepoint_with_shape(
+        &mut self,
+        need: &Need,
+        keep: &[Value],
+        target: Option<ShapeId>,
+    ) -> Result<(), HeapError> {
         let slots = need.value_slots()?;
         self.check_slots(slots)?;
         let nominal = need.nominal_bytes(slots);
         if self.try_charge(nominal) {
             return Ok(());
         }
-        self.safepoint_slow(need, keep, nominal)
+        self.safepoint_slow(need, keep, nominal, target)
     }
 
     /// A plain object or array requires one header, one possible root
@@ -371,6 +383,7 @@ impl Heap {
     #[inline]
     pub(super) fn safepoint_plain(
         &mut self,
+        kind: ObjectKind,
         prototype: Option<ObjectId>,
         len: u32,
     ) -> Result<(), HeapError> {
@@ -380,9 +393,10 @@ impl Heap {
             return Ok(());
         }
         // Preflight of a single range is independent of its owner.
+        let root = self.capped_root_shape(prototype, kind);
         let need = Need {
             objects: 1,
-            shapes: 1,
+            shapes: usize::from(root.is_none()),
             values: [len, 0],
             ..Need::default()
         };
@@ -390,6 +404,7 @@ impl Heap {
             &need,
             &[prototype.map_or(Value::UNDEFINED, Value::object)],
             nominal,
+            root,
         )
     }
 
@@ -419,6 +434,7 @@ impl Heap {
         need: &Need,
         keep: &[Value],
         nominal: usize,
+        target: Option<ShapeId>,
     ) -> Result<(), HeapError> {
         #[allow(unused_mut)]
         let mut collect = self.gc.allocated.saturating_add(nominal) >= self.gc.room.threshold;
@@ -433,7 +449,7 @@ impl Heap {
             for &value in keep {
                 self.roots.stack.push(value);
             }
-            self.collect_for(capped.then_some(need));
+            self.collect_for(capped.then_some(need), target);
             self.roots.stack.truncate(mark);
             if capped && self.over_cap(need) {
                 return Err(HeapError::OutOfMemory);
@@ -470,18 +486,18 @@ impl Heap {
 
     /// A full collection.
     pub fn collect(&mut self) {
-        self.collect_for(None);
+        self.collect_for(None, None);
     }
 
     // Include compaction forced by a pending allocation in the pause and
     // run the verifier after all offsets have been updated.
-    fn collect_for(&mut self, pending: Option<&Need>) {
+    fn collect_for(&mut self, pending: Option<&Need>, target: Option<ShapeId>) {
         let start = crate::clock::Stopwatch::start(self.gc.clock);
         let before = self.used_bytes();
         let free_before = self.values.scattered_free_slots();
         let stranded =
             free_before >= 16_384 && free_before >= self.values.total_slots().div_ceil(2);
-        self.mark_from_roots();
+        self.mark_from_roots(target);
         self.process_weak();
         self.prune_caches();
         let freed = self.sweep();
@@ -520,7 +536,7 @@ impl Heap {
             gc.pauses.push(pause);
         }
         #[cfg(feature = "gc-stress")]
-        self.verify();
+        self.verify_with_shape(target);
     }
 
     /// Translate all four owners of value ranges. The arenas themselves
@@ -600,7 +616,7 @@ impl Heap {
 
     /// Marks everything reachable from the root set. A reference to a freed
     /// record panics here in debug and `gc-stress` builds.
-    fn mark_from_roots(&mut self) {
+    fn mark_from_roots(&mut self, target: Option<ShapeId>) {
         self.gc.value_high_water = 0;
         self.clear_marks();
         // verify() also marks, without consuming the weak work list. Only
@@ -636,6 +652,7 @@ impl Heap {
             }
         }
         let mut shapes = mem::take(&mut self.gc.shape_stack);
+        shapes.extend(target);
         shapes.extend(self.closure_shapes.iter().flatten());
         shapes.extend(self.pending_closure_shapes.iter().flatten());
         shapes.extend(self.arguments_shapes.iter().flatten());
@@ -1061,7 +1078,11 @@ impl Heap {
     /// or root names a freed record (`verify.rs`, which reads the edges
     /// without the marking code).
     pub fn verify(&mut self) {
-        self.mark_from_roots();
+        self.verify_with_shape(None);
+    }
+
+    fn verify_with_shape(&mut self, target: Option<ShapeId>) {
+        self.mark_from_roots(target);
         fn check<T: super::arena::Record>(name: &str, arena: &super::arena::Arena<T>) {
             if let Some(index) = arena.marks_equal_live() {
                 panic!(

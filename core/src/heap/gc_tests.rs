@@ -406,6 +406,135 @@ fn recycling_on_growth_does_not_allocate_a_side_list() {
 }
 
 #[test]
+fn a_capped_rust_host_object_can_reuse_its_root_shape() {
+    use crate::embed::host_object;
+    use crate::shape::PropertyFlags;
+    use alloc::rc::Rc;
+
+    let mut heap = manual_heap();
+    let first = host_object(&mut heap, None, Rc::new(1u32)).unwrap();
+    for name in ["a", "b", "c"] {
+        let key = heap.property_key(name).unwrap();
+        heap.add_property(first, key, PropertyFlags::DEFAULT, Value::TRUE)
+            .unwrap();
+    }
+    host_object(&mut heap, None, Rc::new(2u32)).unwrap();
+    let anchor = host_object(&mut heap, None, Rc::new(3u32)).unwrap();
+    heap.roots().push(Value::object(first));
+    heap.roots().push(Value::object(anchor));
+    heap.collect();
+    heap.collect();
+    assert_ne!(heap.shapes.growth_bytes(1), 0);
+    let cap = heap.bytes();
+    heap.gc.limits.max_bytes = cap;
+    let new = host_object(&mut heap, None, Rc::new(42u32)).unwrap();
+    heap.roots().push(Value::object(new));
+    assert_eq!(heap.shape_of(new), heap.shape_of(anchor));
+    let InternalData::HostData(data) = &heap.internal(new).data else {
+        panic!("expected host data");
+    };
+    assert_eq!(data.downcast_ref::<u32>(), Some(&42));
+    assert!(heap.bytes() <= cap);
+    heap.verify();
+}
+
+#[test]
+fn a_capped_object_uses_its_existing_root_shape_but_cannot_invent_one() {
+    use crate::shape::PropertyFlags;
+
+    for elements in [false, true] {
+        let mut heap = manual_heap();
+        let row = heap.alloc_object(ObjectKind::Ordinary, None, 7).unwrap();
+        for name in ["a", "b", "c", "d", "e", "f", "g"] {
+            let key = heap.property_key(name).unwrap();
+            heap.add_property(row, key, PropertyFlags::DEFAULT, Value::TRUE)
+                .unwrap();
+        }
+        heap.alloc_object(ObjectKind::Ordinary, None, 16).unwrap();
+        let anchor = heap.alloc_object(ObjectKind::Ordinary, None, 8).unwrap();
+        heap.roots().push(Value::object(row));
+        heap.roots().push(Value::object(anchor));
+        heap.collect();
+        heap.collect();
+        let root = heap.shape_of(anchor);
+        assert_ne!(heap.shapes.growth_bytes(1), 0);
+        assert_eq!(heap.objects.growth_bytes(1), 0);
+        let cap = heap.bytes();
+        heap.gc.limits.max_bytes = cap;
+        assert_eq!(
+            heap.alloc_object(ObjectKind::Ordinary, Some(anchor), 0),
+            Err(HeapError::OutOfMemory)
+        );
+        heap.gc.room.threshold = 0;
+        let new = if elements {
+            heap.alloc_object_with_elements(ObjectKind::Ordinary, None, 5, 3)
+        } else {
+            heap.alloc_object(ObjectKind::Ordinary, None, 5)
+        }
+        .expect("the existing root needs no space in the shape arena");
+        heap.roots().push(Value::object(new));
+        assert_eq!(heap.shape_of(new), root);
+        assert_eq!(heap.header(new).slots().len, 6);
+        assert_eq!(
+            heap.header(new).elements().len,
+            if elements { 3 } else { 0 }
+        );
+        assert!(heap.bytes() <= cap);
+        heap.verify();
+    }
+}
+
+#[test]
+fn a_full_compact_row_reuses_a_known_shape_at_the_heap_cap() {
+    use crate::shape::PropertyFlags;
+
+    for (collect, keep_target) in [(false, true), (true, true), (true, false)] {
+        let mut heap = manual_heap();
+        let first = heap.alloc_object(ObjectKind::Ordinary, None, 7).unwrap();
+        let row = heap.alloc_object(ObjectKind::Ordinary, None, 6).unwrap();
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            let key = heap.property_key(name).unwrap();
+            for object in [first, row] {
+                heap.add_property(object, key, PropertyFlags::DEFAULT, Value::TRUE)
+                    .unwrap();
+            }
+        }
+        let key = heap.property_key("g").unwrap();
+        heap.add_property(first, key, PropertyFlags::DEFAULT, Value::FALSE)
+            .unwrap();
+        let target = heap.shape_of(first);
+        // Keep all eight shapes, but leave enough room to grow the row.
+        heap.alloc_object(ObjectKind::Ordinary, None, 8).unwrap();
+        let anchor = heap.alloc_object(ObjectKind::Ordinary, None, 8).unwrap();
+        for object in [anchor, row, first] {
+            heap.roots().push(Value::object(object));
+        }
+        heap.collect();
+        heap.collect();
+        assert_eq!(heap.header(row).slots().len, 6);
+        assert_eq!(heap.values.growth_bytes(8), 0);
+        assert_ne!(heap.shapes.growth_bytes(1), 0);
+        if !keep_target {
+            heap.roots().pop_one();
+        }
+        let cap = heap.bytes();
+        heap.gc.limits.max_bytes = cap;
+        let before = heap.gc.stats.collections;
+        if collect {
+            heap.gc.room.threshold = 0;
+        }
+        heap.add_property(row, key, PropertyFlags::DEFAULT, Value::int32(42))
+            .expect("a cached transition needs slots but no new shape");
+        assert_eq!(heap.gc.stats.collections != before, collect);
+        assert_eq!(heap.shape_of(row), target);
+        assert_eq!(heap.header(row).slots().len, 8);
+        assert_eq!(heap.get_property(row, key), Some(Value::int32(42)));
+        assert!(heap.bytes() <= cap);
+        heap.verify();
+    }
+}
+
+#[test]
 fn cached_arguments_fit_when_only_the_shape_arena_is_full() {
     use crate::shape::PropertyFlags;
 

@@ -129,6 +129,7 @@ Mark-sweep with stable arena indices and movable value ranges (`heap/gc.rs`). Ma
 | Root | Content |
 | --- | --- |
 | the root stack | `RootStack`: values Rust code holds across an allocation; `mark()`, `push()`, `truncate(mark)` |
+| a shape selected for the pending allocation | one existing root shape or property transition, held through collection and verification so the cap need not reserve another shape |
 | handles | `Handles`: values held by the embedder, released explicitly; the embedding API's object and symbol values each own one |
 | fixed roots | the realm's global object and intrinsics |
 | the register file | `registers[..top]`: the running frame's window and every frame below it |

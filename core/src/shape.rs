@@ -746,21 +746,16 @@ impl Heap {
         let needed = width + flags.width();
         let grow = needed > slots.len;
         let new_len = grown_slots(needed);
-        let collections = self.gc.stats.collections;
         if grow || known.is_none() {
             let need = Need {
-                shapes: 1,
+                shapes: usize::from(known.is_none()),
                 values: [if grow { new_len } else { 0 }, 0],
                 ..Need::default()
             };
-            self.safepoint(&need, &keep)?;
+            self.safepoint_with_shape(&need, &keep, known)?;
         }
-        // The object keeps its shape, but a collection may have moved the
-        // slots and collected a child reachable only by a weak transition.
-        let next = match known {
-            Some(child) if self.gc.stats.collections == collections => child,
-            _ => self.transition(header.shape, key, flags),
-        };
+        // The shape is stable across collection. Its slots can still move.
+        let next = known.unwrap_or_else(|| self.transition(header.shape, key, flags));
         let mut slots = self.objects.get(object.0).slots();
         if grow {
             slots = self.values.grow_slots(slots, new_len, &mut self.gc.room);
