@@ -755,14 +755,13 @@ impl Heap {
             };
             self.safepoint(&need, &keep)?;
         }
-        // The object was rooted, so its shape and ranges are unchanged. A
-        // known child is reused only if no collection ran: it is reachable
-        // only through the weak transition and may have died.
+        // The object keeps its shape, but a collection may have moved the
+        // slots and collected a child reachable only by a weak transition.
         let next = match known {
             Some(child) if self.gc.stats.collections == collections => child,
             _ => self.transition(header.shape, key, flags),
         };
-        let mut slots = slots;
+        let mut slots = self.objects.get(object.0).slots();
         if grow {
             slots = self.values.grow_slots(slots, new_len, &mut self.gc.room);
         }
@@ -776,6 +775,26 @@ impl Heap {
         }
         if prototype {
             self.invalidate(object);
+        }
+        Ok(())
+    }
+
+    fn ensure_dictionary_slots(
+        &mut self,
+        object: ObjectId,
+        end: u32,
+        keep: &[Value],
+    ) -> Result<(), HeapError> {
+        if end > self.objects.get(object.0).slots().len {
+            let new_len = grown_slots(end);
+            let need = Need {
+                values: [new_len, 0],
+                ..Need::default()
+            };
+            self.safepoint(&need, keep)?;
+            let current = self.objects.get(object.0).slots();
+            let slots = self.values.grow_slots(current, new_len, &mut self.gc.room);
+            self.objects.get_mut(object.0).set_slots(slots);
         }
         Ok(())
     }
@@ -799,18 +818,9 @@ impl Heap {
         }
         let slot = dictionary.next_slot(flags);
         let end = slot + flags.width();
-        let mut slots = header.slots();
-        if end > slots.len {
-            let new_len = grown_slots(end);
-            let need = Need {
-                values: [new_len, 0],
-                ..Need::default()
-            };
-            let keep = [Value::object(object), key.to_value(), values[0], values[1]];
-            self.safepoint(&need, &keep)?;
-            slots = self.values.grow_slots(slots, new_len, &mut self.gc.room);
-            self.objects.get_mut(object.0).set_slots(slots);
-        }
+        let keep = [Value::object(object), key.to_value(), values[0], values[1]];
+        self.ensure_dictionary_slots(object, end, &keep)?;
+        let slots = self.objects.get(object.0).slots();
         let dictionary = self
             .shapes
             .get_mut(header.shape.0)
@@ -969,7 +979,7 @@ impl Heap {
         flags: PropertyFlags,
         values: [Value; 2],
     ) -> Result<(), HeapError> {
-        let (_, old) = self.lookup_own(object, key).expect("an own property");
+        let (old_slot, old) = self.lookup_own(object, key).expect("an own property");
         let mark = self.roots.stack.mark();
         self.roots.stack.push(values[0]);
         self.roots.stack.push(values[1]);
@@ -981,26 +991,28 @@ impl Heap {
                     self.enter_dictionary(object, &[])?;
                 }
                 let header = *self.objects.get(object.0);
-                let dictionary = self
-                    .shapes
+                // An accessor needs two fresh slots. A data property can
+                // reuse one of the old accessor's slots. Do any fallible
+                // growth before publishing a descriptor of the new width.
+                if flags.width() == 2 {
+                    let dictionary = self
+                        .shapes
+                        .get(header.shape.0)
+                        .dictionary
+                        .as_deref()
+                        .expect("dictionary shape");
+                    let end = dictionary.next_slot(flags) + flags.width();
+                    self.ensure_dictionary_slots(object, end, &[Value::object(object)])?;
+                }
+                self.shapes
                     .get_mut(header.shape.0)
                     .dictionary
                     .as_deref_mut()
-                    .expect("dictionary shape");
-                let slot = dictionary.reslot(key, flags).expect("present key");
-                let end = slot + flags.width();
-                let slots = header.slots();
-                if end > slots.len {
-                    let new_len = grown_slots(end);
-                    self.safepoint(
-                        &Need {
-                            values: [new_len, 0],
-                            ..Need::default()
-                        },
-                        &[Value::object(object)],
-                    )?;
-                    let slots = self.values.grow_slots(slots, new_len, &mut self.gc.room);
-                    self.objects.get_mut(object.0).set_slots(slots);
+                    .expect("dictionary shape")
+                    .reslot(key, flags)
+                    .expect("present key");
+                for slot in old_slot..old_slot + old.width() {
+                    self.set_slot(object, slot, Value::EMPTY);
                 }
                 self.dictionary_changed(object);
                 if header.has(flags::USED_AS_PROTOTYPE) {

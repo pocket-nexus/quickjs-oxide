@@ -77,35 +77,41 @@ fn new_arguments_rooted(
     } else {
         0
     };
-    let prototype = cx.realm.intrinsic(Intrinsic::ObjectPrototype);
-    let object = cx.heap.alloc_object_with_elements(
-        ObjectKind::Arguments,
-        Some(prototype),
-        4,
-        argc as u32,
-    )?;
-    cx.heap.set_payload(object, NONE);
+    // Unmapped arguments (strict code or non-simple parameters) have the
+    // throwing callee accessor. Both layouts fit in four slots.
+    let strict = !mapped;
+    let cache = usize::from(strict);
+    let cached = cx.heap.arguments_shapes[cache];
+    let object = if let Some(shape) = cached {
+        let length = Value::int32(argc as i32);
+        let values = Value::object(cx.realm.intrinsic(Intrinsic::ArrayValues));
+        let slots = if strict {
+            let thrower = Value::object(cx.realm.intrinsic(Intrinsic::ThrowTypeError));
+            [length, values, thrower, thrower]
+        } else {
+            [length, values, Value::object(frame.function), Value::EMPTY]
+        };
+        cx.heap.alloc_cached_arguments(shape, slots, argc as u32)?
+    } else {
+        let prototype = cx.realm.intrinsic(Intrinsic::ObjectPrototype);
+        let object = cx.heap.alloc_object_with_elements(
+            ObjectKind::Arguments,
+            Some(prototype),
+            4,
+            argc as u32,
+        )?;
+        cx.heap.set_payload(object, NONE);
+        object
+    };
     cx.heap.roots().push(Value::object(object));
     let elements = cx.heap.header(object).elements();
     for index in mapped_count..argc {
         let value = actual(cx, frame, unit, index);
-        cx.heap.values.set(elements, index as u32, value);
+        cx.heap
+            .values
+            .write_slot(elements.index(index as u32), value);
     }
-    // An unmapped object (strict code or non-simple parameters) has the
-    // throwing `callee`.
-    let strict = !mapped;
-    let length = Value::int32(argc as i32);
-    let values = Value::object(cx.realm.intrinsic(Intrinsic::ArrayValues));
-    let cache = usize::from(strict);
-    if let Some(shape) = cx.heap.arguments_shapes[cache] {
-        let thrower = Value::object(cx.realm.intrinsic(Intrinsic::ThrowTypeError));
-        let slots = if strict {
-            &[length, values, thrower, thrower][..]
-        } else {
-            &[length, values, Value::object(frame.function)][..]
-        };
-        cx.heap.apply_closure_shape(object, shape, slots);
-    } else {
+    if cached.is_none() {
         add_properties(cx, object, frame, strict)?;
         if !cx.heap.is_dictionary(object) {
             cx.heap.arguments_shapes[cache] = Some(cx.heap.shape_of(object));

@@ -362,6 +362,54 @@ impl From<HeapLimits> for RuntimeOptions {
     }
 }
 
+/// Runtime options plus policies for spare memory. The original
+/// [`RuntimeOptions`] type remains usable in complete struct literals.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct RuntimeConfig {
+    pub options: RuntimeOptions,
+    /// Grow record and value storage in smaller steps. This trades more
+    /// frequent reallocations for less unused capacity.
+    pub compact_growth: bool,
+    /// Keep per-collection samples from the start of realm construction.
+    /// The sample vector grows with the number of collections.
+    pub record_gc_pauses: bool,
+    /// Initial register storage, including interpreter padding, allocated
+    /// on first use. `Some` also allows an idle GC to trim a large file.
+    /// The VM grows as required up to [`RuntimeOptions::stack_limit`].
+    pub initial_registers: Option<u32>,
+    /// Compact at this percentage of free slots once at least 1,024 slots
+    /// are free. Zero keeps the automatic policy. Values above 100 clamp to 100.
+    pub compact_fragmentation_pct: u8,
+}
+
+impl From<RuntimeOptions> for RuntimeConfig {
+    fn from(options: RuntimeOptions) -> Self {
+        Self {
+            options,
+            ..Self::default()
+        }
+    }
+}
+
+impl RuntimeConfig {
+    /// Lower the collection floor and spare capacity. Stack limits and the
+    /// heap cap retain their default values until the host sets them.
+    pub fn low_memory() -> Self {
+        Self {
+            options: RuntimeOptions {
+                min_heap: 128 << 10,
+                growth: 0.5,
+                ..RuntimeOptions::default()
+            },
+            compact_growth: true,
+            record_gc_pauses: false,
+            initial_registers: Some(512),
+            compact_fragmentation_pct: 25,
+        }
+    }
+}
+
 /// [`Runtime::thrown_summary`]'s reading of a thrown object.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ThrownSummary {
@@ -372,7 +420,7 @@ pub struct ThrownSummary {
 
 impl Runtime {
     pub fn new(options: impl Into<RuntimeOptions>) -> Result<Runtime, HeapError> {
-        Self::initialize(options.into(), None)
+        Self::with_config(RuntimeConfig::from(options.into()))
     }
 
     /// Installs platform services before realm initialization, including any
@@ -381,17 +429,35 @@ impl Runtime {
         options: impl Into<RuntimeOptions>,
         hooks: Box<dyn crate::host::Host>,
     ) -> Result<Runtime, HeapError> {
-        Self::initialize(options.into(), Some(hooks))
+        Self::with_host_config(RuntimeConfig::from(options.into()), hooks)
+    }
+
+    /// Create a runtime with an explicit memory policy.
+    pub fn with_config(config: RuntimeConfig) -> Result<Runtime, HeapError> {
+        Self::initialize(config, None)
+    }
+
+    /// Install host services before initializing the configured realm.
+    pub fn with_host_config(
+        config: RuntimeConfig,
+        hooks: Box<dyn crate::host::Host>,
+    ) -> Result<Runtime, HeapError> {
+        Self::initialize(config, Some(hooks))
     }
 
     fn initialize(
-        options: RuntimeOptions,
+        config: RuntimeConfig,
         mut hooks: Option<Box<dyn crate::host::Host>>,
     ) -> Result<Runtime, HeapError> {
         let clock = hooks
             .as_mut()
             .map_or(crate::host::Monotonic::NONE, |hooks| hooks.monotonic());
+        let options = config.options;
         let mut heap = Heap::new(options.heap);
+        heap.gc.room.compact_growth = config.compact_growth;
+        heap.gc.record_pauses = config.record_gc_pauses;
+        heap.gc.compact_fragmentation_pct = config.compact_fragmentation_pct.min(100);
+        heap.vm.initial_registers = config.initial_registers;
         heap.gc.clock = clock;
         let reserved = heap.bytes();
         heap.gc

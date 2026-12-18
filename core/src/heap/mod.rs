@@ -76,7 +76,7 @@ pub struct BytecodeTemplate<'a> {
 
 /// What one operation will allocate, for the trigger and the cap.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Need {
+pub(crate) struct Need<'a> {
     pub objects: usize,
     pub shapes: usize,
     pub strings: usize,
@@ -84,7 +84,8 @@ pub(crate) struct Need {
     pub bigints: usize,
     pub cells: usize,
     pub functions: usize,
-    pub bytecodes: usize,
+    /// Bytecode allocates all constant ranges, then all child ranges.
+    pub bytecodes: &'a [BytecodeTemplate<'a>],
     pub internals: usize,
     /// Up to two value-heap ranges.
     pub values: [u32; 2],
@@ -92,20 +93,37 @@ pub(crate) struct Need {
     pub extra: usize,
 }
 
-impl Need {
+impl Need<'_> {
+    /// Each request rounds independently. Bytecode trees already summed
+    /// their rounded ranges before reaching this safepoint.
+    #[inline]
+    fn value_slots(&self) -> Result<usize, HeapError> {
+        let [a, b] = self.values;
+        let slots = if !self.bytecodes.is_empty() {
+            a.checked_add(b)
+        } else {
+            if a.max(b) > values::MAX_RANGE {
+                return Err(HeapError::OutOfMemory);
+            }
+            values::class_len(a).checked_add(values::class_len(b))
+        };
+        Ok(slots.ok_or(HeapError::OutOfMemory)? as usize)
+    }
+
     /// Bytes charged to the collection trigger. Shapes and validity cells are
     /// reserved conservatively (an operation that might create one asks for
     /// one), so they count toward the cap through [`Heap::growth_bytes`] but
     /// not toward the trigger.
-    pub fn nominal_bytes(&self) -> usize {
+    #[inline]
+    fn nominal_bytes(&self, slots: usize) -> usize {
         self.objects * size_of::<ObjectHeader>()
             + self.strings * size_of::<StringRecord>()
             + self.symbols * size_of::<SymbolRecord>()
             + self.bigints * size_of::<BigIntRecord>()
             + self.functions * size_of::<FunctionRecord>()
-            + self.bytecodes * size_of::<FunctionBytecode>()
+            + self.bytecodes.len() * size_of::<FunctionBytecode>()
             + self.internals * size_of::<Internal>()
-            + (values::class_len(self.values[0]) + values::class_len(self.values[1])) as usize * 8
+            + slots * size_of::<Value>()
             + self.extra
     }
 }
@@ -543,7 +561,7 @@ impl Heap {
         Ok(())
     }
 
-    /// The common path: a transition-tree root shape, no payload.
+    /// A transition-tree root, no payload, and either slots or elements.
     #[inline]
     fn alloc_plain(
         &mut self,
@@ -552,17 +570,26 @@ impl Heap {
         slot_capacity: u32,
         element_capacity: u32,
     ) -> Result<ObjectId, HeapError> {
-        let need = Need {
-            objects: 1,
-            shapes: 1,
-            values: [slot_capacity, element_capacity],
-            ..Need::default()
-        };
-        self.safepoint(&need, &[prototype.map_or(Value::UNDEFINED, Value::object)])?;
+        debug_assert!(slot_capacity == 0 || element_capacity == 0);
+        let request = values::SlotRequest::new(slot_capacity.max(element_capacity))?;
+        self.safepoint_plain(prototype, request.len())?;
         let shape = self.root_shape(prototype, kind);
-        let slots = self.values.alloc_slots(slot_capacity, &mut self.gc.room);
-        let elements = self.values.alloc(element_capacity, &mut self.gc.room);
-        let header = ObjectHeader::new(kind, shape, slots, elements, 0, flags::EXTENSIBLE);
+        let (start, log) = self.values.alloc_with_log(request, &mut self.gc.room);
+        let (slots_start, slots_log, elements_start, elements_log) = if element_capacity == 0 {
+            (start, log, 0, u8::MAX)
+        } else {
+            (0, u8::MAX, start, log)
+        };
+        let header = ObjectHeader {
+            shape,
+            slots_start,
+            elements_start,
+            payload: 0,
+            slots_log,
+            elements_log,
+            kind,
+            flags: flags::EXTENSIBLE,
+        };
         Ok(ObjectId(self.objects.alloc(header, &mut self.gc.room)))
     }
 
@@ -627,7 +654,14 @@ impl Heap {
             kind,
             ObjectKind::Ordinary | ObjectKind::Arguments | ObjectKind::ForInIterator
         ));
-        self.alloc_plain(kind, prototype, slot_capacity, element_capacity)
+        self.alloc_object_with(
+            kind,
+            prototype,
+            slot_capacity,
+            element_capacity,
+            0,
+            Need::default(),
+        )
     }
 
     /// Sets the inline payload of an object of a kind that keeps one (a
@@ -656,14 +690,7 @@ impl Heap {
         prototype: Option<ObjectId>,
         capacity: u32,
     ) -> Result<ObjectId, HeapError> {
-        self.alloc_object_with(
-            ObjectKind::Array,
-            prototype,
-            0,
-            capacity,
-            0,
-            Need::default(),
-        )
+        self.alloc_plain(ObjectKind::Array, prototype, 0, capacity)
     }
 
     pub fn array_length(&self, array: ObjectId) -> u32 {
@@ -704,7 +731,9 @@ impl Heap {
             } else {
                 values::next_class_len(elements.len)
             };
-            let new_len = grown.max(index + 1).max(4);
+            let new_len = grown
+                .max(index.checked_add(1).ok_or(HeapError::OutOfMemory)?)
+                .max(4);
             self.safepoint(
                 &Need {
                     values: [new_len, 0],
@@ -712,7 +741,8 @@ impl Heap {
                 },
                 &[Value::object(object), value],
             )?;
-            elements = self.values.grow(elements, new_len, &mut self.gc.room);
+            let current = self.objects.get(object.0).elements();
+            elements = self.values.grow(current, new_len, &mut self.gc.room);
             self.objects.get_mut(object.0).set_elements(elements);
         }
         // An array that gets a hole stays a "slow" array for the value
@@ -805,6 +835,44 @@ impl Heap {
     }
 
     // ---- scopes and functions ----
+
+    /// A learned arguments shape is rooted by the heap. Install it directly
+    /// instead of reserving and looking up a temporary root shape. The last
+    /// slot is the setter for strict arguments and spare for mapped arguments.
+    pub(crate) fn alloc_cached_arguments(
+        &mut self,
+        shape: ShapeId,
+        initial: [Value; 4],
+        count: u32,
+    ) -> Result<ObjectId, HeapError> {
+        debug_assert!(self.arguments_shapes.contains(&Some(shape)));
+        debug_assert_eq!(
+            self.shapes.get(shape.0).width,
+            if initial[3].is_empty() { 3 } else { 4 }
+        );
+        let elements = values::SlotRequest::new(count)?;
+        let need = Need {
+            objects: 1,
+            values: [4, elements.len()],
+            ..Need::default()
+        };
+        self.safepoint(&need, &initial)?;
+        let slots = self.values.alloc_slots(4, &mut self.gc.room);
+        let (elements_start, elements_log) =
+            self.values.alloc_with_log(elements, &mut self.gc.room);
+        self.values.slice_mut(slots).copy_from_slice(&initial);
+        let header = ObjectHeader {
+            shape,
+            slots_start: slots.start,
+            elements_start,
+            payload: NONE,
+            slots_log: slots.log(),
+            elements_log,
+            kind: ObjectKind::Arguments,
+            flags: flags::EXTENSIBLE,
+        };
+        Ok(ObjectId(self.objects.alloc(header, &mut self.gc.room)))
+    }
 
     /// A scope with `slots` variables (initialized to `Value::EMPTY`, the TDZ
     /// marker) whose parent is `parent`.
@@ -942,7 +1010,12 @@ impl Heap {
         tree: &[BytecodeTemplate<'_>],
     ) -> Result<ObjectId, HeapError> {
         let function = self.alloc_function(prototype, scope)?;
-        let count = |len: usize| u32::try_from(len).map_err(|_| HeapError::OutOfMemory);
+        let count = |len: usize| {
+            if len > values::MAX_RANGE as usize {
+                return Err(HeapError::OutOfMemory);
+            }
+            Ok(len as u32)
+        };
         let mut constant_slots = 0u32;
         let mut child_slots = 0u32;
         for template in tree {
@@ -959,7 +1032,7 @@ impl Heap {
         // the root is attached below, so nothing between may collect.
         self.safepoint(
             &Need {
-                bytecodes: tree.len(),
+                bytecodes: tree,
                 values: [constant_slots, child_slots],
                 ..Need::default()
             },

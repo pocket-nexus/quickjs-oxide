@@ -28,7 +28,9 @@ The identifiers (`ObjectId`, `StringId`, `SymbolId`, `BigIntId`, `ShapeId`, `Sco
 
 `Arena<T>` (`heap/arena.rs`) is a `Vec<T>` with a side live bitmap and a side mark bitmap. A freed slot is overwritten with the type's `vacant()` poison record and its live bit cleared. Allocation takes the lowest clear bit of the live bitmap at or after a cursor (the lowest word a sweep or a free has touched since), testing 64 slots a word, so the lowest free index is reused first and reuse is deterministic; a free slot costs no list entry. Debug and `gc-stress` builds assert on every access that the index is live; release builds check nothing.
 
-Arenas and the value heap grow through `reserve_exact`: a vector doubles while it is under 32 MiB, where the allocator keeps it in its heaps and every growth copies it, and grows by 2 MiB above that, where each block is its own mapping that `mremap` extends in place, so slack stays under one step. After a sweep, an arena whose trailing free run is more than a quarter of its capacity truncates its records to the last live one and gives back the capacity past one growth step.
+Arenas and the value heap grow through `reserve_exact`. By default a vector doubles below 32 MiB and grows by 2 MiB above it. The larger steps limit copies when the allocator has to relocate a block. The low-memory preset sets `RuntimeConfig::compact_growth` to grow by a quarter of the current capacity, with a minimum step of four entries and a maximum step of 2 MiB. This can cause more reallocations. Cap checks use the same growth policy and include the arena bitmaps. After a sweep, an arena whose trailing free run is more than a quarter of its capacity truncates its records to the last live one and gives back the capacity past one default growth step.
+
+Both profiles install all built-ins before returning the runtime. An embedder can read an intrinsic through `Runtime`, `Realm` or `NativeCx` before the first script runs. A raw heap read of a global data property sees the installed value. Reducing the initial reservation keeps these objects and their identities intact.
 
 The heap (`Heap` in `heap/mod.rs`) has nine arenas and the value heap:
 
@@ -48,9 +50,17 @@ A record's out-of-line bytes (string contents, BigInt limbs, internal slot vecto
 
 ## The value heap
 
-`ValueHeap` (`heap/values.rs`) is one `Vec<Value>` handed out in ranges. Every property value, dense element, scope variable, constant table and child list is a range. The size classes are the powers of two and three times the powers of two (1, 2, 3, 4, 6, 8, 12, 16, … up to 2³¹), and each keeps its own free list. Named properties, elements, constant tables and child lists reserve the smallest fitting class. A five-property reservation uses six slots. When an object outgrows its named slots, it resumes power-of-two growth starting at four, so the seventh property needs eight slots. A freed range is filled with `Value::EMPTY`. Growing a range allocates a larger class, copies and frees the old one; an array past 1,024 elements grows to the next class (1.5× or 4/3×). Ranges never move.
+`ValueHeap` (`heap/values.rs`) is one `Vec<Value>` handed out in ranges. Every property value, dense element, scope variable, constant table and child list is a range. The size classes are the powers of two and three times the powers of two (1, 2, 3, 4, 6, 8, 12, 16, … up to 2³¹), and each keeps its own free list. Named properties, elements, constant tables and child lists reserve the smallest fitting class. A five-property reservation uses six slots. When an object outgrows its named slots, it resumes power-of-two growth starting at four, so the seventh property needs eight slots. Freeing a range clears its contents. Its first slot holds the next free block in that size class. Allocation clears this link so every reused slot starts as `Value::EMPTY`. The lists need no extra allocation during collection or growth. Growing a range allocates a larger class, copies and frees the old one; an array past 1,024 elements grows to the next class (1.5× or 4/3×).
 
-A request first pops its class's list, then takes the next slots of the current free run (address order), then splits the smallest larger free range, and only then extends the vector. A collection's sweep records the ranges it frees in a bitmap of free slots rather than on the lists, and rebuilds the free space from the bitmap's maximal runs: a run shorter than 64 slots goes on the class lists, cut from its start into the largest classes that fit (a run of seven becomes ranges of six and one), and a longer one becomes a free run. A free run that ends the vector and spans more than a quarter of its capacity is cut off, and the capacity past one growth step is given back.
+The collector records the highest live end while tracing. It returns dead ranges below that point to their own classes and trims the dead suffix. With the default policy, if the allocated slots fit within the minimum heap budget, the collector can keep a suffix of at least 64 slots as a single cleared run. It never extends the vector to do this. A hard cap, compact growth or an explicit fragmentation threshold disables this reuse.
+
+Allocation reuses the exact class first, then uses the cleared run if it fits, then splits a larger free block before growing the backing vector. Under a cap the allocator simulates this sequence in request order for objects with two ranges and for a bytecode tree. The standalone `ValueHeap` sweep API also supports coalescing free runs.
+
+When a fresh allocation needs more initialized slots, the allocator also clears up to 8,192 slots within the capacity already reserved. The cursor `top` counts slots handed out, including recycled ranges. The initialized suffix past `top` is outside the slot counts, sweep bitmap and public range access. Compaction truncates that suffix. Plain objects record the class code at allocation time. The VM reads or writes an allocated slot after checking its shape or range, with a debug assertion against `top` and checked vector indexing in every build.
+
+If the class lists held at least 16,384 slots and half the heap before the sweep, or a spike leaves fewer than one eighth of the slots live above the next budget, the collector can slide live runs to the front. A pending allocation that still exceeds the cap after sweeping also requests compaction. A temporary bitmap marks holes and a prefix count gives the number of holes preceding each word. Together they take 12 bytes per 64 slots, rounded up. If these arrays cannot fit under the cap or allocation fails, compaction leaves the offsets and free lists intact.
+
+Sliding updates named slots, elements, bytecode constants and child lists. Rooted `ObjectId` and `BytecodeId` values stay valid. A copied `Range` or `ObjectHeader` can go stale across an allocation or collection. Read it again from its owner before accessing the values.
 
 Because a range's length is always its class size, an object header stores each range as a start and a `u8` code: the class's exponent, with bit 7 set for three times a power of two. The empty code is 255. Read the capacity through `header.slots().len` or `header.elements().len`.
 
@@ -110,7 +120,7 @@ Under `gc-stress`, freed unit slots and program slots are quarantined for one co
 
 ## The collector
 
-Non-moving mark-sweep (`heap/gc.rs`). Marking uses an explicit stack, never recursion; mark bits are the arenas' side bitmaps; sweep is eager and scans every arena. A collection runs only at an allocation safepoint or on an explicit `Heap::collect` (the embedding API's `Runtime::run_gc`).
+Mark-sweep with stable arena indices and movable value ranges (`heap/gc.rs`). Marking uses an explicit stack, never recursion; mark bits are the arenas' side bitmaps; sweep is eager and scans every arena. A collection runs only at an allocation safepoint or on an explicit `Heap::collect` (the embedding API's `Runtime::run_gc`).
 
 ### Roots
 
@@ -138,7 +148,7 @@ An allocating call (any `Heap` method that takes `&mut self` and returns `Result
 3. **Validity cells** owned by live prototypes are marked; the prototype table itself is weak.
 4. **Weak processing.** Dead keys leave `WeakMap` and `WeakSet` tables, a dead `WeakRef` target becomes `undefined`, and a dead `FinalizationRegistry` target queues its cleanup callback as a job. The rope table, the prototype table and its dependents lists, the root-shape table and every shape's transitions drop their dead entries.
 5. **Prune** the inline caches, including the megamorphic entries whose key atom dies.
-6. **Sweep** every arena, recording the dead objects' and bytecode records' value-heap ranges in the value heap's bitmap of free slots, then rebuild the value heap's free space and shrink what has a long free end; a dead atom leaves the atom table. Unmarked dynamic units and regular-expression programs are freed, and a freed unit's cache range returns to the `IcStore`.
+6. **Sweep** every arena, recycle dead ranges, trim the free suffix and compact the value heap when needed. A dead atom leaves the atom table. Unmarked dynamic units and regular-expression programs are freed, and a freed unit's cache range returns to the `IcStore`.
 
 ### The trigger
 
@@ -151,13 +161,16 @@ threshold = budget − live_bytes
 
 The safepoint charges each allocation's nominal bytes (record sizes, value-heap ranges at their class size, out-of-line bytes; shapes and validity cells are reserved for the cap but not charged) to a counter and collects when the counter reaches the threshold, so the bytes in use stay within the budget (publishing a dynamic unit charges its bytes to the same counter), and so does reserved memory while the free space matches the requests. Every growth step of an arena or the value heap is charged to the room the budget leaves above reserved memory; a step past it zeroes the threshold, so the next safepoint collects. A collection that leaves reserved memory above the budget raises the budget to one step (a quarter of the heap, between 64 KiB and 2 MiB) above it, so the heap grows by at most one step between collections. Under a cap the budget is at most one step below the cap.
 
-The defaults are a 1 MiB minimum heap and growth 2. Under `GcPolicy::Manual` of the embedding API the threshold and the room are unbounded: collections happen only at the cap and when the embedder calls `run_gc`.
+The defaults are a 1 MiB minimum heap and growth 2. `RuntimeConfig::low_memory()` or `qjs --low-memory` sets a 128 KiB floor and growth 0.5. The floor controls when the collector runs. The actual heap can exceed it, including at startup. The preset also requests compaction at 25% free slots with a minimum of 1,024 free slots and a first register reservation of 512 including padding. When that file has grown past four times its initial size, a GC outside a running frame or native entry trims it back. The register high-water mark survives the trim. The hard register limit, native stack budget and heap cap keep their normal settings. Explicit CLI settings override the preset in either order.
 
-| Setting | `RuntimeOptions` | `qjs` |
+Under `GcPolicy::Manual` of the embedding API the threshold and the room are unbounded: collections happen only at the cap and when the embedder calls `run_gc`.
+
+| Setting | Rust configuration | `qjs` |
 | --- | --- | --- |
 | cap | `heap: HeapLimits { max_bytes }` (`usize::MAX`: none) | `--heap-cap-mib N` |
-| minimum heap | `min_heap` (1 MiB) | `--min-heap-mib N` |
-| growth | `growth` (2.0) | `--gc-growth F` (must exceed 1) |
+| minimum heap | `min_heap` (1 MiB) | `--min-heap-mib N` or `--min-heap-kib N` |
+| growth | `growth` (2.0) | `--gc-growth F` (finite and positive) |
+| extra compaction | `RuntimeConfig::compact_fragmentation_pct` (0) | `--compact-frag-pct N` (0–100, 0 leaves only automatic compaction) |
 
 ### The memory cap
 
@@ -185,10 +198,10 @@ python3 scripts/checks/check-gc-stress.py --qjs target/debug/qjs
 
 ## Statistics and the memory report
 
-`GcStats` counts collections, total and maximum pause, records and bytes freed, and the live bytes after the last collection. `qjs --gc-stats` records every pause and prints one line at exit:
+`GcStats` counts collections, total and maximum pause, records and bytes freed, and the live bytes after the last collection. `qjs --gc-stats` enables `RuntimeConfig::record_gc_pauses` before the realm is initialized, even with `-q`. It records one sample per collection and prints one line at exit. The sample vector consumes memory, so recording is off by default. Hosts enabling recording later with `set_record_gc_pauses` get percentiles for the samples recorded and totals for the whole run.
 
 ```
-gc: 2 collections, total pause 2.7 ms, p50 1.846 ms, p99 1.846 ms, max 1.846 ms, live 8323 KiB, reserved 37266 KiB
+gc: 2 collections, total pause 2.7 ms, 2 samples, p50 1.846 ms, p95 1.846 ms, p99 1.846 ms, max 1.846 ms, live 8323 KiB, reserved 37266 KiB
 ```
 
 `MemoryReport` (`heap/report.rs`; `Runtime::memory_report` in the core and the embedding API, `qjs --memory-report` at exit) reads what every part of the runtime holds from the bitmaps, the value heap's free lists and runs and the capacities, without a collection:

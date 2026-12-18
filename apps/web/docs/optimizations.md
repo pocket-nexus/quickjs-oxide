@@ -103,17 +103,17 @@ Property names are atoms: interned strings found through a hash table that holds
 
 Every kind of heap record (objects, shapes, strings, symbols, BigInts, validity cells, functions, bytecode records, the internal records of builtins) lives in its own `Arena<T>` ([`core/src/heap/arena.rs`](https://github.com/pocket-nexus/quickjs-oxide/blob/main/core/src/heap/arena.rs)): a `Vec<T>` with a side bitmap of live slots and one of marked slots. Allocation takes the lowest free slot from the live bitmap, testing 64 slots per word, so a free slot costs no list entry and reuse is deterministic.
 
-Arenas double while under 32 MiB and grow in 2 MiB steps above that, so slack stays under one step. After a collection, an arena with a long free tail gives the memory back.
+By default, arenas double below 32 MiB and grow in 2 MiB steps above that. The [low-memory profile](./limits.md#running-with-less-spare-memory) grows storage by a quarter at a time, up to 2 MiB per step. After a collection, an arena with a long free tail gives the memory back.
 
 ## The value heap
 
 Property values, array elements, scope variables and constant tables live in one shared `Vec<Value>`, the value heap ([`core/src/heap/values.rs`](https://github.com/pocket-nexus/quickjs-oxide/blob/main/core/src/heap/values.rs)), handed out in ranges. The size classes are the powers of two and three times the powers of two (1, 2, 3, 4, 6, 8, 12, 16, …), so a ten-element array literal takes 12 slots, and a range's size fits in a one-byte code in the object header.
 
-Each class has a free list. Every collection rebuilds the free space from a bitmap of free slots, merging adjacent freed ranges into runs and cutting short runs into the largest classes that fit, so space freed by one size class is reused by the others.
+Each class has a free list linked through the unused slots themselves. A collection cuts off the dead tail and recycles ranges in their own classes. An allocation can split a larger block. When fragmentation warrants it, the collector slides live ranges together and updates their owners.
 
 ## The collector and its trigger
 
-The collector ([`core/src/heap/gc.rs`](https://github.com/pocket-nexus/quickjs-oxide/blob/main/core/src/heap/gc.rs)) is a non-moving mark-sweep. It marks with an explicit stack and the arenas' mark bitmaps, then sweeps every arena. It runs only inside a call that allocates, which takes the heap mutably, so Rust code can never hold a borrowed record across a collection; records never move, so an index stays valid for as long as its record is reachable.
+The collector ([`core/src/heap/gc.rs`](https://github.com/pocket-nexus/quickjs-oxide/blob/main/core/src/heap/gc.rs)) uses mark-sweep. It marks with an explicit stack and the arenas' mark bitmaps, then sweeps every arena. It runs at allocation safepoints and on explicit request. A rooted object or bytecode record retains its identity across a collection. Low-level code must fetch its property, element, constant or child ranges again after a safepoint.
 
 The trigger keeps the heap's reserved bytes within a budget set after each collection:
 

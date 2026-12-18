@@ -65,7 +65,7 @@ Builtins are Rust functions that read their arguments from the register file. Wh
 
 `quickjs-oxide-core` owns every heap record. Values are 8-byte NaN-boxed words. Objects, strings, symbols, BigInts, shapes, closures and the engine's internal records each live in a typed arena, and property values, array elements and scope variables live in one shared value heap. Objects with the same properties in the same order share a shape, and the inline caches test shapes.
 
-The collector is a non-moving mark-and-sweep collector. It runs only inside a call that allocates, or when the embedder asks for a collection with `Runtime::run_gc`. It runs when allocation would take memory past a budget: by default the live bytes times three, and at least 1 MiB. `RuntimeOptions` sets the minimum heap, the growth factor and an optional heap cap; past the cap an allocation fails with an out-of-memory error. `Runtime::memory_report` reports what every part of the runtime holds. [Optimizations](./optimizations.md) describes the arenas, shapes and the collector in detail.
+The mark-and-sweep collector keeps record IDs stable. It can move ranges of values when compacting the heap. It runs only inside a call that allocates, or when the embedder asks for a collection with `Runtime::run_gc`. It runs when allocation would take memory past a budget: by default the live bytes times three, and at least 1 MiB. `RuntimeOptions` sets the minimum heap, the growth factor and an optional heap cap; past the cap an allocation fails with an out-of-memory error. `Runtime::memory_report` reports what every part of the runtime holds. [Optimizations](./optimizations.md) describes the arenas, shapes and the collector in detail.
 
 ## The host boundary
 

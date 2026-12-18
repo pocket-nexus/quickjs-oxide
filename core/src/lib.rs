@@ -1,5 +1,5 @@
 //! The quickjs-oxide core: 8-byte NaN-boxed values, typed arenas, a value heap
-//! with range allocation and a non-moving mark-sweep collector; register
+//! with movable ranges and a mark-sweep collector with stable IDs, register
 //! bytecode and the loop that runs it; the builtins, the host boundary and the
 //! embedder's entries. See `core/README.md`.
 
@@ -32,7 +32,7 @@ pub use heap::hash::{FxHashMap, FxHashSet, FxHasher};
 pub use heap::object::ObjectKind;
 pub use heap::report::MemoryReport;
 pub use heap::{AtomMode, BytecodeTemplate, Heap, HeapError};
-pub use runtime::{Intrinsic, Realm, Runtime, RuntimeOptions, ThrownSummary};
+pub use runtime::{Intrinsic, Realm, Runtime, RuntimeConfig, RuntimeOptions, ThrownSummary};
 pub use shape::PropertyFlags;
 pub use value::{
     BigIntId, BytecodeId, Kind, ObjectId, ScopeId, ShapeId, StringId, SymbolId, ValidityCellId,

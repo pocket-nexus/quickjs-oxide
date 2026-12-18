@@ -166,6 +166,44 @@ fn scopes_and_functions_trace_their_captures() {
 }
 
 #[test]
+fn oversized_slot_reservations_fail_before_rounding_overflows() {
+    let mut heap = Heap::new(HeapLimits {
+        max_bytes: 64 << 10,
+    });
+    assert_eq!(
+        heap.alloc_object(ObjectKind::Ordinary, None, u32::MAX),
+        Err(HeapError::OutOfMemory)
+    );
+}
+
+#[test]
+fn oversized_combined_ranges_do_not_wrap_their_total() {
+    let mut heap = Heap::new(HeapLimits {
+        max_bytes: 64 << 10,
+    });
+    assert_eq!(
+        heap.alloc_object_with_elements(ObjectKind::Ordinary, None, 1 << 31, 1 << 31),
+        Err(HeapError::OutOfMemory)
+    );
+}
+
+#[test]
+fn oversized_element_indices_leave_the_array_intact() {
+    let mut heap = Heap::new(HeapLimits {
+        max_bytes: 64 << 10,
+    });
+    let array = heap.alloc_array(None, 1).unwrap();
+    heap.set_element(array, 0, Value::TRUE).unwrap();
+    for index in [u32::MAX, u32::MAX - 1, 1 << 31] {
+        assert_eq!(
+            heap.set_element(array, index, Value::FALSE),
+            Err(HeapError::OutOfMemory)
+        );
+        assert_eq!(heap.get_element(array, 0), Value::TRUE);
+    }
+}
+
+#[test]
 fn heap_cap_returns_out_of_memory() {
     let limit = 256 << 10;
     let mut heap = Heap::new(HeapLimits { max_bytes: limit });

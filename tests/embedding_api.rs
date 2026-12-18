@@ -2332,3 +2332,71 @@ fn into_js_makes_javascript_values() {
     let failed: Result<i32, RuntimeError> = Err(RuntimeError::Invariant("x"));
     assert_eq!(failed.into_js(js), Err(RuntimeError::Invariant("x")));
 }
+
+#[test]
+fn low_memory_preserves_stack_limits_and_releases_idle_registers() {
+    use quickjs_oxide::engine::api::core::RuntimeConfig;
+    let base = RuntimeOptions::default();
+    let config = RuntimeConfig::low_memory();
+    assert_eq!(
+        config.options,
+        RuntimeOptions {
+            heap: base.heap,
+            min_heap: 128 << 10,
+            growth: 0.5,
+            stack_limit: base.stack_limit,
+            native_stack_budget: base.native_stack_budget,
+            native_depth_limit: base.native_depth_limit,
+        }
+    );
+    assert_eq!(config.initial_registers, Some(512));
+    assert_eq!(config.compact_fragmentation_pct, 25);
+    let runtime = Runtime::try_with_config(config).unwrap();
+    let context = runtime.context();
+    assert_eq!(context.eval("1 + 2").unwrap(), Value::Int(3));
+    assert_eq!(runtime.memory_report().unwrap().register_capacity, 512);
+    // Use more than 65,536 registers, as the default runtime permits.
+    let source = "function f(n) { return n ? f(n - 1) + 1 : 0 } f(70000)";
+    assert_eq!(context.eval(source).unwrap(), Value::Int(70_000));
+    let peak = runtime.memory_report().unwrap().register_high_water;
+    assert!(peak > 65_536);
+    runtime.run_gc().unwrap();
+    assert_eq!(runtime.memory_report().unwrap().register_high_water, peak);
+    assert_eq!(runtime.memory_report().unwrap().register_capacity, 512);
+    assert_eq!(context.eval("f(8)").unwrap(), Value::Int(8));
+}
+
+#[test]
+fn low_memory_allows_custom_settings_and_a_fallible_startup() {
+    use quickjs_oxide::engine::api::core::RuntimeConfig;
+    let mut config = RuntimeConfig::low_memory();
+    config.options.heap.max_bytes = 1;
+    assert!(matches!(
+        Runtime::try_with_config(config),
+        Err(RuntimeError::OutOfMemory)
+    ));
+    config.options.heap = HeapLimits::default();
+    config.options.min_heap = 2 << 20;
+    config.initial_registers = Some(768);
+    let runtime = Runtime::try_with_config(config).unwrap();
+    let context = runtime.context();
+    assert_eq!(context.eval("12 * 3").unwrap(), Value::Int(36));
+    let report = runtime.memory_report().unwrap();
+    assert_eq!(report.budget, 2 << 20);
+    assert_eq!(report.register_capacity, 768);
+}
+
+#[test]
+fn low_memory_honors_a_hosts_explicit_native_stack_budget() {
+    use quickjs_oxide::engine::api::core::RuntimeConfig;
+    let mut config = RuntimeConfig::low_memory();
+    config.options.native_stack_budget = 0;
+    let runtime = Runtime::try_with_config(config).unwrap();
+    let context = runtime.context();
+    // Calling back into JS from a native Array method is a re-entry.
+    let result = context.eval(
+        "try { [1].map(x => [x].map(y => y)); false } catch (e) { e.message === 'stack overflow' }",
+    );
+    assert_eq!(result.unwrap(), Value::Bool(true));
+    assert_eq!(context.eval("21 + 21").unwrap(), Value::Int(42));
+}

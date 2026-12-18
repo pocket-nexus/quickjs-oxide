@@ -119,8 +119,10 @@ fn stack_limits() {
     assert!(small < 10_000);
     assert!(depth(RuntimeOptions::default()) > small);
     // docs:end stack-limit
+}
 
-    // docs:start depth-limit
+// docs:start depth-limit
+fn depth_limit() {
     // A host whose stack the byte measure cannot see bounds nesting by depth:
     // every native re-entry into the interpreter (here, each Array.prototype.map
     // callback) counts as one level.
@@ -137,8 +139,8 @@ fn stack_limits() {
         .unwrap();
     assert_eq!(text(&caught), "InternalError: stack overflow");
     assert_eq!(context.eval("nest(32)").unwrap(), Value::Int(32));
-    // docs:end depth-limit
 }
+// docs:end depth-limit
 
 fn evaluation_thread() {
     // docs:start thread-stack
@@ -149,6 +151,9 @@ fn evaluation_thread() {
             // First thing on the thread: the parser and the interpreter size
             // their stack checks from this.
             declare_thread_stack(STACK);
+            // Leave enough native stack for the depth limit to fire first,
+            // including in debug builds with larger callback frames.
+            depth_limit();
             let runtime = Runtime::new();
             let context = runtime.context();
             let nested = |depth: usize| format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
@@ -196,6 +201,23 @@ fn heap_cap() {
     // docs:end heap-cap
 }
 
+fn low_memory() -> Result<(), RuntimeError> {
+    // docs:start low-memory
+    use quickjs_oxide::engine::api::core::RuntimeConfig;
+
+    let mut config = RuntimeConfig::low_memory();
+    config.options.heap.max_bytes = 8 << 20;
+    let runtime = Runtime::try_with_config(config)?;
+    let context = runtime.context();
+    let point = context.eval("({ x: 21, y: 42 })")?;
+    let key = runtime.intern_property_key("y")?;
+    runtime.run_gc()?;
+    let y = context.get_property(point.as_object().unwrap(), &key)?;
+    assert_eq!(y, Value::Int(42));
+    // docs:end low-memory
+    Ok(())
+}
+
 fn collector() {
     // docs:start collector
     let runtime = Runtime::with_options(RuntimeOptions {
@@ -230,6 +252,7 @@ fn main() {
     stack_limits();
     evaluation_thread();
     heap_cap();
+    low_memory().unwrap();
     collector();
     println!("limits: ok");
 }

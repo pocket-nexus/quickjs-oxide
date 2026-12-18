@@ -96,8 +96,7 @@ pub struct MemoryReport {
     pub code: CodeReport,
     /// Registers the register file has room for.
     pub register_capacity: usize,
-    /// Registers made addressable so far: the file never shrinks, so this is
-    /// its high-water mark.
+    /// Largest number of registers made addressable, even after an idle trim.
     pub register_high_water: usize,
     /// Inline-cache entries, held or free.
     pub ic_entries: usize,
@@ -190,7 +189,7 @@ impl Heap {
                 ..CodeReport::default()
             },
             register_capacity: self.vm.registers.capacity(),
-            register_high_water: self.vm.registers.len(),
+            register_high_water: self.vm.register_high_water,
             ic_entries: self.ics.len(),
             ic_free: self.ics.free_len(),
             gc: self.gc.stats,

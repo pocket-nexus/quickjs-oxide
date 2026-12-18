@@ -159,7 +159,7 @@ pub(crate) fn get_hit(
             return None;
         }
         if entry.w1 == NONE {
-            return Some(values.get_at(header.slots_start + entry.w2));
+            return Some(values.read_slot(header.slots_start + entry.w2));
         }
         entry.w1
     } else {
@@ -175,7 +175,7 @@ pub(crate) fn get_hit(
     if !cells.get(entry.w3).valid {
         return None;
     }
-    Some(values.get_at(objects.get(holder).slots_start + entry.w2))
+    Some(values.read_slot(objects.get(holder).slots_start + entry.w2))
 }
 
 /// A length as a value: an `Int32` below 2^31.
@@ -217,7 +217,7 @@ pub(crate) fn set_hit(
         }
         header.shape = ShapeId(entry.w1);
     }
-    values.set_at(header.slots_start + entry.w2, value);
+    values.write_slot(header.slots_start + entry.w2, value);
     true
 }
 

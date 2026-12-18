@@ -57,7 +57,7 @@ pub(super) fn value(
         Opcode::LoadConst => {
             let constants = heap.payloads.bytecode.get(bytecode.index());
             debug_assert!(imm < constants.constant_count);
-            heap.values.get(constants.constants, imm)
+            heap.values.read_slot(constants.constants.index(imm))
         }
         Opcode::LoadUndefined => Value::UNDEFINED,
         Opcode::LoadNull => Value::NULL,
@@ -71,7 +71,7 @@ pub(super) fn value(
             return None;
         }
         let start = heap.objects.get(entry.w3).slots_start;
-        Some(heap.values.get_at(start + entry.w1))
+        Some(heap.values.read_slot(start + entry.w1))
     };
     let mut global_hits = 0;
     let mut store_hit = false;
@@ -327,7 +327,7 @@ pub(super) fn value(
             {
                 return Value::EMPTY;
             }
-            (heap.values.get(elements, index as u32), 1)
+            (heap.values.read_slot(elements.index(index as u32)), 1)
         }
         CallPlan::GlobalCompare {
             left,
@@ -344,7 +344,7 @@ pub(super) fn value(
                 return Value::EMPTY;
             }
             let start = heap.objects.get(entry.w3).slots_start;
-            let global = heap.values.get_at(start + entry.w1);
+            let global = heap.values.read_slot(start + entry.w1);
             let Some(right) = get(global, right_site) else {
                 return Value::EMPTY;
             };
@@ -372,7 +372,7 @@ pub(super) fn value(
                 return Value::EMPTY;
             }
             let start = heap.objects.get(entry.w3).slots_start;
-            let global = heap.values.get_at(start + entry.w1);
+            let global = heap.values.read_slot(start + entry.w1);
             let Some(right) = get(global, right_site) else {
                 return Value::EMPTY;
             };
@@ -439,7 +439,7 @@ pub(super) fn value(
                 return Value::EMPTY;
             }
             let start = heap.objects.get(entry.w3).slots_start;
-            let global = heap.values.get_at(start + entry.w1);
+            let global = heap.values.read_slot(start + entry.w1);
             let Some(value) = get(global, read_site) else {
                 return Value::EMPTY;
             };
@@ -542,7 +542,7 @@ fn delegated_read(
             {
                 return Value::EMPTY;
             }
-            heap.values.get(elements, index as u32)
+            heap.values.read_slot(elements.index(index as u32))
         }
         CallPlan::Select {
             base,
@@ -560,7 +560,7 @@ fn delegated_read(
                 return Value::EMPTY;
             }
             let start = heap.objects.get(entry.w3).slots_start;
-            let right = need!(get(heap.values.get_at(start + entry.w1), right_site));
+            let right = need!(get(heap.values.read_slot(start + entry.w1), right_site));
             let order = need!(order(left, right));
             let site = if JUMP_MASKS[op as usize] & order != 0 {
                 taken

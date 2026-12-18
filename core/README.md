@@ -1,7 +1,7 @@
 # quickjs-oxide-core
 
 The engine of quickjs-oxide: NaN-boxed values, typed arenas and a value
-heap under a non-moving mark-sweep collector, shapes, register bytecode and
+heap under a mark-sweep collector with stable IDs, shapes, register bytecode and
 the loop that runs it, the builtins, and the `Runtime` that holds them. The
 root crate compiles JavaScript for it (the front end and the register
 lowering in `src/engine/compiler`) and embeds it (`src/engine/api`);
@@ -52,7 +52,7 @@ cargo check --locked -p quickjs-oxide-core --lib --target thumbv7em-none-eabi
 | --- | --- |
 | `value` | `Value(u64)` (NaN-boxed, doubles favored), `Kind`, identifier newtypes |
 | `heap::arena` | `Arena<T>`: `Vec<T>`, side live and mark bitmaps, allocation from the live bitmap |
-| `heap::values` | the value heap: ranges of size classes over one `Vec<Value>`, coalesced at every collection |
+| `heap::values` | the value heap: ranges of size classes over one `Vec<Value>`, with exact-class reuse and sliding compaction |
 | `heap::object` | `ObjectHeader`, `ObjectKind`, payload arenas |
 | `heap::string`, `atom`, `symbol`, `bigint` | leaf records, interning, `PropertyKey` |
 | `heap::gc` | root stack, handles, mark-sweep, trigger, stress mode, heap cap |
@@ -117,9 +117,9 @@ check nothing.
   Empty) and bit 2 for the boolean, so `kind()` is a branchless table lookup.
 - Every value-heap range is a power of two or three times one, including
   large ones, so a header stores each range as a start and a `u8` code (an
-  exponent and a mantissa bit). Read named-property capacity through
-  `header.slots().len`. A reservation of five slots occupies six, and
-  adding a seventh property grows that range to eight.
+  exponent and a mantissa bit). Use `header.slots().len` for the capacity.
+  Keep rooted object and bytecode IDs across allocation. Reload any copied
+  range from its owner afterwards because a collection may slide values.
 - `delete_property`, `set_prototype` and `set_property_flags` return
   `Result`: entering dictionary mode or replaying a shape allocates.
 - Array indices from 2^31 to 2^32 − 2 are atoms whose record caches the index.

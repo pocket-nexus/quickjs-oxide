@@ -118,6 +118,8 @@ pub(crate) struct NativeSite {
 /// The register file and the frame table.
 pub struct VmStack {
     pub(crate) registers: Vec<Value>,
+    pub(crate) register_high_water: usize,
+    pub(crate) initial_registers: Option<u32>,
     pub(crate) frames: Vec<Frame>,
     /// `registers[..top]` are roots: the running frame's window and
     /// everything below it.
@@ -183,6 +185,8 @@ impl Default for VmStack {
     fn default() -> Self {
         VmStack {
             registers: Vec::new(),
+            register_high_water: 0,
+            initial_registers: None,
             frames: Vec::new(),
             top: 0,
             stale_from: u32::MAX,
@@ -210,7 +214,7 @@ impl VmStack {
     /// so no window needs fixing up.
     #[inline]
     pub(crate) fn reserve(&mut self, end: usize) -> bool {
-        if end + SPAN <= self.registers.len() {
+        if end.saturating_add(SPAN) <= self.registers.len() {
             return true;
         }
         self.grow(end)
@@ -221,10 +225,48 @@ impl VmStack {
         if end > self.limit as usize {
             return false;
         }
-        let target = (end + SPAN).max(self.registers.len() * 2).max(4 * SPAN);
-        let target = target.min(self.limit as usize + SPAN);
+        let Some(required) = end.checked_add(SPAN) else {
+            return false;
+        };
+        let target = required
+            .max(self.registers.len() * 2)
+            .max(self.initial_capacity());
+        let mut target = target.min((self.limit as usize).saturating_add(SPAN));
+        // A hint or a doubling step can exceed the allocator's limit even
+        // when the frame itself fits (notably on 32-bit hosts).
+        let old = self.registers.len();
+        if self.registers.try_reserve_exact(target - old).is_err() {
+            if target == required || self.registers.try_reserve_exact(required - old).is_err() {
+                return false;
+            }
+            target = required;
+        }
         self.registers.resize(target, Value::UNDEFINED);
+        self.register_high_water = self.register_high_water.max(target);
         true
+    }
+
+    fn initial_capacity(&self) -> usize {
+        self.initial_registers
+            .map_or(4 * SPAN, |n| (n as usize).max(SPAN))
+    }
+
+    /// Release a transient deep stack only when no frame or native entry
+    /// could still be using a register window.
+    pub(crate) fn trim_idle_registers(&mut self) {
+        if self.initial_registers.is_none()
+            || self.top != 0
+            || !self.frames.is_empty()
+            || self.nesting != 0
+        {
+            return;
+        }
+        let initial = self.initial_capacity();
+        if self.registers.len() > initial.saturating_mul(4) {
+            self.registers.truncate(initial);
+            self.registers.shrink_to_fit();
+            self.stale_from = self.stale_from.min(initial as u32);
+        }
     }
 
     /// Counts one Rust-level re-entry, or fails when the native stack used
@@ -475,4 +517,29 @@ pub(crate) fn construct(
     let result = interp::construct_from_rust(cx, function, base, args.len(), new_target);
     cx.heap.vm.top = saved_top;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_register_end_that_cannot_include_padding_fails_cleanly() {
+        let mut stack = VmStack::default();
+        assert!(!stack.reserve(usize::MAX));
+        assert!(stack.registers.is_empty());
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn a_register_hint_over_the_vector_limit_still_allows_small_frames() {
+        let mut stack = VmStack {
+            initial_registers: Some(1 << 28),
+            limit: u32::MAX,
+            ..VmStack::default()
+        };
+        assert!(stack.reserve(8));
+        assert_eq!(stack.registers.len(), 8 + SPAN);
+        assert!(!stack.reserve(1 << 28));
+    }
 }

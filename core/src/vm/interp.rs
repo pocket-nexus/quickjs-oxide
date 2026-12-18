@@ -2324,7 +2324,10 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         let bytecode = current_frame!().bytecode;
                         let constants = cx.heap.payloads.bytecode.get(bytecode.index());
                         debug_assert!(insn.imm < constants.constant_count);
-                        reg!(insn.a) = cx.heap.values.get(constants.constants, insn.imm);
+                        reg!(insn.a) = cx
+                            .heap
+                            .values
+                            .read_slot(constants.constants.index(insn.imm));
                         continue 'dispatch;
                     }
                     Opcode::LoadUndefined => {
@@ -2390,7 +2393,8 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                                     && (header.kind != ObjectKind::Array
                                         || (index as u32) < header.payload)
                                 {
-                                    let element = cx.heap.values.get(elements, index as u32);
+                                    let element =
+                                        cx.heap.values.read_slot(elements.index(index as u32));
                                     if !element.is_empty() {
                                         pc += 1;
                                         reg!(read.a) = element;
@@ -2741,7 +2745,8 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                                 && (header.kind != ObjectKind::Array
                                     || (index as u32) < header.payload)
                             {
-                                let element = cx.heap.values.get(elements, index as u32);
+                                let element =
+                                    cx.heap.values.read_slot(elements.index(index as u32));
                                 if !element.is_empty() {
                                     reg!(insn.a) = element;
                                     continue 'dispatch;
@@ -2794,9 +2799,15 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                                 // can intercept it.
                                 if (index as u32) < elements.len.min(length)
                                     && (cx.heap.holes_writable
-                                        || !cx.heap.values.get(elements, index as u32).is_empty())
+                                        || !cx
+                                            .heap
+                                            .values
+                                            .read_slot(elements.index(index as u32))
+                                            .is_empty())
                                 {
-                                    cx.heap.values.set(elements, index as u32, value);
+                                    cx.heap
+                                        .values
+                                        .write_slot(elements.index(index as u32), value);
                                     continue 'dispatch;
                                 }
                             }
@@ -2826,7 +2837,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         let entry = cx.heap.ics.entries[site];
                         if entry.w0 == cx.heap.global_generation {
                             let start = cx.heap.objects.get(entry.w3).slots_start;
-                            reg!(insn.a) = cx.heap.values.get_at(start + entry.w1);
+                            reg!(insn.a) = cx.heap.values.read_slot(start + entry.w1);
                             cx.heap.ics.count_hit(IcKind::Global);
                             continue 'dispatch;
                         }
@@ -2840,7 +2851,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             && entry.w2 & u32::from(PropertyFlags::WRITABLE) != 0
                         {
                             let start = cx.heap.objects.get(entry.w3).slots_start;
-                            cx.heap.values.set_at(start + entry.w1, value);
+                            cx.heap.values.write_slot(start + entry.w1, value);
                             cx.heap.ics.count_hit(IcKind::Global);
                             continue 'dispatch;
                         }
@@ -2874,19 +2885,19 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     Opcode::LoadCell => {
                         let cell = cell(reg!(insn.b));
                         let slots = cx.heap.objects.get(cell.index()).slots();
-                        reg!(insn.a) = cx.heap.values.get(slots, 0);
+                        reg!(insn.a) = cx.heap.values.read_slot(slots.index(0));
                         continue 'dispatch;
                     }
                     Opcode::StoreCell => {
                         let (cell, value) = (cell(reg!(insn.a)), reg!(insn.b));
                         let slots = cx.heap.objects.get(cell.index()).slots();
-                        cx.heap.values.set(slots, 0, value);
+                        cx.heap.values.write_slot(slots.index(0), value);
                         continue 'dispatch;
                     }
                     Opcode::CheckCellInit => {
                         let cell = cell(reg!(insn.a));
                         let slots = cx.heap.objects.get(cell.index()).slots();
-                        if !cx.heap.values.get(slots, 0).is_empty() {
+                        if !cx.heap.values.read_slot(slots.index(0)).is_empty() {
                             continue 'dispatch;
                         }
                         Err(local_binding_error(cx, *insn))
@@ -2900,7 +2911,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             insn.imm,
                         );
                         let slots = cx.heap.objects.get(cell.index()).slots();
-                        reg!(insn.a) = cx.heap.values.get(slots, 0);
+                        reg!(insn.a) = cx.heap.values.read_slot(slots.index(0));
                         continue 'dispatch;
                     }
                     Opcode::StoreCaptured => {
@@ -2913,7 +2924,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             insn.imm,
                         );
                         let slots = cx.heap.objects.get(cell.index()).slots();
-                        cx.heap.values.set(slots, 0, value);
+                        cx.heap.values.write_slot(slots.index(0), value);
                         continue 'dispatch;
                     }
 
@@ -3257,7 +3268,7 @@ fn new_array(cx: &mut Cx<'_>, base: usize, insn: Insn) -> Result<Value, Throw> {
     let elements = heap.header(array).elements();
     for index in 0..insn.imm {
         let value = heap.vm.registers[first + index as usize];
-        heap.values.set(elements, index, value);
+        heap.values.write_slot(elements.index(index), value);
     }
     heap.set_array_length(array, insn.imm);
     Ok(Value::object(array))
@@ -3274,7 +3285,7 @@ fn new_array_constants(cx: &mut Cx<'_>, bytecode: BytecodeId, insn: Insn) -> Res
     let elements = heap.header(array).elements();
     for index in 0..count {
         let value = heap.bytecode_constant(bytecode, insn.imm + index);
-        heap.values.set(elements, index, value);
+        heap.values.write_slot(elements.index(index), value);
     }
     heap.set_array_length(array, count);
     Ok(Value::object(array))

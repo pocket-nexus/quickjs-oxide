@@ -62,9 +62,9 @@ A JavaScript call to a JavaScript function stays inside the interpreter and uses
 
 <!-- include: examples/limits.rs#stack-limit -->
 
-A re-entry happens when native code calls back into JavaScript, for example `Array.prototype.map` calling its callback, a getter, or a `toString` during a conversion. Each re-entry uses host stack. At its outermost entry the API sets the byte budget from the stack the current thread actually has, replacing the `native_stack_budget` value: most of the remaining stack on a thread declared with `declare_thread_stack`, and at most 1 MiB on any other thread.
+A re-entry happens when native code calls back into JavaScript, for example `Array.prototype.map` calling its callback, a getter, or a `toString` during a conversion. Each re-entry uses host stack. At its outermost entry the API measures the remaining stack. With the default budget, a thread declared with `declare_thread_stack` can use most of what remains. Other threads use at most 1 MiB. A custom `native_stack_budget` also caps the measured budget on either kind of thread.
 
-`native_depth_limit` is for a host whose stack the byte measure cannot see, such as a WebAssembly engine's:
+`native_depth_limit` is useful when the host cannot measure the stack in bytes, as with some WebAssembly engines. The example below runs on the thread shown in the next section so that the byte budget leaves room for 32 nested callbacks in a debug build.
 
 <!-- include: examples/limits.rs#depth-limit -->
 
@@ -85,6 +85,14 @@ The cap applies to the bytes the heap reserves: the arenas holding objects, stri
 When an allocation would cross the cap, the runtime collects first. If the heap would still cross it, JavaScript gets a catchable `InternalError: out of memory`, which the runtime creates up front so throwing it needs no memory. If the script does not catch it, the API call returns `RuntimeError::OutOfMemory`. An API call from Rust that cannot allocate returns `RuntimeError::OutOfMemory` too.
 
 <!-- include: examples/limits.rs#heap-cap -->
+
+## Running with less spare memory
+
+`RuntimeConfig::low_memory()` sets a 128 KiB minimum collection budget, a growth factor of 0.5 and a 512-register initial reservation. It also grows the arenas in smaller steps and allows compaction when at least 1,024 slots and 25% of the value heap are free. The heap cap and stack limits keep their normal values. A smaller budget can increase the number of collections.
+
+Set a cap separately if the application needs one. `Runtime::try_with_config` and `Runtime::try_with_host_config` return `RuntimeError::OutOfMemory` when the realm cannot be initialized under that cap. Object handles and property keys work across collections as usual.
+
+<!-- include: examples/limits.rs#low-memory -->
 
 ## The collector
 

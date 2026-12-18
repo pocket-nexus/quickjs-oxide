@@ -1,6 +1,6 @@
 //! Root set, mark-sweep, trigger policy, stress mode and the heap cap.
 //!
-//! Non-moving mark-sweep. Mark bits live in each arena's side bitmap; marking
+//! Mark-sweep with stable arena IDs and movable value ranges. Marking
 //! uses an explicit stack, never recursion. Sweep is eager and scans every
 //! arena. Collection happens only at an allocation safepoint
 //! ([`Heap::safepoint`]) or on an explicit [`Heap::collect`].
@@ -14,7 +14,7 @@ use super::object::{InternalTag, NONE, ObjectKind};
 use super::{Heap, HeapError, Need};
 use crate::host::Monotonic;
 use crate::shape::STATIC_CELL;
-use crate::value::{Kind, ShapeId, Value};
+use crate::value::{Kind, ObjectId, ShapeId, Value};
 use crate::vm::ic::Record;
 
 #[cfg(test)]
@@ -167,6 +167,9 @@ pub struct GcStats {
 /// the next safepoint collects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Room {
+    /// Growth policy shared by allocation and cap preflight, independent
+    /// of whether a collection trigger is enabled.
+    pub(crate) compact_growth: bool,
     /// Bytes of growth steps left below the budget.
     left: isize,
     /// Nominal bytes that may be allocated before the next collection.
@@ -177,6 +180,7 @@ impl Room {
     /// No budget and no trigger (`GcPolicy::Manual`, the arenas' tests).
     pub const fn unbounded() -> Room {
         Room {
+            compact_growth: false,
             left: isize::MAX,
             threshold: usize::MAX,
         }
@@ -186,9 +190,15 @@ impl Room {
     /// before the next collection.
     pub fn new(left: usize, threshold: usize) -> Room {
         Room {
+            compact_growth: false,
             left: left.min(isize::MAX as usize) as isize,
             threshold,
         }
+    }
+
+    fn reset_budget(&mut self, next: Room) {
+        self.left = next.left;
+        self.threshold = next.threshold;
     }
 
     /// Charges a growth step of `bytes`.
@@ -224,6 +234,7 @@ pub struct GcState {
     pub(crate) budget: usize,
     pub min_heap: usize,
     pub growth_factor: f64,
+    pub(crate) compact_fragmentation_pct: u8,
     pub limits: HeapLimits,
     /// No growth trigger: collections only at the cap and when the embedder
     /// asks (`GcPolicy::Manual` of the API).
@@ -242,6 +253,8 @@ pub struct GcState {
     /// marking the key pushes them (the ephemeron fixpoint in one pass).
     ephemerons: FxHashMap<Value, Vec<Value>>,
     bytecode_stack: Vec<u32>,
+    /// End of the highest live range reached in this mark phase.
+    value_high_water: u32,
     #[cfg(feature = "gc-stress")]
     pub stress: bool,
     /// Collect before every N-th allocating operation.
@@ -261,6 +274,7 @@ impl GcState {
             budget: DEFAULT_MIN_HEAP,
             min_heap: DEFAULT_MIN_HEAP,
             growth_factor: 2.0,
+            compact_fragmentation_pct: 0,
             limits,
             manual: false,
             stats: GcStats::default(),
@@ -272,6 +286,7 @@ impl GcState {
             ephemerons: FxHashMap::default(),
             shape_stack: Vec::new(),
             bytecode_stack: Vec::new(),
+            value_high_water: 0,
             #[cfg(feature = "gc-stress")]
             stress: true,
             #[cfg(feature = "gc-stress")]
@@ -288,7 +303,8 @@ impl GcState {
         self.min_heap = min_heap;
         self.growth_factor = growth_factor;
         self.budget = min_heap;
-        self.room = Room::new(min_heap.saturating_sub(reserved), min_heap);
+        self.room
+            .reset_budget(Room::new(min_heap.saturating_sub(reserved), min_heap));
     }
 
     /// Nominal bytes that may be allocated before the next collection.
@@ -336,39 +352,90 @@ impl Heap {
     /// under stress), and enforces the heap cap: an allocation that would cross
     /// it collects first and fails with `OutOfMemory` if that does not free
     /// enough. `keep` are values rooted for the duration of the collection.
-    #[inline]
+    // Most callers allocate one record and no value ranges. Specialize the
+    // checks to their constant Need fields and leave collection out of line.
+    #[inline(always)]
     pub(crate) fn safepoint(&mut self, need: &Need, keep: &[Value]) -> Result<(), HeapError> {
-        let nominal = need.nominal_bytes();
-        if self.gc.allocated + nominal < self.gc.room.threshold && !self.gc.always_slow() {
-            self.gc.allocated += nominal;
+        let slots = need.value_slots()?;
+        self.check_slots(slots)?;
+        let nominal = need.nominal_bytes(slots);
+        if self.try_charge(nominal) {
             return Ok(());
         }
-        self.safepoint_slow(need, keep)
+        self.safepoint_slow(need, keep, nominal)
+    }
+
+    /// A plain object or array requires one header, one possible root
+    /// shape, and at most one range. Only build the full request and root
+    /// the prototype when collection or a cap check is necessary.
+    #[inline]
+    pub(super) fn safepoint_plain(
+        &mut self,
+        prototype: Option<ObjectId>,
+        len: u32,
+    ) -> Result<(), HeapError> {
+        self.check_slots(len as usize)?;
+        let nominal = size_of::<super::ObjectHeader>() + len as usize * size_of::<Value>();
+        if self.try_charge(nominal) {
+            return Ok(());
+        }
+        // Preflight of a single range is independent of its owner.
+        let need = Need {
+            objects: 1,
+            shapes: 1,
+            values: [len, 0],
+            ..Need::default()
+        };
+        self.safepoint_slow(
+            &need,
+            &[prototype.map_or(Value::UNDEFINED, Value::object)],
+            nominal,
+        )
+    }
+
+    #[inline]
+    fn check_slots(&self, slots: usize) -> Result<(), HeapError> {
+        if slots > super::values::MAX_SLOTS - self.values.total_slots() {
+            return Err(HeapError::OutOfMemory);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn try_charge(&mut self, nominal: usize) -> bool {
+        if self.gc.allocated.saturating_add(nominal) < self.gc.room.threshold
+            && !self.gc.always_slow()
+        {
+            self.gc.allocated += nominal;
+            return true;
+        }
+        false
     }
 
     #[cold]
     #[inline(never)]
-    fn safepoint_slow(&mut self, need: &Need, keep: &[Value]) -> Result<(), HeapError> {
-        let nominal = need.nominal_bytes();
+    fn safepoint_slow(
+        &mut self,
+        need: &Need,
+        keep: &[Value],
+        nominal: usize,
+    ) -> Result<(), HeapError> {
         #[allow(unused_mut)]
-        let mut collect = self.gc.allocated + nominal >= self.gc.room.threshold;
+        let mut collect = self.gc.allocated.saturating_add(nominal) >= self.gc.room.threshold;
         #[cfg(feature = "gc-stress")]
         {
             collect |= self.gc.stress_tick();
         }
         let capped = self.gc.limits.max_bytes != usize::MAX;
-        let over = |heap: &Heap| {
-            heap.bytes() + heap.growth_bytes(need) + need.extra > heap.gc.limits.max_bytes
-        };
-        let over_cap = capped && over(self);
+        let over_cap = capped && self.over_cap(need);
         if collect || over_cap {
             let mark = self.roots.stack.mark();
             for &value in keep {
                 self.roots.stack.push(value);
             }
-            self.collect();
+            self.collect_for(capped.then_some(need));
             self.roots.stack.truncate(mark);
-            if capped && over(self) {
+            if capped && self.over_cap(need) {
                 return Err(HeapError::OutOfMemory);
             }
         }
@@ -376,37 +443,69 @@ impl Heap {
         Ok(())
     }
 
+    fn over_cap(&self, need: &Need) -> bool {
+        self.bytes()
+            .saturating_add(self.growth_bytes(need))
+            .saturating_add(need.extra)
+            > self.gc.limits.max_bytes
+    }
+
     /// Bytes the arenas and the value heap grow by to satisfy `need`.
     pub(crate) fn growth_bytes(&self, need: &Need) -> usize {
-        // Round ranges independently. Bytecode trees already sum rounded
-        // constant and child ranges before requesting a safepoint.
-        let [a, b] = if need.bytecodes == 0 {
-            need.values.map(super::values::class_len)
-        } else {
-            need.values
-        };
-        let values = self.values.growth_for_slots(a + b);
-        self.objects.growth_bytes(need.objects)
-            + self.shapes.growth_bytes(need.shapes)
-            + self.strings.growth_bytes(need.strings)
-            + self.symbols.growth_bytes(need.symbols)
-            + self.bigints.growth_bytes(need.bigints)
-            + self.cells.growth_bytes(need.cells)
-            + self.payloads.functions.growth_bytes(need.functions)
-            + self.payloads.bytecode.growth_bytes(need.bytecodes)
-            + self.payloads.internals.growth_bytes(need.internals)
-            + values
+        let room = &self.gc.room;
+        self.objects.growth_for(need.objects, room)
+            + self.shapes.growth_for(need.shapes, room)
+            + self.strings.growth_for(need.strings, room)
+            + self.symbols.growth_for(need.symbols, room)
+            + self.bigints.growth_for(need.bigints, room)
+            + self.cells.growth_for(need.cells, room)
+            + self.payloads.functions.growth_for(need.functions, room)
+            + self
+                .payloads
+                .bytecode
+                .growth_for(need.bytecodes.len(), room)
+            + self.payloads.internals.growth_for(need.internals, room)
+            + self.values.growth_for(need, room)
     }
 
     /// A full collection.
     pub fn collect(&mut self) {
+        self.collect_for(None);
+    }
+
+    // Include compaction forced by a pending allocation in the pause and
+    // run the verifier after all offsets have been updated.
+    fn collect_for(&mut self, pending: Option<&Need>) {
         let start = crate::clock::Stopwatch::start(self.gc.clock);
         let before = self.used_bytes();
+        let free_before = self.values.scattered_free_slots();
+        let stranded =
+            free_before >= 16_384 && free_before >= self.values.total_slots().div_ceil(2);
         self.mark_from_roots();
         self.process_weak();
         self.prune_caches();
         let freed = self.sweep();
         let live = self.used_bytes();
+        if self.values.free_slots() != 0 {
+            let budget = self.next_budget(live).min(self.gc.limits.max_bytes);
+            let sparse = self.values.bytes() > budget
+                && self.values.used_slots() < self.values.total_slots().div_ceil(8);
+            // Exercise relocation at every collection in stress builds. In
+            // normal use, avoid shrinking below next cycle's working budget.
+            let pct = u64::from(self.gc.compact_fragmentation_pct);
+            let holes = self.values.free_slots() as u64;
+            let fragmented =
+                pct != 0 && holes >= 1024 && holes * 100 >= self.values.total_slots() as u64 * pct;
+            if cfg!(feature = "gc-stress")
+                || fragmented
+                || pending.is_some_and(|need| self.over_cap(need))
+            {
+                self.compact_values(0);
+            } else if stranded || sparse {
+                self.compact_values(budget / 8);
+            }
+        }
+        self.vm.trim_idle_registers();
         self.set_budget(live);
         let gc = &mut self.gc;
         let pause = start.elapsed();
@@ -422,6 +521,30 @@ impl Heap {
         }
         #[cfg(feature = "gc-stress")]
         self.verify();
+    }
+
+    /// Translate all four owners of value ranges. The arenas themselves
+    /// stay put. Empty ranges always have offset zero.
+    fn compact_values(&mut self, min_keep: usize) -> bool {
+        let available = self.gc.limits.max_bytes.saturating_sub(self.bytes());
+        let Some(moves) = self.values.slide_compact(available, min_keep) else {
+            return false;
+        };
+        self.objects.for_each_live_mut(|header| {
+            header.slots_start = moves.translate(header.slots_start);
+            header.elements_start = moves.translate(header.elements_start);
+        });
+        self.payloads.bytecode.for_each_live_mut(|record| {
+            record.constants.start = moves.translate(record.constants.start);
+            record.children.start = moves.translate(record.children.start);
+        });
+        true
+    }
+
+    fn next_budget(&self, live: usize) -> usize {
+        self.gc
+            .min_heap
+            .max((live as f64 * (1.0 + self.gc.growth_factor)) as usize)
     }
 
     /// Turns the growth trigger off (`manual`) or back on, with the budget
@@ -440,12 +563,10 @@ impl Heap {
     /// collects early.
     fn set_budget(&mut self, live: usize) {
         let reserved = self.bytes();
+        let mut budget = self.next_budget(live);
         let gc = &mut self.gc;
         gc.allocated = 0;
         let step = budget_step(reserved);
-        let mut budget = gc
-            .min_heap
-            .max((live as f64 * (1.0 + gc.growth_factor)) as usize);
         // The cap clamps the room for growth steps, not the threshold: a live
         // set within a step of the cap would otherwise collect at every
         // safepoint, where the cap check already collects when it must.
@@ -456,11 +577,11 @@ impl Heap {
         // Free space of the wrong shape, or a live set that grew: the heap
         // takes one more step before the next collection.
         gc.budget = budget.max(reserved + step);
-        gc.room = if gc.manual {
+        gc.room.reset_budget(if gc.manual {
             Room::unbounded()
         } else {
             Room::new(gc.budget - reserved, threshold)
-        };
+        });
     }
 
     fn clear_marks(&mut self) {
@@ -480,6 +601,7 @@ impl Heap {
     /// Marks everything reachable from the root set. A reference to a freed
     /// record panics here in debug and `gc-stress` builds.
     fn mark_from_roots(&mut self) {
+        self.gc.value_high_water = 0;
         self.clear_marks();
         // verify() also marks, without consuming the weak work list. Only
         // weak objects reached by this traversal may contribute ephemerons.
@@ -572,6 +694,7 @@ impl Heap {
     /// none waiting and skips the check.
     fn drain<const EPHEMERONS: bool>(&mut self, stack: &mut Vec<Value>) {
         let mut shapes = mem::take(&mut self.gc.shape_stack);
+        let mut high_water = self.gc.value_high_water;
         while let Some(value) = stack.pop() {
             match value.kind() {
                 Kind::Object => {
@@ -591,8 +714,16 @@ impl Heap {
                         shapes.push(header.shape);
                         self.mark_shapes(&mut shapes, stack);
                     }
-                    push_heap_values(stack, self.values.slice(header.slots()));
-                    push_heap_values(stack, self.values.slice(header.elements()));
+                    if header.slots_log != u8::MAX {
+                        let slots = header.slots();
+                        high_water = high_water.max(slots.start + slots.len);
+                        push_heap_values(stack, self.values.slice(slots));
+                    }
+                    if header.elements_log != u8::MAX {
+                        let elements = header.elements();
+                        high_water = high_water.max(elements.start + elements.len);
+                        push_heap_values(stack, self.values.slice(elements));
+                    }
                     match header.kind {
                         ObjectKind::Scope | ObjectKind::Arguments if header.payload != NONE => {
                             stack.push(Value::object(crate::ObjectId(header.payload)));
@@ -680,6 +811,7 @@ impl Heap {
                 _ => {}
             }
         }
+        self.gc.value_high_water = self.gc.value_high_water.max(high_water);
         self.gc.shape_stack = shapes;
     }
 
@@ -699,6 +831,11 @@ impl Heap {
             {
                 stack.extend(unit.atoms.iter().map(|&atom| Value::string(atom)));
             }
+            self.gc.value_high_water = self
+                .gc
+                .value_high_water
+                .max(record.constants.start + record.constants.len)
+                .max(record.children.start + record.children.len);
             push_heap_values(stack, self.values.slice(record.constants));
             let children = &self.values.slice(record.children)[..record.child_count as usize];
             pending.extend(
@@ -879,17 +1016,25 @@ impl Heap {
     }
 
     fn sweep(&mut self) -> usize {
+        let high_water = self.gc.value_high_water;
+        let min_keep = if self.gc.limits.max_bytes == usize::MAX
+            && self.gc.compact_fragmentation_pct == 0
+            && !self.gc.room.compact_growth
+        {
+            self.gc.min_heap / 8
+        } else {
+            0
+        };
         let values = &mut self.values;
-        values.begin_sweep();
         let mut freed = self.objects.sweep(|_, header| {
-            values.release(header.slots());
-            values.release(header.elements());
+            values.recycle_log_below(header.slots_start, header.slots_log, high_water);
+            values.recycle_log_below(header.elements_start, header.elements_log, high_water);
         });
         freed += self.payloads.bytecode.sweep(|_, bytecode| {
-            values.release(bytecode.constants);
-            values.release(bytecode.children);
+            values.recycle_below(bytecode.constants, high_water);
+            values.recycle_below(bytecode.children, high_water);
         });
-        values.finish_sweep();
+        values.trim_to(high_water, min_keep);
         freed += self.payloads.functions.sweep(|_, _| {});
         freed += self.payloads.internals.sweep(|_, _| {});
         freed += self.shapes.sweep(|_, _| {});

@@ -3,6 +3,28 @@
 use oxide_core::{AtomMode, Heap, KeyKind, ObjectKind, PropertyFlags, PropertyKey, Value};
 
 #[test]
+fn a_host_can_match_both_public_string_representations_exhaustively() {
+    use oxide_core::heap::string::StringRepr;
+    use oxide_core::{Runtime, RuntimeConfig};
+
+    fn units(repr: &StringRepr) -> Vec<u16> {
+        match repr {
+            StringRepr::OneByte(bytes) => bytes.iter().copied().map(u16::from).collect(),
+            StringRepr::TwoByte(units) => units.to_vec(),
+        }
+    }
+
+    for config in [RuntimeConfig::default(), RuntimeConfig::low_memory()] {
+        let mut runtime = Runtime::with_config(config).unwrap();
+        for text in [&[0xe9][..], &[0x4e2d, 0xd800]] {
+            let value = runtime.new_string_units(text).unwrap();
+            assert_eq!(units(runtime.string_repr(value).unwrap()), text);
+            assert_eq!(units(runtime.native_cx().string_repr(value).unwrap()), text);
+        }
+    }
+}
+
+#[test]
 fn interning_is_by_content() {
     let mut heap = Heap::default();
     let ascii = heap.intern("length").unwrap();

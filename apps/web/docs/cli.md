@@ -79,9 +79,12 @@ A promise that is rejected and never handled prints `Possibly unhandled promise 
 | --- | --- |
 | `--heap-cap-mib N` | cap the heap at `N` MiB; past it, allocation throws `InternalError: out of memory` |
 | `--min-heap-mib N` | the collector's minimum heap budget (default 1) |
-| `--gc-growth F` | bytes allocated between collections per live byte (default 2) |
+| `--min-heap-kib N` | set the same minimum budget in KiB |
+| `--low-memory` | use a smaller initial register file, smaller heap growth steps, a 128 KiB budget floor, 0.5 growth and 25% compaction. Explicit settings override these defaults in either order |
+| `--compact-frag-pct N` | compact at N percent free with at least 1,024 free slots. 0 keeps only automatic compaction |
+| `--gc-growth F` | bytes allocated between collections per live byte, finite and positive (default 2) |
 | `--stack-limit N` | the number of registers the register file may hold |
-| `--gc-stats` | print the collector's statistics at exit |
+| `--gc-stats` | report collection counts and pause percentiles including initialization at exit |
 | `--memory-report` | print what every part of the runtime holds at exit |
 | `--disassemble` | print the register code of `file` and exit |
 

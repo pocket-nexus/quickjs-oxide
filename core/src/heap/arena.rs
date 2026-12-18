@@ -47,11 +47,22 @@ pub fn step_bytes(capacity: usize, unit: usize) -> usize {
 
 /// The capacity, in elements of `unit` bytes, after growing from `capacity`
 /// until it holds `needed`.
-pub fn grown_capacity(mut capacity: usize, needed: usize, unit: usize) -> usize {
-    while capacity < needed {
-        capacity += step_bytes(capacity * unit, unit).div_ceil(unit);
+pub fn grown_capacity(capacity: usize, needed: usize, unit: usize) -> usize {
+    Room::unbounded().grown_capacity(capacity, needed, unit)
+}
+
+impl Room {
+    /// Use the same sequence of capacities for cap preflight and allocation.
+    pub(super) fn grown_capacity(&self, mut capacity: usize, needed: usize, unit: usize) -> usize {
+        while capacity < needed {
+            capacity += if self.compact_growth {
+                capacity.div_ceil(4).max(4).min(STEP.div_ceil(unit))
+            } else {
+                step_bytes(capacity * unit, unit).div_ceil(unit)
+            };
+        }
+        capacity
     }
-    capacity
 }
 
 pub struct Arena<T> {
@@ -146,7 +157,7 @@ impl<T: Record> Arena<T> {
             let before = self.bytes_without_extra();
             let unit = mem::size_of::<T>().max(1);
             let old = self.records.capacity();
-            let capacity = grown_capacity(old, old + 1, unit);
+            let capacity = room.grown_capacity(old, old + 1, unit);
             self.records.reserve_exact(capacity - old);
             let words = self.records.capacity().div_ceil(64);
             self.live.reserve_exact(words - self.live.len());
@@ -170,11 +181,30 @@ impl<T: Record> Arena<T> {
     /// Bytes the arena's record vector grows by if `count` records are
     /// allocated now (zero when its free slots and capacity cover them).
     pub fn growth_bytes(&self, count: usize) -> usize {
+        let growth = self.next_capacity(count, &Room::unbounded()) - self.records.capacity();
+        growth * mem::size_of::<T>().max(1)
+    }
+
+    fn next_capacity(&self, count: usize, room: &Room) -> usize {
         // Quarantined slots do not count: they are not reusable yet.
         let needed = self.records.len() + count.saturating_sub(self.free_count);
-        let old = self.records.capacity();
         let unit = mem::size_of::<T>().max(1);
-        (grown_capacity(old, needed, unit) - old) * unit
+        room.grown_capacity(self.records.capacity(), needed, unit)
+    }
+
+    /// A growing record vector reserves all its bitmaps together in push().
+    pub(super) fn growth_for(&self, count: usize, room: &Room) -> usize {
+        let capacity = self.next_capacity(count, room);
+        let growth = capacity - self.records.capacity();
+        if growth == 0 {
+            return 0;
+        }
+        let words = capacity.div_ceil(64);
+        let new_words = words.saturating_sub(self.live.capacity())
+            + words.saturating_sub(self.marks.capacity());
+        #[cfg(feature = "gc-stress")]
+        let new_words = new_words + words.saturating_sub(self.quarantine.capacity());
+        growth * mem::size_of::<T>() + new_words * 8
     }
 
     #[inline]
@@ -367,7 +397,18 @@ impl<T: Record> Arena<T> {
 
     /// Live indices in ascending order.
     pub fn live_indices(&self) -> impl Iterator<Item = u32> + '_ {
-        self.live.iter().enumerate().flat_map(|(word, &bits)| {
+        Self::indices(&self.live)
+    }
+
+    /// Visit live records without allocating a second list of their IDs.
+    pub(super) fn for_each_live_mut(&mut self, mut visit: impl FnMut(&mut T)) {
+        for index in Self::indices(&self.live) {
+            visit(&mut self.records[index as usize]);
+        }
+    }
+
+    fn indices(live: &[u64]) -> impl Iterator<Item = u32> + '_ {
+        live.iter().enumerate().flat_map(|(word, &bits)| {
             let mut bits = bits;
             core::iter::from_fn(move || {
                 if bits == 0 {

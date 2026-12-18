@@ -105,6 +105,44 @@ fn counted(count: Option<u64>, holds: impl FnOnce(u64) -> bool) {
 /// transition hits once filled; a write to an existing property is an
 /// in-place hit.
 #[test]
+fn cached_arguments_keep_mapping_and_strict_accessors_across_gc() {
+    let mut session = Session::new();
+    assert_eq!(
+        session.run(
+            "function mapped(a) {
+                var args = arguments;
+                a = 17;
+                return [args, function() { return a; }];
+             }
+             function strict(a) { 'use strict'; a = 99; return arguments; }
+             mapped(0); strict(0);"
+        ),
+        ""
+    );
+    session.runtime.heap_mut().collect();
+    assert_eq!(
+        session.run(
+            "var pair = mapped(1, 2, 3), m = pair[0], s = strict(4, 5, 6, 7, 8);
+             print(m.length, m[0], m[2], m.callee === mapped);
+             m[0] = 42;
+             print(pair[1](), s.length, s[0], s[4], s[5]);
+             print(m[Symbol.iterator] === Array.prototype.values);
+             try { s.callee; } catch(e) { print(e.name); }
+             try { s.callee = 1; } catch(e) { print(e.name); }"
+        ),
+        "3 17 3 true\n42 5 4 8 undefined\ntrue\nTypeError\nTypeError\n"
+    );
+    session.runtime.heap_mut().collect();
+    assert_eq!(
+        session.run(
+            "delete m[0]; m[0] = 9;
+             print(pair[1](), m[0], strict().length, mapped()[0][0], s[2]);"
+        ),
+        "42 9 0 undefined 6\n"
+    );
+}
+
+#[test]
 fn transitions_and_in_place_writes_hit() {
     let mut session = Session::new();
     let source = "function P(i) { this.a = i; this.b = i + 1; }

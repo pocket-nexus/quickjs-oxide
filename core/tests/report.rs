@@ -2,7 +2,51 @@
 //! what the cap compares against, and its live counts follow a known object
 //! graph exactly. Passes under `--features gc-stress`.
 
-use oxide_core::{Runtime, RuntimeOptions, Value};
+use oxide_core::{Intrinsic, Runtime, RuntimeConfig, RuntimeOptions, Value};
+
+#[test]
+fn a_low_memory_realm_fits_a_small_cap_with_all_intrinsics_installed() {
+    let mut config = RuntimeConfig::low_memory();
+    config.options.heap.max_bytes = 160 << 10;
+    let mut runtime = Runtime::with_config(config).expect("initialize under the cap");
+    let before = runtime.memory_report();
+    assert!(before.reserved_bytes() <= config.options.heap.max_bytes);
+    let ids: Vec<_> = Intrinsic::ALL
+        .iter()
+        .map(|&name| (name, runtime.intrinsic(name)))
+        .collect();
+    for &(name, id) in &ids {
+        assert_eq!(runtime.realm().intrinsic(name), id);
+        assert_eq!(runtime.native_cx().intrinsic(name), id);
+        assert!(runtime.heap().is_live(Value::object(id)), "{name:?}");
+    }
+
+    // Raw heap reads cannot resolve a lazy placeholder or invoke a getter.
+    let key = |rt: &mut Runtime, name: &str| {
+        rt.key_from_units(&name.encode_utf16().collect::<Vec<_>>())
+            .unwrap()
+    };
+    let buffer = key(&mut runtime, "ArrayBuffer");
+    let proto = key(&mut runtime, "prototype");
+    let constructor = runtime
+        .heap()
+        .get_property(runtime.global_object(), buffer)
+        .unwrap()
+        .as_object()
+        .unwrap();
+    let prototype = runtime.intrinsic(Intrinsic::ArrayBufferPrototype);
+    assert_eq!(
+        runtime.heap().get_property(constructor, proto),
+        Some(Value::object(prototype))
+    );
+
+    runtime.run_gc();
+    for (name, id) in ids {
+        assert_eq!(runtime.intrinsic(name), id);
+        assert!(runtime.heap().is_live(Value::object(id)), "{name:?}");
+    }
+    assert!(runtime.memory_report().reserved_bytes() <= config.options.heap.max_bytes);
+}
 
 #[test]
 fn the_report_matches_the_heap_and_a_known_graph() {

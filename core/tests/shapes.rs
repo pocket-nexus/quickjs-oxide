@@ -528,3 +528,38 @@ fn accessors_take_two_slots() {
     }
     assert_eq!(heap.get_slot(object, 5), Value::int32(21));
 }
+
+#[test]
+fn changing_property_width_only_commits_after_successful_growth() {
+    let mut heap = Heap::default();
+    let object = held(&mut heap, None);
+    let child = heap.alloc_object(ObjectKind::Ordinary, None, 0).unwrap();
+    heap.add_property(object, index(0), DEFAULT, Value::object(child))
+        .unwrap();
+    for n in 1..4 {
+        add(&mut heap, object, index(n));
+    }
+    heap.delete_property(object, index(1)).unwrap();
+    let accessor = PropertyFlags::accessor(true, true);
+    let pair = [Value::TRUE, Value::FALSE];
+    heap.gc_mut().limits.max_bytes = 1;
+    assert_eq!(
+        heap.reshape_property(object, index(0), accessor, pair),
+        Err(HeapError::OutOfMemory)
+    );
+    assert_eq!(heap.lookup_own(object, index(0)), Some((0, DEFAULT)));
+    assert_eq!(heap.get_slot(object, 0), Value::object(child));
+
+    heap.gc_mut().limits = HeapLimits::default();
+    heap.reshape_property(object, index(0), accessor, pair)
+        .unwrap();
+    heap.collect();
+    assert!(
+        !heap.is_live(Value::object(child)),
+        "vacated slots must not retain old references"
+    );
+    let (slot, flags) = heap.lookup_own(object, index(0)).unwrap();
+    assert_eq!(flags, accessor);
+    assert_eq!(heap.get_slot(object, slot), pair[0]);
+    assert_eq!(heap.get_slot(object, slot + 1), pair[1]);
+}

@@ -5,17 +5,15 @@
 //! 4, 6, 8, 12, 16, 24, …), and each keeps a free list. A range's length is
 //! always its class size, which lets an object header store it as one `u8`
 //! code: an exponent and one mantissa bit.
-//! A collection's sweep records the ranges it frees in a bitmap of free slots
-//! and rebuilds the free space from its maximal runs: short runs go on the
-//! class lists, long ones become free runs that requests take from in address
-//! order, a long free run at the end is cut off the heap and its capacity
-//! given back. A request whose class list is empty takes from the current
-//! free run, then splits the smallest larger free range. The value heap does not move
-//! ranges; [`ValueHeap::fragmentation`] reports what churn leaves behind.
+//! A sweep recycles dead ranges in their original classes. A dead suffix is
+//! trimmed or reused as one run within the retained budget. If holes persist,
+//! the collector can slide contiguous live runs left and translate offsets
+//! through a temporary bitmap. Object and bytecode identities remain stable,
+//! but offsets must be reloaded after safepoints.
 
 use alloc::vec::Vec;
 
-use super::arena::{grown_capacity, step_bytes};
+use super::arena::step_bytes;
 use super::gc::Room;
 use crate::value::Value;
 
@@ -24,8 +22,18 @@ use crate::value::Value;
 const CLASSES: usize = 64;
 /// The largest class, 2^31 slots.
 const LARGEST: u32 = 62;
+/// A single range must have a class. The full vector must fit both its
+/// 32-bit offsets and the allocator's signed byte count.
+pub(super) const MAX_RANGE: u32 = class_size(LARGEST);
+pub(super) const MAX_SLOTS: usize = if usize::BITS <= 32 {
+    isize::MAX as usize / size_of::<Value>()
+} else {
+    u32::MAX as usize
+};
 /// Free runs shorter than this go on the class lists after a collection.
 const SHORT_RUN: usize = 64;
+/// Initialize at most 64 KiB of already reserved storage ahead of the cursor.
+const BUMP_CHUNK: usize = 8192;
 
 /// The slots of class `class`: `2^(class / 2)` for an even class, `3 ×
 /// 2^(class / 2 - 1)` for an odd one.
@@ -57,6 +65,33 @@ fn class_for(len: u32) -> (u32, u32) {
     }
 }
 
+/// A checked range request. Reuse the rounded size for the GC trigger and
+/// the class for allocation, including when a collection runs in between.
+pub(super) struct SlotRequest {
+    len: u32,
+    class: u32,
+}
+
+impl SlotRequest {
+    #[inline]
+    pub(super) fn new(capacity: u32) -> Result<Self, super::HeapError> {
+        if capacity > MAX_RANGE {
+            return Err(super::HeapError::OutOfMemory);
+        }
+        let (len, class) = if capacity == 0 {
+            (0, 0)
+        } else {
+            class_for(capacity)
+        };
+        Ok(Self { len, class })
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> u32 {
+        self.len
+    }
+}
+
 /// The largest class of at most `slots` slots (at least one).
 #[inline]
 fn class_at_most(slots: usize) -> u32 {
@@ -79,6 +114,13 @@ pub struct Range {
 impl Range {
     pub const EMPTY: Range = Range { start: 0, len: 0 };
 
+    #[inline]
+    #[track_caller]
+    pub(crate) fn index(self, slot: u32) -> u32 {
+        debug_assert!(slot < self.len, "slot {slot} outside range of {}", self.len);
+        self.start + slot
+    }
+
     /// The `u8` code stored in object headers: the class's exponent, with
     /// bit 7 set for three times a power of two (`len = ((2 | m) << e) / 2`);
     /// `u8::MAX` for an empty range.
@@ -88,7 +130,7 @@ impl Range {
             u8::MAX
         } else {
             let class = class_of(self.len);
-            ((class >> 1) | ((class & 1) << 7)) as u8
+            (class as u8).rotate_right(1)
         }
     }
 
@@ -139,9 +181,94 @@ pub fn next_class_len(len: u32) -> u32 {
     class_size(if class == 0 { 2 } else { class + 1 })
 }
 
+/// Number of free slots before each 64-slot word, plus the holes within it.
+/// Each old live offset moves left by exactly the number of preceding holes.
+pub(super) struct Relocations {
+    holes: Vec<u64>,
+    before: Vec<u32>,
+}
+
+impl Relocations {
+    #[inline]
+    pub(super) fn translate(&self, start: u32) -> u32 {
+        let word = start as usize / 64;
+        let mask = (1_u64 << (start % 64)) - 1;
+        start - self.before[word] - (self.holes[word] & mask).count_ones()
+    }
+}
+
+// A range holds its own link while it is free. No list can grow the heap
+// during sweep or when a reallocation returns its old range.
+const END: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+struct FreeList {
+    head: u32,
+    count: u32,
+}
+
+impl FreeList {
+    const EMPTY: Self = Self {
+        head: END,
+        count: 0,
+    };
+
+    #[inline]
+    fn next(values: &[Value], index: u32) -> u32 {
+        values[index as usize].as_int32().expect("free range link") as u32
+    }
+
+    #[inline]
+    fn pop(&mut self, values: &mut [Value]) -> Option<u32> {
+        let index = self.head;
+        if index == END {
+            return None;
+        }
+        self.head = Self::next(values, index);
+        self.count -= 1;
+        values[index as usize] = Value::EMPTY;
+        Some(index)
+    }
+
+    fn retain_below(&mut self, values: &mut [Value], high_water: u32) -> usize {
+        let mut index = self.head;
+        let mut previous = END;
+        let before = self.count;
+        while index != END {
+            let next = Self::next(values, index);
+            if index < high_water {
+                previous = index;
+            } else {
+                self.count -= 1;
+                if previous == END {
+                    self.head = next;
+                } else {
+                    values[previous as usize] = Value::int32(next as i32);
+                }
+            }
+            index = next;
+        }
+        (before - self.count) as usize
+    }
+
+    fn reverse(&mut self, values: &mut [Value]) {
+        let mut index = self.head;
+        self.head = END;
+        while index != END {
+            let next = Self::next(values, index);
+            values[index as usize] = Value::int32(self.head as i32);
+            self.head = index;
+            index = next;
+        }
+    }
+}
+
 pub struct ValueHeap {
     values: Vec<Value>,
-    free: [Vec<u32>; CLASSES],
+    /// Allocated prefix, including recycled ranges. The initialized suffix
+    /// `values[top..]` is EMPTY and has never been handed out.
+    top: u32,
+    free: [FreeList; CLASSES],
     /// Bit `k` is set while list `k` may hold a range: set by every push,
     /// cleared when a split finds the list empty.
     listed: u64,
@@ -165,7 +292,8 @@ impl ValueHeap {
     pub fn new() -> Self {
         ValueHeap {
             values: Vec::new(),
-            free: core::array::from_fn(|_| Vec::new()),
+            top: 0,
+            free: [FreeList::EMPTY; CLASSES],
             listed: 0,
             runs: Vec::new(),
             current: (0, 0),
@@ -177,7 +305,7 @@ impl ValueHeap {
     /// Allocates a range of at least `len` slots, filled with `Value::EMPTY`.
     /// The returned length is rounded up to the class size. A growth step is
     /// charged to `room`.
-    #[inline]
+    #[inline(always)]
     pub fn alloc(&mut self, len: u32, room: &mut Room) -> Range {
         if len == 0 {
             return Range::EMPTY;
@@ -187,24 +315,49 @@ impl ValueHeap {
     }
 
     /// Reserve the smallest class that fits the named properties.
-    #[inline]
+    #[inline(always)]
     pub fn alloc_slots(&mut self, len: u32, room: &mut Room) -> Range {
         self.alloc(len, room)
     }
 
-    #[inline]
+    /// Return the object header fields while the size class is still known.
+    #[inline(always)]
+    pub(super) fn alloc_with_log(&mut self, request: SlotRequest, room: &mut Room) -> (u32, u8) {
+        let SlotRequest { len, class } = request;
+        if len == 0 {
+            return (0, u8::MAX);
+        }
+        let range = self.alloc_class(len, class, room);
+        (range.start, (class as u8).rotate_right(1))
+    }
+
+    #[inline(always)]
     fn alloc_class(&mut self, len: u32, class: u32, room: &mut Room) -> Range {
-        if let Some(start) = self.free[class as usize].pop() {
-            self.free_slots -= len as usize;
+        if self.free_slots != 0 {
+            if let Some(start) = self.free[class as usize].pop(&mut self.values) {
+                self.free_slots -= len as usize;
+                return Range { start, len };
+            }
+            let (start, end) = self.current;
+            if end - start >= len {
+                self.current.0 += len;
+                self.free_slots -= len as usize;
+                return Range { start, len };
+            }
+            // Preflight relies on reusing larger blocks before consuming
+            // fresh capacity. A prepared suffix is still fresh capacity.
+            if self.listed >> class > 1 || !self.runs.is_empty() {
+                return self.alloc_slow(len, class, room);
+            }
+        }
+        let start = self.top;
+        if let Some(end) = start.checked_add(len)
+            && end as usize <= self.values.len()
+        {
+            self.top = end;
             return Range { start, len };
         }
-        let (start, end) = self.current;
-        if end - start >= len {
-            self.current.0 += len;
-            self.free_slots -= len as usize;
-            return Range { start, len };
-        }
-        self.alloc_slow(len, class, room)
+        self.alloc_fresh(len, room)
     }
 
     /// A range of class `class` (`len` slots) from the current free run,
@@ -238,7 +391,7 @@ impl ValueHeap {
         while larger != 0 {
             let source = larger.trailing_zeros();
             larger &= larger - 1;
-            let Some(start) = self.free[source as usize].pop() else {
+            let Some(start) = self.free[source as usize].pop(&mut self.values) else {
                 self.listed &= !(1 << source);
                 continue;
             };
@@ -256,7 +409,10 @@ impl ValueHeap {
 
     #[inline]
     fn push(&mut self, start: u32, class: u32) {
-        self.free[class as usize].push(start);
+        let list = &mut self.free[class as usize];
+        self.values[start as usize] = Value::int32(list.head as i32);
+        list.head = start;
+        list.count += 1;
         self.listed |= 1 << class;
     }
 
@@ -270,28 +426,30 @@ impl ValueHeap {
         }
     }
 
+    #[inline(never)]
     fn alloc_fresh(&mut self, len: u32, room: &mut Room) -> Range {
-        let start = u32::try_from(self.values.len()).expect("value heap overflow");
-        let end = self.values.len() + len as usize;
-        assert!(end <= u32::MAX as usize, "value heap overflow");
+        let start = self.top;
+        let end = start.checked_add(len).expect("value heap overflow") as usize;
+        assert!(end <= MAX_SLOTS, "value heap overflow");
         if end > self.values.capacity() {
             let before = self.values.capacity();
-            let target = grown_capacity(before, end, 8);
+            let target = room.grown_capacity(before, end, 8).min(MAX_SLOTS);
             self.values.reserve_exact(target - self.values.len());
             room.take((self.values.capacity() - before) * 8);
         }
-        self.values.resize(end, Value::EMPTY);
+        let fill = end.saturating_add(BUMP_CHUNK).min(self.values.capacity());
+        self.values.resize(fill, Value::EMPTY);
+        self.top = end as u32;
         Range { start, len }
     }
 
     /// Bytes the backing vector grows by if a range of `len` is allocated now.
     pub fn growth_bytes(&self, len: u32) -> usize {
-        self.growth_for_slots(class_len(len))
+        self.single_growth(len, &Room::unbounded())
     }
 
-    /// The sum of already rounded ranges need not be a size class. A single
-    /// free block covering the sum can supply all of them by splitting.
-    pub(super) fn growth_for_slots(&self, len: u32) -> usize {
+    fn single_growth(&self, len: u32, room: &Room) -> usize {
+        let len = class_len(len);
         let (start, end) = self.current;
         if len == 0
             || end - start >= len
@@ -299,16 +457,74 @@ impl ValueHeap {
                 .runs
                 .last()
                 .is_some_and(|&(_, _, longest)| longest >= len)
-            || (len <= class_size(LARGEST)
-                && self.free[class_for(len).1 as usize..]
-                    .iter()
-                    .any(|list| !list.is_empty()))
+            || self.free[class_of(len) as usize..]
+                .iter()
+                .any(|list| list.count != 0)
         {
             return 0;
         }
-        let end = self.values.len() + len as usize;
+        let end = self.total_slots() + len as usize;
         let capacity = self.values.capacity();
-        (grown_capacity(capacity, end, 8) - capacity) * 8
+        (room.grown_capacity(capacity, end, 8).min(MAX_SLOTS) - capacity) * 8
+    }
+
+    /// Preflight in allocation order. A split can supply a later request,
+    /// but a block cannot cover two allocations that both consume it.
+    pub(super) fn growth_for(&self, need: &super::Need<'_>, room: &Room) -> usize {
+        let [a, b] = need.values;
+        let tree = need.bytecodes;
+        if tree.is_empty() && (a == 0 || b == 0) {
+            return self.single_growth(a.max(b), room);
+        }
+        let mut slots = need.value_slots().expect("ranges validated at safepoint");
+        let capacity = self.values.capacity();
+        if slots <= capacity - self.total_slots() {
+            return 0;
+        }
+        if self.free_slots > 0 {
+            // Only the standalone ValueHeap::finish_sweep builds a list of
+            // runs. The collector can also keep one cleared suffix.
+            debug_assert!(self.runs.is_empty());
+            let mut run = self.current.1 - self.current.0;
+            let mut available = self.free.map(|list| list.count);
+            let mut take = |requested: u32| {
+                if requested == 0 {
+                    return;
+                }
+                let (len, class) = class_for(requested);
+                if available[class as usize] == 0 && run >= len {
+                    run -= len;
+                    slots -= len as usize;
+                    return;
+                }
+                if let Some(source) = (class..=LARGEST).find(|&c| available[c as usize] != 0) {
+                    available[source as usize] -= 1;
+                    slots -= len as usize;
+                    let mut rest = class_size(source) - len;
+                    while rest > 0 {
+                        let c = class_at_most(rest as usize);
+                        available[c as usize] += 1;
+                        rest -= class_size(c);
+                    }
+                }
+            };
+            if tree.is_empty() {
+                take(a);
+                take(b);
+            } else {
+                for template in tree {
+                    take(template.constants.len() as u32);
+                }
+                for template in tree {
+                    take(template.children.len() as u32);
+                }
+            }
+        }
+        (room
+            .grown_capacity(capacity, self.total_slots() + slots, 8)
+            .min(MAX_SLOTS)
+            - capacity)
+            * 8
     }
 
     /// Returns a range of at least `new_len` holding `range`'s values: the same
@@ -336,16 +552,143 @@ impl ValueHeap {
         new
     }
 
-    /// Returns a range to its class. The slots are poisoned with `EMPTY`.
+    /// Clear the payload. The first slot stores the free link until reuse.
     pub fn free(&mut self, range: Range) {
         if range.len == 0 {
             return;
         }
         debug_assert_eq!(class_len(range.len), range.len);
-        let start = range.start as usize;
-        self.values[start..start + range.len as usize].fill(Value::EMPTY);
-        self.push(range.start, class_of(range.len));
-        self.free_slots += range.len as usize;
+        assert!(
+            range
+                .start
+                .checked_add(range.len)
+                .is_some_and(|end| end <= self.top)
+        );
+        self.recycle(range.start, range.len, class_of(range.len));
+    }
+
+    #[inline]
+    fn recycle(&mut self, start: u32, len: u32, class: u32) {
+        // The link overwrites the first slot. Use fixed-size stores for
+        // small ranges instead of calling a bulk fill for a few values.
+        let rest = &mut self.values[start as usize + 1..start as usize + len as usize];
+        match rest {
+            [] => {}
+            [a] => *a = Value::EMPTY,
+            [a, b] => [*a, *b] = [Value::EMPTY; 2],
+            [a, b, c] => [*a, *b, *c] = [Value::EMPTY; 3],
+            _ => rest.fill(Value::EMPTY),
+        }
+        self.push(start, class);
+        self.free_slots += len as usize;
+    }
+
+    /// The header already encodes the class. Skip empty and trailing
+    /// ranges before decoding it, including on the common object sweep.
+    #[inline]
+    pub(super) fn recycle_log_below(&mut self, start: u32, log: u8, high_water: u32) {
+        if log != u8::MAX && start < high_water {
+            let class = u32::from(log.rotate_left(1));
+            self.recycle(start, class_size(class), class);
+        }
+    }
+
+    /// The collector knows the highest live end. Nothing above it needs
+    /// poisoning or a free-list entry since it will be truncated.
+    #[inline]
+    pub(super) fn recycle_below(&mut self, range: Range, high_water: u32) {
+        if range.start < high_water {
+            self.free(range);
+        }
+    }
+
+    /// Reclaim the dead suffix, including ranges freed before this collection.
+    pub(super) fn trim_to(&mut self, high_water: u32, min_keep: usize) {
+        if (high_water as usize) < self.total_slots() {
+            let (start, end) = self.current;
+            if end > high_water {
+                debug_assert!(start >= high_water);
+                self.free_slots -= (end - start) as usize;
+                self.current = (0, 0);
+            }
+            for (class, list) in self.free.iter_mut().enumerate() {
+                if list.count != 0 {
+                    let removed = list.retain_below(&mut self.values, high_water);
+                    self.free_slots -= removed * class_size(class as u32) as usize;
+                    if list.count == 0 {
+                        self.listed &= !(1 << class);
+                    }
+                }
+            }
+            let mark = high_water as usize;
+            let tail = self.total_slots() - mark;
+            // If the budget keeps this space anyway, clear it once for
+            // consecutive allocations. Never extend the vector to do this.
+            if self.total_slots() <= min_keep
+                && tail >= SHORT_RUN
+                && self.current.0 == self.current.1
+            {
+                let clear_to = if end as usize == self.total_slots() {
+                    start as usize
+                } else {
+                    self.total_slots()
+                };
+                self.values[mark..clear_to].fill(Value::EMPTY);
+                self.current = (high_water, self.total_slots() as u32);
+                self.free_slots += tail;
+            } else {
+                self.trim_tail(mark, min_keep);
+            }
+        }
+    }
+
+    fn trim_tail(&mut self, end: usize, min_keep: usize) {
+        self.top = end as u32;
+        self.values.truncate(end);
+        let capacity = self.values.capacity();
+        if capacity - end > capacity / 4 {
+            let keep = (end + step_bytes(end * 8, 8) / 8).max(min_keep);
+            self.values.shrink_to(keep);
+        }
+    }
+
+    /// Slide live runs in address order. Allocate both scratch arrays before
+    /// consuming any free lists. A tight cap or failed reserve leaves the heap
+    /// unchanged. No vector proportional to the number of owners is needed.
+    pub(super) fn slide_compact(&mut self, room: usize, min_keep: usize) -> Option<Relocations> {
+        let len = self.total_slots();
+        let words = len.div_ceil(64);
+        if self.free_slots == 0 || words > room / (size_of::<u64>() + size_of::<u32>()) {
+            return None;
+        }
+        let mut before = Vec::new();
+        before.try_reserve_exact(words).ok()?;
+        self.bits
+            .try_reserve_exact(words.saturating_sub(self.bits.len()))
+            .ok()?;
+        let used = self.used_slots();
+        self.begin_sweep();
+        let holes = core::mem::take(&mut self.bits);
+        let mut count = 0;
+        for &word in &holes {
+            before.push(count);
+            count += word.count_ones();
+        }
+        debug_assert_eq!(count as usize, len - used);
+        let mut write = 0;
+        let mut read = 0;
+        while let Some(start) = next_bit(&holes, read, false, len) {
+            read = next_bit(&holes, start, true, len).unwrap_or(len);
+            // write <= start, so even overlapping copies cannot overwrite
+            // the next unread run.
+            if write != start {
+                self.values.copy_within(start..read, write);
+            }
+            write += read - start;
+        }
+        debug_assert_eq!(write, used);
+        self.trim_tail(used, min_keep);
+        Some(Relocations { holes, before })
     }
 
     /// Starts a collection's sweep: the free space moves into the bitmap of
@@ -354,9 +697,9 @@ impl ValueHeap {
     pub fn begin_sweep(&mut self) {
         let mut bits = core::mem::take(&mut self.bits);
         bits.clear();
-        bits.resize(self.values.len().div_ceil(64), 0);
+        bits.resize(self.total_slots().div_ceil(64), 0);
         for (class, list) in self.free.iter_mut().enumerate() {
-            for start in list.drain(..) {
+            while let Some(start) = list.pop(&mut self.values) {
                 let end = start as usize + class_size(class as u32) as usize;
                 set_bits(&mut bits, start as usize, end);
             }
@@ -379,7 +722,7 @@ impl ValueHeap {
             return;
         }
         let (start, end) = (range.start as usize, (range.start + range.len) as usize);
-        self.values[start..end].fill(Value::EMPTY);
+        self.values[..self.top as usize][start..end].fill(Value::EMPTY);
         set_bits(&mut self.bits, start, end);
     }
 
@@ -391,13 +734,14 @@ impl ValueHeap {
     /// capacity is cut off instead, and the capacity past one growth step
     /// goes back to the allocator. Lower ranges and runs are reused first.
     pub fn finish_sweep(&mut self) {
-        let len = self.values.len();
+        let len = self.total_slots();
         let bits = core::mem::take(&mut self.bits);
         let mut at = 0;
         while let Some(start) = next_bit(&bits, at, true, len) {
             let stop = next_bit(&bits, start, false, len).unwrap_or(len);
             let capacity = self.values.capacity();
             if stop == len && (capacity - start) * 4 > capacity {
+                self.top = start as u32;
                 self.values.truncate(start);
                 self.values.shrink_to(start + step_bytes(start * 8, 8) / 8);
                 break;
@@ -418,10 +762,7 @@ impl ValueHeap {
             run.2 = longest;
         }
         for list in &mut self.free {
-            list.reverse();
-            if list.capacity() > 2 * list.len() + 16 {
-                list.shrink_to(2 * list.len());
-            }
+            list.reverse(&mut self.values);
         }
     }
 
@@ -435,23 +776,13 @@ impl ValueHeap {
     #[inline]
     #[track_caller]
     pub fn get(&self, range: Range, slot: u32) -> Value {
-        debug_assert!(
-            slot < range.len,
-            "slot {slot} outside range of {}",
-            range.len
-        );
-        self.values[(range.start + slot) as usize]
+        self.get_at(range.index(slot))
     }
 
     #[inline]
     #[track_caller]
     pub fn set(&mut self, range: Range, slot: u32, value: Value) {
-        debug_assert!(
-            slot < range.len,
-            "slot {slot} outside range of {}",
-            range.len
-        );
-        self.values[(range.start + slot) as usize] = value;
+        self.set_at(range.index(slot), value);
     }
 
     /// The value at `slot` of `range`, or `Value::EMPTY` past its end.
@@ -464,32 +795,46 @@ impl ValueHeap {
         }
     }
 
-    /// An absolute slot; callers check the range in debug builds.
+    /// Public absolute access excludes the initialized, unallocated suffix.
     #[inline]
     pub fn get_at(&self, index: u32) -> Value {
-        self.values[index as usize]
+        self.values[..self.total_slots()][index as usize]
     }
 
     #[inline]
     pub fn set_at(&mut self, index: u32, value: Value) {
+        self.values[..self.top as usize][index as usize] = value;
+    }
+
+    /// VM accesses already guarded by the shape, element range or bytecode.
+    /// Check that invariant in debug builds. Vec indexing stays checked.
+    #[inline]
+    pub(crate) fn read_slot(&self, index: u32) -> Value {
+        debug_assert!(index < self.top);
+        self.values[index as usize]
+    }
+
+    #[inline]
+    pub(crate) fn write_slot(&mut self, index: u32, value: Value) {
+        debug_assert!(index < self.top);
         self.values[index as usize] = value;
     }
 
     #[inline]
     pub fn slice(&self, range: Range) -> &[Value] {
         let start = range.start as usize;
-        &self.values[start..start + range.len as usize]
+        &self.values[..self.total_slots()][start..start + range.len as usize]
     }
 
     #[inline]
     pub fn slice_mut(&mut self, range: Range) -> &mut [Value] {
         let start = range.start as usize;
-        &mut self.values[start..start + range.len as usize]
+        &mut self.values[..self.top as usize][start..start + range.len as usize]
     }
 
     /// Slots handed out, free or in use.
     pub fn total_slots(&self) -> usize {
-        self.values.len()
+        self.top as usize
     }
 
     /// Slots sitting in free lists.
@@ -497,35 +842,37 @@ impl ValueHeap {
         self.free_slots
     }
 
+    /// The current run can serve any smaller request, unlike class lists.
+    pub(super) fn scattered_free_slots(&self) -> usize {
+        self.free_slots - (self.current.1 - self.current.0) as usize
+    }
+
     /// Slots held by live ranges.
     pub fn used_slots(&self) -> usize {
-        self.values.len() - self.free_slots
+        self.total_slots() - self.free_slots
     }
 
     /// Free-list slots over all handed-out slots.
     pub fn fragmentation(&self) -> f64 {
-        if self.values.is_empty() {
+        if self.top == 0 {
             0.0
         } else {
-            self.free_slots as f64 / self.values.len() as f64
+            self.free_slots as f64 / self.total_slots() as f64
         }
     }
 
     pub fn bytes(&self) -> usize {
-        self.values.capacity() * 8
-            + self
-                .free
-                .iter()
-                .map(|list| list.capacity() * 4)
-                .sum::<usize>()
-            + self.runs.capacity() * 12
-            + self.bits.capacity() * 8
+        self.values.capacity() * 8 + self.runs.capacity() * 12 + self.bits.capacity() * 8
     }
 
     /// Every free range of the class lists.
     pub fn free_blocks(&self) -> impl Iterator<Item = Range> + '_ {
-        self.free.iter().enumerate().flat_map(|(class, starts)| {
-            starts.iter().map(move |&start| Range {
+        self.free.iter().enumerate().flat_map(|(class, list)| {
+            core::iter::successors((list.head != END).then_some(list.head), |&index| {
+                let next = FreeList::next(&self.values, index);
+                (next != END).then_some(next)
+            })
+            .map(move |start| Range {
                 start,
                 len: class_size(class as u32),
             })
@@ -585,6 +932,187 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_reserved_dead_suffix_serves_mixed_requests_without_growing() {
+        let room = &mut Room::unbounded();
+        let mut heap = ValueHeap::new();
+        let hole = heap.alloc(3, room);
+        let live = heap.alloc(2, room);
+        heap.set(live, 1, Value::TRUE);
+        let tail = heap.alloc(128, room);
+        heap.set(tail, 31, Value::TRUE);
+        heap.set(tail, 127, Value::TRUE);
+        let reserved = heap.bytes();
+        heap.free(hole);
+        heap.trim_to(5, 256);
+        assert_eq!(heap.free_runs().collect::<Vec<_>>(), [(5, 133)]);
+        assert_eq!(heap.used_slots(), 2);
+        assert_eq!(heap.alloc(3, room), hole);
+        let pair = super::super::Need {
+            values: [32, 96],
+            ..Default::default()
+        };
+        assert_eq!(heap.growth_for(&pair, room), 0);
+        let a = heap.alloc(32, room);
+        let b = heap.alloc(96, room);
+        assert_eq!((a.start, b.start), (5, 37));
+        assert!(
+            heap.slice(a)
+                .iter()
+                .chain(heap.slice(b))
+                .all(|v| v.is_empty())
+        );
+        assert_eq!(heap.free_slots(), 0);
+        assert_eq!(heap.bytes(), reserved);
+        assert_eq!(heap.get(live, 1), Value::TRUE);
+    }
+
+    #[test]
+    fn switching_to_a_small_budget_drops_a_partly_reused_tail_once() {
+        let room = &mut Room::unbounded();
+        let mut heap = ValueHeap::new();
+        heap.alloc(128, room);
+        heap.trim_to(0, 128);
+        let first = heap.alloc(6, room);
+        heap.set(first, 5, Value::TRUE);
+        assert_eq!(heap.free_slots(), 122);
+        heap.trim_to(6, 0);
+        heap.trim_to(6, 0);
+        assert_eq!(heap.total_slots(), 6);
+        assert_eq!(heap.free_slots(), 0);
+        assert_eq!(heap.get(first, 5), Value::TRUE);
+        assert_eq!(heap.alloc(1, room).start, 6);
+    }
+
+    #[test]
+    fn header_codes_and_growth_agree_for_mixed_allocations() {
+        let widths = [0, 1, 2, 3, 4, 5, 6, 7, 9, 12, 13, 17, 33];
+        for compact in [false, true] {
+            let mut room = Room::unbounded();
+            room.compact_growth = compact;
+            for a in widths {
+                for b in widths {
+                    let mut heap = ValueHeap::new();
+                    heap.values.reserve_exact(32);
+                    let hole = heap.alloc(9, &mut room);
+                    let keep = heap.alloc(3, &mut room);
+                    heap.set(keep, 2, Value::TRUE);
+                    heap.free(hole);
+                    let need = super::super::Need {
+                        values: [a, b],
+                        ..Default::default()
+                    };
+                    let expected = heap.bytes() + heap.growth_for(&need, &room);
+                    for width in [a, b] {
+                        let request = SlotRequest::new(width).unwrap();
+                        let (start, log) = heap.alloc_with_log(request, &mut room);
+                        let range = Range::from_log(start, log);
+                        assert_eq!(range.len, class_len(width));
+                        assert!(heap.slice(range).iter().all(|v| v.is_empty()));
+                        heap.slice_mut(range).fill(Value::TRUE);
+                    }
+                    assert_eq!(heap.bytes(), expected, "widths {a}, {b}");
+                    assert_eq!(heap.get(keep, 2), Value::TRUE);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_slots_are_not_part_of_the_allocated_heap() {
+        let room = &mut Room::unbounded();
+        let mut heap = ValueHeap::new();
+        heap.values.reserve_exact(128);
+        let bytes = heap.bytes();
+        let row = heap.alloc_slots(5, room);
+        let prepared = heap.values.len();
+        assert!(prepared >= 21, "small allocations should share one fill");
+        assert_eq!(heap.total_slots(), 6);
+        assert_eq!(heap.growth_bytes(96), 0);
+        let live = heap.alloc(1, room);
+        heap.set(live, 0, Value::TRUE);
+        let pair = heap.alloc_slots(2, room);
+        let next = heap.alloc_slots(9, room);
+        assert_eq!(pair.start, 7);
+        assert_eq!(live.start, 6);
+        assert_eq!(next.start, 9);
+        assert_eq!(heap.values.len(), prepared);
+        assert_eq!(heap.bytes(), bytes);
+        heap.free(row);
+        assert_eq!(heap.free_slots(), 6);
+        assert_eq!(heap.used_slots(), 15);
+        assert_eq!(heap.alloc_slots(5, room), row, "prefer exact reuse");
+        assert!(heap.slice(row).iter().all(|v| v.is_empty()));
+        assert!(heap.slice(next).iter().all(|v| v.is_empty()));
+        assert_eq!(heap.get_at(live.start), Value::TRUE);
+    }
+
+    #[test]
+    fn preflight_does_not_spend_the_prepared_suffix_twice() {
+        let room = &mut Room::unbounded();
+        let mut heap = ValueHeap::new();
+        heap.values.reserve_exact(14);
+        let hole = heap.alloc_slots(5, room);
+        heap.free(hole);
+        let pair = super::super::Need {
+            values: [3, 8],
+            ..Default::default()
+        };
+        let expected = heap.growth_for(&pair, room);
+        let before = heap.bytes();
+        // Split the six-slot hole so all eight prepared slots remain
+        // available for the elements. Growing here would exceed the cap.
+        assert_eq!(heap.alloc_slots(3, room).start, hole.start);
+        heap.alloc(8, room);
+        assert_eq!(heap.bytes(), before);
+        assert_eq!(expected, heap.bytes() - before);
+    }
+
+    #[test]
+    fn compaction_forgets_the_prepared_suffix_and_does_not_reveal_old_values() {
+        let room = &mut Room::unbounded();
+        let mut heap = ValueHeap::new();
+        heap.values.reserve_exact(128);
+        let first = heap.alloc_slots(5, room);
+        let live = heap.alloc_slots(3, room);
+        heap.set(live, 1, Value::TRUE);
+        heap.free(first);
+        heap.slide_compact(12, 128).expect("one bitmap word");
+        assert_eq!(heap.total_slots(), 3);
+        assert_eq!(heap.used_slots(), 3);
+        assert_eq!(heap.get_at(1), Value::TRUE);
+        let next = heap.alloc(8, room);
+        assert_eq!(next.start, 3);
+        assert!(heap.slice(next).iter().all(|v| v.is_empty()));
+    }
+
+    #[test]
+    #[should_panic]
+    fn a_raw_free_cannot_insert_an_unallocated_slot() {
+        let mut heap = ValueHeap::new();
+        heap.values.reserve_exact(16);
+        heap.alloc(1, &mut Room::unbounded());
+        heap.free(Range { start: 1, len: 1 });
+    }
+
+    #[test]
+    #[should_panic]
+    fn a_sweep_cannot_release_an_unallocated_slot() {
+        let mut heap = ValueHeap::new();
+        heap.values.reserve_exact(16);
+        heap.alloc(1, &mut Room::unbounded());
+        heap.begin_sweep();
+        heap.release(Range { start: 1, len: 1 });
+    }
+
+    #[test]
+    #[should_panic]
+    fn a_raw_write_cannot_reach_the_next_allocation() {
+        let mut heap = ValueHeap::new();
+        heap.alloc(1, &mut Room::unbounded());
+        heap.set_at(1, Value::TRUE);
+    }
+
+    #[test]
     fn classes_round_up_and_reuse() {
         let room = &mut Room::unbounded();
         let mut heap = ValueHeap::new();
@@ -600,6 +1128,31 @@ mod tests {
         assert_eq!(c.start, 0);
         assert!(heap.get(c, 2).is_empty(), "freed slots are poisoned");
         assert_eq!(heap.alloc(0, room), Range::EMPTY);
+    }
+
+    #[test]
+    fn recycled_small_ranges_clear_every_value_and_their_link() {
+        let room = &mut Room::unbounded();
+        for width in [1, 2, 3, 4, 6, 8, 12, 16, 24] {
+            let mut heap = ValueHeap::new();
+            let a = heap.alloc(width, room);
+            let b = heap.alloc(width, room);
+            let keep = heap.alloc(1, room);
+            heap.slice_mut(a).fill(Value::TRUE);
+            heap.slice_mut(b).fill(Value::FALSE);
+            heap.set(keep, 0, Value::int32(42));
+            heap.free(a);
+            heap.free(b);
+            for expected in [b, a] {
+                let range = heap.alloc(width, room);
+                assert_eq!(range, expected);
+                assert!(
+                    heap.slice(range).iter().all(|v| v.is_empty()),
+                    "width {width}"
+                );
+            }
+            assert_eq!(heap.get(keep, 0), Value::int32(42));
+        }
     }
 
     #[test]

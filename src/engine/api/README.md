@@ -28,7 +28,7 @@ options and report types.
 | `RuntimeError` | `Exception(Value)` (the thrown value), `Interrupted`, `Reentered`, `Poisoned`, `Unsupported`, `Compile(Error)`, `OutOfMemory`, `Invariant`, `Internal` |
 | `Host`, `Stream`, `RejectionEvent`, `SystemHost`, `Monotonic` | process-backed host defaults, shared stream/event types and the collector's clock capability |
 | `ModuleLoader`, `ModuleSource`, `CompiledModule`, `ModuleScope` | module loading |
-| `RuntimeOptions`, `HeapLimits`, `MemoryReport`, `GcStats` | the core's configuration and reports, re-exported |
+| `RuntimeOptions`, `RuntimeConfig`, `HeapLimits`, `MemoryReport`, `GcStats` | the core's configuration and reports, re-exported |
 | `api::core::test262` | the Test262 runner's worker, behind the `test262-host` feature |
 
 Every `Runtime` and `Context` method borrows the cell for one engine entry.
@@ -252,7 +252,26 @@ module's, and a missing name is the usual `SyntaxError` at link.
 
 `RuntimeOptions` sets the heap cap (`heap`), the collection floor and growth
 factor, the register-file limit, the native-stack budget and an optional
-re-entry depth limit; `Default` is the behavior without options.
+re-entry depth limit. Existing `RuntimeOptions` literals keep their fields.
+For a smaller working set choose `RuntimeConfig::low_memory()`. Override
+`config.options` before creating the runtime. A heap too small for the
+initial realm returns `RuntimeError::OutOfMemory` from
+`Runtime::try_with_config` or `Runtime::try_with_host_config`.
+
+```rust
+use quickjs_oxide::engine::api::core::{Runtime, RuntimeConfig, RuntimeError};
+
+fn small_runtime() -> Result<Runtime, RuntimeError> {
+    let mut config = RuntimeConfig::low_memory();
+    config.options.heap.max_bytes = 8 << 20;
+    Runtime::try_with_config(config)
+}
+```
+
+The preset changes collection frequency and spare capacity. It keeps both
+stack limits and the existing handle and property APIs. See the
+[heap policy](../../../docs/heap.md#the-trigger) for the exact thresholds.
+
 `GcPolicy::Manual` disables the growth trigger. `memory_report` returns the
 core's `MemoryReport` (per arena, the value heap, the code store, the
 register file, the caches and the collector), read without a collection.

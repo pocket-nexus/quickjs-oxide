@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use oxide_core::Handle;
 use oxide_core::vm::module::ModuleTables;
-use oxide_core::{MemoryReport, NativeCx, RuntimeOptions};
+use oxide_core::{MemoryReport, NativeCx, RuntimeConfig, RuntimeOptions};
 
 use super::RuntimeError;
 use super::context::Context;
@@ -70,6 +70,8 @@ pub(crate) enum Preloaded {
 
 pub(crate) struct Shared {
     pub(crate) inner: RefCell<Inner>,
+    /// Configured ceiling for re-entry, independent of the current thread.
+    native_stack_budget: usize,
     /// Handles whose last reference dropped while the runtime was borrowed;
     /// released by the next entry or when the host function running ends.
     released: RefCell<Vec<Handle>>,
@@ -261,8 +263,23 @@ impl Runtime {
 
     /// A runtime over `host` (the clock, the time zone, output, files).
     pub fn with_host(host: impl Host + 'static, options: RuntimeOptions) -> Self {
-        let mut core = oxide_core::Runtime::with_host(options, Box::new(Hosted(host)))
-            .expect("the initial realm fits any heap cap the options allow");
+        Self::try_with_host_config(host, options.into())
+            .expect("the heap cap must accommodate the initial realm")
+    }
+
+    /// Create a runtime with a memory policy. A cap too low for the initial
+    /// realm returns [`RuntimeError::OutOfMemory`].
+    pub fn try_with_config(config: RuntimeConfig) -> Result<Self, RuntimeError> {
+        Self::try_with_host_config(SystemHost, config)
+    }
+
+    /// Create a configured runtime with host services, including the clock
+    /// used for collections during initialization.
+    pub fn try_with_host_config(
+        host: impl Host + 'static,
+        config: RuntimeConfig,
+    ) -> Result<Self, RuntimeError> {
+        let mut core = oxide_core::Runtime::with_host_config(config, Box::new(Hosted(host)))?;
         core.set_waiter(super::waiter::ProcessWaiter::shared());
         core.set_compiler(super::compile::compile_for_core);
         core.set_module_host(oxide_core::vm::module::ModuleHost {
@@ -270,9 +287,10 @@ impl Runtime {
             load: super::module::load_shim,
         });
         let interrupt = core.native_cx().interrupt_flag();
-        Runtime {
+        Ok(Runtime {
             shared: Rc::new(Shared {
                 interrupt,
+                native_stack_budget: config.options.native_stack_budget,
                 inner: RefCell::new(Inner { core }),
                 released: RefCell::new(Vec::new()),
                 poisoned: Cell::new(false),
@@ -281,7 +299,7 @@ impl Runtime {
                 debug_info: Cell::new(DebugInfoMode::Full),
                 turns: Cell::new(0),
             }),
-        }
+        })
     }
 
     /// [`Runtime::with_host`] with the default options (the current API's
@@ -313,10 +331,14 @@ impl Runtime {
                 .saturating_sub(available / 8)
                 .saturating_sub(NATIVE_RESERVE)
                 .max(available / 2);
-            let budget = if declared {
-                budget
-            } else {
-                budget.min(oxide_core::vm::NATIVE_STACK_BUDGET)
+            // The default scales to a declared evaluation stack. A custom
+            // host budget stays a ceiling even when more stack is available.
+            let requested = self.shared.native_stack_budget;
+            let default = oxide_core::vm::NATIVE_STACK_BUDGET;
+            let budget = match (declared, requested == default) {
+                (true, true) => budget,
+                (true, false) => budget.min(requested),
+                (false, _) => budget.min(requested).min(default),
             };
             inner.core.set_native_stack_budget(budget);
         }
@@ -560,11 +582,13 @@ impl Runtime {
                 .map_or(0.0, |pause| pause.as_secs_f64() * 1e3)
         };
         Ok(format!(
-            "gc: {} collections, total pause {:.1} ms, p50 {:.3} ms, p99 {:.3} ms, max {:.3} ms, \
+            "gc: {} collections, total pause {:.1} ms, {} samples, p50 {:.3} ms, p95 {:.3} ms, p99 {:.3} ms, max {:.3} ms, \
              live {} KiB, reserved {} KiB\n",
             stats.collections,
             stats.total_pause.as_secs_f64() * 1e3,
+            pauses.len(),
             percentile(50),
+            percentile(95),
             percentile(99),
             stats.max_pause.as_secs_f64() * 1e3,
             stats.live_bytes / 1024,
