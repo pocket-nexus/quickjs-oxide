@@ -501,12 +501,31 @@ pub(crate) fn set_cached(
     let header = *heap.header(object);
     let before = header.shape;
     let plain = !header.has(flags::DICTIONARY);
-    let own = heap.lookup_own(object, key);
-    // An add is cacheable only if the write consults no setter and no
-    // read-only property on the chain, decided before it runs: a setter may
-    // itself add the key.
-    let inherited_plain = own.is_none() && chain_allows_add(heap, object, key);
-    set_on(cx, object, key, value, strict)?;
+    // A full range prevents the inline store, but a valid transition still
+    // proves the key is absent and the chain permits the add. Let the normal
+    // add grow the range. It can collect, so never use the weak entry after it.
+    let entry = heap.ics.entry(site);
+    let (own, inherited_plain) = if entry.w0 == before.index()
+        && entry.w1 != entry.w0
+        && header.kind == ObjectKind::Ordinary
+        && plain
+        && entry.w2 == header.slots().len
+        && entry.allows_add(&header, &heap.cells)
+    {
+        add(cx, object, key, value, strict)?;
+        if cx.heap.ics.entry(site).is_filled() {
+            cx.heap.ics.count_miss(site, false);
+            return Ok(());
+        }
+        // A collection pruned the transition. Rebuild it from the receiver.
+        (None, true)
+    } else {
+        let own = heap.lookup_own(object, key);
+        // Decide this before the write: a setter can itself add the key.
+        let inherited_plain = own.is_none() && chain_allows_add(heap, object, key);
+        set_on(cx, object, key, value, strict)?;
+        (own, inherited_plain)
+    };
     let heap = &mut *cx.heap;
     let entry = match own {
         Some((slot, property)) if plain && is_plain_data(property) => Some(IcEntry {

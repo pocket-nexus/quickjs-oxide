@@ -6,6 +6,7 @@
 
 use oxide_core::bytecode::Opcode;
 use oxide_core::heap::gc::HeapLimits;
+use oxide_core::heap::object::NONE;
 use oxide_core::vm::ic::{IcEntry, IcKind, IcStats, MEGA_TAG};
 use oxide_core::{Intrinsic, PropertyFlags, Runtime, Value};
 
@@ -19,7 +20,11 @@ struct Session {
 
 impl Session {
     fn new() -> Session {
-        let mut runtime = Runtime::new(HeapLimits::default()).unwrap();
+        Self::with_limits(HeapLimits::default())
+    }
+
+    fn with_limits(limits: HeapLimits) -> Session {
+        let mut runtime = Runtime::new(limits).unwrap();
         runtime.install_print().unwrap();
         runtime.capture_output();
         Session { runtime }
@@ -74,6 +79,11 @@ impl Session {
         let key = self.runtime.heap_mut().property_key(name).unwrap();
         let global = self.runtime.global_object();
         self.runtime.heap().get_property(global, key).unwrap()
+    }
+
+    fn capacity(&mut self, name: &str) -> u32 {
+        let object = self.global(name).as_object().unwrap();
+        self.runtime.heap().header(object).slots().len
     }
 }
 
@@ -180,6 +190,61 @@ fn a_full_range_transition_misses_and_completes() {
     counted(misses(&before, &after, IcKind::Set), |count| count == 10);
     let entry = session.entry(session.site("f", Opcode::SetField, 0));
     assert!(entry.is_filled() && entry.w0 != entry.w1, "{entry:?}");
+}
+
+/// Allocate both objects first, so literal feedback cannot reserve a seventh
+/// slot. Growth still misses the inline store but can reuse its chain guard.
+#[test]
+fn a_deferred_add_grows_without_refilling_a_live_transition() {
+    let mut session = Session::new();
+    assert_eq!(
+        session.run(
+            "function row() { return {a:1, b:2, c:3, d:4, e:5, f:6}; }
+             function append(o, v) { o.g = v; }
+             var first = row(), next = row();
+             append(first, 7);"
+        ),
+        ""
+    );
+    assert_eq!(session.capacity("next"), 6);
+    let site = session.site("append", Opcode::SetField, 0);
+    let entry = session.entry(site);
+    assert!(entry.is_filled() && entry.w0 != entry.w1);
+    let before = session.stats();
+    assert_eq!(
+        session.run("append(next, 42); print(first.g, next.a, next.f, next.g);"),
+        "7 1 6 42\n"
+    );
+    assert_eq!(session.capacity("next"), 8);
+    let after = session.stats();
+    counted(misses(&before, &after, IcKind::Set), |n| n == 1);
+    if let (Some(before), Some(after)) = (before, after) {
+        let set = IcKind::Set as usize;
+        assert_eq!(after.fills[set], before.fills[set], "redundant refill");
+    }
+}
+
+#[test]
+fn a_deferred_add_respects_a_locked_receiver_and_a_new_setter() {
+    let mut session = Session::new();
+    assert_eq!(
+        session.run(
+            "function row() { return {a:1, b:2, c:3}; }
+             function append(o, v) { 'use strict'; o.d = v; }
+             var first = row(), locked = row(), next = row(), calls = 0;
+             append(first, 4);
+             Object.preventExtensions(locked);
+             try { append(locked, 5); } catch (e) { print(e.name, locked.d); }
+             Object.defineProperty(Object.prototype, 'd', {
+                 set: function(v) { calls += v; }, configurable: true
+             });
+             append(next, 6);
+             print(first.d, calls, next.d, Object.keys(next).join());"
+        ),
+        "TypeError undefined\n4 6 undefined a,b,c\n"
+    );
+    assert_eq!(session.capacity("locked"), 3);
+    assert_eq!(session.capacity("next"), 3);
 }
 
 /// A setter added to `%Object.prototype%` after a transition entry was
@@ -379,6 +444,119 @@ fn literal_shapes_are_weak_and_refill_after_collection() {
         "1 2 left,right\n"
     );
     assert!(session.entry(site).is_filled());
+}
+
+#[test]
+fn repeated_literal_growth_hits_both_transitions() {
+    let mut session = Session::new();
+    assert_eq!(
+        session.run(
+            "function row() { return {a:1, b:2, c:3, d:4, e:5}; }
+             function extend(o) { o.f = 6; o.g = 7; return o; }
+             var first = row();"
+        ),
+        ""
+    );
+    assert_eq!(session.capacity("first"), 6);
+    assert_eq!(session.run("extend(first);"), "");
+    let before = session.stats();
+    assert_eq!(
+        session.run("var second = extend(row()); print(second.e, second.f, second.g);"),
+        "5 6 7\n"
+    );
+    counted(hits(&before, &session.stats(), IcKind::Set), |n| n == 2);
+    counted(misses(&before, &session.stats(), IcKind::Set), |n| n == 0);
+}
+
+#[test]
+fn literal_growth_is_local_bounded_and_follows_actual_use() {
+    let mut session = Session::new();
+    assert_eq!(
+        session.run(
+            "function row() { return {a:1, b:2, c:3, d:4, e:5}; }
+             function other() { return {a:1, b:2, c:3, d:4, e:5}; }
+             var wide = row(); wide.f = 6; wide.g = 7; wide.h = 8; wide.i = 9;
+             var next = row(), sibling = other(), narrow = row();"
+        ),
+        ""
+    );
+    assert_eq!(session.capacity("wide"), 16);
+    assert_eq!(session.capacity("next"), 8, "only the next power of two");
+    assert_eq!(
+        session.capacity("sibling"),
+        6,
+        "a separate site with the same shape"
+    );
+    assert_eq!(
+        session.capacity("narrow"),
+        6,
+        "spare slots alone do not predict growth"
+    );
+}
+
+#[test]
+fn a_collected_literal_cannot_predict_growth_for_its_successor() {
+    let mut session = Session::new();
+    assert_eq!(
+        session.run(
+            "function row() { return {a:1, b:2, c:3, d:4, e:5}; }
+             var keep = row(), gone = row(); gone.f = 6; gone.g = 7; gone = null;"
+        ),
+        ""
+    );
+    let site = session.site("row", Opcode::NewObjectLit, 0);
+    session.runtime.heap_mut().collect();
+    assert_eq!(session.entry(site).w1, NONE, "no recycled object id");
+    assert_eq!(
+        session.run("var fresh = row(); print(keep.a, fresh.e);"),
+        "1 5\n"
+    );
+    assert_eq!(session.capacity("fresh"), 6);
+}
+
+#[test]
+fn a_dictionary_does_not_predict_a_literal_transition() {
+    let mut session = Session::new();
+    assert_eq!(
+        session.run(
+            "function row() { return {a:1, b:2, c:3, d:4, e:5}; }
+             var prior = row(); prior.f = 6; prior.g = 7; prior.h = 8;
+             delete prior.b; var next = row(); print(next.b, prior.h);"
+        ),
+        "2 8\n"
+    );
+    assert_eq!(session.capacity("next"), 6);
+}
+
+#[test]
+fn capped_heaps_do_not_speculate_on_literal_growth() {
+    let mut session = Session::with_limits(HeapLimits { max_bytes: 4 << 20 });
+    assert_eq!(
+        session.run(
+            "function row() { return {a:1, b:2, c:3, d:4, e:5}; }
+             var wide = row(); wide.f = 6; wide.g = 7; var next = row();"
+        ),
+        ""
+    );
+    assert_eq!(session.capacity("next"), 6);
+}
+
+#[test]
+fn setting_a_cap_after_feedback_disables_speculative_slots() {
+    let mut session = Session::new();
+    assert_eq!(
+        session.run(
+            "function row() { return {a:1, b:2, c:3, d:4, e:5}; }
+             var wide = row(); wide.f = 6; wide.g = 7;"
+        ),
+        ""
+    );
+    session.runtime.heap_mut().gc_mut().limits.max_bytes = 4 << 20;
+    assert_eq!(
+        session.run("var next = row(); print(next.e, wide.g);"),
+        "5 7\n"
+    );
+    assert_eq!(session.capacity("next"), 6);
 }
 
 #[test]

@@ -531,25 +531,53 @@ impl ValueHeap {
     /// range when it is already large enough, otherwise a new one (alloc, copy,
     /// free).
     pub fn grow(&mut self, range: Range, new_len: u32, room: &mut Room) -> Range {
-        if new_len <= range.len {
-            return range;
-        }
-        let new = self.alloc(new_len, room);
-        self.moved(range, new)
+        self.grow_range(range, new_len, room, false)
     }
 
     /// Grow named property storage to the capacity chosen by the shape.
     #[inline]
     pub fn grow_slots(&mut self, range: Range, new_len: u32, room: &mut Room) -> Range {
-        self.grow(range, new_len, room)
+        let compact = range.len != 0 && !range.len.is_power_of_two();
+        self.grow_range(range, new_len, room, compact)
     }
 
-    /// Copies `range`'s values into `new` and frees `range`.
-    fn moved(&mut self, range: Range, new: Range) -> Range {
+    fn grow_range(&mut self, range: Range, new_len: u32, room: &mut Room, compact: bool) -> Range {
+        if new_len <= range.len {
+            return range;
+        }
+        let new = self.alloc(new_len, room);
         let (from, to) = (range.start as usize, new.start as usize);
         self.values.copy_within(from..from + range.len as usize, to);
-        self.free(range);
+        if !compact || !self.join_run(range) {
+            self.free(range);
+        }
         new
+    }
+
+    /// When a batch of compact objects grows, each old range alone is
+    /// smaller than the next request. Join adjacent holes in the existing
+    /// cleared run so both allocation and cap preflight can reuse them.
+    fn join_run(&mut self, range: Range) -> bool {
+        let (start, end) = self.current;
+        let last = range.start + range.len;
+        let joined = if start == end {
+            (range.start, last)
+        } else if end == range.start {
+            (start, last)
+        } else if last == start {
+            (range.start, end)
+        } else if end - start <= range.len {
+            // A small leftover must not prevent a new batch on the far
+            // side of a live gap from coalescing. It is already counted.
+            self.push_run(start as usize, end as usize);
+            (range.start, last)
+        } else {
+            return false;
+        };
+        self.slice_mut(range).fill(Value::EMPTY);
+        self.current = joined;
+        self.free_slots += range.len as usize;
+        true
     }
 
     /// Clear the payload. The first slot stores the free link until reuse.
@@ -1152,6 +1180,117 @@ mod tests {
                 );
             }
             assert_eq!(heap.get(keep, 0), Value::int32(42));
+        }
+    }
+
+    #[test]
+    fn consecutive_property_growth_reuses_the_old_compact_rows() {
+        let room = &mut Room::unbounded();
+        for (width, target) in [(3u32, 4u32), (6, 8), (12, 16), (24, 32)] {
+            let mut heap = ValueHeap::new();
+            // Eight old rows, two initial moves and one more new row.
+            // With isolated free lists every move would need a new row.
+            heap.values.reserve_exact((8 * width + 3 * target) as usize);
+            let bytes = heap.bytes();
+            let mut rows = [Range::EMPTY; 8];
+            for (index, row) in rows.iter_mut().enumerate() {
+                *row = heap.alloc_slots(width, room);
+                heap.slice_mut(*row).fill(Value::int32(index as i32));
+            }
+            for row in &mut rows {
+                assert_eq!(heap.growth_bytes(target), 0, "width {width}");
+                *row = heap.grow_slots(*row, target, room);
+            }
+            assert_eq!(heap.bytes(), bytes);
+            assert_eq!(heap.used_slots(), 8 * target as usize);
+            let moves = heap.slide_compact(usize::MAX, 0).unwrap();
+            for (index, mut row) in rows.into_iter().enumerate() {
+                row.start = moves.translate(row.start);
+                let (copied, fresh) = heap.slice(row).split_at(width as usize);
+                assert!(copied.iter().all(|v| *v == Value::int32(index as i32)));
+                assert!(fresh.iter().all(|v| v.is_empty()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_hole_before_a_live_gap_does_not_block_the_next_batch() {
+        let room = &mut Room::unbounded();
+        for remaining in [4u32, 6] {
+            let mut heap = ValueHeap::new();
+            heap.values.reserve_exact(6 + 1 + 2 * 6 + 3 * 8);
+            let early = heap.alloc_slots(5, room);
+            let live = heap.alloc(1, room);
+            heap.slice_mut(live)[0] = Value::TRUE;
+            let a = heap.alloc_slots(5, room);
+            let b = heap.alloc_slots(5, room);
+            heap.grow_slots(early, 8, room);
+            let prefix = heap.alloc(6 - remaining, room);
+            heap.slice_mut(prefix).fill(Value::TRUE);
+            heap.grow_slots(a, 8, room);
+            heap.grow_slots(b, 8, room);
+
+            assert_eq!(heap.growth_bytes(8), 0);
+            assert_eq!(heap.alloc(8, room).start, a.start);
+            let reused = heap.alloc(remaining, room);
+            assert_eq!(reused.start, early.start + prefix.len);
+            assert!(heap.slice(reused).iter().all(|v| v.is_empty()));
+            assert!(heap.slice(prefix).iter().all(|v| *v == Value::TRUE));
+            assert_eq!(heap.slice(live), &[Value::TRUE]);
+            assert_eq!(heap.free_slots(), 4);
+        }
+    }
+
+    #[test]
+    fn a_live_range_separates_two_compact_holes() {
+        let room = &mut Room::unbounded();
+        let mut heap = ValueHeap::new();
+        let left = heap.alloc_slots(5, room);
+        let live = heap.alloc(1, room);
+        let right = heap.alloc_slots(5, room);
+        heap.slice_mut(live)[0] = Value::TRUE;
+        heap.grow_slots(left, 8, room);
+        heap.grow_slots(right, 8, room);
+        assert_eq!(heap.free_slots(), 12);
+        let larger = heap.alloc(8, room);
+        heap.slice_mut(larger).fill(Value::FALSE);
+        assert_eq!(heap.free_slots(), 12);
+        let mut starts = [
+            heap.alloc_slots(5, room).start,
+            heap.alloc_slots(5, room).start,
+        ];
+        starts.sort_unstable();
+        assert_eq!(starts, [left.start, right.start]);
+        assert_eq!(heap.slice(live), &[Value::TRUE]);
+        assert_eq!(heap.free_slots(), 0);
+    }
+
+    #[test]
+    fn a_joined_range_satisfies_only_one_of_two_larger_requests() {
+        let room = &mut Room::unbounded();
+        for reverse in [false, true] {
+            let mut heap = ValueHeap::new();
+            heap.values.reserve_exact(28);
+            let a = heap.alloc_slots(5, room);
+            let b = heap.alloc_slots(5, room);
+            for row in if reverse { [b, a] } else { [a, b] } {
+                heap.slice_mut(row).fill(Value::TRUE);
+                heap.grow_slots(row, 8, room);
+            }
+            assert_eq!(heap.free_slots(), 12);
+            assert_eq!(heap.growth_bytes(8), 0);
+            let pair = super::super::Need {
+                values: [8, 8],
+                ..Default::default()
+            };
+            let growth = heap.growth_for(&pair, room);
+            assert!(growth > 0);
+            let bytes = heap.bytes();
+            let first = heap.alloc(8, room);
+            assert!(heap.slice(first).iter().all(|v| v.is_empty()));
+            assert_eq!(heap.bytes(), bytes);
+            heap.alloc(8, room);
+            assert_eq!(heap.bytes(), bytes + growth);
         }
     }
 

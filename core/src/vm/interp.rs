@@ -30,7 +30,7 @@ use crate::heap::Heap;
 use crate::heap::arena::Arena;
 use crate::heap::atom::PropertyKey;
 use crate::heap::object::{FunctionRecord, NONE, ObjectHeader, ObjectKind};
-use crate::heap::values::ValueHeap;
+use crate::heap::values::{ValueHeap, class_len};
 use crate::runtime::{Intrinsic, Names};
 use crate::shape::PropertyFlags;
 use crate::value::{BytecodeId, ObjectId, ScopeId, ShapeId, Value};
@@ -370,18 +370,26 @@ fn rare_op(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: Insn) -> Resul
             let creator = unit.code[insn.imm as usize];
             let site = unit.ic_base as usize + creator.c as usize;
             let shape = cx.heap.shape_of(object).index();
-            if creator.c == FIELD_NO_SITE || cx.heap.ics.entry(site).w0 != shape {
-                let filled = creator.c != FIELD_NO_SITE
-                    && cx.heap.ics.record(
-                        site,
-                        IcEntry {
-                            w0: shape,
-                            w1: NONE,
-                            w2: NONE,
-                            w3: NONE,
-                        },
-                    );
+            if creator.c == FIELD_NO_SITE {
+                cx.heap.ics.count_miss(site, false);
+            } else if cx.heap.ics.entry(site).w0 != shape {
+                let capacity = class_len(creator.imm);
+                // Never spend a host's explicit heap budget on a prediction.
+                let track = cx.heap.gc.limits.max_bytes == usize::MAX
+                    && capacity != 0
+                    && !capacity.is_power_of_two();
+                let filled = cx.heap.ics.record(
+                    site,
+                    IcEntry {
+                        w0: shape,
+                        w1: if track { object.index() } else { NONE },
+                        w2: capacity,
+                        w3: NONE,
+                    },
+                );
                 cx.heap.ics.count_miss(site, filled);
+            } else if cx.heap.ics.entry(site).w1 != NONE {
+                cx.heap.ics.entries[site].w1 = object.index();
             }
             (insn.a, value)
         }
@@ -3291,15 +3299,37 @@ fn new_array_constants(cx: &mut Cx<'_>, bytecode: BytecodeId, insn: Insn) -> Res
     Ok(Value::object(array))
 }
 
+/// Only the previous object at this site can predict an extra transition.
+/// Compare its actual width with the compact class, not its reservation:
+/// a single wide object must not permanently enlarge later literals.
+fn literal_slots(heap: &Heap, entry: IcEntry, count: u32) -> u32 {
+    // An embedder may have imposed a cap since the last literal completed.
+    if entry.w1 != NONE && heap.gc.limits.max_bytes == usize::MAX {
+        let previous = ObjectId(entry.w1);
+        let shape = heap.shape_of(previous);
+        if shape.index() != entry.w0
+            && !heap.is_dictionary(previous)
+            && heap.shape(shape).width > entry.w2
+        {
+            return count.next_power_of_two();
+        }
+    }
+    count
+}
+
 fn new_object_literal(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn) -> Result<Value, Throw> {
-    let count = insn.imm;
+    let site = unit.ic_base as usize + insn.c as usize;
+    let count = if insn.c != FIELD_NO_SITE {
+        literal_slots(cx.heap, cx.heap.ics.entry(site), insn.imm)
+    } else {
+        insn.imm
+    };
     let prototype = cx.realm.intrinsic(Intrinsic::ObjectPrototype);
     let object = cx
         .heap
         .alloc_object(ObjectKind::Ordinary, Some(prototype), count)
         .map_err(|error| error::heap_error(cx, error))?;
     // Allocation may collect and clear the weak shape. Read it afterwards.
-    let site = unit.ic_base as usize + insn.c as usize;
     let entry = cx.heap.ics.entry(site);
     if insn.c != FIELD_NO_SITE && entry.is_filled() {
         cx.heap.objects.get_mut(object.0).shape = ShapeId(entry.w0);

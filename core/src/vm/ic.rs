@@ -39,7 +39,8 @@ pub enum IcKind {
     Global,
     /// `New`: `fn_shape`, `proto_slot`, `slots`.
     Construct,
-    /// `NewObjectLit`: the final shape, cached weakly in `w0`.
+    /// `NewObjectLit`: final shape, optional last completed object, compact
+    /// capacity. Both the shape and the object are weak.
     Literal,
 }
 
@@ -136,6 +137,14 @@ impl IcEntry {
     pub fn cell(&self) -> ValidityCellId {
         ValidityCellId(self.w3)
     }
+
+    /// For a SetField transition with a matching source shape. A prototype
+    /// must take the ordinary path to invalidate its dependents.
+    #[inline(always)]
+    pub(super) fn allows_add(&self, header: &ObjectHeader, cells: &Arena<ValidityCell>) -> bool {
+        let plain = header.flags & (flags::EXTENSIBLE | flags::USED_AS_PROTOTYPE);
+        plain == flags::EXTENSIBLE && cells.get(self.w3).valid
+    }
 }
 
 /// A `GetField` hit: an own hit is one shape compare and a load; a prototype or
@@ -208,11 +217,7 @@ pub(crate) fn set_hit(
         return false;
     }
     if entry.w1 != entry.w0 {
-        let plain = header.flags & (flags::EXTENSIBLE | flags::USED_AS_PROTOTYPE);
-        if entry.w2 >= header.slots().len
-            || plain != flags::EXTENSIBLE
-            || !cells.get(entry.w3).valid
-        {
+        if entry.w2 >= header.slots().len || !entry.allows_add(header, cells) {
             return false;
         }
         header.shape = ShapeId(entry.w1);
@@ -705,7 +710,13 @@ fn records(kind: IcKind, entry: IcEntry) -> impl Iterator<Item = Record> {
             }
         }
         IcKind::Global => {}
-        IcKind::Construct | IcKind::Literal => found[0] = Some(Record::Shape(entry.w0)),
+        IcKind::Construct => found[0] = Some(Record::Shape(entry.w0)),
+        IcKind::Literal => {
+            found[0] = Some(Record::Shape(entry.w0));
+            if entry.w1 != NONE {
+                found[1] = Some(Record::Object(entry.w1));
+            }
+        }
     }
     found.into_iter().flatten()
 }

@@ -77,10 +77,17 @@ Each cache site has one 16-byte `IcEntry` (`w0`–`w3`) in the `IcStore`. The st
 | Set | `SetField` | shape before, shape after, slot, validity cell | same shape: a slot store; transition: the shape matches, the slot is within the object's reserved range, the object is extensible and not used as a prototype, and the chain's cell holds; then the new shape and the store |
 | Global | `GetGlobal`, `GetGlobalOrUndefined`, `SetGlobal` | global generation, slot, property flags, holder | one compare of the heap's `global_generation` and a load (`SetGlobal` also checks `WRITABLE`) |
 | Construct | `New` | constructor shape, `prototype` slot, receiver slots | the constructor's shape matches: its `prototype` slot read live, the receiver allocated with the learned slot count |
-| Literal | `NewObjectLit` | final shape, learned by `FinishObjectLit` | allocate a fresh object with known slots; `InitField` writes each value after its evaluation |
+| Literal | `NewObjectLit` | final shape and, for compact reservations, the last completed object | allocate a fresh object with known slots; `InitField` writes each value after its evaluation |
 
 Details of the hit paths:
 
+- **Full property ranges.** When an ordinary object has no spare slot, a
+  matching `SetField` transition can still prove the key is absent and the
+  prototype chain permits the write. The normal add handles growth and
+  collection. This counts as an inline miss. Only refill the transition if
+  collection pruned it while growing the range.
+  A change to the prototype chain, a locked receiver or a receiver used as
+  a prototype requires the general write path.
 - **Tagged `GetField` entries.** `LENGTH_TAG` reads an array's stored length or a string's unit count with no shape to compare; `STRING_RECEIVER_TAG` caches a property found on `%String.prototype%` or above, guarded by that prototype chain's cell.
 - **Polymorphic and megamorphic sites.** A `GetField` or `SetField` site is monomorphic until a second shape arrives, then keeps four shapes in an out-of-line row (`POLY`). Its most recent successful entry also occupies the inline slot; a row hit promotes that entry, retaining all its original guards. A lazy side table links sites to rows. A fifth shape turns the site megamorphic. A megamorphic `GetField` site probes a shared direct-mapped table of 4,096 entries keyed by receiver shape and key, and fills it from its misses.
 - **What is never cached.** Accessors are not cached at `GetField`; a dictionary-mode receiver is never cached, while a prototype hit on a dictionary-mode holder is (any change to a prototype clears its cell). A transition is cached only when no prototype has the key as an accessor or read-only property.
@@ -105,6 +112,16 @@ precedes value evaluation.
 Duplicate or computed keys, methods, spreads, prototype definitions and
 control-flow joins use the general definition path. Literal initialization
 stays outside the hot loop.
+
+With an uncapped heap, a site that reserves a non-power-of-two class also
+keeps a weak reference to the last object it completed. If the object's
+named properties grew past that class, the next allocation reserves up to
+the next power of two. For example, a five-field literal normally gets six
+slots. A seventh field added later teaches this site to reserve eight slots
+for its next object. If the next object uses only five, the site returns to
+six slots. Dictionary objects give no hint. Collection can clear the entry,
+and the shape is always read again after allocation. A host that sets a
+heap limit always gets the compact reservation.
 
 With the `ic-stats` feature (and in debug builds) the store counts inline hits (including the latest shape of a polymorphic site), out-of-line row hits, fills and unfilled misses per kind, misses per site and iteration starts; `qjs --ic-stats` prints `Runtime::ic_report` at exit. Release builds without the feature carry no counter.
 
