@@ -1192,7 +1192,7 @@ fn captured_cell(
     let captures = functions.get(function.payload).scope;
     assert_ne!(captures, NONE, "a closure with captures");
     let captures = objects.get(captures).slots();
-    cell(values.get(captures, index))
+    cell(values.read_slot(captures.index(index)))
 }
 
 /// `MakeClosure`: a function over child `index` of the running unit, with the
