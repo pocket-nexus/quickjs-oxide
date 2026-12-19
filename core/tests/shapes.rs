@@ -443,3 +443,74 @@ fn accessors_take_two_slots() {
     }
     assert_eq!(heap.get_slot(object, 5), Value::int32(21));
 }
+
+#[test]
+fn failed_accessor_growth_preserves_the_data_property_for_retry() {
+    let mut heap = Heap::default();
+    let object = held(&mut heap, None);
+    let first = heap.property_key("first").unwrap();
+    let key = heap.property_key("middle").unwrap();
+    let last = heap.property_key("last").unwrap();
+    let data = PropertyFlags::data(false, true, true);
+    add(&mut heap, object, first);
+    let old = Value::object(heap.alloc_object(ObjectKind::Ordinary, None, 0).unwrap());
+    heap.add_property(object, key, data, old).unwrap();
+    add(&mut heap, object, last);
+    // Enter dictionary mode with one hole. An accessor needs two fresh slots.
+    add(&mut heap, object, index(0));
+    heap.delete_property(object, index(0)).unwrap();
+    let receiver = held(&mut heap, Some(object));
+    let cell = heap.validity_cell(receiver).unwrap();
+    let accessor = PropertyFlags::accessor(false, true);
+    let pair = [Value::TRUE, Value::FALSE];
+    heap.collect();
+    heap.collect();
+    heap.gc_mut().limits.max_bytes = heap.bytes();
+    assert_eq!(
+        heap.reshape_property(object, key, accessor, pair),
+        Err(HeapError::OutOfMemory)
+    );
+    heap.collect();
+    assert_eq!(heap.lookup_own(object, key), Some((1, data)));
+    assert_eq!(heap.get_property(receiver, key), Some(old));
+    assert!(heap.is_live(old));
+    assert_eq!(heap.own_keys(object), [first, key, last]);
+    assert!(heap.cell_is_valid(cell));
+
+    heap.gc_mut().limits = HeapLimits::default();
+    heap.reshape_property(object, key, accessor, pair).unwrap();
+    assert!(!heap.cell_is_valid(cell));
+    heap.collect();
+    assert!(!heap.is_live(old), "a freed slot must not retain its value");
+    let (slot, flags) = heap.lookup_own(object, key).unwrap();
+    assert_eq!(flags, accessor);
+    assert_eq!(heap.get_slot(object, slot), pair[0]);
+    assert_eq!(heap.get_slot(object, slot + 1), pair[1]);
+    assert_eq!(heap.own_keys(object), [first, key, last]);
+}
+
+#[test]
+fn reshaping_back_to_data_releases_both_accessor_values() {
+    let mut heap = Heap::default();
+    let object = held(&mut heap, None);
+    let key = index(0);
+    for n in 0..4 {
+        add(&mut heap, object, index(n));
+    }
+    let getter = Value::object(heap.alloc_object(ObjectKind::Ordinary, None, 0).unwrap());
+    let handle = heap.handles().create(getter);
+    let setter = Value::object(heap.alloc_object(ObjectKind::Ordinary, None, 0).unwrap());
+    heap.handles().release(handle);
+
+    // Only reshape_property roots the pair during conversion and growth.
+    let accessor = PropertyFlags::accessor(true, true);
+    heap.reshape_property(object, key, accessor, [getter, setter])
+        .unwrap();
+    heap.collect();
+    assert!(heap.is_live(getter) && heap.is_live(setter));
+    heap.reshape_property(object, key, DEFAULT, [Value::TRUE, Value::UNDEFINED])
+        .unwrap();
+    heap.collect();
+    assert!(!heap.is_live(getter) && !heap.is_live(setter));
+    assert_eq!(heap.get_property(object, key), Some(Value::TRUE));
+}
