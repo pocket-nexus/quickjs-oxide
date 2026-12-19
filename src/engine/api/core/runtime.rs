@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use oxide_core::Handle;
 use oxide_core::vm::module::ModuleTables;
-use oxide_core::{MemoryReport, NativeCx, RuntimeOptions};
+use oxide_core::{MemoryReport, NativeCx, RuntimeConfig, RuntimeOptions};
 
 use super::RuntimeError;
 use super::context::Context;
@@ -255,14 +255,30 @@ impl Runtime {
         Self::with_options(RuntimeOptions::default())
     }
 
+    /// Panics if the initial realm cannot fit. Use [`Self::try_with_config`]
+    /// when the heap cap may be too small.
     pub fn with_options(options: RuntimeOptions) -> Self {
         Self::with_host(SystemHost, options)
     }
 
     /// A runtime over `host` (the clock, the time zone, output, files).
+    /// For fallible initialization use [`Self::try_with_host_config`].
     pub fn with_host(host: impl Host + 'static, options: RuntimeOptions) -> Self {
-        let mut core = oxide_core::Runtime::with_host(options, Box::new(Hosted(host)))
-            .expect("the initial realm fits any heap cap the options allow");
+        Self::try_with_host_config(host, options.into())
+            .expect("the heap cap must accommodate the initial realm")
+    }
+
+    /// A heap cap too small for the initial realm returns [`RuntimeError::OutOfMemory`].
+    pub fn try_with_config(config: RuntimeConfig) -> Result<Self, RuntimeError> {
+        Self::try_with_host_config(SystemHost, config)
+    }
+
+    /// Fallible initialization with custom host services.
+    pub fn try_with_host_config(
+        host: impl Host + 'static,
+        config: RuntimeConfig,
+    ) -> Result<Self, RuntimeError> {
+        let mut core = oxide_core::Runtime::with_host_config(config, Box::new(Hosted(host)))?;
         core.set_waiter(super::waiter::ProcessWaiter::shared());
         core.set_compiler(super::compile::compile_for_core);
         core.set_module_host(oxide_core::vm::module::ModuleHost {
@@ -270,7 +286,7 @@ impl Runtime {
             load: super::module::load_shim,
         });
         let interrupt = core.native_cx().interrupt_flag();
-        Runtime {
+        Ok(Runtime {
             shared: Rc::new(Shared {
                 interrupt,
                 inner: RefCell::new(Inner { core }),
@@ -281,7 +297,7 @@ impl Runtime {
                 debug_info: Cell::new(DebugInfoMode::Full),
                 turns: Cell::new(0),
             }),
-        }
+        })
     }
 
     /// [`Runtime::with_host`] with the default options (the current API's
@@ -591,7 +607,7 @@ impl Runtime {
                 return Err(RuntimeError::Compile(error));
             }
             Err(super::compile::ScriptCompileError::Lower(error)) => {
-                return Err(RuntimeError::Internal(error.to_string()));
+                return Err(error.into());
             }
         };
         let mut text = String::new();

@@ -32,7 +32,7 @@ pub use heap::hash::{FxHashMap, FxHashSet, FxHasher};
 pub use heap::object::ObjectKind;
 pub use heap::report::MemoryReport;
 pub use heap::{AtomMode, BytecodeTemplate, Heap, HeapError};
-pub use runtime::{Intrinsic, Realm, Runtime, RuntimeOptions, ThrownSummary};
+pub use runtime::{Intrinsic, Realm, Runtime, RuntimeConfig, RuntimeOptions, ThrownSummary};
 pub use shape::PropertyFlags;
 pub use value::{
     BigIntId, BytecodeId, Kind, ObjectId, ScopeId, ShapeId, StringId, SymbolId, ValidityCellId,

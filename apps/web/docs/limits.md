@@ -80,6 +80,12 @@ To give scripts more room, run the runtime on a thread with a large stack and ca
 
 `RuntimeOptions::heap` is a `HeapLimits { max_bytes }`. The default `usize::MAX` means no cap. `RuntimeOptions::from(HeapLimits { .. })` builds options with only the cap set.
 
+For a small heap, use `Runtime::try_with_config` or `Runtime::try_with_host_config`. Both return `RuntimeError::OutOfMemory` if the initial realm cannot fit. The original `with_options` and `with_host` constructors assume it fits.
+
+<!-- include: examples/limits.rs#small-heap -->
+
+`RuntimeConfig::low_memory()` enables smaller capacity increases, a 128 KiB budget floor and a growth factor of 0.5. More frequent reallocations and collections can cost CPU time. For smaller allocations with the default collector settings, set `compact_growth = true` on `RuntimeConfig::default()`. Neither choice sets a cap.
+
 The cap applies to the bytes the heap reserves: the arenas holding objects, strings, shapes and the other records, the value heap, the tables beside them, code compiled at run time and regular-expression programs. Scripts compiled through `Context::eval*` and `Context::compile*` without the `transient` option keep their code in a separate code store that the cap does not count. `MemoryReport::reserved_bytes()` is the figure the cap is compared against.
 
 When an allocation would cross the cap, the runtime collects first. If the heap would still cross it, JavaScript gets a catchable `InternalError: out of memory`, which the runtime creates up front so throwing it needs no memory. If the script does not catch it, the API call returns `RuntimeError::OutOfMemory`. An API call from Rust that cannot allocate returns `RuntimeError::OutOfMemory` too.

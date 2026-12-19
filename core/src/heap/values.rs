@@ -15,7 +15,7 @@
 
 use alloc::vec::Vec;
 
-use super::arena::{grown_capacity, step_bytes};
+use super::arena::step_bytes;
 use super::gc::Room;
 use crate::value::Value;
 
@@ -24,6 +24,8 @@ use crate::value::Value;
 const CLASSES: usize = 64;
 /// The largest class, 2^31 slots.
 const LARGEST: u32 = 62;
+/// A single range must fit both its class code and the backing vector.
+pub(super) const MAX_RANGE: u32 = if usize::BITS == 32 { 1 << 27 } else { 1 << 31 };
 /// Free runs shorter than this go on the class lists after a collection.
 const SHORT_RUN: usize = 64;
 
@@ -281,7 +283,7 @@ impl ValueHeap {
         assert!(end <= u32::MAX as usize, "value heap overflow");
         if end > self.values.capacity() {
             let before = self.values.capacity();
-            let target = grown_capacity(before, end, 8);
+            let target = room.grown_capacity(before, end, 8);
             self.values.reserve_exact(target - self.values.len());
             room.take((self.values.capacity() - before) * 8);
         }
@@ -291,13 +293,39 @@ impl ValueHeap {
 
     /// Bytes the backing vector grows by if a range of `len` is allocated now.
     pub fn growth_bytes(&self, len: u32) -> usize {
-        // A power of two covers both a slot request (`alloc_slots`) and the
-        // class of an element request, so a free range listed at its class
-        // or above serves either.
-        let len = len.next_power_of_two() * u32::from(len != 0);
+        let need = super::Need {
+            values: [len, 0],
+            ..super::Need::default()
+        };
+        self.growth_for(&need, &Room::unbounded())
+    }
+
+    /// Match the named-slot and dense-element rounding in allocation.
+    /// Count a free range at most once when reserving a pair of ranges.
+    pub(super) fn growth_for(&self, need: &super::Need, room: &Room) -> usize {
+        let [a, b] = need.values;
+        let fresh = if need.bytecodes != 0 {
+            // A tree can request many separate ranges at one safepoint.
+            a as usize + b as usize
+        } else {
+            let slots = if a == 0 { 0 } else { a.next_power_of_two() };
+            let elements = class_len(b);
+            if slots != 0 && self.can_reuse(slots) {
+                elements as usize
+            } else if elements != 0 && self.can_reuse(elements) {
+                slots as usize
+            } else {
+                slots as usize + elements as usize
+            }
+        };
+        let end = self.values.len() + fresh;
+        let capacity = self.values.capacity();
+        (room.grown_capacity(capacity, end, 8) - capacity).saturating_mul(8)
+    }
+
+    fn can_reuse(&self, len: u32) -> bool {
         let (start, end) = self.current;
-        if len == 0
-            || end - start >= len
+        end - start >= len
             || self
                 .runs
                 .last()
@@ -305,12 +333,6 @@ impl ValueHeap {
             || self.free[class_of(len) as usize..]
                 .iter()
                 .any(|list| !list.is_empty())
-        {
-            return 0;
-        }
-        let end = self.values.len() + len as usize;
-        let capacity = self.values.capacity();
-        (grown_capacity(capacity, end, 8) - capacity) * 8
     }
 
     /// Returns a range of at least `new_len` holding `range`'s values: the same
@@ -427,6 +449,15 @@ impl ValueHeap {
             if list.capacity() > 2 * list.len() + 16 {
                 list.shrink_to(2 * list.len());
             }
+        }
+    }
+
+    /// Drop scratch space and spare list capacity under a tight heap cap.
+    pub(super) fn release_sweep_storage(&mut self) {
+        self.bits = Vec::new();
+        self.runs.shrink_to_fit();
+        for list in &mut self.free {
+            list.shrink_to_fit();
         }
     }
 

@@ -86,7 +86,8 @@ pub(crate) struct Need {
     pub functions: usize,
     pub bytecodes: usize,
     pub internals: usize,
-    /// Up to two value-heap ranges.
+    /// Named slots and dense elements, in allocation order. Bytecode trees
+    /// supply the sums of already rounded constant and child ranges instead.
     pub values: [u32; 2],
     /// Bytes owned outside the arenas (string contents, limbs).
     pub extra: usize,
@@ -105,7 +106,9 @@ impl Need {
             + self.functions * size_of::<FunctionRecord>()
             + self.bytecodes * size_of::<FunctionBytecode>()
             + self.internals * size_of::<Internal>()
-            + (values::class_len(self.values[0]) + values::class_len(self.values[1])) as usize * 8
+            + (values::class_len(self.values[0]) as usize
+                + values::class_len(self.values[1]) as usize)
+                * size_of::<Value>()
             + self.extra
     }
 }
@@ -704,10 +707,12 @@ impl Heap {
             } else {
                 values::next_class_len(elements.len)
             };
-            let new_len = grown.max(index + 1).max(4);
+            let new_len = grown
+                .max(index.checked_add(1).ok_or(HeapError::OutOfMemory)?)
+                .max(4);
             self.safepoint(
                 &Need {
-                    values: [new_len, 0],
+                    values: [0, new_len],
                     ..Need::default()
                 },
                 &[Value::object(object), value],

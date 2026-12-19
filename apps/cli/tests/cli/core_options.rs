@@ -62,6 +62,101 @@ fn the_heap_cap_turns_into_an_out_of_memory_error() {
 }
 
 #[test]
+fn a_tiny_cap_reports_oom_instead_of_panicking_during_startup() {
+    for args in [&["--heap-cap-mib", "0"][..], &["--heap-cap-mib", "0", "-q"]] {
+        let output = qjs(args, "startup-oom.js", "print('unreachable')");
+        assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+        assert_eq!(text(&output.stderr), "InternalError: out of memory\n");
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
+fn small_heap_errors_during_host_setup_and_script_loading_use_the_oom_diagnostic() {
+    let argument = "x".repeat(24 << 10);
+    let path = script("constant-oom.js", &format!("'{}'", "x".repeat(64 << 10)));
+    let filename = path.to_str().unwrap();
+    for args in [
+        &["-e", "print('unreachable')", argument.as_str()][..],
+        &[filename],
+        &["--disassemble", filename],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_qjs"))
+            .args(["--low-memory", "--heap-cap-kib", "160"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(text(&output.stderr), "InternalError: out of memory\n");
+    }
+}
+
+#[test]
+fn compact_growth_and_low_memory_fit_the_same_small_heap() {
+    for flag in ["--compact-growth", "--low-memory"] {
+        let output = qjs(
+            &[flag, "--heap-cap-kib", "160", "--memory-report"],
+            "small-heap.js",
+            "const p = { x: 40, y: 2 }; print(p.x + p.y)",
+        );
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        assert_eq!(text(&output.stdout), "42\n");
+        assert!(text(&output.stderr).contains("cap 160.0 KiB"));
+    }
+}
+
+#[test]
+fn explicit_gc_settings_override_the_preset_in_either_order() {
+    for args in [
+        [
+            "--low-memory",
+            "--min-heap-kib",
+            "2048",
+            "--gc-growth",
+            "0.75",
+        ],
+        [
+            "--min-heap-kib",
+            "2048",
+            "--gc-growth",
+            "0.75",
+            "--low-memory",
+        ],
+    ] {
+        let output = qjs(
+            &[&args[..], &["-q", "--memory-report"]].concat(),
+            "empty.js",
+            "print('unreachable')",
+        );
+        let report = text(&output.stderr);
+        assert!(output.status.success(), "{report}");
+        assert!(output.stdout.is_empty());
+        assert!(report.contains("budget 2048.0 KiB"), "{report}");
+    }
+}
+
+#[test]
+fn heap_options_reject_overflow_and_invalid_growth_factors() {
+    let too_large = usize::MAX.to_string();
+    for (flag, value) in [
+        ("--gc-growth", "inf"),
+        ("--gc-growth", "NaN"),
+        ("--gc-growth", "0"),
+        ("--gc-growth", "-1"),
+        ("--heap-cap-mib", &too_large),
+        ("--heap-cap-kib", &too_large),
+        ("--min-heap-mib", &too_large),
+        ("--min-heap-kib", &too_large),
+    ] {
+        let output = qjs(&[flag, value], "bad-option.js", "print('unreachable')");
+        assert_eq!(output.status.code(), Some(2), "{flag} {value}");
+        assert!(text(&output.stderr).contains("invalid value"));
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
 fn gc_stress_needs_the_feature() {
     let output = qjs(&["--gc-stress=1"], "stress.js", "print(1)");
     if cfg!(feature = "gc-stress") {

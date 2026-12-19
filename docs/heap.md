@@ -30,6 +30,8 @@ The identifiers (`ObjectId`, `StringId`, `SymbolId`, `BigIntId`, `ShapeId`, `Sco
 
 Arenas and the value heap grow through `reserve_exact`: a vector doubles while it is under 32 MiB, where the allocator keeps it in its heaps and every growth copies it, and grows by 2 MiB above that, where each block is its own mapping that `mremap` extends in place, so slack stays under one step. After a sweep, an arena whose trailing free run is more than a quarter of its capacity truncates its records to the last live one and gives back the capacity past one growth step.
 
+With `RuntimeConfig::compact_growth`, both the arenas and the value vector grow by a quarter of their capacity, rounded up, with a minimum of four entries and a maximum step of 2 MiB rounded to whole entries. The cap check uses the same schedule and includes the arena bitmaps. The value ranges and object layout stay the same.
+
 The heap (`Heap` in `heap/mod.rs`) has nine arenas and the value heap:
 
 | Arena | Record | Content |
@@ -155,9 +157,11 @@ The defaults are a 1 MiB minimum heap and growth 2. Under `GcPolicy::Manual` of 
 
 | Setting | `RuntimeOptions` | `qjs` |
 | --- | --- | --- |
-| cap | `heap: HeapLimits { max_bytes }` (`usize::MAX`: none) | `--heap-cap-mib N` |
-| minimum heap | `min_heap` (1 MiB) | `--min-heap-mib N` |
-| growth | `growth` (2.0) | `--gc-growth F` (must exceed 1) |
+| cap | `heap: HeapLimits { max_bytes }` (`usize::MAX`: none) | `--heap-cap-mib N` or `--heap-cap-kib N` |
+| minimum heap | `min_heap` (1 MiB) | `--min-heap-mib N` or `--min-heap-kib N` |
+| growth | `growth` (2.0) | `--gc-growth F` (positive and finite) |
+
+`RuntimeConfig::low_memory()` and `qjs --low-memory` select compact growth, a 128 KiB floor and a growth factor of 0.5. Set `compact_growth` alone or pass `--compact-growth` to keep the default collection policy. The cap is independent of both settings and covers only the engine's heap accounting.
 
 ### The memory cap
 

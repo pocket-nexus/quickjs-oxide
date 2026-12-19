@@ -3,9 +3,9 @@
 
 use quickjs_oxide::QUICKJS_COMPAT_VERSION;
 use quickjs_oxide::engine::api::core::{
-    Context, DebugInfoMode, HeapLimits, JsString, ModuleImportAttributes, ModuleLoader,
-    ModuleScope, ModuleSource, NativeErrorKind, PromiseState, QjsHelpers, Runtime, RuntimeError,
-    RuntimeOptions, Value, declare_thread_stack, number_to_string, quickjs_detect_module_bytes,
+    Context, DebugInfoMode, JsString, ModuleImportAttributes, ModuleLoader, ModuleScope,
+    ModuleSource, NativeErrorKind, PromiseState, QjsHelpers, Runtime, RuntimeConfig, RuntimeError,
+    Value, declare_thread_stack, number_to_string, quickjs_detect_module_bytes,
 };
 use quickjs_oxide_host::SystemHost;
 use std::io::Write as _;
@@ -47,8 +47,12 @@ usage: qjs [options] [file [args]]
       --std             define load and read
   -v, --version         show version and compatibility target
 memory and measurement:
+      --compact-growth  grow heap storage in smaller steps
+      --low-memory      compact growth, 128 KiB budget floor and 0.5 GC growth
       --heap-cap-mib N  cap the heap at N MiB
-      --min-heap-mib N  reserved heap budget floor (default 1)
+      --heap-cap-kib N  cap the heap at N KiB
+      --min-heap-mib N  reserved heap budget floor in MiB (default 1)
+      --min-heap-kib N  reserved heap budget floor in KiB
       --gc-growth F     bytes allocated between collections per live byte (default 2)
       --stack-limit N   registers the register file may hold
       --gc-stats        print the collector's statistics at exit
@@ -90,6 +94,8 @@ struct Options {
     print_result: bool,
     dump_unhandled_rejection: bool,
     std: bool,
+    low_memory: bool,
+    compact_growth: bool,
     heap_cap: Option<usize>,
     min_heap: Option<usize>,
     growth: Option<f64>,
@@ -104,17 +110,23 @@ struct Options {
 }
 
 impl Options {
-    fn runtime_options(&self) -> RuntimeOptions {
-        let defaults = RuntimeOptions::default();
-        RuntimeOptions {
-            heap: HeapLimits {
-                max_bytes: self.heap_cap.unwrap_or(defaults.heap.max_bytes),
-            },
-            min_heap: self.min_heap.unwrap_or(defaults.min_heap),
-            growth: self.growth.unwrap_or(defaults.growth),
-            stack_limit: self.stack_limit.unwrap_or(defaults.stack_limit),
-            ..defaults
-        }
+    fn create_runtime(&self) -> Result<Runtime, ExitCode> {
+        let mut config = if self.low_memory {
+            RuntimeConfig::low_memory()
+        } else {
+            RuntimeConfig::default()
+        };
+        // Explicit options win regardless of their order on the command line.
+        config.compact_growth |= self.compact_growth;
+        let options = &mut config.options;
+        options.heap.max_bytes = self.heap_cap.unwrap_or(options.heap.max_bytes);
+        options.min_heap = self.min_heap.unwrap_or(options.min_heap);
+        options.growth = self.growth.unwrap_or(options.growth);
+        options.stack_limit = self.stack_limit.unwrap_or(options.stack_limit);
+        Runtime::try_with_host_config(SystemHost::default(), config).map_err(|error| {
+            report_runtime_error(&error);
+            ExitCode::FAILURE
+        })
     }
 }
 
@@ -187,19 +199,28 @@ fn parse_and_run(args: &[String]) -> Result<ExitCode, String> {
                 options.test262 = true;
             }
             "--cannot-block" => options.cannot_block = true,
-            "--heap-cap-mib" => {
-                let mib: usize = parse_count(&option, args.get(index))?;
-                options.heap_cap = Some(mib << 20);
-                index += 1;
-            }
-            "--min-heap-mib" => {
-                let mib: usize = parse_count(&option, args.get(index))?;
-                options.min_heap = Some(mib << 20);
+            "--low-memory" => options.low_memory = true,
+            "--compact-growth" => options.compact_growth = true,
+            "--heap-cap-mib" | "--heap-cap-kib" | "--min-heap-mib" | "--min-heap-kib" => {
+                let size: usize = parse_count(&option, args.get(index))?;
+                let unit = if option.ends_with("-kib") {
+                    1 << 10
+                } else {
+                    1 << 20
+                };
+                let bytes = size
+                    .checked_mul(unit)
+                    .ok_or_else(|| format!("invalid value for {option}: {size}"))?;
+                if option.starts_with("--heap-cap-") {
+                    options.heap_cap = Some(bytes);
+                } else {
+                    options.min_heap = Some(bytes);
+                }
                 index += 1;
             }
             "--gc-growth" => {
                 let growth: f64 = parse_count(&option, args.get(index))?;
-                if growth.is_nan() || growth <= 1.0 {
+                if !growth.is_finite() || growth <= 0.0 {
                     return Err(format!("invalid value for {option}: {growth}"));
                 }
                 options.growth = Some(growth);
@@ -256,8 +277,12 @@ fn parse_and_run(args: &[String]) -> Result<ExitCode, String> {
     }
 
     if quit {
-        let runtime = Runtime::with_host(SystemHost::default(), options.runtime_options());
+        let runtime = match options.create_runtime() {
+            Ok(runtime) => runtime,
+            Err(code) => return Ok(code),
+        };
         drop(runtime.context());
+        report_statistics(&runtime, &options);
         return Ok(ExitCode::SUCCESS);
     }
     let request = if let Some(source) = expression {
@@ -413,7 +438,10 @@ fn is_module_file(filename: &str, source: &[u8]) -> bool {
 
 fn evaluate(request: &EvaluationRequest) -> ExitCode {
     let options = &request.options;
-    let runtime = Runtime::with_host(SystemHost::default(), options.runtime_options());
+    let runtime = match options.create_runtime() {
+        Ok(runtime) => runtime,
+        Err(code) => return code,
+    };
     let mut context = runtime.context();
     let setup = (|| -> Result<(), RuntimeError> {
         runtime.set_debug_info_mode(options.debug_info)?;
@@ -440,7 +468,10 @@ fn evaluate(request: &EvaluationRequest) -> ExitCode {
         Ok(())
     })();
     if let Err(error) = setup {
-        eprintln!("qjs: {error}");
+        match error {
+            RuntimeError::OutOfMemory => report_runtime_error(&error),
+            other => eprintln!("qjs: {other}"),
+        }
         return ExitCode::FAILURE;
     }
     if options.disassemble {
@@ -450,7 +481,7 @@ fn evaluate(request: &EvaluationRequest) -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(error) => {
-                eprintln!("{error}");
+                report_runtime_error(&error);
                 ExitCode::from(1)
             }
         };
