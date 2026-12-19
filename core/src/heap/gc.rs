@@ -171,6 +171,8 @@ pub struct Room {
     left: isize,
     /// Nominal bytes that may be allocated before the next collection.
     threshold: usize,
+    /// Capacity growth is independent of the collection trigger.
+    pub(crate) compact_growth: bool,
 }
 
 impl Room {
@@ -179,6 +181,7 @@ impl Room {
         Room {
             left: isize::MAX,
             threshold: usize::MAX,
+            compact_growth: false,
         }
     }
 
@@ -188,7 +191,13 @@ impl Room {
         Room {
             left: left.min(isize::MAX as usize) as isize,
             threshold,
+            compact_growth: false,
         }
+    }
+
+    fn reset_budget(&mut self, next: Room) {
+        self.left = next.left;
+        self.threshold = next.threshold;
     }
 
     /// Charges a growth step of `bytes`.
@@ -288,7 +297,8 @@ impl GcState {
         self.min_heap = min_heap;
         self.growth_factor = growth_factor;
         self.budget = min_heap;
-        self.room = Room::new(min_heap.saturating_sub(reserved), min_heap);
+        self.room
+            .reset_budget(Room::new(min_heap.saturating_sub(reserved), min_heap));
     }
 
     /// Nominal bytes that may be allocated before the next collection.
@@ -338,6 +348,9 @@ impl Heap {
     /// enough. `keep` are values rooted for the duration of the collection.
     #[inline]
     pub(crate) fn safepoint(&mut self, need: &Need, keep: &[Value]) -> Result<(), HeapError> {
+        if need.values[0].max(need.values[1]) > super::values::MAX_RANGE {
+            return Err(HeapError::OutOfMemory);
+        }
         let nominal = need.nominal_bytes();
         if self.gc.allocated + nominal < self.gc.room.threshold && !self.gc.always_slow() {
             self.gc.allocated += nominal;
@@ -358,7 +371,10 @@ impl Heap {
         }
         let capped = self.gc.limits.max_bytes != usize::MAX;
         let over = |heap: &Heap| {
-            heap.bytes() + heap.growth_bytes(need) + need.extra > heap.gc.limits.max_bytes
+            heap.bytes()
+                .saturating_add(heap.growth_bytes(need))
+                .saturating_add(need.extra)
+                > heap.gc.limits.max_bytes
         };
         let over_cap = capped && over(self);
         if collect || over_cap {
@@ -378,18 +394,17 @@ impl Heap {
 
     /// Bytes the arenas and the value heap grow by to satisfy `need`.
     pub(crate) fn growth_bytes(&self, need: &Need) -> usize {
-        // Two ranges are approximated as one of the combined size.
-        let values = self.values.growth_bytes(need.values[0] + need.values[1]);
-        self.objects.growth_bytes(need.objects)
-            + self.shapes.growth_bytes(need.shapes)
-            + self.strings.growth_bytes(need.strings)
-            + self.symbols.growth_bytes(need.symbols)
-            + self.bigints.growth_bytes(need.bigints)
-            + self.cells.growth_bytes(need.cells)
-            + self.payloads.functions.growth_bytes(need.functions)
-            + self.payloads.bytecode.growth_bytes(need.bytecodes)
-            + self.payloads.internals.growth_bytes(need.internals)
-            + values
+        let room = &self.gc.room;
+        let records = self.objects.growth_for(need.objects, room)
+            + self.shapes.growth_for(need.shapes, room)
+            + self.strings.growth_for(need.strings, room)
+            + self.symbols.growth_for(need.symbols, room)
+            + self.bigints.growth_for(need.bigints, room)
+            + self.cells.growth_for(need.cells, room)
+            + self.payloads.functions.growth_for(need.functions, room)
+            + self.payloads.bytecode.growth_for(need.bytecodes, room)
+            + self.payloads.internals.growth_for(need.internals, room);
+        records.saturating_add(self.values.growth_for(need, room))
     }
 
     /// A full collection.
@@ -433,7 +448,12 @@ impl Heap {
     /// when reserved memory reaches it. A growth step past the budget
     /// collects early.
     fn set_budget(&mut self, live: usize) {
-        let reserved = self.bytes();
+        let mut reserved = self.bytes();
+        if reserved > self.gc.limits.max_bytes {
+            // A sweep can grow the temporary bitmap even with every slot live.
+            self.values.release_sweep_storage();
+            reserved = self.bytes();
+        }
         let gc = &mut self.gc;
         gc.allocated = 0;
         let step = budget_step(reserved);
@@ -450,11 +470,11 @@ impl Heap {
         // Free space of the wrong shape, or a live set that grew: the heap
         // takes one more step before the next collection.
         gc.budget = budget.max(reserved + step);
-        gc.room = if gc.manual {
+        gc.room.reset_budget(if gc.manual {
             Room::unbounded()
         } else {
             Room::new(gc.budget - reserved, threshold)
-        };
+        });
     }
 
     fn clear_marks(&mut self) {

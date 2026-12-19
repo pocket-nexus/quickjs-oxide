@@ -28,7 +28,7 @@ options and report types.
 | `RuntimeError` | `Exception(Value)` (the thrown value), `Interrupted`, `Reentered`, `Poisoned`, `Unsupported`, `Compile(Error)`, `OutOfMemory`, `Invariant`, `Internal` |
 | `Host`, `Stream`, `RejectionEvent`, `SystemHost`, `Monotonic` | process-backed host defaults, shared stream/event types and the collector's clock capability |
 | `ModuleLoader`, `ModuleSource`, `CompiledModule`, `ModuleScope` | module loading |
-| `RuntimeOptions`, `HeapLimits`, `MemoryReport`, `GcStats` | the core's configuration and reports, re-exported |
+| `RuntimeConfig`, `RuntimeOptions`, `HeapLimits`, `MemoryReport`, `GcStats` | the core's configuration and reports, re-exported |
 | `api::core::test262` | the Test262 runner's worker, behind the `test262-host` feature |
 
 Every `Runtime` and `Context` method borrows the cell for one engine entry.
@@ -41,6 +41,13 @@ last `Runtime` and `Context` dropped, it gets `RuntimeError::Invariant("a
 value of a dropped runtime")`.
 
 ## Realm
+
+For a bounded heap use `Runtime::try_with_config(config)` or
+`Runtime::try_with_host_config(host, config)`. Both return
+`RuntimeError::OutOfMemory` if initialization would exceed the cap.
+Start from `RuntimeConfig::from(options)` for an existing `RuntimeOptions`,
+or use [the low-memory preset](../../../examples/limits.rs) for smaller
+growth steps and more frequent collection.
 
 A runtime has one realm. `Runtime::context`, `Runtime::new_context` and
 `Context::new` all return its `Context` (deviation `TARGET-REALMS-001`).

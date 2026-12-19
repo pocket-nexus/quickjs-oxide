@@ -421,7 +421,7 @@ impl View<'_> {
                     let error = Error::new(crate::engine::api::error::ErrorKind::Syntax, message);
                     Err(self.throw_compile_error(&error, source, filename))
                 }
-                other => Err(RuntimeError::Internal(other.to_string())),
+                other => Err(other.into()),
             },
         }
     }

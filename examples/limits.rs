@@ -6,8 +6,8 @@
 //! ```
 
 use quickjs_oxide::engine::api::core::{
-    GcPolicy, HeapLimits, NativeErrorKind, Runtime, RuntimeError, RuntimeOptions, Value,
-    declare_thread_stack,
+    GcPolicy, HeapLimits, NativeErrorKind, Runtime, RuntimeConfig, RuntimeError, RuntimeOptions,
+    Value, declare_thread_stack,
 };
 
 fn text(value: &Value) -> String {
@@ -167,6 +167,19 @@ fn evaluation_thread() {
     // docs:end thread-stack
 }
 
+// docs:start small-heap
+fn small_heap() -> Result<(), RuntimeError> {
+    let mut config = RuntimeConfig::low_memory();
+    config.options.heap.max_bytes = 160 * 1024;
+    let runtime = Runtime::try_with_config(config)?;
+    let result = runtime
+        .context()
+        .eval("const p = {x: 40, y: 2}; p.x + p.y")?;
+    assert_eq!(result, Value::Int(42));
+    Ok(())
+}
+// docs:end small-heap
+
 fn heap_cap() {
     // docs:start heap-cap
     let runtime = Runtime::with_options(RuntimeOptions::from(HeapLimits {
@@ -229,6 +242,7 @@ fn main() {
     native_errors();
     stack_limits();
     evaluation_thread();
+    small_heap().unwrap();
     heap_cap();
     collector();
     println!("limits: ok");

@@ -60,6 +60,28 @@ fn the_reserved_total_counts_regexp_programs() {
 }
 
 #[test]
+fn low_memory_is_opt_in_and_preserves_host_limits() {
+    use oxide_core::RuntimeConfig;
+    let normal = Runtime::new(RuntimeOptions::default()).unwrap();
+    let configured = Runtime::with_config(RuntimeConfig::default()).unwrap();
+    assert_eq!(normal.heap().bytes(), configured.heap().bytes());
+    assert_eq!(normal.heap().gc().min_heap, 1 << 20);
+    assert_eq!(normal.heap().gc().growth_factor, 2.0);
+
+    let mut config = RuntimeConfig::low_memory();
+    config.options.heap.max_bytes = 160 << 10;
+    let mut runtime = Runtime::with_config(config).unwrap();
+    assert_eq!(runtime.heap().gc().min_heap, 128 << 10);
+    assert_eq!(runtime.heap().gc().growth_factor, 0.5);
+    assert_eq!(runtime.memory_report().cap, 160 << 10);
+    assert!(runtime.heap().bytes() < normal.heap().bytes());
+    runtime.run_gc();
+    let object = runtime.new_object().unwrap();
+    assert!(runtime.heap().is_live(Value::object(object)));
+    assert!(runtime.heap().bytes() <= 160 << 10);
+}
+
+#[test]
 fn options_reach_the_heap_and_the_stack() {
     let options = RuntimeOptions {
         min_heap: 8 << 20,

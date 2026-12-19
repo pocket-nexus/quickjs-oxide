@@ -4,6 +4,7 @@ use std::fmt;
 
 use super::value::Value;
 use crate::engine::api::error::Error;
+use crate::engine::compiler::register::LowerError;
 use crate::engine::value::JsStringError;
 
 /// Why an API call failed.
@@ -58,6 +59,15 @@ impl std::error::Error for RuntimeError {}
 impl From<Error> for RuntimeError {
     fn from(error: Error) -> Self {
         RuntimeError::Compile(error)
+    }
+}
+
+impl From<LowerError> for RuntimeError {
+    fn from(error: LowerError) -> Self {
+        match error {
+            LowerError::Heap(oxide_core::HeapError::OutOfMemory) => RuntimeError::OutOfMemory,
+            other => RuntimeError::Internal(other.to_string()),
+        }
     }
 }
 

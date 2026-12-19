@@ -77,22 +77,24 @@ A promise that is rejected and never handled prints `Possibly unhandled promise 
 
 | Option | Effect |
 | --- | --- |
-| `--heap-cap-mib N` | cap the heap at `N` MiB; past it, allocation throws `InternalError: out of memory` |
-| `--min-heap-mib N` | the collector's minimum heap budget (default 1) |
-| `--gc-growth F` | bytes allocated between collections per live byte (default 2) |
+| `--compact-growth` | grow heap storage in smaller steps without changing the GC budget |
+| `--low-memory` | enable compact growth, a 128 KiB budget floor and a GC growth factor of 0.5 |
+| `--heap-cap-mib N`, `--heap-cap-kib N` | cap the engine heap in MiB or KiB. A cap too small for startup reports `InternalError: out of memory` and exits with status 1 |
+| `--min-heap-mib N`, `--min-heap-kib N` | set the collector's minimum budget in MiB or KiB (default 1 MiB) |
+| `--gc-growth F` | bytes allocated between collections per live byte (positive finite number, default 2) |
 | `--stack-limit N` | the number of registers the register file may hold |
 | `--gc-stats` | print the collector's statistics at exit |
 | `--memory-report` | print what every part of the runtime holds at exit |
 | `--disassemble` | print the register code of `file` and exit |
 
-[Errors and limits](./limits.md) explains the heap and collector settings, and [Optimizations](./optimizations.md) the register code that `--disassemble` prints.
+Explicit budget settings override `--low-memory` in either order. Use `qjs --compact-growth --memory-report -q` to inspect the initial heap. [Errors and limits](./limits.md) explains the heap and collector settings, and [Optimizations](./optimizations.md) the register code that `--disassemble` prints.
 
 ## Differences from QuickJS's qjs
 
 | QuickJS's `qjs` | quickjs-oxide's `qjs` |
 | --- | --- |
 | `--std` makes the `std` and `os` modules available | `--std` defines the `load` and `read` globals |
-| `--memory-limit n` | `--heap-cap-mib N` |
+| `--memory-limit n` | `--heap-cap-mib N` or `--heap-cap-kib N` |
 | `-d` (memory usage at exit) | `--memory-report` |
 | `-i` (interactive mode), `-I` (include a file), `--strict`, `-T` (trace allocations), `--stack-size n` | not available |
 | an unknown option exits with status 1 | an unknown option exits with status 2 |

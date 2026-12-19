@@ -1013,6 +1013,56 @@ fn a_heap_cap_surfaces_as_out_of_memory() {
 }
 
 #[test]
+fn a_small_heap_runs_js_with_compact_growth_even_at_the_default_gc_budget() {
+    use quickjs_oxide::engine::api::core::RuntimeConfig;
+
+    let cap = 160 << 10;
+    let mut gc_only = RuntimeConfig::low_memory();
+    gc_only.options.heap.max_bytes = cap;
+    gc_only.compact_growth = false;
+    assert!(matches!(
+        Runtime::try_with_config(gc_only),
+        Err(RuntimeError::OutOfMemory)
+    ));
+    for mut config in [RuntimeConfig::default(), RuntimeConfig::low_memory()] {
+        config.options.heap.max_bytes = cap;
+        config.compact_growth = true;
+        let runtime = Runtime::try_with_config(config).unwrap();
+        let context = runtime.context();
+        let result = context.eval("(() => { const p = {x: 40, y: 2}; return p.x + p.y })()");
+        assert_eq!(result.unwrap(), Value::Int(42));
+        assert!(runtime.memory_report().unwrap().reserved_bytes() <= cap);
+    }
+}
+
+#[test]
+fn a_small_heap_reports_oom_for_script_constants_and_can_retry() {
+    use quickjs_oxide::engine::api::core::RuntimeConfig;
+    let mut config = RuntimeConfig::low_memory();
+    config.options.heap.max_bytes = 160 << 10;
+    let runtime = Runtime::try_with_config(config).unwrap();
+    let context = runtime.context();
+    let script = format!("'{}'", "x".repeat(64 << 10));
+    assert_eq!(context.eval(&script), Err(RuntimeError::OutOfMemory));
+    assert_eq!(
+        runtime.disassemble(script.as_bytes(), "test.js"),
+        Err(RuntimeError::OutOfMemory)
+    );
+    assert_eq!(context.eval("40 + 2").unwrap(), Value::Int(42));
+}
+
+#[test]
+fn a_host_can_handle_an_impossible_heap_at_startup() {
+    use quickjs_oxide::engine::api::core::{RuntimeConfig, SystemHost};
+    let mut config = RuntimeConfig::default();
+    config.options.heap.max_bytes = 1;
+    assert!(matches!(
+        Runtime::try_with_host_config(SystemHost, config),
+        Err(RuntimeError::OutOfMemory)
+    ));
+}
+
+#[test]
 fn memory_report_counts_a_known_graph() {
     let (runtime, context) = runtime();
     runtime.run_gc().unwrap();

@@ -5,6 +5,88 @@ use super::super::table::Table;
 use super::*;
 
 #[test]
+fn cap_includes_the_bitmaps_of_a_growing_arena() {
+    let mut heap = Heap::default();
+    let baseline = heap.bytes();
+    heap.gc.limits.max_bytes = baseline + heap.symbols.growth_bytes(1);
+    assert_eq!(heap.alloc_symbol(None, true), Err(HeapError::OutOfMemory));
+    assert_eq!(heap.bytes(), baseline);
+
+    let predicted = heap.growth_bytes(&Need {
+        symbols: 1,
+        ..Need::default()
+    });
+    heap.gc.limits.max_bytes = baseline + predicted;
+    heap.alloc_symbol(None, true).unwrap();
+    assert_eq!(heap.bytes(), baseline + predicted);
+}
+
+#[test]
+fn an_explicit_collection_does_not_push_a_full_heap_over_the_cap() {
+    let mut heap = Heap::default();
+    let anchor = heap.alloc_array(None, 256).unwrap();
+    heap.roots().push(Value::object(anchor));
+    heap.gc.limits.max_bytes = heap.bytes();
+    heap.collect();
+    assert!(heap.bytes() <= heap.gc.limits.max_bytes);
+    assert!(heap.is_live(Value::object(anchor)));
+    heap.verify();
+}
+
+#[test]
+fn compact_growth_survives_manual_gc_and_budget_resets() {
+    let mut heap = Heap::default();
+    heap.gc.room.compact_growth = true;
+    let reserved = heap.bytes();
+    heap.gc.configure(128 << 10, 0.5, reserved);
+    heap.set_gc_manual(true);
+    heap.collect();
+    heap.set_gc_manual(false);
+    for _ in 0..9 {
+        let symbol = heap.alloc_symbol(None, true).unwrap();
+        heap.roots().push(Value::symbol(symbol));
+    }
+    // Compact capacity grows 4, 8, 12. Default capacity would reach 16.
+    assert_eq!(heap.symbols.growth_for(3, &heap.gc.room), 0);
+    assert!(heap.symbols.growth_for(4, &heap.gc.room) > 0);
+}
+
+#[test]
+fn cap_counts_named_slots_and_elements_as_separate_allocations() {
+    let mut heap = Heap::default();
+    let anchor = heap.alloc_array(None, 24).unwrap();
+    heap.roots().push(Value::object(anchor));
+    heap.collect();
+    heap.gc.limits.max_bytes = heap.bytes();
+    // Eight slots remain. Five named slots need eight, plus three elements.
+    assert_eq!(
+        heap.alloc_object_with_elements(ObjectKind::Ordinary, None, 5, 3),
+        Err(HeapError::OutOfMemory)
+    );
+    assert_eq!(heap.values.total_slots(), 24);
+    assert!(heap.bytes() <= heap.gc.limits.max_bytes);
+}
+
+#[test]
+fn cap_rejects_unrepresentable_ranges_without_changing_the_object() {
+    let mut heap = Heap::new(HeapLimits {
+        max_bytes: 64 << 10,
+    });
+    let array = heap.alloc_array(None, 4).unwrap();
+    heap.roots().push(Value::object(array));
+    assert_eq!(
+        heap.alloc_array(None, u32::MAX),
+        Err(HeapError::OutOfMemory)
+    );
+    assert_eq!(
+        heap.set_element(array, u32::MAX, Value::TRUE),
+        Err(HeapError::OutOfMemory)
+    );
+    assert_eq!(heap.array_length(array), 0);
+    heap.verify();
+}
+
+#[test]
 fn symbol_keeps_an_unflattened_rope_description_and_its_halves() {
     let mut heap = Heap::default();
     let left = heap.alloc_string("left").unwrap();
