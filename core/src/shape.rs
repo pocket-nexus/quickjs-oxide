@@ -520,16 +520,23 @@ impl Heap {
         if let Some(dictionary) = &record.dictionary {
             return dictionary.find(key);
         }
-        if record.count > TABLE_THRESHOLD
-            && let Some(table) = record
-                .table
-                .get()
-                .map(Box::as_ref)
-                .or_else(|| self.build_table(record))
-        {
-            return table.get(&key).copied();
+        if record.count > TABLE_THRESHOLD {
+            return match record.table.get() {
+                Some(table) => table.get(&key).copied(),
+                None => self.lookup_unindexed(record, key),
+            };
         }
         self.lookup_transition_chain(record, key)
+    }
+
+    // Isolate the allocating path so the small-shape walk can keep the
+    // arena bounds and base pointer across every step of the chain.
+    #[inline(never)]
+    fn lookup_unindexed(&self, record: &Shape, key: PropertyKey) -> Option<(u32, PropertyFlags)> {
+        match self.build_table(record) {
+            Some(table) => table.get(&key).copied(),
+            None => self.lookup_transition_chain(record, key),
+        }
     }
 
     #[inline]
