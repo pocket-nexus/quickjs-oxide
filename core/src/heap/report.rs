@@ -110,8 +110,8 @@ pub struct MemoryReport {
     pub threshold: usize,
     /// The reserved-bytes budget the last collection set.
     pub budget: usize,
-    /// Bytes of the tables beside the arenas: the ropes' halves, the atom
-    /// table and the inline caches.
+    /// Bytes of the tables beside the arenas: the ropes' halves, shape
+    /// lookups, the atom table and the inline caches.
     pub table_bytes: usize,
     /// The heap cap in bytes; `usize::MAX` for none.
     pub cap: usize,

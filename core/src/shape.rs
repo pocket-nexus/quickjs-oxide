@@ -2,7 +2,7 @@
 //!
 //! A transition shape describes one property added on top of its parent; the
 //! tree has one root per `(prototype, kind)`. Lookup walks `parent` for eight
-//! properties or fewer and otherwise uses a table built on first lookup.
+//! properties or fewer. Larger shapes cache a lookup table when it fits.
 //! Transition shapes are immutable and shared; reconfiguring a property or
 //! changing the prototype replays the object's keys from another root, so the
 //! slots keep their positions.
@@ -314,6 +314,13 @@ impl Dictionary {
     }
 }
 
+type LookupTable = FxHashMap<PropertyKey, (u32, PropertyFlags)>;
+
+/// The boxed map itself and its bucket allocation. The pointer is in Shape.
+pub(crate) fn lookup_bytes(table: &LookupTable) -> usize {
+    size_of::<LookupTable>() + table.allocation_size()
+}
+
 pub struct Shape {
     /// Transition-tree parent; `None` for roots and dictionary shapes.
     pub parent: Option<ShapeId>,
@@ -329,9 +336,9 @@ pub struct Shape {
     pub prototype: Option<ObjectId>,
     pub kind: ObjectKind,
     pub transitions: Transitions,
-    /// Key → (slot, flags), built on the first lookup past
-    /// [`TABLE_THRESHOLD`] properties.
-    pub table: OnceCell<Box<FxHashMap<PropertyKey, (u32, PropertyFlags)>>>,
+    /// Key → (slot, flags), built on demand past [`TABLE_THRESHOLD`]
+    /// properties if the heap cap permits it.
+    pub table: OnceCell<Box<LookupTable>>,
     /// The prototype's validity cell as last seen, or [`NONE`].
     pub validity: ValidityCellId,
     pub dictionary: Option<Box<Dictionary>>,
@@ -462,34 +469,74 @@ impl Heap {
         child
     }
 
-    fn build_table(&self, shape: ShapeId) -> FxHashMap<PropertyKey, (u32, PropertyFlags)> {
-        let mut current = self.shapes.get(shape.0);
-        let mut table = FxHashMap::default();
-        table.reserve(current.count as usize);
+    /// A read cannot collect or throw to make room for an optional cache.
+    /// A miss here falls back to the parent chain and can retry on a later read.
+    #[inline(never)]
+    fn build_table<'a>(&self, record: &'a Shape) -> Option<&'a LookupTable> {
+        let count = record.count as usize;
+        let limit = self.gc.limits.max_bytes;
+        let remaining = if limit == usize::MAX {
+            usize::MAX
+        } else {
+            let remaining = limit.saturating_sub(self.bytes());
+            // hashbrown 0.17 uses 7/8 load with power-of-two buckets, one
+            // control byte per bucket and up to 16 trailing control bytes.
+            // Above eight keys, the bucket array is already 16-byte aligned.
+            let buckets = (count * 8 / 7).next_power_of_two();
+            let entry = size_of::<(PropertyKey, (u32, PropertyFlags))>();
+            let bound = size_of::<LookupTable>() + buckets * (entry + 1) + 16;
+            if bound > remaining {
+                return None;
+            }
+            remaining
+        };
+        let mut table = LookupTable::default();
+        table.try_reserve(count).ok()?;
+        let mut current = record;
         while current.count > 0 {
             table.insert(current.key, (current.slot, current.flags));
             current = self
                 .shapes
                 .get(current.parent.expect("non-root shape has a parent").0);
         }
-        table
+        // Charge the actual allocation, even if the backing map changes.
+        let bytes = lookup_bytes(&table);
+        if bytes > remaining {
+            return None;
+        }
+        Some(record.table.get_or_init(|| {
+            self.shape_table_bytes
+                .set(self.shape_table_bytes.get() + bytes);
+            Box::new(table)
+        }))
     }
 
     /// Looks `key` up in one shape.
-    #[inline]
+    // Keep the dictionary, cache and parent-chain paths out of the small
+    // lookup_own wrapper so it can inline into property reads.
+    #[inline(never)]
     pub fn shape_lookup(&self, shape: ShapeId, key: PropertyKey) -> Option<(u32, PropertyFlags)> {
         let record = self.shapes.get(shape.0);
         if let Some(dictionary) = &record.dictionary {
             return dictionary.find(key);
         }
         if record.count > TABLE_THRESHOLD {
-            return record
-                .table
-                .get_or_init(|| Box::new(self.build_table(shape)))
-                .get(&key)
-                .copied();
+            return match record.table.get() {
+                Some(table) => table.get(&key).copied(),
+                None => self.lookup_unindexed(record, key),
+            };
         }
         self.lookup_transition_chain(record, key)
+    }
+
+    // Isolate the allocating path so the small-shape walk can keep the
+    // arena bounds and base pointer across every step of the chain.
+    #[inline(never)]
+    fn lookup_unindexed(&self, record: &Shape, key: PropertyKey) -> Option<(u32, PropertyFlags)> {
+        match self.build_table(record) {
+            Some(table) => table.get(&key).copied(),
+            None => self.lookup_transition_chain(record, key),
+        }
     }
 
     #[inline]
@@ -559,6 +606,34 @@ impl Heap {
     #[inline]
     pub fn lookup_own(&self, object: ObjectId, key: PropertyKey) -> Option<(u32, PropertyFlags)> {
         self.shape_lookup(self.objects.get(object.0).shape, key)
+    }
+
+    /// A missing descriptor often precedes an addition. Indexing the old
+    /// shape on that miss would retain a table for every prefix of the object.
+    /// A hit can still populate the cache for repeated reads and updates.
+    #[inline]
+    pub(crate) fn lookup_own_for_write(
+        &self,
+        object: ObjectId,
+        key: PropertyKey,
+    ) -> Option<(u32, PropertyFlags)> {
+        let id = self.shape_of(object);
+        let shape = self.shape(id);
+        if shape.count > TABLE_THRESHOLD && !shape.has_table() {
+            // Repeated construction of the same layout follows an existing
+            // transition. Its key is necessarily absent on the parent.
+            if shape
+                .transitions
+                .find(key, PropertyFlags::DEFAULT)
+                .is_some()
+            {
+                return None;
+            }
+            let found = self.lookup_transition_chain(shape, key)?;
+            self.build_table(shape);
+            return Some(found);
+        }
+        self.shape_lookup(id, key)
     }
 
     /// Whether `object` is a pending closure: a function whose shape has more

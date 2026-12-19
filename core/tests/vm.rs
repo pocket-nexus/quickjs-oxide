@@ -47,6 +47,42 @@ fn key(runtime: &mut Runtime, name: &str) -> PropertyKey {
 }
 
 #[test]
+fn named_writes_do_not_index_intermediate_shapes() {
+    for op in [Opcode::SetField, Opcode::DefineField] {
+        let mut runtime = runtime();
+        let keys: Vec<_> = (0..16)
+            .map(|i| {
+                runtime
+                    .heap_mut()
+                    .property_key_pinned(&format!("p{i}"))
+                    .unwrap()
+            })
+            .collect();
+        let unit = publish(&mut runtime, layout(3), |b| {
+            b.a_count(Opcode::NewObject, 1, 0);
+            for (i, &key) in keys.iter().enumerate() {
+                b.a_int(Opcode::LoadInt, 2, i as i32);
+                b.ab_key(op, 1, 2, key);
+            }
+            b.a(Opcode::Return, 1);
+        });
+        // Exercise both first-time additions and reuse of the transitions.
+        for _ in 0..2 {
+            let object = run(&mut runtime, unit).unwrap().as_object().unwrap();
+            let heap = runtime.heap();
+            let mut id = heap.shape_of(object);
+            for (i, &key) in keys.iter().enumerate().rev() {
+                let shape = heap.shape(id);
+                assert_eq!(shape.key, key);
+                assert_eq!(heap.get_slot(object, shape.slot), Value::int32(i as i32));
+                assert!(!shape.has_table(), "{op:?}, {} properties", shape.count);
+                id = shape.parent.unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn wide_registers_shuttle_above_the_window() {
     let mut runtime = runtime();
     let root = publish(&mut runtime, layout(300), |b| {
