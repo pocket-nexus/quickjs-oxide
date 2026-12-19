@@ -512,7 +512,9 @@ impl Heap {
     }
 
     /// Looks `key` up in one shape.
-    #[inline]
+    // Keep the dictionary, cache and parent-chain paths out of the small
+    // lookup_own wrapper so it can inline into property reads.
+    #[inline(never)]
     pub fn shape_lookup(&self, shape: ShapeId, key: PropertyKey) -> Option<(u32, PropertyFlags)> {
         let record = self.shapes.get(shape.0);
         if let Some(dictionary) = &record.dictionary {

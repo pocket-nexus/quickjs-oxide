@@ -129,17 +129,24 @@ fn shared_shape_lookup_table_is_charged_once_until_the_last_owner_dies() {
     let shape = heap.shape_of(a);
     assert_eq!(shape, heap.shape_of(b));
     let before = runtime.memory_report();
-    let used = heap.used_bytes();
     let key = PropertyKey::index(7).unwrap();
     assert_eq!(heap.lookup_own(a, key), Some((7, PropertyFlags::DEFAULT)));
     let table = heap.shape(shape).table.get().unwrap();
     let bytes = size_of_val(table.as_ref()) + table.allocation_size();
     assert_eq!(heap.bytes(), before.reserved_bytes() + bytes);
-    assert_eq!(heap.used_bytes(), used + bytes);
     assert_eq!(heap.lookup_own(b, key), Some((7, PropertyFlags::DEFAULT)));
     let after = runtime.memory_report();
     assert_eq!(after.table_bytes, before.table_bytes + bytes);
     assert_eq!(after.reserved_bytes(), heap.bytes());
+
+    // A lookup builds a side table. It must not change the live records
+    // used to decide how much to allocate before the next collection.
+    runtime.run_gc();
+    let cached = runtime.memory_report();
+    assert_eq!(cached.threshold, before.threshold);
+    assert_eq!(cached.gc.live_bytes, before.gc.live_bytes);
+    assert_eq!(runtime.heap().used_bytes(), before.gc.live_bytes);
+    assert_eq!(cached.table_bytes, after.table_bytes);
 
     runtime.release(hold_a);
     runtime.run_gc();

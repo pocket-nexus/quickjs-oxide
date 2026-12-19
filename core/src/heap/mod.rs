@@ -306,8 +306,7 @@ impl Heap {
     }
 
     /// Bytes reserved by every arena, the value heap and the tables beside
-    /// them (the ropes' halves, the atom table, the inline caches): what the
-    /// cap limits and the budget bounds.
+    /// them (see [`Self::table_bytes`]). The cap limits this total.
     pub fn bytes(&self) -> usize {
         self.objects.bytes()
             + self.shapes.bytes()
@@ -334,11 +333,11 @@ impl Heap {
             + self.ics.bytes()
     }
 
-    /// Bytes held by live records and live value ranges.
+    /// Bytes held by live records and live value ranges. Side tables count
+    /// toward the cap without increasing the live set used for GC growth.
     pub fn used_bytes(&self) -> usize {
         self.objects.used_bytes()
             + self.shapes.used_bytes()
-            + self.shape_table_bytes.get()
             + self.strings.used_bytes()
             + self.rope_bytes.get()
             + self.symbols.used_bytes()

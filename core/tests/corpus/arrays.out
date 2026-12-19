@@ -5,6 +5,7 @@
 4 [ [ 1, 2 ], [ 3, [Array] ] ] 2
 [ 1, "two", null, undefined, true, { x: 1 } ]
 1000001 far undefined
+2 7 42 far
 2 20 undefined
 15
 [ [ 0, 1, 2 ], [ 3, 4, 5 ], [ 6, 7, 8 ] ]

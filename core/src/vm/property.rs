@@ -49,22 +49,16 @@ fn own_or_pending(
     object: ObjectId,
     key: PropertyKey,
 ) -> Result<Option<Found>, Pending> {
-    match key.kind() {
-        KeyKind::Index(index) => {
-            let value = heap.get_element(object, index);
-            if !value.is_empty() {
-                return Ok(Some(Found::Data(value)));
-            }
-            if let Some(cell) = super::arguments::mapped_cell(heap, object, index) {
-                return Ok(Some(Found::Data(heap.scope_get(cell, 0, 0))));
-            }
+    if let KeyKind::Index(index) = key.kind() {
+        let value = heap.get_element(object, index);
+        if !value.is_empty() {
+            return Ok(Some(Found::Data(value)));
         }
-        KeyKind::String(id) if id == names.length => {
-            if heap.object_kind(object) == ObjectKind::Array {
-                return Ok(Some(Found::Data(length_value(heap.array_length(object)))));
-            }
+        if let Some(cell) = super::arguments::mapped_cell(heap, object, index) {
+            return Ok(Some(Found::Data(heap.scope_get(cell, 0, 0))));
         }
-        _ => {}
+    } else if key == Names::key(names.length) && heap.object_kind(object) == ObjectKind::Array {
+        return Ok(Some(Found::Data(length_value(heap.array_length(object)))));
     }
     let Some((slot, property)) = heap.lookup_own(object, key) else {
         return Ok(None);
