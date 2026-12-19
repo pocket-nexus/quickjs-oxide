@@ -489,6 +489,15 @@ impl Heap {
                 .get(&key)
                 .copied();
         }
+        self.lookup_transition_chain(record, key)
+    }
+
+    #[inline]
+    fn lookup_transition_chain(
+        &self,
+        record: &Shape,
+        key: PropertyKey,
+    ) -> Option<(u32, PropertyFlags)> {
         let mut current = record;
         while current.count > 0 {
             if current.key == key {
@@ -726,9 +735,17 @@ impl Heap {
         let shape = self.shapes.get(header.shape.0);
         let (count, width) = (shape.count, shape.width);
         let known = shape.transitions.find(key, flags);
-        // A known transition proves the key is absent; otherwise check.
-        if known.is_none() && self.shape_lookup(header.shape, key).is_some() {
-            return Err(HeapError::DuplicateKey);
+        // A known transition proves the key is absent. Otherwise reuse a
+        // table or walk at most DICTIONARY_THRESHOLD entries, so growing an
+        // object doesn't build a table for every intermediate shape.
+        if known.is_none() {
+            let duplicate = match shape.table.get() {
+                Some(table) => table.contains_key(&key),
+                None => self.lookup_transition_chain(shape, key).is_some(),
+            };
+            if duplicate {
+                return Err(HeapError::DuplicateKey);
+            }
         }
         let keep = [Value::object(object), key.to_value(), values[0], values[1]];
         if count >= DICTIONARY_THRESHOLD {
