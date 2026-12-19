@@ -49,22 +49,16 @@ fn own_or_pending(
     object: ObjectId,
     key: PropertyKey,
 ) -> Result<Option<Found>, Pending> {
-    match key.kind() {
-        KeyKind::Index(index) => {
-            let value = heap.get_element(object, index);
-            if !value.is_empty() {
-                return Ok(Some(Found::Data(value)));
-            }
-            if let Some(cell) = super::arguments::mapped_cell(heap, object, index) {
-                return Ok(Some(Found::Data(heap.scope_get(cell, 0, 0))));
-            }
+    if let KeyKind::Index(index) = key.kind() {
+        let value = heap.get_element(object, index);
+        if !value.is_empty() {
+            return Ok(Some(Found::Data(value)));
         }
-        KeyKind::String(id) if id == names.length => {
-            if heap.object_kind(object) == ObjectKind::Array {
-                return Ok(Some(Found::Data(length_value(heap.array_length(object)))));
-            }
+        if let Some(cell) = super::arguments::mapped_cell(heap, object, index) {
+            return Ok(Some(Found::Data(heap.scope_get(cell, 0, 0))));
         }
-        _ => {}
+    } else if key == Names::key(names.length) && heap.object_kind(object) == ObjectKind::Array {
+        return Ok(Some(Found::Data(length_value(heap.array_length(object)))));
     }
     let Some((slot, property)) = heap.lookup_own(object, key) else {
         return Ok(None);
@@ -501,7 +495,7 @@ pub(crate) fn set_cached(
     let header = *heap.header(object);
     let before = header.shape;
     let plain = !header.has(flags::DICTIONARY);
-    let own = heap.lookup_own(object, key);
+    let own = heap.lookup_own_for_write(object, key);
     // An add is cacheable only if the write consults no setter and no
     // read-only property on the chain, decided before it runs: a setter may
     // itself add the key.
@@ -521,25 +515,24 @@ pub(crate) fn set_cached(
                 == flags::EXTENSIBLE =>
         {
             let after = heap.shape_of(object);
-            match heap.lookup_own(object, key) {
-                Some((slot, property))
-                    if !heap.is_dictionary(object)
-                        && property == PropertyFlags::DEFAULT
-                        && heap.shape(after).parent == Some(before) =>
-                {
-                    // The object is in a register; the cell guards the
-                    // chain the write consulted.
-                    match heap.validity_cell(object) {
-                        Ok(cell) => Some(IcEntry {
-                            w0: before.index(),
-                            w1: after.index(),
-                            w2: slot,
-                            w3: cell.index(),
-                        }),
-                        Err(_) => None,
-                    }
-                }
-                _ => None,
+            // A direct transition already records the new property's slot.
+            // Looking it up again would build a table just to fill this IC.
+            let shape = heap.shape(after);
+            if shape.parent == Some(before)
+                && shape.key == key
+                && shape.flags == PropertyFlags::DEFAULT
+            {
+                let slot = shape.slot;
+                // The object is in a register. The cell guards the chain
+                // the write consulted.
+                heap.validity_cell(object).ok().map(|cell| IcEntry {
+                    w0: before.index(),
+                    w1: after.index(),
+                    w2: slot,
+                    w3: cell.index(),
+                })
+            } else {
+                None
             }
         }
         _ => None,
@@ -726,7 +719,7 @@ pub(crate) fn set_on(
         }
         _ => {}
     }
-    if let Some((slot, property)) = heap.lookup_own(object, key) {
+    if let Some((slot, property)) = heap.lookup_own_for_write(object, key) {
         if property.has(PropertyFlags::AUTOINIT) {
             return set_pending(cx, object, key, value, strict);
         }
@@ -976,7 +969,7 @@ pub(crate) fn define(
     if header.kind.is_exotic() || !header.has(flags::EXTENSIBLE) {
         return define_slow(cx, object, key, value);
     }
-    if let Some((slot, property)) = heap.lookup_own(object, key) {
+    if let Some((slot, property)) = heap.lookup_own_for_write(object, key) {
         if property == PropertyFlags::DEFAULT {
             heap.set_slot(object, slot, value);
             return Ok(());
@@ -1020,7 +1013,8 @@ pub(crate) fn define_accessor(
 ) -> Result<(), Throw> {
     super::object::materialize(cx, object)?;
     let heap = &mut *cx.heap;
-    if let Some((slot, property)) = heap.lookup_own(object, key)
+    let own = heap.lookup_own_for_write(object, key);
+    if let Some((slot, property)) = own
         && property.has(PropertyFlags::ACCESSOR)
     {
         heap.set_slot(object, slot + u32::from(setter), function);
@@ -1029,7 +1023,7 @@ pub(crate) fn define_accessor(
     let mark = heap.roots().mark();
     heap.roots().push(function);
     let result = (|| {
-        if heap.lookup_own(object, key).is_some() {
+        if own.is_some() {
             heap.delete_property(object, key)?;
         }
         let (getter, setter) = if setter {

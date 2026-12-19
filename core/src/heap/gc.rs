@@ -906,7 +906,12 @@ impl Heap {
         values.finish_sweep();
         freed += self.payloads.functions.sweep(|_, _| {});
         freed += self.payloads.internals.sweep(|_, _| {});
-        freed += self.shapes.sweep(|_, _| {});
+        let shape_table_bytes = &self.shape_table_bytes;
+        freed += self.shapes.sweep(|_, shape| {
+            if let Some(table) = shape.table.get() {
+                shape_table_bytes.set(shape_table_bytes.get() - crate::shape::lookup_bytes(table));
+            }
+        });
         let ics = &mut self.ics;
         self.code.sweep(|unit| ics.release(unit));
         self.regexps.sweep();

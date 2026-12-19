@@ -127,6 +127,8 @@ pub struct Heap {
     pub(crate) holey: crate::heap::hash::FxHashSet<u32>,
     /// Every module record: modules live as long as the runtime.
     pub(crate) modules: Vec<Value>,
+    /// Lazy property lookup tables, shared by objects with the same shape.
+    pub(crate) shape_table_bytes: core::cell::Cell<usize>,
     /// Bytes of flattened ropes (the arena counts a rope as empty).
     pub(crate) rope_bytes: core::cell::Cell<usize>,
     /// Each unflattened rope's two halves, by string index (kept out of
@@ -229,6 +231,7 @@ impl Heap {
             rejections: Vec::new(),
             holey: Default::default(),
             modules: Vec::new(),
+            shape_table_bytes: core::cell::Cell::new(0),
             rope_bytes: core::cell::Cell::new(0),
             ropes: FxHashMap::default(),
             html_dda: false,
@@ -303,8 +306,7 @@ impl Heap {
     }
 
     /// Bytes reserved by every arena, the value heap and the tables beside
-    /// them (the ropes' halves, the atom table, the inline caches): what the
-    /// cap limits and the budget bounds.
+    /// them (see [`Self::table_bytes`]). The cap limits this total.
     pub fn bytes(&self) -> usize {
         self.objects.bytes()
             + self.shapes.bytes()
@@ -322,15 +324,17 @@ impl Heap {
             + self.table_bytes()
     }
 
-    /// Bytes of the tables beside the arenas: the ropes' halves, the atom
-    /// table and the inline caches.
+    /// Bytes of the tables beside the arenas: the ropes' halves, shape
+    /// lookups, the atom table and the inline caches.
     pub fn table_bytes(&self) -> usize {
         self.ropes.capacity() * (size_of::<(u32, (StringId, StringId))>() + 1)
+            + self.shape_table_bytes.get()
             + self.atoms.bytes()
             + self.ics.bytes()
     }
 
-    /// Bytes held by live records and live value ranges.
+    /// Bytes held by live records and live value ranges. Side tables count
+    /// toward the cap without increasing the live set used for GC growth.
     pub fn used_bytes(&self) -> usize {
         self.objects.used_bytes()
             + self.shapes.used_bytes()

@@ -14,6 +14,10 @@ print(mixed);
 var sparse = [];
 sparse[1000000] = 'far';
 print(sparse.length, sparse[1000000], sparse[5]);
+function read(o, k) { return o[k]; }
+var named = Symbol('length');
+a[named] = 42;
+print(read(a, 'length'), read({length: 7}, 'length'), read(a, named), read(sparse, '1000000'));
 var idx = '2';
 print(a[idx - 1], [10, 20, 30]['1'], [1, 2][-1]);
 var sum = 0, arr = [4, 5, 6];
