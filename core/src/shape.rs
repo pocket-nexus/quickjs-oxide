@@ -601,6 +601,34 @@ impl Heap {
         self.shape_lookup(self.objects.get(object.0).shape, key)
     }
 
+    /// A missing descriptor often precedes an addition. Indexing the old
+    /// shape on that miss would retain a table for every prefix of the object.
+    /// A hit can still populate the cache for repeated reads and updates.
+    #[inline]
+    pub(crate) fn lookup_own_for_write(
+        &self,
+        object: ObjectId,
+        key: PropertyKey,
+    ) -> Option<(u32, PropertyFlags)> {
+        let id = self.shape_of(object);
+        let shape = self.shape(id);
+        if shape.count > TABLE_THRESHOLD && !shape.has_table() {
+            // Repeated construction of the same layout follows an existing
+            // transition. Its key is necessarily absent on the parent.
+            if shape
+                .transitions
+                .find(key, PropertyFlags::DEFAULT)
+                .is_some()
+            {
+                return None;
+            }
+            let found = self.lookup_transition_chain(shape, key)?;
+            self.build_table(shape);
+            return Some(found);
+        }
+        self.shape_lookup(id, key)
+    }
+
     /// Whether `object` is a pending closure: a function whose shape has more
     /// slots than its range, the `AUTOINIT` entries of
     /// [`Heap::pending_closure_shape`] not yet materialized.

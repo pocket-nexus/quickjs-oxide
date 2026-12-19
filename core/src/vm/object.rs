@@ -164,6 +164,22 @@ pub(crate) fn get_own_property(
     object: ObjectId,
     key: PropertyKey,
 ) -> Result<Option<Descriptor>, Throw> {
+    own_descriptor(cx, object, key, Lookup::Read)
+}
+
+// Only a write to this object can turn a miss into a new transition.
+// A read of an absent key still benefits from indexing the current shape.
+enum Lookup {
+    Read,
+    Write,
+}
+
+fn own_descriptor(
+    cx: &mut Cx<'_>,
+    object: ObjectId,
+    key: PropertyKey,
+    lookup: Lookup,
+) -> Result<Option<Descriptor>, Throw> {
     materialize_for(cx, object, key)?;
     match cx.heap.object_kind(object) {
         ObjectKind::Proxy => proxy::get_own_property(cx, object, key),
@@ -171,21 +187,21 @@ pub(crate) fn get_own_property(
             if let Some(descriptor) = string_index(cx, object, key)? {
                 return Ok(Some(descriptor));
             }
-            Ok(ordinary_get_own(cx, object, key))
+            Ok(ordinary_descriptor(cx, object, key, lookup))
         }
         ObjectKind::TypedArray => match typed::numeric_index(cx.heap, key) {
             Some(index) => Ok(typed::get_element(cx, object, index)?
                 .map(|value| Descriptor::data(value, true, true, true))),
-            None => Ok(ordinary_get_own(cx, object, key)),
+            None => Ok(ordinary_descriptor(cx, object, key, lookup)),
         },
         ObjectKind::ModuleNamespace => match module::namespace_position(cx, object, key) {
             Some(position) => {
                 let value = module::namespace_value(cx, object, position)?;
                 Ok(Some(Descriptor::data(value, true, true, false)))
             }
-            None => Ok(ordinary_get_own(cx, object, key)),
+            None => Ok(ordinary_descriptor(cx, object, key, lookup)),
         },
-        _ => Ok(ordinary_get_own(cx, object, key)),
+        _ => Ok(ordinary_descriptor(cx, object, key, lookup)),
     }
 }
 
@@ -227,6 +243,15 @@ pub(crate) fn ordinary_get_own(
     object: ObjectId,
     key: PropertyKey,
 ) -> Option<Descriptor> {
+    ordinary_descriptor(cx, object, key, Lookup::Read)
+}
+
+fn ordinary_descriptor(
+    cx: &Cx<'_>,
+    object: ObjectId,
+    key: PropertyKey,
+    lookup: Lookup,
+) -> Option<Descriptor> {
     let heap = &*cx.heap;
     match key.kind() {
         KeyKind::Index(index) => {
@@ -251,7 +276,10 @@ pub(crate) fn ordinary_get_own(
         }
         _ => {}
     }
-    let (slot, flags) = heap.lookup_own(object, key)?;
+    let (slot, flags) = match lookup {
+        Lookup::Read => heap.lookup_own(object, key),
+        Lookup::Write => heap.lookup_own_for_write(object, key),
+    }?;
     let first = heap.get_slot(object, slot);
     let second = if flags.has(PropertyFlags::ACCESSOR) {
         heap.get_slot(object, slot + 1)
@@ -397,7 +425,7 @@ pub(crate) fn ordinary_define(
     descriptor: &Descriptor,
 ) -> Result<bool, Throw> {
     materialize(cx, object)?;
-    let current = ordinary_get_own(cx, object, key);
+    let current = ordinary_descriptor(cx, object, key, Lookup::Write);
     let extensible = cx.heap.header(object).has(flags::EXTENSIBLE);
     if !compatible(cx, extensible, descriptor, current.as_ref()) {
         return Ok(false);
@@ -854,12 +882,17 @@ pub(crate) fn set(
     let mut current = object;
     let own = loop {
         materialize_for(cx, current, key)?;
+        let lookup = if receiver.as_object() == Some(current) {
+            Lookup::Write
+        } else {
+            Lookup::Read
+        };
         let descriptor = match cx.heap.object_kind(current) {
             ObjectKind::Proxy => return proxy::set(cx, current, key, value, receiver),
             ObjectKind::ModuleNamespace => return Ok(false),
             ObjectKind::StringWrapper => match string_index(cx, current, key)? {
                 Some(descriptor) => Some(descriptor),
-                None => ordinary_get_own(cx, current, key),
+                None => ordinary_descriptor(cx, current, key, lookup),
             },
             ObjectKind::TypedArray => match typed::numeric_index(cx.heap, key) {
                 Some(index) => {
@@ -872,9 +905,9 @@ pub(crate) fn set(
                     }
                     Some(Descriptor::data(Value::UNDEFINED, true, true, true))
                 }
-                None => ordinary_get_own(cx, current, key),
+                None => ordinary_descriptor(cx, current, key, lookup),
             },
-            _ => ordinary_get_own(cx, current, key),
+            _ => ordinary_descriptor(cx, current, key, lookup),
         };
         if let Some(descriptor) = descriptor {
             break Some(descriptor);
@@ -902,7 +935,7 @@ pub(crate) fn set(
     let mark = cx.heap.roots().mark();
     root(cx, value);
     root(cx, Value::object(receiver));
-    let result = (|| match get_own_property(cx, receiver, key)? {
+    let result = (|| match own_descriptor(cx, receiver, key, Lookup::Write)? {
         Some(existing) => {
             if existing.is_accessor() || existing.writable == Some(false) {
                 return Ok(false);

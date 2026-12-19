@@ -159,6 +159,83 @@ fn shared_shape_lookup_table_is_charged_once_until_the_last_owner_dies() {
 }
 
 #[test]
+fn embedded_writes_leave_room_for_the_final_lookup_table() {
+    use oxide_core::{PropertyDescriptor, RuntimeConfig, shape::DICTIONARY_THRESHOLD};
+
+    for define in [true, false] {
+        let mut config = RuntimeConfig::low_memory();
+        config.options.heap.max_bytes = 160 << 10;
+        let mut runtime = Runtime::with_config(config).unwrap();
+        let object = runtime.new_object().unwrap();
+        let handle = runtime.hold(Value::object(object));
+        let first = runtime.heap_mut().property_key_pinned("p0").unwrap();
+        for i in 0..DICTIONARY_THRESHOLD {
+            let key = runtime
+                .heap_mut()
+                .property_key_pinned(&format!("p{i}"))
+                .unwrap();
+            let parent = runtime.heap().shape_of(object);
+            let value = Value::int32(i as i32);
+            let added = if define {
+                let data = PropertyDescriptor {
+                    value: Some(value),
+                    writable: Some(true),
+                    enumerable: Some(true),
+                    configurable: Some(true),
+                    ..Default::default()
+                };
+                runtime.define_own_property(object, key, &data)
+            } else {
+                runtime.set(object, key, value, Value::object(object))
+            };
+            assert!(added.unwrap());
+            assert!(
+                !runtime.heap().shape(parent).has_table(),
+                "define={define}, {i} keys"
+            );
+        }
+        runtime.run_gc();
+        let full = runtime.heap().shape_of(object);
+        assert!(!runtime.heap().shape(full).has_table());
+        assert_eq!(
+            runtime.get(object, first, Value::object(object)).unwrap(),
+            Value::int32(0)
+        );
+        assert!(runtime.heap().shape(full).has_table());
+        assert!(runtime.heap().bytes() <= 160 << 10);
+        runtime.release(handle);
+    }
+}
+
+#[test]
+fn a_missing_descriptor_read_can_index_the_finished_shape() {
+    let mut runtime = Runtime::new(RuntimeOptions::default()).unwrap();
+    let object = runtime.new_object().unwrap();
+    let handle = runtime.hold(Value::object(object));
+    for i in 0..=oxide_core::shape::TABLE_THRESHOLD {
+        let key = runtime
+            .heap_mut()
+            .property_key_pinned(&format!("p{i}"))
+            .unwrap();
+        runtime
+            .heap_mut()
+            .add_property(object, key, PropertyFlags::DEFAULT, Value::TRUE)
+            .unwrap();
+    }
+    let id = runtime.heap().shape_of(object);
+    let absent = runtime.heap_mut().property_key_pinned("absent").unwrap();
+    assert!(!runtime.heap().shape(id).has_table());
+    let before = runtime.heap().bytes();
+    assert_eq!(runtime.get_own_property(object, absent).unwrap(), None);
+    assert!(runtime.heap().shape(id).has_table());
+    let after = runtime.heap().bytes();
+    assert!(after > before);
+    assert_eq!(runtime.get_own_property(object, absent).unwrap(), None);
+    assert_eq!(runtime.heap().bytes(), after);
+    runtime.release(handle);
+}
+
+#[test]
 fn lookup_at_the_cap_needs_no_cache_and_can_cache_later() {
     use oxide_core::shape::{DICTIONARY_THRESHOLD, TABLE_THRESHOLD};
 
