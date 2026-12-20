@@ -1039,6 +1039,41 @@ fn a_small_heap_runs_js_with_compact_growth_even_at_the_default_gc_budget() {
 }
 
 #[test]
+fn map_growth_throws_the_same_catchable_oom_and_can_retry_after_gc() {
+    use quickjs_oxide::engine::api::core::RuntimeConfig;
+    let mut config = RuntimeConfig::low_memory().with_lazy_builtins(true);
+    config.options.heap.max_bytes = 256 << 10;
+    let rt = Runtime::try_with_config(config).unwrap();
+    let ctx = rt.context();
+    let result = ctx.eval(
+        r#"
+        let held = new ArrayBuffer(64 * 1024);
+        let map = new Map(), i = 0, first, caught = 0;
+        for (; i < 16384; ++i) {
+            try { map.set(i, i + 1); }
+            catch (error) { first = error; break; }
+        }
+        for (let j = 0; j < 100; ++j) {
+            try { map.set(i, 42); }
+            catch (error) {
+                if (first === error && map.size === i && !map.has(i) &&
+                    map.get(i - 1) === i) ++caught;
+            }
+        }
+        held = null;
+        caught;
+    "#,
+    );
+    assert_eq!(result.unwrap(), Value::Int(100));
+    assert!(rt.memory_report().unwrap().reserved_bytes() <= config.options.heap.max_bytes);
+    rt.run_gc().unwrap();
+    assert_eq!(
+        ctx.eval("map.set(i, 42); map.get(i)").unwrap(),
+        Value::Int(42)
+    );
+}
+
+#[test]
 fn a_small_heap_reports_oom_for_script_constants_and_can_retry() {
     use quickjs_oxide::engine::api::core::RuntimeConfig;
     let mut config = RuntimeConfig::low_memory();

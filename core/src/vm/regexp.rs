@@ -6,7 +6,7 @@
 //! a `RegExp` object's payload names its program, a collection marks the
 //! programs of the live objects (and their two atoms), and sweeps the rest.
 
-use alloc::{borrow::ToOwned, string::String, vec::Vec};
+use alloc::vec::Vec;
 
 use oxide_regexp::CompiledRegExp;
 
@@ -48,29 +48,8 @@ fn program_bytes(program: &CompiledRegExp) -> usize {
 }
 
 impl RegExpStore {
-    /// The program for `(source, flags)`, compiled and stored on first use;
-    /// the compiler's diagnostic when the pattern or the flags are invalid.
-    /// It allocates nothing on the heap: the caller stores the index in a
-    /// `RegExp` object before its next allocation.
-    pub(crate) fn intern(
-        &mut self,
-        strings: &crate::heap::arena::Arena<crate::heap::string::StringRecord>,
-        source: StringId,
-        flags: StringId,
-    ) -> Result<u32, String> {
-        if let Some(&index) = self.index.get(&(source, flags)) {
-            return Ok(index);
-        }
-        let units = |id: StringId| -> Vec<u16> {
-            strings
-                .get(id.index())
-                .flat()
-                .expect("an atom is flat")
-                .units()
-                .collect()
-        };
-        let program = oxide_regexp::compile(&units(source), &units(flags))
-            .map_err(|error| oxide_regexp::javascript_compile_error_message(&error).to_owned())?;
+    /// Install a new program after its bytes have been admitted.
+    fn insert(&mut self, source: StringId, flags: StringId, program: CompiledRegExp) -> u32 {
         self.bytes += program_bytes(&program);
         self.live += 1;
         let entry = Some((RegExpRecord { source, flags }, program));
@@ -89,7 +68,7 @@ impl RegExpStore {
             }
         };
         self.index.insert((source, flags), index);
-        Ok(index)
+        index
     }
 
     #[track_caller]
@@ -231,22 +210,44 @@ pub(crate) fn regexp_object(
 }
 
 /// Gives `object` the program for `(source, flags)`: a `SyntaxError` when
-/// invalid. The program is compiled without allocating, so the object names
-/// it before any collection.
+/// invalid. Keep the old program installed until the replacement fits.
 pub(crate) fn set_program(
     cx: &mut Cx<'_>,
     object: crate::value::ObjectId,
     source: StringId,
     flags: StringId,
 ) -> Result<(), Throw> {
-    let heap = &mut *cx.heap;
-    match heap.regexps.intern(&heap.strings, source, flags) {
-        Ok(program) => {
-            heap.set_payload(object, program);
-            Ok(())
-        }
-        Err(message) => Err(error::throw(cx, ErrorKind::Syntax, &message)),
-    }
+    let index = if let Some(&index) = cx.heap.regexps.index.get(&(source, flags)) {
+        index
+    } else {
+        let units = |id: StringId| -> Vec<u16> {
+            cx.heap
+                .strings
+                .get(id.index())
+                .flat()
+                .expect("an atom is flat")
+                .units()
+                .collect()
+        };
+        let program = oxide_regexp::compile(&units(source), &units(flags)).map_err(|err| {
+            error::throw(
+                cx,
+                ErrorKind::Syntax,
+                oxide_regexp::javascript_compile_error_message(&err),
+            )
+        })?;
+        let keep = [
+            Value::object(object),
+            Value::string(source),
+            Value::string(flags),
+        ];
+        cx.heap
+            .charge(program_bytes(&program), &keep)
+            .map_err(|e| error::heap_error(cx, e))?;
+        cx.heap.regexps.insert(source, flags, program)
+    };
+    cx.heap.set_payload(object, index);
+    Ok(())
 }
 
 /// [`regexp_object`] with `prototype` (a subclass's, from `new.target`).
@@ -336,31 +337,68 @@ mod tests {
     }
 
     #[test]
+    fn failed_recompilation_preserves_the_old_program() {
+        use crate::{Intrinsic, Runtime, RuntimeOptions, Throw, Value};
+        let mut rt = Runtime::new(RuntimeOptions::default()).unwrap();
+        let flags = rt.heap_mut().intern_pinned("").unwrap();
+        let source = rt.heap_mut().intern_pinned("a").unwrap();
+        let next = rt.heap_mut().intern_pinned("(b|c)+").unwrap();
+        let re = super::regexp_object(&mut rt.cx(), source, flags).unwrap();
+        let root = rt.hold(re);
+        let object = re.as_object().unwrap();
+        rt.run_gc();
+        let old = rt.heap().header(object).payload;
+        let before = rt.memory_report();
+        rt.heap_mut().gc_mut().limits.max_bytes = before.reserved_bytes();
+        let oom = Throw(Value::object(rt.intrinsic(Intrinsic::OutOfMemoryError)));
+        assert_eq!(
+            super::set_program(&mut rt.cx(), object, next, flags),
+            Err(oom)
+        );
+        assert_eq!(rt.heap().header(object).payload, old);
+        assert_eq!(
+            rt.memory_report().code.regexp_bytes,
+            before.code.regexp_bytes
+        );
+        assert_eq!(rt.memory_report().code.regexp_programs, 1);
+        rt.heap_mut().gc_mut().limits.max_bytes = usize::MAX;
+        super::set_program(&mut rt.cx(), object, next, flags).unwrap();
+        assert_ne!(rt.heap().header(object).payload, old);
+        rt.release(root);
+        rt.run_gc();
+        assert_eq!(rt.memory_report().code.regexp_bytes, 0);
+    }
+
+    #[test]
     fn unmarked_programs_are_freed_and_their_keys_forgotten() {
-        let mut heap = crate::Heap::default();
-        let source = heap.intern("a+b").unwrap();
-        let other = heap.intern("c").unwrap();
-        let flags = heap.intern("g").unwrap();
-        let store = &mut heap.regexps;
-        let kept = store.intern(&heap.strings, source, flags).unwrap();
-        store.intern(&heap.strings, other, flags).unwrap();
-        assert_eq!(store.intern(&heap.strings, source, flags), Ok(kept));
-        assert_eq!(store.len(), 2);
-        let bytes = store.bytes();
-        store.clear_marks();
-        assert!(store.mark(kept).is_some());
-        assert!(store.mark(kept).is_none(), "marked once");
-        store.sweep();
+        use crate::{Runtime, RuntimeOptions};
+        let mut rt = Runtime::new(RuntimeOptions::default()).unwrap();
+        let source = rt.heap_mut().intern_pinned("a+b").unwrap();
+        let other = rt.heap_mut().intern_pinned("c").unwrap();
+        let flags = rt.heap_mut().intern_pinned("g").unwrap();
+        let re = super::regexp_object(&mut rt.cx(), source, flags).unwrap();
+        let root = rt.hold(re);
+        let object = re.as_object().unwrap();
+        let kept = rt.heap().header(object).payload;
+        super::set_program(&mut rt.cx(), object, source, flags).unwrap();
+        assert_eq!(rt.heap().header(object).payload, kept);
+        super::regexp_object(&mut rt.cx(), other, flags).unwrap();
+        assert_eq!(rt.heap().regexps.len(), 2);
+        let bytes = rt.heap().regexps.bytes();
+        rt.run_gc();
+        let store = &rt.heap().regexps;
         assert_eq!(store.len(), 1);
         assert!(store.bytes() < bytes);
         assert_eq!(store.get(kept).source, source);
         // The dropped pair compiles again on its next use.
-        let again = store.intern(&heap.strings, other, flags).unwrap();
-        assert_eq!(store.get(again).source, other);
+        let re = super::regexp_object(&mut rt.cx(), other, flags).unwrap();
+        let again = rt.heap().header(re.as_object().unwrap()).payload;
+        assert_eq!(rt.heap().regexps.get(again).source, other);
         assert_ne!(again, kept);
         assert!(
-            store.intern(&heap.strings, flags, source).is_err(),
+            super::regexp_object(&mut rt.cx(), flags, source).is_err(),
             "invalid flags"
         );
+        rt.release(root);
     }
 }

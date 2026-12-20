@@ -19,7 +19,9 @@
 use alloc::vec::Vec;
 
 use crate::bytecode::{CodeUnit, Opcode};
+use crate::heap::Heap;
 use crate::heap::arena::Arena;
+use crate::heap::growth::Growth;
 use crate::heap::object::{NONE, ObjectHeader, ObjectKind, flags};
 use crate::heap::string::StringRecord;
 use crate::heap::values::ValueHeap;
@@ -268,7 +270,60 @@ pub struct IcStore {
     stats: IcStats,
 }
 
+impl Heap {
+    /// Fills are optional and cannot collect: their guards are weak.
+    /// Keep the existing entry if a new row would exceed the cap.
+    pub(crate) fn record_field(&mut self, index: usize, fill: IcEntry) -> bool {
+        let current = self.ics.entry(index);
+        if current.is_filled()
+            && current.w0 != fill.w0
+            && self.ics.poly_row(index).is_none()
+            && !self.ics.prepare_row(index, self.cache_room())
+        {
+            return false;
+        }
+        self.ics.record(index, fill)
+    }
+
+    fn cache_room(&self) -> usize {
+        match self.gc.limits.max_bytes {
+            usize::MAX => usize::MAX,
+            cap => cap.saturating_sub(self.bytes()),
+        }
+    }
+
+    pub(crate) fn record_mega(&mut self, key: u32, fill: IcEntry) -> bool {
+        if self.ics.mega.is_empty() {
+            let table = Growth::for_len(&self.ics.mega, MEGA_ENTRIES);
+            if table.bytes > self.cache_room() || table.reserve(&mut self.ics.mega).is_err() {
+                return false;
+            }
+            self.ics
+                .mega
+                .resize(MEGA_ENTRIES, (EMPTY_TAG, NONE, IcEntry::EMPTY));
+        }
+        let index = IcStore::mega_index(fill.w0, key);
+        self.ics.mega[index] = (fill.w0, key, fill);
+        true
+    }
+}
+
 impl IcStore {
+    /// Reserve the row's return path too, so a collection or a transition
+    /// to megamorphic never has to grow the free list.
+    fn prepare_row(&mut self, index: usize, room: usize) -> bool {
+        let rows = self.poly.len() + usize::from(self.poly_free.is_empty());
+        let poly = Growth::for_len(&self.poly, rows);
+        let kinds = Growth::for_len(&self.poly_kinds, rows);
+        let free = Growth::for_len(&self.poly_free, rows);
+        let sites = Growth::for_len(&self.poly_sites, index + 1);
+        poly.bytes + kinds.bytes + free.bytes + sites.bytes <= room
+            && poly.reserve(&mut self.poly).is_ok()
+            && kinds.reserve(&mut self.poly_kinds).is_ok()
+            && free.reserve(&mut self.poly_free).is_ok()
+            && sites.reserve(&mut self.poly_sites).is_ok()
+    }
+
     /// Reserves the entries of a unit about to be published and sets its
     /// `ic_base`: the first free range that fits, else the end of the store.
     pub(crate) fn reserve(&mut self, unit: &mut CodeUnit) {
@@ -487,16 +542,6 @@ impl IcStore {
     pub(crate) fn mega_entry(&self, shape: u32, key: u32) -> Option<IcEntry> {
         let &(entry_shape, entry_key, entry) = self.mega.get(Self::mega_index(shape, key))?;
         (entry_shape == shape && entry_key == key).then_some(entry)
-    }
-
-    /// Records a megamorphic site's fill in the shared table.
-    pub(crate) fn record_mega(&mut self, key: u32, fill: IcEntry) {
-        if self.mega.is_empty() {
-            self.mega
-                .resize(MEGA_ENTRIES, (EMPTY_TAG, NONE, IcEntry::EMPTY));
-        }
-        let index = Self::mega_index(fill.w0, key);
-        self.mega[index] = (fill.w0, key, fill);
     }
 
     /// Whether site `index` is megamorphic.

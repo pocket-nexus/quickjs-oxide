@@ -124,6 +124,57 @@ fn an_own_read_fills_and_then_hits() {
 }
 
 #[test]
+fn a_full_heap_can_read_a_different_shape_without_growing_the_cache() {
+    let mut reader = Reader::new("x");
+    let first = reader.object(None);
+    reader.add(first, "x", 1);
+    let second = reader.object(None);
+    reader.add(second, "other", 3);
+    reader.add(second, "x", 2);
+    assert_eq!(reader.read(Value::object(first)), Value::int32(1));
+    reader.runtime.run_gc();
+    let cap = reader.runtime.heap().bytes();
+    let caches = reader.runtime.heap().ics().bytes();
+    reader.runtime.heap_mut().gc_mut().limits.max_bytes = cap;
+    assert_eq!(reader.read(Value::object(second)), Value::int32(2));
+    assert_eq!(reader.runtime.heap().ics().bytes(), caches);
+    assert!(reader.runtime.heap().bytes() <= cap);
+    reader.runtime.heap_mut().gc_mut().limits = HeapLimits::default();
+    assert_eq!(reader.read(Value::object(second)), Value::int32(2));
+    assert_eq!(reader.read(Value::object(first)), Value::int32(1));
+    assert_eq!(reader.entries().len(), 2);
+}
+
+#[test]
+fn a_megamorphic_read_can_skip_the_shared_table_at_the_cap() {
+    use oxide_core::vm::ic::{MEGA_TAG, POLY};
+    let mut reader = Reader::new("x");
+    let objects: Vec<_> = (0..POLY + 2)
+        .map(|index| {
+            let object = reader.object(None);
+            reader.add(object, &format!("p{index}"), 0);
+            reader.add(object, "x", index as i32);
+            object
+        })
+        .collect();
+    for (index, &object) in objects[..=POLY].iter().enumerate() {
+        assert_eq!(
+            reader.read(Value::object(object)),
+            Value::int32(index as i32)
+        );
+    }
+    assert_eq!(reader.entry().w0, MEGA_TAG);
+    let cap = reader.runtime.heap().bytes();
+    reader.runtime.heap_mut().gc_mut().limits.max_bytes = cap;
+    let last = Value::object(objects[POLY + 1]);
+    assert_eq!(reader.read(last), Value::int32(POLY as i32 + 1));
+    assert!(reader.runtime.heap().bytes() <= cap);
+    reader.runtime.heap_mut().gc_mut().limits = HeapLimits::default();
+    assert_eq!(reader.read(last), Value::int32(POLY as i32 + 1));
+    assert!(reader.runtime.heap().bytes() > cap);
+}
+
+#[test]
 fn a_shape_change_on_the_receiver_misses_and_refills() {
     let mut reader = Reader::new("x");
     let object = reader.object(None);
