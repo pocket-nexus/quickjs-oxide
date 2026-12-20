@@ -873,6 +873,7 @@ impl Heap {
         }
         self.prototypes.retain(|object, info| {
             if !objects.is_marked(object.0) {
+                self.dependent_bytes -= info.dependents.capacity() * size_of::<crate::ObjectId>();
                 return false;
             }
             info.dependents

@@ -23,14 +23,18 @@ pub(crate) struct MapGrowth<K, V> {
 
 impl<K: Hash + Eq, V> MapGrowth<K, V> {
     pub(crate) fn for_insert(map: &FxHashMap<K, V>) -> Result<Self, HeapError> {
-        if map.len() < map.capacity() {
+        Self::for_more(map, 1)
+    }
+
+    pub(crate) fn for_more(map: &FxHashMap<K, V>, additional: usize) -> Result<Self, HeapError> {
+        if additional <= map.capacity() - map.len() {
             return Ok(Self {
                 replacement: None,
                 bytes: 0,
             });
         }
         let mut next = FxHashMap::default();
-        next.try_reserve(map.len() + 1)
+        next.try_reserve(map.len() + additional)
             .map_err(|_| HeapError::OutOfMemory)?;
         let bytes = next.allocation_size().saturating_sub(map.allocation_size());
         Ok(Self {

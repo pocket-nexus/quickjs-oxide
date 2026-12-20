@@ -447,6 +447,29 @@ fn prototype_chain_reads_and_set_prototype() {
 }
 
 #[test]
+fn prototype_guards_pay_for_their_dependency_path_only_on_demand() {
+    let mut heap = Heap::default();
+    let base = held(&mut heap, None);
+    let child = held(&mut heap, Some(base));
+    let receiver = held(&mut heap, Some(child));
+    heap.collect();
+    let cap = heap.bytes();
+    let roots = heap.table_bytes();
+    heap.gc_mut().limits.max_bytes = cap;
+    assert_eq!(heap.validity_cell(receiver), Err(HeapError::OutOfMemory));
+    assert_eq!(heap.bytes(), cap);
+    heap.gc_mut().limits.max_bytes = usize::MAX;
+    let guard = heap.validity_cell(receiver).unwrap();
+    assert!(roots > 0);
+    assert!(heap.table_bytes() > roots);
+    assert!(heap.cell_is_valid(guard));
+    add(&mut heap, base, index(1));
+    assert!(!heap.cell_is_valid(guard));
+    let fresh = heap.validity_cell(receiver).unwrap();
+    assert!(heap.cell_is_valid(fresh));
+}
+
+#[test]
 fn validity_cells_invalidate_transitively() {
     let mut heap = Heap::default();
     let x = heap.property_key("x").unwrap();

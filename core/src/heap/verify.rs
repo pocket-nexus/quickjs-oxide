@@ -422,13 +422,17 @@ impl Heap {
                 format_args!("in the holey set"),
             );
         }
+        let mut dependent_bytes = 0;
         for (object, info) in &self.prototypes {
+            dependent_bytes += info.dependents.capacity() * size_of::<ObjectId>();
             value(
                 self,
                 Value::object(*object),
                 format_args!("a prototype with an info"),
             );
             for &dependent in &info.dependents {
+                assert_eq!(self.prototype_of(dependent), Some(*object));
+                assert!(self.prototypes.contains_key(&dependent));
                 value(
                     self,
                     Value::object(dependent),
@@ -444,6 +448,7 @@ impl Heap {
                 );
             }
         }
+        assert_eq!(dependent_bytes, self.dependent_bytes);
         for (&(prototype, kind), shape) in &self.shape_roots {
             if prototype != NONE {
                 value(

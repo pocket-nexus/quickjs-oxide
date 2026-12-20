@@ -11,8 +11,8 @@
 //! and insertion-ordered entry list. It is entered on deletion, past
 //! [`DICTIONARY_THRESHOLD`] properties, and always for the global object.
 //!
-//! Every object used as a prototype has a `PrototypeInfo`: a lazily created
-//! validity cell and the list of prototype objects that inherit from it. Any
+//! Only guarded prototype chains need `PrototypeInfo` records, with a
+//! validity cell and the list of guarded objects that inherit from it. Any
 //! change to a prototype object clears its cell and, through the dependents
 //! lists, every cell downstream. A shape caches its prototype's cell; the
 //! prototype IC records `(holder, slot, cell)` and tests one boolean.
@@ -504,14 +504,19 @@ impl Heap {
     // ---- shape construction (raw: callers have passed a safepoint) ----
 
     #[inline]
-    pub(crate) fn root_shape(&mut self, prototype: Option<ObjectId>, kind: ObjectKind) -> ShapeId {
+    pub(crate) fn root_shape(
+        &mut self,
+        prototype: Option<ObjectId>,
+        kind: ObjectKind,
+        need: &Need,
+    ) -> ShapeId {
         let key = (prototype.map_or(NONE, |p| p.0), kind);
         if let Some((cached, shape)) = self.last_root
             && cached == key
         {
             return shape;
         }
-        self.root_shape_slow(prototype, kind, key)
+        self.root_shape_slow(prototype, kind, key, need)
     }
 
     #[inline(never)]
@@ -520,6 +525,7 @@ impl Heap {
         prototype: Option<ObjectId>,
         kind: ObjectKind,
         key: (u32, ObjectKind),
+        need: &Need,
     ) -> ShapeId {
         if let Some(&shape) = self.shape_roots.get(&key) {
             self.last_root = Some((key, shape));
@@ -528,11 +534,30 @@ impl Heap {
         if let Some(prototype) = prototype {
             self.ensure_prototype(prototype);
         }
+        // Root sharing is optional. Keep the caller's whole reservation
+        // available for the object, payload, value ranges and any replay.
+        let cache = if self.shape_roots.len() < self.shape_roots.capacity() {
+            true
+        } else if let Ok(table) = MapGrowth::for_insert(&self.shape_roots)
+            && (self.gc.limits.max_bytes == usize::MAX
+                || table.bytes
+                    <= self
+                        .remaining_bytes()
+                        .saturating_sub(self.growth_bytes(need))
+                        .saturating_sub(need.extra))
+        {
+            table.apply(&mut self.shape_roots);
+            true
+        } else {
+            false
+        };
         let shape = ShapeId(
             self.shapes
                 .alloc(Shape::root(prototype, kind), &mut self.gc.room),
         );
-        self.shape_roots.insert(key, shape);
+        if cache {
+            self.shape_roots.insert(key, shape);
+        }
         self.last_root = Some((key, shape));
         shape
     }
@@ -612,7 +637,7 @@ impl Heap {
     }
 
     /// Looks `key` up in one shape.
-    #[inline]
+    #[inline(never)]
     pub fn shape_lookup(&self, shape: ShapeId, key: PropertyKey) -> Option<(u32, PropertyFlags)> {
         let record = self.shapes.get(shape.0);
         if let Some(dictionary) = &record.dictionary {
@@ -769,7 +794,7 @@ impl Heap {
             ..Need::default()
         };
         self.safepoint(&need, &[Value::object(function)])?;
-        let mut shape = self.root_shape(self.prototype_of(function), ObjectKind::Function);
+        let mut shape = self.root_shape(self.prototype_of(function), ObjectKind::Function, &need);
         for (index, &(key, flags)) in entries.iter().enumerate() {
             shape = self.transition(
                 shape,
@@ -797,7 +822,7 @@ impl Heap {
             ..Need::default()
         };
         self.safepoint(&need, &[Value::object(function)])?;
-        let shape = self.root_shape(self.prototype_of(function), ObjectKind::Function);
+        let shape = self.root_shape(self.prototype_of(function), ObjectKind::Function, &need);
         let slots = self.values.alloc_slots(count, &mut self.gc.room);
         let header = self.objects.get_mut(function.0);
         header.shape = shape;
@@ -1267,7 +1292,7 @@ impl Heap {
         let proto_value = prototype.map_or(Value::UNDEFINED, Value::object);
         self.safepoint(&need, &[Value::object(object), proto_value])?;
         let kind = self.shapes.get(self.objects.get(object.0).shape.0).kind;
-        let mut shape = self.root_shape(prototype, kind);
+        let mut shape = self.root_shape(prototype, kind, &need);
         for (index, &(key, flags, slot)) in entries.iter().enumerate() {
             debug_assert_eq!(slot, self.shapes.get(shape.0).width);
             shape = self.transition(shape, key, flags, entries.len() - index - 1);
@@ -1312,14 +1337,9 @@ impl Heap {
             {
                 info.dependents.retain(|&dependent| dependent != object);
             }
-            if let Some(new) = prototype {
-                self.prototypes
-                    .entry(new)
-                    .or_default()
-                    .dependents
-                    .push(object);
-            }
-            self.invalidate(object);
+            // No cache on this subtree can survive the change. Register
+            // the path through the new parent on its next guarded lookup.
+            self.forget_chain(object);
         }
         Ok(())
     }
@@ -1392,36 +1412,99 @@ impl Heap {
 
     // ---- prototypes and validity cells ----
 
-    /// Flags `prototype` as used as a prototype and registers it with its own
-    /// prototype's dependents, up the chain.
-    pub(crate) fn ensure_prototype(&mut self, prototype: ObjectId) {
-        let header = self.objects.get_mut(prototype.0);
-        if header.has(flags::USED_AS_PROTOTYPE) {
+    /// Mark prototypes immediately for the indexed-write fast path. A
+    /// dependency list is useful only once a cache guards this chain.
+    pub(crate) fn ensure_prototype(&mut self, mut prototype: ObjectId) {
+        loop {
+            let header = self.objects.get_mut(prototype.0);
+            if header.has(flags::USED_AS_PROTOTYPE) {
+                return;
+            }
+            header.flags |= flags::USED_AS_PROTOTYPE;
+            let kind = header.kind;
+            if self.holes_writable
+                && (kind.is_exotic()
+                    || matches!(kind, ObjectKind::Arguments)
+                    || self.has_index_property(prototype))
+            {
+                self.holes_writable = false;
+            }
+            let Some(parent) = self.prototype_of(prototype) else {
+                return;
+            };
+            prototype = parent;
+        }
+    }
+
+    /// Stage the missing suffix, then link it to a previously guarded
+    /// ancestor. Failure leaves no partial dependency or validity cell.
+    fn register_chain(&mut self, prototype: ObjectId, need: &Need) -> Result<(), HeapError> {
+        let mut parent = Some(prototype);
+        let mut path: Vec<(ObjectId, PrototypeInfo)> = Vec::new();
+        while let Some(object) = parent
+            && !self.prototypes.contains_key(&object)
+        {
+            let mut info = PrototypeInfo::default();
+            if let Some(&(child, _)) = path.last() {
+                info.dependents
+                    .try_reserve_exact(1)
+                    .map_err(|_| HeapError::OutOfMemory)?;
+                info.dependents.push(child);
+            }
+            path.try_reserve(1).map_err(|_| HeapError::OutOfMemory)?;
+            path.push((object, info));
+            parent = self.prototype_of(object);
+        }
+        let Some(&(child, _)) = path.last() else {
+            return Ok(());
+        };
+        let table = MapGrowth::for_more(&self.prototypes, path.len())?;
+        let edge = parent.map(|id| {
+            let list = &self.prototypes[&id].dependents;
+            Growth::for_len(list, list.len() + 1)
+        });
+        let extra = (path.len() - 1) * size_of::<ObjectId>() + edge.map_or(0, |g| g.bytes);
+        if self.gc.limits.max_bytes != usize::MAX
+            && table.bytes + extra
+                > self
+                    .remaining_bytes()
+                    .saturating_sub(self.growth_bytes(need))
+        {
+            return Err(HeapError::OutOfMemory);
+        }
+        if let (Some(parent), Some(edge)) = (parent, edge) {
+            let list = &mut self.prototypes.get_mut(&parent).unwrap().dependents;
+            edge.reserve(list)?;
+            list.push(child);
+        }
+        self.dependent_bytes += extra;
+        table.apply(&mut self.prototypes);
+        self.prototypes.extend(path);
+        Ok(())
+    }
+
+    fn forget_chain(&mut self, object: ObjectId) {
+        if !self.prototypes.contains_key(&object) {
             return;
         }
-        header.flags |= flags::USED_AS_PROTOTYPE;
-        let kind = header.kind;
-        if self.holes_writable
-            && (kind.is_exotic()
-                || matches!(kind, ObjectKind::Arguments)
-                || self.has_index_property(prototype))
-        {
-            self.holes_writable = false;
-        }
-        self.prototypes.entry(prototype).or_default();
-        if let Some(parent) = self.prototype_of(prototype) {
-            self.ensure_prototype(parent);
-            self.prototypes
-                .entry(parent)
-                .or_default()
-                .dependents
-                .push(prototype);
+        let mut work = vec![object];
+        while let Some(current) = work.pop() {
+            if let Some(info) = self.prototypes.remove(&current) {
+                if let Some(cell) = info.cell {
+                    self.cells.get_mut(cell.0).valid = false;
+                }
+                self.dependent_bytes -= info.dependents.capacity() * size_of::<ObjectId>();
+                work.extend(info.dependents);
+            }
         }
     }
 
     /// Clears the validity cell of `object` and of every prototype object that
     /// inherits from it.
     pub(crate) fn invalidate(&mut self, object: ObjectId) {
+        if self.prototypes.is_empty() {
+            return;
+        }
         let mut work = vec![object];
         while let Some(current) = work.pop() {
             if let Some(info) = self.prototypes.get_mut(&current) {
@@ -1468,18 +1551,17 @@ impl Heap {
         if let Some(cell) = self.prototypes.get(&prototype).and_then(|info| info.cell) {
             return Ok(cell);
         }
-        self.safepoint(
-            &Need {
-                cells: 1,
-                ..Need::default()
-            },
-            &[Value::object(prototype), keep],
-        )?;
+        let need = Need {
+            cells: 1,
+            ..Need::default()
+        };
+        self.safepoint(&need, &[Value::object(prototype), keep])?;
+        self.register_chain(prototype, &need)?;
         let cell = ValidityCellId(
             self.cells
                 .alloc(ValidityCell { valid: true }, &mut self.gc.room),
         );
-        self.prototypes.entry(prototype).or_default().cell = Some(cell);
+        self.prototypes.get_mut(&prototype).unwrap().cell = Some(cell);
         Ok(cell)
     }
 

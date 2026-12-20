@@ -164,6 +164,7 @@ pub struct Heap {
     pub(crate) last_root: Option<((u32, ObjectKind), ShapeId)>,
     /// Weak in key and dependents.
     pub(crate) prototypes: FxHashMap<ObjectId, PrototypeInfo>,
+    pub(crate) dependent_bytes: usize,
     pub(crate) roots: Roots,
     pub(crate) gc: GcState,
     /// The register file and the frame table: fixed roots, so a safepoint marks
@@ -252,6 +253,7 @@ impl Heap {
             shape_roots: FxHashMap::default(),
             last_root: None,
             prototypes: FxHashMap::default(),
+            dependent_bytes: 0,
             roots: Roots::default(),
             gc: GcState::new(limits),
             vm: VmStack::default(),
@@ -342,10 +344,17 @@ impl Heap {
         usize::try_from(self.deferred_ropes.get()).unwrap_or(usize::MAX)
     }
 
-    /// Bytes of the tables beside the arenas: the ropes' halves, the atom
-    /// table and the inline caches.
+    /// Hash table allocations, prototype dependencies and inline caches.
     pub fn table_bytes(&self) -> usize {
-        self.ropes.allocation_size() + self.atoms.bytes() + self.ics.bytes()
+        self.ropes.allocation_size()
+            + self.atoms.bytes()
+            + self.ics.bytes()
+            + self.shape_roots.allocation_size()
+            + self.prototype_bytes()
+    }
+
+    fn prototype_bytes(&self) -> usize {
+        self.prototypes.allocation_size() + self.dependent_bytes
     }
 
     /// Bytes held by live records and live value ranges.
@@ -530,7 +539,7 @@ impl Heap {
         owned.extend_from_slice(slots);
         let data = make_data();
         debug_assert_eq!(data.owned_bytes(), data_bytes);
-        let shape = self.root_shape(prototype, kind);
+        let shape = self.root_shape(prototype, kind, &need);
         let range = self.values.alloc_slots(slot_capacity, &mut self.gc.room);
         self.payloads.buffer_bytes += data.buffer_bytes();
         let payload = self.payloads.internals.alloc(
@@ -632,7 +641,7 @@ impl Heap {
             ..Need::default()
         };
         self.safepoint(&need, &[prototype.map_or(Value::UNDEFINED, Value::object)])?;
-        let shape = self.root_shape(prototype, kind);
+        let shape = self.root_shape(prototype, kind, &need);
         let slots = self.values.alloc_slots(slot_capacity, &mut self.gc.room);
         let elements = self.values.alloc(element_capacity, &mut self.gc.room);
         let header = ObjectHeader::new(kind, shape, slots, elements, 0, flags::EXTENSIBLE);
@@ -674,7 +683,7 @@ impl Heap {
             object_flags |= flags::DICTIONARY;
             self.dictionary_shape(prototype, kind, Dictionary::default())
         } else {
-            self.root_shape(prototype, kind)
+            self.root_shape(prototype, kind, &need)
         };
         let slots = self.values.alloc_slots(slot_capacity, &mut self.gc.room);
         let elements = self.values.alloc(element_capacity, &mut self.gc.room);
