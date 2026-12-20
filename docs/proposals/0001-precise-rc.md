@@ -154,8 +154,13 @@ fn run_image(image_bytes: &[u8]) -> PreciseRcStats {
 
 A fresh allocation must actually execute. The recognizer follows at most
 32 initialization instructions and tracks one leaf per dispatch activation.
-It keeps no per-site plan. Each verified branch still executes in the
-interpreter and polls as usual. Each successor is checked dynamically.
+A single stack entry remembers the last initializer length and two
+32-bit masks for known and dead source operands. The immutable code
+unit ID and allocation PC identify the entry. Recycled dynamic code IDs
+are never cached. Every execution checks the resulting object, operands
+and ownership again. No storage scales with the number of sites.
+
+Each verified branch still executes in the interpreter and polls as usual. Each successor is checked dynamically.
 The liveness walk checks both successors even when only one is taken.
 A spill, unknown call, coercing comparison or other unverified operation
 ends tracking before execution. There is no deferred work on frame exit.

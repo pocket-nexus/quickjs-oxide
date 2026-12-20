@@ -7,7 +7,7 @@ use crate::{Heap, ObjectId, Value};
 /// All paths must kill the register before reading it. The enclosing
 /// initializer already excluded handlers, captured arguments and suspension.
 /// A back edge costs budget like every other edge. Exhaustion is a miss.
-fn dead_after(unit: &CodeUnit, reg: u8, mut pc: usize) -> bool {
+pub(super) fn dead_after(unit: &CodeUnit, reg: u8, mut pc: usize) -> bool {
     use Opcode::*;
     if u16::from(reg) <= unit.parameter_count {
         return false;
@@ -74,6 +74,7 @@ pub(super) fn execute(
     pc: usize,
     id: ObjectId,
     i: Insn,
+    plan: &mut super::Plan,
 ) -> Option<(i8, usize)> {
     use Opcode::*;
     let owner = Value::object(id);
@@ -82,7 +83,7 @@ pub(super) fn execute(
     if !matches!(i.op, Mov | GetField) || i.a == i.b || read(i.b) != owner {
         return None;
     }
-    let (dst, value, drop, step) = if dead_after(unit, i.b, pc + 1) {
+    let (dst, value, drop, step) = if plan.source_dies(unit, pc) {
         if i.op == Mov {
             heap.precise_rc.stats.moves += 1;
             (i.a, owner, i.b, 1)
@@ -103,8 +104,7 @@ pub(super) fn execute(
             next += 1;
         }
         let get = unit.resolve(*unit.code.get(next)?);
-        if get.op != GetField || get.b != i.a || (get.a != i.a && !dead_after(unit, i.a, next + 1))
-        {
+        if get.op != GetField || get.b != i.a || (get.a != i.a && !plan.source_dies(unit, next)) {
             return None;
         }
         let value = own_value(heap, id, get)?;

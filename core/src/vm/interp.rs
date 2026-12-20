@@ -2295,7 +2295,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
         // locally so their inputs can be decoded together.
         let insn = &code[pc];
         #[cfg(feature = "precise-rc")]
-        if ownership.active() || matches!(insn.op, Opcode::NewObject | Opcode::NewObjectLit) {
+        if pc >= ownership.check_from {
             let executed = ownership.before(cx, unit, base, pc);
             regs = window!();
             if executed != 0 {
@@ -2964,6 +2964,10 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     | Opcode::ThrowReference
                     | Opcode::ImportCall
                     | Opcode::ConcatN => {
+                        #[cfg(feature = "precise-rc")]
+                        if insn.op == Opcode::NewObjectLit {
+                            ownership.begin(cx, unit, pc - 1);
+                        }
                         let frame = current_frame!();
                         rare_op(cx, &frame, unit, *insn)
                     }
@@ -3026,6 +3030,8 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
 
                     // ---- allocation ----
                     Opcode::NewObject => {
+                        #[cfg(feature = "precise-rc")]
+                        ownership.begin(cx, unit, pc - 1);
                         let prototype = cx.realm.intrinsic(Intrinsic::ObjectPrototype);
                         let slots = if insn.imm == 0 {
                             MIN_OPEN_SLOTS

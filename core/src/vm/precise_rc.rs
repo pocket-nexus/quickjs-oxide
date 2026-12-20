@@ -1,12 +1,12 @@
 //! OEP 0001. Follow a single allocation in one dispatch activation. A second
 //! allocation, an unverified control transfer or an unknown opcode ends the
-//! region before it runs. No metadata survives a call or goes in a code image.
+//! region before it runs. No count survives a call or goes in a code image.
 
 mod last_use;
 mod reuse;
 
 use super::Cx;
-use crate::bytecode::{CodeUnit, Insn, Opcode, flags};
+use crate::bytecode::{CodeUnit, CodeUnitId, Insn, Opcode, flags};
 use crate::heap::object::{ObjectKind, flags as object_flags};
 use crate::{Heap, Intrinsic, ObjectId, PropertyFlags, Value};
 
@@ -56,26 +56,82 @@ pub(crate) struct Tracking {
     pub stats: PreciseRcStats,
 }
 
-// Construction is a straight line from an allocation that actually ran.
-// A jump to a FinishObjectLit can never manufacture a fresh owner.
+// The static CodeStore is immutable throughout run_at. Only bytecode
+// facts survive re-entry at one site. Never keep a dynamic unit ID, which
+// can be recycled, or any runtime value or count in this cache.
 #[derive(Default)]
-pub(super) enum Region {
-    #[default]
+struct Plan {
+    unit: Option<CodeUnitId>,
+    site: usize,
+    // A zero length is a cached rejection. Literal regions are at most
+    // MAX_INIT_INSNS + 1 instructions.
+    len: u8,
+    known: u32,
+    dead: u32,
+}
+
+impl Plan {
+    fn end(&mut self, id: CodeUnitId, unit: &CodeUnit, pc: usize) -> Option<usize> {
+        if self.unit != Some(id) || pc != self.site {
+            self.unit = (!id.is_dynamic()).then_some(id);
+            self.site = pc;
+            self.known = 0;
+            self.dead = 0;
+            self.len = initializer(unit, pc).map_or(0, |end| (end - pc) as u8);
+        }
+        (self.len != 0).then_some(pc + usize::from(self.len))
+    }
+
+    // Every query is for the b operand of the instruction at pc. In
+    // particular, the destination of a borrowed Mov is the following
+    // GetField's b operand. The two masks share this index.
+    fn source_dies(&mut self, unit: &CodeUnit, pc: usize) -> bool {
+        let reg = unit.code[pc].b;
+        let offset = pc.wrapping_sub(self.site);
+        if offset >= u32::BITS as usize {
+            return last_use::dead_after(unit, reg, pc + 1);
+        }
+        let bit = 1u32 << offset;
+        if self.known & bit == 0 {
+            self.known |= bit;
+            if last_use::dead_after(unit, reg, pc + 1) {
+                self.dead |= bit;
+            }
+        }
+        self.dead & bit != 0
+    }
+}
+
+enum Entry {
     Idle,
-    Building {
-        reg: u8,
-        end: usize,
-    },
-    Counting {
-        id: ObjectId,
-        owners: u8,
-    },
+    Building(u8),
+    Counting { id: ObjectId, owners: u8 },
+}
+
+pub(super) struct Region {
+    // MAX while idle, the first PC after a proven straight-line initializer
+    // while building, and zero while counting along actual successors.
+    pub(super) check_from: usize,
+    entry: Entry,
+    plan: Plan,
+}
+
+impl Default for Region {
+    fn default() -> Self {
+        Self {
+            check_from: usize::MAX,
+            entry: Entry::Idle,
+            plan: Plan::default(),
+        }
+    }
 }
 
 const MAX_FIELDS: u32 = 8;
 const MAX_INIT_INSNS: usize = 32;
 
-fn initializer(unit: &CodeUnit, pc: usize) -> Option<Region> {
+// Construction is a straight line from an allocation that actually ran.
+// A jump to a FinishObjectLit can never manufacture a fresh owner.
+fn initializer(unit: &CodeUnit, pc: usize) -> Option<usize> {
     use Opcode::*;
     let creator = unit.code[pc];
     if unit.has(
@@ -106,10 +162,7 @@ fn initializer(unit: &CodeUnit, pc: usize) -> Option<Region> {
                     && insn.a == reg
                     && insn.b != reg =>
             {
-                return Some(Region::Building {
-                    reg,
-                    end: pc + i + 1,
-                });
+                return Some(pc + i + 1);
             }
             InitField
                 if creator.op == NewObjectLit
@@ -125,10 +178,7 @@ fn initializer(unit: &CodeUnit, pc: usize) -> Option<Region> {
                     && insn.a == reg
                     && fields == creator.imm =>
             {
-                return Some(Region::Building {
-                    reg,
-                    end: pc + i + 1,
-                });
+                return Some(pc + i + 1);
             }
             _ => return None,
         }
@@ -218,31 +268,33 @@ fn retire(heap: &mut Heap, id: ObjectId) {
 }
 
 impl Region {
-    #[inline]
-    pub fn active(&self) -> bool {
-        !matches!(self, Self::Idle)
+    #[inline(never)]
+    pub fn begin(&mut self, cx: &Cx<'_>, unit: &CodeUnit, pc: usize) {
+        debug_assert!(matches!(self.entry, Entry::Idle));
+        if cx.heap.precise_rc.mode == PreciseRcMode::Off {
+            return;
+        }
+        let id = cx.heap.vm.frames.last().expect("running frame").unit;
+        if let Some(end) = self.plan.end(id, unit, pc) {
+            self.entry = Entry::Building(unit.code[pc].a);
+            self.check_from = end;
+        }
     }
 
     pub fn cancel(&mut self) {
-        *self = Self::Idle;
+        self.entry = Entry::Idle;
+        self.check_from = usize::MAX;
     }
 
     /// A positive result advances past operations executed here.
     #[inline(never)]
     pub fn before(&mut self, cx: &mut Cx<'_>, unit: &CodeUnit, base: usize, pc: usize) -> usize {
-        if cx.heap.precise_rc.mode == PreciseRcMode::Off {
-            return 0;
-        }
         let regs = &cx.heap.vm.registers[base..base + usize::from(unit.register_count)];
-        let (id, owners) = match *self {
-            Self::Idle => {
-                *self = initializer(unit, pc).unwrap_or_default();
-                return 0;
-            }
-            Self::Building { reg, end } => {
-                if pc != end {
-                    return 0;
-                }
+        let (id, owners) = match self.entry {
+            Entry::Idle => unreachable!("idle RC entry"),
+            Entry::Building(reg) => {
+                debug_assert_eq!(self.check_from, pc);
+                self.check_from = 0;
                 let Some(id) = leaf(cx, regs[usize::from(reg)]) else {
                     self.cancel();
                     return 0;
@@ -250,7 +302,7 @@ impl Region {
                 cx.heap.precise_rc.stats.admitted += 1;
                 (id, 1)
             }
-            Self::Counting { id, owners } => (id, owners),
+            Entry::Counting { id, owners } => (id, owners),
         };
         let owner = Value::object(id);
         let mode = cx.heap.precise_rc.mode;
@@ -273,14 +325,14 @@ impl Region {
                 && let Some(step) = reuse::replace(cx.heap, unit, base, pc, id)
             {
                 cx.heap.precise_rc.stats.reused += 1;
-                *self = Self::Counting { id, owners };
+                self.entry = Entry::Counting { id, owners };
                 return step;
             }
             let executed = if matches!(
                 mode,
                 PreciseRcMode::LastUse | PreciseRcMode::Reuse | PreciseRcMode::Loops
             ) {
-                last_use::execute(cx.heap, unit, base, pc, id, insn)
+                last_use::execute(cx.heap, unit, base, pc, id, insn, &mut self.plan)
             } else {
                 None
             };
@@ -294,16 +346,13 @@ impl Region {
                 if next != u8::MAX && (mode != PreciseRcMode::EscapeOnCopy || next <= 1) {
                     stats.copies += u64::from(delta > 0);
                     stats.recovered_unique += u64::from(owners > 1 && next == 1);
-                    *self = Self::Counting { id, owners: next };
+                    self.entry = Entry::Counting { id, owners: next };
                     return step;
                 }
                 stats.overflows += u64::from(next == u8::MAX);
             }
             stats.escapes += 1;
             self.cancel();
-        }
-        if !self.active() && matches!(insn.op, Opcode::NewObject | Opcode::NewObjectLit) {
-            *self = initializer(unit, pc).unwrap_or_default();
         }
         0
     }

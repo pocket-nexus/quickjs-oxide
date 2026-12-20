@@ -368,3 +368,43 @@ fn loop_reuse_never_elides_interrupt_polling() {
     let entry = rt.load_image(&image).unwrap();
     assert_eq!(rt.run_script(entry), Ok(Value::int32(26)));
 }
+
+#[test]
+fn equal_instruction_offsets_in_different_functions_have_distinct_live_ranges() {
+    // In once the first binding dies on assignment to the second. In twice
+    // the matching bytecode offset has a second read of the original binding.
+    let source = r#"
+        function once(n) {let first = {n}; let second = first; return second.n}
+        function twice(n) {let first = {n}; let second = first; return second.n + first.n}
+        function run() {
+            let total = 0;
+            for (let i = 0; i < 4; i++) total += once(i) + twice(i);
+            return total;
+        }
+        run()
+    "#;
+    let (value, stats) = run(source, PreciseRcMode::Loops);
+    assert_eq!(value, Value::int32(18));
+    assert_eq!(stats.admitted, 8);
+    assert_eq!(stats.last_drops, 8);
+}
+
+#[test]
+fn a_repeated_site_rechecks_field_values_and_runtime_guards() {
+    let source = r#"
+        function f(values) {
+            let total = 0;
+            for (let i = 0; i < 4; i++) {
+                let value = values[i];
+                let s = {n: value};
+                let a = s.n;
+                total += typeof a === 'object' ? a.x : a;
+            }
+            return total;
+        }
+        f([1, {x: 2}, 3, 4])
+    "#;
+    let (value, stats) = run(source, PreciseRcMode::Loops);
+    assert_eq!(value, Value::int32(10));
+    assert_eq!(stats.admitted, 3);
+}
