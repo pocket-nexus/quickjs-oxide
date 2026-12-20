@@ -13,13 +13,14 @@ fn run(source: &str, mode: PreciseRcMode) -> (Value, PreciseRcStats) {
     (value, rt.precise_rc_stats())
 }
 
-const MODES: [PreciseRcMode; 6] = [
+const MODES: [PreciseRcMode; 7] = [
     PreciseRcMode::Off,
     PreciseRcMode::Shadow,
     PreciseRcMode::EscapeOnCopy,
     PreciseRcMode::Release,
     PreciseRcMode::LastUse,
     PreciseRcMode::Reuse,
+    PreciseRcMode::Loops,
 ];
 
 const TWICE: &str = r#"
@@ -122,7 +123,10 @@ fn sharing_temporarily_preserves_early_release() {
             stats.released,
             u64::from(matches!(
                 mode,
-                PreciseRcMode::Release | PreciseRcMode::LastUse | PreciseRcMode::Reuse
+                PreciseRcMode::Release
+                    | PreciseRcMode::LastUse
+                    | PreciseRcMode::Reuse
+                    | PreciseRcMode::Loops
             ))
         );
         if mode == PreciseRcMode::EscapeOnCopy {
@@ -302,4 +306,65 @@ fn a_reused_static_record_can_escape_with_its_field_order_and_value_intact() {
     assert_eq!(rt.precise_rc_stats().released, 0);
     rt.run_gc();
     assert_eq!(image.instructions, before);
+}
+
+const UPDATE: &str = r#"
+    function update(n) {
+        let s = {x: 1, y: 7};
+        for (let i = 0; i < n; ++i) {
+            s = {...s, x: s.x + 1};
+        }
+        return s.x + s.y;
+    }
+    update(18)
+"#;
+
+#[test]
+fn numeric_loop_rechecks_ownership_on_each_taken_edge() {
+    let (control, before) = run(UPDATE, PreciseRcMode::Reuse);
+    let (value, after) = run(UPDATE, PreciseRcMode::Loops);
+    assert_eq!(control, Value::int32(26));
+    assert_eq!(control, value);
+    assert_eq!(before.reused, 0);
+    assert_eq!(after.admitted, 1);
+    assert_eq!(after.reused, 18);
+    assert_eq!(after.last_drops, 1);
+}
+
+#[test]
+fn a_branch_can_expose_an_old_identity_or_observe_an_effect() {
+    for body in [
+        "let old; for(let i=0; i<5; i++){ if(i===2) old=s; s={...s,x:s.x+1} } return old.x===3 && old!==s",
+        "let seen=0; let n={valueOf(){seen++;return 2}}; for(let i=0;i<n;i++){s={...s,x:s.x+1}} return seen===3 && s.x===3",
+        "let n=0; while(n<3){ if(n===1) leak(s); s={...s,x:s.x+1}; n++ } return saved.x===2 && s.x===4",
+    ] {
+        let source = format!(
+            "let saved; function leak(v) {{saved=v}} function f() {{ let s={{x:1}}; {body} }} f()"
+        );
+        for mode in [PreciseRcMode::Off, PreciseRcMode::Loops] {
+            assert_eq!(run(&source, mode).0, Value::TRUE, "{body}");
+        }
+    }
+}
+
+#[test]
+fn loop_reuse_never_elides_interrupt_polling() {
+    use std::sync::atomic::Ordering;
+    let source = UPDATE.replace("update(18)", "update(10000)");
+    let image = compile_script_image(source.as_bytes(), "loop.js").unwrap();
+    let mut rt =
+        Runtime::with_config(RuntimeConfig::low_memory().with_precise_rc(PreciseRcMode::Loops))
+            .unwrap();
+    let entry = rt.load_image(&image).unwrap();
+    let flag = rt.native_cx().interrupt_flag();
+    flag.store(true, Ordering::Relaxed);
+    let error = rt.run_script(entry).unwrap_err();
+    assert_eq!(rt.display(error.0).unwrap(), "InternalError: interrupted");
+    assert!((1..10000).contains(&rt.precise_rc_stats().reused));
+    flag.store(false, Ordering::Relaxed);
+    rt.native_cx().clear_interrupted();
+    rt.run_gc();
+    let image = compile_script_image(UPDATE.as_bytes(), "again.js").unwrap();
+    let entry = rt.load_image(&image).unwrap();
+    assert_eq!(rt.run_script(entry), Ok(Value::int32(26)));
 }

@@ -1,5 +1,5 @@
 //! OEP 0001. Follow a single allocation in one dispatch activation. A second
-//! allocation, a control transfer or an unrecognized instruction ends the
+//! allocation, an unverified control transfer or an unknown opcode ends the
 //! region before it runs. No metadata survives a call or goes in a code image.
 
 mod last_use;
@@ -28,6 +28,8 @@ pub enum PreciseRcMode {
     LastUse,
     /// LastUse plus guarded in-place replacement of private records.
     Reuse,
+    /// Reuse across jumps and non-coercing conditional branches.
+    Loops,
 }
 
 /// Diagnostic events. Counts cover admitted regions only.
@@ -162,6 +164,19 @@ fn leaf(cx: &Cx<'_>, value: Value) -> Option<ObjectId> {
     Some(id)
 }
 
+/// Only comparisons with known register reads. Immediate operands are
+/// encoded in b/c rather than naming a second register.
+fn branch_inputs(i: Insn) -> Option<(u8, Option<u8>)> {
+    use Opcode::*;
+    match i.op {
+        JTrue | JFalse | JUndefinedOrNull | JLtI | JLteI | JGtI | JGteI | JNltI | JNlteI
+        | JNgtI | JNgteI | JEqI | JNeqI | JStrictEqI | JStrictNeqI => Some((i.a, None)),
+        JLt | JLte | JGt | JGte | JNlt | JNlte | JNgt | JNgte | JEq | JNeq | JStrictEq
+        | JStrictNeq => Some((i.a, Some(i.b))),
+        _ => None,
+    }
+}
+
 /// A supported operation can neither retain an alias elsewhere nor re-enter
 /// JS. Predict the destination's ownership, then check the *actual* register
 /// file on the next dispatch. Unsupported operations see untouched operands.
@@ -177,6 +192,13 @@ fn transfer(heap: &Heap, regs: &[Value], insn: Insn, id: ObjectId) -> Option<i8>
         GetField if read(insn.b) == owner && heap.lookup_own(id, insn.key()).is_some() => false,
         Inc | Dec | AddI | SubI | MulI if read(insn.b).is_number() => false,
         Add | Sub | Mul | Div if read(insn.b).is_number() && read(insn.c).is_number() => false,
+        // Count the actual path only. Dispatch still executes the branch
+        // and polls for interrupts. A throw cancels tracking before unwind.
+        Jmp | JmpBack if heap.precise_rc.mode == PreciseRcMode::Loops => return Some(0),
+        _ if heap.precise_rc.mode == PreciseRcMode::Loops => {
+            let (a, b) = branch_inputs(insn)?;
+            return (read(a).is_number() && b.is_none_or(|r| read(r).is_number())).then_some(0);
+        }
         _ => return None,
     };
     Some(i8::from(acquire) - i8::from(read(insn.a) == owner))
@@ -245,7 +267,7 @@ impl Region {
                 retire(cx.heap, id);
             }
         } else {
-            if mode == PreciseRcMode::Reuse
+            if matches!(mode, PreciseRcMode::Reuse | PreciseRcMode::Loops)
                 && owners == 1
                 && insn.op == Opcode::NewObject
                 && let Some(step) = reuse::replace(cx.heap, unit, base, pc, id)
@@ -254,7 +276,10 @@ impl Region {
                 *self = Self::Counting { id, owners };
                 return step;
             }
-            let executed = if matches!(mode, PreciseRcMode::LastUse | PreciseRcMode::Reuse) {
+            let executed = if matches!(
+                mode,
+                PreciseRcMode::LastUse | PreciseRcMode::Reuse | PreciseRcMode::Loops
+            ) {
                 last_use::execute(cx.heap, unit, base, pc, id, insn)
             } else {
                 None

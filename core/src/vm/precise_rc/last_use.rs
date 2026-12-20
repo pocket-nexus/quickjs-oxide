@@ -34,14 +34,13 @@ fn dead_after(unit: &CodeUnit, reg: u8, mut pc: usize) -> bool {
                 pc = i.imm as usize;
                 false
             }
-            JTrue | JFalse | JUndefinedOrNull if i.a != reg && len < pending.len() => {
-                pending[len] = i.imm as usize;
-                len += 1;
-                false
-            }
-            JLt | JLte | JGt | JGte | JNlt | JNlte | JNgt | JNgte
-                if i.a != reg && i.b != reg && len < pending.len() =>
-            {
+            _ if len < pending.len() => {
+                let Some((a, b)) = super::branch_inputs(i) else {
+                    return false;
+                };
+                if a == reg || b == Some(reg) {
+                    return false;
+                }
                 pending[len] = i.imm as usize;
                 len += 1;
                 false

@@ -109,6 +109,12 @@ A borrowed buffer has fixed length. After conversions and bounds checks, the fir
 
 The core lends a string's flat representation (`NativeCx::string_repr`, which flattens a rope); the API copies that slice once into a `JsString`, and a `JsString` passed back is allocated from its flat storage. `JsString::to_utf8_lossy` takes ASCII and Latin-1 bytes and flat UTF-16 directly. Every string an embedder reads goes this way: host function arguments, `eval` results and property values.
 
+## Experimental local reference counting
+
+[OEP 0001](proposals/0001-precise-rc.md#using-the-experiment) describes
+the optional `precise-rc` feature, runtime modes and counters. Existing
+handle and rooting rules apply in every mode.
+
 ## Measurements
 
 On the V8 v7 programs at full fixed work, against the same tree without this layer (`instructions:u`): richards +0.71%, deltablue +0.93%, crypto +0.23%, raytrace +0.44%, earley-boyer +0.42%, regexp −0.03%, splay +0.21%, navier-stokes +0.72%. Host functions and objects alone move nothing (within 0.02%); the rest is the interrupt poll. `run_at` is 15,210 bytes (gate: 16,384).

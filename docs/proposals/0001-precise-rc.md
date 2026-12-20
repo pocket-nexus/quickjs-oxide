@@ -125,6 +125,56 @@ user code on a miss. A future extension to object graphs must reconcile
 edges from dead cycles to live children during tracing, avoid recursive
 destruction, budget work by edges and define queue exhaustion.
 
+## Using the experiment
+
+Enable the `precise-rc` feature on `quickjs-oxide-core`. Choose one policy
+when constructing the runtime. The feature alone selects `Off`.
+
+```rust
+use oxide_core::{PreciseRcMode, PreciseRcStats, Runtime, RuntimeConfig};
+
+fn run_image(image_bytes: &[u8]) -> PreciseRcStats {
+    let config = RuntimeConfig::low_memory().with_precise_rc(PreciseRcMode::Loops);
+    let mut rt = Runtime::with_config(config).unwrap();
+    let script = rt.load_image(image_bytes).unwrap();
+    rt.run_script(script).unwrap();
+    rt.precise_rc_stats()
+}
+```
+
+| Mode | Behavior |
+| --- | --- |
+| `Off` | Trace normally. Use a separate build without the feature to exclude the cost of diagnostics and dispatch. |
+| `Shadow` | Compare every predicted count with a full scan of the current register window. Never retire early. |
+| `EscapeOnCopy` | Release unshared leaves and stop on the first independent copy. |
+| `Release` | Count independent slots through temporary sharing. Return storage when the count reaches zero and allocator metadata has room. |
+| `LastUse` | Also prove moves and own data reads on the actual bytecode. The proof stops after 32 instructions or two pending branch targets. |
+| `Reuse` | Also recognize same-layout record replacement with a checked int32 addition. |
+| `Loops` | Also retain ownership across unconditional jumps and conditional branches on numbers. |
+
+A fresh allocation must actually execute. The recognizer follows at most
+32 initialization instructions and tracks one leaf per dispatch activation.
+It keeps no per-site plan. Each verified branch still executes in the
+interpreter and polls as usual. Each successor is checked dynamically.
+The liveness walk checks both successors even when only one is taken.
+A spill, unknown call, coercing comparison or other unverified operation
+ends tracking before execution. There is no deferred work on frame exit.
+
+For example, `s = { ...s, x: s.x + 1 }` can reuse the old record if it
+has one private owner, only default own string properties, an existing
+`x` slot and an int32 result. The implementation checks the entire
+sequence through reassignment before modifying the record. It also
+accepts the single-field form without spread. A failed guard leaves every
+operand untouched for the original instructions.
+
+Counters accumulate over a runtime's lifetime. `admitted` counts qualifying
+allocations, `recovered_unique` counts transitions back to one owner and
+`last_drops` counts exact zeros. In release modes the latter splits into
+`released` and `deferred`. Deferred records remain with the tracer when
+handing back a range would need allocation. `reused` counts replacements that
+avoided a new allocation. `escapes` counts admitted records handed back
+before zero. None of these counters describes the full traced heap.
+
 ## Acceptance and exit
 
 Test normal and exceptional exits, interrupts, aliases, repeated slot use,
