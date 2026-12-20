@@ -107,6 +107,17 @@ fn compact_growth_and_low_memory_fit_the_same_small_heap() {
 }
 
 #[test]
+fn lazy_builtins_work_with_the_small_heap_and_its_cap() {
+    let output = qjs(
+        &["--lazy-builtins", "--low-memory", "--heap-cap-kib", "128"],
+        "lazy-builtins.js",
+        "print(Math.abs(-42))",
+    );
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "42\n");
+}
+
+#[test]
 fn explicit_gc_settings_override_the_preset_in_either_order() {
     for args in [
         [

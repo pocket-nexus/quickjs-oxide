@@ -1,5 +1,8 @@
 //! The embedding API: every method through the public surface.
 
+#[path = "embedding_api/lazy_builtins.rs"]
+mod lazy_builtins;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 
