@@ -16,6 +16,11 @@ pub enum PreciseRcMode {
     Off,
     /// Check every count against the physical registers. Leave all reclamation to GC.
     Shadow,
+    /// Drop leaf records on their last local overwrite. Shared references
+    /// remain counted unless they cross the supported boundary.
+    Release,
+    /// Control for Release. The first independent copy ends tracking.
+    EscapeOnCopy,
 }
 
 /// Diagnostic events. Counts cover admitted regions only.
@@ -25,6 +30,8 @@ pub struct PreciseRcStats {
     pub copies: u64,
     pub recovered_unique: u64,
     pub last_drops: u64,
+    pub released: u64,
+    pub deferred: u64,
     pub escapes: u64,
     pub overflows: u64,
     pub shadow_checks: u64,
@@ -164,6 +171,19 @@ fn transfer(heap: &Heap, regs: &[Value], insn: Insn, id: ObjectId) -> Option<i8>
     Some(i8::from(acquire) - i8::from(read(insn.a) == owner))
 }
 
+/// Only the fresh, unexposed object can be retired. Its IC entries name
+/// shapes, never this object's identity. Installing an indirect reference
+/// (including a weak key or a prototype holder) already ended the region.
+fn retire(heap: &mut Heap, id: ObjectId) {
+    let slots = heap.objects.get(id.index()).slots();
+    if heap.values.try_retire(slots) {
+        heap.objects.retire(id.index());
+        heap.precise_rc.stats.released += 1;
+    } else {
+        heap.precise_rc.stats.deferred += 1;
+    }
+}
+
 impl Region {
     #[inline]
     pub fn active(&self) -> bool {
@@ -199,18 +219,24 @@ impl Region {
             Self::Counting { id, owners } => (id, owners),
         };
         let owner = Value::object(id);
-        let actual = regs.iter().filter(|&&v| v == owner).count();
-        assert_eq!(actual, usize::from(owners), "RC owner mismatch at pc {pc}");
-        cx.heap.precise_rc.stats.shadow_checks += 1;
+        let mode = cx.heap.precise_rc.mode;
+        if mode == PreciseRcMode::Shadow || cfg!(any(debug_assertions, feature = "gc-stress")) {
+            let actual = regs.iter().filter(|&&v| v == owner).count();
+            assert_eq!(actual, usize::from(owners), "RC owner mismatch at pc {pc}");
+            cx.heap.precise_rc.stats.shadow_checks += 1;
+        }
         let insn = unit.resolve(unit.code[pc]);
         if owners == 0 {
             cx.heap.precise_rc.stats.last_drops += 1;
             self.cancel();
+            if mode != PreciseRcMode::Shadow {
+                retire(cx.heap, id);
+            }
         } else if let Some(delta) = transfer(cx.heap, regs, insn, id) {
             let stats = &mut cx.heap.precise_rc.stats;
             let next = owners.checked_add_signed(delta).expect("live RC entry");
-            if next == u8::MAX {
-                stats.overflows += 1;
+            if next == u8::MAX || (mode == PreciseRcMode::EscapeOnCopy && next > 1) {
+                stats.overflows += u64::from(next == u8::MAX);
                 stats.escapes += 1;
                 self.cancel();
             } else {

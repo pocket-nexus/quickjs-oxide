@@ -363,6 +363,36 @@ impl ValueHeap {
         new
     }
 
+    /// Return one small named-slot range without growing any allocator
+    /// metadata. A failed preflight leaves the range and its owner intact.
+    #[cfg(feature = "precise-rc")]
+    pub(crate) fn try_retire(&mut self, range: Range) -> bool {
+        if range.len == 0 {
+            return true;
+        }
+        let list = &self.free[class_of(range.len) as usize];
+        if list.len() < list.capacity() {
+            self.free(range);
+            return true;
+        }
+        // The current free run lives inline. Repeatedly handing back the
+        // same range needs no Vec capacity even before the first sweep.
+        let (start, end) = self.current;
+        let stop = range.start + range.len;
+        self.current = if start == end {
+            (range.start, stop)
+        } else if stop == start {
+            (range.start, end)
+        } else if end == range.start {
+            (start, stop)
+        } else {
+            return false;
+        };
+        self.slice_mut(range).fill(Value::EMPTY);
+        self.free_slots += range.len as usize;
+        true
+    }
+
     /// Returns a range to its class. The slots are poisoned with `EMPTY`.
     pub fn free(&mut self, range: Range) {
         if range.len == 0 {
@@ -619,6 +649,30 @@ mod tests {
     use alloc::vec;
 
     use super::*;
+
+    #[cfg(feature = "precise-rc")]
+    #[test]
+    fn retirement_never_grows_free_lists_or_poisons_failed_ranges() {
+        let room = &mut Room::unbounded();
+        let mut heap = ValueHeap::new();
+        let a = heap.alloc_slots(1, room);
+        let b = heap.alloc_slots(1, room);
+        let c = heap.alloc_slots(1, room);
+        heap.set(c, 0, Value::int32(42));
+        let bytes = heap.bytes();
+        assert!(heap.try_retire(a));
+        assert!(!heap.try_retire(c));
+        assert_eq!(heap.get(c, 0), Value::int32(42));
+        assert_eq!(heap.used_slots(), 2);
+        assert!(heap.try_retire(b));
+        assert!(heap.try_retire(c));
+        assert_eq!(heap.bytes(), bytes);
+        assert_eq!(heap.used_slots(), 0);
+        assert_eq!(heap.alloc_slots(1, room), a);
+        assert_eq!(heap.alloc_slots(1, room), b);
+        assert_eq!(heap.alloc_slots(1, room), c);
+        assert!(heap.get(c, 0).is_empty());
+    }
 
     #[test]
     fn classes_round_up_and_reuse() {

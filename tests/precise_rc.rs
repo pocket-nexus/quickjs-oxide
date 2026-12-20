@@ -13,6 +13,13 @@ fn run(source: &str, mode: PreciseRcMode) -> (Value, PreciseRcStats) {
     (value, rt.precise_rc_stats())
 }
 
+const MODES: [PreciseRcMode; 4] = [
+    PreciseRcMode::Off,
+    PreciseRcMode::Shadow,
+    PreciseRcMode::EscapeOnCopy,
+    PreciseRcMode::Release,
+];
+
 const TWICE: &str = r#"
     function sumTwice(x) {
         let first = { n: x };
@@ -58,7 +65,7 @@ fn shadow_preserves_effects_and_escapes() {
             f()
         "#
         );
-        for mode in [PreciseRcMode::Off, PreciseRcMode::Shadow] {
+        for mode in MODES {
             assert_eq!(run(&source, mode).0, Value::int32(2), "{body}");
         }
     }
@@ -71,7 +78,7 @@ fn eval_remains_a_host_decision() {
         "dynamic.js",
     )
     .unwrap();
-    for mode in [PreciseRcMode::Off, PreciseRcMode::Shadow] {
+    for mode in MODES {
         let mut rt = Runtime::with_config(RuntimeConfig::default().with_precise_rc(mode)).unwrap();
         let script = rt.load_image(&image).unwrap();
         assert!(rt.run_script(script).is_err());
@@ -102,4 +109,45 @@ fn static_instructions_use_relocated_keys_and_stay_read_only() {
     assert_eq!(rt.run_script(script), Ok(Value::int32(14)));
     assert_eq!(rt.precise_rc_stats().last_drops, 1);
     assert_eq!(image.instructions, before);
+}
+
+#[test]
+fn sharing_temporarily_preserves_early_release() {
+    for mode in MODES {
+        let (value, stats) = run(TWICE, mode);
+        assert_eq!(value, Value::int32(14));
+        assert_eq!(stats.released, u64::from(mode == PreciseRcMode::Release));
+        if mode == PreciseRcMode::EscapeOnCopy {
+            assert_eq!(stats.escapes, 1);
+        }
+    }
+}
+
+#[test]
+fn returned_and_thrown_records_survive_frame_cleanup_and_collection() {
+    for source in [
+        "function make(n){return {x:n}} make(42)",
+        "function fail(n){throw {x:n}} fail(42)",
+    ] {
+        let bytes = compile_script_image(source.as_bytes(), "exit.js").unwrap();
+        let mut rt = Runtime::with_config(
+            RuntimeConfig::low_memory().with_precise_rc(PreciseRcMode::Release),
+        )
+        .unwrap();
+        let script = rt.load_image(&bytes).unwrap();
+        let result = rt.run_script(script);
+        assert_eq!(result.is_err(), source.contains("throw"));
+        let object = result.unwrap_or_else(|e| e.0);
+        let root = rt.hold(object);
+        rt.run_gc();
+        let x = rt.heap_mut().property_key("x").unwrap();
+        let found = rt
+            .native_cx()
+            .get(object.as_object().unwrap(), x, object)
+            .unwrap();
+        assert_eq!(found, Value::int32(42));
+        assert_eq!(rt.precise_rc_stats().released, 0);
+        rt.release(root);
+        rt.run_gc();
+    }
 }

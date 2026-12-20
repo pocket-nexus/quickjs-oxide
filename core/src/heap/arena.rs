@@ -253,6 +253,18 @@ impl<T: Record> Arena<T> {
         record
     }
 
+    /// Early release obeys the same one-collection quarantine as sweep.
+    #[cfg(feature = "precise-rc")]
+    pub(crate) fn retire(&mut self, index: u32) {
+        self.free(index);
+        #[cfg(feature = "gc-stress")]
+        {
+            let (word, mask) = bit(index);
+            self.quarantine[word] |= mask;
+            self.free_count -= 1;
+        }
+    }
+
     /// Records whose extra bytes change in place report it here.
     pub fn adjust_extra(&mut self, old: usize, new: usize) {
         self.extra = self.extra - old + new;
