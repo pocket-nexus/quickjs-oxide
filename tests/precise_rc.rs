@@ -408,3 +408,25 @@ fn a_repeated_site_rechecks_field_values_and_runtime_guards() {
     assert_eq!(value, Value::int32(10));
     assert_eq!(stats.admitted, 3);
 }
+
+#[test]
+fn unwinding_an_unfinished_literal_restores_the_callers_fetch_range() {
+    let source = r#"
+        function bad() {
+            let s = {x: later, y: 1};
+            let later = 42;
+            return s;
+        }
+        function read(n) { let s = {x: n}; return s.x }
+        function caller() {
+            try { bad() }
+            catch (error) { return read(error instanceof ReferenceError ? 42 : 0) }
+        }
+        caller()
+    "#;
+    for mode in [PreciseRcMode::Shadow, PreciseRcMode::Loops] {
+        let (value, stats) = run(source, mode);
+        assert_eq!(value, Value::int32(42));
+        assert_eq!(stats.admitted, 1);
+    }
+}

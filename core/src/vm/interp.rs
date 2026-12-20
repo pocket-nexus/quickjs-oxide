@@ -2293,16 +2293,26 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
     'dispatch: loop {
         // Keep the dispatch descriptor borrowed; operand-heavy arms copy it
         // locally so their inputs can be decoded together.
+        #[cfg(not(feature = "precise-rc"))]
         let insn = &code[pc];
+        // The normal fetch bound doubles as the next ownership checkpoint.
+        // An initializer shortens only this borrowed slice. The validated
+        // unit, branch PCs and literal instructions always remain intact.
         #[cfg(feature = "precise-rc")]
-        if pc >= ownership.check_from {
-            let executed = ownership.before(cx, unit, base, pc);
-            regs = window!();
-            if executed != 0 {
-                pc += executed;
-                continue 'dispatch;
+        let insn = match code.get(pc) {
+            Some(insn) => insn,
+            None => {
+                let insn = &unit.code[pc];
+                let executed = ownership.before(cx, unit, base, pc);
+                regs = window!();
+                code = ownership.fetch_range(unit);
+                if executed != 0 {
+                    pc += executed;
+                    continue 'dispatch;
+                }
+                insn
             }
-        }
+        };
         pc += 1;
         let resume = 'restore: {
             let outcome: Result<(), Throw> = 'op: {
@@ -2966,7 +2976,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     | Opcode::ConcatN => {
                         #[cfg(feature = "precise-rc")]
                         if insn.op == Opcode::NewObjectLit {
-                            ownership.begin(cx, unit, pc - 1);
+                            code = ownership.begin(cx, unit, pc - 1);
                         }
                         let frame = current_frame!();
                         rare_op(cx, &frame, unit, *insn)
@@ -3031,7 +3041,9 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     // ---- allocation ----
                     Opcode::NewObject => {
                         #[cfg(feature = "precise-rc")]
-                        ownership.begin(cx, unit, pc - 1);
+                        {
+                            code = ownership.begin(cx, unit, pc - 1);
+                        }
                         let prototype = cx.realm.intrinsic(Intrinsic::ObjectPrototype);
                         let slots = if insn.imm == 0 {
                             MIN_OPEN_SLOTS

@@ -109,9 +109,6 @@ enum Entry {
 }
 
 pub(super) struct Region {
-    // MAX while idle, the first PC after a proven straight-line initializer
-    // while building, and zero while counting along actual successors.
-    pub(super) check_from: usize,
     entry: Entry,
     plan: Plan,
 }
@@ -119,7 +116,6 @@ pub(super) struct Region {
 impl Default for Region {
     fn default() -> Self {
         Self {
-            check_from: usize::MAX,
             entry: Entry::Idle,
             plan: Plan::default(),
         }
@@ -269,21 +265,32 @@ fn retire(heap: &mut Heap, id: ObjectId) {
 
 impl Region {
     #[inline(never)]
-    pub fn begin(&mut self, cx: &Cx<'_>, unit: &CodeUnit, pc: usize) {
+    pub fn begin<'a>(&mut self, cx: &Cx<'_>, unit: &'a CodeUnit, pc: usize) -> &'a [Insn] {
         debug_assert!(matches!(self.entry, Entry::Idle));
         if cx.heap.precise_rc.mode == PreciseRcMode::Off {
-            return;
+            return &unit.code;
         }
         let id = cx.heap.vm.frames.last().expect("running frame").unit;
         if let Some(end) = self.plan.end(id, unit, pc) {
             self.entry = Entry::Building(unit.code[pc].a);
-            self.check_from = end;
+            return &unit.code[..end];
+        }
+        &unit.code
+    }
+
+    /// Once admitted, check the next actual successor, including back edges.
+    /// Restore the full fetch range on escape, retirement or failed admission.
+    #[inline]
+    pub fn fetch_range<'a>(&self, unit: &'a CodeUnit) -> &'a [Insn] {
+        if matches!(self.entry, Entry::Idle) {
+            &unit.code
+        } else {
+            &[]
         }
     }
 
     pub fn cancel(&mut self) {
         self.entry = Entry::Idle;
-        self.check_from = usize::MAX;
     }
 
     /// A positive result advances past operations executed here.
@@ -293,8 +300,6 @@ impl Region {
         let (id, owners) = match self.entry {
             Entry::Idle => unreachable!("idle RC entry"),
             Entry::Building(reg) => {
-                debug_assert_eq!(self.check_from, pc);
-                self.check_from = 0;
                 let Some(id) = leaf(cx, regs[usize::from(reg)]) else {
                     self.cancel();
                     return 0;
