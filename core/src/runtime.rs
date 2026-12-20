@@ -277,6 +277,8 @@ impl WellKnown {
 /// The single realm of a runtime. Its objects are fixed roots of the heap.
 pub struct Realm {
     global: ObjectId,
+    /// Whether the installer may leave methods in read-only tables.
+    pub(crate) lazy_builtins: bool,
     /// Cells so the builtins can record the intrinsics they create while the
     /// realm is shared (installation runs with a `Cx`); each is a fixed root.
     intrinsics: [core::cell::Cell<ObjectId>; Intrinsic::COUNT],
@@ -371,6 +373,9 @@ pub struct RuntimeConfig {
     /// Grow arena and value storage by smaller steps, trading more
     /// reallocations for less spare capacity. Independent of GC frequency.
     pub compact_growth: bool,
+    /// Defer function objects for large builtin method tables. See
+    /// [`Self::with_lazy_builtins`].
+    pub lazy_builtins: bool,
 }
 
 impl From<RuntimeOptions> for RuntimeConfig {
@@ -378,6 +383,7 @@ impl From<RuntimeOptions> for RuntimeConfig {
         Self {
             options,
             compact_growth: false,
+            lazy_builtins: false,
         }
     }
 }
@@ -393,7 +399,19 @@ impl RuntimeConfig {
                 ..RuntimeOptions::default()
             },
             compact_growth: true,
+            lazy_builtins: false,
         }
+    }
+
+    /// Keep large method lists in read-only storage. The keys and attributes
+    /// are installed in order, but reading a deferred method or its complete
+    /// descriptor can allocate a function and throw out of memory. The
+    /// function is local to this runtime. Off by default, independently of
+    /// [`Self::low_memory`].
+    #[must_use]
+    pub const fn with_lazy_builtins(mut self, enabled: bool) -> Self {
+        self.lazy_builtins = enabled;
+        self
     }
 }
 
@@ -523,6 +541,7 @@ impl Runtime {
         }
         let realm = Realm {
             global,
+            lazy_builtins: config.lazy_builtins,
             intrinsics: intrinsics.map(core::cell::Cell::new),
             names,
             symbols,
@@ -543,6 +562,9 @@ impl Runtime {
         };
         let out_of_memory = crate::builtins::install(&mut runtime.cx())?;
         runtime.set_intrinsic(Intrinsic::OutOfMemoryError, out_of_memory);
+        if config.lazy_builtins {
+            runtime.heap.charge_method_tables();
+        }
         // The heap pinned every atom so far: the realm's names and the
         // builtins' properties. From here atoms live as long as their holders.
         runtime.heap.set_atom_mode(crate::heap::AtomMode::Weak);

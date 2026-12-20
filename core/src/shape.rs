@@ -21,6 +21,7 @@ use alloc::{boxed::Box, vec, vec::Vec};
 use core::cell::OnceCell;
 use core::fmt;
 
+use crate::builtins::Native;
 use crate::heap::arena::Record;
 use crate::heap::atom::{KeyKind, PropertyKey};
 use crate::heap::hash::FxHashMap;
@@ -43,10 +44,9 @@ impl PropertyFlags {
     pub const ENUMERABLE: u8 = 1 << 1;
     pub const CONFIGURABLE: u8 = 1 << 2;
     pub const ACCESSOR: u8 = 1 << 3;
-    /// A pending closure's `length`, `name` or `prototype`: the key and its
-    /// attributes are in the shape, the value is not yet in a slot (see
-    /// [`Heap::pending_closure_shape`]). Never read or written before the
-    /// closure is materialized.
+    /// A pending closure property or a deferred builtin method. The key and
+    /// attributes are present, but the value must be materialized before a
+    /// read or a cache fill.
     pub const AUTOINIT: u8 = 1 << 4;
     /// Writable, enumerable, configurable data property.
     pub const DEFAULT: PropertyFlags = PropertyFlags::data(true, true, true);
@@ -191,6 +191,18 @@ pub struct Dictionary {
     entries: Vec<DictEntry>,
     free_slots: Vec<u32>,
     next_slot: u32,
+    methods: Option<Box<MethodTable>>,
+}
+
+/// One contiguous run of initial data properties. The native identifiers
+/// are shared read-only. Slots remain stable across dictionary compaction.
+/// Deletion, replacement and materialization clear the property's AUTOINIT
+/// bit, so reusing a freed slot cannot bring back the old method.
+struct MethodTable {
+    first_slot: u32,
+    list: &'static [Native],
+    /// The RAM reserved by this dictionary at the end of realm setup.
+    reserved: usize,
 }
 
 impl Dictionary {
@@ -368,6 +380,13 @@ impl Shape {
 impl Record for Shape {
     fn vacant() -> Self {
         Shape::root(None, ObjectKind::Free)
+    }
+
+    fn extra_bytes(&self) -> usize {
+        self.dictionary
+            .as_ref()
+            .and_then(|d| d.methods.as_ref())
+            .map_or(0, |m| m.reserved)
     }
 }
 
@@ -561,6 +580,70 @@ impl Heap {
         self.shape_lookup(self.objects.get(object.0).shape, key)
     }
 
+    /// Give a singleton builtin its own dictionary before installing a
+    /// large batch of methods. Resolving one method then only changes one
+    /// entry, without replaying a chain of shape transitions.
+    pub(crate) fn begin_method_table(
+        &mut self,
+        object: ObjectId,
+        list: &'static [Native],
+    ) -> Result<(), HeapError> {
+        debug_assert!(!self.is_dictionary(object));
+        self.enter_dictionary(object, &[])?;
+        let shape = self.shape_of(object);
+        let dict = self.shapes.get_mut(shape.0).dictionary.as_mut().unwrap();
+        dict.map
+            .try_reserve(list.len())
+            .map_err(|_| HeapError::OutOfMemory)?;
+        dict.entries
+            .try_reserve_exact(list.len())
+            .map_err(|_| HeapError::OutOfMemory)?;
+        dict.methods = Some(Box::new(MethodTable {
+            first_slot: dict.next_slot,
+            list,
+            reserved: 0,
+        }));
+        Ok(())
+    }
+
+    /// Charge the installed tables, including entries added after the
+    /// method list (e.g. constants and constructor links), before the final
+    /// realm cap check. The arena credits the charge back when a table dies.
+    pub(crate) fn charge_method_tables(&mut self) {
+        let mut total = 0;
+        for index in 0..self.shapes.slot_count() as u32 {
+            if !self.shapes.is_live(index) {
+                continue;
+            }
+            if let Some(dict) = self.shapes.get_mut(index).dictionary.as_mut()
+                && let Some(methods) = &mut dict.methods
+            {
+                debug_assert_eq!(methods.reserved, 0);
+                dict.entries.shrink_to_fit();
+                methods.reserved = size_of::<Dictionary>()
+                    + size_of::<MethodTable>()
+                    + dict.map.allocation_size()
+                    + dict.entries.capacity() * size_of::<DictEntry>();
+                total += methods.reserved;
+            }
+        }
+        self.shapes.adjust_extra(0, total);
+        self.gc.room.take(total);
+    }
+
+    pub(crate) fn pending_method(&self, object: ObjectId, key: PropertyKey) -> Option<Native> {
+        let dict = self.shape(self.shape_of(object)).dictionary.as_ref()?;
+        let methods = dict.methods.as_ref()?;
+        let (slot, flags) = dict.find(key)?;
+        if !flags.has(PropertyFlags::AUTOINIT) {
+            return None;
+        }
+        methods
+            .list
+            .get(slot.checked_sub(methods.first_slot)? as usize)
+            .copied()
+    }
+
     /// Whether `object` is a pending closure: a function whose shape has more
     /// slots than its range, the `AUTOINIT` entries of
     /// [`Heap::pending_closure_shape`] not yet materialized.
@@ -642,7 +725,9 @@ impl Heap {
         self.values.set_at(header.slots_start + slot, value);
     }
 
-    /// The value of a named property, following the prototype chain.
+    /// The first stored slot of a named property, following the prototype
+    /// chain. Use [`crate::Runtime::get`] to resolve lazy methods, pending
+    /// closure properties and accessors.
     pub fn get_property(&self, object: ObjectId, key: PropertyKey) -> Option<Value> {
         let mut current = object;
         loop {
