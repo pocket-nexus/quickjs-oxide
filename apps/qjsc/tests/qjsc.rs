@@ -29,3 +29,27 @@ fn exports_without_running_and_preserves_input_and_previous_artifact_on_error() 
     assert_eq!(image, fs::read(&out).unwrap());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn rust_output_encodes_guest_source_as_data_and_has_its_own_extension() {
+    let dir = std::env::temp_dir().join(format!("oxide-rust-image-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let js = dir.join("guest.js");
+    fs::write(
+        &js,
+        r#"'untrusted_guest_text'; function f() { return 42 } f()"#,
+    )
+    .unwrap();
+    let compiled = Command::new(env!("CARGO_BIN_EXE_qjsc"))
+        .arg("--rust")
+        .arg(&js)
+        .output()
+        .unwrap();
+    assert!(compiled.status.success(), "{compiled:?}");
+    let image = fs::read_to_string(dir.join("guest.oxc.rs")).unwrap();
+    assert!(image.contains("::oxide_core::bytecode::image::StaticImage"));
+    assert!(image.contains("I::new(O::Return,"));
+    assert!(!image.contains("untrusted_guest_text"));
+    assert!(!dir.join("guest.oxc").exists());
+    fs::remove_dir_all(dir).unwrap();
+}

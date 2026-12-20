@@ -116,6 +116,8 @@ jobs:
           ./scripts/checks/check-oracle-registry.sh --compiled
           # The core's whole suite again with a collection at every allocation.
           cargo test --locked -p quickjs-oxide-core --features gc-stress
+          cargo test --locked -p quickjs-oxide-core --features gc-stress,static-code --test static_code
+          cargo test --locked -p quickjs-oxide --features gc-stress,static-code --test script_image
           # The lowering and the corpus under stress.
           cargo test --locked -p quickjs-oxide --features gc-stress --lib compiler::register
           # The driver under stress: the fixed probes at smoke size and the corpus.

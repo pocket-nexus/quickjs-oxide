@@ -30,6 +30,8 @@ num-traits = { workspace = true }
 default = []
 test262-host = []
 test-support = []
+# Exercise and inspect firmware that borrows typed instructions.
+static-code = ["oxide-core/static-code"]
 # The core's stress mode (collect before every allocation), for the register
 # lowering's tests and `qjs --gc-stress`.
 gc-stress = ["oxide-core/gc-stress"]

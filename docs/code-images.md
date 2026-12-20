@@ -133,3 +133,48 @@ cache growth. It cannot bound all Rust allocations or recover from a
 platform allocator that aborts. Compare allocator high-water marks, live
 bytes after GC, engine-reported reserves and process RSS separately. Use a
 linked firmware image and its section map to measure Flash on each target.
+
+## Execute instructions directly from read-only memory
+
+For Rust firmware with memory-mapped read-only data, generate a Rust
+expression instead of a compact file.
+
+```sh
+target/release/qjsc --rust --strip-debug -o app.oxc.rs app.js
+```
+
+Enable `static-code` on the device's `quickjs-oxide-core` dependency. For
+a build script, use `compile_script_image_rust(&src, "app.js", debug)`
+with the desired `DebugInfoMode` and write the returned text to the include
+path. Keep the library name `oxide_core` in the device crate.
+
+```rust
+use oxide_core::{Runtime, RuntimeConfig, bytecode::image::StaticImage};
+
+static APP: StaticImage = include!("app.oxc.rs");
+
+fn run() {
+    let mut rt = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
+    let script = rt.load_static_image(APP).unwrap();
+    let answer = rt.run_script(script).unwrap();
+    assert_eq!(answer.as_int32(), Some(42));
+    assert_eq!(rt.code().borrowed_instruction_bytes(),
+               core::mem::size_of_val(APP.instructions));
+}
+```
+
+The OXRS metadata carries the same version, fingerprint and unit order
+as OXBC. Instruction counts split one typed `&'static [Insn]` into unit
+slices. The checksum covers the metadata body, instruction count and each instruction in
+order, including its little-endian immediate. Both sections are validated
+before installation. The generated code uses typed opcode constructors
+without casting file bytes. A compact `.oxc` still takes the copying path.
+
+Each runtime keeps its own atom mapping, child IDs, constant pools,
+function headers, debug data and inline caches. It resolves image-local
+keys on the paths that need them. The instructions themselves can be
+shared across runtimes, and the runtime never patches the original slice.
+See [read-only instructions](../core/README.md) for low-level access.
+The fixed eight-byte instructions may require more Flash than the compact
+encoding. Measure the linked sections rather than the size of the generated
+Rust file. An ordinary host OS may page read-only data into RAM.

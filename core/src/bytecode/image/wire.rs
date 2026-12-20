@@ -140,7 +140,7 @@ impl Writer {
 
 /// A deterministic, length-prefixed damage check. Use the engine's
 /// 64-bit word mixer with explicit endianness even on 32-bit hosts.
-pub(super) fn checksum(bytes: &[u8]) -> u64 {
+fn hash_body(bytes: &[u8]) -> crate::heap::hash::FxHasher {
     use core::hash::Hasher;
     let mut hash = crate::heap::hash::FxHasher::default();
     hash.write_u64(bytes.len() as u64);
@@ -149,6 +149,34 @@ pub(super) fn checksum(bytes: &[u8]) -> u64 {
         hash.write_u64(u64::from_le_bytes(*word));
     }
     hash.write(tail);
+    hash
+}
+
+pub(super) fn checksum(bytes: &[u8]) -> u64 {
+    use core::hash::Hasher;
+    hash_body(bytes).finish()
+}
+
+/// Extend the same checksum with canonical little-endian instruction
+/// fields. Never interpret bytes as an enum or rely on native padding.
+#[cfg(any(feature = "image-encode", feature = "static-code"))]
+pub(super) fn static_checksum(bytes: &[u8], code: &[crate::Insn]) -> u64 {
+    use core::hash::Hasher;
+    let mut hash = hash_body(bytes);
+    hash.write_u64(code.len() as u64);
+    for insn in code {
+        let [i0, i1, i2, i3] = insn.imm.to_le_bytes();
+        hash.write_u64(u64::from_le_bytes([
+            insn.op as u8,
+            insn.a,
+            insn.b,
+            insn.c,
+            i0,
+            i1,
+            i2,
+            i3,
+        ]));
+    }
     hash.finish()
 }
 

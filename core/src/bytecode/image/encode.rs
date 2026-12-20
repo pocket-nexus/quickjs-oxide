@@ -1,7 +1,7 @@
 use alloc::{vec, vec::Vec};
 
 use super::{ENGINE_FINGERPRINT, HEADER_SIZE, ImageError, MAGIC, NONE, VERSION, Writer, wire};
-use crate::bytecode::{Capture, CodeUnit, Format, flags};
+use crate::bytecode::{Capture, CodeUnit, Insn, flags};
 use crate::heap::string::StringRepr;
 use crate::{FxHashMap, Heap, KeyKind, Kind, ObjectId, ObjectKind, Runtime, StringId, Value};
 
@@ -9,6 +9,34 @@ use crate::{FxHashMap, Heap, KeyKind, Kind, ObjectId, ObjectKind, Runtime, Strin
 /// Heap constants are encoded by value. Templates are rebuilt in the target
 /// realm with its own array prototype.
 pub fn encode_script(runtime: &Runtime, script: ObjectId) -> Result<Vec<u8>, ImageError> {
+    encode(runtime, script, None)
+}
+
+/// Separate metadata and typed instructions for a firmware generator.
+pub struct StaticImageData {
+    pub metadata: Vec<u8>,
+    pub instructions: Vec<Insn>,
+}
+
+/// Export a single instruction stream in unit order, with image-local keys.
+/// Only the instruction counts appear in the metadata.
+pub fn encode_static_script(
+    runtime: &Runtime,
+    script: ObjectId,
+) -> Result<StaticImageData, ImageError> {
+    let mut instructions = Vec::new();
+    let metadata = encode(runtime, script, Some(&mut instructions))?;
+    Ok(StaticImageData {
+        metadata,
+        instructions,
+    })
+}
+
+fn encode(
+    runtime: &Runtime,
+    script: ObjectId,
+    instructions: Option<&mut Vec<Insn>>,
+) -> Result<Vec<u8>, ImageError> {
     let heap = runtime.heap();
     let entry = heap
         .function_bytecode(script)
@@ -43,6 +71,7 @@ pub fn encode_script(runtime: &Runtime, script: ObjectId) -> Result<Vec<u8>, Ima
         strings: FxHashMap::default(),
         text: Vec::new(),
         units: Writer::default(),
+        instructions,
     };
     // Put keys and function names first. Admission can pin this prefix
     // once and leave the remaining literal strings outside the atom table.
@@ -91,12 +120,16 @@ pub fn encode_script(runtime: &Runtime, script: ObjectId) -> Result<Vec<u8>, Ima
     body.0.extend(encoder.units.0);
 
     let mut image = Writer(Vec::with_capacity(usize::from(HEADER_SIZE) + body.0.len()));
-    image.0.extend(MAGIC);
+    let (magic, checksum) = match encoder.instructions {
+        None => (MAGIC, wire::checksum(&body.0)),
+        Some(code) => (super::STATIC_MAGIC, wire::static_checksum(&body.0, code)),
+    };
+    image.0.extend(magic);
     image.u16(VERSION);
     image.u16(HEADER_SIZE);
     image.count(body.0.len())?;
     image.u64(ENGINE_FINGERPRINT);
-    image.u64(wire::checksum(&body.0));
+    image.u64(checksum);
     image.0.extend(body.0);
     Ok(image.0)
 }
@@ -107,6 +140,7 @@ struct Encoder<'a> {
     strings: FxHashMap<StringId, u32>,
     text: Vec<StringId>,
     units: Writer,
+    instructions: Option<&'a mut Vec<Insn>>,
 }
 
 impl Encoder<'_> {
@@ -147,8 +181,8 @@ impl Encoder<'_> {
             .blob(unit.source.as_deref().unwrap_or_default())?;
 
         self.units.count(unit.code.len())?;
-        for &insn in &unit.code {
-            let imm = if matches!(insn.op.format(), Format::Key | Format::AKey | Format::ABKey) {
+        for insn in unit.instructions() {
+            let imm = if insn.has_key() {
                 match insn.key().kind() {
                     KeyKind::String(id) => self.text(id),
                     KeyKind::Index(_) => insn.imm,
@@ -157,8 +191,12 @@ impl Encoder<'_> {
             } else {
                 insn.imm
             };
-            self.units.0.extend([insn.op as u8, insn.a, insn.b, insn.c]);
-            self.units.var_u32(imm);
+            if let Some(stream) = &mut self.instructions {
+                stream.push(Insn { imm, ..insn });
+            } else {
+                self.units.0.extend([insn.op as u8, insn.a, insn.b, insn.c]);
+                self.units.var_u32(imm);
+            }
         }
         self.units.count(unit.handlers.len())?;
         for handler in &unit.handlers {

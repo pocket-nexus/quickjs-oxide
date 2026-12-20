@@ -1,7 +1,9 @@
 //! Offline compiler for one classic script. No guest code runs here.
 
 use quickjs_oxide::engine::api::declare_thread_stack;
-use quickjs_oxide::engine::api::image::{DebugInfoMode, compile_script_image_with_debug};
+use quickjs_oxide::engine::api::image::{
+    DebugInfoMode, compile_script_image_rust, compile_script_image_with_debug,
+};
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -9,6 +11,7 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 usage: qjsc [options] [-o app.oxc] app.js
   -o, --output FILE   defaults to the input with extension .oxc
+      --rust          emit a Rust static image (default app.oxc.rs)
       --strip-source  omit function text but keep locations
   -s, --strip-debug   omit both function text and locations
   -h, --help          show this help
@@ -30,6 +33,7 @@ fn run() -> Result<(), String> {
     let mut input = None;
     let mut debug = DebugInfoMode::Full;
     let mut positional = false;
+    let mut rust = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--" if !positional => positional = true,
@@ -47,6 +51,7 @@ fn run() -> Result<(), String> {
                     return Err("expected one output path".into());
                 }
             }
+            "--rust" if !positional => rust = true,
             "-s" | "--strip-debug" if !positional => debug = DebugInfoMode::StripDebug,
             "--strip-source" if !positional => debug = DebugInfoMode::StripSource,
             _ if !positional && arg.starts_with('-') => {
@@ -57,7 +62,9 @@ fn run() -> Result<(), String> {
         }
     }
     let input = input.ok_or(USAGE)?;
-    let output = output.unwrap_or_else(|| PathBuf::from(&input).with_extension("oxc"));
+    let output = output.unwrap_or_else(|| {
+        PathBuf::from(&input).with_extension(if rust { "oxc.rs" } else { "oxc" })
+    });
     let source = fs::read(&input).map_err(|e| format!("{input}: {e}"))?;
     if let Ok(out) = output.canonicalize()
         && fs::canonicalize(&input).is_ok_and(|path| path == out)
@@ -71,8 +78,12 @@ fn run() -> Result<(), String> {
         .stack_size(stack)
         .spawn(move || {
             declare_thread_stack(stack);
-            compile_script_image_with_debug(&source, &input, debug)
-                .map_err(|e| format!("{input}: {e}"))
+            if rust {
+                compile_script_image_rust(&source, &input, debug).map(String::into_bytes)
+            } else {
+                compile_script_image_with_debug(&source, &input, debug)
+            }
+            .map_err(|e| format!("{input}: {e}"))
         })
         .map_err(|e| e.to_string())?
         .join()
