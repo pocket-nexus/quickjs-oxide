@@ -325,8 +325,8 @@ impl Heap {
             + self.payloads.bytecode.bytes()
             + self.payloads.internals.bytes()
             + self.values.bytes()
-            + self.code.live_bytes()
-            + self.regexps.bytes()
+            + self.code.reserved_bytes()
+            + self.regexps.reserved_bytes()
             + self.table_bytes()
     }
 
@@ -370,7 +370,7 @@ impl Heap {
             + self.payloads.bytecode.used_bytes()
             + self.payloads.internals.used_bytes()
             + self.values.used_slots() * 8
-            + self.code.live_bytes()
+            + self.code.used_bytes()
             + self.regexps.bytes()
     }
 

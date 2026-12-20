@@ -376,18 +376,22 @@ impl Heap {
         let capped = self.gc.limits.max_bytes != usize::MAX;
         let over_cap = capped && self.over_cap(need);
         if collect || over_cap {
-            let mark = self.roots.stack.mark();
-            for &value in keep {
-                self.roots.stack.push(value);
-            }
-            self.collect();
-            self.roots.stack.truncate(mark);
+            self.collect_keeping(keep);
             if capped && self.over_cap(need) {
                 return Err(HeapError::OutOfMemory);
             }
         }
         self.gc.allocated += nominal;
         Ok(())
+    }
+
+    pub(crate) fn collect_keeping(&mut self, keep: &[Value]) {
+        let mark = self.roots.stack.mark();
+        for &value in keep {
+            self.roots.stack.push(value);
+        }
+        self.collect();
+        self.roots.stack.truncate(mark);
     }
 
     pub(super) fn over_cap(&self, need: &Need) -> bool {

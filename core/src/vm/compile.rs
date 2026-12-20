@@ -270,9 +270,8 @@ impl<'a> Compiler<'a> {
                 Ok(code.push(unit))
             }
             Store::Shared(_) => {
-                let (id, bytes) = self.heap.code.publish(unit);
-                self.heap.gc.allocated = self.heap.gc.allocated.saturating_add(bytes);
-                Ok(id)
+                self.heap.gc.allocated = self.heap.gc.allocated.saturating_add(unit.bytes());
+                Ok(self.heap.code.publish(unit, &mut self.heap.gc.room))
             }
         }
     }

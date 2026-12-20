@@ -12,8 +12,11 @@ use oxide_regexp::CompiledRegExp;
 
 use super::error::{self, ErrorKind};
 use super::{Cx, Throw};
+use crate::heap::arena::{Arena, Record};
+use crate::heap::growth::MapGrowth;
 use crate::heap::hash::FxHashMap;
 use crate::heap::object::ObjectKind;
+use crate::heap::{Heap, HeapError};
 use crate::runtime::{Intrinsic, Names};
 use crate::shape::PropertyFlags;
 use crate::value::{BytecodeId, StringId, Value};
@@ -26,54 +29,71 @@ pub struct RegExpRecord {
     pub flags: StringId,
 }
 
-#[derive(Default)]
-pub struct RegExpStore {
-    /// By program index; `None` for a free slot.
-    programs: Vec<Option<(RegExpRecord, CompiledRegExp)>>,
-    index: FxHashMap<(StringId, StringId), u32>,
-    /// Free slots, reused lowest first.
-    free: Vec<u32>,
-    /// Under `gc-stress`, slots freed by a sweep are reusable only after the
-    /// next one.
-    #[cfg(feature = "gc-stress")]
-    quarantine: Vec<u32>,
-    marks: Vec<u64>,
-    live: usize,
-    bytes: usize,
+type Program = Option<(RegExpRecord, CompiledRegExp)>;
+
+impl Record for Program {
+    fn vacant() -> Self {
+        None
+    }
+
+    fn extra_bytes(&self) -> usize {
+        self.as_ref()
+            .map_or(0, |(_, program)| program.owned_bytes())
+    }
 }
 
-/// Bytes a program holds, including the arrays its instructions own.
-fn program_bytes(program: &CompiledRegExp) -> usize {
-    size_of::<Option<(RegExpRecord, CompiledRegExp)>>() + program.owned_bytes()
+#[derive(Default)]
+pub struct RegExpStore {
+    programs: Arena<Program>,
+    index: FxHashMap<(StringId, StringId), u32>,
+}
+
+impl Heap {
+    /// The program's arrays, its arena slot and its key are a single
+    /// installation. A collection may release both a slot and a bucket.
+    fn insert_program(
+        &mut self,
+        record: RegExpRecord,
+        program: CompiledRegExp,
+        keep: &[Value],
+    ) -> Result<u32, HeapError> {
+        let owned = program.owned_bytes();
+        self.charge(owned, keep)?;
+        let plan = |heap: &Heap| {
+            let table = MapGrowth::for_insert(&heap.regexps.index)?;
+            let growth = heap.regexps.programs.growth_for(1, &heap.gc.room);
+            if owned.saturating_add(growth).saturating_add(table.bytes) > heap.remaining_bytes() {
+                return Err(HeapError::OutOfMemory);
+            }
+            Ok(table)
+        };
+        let table = match plan(self) {
+            Ok(table) => table,
+            Err(_) => {
+                self.collect_keeping(keep);
+                let table = plan(self)?;
+                self.gc.allocated = owned;
+                table
+            }
+        };
+        self.gc.allocated = self.gc.allocated.saturating_add(size_of::<Program>());
+        table.apply(&mut self.regexps.index);
+        let index = self
+            .regexps
+            .programs
+            .alloc(Some((record, program)), &mut self.gc.room);
+        self.regexps
+            .index
+            .insert((record.source, record.flags), index);
+        Ok(index)
+    }
 }
 
 impl RegExpStore {
-    /// Install a new program after its bytes have been admitted.
-    fn insert(&mut self, source: StringId, flags: StringId, program: CompiledRegExp) -> u32 {
-        self.bytes += program_bytes(&program);
-        self.live += 1;
-        let entry = Some((RegExpRecord { source, flags }, program));
-        let index = match self.free.pop() {
-            Some(index) => {
-                self.programs[index as usize] = entry;
-                index
-            }
-            None => {
-                self.programs.push(entry);
-                let index = (self.programs.len() - 1) as u32;
-                if index as usize / 64 == self.marks.len() {
-                    self.marks.push(0);
-                }
-                index
-            }
-        };
-        self.index.insert((source, flags), index);
-        index
-    }
-
     #[track_caller]
     fn entry(&self, index: u32) -> &(RegExpRecord, CompiledRegExp) {
-        self.programs[index as usize]
+        self.programs
+            .get(index)
             .as_ref()
             .expect("a live regular-expression program")
     }
@@ -87,17 +107,14 @@ impl RegExpStore {
     }
 
     pub(crate) fn is_live(&self, index: u32) -> bool {
-        self.programs
-            .get(index as usize)
-            .is_some_and(|entry| entry.is_some())
+        self.programs.is_live(index)
     }
 
     /// The live programs' records, by index.
     pub(crate) fn records(&self) -> impl Iterator<Item = (u32, RegExpRecord)> + '_ {
         self.programs
-            .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| Some((index as u32, entry.as_ref()?.0)))
+            .live_indices()
+            .map(|index| (index, self.get(index)))
     }
 
     /// The lookup table: each `(source, flags)` and the program compiled
@@ -110,75 +127,46 @@ impl RegExpStore {
 
     /// Live programs.
     pub fn len(&self) -> usize {
-        self.live
+        self.programs.live_count()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.live == 0
+        self.len() == 0
     }
 
     /// Bytes the live programs hold.
     pub fn bytes(&self) -> usize {
-        self.bytes
+        self.programs.used_bytes()
+    }
+
+    pub(crate) fn reserved_bytes(&self) -> usize {
+        self.programs.bytes() + self.index.allocation_size()
     }
 
     pub(crate) fn clear_marks(&mut self) {
-        self.marks.fill(0);
+        self.programs.clear_marks();
     }
 
-    /// Marks program `index`; its record if it was not marked yet.
     #[inline]
     pub(crate) fn mark(&mut self, index: u32) -> Option<RegExpRecord> {
-        let (word, mask) = ((index / 64) as usize, 1u64 << (index % 64));
-        if self.marks[word] & mask != 0 {
-            return None;
-        }
-        self.marks[word] |= mask;
-        Some(self.get(index))
+        self.programs.mark(index).then(|| self.get(index))
     }
 
-    fn is_marked(&self, index: u32) -> bool {
-        self.marks[(index / 64) as usize] & (1u64 << (index % 64)) != 0
-    }
-
-    /// Frees every unmarked program.
     pub(crate) fn sweep(&mut self) {
-        #[cfg(feature = "gc-stress")]
-        let held = {
-            let released = core::mem::take(&mut self.quarantine);
-            self.free.extend_from_slice(&released);
-            self.free.len()
-        };
-        for index in (0..self.programs.len() as u32).rev() {
-            if self.is_marked(index) {
-                continue;
-            }
-            let Some((record, program)) = self.programs[index as usize].take() else {
-                continue;
-            };
+        self.programs.sweep(|_, slot| {
+            let (record, _) = slot.expect("a live program");
             self.index.remove(&(record.source, record.flags));
-            self.bytes -= program_bytes(&program);
-            self.live -= 1;
-            self.free.push(index);
-        }
-        #[cfg(feature = "gc-stress")]
-        self.quarantine.extend(self.free.drain(held..));
+        });
     }
 
-    /// Debug check after marking: exactly the live programs are marked.
     pub(crate) fn verify(&self) {
-        for (index, program) in self.programs.iter().enumerate() {
-            assert_eq!(
-                program.is_some(),
-                self.is_marked(index as u32),
-                "gc verify: regular-expression program {index} is {}",
-                if program.is_some() {
-                    "live but unreachable"
-                } else {
-                    "reachable but freed"
-                }
-            );
-        }
+        assert_eq!(
+            self.programs.marks_equal_live(),
+            None,
+            "gc verify: regexp marks"
+        );
+        assert!(self.programs.free_count_matches());
+        assert_eq!(self.index.len(), self.len());
     }
 }
 
@@ -242,9 +230,8 @@ pub(crate) fn set_program(
             Value::string(flags),
         ];
         cx.heap
-            .charge(program_bytes(&program), &keep)
-            .map_err(|e| error::heap_error(cx, e))?;
-        cx.heap.regexps.insert(source, flags, program)
+            .insert_program(RegExpRecord { source, flags }, program, &keep)
+            .map_err(|e| error::heap_error(cx, e))?
     };
     cx.heap.set_payload(object, index);
     Ok(())
@@ -292,6 +279,20 @@ pub(crate) fn regexp_object_with(
 mod tests {
     use alloc::vec::Vec;
 
+    fn program_bytes(program: oxide_regexp::CompiledRegExp) -> usize {
+        let mut store = super::RegExpStore::default();
+        let id = crate::value::StringId(0);
+        let record = super::RegExpRecord {
+            source: id,
+            flags: id,
+        };
+        store.programs.alloc(
+            Some((record, program)),
+            &mut crate::heap::gc::Room::unbounded(),
+        );
+        store.bytes()
+    }
+
     fn assert_owned_payload_bytes(pattern: &str, payload_bytes: usize) {
         let program =
             oxide_regexp::compile(&pattern.encode_utf16().collect::<Vec<_>>(), &[]).unwrap();
@@ -299,7 +300,7 @@ mod tests {
         let inline_bytes = size_of::<Option<(super::RegExpRecord, oxide_regexp::CompiledRegExp)>>()
             + core::mem::size_of_val(program.instructions());
         assert_eq!(
-            super::program_bytes(&program),
+            program_bytes(program),
             inline_bytes + payload_bytes,
             "owned instruction payload missing from byte count for {pattern}"
         );
@@ -328,12 +329,10 @@ mod tests {
         );
         let pattern: Vec<u16> = "abcdef".encode_utf16().collect();
         let program = oxide_regexp::compile(&pattern, &[]).unwrap();
-        assert!(
-            super::program_bytes(&program)
-                >= size_of::<Option<(super::RegExpRecord, oxide_regexp::CompiledRegExp)>>()
-                    + core::mem::size_of_val(program.instructions())
-                    + pattern.len() * size_of::<u16>()
-        );
+        let minimum = size_of::<super::Program>()
+            + core::mem::size_of_val(program.instructions())
+            + pattern.len() * size_of::<u16>();
+        assert!(program_bytes(program) >= minimum);
     }
 
     #[test]

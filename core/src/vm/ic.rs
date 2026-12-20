@@ -295,12 +295,22 @@ impl Heap {
         dynamic: bool,
     ) -> Result<(), HeapError> {
         let bytes = if dynamic { unit.bytes() } else { 0 };
-        let prepare = |heap: &mut Heap| {
+        let prepare = |heap: &mut Heap| -> Result<(), HeapError> {
             let room = heap
                 .remaining_bytes()
                 .checked_sub(bytes)
                 .ok_or(HeapError::OutOfMemory)?;
-            heap.ics.prepare_sites(unit.ic_count, dynamic, room)
+            let room = if dynamic {
+                room.checked_sub(heap.code.growth(&heap.gc.room)?)
+                    .ok_or(HeapError::OutOfMemory)?
+            } else {
+                room
+            };
+            heap.ics.prepare_sites(unit.ic_count, dynamic, room)?;
+            if dynamic {
+                heap.code.reserve_pin()?;
+            }
+            Ok(())
         };
         if prepare(self).is_err() {
             let mark = self.roots().mark();

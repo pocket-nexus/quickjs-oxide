@@ -56,11 +56,14 @@ fn the_reserved_total_counts_regexp_programs() {
     let report = runtime.memory_report();
     assert_eq!(report.code.regexp_programs, 1);
     assert!(report.code.regexp_bytes > 0);
+    assert!(report.code.regexp_reserved_bytes > report.code.regexp_bytes);
     assert_eq!(report.reserved_bytes(), runtime.heap().bytes());
     runtime.release(handle);
     runtime.run_gc();
     let freed = runtime.memory_report();
     assert_eq!(freed.code.regexp_programs, 0);
+    assert_eq!(freed.code.regexp_bytes, 0);
+    assert!(freed.code.regexp_reserved_bytes < report.code.regexp_reserved_bytes);
     assert_eq!(freed.reserved_bytes(), runtime.heap().bytes());
 }
 

@@ -66,6 +66,8 @@ pub struct CodeReport {
     pub dynamic_units: usize,
     /// Bytes the dynamic units hold ([`CodeUnit::bytes`](crate::CodeUnit::bytes)).
     pub dynamic_bytes: usize,
+    /// Dynamic code including its arena, mark bits and pin stack.
+    pub dynamic_reserved_bytes: usize,
     pub instructions: usize,
     pub instruction_bytes: usize,
     /// Bytes of the units' source-position tables.
@@ -75,6 +77,8 @@ pub struct CodeReport {
     /// Compiled regular-expression programs, and the bytes they hold.
     pub regexp_programs: usize,
     pub regexp_bytes: usize,
+    /// Program arena, mark bits, index and live program storage.
+    pub regexp_reserved_bytes: usize,
 }
 
 /// A runtime's memory, part by part.
@@ -101,6 +105,8 @@ pub struct MemoryReport {
     pub atom_capacity: usize,
     /// Storage of the atom table, included in `table_bytes`.
     pub atom_bytes: usize,
+    /// Weak shape roots and prototype guard dependencies in `table_bytes`.
+    pub shape_table_bytes: usize,
     /// Atoms that live as long as the heap.
     pub pinned_atoms: usize,
     pub code: CodeReport,
@@ -120,8 +126,7 @@ pub struct MemoryReport {
     pub threshold: usize,
     /// The reserved-bytes budget the last collection set.
     pub budget: usize,
-    /// Bytes of the tables beside the arenas: the ropes' halves, the atom
-    /// table and the inline caches.
+    /// Storage for rope halves, atoms, shape roots, prototypes and inline caches.
     pub table_bytes: usize,
     /// The heap cap in bytes; `usize::MAX` for none.
     pub cap: usize,
@@ -151,8 +156,8 @@ impl MemoryReport {
             .sum::<usize>()
             + self.values.reserved_bytes
             + self.rope_bytes
-            + self.code.dynamic_bytes
-            + self.code.regexp_bytes
+            + self.code.dynamic_reserved_bytes
+            + self.code.regexp_reserved_bytes
             + self.table_bytes
     }
 }
@@ -198,12 +203,15 @@ impl Heap {
             atoms: self.atoms.len(),
             atom_capacity: self.atoms.capacity(),
             atom_bytes: self.atoms.bytes(),
+            shape_table_bytes: self.shape_roots.allocation_size() + self.prototype_bytes(),
             pinned_atoms: self.pinned_atoms.len(),
             code: CodeReport {
                 dynamic_units: self.code.len(),
                 dynamic_bytes: self.code.live_bytes(),
+                dynamic_reserved_bytes: self.code.reserved_bytes(),
                 regexp_programs: self.regexps.len(),
                 regexp_bytes: self.regexps.bytes(),
+                regexp_reserved_bytes: self.regexps.reserved_bytes(),
                 ..CodeReport::default()
             },
             register_capacity: self.vm.registers.capacity(),
@@ -274,9 +282,10 @@ impl fmt::Display for MemoryReport {
         }
         writeln!(
             f,
-            "  atom table: {} hashes, {}; out of line: {} shapes, {} internals",
+            "  atom table {} hashes, {}, shape tables {}, out of line {} shapes, {} internals",
             self.atom_capacity,
             kib(self.atom_bytes),
+            kib(self.shape_table_bytes),
             kib(self.shapes.extra_bytes),
             kib(self.internals.extra_bytes)
         )?;
@@ -306,6 +315,12 @@ impl fmt::Display for MemoryReport {
             kib(self.code.source_bytes),
             self.code.regexp_programs,
             kib(self.code.regexp_bytes)
+        )?;
+        writeln!(
+            f,
+            "  reserved for dynamic code {}, regexp programs {}",
+            kib(self.code.dynamic_reserved_bytes),
+            kib(self.code.regexp_reserved_bytes)
         )?;
         writeln!(
             f,

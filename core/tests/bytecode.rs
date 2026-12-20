@@ -672,7 +672,13 @@ fn dynamic_sites_are_charged_once_and_reused_under_a_cap() {
     cached.ic_count = 512;
     rt.transient_compiler().publish(cached.clone()).unwrap();
     let cap = rt.heap().bytes();
-    assert_eq!(cap - before, unit_bytes + rt.heap().ics().bytes() - caches);
+    let code = rt.memory_report().code;
+    assert_eq!(code.dynamic_bytes, unit_bytes);
+    assert!(code.dynamic_reserved_bytes > unit_bytes);
+    assert_eq!(
+        cap - before,
+        code.dynamic_reserved_bytes + rt.heap().ics().bytes() - caches
+    );
     rt.heap_mut().gc_mut().limits.max_bytes = cap;
     for _ in 0..3 {
         rt.transient_compiler().publish(cached.clone()).unwrap();
