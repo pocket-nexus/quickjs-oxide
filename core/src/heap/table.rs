@@ -253,7 +253,8 @@ impl Heap {
     }
 
     /// Reserve all three arrays before publishing any part of an entry.
-    /// GC can tombstone weak keys here, but cannot compact the arrays.
+    /// Dead entries can be compacted, so a caller must look up an entry
+    /// again after reserving.
     pub(crate) fn reserve_table_entry(
         &mut self,
         object: ObjectId,
@@ -278,6 +279,10 @@ impl Heap {
     fn grow_table(&mut self, object: ObjectId, key: Value, value: Value) -> Result<(), HeapError> {
         let internal = self.internal(object);
         let table = self.table(object);
+        if table.live * 2 < table.entries() {
+            self.table_compact(object);
+            return Ok(());
+        }
         let entries = table.entries() + 1;
         let buckets = (entries * 2)
             .checked_next_power_of_two()
@@ -290,7 +295,16 @@ impl Heap {
             .bytes
             .saturating_add(hashes.bytes)
             .saturating_add(index.bytes);
-        self.charge(extra, &[Value::object(object), key, value])?;
+        if let Err(error) = self.charge(extra, &[Value::object(object), key, value]) {
+            // The cap check itself may have collected a weak key. One
+            // tombstone suffices to append without growing any array.
+            let table = self.table(object);
+            if table.live < table.entries() {
+                self.table_compact(object);
+                return Ok(());
+            }
+            return Err(error);
+        }
         let internal = self.internal_mut(object);
         let before = internal.owned_bytes();
         let InternalData::Table(table) = &mut internal.data else {
@@ -474,6 +488,48 @@ mod tests {
         heap.handles().release(root);
         heap.collect();
         assert_eq!(heap.payloads.internals.extra_bytes(), 0);
+    }
+
+    #[test]
+    fn weak_collections_reuse_dead_entries_at_the_cap() {
+        for (tag, width) in [(InternalTag::WeakMap, 2), (InternalTag::WeakSet, 1)] {
+            let mut heap = Heap::default();
+            let object = heap
+                .alloc_internal(
+                    ObjectKind::Builtin,
+                    tag,
+                    None,
+                    0,
+                    &[],
+                    InternalData::Table(Box::new(Table::new(width))),
+                    0,
+                )
+                .unwrap();
+            let root = heap.handles().create(Value::object(object));
+            let mut keys = Vec::new();
+            for _ in 0..4 {
+                let key = Value::object(heap.alloc_object(ObjectKind::Ordinary, None, 0).unwrap());
+                keys.push(heap.handles().create(key));
+                heap.table_set(object, key, Value::TRUE).unwrap();
+            }
+            let next = Value::object(heap.alloc_object(ObjectKind::Ordinary, None, 0).unwrap());
+            let held = heap.handles().create(next);
+            for key in keys {
+                heap.handles().release(key);
+            }
+            heap.collect();
+            heap.collect();
+            assert!(heap.table(object).is_empty());
+            let cap = heap.bytes();
+            heap.gc_mut().limits.max_bytes = cap;
+            heap.table_set(object, next, Value::TRUE).unwrap();
+            assert!(heap.table_find(object, next).is_some());
+            assert_eq!(heap.bytes(), cap);
+            heap.handles().release(held);
+            heap.handles().release(root);
+            heap.collect();
+            assert_eq!(heap.payloads.internals.extra_bytes(), 0);
+        }
     }
 
     #[test]

@@ -801,18 +801,16 @@ impl Heap {
             let tag = self.payloads.internals.get(payload).tag;
             match tag {
                 InternalTag::WeakMap | InternalTag::WeakSet => {
-                    let internal = self.payloads.internals.get(payload);
                     let width = if tag == InternalTag::WeakMap { 2 } else { 1 };
-                    let dead: Vec<usize> = internal
-                        .slots
-                        .chunks(width)
-                        .enumerate()
-                        .filter(|(_, entry)| !entry[0].is_empty() && !self.value_marked(entry[0]))
-                        .map(|(index, _)| index)
-                        .collect();
-                    let internal = self.payloads.internals.get_mut(payload);
-                    for entry in dead {
-                        super::table::tombstone(internal, entry);
+                    let entries = self.payloads.internals.get(payload).slots.len() / width;
+                    for entry in 0..entries {
+                        let key = self.payloads.internals.get(payload).slots[entry * width];
+                        if !key.is_empty() && !self.value_marked(key) {
+                            super::table::tombstone(
+                                self.payloads.internals.get_mut(payload),
+                                entry,
+                            );
+                        }
                     }
                 }
                 InternalTag::WeakRef => {

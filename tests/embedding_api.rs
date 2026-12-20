@@ -1,5 +1,7 @@
 //! The embedding API: every method through the public surface.
 
+#[path = "embedding_api/heap_limits.rs"]
+mod heap_limits;
 #[path = "embedding_api/lazy_builtins.rs"]
 mod lazy_builtins;
 
@@ -1036,90 +1038,6 @@ fn a_small_heap_runs_js_with_compact_growth_even_at_the_default_gc_budget() {
         assert_eq!(result.unwrap(), Value::Int(42));
         assert!(runtime.memory_report().unwrap().reserved_bytes() <= cap);
     }
-}
-
-#[test]
-fn map_growth_throws_the_same_catchable_oom_and_can_retry_after_gc() {
-    use quickjs_oxide::engine::api::core::RuntimeConfig;
-    let mut config = RuntimeConfig::low_memory().with_lazy_builtins(true);
-    config.options.heap.max_bytes = 256 << 10;
-    let rt = Runtime::try_with_config(config).unwrap();
-    let ctx = rt.context();
-    let result = ctx.eval(
-        r#"
-        let held = new ArrayBuffer(64 * 1024);
-        let map = new Map(), i = 0, first, caught = 0;
-        for (; i < 16384; ++i) {
-            try { map.set(i, i + 1); }
-            catch (error) { first = error; break; }
-        }
-        for (let j = 0; j < 100; ++j) {
-            try { map.set(i, 42); }
-            catch (error) {
-                if (first === error && map.size === i && !map.has(i) &&
-                    map.get(i - 1) === i) ++caught;
-            }
-        }
-        held = null;
-        caught;
-    "#,
-    );
-    assert_eq!(result.unwrap(), Value::Int(100));
-    assert!(rt.memory_report().unwrap().reserved_bytes() <= config.options.heap.max_bytes);
-    rt.run_gc().unwrap();
-    assert_eq!(
-        ctx.eval("map.set(i, 42); map.get(i)").unwrap(),
-        Value::Int(42)
-    );
-}
-
-#[test]
-fn long_strings_fail_before_allocation_and_short_joins_still_work() {
-    use quickjs_oxide::engine::api::core::RuntimeConfig;
-    let mut config = RuntimeConfig::low_memory().with_lazy_builtins(true);
-    config.options.heap.max_bytes = 256 << 10;
-    let rt = Runtime::try_with_config(config).unwrap();
-    let ctx = rt.context();
-    let result = ctx.eval(
-        r#"
-        let expected, caught = 0;
-        try { new ArrayBuffer(1 << 22); } catch (e) { expected = e; }
-        try { 'a'.repeat(1 << 20); } catch (e) { if (e === expected) caught++; }
-        try { 'x'.padStart(1 << 20, 'λ'); } catch (e) { if (e === expected) caught++; }
-        try { 'λ'.padEnd(1 << 20); } catch (e) { if (e === expected) caught++; }
-        try { 'x'.padEnd(2 ** 32 + 1); } catch (e) { if (e instanceof RangeError) caught++; }
-        if ('é'.padStart(2, 'aλ') === 'aé' && 'é'.padEnd(4, 'aλ') === 'éaλa'
-            && 'aλ'.repeat(3) === 'aλaλaλ') caught++;
-        caught;
-    "#,
-    );
-    assert_eq!(result.unwrap(), Value::Int(5));
-    assert!(rt.memory_report().unwrap().reserved_bytes() <= config.options.heap.max_bytes);
-}
-
-#[test]
-fn an_indirect_eval_that_cannot_publish_throws_the_real_oom() {
-    use quickjs_oxide::engine::api::core::RuntimeConfig;
-    let mut config = RuntimeConfig::low_memory().with_lazy_builtins(true);
-    config.options.heap.max_bytes = 256 << 10;
-    let rt = Runtime::try_with_config(config).unwrap();
-    let ctx = rt.context();
-    let result = ctx.eval(
-        r#"
-        let expected, caught = 0;
-        try { new ArrayBuffer(1 << 22); } catch (e) { expected = e; }
-        let large = "globalThis.x;".repeat(4096);
-        for (let i = 0; i < 3; i++) {
-            try { (0, eval)(large); } catch (e) { if (e === expected) caught++; }
-        }
-        large = null;
-        caught;
-    "#,
-    );
-    assert_eq!(result.unwrap(), Value::Int(3));
-    assert!(rt.memory_report().unwrap().reserved_bytes() <= config.options.heap.max_bytes);
-    rt.run_gc().unwrap();
-    assert_eq!(ctx.eval("(0, eval)('40 + 2')").unwrap(), Value::Int(42));
 }
 
 #[test]

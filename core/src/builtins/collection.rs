@@ -498,12 +498,12 @@ fn get_or_insert_computed(
     let key = canonical(key);
     let value = crate::vm::call(cx, callback, Value::UNDEFINED, &[key])?;
     root(cx, value);
-    if let Some(entry) = cx.heap.table_find(map, key) {
+    if cx.heap.table_find(map, key).is_some() {
         // Preserve the callback's insertion if appending would fail.
         cx.heap
             .reserve_table_entry(map, key, value)
             .map_err(|e| error::heap_error(cx, e))?;
-        cx.heap.table_delete_entry(map, entry);
+        cx.heap.table_delete(map, key);
     }
     set_entry(cx, map, key, value)?;
     Ok(value)
