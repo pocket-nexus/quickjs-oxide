@@ -99,3 +99,85 @@ fn options_reach_the_heap_and_the_stack() {
     assert_eq!(report.threshold, (8 << 20) - report.gc.live_bytes);
     assert_eq!(RuntimeOptions::default().stack_limit, 1 << 20);
 }
+
+#[test]
+fn a_static_buffer_charges_one_copy_and_releases_it_on_gc_or_detach() {
+    use oxide_core::{Intrinsic, RuntimeConfig, Throw};
+
+    static BYTES: [u8; 64 << 10] = [17; 64 << 10];
+    let mut rt = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
+    rt.run_gc();
+    let initial = rt.memory_report().internals.used_bytes;
+    let a = rt.new_static_array_buffer(&BYTES).unwrap();
+    let a_root = rt.hold(Value::object(a));
+    let b = rt.native_cx().new_static_array_buffer(&BYTES).unwrap();
+    let b_root = rt.hold(Value::object(b));
+    rt.run_gc();
+
+    let borrowed = rt.memory_report();
+    let cap = borrowed.reserved_bytes() + BYTES.len();
+    rt.heap_mut().gc_mut().limits.max_bytes = cap;
+    assert!(borrowed.internals.used_bytes - initial < 1024);
+    assert!(core::ptr::eq(
+        rt.native_cx().array_buffer_bytes(a).unwrap(),
+        &BYTES[..]
+    ));
+    rt.native_cx().array_buffer_write(a, 123, &[42]).unwrap();
+    rt.native_cx().array_buffer_write(a, 124, &[43]).unwrap();
+    let copied = rt.memory_report();
+    assert_eq!(copied.reserved_bytes(), cap);
+    assert_eq!(copied.reserved_bytes(), rt.heap().bytes());
+    assert_eq!(
+        copied.internals.used_bytes - borrowed.internals.used_bytes,
+        BYTES.len()
+    );
+
+    // A second copy does not fit. Collection must keep both the existing
+    // private copy and the original backing of the failed write alive.
+    let oom = Throw(Value::object(rt.intrinsic(Intrinsic::OutOfMemoryError)));
+    for _ in 0..100 {
+        assert_eq!(rt.native_cx().array_buffer_write(b, 0, &[5]), Err(oom));
+    }
+    assert_eq!(
+        &rt.native_cx().array_buffer_bytes(a).unwrap()[123..125],
+        &[42, 43]
+    );
+    assert!(core::ptr::eq(
+        rt.native_cx().array_buffer_bytes(b).unwrap(),
+        &BYTES[..]
+    ));
+    rt.detach_array_buffer(Value::object(a)).unwrap();
+    assert_eq!(rt.native_cx().array_buffer_bytes(a), None);
+    assert_eq!(
+        rt.memory_report().internals.used_bytes,
+        borrowed.internals.used_bytes
+    );
+    rt.native_cx().array_buffer_write(b, 0, &[5]).unwrap();
+    assert_eq!(rt.native_cx().array_buffer_bytes(b).unwrap()[0], 5);
+    assert_eq!(BYTES[0], 17);
+
+    rt.release(a_root);
+    rt.release(b_root);
+    rt.run_gc();
+    assert_eq!(rt.memory_report().internals.used_bytes, initial);
+    assert_eq!(rt.memory_report().reserved_bytes(), rt.heap().bytes());
+}
+
+#[test]
+fn the_heap_cap_counts_owned_buffers_across_allocations() {
+    use oxide_core::{Intrinsic, Throw};
+
+    let mut rt = Runtime::new(RuntimeOptions::default()).unwrap();
+    let len = 64 << 10;
+    let first = rt.native_cx().new_array_buffer(len).unwrap();
+    let root = rt.hold(Value::object(first));
+    rt.run_gc();
+    let cap = rt.heap().bytes() + 4096;
+    rt.heap_mut().gc_mut().limits.max_bytes = cap;
+    let oom = Throw(Value::object(rt.intrinsic(Intrinsic::OutOfMemoryError)));
+    assert_eq!(rt.native_cx().new_array_buffer(len), Err(oom));
+    rt.release(root);
+    let next = rt.native_cx().new_array_buffer(len).unwrap();
+    assert_eq!(rt.native_cx().array_buffer_len(next), Some(len));
+    assert!(rt.heap().bytes() <= cap);
+}

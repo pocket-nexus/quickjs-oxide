@@ -630,6 +630,15 @@ impl NativeCx<'_> {
         buffer
     }
 
+    /// A fixed-length `ArrayBuffer` that borrows `bytes` until the first
+    /// non-empty write. The bytes can live in flash, as with `include_bytes!`.
+    /// All its views share one private copy after a successful write. If
+    /// the copy exceeds the heap cap the write throws and leaves the
+    /// backing unchanged. Hold the returned object before another allocation.
+    pub fn new_static_array_buffer(&mut self, bytes: &'static [u8]) -> Result<ObjectId, Throw> {
+        crate::builtins::new_static_array_buffer(&mut self.cx(), bytes)
+    }
+
     /// The buffer record of an `ArrayBuffer` or `SharedArrayBuffer`.
     fn buffer(&self, object: ObjectId) -> Option<&crate::heap::buffer::Buffer> {
         match self.heap.internal_tag(object) {
@@ -693,8 +702,7 @@ impl NativeCx<'_> {
         data: &[u8],
     ) -> Result<(), Throw> {
         self.buffer_range(object, offset, data.len())?;
-        crate::vm::typed::buffer_mut(self.heap, object).write(offset, data);
-        Ok(())
+        crate::vm::typed::write(&mut self.cx(), object, offset, data)
     }
 
     /// The bytes of an attached `ArrayBuffer`; `None` for anything else,
@@ -1073,6 +1081,11 @@ impl Runtime {
     /// [`NativeCx::new_promise`].
     pub fn new_promise(&mut self) -> Result<ObjectId, Throw> {
         self.native_cx().new_promise()
+    }
+
+    /// [`NativeCx::new_static_array_buffer`].
+    pub fn new_static_array_buffer(&mut self, bytes: &'static [u8]) -> Result<ObjectId, Throw> {
+        self.native_cx().new_static_array_buffer(bytes)
     }
 
     /// [`NativeCx::detach_array_buffer`].

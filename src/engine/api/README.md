@@ -216,6 +216,32 @@ when it is out of bounds of a resized buffer); `new_typed_array(kind,
 buffer, byte_offset, length)` constructs one, length-tracking without a
 `length`.
 
+For a read-mostly asset, `new_static_array_buffer(bytes: &'static [u8])`
+creates a fixed-length buffer over the original bytes. A Rust
+`include_bytes!` asset can stay in flash. The first non-empty write by Rust
+or JavaScript copies the whole payload into a private allocation. Existing
+views of the same buffer see the write. Other buffers created from those
+bytes stay independent.
+
+```rust
+use quickjs_oxide::engine::api::core::Runtime;
+
+static PALETTE: &[u8] = &[0x40, 0x80, 0xff];
+let context = Runtime::new().context();
+let buffer = context.new_static_array_buffer(PALETTE).unwrap();
+context.with_array_buffer_bytes(&buffer, |bytes| {
+    assert!(std::ptr::eq(bytes, PALETTE));
+}).unwrap();
+context.write_array_buffer(&buffer, 0, &[0x10]).unwrap();
+assert_eq!(PALETTE[0], 0x40);
+```
+
+If the private copy would exceed the heap cap, the write leaves the buffer
+unchanged. Rust receives `RuntimeError::OutOfMemory` and JavaScript can
+catch `InternalError: out of memory`. The application can free space and
+retry. [Buffer storage](../../../docs/embedding.md#buffers) covers transfers
+and heap accounting.
+
 ## Interrupts
 
 A running script stops with `RuntimeError::Interrupted` when the embedder

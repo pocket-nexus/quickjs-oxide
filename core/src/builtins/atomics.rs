@@ -108,12 +108,12 @@ fn index_in(
     length: usize,
     index: Value,
 ) -> Result<usize, Throw> {
-    let index = to_index(cx, index)? as usize;
-    if index >= length {
+    let index = to_index(cx, index)?;
+    if index >= length as u64 {
         return Err(error::range_error(cx, "out-of-bound access"));
     }
     let view = typed::view(cx.heap, object).0;
-    Ok(view.byte_offset + index * view.kind.size())
+    Ok(view.byte_offset + index as usize * view.kind.size())
 }
 
 /// `RevalidateAtomicAccess` after the conversions ran; `message` is the
@@ -163,23 +163,25 @@ fn modify(
     cx: &mut Cx<'_>,
     object: ObjectId,
     byte_index: usize,
-    mut operation: impl FnMut(u64) -> Option<u64>,
-) -> u64 {
+    operation: impl FnOnce(u64) -> Option<u64>,
+) -> Result<u64, Throw> {
     let (view, store) = typed::view(cx.heap, object);
     let size = view.kind.size();
-    let buffer = typed::buffer_mut(cx.heap, store);
-    let shared = buffer.is_shared();
-    let mut run = || {
+    let shared = typed::buffer(cx.heap, store).is_shared();
+    let waiter = cx.host.waiter;
+    let run = || {
         let mut bytes = [0u8; 8];
-        buffer.read(byte_index, &mut bytes[..size]);
+        typed::buffer(cx.heap, store).read(byte_index, &mut bytes[..size]);
         let old = u64::from_le_bytes(bytes);
+        // Only a successful update needs writable bytes. On shared memory
+        // this stays a non-allocating operation under the host coordinator.
         if let Some(new) = operation(old) {
-            buffer.write(byte_index, &new.to_le_bytes()[..size]);
+            typed::write(cx, store, byte_index, &new.to_le_bytes()[..size])?;
         }
-        old
+        Ok(old)
     };
     if shared {
-        waiter::with_seq_cst(cx.host.waiter, run)
+        waiter::with_seq_cst(waiter, run)
     } else {
         run()
     }
@@ -204,7 +206,7 @@ fn read_modify_write(
     let mask = mask(kind);
     let old = modify(cx, object, byte_index, |old| {
         Some(operation(old, bits) & mask)
-    });
+    })?;
     decode(cx, kind, old)
 }
 
@@ -244,7 +246,7 @@ pub(super) fn compare_exchange(cx: &mut Cx<'_>, site: CallSite) -> Result<Value,
     let mask = mask(kind);
     let old = modify(cx, object, byte_index, |old| {
         (old & mask == expected & mask).then_some(replacement & mask)
-    });
+    })?;
     decode(cx, kind, old & mask)
 }
 
@@ -254,7 +256,7 @@ pub(super) fn load(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let index = site.arg(cx, 1);
     let byte_index = index_in(cx, object, length, index)?;
     revalidate(cx, object, byte_index, "ArrayBuffer is detached")?;
-    let old = modify(cx, object, byte_index, |_| None);
+    let old = modify(cx, object, byte_index, |_| None)?;
     decode(cx, kind, old & mask(kind))
 }
 
@@ -267,7 +269,7 @@ pub(super) fn store(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let (bits, result) = operand(cx, kind, value)?;
     revalidate(cx, object, byte_index, "ArrayBuffer is detached")?;
     let mask = mask(kind);
-    modify(cx, object, byte_index, |_| Some(bits & mask));
+    modify(cx, object, byte_index, |_| Some(bits & mask))?;
     Ok(result)
 }
 
@@ -287,7 +289,7 @@ fn location(cx: &Cx<'_>, object: ObjectId, byte_index: usize) -> Option<WaitLoca
             alloc::sync::Arc::as_ptr(shared) as *const () as usize as u64,
             byte_index,
         )),
-        Store::Owned(_) => None,
+        Store::Owned(_) | Store::Static(_) => None,
     }
 }
 
