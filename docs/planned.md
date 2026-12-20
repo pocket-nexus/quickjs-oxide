@@ -49,14 +49,16 @@ Delivery: one pull request per item, in the order of section 8, each with its ac
 
 ## 2. Memory accounting
 
-`Runtime::memory_report() -> MemoryReport` is the one source of every memory number these items report and the embedder reads. It walks the arena bitmaps, the free lists and the capacities without a collection, and reports per arena, the value heap, ropes, atoms, the code store, the regular-expression programs, the register file, the inline caches and the collector ([Heap](heap.md#statistics-and-the-memory-report) lists the fields). Its `reserved_bytes()` is by construction `Heap::bytes()`, the figure the cap compares against.
+`Runtime::memory_report() -> MemoryReport` is the one source of every memory number these items report and the embedder reads. It walks the arena bitmaps, the free lists and the capacities without a collection, and reports per arena, the value heap, ropes, atoms, the code store, the regular-expression programs, the register file, the inline caches and the collector ([Heap](heap.md#statistics-and-the-memory-report) lists the fields). Its `reserved_bytes()` is by construction `Heap::bytes()`, the storage already reserved. Deferred string reads can require additional headroom, shown separately.
 
-The items add to it what they need to report:
+The report includes the following fields for the cap work.
 
 | Field | Content | For |
 | --- | --- | --- |
-| atoms | the table's capacity beside the count | 3.2 |
+| atoms | hash capacity and reserved bytes beside the count | 3.2 |
 | per arena | bytes the records own out of line (string units, BigInt limbs, buffers, tables, suspended frames), beside bytes reserved | 3.2 |
+| side tables and code | atom and shape allocations, live and reserved dynamic code and RegExp storage | 3.2 |
+| outside the heap | collector worklists, VM stack, roots and queued jobs | 3.3 |
 
 `qjs --memory-report` prints it at exit, and `bench.py memory` reads peak RSS from the operating system; the two are reported side by side, since the process floor (16 MiB on an empty script) and the allocator's own overhead are outside the heap's view.
 
@@ -66,7 +68,10 @@ The items add to it what they need to report:
 
 ### 3.1 The trigger under a cap
 
-The trigger bounds reserved memory by a budget, and under a cap the budget is at most one growth step below the cap ([Heap](heap.md#the-trigger)), so the collection happens before the heap reaches the cap and the heap sits one step below it. This item measures whether the budget's lateness of one allocation needs a second check at the safepoint under a cap (the capped-run table of 3.5).
+The trigger's budget is clamped to the cap. Every capped safepoint checks
+growth independently of the trigger. This preserves the threshold for a
+live set close to the cap ([Heap](heap.md#the-trigger)). The capped-run
+table of 3.4 measures this policy.
 
 ### 3.2 Growth that stops at the cap, and shrinking
 

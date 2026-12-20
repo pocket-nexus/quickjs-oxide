@@ -50,7 +50,7 @@ A record's out-of-line bytes (string contents, BigInt limbs, internal slot vecto
 
 ## The value heap
 
-`ValueHeap` (`heap/values.rs`) is one `Vec<Value>` handed out in ranges. Every property value, dense element, scope variable, constant table and child list is a range. The size classes are the powers of two and three times the powers of two (1, 2, 3, 4, 6, 8, 12, 16, … up to 2³¹), and each keeps its own free list. Named-property slots take powers of two; elements, constant tables and child lists take the nearest class, so a ten-element literal holds 12 slots. A freed range is filled with `Value::EMPTY`. Growing a range allocates a larger class, copies and frees the old one; an array past 1,024 elements grows to the next class (1.5× or 4/3×). Ranges never move.
+`ValueHeap` (`heap/values.rs`) is one `Vec<Value>` handed out in ranges. Every property value, dense element, scope variable, constant table and child list is a range. The size classes are the powers of two and three times the powers of two (1, 2, 3, 4, 6, 8, 12, 16, … up to 2³¹), and each keeps its own free list. Named-property slots take powers of two; elements, constant tables and child lists take the nearest class, so a ten-element literal holds 12 slots. Free ranges hold their list links in vacant slots. Long runs also store their end and the longest remaining run. The allocator clears the links to `Value::EMPTY` before handing the range out again. Sweeping a fragmented heap needs no extra vector of free ranges. Growing a range allocates a larger class, copies and frees the old one; an array past 1,024 elements grows to the next class (1.5× or 4/3×). Ranges never move.
 
 A request first pops its class's list, then takes the next slots of the current free run (address order), then splits the smallest larger free range, and only then extends the vector. A collection's sweep records the ranges it frees in a bitmap of free slots rather than on the lists, and rebuilds the free space from the bitmap's maximal runs: a run shorter than 64 slots goes on the class lists, cut from its start into the largest classes that fit (a run of seven becomes ranges of six and one), and a longer one becomes a free run. A free run that ends the vector and spans more than a quarter of its capacity is cut off, and the capacity past one growth step is given back.
 
@@ -76,12 +76,12 @@ An object with the `SPARSE` flag keeps its index properties as named properties 
 ## Strings, atoms and property keys
 
 - A `StringRecord` is flat or a rope. The flat representation is canonical: `OneByte(Box<[u8]>)` whenever every code unit fits in a byte, otherwise `TwoByte(Box<[u16]>)`, so equal contents have equal representations. A rope is a concatenation whose halves live in `Heap.ropes`, keyed by the record; it flattens on the first use of its units, and its entry is dropped at the next collection after it flattens or dies. The content hash is computed on first use. A chain `'k' + x + 'v'` that the lowering turns into one `ConcatN` joins its strings once: a result under 64 units is one flat string, a longer sum ending in short pieces one rope over its first operand.
-- An atom is a string record with `is_atom` set. The atom table maps a content hash to an atom index (collisions in a side list) and compares by content against the string arena, so an entry is 8 bytes and holds no second copy of the string. An atom lives as long as something holds it, like any string: a shape or dictionary key, a value, a live dynamic unit's key list ([Code compiled at run time](#code-compiled-at-run-time)); a swept atom leaves the table, and its index is reused. The atoms interned while the runtime is created (the realm's names, the builtins' properties) and the keys of the static units are pinned: `Heap.pinned_atoms` roots them for the heap's lifetime. `Heap::intern_pinned` pins a name a native spells as a literal and holds across allocations.
+- An atom is a string record with `is_atom` set. The atom table maps a content hash to an atom index (collisions in a side list) and compares by content against the string arena, so a key and its index take 8 bytes without a second copy of the string. The heap charges the bucket allocation, including control bytes, and the collision lists at their reserved capacity. An atom lives as long as something holds it, like any string: a shape or dictionary key, a value, a live dynamic unit's key list ([Code compiled at run time](#code-compiled-at-run-time)); a swept atom leaves the table, and its index is reused. The atoms interned while the runtime is created (the realm's names, the builtins' properties) and the keys of the static units are pinned: `Heap.pinned_atoms` roots them for the heap's lifetime. `Heap::intern_pinned` pins a name a native spells as a literal and holds across allocations.
 - `PropertyKey(u32)`: bit 31 set marks an immediate array index below 2³¹, which never enters the atom table; otherwise bit 30 set marks a symbol, and a clear bit 30 an atom. Array indices from 2³¹ to 2³² − 2 are atoms whose record caches the index, so key ordering still treats them as indices. String and symbol indices used as keys must stay below 2³⁰; interning past that fails with `OutOfMemory`.
 
 ## Shapes and validity cells
 
-`shape.rs` holds the shapes. A transition shape describes one property (key, flags, slot) added on top of its parent; the tree has one root per `(prototype, kind)`, found through the weak `shape_roots` table with a one-entry cache in front. Transitions are a vector up to four entries and a hash map beyond. Lookup walks `parent` for eight properties or fewer and otherwise uses a table built on the first lookup. Transition shapes are immutable and shared: reconfiguring a property or changing the prototype replays the object's keys from another root, so the slots keep their positions. An accessor takes two slots (getter, then setter).
+`shape.rs` holds the shapes. A transition shape describes one property (key, flags, slot) added on top of its parent; the tree has one root per `(prototype, kind)`, found through the weak `shape_roots` table with a one-entry cache in front. Transitions are a vector up to four entries and a hash map beyond. Lookup walks `parent` for eight properties or fewer. Larger shapes can build an index on the first lookup and continue to walk the chain if the index does not fit. Transition shapes are immutable and shared: reconfiguring a property or changing the prototype replays the object's keys from another root, so the slots keep their positions. An accessor takes two slots (getter, then setter).
 
 Adding a property through a known transition skips the duplicate check. Otherwise the check uses the shape's existing lookup table or walks the parent chain without building a table for the intermediate shape.
 
@@ -91,7 +91,7 @@ A bytecode closure is created *pending*: `MakeClosure` allocates the object head
 
 Validity cells guard prototype chains:
 
-- An object that becomes a prototype is flagged `USED_AS_PROTOTYPE` and gets a `PrototypeInfo`: a lazily created validity cell and the list of prototype objects that inherit from it.
+- An object that becomes a prototype is flagged `USED_AS_PROTOTYPE`. The first guard on its chain registers the weak dependency edges and a validity cell. An unused prototype needs no dependency list. If the metadata does not fit, the lookup can proceed without filling a cache.
 - Any change to a prototype object (a property added, deleted or reflagged, its `[[Prototype]]` changed) clears its own cell and, through the dependents lists, every cell downstream. The next request for the chain's cell allocates a fresh one.
 - A shape caches its prototype's cell. Shapes without a prototype use the always-valid static cell 0.
 
@@ -107,7 +107,7 @@ The units published before the program runs (the script, its modules, whatever t
 - **The loop's hold.** The loop holds the running unit through an `Rc`, so a collection inside a call never frees the instructions it is executing; by the time a unit is swept no frame names it and its count is one, which debug builds assert. A static unit is borrowed with no count.
 - **A compilation's window.** Between `publish` and `instantiate` a unit has no record. A `Compiler` pins the units it publishes and holds the atoms it interns (keys, names, string constants), each once, until it is dropped; a `Compiler::reborrow` (a host callback's view) ends nothing. A compilation that fails leaves its units to the next collection.
 - **Atoms.** Publishing a unit records the distinct atoms its instructions name as keys, and its name (`CodeUnit::atoms`); a live unit marks them.
-- **Cache ranges.** A unit's cache entries are one range of the `IcStore`. A freed unit's range is emptied and returned to a free list sorted by position, where adjacent ranges merge; the next unit takes the first range that fits. Polymorphic rows are reused the same way.
+- **Cache ranges.** A unit's cache entries are one range of the `IcStore`. A freed unit's range is emptied and returned to a free list sorted by position, where adjacent ranges merge; the next unit takes the first range that fits. Polymorphic rows are reused the same way. Publishing a unit checks the space for both cache entries and their return path. Dynamic units include their owned data, arena and pin storage. The entries are charged only in `IcStore`, once per reserved slot. A publication that cannot fit reports `ValidateErrorKind::OutOfMemory`.
 - **Regular expressions.** A program is compiled once per distinct `(source, flags)` and named by the payload of every `RegExp` object over it; a collection frees the programs no live object names, and their keys leave the index.
 
 Under `gc-stress`, freed unit slots and program slots are quarantined for one collection like arena indices, and `Heap::verify` checks that exactly the reachable units and programs are live and that every free cache range is empty.
@@ -159,7 +159,7 @@ quarter-heap step use the remaining heap, so holding a large buffer does
 not postpone collection of unrelated objects. Allocating the bytes still
 charges the trigger.
 
-The safepoint charges each allocation's nominal bytes (record sizes, value-heap ranges at their class size, out-of-line bytes; shapes and validity cells are reserved for the cap but not charged) to a counter and collects when the counter reaches the threshold, so the bytes in use stay within the budget (publishing a dynamic unit charges its bytes to the same counter), and so does reserved memory while the free space matches the requests. Every growth step of an arena or the value heap is charged to the room the budget leaves above reserved memory; a step past it zeroes the threshold, so the next safepoint collects. A collection that leaves reserved memory above the budget raises the budget to one step (a quarter of the heap, between 64 KiB and 2 MiB) above it, so the heap grows by at most one step between collections. Under a cap the budget is at most one step below the cap.
+The safepoint charges each allocation's nominal bytes (record sizes, value-heap ranges at their class size, out-of-line bytes; shapes and validity cells are reserved for the cap but not charged) to a counter and collects when the counter reaches the threshold, so the bytes in use stay within the budget (publishing a dynamic unit charges its bytes to the same counter), and so does reserved memory while the free space matches the requests. Every growth step of an arena or the value heap is charged to the room the budget leaves above reserved memory; a step past it zeroes the threshold, so the next safepoint collects. A collection that leaves reserved memory above the budget raises the budget to one step (a quarter of the heap, between 64 KiB and 2 MiB) above it, so the heap grows by at most one step between collections. A cap also limits the reported budget, including the initial budget. The nominal allocation threshold stays independent of the cap to avoid collecting on every allocation when the live set is close to the limit.
 
 The defaults are a 1 MiB minimum heap and growth 2. Under `GcPolicy::Manual` of the embedding API the threshold and the room are unbounded: collections happen only at the cap and when the embedder calls `run_gc`.
 
@@ -197,21 +197,47 @@ the object can also create functions. If allocation fails, the pending
 method can be read again after freeing space. Replacing or deleting an
 unread method on its holder skips creation.
 
-The shape arena charges the installed dictionary storage to the heap cap
-before returning the realm and releases it during sweep. Subsequent changes
-use the same accounting as ordinary dictionaries, whose extra hash table
-and entry vector growth is outside the cap. When sizing a device, measure
+The shape arena charges the installed dictionary storage before returning
+the realm. A later edit checks the table, entry vector and property slots
+together, just as for an ordinary dictionary. Deleting a property reuses
+its entry to link the free list. Collection releases dead dictionaries. When sizing a device, measure
 the allocator peak through the application's first calls as well as the
 initial heap report. A dictionary receiver also gives up the own-property
 inline cache used by transition shapes.
 
 ### The memory cap
 
-The cap limits `Heap::bytes()`: the bytes reserved by every arena (record storage, bitmaps, out-of-line bytes), the value heap (its backing vector, class lists and bitmap), flattened ropes, the ropes' halves table, the atom table, the inline caches, the live dynamic units and the regular-expression programs. Publishing a unit does not check the cap; the next safepoint collects or fails with `OutOfMemory` if the heap is over it. With a cap set every safepoint takes the slow path. If reserving what the allocation needs would cross the cap, the safepoint collects first (whatever the trigger says); if the heap would still cross it, the allocation fails with `HeapError::OutOfMemory` and allocates nothing. The loop and the natives turn that error into the realm's preallocated `%OutOfMemoryError%` intrinsic, an `InternalError: out of memory` created at realm initialization, so throwing it allocates nothing. The error is catchable.
+The cap limits the heap's reserved storage, reported by `Heap::bytes()`.
+It covers arena capacity and bitmaps, out-of-line record storage, value
+ranges and their bitmap, flattened strings, atom and rope tables, shape
+tables, prototype dependencies, array hole markers, inline caches, dynamic
+code and regular-expression programs. Collection tables count their slots,
+hash index and iterator records. Saved generator and async frames count
+their reserved registers. Emptying a container can leave charged capacity
+available for reuse.
+
+A capped allocation checks the full growth step. A safepoint can collect
+and retry before it returns `HeapError::OutOfMemory`. Publication roots
+the new unit's atoms across this collection and checks again for cache
+slots freed by dead code. Optional caches can skip a fill. String
+concatenation also sets aside enough room for later reads of deferred
+contents. A read can flatten a rope through a shared reference and cannot
+throw. `flattening_reserve` shows that headroom separately. It becomes
+reserved storage only when the string is flattened. A capped collection
+can flatten reachable results to release their prefixes.
+
+The VM uses the realm's preallocated `InternalError: out of memory`. Code
+can catch the error, release references and retry. Failed growth preserves
+the data in the affected record. A callback's earlier side effects remain
+visible. The cap is a limit on retained JS heap storage. During growth,
+old and replacement tables can coexist. Collection worklists, the running
+VM stack, roots, pending jobs, the static code store, compiler temporaries,
+host allocations and allocator overhead also need space on the device.
+Exhausting the system allocator can still terminate the process.
 
 The internal arena counts each boxed buffer record and the capacity of its owned bytes. A borrowed static slice contributes no payload bytes until the first write. The cap check includes the entire copy, even for a one-byte update. Shrinking an owned buffer can leave spare capacity, which stays charged. A transfer moves that charge to the destination. Detaching or collecting a buffer releases its payload charge. A shared buffer's full capacity counts in each wrapping record, including the room for future growth. This is a per-runtime reservation policy. Agents can share the same physical backing.
 
-Under a cap the budget stops one growth step short of it: the churn ring of `core/examples/workloads.rs` (`churn 3000000 --ring 65536 --cap-mib 32`) settles at 18.9 MiB reserved. [Planned work](planned.md#3-the-heap-cap-as-a-policy) describes the growth step clamped to the cap.
+An allocation can fail with space left when a full growth step would exceed the cap. [Planned work](planned.md#3-the-heap-cap-as-a-policy) describes clamping the step itself.
 
 ### Stress mode
 
@@ -241,11 +267,12 @@ gc: 2 collections, total pause 2.7 ms, p50 1.846 ms, p99 1.846 ms, max 1.846 ms,
 
 `MemoryReport` (`heap/report.rs`; `Runtime::memory_report` in the core and the embedding API, `qjs --memory-report` at exit) reads what every part of the runtime holds from the bitmaps, the value heap's free lists and runs and the capacities, without a collection:
 
-- per arena: live records, slots, bytes used by live records, bytes reserved;
+- per arena: live records, slots, bytes used by live records, out-of-line bytes already included in those records, bytes reserved;
 - the value heap: slots in use, free ranges by size class and free runs, capacity, bytes reserved;
-- rope bytes, the atom count and the pinned atoms among them, and the bytes of the tables beside the arenas;
-- the code: units (static and dynamic counted apart), instructions, position tables, source text, the bytes the dynamic units hold (counted in `reserved_bytes()`), regular-expression programs;
+- rope bytes and headroom, atom count, hash capacity, pinned atoms and the storage of the atom and shape tables within the total for side tables;
+- the code: units (static and dynamic counted apart), instructions, position tables, source text, live and reserved storage for dynamic units and regular-expression programs;
 - the register file's capacity and high-water mark, and the inline-cache entries, held and free;
+- outside the cap, storage for collector worklists, VM registers and frames, roots and queued jobs;
 - the collector's statistics, the bytes allocated since the last collection, the threshold, the budget and the cap.
 
-Its `reserved_bytes()` is by construction `Heap::bytes()`, the figure the cap compares against. Peak RSS also includes the process floor and the allocator's overhead, which the heap does not see; the [profiling guide](profiling.md) covers both.
+Its `reserved_bytes()` is by construction `Heap::bytes()`, the storage already reserved. A capped heap also checks `flattening_reserve` before admitting more. Peak RSS also includes the process floor and the allocator's overhead, which the heap does not see; the [profiling guide](profiling.md) covers both.
