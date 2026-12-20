@@ -296,9 +296,9 @@ impl GcState {
     pub fn configure(&mut self, min_heap: usize, growth_factor: f64, reserved: usize) {
         self.min_heap = min_heap;
         self.growth_factor = growth_factor;
-        self.budget = min_heap;
+        self.budget = min_heap.min(self.limits.max_bytes);
         self.room
-            .reset_budget(Room::new(min_heap.saturating_sub(reserved), min_heap));
+            .reset_budget(Room::new(self.budget.saturating_sub(reserved), min_heap));
     }
 
     /// Nominal bytes that may be allocated before the next collection.
@@ -475,11 +475,13 @@ impl Heap {
         }
         // Free space of the wrong shape, or a live set that grew: the heap
         // takes one more step before the next collection.
-        gc.budget = budget.max(reserved + step);
+        gc.budget = budget
+            .max(reserved.saturating_add(step))
+            .min(gc.limits.max_bytes);
         gc.room.reset_budget(if gc.manual {
             Room::unbounded()
         } else {
-            Room::new(gc.budget - reserved, threshold)
+            Room::new(gc.budget.saturating_sub(reserved), threshold)
         });
     }
 
