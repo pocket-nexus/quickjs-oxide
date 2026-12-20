@@ -78,6 +78,7 @@ for name, expected in {
         "json_stack_depth",
         "main_thread_stack_probe",
         "parser_stack_depth",
+        "precise_rc",
         "rust_only",
         "script_image",
         "spread_operand",
