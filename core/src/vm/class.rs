@@ -40,7 +40,7 @@ pub(super) fn class_op(
     insn: Insn,
 ) -> Result<(), Throw> {
     let mark = cx.heap.roots().mark();
-    let result = class_op_rooted(cx, frame, unit, insn);
+    let result = class_op_rooted(cx, frame, unit, unit.resolve(insn));
     cx.heap.roots().truncate(mark);
     result
 }

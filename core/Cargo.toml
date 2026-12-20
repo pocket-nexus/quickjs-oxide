@@ -33,3 +33,5 @@ image-encode = []
 gc-stress = []
 # Counts inline-cache hits and misses per kind and site.
 ic-stats = []
+# Execute typed, read-only instructions with a per-runtime atom table.
+static-code = []

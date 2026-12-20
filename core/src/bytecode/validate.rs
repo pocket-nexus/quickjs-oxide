@@ -10,6 +10,9 @@ use super::{Capture, CodeUnit, Format, NO_SPILL, Opcode, flags};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValidateErrorKind {
     EmptyCode,
+    /// A read-only operand names an absent string or a runtime-local symbol.
+    #[cfg(feature = "static-code")]
+    ImageKey(u32),
     /// The last instruction falls through past the end of the code.
     FallsOffEnd,
     /// `register_count` is below `1 + parameters + locals`.

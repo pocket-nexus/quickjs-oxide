@@ -14,6 +14,8 @@ pub(crate) mod call_plan;
 pub mod disasm;
 pub mod image;
 pub mod opcode;
+#[cfg(feature = "static-code")]
+mod static_code;
 pub mod validate;
 
 use alloc::{boxed::Box, vec, vec::Vec};
@@ -22,8 +24,15 @@ use core::fmt;
 pub use self::builder::CodeBuilder;
 pub use self::disasm::disassemble;
 pub use self::opcode::{Format, Opcode};
+#[cfg(feature = "static-code")]
+pub use self::static_code::Instructions;
 pub use self::validate::{ValidateError, ValidateErrorKind};
 use crate::heap::atom::PropertyKey;
+
+/// Owned instruction storage. With `static-code`, the same field also
+/// accepts read-only instruction slices.
+#[cfg(not(feature = "static-code"))]
+pub type Instructions = Box<[Insn]>;
 
 /// One register instruction. `a`, `b`, `c` are register operands or small
 /// counts; `imm` is a constant index, an absolute jump target, a key's bits,
@@ -60,6 +69,12 @@ impl Insn {
     #[inline]
     pub const fn short(self) -> i16 {
         (self.b as u16 | (self.c as u16) << 8) as i16
+    }
+
+    /// Whether `imm` names a property key.
+    #[inline]
+    pub const fn has_key(self) -> bool {
+        matches!(self.op.format(), Format::Key | Format::AKey | Format::ABKey)
     }
 
     /// The `imm` field read as a property key.
@@ -232,7 +247,8 @@ impl DebugInfo {
 /// temporaries up to `register_count`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodeUnit {
-    pub code: Box<[Insn]>,
+    /// Storage operands. Use [`Self::instruction`] for resolved keys.
+    pub code: Instructions,
     pub handlers: Box<[Handler]>,
     pub register_count: u16,
     pub parameter_count: u16,
@@ -278,6 +294,23 @@ pub struct CodeUnit {
 }
 
 impl CodeUnit {
+    /// The instruction at `pc` with keys resolved in the publishing runtime.
+    pub fn instruction(&self, pc: usize) -> Option<Insn> {
+        self.code.get(pc).map(|&insn| self.resolve(insn))
+    }
+
+    /// All instructions with keys resolved in the publishing runtime.
+    pub fn instructions(&self) -> impl ExactSizeIterator<Item = Insn> + '_ {
+        self.code.iter().map(|&insn| self.resolve(insn))
+    }
+
+    #[inline(always)]
+    pub(crate) fn resolve(&self, insn: Insn) -> Insn {
+        #[cfg(feature = "static-code")]
+        let insn = self.code.resolve(insn);
+        insn
+    }
+
     /// The first operand temporary, `T(0)`: after the locals, or after the
     /// spill register when the locals do not all fit in the window.
     #[inline]
@@ -387,6 +420,16 @@ impl CodeStore {
         self.units.len()
     }
 
+    /// Logical instruction bytes executed from static slices. A slice
+    /// published twice counts twice, just as in the memory report.
+    #[cfg(feature = "static-code")]
+    pub fn borrowed_instruction_bytes(&self) -> usize {
+        self.units()
+            .filter_map(|(_, unit)| unit.code.borrowed())
+            .map(core::mem::size_of_val)
+            .fold(0, usize::saturating_add)
+    }
+
     /// Every unit with its id, in publication order.
     pub fn units(&self) -> impl Iterator<Item = (CodeUnitId, &CodeUnit)> {
         self.units
@@ -473,8 +516,8 @@ impl CodeUnit {
         use crate::heap::atom::KeyKind;
         self.code
             .iter()
-            .filter(|insn| matches!(insn.op.format(), Format::Key | Format::AKey | Format::ABKey))
-            .filter_map(|insn| match insn.key().kind() {
+            .filter(|insn| insn.has_key())
+            .filter_map(|&insn| match self.resolve(insn).key().kind() {
                 KeyKind::String(id) => Some(id),
                 _ => None,
             })

@@ -311,6 +311,7 @@ pub(super) fn frame_end(frame: &Frame, unit: &CodeUnit) -> u32 {
 /// own result register.
 #[inline(never)]
 fn rare_op(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: Insn) -> Result<(), Throw> {
+    let insn = unit.resolve(insn);
     let base = frame.base as usize;
     let reg = |cx: &Cx<'_>, register: u8| cx.heap.vm.registers[base + register as usize];
     let (register, value) = match insn.op {
@@ -2355,9 +2356,9 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         if !reg!(insn.a).is_empty() {
                             continue 'dispatch;
                         }
-                        Err(local_binding_error(cx, *insn))
+                        Err(local_binding_error(cx, unit.resolve(*insn)))
                     }
-                    Opcode::ThrowConstAssign => Err(local_binding_error(cx, *insn)),
+                    Opcode::ThrowConstAssign => Err(local_binding_error(cx, unit.resolve(*insn))),
 
                     // ---- unary operators ----
                     Opcode::Inc => {
@@ -2688,7 +2689,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             continue 'dispatch;
                         }
                         let fill = insn.c != FIELD_NO_SITE;
-                        write!('dispatch, insn.a, property::get_cached(cx, object, insn.key(), site, fill))
+                        write!('dispatch, insn.a, property::get_cached(cx, object, unit.resolve(insn).key(), site, fill))
                     }
                     Opcode::SetField => {
                         let insn = *insn;
@@ -2711,7 +2712,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         property::set_cached(
                             cx,
                             object,
-                            insn.key(),
+                            unit.resolve(insn).key(),
                             value,
                             unit.has(flags::STRICT),
                             site,
@@ -2721,12 +2722,12 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     Opcode::DefineField => {
                         let (object, value) = (reg!(insn.a), reg!(insn.b));
                         let object = object.as_object().expect("an object");
-                        property::define(cx, object, insn.key(), value)
+                        property::define(cx, object, unit.resolve(*insn).key(), value)
                     }
                     Opcode::DeleteField => {
                         let object = reg!(insn.b);
                         write!('dispatch, insn.a,
-                            property::delete(cx, object, insn.key(), unit.has(flags::STRICT)).map(Value::bool)
+                            property::delete(cx, object, unit.resolve(*insn).key(), unit.has(flags::STRICT)).map(Value::bool)
                         )
                     }
                     Opcode::GetElem => {
@@ -2830,7 +2831,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             cx.heap.ics.count_hit(IcKind::Global);
                             continue 'dispatch;
                         }
-                        write!('dispatch, insn.a, get_global(cx, *insn, site))
+                        write!('dispatch, insn.a, get_global(cx, unit.resolve(*insn), site))
                     }
                     Opcode::SetGlobal => {
                         let value = reg!(insn.a);
@@ -2844,20 +2845,26 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             cx.heap.ics.count_hit(IcKind::Global);
                             continue 'dispatch;
                         }
-                        set_global(cx, *insn, value, unit.has(flags::STRICT), site)
+                        set_global(
+                            cx,
+                            unit.resolve(*insn),
+                            value,
+                            unit.has(flags::STRICT),
+                            site,
+                        )
                     }
                     Opcode::DefineGlobal => {
                         let value = reg!(insn.a);
                         let configurable = insn.b & global_flags::EVAL != 0;
-                        define_global(cx, insn.key(), value, true, configurable)
+                        define_global(cx, unit.resolve(*insn).key(), value, true, configurable)
                     }
                     Opcode::DeclareGlobal
                     | Opcode::DeclareGlobalLet
                     | Opcode::DeclareGlobalConst
                     | Opcode::CheckGlobalVar
-                    | Opcode::CheckGlobalLexical => declare_global(cx, *insn),
+                    | Opcode::CheckGlobalLexical => declare_global(cx, unit.resolve(*insn)),
                     Opcode::DeleteGlobal => {
-                        write!('dispatch, insn.a, delete_global(cx, insn.key()))
+                        write!('dispatch, insn.a, delete_global(cx, unit.resolve(*insn).key()))
                     }
 
                     // ---- captured bindings ----
@@ -2889,7 +2896,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         if !cx.heap.values.get(slots, 0).is_empty() {
                             continue 'dispatch;
                         }
-                        Err(local_binding_error(cx, *insn))
+                        Err(local_binding_error(cx, unit.resolve(*insn)))
                     }
                     Opcode::LoadCaptured => {
                         let cell = captured_cell(
