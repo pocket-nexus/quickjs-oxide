@@ -377,6 +377,7 @@ impl Heap {
         before[entries] = kept;
         internal.slots.truncate(write * width);
         table.hashes.truncate(write);
+        let old = table.cursors.len();
         table.cursors.retain(|cursor| match cursor.upgrade() {
             Some(cursor) => {
                 let at = (cursor.get() as usize).min(entries);
@@ -387,6 +388,8 @@ impl Heap {
         });
         table.live = write;
         table.rebuild(write, &internal.slots);
+        let released = (old - table.cursors.len()) * size_of::<Cell<u32>>();
+        self.payloads.internals.adjust_extra(released, 0);
     }
 
     /// A cursor at the first entry, moved by compactions.
@@ -530,6 +533,12 @@ mod tests {
             assert!(heap.table(object).is_empty());
             assert_eq!(heap.bytes(), full);
             heap.table_set(object, key, Value::TRUE).unwrap();
+            heap.gc_mut().limits.max_bytes = usize::MAX;
+            let cursor = heap.table_cursor(object).unwrap();
+            let with_cursor = heap.bytes();
+            drop(cursor);
+            heap.table_clear(object);
+            assert_eq!(heap.bytes(), with_cursor - size_of::<Cell<u32>>());
             heap.handles().release(root);
             heap.collect();
             assert_eq!(heap.payloads.internals.extra_bytes(), 0);
