@@ -327,9 +327,7 @@ impl Heap {
     /// Bytes of the tables beside the arenas: the ropes' halves, the atom
     /// table and the inline caches.
     pub fn table_bytes(&self) -> usize {
-        self.ropes.capacity() * (size_of::<(u32, (StringId, StringId))>() + 1)
-            + self.atoms.bytes()
-            + self.ics.bytes()
+        self.ropes.allocation_size() + self.atoms.bytes() + self.ics.bytes()
     }
 
     /// Bytes held by live records and live value ranges.
@@ -638,6 +636,12 @@ impl Heap {
             objects: 1,
             shapes: 1,
             values: [slot_capacity, element_capacity],
+            extra: extra.extra
+                + if kind == ObjectKind::GlobalObject {
+                    size_of::<Dictionary>()
+                } else {
+                    0
+                },
             ..extra
         };
         let proto_value = prototype.map_or(Value::UNDEFINED, Value::object);
@@ -1302,12 +1306,7 @@ impl Heap {
         let mut record = StringRecord::new(repr);
         record.is_atom = true;
         record.array_index = array_index;
-        let id = self.alloc_string_record(record)?;
-        if id.0 >= KEY_INDEX_LIMIT {
-            self.strings.free(id.0);
-            return Err(HeapError::OutOfMemory);
-        }
-        self.atoms.insert(hash, id);
+        let id = self.alloc_atom_record(record, hash)?;
         self.retain_atom(id);
         Ok(id)
     }

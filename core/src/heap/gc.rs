@@ -370,13 +370,7 @@ impl Heap {
             collect |= self.gc.stress_tick();
         }
         let capped = self.gc.limits.max_bytes != usize::MAX;
-        let over = |heap: &Heap| {
-            heap.bytes()
-                .saturating_add(heap.growth_bytes(need))
-                .saturating_add(need.extra)
-                > heap.gc.limits.max_bytes
-        };
-        let over_cap = capped && over(self);
+        let over_cap = capped && self.over_cap(need);
         if collect || over_cap {
             let mark = self.roots.stack.mark();
             for &value in keep {
@@ -384,12 +378,19 @@ impl Heap {
             }
             self.collect();
             self.roots.stack.truncate(mark);
-            if capped && over(self) {
+            if capped && self.over_cap(need) {
                 return Err(HeapError::OutOfMemory);
             }
         }
         self.gc.allocated += nominal;
         Ok(())
+    }
+
+    pub(super) fn over_cap(&self, need: &Need) -> bool {
+        self.bytes()
+            .saturating_add(self.growth_bytes(need))
+            .saturating_add(need.extra)
+            > self.gc.limits.max_bytes
     }
 
     /// Bytes the arenas and the value heap grow by to satisfy `need`.

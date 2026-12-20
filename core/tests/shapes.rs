@@ -27,6 +27,104 @@ fn add(heap: &mut Heap, object: ObjectId, key: PropertyKey) {
 }
 
 #[test]
+fn dictionary_storage_needs_room_even_with_preallocated_value_slots() {
+    let mut heap = Heap::default();
+    let global = heap
+        .alloc_object(ObjectKind::GlobalObject, None, 128)
+        .unwrap();
+    let root = heap.handles().create(Value::object(global));
+    heap.collect();
+    heap.collect();
+    let empty = heap.bytes();
+    heap.gc_mut().limits.max_bytes = empty;
+    for _ in 0..100 {
+        assert_eq!(
+            heap.add_property(global, index(0), DEFAULT, Value::TRUE),
+            Err(HeapError::OutOfMemory)
+        );
+        assert!(heap.own_keys(global).is_empty());
+        assert_eq!(heap.bytes(), empty);
+    }
+    heap.gc_mut().limits = HeapLimits::default();
+    for i in 0..100 {
+        add(&mut heap, global, index(i));
+    }
+    heap.collect();
+    assert!(heap.bytes() >= empty + 100 * size_of::<oxide_core::shape::DictEntry>());
+    let keys = heap.own_keys(global);
+    let full = heap.bytes();
+    heap.gc_mut().limits.max_bytes = full;
+    // The key table fills before the preallocated value range does.
+    let failed = (100..128)
+        .find(|&i| {
+            heap.add_property(global, index(i), DEFAULT, Value::TRUE) == Err(HeapError::OutOfMemory)
+        })
+        .expect("a key table growth");
+    assert_eq!(heap.lookup_own(global, index(failed)), None);
+    assert_eq!(&heap.own_keys(global)[..100], &keys);
+    assert_eq!(heap.lookup_own(global, index(0)), Some((0, DEFAULT)));
+    assert_eq!(
+        heap.get_slot(global, 0),
+        Value::int32(index(0).raw() as i32)
+    );
+    for i in 0..80 {
+        assert!(heap.delete_property(global, index(i)).unwrap());
+    }
+    assert_eq!(heap.bytes(), full);
+    heap.gc_mut().limits = HeapLimits::default();
+    for i in failed..180 {
+        add(&mut heap, global, index(i));
+    }
+    assert_eq!(
+        heap.own_keys(global),
+        (80..180).map(index).collect::<Vec<_>>()
+    );
+    heap.handles().release(root);
+    heap.collect();
+    assert!(heap.bytes() < empty);
+}
+
+#[test]
+fn failed_conversion_keeps_the_transition_shape_and_property() {
+    let mut heap = Heap::default();
+    let object = held(&mut heap, None);
+    add(&mut heap, object, index(0));
+    heap.collect();
+    let shape = heap.shape_of(object);
+    heap.gc_mut().limits.max_bytes = heap.bytes();
+    assert_eq!(
+        heap.delete_property(object, index(0)),
+        Err(HeapError::OutOfMemory)
+    );
+    assert_eq!(heap.shape_of(object), shape);
+    assert!(!heap.is_dictionary(object));
+    assert_eq!(heap.lookup_own(object, index(0)), Some((0, DEFAULT)));
+    heap.gc_mut().limits = HeapLimits::default();
+    assert!(heap.delete_property(object, index(0)).unwrap());
+    assert!(heap.is_dictionary(object));
+}
+
+#[test]
+fn a_lookup_skips_the_optional_table_at_the_cap() {
+    let mut heap = Heap::default();
+    let object = held(&mut heap, None);
+    for i in 0..=TABLE_THRESHOLD {
+        add(&mut heap, object, index(i));
+    }
+    let shape = heap.shape_of(object);
+    heap.collect();
+    let before = heap.bytes();
+    heap.gc_mut().limits.max_bytes = before;
+    assert_eq!(heap.lookup_own(object, index(1)), Some((1, DEFAULT)));
+    assert!(!heap.shape(shape).has_table());
+    assert_eq!(heap.bytes(), before);
+    heap.gc_mut().limits = HeapLimits::default();
+    assert_eq!(heap.lookup_own(object, index(1)), Some((1, DEFAULT)));
+    assert!(heap.shape(shape).has_table());
+    assert!(heap.bytes() > before);
+}
+
+#[test]
 fn lookup_table_exists_only_above_eight_properties() {
     let mut heap = Heap::default();
     let object = held(&mut heap, None);

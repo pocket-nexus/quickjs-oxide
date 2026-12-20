@@ -2,13 +2,49 @@
 //! whole operation before its safepoint, then reserve before writing values.
 
 use alloc::vec::Vec;
+use core::hash::Hash;
 
 use super::HeapError;
+use super::hash::FxHashMap;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Growth {
     target: usize,
     pub(crate) bytes: usize,
+}
+
+/// A hash table's usable capacity can change on deletion and says nothing
+/// about the size of the control array. Ask hashbrown for the actual layout
+/// of a replacement. Keep the old buckets intact until the check succeeds.
+pub(crate) struct MapGrowth<K, V> {
+    replacement: Option<FxHashMap<K, V>>,
+    pub(crate) bytes: usize,
+}
+
+impl<K: Hash + Eq, V> MapGrowth<K, V> {
+    pub(crate) fn for_insert(map: &FxHashMap<K, V>) -> Result<Self, HeapError> {
+        if map.len() < map.capacity() {
+            return Ok(Self {
+                replacement: None,
+                bytes: 0,
+            });
+        }
+        let mut next = FxHashMap::default();
+        next.try_reserve(map.len() + 1)
+            .map_err(|_| HeapError::OutOfMemory)?;
+        let bytes = next.allocation_size().saturating_sub(map.allocation_size());
+        Ok(Self {
+            replacement: Some(next),
+            bytes,
+        })
+    }
+
+    pub(crate) fn apply(self, map: &mut FxHashMap<K, V>) {
+        if let Some(mut next) = self.replacement {
+            next.extend(map.drain());
+            *map = next;
+        }
+    }
 }
 
 impl Growth {

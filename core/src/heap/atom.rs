@@ -13,12 +13,14 @@
 //! atoms whose record caches the index, so key ordering still treats them as
 //! indices.
 
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
 use core::fmt;
 
 use super::arena::Arena;
+use super::growth::{Growth, MapGrowth};
 use super::hash::FxHashMap;
 use super::string::{StringRecord, StringRepr};
+use super::{Heap, HeapError, Need};
 use crate::value::{StringId, SymbolId, Value};
 
 const INDEX_TAG: u32 = 1 << 31;
@@ -127,8 +129,6 @@ const OVERFLOW: u32 = 1 << 31;
 pub struct AtomTable {
     buckets: FxHashMap<u32, u32>,
     collisions: Vec<Vec<StringId>>,
-    /// Collision lists no bucket uses.
-    free_collisions: Vec<u32>,
     count: usize,
 }
 
@@ -167,29 +167,69 @@ impl AtomTable {
         }
     }
 
+    /// Allocate any new bucket array privately. Collision lists grow only
+    /// when two different strings share the same content hash.
+    fn growth(&self, hash: u32) -> Result<(usize, Option<MapGrowth<u32, u32>>), HeapError> {
+        let extra = match self.buckets.get(&hash) {
+            None => {
+                let growth = MapGrowth::for_insert(&self.buckets)?;
+                return Ok((growth.bytes, Some(growth)));
+            }
+            Some(&bucket) if bucket & OVERFLOW == 0 => {
+                let additional = usize::from(!self.collisions.iter().any(Vec::is_empty));
+                Growth::for_len(&self.collisions, self.collisions.len() + additional).bytes
+                    + 2 * size_of::<StringId>()
+            }
+            Some(&bucket) => {
+                let ids = &self.collisions[(bucket & !OVERFLOW) as usize];
+                Growth::for_len(ids, ids.len() + 1).bytes
+            }
+        };
+        Ok((extra, None))
+    }
+
     pub fn insert(&mut self, hash: u32, id: StringId) {
+        self.try_insert(hash, id).expect("atom table allocation");
+    }
+
+    fn try_insert(&mut self, hash: u32, id: StringId) -> Result<(), HeapError> {
         debug_assert!(id.0 < KEY_INDEX_LIMIT);
-        self.count += 1;
         match self.buckets.get_mut(&hash) {
             None => {
+                self.buckets
+                    .try_reserve(1)
+                    .map_err(|_| HeapError::OutOfMemory)?;
                 self.buckets.insert(hash, id.0);
             }
             Some(bucket) if *bucket & OVERFLOW == 0 => {
-                let ids = vec![StringId(*bucket), id];
-                let list = match self.free_collisions.pop() {
+                let mut ids = Vec::new();
+                ids.try_reserve_exact(2)
+                    .map_err(|_| HeapError::OutOfMemory)?;
+                ids.extend([StringId(*bucket), id]);
+                // Reuse a vacant list. Removing an atom during sweep must
+                // never need to allocate a free-list entry.
+                let list = match self.collisions.iter().position(Vec::is_empty) {
                     Some(list) => {
-                        self.collisions[list as usize] = ids;
-                        list
+                        self.collisions[list] = ids;
+                        list as u32
                     }
                     None => {
+                        Growth::for_len(&self.collisions, self.collisions.len() + 1)
+                            .reserve(&mut self.collisions)?;
                         self.collisions.push(ids);
                         self.collisions.len() as u32 - 1
                     }
                 };
                 *bucket = list | OVERFLOW;
             }
-            Some(bucket) => self.collisions[(*bucket & !OVERFLOW) as usize].push(id),
+            Some(bucket) => {
+                let ids = &mut self.collisions[(*bucket & !OVERFLOW) as usize];
+                Growth::for_len(ids, ids.len() + 1).reserve(ids)?;
+                ids.push(id);
+            }
         }
+        self.count += 1;
+        Ok(())
     }
 
     /// Removes atom `id`, whose content hashes to `hash` (it is being
@@ -213,7 +253,6 @@ impl AtomTable {
             if let [last] = ids[..] {
                 *bucket = last.0;
                 self.collisions[list as usize] = Vec::new();
-                self.free_collisions.push(list);
             }
         }
         self.count -= 1;
@@ -221,6 +260,10 @@ impl AtomTable {
 
     pub fn len(&self) -> usize {
         self.count
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.buckets.capacity()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -239,20 +282,105 @@ impl AtomTable {
         })
     }
 
-    /// Approximate bytes of the table itself (not the string records).
+    /// Allocations owned by the table, including unused bucket storage.
     pub fn bytes(&self) -> usize {
-        self.buckets.capacity() * (size_of::<(u32, u32)>() + 1)
+        self.buckets.allocation_size()
+            + self.collisions.capacity() * size_of::<Vec<StringId>>()
             + self
                 .collisions
                 .iter()
-                .map(|ids| 24 + ids.capacity() * 4)
+                .map(|ids| ids.capacity() * size_of::<StringId>())
                 .sum::<usize>()
+    }
+}
+
+impl Heap {
+    /// The string record and its bucket must fit together. A collection
+    /// can remove a colliding atom or make an existing bucket reusable, so
+    /// plan the growth again after collecting.
+    pub(super) fn alloc_atom_record(
+        &mut self,
+        record: StringRecord,
+        hash: u32,
+    ) -> Result<StringId, HeapError> {
+        let mut need = Need {
+            strings: 1,
+            extra: record.repr().content_bytes(),
+            ..Need::default()
+        };
+        self.safepoint(&need, &[])?;
+        if self.gc.limits.max_bytes != usize::MAX {
+            let (bytes, mut replacement) = self.atoms.growth(hash)?;
+            need.extra += bytes;
+            if bytes != 0 && self.over_cap(&need) {
+                drop(replacement);
+                self.collect();
+                let (extra, next) = self.atoms.growth(hash)?;
+                need.extra = record.repr().content_bytes() + extra;
+                if self.over_cap(&need) {
+                    return Err(HeapError::OutOfMemory);
+                }
+                replacement = next;
+                self.gc.allocated = need.nominal_bytes();
+            }
+            if let Some(growth) = replacement {
+                growth.apply(&mut self.atoms.buckets);
+            }
+        }
+        let id = StringId(self.strings.alloc(record, &mut self.gc.room));
+        if id.0 >= KEY_INDEX_LIMIT || self.atoms.try_insert(hash, id).is_err() {
+            self.strings.free(id.0);
+            return Err(HeapError::OutOfMemory);
+        }
+        Ok(id)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bucket_growth_is_checked_with_the_string_record() {
+        let mut heap = Heap::default();
+        heap.collect();
+        let before = heap.bytes();
+        let need = Need {
+            strings: 1,
+            ..Need::default()
+        };
+        heap.gc_mut().limits.max_bytes = before + heap.growth_bytes(&need);
+        assert_eq!(heap.intern(""), Err(HeapError::OutOfMemory));
+        assert!(heap.atoms.is_empty());
+        assert_eq!(heap.bytes(), before);
+        heap.gc_mut().limits.max_bytes = usize::MAX;
+        let atom = heap.intern("").unwrap();
+        heap.gc_mut().limits.max_bytes = heap.bytes();
+        assert_eq!(heap.intern(""), Ok(atom));
+        assert_eq!(heap.atoms.len(), 1);
+    }
+
+    #[test]
+    fn collisions_reuse_empty_lists_and_sweep_never_allocates() {
+        let mut atoms = AtomTable::default();
+        let hash = 7;
+        for n in 0..9 {
+            let before = atoms.bytes();
+            let (growth, _) = atoms.growth(hash).unwrap();
+            atoms.insert(hash, StringId(n));
+            assert_eq!(atoms.bytes(), before + growth);
+        }
+        for n in 1..9 {
+            let before = atoms.bytes();
+            atoms.remove(hash, StringId(n));
+            assert!(atoms.bytes() <= before);
+        }
+        assert_eq!(atoms.ids().collect::<Vec<_>>(), [StringId(0)]);
+        let before = atoms.bytes();
+        atoms.insert(hash, StringId(9));
+        assert_eq!(atoms.bytes(), before + 2 * size_of::<StringId>());
+        assert_eq!(atoms.collisions.len(), 1);
+    }
 
     #[test]
     fn key_tags_round_trip() {

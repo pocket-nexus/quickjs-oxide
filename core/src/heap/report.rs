@@ -19,6 +19,8 @@ pub struct ArenaReport {
     pub capacity: usize,
     /// Bytes held by live records and their out-of-line payloads.
     pub used_bytes: usize,
+    /// Out-of-line storage included in both `used_bytes` and `reserved_bytes`.
+    pub extra_bytes: usize,
     /// Bytes reserved: record storage, bitmaps, the free list and payloads.
     pub reserved_bytes: usize,
 }
@@ -29,6 +31,7 @@ impl ArenaReport {
             live: arena.live_count(),
             capacity: arena.slot_count(),
             used_bytes: arena.used_bytes(),
+            extra_bytes: arena.extra_bytes(),
             reserved_bytes: arena.bytes(),
         }
     }
@@ -91,6 +94,10 @@ pub struct MemoryReport {
     pub rope_bytes: usize,
     /// Interned strings.
     pub atoms: usize,
+    /// Distinct hashes the atom table can hold without growing.
+    pub atom_capacity: usize,
+    /// Storage of the atom table, included in `table_bytes`.
+    pub atom_bytes: usize,
     /// Atoms that live as long as the heap.
     pub pinned_atoms: usize,
     pub code: CodeReport,
@@ -181,6 +188,8 @@ impl Heap {
             },
             rope_bytes: self.rope_bytes.get(),
             atoms: self.atoms.len(),
+            atom_capacity: self.atoms.capacity(),
+            atom_bytes: self.atoms.bytes(),
             pinned_atoms: self.pinned_atoms.len(),
             code: CodeReport {
                 dynamic_units: self.code.len(),
@@ -247,6 +256,14 @@ impl fmt::Display for MemoryReport {
             self.atoms,
             self.pinned_atoms,
             kib(self.table_bytes)
+        )?;
+        writeln!(
+            f,
+            "  atom table: {} hashes, {}; out of line: {} shapes, {} internals",
+            self.atom_capacity,
+            kib(self.atom_bytes),
+            kib(self.shapes.extra_bytes),
+            kib(self.internals.extra_bytes)
         )?;
         writeln!(
             f,

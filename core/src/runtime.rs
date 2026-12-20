@@ -563,7 +563,7 @@ impl Runtime {
         let out_of_memory = crate::builtins::install(&mut runtime.cx())?;
         runtime.set_intrinsic(Intrinsic::OutOfMemoryError, out_of_memory);
         if config.lazy_builtins {
-            runtime.heap.charge_method_tables();
+            runtime.heap.trim_method_tables();
         }
         // The heap pinned every atom so far: the realm's names and the
         // builtins' properties. From here atoms live as long as their holders.

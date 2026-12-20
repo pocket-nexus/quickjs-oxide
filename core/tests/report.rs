@@ -10,6 +10,11 @@ fn the_report_matches_the_heap_and_a_known_graph() {
     runtime.run_gc();
     let before = runtime.memory_report();
     assert_eq!(before.reserved_bytes(), runtime.heap().bytes());
+    assert_eq!(before.atom_capacity, runtime.heap().atom_table().capacity());
+    assert_eq!(before.atom_bytes, runtime.heap().atom_table().bytes());
+    assert!(before.atom_bytes <= before.table_bytes);
+    assert!(before.shapes.extra_bytes > 0);
+    assert!(before.internals.extra_bytes > 0);
     let mut handles = Vec::new();
     for _ in 0..500 {
         let object = runtime.new_object().unwrap();
