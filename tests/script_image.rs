@@ -323,3 +323,142 @@ fn literal_only_strings_survive_gc_without_permanent_key_pins() {
     assert_eq!(run_in(&mut rt, &check), Value::TRUE);
     rt.release(root);
 }
+
+#[cfg(feature = "static-code")]
+mod firmware {
+    use super::*;
+    use oxide_core::bytecode::image::{StaticImage, encode_script, encode_static_script};
+    use quickjs_oxide::engine::api::image::compile_script_for_runtime;
+
+    fn compile(source: &[u8]) -> StaticImage {
+        let mut compiler = Runtime::new(RuntimeOptions::default()).unwrap();
+        let fun = compile_script_for_runtime(&mut compiler, source, "firmware.js").unwrap();
+        let data = encode_static_script(&compiler, fun).unwrap();
+        StaticImage {
+            metadata: data.metadata.leak(),
+            instructions: data.instructions.leak(),
+        }
+    }
+
+    #[test]
+    fn one_static_stream_serves_two_live_runtimes_and_round_trips() {
+        let source = br#"
+            function build(n) {
+                class Counter {
+                    #x = n;
+                    add(y) { this.#x += y; return this.#x }
+                }
+                const target = { a: new Counter() };
+                return () => target.a.add(1);
+            }
+            const tick = build(40);
+            tick;
+        "#;
+        let image = compile(source);
+        let compact = compile_script_image(source, "firmware.js").unwrap();
+        let original = image.instructions.to_vec();
+        let mut left = Runtime::new(RuntimeOptions::default()).unwrap();
+        let mut right = Runtime::with_config(oxide_core::RuntimeConfig::low_memory()).unwrap();
+        run_in(
+            &mut right,
+            &compile_script_image(
+                b"function earlier() { return { earlierKey: 'other atom' } } earlier();",
+                "preload.js",
+            )
+            .unwrap(),
+        );
+        let load = |rt: &mut Runtime| {
+            let first = rt.code().len();
+            let script = rt.load_static_image(image).unwrap();
+            let mut remaining = image.instructions;
+            for (_, unit) in rt.code().units().skip(first) {
+                let (expected, tail) = remaining.split_at(unit.code.len());
+                assert!(std::ptr::eq(unit.code.borrowed().unwrap(), expected));
+                remaining = tail;
+            }
+            assert!(remaining.is_empty());
+            assert_eq!(
+                rt.code().borrowed_instruction_bytes(),
+                size_of_val(image.instructions)
+            );
+            assert_eq!(encode_script(rt, script).unwrap(), compact);
+            let result = rt.run_script(script).unwrap();
+            rt.hold(result)
+        };
+        let first = load(&mut left);
+        let second = load(&mut right);
+        for (rt, handle, start) in [(&mut left, first, 41), (&mut right, second, 41)] {
+            for n in start..start + 10 {
+                rt.heap_mut().collect();
+                assert_eq!(
+                    rt.call(rt.held(handle), Value::UNDEFINED, &[])
+                        .unwrap()
+                        .as_int32(),
+                    Some(n)
+                );
+            }
+            rt.release(handle);
+            assert_eq!(
+                rt.code().borrowed_instruction_bytes(),
+                size_of_val(image.instructions)
+            );
+        }
+        assert_eq!(image.instructions, original);
+    }
+
+    #[test]
+    fn mixed_or_corrupt_sections_are_rejected_before_publication() {
+        let mut rt = Runtime::new(RuntimeOptions::default()).unwrap();
+        let image = compile(b"let obj = {answer: 42}; obj.answer");
+        assert_eq!(
+            rt.load_image(image.metadata),
+            Err(LoadError::Rejected(ImageError::Format))
+        );
+        let mut changed = image.instructions.to_vec();
+        changed[0].imm ^= 1;
+        for instructions in [
+            &image.instructions[..image.instructions.len() - 1],
+            changed.leak(),
+            compile(b"21 * 2").instructions,
+        ] {
+            let bad = StaticImage {
+                instructions,
+                ..image
+            };
+            assert_eq!(
+                rt.load_static_image(bad),
+                Err(LoadError::Rejected(ImageError::Checksum))
+            );
+        }
+        assert!(rt.code().is_empty());
+        assert_eq!(rt.code().borrowed_instruction_bytes(), 0);
+    }
+
+    #[test]
+    fn failed_link_does_not_publish_borrowed_code_or_keys() {
+        use oxide_core::HeapError;
+        let mut rt = Runtime::with_config(oxide_core::RuntimeConfig::low_memory()).unwrap();
+        let source = format!(
+            "function read(x) {{ {} return 42; }} read({{}})",
+            "x.unseen;".repeat(220)
+        );
+        let image = compile(source.as_bytes());
+        let before = rt.memory_report();
+        rt.heap_mut().gc_mut().limits.max_bytes = before.reserved_bytes() + 2048;
+        assert_eq!(
+            rt.load_static_image(image),
+            Err(LoadError::Heap(HeapError::OutOfMemory))
+        );
+        rt.heap_mut().collect();
+        assert_eq!(rt.memory_report().pinned_atoms, before.pinned_atoms);
+        assert_eq!(rt.code().borrowed_instruction_bytes(), 0);
+        assert!(rt.code().is_empty());
+        rt.heap_mut().gc_mut().limits.max_bytes = usize::MAX;
+        let script = image.decode().unwrap().instantiate(&mut rt).unwrap();
+        assert_eq!(rt.run_script(script).unwrap().as_int32(), Some(42));
+        assert_eq!(
+            rt.code().borrowed_instruction_bytes(),
+            size_of_val(image.instructions)
+        );
+    }
+}

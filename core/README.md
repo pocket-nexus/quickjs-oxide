@@ -181,6 +181,33 @@ check nothing.
   function. A new closure's `length`, `name` and `prototype` are pending until
   first used ([Heap](../docs/heap.md#shapes-and-validity-cells)).
 
+### Read-only instructions
+
+Enable the core's `static-code` feature to run an immutable Rust
+`&'static [Insn]` directly. The default `CodeUnit::code` remains a
+`Box<[Insn]>`. With the feature, assign an owned `Vec<Insn>` or `Box<[Insn]>`
+using `.into()`. For read-only code, `bytecode::Instructions::from_static`
+accepts the typed slice and an `Rc<Vec<StringId>>` shared by the units of
+one image in one runtime.
+The caller keeps those atoms live until publication. The constructor checks
+image-local string indices and rejects symbols. Immediate property indices
+keep their encoding. The publication validator still checks the unit.
+
+The interpreter borrows the stored slice for dispatch. It resolves keys
+when needed, including on a field or global cache miss. Every runtime
+has its own child IDs, inline caches and atom table. Use
+`CodeUnit::instruction` or `instructions` for resolved operands and
+`unit.code.borrowed()` to inspect the original slice. A mutable borrow of a
+clone or publication through the transient compiler makes an owned copy
+with resolved keys. This lets the collector charge and trace that unit
+without retaining a whole image's relocation table.
+
+`MemoryReport::code.instruction_bytes` counts logical code bytes.
+`CodeStore::borrowed_instruction_bytes()` counts the subset backed by
+static slices, once per published unit. The static store is outside the
+heap cap. The runtime still allocates its metadata, atom bindings, constants
+and caches.
+
 ## Bindings and cells
 
 - Bindings captured by an inner function live in *cells* (one-slot scope

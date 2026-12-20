@@ -21,7 +21,20 @@ use wire::Writer;
 
 pub use decode::ScriptImage;
 #[cfg(feature = "image-encode")]
-pub use encode::encode_script;
+pub use encode::{StaticImageData, encode_script, encode_static_script};
+
+#[cfg(any(feature = "image-encode", feature = "static-code"))]
+const STATIC_MAGIC: &[u8; 4] = b"OXRS";
+
+/// An image emitted as a Rust expression by `qjsc --rust`. The metadata
+/// holds the per-unit counts. The typed instructions stay in read-only
+/// memory for the runtime's lifetime, including after relocation.
+#[cfg(feature = "static-code")]
+#[derive(Clone, Copy, Debug)]
+pub struct StaticImage {
+    pub metadata: &'static [u8],
+    pub instructions: &'static [super::Insn],
+}
 
 const MAGIC: &[u8; 4] = b"OXBC";
 /// OXBC revision. Earlier experimental formats are deliberately incompatible.
@@ -109,6 +122,15 @@ impl fmt::Display for LoadError {
 }
 
 impl core::error::Error for LoadError {}
+
+impl From<ImageError> for LoadError {
+    fn from(error: ImageError) -> Self {
+        match error {
+            ImageError::Allocation => Self::Heap(HeapError::OutOfMemory),
+            other => Self::Rejected(other),
+        }
+    }
+}
 
 struct ImageUnit {
     code: CodeUnit,

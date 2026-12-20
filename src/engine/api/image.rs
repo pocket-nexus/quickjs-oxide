@@ -55,3 +55,46 @@ fn publish_script(
 pub fn install_dynamic_compiler(runtime: &mut oxide_core::Runtime) {
     runtime.set_compiler(crate::engine::api::core::compile::compile_for_core);
 }
+
+/// Generate a Rust expression for `include!` in a device crate with
+/// `oxide_core`'s `static-code` feature. Only fixed opcode names and
+/// integer literals are emitted. Strings and source never become Rust text.
+pub fn compile_script_image_rust(
+    source: &[u8],
+    filename: &str,
+    debug: DebugInfoMode,
+) -> Result<String, String> {
+    use std::fmt::Write;
+
+    let mut runtime = oxide_core::Runtime::new(oxide_core::RuntimeOptions::default())
+        .map_err(|e| e.to_string())?;
+    let script = publish_script(&mut runtime, source, filename, debug)?;
+    let image = oxide_core::bytecode::image::encode_static_script(&runtime, script)
+        .map_err(|e| e.to_string())?;
+
+    let mut out = String::from(
+        "{\nuse ::oxide_core::{Insn as I, Opcode as O};\n\
+         ::oxide_core::bytecode::image::StaticImage {\nmetadata: &[\n",
+    );
+    for row in image.metadata.chunks(24) {
+        for byte in row {
+            write!(out, "{byte},").unwrap();
+        }
+        out.push('\n');
+    }
+    out.push_str("],\ninstructions: &[\n");
+    for insn in image.instructions {
+        writeln!(
+            out,
+            "I::new(O::{},{},{},{},{}),",
+            insn.op.name(),
+            insn.a,
+            insn.b,
+            insn.c,
+            insn.imm
+        )
+        .unwrap();
+    }
+    out.push_str("],\n}\n}\n");
+    Ok(out)
+}

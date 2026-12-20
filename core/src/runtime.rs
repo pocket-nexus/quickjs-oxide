@@ -890,9 +890,10 @@ impl Runtime {
             } else {
                 &unit.debug.name
             };
-            let key = match insn.op {
-                crate::bytecode::Opcode::New => String::new(),
-                _ => crate::vm::property::key_text(&self.heap, insn.key()),
+            let key = if insn.has_key() {
+                crate::vm::property::key_text(&self.heap, unit.resolve(insn).key())
+            } else {
+                String::new()
             };
             let _ = writeln!(
                 out,

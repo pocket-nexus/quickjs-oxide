@@ -5,8 +5,8 @@ use super::{
     Reader, Text, VERSION, text_ref, wire, wire_atom,
 };
 use crate::bytecode::{
-    Capture, CodeStore, CodeUnit, CodeUnitId, DebugInfo, Format, Handler, Insn, Opcode,
-    SourcePosition, flags,
+    Capture, CodeStore, CodeUnit, CodeUnitId, DebugInfo, Format, Handler, Insn, Instructions,
+    Opcode, SourcePosition, flags,
 };
 use crate::heap::atom::KEY_INDEX_LIMIT;
 use crate::vm::compile::Compiler;
@@ -27,8 +27,12 @@ pub struct ScriptImage<'a> {
 
 impl<'a> ScriptImage<'a> {
     pub fn decode(bytes: &'a [u8]) -> Result<Self, ImageError> {
+        Self::decode_from(bytes, Stream::Compact)
+    }
+
+    fn decode_from(bytes: &'a [u8], mut stream: Stream) -> Result<Self, ImageError> {
         let mut reader = Reader(bytes);
-        if reader.take(4)? != MAGIC {
+        if reader.take(4)? != stream.magic() {
             return Err(ImageError::Format);
         }
         let version = reader.u16()?;
@@ -46,7 +50,7 @@ impl<'a> ScriptImage<'a> {
         if reader.0.len() != length {
             return Err(ImageError::Malformed);
         }
-        if wire::checksum(reader.0) != checksum {
+        if stream.checksum(reader.0) != checksum {
             return Err(ImageError::Checksum);
         }
 
@@ -79,7 +83,13 @@ impl<'a> ScriptImage<'a> {
         let mut pools = reserved(count).map_err(|_| ImageError::Allocation)?;
         let mut has_parent = reserved(count).map_err(|_| ImageError::Allocation)?;
         for index in 0..count {
-            let unit = read_unit(&mut reader, key_count, text.len(), filename.clone())?;
+            let unit = read_unit(
+                &mut reader,
+                &mut stream,
+                key_count,
+                text.len(),
+                filename.clone(),
+            )?;
             let root = index + 1 == count;
             if unit.code.has(flags::SCRIPT) != root
                 || unit.code.has(flags::MODULE | flags::EVAL)
@@ -105,7 +115,11 @@ impl<'a> ScriptImage<'a> {
             pools.push(unit.constants);
             has_parent.push(false);
         }
-        if !reader.0.is_empty() || count == 0 || has_parent[..count - 1].contains(&false) {
+        if !reader.0.is_empty()
+            || !stream.exhausted()
+            || count == 0
+            || has_parent[..count - 1].contains(&false)
+        {
             return Err(ImageError::Malformed);
         }
         Ok(Self {
@@ -147,11 +161,12 @@ impl<'a> ScriptImage<'a> {
                 .try_reserve(count)
                 .map_err(|_| HeapError::OutOfMemory)?;
         }
-        for stored in &mut self.code.units {
-            runtime.heap.ics.reserve(&mut stored.unit);
-        }
         for &key in &atoms[..self.key_count] {
             runtime.heap.pin_atom(key);
+        }
+        link_keys(&mut self.code, atoms, self.key_count);
+        for stored in &mut self.code.units {
+            runtime.heap.ics.reserve(&mut stored.unit);
         }
         if base == 0 {
             runtime.code = self.code;
@@ -215,13 +230,6 @@ impl<'a> ScriptImage<'a> {
         for (unit, pool) in self.code.units.iter_mut().zip(pools).rev() {
             let code = &mut unit.unit;
             install_constants(compiler, &atoms, pool, &mut values)?;
-            for insn in &mut code.code {
-                if has_key(insn.op)
-                    && let KeyKind::String(id) = insn.key().kind()
-                {
-                    insn.imm = PropertyKey::atom(atoms[id.0 as usize]).raw();
-                }
-            }
             code.name_atom = code.name_atom.map(|id| atoms[id.0 as usize]);
             for child in &mut code.children {
                 children.push(last - child.index());
@@ -312,11 +320,117 @@ impl Runtime {
     /// a compile host. Run the result with [`Runtime::run_script`] or keep
     /// it across allocations using [`Runtime::hold`].
     pub fn load_image(&mut self, bytes: &[u8]) -> Result<ObjectId, LoadError> {
-        let image = ScriptImage::decode(bytes).map_err(|error| match error {
-            ImageError::Allocation => LoadError::Heap(HeapError::OutOfMemory),
-            other => LoadError::Rejected(other),
+        ScriptImage::decode(bytes)?
+            .instantiate(self)
+            .map_err(LoadError::Heap)
+    }
+
+    /// Load a typed firmware image. Keys and cache state belong to this
+    /// runtime. Instruction bytes are shared with every other consumer.
+    #[cfg(feature = "static-code")]
+    pub fn load_static_image(&mut self, image: super::StaticImage) -> Result<ObjectId, LoadError> {
+        image.decode()?.instantiate(self).map_err(LoadError::Heap)
+    }
+}
+
+#[cfg(feature = "static-code")]
+impl super::StaticImage {
+    /// Validate the metadata, all instruction slices and every key index
+    /// without allocating a copy of the instructions.
+    pub fn decode(self) -> Result<ScriptImage<'static>, ImageError> {
+        ScriptImage::decode_from(self.metadata, Stream::Static(self.instructions))
+    }
+}
+
+fn link_keys(code: &mut CodeStore, atoms: Vec<StringId>, key_count: usize) {
+    // A single image uses one instruction representation throughout.
+    // Keep only the key prefix. Unpinned literal IDs must not escape.
+    #[cfg(feature = "static-code")]
+    if code.units[0].unit.code.borrowed().is_some() {
+        let mut keys = atoms;
+        keys.truncate(key_count);
+        keys.shrink_to_fit();
+        let keys = Rc::new(keys);
+        for stored in &mut code.units {
+            stored.unit.code.link(&keys);
+        }
+        return;
+    }
+    let keys = &atoms[..key_count];
+    for stored in &mut code.units {
+        for insn in &mut stored.unit.code {
+            if has_key(insn.op)
+                && let KeyKind::String(id) = insn.key().kind()
+            {
+                insn.imm = PropertyKey::atom(keys[id.0 as usize]).raw();
+            }
+        }
+    }
+}
+
+enum Stream {
+    Compact,
+    #[cfg(feature = "static-code")]
+    Static(&'static [Insn]),
+}
+
+impl Stream {
+    fn magic(&self) -> &'static [u8; 4] {
+        match self {
+            Self::Compact => MAGIC,
+            #[cfg(feature = "static-code")]
+            Self::Static(_) => super::STATIC_MAGIC,
+        }
+    }
+
+    fn checksum(&self, body: &[u8]) -> u64 {
+        match self {
+            Self::Compact => wire::checksum(body),
+            #[cfg(feature = "static-code")]
+            Self::Static(code) => wire::static_checksum(body, code),
+        }
+    }
+
+    fn exhausted(&self) -> bool {
+        match self {
+            Self::Compact => true,
+            #[cfg(feature = "static-code")]
+            Self::Static(code) => code.is_empty(),
+        }
+    }
+
+    fn read(
+        &mut self,
+        reader: &mut Reader<'_>,
+        strings: usize,
+    ) -> Result<Instructions, ImageError> {
+        #[cfg(feature = "static-code")]
+        if let Self::Static(stream) = self {
+            let count = reader.u32()? as usize;
+            let (code, rest) = stream
+                .split_at_checked(count)
+                .ok_or(ImageError::Malformed)?;
+            *stream = rest;
+            return Instructions::unlinked(code, strings).map_err(ImageError::InvalidCode);
+        }
+        let code = reader.list(5, |reader| {
+            let bytes = reader.take(5)?;
+            let op = *Opcode::ALL
+                .get(bytes[0] as usize)
+                .ok_or(ImageError::Malformed)?;
+            let imm = reader.var_u32_from(bytes[4])?;
+            if has_key(op) {
+                match PropertyKey::from_raw(imm).kind() {
+                    KeyKind::Index(_) => {}
+                    KeyKind::String(id) => {
+                        text_ref(id.0, strings)?;
+                    }
+                    KeyKind::Symbol(_) => return Err(ImageError::Malformed),
+                }
+            }
+            Ok(Insn::new(op, bytes[1], bytes[2], bytes[3], imm))
         })?;
-        image.instantiate(self).map_err(LoadError::Heap)
+        Ok(code.into())
     }
 }
 
@@ -339,6 +453,7 @@ fn has_key(op: Opcode) -> bool {
 
 fn read_unit(
     reader: &mut Reader<'_>,
+    stream: &mut Stream,
     keys: usize,
     strings: usize,
     filename: Option<Rc<str>>,
@@ -362,23 +477,7 @@ fn read_unit(
     let source = reader.blob()?;
     let source = (!source.is_empty()).then(|| Box::from(source));
 
-    let code = reader.list(5, |reader| {
-        let bytes = reader.take(5)?;
-        let op = *Opcode::ALL
-            .get(bytes[0] as usize)
-            .ok_or(ImageError::Malformed)?;
-        let imm = reader.var_u32_from(bytes[4])?;
-        if has_key(op) {
-            match PropertyKey::from_raw(imm).kind() {
-                KeyKind::Index(_) => {}
-                KeyKind::String(id) => {
-                    text_ref(id.0, keys)?;
-                }
-                KeyKind::Symbol(_) => return Err(ImageError::Malformed),
-            }
-        }
-        Ok(Insn::new(op, bytes[1], bytes[2], bytes[3], imm))
-    })?;
+    let code = stream.read(reader, keys)?;
     if ic_count as usize > code.len() || flags & !((flags::EVAL << 1) - 1) != 0 {
         return Err(ImageError::Malformed);
     }
@@ -425,7 +524,7 @@ fn read_unit(
     }
     let constants = reader.list(1, |reader| read_constant(reader, strings))?;
     let unit = CodeUnit {
-        code: code.into(),
+        code,
         handlers: handlers.into(),
         register_count,
         parameter_count,
