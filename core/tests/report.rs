@@ -15,6 +15,9 @@ fn the_report_matches_the_heap_and_a_known_graph() {
     assert!(before.atom_bytes <= before.table_bytes);
     assert!(before.shapes.extra_bytes > 0);
     assert!(before.internals.extra_bytes > 0);
+    assert!(before.gc_workspace_bytes > 0);
+    assert!(before.vm_stack_bytes > 0);
+    assert!(before.roots_and_jobs_bytes > 0);
     let mut handles = Vec::new();
     for _ in 0..500 {
         let object = runtime.new_object().unwrap();
@@ -23,6 +26,8 @@ fn the_report_matches_the_heap_and_a_known_graph() {
     let array = runtime.new_array(8).unwrap();
     handles.push(runtime.hold(Value::object(array)));
     let report = runtime.memory_report();
+    assert!(report.roots_and_jobs_bytes > before.roots_and_jobs_bytes);
+    assert!(report.to_string().contains("outside heap cap:"));
     // The report itself never collects.
     assert_eq!(report.gc.collections, runtime.heap().gc().stats.collections);
     runtime.run_gc();

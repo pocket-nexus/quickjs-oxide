@@ -137,6 +137,16 @@ pub struct Roots {
     pub fixed: Vec<Value>,
 }
 
+impl Roots {
+    pub(super) fn storage_bytes(&self) -> usize {
+        use super::report::storage;
+        storage(&self.stack.values)
+            + storage(&self.handles.slots)
+            + storage(&self.handles.free)
+            + storage(&self.fixed)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeapLimits {
     /// Reserved bytes the heap may not exceed; `usize::MAX` for no cap.
@@ -263,11 +273,23 @@ pub struct GcState {
 pub const DEFAULT_MIN_HEAP: usize = 1 << 20;
 
 impl GcState {
+    pub(super) fn workspace_bytes(&self) -> usize {
+        use super::report::storage;
+        storage(&self.mark_stack)
+            + storage(&self.shape_stack)
+            + storage(&self.weak)
+            + storage(&self.bytecode_stack)
+            + storage(&self.pauses)
+            + self.ephemerons.allocation_size()
+            + self.ephemerons.values().map(storage).sum::<usize>()
+    }
+
     pub fn new(limits: HeapLimits) -> Self {
+        let budget = DEFAULT_MIN_HEAP.min(limits.max_bytes);
         GcState {
             allocated: 0,
-            room: Room::new(DEFAULT_MIN_HEAP, DEFAULT_MIN_HEAP),
-            budget: DEFAULT_MIN_HEAP,
+            room: Room::new(budget, DEFAULT_MIN_HEAP),
+            budget,
             min_heap: DEFAULT_MIN_HEAP,
             growth_factor: 2.0,
             limits,
@@ -352,8 +374,9 @@ impl Heap {
             return Err(HeapError::OutOfMemory);
         }
         let nominal = need.nominal_bytes();
-        if self.gc.allocated + nominal < self.gc.room.threshold && !self.gc.always_slow() {
-            self.gc.allocated += nominal;
+        let allocated = self.gc.allocated.saturating_add(nominal);
+        if allocated < self.gc.room.threshold && !self.gc.always_slow() {
+            self.gc.allocated = allocated;
             return Ok(());
         }
         self.safepoint_slow(need, keep, nominal)
@@ -368,7 +391,7 @@ impl Heap {
         nominal: usize,
     ) -> Result<(), HeapError> {
         #[allow(unused_mut)]
-        let mut collect = self.gc.allocated + nominal >= self.gc.room.threshold;
+        let mut collect = self.gc.allocated.saturating_add(nominal) >= self.gc.room.threshold;
         #[cfg(feature = "gc-stress")]
         {
             collect |= self.gc.stress_tick();
@@ -381,7 +404,7 @@ impl Heap {
                 return Err(HeapError::OutOfMemory);
             }
         }
-        self.gc.allocated += nominal;
+        self.gc.allocated = self.gc.allocated.saturating_add(nominal);
         Ok(())
     }
 
@@ -869,7 +892,7 @@ impl Heap {
         self.ropes
             .retain(|&index, _| strings.is_marked(index) && strings.get(index).flat().is_none());
         let objects = &self.objects;
-        self.holey.retain(|&index| objects.is_marked(index));
+        self.holey.retain(|&index, ()| objects.is_marked(index));
         if let Some((error, _)) = &self.vm.unpositioned
             && !objects.is_marked(error.0)
         {

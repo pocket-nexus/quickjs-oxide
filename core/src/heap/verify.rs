@@ -415,7 +415,7 @@ impl Heap {
 
     /// The weak side tables, which a collection prunes.
     fn verify_tables(&self) {
-        for &index in &self.holey {
+        for &index in self.holey.keys() {
             value(
                 self,
                 Value::object(ObjectId(index)),

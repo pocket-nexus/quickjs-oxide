@@ -410,7 +410,7 @@ impl Printer<'_, '_> {
         match heap.object_kind(object) {
             ObjectKind::Array => {
                 let length = heap.array_length(object);
-                if heap.header(object).has(flags::SPARSE) || heap.holey.contains(&object.0) {
+                if heap.header(object).has(flags::SPARSE) || heap.holey.contains_key(&object.0) {
                     return Body::Array {
                         dense: Vec::new(),
                         length,

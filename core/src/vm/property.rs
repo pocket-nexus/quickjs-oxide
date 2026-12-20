@@ -1302,7 +1302,7 @@ fn fast_array_count(cx: &Cx<'_>, object: ObjectId) -> Option<u32> {
     let kind = heap.object_kind(object);
     if !matches!(kind, ObjectKind::Array | ObjectKind::Arguments)
         || heap.header(object).has(crate::heap::object::flags::SPARSE)
-        || heap.holey.contains(&object.0)
+        || heap.holey.contains_key(&object.0)
     {
         return None;
     }

@@ -9,6 +9,11 @@ use core::fmt;
 use super::Heap;
 use super::arena::{Arena, Record};
 use super::gc::GcStats;
+use crate::vm::jobs::Job;
+
+pub(super) fn storage<T>(values: &Vec<T>) -> usize {
+    values.capacity() * size_of::<T>()
+}
 
 /// One typed arena's records and storage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -126,8 +131,14 @@ pub struct MemoryReport {
     pub threshold: usize,
     /// The reserved-bytes budget the last collection set.
     pub budget: usize,
-    /// Storage for rope halves, atoms, shape roots, prototypes and inline caches.
+    /// Storage for ropes, atoms, array hole markers, shape roots, prototypes and inline caches.
     pub table_bytes: usize,
+    /// Collector worklists, weak-key tracing and recorded pauses, outside the cap.
+    pub gc_workspace_bytes: usize,
+    /// Register file and VM stack storage, outside the cap.
+    pub vm_stack_bytes: usize,
+    /// Root vectors, handle tables and pending jobs, outside the cap.
+    pub roots_and_jobs_bytes: usize,
     /// The heap cap in bytes; `usize::MAX` for none.
     pub cap: usize,
 }
@@ -223,6 +234,34 @@ impl Heap {
             threshold: self.gc.threshold(),
             budget: self.gc.budget(),
             table_bytes: self.table_bytes(),
+            gc_workspace_bytes: self.gc.workspace_bytes(),
+            vm_stack_bytes: storage(&self.vm.registers)
+                + storage(&self.vm.natives)
+                + storage(&self.vm.frames)
+                + storage(&self.vm.active)
+                + self
+                    .vm
+                    .unpositioned
+                    .as_ref()
+                    .map_or(0, |(_, sites)| storage(sites))
+                + size_of_val(&*self.vm.via)
+                + storage(&self.vm.via.calls)
+                + storage(&self.vm.via.frames),
+            roots_and_jobs_bytes: self.roots.storage_bytes()
+                + storage(&self.kept)
+                + storage(&self.rejections)
+                + storage(&self.modules)
+                + storage(&self.pinned_atoms)
+                + storage(&self.held_atoms)
+                + self.jobs.capacity() * size_of::<Job>()
+                + self
+                    .jobs
+                    .iter()
+                    .map(|job| match job {
+                        Job::Call { args, .. } => storage(args),
+                        _ => 0,
+                    })
+                    .sum::<usize>(),
             cap: self.gc.limits.max_bytes,
         }
     }
@@ -300,6 +339,13 @@ impl fmt::Display for MemoryReport {
             } else {
                 kib(self.cap)
             }
+        )?;
+        writeln!(
+            f,
+            "outside heap cap: GC workspace {}, VM stack {}, roots and jobs {}",
+            kib(self.gc_workspace_bytes),
+            kib(self.vm_stack_bytes),
+            kib(self.roots_and_jobs_bytes)
         )?;
         writeln!(
             f,

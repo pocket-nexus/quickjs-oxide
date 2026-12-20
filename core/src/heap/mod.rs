@@ -101,7 +101,7 @@ impl Need {
     /// one), so they count toward the cap through [`Heap::growth_bytes`] but
     /// not toward the trigger.
     pub fn nominal_bytes(&self) -> usize {
-        self.objects * size_of::<ObjectHeader>()
+        let storage = self.objects * size_of::<ObjectHeader>()
             + self.strings * size_of::<StringRecord>()
             + self.symbols * size_of::<SymbolRecord>()
             + self.bigints * size_of::<BigIntRecord>()
@@ -110,8 +110,8 @@ impl Need {
             + self.internals * size_of::<Internal>()
             + (values::class_len(self.values[0]) as usize
                 + values::class_len(self.values[1]) as usize)
-                * size_of::<Value>()
-            + self.extra
+                * size_of::<Value>();
+        storage.saturating_add(self.extra)
     }
 }
 
@@ -126,7 +126,7 @@ pub struct Heap {
     pub(crate) rejections: Vec<Value>,
     /// Arrays that have had a hole: QuickJS prints them by their index
     /// properties even after the hole is gone. Weak.
-    pub(crate) holey: crate::heap::hash::FxHashSet<u32>,
+    pub(crate) holey: FxHashMap<u32, ()>,
     /// Every module record: modules live as long as the runtime.
     pub(crate) modules: Vec<Value>,
     /// Bytes of flattened ropes (the arena counts a rope as empty).
@@ -347,6 +347,7 @@ impl Heap {
     /// Hash table allocations, prototype dependencies and inline caches.
     pub fn table_bytes(&self) -> usize {
         self.ropes.allocation_size()
+            + self.holey.allocation_size()
             + self.atoms.bytes()
             + self.ics.bytes()
             + self.shape_roots.allocation_size()
@@ -715,6 +716,21 @@ impl Heap {
             kind,
             ObjectKind::Ordinary | ObjectKind::Arguments | ObjectKind::ForInIterator
         ));
+        // Two ranges can each fit the vector on their own but overflow
+        // its byte limit (32-bit) or the slot indices (64-bit) together.
+        if slot_capacity > values::MAX_RANGE || element_capacity > values::MAX_RANGE {
+            return Err(HeapError::OutOfMemory);
+        }
+        let slots = if slot_capacity == 0 {
+            0
+        } else {
+            slot_capacity.next_power_of_two()
+        };
+        let total = u64::from(slots) + u64::from(values::class_len(element_capacity));
+        if total > u64::from(u32::MAX) || total > (isize::MAX as usize / size_of::<Value>()) as u64
+        {
+            return Err(HeapError::OutOfMemory);
+        }
         self.alloc_plain(kind, prototype, slot_capacity, element_capacity)
     }
 
@@ -784,35 +800,16 @@ impl Heap {
     ) -> Result<(), HeapError> {
         let header = *self.objects.get(object.0);
         let mut elements = header.elements();
-        if index >= elements.len {
-            // Doubling until 1,024 elements, then the next size class (1.5×
-            // from a power of two, 4/3× from three times one).
-            let grown = if elements.len < 1024 {
-                elements.len * 2
-            } else {
-                values::next_class_len(elements.len)
-            };
-            let new_len = grown
-                .max(index.checked_add(1).ok_or(HeapError::OutOfMemory)?)
-                .max(4);
-            self.safepoint(
-                &Need {
-                    values: [0, new_len],
-                    ..Need::default()
-                },
-                &[Value::object(object), value],
-            )?;
-            elements = self.values.grow(elements, new_len, &mut self.gc.room);
-            self.objects.get_mut(object.0).set_elements(elements);
-        }
-        // An array that gets a hole stays a "slow" array for the value
-        // printer, as QuickJS's does once it leaves the fast form.
-        if header.kind == ObjectKind::Array
+        // QuickJS keeps printing an array by index once it has had a
+        // hole. Reserve the weak marker and any new element range together
+        // before changing the array, even when deleting an existing index.
+        let hole = header.kind == ObjectKind::Array
             && (value.is_empty()
                 || index > header.payload
-                || (index > 0 && self.values.get(elements, index - 1).is_empty()))
-        {
-            self.holey.insert(object.0);
+                || index > elements.len
+                || (index > 0 && self.values.get(elements, index - 1).is_empty()));
+        if index >= elements.len || hole {
+            elements = self.prepare_elements(object, elements, index, value, hole)?;
         }
         self.values.set(elements, index, value);
         let header = self.objects.get_mut(object.0);
@@ -823,6 +820,63 @@ impl Heap {
             self.holes_writable = false;
         }
         Ok(())
+    }
+
+    #[inline(never)]
+    fn prepare_elements(
+        &mut self,
+        object: ObjectId,
+        mut elements: values::Range,
+        index: u32,
+        value: Value,
+        hole: bool,
+    ) -> Result<values::Range, HeapError> {
+        let new_len = if index >= elements.len {
+            // Doubling until 1,024 elements, then the next size class (1.5×
+            // from a power of two, 4/3× from three times one).
+            let grown = if elements.len < 1024 {
+                elements.len * 2
+            } else {
+                values::next_class_len(elements.len)
+            };
+            grown
+                .max(index.checked_add(1).ok_or(HeapError::OutOfMemory)?)
+                .max(4)
+        } else {
+            0
+        };
+        let marker = hole && !self.holey.contains_key(&object.0);
+        let mut growth = marker
+            .then(|| MapGrowth::for_insert(&self.holey))
+            .transpose()?;
+        let mut need = Need {
+            values: [0, new_len],
+            extra: growth.as_ref().map_or(0, |g| g.bytes),
+            ..Need::default()
+        };
+        if new_len != 0 || need.extra != 0 {
+            let keep = [Value::object(object), value];
+            if let Err(error) = self.safepoint(&need, &keep) {
+                // A collection may have freed a marker for another array.
+                if need.extra == 0 || self.holey.len() == self.holey.capacity() {
+                    return Err(error);
+                }
+                growth = None;
+                need.extra = 0;
+                self.safepoint(&need, &keep)?;
+            }
+        }
+        if marker {
+            if let Some(growth) = growth {
+                growth.apply(&mut self.holey);
+            }
+            self.holey.insert(object.0, ());
+        }
+        if new_len != 0 {
+            elements = self.values.grow(elements, new_len, &mut self.gc.room);
+            self.objects.get_mut(object.0).set_elements(elements);
+        }
+        Ok(elements)
     }
 
     /// Moves every element of `object` into a named property with an index key
