@@ -1,6 +1,7 @@
 //! Array buffer storage and typed-array views.
 //!
-//! An `ArrayBuffer` owns its bytes; a `SharedArrayBuffer`'s bytes are an
+//! An `ArrayBuffer` owns its bytes or borrows static data until its first
+//! write. A `SharedArrayBuffer`'s bytes are an
 //! `Arc` of atomic bytes, allocated at the maximum length for a growable
 //! one, so agents on other threads share them in safe Rust and `Atomics`
 //! operates on them directly. A typed array or `DataView` is a [`View`]
@@ -59,6 +60,8 @@ impl SharedBytes {
 pub enum Store {
     Owned(Vec<u8>),
     Shared(Arc<SharedBytes>),
+    /// An immutable asset. The heap switches this buffer to `Owned` on write.
+    Static(&'static [u8]),
 }
 
 /// An `ArrayBuffer` or `SharedArrayBuffer` record.
@@ -87,6 +90,14 @@ impl Buffer {
         }
     }
 
+    /// Read the backing independently of a heap borrow, even across a GC.
+    pub(crate) fn static_bytes(&self) -> Option<&'static [u8]> {
+        match self.store {
+            Store::Static(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+
     pub fn is_shared(&self) -> bool {
         matches!(self.store, Store::Shared(_))
     }
@@ -95,6 +106,7 @@ impl Buffer {
         match &self.store {
             Store::Owned(bytes) => bytes.len(),
             Store::Shared(shared) => shared.len(),
+            Store::Static(bytes) => bytes.len(),
         }
     }
 
@@ -106,6 +118,7 @@ impl Buffer {
         match &self.store {
             Store::Owned(bytes) => bytes.capacity(),
             Store::Shared(shared) => shared.capacity(),
+            Store::Static(_) => 0,
         }
     }
 
@@ -117,6 +130,7 @@ impl Buffer {
         }
         match &self.store {
             Store::Owned(bytes) => out.copy_from_slice(&bytes[offset..offset + out.len()]),
+            Store::Static(bytes) => out.copy_from_slice(&bytes[offset..offset + out.len()]),
             Store::Shared(shared) => {
                 for (index, byte) in out.iter_mut().enumerate() {
                     *byte = shared.byte(offset + index).load(Ordering::Relaxed);
@@ -125,7 +139,12 @@ impl Buffer {
         }
     }
 
-    /// Writes `data` at `offset`.
+    /// Writes `data` at `offset` in an already writable store.
+    ///
+    /// # Panics
+    /// A non-empty write requires an in-bounds range and an owned or shared
+    /// store. Use [`crate::NativeCx::array_buffer_write`] on heap buffers so
+    /// the heap can admit a private copy before taking this borrow.
     #[inline]
     pub fn write(&mut self, offset: usize, data: &[u8]) {
         if data.is_empty() {
@@ -133,6 +152,7 @@ impl Buffer {
         }
         match &mut self.store {
             Store::Owned(bytes) => bytes[offset..offset + data.len()].copy_from_slice(data),
+            Store::Static(_) => unreachable!("writable buffer required"),
             Store::Shared(shared) => {
                 for (index, byte) in data.iter().enumerate() {
                     shared.byte(offset + index).store(*byte, Ordering::Relaxed);
@@ -141,13 +161,15 @@ impl Buffer {
         }
     }
 
-    /// Copies `len` bytes within the buffer (`memmove`).
+    /// Copies `len` bytes within an already writable buffer (`memmove`).
+    /// The same range and storage requirements as [`Self::write`] apply.
     pub fn copy_within(&mut self, from: usize, to: usize, len: usize) {
         if len == 0 {
             return;
         }
         match &mut self.store {
             Store::Owned(bytes) => bytes.copy_within(from..from + len, to),
+            Store::Static(_) => unreachable!("writable buffer required"),
             Store::Shared(_) => {
                 let mut temporary = vec![0; len];
                 self.read(from, &mut temporary);
@@ -156,10 +178,11 @@ impl Buffer {
         }
     }
 
-    /// The owned bytes, for bulk work (`None` for a shared buffer).
+    /// Contiguous bytes, including static data (`None` for a shared buffer).
     pub fn owned_slice(&self) -> Option<&[u8]> {
         match &self.store {
             Store::Owned(bytes) => Some(bytes),
+            Store::Static(bytes) => Some(bytes),
             Store::Shared(_) => None,
         }
     }
@@ -167,7 +190,7 @@ impl Buffer {
     pub fn owned_slice_mut(&mut self) -> Option<&mut Vec<u8>> {
         match &mut self.store {
             Store::Owned(bytes) => Some(bytes),
-            Store::Shared(_) => None,
+            Store::Shared(_) | Store::Static(_) => None,
         }
     }
 

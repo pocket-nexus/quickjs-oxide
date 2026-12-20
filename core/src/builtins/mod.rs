@@ -977,9 +977,41 @@ pub(crate) fn native_data(cx: &mut Cx<'_>, slots: &[Value]) -> Result<ObjectId, 
 }
 
 /// Defines each native as a non-enumerable method of `object` under its
-/// table name.
-fn methods(cx: &mut Cx<'_>, object: ObjectId, list: &[Native]) -> Result<(), HeapError> {
+/// table name. A large list would build a property index on first lookup.
+/// With lazy builtins we instead index the first such list in a dictionary.
+fn methods(cx: &mut Cx<'_>, object: ObjectId, list: &'static [Native]) -> Result<(), HeapError> {
+    let defer = cx.realm.lazy_builtins
+        && list.len() > crate::shape::TABLE_THRESHOLD as usize
+        && !cx.heap.is_dictionary(object);
+    if defer {
+        cx.heap.begin_method_table(object, list)?;
+    }
     for &native in list {
+        // The installer itself reads these methods to publish aliases or
+        // keep an intrinsic identity. Those slots must already hold objects.
+        if defer
+            && !matches!(
+                native,
+                Native::ArrayValues
+                    | Native::ArrayToString
+                    | Native::StringTrimEnd
+                    | Native::StringTrimStart
+                    | Native::TypedArrayValues
+                    | Native::MapEntries
+                    | Native::SetValues
+                    | Native::RegExpExec
+                    | Native::ArrayIteratorNext
+            )
+        {
+            define(
+                cx,
+                object,
+                native.js_name(),
+                Value::UNDEFINED,
+                hidden().with(PropertyFlags::AUTOINIT),
+            )?;
+            continue;
+        }
         let function = native_function(cx, native)?;
         define(
             cx,
@@ -990,6 +1022,32 @@ fn methods(cx: &mut Cx<'_>, object: ObjectId, list: &[Native]) -> Result<(), Hea
         )?;
     }
     Ok(())
+}
+
+/// Resolves one entry, without calling user code. Until the function and
+/// both of its own properties have been constructed the dictionary keeps
+/// the original pending entry, so a failed allocation can be retried.
+#[inline(never)]
+pub(crate) fn materialize_method(
+    cx: &mut Cx<'_>,
+    object: ObjectId,
+    key: crate::PropertyKey,
+) -> Result<(), Throw> {
+    let Some(native) = cx.heap.pending_method(object, key) else {
+        return Ok(());
+    };
+    let mark = cx.heap.roots().mark();
+    cx.heap.roots().push(Value::object(object));
+    let result = native_function(cx, native).and_then(|function| {
+        cx.heap.reshape_property(
+            object,
+            key,
+            hidden(),
+            [Value::object(function), Value::UNDEFINED],
+        )
+    });
+    cx.heap.roots().truncate(mark);
+    result.map_err(|error| vm_error::heap_error(cx, error))
 }
 
 /// Defines a method keyed by a well-known symbol; its name is the table's
@@ -1383,7 +1441,7 @@ pub(crate) fn detach_array_buffer(cx: &mut Cx<'_>, site: CallSite) -> Result<Val
 
 pub(crate) use bigint::to_bigint;
 pub(crate) use buffer::detach as detach_buffer;
-pub(crate) use buffer::new_array_buffer;
+pub(crate) use buffer::{new_array_buffer, new_static_array_buffer};
 pub(crate) use date::iso_string as date_iso_string;
 pub(crate) use generator::async_from_sync_iterator;
 pub(crate) use json::json_module_text;

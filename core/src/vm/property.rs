@@ -40,7 +40,7 @@ pub(crate) fn own(heap: &Heap, names: &Names, object: ObjectId, key: PropertyKey
     own_or_pending(heap, names, object, key).expect("a materialized property")
 }
 
-/// [`own`], or `Err(Pending)` for a pending closure's `AUTOINIT` property,
+/// [`own`], or `Err(Pending)` for an `AUTOINIT` property,
 /// whose value is not yet in its slot.
 #[inline]
 fn own_or_pending(
@@ -98,7 +98,8 @@ pub(crate) fn pending_value(
 
 /// The value of the own data property `key` at `slot` with `flags`, for
 /// the readers that work through a shared heap: a pending closure's `length`
-/// or `name` from its unit, its `prototype` as `undefined`.
+/// or `name` from its unit, its `prototype` and a deferred method as
+/// `undefined`. A shared heap cannot create a function.
 pub(crate) fn peek_data(
     heap: &Heap,
     units: crate::bytecode::Units<'_>,
@@ -108,12 +109,15 @@ pub(crate) fn peek_data(
     (slot, flags): (u32, PropertyFlags),
 ) -> Value {
     if flags.has(PropertyFlags::AUTOINIT) {
+        if heap.is_dictionary(object) {
+            return Value::UNDEFINED;
+        }
         return pending_value(heap, units, names, object, key).unwrap_or(Value::UNDEFINED);
     }
     heap.get_slot(object, slot)
 }
 
-/// A pending closure property met by a heap-only lookup.
+/// A pending property met by a heap-only lookup.
 #[derive(Debug)]
 struct Pending;
 
@@ -131,9 +135,8 @@ fn slot_value(heap: &Heap, object: ObjectId, slot: u32, property: PropertyFlags)
 pub(crate) enum Lookup {
     Hit(Found),
     Miss,
-    /// The walk met an exotic object, or a pending closure property: the
-    /// lookup continues through `vm::object`'s internal methods from this
-    /// holder, which materialize the closure.
+    /// The walk met an exotic object or a pending property. Continue
+    /// through `vm::object`'s internal methods from this holder.
     Exotic(ObjectId),
 }
 
@@ -397,12 +400,13 @@ pub(crate) fn get_cached(
         }
     };
     if pending {
-        // A pending closure's first read of one of its properties reads the
-        // materialized slot; the entry fills on a later read of a function
-        // already materialized.
+        // Only fill on a later read, once the slot holds its final value.
         cx.heap.ics.count_miss(site, false);
-        super::object::materialize(cx, holder)?;
-        let (slot, _) = cx.heap.lookup_own(holder, key).expect("a closure property");
+        super::object::materialize_value(cx, holder, key)?;
+        let (slot, _) = cx
+            .heap
+            .lookup_own(holder, key)
+            .expect("a materialized property");
         return Ok(cx.heap.get_slot(holder, slot));
     }
     let slot = match walked {
@@ -780,8 +784,8 @@ pub(crate) fn set_on(
     add(cx, object, key, value, strict)
 }
 
-/// [`set_on`] of a pending closure property. A write of `prototype` before
-/// any read stores the value without creating the default object.
+/// [`set_on`] of a pending property. A write of a deferred method or a
+/// closure's `prototype` needs no default object.
 #[cold]
 #[inline(never)]
 fn set_pending(
@@ -791,6 +795,17 @@ fn set_pending(
     value: Value,
     strict: bool,
 ) -> Result<(), Throw> {
+    if cx.heap.is_dictionary(object) {
+        return cx
+            .heap
+            .reshape_property(
+                object,
+                key,
+                PropertyFlags::data(true, false, true),
+                [value, Value::UNDEFINED],
+            )
+            .map_err(|err| error::heap_error(cx, err));
+    }
     if key == Names::key(cx.realm.names.prototype)
         && cx
             .heap

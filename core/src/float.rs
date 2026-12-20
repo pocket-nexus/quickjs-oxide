@@ -5,8 +5,19 @@
 //! platform libm; its architecture-specific optimizations remain enabled.
 
 pub(crate) use libm::{
-    atan, atan2, cbrt, cos, cosh, exp, expm1, log, log1p, log2, log10, sin, sinh, tan, tanh,
+    atan, atan2, cbrt, cos, cosh, expm1, log, log1p, log2, log10, sin, sinh, tan, tanh,
 };
+
+/// Match the correctly rounded constant exposed as `Math.E`. At unity
+/// `libm::exp` rounds one binary64 step above it on the no_std backend.
+#[inline]
+pub(crate) fn exp(value: f64) -> f64 {
+    if value == 1.0 {
+        core::f64::consts::E
+    } else {
+        libm::exp(value)
+    }
+}
 
 #[cfg(any(test, target_arch = "wasm32"))]
 mod acos;
@@ -96,7 +107,26 @@ pub(crate) fn log_base(value: f64, base: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{fract, rem_euclid};
+    use super::{exp, fract, rem_euclid};
+
+    #[test]
+    fn exponential_agrees_with_e_and_preserves_neighboring_results() {
+        use core::f64::consts::E;
+
+        assert_eq!(exp(1.0), E);
+        assert_eq!(exp(-1.0), E.recip());
+        for input in [
+            1.0f64.next_down(),
+            1.0f64.next_up(),
+            -0.0,
+            0.0,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+        ] {
+            assert_eq!(exp(input).to_bits(), libm::exp(input).to_bits());
+        }
+        assert!(exp(f64::NAN).is_nan());
+    }
 
     #[test]
     fn fractional_part_edges() {

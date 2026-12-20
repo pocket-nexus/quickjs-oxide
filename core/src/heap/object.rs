@@ -383,7 +383,22 @@ pub struct SavedFrame {
     pub state: u8,
 }
 
+impl InternalData {
+    /// The boxed buffer record and the payload reserved by this buffer.
+    /// A static asset stays outside the heap until the first write.
+    pub(super) fn buffer_bytes(&self) -> usize {
+        match self {
+            Self::Buffer(buffer) => size_of::<super::buffer::Buffer>() + buffer.owned_bytes(),
+            _ => 0,
+        }
+    }
+}
+
 impl Record for Internal {
+    fn extra_bytes(&self) -> usize {
+        self.data.buffer_bytes()
+    }
+
     fn vacant() -> Self {
         Internal {
             tag: InternalTag::None,
@@ -394,9 +409,8 @@ impl Record for Internal {
 }
 
 impl Internal {
-    /// Bytes owned outside the arena: charged to the trigger by the
-    /// allocating calls that grow them, not tracked by the arena (the slots
-    /// change size after allocation).
+    /// Bytes owned outside the arena. Buffer storage is tracked by the
+    /// arena. Other variable-sized fields charge only the GC trigger.
     pub fn owned_bytes(&self) -> usize {
         self.slots.capacity() * size_of::<Value>()
             + match &self.data {
@@ -408,7 +422,7 @@ impl Internal {
                 | InternalData::HostFn(_)
                 | InternalData::HostData(_) => 0,
                 InternalData::Exports(keys) => keys.len() * 8,
-                InternalData::Buffer(buffer) => buffer.owned_bytes(),
+                InternalData::Buffer(_) => self.data.buffer_bytes(),
                 InternalData::Bytes(bytes) => bytes.capacity(),
                 InternalData::Table(table) => table.owned_bytes(),
             }

@@ -156,10 +156,37 @@ pub(crate) fn materialize_for(
     Ok(())
 }
 
+/// A builtin keeps its keys and data-property attributes even before the
+/// function exists. Only a read that needs the value resolves the method.
+#[inline]
+pub(crate) fn materialize_value(
+    cx: &mut Cx<'_>,
+    object: ObjectId,
+    key: PropertyKey,
+) -> Result<(), Throw> {
+    if cx.realm.lazy_builtins && cx.heap.is_dictionary(object) {
+        return crate::builtins::materialize_method(cx, object, key);
+    }
+    materialize_for(cx, object, key)
+}
+
 // ---- [[GetOwnProperty]] ----
 
 /// The own property `key` of `object` as a complete descriptor.
 pub(crate) fn get_own_property(
+    cx: &mut Cx<'_>,
+    object: ObjectId,
+    key: PropertyKey,
+) -> Result<Option<Descriptor>, Throw> {
+    if cx.realm.lazy_builtins && cx.heap.is_dictionary(object) {
+        crate::builtins::materialize_method(cx, object, key)?;
+    }
+    get_own_attributes(cx, object, key)
+}
+
+/// As [`get_own_property`] for operations that inspect only the attributes.
+/// The value of a deferred method is unspecified here.
+pub(crate) fn get_own_attributes(
     cx: &mut Cx<'_>,
     object: ObjectId,
     key: PropertyKey,
@@ -220,8 +247,9 @@ fn string_index(
     )))
 }
 
-/// `OrdinaryGetOwnProperty`, which never runs JavaScript. `key` is not a
-/// pending closure property ([`materialize_for`]).
+/// `OrdinaryGetOwnProperty`, which never runs JavaScript. Resolve pending
+/// closures first ([`materialize_for`]). A reader of the descriptor's
+/// value must also resolve deferred methods ([`materialize_value`]).
 pub(crate) fn ordinary_get_own(
     cx: &Cx<'_>,
     object: ObjectId,
@@ -397,6 +425,15 @@ pub(crate) fn ordinary_define(
     descriptor: &Descriptor,
 ) -> Result<bool, Throw> {
     materialize(cx, object)?;
+    // All pending methods start configurable. Replacing one outright
+    // needs no function. A partial descriptor must retain the old value.
+    if cx.realm.lazy_builtins
+        && descriptor.value.is_none()
+        && !descriptor.is_accessor()
+        && cx.heap.is_dictionary(object)
+    {
+        crate::builtins::materialize_method(cx, object, key)?;
+    }
     let current = ordinary_get_own(cx, object, key);
     let extensible = cx.heap.header(object).has(flags::EXTENSIBLE);
     if !compatible(cx, extensible, descriptor, current.as_ref()) {
@@ -805,7 +842,7 @@ pub(crate) fn get(
 ) -> Result<Value, Throw> {
     let mut current = object;
     loop {
-        materialize_for(cx, current, key)?;
+        materialize_value(cx, current, key)?;
         let descriptor = match cx.heap.object_kind(current) {
             ObjectKind::Proxy => return proxy::get(cx, current, key, receiver),
             ObjectKind::StringWrapper => match string_index(cx, current, key)? {
@@ -902,7 +939,7 @@ pub(crate) fn set(
     let mark = cx.heap.roots().mark();
     root(cx, value);
     root(cx, Value::object(receiver));
-    let result = (|| match get_own_property(cx, receiver, key)? {
+    let result = (|| match get_own_attributes(cx, receiver, key)? {
         Some(existing) => {
             if existing.is_accessor() || existing.writable == Some(false) {
                 return Ok(false);
@@ -1379,7 +1416,7 @@ pub(crate) fn has_own_property(
     object: ObjectId,
     key: PropertyKey,
 ) -> Result<bool, Throw> {
-    Ok(get_own_property(cx, object, key)?.is_some())
+    Ok(get_own_attributes(cx, object, key)?.is_some())
 }
 
 /// `LengthOfArrayLike`: `ToLength(Get(O, "length"))`.
@@ -1861,7 +1898,7 @@ pub(crate) fn enumerable_own_keys(
         if matches!(key.kind(), KeyKind::Symbol(_)) {
             continue;
         }
-        if let Some(descriptor) = get_own_property(cx, object, key)?
+        if let Some(descriptor) = get_own_attributes(cx, object, key)?
             && descriptor.enumerable == Some(true)
         {
             keys.push(key);
@@ -1887,7 +1924,7 @@ pub(crate) fn copy_own_enumerable(
         if excluded.contains(&key) {
             continue;
         }
-        if !get_own_property(cx, from, key)?.is_some_and(|d| d.enumerable == Some(true)) {
+        if !get_own_attributes(cx, from, key)?.is_some_and(|d| d.enumerable == Some(true)) {
             continue;
         }
         let value = get(cx, from, key, Value::object(from))?;

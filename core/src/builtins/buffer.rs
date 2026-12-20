@@ -149,24 +149,29 @@ pub(crate) fn alloc_buffer(
         return Err(error::range_error(cx, "invalid max array buffer length"));
     }
     let reserve = max.filter(|_| shared).unwrap_or(len);
-    cx.heap
-        .charge(reserve, &[Value::object(prototype)])
-        .map_err(|error| error::heap_error(cx, error))?;
-    let (tag, buffer) = if shared {
-        (InternalTag::SharedArrayBuffer, Buffer::shared(len, max))
+    let tag = if shared {
+        InternalTag::SharedArrayBuffer
     } else {
-        (InternalTag::ArrayBuffer, Buffer::owned(len, max))
+        InternalTag::ArrayBuffer
     };
     let object = cx
         .heap
-        .alloc_internal(
+        .alloc_internal_with(
             ObjectKind::Builtin,
             tag,
             Some(prototype),
             0,
             &[],
-            InternalData::Buffer(Box::new(buffer)),
             0,
+            size_of::<Buffer>() + reserve,
+            || {
+                let buffer = if shared {
+                    Buffer::shared(len, max)
+                } else {
+                    Buffer::owned(len, max)
+                };
+                InternalData::Buffer(Box::new(buffer))
+            },
         )
         .map_err(|error| error::heap_error(cx, error))?;
     cx.heap.roots().push(Value::object(object));
@@ -177,6 +182,34 @@ pub(crate) fn alloc_buffer(
 pub(crate) fn new_array_buffer(cx: &mut Cx<'_>, len: usize) -> Result<ObjectId, Throw> {
     let prototype = cx.realm.intrinsic(Intrinsic::ArrayBufferPrototype);
     alloc_buffer(cx, prototype, len, None, false)
+}
+
+/// A fixed-length `ArrayBuffer` borrowing an asset until its first write.
+pub(crate) fn new_static_array_buffer(
+    cx: &mut Cx<'_>,
+    bytes: &'static [u8],
+) -> Result<ObjectId, Throw> {
+    if bytes.len() > MAX_BUFFER_LENGTH {
+        return Err(error::range_error(cx, "invalid array buffer length"));
+    }
+    let prototype = cx.realm.intrinsic(Intrinsic::ArrayBufferPrototype);
+    let buffer = Buffer {
+        store: Store::Static(bytes),
+        detached: false,
+        max: None,
+    };
+    cx.heap
+        .alloc_internal_with(
+            ObjectKind::Builtin,
+            InternalTag::ArrayBuffer,
+            Some(prototype),
+            0,
+            &[],
+            0,
+            size_of::<Buffer>(),
+            || InternalData::Buffer(Box::new(buffer)),
+        )
+        .map_err(|error| error::heap_error(cx, error))
 }
 
 /// Whether `value` is a buffer object (of either kind).
@@ -194,8 +227,10 @@ pub(crate) fn detach(cx: &mut Cx<'_>, value: Value) -> Result<(), Throw> {
     match value.as_object() {
         Some(object) if cx.heap.internal_tag(object) == InternalTag::ArrayBuffer => {
             let buffer = typed::buffer_mut(cx.heap, object);
+            let capacity = buffer.owned_bytes();
             buffer.store = Store::Owned(Vec::new());
             buffer.detached = true;
+            cx.heap.payloads.internals.adjust_extra(capacity, 0);
             Ok(())
         }
         _ => Err(error::type_error(cx, "not an ArrayBuffer")),
@@ -328,14 +363,31 @@ pub(super) fn resize(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     if len > max as u64 {
         return Err(error::range_error(cx, "invalid array buffer length"));
     }
-    let grow = (len as usize).saturating_sub(buffer.len());
-    cx.heap
-        .charge(grow, &[Value::object(object)])
-        .map_err(|error| error::heap_error(cx, error))?;
-    if let Some(bytes) = typed::buffer_mut(cx.heap, object).owned_slice_mut() {
-        bytes.resize(len as usize, 0);
-    }
+    resize_owned(cx, object, len as usize)?;
     Ok(Value::UNDEFINED)
+}
+
+/// Changing the length within capacity needs no reservation. Admit growth
+/// before modifying the store, including when transfer reuses it.
+fn resize_owned(cx: &mut Cx<'_>, object: ObjectId, len: usize) -> Result<(), Throw> {
+    let old = typed::buffer(cx.heap, object).owned_bytes();
+    if len > old {
+        cx.heap
+            .charge(len - old, &[Value::object(object)])
+            .map_err(|error| error::heap_error(cx, error))?;
+    }
+    let bytes = typed::buffer_mut(cx.heap, object)
+        .owned_slice_mut()
+        .expect("resizing an owned buffer");
+    if len > old {
+        bytes
+            .try_reserve_exact(len - bytes.len())
+            .map_err(|_| error::oom(cx.realm))?;
+    }
+    bytes.resize(len, 0);
+    let new = bytes.capacity();
+    cx.heap.payloads.internals.adjust_extra(old, new);
+    Ok(())
 }
 
 /// `start`/`end` arguments resolved against `len` (the slice methods).
@@ -360,6 +412,11 @@ pub(super) fn slice(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     }
     let len = typed::buffer(cx.heap, object).len();
     let (first, last) = range(cx, &site, len)?;
+    // The conversions may already have written to or detached the source.
+    // A still-static subrange can back an independent copy-on-write object.
+    if let Some(bytes) = typed::buffer(cx.heap, object).static_bytes() {
+        return new_static_array_buffer(cx, &bytes[first..last]).map(Value::object);
+    }
     let result = new_array_buffer(cx, last - first)?;
     let source = typed::buffer(cx.heap, object);
     if source.detached {
@@ -393,16 +450,27 @@ fn transfer_buffer(cx: &mut Cx<'_>, site: CallSite, preserve: bool) -> Result<Va
     if len > MAX_BUFFER_LENGTH as u64 {
         return Err(error::range_error(cx, "invalid array buffer length"));
     }
+    let len = len as usize;
+    if let Some(bytes) = buffer.static_bytes() {
+        let result = if len <= bytes.len() {
+            new_static_array_buffer(cx, &bytes[..len])?
+        } else {
+            let result = new_array_buffer(cx, 0)?;
+            resize_owned(cx, result, len)?;
+            typed::buffer_mut(cx.heap, result).write(0, bytes);
+            result
+        };
+        detach(cx, Value::object(object))?;
+        return Ok(Value::object(result));
+    }
     let prototype = cx.realm.intrinsic(Intrinsic::ArrayBufferPrototype);
     let result = alloc_buffer(cx, prototype, 0, max, false)?;
+    resize_owned(cx, object, len)?;
+    // Move the existing charge with the bytes. Neither operation allocates.
     let source = typed::buffer_mut(cx.heap, object);
-    let mut bytes = match core::mem::replace(&mut source.store, Store::Owned(Vec::new())) {
-        Store::Owned(bytes) => bytes,
-        Store::Shared(_) => unreachable!("an ArrayBuffer"),
-    };
     source.detached = true;
-    bytes.resize(len as usize, 0);
-    typed::buffer_mut(cx.heap, result).store = Store::Owned(bytes);
+    let store = core::mem::replace(&mut source.store, Store::Owned(Vec::new()));
+    typed::buffer_mut(cx.heap, result).store = store;
     Ok(Value::object(result))
 }
 
@@ -477,14 +545,15 @@ pub(super) fn data_view_constructor(cx: &mut Cx<'_>, site: CallSite) -> Result<V
     }
     let store = buffer.as_object().unwrap();
     let offset = site.arg(cx, 1);
-    let offset = to_index(cx, offset)? as usize;
+    let offset = to_index(cx, offset)?;
     if typed::buffer(cx.heap, store).detached {
         return Err(error::type_error(cx, "ArrayBuffer is detached"));
     }
     let len = typed::buffer(cx.heap, store).len();
-    if offset > len {
+    if offset > len as u64 {
         return Err(error::range_error(cx, "invalid byteOffset"));
     }
+    let offset = offset as usize;
     let fixed = {
         let buffer = typed::buffer(cx.heap, store);
         buffer.max.is_none() || buffer.is_shared()
@@ -493,11 +562,11 @@ pub(super) fn data_view_constructor(cx: &mut Cx<'_>, site: CallSite) -> Result<V
     let length = if byte_length.is_undefined() {
         fixed.then_some(len - offset)
     } else {
-        let length = to_index(cx, byte_length)? as usize;
-        if offset + length > len {
+        let length = to_index(cx, byte_length)?;
+        if length > (len - offset) as u64 {
             return Err(error::range_error(cx, "invalid byteLength"));
         }
-        Some(length)
+        Some(length as usize)
     };
     let prototype =
         internal::prototype_from_constructor(cx, site.new_target, Intrinsic::DataViewPrototype)?;
@@ -577,18 +646,18 @@ pub(super) fn data_view_byte_offset(cx: &mut Cx<'_>, site: CallSite) -> Result<V
 fn get_value(cx: &mut Cx<'_>, site: CallSite, kind: ElementKind) -> Result<Value, Throw> {
     let object = this_view_method(cx, &site)?;
     let index = site.arg(cx, 0);
-    let index = to_index(cx, index)? as usize;
+    let index = to_index(cx, index)?;
     let little = site.arg(cx, 1);
     let little = ops::to_boolean(cx.heap, little);
     let size = kind.size();
     // IsViewOutOfBounds, then the index against the view's length.
     let length = view_length(cx, object)?;
-    if index + size > length {
+    if index + size as u64 > length as u64 {
         return Err(error::range_error(cx, "out of bound"));
     }
     let (view, store) = typed::view(cx.heap, object);
     let mut bytes = [0u8; 8];
-    typed::buffer(cx.heap, store).read(view.byte_offset + index, &mut bytes[..size]);
+    typed::buffer(cx.heap, store).read(view.byte_offset + index as usize, &mut bytes[..size]);
     if !little {
         bytes[..size].reverse();
     }
@@ -599,7 +668,7 @@ fn get_value(cx: &mut Cx<'_>, site: CallSite, kind: ElementKind) -> Result<Value
 fn set_value(cx: &mut Cx<'_>, site: CallSite, kind: ElementKind) -> Result<Value, Throw> {
     let object = this_view_method(cx, &site)?;
     let index = site.arg(cx, 0);
-    let index = to_index(cx, index)? as usize;
+    let index = to_index(cx, index)?;
     let value = site.arg(cx, 1);
     let mut bytes = typed::convert(cx, kind, value)?;
     let little = site.arg(cx, 2);
@@ -607,14 +676,14 @@ fn set_value(cx: &mut Cx<'_>, site: CallSite, kind: ElementKind) -> Result<Value
     let size = kind.size();
     // IsViewOutOfBounds, then the index against the view's length.
     let length = view_length(cx, object)?;
-    if index + size > length {
+    if index + size as u64 > length as u64 {
         return Err(error::range_error(cx, "out of bound"));
     }
     if !little {
         bytes[..size].reverse();
     }
     let (view, store) = typed::view(cx.heap, object);
-    typed::buffer_mut(cx.heap, store).write(view.byte_offset + index, &bytes[..size]);
+    typed::write(cx, store, view.byte_offset + index as usize, &bytes[..size])?;
     Ok(Value::UNDEFINED)
 }
 
