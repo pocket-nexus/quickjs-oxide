@@ -913,6 +913,12 @@ impl View<'_> {
         Ok(buffer)
     }
 
+    pub(crate) fn new_static_array_buffer(&mut self, bytes: &'static [u8]) -> JsResult<ObjectRef> {
+        let result = self.core.new_static_array_buffer(bytes);
+        let id = self.complete_with(result)?;
+        Ok(self.lift_object(id))
+    }
+
     pub(crate) fn array_buffer_len(&mut self, buffer: &ObjectRef) -> JsResult<Option<usize>> {
         let id = self.object(buffer)?;
         Ok(self.core.array_buffer_len(id))
@@ -1369,6 +1375,12 @@ js_ops! {
 
     /// A new `ArrayBuffer` holding a copy of `bytes`.
     fn new_array_buffer(&mut self, bytes: &[u8]) -> JsResult<ObjectRef>;
+    /// A fixed-length `ArrayBuffer` that borrows static data, such as
+    /// `include_bytes!("asset.bin")`. Its first non-empty write makes one
+    /// heap-backed copy shared by all views of this buffer. If the copy
+    /// fails, the backing stays intact and the caller receives
+    /// [`RuntimeError::OutOfMemory`].
+    fn new_static_array_buffer(&mut self, bytes: &'static [u8]) -> JsResult<ObjectRef>;
     /// A buffer's length in bytes; `None` for a detached buffer or another
     /// object.
     fn array_buffer_len(&mut self, buffer: &ObjectRef) -> JsResult<Option<usize>>;

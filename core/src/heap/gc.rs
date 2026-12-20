@@ -454,12 +454,18 @@ impl Heap {
             self.values.release_sweep_storage();
             reserved = self.bytes();
         }
+        // A long-lived backing store cannot supply slots for new objects.
+        // Charge it to the cap and budget once. Applying the growth factor
+        // to it would also give unrelated allocations more room before GC.
+        // Switching from manual GC can supply an older live count.
+        let buffers = self.payloads.internals.extra_bytes().min(live);
         let gc = &mut self.gc;
         gc.allocated = 0;
-        let step = budget_step(reserved);
+        let step = budget_step(reserved - buffers);
         let mut budget = gc
             .min_heap
-            .max((live as f64 * (1.0 + gc.growth_factor)) as usize);
+            .max(((live - buffers) as f64 * (1.0 + gc.growth_factor)) as usize)
+            .saturating_add(buffers);
         // The cap clamps the room for growth steps, not the threshold: a live
         // set within a step of the cap would otherwise collect at every
         // safepoint, where the cap check already collects when it must.

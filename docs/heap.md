@@ -149,9 +149,15 @@ An allocating call (any `Heap` method that takes `&mut self` and returns `Result
 The trigger bounds `Heap::bytes()`, the bytes reserved by the arenas, the value heap, the tables beside them, the live dynamic units and the regular-expression programs, by a budget. After every collection that leaves `live_bytes` (the bytes held by live records and live ranges, the live dynamic units and the regular-expression programs),
 
 ```
-budget = max(min_heap, live_bytes × (1 + growth))
+budget = buffer_bytes + max(min_heap, (live_bytes − buffer_bytes) × (1 + growth))
 threshold = budget − live_bytes
 ```
+
+Here `buffer_bytes` counts boxed buffer records and the capacity they own.
+The cap and live total include those bytes. The growth factor and the
+quarter-heap step use the remaining heap, so holding a large buffer does
+not postpone collection of unrelated objects. Allocating the bytes still
+charges the trigger.
 
 The safepoint charges each allocation's nominal bytes (record sizes, value-heap ranges at their class size, out-of-line bytes; shapes and validity cells are reserved for the cap but not charged) to a counter and collects when the counter reaches the threshold, so the bytes in use stay within the budget (publishing a dynamic unit charges its bytes to the same counter), and so does reserved memory while the free space matches the requests. Every growth step of an arena or the value heap is charged to the room the budget leaves above reserved memory; a step past it zeroes the threshold, so the next safepoint collects. A collection that leaves reserved memory above the budget raises the budget to one step (a quarter of the heap, between 64 KiB and 2 MiB) above it, so the heap grows by at most one step between collections. Under a cap the budget is at most one step below the cap.
 
@@ -168,6 +174,8 @@ The defaults are a 1 MiB minimum heap and growth 2. Under `GcPolicy::Manual` of 
 ### The memory cap
 
 The cap limits `Heap::bytes()`: the bytes reserved by every arena (record storage, bitmaps, out-of-line bytes), the value heap (its backing vector, class lists and bitmap), flattened ropes, the ropes' halves table, the atom table, the inline caches, the live dynamic units and the regular-expression programs. Publishing a unit does not check the cap; the next safepoint collects or fails with `OutOfMemory` if the heap is over it. With a cap set every safepoint takes the slow path. If reserving what the allocation needs would cross the cap, the safepoint collects first (whatever the trigger says); if the heap would still cross it, the allocation fails with `HeapError::OutOfMemory` and allocates nothing. The loop and the natives turn that error into the realm's preallocated `%OutOfMemoryError%` intrinsic, an `InternalError: out of memory` created at realm initialization, so throwing it allocates nothing. The error is catchable.
+
+The internal arena counts each boxed buffer record and the capacity of its owned bytes. A borrowed static slice contributes no payload bytes until the first write. The cap check includes the entire copy, even for a one-byte update. Shrinking an owned buffer can leave spare capacity, which stays charged. A transfer moves that charge to the destination. Detaching or collecting a buffer releases its payload charge. A shared buffer's full capacity counts in each wrapping record, including the room for future growth. This is a per-runtime reservation policy. Agents can share the same physical backing.
 
 Under a cap the budget stops one growth step short of it: the churn ring of `core/examples/workloads.rs` (`churn 3000000 --ring 65536 --cap-mib 32`) settles at 18.9 MiB reserved. [Planned work](planned.md#3-the-heap-cap-as-a-policy) describes the growth step clamped to the cap.
 

@@ -458,6 +458,32 @@ impl Heap {
         data: InternalData,
         extra_flags: u8,
     ) -> Result<ObjectId, HeapError> {
+        self.alloc_internal_with(
+            kind,
+            tag,
+            prototype,
+            slot_capacity,
+            slots,
+            extra_flags,
+            data.buffer_bytes(),
+            || data,
+        )
+    }
+
+    /// Reserve a buffer's storage together with its object and internal
+    /// record at one safepoint, before allocating the payload.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn alloc_internal_with(
+        &mut self,
+        kind: ObjectKind,
+        tag: InternalTag,
+        prototype: Option<ObjectId>,
+        slot_capacity: u32,
+        slots: &[Value],
+        extra_flags: u8,
+        buffer_bytes: usize,
+        make_data: impl FnOnce() -> InternalData,
+    ) -> Result<ObjectId, HeapError> {
         debug_assert!(kind.has_internal());
         let mut keep = Vec::with_capacity(slots.len() + 1);
         keep.push(prototype.map_or(Value::UNDEFINED, Value::object));
@@ -467,10 +493,12 @@ impl Heap {
             shapes: 1,
             internals: 1,
             values: [slot_capacity, 0],
-            extra: slots.len() * 8,
+            extra: slots.len() * 8 + buffer_bytes,
             ..Need::default()
         };
         self.safepoint(&need, &keep)?;
+        let data = make_data();
+        debug_assert_eq!(data.buffer_bytes(), buffer_bytes);
         let shape = self.root_shape(prototype, kind);
         let range = self.values.alloc_slots(slot_capacity, &mut self.gc.room);
         let payload = self.payloads.internals.alloc(
@@ -500,6 +528,9 @@ impl Heap {
         self.payloads.internals.get(header.payload)
     }
 
+    /// Access a record in place. Do not resize or replace a buffer here.
+    /// Its capacity is tracked by the arena. Use the buffer operations on
+    /// [`crate::NativeCx`] to keep the reservation in sync.
     #[inline]
     pub fn internal_mut(&mut self, object: ObjectId) -> &mut Internal {
         let header = self.objects.get(object.0);

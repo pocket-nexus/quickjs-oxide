@@ -93,7 +93,11 @@ At the outermost entry the API clears `vm.interrupted` and returns `RuntimeError
 
 ## Buffers
 
-`NativeCx` reads and writes an `ArrayBuffer`'s bytes over `heap::buffer::Buffer`: owned bytes, or atomic bytes in an `Arc` for a `SharedArrayBuffer`, read and written byte by byte as the builtins do. A detached buffer throws `TypeError: ArrayBuffer is detached`; an offset past the end throws `RangeError`. The API's `with_array_buffer_bytes` keeps the borrow inside one entry (the closure has no handle to call the API with) and copies a shared buffer first. `TypedArrayView` reports a typed array's kind, buffer, byte offset and current length, `None` when the view is out of bounds or the buffer is detached; `new_typed_array` constructs through the kind's intrinsic.
+`NativeCx::new_array_buffer` allocates owned bytes. `NativeCx::new_static_array_buffer` and `Runtime::new_static_array_buffer` can borrow an `&'static [u8]` such as an embedded asset. Both forms create ordinary `ArrayBuffer` objects. A detached buffer throws `TypeError: ArrayBuffer is detached`, and an offset past the end throws `RangeError`. The [Rust API](../src/engine/api/README.md#buffers) lends the bytes inside one entry with `with_array_buffer_bytes`. It copies a `SharedArrayBuffer` first because those bytes are atomics in an `Arc`.
+
+Views keep their buffer alive through an internal slot. `TypedArrayView` reports the kind, buffer, byte offset and current length, with `None` for the length of a detached or out-of-bounds view. `new_typed_array` constructs through the kind's intrinsic.
+
+A borrowed buffer has fixed length. After conversions and bounds checks, the first non-empty write through a typed array, a `DataView`, an atomic update or the Rust API reserves and copies the payload once for that buffer. A failed reservation leaves the backing intact. All views of the object share the new store. Two objects borrowing the same slice can change independently. On a still-borrowed buffer, `ArrayBuffer.prototype.slice` and transfers that fit the original length can borrow a subrange. A longer transfer allocates and zero-fills the extension before detaching the source.
 
 ## Conversions
 

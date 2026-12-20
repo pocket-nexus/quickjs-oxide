@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use super::{Cx, Throw, error, number, ops};
 use crate::heap::Heap;
 use crate::heap::arena::Arena;
-use crate::heap::buffer::{Buffer, ElementKind, View};
+use crate::heap::buffer::{Buffer, ElementKind, Store, View};
 use crate::heap::object::{Internal, InternalData, ObjectHeader};
 use crate::value::{ObjectId, Value};
 use crate::vm::bigint::Big;
@@ -36,6 +36,47 @@ pub(crate) fn buffer_mut(heap: &mut Heap, buffer: ObjectId) -> &mut Buffer {
         InternalData::Buffer(buffer) => buffer,
         _ => unreachable!("a buffer"),
     }
+}
+
+/// Admit a non-empty write after conversions and bounds checks. The
+/// backing belongs to the buffer object, so every alias follows the switch.
+#[inline]
+pub(crate) fn writable<'a>(cx: &'a mut Cx<'_>, id: ObjectId) -> Result<&'a mut Buffer, Throw> {
+    if let Some(bytes) = buffer(cx.heap, id).static_bytes() {
+        materialize(cx, id, bytes)?;
+    }
+    Ok(buffer_mut(cx.heap, id))
+}
+
+/// The safepoint can move the record. Hold only the static slice across it,
+/// and keep the old store intact until the whole allocation has succeeded.
+#[cold]
+fn materialize(cx: &mut Cx<'_>, id: ObjectId, bytes: &'static [u8]) -> Result<(), Throw> {
+    cx.heap
+        .charge(bytes.len(), &[Value::object(id)])
+        .map_err(|error| error::heap_error(cx, error))?;
+    let mut owned = Vec::new();
+    owned
+        .try_reserve_exact(bytes.len())
+        .map_err(|_| error::oom(cx.realm))?;
+    owned.extend_from_slice(bytes);
+    cx.heap.payloads.internals.adjust_extra(0, owned.capacity());
+    buffer_mut(cx.heap, id).store = Store::Owned(owned);
+    Ok(())
+}
+
+/// The range has already been checked by the caller. An empty write does
+/// not need a private copy.
+pub(crate) fn write(
+    cx: &mut Cx<'_>,
+    id: ObjectId,
+    offset: usize,
+    bytes: &[u8],
+) -> Result<(), Throw> {
+    if !bytes.is_empty() {
+        writable(cx, id)?.write(offset, bytes);
+    }
+    Ok(())
 }
 
 /// A typed array's length, or `None` when it is out of bounds or its
@@ -229,20 +270,18 @@ pub(crate) fn set_element(
     index: f64,
     value: Value,
 ) -> Result<(), Throw> {
-    let (view, _) = view(cx.heap, object);
+    let (view, store) = view(cx.heap, object);
     let bytes = convert(cx, view.kind, value)?;
-    write_converted(cx.heap, object, index, &bytes);
-    Ok(())
-}
-
-/// Writes already converted bytes if `index` is valid.
-pub(crate) fn write_converted(heap: &mut Heap, object: ObjectId, index: f64, bytes: &[u8; 8]) {
-    let Some(position) = valid_index(heap, object, index) else {
-        return;
+    let Some(position) = valid_index(cx.heap, object, index) else {
+        return Ok(());
     };
-    let (view, store) = view(heap, object);
     let size = view.kind.size();
-    buffer_mut(heap, store).write(view.byte_offset + position * size, &bytes[..size]);
+    write(
+        cx,
+        store,
+        view.byte_offset + position * size,
+        &bytes[..size],
+    )
 }
 
 // ---- the loop's inline paths ----
@@ -279,13 +318,14 @@ pub(crate) fn fast_get(
     else {
         unreachable!("a buffer");
     };
+    let bytes = store.owned_slice()?;
     let size = view.kind.size();
-    let length = view.current_length(store.len(), store.detached, size)?;
+    let length = view.current_length(bytes.len(), store.detached, size)?;
     if index as usize >= length {
         return None;
     }
     let at = view.byte_offset + index as usize * size;
-    let bytes = &store.owned_slice()?[at..at + size];
+    let bytes = &bytes[at..at + size];
     Some(match view.kind {
         ElementKind::Int8 => Value::int32(i32::from(bytes[0] as i8)),
         ElementKind::Uint8 | ElementKind::Uint8Clamped => Value::int32(i32::from(bytes[0])),
@@ -336,8 +376,14 @@ pub(crate) fn fast_set(
     let InternalData::Buffer(buffer) = &mut internals.get_mut(header.payload).data else {
         unreachable!("a buffer");
     };
+    // Shared bytes need atomic writes. A borrowed asset needs the slow path
+    // to check the index before it can allocate a private copy.
+    let detached = buffer.detached;
+    let Some(bytes) = buffer.owned_slice_mut() else {
+        return false;
+    };
     let size = view.kind.size();
-    let Some(length) = view.current_length(buffer.len(), buffer.detached, size) else {
+    let Some(length) = view.current_length(bytes.len(), detached, size) else {
         // A write to an out-of-bounds view is dropped, after `ToNumber`,
         // which a number needs none of.
         return true;
@@ -346,9 +392,6 @@ pub(crate) fn fast_set(
         return true;
     }
     let at = view.byte_offset + index as usize * size;
-    let Some(bytes) = buffer.owned_slice_mut() else {
-        return false;
-    };
     match view.kind {
         ElementKind::Uint8 | ElementKind::Int8 => {
             bytes[at] = match value.as_int32() {
