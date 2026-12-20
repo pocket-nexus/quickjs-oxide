@@ -5,6 +5,42 @@ use super::super::table::Table;
 use super::*;
 
 #[test]
+fn pending_closure_survives_an_oom_halfway_through_its_properties() {
+    use crate::{PropertyFlags, PropertyKey};
+    let mut heap = Heap::default();
+    let function = heap.alloc_function_with(None, None, 0).unwrap();
+    heap.roots().push(Value::object(function));
+    let flags = PropertyFlags::data(false, false, true);
+    let entries = [
+        (PropertyKey::index(0).unwrap(), flags),
+        (PropertyKey::index(1).unwrap(), flags),
+    ];
+    let pending = heap.pending_closure_shape(function, &entries).unwrap();
+    heap.pending_closure_shapes[0] = Some(pending);
+    heap.collect();
+    assert_eq!(heap.shapes.growth_for(1, &heap.gc.room), 0);
+    assert_ne!(heap.shapes.growth_for(2, &heap.gc.room), 0);
+    // Provide the two slots, but room for at most one new shape.
+    let need = Need {
+        values: [2, 0],
+        ..Need::default()
+    };
+    heap.gc.limits.max_bytes = heap.bytes() + heap.growth_bytes(&need);
+    let values = [Value::TRUE, Value::FALSE];
+    let result = heap.unpend_closure(function, None, &values);
+    assert_eq!(result, Err(HeapError::OutOfMemory));
+    assert!(heap.is_pending_closure(function));
+    assert_eq!(heap.shape_of(function), pending);
+    heap.gc.limits.max_bytes = usize::MAX;
+    heap.unpend_closure(function, None, &values).unwrap();
+    assert!(!heap.is_pending_closure(function));
+    for (i, (key, flags)) in entries.into_iter().enumerate() {
+        assert_eq!(heap.lookup_own(function, key), Some((i as u32, flags)));
+        assert_eq!(heap.get_slot(function, i as u32), values[i]);
+    }
+}
+
+#[test]
 fn a_shared_buffer_reserves_the_control_block_even_at_length_zero() {
     use crate::heap::buffer::{Buffer, SharedBytes};
 

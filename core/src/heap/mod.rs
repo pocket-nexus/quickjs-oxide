@@ -893,18 +893,8 @@ impl Heap {
         } else {
             elements.len
         };
-        let mut index = 0;
-        while index < count {
-            let value = self
-                .values
-                .get(self.objects.get(object.0).elements(), index);
-            if !value.is_empty() {
-                let key = PropertyKey::index(index).ok_or(HeapError::OutOfMemory)?;
-                // The element stays in the range (so rooted) until the range
-                // is freed below.
-                self.add_property(object, key, crate::shape::PropertyFlags::DEFAULT, value)?;
-            }
-            index += 1;
+        if count != 0 {
+            self.copy_elements_to_slots(object, count)?;
         }
         let header = self.objects.get_mut(object.0);
         let elements = header.elements();

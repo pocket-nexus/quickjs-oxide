@@ -105,6 +105,47 @@ fn failed_conversion_keeps_the_transition_shape_and_property() {
 }
 
 #[test]
+fn failed_sparse_conversion_leaves_only_dense_elements_for_retry() {
+    for (count, dictionary) in [(24, false), (128, false), (128, true)] {
+        let mut heap = Heap::default();
+        let object = heap
+            .alloc_object_with_elements(ObjectKind::Ordinary, None, 8, count)
+            .unwrap();
+        heap.handles().create(Value::object(object));
+        if dictionary {
+            add(&mut heap, object, index(count));
+            heap.delete_property(object, index(count)).unwrap();
+        }
+        for i in 0..count {
+            heap.set_element(object, i, Value::int32(i as i32)).unwrap();
+        }
+        heap.collect();
+        let before = heap.bytes();
+        heap.gc_mut().limits.max_bytes = before;
+        let keys = heap.own_keys(object);
+        let shape = heap.shape_of(object);
+        for _ in 0..2 {
+            assert_eq!(heap.make_sparse(object), Err(HeapError::OutOfMemory));
+            assert_eq!(heap.shape_of(object), shape);
+            assert_eq!(heap.own_keys(object), keys);
+            assert!(heap.lookup_own(object, index(0)).is_none());
+            assert_eq!(heap.get_element(object, 0), Value::int32(0));
+            assert!(heap.bytes() <= before);
+        }
+        heap.gc_mut().limits = HeapLimits::default();
+        heap.make_sparse(object).unwrap();
+        assert_eq!(heap.own_keys(object), keys);
+        for i in 0..count {
+            assert!(heap.get_element(object, i).is_empty());
+            assert_eq!(
+                heap.get_property(object, index(i)),
+                Some(Value::int32(i as i32))
+            );
+        }
+    }
+}
+
+#[test]
 fn weak_transitions_charge_only_branches_and_release_dead_siblings() {
     use oxide_core::heap::arena::Record;
     let mut heap = Heap::default();

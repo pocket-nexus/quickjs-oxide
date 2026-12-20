@@ -199,8 +199,9 @@ unread method on its holder skips creation.
 
 The shape arena charges the installed dictionary storage before returning
 the realm. A later edit checks the table, entry vector and property slots
-together, just as for an ordinary dictionary. Deleting a property reuses
-its entry to link the free list. Collection releases dead dictionaries. When sizing a device, measure
+together, just as for an ordinary dictionary. A deleted property's slot
+holds the free list link. Collection releases dead dictionaries.
+When sizing a device, measure
 the allocator peak through the application's first calls as well as the
 initial heap report. A dictionary receiver also gives up the own-property
 inline cache used by transition shapes.
@@ -229,10 +230,17 @@ can flatten reachable results to release their prefixes.
 The VM uses the realm's preallocated `InternalError: out of memory`. Code
 can catch the error, release references and retry. Failed growth preserves
 the data in the affected record. A callback's earlier side effects remain
-visible. The cap is a limit on retained JS heap storage. During growth,
+visible. A dense array keeps all its elements until there is room to move
+every index to property storage. A closure keeps its pending properties
+until its slots and shape are ready. Editing a mapped `arguments` index
+updates the parameter or removes the mapping only after the property edit
+succeeds.
+
+The cap is a limit on retained JS heap storage. During growth,
 old and replacement tables can coexist. Collection worklists, the running
 VM stack, roots, pending jobs, the static code store, compiler temporaries,
-shared source filenames, host allocations and allocator overhead also need space on the device.
+shared source filenames, host allocations and allocator overhead also need
+space on the device.
 Exhausting the system allocator can still terminate the process.
 
 The internal arena counts each boxed buffer record and the capacity of its owned bytes. A borrowed static slice contributes no payload bytes until the first write. The cap check includes the entire copy, even for a one-byte update. Shrinking an owned buffer can leave spare capacity, which stays charged. A transfer moves that charge to the destination. Detaching or collecting a buffer releases its payload charge. Each wrapping record counts the shared buffer's metadata and full capacity, including room for future growth. Charges for shared buffers, dynamic units and collection cursors include their strong and weak reference counts. This is a per-runtime reservation policy. Agents can share the same physical backing.

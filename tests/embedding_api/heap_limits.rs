@@ -44,6 +44,35 @@ fn map_growth_throws_the_same_catchable_oom_and_can_retry_after_gc() {
 }
 
 #[test]
+fn a_sparse_array_conversion_can_be_retried_after_releasing_memory() {
+    let (rt, ctx) = capped();
+    let result = ctx.eval(
+        r#"
+        const prevent = Object.preventExtensions, extensible = Object.isExtensible;
+        const items = [];
+        for (let i = 0; i < 2048; i++) items[i] = i;
+        let held = new ArrayBuffer(72 * 1024);
+        let caught = 0;
+        for (let j = 0; j < 2; ++j) {
+            try { prevent(items); }
+            catch (e) {
+                if (e.message === "out of memory" && extensible(items)
+                    && items[0] === 0 && items[2047] === 2047) ++caught;
+            }
+        }
+        held = null;
+        caught;
+    "#,
+    );
+    assert_eq!(result.unwrap(), Value::Int(2));
+    assert!(rt.memory_report().unwrap().reserved_bytes() <= CAP);
+    rt.run_gc().unwrap();
+    let result = ctx.eval("prevent(items); extensible(items) ? -1 : items[512] + items[2047]");
+    assert_eq!(result.unwrap(), Value::Int(2559));
+    assert!(rt.memory_report().unwrap().reserved_bytes() <= CAP);
+}
+
+#[test]
 fn a_failed_computed_insertion_keeps_the_callbacks_entry() {
     let (rt, ctx) = capped();
     let result = ctx.eval(
