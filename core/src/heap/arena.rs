@@ -258,6 +258,11 @@ impl<T: Record> Arena<T> {
         self.extra = self.extra - old + new;
     }
 
+    /// Storage owned by records outside the arena's vectors.
+    pub(super) fn extra_bytes(&self) -> usize {
+        self.extra
+    }
+
     pub fn live_count(&self) -> usize {
         self.live_count
     }

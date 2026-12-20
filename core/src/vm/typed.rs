@@ -318,13 +318,14 @@ pub(crate) fn fast_get(
     else {
         unreachable!("a buffer");
     };
+    let bytes = store.owned_slice()?;
     let size = view.kind.size();
-    let length = view.current_length(store.len(), store.detached, size)?;
+    let length = view.current_length(bytes.len(), store.detached, size)?;
     if index as usize >= length {
         return None;
     }
     let at = view.byte_offset + index as usize * size;
-    let bytes = &store.owned_slice()?[at..at + size];
+    let bytes = &bytes[at..at + size];
     Some(match view.kind {
         ElementKind::Int8 => Value::int32(i32::from(bytes[0] as i8)),
         ElementKind::Uint8 | ElementKind::Uint8Clamped => Value::int32(i32::from(bytes[0])),
@@ -375,8 +376,14 @@ pub(crate) fn fast_set(
     let InternalData::Buffer(buffer) = &mut internals.get_mut(header.payload).data else {
         unreachable!("a buffer");
     };
+    // Shared bytes need atomic writes. A borrowed asset needs the slow path
+    // to check the index before it can allocate a private copy.
+    let detached = buffer.detached;
+    let Some(bytes) = buffer.owned_slice_mut() else {
+        return false;
+    };
     let size = view.kind.size();
-    let Some(length) = view.current_length(buffer.len(), buffer.detached, size) else {
+    let Some(length) = view.current_length(bytes.len(), detached, size) else {
         // A write to an out-of-bounds view is dropped, after `ToNumber`,
         // which a number needs none of.
         return true;
@@ -385,9 +392,6 @@ pub(crate) fn fast_set(
         return true;
     }
     let at = view.byte_offset + index as usize * size;
-    let Some(bytes) = buffer.owned_slice_mut() else {
-        return false;
-    };
     match view.kind {
         ElementKind::Uint8 | ElementKind::Int8 => {
             bytes[at] = match value.as_int32() {

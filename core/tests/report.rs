@@ -181,3 +181,31 @@ fn the_heap_cap_counts_owned_buffers_across_allocations() {
     assert_eq!(rt.native_cx().array_buffer_len(next), Some(len));
     assert!(rt.heap().bytes() <= cap);
 }
+
+#[test]
+fn a_buffer_copy_counts_toward_the_cap_without_expanding_the_gc_trigger() {
+    // A long-lived payload does not provide reusable slots for new objects.
+    static ASSET: [u8; 1 << 20] = [1; 1 << 20];
+    for config in [
+        oxide_core::RuntimeConfig::default(),
+        oxide_core::RuntimeConfig::low_memory(),
+    ] {
+        let mut rt = Runtime::with_config(config).unwrap();
+        let buffer = rt.new_static_array_buffer(&ASSET).unwrap();
+        let root = rt.hold(Value::object(buffer));
+        rt.run_gc();
+        let before = rt.memory_report();
+
+        rt.native_cx().array_buffer_write(buffer, 0, &[2]).unwrap();
+        rt.run_gc();
+        let after = rt.memory_report();
+        assert_eq!(after.gc.live_bytes, before.gc.live_bytes + ASSET.len());
+        assert_eq!(
+            after.reserved_bytes(),
+            before.reserved_bytes() + ASSET.len()
+        );
+        assert_eq!(after.threshold, before.threshold);
+        assert_eq!(after.budget, before.budget + ASSET.len());
+        rt.release(root);
+    }
+}

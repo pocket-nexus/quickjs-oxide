@@ -149,9 +149,15 @@ An allocating call (any `Heap` method that takes `&mut self` and returns `Result
 The trigger bounds `Heap::bytes()`, the bytes reserved by the arenas, the value heap, the tables beside them, the live dynamic units and the regular-expression programs, by a budget. After every collection that leaves `live_bytes` (the bytes held by live records and live ranges, the live dynamic units and the regular-expression programs),
 
 ```
-budget = max(min_heap, live_bytes × (1 + growth))
+budget = buffer_bytes + max(min_heap, (live_bytes − buffer_bytes) × (1 + growth))
 threshold = budget − live_bytes
 ```
+
+Here `buffer_bytes` counts boxed buffer records and the capacity they own.
+The cap and live total include those bytes. The growth factor and the
+quarter-heap step use the remaining heap, so holding a large buffer does
+not postpone collection of unrelated objects. Allocating the bytes still
+charges the trigger.
 
 The safepoint charges each allocation's nominal bytes (record sizes, value-heap ranges at their class size, out-of-line bytes; shapes and validity cells are reserved for the cap but not charged) to a counter and collects when the counter reaches the threshold, so the bytes in use stay within the budget (publishing a dynamic unit charges its bytes to the same counter), and so does reserved memory while the free space matches the requests. Every growth step of an arena or the value heap is charged to the room the budget leaves above reserved memory; a step past it zeroes the threshold, so the next safepoint collects. A collection that leaves reserved memory above the budget raises the budget to one step (a quarter of the heap, between 64 KiB and 2 MiB) above it, so the heap grows by at most one step between collections. Under a cap the budget is at most one step below the cap.
 
