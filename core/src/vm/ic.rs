@@ -280,18 +280,11 @@ impl Heap {
         if current.is_filled()
             && current.w0 != fill.w0
             && self.ics.poly_row(index).is_none()
-            && !self.ics.prepare_row(index, self.cache_room())
+            && !self.ics.prepare_row(index, self.remaining_bytes())
         {
             return false;
         }
         self.ics.record(index, fill)
-    }
-
-    fn cache_room(&self) -> usize {
-        match self.gc.limits.max_bytes {
-            usize::MAX => usize::MAX,
-            cap => cap.saturating_sub(self.bytes()),
-        }
     }
 
     /// Admit code and all cache storage before publishing either. Re-plan
@@ -304,7 +297,7 @@ impl Heap {
         let bytes = if dynamic { unit.bytes() } else { 0 };
         let prepare = |heap: &mut Heap| {
             let room = heap
-                .cache_room()
+                .remaining_bytes()
                 .checked_sub(bytes)
                 .ok_or(HeapError::OutOfMemory)?;
             heap.ics.prepare_sites(unit.ic_count, dynamic, room)
@@ -325,7 +318,7 @@ impl Heap {
     pub(crate) fn record_mega(&mut self, key: u32, fill: IcEntry) -> bool {
         if self.ics.mega.is_empty() {
             let table = Growth::for_len(&self.ics.mega, MEGA_ENTRIES);
-            if table.bytes > self.cache_room() || table.reserve(&mut self.ics.mega).is_err() {
+            if table.bytes > self.remaining_bytes() || table.reserve(&mut self.ics.mega).is_err() {
                 return false;
             }
             self.ics

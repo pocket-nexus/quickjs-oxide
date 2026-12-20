@@ -29,7 +29,7 @@ use self::arena::Arena;
 use self::atom::{AtomTable, KEY_INDEX_LIMIT, PropertyKey};
 use self::bigint::BigIntRecord;
 use self::gc::{GcState, Handles, HeapLimits, RootStack, Roots};
-use self::growth::Growth;
+use self::growth::{Growth, MapGrowth};
 use self::hash::FxHashMap;
 use self::object::{
     FunctionBytecode, FunctionRecord, Internal, InternalData, InternalTag, NONE, ObjectHeader,
@@ -131,6 +131,9 @@ pub struct Heap {
     pub(crate) modules: Vec<Value>,
     /// Bytes of flattened ropes (the arena counts a rope as empty).
     pub(crate) rope_bytes: core::cell::Cell<usize>,
+    /// Future flattening costs. A shared subtree can represent many more
+    /// bytes than its physical size, even on a 32-bit target.
+    deferred_ropes: core::cell::Cell<u64>,
     /// Each unflattened rope's two halves, by string index (kept out of
     /// [`StringRecord`], which every string pays for).
     pub(crate) ropes: FxHashMap<u32, (StringId, StringId)>,
@@ -232,6 +235,7 @@ impl Heap {
             holey: Default::default(),
             modules: Vec::new(),
             rope_bytes: core::cell::Cell::new(0),
+            deferred_ropes: core::cell::Cell::new(0),
             ropes: FxHashMap::default(),
             html_dda: false,
             symbols: Arena::new(),
@@ -322,6 +326,20 @@ impl Heap {
             + self.code.live_bytes()
             + self.regexps.bytes()
             + self.table_bytes()
+    }
+
+    /// Under a cap leave room for reads that cannot collect or throw.
+    pub(crate) fn remaining_bytes(&self) -> usize {
+        match self.gc.limits.max_bytes {
+            usize::MAX => usize::MAX,
+            cap => cap
+                .saturating_sub(self.bytes())
+                .saturating_sub(self.flattening_reserve()),
+        }
+    }
+
+    fn flattening_reserve(&self) -> usize {
+        usize::try_from(self.deferred_ropes.get()).unwrap_or(usize::MAX)
     }
 
     /// Bytes of the tables beside the arenas: the ropes' halves, the atom
@@ -1269,6 +1287,8 @@ impl Heap {
         };
         self.rope_bytes
             .set(self.rope_bytes.get() + repr.content_bytes());
+        self.deferred_ropes
+            .set(self.deferred_ropes.get() - repr.content_bytes() as u64);
         record.set_flat(repr);
     }
 
@@ -1279,18 +1299,33 @@ impl Heap {
             .checked_add(b)
             .and_then(|n| u32::try_from(n).ok())
             .ok_or(HeapError::OutOfMemory)?;
-        // A read through &Heap cannot collect or throw. Under a limit make
-        // the flat representation here, while the operation is fallible.
-        if self.gc.limits.max_bytes != usize::MAX {
-            return self.join_strings([(left, a), (right, b)]);
-        }
         let one_byte = self.string_is_one_byte(left) && self.string_is_one_byte(right);
-        let need = Need {
+        let record = StringRecord::rope(len, one_byte);
+        let mut need = Need {
             strings: 1,
             ..Need::default()
         };
-        self.safepoint(&need, &[Value::string(left), Value::string(right)])?;
-        let record = StringRecord::rope(len, one_byte);
+        let keep = [Value::string(left), Value::string(right)];
+        if self.gc.limits.max_bytes == usize::MAX {
+            self.safepoint(&need, &keep)?;
+        } else {
+            // The record and table are real allocations. Hold the content
+            // bytes aside for a future read without charging the GC trigger
+            // for every prefix of a chain of concatenations.
+            let table = MapGrowth::for_insert(&self.ropes)?;
+            need.extra = table.bytes;
+            let nominal = need.nominal_bytes();
+            let content =
+                usize::try_from(record.deferred_bytes()).map_err(|_| HeapError::OutOfMemory)?;
+            need.extra = need.extra.saturating_add(content);
+            if self.safepoint_slow(&need, &keep, nominal).is_err() {
+                // The result can still fit without the table.
+                return self.join_strings([(left, a), (right, b)]);
+            }
+            table.apply(&mut self.ropes);
+        }
+        self.deferred_ropes
+            .set(self.deferred_ropes.get() + record.deferred_bytes());
         let id = self.strings.alloc(record, &mut self.gc.room);
         self.ropes.insert(id, (left, right));
         Ok(StringId(id))

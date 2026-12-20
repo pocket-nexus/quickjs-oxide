@@ -356,13 +356,17 @@ impl Heap {
             self.gc.allocated += nominal;
             return Ok(());
         }
-        self.safepoint_slow(need, keep)
+        self.safepoint_slow(need, keep, nominal)
     }
 
     #[cold]
     #[inline(never)]
-    fn safepoint_slow(&mut self, need: &Need, keep: &[Value]) -> Result<(), HeapError> {
-        let nominal = need.nominal_bytes();
+    pub(super) fn safepoint_slow(
+        &mut self,
+        need: &Need,
+        keep: &[Value],
+        nominal: usize,
+    ) -> Result<(), HeapError> {
         #[allow(unused_mut)]
         let mut collect = self.gc.allocated + nominal >= self.gc.room.threshold;
         #[cfg(feature = "gc-stress")]
@@ -388,6 +392,7 @@ impl Heap {
 
     pub(super) fn over_cap(&self, need: &Need) -> bool {
         self.bytes()
+            .saturating_add(self.flattening_reserve())
             .saturating_add(self.growth_bytes(need))
             .saturating_add(need.extra)
             > self.gc.limits.max_bytes
@@ -676,8 +681,14 @@ impl Heap {
                         && self.strings.get(index).flat().is_none()
                         && let Some(&(left, right)) = self.ropes.get(&index)
                     {
-                        stack.push(Value::string(left));
-                        stack.push(Value::string(right));
+                        if self.gc.limits.max_bytes == usize::MAX {
+                            stack.push(Value::string(left));
+                            stack.push(Value::string(right));
+                        } else {
+                            // Consume this reachable string's reservation.
+                            // Prefixes reachable only through it can die now.
+                            self.string(crate::value::StringId(index));
+                        }
                     }
                 }
                 Kind::Symbol => {
@@ -926,6 +937,8 @@ impl Heap {
         let (rope_bytes, atoms) = (&self.rope_bytes, &mut self.atoms);
         freed += self.strings.sweep(|index, record| {
             rope_bytes.set(rope_bytes.get() - record.flattened_rope_bytes());
+            self.deferred_ropes
+                .set(self.deferred_ropes.get() - record.deferred_bytes());
             if record.is_atom {
                 atoms.remove(record.repr().content_hash(), crate::value::StringId(index));
             }

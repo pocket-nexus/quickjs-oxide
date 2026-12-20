@@ -365,8 +365,13 @@ impl Heap {
     }
 
     fn verify_strings(&self) {
+        let mut deferred = 0;
+        let mut contents = 0;
         for index in self.strings.live_indices() {
-            let flat = self.strings.get(index).flat().is_some();
+            let string = self.strings.get(index);
+            let flat = string.flat().is_some();
+            deferred += string.deferred_bytes();
+            contents += string.flattened_rope_bytes();
             match self.ropes.get(&index) {
                 Some(_) if flat => panic!("gc verify: flattened rope {index} keeps its halves"),
                 None if !flat => panic!("gc verify: rope {index} has no halves"),
@@ -385,6 +390,8 @@ impl Heap {
                 None => {}
             }
         }
+        assert_eq!(self.deferred_ropes.get(), deferred);
+        assert_eq!(self.rope_bytes.get(), contents);
         for &index in self.ropes.keys() {
             record(
                 &self.strings,

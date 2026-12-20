@@ -572,11 +572,9 @@ impl Heap {
         let child = ShapeId(self.shapes.alloc(child, &mut self.gc.room));
         // A replay has already passed its safepoint for all the remaining
         // shapes. Never spend that reservation on a cache entry.
-        let mut room = self.gc.limits.max_bytes;
+        let mut room = self.remaining_bytes();
         if room != usize::MAX {
-            room = room
-                .saturating_sub(self.bytes())
-                .saturating_sub(self.shapes.growth_for(remaining, &self.gc.room));
+            room = room.saturating_sub(self.shapes.growth_for(remaining, &self.gc.room));
         }
         let transitions = &mut self.shapes.get_mut(shape.0).transitions;
         let old = transitions.owned_bytes();
@@ -594,12 +592,9 @@ impl Heap {
     ) -> Option<&'a FxHashMap<PropertyKey, (u32, PropertyFlags)>> {
         let mut current = shape;
         let mut table = FxHashMap::default();
-        let mut room = self.gc.limits.max_bytes;
-        if room != usize::MAX {
-            room = room.saturating_sub(self.bytes());
-            if room <= size_of_val(&table) {
-                return None;
-            }
+        let room = self.remaining_bytes();
+        if room <= size_of_val(&table) {
+            return None;
         }
         table.try_reserve(current.count as usize).ok()?;
         let bytes = size_of_val(&table) + table.allocation_size();

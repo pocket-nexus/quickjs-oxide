@@ -186,6 +186,14 @@ impl StringRecord {
         let _ = self.flat.set(repr);
     }
 
+    pub(super) fn deferred_bytes(&self) -> u64 {
+        if self.flat.get().is_none() {
+            u64::from(self.len) * if self.one_byte { 1 } else { 2 }
+        } else {
+            0
+        }
+    }
+
     /// The bytes a flattened rope holds, which the heap counts (the arena
     /// counted the rope as empty).
     pub(crate) fn flattened_rope_bytes(&self) -> usize {

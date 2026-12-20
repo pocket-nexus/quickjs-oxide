@@ -92,6 +92,9 @@ pub struct MemoryReport {
     pub values: ValueHeapReport,
     /// Bytes of flattened ropes (the strings arena counts a rope as empty).
     pub rope_bytes: usize,
+    /// Headroom for flattening under a cap. No storage has been allocated
+    /// for it yet, so it is excluded from `reserved_bytes()`.
+    pub flattening_reserve: usize,
     /// Interned strings.
     pub atoms: usize,
     /// Distinct hashes the atom table can hold without growing.
@@ -187,6 +190,11 @@ impl Heap {
                 reserved_bytes: self.values.bytes(),
             },
             rope_bytes: self.rope_bytes.get(),
+            flattening_reserve: if self.gc.limits.max_bytes == usize::MAX {
+                0
+            } else {
+                self.flattening_reserve()
+            },
             atoms: self.atoms.len(),
             atom_capacity: self.atoms.capacity(),
             atom_bytes: self.atoms.bytes(),
@@ -257,6 +265,13 @@ impl fmt::Display for MemoryReport {
             self.pinned_atoms,
             kib(self.table_bytes)
         )?;
+        if self.flattening_reserve != 0 {
+            writeln!(
+                f,
+                "  headroom for deferred string contents {}",
+                kib(self.flattening_reserve)
+            )?;
+        }
         writeln!(
             f,
             "  atom table: {} hashes, {}; out of line: {} shapes, {} internals",
