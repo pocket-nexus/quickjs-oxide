@@ -45,13 +45,7 @@ fn bit(index: u32) -> (usize, u64) {
 impl DynamicUnits {
     /// Stores a validated unit whose cache entries are reserved and pins it.
     /// Returns its id and the bytes it holds.
-    pub(crate) fn publish(&mut self, mut unit: CodeUnit) -> (CodeUnitId, usize) {
-        // A clone published transiently must not retain the image's shared
-        // atom table. Give the collector owned, resolved operands so both
-        // the charged bytes and the traced keys follow this unit alone.
-        #[cfg(feature = "static-code")]
-        unit.code.make_owned();
-        unit.atoms = unit.key_atoms();
+    pub(crate) fn publish(&mut self, unit: CodeUnit) -> (CodeUnitId, usize) {
         let bytes = unit.bytes();
         let unit = Some(Rc::new(unit));
         let index = match self.free.pop() {

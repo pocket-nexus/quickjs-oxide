@@ -779,7 +779,8 @@ impl Runtime {
     }
 
     /// Validates `unit` and appends it to the code store. Its children must
-    /// be published first.
+    /// be published first. Cache reservation can collect and return
+    /// [`bytecode::ValidateErrorKind::OutOfMemory`] before publication.
     pub fn publish(&mut self, unit: CodeUnit) -> Result<CodeUnitId, ValidateError> {
         self.compiler().publish(unit)
     }

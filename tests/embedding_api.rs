@@ -1074,6 +1074,31 @@ fn map_growth_throws_the_same_catchable_oom_and_can_retry_after_gc() {
 }
 
 #[test]
+fn an_indirect_eval_that_cannot_publish_throws_the_real_oom() {
+    use quickjs_oxide::engine::api::core::RuntimeConfig;
+    let mut config = RuntimeConfig::low_memory().with_lazy_builtins(true);
+    config.options.heap.max_bytes = 256 << 10;
+    let rt = Runtime::try_with_config(config).unwrap();
+    let ctx = rt.context();
+    let result = ctx.eval(
+        r#"
+        let expected, caught = 0;
+        try { new ArrayBuffer(1 << 22); } catch (e) { expected = e; }
+        let large = "globalThis.x;".repeat(4096);
+        for (let i = 0; i < 3; i++) {
+            try { (0, eval)(large); } catch (e) { if (e === expected) caught++; }
+        }
+        large = null;
+        caught;
+    "#,
+    );
+    assert_eq!(result.unwrap(), Value::Int(3));
+    assert!(rt.memory_report().unwrap().reserved_bytes() <= config.options.heap.max_bytes);
+    rt.run_gc().unwrap();
+    assert_eq!(ctx.eval("(0, eval)('40 + 2')").unwrap(), Value::Int(42));
+}
+
+#[test]
 fn a_small_heap_reports_oom_for_script_constants_and_can_retry() {
     use quickjs_oxide::engine::api::core::RuntimeConfig;
     let mut config = RuntimeConfig::low_memory();

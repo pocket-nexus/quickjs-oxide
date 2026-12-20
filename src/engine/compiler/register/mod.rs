@@ -93,7 +93,11 @@ impl From<HeapError> for LowerError {
 
 impl From<ValidateError> for LowerError {
     fn from(error: ValidateError) -> Self {
-        LowerError::Invalid(error)
+        if error.kind == oxide_core::bytecode::ValidateErrorKind::OutOfMemory {
+            LowerError::Heap(HeapError::OutOfMemory)
+        } else {
+            LowerError::Invalid(error)
+        }
     }
 }
 

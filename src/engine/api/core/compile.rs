@@ -49,8 +49,12 @@ pub(crate) fn front_compile_error(error: &Error, source: &[u8], filename: &str) 
 }
 
 /// A lowering failure as the error the core throws.
-pub(crate) fn lower_compile_error(error: LowerError) -> CompileError {
+fn lower_compile_error(compiler: &Compiler<'_>, error: LowerError) -> CompileError {
     match error {
+        LowerError::Heap(oxide_core::HeapError::OutOfMemory) => {
+            let oom = compiler.intrinsic(oxide_core::Intrinsic::OutOfMemoryError);
+            CompileError::thrown(oxide_core::Value::object(oom))
+        }
         LowerError::Syntax(message) => CompileError::new(oxide_core::ErrorKind::Syntax, message),
         other => CompileError::new(oxide_core::ErrorKind::Internal, other.to_string()),
     }
@@ -105,7 +109,8 @@ pub(crate) fn compile_for_core(
     };
     let script = compiled
         .map_err(|error| front_compile_error(&error, source.raw_bytes(), request.filename))?;
-    let lowered = lower_owned_script_into(compiler, script).map_err(lower_compile_error)?;
+    let lowered = lower_owned_script_into(compiler, script)
+        .map_err(|error| lower_compile_error(compiler, error))?;
     Ok(lowered.function)
 }
 
@@ -172,7 +177,7 @@ pub(crate) fn compile_module(
     )
     .map_err(ModuleCompileError::Front)?;
     crate::engine::compiler::register::lower_module_tree_into(compiler, &module)
-        .map_err(|error| ModuleCompileError::Core(lower_compile_error(error)))
+        .map_err(|error| ModuleCompileError::Core(lower_compile_error(compiler, error)))
 }
 
 /// `$262.agent.start`'s runner: an agent's script and then its jobs.

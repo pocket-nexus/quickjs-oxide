@@ -1,7 +1,7 @@
 //! The publication validator: run once per code unit, so the main loop can
 //! index registers, constants, children and targets without further checks.
-//! A failure is an internal error of the lowering, never a JavaScript
-//! exception.
+//! Validation failures are internal errors of the lowering. Publication
+//! can additionally fail to reserve the runtime storage for a valid unit.
 
 use core::fmt;
 
@@ -9,6 +9,8 @@ use super::{Capture, CodeUnit, Format, NO_SPILL, Opcode, flags};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValidateErrorKind {
+    /// Publication could not reserve storage for the code or its caches.
+    OutOfMemory,
     EmptyCode,
     /// A read-only operand names an absent string or a runtime-local symbol.
     #[cfg(feature = "static-code")]
@@ -57,6 +59,9 @@ pub struct ValidateError {
 
 impl fmt::Display for ValidateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.kind == ValidateErrorKind::OutOfMemory {
+            return f.write_str("out of memory");
+        }
         write!(f, "invalid code unit: {:?}", self.kind)?;
         if let Some(at) = self.at {
             write!(f, " at {at}")?;

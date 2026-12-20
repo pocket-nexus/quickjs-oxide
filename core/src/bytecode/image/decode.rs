@@ -166,7 +166,7 @@ impl<'a> ScriptImage<'a> {
         }
         link_keys(&mut self.code, atoms, self.key_count);
         for stored in &mut self.code.units {
-            runtime.heap.ics.reserve(&mut stored.unit);
+            runtime.heap.ics.reserve(&mut stored.unit, false);
         }
         if base == 0 {
             runtime.code = self.code;

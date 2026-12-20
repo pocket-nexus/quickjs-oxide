@@ -19,12 +19,12 @@
 use alloc::vec::Vec;
 
 use crate::bytecode::{CodeUnit, Opcode};
-use crate::heap::Heap;
 use crate::heap::arena::Arena;
 use crate::heap::growth::Growth;
 use crate::heap::object::{NONE, ObjectHeader, ObjectKind, flags};
 use crate::heap::string::StringRecord;
 use crate::heap::values::ValueHeap;
+use crate::heap::{Heap, HeapError};
 use crate::shape::{STATIC_CELL, ValidityCell};
 use crate::value::{ShapeId, ValidityCellId, Value};
 
@@ -254,6 +254,8 @@ pub struct IcStore {
     /// The ranges no unit holds, as `(start, len)`, sorted and never
     /// adjacent; their entries are empty.
     free: Vec<(u32, u32)>,
+    /// Ranges that can still be returned by a collection.
+    returnable: usize,
     /// The rows of polymorphic sites, each owned by one site.
     pub(crate) poly: Vec<[IcEntry; POLY]>,
     /// Row indices by site, or NONE. Allocated only up to sites that turn
@@ -292,6 +294,34 @@ impl Heap {
         }
     }
 
+    /// Admit code and all cache storage before publishing either. Re-plan
+    /// after collection because a dead unit may have returned its range.
+    pub(crate) fn admit_code(
+        &mut self,
+        unit: &mut CodeUnit,
+        dynamic: bool,
+    ) -> Result<(), HeapError> {
+        let bytes = if dynamic { unit.bytes() } else { 0 };
+        let prepare = |heap: &mut Heap| {
+            let room = heap
+                .cache_room()
+                .checked_sub(bytes)
+                .ok_or(HeapError::OutOfMemory)?;
+            heap.ics.prepare_sites(unit.ic_count, dynamic, room)
+        };
+        if prepare(self).is_err() {
+            let mark = self.roots().mark();
+            for atom in unit.key_atom_uses() {
+                self.roots().push(Value::string(atom));
+            }
+            self.collect();
+            self.roots().truncate(mark);
+            prepare(self)?;
+        }
+        self.ics.reserve(unit, dynamic);
+        Ok(())
+    }
+
     pub(crate) fn record_mega(&mut self, key: u32, fill: IcEntry) -> bool {
         if self.ics.mega.is_empty() {
             let table = Growth::for_len(&self.ics.mega, MEGA_ENTRIES);
@@ -324,34 +354,61 @@ impl IcStore {
             && sites.reserve(&mut self.poly_sites).is_ok()
     }
 
-    /// Reserves the entries of a unit about to be published and sets its
-    /// `ic_base`: the first free range that fits, else the end of the store.
-    pub(crate) fn reserve(&mut self, unit: &mut CodeUnit) {
-        let count = unit.ic_count;
+    /// First fit, extending the last free range if it reaches the end.
+    fn placement(&self, count: u32) -> (u32, Option<usize>) {
         let end = self.entries.len() as u32;
-        let first = match self.free.iter().position(|&(_, len)| len >= count) {
-            _ if count == 0 => end,
-            Some(position) => {
-                let (start, len) = self.free[position];
-                if len == count {
-                    self.free.remove(position);
-                } else {
-                    self.free[position] = (start + count, len - count);
-                }
-                start
+        if count != 0 {
+            if let Some(pos) = self.free.iter().position(|&(_, len)| len >= count) {
+                return (self.free[pos].0, Some(pos));
             }
-            // A free range at the end grows into the new entries.
-            None if self
-                .free
-                .last()
-                .is_some_and(|&(start, len)| start + len == end) =>
+            if let Some(&(start, len)) = self.free.last()
+                && start + len == end
             {
-                let (start, _) = self.free.pop().expect("a free range");
-                start
+                return (start, Some(self.free.len() - 1));
             }
-            None => end,
-        };
-        let len = first.checked_add(count).expect("cache store overflow") as usize;
+        }
+        (end, None)
+    }
+
+    fn prepare_sites(&mut self, count: u32, dynamic: bool, room: usize) -> Result<(), HeapError> {
+        if count == 0 {
+            return Ok(());
+        }
+        let (first, pos) = self.placement(count);
+        let len = first.checked_add(count).ok_or(HeapError::OutOfMemory)? as usize;
+        let entries = Growth::for_len(&self.entries, len);
+        let kinds = Growth::for_len(&self.kinds, len);
+        // Each outstanding dynamic range can create at most one new hole.
+        let consumed = pos.is_some_and(|p| self.free[p].1 <= count);
+        let holes =
+            self.free.len() - usize::from(consumed) + self.returnable + usize::from(dynamic);
+        let free = Growth::for_len(&self.free, holes);
+        let bytes = entries
+            .bytes
+            .saturating_add(kinds.bytes)
+            .saturating_add(free.bytes);
+        if bytes > room {
+            return Err(HeapError::OutOfMemory);
+        }
+        entries.reserve(&mut self.entries)?;
+        kinds.reserve(&mut self.kinds)?;
+        free.reserve(&mut self.free)
+    }
+
+    /// Commit the range after preparing the unit or the entire image.
+    pub(crate) fn reserve(&mut self, unit: &mut CodeUnit, dynamic: bool) {
+        let count = unit.ic_count;
+        let (first, pos) = self.placement(count);
+        if let Some(pos) = pos {
+            let len = self.free[pos].1;
+            if len <= count {
+                self.free.remove(pos);
+            } else {
+                self.free[pos] = (first + count, len - count);
+            }
+        }
+        self.returnable += usize::from(dynamic && count != 0);
+        let len = (first + count) as usize;
         if len > self.entries.len() {
             self.entries.resize(len, IcEntry::EMPTY);
             self.kinds.resize(len, IcKind::Get);
@@ -377,6 +434,7 @@ impl IcStore {
         if count == 0 {
             return;
         }
+        self.returnable -= 1;
         let range = start as usize..(start + count) as usize;
         for index in range.clone() {
             if let Some(row) = self.poly_sites.get_mut(index)
@@ -433,6 +491,7 @@ impl IcStore {
                 "gc verify: a free cache range at {start} keeps a row"
             );
         }
+        assert!(self.free.len() + self.returnable <= self.free.capacity());
         for &row in &self.poly_free {
             assert!(
                 self.poly[row as usize].iter().all(IcEntry::is_empty),
@@ -775,7 +834,8 @@ mod tests {
 
     fn reserve(store: &mut IcStore, sites: u32) -> CodeUnit {
         let mut unit = unit(sites);
-        store.reserve(&mut unit);
+        store.prepare_sites(sites, true, usize::MAX).unwrap();
+        store.reserve(&mut unit, true);
         unit
     }
 

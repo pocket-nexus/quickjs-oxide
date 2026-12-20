@@ -635,6 +635,55 @@ fn field_sites_past_255_share_the_reserved_site() {
 
 /// Publication gives each unit its own range of the cache store.
 #[test]
+fn publication_rejects_code_and_sites_before_installing_either() {
+    let mut runtime = Runtime::new(HeapLimits::default()).unwrap();
+    runtime.run_gc();
+    let cap = runtime.heap().bytes();
+    let sites = runtime.heap().ics().len();
+    let static_count = runtime.code().len();
+    runtime.heap_mut().gc_mut().limits.max_bytes = cap;
+    let mut cached = unit_returning();
+    cached.ic_count = 512;
+    let error = runtime.publish(cached.clone()).unwrap_err();
+    assert_eq!(error.kind, ValidateErrorKind::OutOfMemory);
+    assert_eq!(error.to_string(), "out of memory");
+    assert_eq!(runtime.heap().ics().len(), sites);
+    assert_eq!(runtime.code().len(), static_count);
+    for candidate in [unit_returning(), cached.clone()] {
+        let error = runtime.transient_compiler().publish(candidate).unwrap_err();
+        assert_eq!(error.kind, ValidateErrorKind::OutOfMemory);
+    }
+    assert_eq!(runtime.memory_report().code.dynamic_units, 0);
+    assert_eq!(runtime.heap().ics().len(), sites);
+    assert!(runtime.heap().bytes() <= cap);
+    runtime.heap_mut().gc_mut().limits = HeapLimits::default();
+    runtime.publish(cached).unwrap();
+    assert_eq!(runtime.heap().ics().len(), sites + 512);
+}
+
+#[test]
+fn dynamic_sites_are_charged_once_and_reused_under_a_cap() {
+    let mut rt = Runtime::new(HeapLimits::default()).unwrap();
+    rt.run_gc();
+    let before = rt.heap().bytes();
+    let caches = rt.heap().ics().bytes();
+    let mut cached = unit_returning();
+    let unit_bytes = cached.bytes();
+    cached.ic_count = 512;
+    rt.transient_compiler().publish(cached.clone()).unwrap();
+    let cap = rt.heap().bytes();
+    assert_eq!(cap - before, unit_bytes + rt.heap().ics().bytes() - caches);
+    rt.heap_mut().gc_mut().limits.max_bytes = cap;
+    for _ in 0..3 {
+        rt.transient_compiler().publish(cached.clone()).unwrap();
+        assert_eq!(rt.heap().bytes(), cap);
+        assert_eq!(rt.memory_report().code.dynamic_units, 1);
+    }
+    rt.run_gc();
+    assert_eq!(rt.heap().bytes(), cap - unit_bytes);
+}
+
+#[test]
 fn publication_reserves_cache_entries() {
     let key = PropertyKey::index(7).unwrap();
     let mut runtime = Runtime::new(HeapLimits::default()).unwrap();
