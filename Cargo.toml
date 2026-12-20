@@ -30,6 +30,8 @@ num-traits = { workspace = true }
 default = []
 # Optional ownership tracking for precompiled and source programs.
 precise-rc = ["oxide-core/precise-rc"]
+# Add per-runtime event counters for diagnostics.
+precise-rc-stats = ["precise-rc", "oxide-core/precise-rc-stats"]
 test262-host = []
 test-support = []
 # Exercise and inspect firmware that borrows typed instructions.

@@ -53,7 +53,17 @@ pub struct PreciseRcStats {
 #[derive(Default)]
 pub(crate) struct Tracking {
     pub mode: PreciseRcMode,
+    #[cfg(feature = "precise-rc-stats")]
     pub stats: PreciseRcStats,
+}
+
+impl Tracking {
+    // All changes to ownership and heap state happen outside this callback.
+    #[inline]
+    fn record(&mut self, _update: impl FnOnce(&mut PreciseRcStats)) {
+        #[cfg(feature = "precise-rc-stats")]
+        _update(&mut self.stats);
+    }
 }
 
 // The static CodeStore is immutable throughout run_at. Only bytecode
@@ -260,9 +270,9 @@ fn retire(heap: &mut Heap, id: ObjectId, collections: u64, requested: u32) {
     if heap.values.try_retire(slots) {
         heap.objects.retire(id.index());
         heap.gc.retire_local(collections, requested);
-        heap.precise_rc.stats.released += 1;
+        heap.precise_rc.record(|stats| stats.released += 1);
     } else {
-        heap.precise_rc.stats.deferred += 1;
+        heap.precise_rc.record(|stats| stats.deferred += 1);
     }
 }
 
@@ -308,7 +318,7 @@ impl Region {
                     self.cancel();
                     return 0;
                 };
-                cx.heap.precise_rc.stats.admitted += 1;
+                cx.heap.precise_rc.record(|stats| stats.admitted += 1);
                 (id, 1)
             }
             Entry::Counting { id, owners } => (id, owners),
@@ -318,11 +328,11 @@ impl Region {
         if mode == PreciseRcMode::Shadow || cfg!(any(debug_assertions, feature = "gc-stress")) {
             let actual = regs.iter().filter(|&&v| v == owner).count();
             assert_eq!(actual, usize::from(owners), "RC owner mismatch at pc {pc}");
-            cx.heap.precise_rc.stats.shadow_checks += 1;
+            cx.heap.precise_rc.record(|stats| stats.shadow_checks += 1);
         }
         let insn = unit.resolve(unit.code[pc]);
         if owners == 0 {
-            cx.heap.precise_rc.stats.last_drops += 1;
+            cx.heap.precise_rc.record(|stats| stats.last_drops += 1);
             self.cancel();
             if mode != PreciseRcMode::Shadow {
                 retire(
@@ -338,7 +348,7 @@ impl Region {
                 && insn.op == Opcode::NewObject
                 && let Some(step) = reuse::replace(cx.heap, unit, base, pc, id)
             {
-                cx.heap.precise_rc.stats.reused += 1;
+                cx.heap.precise_rc.record(|stats| stats.reused += 1);
                 self.entry = Entry::Counting { id, owners };
                 return step;
             }
@@ -354,18 +364,20 @@ impl Region {
                 let regs = &cx.heap.vm.registers[base..base + usize::from(unit.register_count)];
                 transfer(cx.heap, regs, insn, id).map(|delta| (delta, 0))
             });
-            let stats = &mut cx.heap.precise_rc.stats;
+            let tracking = &mut cx.heap.precise_rc;
             if let Some((delta, step)) = effect {
                 let next = owners.checked_add_signed(delta).expect("live RC entry");
                 if next != u8::MAX && (mode != PreciseRcMode::EscapeOnCopy || next <= 1) {
-                    stats.copies += u64::from(delta > 0);
-                    stats.recovered_unique += u64::from(owners > 1 && next == 1);
+                    tracking.record(|stats| {
+                        stats.copies += u64::from(delta > 0);
+                        stats.recovered_unique += u64::from(owners > 1 && next == 1);
+                    });
                     self.entry = Entry::Counting { id, owners: next };
                     return step;
                 }
-                stats.overflows += u64::from(next == u8::MAX);
+                tracking.record(|stats| stats.overflows += u64::from(next == u8::MAX));
             }
-            stats.escapes += 1;
+            tracking.record(|stats| stats.escapes += 1);
             self.cancel();
         }
         0

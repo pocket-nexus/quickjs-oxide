@@ -3,14 +3,17 @@
 use oxide_core::{PreciseRcMode, PreciseRcStats, Runtime, RuntimeConfig, Value};
 use quickjs_oxide::engine::api::image::compile_script_image;
 
-fn run(source: &str, mode: PreciseRcMode) -> (Value, PreciseRcStats) {
+fn run(source: &str, mode: PreciseRcMode) -> (Value, Option<PreciseRcStats>) {
     let bytes = compile_script_image(source.as_bytes(), "ownership.js").unwrap();
     let mut rt = Runtime::with_config(RuntimeConfig::low_memory().with_precise_rc(mode)).unwrap();
     let script = rt.load_image(&bytes).unwrap();
     let value = rt
         .run_script(script)
         .unwrap_or_else(|e| panic!("{source}: {e:?}"));
-    (value, rt.precise_rc_stats())
+    let stats = rt.precise_rc_stats();
+    #[cfg(feature = "precise-rc-stats")]
+    assert!(stats.is_some());
+    (value, stats)
 }
 
 const MODES: [PreciseRcMode; 7] = [
@@ -41,11 +44,13 @@ fn shadow_checks_real_compiled_aliases_and_the_literal_temporary() {
     let (result, stats) = run(TWICE, PreciseRcMode::Shadow);
     assert_eq!(result, Value::int32(14));
     // The emitter keeps t0 as an owner until the final Add overwrites it.
-    assert_eq!(stats.admitted, 1);
-    assert_eq!(stats.copies, 2);
-    assert_eq!(stats.recovered_unique, 1);
-    assert_eq!(stats.last_drops, 1);
-    assert!(stats.shadow_checks > 3);
+    if let Some(stats) = stats {
+        assert_eq!(stats.admitted, 1);
+        assert_eq!(stats.copies, 2);
+        assert_eq!(stats.recovered_unique, 1);
+        assert_eq!(stats.last_drops, 1);
+        assert!(stats.shadow_checks > 3);
+    }
 }
 
 #[test]
@@ -110,7 +115,9 @@ fn static_instructions_use_relocated_keys_and_stay_read_only() {
     rt.heap_mut().intern_pinned("different_key").unwrap();
     let script = rt.load_static_image(image).unwrap();
     assert_eq!(rt.run_script(script), Ok(Value::int32(14)));
-    assert_eq!(rt.precise_rc_stats().last_drops, 1);
+    if let Some(stats) = rt.precise_rc_stats() {
+        assert_eq!(stats.last_drops, 1);
+    }
     assert_eq!(image.instructions, before);
 }
 
@@ -119,18 +126,20 @@ fn sharing_temporarily_preserves_early_release() {
     for mode in MODES {
         let (value, stats) = run(TWICE, mode);
         assert_eq!(value, Value::int32(14));
-        assert_eq!(
-            stats.released,
-            u64::from(matches!(
-                mode,
-                PreciseRcMode::Release
-                    | PreciseRcMode::LastUse
-                    | PreciseRcMode::Reuse
-                    | PreciseRcMode::Loops
-            ))
-        );
-        if mode == PreciseRcMode::EscapeOnCopy {
-            assert_eq!(stats.escapes, 1);
+        if let Some(stats) = stats {
+            assert_eq!(
+                stats.released,
+                u64::from(matches!(
+                    mode,
+                    PreciseRcMode::Release
+                        | PreciseRcMode::LastUse
+                        | PreciseRcMode::Reuse
+                        | PreciseRcMode::Loops
+                ))
+            );
+            if mode == PreciseRcMode::EscapeOnCopy {
+                assert_eq!(stats.escapes, 1);
+            }
         }
     }
 }
@@ -158,7 +167,9 @@ fn returned_and_thrown_records_survive_frame_cleanup_and_collection() {
             .get(object.as_object().unwrap(), x, object)
             .unwrap();
         assert_eq!(found, Value::int32(42));
-        assert_eq!(rt.precise_rc_stats().released, 0);
+        if let Some(stats) = rt.precise_rc_stats() {
+            assert_eq!(stats.released, 0);
+        }
         rt.release(root);
         rt.run_gc();
     }
@@ -168,11 +179,13 @@ fn returned_and_thrown_records_survive_frame_cleanup_and_collection() {
 fn last_use_moves_the_temporary_and_borrows_for_the_read() {
     let (value, stats) = run(TWICE, PreciseRcMode::LastUse);
     assert_eq!(value, Value::int32(14));
-    assert_eq!(stats.moves, 1);
-    assert_eq!(stats.borrows, 1);
-    assert_eq!(stats.copies, 0);
-    assert_eq!(stats.last_reads, 1);
-    assert_eq!(stats.released, 1);
+    if let Some(stats) = stats {
+        assert_eq!(stats.moves, 1);
+        assert_eq!(stats.borrows, 1);
+        assert_eq!(stats.copies, 0);
+        assert_eq!(stats.last_reads, 1);
+        assert_eq!(stats.released, 1);
+    }
 }
 
 #[test]
@@ -194,19 +207,23 @@ fn last_use_proves_both_loop_successors_before_dropping() {
     if cfg!(feature = "register-stress") {
         let (value, spilled) = run(source, PreciseRcMode::LastUse);
         assert_eq!(value, Value::int32(51));
-        assert_eq!(spilled.escapes, 6);
-        assert_eq!(spilled.last_drops, 0);
+        if let Some(spilled) = spilled {
+            assert_eq!(spilled.escapes, 6);
+            assert_eq!(spilled.last_drops, 0);
+        }
     }
     let local = source.replace("s += b.n + a.m", "s += b.n; s += a.m");
     let (control, release) = run(&local, PreciseRcMode::Release);
     let (value, last) = run(&local, PreciseRcMode::LastUse);
     assert_eq!(value, Value::int32(51));
     assert_eq!(control, value);
-    assert_eq!(release.last_drops, 0);
-    assert_eq!(last.moves, 6);
-    assert_eq!(last.borrows, 6);
-    assert_eq!(last.last_drops, 6);
-    assert_eq!(last.released + last.deferred, 6);
+    if let (Some(release), Some(last)) = (release, last) {
+        assert_eq!(release.last_drops, 0);
+        assert_eq!(last.moves, 6);
+        assert_eq!(last.borrows, 6);
+        assert_eq!(last.last_drops, 6);
+        assert_eq!(last.released + last.deferred, 6);
+    }
 }
 
 #[test]
@@ -246,9 +263,11 @@ fn replacement_reuses_only_a_private_record_with_the_same_layout() {
         let (value, after) = run(&source, PreciseRcMode::Reuse);
         assert_eq!(control, Value::int32(42));
         assert_eq!(control, value);
-        assert_eq!(before.reused, 0);
-        assert_eq!(after.reused, 1, "{body}");
-        assert_eq!(after.last_drops, 1);
+        if let (Some(before), Some(after)) = (before, after) {
+            assert_eq!(before.reused, 0);
+            assert_eq!(after.reused, 1, "{body}");
+            assert_eq!(after.last_drops, 1);
+        }
     }
 }
 
@@ -270,7 +289,9 @@ fn alias_identity_and_fallible_initializers_are_preserved_on_a_miss() {
         );
         let (value, stats) = run(&source, PreciseRcMode::Reuse);
         assert_eq!(value, Value::TRUE, "{body}");
-        assert_eq!(stats.reused, 0, "{body}");
+        if let Some(stats) = stats {
+            assert_eq!(stats.reused, 0, "{body}");
+        }
     }
 }
 
@@ -302,8 +323,10 @@ fn a_reused_static_record_can_escape_with_its_field_order_and_value_intact() {
     rt.heap_mut().intern_pinned("relocate").unwrap();
     let entry = rt.load_static_image(image).unwrap();
     assert_eq!(rt.run_script(entry), Ok(Value::TRUE));
-    assert_eq!(rt.precise_rc_stats().reused, 1);
-    assert_eq!(rt.precise_rc_stats().released, 0);
+    if let Some(stats) = rt.precise_rc_stats() {
+        assert_eq!(stats.reused, 1);
+        assert_eq!(stats.released, 0);
+    }
     rt.run_gc();
     assert_eq!(image.instructions, before);
 }
@@ -325,10 +348,12 @@ fn numeric_loop_rechecks_ownership_on_each_taken_edge() {
     let (value, after) = run(UPDATE, PreciseRcMode::Loops);
     assert_eq!(control, Value::int32(26));
     assert_eq!(control, value);
-    assert_eq!(before.reused, 0);
-    assert_eq!(after.admitted, 1);
-    assert_eq!(after.reused, 18);
-    assert_eq!(after.last_drops, 1);
+    if let (Some(before), Some(after)) = (before, after) {
+        assert_eq!(before.reused, 0);
+        assert_eq!(after.admitted, 1);
+        assert_eq!(after.reused, 18);
+        assert_eq!(after.last_drops, 1);
+    }
 }
 
 #[test]
@@ -360,7 +385,9 @@ fn loop_reuse_never_elides_interrupt_polling() {
     flag.store(true, Ordering::Relaxed);
     let error = rt.run_script(entry).unwrap_err();
     assert_eq!(rt.display(error.0).unwrap(), "InternalError: interrupted");
-    assert!((1..10000).contains(&rt.precise_rc_stats().reused));
+    if let Some(stats) = rt.precise_rc_stats() {
+        assert!((1..10000).contains(&stats.reused));
+    }
     flag.store(false, Ordering::Relaxed);
     rt.native_cx().clear_interrupted();
     rt.run_gc();
@@ -385,8 +412,10 @@ fn equal_instruction_offsets_in_different_functions_have_distinct_live_ranges() 
     "#;
     let (value, stats) = run(source, PreciseRcMode::Loops);
     assert_eq!(value, Value::int32(18));
-    assert_eq!(stats.admitted, 8);
-    assert_eq!(stats.last_drops, 8);
+    if let Some(stats) = stats {
+        assert_eq!(stats.admitted, 8);
+        assert_eq!(stats.last_drops, 8);
+    }
 }
 
 #[test]
@@ -406,7 +435,9 @@ fn a_repeated_site_rechecks_field_values_and_runtime_guards() {
     "#;
     let (value, stats) = run(source, PreciseRcMode::Loops);
     assert_eq!(value, Value::int32(10));
-    assert_eq!(stats.admitted, 3);
+    if let Some(stats) = stats {
+        assert_eq!(stats.admitted, 3);
+    }
 }
 
 #[test]
@@ -427,6 +458,8 @@ fn unwinding_an_unfinished_literal_restores_the_callers_fetch_range() {
     for mode in [PreciseRcMode::Shadow, PreciseRcMode::Loops] {
         let (value, stats) = run(source, mode);
         assert_eq!(value, Value::int32(42));
-        assert_eq!(stats.admitted, 1);
+        if let Some(stats) = stats {
+            assert_eq!(stats.admitted, 1);
+        }
     }
 }

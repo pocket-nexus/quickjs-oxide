@@ -29,6 +29,8 @@ oxide-regexp = { workspace = true }
 default = []
 # Experimental local ownership tracking, selected at runtime.
 precise-rc = []
+# Add per-runtime event counters for diagnostics.
+precise-rc-stats = ["precise-rc"]
 # The host compiler exports code. Loading only needs the default core.
 image-encode = []
 # Collects before every allocation.

@@ -3,7 +3,7 @@
 use oxide_core::bytecode::{CodeBuilder, Opcode::*, builder::UnitLayout, flags};
 use oxide_core::{PreciseRcMode, PreciseRcStats, Runtime, RuntimeConfig, Value};
 
-fn aliases(mode: PreciseRcMode, count: u8) -> PreciseRcStats {
+fn aliases(mode: PreciseRcMode, count: u8) -> Option<PreciseRcStats> {
     let mut rt = Runtime::with_config(RuntimeConfig::default().with_precise_rc(mode)).unwrap();
     let x = rt.heap_mut().property_key("x").unwrap();
     let mut b = CodeBuilder::new();
@@ -29,43 +29,52 @@ fn aliases(mode: PreciseRcMode, count: u8) -> PreciseRcStats {
     let unit = rt.publish(code).unwrap();
     let script = rt.instantiate(unit, &[&[]]).unwrap();
     assert_eq!(rt.run_script(script), Ok(Value::int32(42)));
-    rt.precise_rc_stats()
+    let stats = rt.precise_rc_stats();
+    assert_eq!(stats.is_some(), cfg!(feature = "precise-rc-stats"));
+    stats
 }
 
 #[test]
 fn off_does_no_tracking() {
-    assert_eq!(aliases(PreciseRcMode::Off, 2), PreciseRcStats::default());
+    let expected = cfg!(feature = "precise-rc-stats").then(PreciseRcStats::default);
+    assert_eq!(aliases(PreciseRcMode::Off, 2), expected);
 }
 
 #[test]
 fn shadow_counts_slots_even_across_the_old_parent_tag() {
     for count in [1, 2, 3, 127, 128, 129, 130, 254] {
         let stats = aliases(PreciseRcMode::Shadow, count);
-        assert_eq!(stats.admitted, 1);
-        assert_eq!(stats.copies, u64::from(count - 1));
-        assert_eq!(stats.recovered_unique, u64::from(count > 1));
-        assert_eq!(stats.last_drops, 1);
-        assert_eq!(stats.escapes, 0);
-        assert!(stats.shadow_checks > stats.copies);
+        if let Some(stats) = stats {
+            assert_eq!(stats.admitted, 1);
+            assert_eq!(stats.copies, u64::from(count - 1));
+            assert_eq!(stats.recovered_unique, u64::from(count > 1));
+            assert_eq!(stats.last_drops, 1);
+            assert_eq!(stats.escapes, 0);
+            assert!(stats.shadow_checks > stats.copies);
+        }
     }
 }
 
 #[test]
 fn escape_before_overflow_is_sticky() {
     let stats = aliases(PreciseRcMode::Shadow, 255);
-    assert_eq!(stats.copies, 253);
-    assert_eq!(stats.overflows, 1);
-    assert_eq!(stats.escapes, 1);
-    assert_eq!(stats.last_drops, 0);
-    assert_eq!(stats.recovered_unique, 0);
+    if let Some(stats) = stats {
+        assert_eq!(stats.copies, 253);
+        assert_eq!(stats.overflows, 1);
+        assert_eq!(stats.escapes, 1);
+        assert_eq!(stats.last_drops, 0);
+        assert_eq!(stats.recovered_unique, 0);
+    }
 }
 
 #[test]
 fn only_an_exact_zero_can_retire() {
     for count in [1, 2, 129, 254, 255] {
         let stats = aliases(PreciseRcMode::Release, count);
-        assert_eq!(stats.released, u64::from(count < 255));
-        assert_eq!(stats.overflows, u64::from(count == 255));
+        if let Some(stats) = stats {
+            assert_eq!(stats.released, u64::from(count < 255));
+            assert_eq!(stats.overflows, u64::from(count == 255));
+        }
     }
 }
 
@@ -98,7 +107,9 @@ fn both_header_and_slots_are_reusable_before_collection() {
     let before = rt.memory_report();
     assert_eq!(rt.run_script(script), Ok(Value::int32(499)));
     let after = rt.memory_report();
-    assert_eq!(rt.precise_rc_stats().released, 1000);
+    if let Some(stats) = rt.precise_rc_stats() {
+        assert_eq!(stats.released, 1000);
+    }
     assert_eq!(before.objects.live, after.objects.live);
     assert_eq!(before.objects.capacity, after.objects.capacity);
     assert_eq!(before.values.used_slots, after.values.used_slots);
@@ -144,7 +155,9 @@ fn failed_allocation_and_interrupt_leave_the_next_entry_clean() {
     assert_eq!(rt.run_script(script), Err(oom));
     rt.heap_mut().gc_mut().limits.max_bytes = limit;
     rt.run_gc();
-    assert_eq!(rt.precise_rc_stats().admitted, 0);
+    if let Some(stats) = rt.precise_rc_stats() {
+        assert_eq!(stats.admitted, 0);
+    }
     assert_eq!(rt.run_script(script), Ok(Value::int32(42)));
 
     let looping = early_drop_script(&mut rt, true);
@@ -156,7 +169,9 @@ fn failed_allocation_and_interrupt_leave_the_next_entry_clean() {
     rt.native_cx().clear_interrupted();
     rt.run_gc();
     assert_eq!(rt.run_script(script), Ok(Value::int32(42)));
-    assert_eq!(rt.precise_rc_stats().last_drops, 3);
+    if let Some(stats) = rt.precise_rc_stats() {
+        assert_eq!(stats.last_drops, 3);
+    }
     rt.release(root);
 }
 
@@ -184,11 +199,12 @@ fn moving_over_an_alias_leaves_one_owner() {
         .unwrap();
     let script = rt.instantiate(unit, &[&[]]).unwrap();
     assert_eq!(rt.run_script(script), Ok(Value::int32(42)));
-    let stats = rt.precise_rc_stats();
-    assert_eq!(stats.copies, 1);
-    assert_eq!(stats.moves, 1);
-    assert_eq!(stats.recovered_unique, 1);
-    assert_eq!(stats.last_drops, 1);
+    if let Some(stats) = rt.precise_rc_stats() {
+        assert_eq!(stats.copies, 1);
+        assert_eq!(stats.moves, 1);
+        assert_eq!(stats.recovered_unique, 1);
+        assert_eq!(stats.last_drops, 1);
+    }
 }
 
 #[cfg(not(feature = "gc-stress"))]

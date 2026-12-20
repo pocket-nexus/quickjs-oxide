@@ -112,8 +112,9 @@ The core lends a string's flat representation (`NativeCx::string_repr`, which fl
 ## Experimental local reference counting
 
 [OEP 0001](proposals/0001-precise-rc.md#using-the-experiment) describes
-the optional `precise-rc` feature, runtime modes and counters. Existing
-handle and rooting rules apply in every mode.
+the optional `precise-rc` feature and runtime modes. For diagnostics,
+`precise-rc-stats` adds 13 event counters (104 bytes per runtime).
+Existing handle and rooting rules apply in every mode.
 
 ## Measurements
 

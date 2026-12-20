@@ -85,11 +85,11 @@ pub(super) fn execute(
     }
     let (dst, value, drop, step) = if plan.source_dies(unit, pc) {
         if i.op == Mov {
-            heap.precise_rc.stats.moves += 1;
+            heap.precise_rc.record(|stats| stats.moves += 1);
             (i.a, owner, i.b, 1)
         } else {
             let value = own_value(heap, id, i)?;
-            heap.precise_rc.stats.last_reads += 1;
+            heap.precise_rc.record(|stats| stats.last_reads += 1);
             (i.a, value, i.b, 1)
         }
     } else {
@@ -108,7 +108,7 @@ pub(super) fn execute(
             return None;
         }
         let value = own_value(heap, id, get)?;
-        heap.precise_rc.stats.borrows += 1;
+        heap.precise_rc.record(|stats| stats.borrows += 1);
         (get.a, value, i.a, next + 1 - pc)
     };
     let delta = i8::from(value == owner)

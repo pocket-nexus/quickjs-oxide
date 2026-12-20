@@ -130,10 +130,16 @@ destruction, budget work by edges and define queue exhaustion.
 Enable the `precise-rc` feature on `quickjs-oxide-core`. Choose one policy
 when constructing the runtime. The feature alone selects `Off`.
 
+For diagnostics, `precise-rc-stats` enables `precise-rc` and stores 13
+64-bit event counters per runtime. Without diagnostics the 104-byte
+counter block and its updates compile out, and `precise_rc_stats()`
+returns `None`. Shadow still checks counts. In either build the heap
+tracks retirement credits so its pressure and allocation reports agree.
+
 ```rust
 use oxide_core::{PreciseRcMode, PreciseRcStats, Runtime, RuntimeConfig};
 
-fn run_image(image_bytes: &[u8]) -> PreciseRcStats {
+fn run_image(image_bytes: &[u8]) -> Option<PreciseRcStats> {
     let config = RuntimeConfig::low_memory().with_precise_rc(PreciseRcMode::Loops);
     let mut rt = Runtime::with_config(config).unwrap();
     let script = rt.load_image(image_bytes).unwrap();

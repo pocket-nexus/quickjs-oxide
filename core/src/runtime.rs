@@ -1037,9 +1037,17 @@ impl Runtime {
     }
 
     /// Ownership events since this runtime was created. Does not trigger GC.
+    /// Returns `None` if built without `precise-rc-stats`.
     #[cfg(feature = "precise-rc")]
-    pub fn precise_rc_stats(&self) -> crate::PreciseRcStats {
-        self.heap.precise_rc.stats
+    pub fn precise_rc_stats(&self) -> Option<crate::PreciseRcStats> {
+        #[cfg(feature = "precise-rc-stats")]
+        {
+            Some(self.heap.precise_rc.stats)
+        }
+        #[cfg(not(feature = "precise-rc-stats"))]
+        {
+            None
+        }
     }
 
     /// What every part of the runtime holds, read without a collection. Its
