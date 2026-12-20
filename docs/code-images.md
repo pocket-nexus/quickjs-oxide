@@ -105,9 +105,11 @@ invariants. Neither provides publisher authentication or confinement.
 
 ## Storage and portability
 
-OXBC revision 5 has a 24-byte header. Its fields in order are `OXBC`, a
+OXBC revision 6 has a 28-byte header. Its fields in order are `OXBC`, a
 `u16` version, a `u16` header size, a `u32` body length, a `u64` engine
-fingerprint and a `u32` CRC-32 of the body. The fingerprint covers the core
+fingerprint and a `u64` body checksum. The checksum feeds the body length
+and little-endian eight-byte words to the engine's `FxHasher`, padding
+the final word with zeroes. The fingerprint covers the core
 package version, opcode names, numbers and formats, and the native name,
 arity and constructor tables. Bump the format version for other incompatible
 schema changes. No pointer, Rust enum layout or runtime-specific atom ID
@@ -116,7 +118,8 @@ upstream QuickJS bytecode and C generation.
 
 Counts and references are little-endian `u32` values. Instruction immediates
 and position deltas use bounded variable-length integers. Text is Latin-1
-or little-endian UTF-16, including lone surrogates. The loader rebuilds
+or little-endian UTF-16, including lone surrogates. The initial key count
+separates pinned property and function names from ordinary literals. The loader rebuilds
 BigInts, tagged template arrays, RegExp source and flags in the destination
 realm. Child IDs, property keys and empty inline caches belong to each
 runtime. A full heap snapshot, module graph and dynamic code cache are

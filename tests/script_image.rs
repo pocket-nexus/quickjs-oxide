@@ -288,3 +288,38 @@ fn one_image_relocates_in_two_realms_with_distinct_keys_and_children() {
         rt.release(held);
     }
 }
+
+#[test]
+fn literal_only_strings_survive_gc_without_permanent_key_pins() {
+    let a = compile_script_image(
+        "function read() { return ['only-as-data', '只作数据', 'sameKey'] } read".as_bytes(),
+        "strings.js",
+    )
+    .unwrap();
+    let b =
+        compile_script_image(b"function read() { return [1, 2, 3] } read", "strings.js").unwrap();
+    let mut rt = Runtime::new(RuntimeOptions::default()).unwrap();
+    let mut comparison = Runtime::new(RuntimeOptions::default()).unwrap();
+    let closure = run_in(&mut rt, &a);
+    run_in(&mut comparison, &b);
+    let root = rt.hold(closure);
+    rt.heap_mut().collect();
+    assert_eq!(
+        rt.memory_report().pinned_atoms,
+        comparison.memory_report().pinned_atoms
+    );
+    assert_eq!(rt.memory_report().atoms, comparison.memory_report().atoms);
+    let check = compile_script_image(
+        r#"
+        const [x, y, k] = read();
+        const obj = {sameKey: 42};
+        const m = new Map([['only-as-data', 1], ['只作数据', 2]]);
+        m.get(x) + m.get(y) === 3 && obj[k] === 42 && k === 'sameKey';
+        "#
+        .as_bytes(),
+        "read.js",
+    )
+    .unwrap();
+    assert_eq!(run_in(&mut rt, &check), Value::TRUE);
+    rt.release(root);
+}

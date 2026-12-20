@@ -7,6 +7,7 @@ use crate::bytecode::{NO_SPILL, Opcode, flags};
 fn image(first: [u8; 5], sites: u32, child: Option<u32>) -> Vec<u8> {
     let mut body = Writer::default();
     body.blob(b"unit.js").unwrap();
+    body.u32(1); // number of atom keys
     body.u32(1);
     body.u8(0);
     body.blob(b"name").unwrap();
@@ -38,7 +39,7 @@ fn image(first: [u8; 5], sites: u32, child: Option<u32>) -> Vec<u8> {
     out.u16(HEADER_SIZE);
     out.count(body.0.len()).unwrap();
     out.u64(ENGINE_FINGERPRINT);
-    out.u32(wire::checksum(&body.0));
+    out.u64(wire::checksum(&body.0));
     out.0.extend(body.0);
     out.0
 }

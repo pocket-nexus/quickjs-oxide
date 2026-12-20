@@ -20,6 +20,7 @@ use crate::{
 /// the destination realm and returns the script function, without running it.
 pub struct ScriptImage<'a> {
     text: Vec<Text<'a>>,
+    key_count: usize,
     code: CodeStore,
     pools: Vec<Vec<Constant>>,
 }
@@ -41,7 +42,7 @@ impl<'a> ScriptImage<'a> {
         if reader.u64()? != ENGINE_FINGERPRINT {
             return Err(ImageError::Fingerprint);
         }
-        let checksum = reader.u32()?;
+        let checksum = reader.u64()?;
         if reader.0.len() != length {
             return Err(ImageError::Malformed);
         }
@@ -51,6 +52,7 @@ impl<'a> ScriptImage<'a> {
 
         let filename = reader.text()?;
         let filename = (!filename.is_empty()).then(|| Rc::<str>::from(filename));
+        let key_count = reader.u32()? as usize;
         let text = reader.list(5, |reader| match reader.u8()? {
             0 => Ok(Text::Latin1(reader.blob()?)),
             1 => {
@@ -59,6 +61,9 @@ impl<'a> ScriptImage<'a> {
             }
             _ => Err(ImageError::Malformed),
         })?;
+        if key_count > text.len() {
+            return Err(ImageError::Malformed);
+        }
         if text.len() > KEY_INDEX_LIMIT as usize {
             return Err(ImageError::TooLarge);
         }
@@ -74,7 +79,7 @@ impl<'a> ScriptImage<'a> {
         let mut pools = reserved(count).map_err(|_| ImageError::Allocation)?;
         let mut has_parent = reserved(count).map_err(|_| ImageError::Allocation)?;
         for index in 0..count {
-            let unit = read_unit(&mut reader, text.len(), filename.clone())?;
+            let unit = read_unit(&mut reader, key_count, text.len(), filename.clone())?;
             let root = index + 1 == count;
             if unit.code.has(flags::SCRIPT) != root
                 || unit.code.has(flags::MODULE | flags::EVAL)
@@ -103,7 +108,12 @@ impl<'a> ScriptImage<'a> {
         if !reader.0.is_empty() || count == 0 || has_parent[..count - 1].contains(&false) {
             return Err(ImageError::Malformed);
         }
-        Ok(Self { text, code, pools })
+        Ok(Self {
+            text,
+            key_count,
+            code,
+            pools,
+        })
     }
 
     /// Install the verified script. Run the unrooted result or hold it before
@@ -126,7 +136,7 @@ impl<'a> ScriptImage<'a> {
         let result = self.stage(&mut compiler, base as u32);
         compiler.heap_mut().roots().truncate(mark);
         drop(compiler);
-        let function = result?;
+        let (function, atoms) = result?;
 
         // Only static IDs are referenced. No safepoint or guest call may
         // intervene between releasing the temporary roots and publication.
@@ -139,9 +149,9 @@ impl<'a> ScriptImage<'a> {
         }
         for stored in &mut self.code.units {
             runtime.heap.ics.reserve(&mut stored.unit);
-            for atom in stored.unit.key_atom_uses() {
-                runtime.heap.pin_atom(atom);
-            }
+        }
+        for &key in &atoms[..self.key_count] {
+            runtime.heap.pin_atom(key);
         }
         if base == 0 {
             runtime.code = self.code;
@@ -151,12 +161,23 @@ impl<'a> ScriptImage<'a> {
         Ok(function)
     }
 
-    fn stage(&mut self, compiler: &mut Compiler<'_>, base: u32) -> Result<ObjectId, HeapError> {
+    fn stage(
+        &mut self,
+        compiler: &mut Compiler<'_>,
+        base: u32,
+    ) -> Result<(ObjectId, Vec<StringId>), HeapError> {
         let mut wide = Vec::new();
         let mut atoms = reserved(self.text.len())?;
-        for text in core::mem::take(&mut self.text) {
+        for (index, text) in core::mem::take(&mut self.text).into_iter().enumerate() {
+            let is_key = index < self.key_count;
+            let heap = compiler.heap_mut();
             let atom = match text {
-                Text::Latin1(bytes) => compiler.heap_mut().intern_latin1(bytes)?,
+                Text::Latin1(bytes) if is_key => heap.intern_latin1(bytes)?,
+                Text::Latin1(bytes) => {
+                    let mut copy = reserved(bytes.len())?;
+                    copy.extend_from_slice(bytes);
+                    heap.alloc_string_repr(crate::heap::string::StringRepr::OneByte(copy.into()))?
+                }
                 Text::Utf16(bytes) => {
                     wide.clear();
                     wide.try_reserve(bytes.len() / 2)
@@ -169,9 +190,16 @@ impl<'a> ScriptImage<'a> {
                             .copied()
                             .map(u16::from_le_bytes),
                     );
-                    compiler.heap_mut().intern_units(&wide)?
+                    if is_key {
+                        heap.intern_units(&wide)?
+                    } else {
+                        heap.alloc_string_units(&wide)?
+                    }
                 }
             };
+            if !is_key {
+                heap.roots().push(Value::string(atom));
+            }
             atoms.push(atom);
         }
         drop(wide);
@@ -188,7 +216,7 @@ impl<'a> ScriptImage<'a> {
             let code = &mut unit.unit;
             install_constants(compiler, &atoms, pool, &mut values)?;
             for insn in &mut code.code {
-                if matches!(insn.op.format(), Format::Key | Format::AKey | Format::ABKey)
+                if has_key(insn.op)
                     && let KeyKind::String(id) = insn.key().kind()
                 {
                     insn.imm = PropertyKey::atom(atoms[id.0 as usize]).raw();
@@ -201,7 +229,6 @@ impl<'a> ScriptImage<'a> {
             }
             sites += code.ic_count as usize;
         }
-        drop(atoms);
 
         let mut templates = reserved(self.code.len())?;
         let mut constants = values.as_slice();
@@ -225,10 +252,10 @@ impl<'a> ScriptImage<'a> {
         drop(values);
         drop(children);
         heap.pinned_atoms
-            .try_reserve_exact(heap.held_atoms.len())
+            .try_reserve_exact(self.key_count.min(heap.held_atoms.len()))
             .map_err(|_| HeapError::OutOfMemory)?;
         prepare_caches(heap, sites, function)?;
-        Ok(function)
+        Ok((function, atoms))
     }
 }
 
@@ -293,8 +320,26 @@ impl Runtime {
     }
 }
 
+#[inline]
+fn has_key(op: Opcode) -> bool {
+    const KEYS: [bool; Opcode::ALL.len()] = {
+        let mut keys = [false; Opcode::ALL.len()];
+        let mut i = 0;
+        while i < keys.len() {
+            keys[i] = matches!(
+                Opcode::ALL[i].format(),
+                Format::Key | Format::AKey | Format::ABKey
+            );
+            i += 1;
+        }
+        keys
+    };
+    KEYS[op as usize]
+}
+
 fn read_unit(
     reader: &mut Reader<'_>,
+    keys: usize,
     strings: usize,
     filename: Option<Rc<str>>,
 ) -> Result<ImageUnit, ImageError> {
@@ -309,7 +354,7 @@ fn read_unit(
     let ic_count = reader.u32()?;
     let name_atom = match reader.u32()? {
         NONE => None,
-        index => Some(wire_atom(text_ref(index, strings)?)),
+        index => Some(wire_atom(text_ref(index, keys)?)),
     };
     let name = Box::from(reader.text()?);
     let line = reader.u32()?;
@@ -323,11 +368,11 @@ fn read_unit(
             .get(bytes[0] as usize)
             .ok_or(ImageError::Malformed)?;
         let imm = reader.var_u32_from(bytes[4])?;
-        if matches!(op.format(), Format::Key | Format::AKey | Format::ABKey) {
+        if has_key(op) {
             match PropertyKey::from_raw(imm).kind() {
                 KeyKind::Index(_) => {}
                 KeyKind::String(id) => {
-                    text_ref(id.0, strings)?;
+                    text_ref(id.0, keys)?;
                 }
                 KeyKind::Symbol(_) => return Err(ImageError::Malformed),
             }

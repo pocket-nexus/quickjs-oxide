@@ -138,25 +138,18 @@ impl Writer {
     }
 }
 
-pub(super) fn checksum(bytes: &[u8]) -> u32 {
-    const TABLE: [u32; 256] = {
-        let mut table = [0; 256];
-        let mut index = 0;
-        while index < table.len() {
-            let mut crc = index as u32;
-            let mut bit = 0;
-            while bit < 8 {
-                crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
-                bit += 1;
-            }
-            table[index] = crc;
-            index += 1;
-        }
-        table
-    };
-    !bytes.iter().fold(!0, |crc, &byte| {
-        (crc >> 8) ^ TABLE[((crc as u8) ^ byte) as usize]
-    })
+/// A deterministic, length-prefixed damage check. Use the engine's
+/// 64-bit word mixer with explicit endianness even on 32-bit hosts.
+pub(super) fn checksum(bytes: &[u8]) -> u64 {
+    use core::hash::Hasher;
+    let mut hash = crate::heap::hash::FxHasher::default();
+    hash.write_u64(bytes.len() as u64);
+    let (words, tail) = bytes.as_chunks::<8>();
+    for word in words {
+        hash.write_u64(u64::from_le_bytes(*word));
+    }
+    hash.write(tail);
+    hash.finish()
 }
 
 #[cfg(all(test, feature = "image-encode"))]

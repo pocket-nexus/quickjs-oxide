@@ -44,6 +44,14 @@ pub fn encode_script(runtime: &Runtime, script: ObjectId) -> Result<Vec<u8>, Ima
         text: Vec::new(),
         units: Writer::default(),
     };
+    // Put keys and function names first. Admission can pin this prefix
+    // once and leave the remaining literal strings outside the atom table.
+    for &(id, _) in units.iter().rev() {
+        for atom in runtime.units().get(id).key_atom_uses() {
+            encoder.text(atom);
+        }
+    }
+    let key_count = encoder.text.len();
     encoder.units.count(units.len())?;
     for (id, record) in units.into_iter().rev() {
         let unit = runtime.units().get(id);
@@ -63,6 +71,7 @@ pub fn encode_script(runtime: &Runtime, script: ObjectId) -> Result<Vec<u8>, Ima
             .unwrap_or("")
             .as_bytes(),
     )?;
+    body.count(key_count)?;
     body.count(encoder.text.len())?;
     for id in encoder.text {
         match heap.string(id).repr() {
@@ -87,7 +96,7 @@ pub fn encode_script(runtime: &Runtime, script: ObjectId) -> Result<Vec<u8>, Ima
     image.u16(HEADER_SIZE);
     image.count(body.0.len())?;
     image.u64(ENGINE_FINGERPRINT);
-    image.u32(wire::checksum(&body.0));
+    image.u64(wire::checksum(&body.0));
     image.0.extend(body.0);
     Ok(image.0)
 }

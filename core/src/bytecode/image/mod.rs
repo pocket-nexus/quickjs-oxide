@@ -25,8 +25,8 @@ pub use encode::encode_script;
 
 const MAGIC: &[u8; 4] = b"OXBC";
 /// OXBC revision. Earlier experimental formats are deliberately incompatible.
-pub const VERSION: u16 = 5;
-const HEADER_SIZE: u16 = 24;
+pub const VERSION: u16 = 6;
+const HEADER_SIZE: u16 = 28;
 const NONE: u32 = u32::MAX;
 
 /// Target-independent compatibility stamp. Only the resulting number is
