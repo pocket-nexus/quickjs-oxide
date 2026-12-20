@@ -1074,6 +1074,30 @@ fn map_growth_throws_the_same_catchable_oom_and_can_retry_after_gc() {
 }
 
 #[test]
+fn long_strings_fail_before_allocation_and_short_joins_still_work() {
+    use quickjs_oxide::engine::api::core::RuntimeConfig;
+    let mut config = RuntimeConfig::low_memory().with_lazy_builtins(true);
+    config.options.heap.max_bytes = 256 << 10;
+    let rt = Runtime::try_with_config(config).unwrap();
+    let ctx = rt.context();
+    let result = ctx.eval(
+        r#"
+        let expected, caught = 0;
+        try { new ArrayBuffer(1 << 22); } catch (e) { expected = e; }
+        try { 'a'.repeat(1 << 20); } catch (e) { if (e === expected) caught++; }
+        try { 'x'.padStart(1 << 20, 'λ'); } catch (e) { if (e === expected) caught++; }
+        try { 'λ'.padEnd(1 << 20); } catch (e) { if (e === expected) caught++; }
+        try { 'x'.padEnd(2 ** 32 + 1); } catch (e) { if (e instanceof RangeError) caught++; }
+        if ('é'.padStart(2, 'aλ') === 'aé' && 'é'.padEnd(4, 'aλ') === 'éaλa'
+            && 'aλ'.repeat(3) === 'aλaλaλ') caught++;
+        caught;
+    "#,
+    );
+    assert_eq!(result.unwrap(), Value::Int(5));
+    assert!(rt.memory_report().unwrap().reserved_bytes() <= config.options.heap.max_bytes);
+}
+
+#[test]
 fn an_indirect_eval_that_cannot_publish_throws_the_real_oom() {
     use quickjs_oxide::engine::api::core::RuntimeConfig;
     let mut config = RuntimeConfig::low_memory().with_lazy_builtins(true);

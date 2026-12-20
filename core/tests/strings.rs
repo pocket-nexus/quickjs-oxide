@@ -3,6 +3,34 @@
 use oxide_core::{AtomMode, Heap, KeyKind, ObjectKind, PropertyFlags, PropertyKey, Value};
 
 #[test]
+fn a_capped_concatenation_admits_the_whole_string_before_a_read() {
+    for suffix in ["é", "λ"] {
+        let mut heap = Heap::default();
+        let prefix = "a".repeat(4096);
+        let left = heap.intern_pinned(&prefix).unwrap();
+        let right = heap.intern_pinned(suffix).unwrap();
+        heap.collect();
+        let before = heap.bytes();
+        let flat_bytes = (prefix.len() + 1) * if suffix == "é" { 1 } else { 2 };
+        heap.gc_mut().limits.max_bytes = before + flat_bytes - 1;
+        assert_eq!(
+            heap.alloc_rope(left, right),
+            Err(oxide_core::HeapError::OutOfMemory)
+        );
+        assert!(heap.bytes() <= before);
+        heap.gc_mut().limits.max_bytes = before + flat_bytes + 4096;
+        let result = heap.alloc_rope(left, right).unwrap();
+        let charged = heap.bytes();
+        assert!(charged >= before + flat_bytes);
+        assert_eq!(heap.string_text(result), prefix + suffix);
+        assert_eq!(heap.bytes(), charged);
+        assert!(charged <= heap.gc().limits.max_bytes);
+        heap.collect();
+        assert!(heap.bytes() <= charged - flat_bytes);
+    }
+}
+
+#[test]
 fn interning_is_by_content() {
     let mut heap = Heap::default();
     let ascii = heap.intern("length").unwrap();

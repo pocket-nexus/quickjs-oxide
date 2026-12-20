@@ -517,19 +517,20 @@ pub(super) fn repeat(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     if count < 0.0 || count == f64::INFINITY {
         return Err(error::range_error(cx, "invalid repeat count"));
     }
-    let text = units(cx, string);
-    if text.is_empty() || count == 0.0 {
+    let len = length(cx, string);
+    if len == 0 || count == 0.0 {
         return Ok(Value::string(cx.realm.names.empty));
     }
-    if text.len() as f64 * count > MAX_STRING as f64 {
+    if len as f64 * count > MAX_STRING as f64 {
         return Err(error::range_error(cx, "invalid string length"));
     }
-    let repr = &cx.heap.string(string).repr();
-    let repr = match repr {
-        StringRepr::OneByte(bytes) => StringRepr::OneByte(bytes.repeat(count as usize).into()),
-        StringRepr::TwoByte(units) => StringRepr::from_units(&units.repeat(count as usize)),
-    };
-    string_repr(cx, repr)
+    if count == 1.0 {
+        return Ok(Value::string(string));
+    }
+    cx.heap
+        .join_strings([(string, len * count as usize)])
+        .map(Value::string)
+        .map_err(|e| error::heap_error(cx, e))
 }
 
 fn pad(cx: &mut Cx<'_>, site: CallSite, at_start: bool) -> Result<Value, Throw> {
@@ -541,30 +542,26 @@ fn pad(cx: &mut Cx<'_>, site: CallSite, at_start: bool) -> Result<Value, Throw> 
         return Ok(Value::string(string));
     }
     let filler = site.arg(cx, 1);
-    let filler: Vec<u16> = if filler.is_undefined() {
-        vec![u16::from(b' ')]
+    let filler = if filler.is_undefined() {
+        cx.heap.intern(" ").map_err(|e| error::heap_error(cx, e))?
     } else {
-        let filler = to_string_id(cx, filler)?;
-        units(cx, filler)
+        to_string_id(cx, filler)?
     };
-    if filler.is_empty() {
+    if cx.heap.string_len(filler) == 0 {
         return Ok(Value::string(string));
     }
-    if max as usize > MAX_STRING {
+    if max > MAX_STRING as u64 {
         return Err(error::range_error(cx, "invalid string length"));
     }
-    let fill_length = (max - length) as usize;
-    let mut fill: Vec<u16> = filler.iter().copied().cycle().take(fill_length).collect();
-    let text = units(cx, string);
-    let out = if at_start {
-        fill.extend(text);
-        fill
-    } else {
-        let mut out = text;
-        out.extend(fill);
-        out
-    };
-    string_units(cx, &out)
+    if max == 1 {
+        return string_units(cx, &[cx.heap.string(filler).repr().unit(0)]);
+    }
+    let fill = (filler, (max - length) as usize);
+    let text = (string, length as usize);
+    cx.heap
+        .join_strings(if at_start { [fill, text] } else { [text, fill] })
+        .map(Value::string)
+        .map_err(|e| error::heap_error(cx, e))
 }
 
 pub(super) fn pad_start(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {

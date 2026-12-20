@@ -1274,14 +1274,23 @@ impl Heap {
 
     /// The concatenation of `left` and `right` as a rope (`len` units).
     pub fn alloc_rope(&mut self, left: StringId, right: StringId) -> Result<StringId, HeapError> {
-        let len = self.string_len(left) + self.string_len(right);
+        let (a, b) = (self.string_len(left), self.string_len(right));
+        let len = a
+            .checked_add(b)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(HeapError::OutOfMemory)?;
+        // A read through &Heap cannot collect or throw. Under a limit make
+        // the flat representation here, while the operation is fallible.
+        if self.gc.limits.max_bytes != usize::MAX {
+            return self.join_strings([(left, a), (right, b)]);
+        }
         let one_byte = self.string_is_one_byte(left) && self.string_is_one_byte(right);
         let need = Need {
             strings: 1,
             ..Need::default()
         };
         self.safepoint(&need, &[Value::string(left), Value::string(right)])?;
-        let record = StringRecord::rope(len as u32, one_byte);
+        let record = StringRecord::rope(len, one_byte);
         let id = self.strings.alloc(record, &mut self.gc.room);
         self.ropes.insert(id, (left, right));
         Ok(StringId(id))
