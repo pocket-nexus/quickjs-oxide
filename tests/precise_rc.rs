@@ -13,12 +13,13 @@ fn run(source: &str, mode: PreciseRcMode) -> (Value, PreciseRcStats) {
     (value, rt.precise_rc_stats())
 }
 
-const MODES: [PreciseRcMode; 5] = [
+const MODES: [PreciseRcMode; 6] = [
     PreciseRcMode::Off,
     PreciseRcMode::Shadow,
     PreciseRcMode::EscapeOnCopy,
     PreciseRcMode::Release,
     PreciseRcMode::LastUse,
+    PreciseRcMode::Reuse,
 ];
 
 const TWICE: &str = r#"
@@ -121,7 +122,7 @@ fn sharing_temporarily_preserves_early_release() {
             stats.released,
             u64::from(matches!(
                 mode,
-                PreciseRcMode::Release | PreciseRcMode::LastUse
+                PreciseRcMode::Release | PreciseRcMode::LastUse | PreciseRcMode::Reuse
             ))
         );
         if mode == PreciseRcMode::EscapeOnCopy {
@@ -227,4 +228,78 @@ fn a_live_successor_or_unknown_consumer_keeps_its_operand() {
             "{tail}"
         );
     }
+}
+
+#[test]
+fn replacement_reuses_only_a_private_record_with_the_same_layout() {
+    for body in [
+        "let s = {x: n}; s = {x: s.x + 1}; return s.x",
+        "let s = {x: n, y: 0}; s = {...s, x: s.x + 1}; return s.x + s.y",
+        "let s = {x: 9, y: n}; s = {...s, x: s.y + 1}; return s.x",
+    ] {
+        let source = format!("function f(n) {{ {body} }} f(41)");
+        let (control, before) = run(&source, PreciseRcMode::LastUse);
+        let (value, after) = run(&source, PreciseRcMode::Reuse);
+        assert_eq!(control, Value::int32(42));
+        assert_eq!(control, value);
+        assert_eq!(before.reused, 0);
+        assert_eq!(after.reused, 1, "{body}");
+        assert_eq!(after.last_drops, 1);
+    }
+}
+
+#[test]
+fn alias_identity_and_fallible_initializers_are_preserved_on_a_miss() {
+    for body in [
+        "let s = {x: 1}; let alias = s; s = {x: s.x + 1}; return s !== alias && alias.x === 1",
+        "let s = {x: 1}; const w = new WeakMap([[s, 1]]); s = {...s, x: s.x + 1}; return !w.has(s)",
+        "let s = {x: 1}; s = {y: s.x + 1}; return !('x' in s) && s.y === 2",
+        "let s = {x: 1, y: 3}; s = {x: s.x + 1}; return !('y' in s)",
+        "let s = {x: 2147483647}; s = {x: s.x + 1}; return s.x === 2147483648",
+        "let s = {x: 1, y: 2}; s = {...s, x: (s.y = 100)}; return s.y === 2",
+        "let s = {x: 1}; try { s = {...s, x: s.x + 1, y: fail()} } catch { return s.x === 1 && calls === 1 }",
+        "let s = {get x(){calls++; return 1}}; s = {...s, x: s.x + 1}; return s.x === 2 && calls === 2",
+        "let sym = Symbol(); let s = {[sym]: 7, x: 1}; s = {...s, x: s.x + 1}; return s[sym] === 7",
+    ] {
+        let source = format!(
+            "let calls = 0; function fail() {{ calls++; throw 0 }} function f() {{ {body} }} f()"
+        );
+        let (value, stats) = run(&source, PreciseRcMode::Reuse);
+        assert_eq!(value, Value::TRUE, "{body}");
+        assert_eq!(stats.reused, 0, "{body}");
+    }
+}
+
+#[cfg(feature = "static-code")]
+#[test]
+fn a_reused_static_record_can_escape_with_its_field_order_and_value_intact() {
+    use oxide_core::bytecode::image::{StaticImage, encode_static_script};
+    use quickjs_oxide::engine::api::image::compile_script_for_runtime;
+    let source = br#"
+        function make(x) {
+            let s = {b: 7, a: x};
+            s = {...s, a: s.a + 1};
+            return s;
+        }
+        let result = make(41);
+        Object.keys(result).join() === 'b,a' && result.a === 42 && result.b === 7
+    "#;
+    let mut host = Runtime::with_config(RuntimeConfig::default()).unwrap();
+    let fun = compile_script_for_runtime(&mut host, source, "replace.js").unwrap();
+    let data = encode_static_script(&host, fun).unwrap();
+    let image = StaticImage {
+        metadata: data.metadata.leak(),
+        instructions: data.instructions.leak(),
+    };
+    let before = image.instructions.to_vec();
+    let mut rt =
+        Runtime::with_config(RuntimeConfig::low_memory().with_precise_rc(PreciseRcMode::Reuse))
+            .unwrap();
+    rt.heap_mut().intern_pinned("relocate").unwrap();
+    let entry = rt.load_static_image(image).unwrap();
+    assert_eq!(rt.run_script(entry), Ok(Value::TRUE));
+    assert_eq!(rt.precise_rc_stats().reused, 1);
+    assert_eq!(rt.precise_rc_stats().released, 0);
+    rt.run_gc();
+    assert_eq!(image.instructions, before);
 }

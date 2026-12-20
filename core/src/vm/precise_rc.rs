@@ -3,6 +3,7 @@
 //! region before it runs. No metadata survives a call or goes in a code image.
 
 mod last_use;
+mod reuse;
 
 use super::Cx;
 use crate::bytecode::{CodeUnit, Insn, Opcode, flags};
@@ -25,6 +26,8 @@ pub enum PreciseRcMode {
     EscapeOnCopy,
     /// Release plus bounded moves and own data-property borrows.
     LastUse,
+    /// LastUse plus guarded in-place replacement of private records.
+    Reuse,
 }
 
 /// Diagnostic events. Counts cover admitted regions only.
@@ -35,6 +38,7 @@ pub struct PreciseRcStats {
     pub moves: u64,
     pub borrows: u64,
     pub last_reads: u64,
+    pub reused: u64,
     pub recovered_unique: u64,
     pub last_drops: u64,
     pub released: u64,
@@ -241,7 +245,16 @@ impl Region {
                 retire(cx.heap, id);
             }
         } else {
-            let executed = if mode == PreciseRcMode::LastUse {
+            if mode == PreciseRcMode::Reuse
+                && owners == 1
+                && insn.op == Opcode::NewObject
+                && let Some(step) = reuse::replace(cx.heap, unit, base, pc, id)
+            {
+                cx.heap.precise_rc.stats.reused += 1;
+                *self = Self::Counting { id, owners };
+                return step;
+            }
+            let executed = if matches!(mode, PreciseRcMode::LastUse | PreciseRcMode::Reuse) {
                 last_use::execute(cx.heap, unit, base, pc, id, insn)
             } else {
                 None
