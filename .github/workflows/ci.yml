@@ -119,7 +119,7 @@ jobs:
           cargo test --locked -p quickjs-oxide-core --features gc-stress,static-code --test static_code
           cargo test --locked -p quickjs-oxide --features gc-stress,static-code --test script_image
           cargo test --locked -p quickjs-oxide-core --features precise-rc --test precise_rc
-          cargo test --locked -p quickjs-oxide-core --features precise-rc --lib retirement_never_grows
+          cargo test --locked -p quickjs-oxide-core --features precise-rc --lib retirement_
           cargo test --locked -p quickjs-oxide --features precise-rc,static-code --test precise_rc
           cargo test --locked -p quickjs-oxide-core --features precise-rc,gc-stress --test precise_rc
           # The lowering and the corpus under stress.

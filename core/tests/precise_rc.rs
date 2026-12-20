@@ -190,3 +190,56 @@ fn moving_over_an_alias_leaves_one_owner() {
     assert_eq!(stats.recovered_unique, 1);
     assert_eq!(stats.last_drops, 1);
 }
+
+#[cfg(not(feature = "gc-stress"))]
+#[test]
+fn early_retirement_relieves_pressure_without_erasing_gross_allocations() {
+    fn churn(mode: PreciseRcMode) -> (u64, usize) {
+        let mut rt =
+            Runtime::with_config(RuntimeConfig::low_memory().with_precise_rc(mode)).unwrap();
+        let x = rt.heap_mut().property_key("x").unwrap();
+        let mut b = CodeBuilder::new();
+        b.a_int(LoadInt, 3, 10_000);
+        let start = b.pc();
+        b.a_count(NewObject, 1, 1);
+        b.a_int(LoadInt, 2, 42);
+        b.ab_key(DefineField, 1, 2, x);
+        b.ab_key(GetField, 1, 1, x);
+        b.ab(Dec, 3, 3);
+        b.a_jump(JTrue, 3, start);
+        b.a(Return, 1);
+        let unit = rt
+            .publish(b.finish(UnitLayout {
+                register_count: 4,
+                flags: flags::STRICT,
+                ..UnitLayout::default()
+            }))
+            .unwrap();
+        let entry = rt.instantiate(unit, &[&[]]).unwrap();
+        let root = rt.hold(Value::object(entry));
+        rt.run_gc();
+        let before = rt.memory_report();
+        assert_eq!(rt.run_script(entry), Ok(Value::int32(42)));
+        let after = rt.memory_report();
+        if mode == PreciseRcMode::Release {
+            assert!(after.retired_since_gc >= 10_000 * size_of::<Value>());
+            assert!(after.allocated_since_gc >= after.retired_since_gc);
+        } else {
+            assert_eq!(after.retired_since_gc, 0);
+        }
+        rt.run_gc();
+        let reset = rt.memory_report();
+        assert_eq!(reset.allocated_since_gc, 0);
+        assert_eq!(reset.retired_since_gc, 0);
+        rt.release(root);
+        (
+            after.gc.collections - before.gc.collections,
+            after.allocated_since_gc,
+        )
+    }
+    let (traced, _) = churn(PreciseRcMode::Off);
+    let (counted, gross) = churn(PreciseRcMode::Release);
+    assert!(traced > 0);
+    assert_eq!(counted, 0);
+    assert!(gross >= 10_000 * size_of::<Value>());
+}

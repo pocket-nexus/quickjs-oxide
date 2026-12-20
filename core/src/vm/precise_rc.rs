@@ -110,6 +110,7 @@ enum Entry {
 
 pub(super) struct Region {
     entry: Entry,
+    collections_at_start: u64,
     plan: Plan,
 }
 
@@ -117,6 +118,7 @@ impl Default for Region {
     fn default() -> Self {
         Self {
             entry: Entry::Idle,
+            collections_at_start: 0,
             plan: Plan::default(),
         }
     }
@@ -253,10 +255,11 @@ fn transfer(heap: &Heap, regs: &[Value], insn: Insn, id: ObjectId) -> Option<i8>
 /// Only the fresh, unexposed object can be retired. Its IC entries name
 /// shapes, never this object's identity. Installing an indirect reference
 /// (including a weak key or a prototype holder) already ended the region.
-fn retire(heap: &mut Heap, id: ObjectId) {
+fn retire(heap: &mut Heap, id: ObjectId, collections: u64, requested: u32) {
     let slots = heap.objects.get(id.index()).slots();
     if heap.values.try_retire(slots) {
         heap.objects.retire(id.index());
+        heap.gc.retire_local(collections, requested);
         heap.precise_rc.stats.released += 1;
     } else {
         heap.precise_rc.stats.deferred += 1;
@@ -272,6 +275,7 @@ impl Region {
         }
         let id = cx.heap.vm.frames.last().expect("running frame").unit;
         if let Some(end) = self.plan.end(id, unit, pc) {
+            self.collections_at_start = cx.heap.gc.stats.collections;
             self.entry = Entry::Building(unit.code[pc].a);
             return &unit.code[..end];
         }
@@ -321,7 +325,12 @@ impl Region {
             cx.heap.precise_rc.stats.last_drops += 1;
             self.cancel();
             if mode != PreciseRcMode::Shadow {
-                retire(cx.heap, id);
+                retire(
+                    cx.heap,
+                    id,
+                    self.collections_at_start,
+                    unit.code[self.plan.site].imm,
+                );
             }
         } else {
             if matches!(mode, PreciseRcMode::Reuse | PreciseRcMode::Loops)

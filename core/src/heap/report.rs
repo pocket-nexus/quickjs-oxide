@@ -104,9 +104,12 @@ pub struct MemoryReport {
     /// Entries no unit holds, reused by the next units published.
     pub ic_free: usize,
     pub gc: GcStats,
-    /// Nominal bytes allocated since the last collection, and the count at
-    /// which the next one runs.
+    /// Gross nominal bytes allocated since the last collection.
     pub allocated_since_gc: usize,
+    /// Part of the gross total already returned by local reference counting.
+    #[cfg(feature = "precise-rc")]
+    pub retired_since_gc: usize,
+    /// The trigger compares outstanding nominal bytes against this threshold.
     pub threshold: usize,
     /// The reserved-bytes budget the last collection set.
     pub budget: usize,
@@ -149,6 +152,9 @@ impl MemoryReport {
 
 impl Heap {
     pub(crate) fn report(&self) -> MemoryReport {
+        let allocated_since_gc = self.gc.allocated;
+        #[cfg(feature = "precise-rc")]
+        let allocated_since_gc = allocated_since_gc.saturating_add(self.gc.retired);
         let mut free_by_class = Vec::new();
         for range in self.values.free_blocks() {
             let class = super::values::class_of(range.len) as usize;
@@ -194,7 +200,9 @@ impl Heap {
             ic_entries: self.ics.len(),
             ic_free: self.ics.free_len(),
             gc: self.gc.stats,
-            allocated_since_gc: self.gc.allocated,
+            allocated_since_gc,
+            #[cfg(feature = "precise-rc")]
+            retired_since_gc: self.gc.retired,
             threshold: self.gc.threshold(),
             budget: self.gc.budget(),
             table_bytes: self.table_bytes(),

@@ -224,8 +224,11 @@ pub fn budget_step(reserved: usize) -> usize {
 }
 
 pub struct GcState {
-    /// Nominal bytes allocated since the last collection.
+    /// Nominal pressure on the next growth-triggered collection.
     pub(crate) allocated: usize,
+    /// Bytes returned early since the last collection, for gross reporting.
+    #[cfg(feature = "precise-rc")]
+    pub(super) retired: usize,
     pub(crate) room: Room,
     /// Reserved bytes the heap is kept at or below between collections:
     /// `max(min_heap, (1 + growth_factor) × live)` after the last one, raised
@@ -266,6 +269,8 @@ impl GcState {
     pub fn new(limits: HeapLimits) -> Self {
         GcState {
             allocated: 0,
+            #[cfg(feature = "precise-rc")]
+            retired: 0,
             room: Room::new(DEFAULT_MIN_HEAP, DEFAULT_MIN_HEAP),
             budget: DEFAULT_MIN_HEAP,
             min_heap: DEFAULT_MIN_HEAP,
@@ -313,6 +318,25 @@ impl GcState {
 
     pub fn is_manual(&self) -> bool {
         self.manual
+    }
+
+    /// Reverse exactly the nominal charge made by alloc_plain. Named slots
+    /// can occupy a larger power-of-two block than the charged size class.
+    /// A collection during allocation or initialization invalidates the
+    /// original charge. Quarantined headers cannot be reused yet.
+    #[cfg(feature = "precise-rc")]
+    pub(crate) fn retire_local(&mut self, collections: u64, requested: u32) {
+        if cfg!(feature = "gc-stress") || collections != self.stats.collections {
+            return;
+        }
+        let charge = Need {
+            objects: 1,
+            values: [requested, 0],
+            ..Need::default()
+        }
+        .nominal_bytes();
+        self.allocated -= charge;
+        self.retired = self.retired.saturating_add(charge);
     }
 
     /// Whether every safepoint takes the slow path: under a cap (to check it)
@@ -418,6 +442,10 @@ impl Heap {
         let live = self.used_bytes();
         self.set_budget(live);
         let gc = &mut self.gc;
+        #[cfg(feature = "precise-rc")]
+        {
+            gc.retired = 0;
+        }
         let pause = start.elapsed();
         let stats = &mut gc.stats;
         stats.collections += 1;

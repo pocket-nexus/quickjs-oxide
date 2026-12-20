@@ -180,6 +180,11 @@ handing back a range would need allocation. `reused` counts replacements that
 avoided a new allocation. `escapes` counts admitted records handed back
 before zero. None of these counters describes the full traced heap.
 
+The [growth trigger](../heap.md) credits only reusable storage charged in
+the current collection interval. The gross nominal allocation report and
+the storage credited to the trigger are available separately. Returning
+an object does not increase the room available under the heap cap.
+
 ## Acceptance and exit
 
 Test normal and exceptional exits, interrupts, aliases, repeated slot use,
