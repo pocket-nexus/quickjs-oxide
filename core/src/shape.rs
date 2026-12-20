@@ -979,26 +979,33 @@ impl Heap {
         flags: PropertyFlags,
         values: [Value; 2],
     ) -> Result<(), HeapError> {
-        let (_, old) = self.lookup_own(object, key).expect("an own property");
+        let (old_slot, old) = self.lookup_own(object, key).expect("an own property");
         let mark = self.roots.stack.mark();
         self.roots.stack.push(values[0]);
         self.roots.stack.push(values[1]);
         let result = (|| {
-            if old.width() == flags.width() {
+            let slot = if old.width() == flags.width() {
                 self.set_property_flags(object, key, flags)?;
+                old_slot
             } else {
                 if !self.is_dictionary(object) {
                     self.enter_dictionary(object, &[])?;
                 }
                 let header = *self.objects.get(object.0);
-                let dictionary = self
-                    .shapes
-                    .get_mut(header.shape.0)
-                    .dictionary
-                    .as_deref_mut()
-                    .expect("dictionary shape");
-                let slot = dictionary.reslot(key, flags).expect("present key");
-                let end = slot + flags.width();
+                // An accessor needs two fresh slots. Grow before reslot changes
+                // the descriptor and free list. A data property reuses one of
+                // the old accessor's slots and cannot require growth.
+                let end = if flags.width() == 2 {
+                    let dictionary = self
+                        .shapes
+                        .get(header.shape.0)
+                        .dictionary
+                        .as_deref()
+                        .expect("dictionary shape");
+                    dictionary.next_slot(flags) + flags.width()
+                } else {
+                    old_slot + old.width()
+                };
                 let slots = header.slots();
                 if end > slots.len {
                     let new_len = (slots.len * 2).max(end).max(4);
@@ -1012,12 +1019,23 @@ impl Heap {
                     let slots = self.values.grow_slots(slots, new_len, &mut self.gc.room);
                     self.objects.get_mut(object.0).set_slots(slots);
                 }
+                let slot = self
+                    .shapes
+                    .get_mut(header.shape.0)
+                    .dictionary
+                    .as_deref_mut()
+                    .expect("dictionary shape")
+                    .reslot(key, flags)
+                    .expect("present key");
+                for slot in old_slot..old_slot + old.width() {
+                    self.set_slot(object, slot, Value::EMPTY);
+                }
                 self.dictionary_changed(object);
                 if header.has(flags::USED_AS_PROTOTYPE) {
                     self.invalidate(object);
                 }
-            }
-            let (slot, _) = self.lookup_own(object, key).expect("an own property");
+                slot
+            };
             self.set_slot(object, slot, values[0]);
             if flags.width() == 2 {
                 self.set_slot(object, slot + 1, values[1]);
