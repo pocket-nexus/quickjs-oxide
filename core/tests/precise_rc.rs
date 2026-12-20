@@ -159,3 +159,34 @@ fn failed_allocation_and_interrupt_leave_the_next_entry_clean() {
     assert_eq!(rt.precise_rc_stats().last_drops, 3);
     rt.release(root);
 }
+
+#[test]
+fn moving_over_an_alias_leaves_one_owner() {
+    let mut rt =
+        Runtime::with_config(RuntimeConfig::default().with_precise_rc(PreciseRcMode::LastUse))
+            .unwrap();
+    let x = rt.heap_mut().property_key("x").unwrap();
+    let mut b = CodeBuilder::new();
+    b.a_count(NewObject, 1, 1);
+    b.a_int(LoadInt, 2, 42);
+    b.ab_key(DefineField, 1, 2, x);
+    b.ab(Mov, 2, 1);
+    b.a_key(CheckInit, 1, x);
+    b.ab(Mov, 2, 1);
+    b.ab_key(GetField, 1, 2, x);
+    b.a(Return, 1);
+    let unit = rt
+        .publish(b.finish(UnitLayout {
+            register_count: 3,
+            flags: flags::STRICT,
+            ..UnitLayout::default()
+        }))
+        .unwrap();
+    let script = rt.instantiate(unit, &[&[]]).unwrap();
+    assert_eq!(rt.run_script(script), Ok(Value::int32(42)));
+    let stats = rt.precise_rc_stats();
+    assert_eq!(stats.copies, 1);
+    assert_eq!(stats.moves, 1);
+    assert_eq!(stats.recovered_unique, 1);
+    assert_eq!(stats.last_drops, 1);
+}

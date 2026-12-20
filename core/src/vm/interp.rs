@@ -2296,8 +2296,12 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
         let insn = &code[pc];
         #[cfg(feature = "precise-rc")]
         if ownership.active() || matches!(insn.op, Opcode::NewObject | Opcode::NewObjectLit) {
-            ownership.before(cx, unit, base, pc);
+            let executed = ownership.before(cx, unit, base, pc);
             regs = window!();
+            if executed != 0 {
+                pc += executed;
+                continue 'dispatch;
+            }
         }
         pc += 1;
         let resume = 'restore: {

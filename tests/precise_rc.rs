@@ -13,11 +13,12 @@ fn run(source: &str, mode: PreciseRcMode) -> (Value, PreciseRcStats) {
     (value, rt.precise_rc_stats())
 }
 
-const MODES: [PreciseRcMode; 4] = [
+const MODES: [PreciseRcMode; 5] = [
     PreciseRcMode::Off,
     PreciseRcMode::Shadow,
     PreciseRcMode::EscapeOnCopy,
     PreciseRcMode::Release,
+    PreciseRcMode::LastUse,
 ];
 
 const TWICE: &str = r#"
@@ -116,7 +117,13 @@ fn sharing_temporarily_preserves_early_release() {
     for mode in MODES {
         let (value, stats) = run(TWICE, mode);
         assert_eq!(value, Value::int32(14));
-        assert_eq!(stats.released, u64::from(mode == PreciseRcMode::Release));
+        assert_eq!(
+            stats.released,
+            u64::from(matches!(
+                mode,
+                PreciseRcMode::Release | PreciseRcMode::LastUse
+            ))
+        );
         if mode == PreciseRcMode::EscapeOnCopy {
             assert_eq!(stats.escapes, 1);
         }
@@ -149,5 +156,75 @@ fn returned_and_thrown_records_survive_frame_cleanup_and_collection() {
         assert_eq!(rt.precise_rc_stats().released, 0);
         rt.release(root);
         rt.run_gc();
+    }
+}
+
+#[test]
+fn last_use_moves_the_temporary_and_borrows_for_the_read() {
+    let (value, stats) = run(TWICE, PreciseRcMode::LastUse);
+    assert_eq!(value, Value::int32(14));
+    assert_eq!(stats.moves, 1);
+    assert_eq!(stats.borrows, 1);
+    assert_eq!(stats.copies, 0);
+    assert_eq!(stats.last_reads, 1);
+    assert_eq!(stats.released, 1);
+}
+
+#[test]
+fn last_use_proves_both_loop_successors_before_dropping() {
+    let source = r#"
+        function sum(x) {
+            let s = 0;
+            for (let i = 0; i < x; i++) {
+                let a = {n:i, m:x};
+                let b = a;
+                s += b.n + a.m;
+            }
+            return s;
+        }
+        sum(6)
+    "#;
+    // With only two temporary registers the compound expression spills
+    // through a heap edge. Keep that negative case and a local positive one.
+    if cfg!(feature = "register-stress") {
+        let (value, spilled) = run(source, PreciseRcMode::LastUse);
+        assert_eq!(value, Value::int32(51));
+        assert_eq!(spilled.escapes, 6);
+        assert_eq!(spilled.last_drops, 0);
+    }
+    let local = source.replace("s += b.n + a.m", "s += b.n; s += a.m");
+    let (control, release) = run(&local, PreciseRcMode::Release);
+    let (value, last) = run(&local, PreciseRcMode::LastUse);
+    assert_eq!(value, Value::int32(51));
+    assert_eq!(control, value);
+    assert_eq!(release.last_drops, 0);
+    assert_eq!(last.moves, 6);
+    assert_eq!(last.borrows, 6);
+    assert_eq!(last.last_drops, 6);
+    assert_eq!(last.released + last.deferred, 6);
+}
+
+#[test]
+fn a_live_successor_or_unknown_consumer_keeps_its_operand() {
+    for tail in [
+        "let n = b.n; if (flag) return a.n + n; return b.n + n",
+        "let n = b.n; if (flag) return b.n + n; return a.n + n",
+        "return inspect(b) + a.n",
+        "let n = b.n; return b === a ? n + a.n : 0",
+        "return b.missing + a.n",
+    ] {
+        let source = format!(
+            r#"
+            function inspect(x) {{ return x.n }}
+            Object.defineProperty(Object.prototype, "missing", {{get() {{return this.n}}}});
+            function f(flag) {{let a = {{n: 21}}; let b = a; {tail}}}
+            f(true) + f(false)
+        "#
+        );
+        assert_eq!(
+            run(&source, PreciseRcMode::LastUse).0,
+            Value::int32(84),
+            "{tail}"
+        );
     }
 }

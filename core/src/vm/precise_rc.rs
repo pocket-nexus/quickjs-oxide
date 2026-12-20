@@ -2,6 +2,8 @@
 //! allocation, a control transfer or an unrecognized instruction ends the
 //! region before it runs. No metadata survives a call or goes in a code image.
 
+mod last_use;
+
 use super::Cx;
 use crate::bytecode::{CodeUnit, Insn, Opcode, flags};
 use crate::heap::object::{ObjectKind, flags as object_flags};
@@ -21,6 +23,8 @@ pub enum PreciseRcMode {
     Release,
     /// Control for Release. The first independent copy ends tracking.
     EscapeOnCopy,
+    /// Release plus bounded moves and own data-property borrows.
+    LastUse,
 }
 
 /// Diagnostic events. Counts cover admitted regions only.
@@ -28,6 +32,9 @@ pub enum PreciseRcMode {
 pub struct PreciseRcStats {
     pub admitted: u64,
     pub copies: u64,
+    pub moves: u64,
+    pub borrows: u64,
+    pub last_reads: u64,
     pub recovered_unique: u64,
     pub last_drops: u64,
     pub released: u64,
@@ -194,24 +201,25 @@ impl Region {
         *self = Self::Idle;
     }
 
+    /// A positive result advances past operations executed here.
     #[inline(never)]
-    pub fn before(&mut self, cx: &mut Cx<'_>, unit: &CodeUnit, base: usize, pc: usize) {
+    pub fn before(&mut self, cx: &mut Cx<'_>, unit: &CodeUnit, base: usize, pc: usize) -> usize {
         if cx.heap.precise_rc.mode == PreciseRcMode::Off {
-            return;
+            return 0;
         }
         let regs = &cx.heap.vm.registers[base..base + usize::from(unit.register_count)];
         let (id, owners) = match *self {
             Self::Idle => {
                 *self = initializer(unit, pc).unwrap_or_default();
-                return;
+                return 0;
             }
             Self::Building { reg, end } => {
                 if pc != end {
-                    return;
+                    return 0;
                 }
                 let Some(id) = leaf(cx, regs[usize::from(reg)]) else {
                     self.cancel();
-                    return;
+                    return 0;
                 };
                 cx.heap.precise_rc.stats.admitted += 1;
                 (id, 1)
@@ -232,24 +240,33 @@ impl Region {
             if mode != PreciseRcMode::Shadow {
                 retire(cx.heap, id);
             }
-        } else if let Some(delta) = transfer(cx.heap, regs, insn, id) {
-            let stats = &mut cx.heap.precise_rc.stats;
-            let next = owners.checked_add_signed(delta).expect("live RC entry");
-            if next == u8::MAX || (mode == PreciseRcMode::EscapeOnCopy && next > 1) {
-                stats.overflows += u64::from(next == u8::MAX);
-                stats.escapes += 1;
-                self.cancel();
-            } else {
-                stats.copies += u64::from(delta > 0);
-                stats.recovered_unique += u64::from(owners == 2 && next == 1);
-                *self = Self::Counting { id, owners: next };
-            }
         } else {
-            cx.heap.precise_rc.stats.escapes += 1;
+            let executed = if mode == PreciseRcMode::LastUse {
+                last_use::execute(cx.heap, unit, base, pc, id, insn)
+            } else {
+                None
+            };
+            let effect = executed.or_else(|| {
+                let regs = &cx.heap.vm.registers[base..base + usize::from(unit.register_count)];
+                transfer(cx.heap, regs, insn, id).map(|delta| (delta, 0))
+            });
+            let stats = &mut cx.heap.precise_rc.stats;
+            if let Some((delta, step)) = effect {
+                let next = owners.checked_add_signed(delta).expect("live RC entry");
+                if next != u8::MAX && (mode != PreciseRcMode::EscapeOnCopy || next <= 1) {
+                    stats.copies += u64::from(delta > 0);
+                    stats.recovered_unique += u64::from(owners > 1 && next == 1);
+                    *self = Self::Counting { id, owners: next };
+                    return step;
+                }
+                stats.overflows += u64::from(next == u8::MAX);
+            }
+            stats.escapes += 1;
             self.cancel();
         }
         if !self.active() && matches!(insn.op, Opcode::NewObject | Opcode::NewObjectLit) {
             *self = initializer(unit, pc).unwrap_or_default();
         }
+        0
     }
 }
