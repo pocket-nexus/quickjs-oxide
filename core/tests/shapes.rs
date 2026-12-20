@@ -105,6 +105,40 @@ fn failed_conversion_keeps_the_transition_shape_and_property() {
 }
 
 #[test]
+fn weak_transitions_charge_only_branches_and_release_dead_siblings() {
+    use oxide_core::heap::arena::Record;
+    let mut heap = Heap::default();
+    let holder = held(&mut heap, None);
+    let parent = heap.shape_of(holder);
+    let first = held(&mut heap, None);
+    add(&mut heap, first, index(0));
+    let child = heap.shape_of(first);
+    assert_eq!(heap.shape(parent).extra_bytes(), 0);
+    for branches in [3, 8] {
+        let mut handles = Vec::new();
+        for key in 1..branches {
+            let object = heap.alloc_object(ObjectKind::Ordinary, None, 4).unwrap();
+            handles.push(heap.handles().create(Value::object(object)));
+            add(&mut heap, object, index(key));
+            assert_eq!(
+                heap.shape(parent).transitions.find(index(key), DEFAULT),
+                Some(heap.shape_of(object))
+            );
+        }
+        assert_eq!(heap.shape(parent).transitions.len(), branches as usize);
+        assert!(heap.shape(parent).extra_bytes() > 0);
+        for handle in handles {
+            heap.handles().release(handle);
+        }
+        heap.collect();
+        let root = heap.shape(parent);
+        assert_eq!(root.transitions.len(), 1);
+        assert_eq!(root.transitions.find(index(0), DEFAULT), Some(child));
+        assert_eq!(root.extra_bytes(), 0);
+    }
+}
+
+#[test]
 fn a_lookup_skips_the_optional_table_at_the_cap() {
     let mut heap = Heap::default();
     let object = held(&mut heap, None);

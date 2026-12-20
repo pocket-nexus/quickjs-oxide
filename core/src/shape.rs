@@ -104,16 +104,19 @@ impl fmt::Debug for PropertyFlags {
     }
 }
 
-/// A shape's outgoing transitions: a vector for up to four entries, a map
-/// beyond. Entries are weak: the collector drops those whose child died.
+/// Most non-leaf shapes have a single child. Keep that edge in the
+/// shape, allocate four slots on branching and use a map beyond that.
+/// Entries are weak: the collector drops those whose child died.
 #[derive(Default)]
 pub enum Transitions {
     #[default]
     None,
-    Small(Vec<(PropertyKey, PropertyFlags, ShapeId)>),
+    One(PropertyKey, PropertyFlags, ShapeId),
+    Small(u8, Box<[Transition; SMALL_TRANSITIONS]>),
     Map(Box<FxHashMap<(PropertyKey, PropertyFlags), ShapeId>>),
 }
 
+type Transition = (PropertyKey, PropertyFlags, ShapeId);
 const SMALL_TRANSITIONS: usize = 4;
 
 impl Transitions {
@@ -121,7 +124,8 @@ impl Transitions {
     pub fn find(&self, key: PropertyKey, flags: PropertyFlags) -> Option<ShapeId> {
         match self {
             Transitions::None => None,
-            Transitions::Small(entries) => entries
+            Transitions::One(k, f, child) => (*k == key && *f == flags).then_some(*child),
+            Transitions::Small(len, entries) => entries[..*len as usize]
                 .iter()
                 .find(|(entry_key, entry_flags, _)| *entry_key == key && *entry_flags == flags)
                 .map(|entry| entry.2),
@@ -129,12 +133,10 @@ impl Transitions {
         }
     }
 
-    fn owned_bytes(&self) -> usize {
+    pub(crate) fn owned_bytes(&self) -> usize {
         match self {
-            Self::None => 0,
-            Self::Small(entries) => {
-                entries.capacity() * size_of::<(PropertyKey, PropertyFlags, ShapeId)>()
-            }
+            Self::None | Self::One(..) => 0,
+            Self::Small(_, entries) => size_of_val(&**entries),
             Self::Map(map) => size_of_val(&**map) + map.allocation_size(),
         }
     }
@@ -144,28 +146,27 @@ impl Transitions {
     fn insert(&mut self, key: PropertyKey, flags: PropertyFlags, child: ShapeId, room: usize) {
         let entry = (key, flags, child);
         match self {
-            Self::None => {
-                let mut entries = Vec::new();
-                if size_of_val(&entry) <= room && entries.try_reserve_exact(1).is_ok() {
-                    entries.push(entry);
-                    *self = Self::Small(entries);
+            Self::None => *self = Self::One(key, flags, child),
+            Self::One(k, f, first) => {
+                if size_of::<[Transition; SMALL_TRANSITIONS]>() <= room {
+                    let mut entries = Box::new([entry; SMALL_TRANSITIONS]);
+                    entries[0] = (*k, *f, *first);
+                    *self = Self::Small(2, entries);
                 }
             }
-            Self::Small(entries) if entries.len() < SMALL_TRANSITIONS => {
-                let growth = Growth::for_len(entries, entries.len() + 1);
-                if growth.bytes <= room && growth.reserve(entries).is_ok() {
-                    entries.push(entry);
-                }
+            Self::Small(len, entries) if (*len as usize) < SMALL_TRANSITIONS => {
+                entries[*len as usize] = entry;
+                *len += 1;
             }
-            Self::Small(entries) => {
+            Self::Small(_, entries) => {
                 let mut map = FxHashMap::default();
                 if map.try_reserve(entries.len() + 1).is_err()
                     || size_of_val(&map) + map.allocation_size()
-                        > room.saturating_add(entries.capacity() * size_of_val(&entry))
+                        > room.saturating_add(size_of_val(&**entries))
                 {
                     return;
                 }
-                map.extend(entries.drain(..).map(|(k, f, c)| ((k, f), c)));
+                map.extend(entries.iter().map(|&(k, f, c)| ((k, f), c)));
                 map.insert((key, flags), child);
                 *self = Self::Map(Box::new(map));
             }
@@ -183,26 +184,59 @@ impl Transitions {
     pub fn retain(&mut self, mut keep: impl FnMut(ShapeId) -> bool) {
         match self {
             Transitions::None => {}
-            Transitions::Small(entries) => entries.retain(|entry| keep(entry.2)),
-            Transitions::Map(map) => map.retain(|_, child| keep(*child)),
+            Transitions::One(_, _, child) => {
+                if !keep(*child) {
+                    *self = Self::None;
+                }
+            }
+            Transitions::Small(len, entries) => {
+                let mut live = 0;
+                for index in 0..*len as usize {
+                    if keep(entries[index].2) {
+                        entries[live] = entries[index];
+                        live += 1;
+                    }
+                }
+                if live == 0 {
+                    *self = Self::None;
+                } else if live == 1 {
+                    let (key, flags, child) = entries[0];
+                    *self = Self::One(key, flags, child);
+                } else {
+                    *len = live as u8;
+                }
+            }
+            Transitions::Map(map) => {
+                map.retain(|_, child| keep(*child));
+                if map.len() <= 1 {
+                    *self = match map.iter().next() {
+                        Some((&(key, flags), &child)) => Self::One(key, flags, child),
+                        None => Self::None,
+                    };
+                }
+            }
         }
     }
 
     /// The child shapes.
     pub fn children(&self) -> impl Iterator<Item = ShapeId> + '_ {
-        let (entries, map) = match self {
-            Transitions::None => (&[][..], None),
-            Transitions::Small(entries) => (&entries[..], None),
-            Transitions::Map(map) => (&[][..], Some(map)),
+        let (one, entries, map) = match self {
+            Transitions::None => (None, &[][..], None),
+            Transitions::One(_, _, child) => (Some(*child), &[][..], None),
+            Transitions::Small(len, entries) => (None, &entries[..*len as usize], None),
+            Transitions::Map(map) => (None, &[][..], Some(map)),
         };
         let mapped = map.into_iter().flat_map(|map| map.values().copied());
-        entries.iter().map(|entry| entry.2).chain(mapped)
+        one.into_iter()
+            .chain(entries.iter().map(|entry| entry.2))
+            .chain(mapped)
     }
 
     pub fn len(&self) -> usize {
         match self {
             Transitions::None => 0,
-            Transitions::Small(entries) => entries.len(),
+            Transitions::One(..) => 1,
+            Transitions::Small(len, _) => *len as usize,
             Transitions::Map(map) => map.len(),
         }
     }
@@ -636,21 +670,32 @@ impl Heap {
         Some(shape.table.get_or_init(|| Box::new(table)))
     }
 
+    // Keep the fallible index build and its fallback walk off the small
+    // shape path. Both paths must return the same entry at the cap.
+    #[cold]
+    fn first_indexed_lookup(
+        &self,
+        shape: &Shape,
+        key: PropertyKey,
+    ) -> Option<(u32, PropertyFlags)> {
+        match self.build_table(shape) {
+            Some(table) => table.get(&key).copied(),
+            None => self.lookup_transition_chain(shape, key),
+        }
+    }
+
     /// Looks `key` up in one shape.
-    #[inline(never)]
+    #[inline]
     pub fn shape_lookup(&self, shape: ShapeId, key: PropertyKey) -> Option<(u32, PropertyFlags)> {
         let record = self.shapes.get(shape.0);
         if let Some(dictionary) = &record.dictionary {
             return dictionary.find(key);
         }
-        if record.count > TABLE_THRESHOLD
-            && let Some(table) = record
-                .table
-                .get()
-                .map(Box::as_ref)
-                .or_else(|| self.build_table(record))
-        {
-            return table.get(&key).copied();
+        if record.count > TABLE_THRESHOLD {
+            return match record.table.get() {
+                Some(table) => table.get(&key).copied(),
+                None => self.first_indexed_lookup(record, key),
+            };
         }
         self.lookup_transition_chain(record, key)
     }

@@ -911,16 +911,16 @@ impl Heap {
         let shapes = &mut self.shapes;
         self.shape_roots
             .retain(|_, shape| shapes.is_marked(shape.0));
-        let live: Vec<u32> = shapes
-            .live_indices()
-            .filter(|&index| shapes.is_marked(index))
-            .collect();
-        for index in live {
-            if shapes.get(index).transitions.is_empty() {
+        // The mark bitmap still covers every reachable shape. Walk it
+        // directly so pruning needs no temporary copy of the live indices.
+        for index in 0..shapes.slot_count() as u32 {
+            if !shapes.is_marked(index) || shapes.get(index).transitions.is_empty() {
                 continue;
             }
             let mut transitions = mem::take(&mut shapes.get_mut(index).transitions);
+            let before = transitions.owned_bytes();
             transitions.retain(|child| shapes.is_marked(child.0));
+            shapes.adjust_extra(before, transitions.owned_bytes());
             shapes.get_mut(index).transitions = transitions;
         }
     }
