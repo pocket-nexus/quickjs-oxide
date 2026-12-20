@@ -22,7 +22,11 @@ use crate::bytecode::{CodeUnit, CodeUnitId, DYNAMIC};
 use super::HeapError;
 use super::arena::{Arena, Record};
 use super::gc::Room;
-use super::growth::Growth;
+use super::growth::{Growth, shared_storage};
+
+// CodeUnit::bytes already counts the unit itself. Its reference counts
+// live in the same allocation and remain until the last reference dies.
+const COUNTERS: usize = shared_storage::<CodeUnit>() - size_of::<CodeUnit>();
 
 impl Record for Option<Rc<CodeUnit>> {
     fn vacant() -> Self {
@@ -49,7 +53,7 @@ impl DynamicUnits {
             return Err(HeapError::OutOfMemory);
         }
         let pins = Growth::for_len(&self.pinned, self.pinned.len() + 1);
-        Ok(self.slots.growth_for(1, room) + pins.bytes)
+        Ok(self.slots.growth_for(1, room) + pins.bytes + COUNTERS)
     }
 
     pub(crate) fn reserve_pin(&mut self) -> Result<(), HeapError> {
@@ -108,11 +112,11 @@ impl DynamicUnits {
     }
 
     pub(super) fn reserved_bytes(&self) -> usize {
-        self.slots.bytes() + self.pinned.capacity() * size_of::<u32>()
+        self.slots.bytes() + self.pinned.capacity() * size_of::<u32>() + self.len() * COUNTERS
     }
 
     pub(super) fn used_bytes(&self) -> usize {
-        self.slots.used_bytes()
+        self.slots.used_bytes() + self.len() * COUNTERS
     }
 
     /// The position a compilation's pins start at.

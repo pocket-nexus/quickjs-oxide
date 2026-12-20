@@ -686,7 +686,7 @@ fn dynamic_sites_are_charged_once_and_reused_under_a_cap() {
         assert_eq!(rt.memory_report().code.dynamic_units, 1);
     }
     rt.run_gc();
-    assert_eq!(rt.heap().bytes(), cap - unit_bytes);
+    assert_eq!(rt.heap().bytes(), cap - unit_bytes - 2 * size_of::<usize>());
 }
 
 #[test]

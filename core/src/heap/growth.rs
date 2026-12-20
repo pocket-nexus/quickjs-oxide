@@ -7,6 +7,12 @@ use core::hash::Hash;
 use super::HeapError;
 use super::hash::FxHashMap;
 
+/// The payload and its two pointer-sized reference counts in the
+/// allocation shared by Rc/Weak or Arc/Weak. Include alignment padding.
+pub(super) const fn shared_storage<T>() -> usize {
+    size_of::<(usize, usize, T)>()
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Growth {
     target: usize,

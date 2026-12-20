@@ -5,6 +5,18 @@ use super::super::table::Table;
 use super::*;
 
 #[test]
+fn a_shared_buffer_reserves_the_control_block_even_at_length_zero() {
+    use crate::heap::buffer::{Buffer, SharedBytes};
+
+    let backing = Buffer::shared(0, Some(4096));
+    let control = size_of::<SharedBytes>() + 2 * size_of::<usize>();
+    assert_eq!(backing.owned_bytes(), 4096 + control);
+    let bytes = InternalData::Buffer(Box::new(backing)).owned_bytes();
+    assert_eq!(bytes, size_of::<Buffer>() + control + 4096);
+    assert_eq!(Buffer::owned(0, Some(4096)).owned_bytes(), 0);
+}
+
+#[test]
 fn cap_includes_the_bitmaps_of_a_growing_arena() {
     let mut heap = Heap::default();
     let baseline = heap.bytes();

@@ -22,6 +22,9 @@ const VACANT: u32 = 0;
 /// A bucket whose entry was deleted.
 const DELETED: u32 = u32::MAX;
 
+/// A weak cursor keeps this allocation alive through compaction.
+const CURSOR_BYTES: usize = super::growth::shared_storage::<Cell<u32>>();
+
 /// The index and bookkeeping of one collection.
 #[derive(Debug)]
 pub struct Table {
@@ -76,7 +79,7 @@ impl Table {
     pub fn owned_bytes(&self) -> usize {
         (self.index.capacity() + self.hashes.capacity()) * size_of::<u32>()
             + self.cursors.capacity() * size_of::<Weak<Cell<u32>>>()
-            + self.cursors.len() * size_of::<Cell<u32>>()
+            + self.cursors.len() * CURSOR_BYTES
     }
 
     fn insert_index(&mut self, hash: u32, entry: usize) {
@@ -402,7 +405,7 @@ impl Heap {
         });
         table.live = write;
         table.rebuild(write, &internal.slots);
-        let released = (old - table.cursors.len()) * size_of::<Cell<u32>>();
+        let released = (old - table.cursors.len()) * CURSOR_BYTES;
         self.payloads.internals.adjust_extra(released, 0);
     }
 
@@ -411,10 +414,10 @@ impl Heap {
         let cursors = &mut self.table_mut(object).cursors;
         let old = cursors.len();
         cursors.retain(|cursor| cursor.strong_count() > 0);
-        let released = (old - cursors.len()) * size_of::<Cell<u32>>();
+        let released = (old - cursors.len()) * CURSOR_BYTES;
         let growth = Growth::for_len(cursors, cursors.len() + 1);
         self.payloads.internals.adjust_extra(released, 0);
-        let extra = growth.bytes + size_of::<Cell<u32>>();
+        let extra = growth.bytes + CURSOR_BYTES;
         self.charge(extra, &[Value::object(object)])?;
         let cursors = &mut self.table_mut(object).cursors;
         growth.reserve(cursors)?;
@@ -594,7 +597,12 @@ mod tests {
             let with_cursor = heap.bytes();
             drop(cursor);
             heap.table_clear(object);
-            assert_eq!(heap.bytes(), with_cursor - size_of::<Cell<u32>>());
+            // The last weak handle releases both counts and the cursor,
+            // including the alignment padding in their shared allocation.
+            assert_eq!(
+                heap.bytes(),
+                with_cursor - size_of::<(usize, usize, Cell<u32>)>()
+            );
             heap.handles().release(root);
             heap.collect();
             assert_eq!(heap.payloads.internals.extra_bytes(), 0);

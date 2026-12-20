@@ -148,7 +148,11 @@ pub(crate) fn alloc_buffer(
     if max.is_some_and(|max| max > MAX_BUFFER_LENGTH) {
         return Err(error::range_error(cx, "invalid max array buffer length"));
     }
-    let reserve = max.filter(|_| shared).unwrap_or(len);
+    let reserve = if shared {
+        Buffer::shared_bytes(max.unwrap_or(len))
+    } else {
+        len
+    };
     let tag = if shared {
         InternalTag::SharedArrayBuffer
     } else {
