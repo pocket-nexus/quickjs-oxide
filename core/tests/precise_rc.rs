@@ -259,3 +259,48 @@ fn early_retirement_relieves_pressure_without_erasing_gross_allocations() {
     assert_eq!(counted, 0);
     assert!(gross >= 10_000 * size_of::<Value>());
 }
+
+#[test]
+fn consecutive_transfers_resume_at_each_ordinary_instruction_once() {
+    for mode in [
+        PreciseRcMode::Off,
+        PreciseRcMode::Shadow,
+        PreciseRcMode::Loops,
+    ] {
+        let mut rt =
+            Runtime::with_config(RuntimeConfig::low_memory().with_precise_rc(mode)).unwrap();
+        let x = rt.heap_mut().property_key("x").unwrap();
+        let mut b = CodeBuilder::new();
+        b.a_int(LoadInt, 3, 0);
+        b.a_count(NewObject, 1, 1);
+        b.a_int(LoadInt, 2, 40);
+        b.ab_key(DefineField, 1, 2, x);
+        for _ in 0..2 {
+            // Pass the 32-instruction cache boundary. Every source dies
+            // before the next read, even on either side of the increment.
+            for _ in 0..32 {
+                b.ab(Mov, 2, 1);
+                b.ab(Mov, 1, 2);
+            }
+            b.ab(Inc, 3, 3);
+        }
+        b.ab_key(GetField, 4, 1, x);
+        b.abc(Add, 5, 4, 3);
+        b.a(Return, 5);
+        let code = b.finish(UnitLayout {
+            register_count: 6,
+            flags: flags::STRICT,
+            ..UnitLayout::default()
+        });
+        let unit = rt.publish(code).unwrap();
+        let script = rt.instantiate(unit, &[&[]]).unwrap();
+        assert_eq!(rt.run_script(script), Ok(Value::int32(42)));
+        if mode == PreciseRcMode::Loops
+            && let Some(stats) = rt.precise_rc_stats()
+        {
+            assert_eq!(stats.moves, 128);
+            assert_eq!(stats.last_reads, 1);
+            assert_eq!(stats.released, 1);
+        }
+    }
+}

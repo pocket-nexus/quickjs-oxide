@@ -2302,15 +2302,10 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
         let insn = match code.get(pc) {
             Some(insn) => insn,
             None => {
-                let insn = &unit.code[pc];
-                let executed = ownership.before(cx, unit, base, pc);
+                pc = ownership.checkpoint(cx, unit, base, pc);
                 regs = window!();
                 code = ownership.fetch_range(unit);
-                if executed != 0 {
-                    pc += executed;
-                    continue 'dispatch;
-                }
-                insn
+                &unit.code[pc]
             }
         };
         pc += 1;

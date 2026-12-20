@@ -299,7 +299,8 @@ impl Region {
         if matches!(self.entry, Entry::Idle) {
             &unit.code
         } else {
-            &[]
+            // Keep the same backing instructions and change only the bound.
+            &unit.code[..0]
         }
     }
 
@@ -307,9 +308,29 @@ impl Region {
         self.entry = Entry::Idle;
     }
 
-    /// A positive result advances past operations executed here.
+    /// Execute consecutive proven moves, reads and replacements. Only a
+    /// positive step has committed an instruction. Zero returns the current
+    /// PC to dispatch, including every branch and interrupt poll.
+    #[cold]
     #[inline(never)]
-    pub fn before(&mut self, cx: &mut Cx<'_>, unit: &CodeUnit, base: usize, pc: usize) -> usize {
+    pub fn checkpoint(
+        &mut self,
+        cx: &mut Cx<'_>,
+        unit: &CodeUnit,
+        base: usize,
+        mut pc: usize,
+    ) -> usize {
+        loop {
+            let step = self.before(cx, unit, base, pc);
+            if step == 0 {
+                return pc;
+            }
+            pc += step;
+        }
+    }
+
+    #[inline]
+    fn before(&mut self, cx: &mut Cx<'_>, unit: &CodeUnit, base: usize, pc: usize) -> usize {
         let regs = &cx.heap.vm.registers[base..base + usize::from(unit.register_count)];
         let (id, owners) = match self.entry {
             Entry::Idle => unreachable!("idle RC entry"),
