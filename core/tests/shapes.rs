@@ -52,6 +52,56 @@ fn lookup_table_exists_only_above_eight_properties() {
 }
 
 #[test]
+fn adding_properties_keeps_intermediate_shapes_table_free() {
+    let mut heap = Heap::default();
+    let object = held(&mut heap, None);
+    for value in 0..DICTIONARY_THRESHOLD {
+        let parent = heap.shape_of(object);
+        add(&mut heap, object, index(value));
+        assert!(!heap.shape(parent).has_table(), "{value} properties");
+    }
+
+    // A duplicate at the limit must be rejected before dictionary conversion.
+    let full = heap.shape_of(object);
+    assert_eq!(
+        heap.add_property(object, index(0), DEFAULT, Value::NULL),
+        Err(HeapError::DuplicateKey)
+    );
+    assert_eq!(heap.shape_of(object), full);
+    assert!(!heap.shape(full).has_table());
+    add(&mut heap, object, index(DICTIONARY_THRESHOLD));
+    assert!(heap.is_dictionary(object));
+}
+
+#[test]
+fn duplicate_checks_preserve_accessors_before_and_after_lookup() {
+    let mut heap = Heap::default();
+    let object = held(&mut heap, None);
+    let key = heap.property_key("getter").unwrap();
+    let flags = PropertyFlags::accessor(false, true);
+    heap.add_accessor(object, key, flags, Value::int32(10), Value::int32(11))
+        .unwrap();
+    for value in 1..=8 {
+        add(&mut heap, object, index(value));
+    }
+
+    let shape = heap.shape_of(object);
+    for has_table in [false, true] {
+        assert_eq!(
+            heap.add_property(object, key, DEFAULT, Value::NULL),
+            Err(HeapError::DuplicateKey)
+        );
+        assert_eq!(heap.shape_of(object), shape);
+        assert_eq!(heap.shape(shape).has_table(), has_table);
+        assert_eq!(heap.lookup_own(object, key), Some((0, flags)));
+        assert_eq!(heap.get_slot(object, 0), Value::int32(10));
+        assert_eq!(heap.get_slot(object, 1), Value::int32(11));
+    }
+    add(&mut heap, object, index(9));
+    assert_eq!(heap.lookup_own(object, index(9)), Some((10, DEFAULT)));
+}
+
+#[test]
 fn lookup_positions_and_duplicate_keys() {
     let mut heap = Heap::default();
     let object = held(&mut heap, None);
