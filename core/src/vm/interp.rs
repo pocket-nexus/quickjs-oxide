@@ -2288,10 +2288,17 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
         }};
     }
 
+    #[cfg(feature = "precise-rc")]
+    let mut ownership = super::precise_rc::Region::default();
     'dispatch: loop {
         // Keep the dispatch descriptor borrowed; operand-heavy arms copy it
         // locally so their inputs can be decoded together.
         let insn = &code[pc];
+        #[cfg(feature = "precise-rc")]
+        if ownership.active() || matches!(insn.op, Opcode::NewObject | Opcode::NewObjectLit) {
+            ownership.before(cx, unit, base, pc);
+            regs = window!();
+        }
         pc += 1;
         let resume = 'restore: {
             let outcome: Result<(), Throw> = 'op: {
@@ -3193,6 +3200,8 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                 regs = window!();
                 continue 'dispatch;
             };
+            #[cfg(feature = "precise-rc")]
+            ownership.cancel();
             // Place the fault before unwinding removes any backtrace frames.
             error::place_frame(cx, thrown, unit, (pc - 1) as u32);
             if cx.heap.vm.interrupted {

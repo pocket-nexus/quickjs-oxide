@@ -114,6 +114,8 @@ impl Need {
 }
 
 pub struct Heap {
+    #[cfg(feature = "precise-rc")]
+    pub(crate) precise_rc: crate::vm::precise_rc::Tracking,
     pub(crate) objects: Arena<ObjectHeader>,
     pub(crate) shapes: Arena<Shape>,
     pub(crate) strings: Arena<StringRecord>,
@@ -222,6 +224,8 @@ impl Default for Heap {
 impl Heap {
     pub fn new(limits: HeapLimits) -> Self {
         let mut heap = Heap {
+            #[cfg(feature = "precise-rc")]
+            precise_rc: Default::default(),
             objects: Arena::new(),
             shapes: Arena::new(),
             strings: Arena::new(),

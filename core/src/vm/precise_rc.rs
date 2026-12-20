@@ -1,0 +1,229 @@
+//! OEP 0001. Follow a single allocation in one dispatch activation. A second
+//! allocation, a control transfer or an unrecognized instruction ends the
+//! region before it runs. No metadata survives a call or goes in a code image.
+
+use super::Cx;
+use crate::bytecode::{CodeUnit, Insn, Opcode, flags};
+use crate::heap::object::{ObjectKind, flags as object_flags};
+use crate::{Heap, Intrinsic, ObjectId, PropertyFlags, Value};
+
+/// Policy selected once, when the runtime is created.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PreciseRcMode {
+    /// Ordinary tracing, no ownership checks.
+    #[default]
+    Off,
+    /// Check every count against the physical registers. Leave all reclamation to GC.
+    Shadow,
+}
+
+/// Diagnostic events. Counts cover admitted regions only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PreciseRcStats {
+    pub admitted: u64,
+    pub copies: u64,
+    pub recovered_unique: u64,
+    pub last_drops: u64,
+    pub escapes: u64,
+    pub overflows: u64,
+    pub shadow_checks: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct Tracking {
+    pub mode: PreciseRcMode,
+    pub stats: PreciseRcStats,
+}
+
+// Construction is a straight line from an allocation that actually ran.
+// A jump to a FinishObjectLit can never manufacture a fresh owner.
+#[derive(Default)]
+pub(super) enum Region {
+    #[default]
+    Idle,
+    Building {
+        reg: u8,
+        end: usize,
+    },
+    Counting {
+        id: ObjectId,
+        owners: u8,
+    },
+}
+
+const MAX_FIELDS: u32 = 8;
+const MAX_INIT_INSNS: usize = 32;
+
+fn initializer(unit: &CodeUnit, pc: usize) -> Option<Region> {
+    use Opcode::*;
+    let creator = unit.code[pc];
+    if unit.has(
+        flags::SCRIPT
+            | flags::MODULE
+            | flags::ASYNC
+            | flags::GENERATOR
+            | flags::ARGUMENTS
+            | flags::CLASS_CONSTRUCTOR
+            | flags::EVAL,
+    ) || !unit.handlers.is_empty()
+        || !(1..=MAX_FIELDS).contains(&creator.imm)
+        || u16::from(creator.a) <= unit.parameter_count
+    {
+        return None;
+    }
+    let reg = creator.a;
+    let mut fields = 0;
+    for i in 1..=MAX_INIT_INSNS {
+        let insn = unit.code.get(pc + i)?;
+        match insn.op {
+            LoadInt | LoadNull | LoadUndefined | LoadTrue | LoadFalse | LoadConst
+                if insn.a != reg => {}
+            CheckInit | Nop => {}
+            DefineField
+                if creator.op == NewObject
+                    && creator.imm == 1
+                    && insn.a == reg
+                    && insn.b != reg =>
+            {
+                return Some(Region::Building {
+                    reg,
+                    end: pc + i + 1,
+                });
+            }
+            InitField
+                if creator.op == NewObjectLit
+                    && insn.a == reg
+                    && insn.b != reg
+                    && u32::from(insn.c) == fields =>
+            {
+                fields += 1;
+            }
+            FinishObjectLit
+                if creator.op == NewObjectLit
+                    && insn.imm as usize == pc
+                    && insn.a == reg
+                    && fields == creator.imm =>
+            {
+                return Some(Region::Building {
+                    reg,
+                    end: pc + i + 1,
+                });
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn leaf(cx: &Cx<'_>, value: Value) -> Option<ObjectId> {
+    let id = value.as_object()?;
+    let heap = &*cx.heap;
+    let header = heap.objects.get(id.index());
+    let slots = header.slots();
+    let mut shape = heap.shape(header.shape);
+    if header.kind != ObjectKind::Ordinary
+        || header.flags != object_flags::EXTENSIBLE
+        || header.elements().len != 0
+        || slots.len > MAX_FIELDS
+        || shape.is_dictionary()
+        || shape.count == 0
+        || shape.count != shape.width
+        || shape.width > slots.len
+        || shape.prototype != Some(cx.realm.intrinsic(Intrinsic::ObjectPrototype))
+        || heap.values.slice(slots).iter().any(|v| v.is_heap())
+    {
+        return None;
+    }
+    while shape.count != 0 {
+        if shape.flags != PropertyFlags::DEFAULT || heap.get_slot(id, shape.slot).is_empty() {
+            return None;
+        }
+        shape = heap.shape(shape.parent?);
+    }
+    Some(id)
+}
+
+/// A supported operation can neither retain an alias elsewhere nor re-enter
+/// JS. Predict the destination's ownership, then check the *actual* register
+/// file on the next dispatch. Unsupported operations see untouched operands.
+fn transfer(heap: &Heap, regs: &[Value], insn: Insn, id: ObjectId) -> Option<i8> {
+    use Opcode::*;
+    let owner = Value::object(id);
+    let read = |reg: u8| regs[usize::from(reg)];
+    let acquire = match insn.op {
+        Mov => read(insn.b) == owner,
+        Swap | Nop => return Some(0),
+        CheckInit if !read(insn.a).is_empty() => return Some(0),
+        LoadInt | LoadTrue | LoadFalse | LoadUndefined | LoadNull | LoadEmpty | LoadConst => false,
+        GetField if read(insn.b) == owner && heap.lookup_own(id, insn.key()).is_some() => false,
+        Inc | Dec | AddI | SubI | MulI if read(insn.b).is_number() => false,
+        Add | Sub | Mul | Div if read(insn.b).is_number() && read(insn.c).is_number() => false,
+        _ => return None,
+    };
+    Some(i8::from(acquire) - i8::from(read(insn.a) == owner))
+}
+
+impl Region {
+    #[inline]
+    pub fn active(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    pub fn cancel(&mut self) {
+        *self = Self::Idle;
+    }
+
+    #[inline(never)]
+    pub fn before(&mut self, cx: &mut Cx<'_>, unit: &CodeUnit, base: usize, pc: usize) {
+        if cx.heap.precise_rc.mode == PreciseRcMode::Off {
+            return;
+        }
+        let regs = &cx.heap.vm.registers[base..base + usize::from(unit.register_count)];
+        let (id, owners) = match *self {
+            Self::Idle => {
+                *self = initializer(unit, pc).unwrap_or_default();
+                return;
+            }
+            Self::Building { reg, end } => {
+                if pc != end {
+                    return;
+                }
+                let Some(id) = leaf(cx, regs[usize::from(reg)]) else {
+                    self.cancel();
+                    return;
+                };
+                cx.heap.precise_rc.stats.admitted += 1;
+                (id, 1)
+            }
+            Self::Counting { id, owners } => (id, owners),
+        };
+        let owner = Value::object(id);
+        let actual = regs.iter().filter(|&&v| v == owner).count();
+        assert_eq!(actual, usize::from(owners), "RC owner mismatch at pc {pc}");
+        cx.heap.precise_rc.stats.shadow_checks += 1;
+        let insn = unit.resolve(unit.code[pc]);
+        if owners == 0 {
+            cx.heap.precise_rc.stats.last_drops += 1;
+            self.cancel();
+        } else if let Some(delta) = transfer(cx.heap, regs, insn, id) {
+            let stats = &mut cx.heap.precise_rc.stats;
+            let next = owners.checked_add_signed(delta).expect("live RC entry");
+            if next == u8::MAX {
+                stats.overflows += 1;
+                stats.escapes += 1;
+                self.cancel();
+            } else {
+                stats.copies += u64::from(delta > 0);
+                stats.recovered_unique += u64::from(owners == 2 && next == 1);
+                *self = Self::Counting { id, owners: next };
+            }
+        } else {
+            cx.heap.precise_rc.stats.escapes += 1;
+            self.cancel();
+        }
+        if !self.active() && matches!(insn.op, Opcode::NewObject | Opcode::NewObjectLit) {
+            *self = initializer(unit, pc).unwrap_or_default();
+        }
+    }
+}
