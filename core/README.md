@@ -39,6 +39,10 @@ scratch cache and the async-module evaluation counter belong to each runtime.
 The scratch cache retains its four reusable buffers, 32 KiB bound and
 reentrant leases.
 
+A host can [compile classic scripts ahead of time](../docs/code-images.md).
+`Runtime::load_image` is available in the default core. The root compiler
+enables `image-encode` to export code on the host.
+
 The dependency closure can be checked without a standard library:
 
 ```sh

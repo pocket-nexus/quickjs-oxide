@@ -12,8 +12,8 @@ packages = {package["name"]: package for package in metadata["packages"]}
 
 expected_packages = {
     "quickjs-oxide", "quickjs-oxide-web-host",
-    "quickjs-oxide-host", "quickjs-oxide-cli",
-    "quickjs-oxide-web", "quickjs-oxide-test262",
+    "quickjs-oxide-host", "quickjs-oxide-cli", "quickjs-oxide-cli-rt",
+    "quickjs-oxide-qjsc", "quickjs-oxide-web", "quickjs-oxide-test262",
     # The engine (#122) and the regular-expression engine and Unicode
     # tables it uses.
     "quickjs-oxide-core",
@@ -27,7 +27,9 @@ if set(packages) != expected_packages:
 # on nothing.
 expected_dependencies = {
     "quickjs-oxide": {"quickjs-oxide-core", "quickjs-oxide-regexp"},
-    "quickjs-oxide-host": {"quickjs-oxide"},
+    "quickjs-oxide-host": {"quickjs-oxide", "quickjs-oxide-core"},
+    "quickjs-oxide-cli-rt": {"quickjs-oxide-core", "quickjs-oxide-host"},
+    "quickjs-oxide-qjsc": {"quickjs-oxide"},
     "quickjs-oxide-web-host": {"quickjs-oxide"},
     "quickjs-oxide-cli": {"quickjs-oxide", "quickjs-oxide-host"},
     "quickjs-oxide-web": {"quickjs-oxide", "quickjs-oxide-web-host"},
@@ -77,10 +79,13 @@ for name, expected in {
         "main_thread_stack_probe",
         "parser_stack_depth",
         "rust_only",
+        "script_image",
         "spread_operand",
         "unsupported_diagnostics",
     },
     "quickjs-oxide-cli": {"cli", "oracle"},
+    "quickjs-oxide-qjsc": {"qjsc"},
+    "quickjs-oxide-cli-rt": {"runtime"},
 }.items():
     targets = [t for t in packages[name]["targets"] if t.get("kind") == ["test"]]
     if {t["name"] for t in targets} != expected or any(t.get("required-features") for t in targets):

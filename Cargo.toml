@@ -20,7 +20,7 @@ workspace = true
 
 [dependencies]
 # The engine (#122): the lowering's target and the API's runtime.
-oxide-core = { workspace = true }
+oxide-core = { workspace = true, features = ["image-encode"] }
 # The regular-expression engine and Unicode tables.
 oxide-regexp = { workspace = true }
 num-bigint = { workspace = true }
@@ -52,7 +52,7 @@ name = "main_thread_stack_probe"
 harness = false
 
 [workspace]
-members = ["adapters/native", "adapters/web", ".", "apps/cli", "apps/web", "conformance/test262", "core", "regexp"]
+members = ["adapters/native", "adapters/web", ".", "apps/cli", "apps/cli-rt", "apps/qjsc", "apps/web", "conformance/test262", "core", "regexp"]
 default-members = [".", "apps/cli"]
 resolver = "3"
 
@@ -63,8 +63,7 @@ rust-version = "1.99"
 license = "MIT"
 repository = "https://github.com/pocket-nexus/quickjs-oxide"
 homepage = "https://quickjs-oxide.pocket.nexus/"
-# The release workflow publishes every member except the web packages and
-# the Test262 runner to crates.io.
+# The web packages, image tools and Test262 runner opt out of publishing.
 publish = true
 
 [workspace.dependencies]

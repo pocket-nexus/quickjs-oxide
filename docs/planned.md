@@ -99,7 +99,7 @@ The "controlled workloads under PSP-class memory" of #122's exit are: the 37 sui
 | **code image** (`.oxc`) | the lowered units of one script or module graph, with their constants by value (atoms by text, numbers, BigInt digits, regular expressions as source and flags), no heap state | any runtime of the same build, by interning the constants and publishing the units | parsing, compiling and lowering the source; the front end need not be on the device |
 | **heap snapshot** (`.oxs`) | every arena, the value heap, the atom table, the shapes, the realm, the code store and the regular-expression store of a runtime at a quiescent point | a new runtime, in place of `Runtime::new` and whatever setup scripts ran before the snapshot | the realm's initialization (about 3.1 M instructions) and the program's own setup |
 
-A device port compiles on the host (`qjs --compile`) and ships images; in a build without a compile host, `eval`, the `Function` constructors and dynamic `import()` of source throw `InternalError: no compiler`, an entry the [deviation ledger](deviations.md) gains for such builds. A port that wants a warm start ships a snapshot of the realm plus its framework.
+The [first implementation](code-images.md) covers classic scripts via `qjsc`, `qjs-rt` and the core loader. It preserves the core's existing errors for unavailable dynamic source and modules. The module graph, integrated `qjs` options and warm-start snapshots below remain proposals.
 
 ### 4.2 Position independence and the format
 

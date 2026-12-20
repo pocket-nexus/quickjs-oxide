@@ -27,6 +27,8 @@ oxide-regexp = { workspace = true }
 
 [features]
 default = []
+# The host compiler exports code. Loading only needs the default core.
+image-encode = []
 # Collects before every allocation.
 gc-stress = []
 # Counts inline-cache hits and misses per kind and site.

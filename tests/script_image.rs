@@ -1,0 +1,290 @@
+use oxide_core::bytecode::image::{ImageError, LoadError, ScriptImage};
+use oxide_core::{Runtime, RuntimeOptions, Value};
+use quickjs_oxide::engine::api::image::compile_script_image;
+
+#[test]
+fn image_relocates_literals_onto_a_fresh_host_and_runs_jobs() {
+    let source = br#"
+        let first;
+        function tag(strings) {
+            if (first === undefined) first = strings;
+            if (first !== strings || !Object.isFrozen(strings.raw) || !Object.isFrozen(strings))
+                throw "template identity or descriptors";
+            return strings[0] === undefined && strings.raw[0] === "\\unicode";
+        }
+        function work(n) {
+            try {
+                if (!/a+/i.test("Aa")) throw 1;
+                return () => n + hostInput + (1n << 65n === 36893488147419103232n ? 1 : 0);
+            } catch (err) { return () => -1; }
+        }
+        function template() { return tag`\unicode`; }
+        let computed = work(10);
+        Promise.resolve().then(() => {
+            globalThis.result = template() && template() && "\uD800".charCodeAt(0) === 55296
+                && /return/.test(work.toString()) ? computed() : -2;
+        });
+    "#;
+    let image = compile_script_image(source, "bundle.js").unwrap();
+    assert_eq!(image, compile_script_image(source, "bundle.js").unwrap());
+
+    let mut runtime = Runtime::new(RuntimeOptions::default()).unwrap();
+    let scratch = compile_script_image(
+        b"globalThis.unrelatedName = 'unrelated literal';",
+        "other.js",
+    )
+    .unwrap();
+    let scratch = runtime.load_image(&scratch).unwrap();
+    runtime.run_script(scratch).unwrap();
+
+    let cx = &mut runtime.native_cx();
+    let global = cx.global_object();
+    let receiver = Value::object(global);
+    let input = cx.heap_mut().property_key("hostInput").unwrap();
+    assert!(cx.set(global, input, Value::int32(31), receiver).unwrap());
+
+    let script = ScriptImage::decode(&image)
+        .unwrap()
+        .instantiate(&mut runtime)
+        .unwrap();
+    runtime.run_script(script).unwrap();
+    runtime.run_jobs().unwrap();
+    let cx = &mut runtime.native_cx();
+    let result = cx.heap_mut().property_key("result").unwrap();
+    assert_eq!(
+        cx.get(global, result, receiver).unwrap().as_int32(),
+        Some(42)
+    );
+}
+
+#[test]
+fn rejects_corrupt_or_incompatible_images_before_publication() {
+    let image = compile_script_image(b"globalThis.flag = 1;", "bundle.js").unwrap();
+    let mut runtime = Runtime::new(RuntimeOptions::default()).unwrap();
+    for end in 0..image.len() {
+        assert!(matches!(
+            runtime.load_image(&image[..end]),
+            Err(LoadError::Rejected(_))
+        ));
+    }
+    for index in 0..image.len() {
+        let mut corrupt = image.clone();
+        corrupt[index] ^= 1;
+        assert!(matches!(
+            runtime.load_image(&corrupt),
+            Err(LoadError::Rejected(_))
+        ));
+    }
+    let mut old = image;
+    old[4] = 1;
+    assert!(matches!(
+        runtime.load_image(&old),
+        Err(LoadError::Rejected(ImageError::Version(1)))
+    ));
+    assert!(runtime.code().is_empty());
+}
+
+#[test]
+fn execution_failure_occurs_after_successful_admission() {
+    let image = compile_script_image(b"globalThis.ran = 1; throw 42;", "bundle.js").unwrap();
+    let mut runtime = Runtime::new(RuntimeOptions::default()).unwrap();
+    let script = runtime.load_image(&image).unwrap();
+    assert_eq!(
+        runtime.run_script(script).unwrap_err().0.as_int32(),
+        Some(42)
+    );
+    let cx = &mut runtime.native_cx();
+    let object = cx.global_object();
+    let ran = cx.heap_mut().property_key("ran").unwrap();
+    assert_eq!(
+        cx.get(object, ran, Value::object(object))
+            .unwrap()
+            .as_int32(),
+        Some(1)
+    );
+}
+
+#[test]
+fn compact_positions_preserve_the_source_backtrace() {
+    use quickjs_oxide::engine::api::image::compile_script_for_runtime;
+
+    let source = br#"
+      function outer() {
+          const action = () => {
+              throw new Error("position");
+          };
+          return action();
+      }
+      outer();
+    "#;
+    let image = compile_script_image(source, "bundle.js").unwrap();
+    let mut runtime = Runtime::new(RuntimeOptions::default()).unwrap();
+    let script = runtime.load_image(&image).unwrap();
+    let error = runtime.run_script(script).unwrap_err();
+    let image_trace = runtime.thrown_summary(error.0).unwrap().stack.unwrap();
+
+    let mut runtime = Runtime::new(RuntimeOptions::default()).unwrap();
+    let script = compile_script_for_runtime(&mut runtime, source, "bundle.js").unwrap();
+    let error = runtime.run_script(script).unwrap_err();
+    let source_trace = runtime.thrown_summary(error.0).unwrap().stack.unwrap();
+    assert!(image_trace.contains("bundle.js:4"));
+    assert_eq!(image_trace, source_trace);
+}
+
+fn run_in(runtime: &mut Runtime, bytes: &[u8]) -> Value {
+    let script = runtime.load_image(bytes).unwrap();
+    runtime.run_script(script).unwrap()
+}
+
+#[test]
+fn no_compile_host_keeps_non_string_eval_and_rejects_dynamic_source() {
+    // Coercion and exceptions from constructor arguments still precede
+    // the request for a compiler. Dynamic import reports through its job.
+    let image = compile_script_image(
+        br#"
+        const expected = 'InternalError: unsupported: eval';
+        let caught = 0;
+        for (const make of [eval, Function, (async function(){}).constructor,
+            (function*(){}).constructor, (async function*(){}).constructor]) {
+            try { make('return 1') }
+            catch (e) { if (String(e) === expected) caught++ }
+        }
+        try { Function({toString() { throw 5 }}); } catch (e) { caught += e; }
+        const obj = {};
+        if (eval(obj) !== obj || caught !== 10) throw caught;
+        import('./missing.js').catch(e => { globalThis.rejection = String(e); });
+        42;
+    "#,
+        "dynamic.js",
+    )
+    .unwrap();
+    let mut rt = Runtime::new(RuntimeOptions::default()).unwrap();
+    assert_eq!(run_in(&mut rt, &image).as_int32(), Some(42));
+    assert!(rt.has_pending_jobs());
+    rt.run_jobs().unwrap();
+    let check = compile_script_image(
+        b"rejection === 'InternalError: unsupported: modules'",
+        "after.js",
+    )
+    .unwrap();
+    assert_eq!(run_in(&mut rt, &check), Value::TRUE);
+}
+
+#[test]
+fn the_host_may_still_supply_dynamic_compilation() {
+    use quickjs_oxide::engine::api::image::install_dynamic_compiler;
+    let mut rt = Runtime::new(RuntimeOptions::default()).unwrap();
+    install_dynamic_compiler(&mut rt);
+    let image = compile_script_image(b"eval('40') + Function('return 2')()", "dynamic.js").unwrap();
+    assert_eq!(run_in(&mut rt, &image).as_int32(), Some(42));
+}
+
+#[test]
+fn failed_loads_publish_nothing_and_the_same_runtime_can_retry() {
+    use oxide_core::{HeapError, RuntimeConfig};
+    let mut rt = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
+    let small = compile_script_image(b"() => 42", "live.js").unwrap();
+    let original = run_in(&mut rt, &small);
+    let handle = rt.hold(original);
+    rt.heap_mut().collect();
+    let before = rt.memory_report();
+    // One failure while interning and one late failure while making room
+    // for caches, after a complete closure tree has been staged.
+    let large = format!(
+        "function entry() {{return '{}'}} entry()",
+        "z".repeat(65536)
+    );
+    let sites = format!(
+        "function child(x) {{ {} return 42 }} child({{}})",
+        "x.prop;".repeat(220)
+    );
+    for source in [large, sites] {
+        let image = compile_script_image(source.as_bytes(), "too-big.js").unwrap();
+        rt.heap_mut().gc_mut().limits.max_bytes = before.reserved_bytes() + 2048;
+        for _ in 0..3 {
+            assert_eq!(
+                rt.load_image(&image),
+                Err(LoadError::Heap(HeapError::OutOfMemory))
+            );
+            rt.heap_mut().collect();
+            let after = rt.memory_report();
+            assert_eq!(after.code.static_units, before.code.static_units);
+            assert_eq!(after.ic_entries, before.ic_entries);
+            assert_eq!(after.pinned_atoms, before.pinned_atoms);
+            assert_eq!(after.bytecode.live, before.bytecode.live);
+            assert_eq!(after.strings.live, before.strings.live);
+            assert_eq!(
+                rt.call(rt.held(handle), Value::UNDEFINED, &[])
+                    .unwrap()
+                    .as_int32(),
+                Some(42)
+            );
+        }
+    }
+    rt.heap_mut().gc_mut().limits.max_bytes = usize::MAX;
+    rt.release(handle);
+    assert_eq!(
+        run_in(&mut rt, &compile_script_image(b"40+2", "retry.js").unwrap()).as_int32(),
+        Some(42)
+    );
+}
+
+#[test]
+fn strips_only_the_requested_debug_data_and_preserves_primitive_bits() {
+    use quickjs_oxide::engine::api::image::{DebugInfoMode, compile_script_image_with_debug};
+    for mode in [
+        DebugInfoMode::Full,
+        DebugInfoMode::StripSource,
+        DebugInfoMode::StripDebug,
+    ] {
+        let image = compile_script_image_with_debug(
+            br#"
+            function f(v) { return v + 1.25; }
+            if (!Object.is(-0, -0.0) || 1 / -0 !== -Infinity || f(0.75) !== 2) throw 1;
+            if (-0x10000000000000000000000000n >= -2n || 0n !== BigInt(0)) throw 2;
+            if ('\u4e2d\udbff'.charCodeAt(1) !== 0xdbff) throw 3;
+            42;
+        "#,
+            "strip.js",
+            mode,
+        )
+        .unwrap();
+        let mut rt = Runtime::new(RuntimeOptions::default()).unwrap();
+        assert_eq!(run_in(&mut rt, &image).as_int32(), Some(42));
+        let report = rt.memory_report().code;
+        assert_eq!(report.source_bytes != 0, mode == DebugInfoMode::Full);
+        assert_eq!(
+            report.position_bytes != 0,
+            mode != DebugInfoMode::StripDebug
+        );
+    }
+}
+
+#[test]
+fn one_image_relocates_in_two_realms_with_distinct_keys_and_children() {
+    let source = br#"
+        class Boxed { #n = 1; read() { return this.#n } }
+        function outer(n) {
+            return a => b => n + a + b + new Boxed().read();
+        }
+        const table = { 42: 'ok', named: outer(34)(3) };
+        table[42] === 'ok' ? table.named(4) : 0;
+    "#;
+    let image = compile_script_image(source, "children.js").unwrap();
+    for n in 0..3 {
+        let mut rt = Runtime::new(RuntimeOptions::default()).unwrap();
+        for i in 0..n {
+            let preload =
+                format!("function other{i}() {{ return {{ unique{i}: 'seed{i}' }} }} other{i}();");
+            run_in(
+                &mut rt,
+                &compile_script_image(preload.as_bytes(), "seed.js").unwrap(),
+            );
+        }
+        let entry = rt.load_image(&image.clone()).unwrap();
+        let held = rt.hold(Value::object(entry));
+        rt.heap_mut().collect();
+        assert_eq!(rt.run_script(entry).unwrap().as_int32(), Some(42));
+        rt.release(held);
+    }
+}

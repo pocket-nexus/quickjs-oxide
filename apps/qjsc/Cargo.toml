@@ -1,0 +1,19 @@
+[package]
+name = "quickjs-oxide-qjsc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Offline compiler for quickjs-oxide classic script images"
+
+[lints]
+workspace = true
+
+[dependencies]
+quickjs-oxide = { workspace = true }
+
+[[bin]]
+name = "qjsc"
+path = "src/main.rs"
