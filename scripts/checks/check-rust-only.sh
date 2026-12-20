@@ -144,7 +144,7 @@ fi
 # QuickJS packages. All workspace source remains covered by the product-input
 # scans above.
 filter_status=0
-rg -v -F -e "($root)" -e "($root/core)" -e "($root/regexp)" -e "($root/adapters/native)" -e "($root/adapters/web)" -e "($root/apps/cli)" -e "($root/apps/web)" -e "($root/conformance/test262)" "$tmp_dir/cargo-tree" \
+rg -v -F -e "($root)" -e "($root/core)" -e "($root/regexp)" -e "($root/adapters/native)" -e "($root/adapters/web)" -e "($root/apps/cli)" -e "($root/apps/cli-rt)" -e "($root/apps/qjsc)" -e "($root/apps/web)" -e "($root/conformance/test262)" "$tmp_dir/cargo-tree" \
     >"$tmp_dir/external-cargo-tree" || filter_status=$?
 if (( filter_status > 1 )); then
     echo "error: could not filter the repository's workspace crate" >&2
@@ -154,6 +154,16 @@ fi
 check_matches "QuickJS wrapper in the resolved Cargo dependency graph" -n -i \
     '^[1-9][0-9]*[^[:space:]]*(quick[-_]?js|rquickjs|qjs[-_]?sys)[^[:space:]]*[[:space:]]+v' \
     "$tmp_dir/external-cargo-tree"
+
+# Inspect the device driver in isolation. Building the workspace together
+# would unify the default features of the native adapter with qjs's.
+if [[ -f "$root/apps/cli-rt/Cargo.toml" ]]; then
+    CARGO_TERM_COLOR=never cargo tree --locked -p quickjs-oxide-cli-rt \
+        --target all --edges normal,build --prefix none --format '{p}' \
+        >"$tmp_dir/runtime-tree"
+    check_matches "JavaScript source compiler in qjs-rt" -n \
+        '^quickjs-oxide[[:space:]]+v' "$tmp_dir/runtime-tree"
+fi
 
 if (( violations != 0 )); then
     printf '\nrust-only gate failed: %d violation categor%s found\n' \

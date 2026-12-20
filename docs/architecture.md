@@ -1,6 +1,6 @@
 # Workspace architecture
 
-The engine is three crates. `quickjs-oxide-core` (`core/`) holds the register bytecode, the heap and its collector, the loop that runs the bytecode, the builtins and the runtime that holds them. `quickjs-oxide-regexp` (`regexp/`) is the regular-expression engine and the Unicode tables. The root crate `quickjs-oxide` (`src/`) holds what the core does not: the front end that parses JavaScript into QuickJS-shaped stack code, the register lowering that turns that code into the core's register code, and the embedding API over the core. The command line, the WebAssembly build, the host adapters and the Test262 runner use the engine only through that API. The core's design record, with its rooting rule and its module layout, is [`core/README.md`](../core/README.md).
+The engine is three crates. `quickjs-oxide-core` (`core/`) holds the register bytecode, the heap and its collector, the loop that runs the bytecode, the builtins and the runtime that holds them. `quickjs-oxide-regexp` (`regexp/`) is the regular-expression engine and the Unicode tables. The root crate `quickjs-oxide` (`src/`) holds what the core does not: the front end that parses JavaScript into QuickJS-shaped stack code, the register lowering that turns that code into the core's register code, and the embedding API over the core. The ordinary command line, WebAssembly build and Test262 runner use that API. The runtime-only driver and its native host use the core directly. The core's design record, with its rooting rule and its module layout, is [`core/README.md`](../core/README.md).
 
 ## Crates
 
@@ -12,12 +12,14 @@ The three engine crates and the workspace members that consume them:
 | `quickjs-oxide-regexp` | `regexp/` | nothing | pattern compilation and matching over UTF-16 code units; the checksum-pinned Unicode 17 tables |
 | `quickjs-oxide` | `src/` | `quickjs-oxide-core`, `quickjs-oxide-regexp`, `num-bigint`, `num-traits` | the front end, the register lowering, the embedding API |
 | `quickjs-oxide-cli` | `apps/cli` | the root crate, `quickjs-oxide-host` | the `qjs` binary |
+| `quickjs-oxide-qjsc` | `apps/qjsc` | the root crate | offline classic script compiler |
+| `quickjs-oxide-cli-rt` | `apps/cli-rt` | `quickjs-oxide-core`, `quickjs-oxide-host` without its `api` feature | [runtime-only image driver](code-images.md) |
 | `quickjs-oxide-web` | `apps/web` | the root crate, `quickjs-oxide-web-host` | the WebAssembly bindings the site runs |
-| `quickjs-oxide-host` | `adapters/native` | the root crate | `SystemHost`: the system clock and the TZif/POSIX time-zone rules |
+| `quickjs-oxide-host` | `adapters/native` | `quickjs-oxide-core`, optionally the root crate | `SystemHost`: the system clock and the TZif/POSIX time-zone rules |
 | `quickjs-oxide-web-host` | `adapters/web` | the root crate | `WebHost`: the browser's clock, time zone and random source |
 | `quickjs-oxide-test262` | `conformance/test262` | the root crate | the process-isolated `run-test262` runner |
 
-The core's and the regular-expression crate's libraries are named `oxide_core` and `oxide_regexp` in Rust code. Every crate but the two web packages and the Test262 runner is published to crates.io ([releases](release.md)).
+The core's and the regular-expression crate's libraries are named `oxide_core` and `oxide_regexp` in Rust code. Every crate but the two web packages, the image tools and the Test262 runner is published to crates.io ([releases](release.md)).
 
 Dependencies point one way: `quickjs-oxide-core` depends only on `quickjs-oxide-regexp`, the allocation-only `hashbrown` table backend and the pinned `libm` math backend, has `#![forbid(unsafe_code)]` and reaches the platform through its `Host` trait. Its public `FxHashMap`/`FxHashSet` aliases retain the existing hasher and seed, including for the front end. Platform-libm last bits are not part of the transcendental-result contract; exact conversion and formatting algorithms remain engine-owned. `num-bigint` and `num-traits` serve the front end's BigInt literals and the API's `JsBigInt`.
 

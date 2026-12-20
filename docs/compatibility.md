@@ -99,5 +99,5 @@ the behavior open, and any difference from the specification, is a defect.
 | CLI options `--strict`, `-I`/`--include`, `--memory-limit`, `--stack-size` | Not yet supported |
 | `Worker` | Not yet supported |
 | `bjson` object serialization and compiled bytecode files | Not yet supported |
-| `qjsc` compiler | Not yet supported |
+| `qjsc` compiler | [Oxide classic script images](code-images.md) only. Upstream C output and bytecode interchange remain unsupported. |
 | C API, shared library and native C modules | The Rust embedding API provides the equivalents (host functions, host objects, native modules, interrupts, buffers); no C ABI |

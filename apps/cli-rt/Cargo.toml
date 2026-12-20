@@ -1,0 +1,24 @@
+[package]
+name = "quickjs-oxide-cli-rt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Runtime-only driver for precompiled quickjs-oxide scripts"
+
+[lints]
+workspace = true
+
+[dependencies]
+oxide-core = { workspace = true }
+# Keep source compilation and the std embedding API off the runtime path.
+quickjs-oxide-host = { path = "../../adapters/native", default-features = false }
+
+[[bin]]
+name = "qjs-rt"
+path = "src/main.rs"
+
+[dev-dependencies]
+quickjs-oxide = { workspace = true }
