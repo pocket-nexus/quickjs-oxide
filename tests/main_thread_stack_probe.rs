@@ -12,10 +12,10 @@
 //!
 //! Modes:
 //! * default (no marker) — run the full 18-case matrix: RLIMIT_STACK 4096 and
-//!   8192 KiB plus `unlimited`, crossed with native recursion depths 0, 1, 2,
-//!   4, 8 and 16 (~64 KiB per frame). Every row must exit 0, print exactly
-//!   `SyntaxError:stack overflow` on stdout, and emit no stderr. This is what
-//!   `cargo test` executes.
+//!   8192 KiB, then the hard limit on macOS or `unlimited` elsewhere. Each
+//!   runs at native recursion depths 0, 1, 2, 4, 8 and 16 (~64 KiB per frame).
+//!   Every row must exit 0, print exactly `SyntaxError:stack overflow` on
+//!   stdout, and emit no stderr. This is what `cargo test` executes.
 //! * child (env `QJS_OXIDE_MAIN_THREAD_STACK_PROBE_CHILD=1`) — run one probe
 //!   on the main thread:
 //!   - `native F N` — warm up with a shallow eval near the top of the main
@@ -42,7 +42,14 @@ use std::time::{Duration, Instant};
 
 const CHILD_ENV: &str = "QJS_OXIDE_MAIN_THREAD_STACK_PROBE_CHILD";
 const PARSE_DEPTH: usize = 6000;
-const STACK_LIMITS: &[&str] = &["4096", "8192", "unlimited"];
+// macOS caps the main stack. Bash resolves `hard` to the inherited ceiling.
+// Linux must still exercise the parser's explicit unlimited-stack branch.
+const MAX_STACK_LIMIT: &str = if cfg!(target_os = "macos") {
+    "hard"
+} else {
+    "unlimited"
+};
+const STACK_LIMITS: &[&str] = &["4096", "8192", MAX_STACK_LIMIT];
 const NATIVE_FRAMES: &[&str] = &["0", "1", "2", "4", "8", "16"];
 const ROW_TIMEOUT: Duration = Duration::from_secs(60);
 
