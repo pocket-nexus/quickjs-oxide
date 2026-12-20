@@ -3600,7 +3600,7 @@ fn suspend_op(
             } else {
                 (InternalTag::Generator, Value::UNDEFINED)
             };
-            let record = suspend::new_record(cx, tag, prototype, frame.function, aux)?;
+            let record = suspend::new_record(cx, tag, prototype, frame, unit, aux)?;
             suspend::save_frame(cx, frame, unit, pc as u32, record, suspend::START);
             Ok(finish_return(cx, Value::object(record)))
         }
@@ -3613,7 +3613,8 @@ fn suspend_op(
                 cx,
                 InternalTag::AsyncFunction,
                 object_prototype,
-                frame.function,
+                frame,
+                unit,
                 Value::object(promise),
             );
             cx.heap.roots().pop_one();

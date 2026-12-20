@@ -24,6 +24,7 @@ use super::native::CallSite;
 use super::{Cx, Throw, error};
 use crate::PropertyKey;
 use crate::builtins::{Native, native_closure, native_data};
+use crate::heap::growth::Growth;
 use crate::heap::object::{InternalData, InternalTag, ObjectKind, flags};
 use crate::runtime::Intrinsic;
 use crate::value::{ObjectId, ScopeId, Value};
@@ -240,6 +241,39 @@ pub struct ModuleData {
 }
 
 impl ModuleData {
+    pub(crate) fn owned_bytes(&self) -> usize {
+        let tables = &self.tables;
+        let mut bytes = size_of::<Self>()
+            + self.name.capacity()
+            + (self.requested.capacity() + self.async_parents.capacity()) * size_of::<ObjectId>()
+            + tables.bindings.capacity() * size_of::<ModuleBinding>()
+            + tables.requests.capacity() * size_of::<ModuleRequest>()
+            + tables.imports.capacity() * size_of::<ModuleImport>()
+            + tables.exports.capacity() * size_of::<ModuleExport>()
+            + tables.star_exports.capacity() * size_of::<u32>()
+            + tables.initializers.capacity() * size_of::<ModuleInitializer>();
+        for request in &tables.requests {
+            bytes += request.specifier.capacity()
+                + request.attributes.capacity() * size_of::<(String, String)>();
+            for (name, value) in &request.attributes {
+                bytes += name.capacity() + value.capacity();
+            }
+        }
+        for import in &tables.imports {
+            bytes += import.name.as_ref().map_or(0, String::capacity);
+        }
+        for export in &tables.exports {
+            bytes += export.name.capacity();
+            if let ExportTarget::Indirect {
+                name: Some(name), ..
+            } = &export.target
+            {
+                bytes += name.capacity();
+            }
+        }
+        bytes
+    }
+
     /// The module records this one names: its loaded requests, its async
     /// parents and its cycle root.
     pub(crate) fn links(&self) -> impl Iterator<Item = ObjectId> + '_ {
@@ -363,7 +397,6 @@ fn load_inner(
     created.push((name.to_owned(), module));
     // The requested modules, depth first.
     let requests = data(cx, module).tables.requests.clone();
-    let mut requested = Vec::with_capacity(requests.len());
     for request in &requests {
         let normalized = (host.normalize)(
             &mut Compiler::new(cx.heap, cx.static_code, cx.realm),
@@ -372,11 +405,10 @@ fn load_inner(
             &request.attributes,
         );
         let normalized = normalized.map_err(|failure| compile_error(cx, failure))?;
-        requested.push(load_inner(cx, &normalized, &request.attributes, created)?);
+        let required = load_inner(cx, &normalized, &request.attributes, created)?;
+        data_mut(cx, module).requested.push(required);
     }
-    let record = data_mut(cx, module);
-    record.requested = requested;
-    record.status = Status::Unlinked;
+    data_mut(cx, module).status = Status::Unlinked;
     Ok(module)
 }
 
@@ -546,11 +578,15 @@ fn create(
     slots[ENVIRONMENT] = Value::object(scope.object());
     slots[FUNCTION] = source.function.map_or(Value::UNDEFINED, Value::object);
     slots[ERROR] = Value::EMPTY;
+    let mut requested = Vec::new();
+    requested
+        .try_reserve_exact(source.tables.requests.len())
+        .map_err(|_| error::oom(cx.realm))?;
     let record = ModuleData {
         name: name.to_owned(),
         tables: source.tables,
         status: Status::Loading,
-        requested: Vec::new(),
+        requested,
         dfs_index: 0,
         dfs_ancestor_index: 0,
         async_evaluation: None,
@@ -1025,6 +1061,18 @@ fn inner_evaluate(
             }
         }
         if data(cx, required).async_evaluation.is_some() {
+            let parents = &data(cx, required).async_parents;
+            let growth = Growth::for_len(parents, parents.len() + 1);
+            if growth.bytes != 0 {
+                // Both modules are roots in the module registry.
+                cx.heap
+                    .charge(growth.bytes, &[])
+                    .map_err(|error| error::heap_error(cx, error))?;
+                growth
+                    .reserve(&mut data_mut(cx, required).async_parents)
+                    .map_err(|error| error::heap_error(cx, error))?;
+                cx.heap.payloads.internals.adjust_extra(0, growth.bytes);
+            }
             data_mut(cx, module).pending_async_dependencies += 1;
             data_mut(cx, required).async_parents.push(module);
         }

@@ -12,6 +12,7 @@ pub mod bigint;
 pub mod buffer;
 pub mod code;
 pub mod gc;
+pub(crate) mod growth;
 pub(crate) mod hash;
 pub mod object;
 pub mod report;
@@ -28,6 +29,7 @@ use self::arena::Arena;
 use self::atom::{AtomTable, KEY_INDEX_LIMIT, PropertyKey};
 use self::bigint::BigIntRecord;
 use self::gc::{GcState, Handles, HeapLimits, RootStack, Roots};
+use self::growth::Growth;
 use self::hash::FxHashMap;
 use self::object::{
     FunctionBytecode, FunctionRecord, Internal, InternalData, InternalTag, NONE, ObjectHeader,
@@ -465,13 +467,14 @@ impl Heap {
             slot_capacity,
             slots,
             extra_flags,
-            data.buffer_bytes(),
+            slots.len(),
+            data.owned_bytes(),
             || data,
         )
     }
 
-    /// Reserve a buffer's storage together with its object and internal
-    /// record at one safepoint, before allocating the payload.
+    /// Admit the object, record, internal slot capacity and payload at one
+    /// safepoint. A suspended frame reserves its entire register window here.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn alloc_internal_with(
         &mut self,
@@ -481,30 +484,43 @@ impl Heap {
         slot_capacity: u32,
         slots: &[Value],
         extra_flags: u8,
-        buffer_bytes: usize,
+        internal_capacity: usize,
+        data_bytes: usize,
         make_data: impl FnOnce() -> InternalData,
     ) -> Result<ObjectId, HeapError> {
         debug_assert!(kind.has_internal());
-        let mut keep = Vec::with_capacity(slots.len() + 1);
-        keep.push(prototype.map_or(Value::UNDEFINED, Value::object));
-        keep.extend_from_slice(slots);
+        debug_assert!(internal_capacity >= slots.len());
         let need = Need {
             objects: 1,
             shapes: 1,
             internals: 1,
             values: [slot_capacity, 0],
-            extra: slots.len() * 8 + buffer_bytes,
+            extra: internal_capacity
+                .checked_mul(size_of::<Value>())
+                .and_then(|n| n.checked_add(data_bytes))
+                .ok_or(HeapError::OutOfMemory)?,
             ..Need::default()
         };
-        self.safepoint(&need, &keep)?;
+        self.roots
+            .stack
+            .push(prototype.map_or(Value::UNDEFINED, Value::object));
+        let result = self.safepoint(&need, slots);
+        self.roots.stack.pop_one();
+        result?;
+        let mut owned = Vec::new();
+        owned
+            .try_reserve_exact(internal_capacity)
+            .map_err(|_| HeapError::OutOfMemory)?;
+        owned.extend_from_slice(slots);
         let data = make_data();
-        debug_assert_eq!(data.buffer_bytes(), buffer_bytes);
+        debug_assert_eq!(data.owned_bytes(), data_bytes);
         let shape = self.root_shape(prototype, kind);
         let range = self.values.alloc_slots(slot_capacity, &mut self.gc.room);
+        self.payloads.buffer_bytes += data.buffer_bytes();
         let payload = self.payloads.internals.alloc(
             Internal {
                 tag,
-                slots: slots.to_vec(),
+                slots: owned,
                 data,
             },
             &mut self.gc.room,
@@ -528,9 +544,9 @@ impl Heap {
         self.payloads.internals.get(header.payload)
     }
 
-    /// Access a record in place. Do not resize or replace a buffer here.
-    /// Its capacity is tracked by the arena. Use the buffer operations on
-    /// [`crate::NativeCx`] to keep the reservation in sync.
+    /// Access a record in place. Keep slot and payload capacities unchanged.
+    /// Use [`Heap::push_internal_slot`] or the buffer operations on
+    /// [`crate::NativeCx`] for checked growth.
     #[inline]
     pub fn internal_mut(&mut self, object: ObjectId) -> &mut Internal {
         let header = self.objects.get(object.0);
@@ -559,21 +575,28 @@ impl Heap {
         self.internal_mut(object).slots[slot] = value;
     }
 
-    /// Appends `value` to the internal slots of `object` (a collection's
-    /// entries, a promise's reactions), charging the growth to the trigger.
+    /// Appends `value` to the internal slots of `object`.
     pub fn push_internal_slot(&mut self, object: ObjectId, value: Value) -> Result<(), HeapError> {
-        let internal = self.internal(object);
-        if internal.slots.len() == internal.slots.capacity() {
-            let extra = internal.slots.capacity().max(4) * 8;
-            self.safepoint(
-                &Need {
-                    extra,
-                    ..Need::default()
-                },
-                &[Value::object(object), value],
-            )?;
+        self.extend_internal_slots(object, &[value])
+    }
+
+    /// Grow for the entire request or leave every slot alone.
+    pub(crate) fn extend_internal_slots(
+        &mut self,
+        object: ObjectId,
+        values: &[Value],
+    ) -> Result<(), HeapError> {
+        let slots = &self.internal(object).slots;
+        let growth = Growth::for_len(slots, slots.len() + values.len());
+        if growth.bytes != 0 {
+            self.roots.stack.push(Value::object(object));
+            let result = self.charge(growth.bytes, values);
+            self.roots.stack.pop_one();
+            result?;
+            growth.reserve(&mut self.internal_mut(object).slots)?;
+            self.payloads.internals.adjust_extra(0, growth.bytes);
         }
-        self.internal_mut(object).slots.push(value);
+        self.internal_mut(object).slots.extend_from_slice(values);
         Ok(())
     }
 

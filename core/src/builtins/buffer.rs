@@ -163,6 +163,7 @@ pub(crate) fn alloc_buffer(
             0,
             &[],
             0,
+            0,
             size_of::<Buffer>() + reserve,
             || {
                 let buffer = if shared {
@@ -206,6 +207,7 @@ pub(crate) fn new_static_array_buffer(
             0,
             &[],
             0,
+            0,
             size_of::<Buffer>(),
             || InternalData::Buffer(Box::new(buffer)),
         )
@@ -230,7 +232,7 @@ pub(crate) fn detach(cx: &mut Cx<'_>, value: Value) -> Result<(), Throw> {
             let capacity = buffer.owned_bytes();
             buffer.store = Store::Owned(Vec::new());
             buffer.detached = true;
-            cx.heap.payloads.internals.adjust_extra(capacity, 0);
+            cx.heap.payloads.resize_buffer(capacity, 0);
             Ok(())
         }
         _ => Err(error::type_error(cx, "not an ArrayBuffer")),
@@ -386,7 +388,7 @@ fn resize_owned(cx: &mut Cx<'_>, object: ObjectId, len: usize) -> Result<(), Thr
     }
     bytes.resize(len, 0);
     let new = bytes.capacity();
-    cx.heap.payloads.internals.adjust_extra(old, new);
+    cx.heap.payloads.resize_buffer(old, new);
     Ok(())
 }
 

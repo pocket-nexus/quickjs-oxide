@@ -58,30 +58,36 @@ pub(crate) fn set_state(cx: &mut Cx<'_>, object: ObjectId, state: u8) {
     }
 }
 
-/// A new activation record of `tag` for the running frame, whose function
-/// is `function`, with `aux` in its second slot.
+/// Reserve the register window once, before the record becomes visible.
+/// Every suspension of this activation saves the same window.
 pub(super) fn new_record(
     cx: &mut Cx<'_>,
     tag: InternalTag,
     prototype: ObjectId,
-    function: ObjectId,
+    frame: &Frame,
+    unit: &CodeUnit,
     aux: Value,
 ) -> Result<ObjectId, Throw> {
+    let registers = interp::frame_end(frame, unit) - frame.base;
     cx.heap
-        .alloc_internal(
+        .alloc_internal_with(
             ObjectKind::Builtin,
             tag,
             Some(prototype),
             0,
-            &[Value::object(function), aux],
-            InternalData::Frame(SavedFrame {
-                unit: 0,
-                bytecode: 0,
-                pc: 0,
-                argc: 0,
-                state: START,
-            }),
+            &[Value::object(frame.function), aux],
             0,
+            FRAME_SLOTS + registers as usize,
+            0,
+            || {
+                InternalData::Frame(SavedFrame {
+                    unit: 0,
+                    bytecode: 0,
+                    pc: 0,
+                    argc: 0,
+                    state: START,
+                })
+            },
         )
         .map_err(|error| error::heap_error(cx, error))
 }
@@ -104,6 +110,7 @@ pub(super) fn save_frame(
         .payloads
         .internals
         .get_mut(heap.objects.get(record.index()).payload);
+    debug_assert!(FRAME_SLOTS + registers.len() <= internal.slots.capacity());
     internal.slots.truncate(FRAME_SLOTS);
     internal.slots.extend_from_slice(registers);
     internal.data = InternalData::Frame(SavedFrame {

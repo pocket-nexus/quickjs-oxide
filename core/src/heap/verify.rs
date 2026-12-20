@@ -51,6 +51,28 @@ fn record<T: Record>(arena: &Arena<T>, name: &str, index: u32, edge: fmt::Argume
 impl Heap {
     /// Checks every edge of every live record, side table and root.
     pub(super) fn verify_edges(&self) {
+        // Independently recompute charges after every stress collection.
+        fn check<T: Record>(arena: &Arena<T>) {
+            let total: usize = arena
+                .live_indices()
+                .map(|index| arena.get(index).extra_bytes())
+                .sum();
+            assert_eq!(
+                arena.extra_bytes(),
+                total,
+                "stale {} storage",
+                core::any::type_name::<T>()
+            );
+        }
+        check(&self.shapes);
+        check(&self.payloads.internals);
+        let buffers: usize = self
+            .payloads
+            .internals
+            .live_indices()
+            .map(|index| self.payloads.internals.get(index).data.buffer_bytes())
+            .sum();
+        assert_eq!(self.payloads.buffer_bytes, buffers);
         self.verify_objects();
         self.verify_payloads();
         self.verify_code();

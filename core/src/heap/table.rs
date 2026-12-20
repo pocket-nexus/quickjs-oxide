@@ -12,6 +12,7 @@ use alloc::rc::{Rc, Weak};
 use alloc::vec::Vec;
 use core::cell::Cell;
 
+use super::growth::Growth;
 use super::object::InternalData;
 use super::{Heap, HeapError};
 use crate::value::{Kind, ObjectId, Value};
@@ -73,7 +74,9 @@ impl Table {
     }
 
     pub fn owned_bytes(&self) -> usize {
-        self.index.capacity() * 4 + self.hashes.capacity() * 4 + self.cursors.capacity() * 8
+        (self.index.capacity() + self.hashes.capacity()) * size_of::<u32>()
+            + self.cursors.capacity() * size_of::<Weak<Cell<u32>>>()
+            + self.cursors.len() * size_of::<Cell<u32>>()
     }
 
     fn insert_index(&mut self, hash: u32, entry: usize) {
@@ -87,7 +90,12 @@ impl Table {
 
     /// Rebuilds the index with room for `entries` entries.
     fn rebuild(&mut self, entries: usize, slots: &[Value]) {
+        if entries == 0 {
+            self.index.clear();
+            return;
+        }
         let buckets = (entries * 2).next_power_of_two().max(8);
+        debug_assert!(buckets <= self.index.capacity());
         self.index.clear();
         self.index.resize(buckets, VACANT);
         for entry in 0..self.hashes.len() {
@@ -222,7 +230,7 @@ impl Heap {
             return Ok(());
         }
         let hash = self.table_hash(key);
-        self.reserve_internal_slots(object, width, &[key, value])?;
+        self.reserve_table_entry(object, key, value)?;
         let internal = self.internal_mut(object);
         internal.slots.push(key);
         if width == 2 {
@@ -242,6 +250,61 @@ impl Heap {
             table.insert_index(hash, entry);
         }
         Ok(())
+    }
+
+    /// Reserve all three arrays before publishing any part of an entry.
+    /// GC can tombstone weak keys here, but cannot compact the arrays.
+    pub(crate) fn reserve_table_entry(
+        &mut self,
+        object: ObjectId,
+        key: Value,
+        value: Value,
+    ) -> Result<(), HeapError> {
+        let internal = self.internal(object);
+        let InternalData::Table(table) = &internal.data else {
+            unreachable!("a collection");
+        };
+        let entries = table.entries() + 1;
+        if entries <= table.hashes.capacity()
+            && entries * 2 <= table.index.capacity()
+            && internal.slots.len() + table.width <= internal.slots.capacity()
+        {
+            return Ok(());
+        }
+        self.grow_table(object, key, value)
+    }
+
+    #[inline(never)]
+    fn grow_table(&mut self, object: ObjectId, key: Value, value: Value) -> Result<(), HeapError> {
+        let internal = self.internal(object);
+        let table = self.table(object);
+        let entries = table.entries() + 1;
+        let buckets = (entries * 2)
+            .checked_next_power_of_two()
+            .ok_or(HeapError::OutOfMemory)?
+            .max(8);
+        let slots = Growth::for_len(&internal.slots, internal.slots.len() + table.width);
+        let hashes = Growth::for_len(&table.hashes, entries);
+        let index = Growth::for_len(&table.index, buckets);
+        let extra = slots
+            .bytes
+            .saturating_add(hashes.bytes)
+            .saturating_add(index.bytes);
+        self.charge(extra, &[Value::object(object), key, value])?;
+        let internal = self.internal_mut(object);
+        let before = internal.owned_bytes();
+        let InternalData::Table(table) = &mut internal.data else {
+            unreachable!("a collection");
+        };
+        // If the allocator rejects a later reserve, keep any spare capacity
+        // already obtained charged. No lengths or live entries have changed.
+        let result = slots
+            .reserve(&mut internal.slots)
+            .and_then(|()| hashes.reserve(&mut table.hashes))
+            .and_then(|()| index.reserve(&mut table.index));
+        let after = internal.owned_bytes();
+        self.payloads.internals.adjust_extra(before, after);
+        result
     }
 
     /// Deletes `key`; whether it was present.
@@ -292,12 +355,16 @@ impl Heap {
         };
         let width = table.width;
         let entries = table.hashes.len();
-        // `before[i]`: the live entries before entry `i`.
-        let mut before = Vec::with_capacity(entries + 1);
+        if entries == 0 {
+            return;
+        }
+        // The index holds at least twice as many buckets as entries. Reuse
+        // it for the live prefix counts until the rebuild below.
+        let before = &mut table.index;
         let mut kept = 0u32;
         let mut write = 0;
-        for entry in 0..entries {
-            before.push(kept);
+        for (entry, count) in before[..entries].iter_mut().enumerate() {
+            *count = kept;
             if !internal.slots[entry * width].is_empty() {
                 for offset in 0..width {
                     internal.slots[write * width + offset] = internal.slots[entry * width + offset];
@@ -307,7 +374,7 @@ impl Heap {
                 kept += 1;
             }
         }
-        before.push(kept);
+        before[entries] = kept;
         internal.slots.truncate(write * width);
         table.hashes.truncate(write);
         table.cursors.retain(|cursor| match cursor.upgrade() {
@@ -323,12 +390,21 @@ impl Heap {
     }
 
     /// A cursor at the first entry, moved by compactions.
-    pub(crate) fn table_cursor(&mut self, object: ObjectId) -> Rc<Cell<u32>> {
+    pub(crate) fn table_cursor(&mut self, object: ObjectId) -> Result<Rc<Cell<u32>>, HeapError> {
+        let cursors = &mut self.table_mut(object).cursors;
+        let old = cursors.len();
+        cursors.retain(|cursor| cursor.strong_count() > 0);
+        let released = (old - cursors.len()) * size_of::<Cell<u32>>();
+        let growth = Growth::for_len(cursors, cursors.len() + 1);
+        self.payloads.internals.adjust_extra(released, 0);
+        let extra = growth.bytes + size_of::<Cell<u32>>();
+        self.charge(extra, &[Value::object(object)])?;
+        let cursors = &mut self.table_mut(object).cursors;
+        growth.reserve(cursors)?;
         let cursor = Rc::new(Cell::new(0));
-        let table = self.table_mut(object);
-        table.cursors.retain(|cursor| cursor.strong_count() > 0);
-        table.cursors.push(Rc::downgrade(&cursor));
-        cursor
+        cursors.push(Rc::downgrade(&cursor));
+        self.payloads.internals.adjust_extra(0, extra);
+        Ok(cursor)
     }
 
     /// The live entry at or after `cursor` (its key and value, the value
@@ -353,33 +429,110 @@ impl Heap {
         cursor.set(entry as u32);
         None
     }
+}
 
-    /// Reserves room for `additional` internal slots of `object`, charging
-    /// the growth to the trigger; `keep` survives the safepoint.
-    pub(crate) fn reserve_internal_slots(
-        &mut self,
-        object: ObjectId,
-        additional: usize,
-        keep: &[Value],
-    ) -> Result<(), HeapError> {
-        let internal = self.internal(object);
-        if internal.slots.capacity() - internal.slots.len() >= additional {
-            return Ok(());
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::heap::object::{InternalTag, ObjectKind};
+    use alloc::boxed::Box;
+
+    #[test]
+    fn a_failed_request_leaves_no_partial_internal_slots() {
+        let mut heap = Heap::default();
+        let queue = heap
+            .alloc_internal(
+                ObjectKind::Builtin,
+                InternalTag::NativeData,
+                None,
+                0,
+                &[],
+                InternalData::Bytes(Vec::with_capacity(37)),
+                0,
+            )
+            .unwrap();
+        let root = heap.handles().create(Value::object(queue));
+        heap.collect();
+        heap.collect();
+        assert_eq!(heap.payloads.internals.extra_bytes(), 37);
+        let request = [Value::TRUE; 5];
+        let cap = heap.bytes() + 4 * size_of::<Value>();
+        heap.gc_mut().limits.max_bytes = cap;
+        assert_eq!(
+            heap.extend_internal_slots(queue, &request),
+            Err(HeapError::OutOfMemory)
+        );
+        assert!(heap.internal(queue).slots.is_empty());
+        assert_eq!(heap.payloads.internals.extra_bytes(), 37);
+        heap.gc_mut().limits.max_bytes = cap + size_of::<Value>();
+        heap.extend_internal_slots(queue, &request).unwrap();
+        assert_eq!(heap.internal(queue).slots, request);
+        assert_eq!(heap.bytes(), cap + size_of::<Value>());
+        heap.handles().release(root);
+        heap.collect();
+        assert_eq!(heap.payloads.internals.extra_bytes(), 0);
+    }
+
+    #[test]
+    fn a_collection_reserves_its_slots_hashes_and_index_together() {
+        for (tag, width) in [(InternalTag::Map, 2), (InternalTag::Set, 1)] {
+            let mut heap = Heap::default();
+            let object = heap
+                .alloc_internal(
+                    ObjectKind::Builtin,
+                    tag,
+                    None,
+                    0,
+                    &[],
+                    InternalData::Table(Box::new(Table::new(width))),
+                    0,
+                )
+                .unwrap();
+            let root = heap.handles().create(Value::object(object));
+            heap.collect();
+            heap.collect();
+            let empty = heap.bytes();
+            heap.gc_mut().limits.max_bytes = empty + 4 * size_of::<Value>();
+            let key = Value::int32(0);
+            for _ in 0..100 {
+                assert_eq!(
+                    heap.table_set(object, key, Value::TRUE),
+                    Err(HeapError::OutOfMemory)
+                );
+                assert!(heap.table(object).is_empty());
+                assert_eq!(heap.table_get(object, key), None);
+                assert_eq!(heap.bytes(), empty);
+            }
+            heap.gc_mut().limits.max_bytes = usize::MAX;
+            for i in 0..64 {
+                heap.table_set(object, Value::int32(i), Value::TRUE)
+                    .unwrap();
+            }
+            heap.collect();
+            let full = heap.bytes();
+            assert_eq!(
+                full,
+                empty + 64 * (width * size_of::<Value>() + 3 * size_of::<u32>())
+            );
+            heap.gc_mut().limits.max_bytes = full;
+            assert_eq!(heap.table_cursor(object), Err(HeapError::OutOfMemory));
+            heap.table_set(object, key, Value::FALSE).unwrap();
+            assert_eq!(
+                heap.table_set(object, Value::int32(64), Value::TRUE),
+                Err(HeapError::OutOfMemory)
+            );
+            assert_eq!(heap.table(object).len(), 64);
+            assert_eq!(
+                heap.table_get(object, key),
+                Some(if width == 1 { key } else { Value::FALSE })
+            );
+            heap.table_clear(object);
+            assert!(heap.table(object).is_empty());
+            assert_eq!(heap.bytes(), full);
+            heap.table_set(object, key, Value::TRUE).unwrap();
+            heap.handles().release(root);
+            heap.collect();
+            assert_eq!(heap.payloads.internals.extra_bytes(), 0);
         }
-        let extra = internal.slots.capacity().max(4) * 8;
-        let mut kept = Vec::with_capacity(keep.len() + 1);
-        kept.push(Value::object(object));
-        kept.extend_from_slice(keep);
-        self.safepoint(
-            &super::Need {
-                extra,
-                ..Default::default()
-            },
-            &kept,
-        )?;
-        let internal = self.internal_mut(object);
-        let grow = internal.slots.capacity().max(4).max(additional);
-        internal.slots.reserve(grow);
-        Ok(())
     }
 }

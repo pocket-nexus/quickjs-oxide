@@ -458,7 +458,7 @@ impl Heap {
         // Charge it to the cap and budget once. Applying the growth factor
         // to it would also give unrelated allocations more room before GC.
         // Switching from manual GC can supply an older live count.
-        let buffers = self.payloads.internals.extra_bytes().min(live);
+        let buffers = self.payloads.buffer_bytes.min(live);
         let gc = &mut self.gc;
         gc.allocated = 0;
         let step = budget_step(reserved - buffers);
@@ -913,7 +913,11 @@ impl Heap {
         });
         values.finish_sweep();
         freed += self.payloads.functions.sweep(|_, _| {});
-        freed += self.payloads.internals.sweep(|_, _| {});
+        let buffers = &mut self.payloads.buffer_bytes;
+        freed += self
+            .payloads
+            .internals
+            .sweep(|_, record| *buffers -= record.data.buffer_bytes());
         freed += self.shapes.sweep(|_, _| {});
         let ics = &mut self.ics;
         self.code.sweep(|unit| ics.release(unit));
