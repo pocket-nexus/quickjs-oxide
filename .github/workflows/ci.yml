@@ -120,6 +120,8 @@ jobs:
           cargo test --locked -p quickjs-oxide --features gc-stress,static-code --test script_image
           # The lowering and the corpus under stress.
           cargo test --locked -p quickjs-oxide --features gc-stress --lib compiler::register
+          # Optional local ownership analysis and physical projection.
+          cargo test --locked -p quickjs-oxide --features local-rc --lib -- ownership local_rc
           # The driver under stress: the fixed probes at smoke size and the corpus.
           cargo build --locked -p quickjs-oxide-cli --features gc-stress --bin qjs
           python3 scripts/checks/check-gc-stress.py --qjs target/debug/qjs

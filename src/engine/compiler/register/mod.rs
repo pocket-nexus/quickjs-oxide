@@ -28,6 +28,8 @@ mod defer_cell;
 mod defer_cell_tests;
 #[cfg(test)]
 mod ic_tests;
+#[cfg(feature = "local-rc")]
+mod local_rc;
 #[cfg(test)]
 pub(crate) mod run_tests;
 #[cfg(test)]
@@ -3511,6 +3513,8 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         parent: Option<Layout>,
         children: Vec<CodeUnitId>,
     ) -> Result<(CodeUnit, Vec<CoreValue>), LowerError> {
+        #[cfg(feature = "local-rc")]
+        let ownership = local_rc::plan(&self);
         for &(at, target) in &self.fixups {
             let label = self.labels[target]
                 .ok_or_else(|| LowerError::Internal(format!("jump to {target} has no label")))?;
@@ -3729,6 +3733,10 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             metadata.positions = positions;
             metadata.definition = definition;
             metadata.direct_eval_sites = self.direct_eval_sites.into();
+        }
+        #[cfg(feature = "local-rc")]
+        if let Some(plans) = ownership {
+            local_rc::project(&mut unit, &self.origins, &plans);
         }
         let tree = &mut *self.tree;
         tree.analyses.push(self.analysis);

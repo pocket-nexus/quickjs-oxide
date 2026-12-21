@@ -50,6 +50,8 @@ use resolution::resolve_identifiers;
 mod flow;
 mod lowering;
 mod optimize;
+#[cfg(feature = "local-rc")]
+mod ownership;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod register;
 mod relocation;
