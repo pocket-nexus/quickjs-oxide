@@ -364,6 +364,19 @@ impl GcState {
 }
 
 impl Heap {
+    /// Installation can root a whole realm or script at once. After the
+    /// temporary roots are released, compact runtimes need not retain the
+    /// staging buffers or the worklists of a GC during installation.
+    pub(crate) fn finish_installation(&mut self) {
+        if self.gc.room.compact_growth {
+            self.roots.stack.values.shrink_to_fit();
+            self.held_atoms.shrink_to_fit();
+            self.gc.mark_stack.shrink_to_fit();
+            self.gc.shape_stack.shrink_to_fit();
+            self.gc.bytecode_stack.shrink_to_fit();
+        }
+    }
+
     /// The allocation safepoint. Collects when the trigger fires (or always
     /// under stress), and enforces the heap cap: an allocation that would cross
     /// it collects first and fails with `OutOfMemory` if that does not free

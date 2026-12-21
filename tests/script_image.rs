@@ -454,6 +454,36 @@ fn one_image_relocates_in_two_realms_with_distinct_keys_and_children() {
 }
 
 #[test]
+fn compact_loading_releases_staging_roots_but_keeps_the_hosts_roots() {
+    let mut rt = Runtime::with_config(oxide_core::RuntimeConfig::low_memory()).unwrap();
+    let host = Value::object(rt.new_object().unwrap());
+    let roots = rt.heap_mut().roots();
+    let mark = roots.mark();
+    roots.push(host);
+    let mut previous = None;
+    // Only the literal pool grows. All permanent names are identical.
+    for count in [1, 256] {
+        let literals = (0..count)
+            .map(|i| format!("'literal{i}',"))
+            .collect::<String>();
+        let source = format!("[{literals} 42][{count}]");
+        let image = compile_script_image(source.as_bytes(), "literals.js").unwrap();
+        let entry = rt.load_image(&image).unwrap();
+        let report = rt.memory_report();
+        if let Some(bytes) = previous {
+            assert_eq!(report.roots_and_jobs_bytes, bytes);
+        }
+        previous = Some(report.roots_and_jobs_bytes);
+        rt.heap_mut().roots().push(Value::object(entry));
+        rt.run_gc();
+        assert!(rt.heap().is_live(host));
+        assert_eq!(rt.run_script(entry), Ok(Value::int32(42)));
+        rt.heap_mut().roots().pop_one();
+    }
+    rt.heap_mut().roots().truncate(mark);
+}
+
+#[test]
 fn literal_only_strings_survive_gc_without_permanent_key_pins() {
     let a = compile_script_image(
         "function read() { return ['only-as-data', '只作数据', 'sameKey'] } read".as_bytes(),

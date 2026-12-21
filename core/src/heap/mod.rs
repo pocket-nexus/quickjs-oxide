@@ -1069,12 +1069,15 @@ impl Heap {
         result
     }
 
-    fn alloc_bytecode_function_rooted(
+    /// Like [`Self::alloc_bytecode_function`] when the caller already
+    /// keeps every constant in the tree alive across both safepoints.
+    pub(crate) fn alloc_bytecode_function_rooted(
         &mut self,
         prototype: Option<ObjectId>,
         scope: Option<ScopeId>,
         tree: &[BytecodeTemplate<'_>],
     ) -> Result<ObjectId, HeapError> {
+        debug_assert!(!tree.is_empty());
         let function = self.alloc_function(prototype, scope)?;
         let count = |len: usize| u32::try_from(len).map_err(|_| HeapError::OutOfMemory);
         let mut constant_slots = 0u32;

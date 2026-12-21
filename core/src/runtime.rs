@@ -582,6 +582,7 @@ impl Runtime {
         if config.lazy_builtins {
             runtime.heap.trim_method_tables();
         }
+        runtime.heap.finish_installation();
         // The heap pinned every atom so far: the realm's names and the
         // builtins' properties. From here atoms live as long as their holders.
         runtime.heap.set_atom_mode(crate::heap::AtomMode::Weak);

@@ -151,6 +151,7 @@ impl<'a> ScriptImage<'a> {
         let result = self.stage(&mut compiler, base as u32, defer_caches);
         compiler.heap_mut().roots().truncate(mark);
         drop(compiler);
+        runtime.heap.finish_installation();
         let (function, atoms) = result?;
 
         // Only static IDs are referenced. No safepoint or guest call may
@@ -259,7 +260,10 @@ impl<'a> ScriptImage<'a> {
         }
         let prototype = compiler.intrinsic(Intrinsic::FunctionPrototype);
         let heap = compiler.heap_mut();
-        let function = heap.alloc_bytecode_function(Some(prototype), None, &templates)?;
+        // The compiler holds the keys, the text loop roots other strings
+        // and install_constants roots BigInts and template objects. Avoid
+        // growing the root stack by another copy of the entire pool.
+        let function = heap.alloc_bytecode_function_rooted(Some(prototype), None, &templates)?;
         drop(templates);
         drop(values);
         drop(children);
