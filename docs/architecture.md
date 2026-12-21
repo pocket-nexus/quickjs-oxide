@@ -95,6 +95,8 @@ A source passes four stages:
 
 Debug positions follow the same path: the front end's pc-to-source table becomes the unit's sparse position table, from which errors take `stack`. `DebugInfoMode` (`Runtime::set_debug_info_mode`) chooses what a newly compiled function keeps: `Full`, `StripSource` (positions without source text) or `StripDebug` (neither). `Runtime::disassemble` (`qjs --disassemble`) prints the register code of a source.
 
+The [local ownership experiment](local-ownership.md) describes how final register effects can establish a private lifetime and when a drop is safe to publish.
+
 ## The loop
 
 `oxide_core::vm` runs register code. A frame owns a window of one register file; a call's window starts on the callee's operands inside the caller's, so no argument is copied. Calls, returns and `new` on bytecode functions stay in one loop (`vm::interp::run_at`), which matches on the typed opcode of 8-byte `Insn`s, keeps `Int32` and double fast paths inline and moves slow paths out of line (`ops`, `property`, `rare_op`). Named property access, globals and constructor sites go through inline caches stored beside the register file. A throw unwinds through each unit's handler table.
