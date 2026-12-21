@@ -304,6 +304,22 @@ impl AllocEdits {
             .retain(|e| e.has_drop() || e.join_pc() <= max_drop);
     }
 
+    /// Exact number of *new* distinct jump targets added by `JumpStub`s.
+    fn delta_targets(&self, existing_stubs: &[u8], total_preds: &[u16]) -> usize {
+        let mut new_targets = 0usize;
+        let mut added_stubs = [0u8; MAX_TARGETS];
+        for &e in &self.edges {
+            if let EdgeAction::JumpStub { target_idx, .. } = e {
+                let before = existing_stubs[target_idx] + added_stubs[target_idx];
+                if before > 0 || total_preds[target_idx] >= 2 {
+                    new_targets += 1;
+                }
+                added_stubs[target_idx] = added_stubs[target_idx].saturating_add(1);
+            }
+        }
+        new_targets
+    }
+
     /// Exact instruction count delta (including any new skip/bridge `Jmp`s).
     fn delta_insns(&self, existing_stubs: &[u8], target_has_fallthrough: &[bool]) -> usize {
         let mut total = 0usize;
@@ -919,6 +935,7 @@ fn plan(code: &[Insn]) -> Option<Planned> {
     let mut releases = Vec::new();
     let mut edges = Vec::new();
     let mut added = 0usize;
+    let mut post_targets = targets.len();
     let mut existing_stubs = [0u8; MAX_TARGETS];
     let mut redirects = Vec::new();
     let mut arrivals = Vec::new();
@@ -976,6 +993,8 @@ fn plan(code: &[Insn]) -> Option<Planned> {
             if ok
                 && added + folded_edits.delta_insns(&existing_stubs, &target_has_fallthrough)
                     <= budget
+                && post_targets + folded_edits.delta_targets(&existing_stubs, &total_preds)
+                    <= MAX_TARGETS
             {
                 true
             } else {
@@ -1006,8 +1025,9 @@ fn plan(code: &[Insn]) -> Option<Planned> {
             &initial_edits
         };
         let delta = chosen.delta_insns(&existing_stubs, &target_has_fallthrough);
-        if added + delta > budget {
-            // Exceeds insertion budget: abandon this whole allocation cleanly.
+        let delta_tgts = chosen.delta_targets(&existing_stubs, &total_preds);
+        if added + delta > budget || post_targets + delta_tgts > MAX_TARGETS {
+            // Exceeds insertion or target budget: abandon this whole allocation cleanly.
             if use_folded {
                 work[start..body_end].copy_from_slice(&code[start..body_end]);
                 deleted[start..body_end].fill(false);
@@ -1033,6 +1053,7 @@ fn plan(code: &[Insn]) -> Option<Planned> {
             edges.push(e);
         }
         added += delta;
+        post_targets += delta_tgts;
     }
 
     (!releases.is_empty() || !edges.is_empty()).then_some(Planned {
@@ -1199,6 +1220,25 @@ pub(super) fn optimize(unit: &mut CodeUnit) {
                     .get(insn.imm as usize)
                     .copied()
                     .unwrap_or(insn.imm);
+            }
+        }
+    }
+
+    // Hard publication-limit guard: never emit a unit that exceeds MAX_CODE
+    // or MAX_TARGETS after insertions; leave the original unit intact instead.
+    if out.len() > MAX_CODE {
+        return;
+    }
+    if has_branches {
+        let mut final_targets: Vec<u16> = Vec::new();
+        for &insn in &out {
+            if let Some(t) = branch_target(insn)
+                && let Err(idx) = final_targets.binary_search(&(t as u16))
+            {
+                if final_targets.len() >= MAX_TARGETS || final_targets.try_reserve(1).is_err() {
+                    return;
+                }
+                final_targets.insert(idx, t as u16);
             }
         }
     }
@@ -1855,5 +1895,48 @@ mod tests {
         let before = over_budget.code.to_vec();
         optimize(&mut over_budget);
         assert_eq!(&*over_budget.code, &before);
+
+        // Post-insertion > MAX_CODE (4096) rolls back intact and still publishes.
+        let mut b = CodeBuilder::new();
+        b.raw(Insn::new(Opcode::NewObject, 1, 0, 0, 0));
+        b.raw(Insn::new(Opcode::StrictEq, 2, 1, 1, 0));
+        for _ in 0..(MAX_CODE - 3) {
+            b.raw(Insn::new(Opcode::Nop, 0, 0, 0, 0));
+        }
+        b.raw(Insn::new(Opcode::Return, 2, 0, 0, 0));
+        let mut over_len = b.finish(UnitLayout {
+            register_count: 4,
+            ..Default::default()
+        });
+        assert_eq!(over_len.code.len(), MAX_CODE);
+        let before_len = over_len.code.to_vec();
+        optimize(&mut over_len);
+        assert_eq!(&*over_len.code, &before_len);
+        let mut store = CodeStore::default();
+        store.publish(over_len).unwrap();
+
+        // Post-insertion > MAX_TARGETS (64 -> 65 via critical-edge jump stub)
+        // rolls back intact and still publishes.
+        let mut b = CodeBuilder::new();
+        b.raw(Insn::new(Opcode::NewObject, 1, 0, 0, 0)); // pc 0
+        b.raw(Insn::new(Opcode::JFalse, 2, 0, 0, 4)); // pc 1 -> target #0 (pc 4)
+        b.raw(Insn::new(Opcode::StrictEq, 3, 1, 1, 0)); // pc 2 (uses r1, falls to 3)
+        b.raw(Insn::new(Opcode::Nop, 0, 0, 0, 0)); // pc 3 (falls to 4)
+        // 63 more distinct forward jump targets (targets #1..#63 -> total 64).
+        for k in 0..63u32 {
+            let jpc = 4 + 2 * k;
+            b.raw(Insn::new(Opcode::JFalse, 2, 0, 0, jpc + 2));
+            b.raw(Insn::new(Opcode::Nop, 0, 0, 0, 0));
+        }
+        b.raw(Insn::new(Opcode::Return, 3, 0, 0, 0)); // pc 4 + 126 = 130 (target #63)
+        let mut over_targets = b.finish(UnitLayout {
+            register_count: 5,
+            ..Default::default()
+        });
+        let before_targets = over_targets.code.to_vec();
+        optimize(&mut over_targets);
+        assert_eq!(&*over_targets.code, &before_targets);
+        let mut store = CodeStore::default();
+        store.publish(over_targets).unwrap();
     }
 }
