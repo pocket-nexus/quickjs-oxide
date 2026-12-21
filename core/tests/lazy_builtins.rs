@@ -56,6 +56,29 @@ fn low_memory_defers_methods_without_changing_the_default_realm() {
 }
 
 #[test]
+fn separate_method_groups_can_be_deferred_on_the_same_holder() {
+    let mut rt = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
+    let map = rt.intrinsic(Intrinsic::MapPrototype);
+    let get = key(&mut rt, "get");
+    let keys = key(&mut rt, "keys");
+    let entries = key(&mut rt, "entries");
+    // An accessor separates the two groups. The iterator alias needs
+    // entries at startup even though its neighbors are still deferred.
+    assert!(pending(&rt, map, get));
+    assert!(pending(&rt, map, keys));
+    assert!(!pending(&rt, map, entries));
+    let value = rt.get(map, keys, Value::object(map)).unwrap();
+    assert!(rt.is_callable(value));
+    assert!(pending(&rt, map, get));
+    rt.run_gc();
+    assert_eq!(rt.get(map, keys, Value::object(map)), Ok(value));
+    let boolean = rt.intrinsic(Intrinsic::BooleanPrototype);
+    let value_of = key(&mut rt, "valueOf");
+    assert!(pending(&rt, boolean, value_of));
+    rt.heap_mut().verify();
+}
+
+#[test]
 fn explicit_options_override_the_preset_and_only_a_value_read_resolves_a_method() {
     for config in [RuntimeConfig::default(), RuntimeConfig::low_memory()] {
         let mut eager = Runtime::with_config(config.with_lazy_builtins(false)).unwrap();

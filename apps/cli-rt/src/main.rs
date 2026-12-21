@@ -12,7 +12,7 @@ usage: qjs-rt [options] app.oxc [args...]
   Compile a classic script first with qjsc -o app.oxc app.js
       --print-result    print the script completion after draining jobs
       --low-memory      use lazy builtins, compact growth and the low-memory GC policy
-      --lazy-builtins   create functions in large method lists on first read
+      --lazy-builtins   create deferred builtin methods on first read
       --no-lazy-builtins create builtin methods at startup even with --low-memory
       --heap-cap-kib N  cap the managed heap at N KiB
       --memory-report   report the managed heap and code at exit

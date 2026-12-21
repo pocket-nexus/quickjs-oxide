@@ -11,9 +11,15 @@ fn builtin_keys_in_order_descriptors_and_aliases_match_the_eager_realm() {
     // Check every member, including offsets after constructors, accessors
     // and symbol keys. Reading the full descriptor must expose a data value.
     let script = r#"
-        const objects = [Math, Reflect, Object, Array.prototype, String.prototype,
-          Date.prototype, Map.prototype, Set.prototype, DataView.prototype,
-          Object.getPrototypeOf(Uint8Array.prototype), Iterator.prototype, Atomics];
+        const objects = [Math, Reflect, JSON, Object, Object.prototype, Function.prototype,
+          Array, Array.prototype, String, String.prototype, Date, Date.prototype,
+          Map.prototype, Set.prototype, WeakMap.prototype, WeakSet.prototype,
+          Number, Number.prototype, Boolean.prototype, BigInt, BigInt.prototype,
+          Symbol, Symbol.prototype, Promise, Promise.prototype, RegExp.prototype,
+          ArrayBuffer.prototype, DataView.prototype, Uint8Array, Uint8Array.prototype,
+          Object.getPrototypeOf(Uint8Array.prototype), Iterator, Iterator.prototype, Atomics,
+          Object.getPrototypeOf(Object.getPrototypeOf((function* () {})())),
+          Object.getPrototypeOf(Object.getPrototypeOf((async function* () {})()))];
         const result = objects.map(obj => Reflect.ownKeys(obj).map(key => {
           const d = Object.getOwnPropertyDescriptor(obj, key);
           const f = d.value;

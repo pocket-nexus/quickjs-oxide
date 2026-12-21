@@ -1047,7 +1047,8 @@ fn a_small_heap_reports_oom_for_script_constants_and_can_retry() {
     config.options.heap.max_bytes = 160 << 10;
     let runtime = Runtime::try_with_config(config).unwrap();
     let context = runtime.context();
-    let script = format!("'{}'", "x".repeat(64 << 10));
+    // The string alone consumes the cap, independent of the size of the realm.
+    let script = format!("'{}'", "x".repeat(config.options.heap.max_bytes));
     assert_eq!(context.eval(&script), Err(RuntimeError::OutOfMemory));
     assert_eq!(
         runtime.disassemble(script.as_bytes(), "test.js"),

@@ -49,7 +49,7 @@ usage: qjs [options] [file [args]]
 memory and measurement:
       --compact-growth  grow heap storage in smaller steps
       --low-memory      lazy builtins, compact growth, 128 KiB floor and 0.5 GC growth
-      --lazy-builtins   create functions in large method lists on first read
+      --lazy-builtins   create deferred builtin methods on first read
       --no-lazy-builtins create builtin methods at startup even with --low-memory
       --heap-cap-mib N  cap the heap at N MiB
       --heap-cap-kib N  cap the heap at N KiB

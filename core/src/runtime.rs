@@ -277,7 +277,7 @@ impl WellKnown {
 /// The single realm of a runtime. Its objects are fixed roots of the heap.
 pub struct Realm {
     global: ObjectId,
-    /// Whether the installer may leave methods in read-only tables.
+    /// Whether the installer may defer builtin method functions.
     pub(crate) lazy_builtins: bool,
     pub(crate) lazy_image_caches: bool,
     /// Cells so the builtins can record the intrinsics they create while the
@@ -374,7 +374,7 @@ pub struct RuntimeConfig {
     /// Grow arena and value storage by smaller steps, trading more
     /// reallocations for less spare capacity. Independent of GC frequency.
     pub compact_growth: bool,
-    /// Defer function objects for large builtin method tables. See
+    /// Defer function objects for builtin method groups. See
     /// [`Self::with_lazy_builtins`].
     pub lazy_builtins: bool,
     /// Reserve inline caches for each image function on its first call.
@@ -410,7 +410,7 @@ impl RuntimeConfig {
         }
     }
 
-    /// Keep large method lists in read-only storage. The keys and attributes
+    /// Defer builtin method functions. The keys and attributes
     /// are installed in order, but reading a deferred method or its complete
     /// descriptor can allocate a function and throw out of memory. The
     /// function is local to this runtime. Enabled by [`Self::low_memory`]

@@ -169,11 +169,11 @@ The defaults are a 1 MiB minimum heap and growth 2. Under `GcPolicy::Manual` of 
 | minimum heap | `min_heap` (1 MiB) | `--min-heap-mib N` or `--min-heap-kib N` |
 | growth | `growth` (2.0) | `--gc-growth F` (positive and finite) |
 
-`RuntimeConfig::low_memory()` and `qjs --low-memory` select lazy builtin methods, compact growth, a 128 KiB floor and a growth factor of 0.5. Set `compact_growth` alone or pass `--compact-growth` to keep the default collection policy. The cap is independent of both settings and covers only the engine's heap accounting.
+`RuntimeConfig::low_memory()` and `qjs --low-memory` defer builtin methods and select compact growth, a 128 KiB floor and a growth factor of 0.5. Set `compact_growth` alone or pass `--compact-growth` to keep the default collection policy. The cap is independent of both settings and covers only the engine's heap accounting.
 
 ### Lazy builtin methods
 
-The low-memory preset defers large method lists. For eager functions with
+The low-memory preset defers builtin method groups. For eager functions with
 the same growth policy, use `RuntimeConfig::low_memory().with_lazy_builtins(false)`
 or `--low-memory --no-lazy-builtins`. To defer methods with the default
 growth policy, use `RuntimeConfig::default().with_lazy_builtins(true)` or
@@ -190,11 +190,13 @@ fn start() -> Result<Runtime, HeapError> {
 }
 ```
 
-For selected large builtin method lists, including those on `Math` and
-`Array.prototype`, the runtime keeps a reference to the read-only list of
-native identifiers. The keys, attributes and value slots are installed in
-order in a dictionary local to each runtime. Constructors, accessors and
-methods needed for aliases or intrinsic identity are created during startup.
+Groups of two or more methods, including those on `Math` and
+`Array.prototype`, use a dictionary local to each runtime. Later groups on
+the same holder reuse it. Each pending entry stores its native identifier
+in the space beside the property flags, keeping the entry at 12 bytes.
+The keys, attributes and value slots are installed in order. Constructors,
+accessors, global functions and methods needed for aliases or intrinsic
+identity are created during startup.
 Other methods get their own function object on first value read. Reading a
 full descriptor, updating attributes while retaining the value or freezing
 the object can also create functions. If allocation fails, the pending
@@ -205,8 +207,9 @@ The shape arena charges the installed dictionary storage before returning
 the realm. A later edit checks the table, entry vector and property slots
 together, just as for an ordinary dictionary. A deleted property's slot
 holds the free list link. Collection releases dead dictionaries.
-When sizing a device, measure
-the allocator peak through the application's first calls as well as the
+Compact growth also releases spare temporary root and GC worklist
+capacity when realm or image installation finishes. Later collections
+may grow those buffers again. When sizing a device, measure the allocator peak through the application's first calls as well as the
 initial heap report. A dictionary receiver also gives up the own-property
 inline cache used by transition shapes.
 

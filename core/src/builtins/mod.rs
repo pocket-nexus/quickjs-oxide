@@ -976,15 +976,15 @@ pub(crate) fn native_data(cx: &mut Cx<'_>, slots: &[Value]) -> Result<ObjectId, 
         .map_err(|error| vm_error::heap_error(cx, error))
 }
 
-/// Defines each native as a non-enumerable method of `object` under its
-/// table name. A large list would build a property index on first lookup.
-/// With lazy builtins we instead index the first such list in a dictionary.
-fn methods(cx: &mut Cx<'_>, object: ObjectId, list: &'static [Native]) -> Result<(), HeapError> {
+/// A dictionary pays for itself across several methods. Reuse it for
+/// later groups on the same holder, including groups separated by accessors.
+/// Global functions also have dedicated lookup paths and eager aliases.
+fn methods(cx: &mut Cx<'_>, object: ObjectId, list: &[Native]) -> Result<(), HeapError> {
     let defer = cx.realm.lazy_builtins
-        && list.len() > crate::shape::TABLE_THRESHOLD as usize
-        && !cx.heap.is_dictionary(object);
+        && object != cx.realm.global()
+        && (list.len() >= 2 || cx.heap.is_dictionary(object));
     if defer {
-        cx.heap.begin_method_table(object, list)?;
+        cx.heap.reserve_methods(object, list.len())?;
     }
     for &native in list {
         // The installer itself reads these methods to publish aliases or
@@ -1003,13 +1003,8 @@ fn methods(cx: &mut Cx<'_>, object: ObjectId, list: &'static [Native]) -> Result
                     | Native::ArrayIteratorNext
             )
         {
-            define(
-                cx,
-                object,
-                native.js_name(),
-                Value::UNDEFINED,
-                hidden().with(PropertyFlags::AUTOINIT),
-            )?;
+            let key = cx.heap.property_key(native.js_name())?;
+            cx.heap.add_pending_method(object, key, hidden(), native)?;
             continue;
         }
         let function = native_function(cx, native)?;

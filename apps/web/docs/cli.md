@@ -79,7 +79,7 @@ A promise that is rejected and never handled prints `Possibly unhandled promise 
 | --- | --- |
 | `--compact-growth` | grow heap storage in smaller steps without changing the GC budget |
 | `--low-memory` | enable lazy builtins, compact growth, a 128 KiB budget floor and a GC growth factor of 0.5 |
-| `--lazy-builtins`, `--no-lazy-builtins` | create methods in large builtin tables on first read or at startup. Overrides the preset in either order |
+| `--lazy-builtins`, `--no-lazy-builtins` | create grouped builtin methods on first read or at startup. Overrides the preset in either order |
 | `--heap-cap-mib N`, `--heap-cap-kib N` | cap the engine heap in MiB or KiB. A cap too small for startup reports `InternalError: out of memory` and exits with status 1 |
 | `--min-heap-mib N`, `--min-heap-kib N` | set the collector's minimum budget in MiB or KiB (default 1 MiB) |
 | `--gc-growth F` | bytes allocated between collections per live byte (positive finite number, default 2) |

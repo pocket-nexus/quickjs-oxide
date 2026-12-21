@@ -84,7 +84,7 @@ For a small heap, use `Runtime::try_with_config` or `Runtime::try_with_host_conf
 
 <!-- include: examples/limits.rs#small-heap -->
 
-`RuntimeConfig::low_memory()` defers methods in large builtin tables and enables smaller capacity increases, a 128 KiB budget floor and a growth factor of 0.5. A first read of a method or its full descriptor may allocate. Use `.with_lazy_builtins(false)` to create those functions at startup. More frequent reallocations and collections can cost CPU time. For smaller allocations with the default collector settings, set `compact_growth = true` on `RuntimeConfig::default()`. Neither choice sets a cap.
+`RuntimeConfig::low_memory()` defers grouped builtin methods and image inline caches and enables smaller capacity increases, a 128 KiB budget floor and a growth factor of 0.5. A first read of a method or its full descriptor may allocate. Use `.with_lazy_builtins(false)` to create those functions at startup. More frequent reallocations and collections can cost CPU time. For smaller allocations with the default collector settings, set `compact_growth = true` on `RuntimeConfig::default()`. Neither choice sets a cap.
 
 The cap applies to the bytes the heap reserves: the arenas holding objects, strings, shapes and the other records, the value heap, the tables beside them, code compiled at run time and regular-expression programs. Scripts compiled through `Context::eval*` and `Context::compile*` without the `transient` option keep their code in a separate code store that the cap does not count. `MemoryReport::reserved_bytes()` is the figure the cap is compared against.
 
