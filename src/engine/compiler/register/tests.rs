@@ -39,7 +39,7 @@ fn disassemble(source: &str) -> Vec<String> {
 }
 
 /// The instruction lines of the unit named `name`, without PCs.
-fn function(source: &str, name: &str) -> Vec<String> {
+pub(super) fn function(source: &str, name: &str) -> Vec<String> {
     let units = disassemble(source);
     let unit = units
         .iter()

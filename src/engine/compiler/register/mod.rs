@@ -19,8 +19,8 @@
 //!
 //! Bindings captured by an inner function live in cells (one-slot heap
 //! objects): the binding's register holds the cell, a closure holds the cells
-//! it captures, and `CloseLocal` replaces the frame's cell with a fresh copy,
-//! as QuickJS's `close_loc` detaches a variable reference.
+//! it captures, and `CloseLocal` detaches the frame from that cell. Only a
+//! frame that may use the binding again needs a fresh copy.
 
 mod analysis;
 #[cfg(test)]
@@ -31,6 +31,10 @@ pub(crate) mod run_tests;
 mod tests;
 #[cfg(test)]
 mod window_tests;
+
+mod dead_close;
+#[cfg(test)]
+mod dead_close_tests;
 
 use oxide_core::{FxHashMap, FxHashSet};
 use std::fmt;
@@ -880,6 +884,8 @@ struct Lowerer<'a, 'c> {
     /// The children whose units carry the name the `SetName` after their
     /// `FClosure` gives: that `SetName` emits nothing.
     named_children: Vec<bool>,
+    /// Computed at the first captured close, consumed in stack PC order.
+    dead_closes: Option<Vec<usize>>,
 }
 
 impl<'a, 'c> Lowerer<'a, 'c> {
@@ -956,6 +962,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             store_stubs: Vec::new(),
             inferred_name: None,
             named_children: Vec::new(),
+            dead_closes: None,
             pc: 0,
             last_dest: None,
             checked: FxHashSet::default(),
@@ -1906,9 +1913,22 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 }
             }
             I::CloseLocal(local) => {
+                let closes = self
+                    .dead_closes
+                    .get_or_insert_with(|| dead_close::find(self.function, &self.analysis, pc));
+                let dead = closes.last() == Some(&pc);
+                if dead {
+                    closes.pop();
+                }
                 if self.captured_locals[local as usize] {
                     let register = self.local_register(local);
-                    self.on_local(register, true, true, |b, a| b.a(Opcode::CloseCell, a))?;
+                    if dead {
+                        // The stack takes values from cells, never aliases
+                        // their registers. Drop only the frame's reference.
+                        self.on_local(register, false, true, |b, a| b.a(Opcode::LoadUndefined, a))?;
+                    } else {
+                        self.on_local(register, true, true, |b, a| b.a(Opcode::CloseCell, a))?;
+                    }
                 }
             }
             I::GetArg(argument) => {
