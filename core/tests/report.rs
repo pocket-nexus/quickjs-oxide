@@ -10,6 +10,14 @@ fn the_report_matches_the_heap_and_a_known_graph() {
     runtime.run_gc();
     let before = runtime.memory_report();
     assert_eq!(before.reserved_bytes(), runtime.heap().bytes());
+    assert_eq!(before.atom_capacity, runtime.heap().atom_table().capacity());
+    assert_eq!(before.atom_bytes, runtime.heap().atom_table().bytes());
+    assert!(before.atom_bytes <= before.table_bytes);
+    assert!(before.shapes.extra_bytes > 0);
+    assert!(before.internals.extra_bytes > 0);
+    assert!(before.gc_workspace_bytes > 0);
+    assert!(before.vm_stack_bytes > 0);
+    assert!(before.roots_and_jobs_bytes > 0);
     let mut handles = Vec::new();
     for _ in 0..500 {
         let object = runtime.new_object().unwrap();
@@ -18,6 +26,8 @@ fn the_report_matches_the_heap_and_a_known_graph() {
     let array = runtime.new_array(8).unwrap();
     handles.push(runtime.hold(Value::object(array)));
     let report = runtime.memory_report();
+    assert!(report.roots_and_jobs_bytes > before.roots_and_jobs_bytes);
+    assert!(report.to_string().contains("outside heap cap:"));
     // The report itself never collects.
     assert_eq!(report.gc.collections, runtime.heap().gc().stats.collections);
     runtime.run_gc();
@@ -51,11 +61,14 @@ fn the_reserved_total_counts_regexp_programs() {
     let report = runtime.memory_report();
     assert_eq!(report.code.regexp_programs, 1);
     assert!(report.code.regexp_bytes > 0);
+    assert!(report.code.regexp_reserved_bytes > report.code.regexp_bytes);
     assert_eq!(report.reserved_bytes(), runtime.heap().bytes());
     runtime.release(handle);
     runtime.run_gc();
     let freed = runtime.memory_report();
     assert_eq!(freed.code.regexp_programs, 0);
+    assert_eq!(freed.code.regexp_bytes, 0);
+    assert!(freed.code.regexp_reserved_bytes < report.code.regexp_reserved_bytes);
     assert_eq!(freed.reserved_bytes(), runtime.heap().bytes());
 }
 

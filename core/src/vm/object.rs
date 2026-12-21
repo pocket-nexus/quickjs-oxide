@@ -763,33 +763,29 @@ fn arguments_define(
     }
     let mut complete = merge(&current, descriptor);
     let unmap = descriptor.is_accessor() || descriptor.writable == Some(false);
-    if !descriptor.is_accessor()
-        && let Some(value) = descriptor.value
-    {
-        cx.heap.scope_set(cell, 0, 0, value);
-    }
+    // Finish every fallible descriptor edit before writing through to
+    // the parameter or breaking its mapping. Neither step can then fail.
     if !unmap && complete.flags() == PropertyFlags::DEFAULT {
         if cx.heap.lookup_own(object, key).is_some() {
             cx.heap
                 .delete_property(object, key)
                 .map_err(|error| heap_error(cx, error))?;
         }
-        return Ok(true);
+    } else {
+        if !complete.is_accessor() && complete.value.is_none() {
+            complete.value = Some(cx.heap.scope_get(cell, 0, 0));
+        }
+        let exists = cx.heap.lookup_own(object, key).is_some();
+        store(cx, object, key, exists, &complete)?;
     }
-    if !complete.is_accessor() && complete.value.is_none() {
-        complete.value = Some(cx.heap.scope_get(cell, 0, 0));
+    if !descriptor.is_accessor()
+        && let Some(value) = descriptor.value
+    {
+        cx.heap.scope_set(cell, 0, 0, value);
     }
     if unmap {
         arguments::unmap(cx.heap, object, index);
     }
-    // A named property holds the attributes (and the value once unmapped).
-    if !cx.heap.header(object).has(flags::SPARSE) {
-        cx.heap
-            .make_sparse(object)
-            .map_err(|error| heap_error(cx, error))?;
-    }
-    let exists = cx.heap.lookup_own(object, key).is_some();
-    store(cx, object, key, exists, &complete)?;
     Ok(true)
 }
 
@@ -998,18 +994,25 @@ pub(crate) fn ordinary_delete(
                 {
                     return Ok(false);
                 }
-                arguments::unmap(heap, object, index);
-                if heap.lookup_own(object, key).is_some() {
-                    heap.delete_property(object, key)
+                slow_arguments(cx, object)?;
+                if cx.heap.lookup_own(object, key).is_some() {
+                    cx.heap
+                        .delete_property(object, key)
                         .map_err(|error| heap_error(cx, error))?;
                 }
-                slow_arguments(cx, object)?;
+                arguments::unmap(cx.heap, object, index);
                 return Ok(true);
             }
             if !heap.get_element(object, index).is_empty() {
-                heap.set_element(object, index, Value::EMPTY)
-                    .map_err(|error| heap_error(cx, error))?;
-                slow_arguments(cx, object)?;
+                if heap.object_kind(object) == ObjectKind::Arguments {
+                    slow_arguments(cx, object)?;
+                    cx.heap
+                        .delete_property(object, key)
+                        .map_err(|error| heap_error(cx, error))?;
+                } else {
+                    heap.set_element(object, index, Value::EMPTY)
+                        .map_err(|error| heap_error(cx, error))?;
+                }
                 return Ok(true);
             }
         }
@@ -1969,4 +1972,65 @@ pub(crate) fn unsupported(cx: &mut Cx<'_>, construct: &str) -> Throw {
         ErrorKind::Internal,
         &format!("unsupported: {construct}"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Runtime, RuntimeOptions};
+
+    #[test]
+    fn a_failed_arguments_edit_preserves_the_parameter_and_mapping() {
+        let mut rt = Runtime::new(RuntimeOptions::default()).unwrap();
+        let mut cx = rt.cx();
+        let heap = &mut *cx.heap;
+        let cell = heap.alloc_scope(None, 1).unwrap();
+        heap.roots().push(Value::object(cell.object()));
+        heap.scope_set(cell, 0, 0, Value::int32(7));
+        let scope = heap.alloc_scope(None, 2).unwrap();
+        heap.roots().push(Value::object(scope.object()));
+        heap.scope_set(scope, 0, 0, Value::int32(1));
+        heap.scope_set(scope, 0, 1, Value::object(cell.object()));
+        let args = heap
+            .alloc_object_with_elements(ObjectKind::Arguments, None, 4, 0)
+            .unwrap();
+        heap.set_payload(args, scope.object().index());
+        heap.roots().push(Value::object(args));
+        let key = PropertyKey::index(0).unwrap();
+        heap.make_sparse(args).unwrap();
+        heap.add_property(
+            args,
+            key,
+            PropertyFlags::data(true, false, true),
+            Value::int32(7),
+        )
+        .unwrap();
+        heap.collect();
+        heap.gc_mut().limits.max_bytes = heap.bytes();
+        // Returning to default attributes removes a named descriptor. An
+        // accessor needs two slots and ends the mapping on success.
+        let data = Descriptor::plain(Value::int32(42));
+        let accessor = Descriptor {
+            get: Some(Value::UNDEFINED),
+            ..Descriptor::default()
+        };
+        for desc in [&data, &accessor] {
+            assert_eq!(
+                arguments_define(&mut cx, args, key, desc).unwrap_err().0,
+                error::oom(cx.realm).0
+            );
+            assert_eq!(arguments::mapped_cell(cx.heap, args, 0), Some(cell));
+            assert_eq!(cx.heap.scope_get(cell, 0, 0), Value::int32(7));
+        }
+        assert_eq!(
+            ordinary_delete(&mut cx, args, key).unwrap_err().0,
+            error::oom(cx.realm).0
+        );
+        assert_eq!(arguments::mapped_cell(cx.heap, args, 0), Some(cell));
+        cx.heap.gc_mut().limits.max_bytes = usize::MAX;
+        assert!(arguments_define(&mut cx, args, key, &data).unwrap());
+        assert_eq!(cx.heap.scope_get(cell, 0, 0), Value::int32(42));
+        assert!(ordinary_delete(&mut cx, args, key).unwrap());
+        assert_eq!(arguments::mapped_cell(cx.heap, args, 0), None);
+    }
 }

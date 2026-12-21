@@ -28,6 +28,8 @@ const LARGEST: u32 = 62;
 pub(super) const MAX_RANGE: u32 = if usize::BITS == 32 { 1 << 27 } else { 1 << 31 };
 /// Free runs shorter than this go on the class lists after a collection.
 const SHORT_RUN: usize = 64;
+/// Exclusive of every valid start index, including on a 32-bit target.
+const END: u32 = u32::MAX;
 
 /// The slots of class `class`: `2^(class / 2)` for an even class, `3 ×
 /// 2^(class / 2 - 1)` for an odd one.
@@ -143,13 +145,15 @@ pub fn next_class_len(len: u32) -> u32 {
 
 pub struct ValueHeap {
     values: Vec<Value>,
-    free: [Vec<u32>; CLASSES],
+    /// Heads of lists linked through the first slot of each free range.
+    /// Neither splitting nor collecting needs to allocate list entries.
+    free: [u32; CLASSES],
     /// Bit `k` is set while list `k` may hold a range: set by every push,
     /// cleared when a split finds the list empty.
     listed: u64,
-    /// The long free runs `[start, end)` the last collection left, highest
-    /// first, each with the longest length among it and the runs above it.
-    runs: Vec<(u32, u32, u32)>,
+    /// The first long run. Its first three slots hold the next start,
+    /// its end and the longest length in the rest of the list including it.
+    runs: u32,
     /// The free run requests take from now.
     current: (u32, u32),
     free_slots: usize,
@@ -167,9 +171,9 @@ impl ValueHeap {
     pub fn new() -> Self {
         ValueHeap {
             values: Vec::new(),
-            free: core::array::from_fn(|_| Vec::new()),
+            free: [END; CLASSES],
             listed: 0,
-            runs: Vec::new(),
+            runs: END,
             current: (0, 0),
             free_slots: 0,
             bits: Vec::new(),
@@ -201,7 +205,7 @@ impl ValueHeap {
 
     #[inline]
     fn alloc_class(&mut self, len: u32, class: u32, room: &mut Room) -> Range {
-        if let Some(start) = self.free[class as usize].pop() {
+        if let Some(start) = self.pop(class) {
             self.free_slots -= len as usize;
             return Range { start, len };
         }
@@ -226,26 +230,17 @@ impl ValueHeap {
                 return Range { start, len };
             }
             // No run left is long enough: the runs stay for later requests.
-            if !self
-                .runs
-                .last()
-                .is_some_and(|&(_, _, longest)| longest >= len)
-            {
+            if self.longest_run() < len {
                 break;
             }
-            // The rest of the run is too short: it goes on the class lists,
-            // and the next run is taken.
             self.push_run(start as usize, end as usize);
-            match self.runs.pop() {
-                Some((start, end, _)) => self.current = (start, end),
-                None => unreachable!("a run long enough was left"),
-            }
+            self.current = self.pop_run();
         }
         let mut larger = self.listed & !((2u64 << class) - 1);
         while larger != 0 {
             let source = larger.trailing_zeros();
             larger &= larger - 1;
-            let Some(start) = self.free[source as usize].pop() else {
+            let Some(start) = self.pop(source) else {
                 self.listed &= !(1 << source);
                 continue;
             };
@@ -263,8 +258,43 @@ impl ValueHeap {
 
     #[inline]
     fn push(&mut self, start: u32, class: u32) {
-        self.free[class as usize].push(start);
+        let next = core::mem::replace(&mut self.free[class as usize], start);
+        self.values[start as usize] = Value::int32(next as i32);
         self.listed |= 1 << class;
+    }
+
+    #[inline]
+    fn link(&self, at: u32) -> u32 {
+        self.values[at as usize]
+            .as_int32()
+            .expect("free range link") as u32
+    }
+
+    #[inline]
+    fn pop(&mut self, class: u32) -> Option<u32> {
+        let start = self.free[class as usize];
+        if start == END {
+            return None;
+        }
+        self.free[class as usize] = self.link(start);
+        self.values[start as usize] = Value::EMPTY;
+        Some(start)
+    }
+
+    fn longest_run(&self) -> u32 {
+        if self.runs == END {
+            0
+        } else {
+            self.link(self.runs + 2)
+        }
+    }
+
+    fn pop_run(&mut self) -> (u32, u32) {
+        let start = self.runs;
+        let stop = self.link(start + 1);
+        self.runs = self.link(start);
+        self.values[start as usize..][..3].fill(Value::EMPTY);
+        (start, stop)
     }
 
     /// Lists the free slots `[start, stop)` as the largest ranges that fit,
@@ -326,13 +356,10 @@ impl ValueHeap {
     fn can_reuse(&self, len: u32) -> bool {
         let (start, end) = self.current;
         end - start >= len
-            || self
-                .runs
-                .last()
-                .is_some_and(|&(_, _, longest)| longest >= len)
+            || self.longest_run() >= len
             || self.free[class_of(len) as usize..]
                 .iter()
-                .any(|list| !list.is_empty())
+                .any(|&start| start != END)
     }
 
     /// Returns a range of at least `new_len` holding `range`'s values: the same
@@ -382,17 +409,22 @@ impl ValueHeap {
         let mut bits = core::mem::take(&mut self.bits);
         bits.clear();
         bits.resize(self.values.len().div_ceil(64), 0);
-        for (class, list) in self.free.iter_mut().enumerate() {
-            for start in list.drain(..) {
-                let end = start as usize + class_size(class as u32) as usize;
+        let mut listed = self.listed;
+        while listed != 0 {
+            let class = listed.trailing_zeros();
+            listed &= listed - 1;
+            while let Some(start) = self.pop(class) {
+                let end = start as usize + class_size(class) as usize;
                 set_bits(&mut bits, start as usize, end);
             }
         }
         let (start, end) = core::mem::take(&mut self.current);
-        for (start, end, _) in self.runs.drain(..).chain([(start, end, 0)]) {
-            if start < end {
-                set_bits(&mut bits, start as usize, end as usize);
-            }
+        if start < end {
+            set_bits(&mut bits, start as usize, end as usize);
+        }
+        while self.runs != END {
+            let (start, end) = self.pop_run();
+            set_bits(&mut bits, start as usize, end as usize);
         }
         self.bits = bits;
         self.listed = 0;
@@ -420,45 +452,35 @@ impl ValueHeap {
     pub fn finish_sweep(&mut self) {
         let len = self.values.len();
         let bits = core::mem::take(&mut self.bits);
-        let mut at = 0;
-        while let Some(start) = next_bit(&bits, at, true, len) {
-            let stop = next_bit(&bits, start, false, len).unwrap_or(len);
+        // Walk backwards so prepending a range keeps reuse in address order.
+        let mut at = len;
+        while let Some(last) = previous_bit(&bits, at, true) {
+            let stop = last + 1;
+            let start = previous_bit(&bits, last, false).map_or(0, |index| index + 1);
+            at = start;
             let capacity = self.values.capacity();
             if stop == len && (capacity - start) * 4 > capacity {
                 self.values.truncate(start);
                 self.values.shrink_to(start + step_bytes(start * 8, 8) / 8);
-                break;
+                continue;
             }
             self.free_slots += stop - start;
             if stop - start < SHORT_RUN {
                 self.push_run(start, stop);
             } else {
-                self.runs.push((start as u32, stop as u32, 0));
+                let longest = self.longest_run().max((stop - start) as u32);
+                self.values[start] = Value::int32(self.runs as i32);
+                self.values[start + 1] = Value::int32(stop as i32);
+                self.values[start + 2] = Value::int32(longest as i32);
+                self.runs = start as u32;
             }
-            at = stop;
         }
         self.bits = bits;
-        self.runs.reverse();
-        let mut longest = 0;
-        for run in &mut self.runs {
-            longest = longest.max(run.1 - run.0);
-            run.2 = longest;
-        }
-        for list in &mut self.free {
-            list.reverse();
-            if list.capacity() > 2 * list.len() + 16 {
-                list.shrink_to(2 * list.len());
-            }
-        }
     }
 
-    /// Drop scratch space and spare list capacity under a tight heap cap.
+    /// Drop scratch space under a tight heap cap.
     pub(super) fn release_sweep_storage(&mut self) {
         self.bits = Vec::new();
-        self.runs.shrink_to_fit();
-        for list in &mut self.free {
-            list.shrink_to_fit();
-        }
     }
 
     /// Coalesces the free lists outside a collection.
@@ -548,20 +570,17 @@ impl ValueHeap {
     }
 
     pub fn bytes(&self) -> usize {
-        self.values.capacity() * 8
-            + self
-                .free
-                .iter()
-                .map(|list| list.capacity() * 4)
-                .sum::<usize>()
-            + self.runs.capacity() * 12
-            + self.bits.capacity() * 8
+        self.values.capacity() * size_of::<Value>() + self.bits.capacity() * size_of::<u64>()
     }
 
     /// Every free range of the class lists.
     pub fn free_blocks(&self) -> impl Iterator<Item = Range> + '_ {
-        self.free.iter().enumerate().flat_map(|(class, starts)| {
-            starts.iter().map(move |&start| Range {
+        self.free.iter().enumerate().flat_map(|(class, &head)| {
+            core::iter::successors((head != END).then_some(head), |&start| {
+                let next = self.link(start);
+                (next != END).then_some(next)
+            })
+            .map(move |start| Range {
                 start,
                 len: class_size(class as u32),
             })
@@ -571,10 +590,14 @@ impl ValueHeap {
     /// The free runs, the current one first, for the stress-mode verifier.
     pub fn free_runs(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         let (start, end) = self.current;
+        let runs = core::iter::successors((self.runs != END).then_some(self.runs), |&start| {
+            let next = self.link(start);
+            (next != END).then_some(next)
+        });
         (start < end)
             .then_some((start, end))
             .into_iter()
-            .chain(self.runs.iter().rev().map(|&(start, end, _)| (start, end)))
+            .chain(runs.map(|start| (start, self.link(start + 1))))
     }
 }
 
@@ -592,24 +615,17 @@ fn set_bits(bits: &mut [u64], from: usize, to: usize) {
     bits[last] |= high;
 }
 
-/// The first bit at or after `from`, below `len`, that is set (`set`) or
-/// clear.
-fn next_bit(bits: &[u64], from: usize, set: bool, len: usize) -> Option<usize> {
-    if from >= len {
-        return None;
-    }
+/// Last bit strictly below `end` that is set (`set`) or clear.
+fn previous_bit(bits: &[u64], end: usize, set: bool) -> Option<usize> {
+    let last = end.checked_sub(1)?;
     let flip = if set { 0 } else { !0 };
-    let mut word = from / 64;
-    let mut current = (bits[word] ^ flip) & (!0u64 << (from % 64));
+    let mut word = last / 64;
+    let mut current = (bits[word] ^ flip) & (!0u64 >> (63 - last % 64));
     loop {
         if current != 0 {
-            let index = word * 64 + current.trailing_zeros() as usize;
-            return (index < len).then_some(index);
+            return Some(word * 64 + 63 - current.leading_zeros() as usize);
         }
-        word += 1;
-        if word == bits.len() {
-            return None;
-        }
+        word = word.checked_sub(1)?;
         current = bits[word] ^ flip;
     }
 }
@@ -696,6 +712,31 @@ mod tests {
     }
 
     #[test]
+    fn reused_ranges_never_expose_free_list_links() {
+        let room = &mut Room::unbounded();
+        let mut heap = ValueHeap::new();
+        let mut free = Vec::new();
+        for n in [1, 1, 64, 128, 256, 1] {
+            free.push(heap.alloc(n, room));
+            heap.alloc(1, room);
+        }
+        for &range in &free {
+            heap.free(range);
+        }
+        heap.coalesce();
+        heap.coalesce();
+        let before = heap.bytes();
+        for &index in &[0, 1, 5, 2, 3, 4] {
+            let expected = free[index];
+            let taken = heap.alloc(expected.len, room);
+            assert_eq!(taken, expected);
+            assert!(heap.slice(taken).iter().all(|slot| slot.is_empty()));
+        }
+        assert_eq!(heap.free_slots(), 0);
+        assert_eq!(heap.bytes(), before);
+    }
+
+    #[test]
     fn coalescing_rebuilds_runs_and_cuts_the_end() {
         let room = &mut Room::unbounded();
         let mut heap = ValueHeap::new();
@@ -745,12 +786,13 @@ mod tests {
     fn bit_runs() {
         let mut bits = vec![0u64; 3];
         set_bits(&mut bits, 3, 130);
-        assert_eq!(next_bit(&bits, 0, true, 192), Some(3));
-        assert_eq!(next_bit(&bits, 3, false, 192), Some(130));
-        assert_eq!(next_bit(&bits, 130, true, 192), None);
-        set_bits(&mut bits, 150, 151);
-        assert_eq!(next_bit(&bits, 130, true, 192), Some(150));
-        assert_eq!(next_bit(&bits, 150, false, 140), None);
+        assert_eq!(previous_bit(&bits, 192, true), Some(129));
+        assert_eq!(previous_bit(&bits, 130, false), Some(2));
+        assert_eq!(previous_bit(&bits, 3, true), None);
+        set_bits(&mut bits, 150, 192);
+        assert_eq!(previous_bit(&bits, 192, false), Some(149));
+        assert_eq!(previous_bit(&bits, 150, true), Some(129));
+        assert_eq!(previous_bit(&bits, 0, false), None);
     }
 
     #[test]

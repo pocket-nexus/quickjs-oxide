@@ -137,6 +137,16 @@ pub struct Roots {
     pub fixed: Vec<Value>,
 }
 
+impl Roots {
+    pub(super) fn storage_bytes(&self) -> usize {
+        use super::report::storage;
+        storage(&self.stack.values)
+            + storage(&self.handles.slots)
+            + storage(&self.handles.free)
+            + storage(&self.fixed)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeapLimits {
     /// Reserved bytes the heap may not exceed; `usize::MAX` for no cap.
@@ -263,11 +273,23 @@ pub struct GcState {
 pub const DEFAULT_MIN_HEAP: usize = 1 << 20;
 
 impl GcState {
+    pub(super) fn workspace_bytes(&self) -> usize {
+        use super::report::storage;
+        storage(&self.mark_stack)
+            + storage(&self.shape_stack)
+            + storage(&self.weak)
+            + storage(&self.bytecode_stack)
+            + storage(&self.pauses)
+            + self.ephemerons.allocation_size()
+            + self.ephemerons.values().map(storage).sum::<usize>()
+    }
+
     pub fn new(limits: HeapLimits) -> Self {
+        let budget = DEFAULT_MIN_HEAP.min(limits.max_bytes);
         GcState {
             allocated: 0,
-            room: Room::new(DEFAULT_MIN_HEAP, DEFAULT_MIN_HEAP),
-            budget: DEFAULT_MIN_HEAP,
+            room: Room::new(budget, DEFAULT_MIN_HEAP),
+            budget,
             min_heap: DEFAULT_MIN_HEAP,
             growth_factor: 2.0,
             limits,
@@ -296,9 +318,9 @@ impl GcState {
     pub fn configure(&mut self, min_heap: usize, growth_factor: f64, reserved: usize) {
         self.min_heap = min_heap;
         self.growth_factor = growth_factor;
-        self.budget = min_heap;
+        self.budget = min_heap.min(self.limits.max_bytes);
         self.room
-            .reset_budget(Room::new(min_heap.saturating_sub(reserved), min_heap));
+            .reset_budget(Room::new(self.budget.saturating_sub(reserved), min_heap));
     }
 
     /// Nominal bytes that may be allocated before the next collection.
@@ -352,44 +374,55 @@ impl Heap {
             return Err(HeapError::OutOfMemory);
         }
         let nominal = need.nominal_bytes();
-        if self.gc.allocated + nominal < self.gc.room.threshold && !self.gc.always_slow() {
-            self.gc.allocated += nominal;
+        let allocated = self.gc.allocated.saturating_add(nominal);
+        if allocated < self.gc.room.threshold && !self.gc.always_slow() {
+            self.gc.allocated = allocated;
             return Ok(());
         }
-        self.safepoint_slow(need, keep)
+        self.safepoint_slow(need, keep, nominal)
     }
 
     #[cold]
     #[inline(never)]
-    fn safepoint_slow(&mut self, need: &Need, keep: &[Value]) -> Result<(), HeapError> {
-        let nominal = need.nominal_bytes();
+    pub(super) fn safepoint_slow(
+        &mut self,
+        need: &Need,
+        keep: &[Value],
+        nominal: usize,
+    ) -> Result<(), HeapError> {
         #[allow(unused_mut)]
-        let mut collect = self.gc.allocated + nominal >= self.gc.room.threshold;
+        let mut collect = self.gc.allocated.saturating_add(nominal) >= self.gc.room.threshold;
         #[cfg(feature = "gc-stress")]
         {
             collect |= self.gc.stress_tick();
         }
         let capped = self.gc.limits.max_bytes != usize::MAX;
-        let over = |heap: &Heap| {
-            heap.bytes()
-                .saturating_add(heap.growth_bytes(need))
-                .saturating_add(need.extra)
-                > heap.gc.limits.max_bytes
-        };
-        let over_cap = capped && over(self);
+        let over_cap = capped && self.over_cap(need);
         if collect || over_cap {
-            let mark = self.roots.stack.mark();
-            for &value in keep {
-                self.roots.stack.push(value);
-            }
-            self.collect();
-            self.roots.stack.truncate(mark);
-            if capped && over(self) {
+            self.collect_keeping(keep);
+            if capped && self.over_cap(need) {
                 return Err(HeapError::OutOfMemory);
             }
         }
-        self.gc.allocated += nominal;
+        self.gc.allocated = self.gc.allocated.saturating_add(nominal);
         Ok(())
+    }
+
+    pub(crate) fn collect_keeping(&mut self, keep: &[Value]) {
+        let mark = self.roots.stack.mark();
+        for &value in keep {
+            self.roots.stack.push(value);
+        }
+        self.collect();
+        self.roots.stack.truncate(mark);
+    }
+
+    pub(super) fn over_cap(&self, need: &Need) -> bool {
+        self.bytes()
+            .saturating_add(self.flattening_reserve())
+            .saturating_add(self.growth_bytes(need))
+            .saturating_add(need.extra)
+            > self.gc.limits.max_bytes
     }
 
     /// Bytes the arenas and the value heap grow by to satisfy `need`.
@@ -458,7 +491,7 @@ impl Heap {
         // Charge it to the cap and budget once. Applying the growth factor
         // to it would also give unrelated allocations more room before GC.
         // Switching from manual GC can supply an older live count.
-        let buffers = self.payloads.internals.extra_bytes().min(live);
+        let buffers = self.payloads.buffer_bytes.min(live);
         let gc = &mut self.gc;
         gc.allocated = 0;
         let step = budget_step(reserved - buffers);
@@ -475,11 +508,13 @@ impl Heap {
         }
         // Free space of the wrong shape, or a live set that grew: the heap
         // takes one more step before the next collection.
-        gc.budget = budget.max(reserved + step);
+        gc.budget = budget
+            .max(reserved.saturating_add(step))
+            .min(gc.limits.max_bytes);
         gc.room.reset_budget(if gc.manual {
             Room::unbounded()
         } else {
-            Room::new(gc.budget - reserved, threshold)
+            Room::new(gc.budget.saturating_sub(reserved), threshold)
         });
     }
 
@@ -673,8 +708,14 @@ impl Heap {
                         && self.strings.get(index).flat().is_none()
                         && let Some(&(left, right)) = self.ropes.get(&index)
                     {
-                        stack.push(Value::string(left));
-                        stack.push(Value::string(right));
+                        if self.gc.limits.max_bytes == usize::MAX {
+                            stack.push(Value::string(left));
+                            stack.push(Value::string(right));
+                        } else {
+                            // Consume this reachable string's reservation.
+                            // Prefixes reachable only through it can die now.
+                            self.string(crate::value::StringId(index));
+                        }
                     }
                 }
                 Kind::Symbol => {
@@ -787,18 +828,16 @@ impl Heap {
             let tag = self.payloads.internals.get(payload).tag;
             match tag {
                 InternalTag::WeakMap | InternalTag::WeakSet => {
-                    let internal = self.payloads.internals.get(payload);
                     let width = if tag == InternalTag::WeakMap { 2 } else { 1 };
-                    let dead: Vec<usize> = internal
-                        .slots
-                        .chunks(width)
-                        .enumerate()
-                        .filter(|(_, entry)| !entry[0].is_empty() && !self.value_marked(entry[0]))
-                        .map(|(index, _)| index)
-                        .collect();
-                    let internal = self.payloads.internals.get_mut(payload);
-                    for entry in dead {
-                        super::table::tombstone(internal, entry);
+                    let entries = self.payloads.internals.get(payload).slots.len() / width;
+                    for entry in 0..entries {
+                        let key = self.payloads.internals.get(payload).slots[entry * width];
+                        if !key.is_empty() && !self.value_marked(key) {
+                            super::table::tombstone(
+                                self.payloads.internals.get_mut(payload),
+                                entry,
+                            );
+                        }
                     }
                 }
                 InternalTag::WeakRef => {
@@ -853,7 +892,7 @@ impl Heap {
         self.ropes
             .retain(|&index, _| strings.is_marked(index) && strings.get(index).flat().is_none());
         let objects = &self.objects;
-        self.holey.retain(|&index| objects.is_marked(index));
+        self.holey.retain(|&index, ()| objects.is_marked(index));
         if let Some((error, _)) = &self.vm.unpositioned
             && !objects.is_marked(error.0)
         {
@@ -861,6 +900,7 @@ impl Heap {
         }
         self.prototypes.retain(|object, info| {
             if !objects.is_marked(object.0) {
+                self.dependent_bytes -= info.dependents.capacity() * size_of::<crate::ObjectId>();
                 return false;
             }
             info.dependents
@@ -871,16 +911,16 @@ impl Heap {
         let shapes = &mut self.shapes;
         self.shape_roots
             .retain(|_, shape| shapes.is_marked(shape.0));
-        let live: Vec<u32> = shapes
-            .live_indices()
-            .filter(|&index| shapes.is_marked(index))
-            .collect();
-        for index in live {
-            if shapes.get(index).transitions.is_empty() {
+        // The mark bitmap still covers every reachable shape. Walk it
+        // directly so pruning needs no temporary copy of the live indices.
+        for index in 0..shapes.slot_count() as u32 {
+            if !shapes.is_marked(index) || shapes.get(index).transitions.is_empty() {
                 continue;
             }
             let mut transitions = mem::take(&mut shapes.get_mut(index).transitions);
+            let before = transitions.owned_bytes();
             transitions.retain(|child| shapes.is_marked(child.0));
+            shapes.adjust_extra(before, transitions.owned_bytes());
             shapes.get_mut(index).transitions = transitions;
         }
     }
@@ -911,7 +951,11 @@ impl Heap {
         });
         values.finish_sweep();
         freed += self.payloads.functions.sweep(|_, _| {});
-        freed += self.payloads.internals.sweep(|_, _| {});
+        let buffers = &mut self.payloads.buffer_bytes;
+        freed += self
+            .payloads
+            .internals
+            .sweep(|_, record| *buffers -= record.data.buffer_bytes());
         freed += self.shapes.sweep(|_, _| {});
         let ics = &mut self.ics;
         self.code.sweep(|unit| ics.release(unit));
@@ -919,6 +963,8 @@ impl Heap {
         let (rope_bytes, atoms) = (&self.rope_bytes, &mut self.atoms);
         freed += self.strings.sweep(|index, record| {
             rope_bytes.set(rope_bytes.get() - record.flattened_rope_bytes());
+            self.deferred_ropes
+                .set(self.deferred_ropes.get() - record.deferred_bytes());
             if record.is_atom {
                 atoms.remove(record.repr().content_hash(), crate::value::StringId(index));
             }

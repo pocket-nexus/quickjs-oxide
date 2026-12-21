@@ -498,7 +498,13 @@ fn get_or_insert_computed(
     let key = canonical(key);
     let value = crate::vm::call(cx, callback, Value::UNDEFINED, &[key])?;
     root(cx, value);
-    cx.heap.table_delete(map, key);
+    if cx.heap.table_find(map, key).is_some() {
+        // Preserve the callback's insertion if appending would fail.
+        cx.heap
+            .reserve_table_entry(map, key, value)
+            .map_err(|e| error::heap_error(cx, e))?;
+        cx.heap.table_delete(map, key);
+    }
     set_entry(cx, map, key, value)?;
     Ok(value)
 }
@@ -510,7 +516,10 @@ fn for_each(cx: &mut Cx<'_>, site: &CallSite, object: ObjectId, set: bool) -> Re
     if !ops::is_callable(cx.heap, callback) {
         return Err(error::type_error(cx, "not a function"));
     }
-    let cursor = cx.heap.table_cursor(object);
+    let cursor = cx
+        .heap
+        .table_cursor(object)
+        .map_err(|e| error::heap_error(cx, e))?;
     while let Some((key, value)) = cx.heap.table_next(object, &cursor) {
         let value = if set { key } else { value };
         let mark = cx.heap.roots().mark();
@@ -540,7 +549,10 @@ fn new_iterator(
     } else {
         Intrinsic::SetIteratorPrototype
     });
-    let cursor = cx.heap.table_cursor(object);
+    let cursor = cx
+        .heap
+        .table_cursor(object)
+        .map_err(|e| error::heap_error(cx, e))?;
     cx.heap
         .alloc_internal(
             ObjectKind::Builtin,
@@ -765,7 +777,10 @@ impl SetRecord {
 fn copy_set(cx: &mut Cx<'_>, set: ObjectId) -> Result<ObjectId, Throw> {
     let prototype = cx.realm.intrinsic(Intrinsic::SetPrototype);
     let result = new_collection(cx, InternalTag::Set, prototype)?;
-    let cursor = cx.heap.table_cursor(set);
+    let cursor = cx
+        .heap
+        .table_cursor(set)
+        .map_err(|e| error::heap_error(cx, e))?;
     while let Some((key, _)) = cx.heap.table_next(set, &cursor) {
         set_entry(cx, result, key, Value::EMPTY)?;
     }
@@ -780,7 +795,10 @@ fn each_original(
     set: ObjectId,
     mut visit: impl FnMut(&mut Cx<'_>, Value) -> Result<bool, Throw>,
 ) -> Result<bool, Throw> {
-    let cursor = cx.heap.table_cursor(set);
+    let cursor = cx
+        .heap
+        .table_cursor(set)
+        .map_err(|e| error::heap_error(cx, e))?;
     while let Some((key, _)) = cx.heap.table_next(set, &cursor) {
         let mark = cx.heap.roots().mark();
         root(cx, key);
@@ -875,7 +893,10 @@ pub(super) fn set_difference(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, T
     if set_size_of(cx, set) <= record.size {
         // The loop reads the copy, which `has` cannot change but by the
         // deletions here.
-        let cursor = cx.heap.table_cursor(result);
+        let cursor = cx
+            .heap
+            .table_cursor(result)
+            .map_err(|e| error::heap_error(cx, e))?;
         while let Some((value, _)) = cx.heap.table_next(result, &cursor) {
             let mark = cx.heap.roots().mark();
             root(cx, value);
@@ -1113,10 +1134,8 @@ pub(super) fn finalization_registry_register(
         return Err(error::type_error(cx, "invalid unregister token"));
     };
     cx.heap
-        .reserve_internal_slots(registry, 3, &[target, held, token])
+        .extend_internal_slots(registry, &[target, held, token])
         .map_err(|error| error::heap_error(cx, error))?;
-    let slots = &mut cx.heap.internal_mut(registry).slots;
-    slots.extend_from_slice(&[target, held, token]);
     Ok(Value::UNDEFINED)
 }
 

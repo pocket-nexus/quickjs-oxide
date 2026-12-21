@@ -384,19 +384,34 @@ pub struct SavedFrame {
 }
 
 impl InternalData {
-    /// The boxed buffer record and the payload reserved by this buffer.
-    /// A static asset stays outside the heap until the first write.
     pub(super) fn buffer_bytes(&self) -> usize {
         match self {
             Self::Buffer(buffer) => size_of::<super::buffer::Buffer>() + buffer.owned_bytes(),
             _ => 0,
         }
     }
+
+    /// Storage owned by the record in addition to its internal slots.
+    pub(super) fn owned_bytes(&self) -> usize {
+        match self {
+            Self::Buffer(_) => self.buffer_bytes(),
+            Self::Bytes(bytes) => bytes.capacity(),
+            Self::Exports(keys) => size_of_val(&**keys),
+            Self::Table(table) => size_of::<super::table::Table>() + table.owned_bytes(),
+            Self::Module(module) => module.owned_bytes(),
+            Self::None
+            | Self::Frame(_)
+            | Self::Cursor(_)
+            | Self::View(_)
+            | Self::HostFn(_)
+            | Self::HostData(_) => 0,
+        }
+    }
 }
 
 impl Record for Internal {
     fn extra_bytes(&self) -> usize {
-        self.data.buffer_bytes()
+        self.owned_bytes()
     }
 
     fn vacant() -> Self {
@@ -409,23 +424,9 @@ impl Record for Internal {
 }
 
 impl Internal {
-    /// Bytes owned outside the arena. Buffer storage is tracked by the
-    /// arena. Other variable-sized fields charge only the GC trigger.
+    /// Bytes owned outside the arena, including spare capacity.
     pub fn owned_bytes(&self) -> usize {
-        self.slots.capacity() * size_of::<Value>()
-            + match &self.data {
-                InternalData::None
-                | InternalData::Frame(_)
-                | InternalData::Cursor(_)
-                | InternalData::View(_)
-                | InternalData::Module(_)
-                | InternalData::HostFn(_)
-                | InternalData::HostData(_) => 0,
-                InternalData::Exports(keys) => keys.len() * 8,
-                InternalData::Buffer(_) => self.data.buffer_bytes(),
-                InternalData::Bytes(bytes) => bytes.capacity(),
-                InternalData::Table(table) => table.owned_bytes(),
-            }
+        self.slots.capacity() * size_of::<Value>() + self.data.owned_bytes()
     }
 }
 
@@ -434,4 +435,13 @@ pub struct PayloadArenas {
     pub functions: Arena<FunctionRecord>,
     pub bytecode: Arena<FunctionBytecode>,
     pub internals: Arena<Internal>,
+    /// Subset of internal storage excluded from the GC growth multiplier.
+    pub(super) buffer_bytes: usize,
+}
+
+impl PayloadArenas {
+    pub(crate) fn resize_buffer(&mut self, old: usize, new: usize) {
+        self.buffer_bytes = self.buffer_bytes - old + new;
+        self.internals.adjust_extra(old, new);
+    }
 }

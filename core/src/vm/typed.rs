@@ -60,7 +60,7 @@ fn materialize(cx: &mut Cx<'_>, id: ObjectId, bytes: &'static [u8]) -> Result<()
         .try_reserve_exact(bytes.len())
         .map_err(|_| error::oom(cx.realm))?;
     owned.extend_from_slice(bytes);
-    cx.heap.payloads.internals.adjust_extra(0, owned.capacity());
+    cx.heap.payloads.resize_buffer(0, owned.capacity());
     buffer_mut(cx.heap, id).store = Store::Owned(owned);
     Ok(())
 }

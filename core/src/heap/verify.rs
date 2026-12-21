@@ -51,6 +51,28 @@ fn record<T: Record>(arena: &Arena<T>, name: &str, index: u32, edge: fmt::Argume
 impl Heap {
     /// Checks every edge of every live record, side table and root.
     pub(super) fn verify_edges(&self) {
+        // Independently recompute charges after every stress collection.
+        fn check<T: Record>(arena: &Arena<T>) {
+            let total: usize = arena
+                .live_indices()
+                .map(|index| arena.get(index).extra_bytes())
+                .sum();
+            assert_eq!(
+                arena.extra_bytes(),
+                total,
+                "stale {} storage",
+                core::any::type_name::<T>()
+            );
+        }
+        check(&self.shapes);
+        check(&self.payloads.internals);
+        let buffers: usize = self
+            .payloads
+            .internals
+            .live_indices()
+            .map(|index| self.payloads.internals.get(index).data.buffer_bytes())
+            .sum();
+        assert_eq!(self.payloads.buffer_bytes, buffers);
         self.verify_objects();
         self.verify_payloads();
         self.verify_code();
@@ -343,8 +365,13 @@ impl Heap {
     }
 
     fn verify_strings(&self) {
+        let mut deferred = 0;
+        let mut contents = 0;
         for index in self.strings.live_indices() {
-            let flat = self.strings.get(index).flat().is_some();
+            let string = self.strings.get(index);
+            let flat = string.flat().is_some();
+            deferred += string.deferred_bytes();
+            contents += string.flattened_rope_bytes();
             match self.ropes.get(&index) {
                 Some(_) if flat => panic!("gc verify: flattened rope {index} keeps its halves"),
                 None if !flat => panic!("gc verify: rope {index} has no halves"),
@@ -363,6 +390,8 @@ impl Heap {
                 None => {}
             }
         }
+        assert_eq!(self.deferred_ropes.get(), deferred);
+        assert_eq!(self.rope_bytes.get(), contents);
         for &index in self.ropes.keys() {
             record(
                 &self.strings,
@@ -386,20 +415,24 @@ impl Heap {
 
     /// The weak side tables, which a collection prunes.
     fn verify_tables(&self) {
-        for &index in &self.holey {
+        for &index in self.holey.keys() {
             value(
                 self,
                 Value::object(ObjectId(index)),
                 format_args!("in the holey set"),
             );
         }
+        let mut dependent_bytes = 0;
         for (object, info) in &self.prototypes {
+            dependent_bytes += info.dependents.capacity() * size_of::<ObjectId>();
             value(
                 self,
                 Value::object(*object),
                 format_args!("a prototype with an info"),
             );
             for &dependent in &info.dependents {
+                assert_eq!(self.prototype_of(dependent), Some(*object));
+                assert!(self.prototypes.contains_key(&dependent));
                 value(
                     self,
                     Value::object(dependent),
@@ -415,6 +448,7 @@ impl Heap {
                 );
             }
         }
+        assert_eq!(dependent_bytes, self.dependent_bytes);
         for (&(prototype, kind), shape) in &self.shape_roots {
             if prototype != NONE {
                 value(

@@ -3,6 +3,63 @@
 use oxide_core::{AtomMode, Heap, KeyKind, ObjectKind, PropertyFlags, PropertyKey, Value};
 
 #[test]
+fn a_capped_concatenation_admits_the_whole_string_before_a_read() {
+    for suffix in ["é", "λ"] {
+        let mut heap = Heap::default();
+        let prefix = "a".repeat(4096);
+        let left = heap.intern_pinned(&prefix).unwrap();
+        let right = heap.intern_pinned(suffix).unwrap();
+        heap.collect();
+        let before = heap.bytes();
+        let flat_bytes = (prefix.len() + 1) * if suffix == "é" { 1 } else { 2 };
+        heap.gc_mut().limits.max_bytes = before + flat_bytes - 1;
+        assert_eq!(
+            heap.alloc_rope(left, right),
+            Err(oxide_core::HeapError::OutOfMemory)
+        );
+        assert!(heap.bytes() <= before);
+        heap.gc_mut().limits.max_bytes = before + flat_bytes + 4096;
+        let result = heap.alloc_rope(left, right).unwrap();
+        let charged = heap.bytes() + flat_bytes;
+        assert!(charged <= heap.gc().limits.max_bytes);
+        assert_eq!(heap.string_text(result), prefix + suffix);
+        assert_eq!(heap.bytes(), charged);
+        assert_eq!(heap.string_len(result), 4097);
+        heap.collect();
+        assert!(heap.bytes() <= charged - flat_bytes);
+    }
+}
+
+#[test]
+fn unrelated_growth_cannot_consume_space_for_a_deferred_read() {
+    use oxide_core::{HeapError, Runtime, RuntimeOptions};
+    let mut rt = Runtime::new(RuntimeOptions::default()).unwrap();
+    let part = rt.heap_mut().intern_pinned(&"x".repeat(8192)).unwrap();
+    rt.run_gc();
+    let limit = rt.heap().bytes() + 24 * 1024;
+    rt.heap_mut().gc_mut().limits.max_bytes = limit;
+    let joined = rt.heap_mut().alloc_rope(part, part).unwrap();
+    let root = rt.hold(Value::string(joined));
+    let before = rt.memory_report();
+    assert_eq!(before.flattening_reserve, 16384);
+    assert!(before.reserved_bytes() + before.flattening_reserve <= limit);
+    assert!(before.reserved_bytes() + 12000 <= limit);
+    assert_eq!(
+        rt.heap_mut().alloc_string(&"y".repeat(12000)),
+        Err(HeapError::OutOfMemory)
+    );
+    let after = rt.memory_report();
+    assert_eq!(after.flattening_reserve, 0);
+    assert_eq!(after.rope_bytes, 16384);
+    assert_eq!(rt.heap().string_text(joined), "x".repeat(16384));
+    assert!(rt.heap().bytes() <= limit);
+    rt.release(root);
+    rt.run_gc();
+    assert_eq!(rt.memory_report().rope_bytes, 0);
+    rt.heap_mut().alloc_string(&"y".repeat(12000)).unwrap();
+}
+
+#[test]
 fn interning_is_by_content() {
     let mut heap = Heap::default();
     let ascii = heap.intern("length").unwrap();

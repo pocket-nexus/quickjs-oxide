@@ -19,62 +19,52 @@ use alloc::vec::Vec;
 
 use crate::bytecode::{CodeUnit, CodeUnitId, DYNAMIC};
 
+use super::HeapError;
+use super::arena::{Arena, Record};
+use super::gc::Room;
+use super::growth::{Growth, shared_storage};
+
+// CodeUnit::bytes already counts the unit itself. Its reference counts
+// live in the same allocation and remain until the last reference dies.
+const COUNTERS: usize = shared_storage::<CodeUnit>() - size_of::<CodeUnit>();
+
+impl Record for Option<Rc<CodeUnit>> {
+    fn vacant() -> Self {
+        None
+    }
+
+    fn extra_bytes(&self) -> usize {
+        self.as_ref().map_or(0, |unit| unit.bytes())
+    }
+}
+
 #[derive(Default)]
 pub struct DynamicUnits {
-    /// By slot: the index of a dynamic [`CodeUnitId`] without its tag.
-    slots: Vec<Option<Rc<CodeUnit>>>,
-    /// Empty slots, reused lowest first.
-    free: Vec<u32>,
-    /// Under `gc-stress`, slots freed by a sweep are reusable only after the
-    /// next one, so a stale id is not immediately given to another unit.
-    #[cfg(feature = "gc-stress")]
-    quarantine: Vec<u32>,
+    /// By slot, the index of a dynamic [`CodeUnitId`] without its tag.
+    slots: Arena<Option<Rc<CodeUnit>>>,
     /// Published units not yet instantiated, a stack the compilations
     /// truncate when they end.
     pinned: Vec<u32>,
-    marks: Vec<u64>,
-    live: usize,
-    live_bytes: usize,
-}
-
-#[inline]
-fn bit(index: u32) -> (usize, u64) {
-    ((index / 64) as usize, 1u64 << (index % 64))
 }
 
 impl DynamicUnits {
-    /// Stores a validated unit whose cache entries are reserved and pins it.
-    /// Returns its id and the bytes it holds.
-    pub(crate) fn publish(&mut self, mut unit: CodeUnit) -> (CodeUnitId, usize) {
-        // A clone published transiently must not retain the image's shared
-        // atom table. Give the collector owned, resolved operands so both
-        // the charged bytes and the traced keys follow this unit alone.
-        #[cfg(feature = "static-code")]
-        unit.code.make_owned();
-        unit.atoms = unit.key_atoms();
-        let bytes = unit.bytes();
-        let unit = Some(Rc::new(unit));
-        let index = match self.free.pop() {
-            Some(index) => {
-                self.slots[index as usize] = unit;
-                index
-            }
-            None => {
-                let index = u32::try_from(self.slots.len())
-                    .ok()
-                    .filter(|&index| index < DYNAMIC)
-                    .expect("dynamic code overflow");
-                self.slots.push(unit);
-                if index as usize / 64 == self.marks.len() {
-                    self.marks.push(0);
-                }
-                index
-            }
-        };
+    pub(crate) fn growth(&self, room: &Room) -> Result<usize, HeapError> {
+        if self.slots.slot_count() >= DYNAMIC as usize {
+            return Err(HeapError::OutOfMemory);
+        }
+        let pins = Growth::for_len(&self.pinned, self.pinned.len() + 1);
+        Ok(self.slots.growth_for(1, room) + pins.bytes + COUNTERS)
+    }
+
+    pub(crate) fn reserve_pin(&mut self) -> Result<(), HeapError> {
+        Growth::for_len(&self.pinned, self.pinned.len() + 1).reserve(&mut self.pinned)
+    }
+
+    /// Stores and pins an admitted unit.
+    pub(crate) fn publish(&mut self, unit: CodeUnit, room: &mut Room) -> CodeUnitId {
+        let index = self.slots.alloc(Some(Rc::new(unit)), room);
         self.pinned.push(index);
-        self.live += 1;
-        self.live_bytes += bytes;
-        (CodeUnitId(index | DYNAMIC), bytes)
+        CodeUnitId(index | DYNAMIC)
     }
 
     /// The live unit `id`.
@@ -92,29 +82,41 @@ impl DynamicUnits {
     #[inline]
     fn slot(&self, id: CodeUnitId) -> Option<&Rc<CodeUnit>> {
         debug_assert!(id.is_dynamic());
-        self.slots.get((id.0 & !DYNAMIC) as usize)?.as_ref()
+        let index = id.0 & !DYNAMIC;
+        if !self.slots.is_live(index) {
+            return None;
+        }
+        self.slots.get(index).as_ref()
     }
 
     /// The live units with their ids, by slot.
     pub fn units(&self) -> impl Iterator<Item = (CodeUnitId, &CodeUnit)> {
-        self.slots.iter().enumerate().filter_map(|(index, unit)| {
-            let unit = unit.as_deref()?;
-            Some((CodeUnitId(index as u32 | DYNAMIC), unit))
+        self.slots.live_indices().map(|index| {
+            let id = CodeUnitId(index | DYNAMIC);
+            (id, self.slots.get(index).as_deref().expect("a live unit"))
         })
     }
 
     /// Live units.
     pub fn len(&self) -> usize {
-        self.live
+        self.slots.live_count()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.live == 0
+        self.len() == 0
     }
 
     /// Bytes the live units hold.
     pub fn live_bytes(&self) -> usize {
-        self.live_bytes
+        self.slots.extra_bytes()
+    }
+
+    pub(super) fn reserved_bytes(&self) -> usize {
+        self.slots.bytes() + self.pinned.capacity() * size_of::<u32>() + self.len() * COUNTERS
+    }
+
+    pub(super) fn used_bytes(&self) -> usize {
+        self.slots.used_bytes() + self.len() * COUNTERS
     }
 
     /// The position a compilation's pins start at.
@@ -134,77 +136,37 @@ impl DynamicUnits {
     }
 
     pub(crate) fn clear_marks(&mut self) {
-        self.marks.fill(0);
+        self.slots.clear_marks();
     }
 
-    /// Marks unit `id`; the unit if it was not marked yet.
+    /// Marks unit `id` and returns it on the first visit.
     #[inline]
     pub(crate) fn mark(&mut self, id: CodeUnitId) -> Option<&CodeUnit> {
         let index = id.0 & !DYNAMIC;
-        let (word, mask) = bit(index);
-        let bits = &mut self.marks[word];
-        if *bits & mask != 0 {
+        if !self.slots.mark(index) {
             return None;
         }
-        *bits |= mask;
-        let unit = self.slots[index as usize].as_deref();
-        debug_assert!(unit.is_some(), "a record names freed dynamic unit {index}");
-        unit
+        self.slots.get(index).as_deref()
     }
 
-    pub(crate) fn is_marked(&self, index: u32) -> bool {
-        let (word, mask) = bit(index);
-        self.marks[word] & mask != 0
-    }
-
-    /// Frees every unmarked unit, passing each to `dead` before it is
-    /// dropped. Returns the bytes freed.
-    pub(crate) fn sweep(&mut self, mut dead: impl FnMut(&CodeUnit)) -> usize {
-        #[cfg(feature = "gc-stress")]
-        let held = {
-            let released = core::mem::take(&mut self.quarantine);
-            self.free.extend_from_slice(&released);
-            self.free.len()
-        };
-        let mut freed = 0;
-        for index in (0..self.slots.len() as u32).rev() {
-            if self.is_marked(index) {
-                continue;
-            }
-            let Some(unit) = self.slots[index as usize].take() else {
-                continue;
-            };
+    pub(crate) fn sweep(&mut self, mut dead: impl FnMut(&CodeUnit)) {
+        self.slots.sweep(|_, unit| {
+            let unit = unit.expect("a live dynamic unit");
             debug_assert_eq!(
                 Rc::strong_count(&unit),
                 1,
                 "a swept dynamic unit is still running"
             );
             dead(&unit);
-            freed += unit.bytes();
-            self.live -= 1;
-            self.free.push(index);
-        }
-        self.live_bytes -= freed;
-        #[cfg(feature = "gc-stress")]
-        self.quarantine.extend(self.free.drain(held..));
-        freed
+        });
     }
 
-    /// Debug check after marking: every live unpinned unit is marked and
-    /// every marked one is live.
     pub(crate) fn verify(&self) {
-        for (index, unit) in self.slots.iter().enumerate() {
-            let index = index as u32;
-            assert_eq!(
-                unit.is_some(),
-                self.is_marked(index),
-                "gc verify: dynamic unit {index} is {}",
-                if unit.is_some() {
-                    "live but unreachable"
-                } else {
-                    "reachable but freed"
-                }
-            );
-        }
+        assert_eq!(
+            self.slots.marks_equal_live(),
+            None,
+            "gc verify: dynamic unit marks"
+        );
+        assert!(self.slots.free_count_matches());
     }
 }

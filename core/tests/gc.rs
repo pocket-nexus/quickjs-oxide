@@ -18,6 +18,75 @@ fn held_object(heap: &mut Heap) -> ObjectId {
 }
 
 #[test]
+fn two_individually_valid_ranges_can_exceed_the_value_heap_limit() {
+    let mut heap = Heap::default();
+    let large = if usize::BITS == 32 { 1 << 27 } else { 1 << 31 };
+    let before = heap.bytes();
+    assert_eq!(
+        heap.alloc_object_with_elements(ObjectKind::Ordinary, None, large, large),
+        Err(HeapError::OutOfMemory)
+    );
+    assert_eq!(heap.bytes(), before);
+}
+
+#[test]
+fn a_first_hole_fits_the_cap_or_leaves_the_array_intact() {
+    let mut heap = Heap::new(HeapLimits {
+        max_bytes: 64 << 10,
+    });
+    assert!(heap.gc().budget() <= 64 << 10);
+    let array = heap.alloc_array(None, 4).unwrap();
+    heap.handles().create(Value::object(array));
+    heap.set_element(array, 0, Value::TRUE).unwrap();
+    heap.collect();
+    let cap = heap.bytes();
+    heap.gc_mut().limits.max_bytes = cap;
+    for (index, value) in [(0, Value::EMPTY), (2, Value::FALSE), (1024, Value::TRUE)] {
+        assert_eq!(
+            heap.set_element(array, index, value),
+            Err(HeapError::OutOfMemory)
+        );
+        assert_eq!(heap.array_length(array), 1);
+        assert_eq!(heap.get_element(array, 0), Value::TRUE);
+        assert!(heap.get_element(array, 2).is_empty());
+        assert_eq!(heap.bytes(), cap);
+    }
+    heap.gc_mut().limits.max_bytes = cap + 1024;
+    heap.set_element(array, 2, Value::FALSE).unwrap();
+    assert_eq!(heap.array_length(array), 3);
+    assert!(heap.bytes() > cap);
+    heap.gc_mut().limits.max_bytes = heap.bytes();
+    heap.set_element(array, 0, Value::EMPTY).unwrap();
+    assert!(heap.get_element(array, 0).is_empty());
+}
+
+#[test]
+fn collecting_alternate_values_does_not_breach_the_cap() {
+    let mut heap = Heap::default();
+    let mut roots = Vec::new();
+    for _ in 0..256 {
+        let object = heap.alloc_object(ObjectKind::Ordinary, None, 1).unwrap();
+        roots.push(heap.handles().create(Value::object(object)));
+    }
+    heap.collect();
+    let cap = heap.bytes();
+    heap.gc_mut().limits.max_bytes = cap;
+    for &root in roots.iter().step_by(2) {
+        heap.handles().release(root);
+    }
+    heap.collect();
+    assert!(heap.bytes() <= cap, "{} > {cap}", heap.bytes());
+    assert!(heap.gc().budget() <= cap);
+    heap.collect();
+    for _ in 0..128 {
+        let object = heap.alloc_object(ObjectKind::Ordinary, None, 1).unwrap();
+        heap.handles().create(Value::object(object));
+        assert!(heap.bytes() <= cap);
+    }
+    assert_eq!(heap.live_objects(), 256);
+}
+
+#[test]
 fn unreachable_cycle_is_collected() {
     let mut heap = Heap::default();
     let next = key(&mut heap, "next");

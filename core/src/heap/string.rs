@@ -11,6 +11,8 @@ use core::cell::{Cell, OnceCell};
 
 use super::arena::Record;
 use super::object::NONE;
+use super::{Heap, HeapError, Need};
+use crate::value::{StringId, Value};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StringRepr {
@@ -184,6 +186,14 @@ impl StringRecord {
         let _ = self.flat.set(repr);
     }
 
+    pub(super) fn deferred_bytes(&self) -> u64 {
+        if self.flat.get().is_none() {
+            u64::from(self.len) * if self.one_byte { 1 } else { 2 }
+        } else {
+            0
+        }
+    }
+
     /// The bytes a flattened rope holds, which the heap counts (the arena
     /// counted the rope as empty).
     pub(crate) fn flattened_rope_bytes(&self) -> usize {
@@ -229,6 +239,64 @@ impl Record for StringRecord {
             Some(flat) if !self.born_rope => flat.content_bytes(),
             _ => 0,
         }
+    }
+}
+
+impl Heap {
+    /// Join the given numbers of units, repeating each nonempty input as
+    /// needed. Admit the final representation before allocating a buffer.
+    pub(crate) fn join_strings<const N: usize>(
+        &mut self,
+        parts: [(StringId, usize); N],
+    ) -> Result<StringId, HeapError> {
+        let len = parts.iter().map(|&(_, count)| count).sum::<usize>();
+        let one_byte = parts.iter().all(|&(id, count)| {
+            self.string_is_one_byte(id)
+                || (count < self.string_len(id)
+                    && self.string(id).repr().units().take(count).all(|u| u <= 255))
+        });
+        let need = Need {
+            strings: 1,
+            extra: if one_byte {
+                len
+            } else {
+                len.checked_mul(2).ok_or(HeapError::OutOfMemory)?
+            },
+            ..Need::default()
+        };
+        self.safepoint(&need, &parts.map(|(id, _)| Value::string(id)))?;
+        let repr = if one_byte {
+            StringRepr::OneByte(self.join_units(&parts, len, |u| u as u8)?)
+        } else {
+            StringRepr::TwoByte(self.join_units(&parts, len, |u| u)?)
+        };
+        Ok(StringId(
+            self.strings
+                .alloc(StringRecord::new(repr), &mut self.gc.room),
+        ))
+    }
+
+    fn join_units<T: Copy>(
+        &self,
+        parts: &[(StringId, usize)],
+        len: usize,
+        convert: impl Fn(u16) -> T,
+    ) -> Result<Box<[T]>, HeapError> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(len)
+            .map_err(|_| HeapError::OutOfMemory)?;
+        for &(id, count) in parts {
+            let start = out.len();
+            let source = self.string(id).repr();
+            debug_assert!(count == 0 || !source.is_empty());
+            out.extend(source.units().take(count).map(&convert));
+            // Double the prefix already written, then copy the last fraction.
+            while out.len() < start + count {
+                let n = (out.len() - start).min(start + count - out.len());
+                out.extend_from_within(start..start + n);
+            }
+        }
+        Ok(out.into())
     }
 }
 

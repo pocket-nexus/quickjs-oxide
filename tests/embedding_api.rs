@@ -1,5 +1,7 @@
 //! The embedding API: every method through the public surface.
 
+#[path = "embedding_api/heap_limits.rs"]
+mod heap_limits;
 #[path = "embedding_api/lazy_builtins.rs"]
 mod lazy_builtins;
 

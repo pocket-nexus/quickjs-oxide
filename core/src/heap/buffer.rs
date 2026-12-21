@@ -90,6 +90,12 @@ impl Buffer {
         }
     }
 
+    /// An agent wrapping an existing backing store admits the same
+    /// capacity and metadata as the agent that created it.
+    pub(crate) fn shared_bytes(capacity: usize) -> usize {
+        super::growth::shared_storage::<SharedBytes>() + capacity
+    }
+
     /// Read the backing independently of a heap borrow, even across a GC.
     pub(crate) fn static_bytes(&self) -> Option<&'static [u8]> {
         match self.store {
@@ -117,7 +123,7 @@ impl Buffer {
     pub fn owned_bytes(&self) -> usize {
         match &self.store {
             Store::Owned(bytes) => bytes.capacity(),
-            Store::Shared(shared) => shared.capacity(),
+            Store::Shared(shared) => Self::shared_bytes(shared.capacity()),
             Store::Static(_) => 0,
         }
     }

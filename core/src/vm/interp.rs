@@ -1369,38 +1369,14 @@ fn closure_properties(
     };
     let values = [length, name, instance.unwrap_or(Value::UNDEFINED)];
     let count = if instance.is_some() { 3 } else { 2 };
-    cx.heap
-        .unpend_closure(function, count)
+    let prototype = cx.heap.prototype_of(function);
+    let cached = cx.heap.closure_shapes[cache]
+        .filter(|&shape| cx.heap.prototype_of_shape(shape) == prototype);
+    let shape = cx
+        .heap
+        .unpend_closure(function, cached, &values[..count])
         .map_err(|error| error::heap_error(cx, error))?;
-    let function_prototype = cx.heap.prototype_of(function);
-    match cx.heap.closure_shapes[cache] {
-        Some(shape) if cx.heap.prototype_of_shape(shape) == function_prototype => {
-            cx.heap
-                .apply_closure_shape(function, shape, &values[..count as usize]);
-        }
-        _ => {
-            let heap = &mut *cx.heap;
-            let mut result = crate::builtins::define_name_length(
-                heap,
-                &names,
-                function,
-                name,
-                unit.length.into(),
-            );
-            if let (Ok(()), Some(instance)) = (result, instance) {
-                result = heap.add_property(
-                    function,
-                    Names::key(names.prototype),
-                    PropertyFlags::data(true, false, false),
-                    instance,
-                );
-            }
-            result.map_err(|error| error::heap_error(cx, error))?;
-            if !cx.heap.is_dictionary(function) {
-                cx.heap.closure_shapes[cache] = Some(cx.heap.shape_of(function));
-            }
-        }
-    }
+    cx.heap.closure_shapes[cache] = Some(shape);
     Ok(())
 }
 
@@ -3600,7 +3576,7 @@ fn suspend_op(
             } else {
                 (InternalTag::Generator, Value::UNDEFINED)
             };
-            let record = suspend::new_record(cx, tag, prototype, frame.function, aux)?;
+            let record = suspend::new_record(cx, tag, prototype, frame, unit, aux)?;
             suspend::save_frame(cx, frame, unit, pc as u32, record, suspend::START);
             Ok(finish_return(cx, Value::object(record)))
         }
@@ -3613,7 +3589,8 @@ fn suspend_op(
                 cx,
                 InternalTag::AsyncFunction,
                 object_prototype,
-                frame.function,
+                frame,
+                unit,
                 Value::object(promise),
             );
             cx.heap.roots().pop_one();

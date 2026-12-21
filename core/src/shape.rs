@@ -11,8 +11,8 @@
 //! and insertion-ordered entry list. It is entered on deletion, past
 //! [`DICTIONARY_THRESHOLD`] properties, and always for the global object.
 //!
-//! Every object used as a prototype has a `PrototypeInfo`: a lazily created
-//! validity cell and the list of prototype objects that inherit from it. Any
+//! Only guarded prototype chains need `PrototypeInfo` records, with a
+//! validity cell and the list of guarded objects that inherit from it. Any
 //! change to a prototype object clears its cell and, through the dependents
 //! lists, every cell downstream. A shape caches its prototype's cell; the
 //! prototype IC records `(holder, slot, cell)` and tests one boolean.
@@ -20,12 +20,15 @@
 use alloc::{boxed::Box, vec, vec::Vec};
 use core::cell::OnceCell;
 use core::fmt;
+use core::mem::size_of_val;
 
 use crate::builtins::Native;
 use crate::heap::arena::Record;
 use crate::heap::atom::{KeyKind, PropertyKey};
+use crate::heap::growth::{Growth, MapGrowth};
 use crate::heap::hash::FxHashMap;
 use crate::heap::object::{NONE, ObjectKind, flags};
+use crate::heap::values::{Range, ValueHeap};
 use crate::heap::{Heap, HeapError, Need};
 use crate::value::{ObjectId, ShapeId, ValidityCellId, Value};
 
@@ -101,16 +104,19 @@ impl fmt::Debug for PropertyFlags {
     }
 }
 
-/// A shape's outgoing transitions: a vector for up to four entries, a map
-/// beyond. Entries are weak: the collector drops those whose child died.
+/// Most non-leaf shapes have a single child. Keep that edge in the
+/// shape, allocate four slots on branching and use a map beyond that.
+/// Entries are weak: the collector drops those whose child died.
 #[derive(Default)]
 pub enum Transitions {
     #[default]
     None,
-    Small(Vec<(PropertyKey, PropertyFlags, ShapeId)>),
+    One(PropertyKey, PropertyFlags, ShapeId),
+    Small(u8, Box<[Transition; SMALL_TRANSITIONS]>),
     Map(Box<FxHashMap<(PropertyKey, PropertyFlags), ShapeId>>),
 }
 
+type Transition = (PropertyKey, PropertyFlags, ShapeId);
 const SMALL_TRANSITIONS: usize = 4;
 
 impl Transitions {
@@ -118,7 +124,8 @@ impl Transitions {
     pub fn find(&self, key: PropertyKey, flags: PropertyFlags) -> Option<ShapeId> {
         match self {
             Transitions::None => None,
-            Transitions::Small(entries) => entries
+            Transitions::One(k, f, child) => (*k == key && *f == flags).then_some(*child),
+            Transitions::Small(len, entries) => entries[..*len as usize]
                 .iter()
                 .find(|(entry_key, entry_flags, _)| *entry_key == key && *entry_flags == flags)
                 .map(|entry| entry.2),
@@ -126,20 +133,50 @@ impl Transitions {
         }
     }
 
-    fn insert(&mut self, key: PropertyKey, flags: PropertyFlags, child: ShapeId) {
+    pub(crate) fn owned_bytes(&self) -> usize {
         match self {
-            Transitions::None => *self = Transitions::Small(vec![(key, flags, child)]),
-            Transitions::Small(entries) if entries.len() < SMALL_TRANSITIONS => {
-                entries.push((key, flags, child))
+            Self::None | Self::One(..) => 0,
+            Self::Small(_, entries) => size_of_val(&**entries),
+            Self::Map(map) => size_of_val(&**map) + map.allocation_size(),
+        }
+    }
+
+    /// Outgoing edges are weak hints. When there is no room to cache
+    /// another one the child still describes the object completely.
+    fn insert(&mut self, key: PropertyKey, flags: PropertyFlags, child: ShapeId, room: usize) {
+        let entry = (key, flags, child);
+        match self {
+            Self::None => *self = Self::One(key, flags, child),
+            Self::One(k, f, first) => {
+                if size_of::<[Transition; SMALL_TRANSITIONS]>() <= room {
+                    let mut entries = Box::new([entry; SMALL_TRANSITIONS]);
+                    entries[0] = (*k, *f, *first);
+                    *self = Self::Small(2, entries);
+                }
             }
-            Transitions::Small(entries) => {
-                let mut map: FxHashMap<_, _> =
-                    entries.drain(..).map(|(k, f, c)| ((k, f), c)).collect();
-                map.insert((key, flags), child);
-                *self = Transitions::Map(Box::new(map));
+            Self::Small(len, entries) if (*len as usize) < SMALL_TRANSITIONS => {
+                entries[*len as usize] = entry;
+                *len += 1;
             }
-            Transitions::Map(map) => {
+            Self::Small(_, entries) => {
+                let mut map = FxHashMap::default();
+                if map.try_reserve(entries.len() + 1).is_err()
+                    || size_of_val(&map) + map.allocation_size()
+                        > room.saturating_add(size_of_val(&**entries))
+                {
+                    return;
+                }
+                map.extend(entries.iter().map(|&(k, f, c)| ((k, f), c)));
                 map.insert((key, flags), child);
+                *self = Self::Map(Box::new(map));
+            }
+            Self::Map(map) => {
+                if let Ok(growth) = MapGrowth::for_insert(map)
+                    && growth.bytes <= room
+                {
+                    growth.apply(map);
+                    map.insert((key, flags), child);
+                }
             }
         }
     }
@@ -147,26 +184,59 @@ impl Transitions {
     pub fn retain(&mut self, mut keep: impl FnMut(ShapeId) -> bool) {
         match self {
             Transitions::None => {}
-            Transitions::Small(entries) => entries.retain(|entry| keep(entry.2)),
-            Transitions::Map(map) => map.retain(|_, child| keep(*child)),
+            Transitions::One(_, _, child) => {
+                if !keep(*child) {
+                    *self = Self::None;
+                }
+            }
+            Transitions::Small(len, entries) => {
+                let mut live = 0;
+                for index in 0..*len as usize {
+                    if keep(entries[index].2) {
+                        entries[live] = entries[index];
+                        live += 1;
+                    }
+                }
+                if live == 0 {
+                    *self = Self::None;
+                } else if live == 1 {
+                    let (key, flags, child) = entries[0];
+                    *self = Self::One(key, flags, child);
+                } else {
+                    *len = live as u8;
+                }
+            }
+            Transitions::Map(map) => {
+                map.retain(|_, child| keep(*child));
+                if map.len() <= 1 {
+                    *self = match map.iter().next() {
+                        Some((&(key, flags), &child)) => Self::One(key, flags, child),
+                        None => Self::None,
+                    };
+                }
+            }
         }
     }
 
     /// The child shapes.
     pub fn children(&self) -> impl Iterator<Item = ShapeId> + '_ {
-        let (entries, map) = match self {
-            Transitions::None => (&[][..], None),
-            Transitions::Small(entries) => (&entries[..], None),
-            Transitions::Map(map) => (&[][..], Some(map)),
+        let (one, entries, map) = match self {
+            Transitions::None => (None, &[][..], None),
+            Transitions::One(_, _, child) => (Some(*child), &[][..], None),
+            Transitions::Small(len, entries) => (None, &entries[..*len as usize], None),
+            Transitions::Map(map) => (None, &[][..], Some(map)),
         };
         let mapped = map.into_iter().flat_map(|map| map.values().copied());
-        entries.iter().map(|entry| entry.2).chain(mapped)
+        one.into_iter()
+            .chain(entries.iter().map(|entry| entry.2))
+            .chain(mapped)
     }
 
     pub fn len(&self) -> usize {
         match self {
             Transitions::None => 0,
-            Transitions::Small(entries) => entries.len(),
+            Transitions::One(..) => 1,
+            Transitions::Small(len, _) => *len as usize,
             Transitions::Map(map) => map.len(),
         }
     }
@@ -189,7 +259,9 @@ pub struct DictEntry {
 pub struct Dictionary {
     map: FxHashMap<PropertyKey, u32>,
     entries: Vec<DictEntry>,
-    free_slots: Vec<u32>,
+    /// Vacant slots form a stack of immediate indices terminated by EMPTY.
+    /// Deleting a key never needs a separate allocation for a free list.
+    free_head: Option<u32>,
     next_slot: u32,
     methods: Option<Box<MethodTable>>,
 }
@@ -201,19 +273,56 @@ pub struct Dictionary {
 struct MethodTable {
     first_slot: u32,
     list: &'static [Native],
-    /// The RAM reserved by this dictionary at the end of realm setup.
-    reserved: usize,
+}
+
+enum DictionaryEdit {
+    Insert(PropertyFlags),
+    Elements(usize),
+    Remove,
+    Reslot(PropertyFlags),
+    Methods(&'static [Native]),
 }
 
 impl Dictionary {
-    fn from_entries(entries: impl IntoIterator<Item = (PropertyKey, PropertyFlags, u32)>) -> Self {
+    fn from_entries(
+        entries: Vec<(PropertyKey, PropertyFlags, u32)>,
+        edit: &DictionaryEdit,
+    ) -> Result<Self, HeapError> {
         let mut dictionary = Dictionary::default();
+        let additional = match edit {
+            DictionaryEdit::Insert(_) => 1,
+            DictionaryEdit::Elements(count) => *count,
+            DictionaryEdit::Methods(list) => list.len(),
+            _ => 0,
+        };
+        let capacity = entries.len() + additional;
+        dictionary
+            .map
+            .try_reserve(capacity)
+            .map_err(|_| HeapError::OutOfMemory)?;
+        dictionary
+            .entries
+            .try_reserve_exact(capacity)
+            .map_err(|_| HeapError::OutOfMemory)?;
         for (key, flags, slot) in entries {
             dictionary.map.insert(key, dictionary.entries.len() as u32);
             dictionary.entries.push(DictEntry { key, flags, slot });
             dictionary.next_slot = dictionary.next_slot.max(slot + flags.width());
         }
-        dictionary
+        if let DictionaryEdit::Methods(list) = edit {
+            dictionary.methods = Some(Box::new(MethodTable {
+                first_slot: dictionary.next_slot,
+                list,
+            }));
+        }
+        Ok(dictionary)
+    }
+
+    fn owned_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.map.allocation_size()
+            + self.entries.capacity() * size_of::<DictEntry>()
+            + usize::from(self.methods.is_some()) * size_of::<MethodTable>()
     }
 
     #[inline]
@@ -225,21 +334,36 @@ impl Dictionary {
     /// The slot the next insertion with `flags` will use. An accessor takes
     /// two fresh slots; a data property reuses a freed one first.
     fn next_slot(&self, flags: PropertyFlags) -> u32 {
-        match self.free_slots.last() {
-            Some(&slot) if flags.width() == 1 => slot,
+        match self.free_head {
+            Some(slot) if flags.width() == 1 => slot,
             _ => self.next_slot,
         }
     }
 
-    fn insert(&mut self, key: PropertyKey, flags: PropertyFlags) -> u32 {
-        let slot = match self.free_slots.pop() {
-            Some(slot) if flags.width() == 1 => slot,
-            free => {
-                self.free_slots.extend(free);
-                self.next_slot += flags.width();
-                self.next_slot - flags.width()
-            }
-        };
+    fn release_slot(&mut self, values: &mut ValueHeap, slots: Range, slot: u32) {
+        let next = self.free_head.replace(slot);
+        values.set(
+            slots,
+            slot,
+            next.map_or(Value::EMPTY, |index| Value::int32(index as i32)),
+        );
+    }
+
+    fn insert(
+        &mut self,
+        key: PropertyKey,
+        flags: PropertyFlags,
+        values: &ValueHeap,
+        slots: Range,
+    ) -> u32 {
+        let slot = self.next_slot(flags);
+        if slot == self.next_slot {
+            self.next_slot += flags.width();
+        } else {
+            let link = values.get(slots, slot);
+            debug_assert!(link.is_empty() || link.as_int32().is_some());
+            self.free_head = link.as_int32().map(|index| index as u32);
+        }
         self.map.insert(key, self.entries.len() as u32);
         self.entries.push(DictEntry { key, flags, slot });
         slot
@@ -250,11 +374,10 @@ impl Dictionary {
         let entry = &mut self.entries[index as usize];
         let slot = entry.slot;
         entry.slot = NONE;
-        self.free_slots.extend(slot..slot + entry.flags.width());
         if self.entries.len() > 16 && self.entries.len() > 2 * self.map.len() {
             self.entries.retain(|entry| entry.slot != NONE);
             for (index, entry) in self.entries.iter().enumerate() {
-                self.map.insert(entry.key, index as u32);
+                *self.map.get_mut(&entry.key).expect("live key") = index as u32;
             }
         }
         Some(slot)
@@ -266,15 +389,11 @@ impl Dictionary {
     fn reslot(&mut self, key: PropertyKey, flags: PropertyFlags) -> Option<u32> {
         let index = *self.map.get(&key)? as usize;
         let old = self.entries[index];
-        self.free_slots
-            .extend(old.slot..old.slot + old.flags.width());
-        let slot = match self.free_slots.pop() {
-            Some(slot) if flags.width() == 1 => slot,
-            free => {
-                self.free_slots.extend(free);
-                self.next_slot += flags.width();
-                self.next_slot - flags.width()
-            }
+        let slot = if flags.width() == 1 {
+            old.slot + 1
+        } else {
+            self.next_slot += flags.width();
+            self.next_slot - flags.width()
         };
         self.entries[index] = DictEntry { key, flags, slot };
         Some(slot)
@@ -309,8 +428,11 @@ impl Dictionary {
     fn reorder(&mut self, front: &[PropertyKey]) {
         let mut entries = Vec::with_capacity(self.map.len());
         for &key in front {
-            if let Some(&index) = self.map.get(&key) {
-                entries.push(self.entries[index as usize]);
+            if let Some(index) = self.map.get_mut(&key)
+                && *index != NONE
+            {
+                entries.push(self.entries[*index as usize]);
+                *index = NONE;
             }
         }
         for entry in &self.entries {
@@ -384,9 +506,13 @@ impl Record for Shape {
 
     fn extra_bytes(&self) -> usize {
         self.dictionary
-            .as_ref()
-            .and_then(|d| d.methods.as_ref())
-            .map_or(0, |m| m.reserved)
+            .as_deref()
+            .map_or(0, Dictionary::owned_bytes)
+            + self.transitions.owned_bytes()
+            + self
+                .table
+                .get()
+                .map_or(0, |table| size_of_val(&**table) + table.allocation_size())
     }
 }
 
@@ -414,14 +540,19 @@ impl Heap {
     // ---- shape construction (raw: callers have passed a safepoint) ----
 
     #[inline]
-    pub(crate) fn root_shape(&mut self, prototype: Option<ObjectId>, kind: ObjectKind) -> ShapeId {
+    pub(crate) fn root_shape(
+        &mut self,
+        prototype: Option<ObjectId>,
+        kind: ObjectKind,
+        need: &Need,
+    ) -> ShapeId {
         let key = (prototype.map_or(NONE, |p| p.0), kind);
         if let Some((cached, shape)) = self.last_root
             && cached == key
         {
             return shape;
         }
-        self.root_shape_slow(prototype, kind, key)
+        self.root_shape_slow(prototype, kind, key, need)
     }
 
     #[inline(never)]
@@ -430,6 +561,7 @@ impl Heap {
         prototype: Option<ObjectId>,
         kind: ObjectKind,
         key: (u32, ObjectKind),
+        need: &Need,
     ) -> ShapeId {
         if let Some(&shape) = self.shape_roots.get(&key) {
             self.last_root = Some((key, shape));
@@ -438,11 +570,30 @@ impl Heap {
         if let Some(prototype) = prototype {
             self.ensure_prototype(prototype);
         }
+        // Root sharing is optional. Keep the caller's whole reservation
+        // available for the object, payload, value ranges and any replay.
+        let cache = if self.shape_roots.len() < self.shape_roots.capacity() {
+            true
+        } else if let Ok(table) = MapGrowth::for_insert(&self.shape_roots)
+            && (self.gc.limits.max_bytes == usize::MAX
+                || table.bytes
+                    <= self
+                        .remaining_bytes()
+                        .saturating_sub(self.growth_bytes(need))
+                        .saturating_sub(need.extra))
+        {
+            table.apply(&mut self.shape_roots);
+            true
+        } else {
+            false
+        };
         let shape = ShapeId(
             self.shapes
                 .alloc(Shape::root(prototype, kind), &mut self.gc.room),
         );
-        self.shape_roots.insert(key, shape);
+        if cache {
+            self.shape_roots.insert(key, shape);
+        }
         self.last_root = Some((key, shape));
         shape
     }
@@ -461,7 +612,13 @@ impl Heap {
         ShapeId(self.shapes.alloc(shape, &mut self.gc.room))
     }
 
-    fn transition(&mut self, shape: ShapeId, key: PropertyKey, flags: PropertyFlags) -> ShapeId {
+    fn transition(
+        &mut self,
+        shape: ShapeId,
+        key: PropertyKey,
+        flags: PropertyFlags,
+        remaining: usize,
+    ) -> ShapeId {
         let parent = self.shapes.get(shape.0);
         if let Some(child) = parent.transitions.find(key, flags) {
             return child;
@@ -474,24 +631,59 @@ impl Heap {
         child.count = parent.count + 1;
         child.width = parent.width + flags.width();
         let child = ShapeId(self.shapes.alloc(child, &mut self.gc.room));
-        self.shapes
-            .get_mut(shape.0)
-            .transitions
-            .insert(key, flags, child);
+        // A replay has already passed its safepoint for all the remaining
+        // shapes. Never spend that reservation on a cache entry.
+        let mut room = self.remaining_bytes();
+        if room != usize::MAX {
+            room = room.saturating_sub(self.shapes.growth_for(remaining, &self.gc.room));
+        }
+        let transitions = &mut self.shapes.get_mut(shape.0).transitions;
+        let old = transitions.owned_bytes();
+        transitions.insert(key, flags, child, room);
+        let new = transitions.owned_bytes();
+        self.shapes.adjust_extra(old, new);
+        self.gc.room.take(new.saturating_sub(old));
         child
     }
 
-    fn build_table(&self, shape: ShapeId) -> FxHashMap<PropertyKey, (u32, PropertyFlags)> {
-        let mut current = self.shapes.get(shape.0);
+    #[cold]
+    fn build_table<'a>(
+        &self,
+        shape: &'a Shape,
+    ) -> Option<&'a FxHashMap<PropertyKey, (u32, PropertyFlags)>> {
+        let mut current = shape;
         let mut table = FxHashMap::default();
-        table.reserve(current.count as usize);
+        let room = self.remaining_bytes();
+        if room <= size_of_val(&table) {
+            return None;
+        }
+        table.try_reserve(current.count as usize).ok()?;
+        let bytes = size_of_val(&table) + table.allocation_size();
+        if bytes > room {
+            return None;
+        }
         while current.count > 0 {
             table.insert(current.key, (current.slot, current.flags));
             current = self
                 .shapes
                 .get(current.parent.expect("non-root shape has a parent").0);
         }
-        table
+        self.shapes.adjust_extra(0, bytes);
+        Some(shape.table.get_or_init(|| Box::new(table)))
+    }
+
+    // Keep the fallible index build and its fallback walk off the small
+    // shape path. Both paths must return the same entry at the cap.
+    #[cold]
+    fn first_indexed_lookup(
+        &self,
+        shape: &Shape,
+        key: PropertyKey,
+    ) -> Option<(u32, PropertyFlags)> {
+        match self.build_table(shape) {
+            Some(table) => table.get(&key).copied(),
+            None => self.lookup_transition_chain(shape, key),
+        }
     }
 
     /// Looks `key` up in one shape.
@@ -502,11 +694,10 @@ impl Heap {
             return dictionary.find(key);
         }
         if record.count > TABLE_THRESHOLD {
-            return record
-                .table
-                .get_or_init(|| Box::new(self.build_table(shape)))
-                .get(&key)
-                .copied();
+            return match record.table.get() {
+                Some(table) => table.get(&key).copied(),
+                None => self.first_indexed_lookup(record, key),
+            };
         }
         self.lookup_transition_chain(record, key)
     }
@@ -589,46 +780,28 @@ impl Heap {
         list: &'static [Native],
     ) -> Result<(), HeapError> {
         debug_assert!(!self.is_dictionary(object));
-        self.enter_dictionary(object, &[])?;
-        let shape = self.shape_of(object);
-        let dict = self.shapes.get_mut(shape.0).dictionary.as_mut().unwrap();
-        dict.map
-            .try_reserve(list.len())
-            .map_err(|_| HeapError::OutOfMemory)?;
-        dict.entries
-            .try_reserve_exact(list.len())
-            .map_err(|_| HeapError::OutOfMemory)?;
-        dict.methods = Some(Box::new(MethodTable {
-            first_slot: dict.next_slot,
-            list,
-            reserved: 0,
-        }));
-        Ok(())
+        self.prepare_dictionary(
+            object,
+            DictionaryEdit::Methods(list),
+            &[Value::object(object)],
+        )
     }
 
-    /// Charge the installed tables, including entries added after the
-    /// method list (e.g. constants and constructor links), before the final
-    /// realm cap check. The arena credits the charge back when a table dies.
-    pub(crate) fn charge_method_tables(&mut self) {
-        let mut total = 0;
+    /// Release spare entry capacity left after the last constant or
+    /// constructor link was installed alongside the method list.
+    pub(crate) fn trim_method_tables(&mut self) {
+        let mut released = 0;
         for index in 0..self.shapes.slot_count() as u32 {
-            if !self.shapes.is_live(index) {
-                continue;
-            }
-            if let Some(dict) = self.shapes.get_mut(index).dictionary.as_mut()
-                && let Some(methods) = &mut dict.methods
+            if self.shapes.is_live(index)
+                && let Some(dict) = self.shapes.get_mut(index).dictionary.as_mut()
+                && dict.methods.is_some()
             {
-                debug_assert_eq!(methods.reserved, 0);
+                let old = dict.entries.capacity();
                 dict.entries.shrink_to_fit();
-                methods.reserved = size_of::<Dictionary>()
-                    + size_of::<MethodTable>()
-                    + dict.map.allocation_size()
-                    + dict.entries.capacity() * size_of::<DictEntry>();
-                total += methods.reserved;
+                released += (old - dict.entries.capacity()) * size_of::<DictEntry>();
             }
         }
-        self.shapes.adjust_extra(0, total);
-        self.gc.room.take(total);
+        self.shapes.adjust_extra(released, 0);
     }
 
     pub(crate) fn pending_method(&self, object: ObjectId, key: PropertyKey) -> Option<Native> {
@@ -668,38 +841,61 @@ impl Heap {
             ..Need::default()
         };
         self.safepoint(&need, &[Value::object(function)])?;
-        let mut shape = self.root_shape(self.prototype_of(function), ObjectKind::Function);
-        for &(key, flags) in entries {
-            shape = self.transition(shape, key, flags.with(PropertyFlags::AUTOINIT));
+        let mut shape = self.root_shape(self.prototype_of(function), ObjectKind::Function, &need);
+        for (index, &(key, flags)) in entries.iter().enumerate() {
+            shape = self.transition(
+                shape,
+                key,
+                flags.with(PropertyFlags::AUTOINIT),
+                entries.len() - index - 1,
+            );
         }
         self.objects.get_mut(function.0).shape = shape;
         Ok(shape)
     }
 
-    /// Turns a pending closure into a function with a range of `count` slots
-    /// and no properties, the root shape for its prototype, for its
-    /// properties to be added in their pending order.
+    /// Prepare the slots and the entire chain before replacing AUTOINIT.
+    /// The pending shape, its parent chain and any cached shape are roots.
     pub(crate) fn unpend_closure(
         &mut self,
         function: ObjectId,
-        count: u32,
-    ) -> Result<(), HeapError> {
+        cached: Option<ShapeId>,
+        values: &[Value],
+    ) -> Result<ShapeId, HeapError> {
         debug_assert!(self.is_pending_closure(function));
+        let count = values.len();
         let need = Need {
-            shapes: 1,
-            values: [count, 0],
+            shapes: if cached.is_some() { 0 } else { count },
+            values: [count as u32, 0],
             ..Need::default()
         };
-        self.safepoint(&need, &[Value::object(function)])?;
-        let shape = self.root_shape(self.prototype_of(function), ObjectKind::Function);
-        let slots = self.values.alloc_slots(count, &mut self.gc.room);
-        let header = self.objects.get_mut(function.0);
-        header.shape = shape;
-        header.set_slots(slots);
-        if header.has(flags::USED_AS_PROTOTYPE) {
+        self.roots.stack.push(Value::object(function));
+        let result = self.safepoint(&need, values);
+        self.roots.stack.pop_one();
+        result?;
+        let slots = self.values.alloc_slots(count as u32, &mut self.gc.room);
+        let shape = cached.unwrap_or_else(|| {
+            // A closure has length, name and optionally prototype. Walk
+            // back to its existing root, then replay with ordinary flags.
+            let mut shape = self.shape_of(function);
+            let mut path = [shape; 3];
+            for child in path[..count].iter_mut().rev() {
+                *child = shape;
+                shape = self.shape(shape).parent.expect("pending closure entry");
+            }
+            for (i, &child) in path[..count].iter().enumerate() {
+                let entry = self.shape(child);
+                let flags = PropertyFlags(entry.flags.bits() & !PropertyFlags::AUTOINIT);
+                shape = self.transition(shape, entry.key, flags, count - i - 1);
+            }
+            shape
+        });
+        self.objects.get_mut(function.0).set_slots(slots);
+        self.apply_closure_shape(function, shape, values);
+        if self.header(function).has(flags::USED_AS_PROTOTYPE) {
             self.invalidate(function);
         }
-        Ok(())
+        Ok(shape)
     }
 
     /// `values[start + slot]`: one header load, one value load.
@@ -834,7 +1030,6 @@ impl Heap {
         }
         let keep = [Value::object(object), key.to_value(), values[0], values[1]];
         if count >= DICTIONARY_THRESHOLD {
-            self.enter_dictionary(object, &keep[1..])?;
             return self.dictionary_add(object, key, flags, values);
         }
         let slots = header.slots();
@@ -853,14 +1048,14 @@ impl Heap {
         // The object was rooted, so its shape and ranges are unchanged. A
         // known child is reused only if no collection ran: it is reachable
         // only through the weak transition and may have died.
-        let next = match known {
-            Some(child) if self.gc.stats.collections == collections => child,
-            _ => self.transition(header.shape, key, flags),
-        };
         let mut slots = slots;
         if grow {
             slots = self.values.grow_slots(slots, new_len, &mut self.gc.room);
         }
+        let next = match known {
+            Some(child) if self.gc.stats.collections == collections => child,
+            _ => self.transition(header.shape, key, flags, 0),
+        };
         let header = self.objects.get_mut(object.0);
         header.shape = next;
         header.set_slots(slots);
@@ -875,6 +1070,86 @@ impl Heap {
         Ok(())
     }
 
+    /// Reserve a dense-to-sparse conversion as one operation. Publishing
+    /// just a prefix would leave the same keys in both representations
+    /// after an error, and even a retry could then hit DuplicateKey.
+    pub(crate) fn copy_elements_to_slots(
+        &mut self,
+        object: ObjectId,
+        limit: u32,
+    ) -> Result<(), HeapError> {
+        let header = *self.header(object);
+        let elements = header.elements();
+        let shape = self.shape(header.shape);
+        let mut count = 0;
+        for index in 0..limit {
+            if self.values.get(elements, index).is_empty() {
+                continue;
+            }
+            let key = PropertyKey::index(index).ok_or(HeapError::OutOfMemory)?;
+            let present = match &shape.dictionary {
+                Some(dict) => dict.find(key),
+                None => self.lookup_transition_chain(shape, key),
+            };
+            if present.is_some() {
+                return Err(HeapError::DuplicateKey);
+            }
+            count += 1;
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let keep = [Value::object(object)];
+        let dictionary = shape.dictionary.is_some() || shape.count + count > DICTIONARY_THRESHOLD;
+        let mut width = shape.width;
+        if dictionary {
+            self.prepare_dictionary(object, DictionaryEdit::Elements(count as usize), &keep)?;
+        } else {
+            let slots = header.slots();
+            let end = width + count;
+            let need = Need {
+                shapes: count as usize,
+                values: [if end > slots.len { end.max(4) } else { 0 }, 0],
+                ..Need::default()
+            };
+            self.safepoint(&need, &keep)?;
+            if end > slots.len {
+                let slots = self.values.grow_slots(slots, end.max(4), &mut self.gc.room);
+                self.objects.get_mut(object.0).set_slots(slots);
+            }
+        }
+
+        // No safepoint below. Dense values remained rooted throughout.
+        let header = *self.header(object);
+        let slots = header.slots();
+        let mut shape = header.shape;
+        for index in 0..limit {
+            let value = self.values.get(elements, index);
+            if value.is_empty() {
+                continue;
+            }
+            let key = PropertyKey::index(index).expect("checked index");
+            count -= 1;
+            let slot = if dictionary {
+                let dict = self.shapes.get_mut(shape.0).dictionary.as_mut().unwrap();
+                dict.insert(key, PropertyFlags::DEFAULT, &self.values, slots)
+            } else {
+                shape = self.transition(shape, key, PropertyFlags::DEFAULT, count as usize);
+                let slot = width;
+                width += 1;
+                slot
+            };
+            self.values.set(slots, slot, value);
+        }
+        self.objects.get_mut(object.0).shape = shape;
+        self.dictionary_changed(object);
+        if header.has(flags::USED_AS_PROTOTYPE) {
+            self.note_prototype_index(object);
+            self.invalidate(object);
+        }
+        Ok(())
+    }
+
     fn dictionary_add(
         &mut self,
         object: ObjectId,
@@ -882,38 +1157,22 @@ impl Heap {
         flags: PropertyFlags,
         values: [Value; 2],
     ) -> Result<(), HeapError> {
-        let header = *self.objects.get(object.0);
-        let dictionary = self
-            .shapes
-            .get(header.shape.0)
-            .dictionary
-            .as_deref()
-            .expect("dictionary shape");
-        if dictionary.find(key).is_some() {
+        if let Some(dictionary) = &self.shape(self.shape_of(object)).dictionary
+            && dictionary.find(key).is_some()
+        {
             return Err(HeapError::DuplicateKey);
         }
-        let slot = dictionary.next_slot(flags);
-        let end = slot + flags.width();
-        let mut slots = header.slots();
-        if end > slots.len {
-            let new_len = (slots.len * 2).max(end).max(4);
-            let need = Need {
-                values: [new_len, 0],
-                ..Need::default()
-            };
-            let keep = [Value::object(object), key.to_value(), values[0], values[1]];
-            self.safepoint(&need, &keep)?;
-            slots = self.values.grow_slots(slots, new_len, &mut self.gc.room);
-            self.objects.get_mut(object.0).set_slots(slots);
-        }
+        let keep = [Value::object(object), key.to_value(), values[0], values[1]];
+        self.prepare_dictionary(object, DictionaryEdit::Insert(flags), &keep)?;
+        let header = *self.objects.get(object.0);
+        let slots = header.slots();
         let dictionary = self
             .shapes
             .get_mut(header.shape.0)
             .dictionary
             .as_deref_mut()
             .expect("dictionary shape");
-        let used = dictionary.insert(key, flags);
-        debug_assert_eq!(used, slot);
+        let slot = dictionary.insert(key, flags, &self.values, slots);
         self.values.set(slots, slot, values[0]);
         if flags.width() == 2 {
             self.values.set(slots, slot + 1, values[1]);
@@ -935,31 +1194,103 @@ impl Heap {
         }
     }
 
-    /// Moves `object` to an unshared dictionary shape. `keep` are extra values
-    /// to root across the allocation.
-    pub(crate) fn enter_dictionary(
+    /// Admit conversion, keys, holes and value slots together. The original
+    /// shape and descriptor remain usable until every reservation succeeds.
+    /// `keep` includes the receiver and any uninstalled keys and values.
+    fn prepare_dictionary(
         &mut self,
         object: ObjectId,
+        edit: DictionaryEdit,
         keep: &[Value],
     ) -> Result<(), HeapError> {
-        debug_assert!(!self.is_pending_closure(object), "a pending closure");
-        let mut roots = vec![Value::object(object)];
-        roots.extend_from_slice(keep);
-        self.safepoint(
-            &Need {
-                shapes: 1,
-                ..Need::default()
-            },
-            &roots,
-        )?;
+        debug_assert!(!self.is_pending_closure(object));
         let header = *self.objects.get(object.0);
         let shape = self.shapes.get(header.shape.0);
         let (prototype, kind) = (shape.prototype, shape.kind);
-        let dictionary = Dictionary::from_entries(self.shape_entries(header.shape));
-        let shape = self.dictionary_shape(prototype, kind, dictionary);
-        let header = self.objects.get_mut(object.0);
-        header.shape = shape;
-        header.flags |= flags::DICTIONARY;
+        let mut fresh = if shape.dictionary.is_none() {
+            Some(Dictionary::from_entries(
+                self.shape_entries(header.shape),
+                &edit,
+            )?)
+        } else {
+            None
+        };
+        let dict = shape.dictionary.as_deref().or(fresh.as_ref()).unwrap();
+        let slots = header.slots();
+        let end = match edit {
+            DictionaryEdit::Elements(count) => {
+                let mut free = dict.free_head;
+                let mut extra = count as u32;
+                while let Some(slot) = free
+                    && extra != 0
+                {
+                    extra -= 1;
+                    free = self.values.get(slots, slot).as_int32().map(|n| n as u32);
+                }
+                dict.next_slot
+                    .checked_add(extra)
+                    .ok_or(HeapError::OutOfMemory)?
+            }
+            DictionaryEdit::Insert(flags) => dict.next_slot(flags) + flags.width(),
+            DictionaryEdit::Reslot(flags) if flags.width() == 2 => dict.next_slot + 2,
+            _ => 0,
+        };
+        let insert = match edit {
+            DictionaryEdit::Insert(_) => 1,
+            DictionaryEdit::Elements(count) => count,
+            _ => 0,
+        };
+        let new_len = if end > slots.len {
+            (slots.len * 2).max(end).max(4)
+        } else {
+            0
+        };
+        let entries = Growth::for_len(&dict.entries, dict.entries.len() + insert);
+        let map = if insert > dict.map.capacity() - dict.map.len() {
+            Some(MapGrowth::for_more(&dict.map, insert)?)
+        } else {
+            None
+        };
+        if fresh.is_none() && new_len == 0 && entries.bytes == 0 && map.is_none() {
+            return Ok(());
+        }
+        let extra = fresh.as_ref().map_or(0, Dictionary::owned_bytes)
+            + entries.bytes
+            + map.as_ref().map_or(0, |m| m.bytes);
+        let need = Need {
+            shapes: usize::from(fresh.is_some()),
+            values: [new_len, 0],
+            extra,
+            ..Need::default()
+        };
+        self.safepoint(&need, keep)?;
+        let dict = match &mut fresh {
+            Some(dict) => dict,
+            None => self
+                .shapes
+                .get_mut(header.shape.0)
+                .dictionary
+                .as_deref_mut()
+                .unwrap(),
+        };
+        let old = dict.owned_bytes();
+        entries.reserve(&mut dict.entries)?;
+        if let Some(map) = map {
+            map.apply(&mut dict.map);
+        }
+        let new = dict.owned_bytes();
+        if let Some(dict) = fresh {
+            let shape = self.dictionary_shape(prototype, kind, dict);
+            let header = self.objects.get_mut(object.0);
+            header.shape = shape;
+            header.flags |= flags::DICTIONARY;
+        } else {
+            self.shapes.adjust_extra(old, new);
+        }
+        if new_len != 0 {
+            let slots = self.values.grow_slots(slots, new_len, &mut self.gc.room);
+            self.objects.get_mut(object.0).set_slots(slots);
+        }
         Ok(())
     }
 
@@ -975,7 +1306,10 @@ impl Heap {
             .dictionary
             .as_deref_mut()
         {
+            let old = dictionary.owned_bytes();
             dictionary.reorder(front);
+            let new = dictionary.owned_bytes();
+            self.shapes.adjust_extra(old, new);
             self.dictionary_changed(object);
         }
     }
@@ -987,11 +1321,11 @@ impl Heap {
         object: ObjectId,
         key: PropertyKey,
     ) -> Result<bool, HeapError> {
-        if self.lookup_own(object, key).is_none() {
+        let Some((_, flags)) = self.lookup_own(object, key) else {
             return Ok(false);
-        }
+        };
         if !self.is_dictionary(object) {
-            self.enter_dictionary(object, &[])?;
+            self.prepare_dictionary(object, DictionaryEdit::Remove, &[Value::object(object)])?;
         }
         let header = *self.objects.get(object.0);
         let dictionary = self
@@ -1000,10 +1334,9 @@ impl Heap {
             .dictionary
             .as_deref_mut()
             .expect("dictionary shape");
-        let (_, flags) = dictionary.find(key).expect("present key");
         let slot = dictionary.remove(key).expect("present key");
         for slot in slot..slot + flags.width() {
-            self.values.set(header.slots(), slot, Value::EMPTY);
+            dictionary.release_slot(&mut self.values, header.slots(), slot);
         }
         self.dictionary_changed(object);
         if header.has(flags::USED_AS_PROTOTYPE) {
@@ -1073,48 +1406,22 @@ impl Heap {
                 self.set_property_flags(object, key, flags)?;
                 old_slot
             } else {
-                if !self.is_dictionary(object) {
-                    self.enter_dictionary(object, &[])?;
-                }
+                self.prepare_dictionary(
+                    object,
+                    DictionaryEdit::Reslot(flags),
+                    &[Value::object(object)],
+                )?;
                 let header = *self.objects.get(object.0);
-                // An accessor needs two fresh slots. Grow before reslot changes
-                // the descriptor and free list. A data property reuses one of
-                // the old accessor's slots and cannot require growth.
-                let end = if flags.width() == 2 {
-                    let dictionary = self
-                        .shapes
-                        .get(header.shape.0)
-                        .dictionary
-                        .as_deref()
-                        .expect("dictionary shape");
-                    dictionary.next_slot(flags) + flags.width()
-                } else {
-                    old_slot + old.width()
-                };
-                let slots = header.slots();
-                if end > slots.len {
-                    let new_len = (slots.len * 2).max(end).max(4);
-                    self.safepoint(
-                        &Need {
-                            values: [new_len, 0],
-                            ..Need::default()
-                        },
-                        &[Value::object(object)],
-                    )?;
-                    let slots = self.values.grow_slots(slots, new_len, &mut self.gc.room);
-                    self.objects.get_mut(object.0).set_slots(slots);
-                }
-                let slot = self
+                let dictionary = self
                     .shapes
                     .get_mut(header.shape.0)
                     .dictionary
                     .as_deref_mut()
-                    .expect("dictionary shape")
-                    .reslot(key, flags)
-                    .expect("present key");
-                for slot in old_slot..old_slot + old.width() {
-                    self.set_slot(object, slot, Value::EMPTY);
-                }
+                    .expect("dictionary shape");
+                let slot = dictionary.reslot(key, flags).expect("present key");
+                // A former setter's slot becomes the new data slot. Either
+                // way only the first old slot joins the free list.
+                dictionary.release_slot(&mut self.values, header.slots(), old_slot);
                 self.dictionary_changed(object);
                 if header.has(flags::USED_AS_PROTOTYPE) {
                     self.invalidate(object);
@@ -1147,10 +1454,10 @@ impl Heap {
         let proto_value = prototype.map_or(Value::UNDEFINED, Value::object);
         self.safepoint(&need, &[Value::object(object), proto_value])?;
         let kind = self.shapes.get(self.objects.get(object.0).shape.0).kind;
-        let mut shape = self.root_shape(prototype, kind);
-        for &(key, flags, slot) in entries {
+        let mut shape = self.root_shape(prototype, kind, &need);
+        for (index, &(key, flags, slot)) in entries.iter().enumerate() {
             debug_assert_eq!(slot, self.shapes.get(shape.0).width);
-            shape = self.transition(shape, key, flags);
+            shape = self.transition(shape, key, flags, entries.len() - index - 1);
         }
         self.objects.get_mut(object.0).shape = shape;
         Ok(())
@@ -1192,14 +1499,9 @@ impl Heap {
             {
                 info.dependents.retain(|&dependent| dependent != object);
             }
-            if let Some(new) = prototype {
-                self.prototypes
-                    .entry(new)
-                    .or_default()
-                    .dependents
-                    .push(object);
-            }
-            self.invalidate(object);
+            // No cache on this subtree can survive the change. Register
+            // the path through the new parent on its next guarded lookup.
+            self.forget_chain(object);
         }
         Ok(())
     }
@@ -1272,36 +1574,99 @@ impl Heap {
 
     // ---- prototypes and validity cells ----
 
-    /// Flags `prototype` as used as a prototype and registers it with its own
-    /// prototype's dependents, up the chain.
-    pub(crate) fn ensure_prototype(&mut self, prototype: ObjectId) {
-        let header = self.objects.get_mut(prototype.0);
-        if header.has(flags::USED_AS_PROTOTYPE) {
+    /// Mark prototypes immediately for the indexed-write fast path. A
+    /// dependency list is useful only once a cache guards this chain.
+    pub(crate) fn ensure_prototype(&mut self, mut prototype: ObjectId) {
+        loop {
+            let header = self.objects.get_mut(prototype.0);
+            if header.has(flags::USED_AS_PROTOTYPE) {
+                return;
+            }
+            header.flags |= flags::USED_AS_PROTOTYPE;
+            let kind = header.kind;
+            if self.holes_writable
+                && (kind.is_exotic()
+                    || matches!(kind, ObjectKind::Arguments)
+                    || self.has_index_property(prototype))
+            {
+                self.holes_writable = false;
+            }
+            let Some(parent) = self.prototype_of(prototype) else {
+                return;
+            };
+            prototype = parent;
+        }
+    }
+
+    /// Stage the missing suffix, then link it to a previously guarded
+    /// ancestor. Failure leaves no partial dependency or validity cell.
+    fn register_chain(&mut self, prototype: ObjectId, need: &Need) -> Result<(), HeapError> {
+        let mut parent = Some(prototype);
+        let mut path: Vec<(ObjectId, PrototypeInfo)> = Vec::new();
+        while let Some(object) = parent
+            && !self.prototypes.contains_key(&object)
+        {
+            let mut info = PrototypeInfo::default();
+            if let Some(&(child, _)) = path.last() {
+                info.dependents
+                    .try_reserve_exact(1)
+                    .map_err(|_| HeapError::OutOfMemory)?;
+                info.dependents.push(child);
+            }
+            path.try_reserve(1).map_err(|_| HeapError::OutOfMemory)?;
+            path.push((object, info));
+            parent = self.prototype_of(object);
+        }
+        let Some(&(child, _)) = path.last() else {
+            return Ok(());
+        };
+        let table = MapGrowth::for_more(&self.prototypes, path.len())?;
+        let edge = parent.map(|id| {
+            let list = &self.prototypes[&id].dependents;
+            Growth::for_len(list, list.len() + 1)
+        });
+        let extra = (path.len() - 1) * size_of::<ObjectId>() + edge.map_or(0, |g| g.bytes);
+        if self.gc.limits.max_bytes != usize::MAX
+            && table.bytes + extra
+                > self
+                    .remaining_bytes()
+                    .saturating_sub(self.growth_bytes(need))
+        {
+            return Err(HeapError::OutOfMemory);
+        }
+        if let (Some(parent), Some(edge)) = (parent, edge) {
+            let list = &mut self.prototypes.get_mut(&parent).unwrap().dependents;
+            edge.reserve(list)?;
+            list.push(child);
+        }
+        self.dependent_bytes += extra;
+        table.apply(&mut self.prototypes);
+        self.prototypes.extend(path);
+        Ok(())
+    }
+
+    fn forget_chain(&mut self, object: ObjectId) {
+        if !self.prototypes.contains_key(&object) {
             return;
         }
-        header.flags |= flags::USED_AS_PROTOTYPE;
-        let kind = header.kind;
-        if self.holes_writable
-            && (kind.is_exotic()
-                || matches!(kind, ObjectKind::Arguments)
-                || self.has_index_property(prototype))
-        {
-            self.holes_writable = false;
-        }
-        self.prototypes.entry(prototype).or_default();
-        if let Some(parent) = self.prototype_of(prototype) {
-            self.ensure_prototype(parent);
-            self.prototypes
-                .entry(parent)
-                .or_default()
-                .dependents
-                .push(prototype);
+        let mut work = vec![object];
+        while let Some(current) = work.pop() {
+            if let Some(info) = self.prototypes.remove(&current) {
+                if let Some(cell) = info.cell {
+                    self.cells.get_mut(cell.0).valid = false;
+                }
+                self.dependent_bytes -= info.dependents.capacity() * size_of::<ObjectId>();
+                work.extend(info.dependents);
+            }
         }
     }
 
     /// Clears the validity cell of `object` and of every prototype object that
     /// inherits from it.
     pub(crate) fn invalidate(&mut self, object: ObjectId) {
+        if self.prototypes.is_empty() {
+            return;
+        }
         let mut work = vec![object];
         while let Some(current) = work.pop() {
             if let Some(info) = self.prototypes.get_mut(&current) {
@@ -1348,18 +1713,17 @@ impl Heap {
         if let Some(cell) = self.prototypes.get(&prototype).and_then(|info| info.cell) {
             return Ok(cell);
         }
-        self.safepoint(
-            &Need {
-                cells: 1,
-                ..Need::default()
-            },
-            &[Value::object(prototype), keep],
-        )?;
+        let need = Need {
+            cells: 1,
+            ..Need::default()
+        };
+        self.safepoint(&need, &[Value::object(prototype), keep])?;
+        self.register_chain(prototype, &need)?;
         let cell = ValidityCellId(
             self.cells
                 .alloc(ValidityCell { valid: true }, &mut self.gc.room),
         );
-        self.prototypes.entry(prototype).or_default().cell = Some(cell);
+        self.prototypes.get_mut(&prototype).unwrap().cell = Some(cell);
         Ok(cell)
     }
 

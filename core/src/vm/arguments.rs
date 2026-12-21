@@ -440,7 +440,7 @@ fn fast_array_length(cx: &Cx<'_>, value: Value) -> Option<u32> {
     let heap = &*cx.heap;
     if heap.object_kind(array) != ObjectKind::Array
         || heap.header(array).has(crate::heap::object::flags::SPARSE)
-        || heap.holey.contains(&array.0)
+        || heap.holey.contains_key(&array.0)
     {
         return None;
     }

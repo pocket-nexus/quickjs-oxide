@@ -9,6 +9,7 @@
 //! run of more than a quarter of its capacity after a sweep.
 
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::mem;
 
 use super::gc::Room;
@@ -79,7 +80,7 @@ pub struct Arena<T> {
     #[cfg(feature = "gc-stress")]
     quarantine: Vec<u64>,
     live_count: usize,
-    extra: usize,
+    extra: Cell<usize>,
 }
 
 #[inline]
@@ -104,7 +105,7 @@ impl<T: Record> Arena<T> {
             #[cfg(feature = "gc-stress")]
             quarantine: Vec::new(),
             live_count: 0,
-            extra: 0,
+            extra: Cell::new(0),
         }
     }
 
@@ -112,7 +113,7 @@ impl<T: Record> Arena<T> {
     /// its index. A growth step is charged to `room`.
     #[inline(always)]
     pub fn alloc(&mut self, value: T, room: &mut Room) -> u32 {
-        self.extra += value.extra_bytes();
+        *self.extra.get_mut() += value.extra_bytes();
         self.live_count += 1;
         if self.free_count != 0 {
             let index = self.take_free();
@@ -193,7 +194,7 @@ impl<T: Record> Arena<T> {
     }
 
     /// A record vector and its side bitmaps reserve together in `push`.
-    pub(super) fn growth_for(&self, count: usize, room: &Room) -> usize {
+    pub(crate) fn growth_for(&self, count: usize, room: &Room) -> usize {
         let capacity = self.next_capacity(count, room);
         let growth = capacity - self.records.capacity();
         if growth == 0 {
@@ -244,7 +245,7 @@ impl<T: Record> Arena<T> {
     pub fn free(&mut self, index: u32) -> T {
         assert!(self.is_live(index), "double free of index {index}");
         let record = mem::replace(&mut self.records[index as usize], T::vacant());
-        self.extra -= record.extra_bytes();
+        *self.extra.get_mut() -= record.extra_bytes();
         self.live_count -= 1;
         let (word, mask) = bit(index);
         self.live[word] &= !mask;
@@ -254,13 +255,13 @@ impl<T: Record> Arena<T> {
     }
 
     /// Records whose extra bytes change in place report it here.
-    pub fn adjust_extra(&mut self, old: usize, new: usize) {
-        self.extra = self.extra - old + new;
+    pub fn adjust_extra(&self, old: usize, new: usize) {
+        self.extra.set(self.extra.get() - old + new);
     }
 
     /// Storage owned by records outside the arena's vectors.
     pub(super) fn extra_bytes(&self) -> usize {
-        self.extra
+        self.extra.get()
     }
 
     pub fn live_count(&self) -> usize {
@@ -286,12 +287,12 @@ impl<T: Record> Arena<T> {
     /// Bytes reserved by the arena: record storage, bitmaps and the records'
     /// extra bytes.
     pub fn bytes(&self) -> usize {
-        self.bytes_without_extra() + self.extra
+        self.bytes_without_extra() + self.extra.get()
     }
 
     /// Bytes held by live records.
     pub fn used_bytes(&self) -> usize {
-        self.live_count * mem::size_of::<T>() + self.extra
+        self.live_count * mem::size_of::<T>() + self.extra.get()
     }
 
     /// Sets the mark bit; returns true if it was clear.
@@ -340,7 +341,7 @@ impl<T: Record> Arena<T> {
                 garbage &= !(1u64 << high);
                 let index = word as u32 * 64 + high;
                 let record = mem::replace(&mut self.records[index as usize], T::vacant());
-                self.extra -= record.extra_bytes();
+                *self.extra.get_mut() -= record.extra_bytes();
                 freed += 1;
                 dead(index, record);
             }

@@ -352,7 +352,7 @@ pub(crate) fn get_cached(
                 w0: super::ic::LENGTH_TAG,
                 ..IcEntry::EMPTY
             };
-            let filled = cx.heap.ics.record(site, entry);
+            let filled = cx.heap.record_field(site, entry);
             cx.heap.ics.count_miss(site, filled);
             return Ok(length_value(length as u32));
         }
@@ -447,10 +447,9 @@ pub(crate) fn get_cached(
             w3: cell.index(),
         };
         if heap.ics.is_megamorphic(site) && !string {
-            heap.ics.record_mega(key.raw(), fill);
-            filled = true;
+            filled = heap.record_mega(key.raw(), fill);
         } else {
-            filled = heap.ics.record(site, fill);
+            filled = heap.record_field(site, fill);
         }
     }
     heap.ics.count_miss(site, filled);
@@ -549,7 +548,7 @@ pub(crate) fn set_cached(
         _ => None,
     };
     let heap = &mut *cx.heap;
-    let filled = entry.is_some_and(|entry| heap.ics.record(site, entry));
+    let filled = entry.is_some_and(|entry| heap.record_field(site, entry));
     heap.ics.count_miss(site, filled);
     Ok(())
 }
@@ -1303,7 +1302,7 @@ fn fast_array_count(cx: &Cx<'_>, object: ObjectId) -> Option<u32> {
     let kind = heap.object_kind(object);
     if !matches!(kind, ObjectKind::Array | ObjectKind::Arguments)
         || heap.header(object).has(crate::heap::object::flags::SPARSE)
-        || heap.holey.contains(&object.0)
+        || heap.holey.contains_key(&object.0)
     {
         return None;
     }

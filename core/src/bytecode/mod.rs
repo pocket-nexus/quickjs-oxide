@@ -524,8 +524,8 @@ impl CodeUnit {
             .chain(self.name_atom)
     }
 
-    /// Bytes the unit holds: its instructions, tables, positions, source
-    /// text and cache entries. A dynamic unit charges them to the heap.
+    /// Bytes the unit holds in instructions, tables, positions and source
+    /// text. Cache storage is charged separately by the heap's IcStore.
     pub fn bytes(&self) -> usize {
         size_of::<CodeUnit>()
             + core::mem::size_of_val(&*self.code)
@@ -537,6 +537,5 @@ impl CodeUnit {
             + self.source.as_ref().map_or(0, |source| source.len())
             + core::mem::size_of_val(&*self.direct_eval_sites)
             + core::mem::size_of_val(&*self.atoms)
-            + self.ic_count as usize * crate::vm::ic::ENTRY_BYTES
     }
 }

@@ -232,17 +232,16 @@ fn request(cx: &mut Cx<'_>, site: CallSite, kind: i32) -> Result<Value, Throw> {
         return Ok(capability[0]);
     }
     let queue = queue(cx, generator)?;
-    for slot in [
+    let request = [
         Value::int32(kind),
         value,
         capability[0],
         capability[1],
         capability[2],
-    ] {
-        cx.heap
-            .push_internal_slot(queue, slot)
-            .map_err(|error| error::heap_error(cx, error))?;
-    }
+    ];
+    cx.heap
+        .extend_internal_slots(queue, &request)
+        .map_err(|error| error::heap_error(cx, error))?;
     match state {
         START if kind == RETURN => {
             suspend::complete(cx, generator);

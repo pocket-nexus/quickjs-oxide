@@ -242,10 +242,23 @@ impl<'a> Compiler<'a> {
     /// the code store before the program runs (its key atoms pinned), into
     /// the heap (pinned until the compilation ends, its bytes charged to the
     /// collection trigger) while it runs. Its children must be published
-    /// first.
+    /// first. A cap check may collect before the unit is installed.
     pub fn publish(&mut self, mut unit: CodeUnit) -> Result<CodeUnitId, ValidateError> {
         validate::validate(&unit, &|id| self.units().lookup(id))?;
-        self.heap.ics.reserve(&mut unit);
+        let dynamic = matches!(self.code, Store::Shared(_));
+        if dynamic {
+            // A transient clone needs a private, resolved copy. Measure
+            // and trace that copy without retaining the image's atom table.
+            #[cfg(feature = "static-code")]
+            unit.code.make_owned();
+            unit.atoms = unit.key_atoms();
+        }
+        self.heap
+            .admit_code(&mut unit, dynamic)
+            .map_err(|_| ValidateError {
+                at: None,
+                kind: validate::ValidateErrorKind::OutOfMemory,
+            })?;
         match &mut self.code {
             // A static unit lives as long as the runtime, and so do its keys,
             // wherever they were interned.
@@ -257,9 +270,8 @@ impl<'a> Compiler<'a> {
                 Ok(code.push(unit))
             }
             Store::Shared(_) => {
-                let (id, bytes) = self.heap.code.publish(unit);
-                self.heap.gc.allocated += bytes;
-                Ok(id)
+                self.heap.gc.allocated = self.heap.gc.allocated.saturating_add(unit.bytes());
+                Ok(self.heap.code.publish(unit, &mut self.heap.gc.room))
             }
         }
     }

@@ -148,7 +148,11 @@ pub(crate) fn alloc_buffer(
     if max.is_some_and(|max| max > MAX_BUFFER_LENGTH) {
         return Err(error::range_error(cx, "invalid max array buffer length"));
     }
-    let reserve = max.filter(|_| shared).unwrap_or(len);
+    let reserve = if shared {
+        Buffer::shared_bytes(max.unwrap_or(len))
+    } else {
+        len
+    };
     let tag = if shared {
         InternalTag::SharedArrayBuffer
     } else {
@@ -162,6 +166,7 @@ pub(crate) fn alloc_buffer(
             Some(prototype),
             0,
             &[],
+            0,
             0,
             size_of::<Buffer>() + reserve,
             || {
@@ -206,6 +211,7 @@ pub(crate) fn new_static_array_buffer(
             0,
             &[],
             0,
+            0,
             size_of::<Buffer>(),
             || InternalData::Buffer(Box::new(buffer)),
         )
@@ -230,7 +236,7 @@ pub(crate) fn detach(cx: &mut Cx<'_>, value: Value) -> Result<(), Throw> {
             let capacity = buffer.owned_bytes();
             buffer.store = Store::Owned(Vec::new());
             buffer.detached = true;
-            cx.heap.payloads.internals.adjust_extra(capacity, 0);
+            cx.heap.payloads.resize_buffer(capacity, 0);
             Ok(())
         }
         _ => Err(error::type_error(cx, "not an ArrayBuffer")),
@@ -386,7 +392,7 @@ fn resize_owned(cx: &mut Cx<'_>, object: ObjectId, len: usize) -> Result<(), Thr
     }
     bytes.resize(len, 0);
     let new = bytes.capacity();
-    cx.heap.payloads.internals.adjust_extra(old, new);
+    cx.heap.payloads.resize_buffer(old, new);
     Ok(())
 }
 

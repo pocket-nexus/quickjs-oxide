@@ -12,6 +12,7 @@ pub mod bigint;
 pub mod buffer;
 pub mod code;
 pub mod gc;
+pub(crate) mod growth;
 pub(crate) mod hash;
 pub mod object;
 pub mod report;
@@ -28,6 +29,7 @@ use self::arena::Arena;
 use self::atom::{AtomTable, KEY_INDEX_LIMIT, PropertyKey};
 use self::bigint::BigIntRecord;
 use self::gc::{GcState, Handles, HeapLimits, RootStack, Roots};
+use self::growth::{Growth, MapGrowth};
 use self::hash::FxHashMap;
 use self::object::{
     FunctionBytecode, FunctionRecord, Internal, InternalData, InternalTag, NONE, ObjectHeader,
@@ -99,7 +101,7 @@ impl Need {
     /// one), so they count toward the cap through [`Heap::growth_bytes`] but
     /// not toward the trigger.
     pub fn nominal_bytes(&self) -> usize {
-        self.objects * size_of::<ObjectHeader>()
+        let storage = self.objects * size_of::<ObjectHeader>()
             + self.strings * size_of::<StringRecord>()
             + self.symbols * size_of::<SymbolRecord>()
             + self.bigints * size_of::<BigIntRecord>()
@@ -108,8 +110,8 @@ impl Need {
             + self.internals * size_of::<Internal>()
             + (values::class_len(self.values[0]) as usize
                 + values::class_len(self.values[1]) as usize)
-                * size_of::<Value>()
-            + self.extra
+                * size_of::<Value>();
+        storage.saturating_add(self.extra)
     }
 }
 
@@ -124,11 +126,14 @@ pub struct Heap {
     pub(crate) rejections: Vec<Value>,
     /// Arrays that have had a hole: QuickJS prints them by their index
     /// properties even after the hole is gone. Weak.
-    pub(crate) holey: crate::heap::hash::FxHashSet<u32>,
+    pub(crate) holey: FxHashMap<u32, ()>,
     /// Every module record: modules live as long as the runtime.
     pub(crate) modules: Vec<Value>,
     /// Bytes of flattened ropes (the arena counts a rope as empty).
     pub(crate) rope_bytes: core::cell::Cell<usize>,
+    /// Future flattening costs. A shared subtree can represent many more
+    /// bytes than its physical size, even on a 32-bit target.
+    deferred_ropes: core::cell::Cell<u64>,
     /// Each unflattened rope's two halves, by string index (kept out of
     /// [`StringRecord`], which every string pays for).
     pub(crate) ropes: FxHashMap<u32, (StringId, StringId)>,
@@ -159,6 +164,7 @@ pub struct Heap {
     pub(crate) last_root: Option<((u32, ObjectKind), ShapeId)>,
     /// Weak in key and dependents.
     pub(crate) prototypes: FxHashMap<ObjectId, PrototypeInfo>,
+    pub(crate) dependent_bytes: usize,
     pub(crate) roots: Roots,
     pub(crate) gc: GcState,
     /// The register file and the frame table: fixed roots, so a safepoint marks
@@ -230,6 +236,7 @@ impl Heap {
             holey: Default::default(),
             modules: Vec::new(),
             rope_bytes: core::cell::Cell::new(0),
+            deferred_ropes: core::cell::Cell::new(0),
             ropes: FxHashMap::default(),
             html_dda: false,
             symbols: Arena::new(),
@@ -246,6 +253,7 @@ impl Heap {
             shape_roots: FxHashMap::default(),
             last_root: None,
             prototypes: FxHashMap::default(),
+            dependent_bytes: 0,
             roots: Roots::default(),
             gc: GcState::new(limits),
             vm: VmStack::default(),
@@ -317,17 +325,37 @@ impl Heap {
             + self.payloads.bytecode.bytes()
             + self.payloads.internals.bytes()
             + self.values.bytes()
-            + self.code.live_bytes()
-            + self.regexps.bytes()
+            + self.code.reserved_bytes()
+            + self.regexps.reserved_bytes()
             + self.table_bytes()
     }
 
-    /// Bytes of the tables beside the arenas: the ropes' halves, the atom
-    /// table and the inline caches.
+    /// Under a cap leave room for reads that cannot collect or throw.
+    pub(crate) fn remaining_bytes(&self) -> usize {
+        match self.gc.limits.max_bytes {
+            usize::MAX => usize::MAX,
+            cap => cap
+                .saturating_sub(self.bytes())
+                .saturating_sub(self.flattening_reserve()),
+        }
+    }
+
+    fn flattening_reserve(&self) -> usize {
+        usize::try_from(self.deferred_ropes.get()).unwrap_or(usize::MAX)
+    }
+
+    /// Hash table allocations, prototype dependencies and inline caches.
     pub fn table_bytes(&self) -> usize {
-        self.ropes.capacity() * (size_of::<(u32, (StringId, StringId))>() + 1)
+        self.ropes.allocation_size()
+            + self.holey.allocation_size()
             + self.atoms.bytes()
             + self.ics.bytes()
+            + self.shape_roots.allocation_size()
+            + self.prototype_bytes()
+    }
+
+    fn prototype_bytes(&self) -> usize {
+        self.prototypes.allocation_size() + self.dependent_bytes
     }
 
     /// Bytes held by live records and live value ranges.
@@ -343,7 +371,7 @@ impl Heap {
             + self.payloads.bytecode.used_bytes()
             + self.payloads.internals.used_bytes()
             + self.values.used_slots() * 8
-            + self.code.live_bytes()
+            + self.code.used_bytes()
             + self.regexps.bytes()
     }
 
@@ -465,13 +493,14 @@ impl Heap {
             slot_capacity,
             slots,
             extra_flags,
-            data.buffer_bytes(),
+            slots.len(),
+            data.owned_bytes(),
             || data,
         )
     }
 
-    /// Reserve a buffer's storage together with its object and internal
-    /// record at one safepoint, before allocating the payload.
+    /// Admit the object, record, internal slot capacity and payload at one
+    /// safepoint. A suspended frame reserves its entire register window here.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn alloc_internal_with(
         &mut self,
@@ -481,30 +510,43 @@ impl Heap {
         slot_capacity: u32,
         slots: &[Value],
         extra_flags: u8,
-        buffer_bytes: usize,
+        internal_capacity: usize,
+        data_bytes: usize,
         make_data: impl FnOnce() -> InternalData,
     ) -> Result<ObjectId, HeapError> {
         debug_assert!(kind.has_internal());
-        let mut keep = Vec::with_capacity(slots.len() + 1);
-        keep.push(prototype.map_or(Value::UNDEFINED, Value::object));
-        keep.extend_from_slice(slots);
+        debug_assert!(internal_capacity >= slots.len());
         let need = Need {
             objects: 1,
             shapes: 1,
             internals: 1,
             values: [slot_capacity, 0],
-            extra: slots.len() * 8 + buffer_bytes,
+            extra: internal_capacity
+                .checked_mul(size_of::<Value>())
+                .and_then(|n| n.checked_add(data_bytes))
+                .ok_or(HeapError::OutOfMemory)?,
             ..Need::default()
         };
-        self.safepoint(&need, &keep)?;
+        self.roots
+            .stack
+            .push(prototype.map_or(Value::UNDEFINED, Value::object));
+        let result = self.safepoint(&need, slots);
+        self.roots.stack.pop_one();
+        result?;
+        let mut owned = Vec::new();
+        owned
+            .try_reserve_exact(internal_capacity)
+            .map_err(|_| HeapError::OutOfMemory)?;
+        owned.extend_from_slice(slots);
         let data = make_data();
-        debug_assert_eq!(data.buffer_bytes(), buffer_bytes);
-        let shape = self.root_shape(prototype, kind);
+        debug_assert_eq!(data.owned_bytes(), data_bytes);
+        let shape = self.root_shape(prototype, kind, &need);
         let range = self.values.alloc_slots(slot_capacity, &mut self.gc.room);
+        self.payloads.buffer_bytes += data.buffer_bytes();
         let payload = self.payloads.internals.alloc(
             Internal {
                 tag,
-                slots: slots.to_vec(),
+                slots: owned,
                 data,
             },
             &mut self.gc.room,
@@ -528,9 +570,9 @@ impl Heap {
         self.payloads.internals.get(header.payload)
     }
 
-    /// Access a record in place. Do not resize or replace a buffer here.
-    /// Its capacity is tracked by the arena. Use the buffer operations on
-    /// [`crate::NativeCx`] to keep the reservation in sync.
+    /// Access a record in place. Keep slot and payload capacities unchanged.
+    /// Use [`Heap::push_internal_slot`] or the buffer operations on
+    /// [`crate::NativeCx`] for checked growth.
     #[inline]
     pub fn internal_mut(&mut self, object: ObjectId) -> &mut Internal {
         let header = self.objects.get(object.0);
@@ -559,21 +601,28 @@ impl Heap {
         self.internal_mut(object).slots[slot] = value;
     }
 
-    /// Appends `value` to the internal slots of `object` (a collection's
-    /// entries, a promise's reactions), charging the growth to the trigger.
+    /// Appends `value` to the internal slots of `object`.
     pub fn push_internal_slot(&mut self, object: ObjectId, value: Value) -> Result<(), HeapError> {
-        let internal = self.internal(object);
-        if internal.slots.len() == internal.slots.capacity() {
-            let extra = internal.slots.capacity().max(4) * 8;
-            self.safepoint(
-                &Need {
-                    extra,
-                    ..Need::default()
-                },
-                &[Value::object(object), value],
-            )?;
+        self.extend_internal_slots(object, &[value])
+    }
+
+    /// Grow for the entire request or leave every slot alone.
+    pub(crate) fn extend_internal_slots(
+        &mut self,
+        object: ObjectId,
+        values: &[Value],
+    ) -> Result<(), HeapError> {
+        let slots = &self.internal(object).slots;
+        let growth = Growth::for_len(slots, slots.len() + values.len());
+        if growth.bytes != 0 {
+            self.roots.stack.push(Value::object(object));
+            let result = self.charge(growth.bytes, values);
+            self.roots.stack.pop_one();
+            result?;
+            growth.reserve(&mut self.internal_mut(object).slots)?;
+            self.payloads.internals.adjust_extra(0, growth.bytes);
         }
-        self.internal_mut(object).slots.push(value);
+        self.internal_mut(object).slots.extend_from_slice(values);
         Ok(())
     }
 
@@ -593,7 +642,7 @@ impl Heap {
             ..Need::default()
         };
         self.safepoint(&need, &[prototype.map_or(Value::UNDEFINED, Value::object)])?;
-        let shape = self.root_shape(prototype, kind);
+        let shape = self.root_shape(prototype, kind, &need);
         let slots = self.values.alloc_slots(slot_capacity, &mut self.gc.room);
         let elements = self.values.alloc(element_capacity, &mut self.gc.room);
         let header = ObjectHeader::new(kind, shape, slots, elements, 0, flags::EXTENSIBLE);
@@ -615,6 +664,12 @@ impl Heap {
             objects: 1,
             shapes: 1,
             values: [slot_capacity, element_capacity],
+            extra: extra.extra
+                + if kind == ObjectKind::GlobalObject {
+                    size_of::<Dictionary>()
+                } else {
+                    0
+                },
             ..extra
         };
         let proto_value = prototype.map_or(Value::UNDEFINED, Value::object);
@@ -629,7 +684,7 @@ impl Heap {
             object_flags |= flags::DICTIONARY;
             self.dictionary_shape(prototype, kind, Dictionary::default())
         } else {
-            self.root_shape(prototype, kind)
+            self.root_shape(prototype, kind, &need)
         };
         let slots = self.values.alloc_slots(slot_capacity, &mut self.gc.room);
         let elements = self.values.alloc(element_capacity, &mut self.gc.room);
@@ -661,6 +716,21 @@ impl Heap {
             kind,
             ObjectKind::Ordinary | ObjectKind::Arguments | ObjectKind::ForInIterator
         ));
+        // Two ranges can each fit the vector on their own but overflow
+        // its byte limit (32-bit) or the slot indices (64-bit) together.
+        if slot_capacity > values::MAX_RANGE || element_capacity > values::MAX_RANGE {
+            return Err(HeapError::OutOfMemory);
+        }
+        let slots = if slot_capacity == 0 {
+            0
+        } else {
+            slot_capacity.next_power_of_two()
+        };
+        let total = u64::from(slots) + u64::from(values::class_len(element_capacity));
+        if total > u64::from(u32::MAX) || total > (isize::MAX as usize / size_of::<Value>()) as u64
+        {
+            return Err(HeapError::OutOfMemory);
+        }
         self.alloc_plain(kind, prototype, slot_capacity, element_capacity)
     }
 
@@ -730,35 +800,16 @@ impl Heap {
     ) -> Result<(), HeapError> {
         let header = *self.objects.get(object.0);
         let mut elements = header.elements();
-        if index >= elements.len {
-            // Doubling until 1,024 elements, then the next size class (1.5×
-            // from a power of two, 4/3× from three times one).
-            let grown = if elements.len < 1024 {
-                elements.len * 2
-            } else {
-                values::next_class_len(elements.len)
-            };
-            let new_len = grown
-                .max(index.checked_add(1).ok_or(HeapError::OutOfMemory)?)
-                .max(4);
-            self.safepoint(
-                &Need {
-                    values: [0, new_len],
-                    ..Need::default()
-                },
-                &[Value::object(object), value],
-            )?;
-            elements = self.values.grow(elements, new_len, &mut self.gc.room);
-            self.objects.get_mut(object.0).set_elements(elements);
-        }
-        // An array that gets a hole stays a "slow" array for the value
-        // printer, as QuickJS's does once it leaves the fast form.
-        if header.kind == ObjectKind::Array
+        // QuickJS keeps printing an array by index once it has had a
+        // hole. Reserve the weak marker and any new element range together
+        // before changing the array, even when deleting an existing index.
+        let hole = header.kind == ObjectKind::Array
             && (value.is_empty()
                 || index > header.payload
-                || (index > 0 && self.values.get(elements, index - 1).is_empty()))
-        {
-            self.holey.insert(object.0);
+                || index > elements.len
+                || (index > 0 && self.values.get(elements, index - 1).is_empty()));
+        if index >= elements.len || hole {
+            elements = self.prepare_elements(object, elements, index, value, hole)?;
         }
         self.values.set(elements, index, value);
         let header = self.objects.get_mut(object.0);
@@ -769,6 +820,63 @@ impl Heap {
             self.holes_writable = false;
         }
         Ok(())
+    }
+
+    #[inline(never)]
+    fn prepare_elements(
+        &mut self,
+        object: ObjectId,
+        mut elements: values::Range,
+        index: u32,
+        value: Value,
+        hole: bool,
+    ) -> Result<values::Range, HeapError> {
+        let new_len = if index >= elements.len {
+            // Doubling until 1,024 elements, then the next size class (1.5×
+            // from a power of two, 4/3× from three times one).
+            let grown = if elements.len < 1024 {
+                elements.len * 2
+            } else {
+                values::next_class_len(elements.len)
+            };
+            grown
+                .max(index.checked_add(1).ok_or(HeapError::OutOfMemory)?)
+                .max(4)
+        } else {
+            0
+        };
+        let marker = hole && !self.holey.contains_key(&object.0);
+        let mut growth = marker
+            .then(|| MapGrowth::for_insert(&self.holey))
+            .transpose()?;
+        let mut need = Need {
+            values: [0, new_len],
+            extra: growth.as_ref().map_or(0, |g| g.bytes),
+            ..Need::default()
+        };
+        if new_len != 0 || need.extra != 0 {
+            let keep = [Value::object(object), value];
+            if let Err(error) = self.safepoint(&need, &keep) {
+                // A collection may have freed a marker for another array.
+                if need.extra == 0 || self.holey.len() == self.holey.capacity() {
+                    return Err(error);
+                }
+                growth = None;
+                need.extra = 0;
+                self.safepoint(&need, &keep)?;
+            }
+        }
+        if marker {
+            if let Some(growth) = growth {
+                growth.apply(&mut self.holey);
+            }
+            self.holey.insert(object.0, ());
+        }
+        if new_len != 0 {
+            elements = self.values.grow(elements, new_len, &mut self.gc.room);
+            self.objects.get_mut(object.0).set_elements(elements);
+        }
+        Ok(elements)
     }
 
     /// Moves every element of `object` into a named property with an index key
@@ -785,18 +893,8 @@ impl Heap {
         } else {
             elements.len
         };
-        let mut index = 0;
-        while index < count {
-            let value = self
-                .values
-                .get(self.objects.get(object.0).elements(), index);
-            if !value.is_empty() {
-                let key = PropertyKey::index(index).ok_or(HeapError::OutOfMemory)?;
-                // The element stays in the range (so rooted) until the range
-                // is freed below.
-                self.add_property(object, key, crate::shape::PropertyFlags::DEFAULT, value)?;
-            }
-            index += 1;
+        if count != 0 {
+            self.copy_elements_to_slots(object, count)?;
         }
         let header = self.objects.get_mut(object.0);
         let elements = header.elements();
@@ -1242,19 +1340,45 @@ impl Heap {
         };
         self.rope_bytes
             .set(self.rope_bytes.get() + repr.content_bytes());
+        self.deferred_ropes
+            .set(self.deferred_ropes.get() - repr.content_bytes() as u64);
         record.set_flat(repr);
     }
 
     /// The concatenation of `left` and `right` as a rope (`len` units).
     pub fn alloc_rope(&mut self, left: StringId, right: StringId) -> Result<StringId, HeapError> {
-        let len = self.string_len(left) + self.string_len(right);
+        let (a, b) = (self.string_len(left), self.string_len(right));
+        let len = a
+            .checked_add(b)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(HeapError::OutOfMemory)?;
         let one_byte = self.string_is_one_byte(left) && self.string_is_one_byte(right);
-        let need = Need {
+        let record = StringRecord::rope(len, one_byte);
+        let mut need = Need {
             strings: 1,
             ..Need::default()
         };
-        self.safepoint(&need, &[Value::string(left), Value::string(right)])?;
-        let record = StringRecord::rope(len as u32, one_byte);
+        let keep = [Value::string(left), Value::string(right)];
+        if self.gc.limits.max_bytes == usize::MAX {
+            self.safepoint(&need, &keep)?;
+        } else {
+            // The record and table are real allocations. Hold the content
+            // bytes aside for a future read without charging the GC trigger
+            // for every prefix of a chain of concatenations.
+            let table = MapGrowth::for_insert(&self.ropes)?;
+            need.extra = table.bytes;
+            let nominal = need.nominal_bytes();
+            let content =
+                usize::try_from(record.deferred_bytes()).map_err(|_| HeapError::OutOfMemory)?;
+            need.extra = need.extra.saturating_add(content);
+            if self.safepoint_slow(&need, &keep, nominal).is_err() {
+                // The result can still fit without the table.
+                return self.join_strings([(left, a), (right, b)]);
+            }
+            table.apply(&mut self.ropes);
+        }
+        self.deferred_ropes
+            .set(self.deferred_ropes.get() + record.deferred_bytes());
         let id = self.strings.alloc(record, &mut self.gc.room);
         self.ropes.insert(id, (left, right));
         Ok(StringId(id))
@@ -1279,12 +1403,7 @@ impl Heap {
         let mut record = StringRecord::new(repr);
         record.is_atom = true;
         record.array_index = array_index;
-        let id = self.alloc_string_record(record)?;
-        if id.0 >= KEY_INDEX_LIMIT {
-            self.strings.free(id.0);
-            return Err(HeapError::OutOfMemory);
-        }
-        self.atoms.insert(hash, id);
+        let id = self.alloc_atom_record(record, hash)?;
         self.retain_atom(id);
         Ok(id)
     }
