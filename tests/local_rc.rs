@@ -256,3 +256,143 @@ fn last_uses_include_saved_operands_other_regions_and_returned_aliases() {
         }
     }
 }
+
+#[test]
+fn p1_p2_move_borrow_live_overwrite_and_same_slot_semantics() {
+    for (body, answer, drops) in [
+        // P1 genuine 1 -> 2 -> 1 -> 0 with suffix work after last read.
+        (
+            "let a={};let b=a;let t1=a===b;a=null;let t2=b===a;let t3=t1===t2;return t3",
+            Value::FALSE,
+            1,
+        ),
+        // Live overwrite `b = null` must remain intact so `b === a` sees `null === null`.
+        (
+            "let a={};let b=a;let t1=a===b;a=null;let t2=b===a;b=null;return b===a",
+            Value::TRUE,
+            1,
+        ),
+        // Live overwrite on sole owner: `a = null; return a === null`.
+        (
+            "let a={};let t=a===null;a=null;return a===null",
+            Value::TRUE,
+            1,
+        ),
+        // Move blocked because DefineField reads `b`; Borrow still eliminates `b = a`.
+        ("let b=7;let a={n:b};b=a;return b.n", Value::int32(7), 1),
+        // Move chains and single-field move.
+        ("let a={};let b=a;let c=b;return c===null", Value::FALSE, 1),
+        ("let a={n:7};let b=a;return b.n===7", Value::TRUE, 1),
+        // Borrow keeps `a = b.n` off same-slot GetField and still retires the object.
+        ("let a={n:7};let b=a;a=b.n;return a", Value::int32(7), 1),
+        // Read-write same-slot on sole owner: never drop before or corrupt result.
+        ("let a={};a=(a===null);return a", Value::FALSE, 0),
+        // `a = a.n` falls back to the unrewritten temp owner and retires it after
+        // `GetField l0, l0, .n` without corrupting the read.
+        ("let a={n:7};a=a.n;return a", Value::int32(7), 1),
+        // Register reuse: first `b=a` borrowed, second `b=a` survives `a=null`.
+        (
+            "let a={};let b=a;let t1=a===b;b=a;a=null;let t2=b===a;return t1===t2",
+            Value::FALSE,
+            1,
+        ),
+        (
+            "let a={};let b=a;let t1=a===b;b=null;b=a;let t2=a===b;return t1===t2",
+            Value::TRUE,
+            1,
+        ),
+        // Chained copy with borrow source clobbered before last read of `c`.
+        (
+            "let a={};let b=a;let c=b;a=null;return c===a",
+            Value::FALSE,
+            1,
+        ),
+        (
+            "let a={};let b=a;let c=b;let t1=a===b;a=null;return t1===(c===a)",
+            Value::FALSE,
+            1,
+        ),
+        // Across two allocations: O1 survives in `b` while O2 moves into `a` and retires.
+        (
+            "let a={};let b=a;let c={};a=c;return b===a",
+            Value::FALSE,
+            1,
+        ),
+        // Across two allocations reusing `a`: both objects borrow & retire cleanly.
+        (
+            "let a={};let b=a;let t=a===b;a={};let c=a;let u=a===c;return t===u",
+            Value::TRUE,
+            2,
+        ),
+    ] {
+        let js = format!("function f(){{{body}}} f()");
+        for mode in [LocalRcMode::Off, LocalRcMode::Shadow, LocalRcMode::Release] {
+            let mut rt = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
+            let f = compile_script_for_runtime(&mut rt, js.as_bytes(), "p1p2.js").unwrap();
+            rt.set_local_rc_mode(mode);
+            assert_eq!(rt.run_script(f).unwrap(), answer, "{body} ({mode:?})");
+            let n = if mode == LocalRcMode::Off || cfg!(feature = "register-stress") {
+                0
+            } else {
+                drops
+            };
+            assert_eq!(rt.local_rc_stats().drops, n, "{body} ({mode:?})");
+            assert_eq!(
+                rt.local_rc_stats().retired,
+                n * u64::from(mode == LocalRcMode::Release),
+                "{body} ({mode:?})"
+            );
+            rt.run_gc();
+            rt.heap_mut().verify();
+        }
+    }
+}
+
+#[test]
+fn p1_1_2_1_0_retires_heap_record_before_gc() {
+    const JS: &[u8] =
+        b"function f(){let a={};let b=a;let t1=a===b;a=null;let t2=b===a;let t3=t1===t2;return t3} f()";
+    let run = |mode| {
+        let mut rt = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
+        let script = compile_script_for_runtime(&mut rt, JS, "p1.js").unwrap();
+        rt.heap_mut().set_gc_manual(true);
+        rt.set_local_rc_mode(mode);
+        assert_eq!(rt.run_script(script).unwrap(), Value::FALSE);
+        let live = rt.memory_report().objects.live;
+        let stats = rt.local_rc_stats();
+        rt.run_gc();
+        rt.heap_mut().verify();
+        (live, stats)
+    };
+    let (shadow_live, shadow_stats) = run(LocalRcMode::Shadow);
+    let (release_live, release_stats) = run(LocalRcMode::Release);
+    let retired = usize::from(!cfg!(feature = "register-stress"));
+    assert_eq!(shadow_live, release_live + retired);
+    assert_eq!(shadow_stats.drops, retired as u64);
+    assert_eq!(shadow_stats.retired, 0);
+    assert_eq!(release_stats.drops, retired as u64);
+    assert_eq!(release_stats.retired, retired as u64);
+}
+
+#[test]
+fn dead_result_of_throwing_tdz_check_still_throws_at_original_line() {
+    let source = b"function f(){\nlet a={};\nlet b=a;\nlet dead=b===later;\nlet later=1;\nreturn 42;\n}\nf()";
+    for mode in [LocalRcMode::Off, LocalRcMode::Shadow, LocalRcMode::Release] {
+        let mut rt = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
+        rt.set_local_rc_mode(mode);
+        let script = compile_script_for_runtime(&mut rt, source, "tdz.js").unwrap();
+        let thrown = rt.run_script(script).unwrap_err();
+        let summary = rt.thrown_summary(thrown.0).unwrap();
+        assert_eq!(summary.name.as_deref(), Some("ReferenceError"));
+        assert!(
+            summary
+                .stack
+                .as_deref()
+                .is_some_and(|s| s.contains("tdz.js:4:")),
+            "{summary:?}"
+        );
+        assert_eq!(rt.local_rc_stats(), LocalRcStats::default());
+        rt.run_gc();
+        rt.heap_mut().verify();
+    }
+}

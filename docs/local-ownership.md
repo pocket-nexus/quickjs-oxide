@@ -3,185 +3,173 @@
 This is an opt-in experiment in Perceus-style reference counting. The basic
 unit of work is the change in the **number of distinct owning locations of
 one fresh object**. For a straight-line lifetime every such change is
-known at compile time. A count that goes 1, 2, 1, 0 needs just one action
-in the VM. A temporary whose only observation is identity can sometimes
-disappear entirely.
+known at compile time. A count that goes `1 -> 2 -> 1 -> 0` needs just one
+consuming action in the VM, with no registration work at allocation and no
+counter updates on copies or overwrites.
 
-Two questions determine the implementation. Can we remove the allocation
-and every ownership action? If storage must exist, can we put its last
-release in the ordinary instruction stream with no registration work at
-allocation or at each copy?
+Keep the original tracing collector for all unproved lifetimes. An
+optimization can always be declined at compile time without changing any JS
+operation. The only new runtime semantic operation is `Opcode::DropLocal`.
 
 ## Alternatives
 
 | Design | Unrelated allocations | Shared local | Last owner | Main cost or limit |
 | --- | --- | --- | --- | --- |
-| Maintain counts on stores, including aliases across branches | Check destinations or maintain tags | Execute increments and decrements | Dynamic zero test | Extra state and work even for uninteresting stores. Useful for unknown multiplicities. |
-| Mark a region and run a counting interpreter over it | Inspect each allocation | Decode and execute each step with a counter | Check roots before release | No new opcode, but two implementations of register operations and work proportional to the prefix on every execution. |
-| Emit verified ownership actions | Ordinary allocation | Compute multiplicity on final registers, cancel balanced changes | One consuming instruction | Requires a validator and code space. Extends to values that must materialize. |
-| Eliminate a private allocation | Ordinary allocation | Propagate identity, discard dead copies | Nothing to release | Only when all observations can be replaced. Removing an allocation also removes its resource failure point. |
+| Maintain counts on stores across arbitrary code | Check destinations or maintain tags | Execute increments and decrements | Dynamic zero test | Extra state and work on uninteresting stores. Needed only when multiplicity is genuinely dynamic. |
+| Mark a region and run a counting sub-interpreter | Inspect each allocation | Decode and execute each step with a counter | Scan roots before release | Duplicate register semantics and runtime work proportional to the prefix (`#244`–`#247`). |
+| **Emit verified ownership actions (`#249`)** | Ordinary allocation | Cancel balanced changes on final registers; fold safe Move/Borrow copies | One `DropLocal` right after last read | Requires a publication validator and code space for explicit drops. |
 
-Use the last two together. Measure the materialized path separately so
-that savings from eliminating an allocation cannot hide the cost of a
-release. Keep the original tracing collector for all unproved lifetimes.
-An optimization can be declined at compile time without changing any JS
-operation. The only new runtime semantic operation is a final drop.
+Allocation elision (virtual identity / scalar replacement) is intentionally
+out of scope here so that materialized release costs stay measurable and
+allocation-failure / collection points remain unchanged.
 
 ## Where facts belong
 
 The [existing lowering](architecture.md#compilation) resolves bindings,
 models the operand stack, materializes aliases before an overwrite, and
-chooses real registers. Use that work directly. An AST binding can have many
-versions. A stack duplicate may never become a physical owner. A retargeted
-producer may never have written its original temporary. An earlier operand
-can still be live after assignment to its source binding.
+chooses real registers. Use that work directly instead of duplicating a
+separate stack-bytecode value-flow pass.
 
 1. **Source eligibility.** The lowering excludes captured or spilled
-   bindings and special environments. No optimization may infer privacy
-   from a name, a debug location or the absence of an explicit call.
-2. **Register effects.** Use a closed set of operations on the final
-   register code. Describe reads, destination kills, possible publication
-   and normal completion. A missing effect declines the proof. Keep the
-   interpretation of each JS operation in the ordinary VM.
-3. **Ownership.** A successful allocation creates one identity. Its set
-   of holders is exact. Read operands before removing an old destination.
-   Copying a holder to a nonholder adds one. Replacing a holder by a
-   nonholder removes one. Self-copy and copying between holders do neither.
-   A strict comparison observes but cannot retain either input. A failed
-   initialization check never reaches a later release.
-4. **Last demand.** Walk the suffix backwards, subtracting writes before
-   adding reads. The return operand counts. Keep the live set at allocation
-   boundaries. Do not clear a register containing an earlier result still
-   needed across the next allocation. A proof never assumes that the last
-   mention of a source binding is the last read of its value.
-5. **Emission.** For an admitted lifetime, end outstanding aliases with
-   ordinary kills and consume the final one with `DropLocal a`. If an
-   ordinary overwrite kills the last holder, the drop may precede it only
-   when no input of that instruction still needs it. Keep original
-   evaluation order and every possibly throwing operation. Stage edits in
-   private storage. On a failed proof, budget or reservation keep the
-   original sequence. Remap source positions before publishing the unit.
-6. **Admission.** Validate the actual emitted instructions for each unit
-   at publication. This covers hand-built, transient, decoded and read-only
-   code. Only the validator can authorize an instruction that frees storage.
-   It does not need compiler annotations or the source text.
-7. **Execution.** A drop clears its register. In Release it also returns
-   the private record and value storage. There are no ownership hooks on
-   ordinary allocations, reads, moves or writes. No suspended owner state
-   exists. Shared shapes, atoms, prototypes and outgoing references remain
-   the collector's responsibility.
+   bindings, handlers, `eval`, `arguments`, generators, and async functions.
+   No optimization infers privacy from a name or debug location.
+2. **Single-source register effects.** `core/src/bytecode/local_rc.rs`
+   defines one closed effect table (`effect`) and ownership transition
+   (`Fresh::advance`) shared by both the compiler and the publication
+   validator. Missing effects decline the proof. JS semantics stay in the
+   ordinary VM.
+3. **Ownership (P1).** A successful `NewObject` creates one identity with
+   exact physical holders. Reads observe the state before destination
+   writes. Copying a holder to a nonholder adds one; overwriting a holder
+   removes one; self-copy is neutral. Strict equality observes without
+   retaining. A failed `CheckInit` never reaches a later release.
+4. **Move, Borrow, and last read (P2).** Compute backward register liveness
+   per allocation region (from `Return` backwards across disjoint
+   allocations):
+   - **Move**: fold a contiguous `NewObject [+ DefineField] + Mov*` prefix
+     when each source dies at the copy and the target was not read by
+     `DefineField`.
+   - **Borrow**: in one forward pass, track short-lived aliases of the sole
+     `owner` separately from `real_owners` (preventing register reuse from
+     being mistaken for a redundant alias copy). Stage read redirects and
+     commit them only for copies confirmed dead before `owner` is
+     overwritten (or at region end). Leave all remaining shared lifetimes to
+     P1.
+   - **Last-read release**: emit `DropLocal` immediately after the last
+     instruction that keeps any physical holder live (instead of waiting for
+     the next allocation or `Return`). Fold an immediately following dead,
+     non-throwing constant overwrite of the sole holder into `DropLocal`,
+     while always preserving live overwrites (`a = null; return a === null`)
+     and potentially throwing operations (`CheckInit`, `DefineField`,
+     `GetField`). Never drop before or corrupt a read-write same-slot
+     operation (`a = (a === null)`).
+   - **Rollback**: if copy folding loses a valid release (e.g. turning
+     `a = a.n` into a same-slot `GetField`) or exceeds the insertion budget,
+     restore the original region slice and fall back to the unrewritten P1
+     release plan (or leave the unit untouched if over budget). Remap source
+     positions via `orig_to_new` before updating `unit.code`.
+5. **Admission.** `validate` runs `local_rc::verify` once at publication for
+   any unit containing `DropLocal`, covering hand-built, transient, decoded,
+   and read-only static code. Only the validator authorizes freeing storage.
+6. **Execution.** `DropLocal` clears its register. In `Release` it also
+   returns the private object record and value slots to the free lists.
+   Shared shapes, atoms, prototypes, and outgoing references remain the
+   collector's responsibility.
 
 ### What is proved once
 
-The validator must establish a single entry, a reachable fresh ordinary
-allocation and an unbroken non-publishing prefix up to the unique last
+The validator establishes a single entry, a reachable fresh ordinary
+allocation, and an unbroken non-publishing prefix up to the unique last
 holder. No branch into a drop, handler, alternate resume point, argument
-alias, cell, spill or callback may enter the proof. A forged stream that
-tries to drop a parameter, an alias still in use, a published object or
-a previously dropped object fails admission. Invalid code is rejected
-before execution. The compiler can always omit an optimization.
+alias, cell, spill, or callback may enter the proof. A forged stream trying
+to drop a parameter, an alias still in use, a published object, a premature
+slot before an alias is cleared, or a previously dropped object fails
+admission with `ValidateErrorKind::Ownership`.
 
-This is deliberately a smaller obligation than compiler correctness.
-For example, the compiler must prove that a kill preserves the JS result.
-The validator must prove that executing the resulting register program
-cannot leave a dangling reference, even if it computes the wrong result.
-A last-use hint, an image checksum and a scan of the register file cannot
-individually establish non-publication.
-
-The induction starts **after** the allocating instruction has succeeded.
-Before that point no live value can refer to the new allocation. Each
-admitted operation can make a new alias only through its modeled register
-write. With no publication, the set of holders is the set of roots for
-this object. A consuming drop takes its cardinality from one to zero.
-If execution throws first, normal unwinding owns the live registers and
-the drop is never executed. A later reuse of the object ID begins a new
-lifetime. No token keyed by object ID survives.
+The induction starts **after** `NewObject` succeeds. Each admitted operation
+can create an alias only through its modeled register write. With no
+publication, the set of physical holders is the complete root set for this
+object, and `DropLocal` takes its cardinality from one to zero. If an
+earlier instruction throws, normal unwinding owns the live registers and the
+drop never executes.
 
 ### A local field
 
-A materialized test case is `let p = {n: value}; return p.n`. A direct
-definition on a fresh ordinary object creates an own data property. Its
-successful completion dominates the read. The key, receiver and operation
-kind have to match. Reject storing the receiver as the value. A field
-read without that proof can call an inherited getter, publish the receiver
-and then throw. Computed keys, spread, accessors, arbitrary assignment,
-shape-cache guesses and reads of missing properties grant no permission.
-Run admitted definitions and reads through their existing implementations.
-In particular a throwing definition does not commit a release.
+A direct `DefineField` with a string key on a fresh ordinary object creates
+an own data property, rejecting self-storage (`a.n = a`). When its
+completion dominates a matching `GetField` on the same receiver, the read
+cannot invoke an inherited getter or publish `this`. Computed keys, spread,
+accessors, `SetField`, missing properties, and a second field grant no
+permission.
 
-### Virtual identity
+## Complexity and scratch bounds
 
-For `let a = {}; let b = a; return a === b`, the only observable result is
-true. Every alias has the same identity. A value already live on entry
-cannot be this new object. For `a === (a = null)`, the saved operand still
-holds the old identity when the comparison reads it. Replacing that
-comparison by false is valid only after analyzing those physical reads.
-A returned alias, store to a container, capture or call ends this
-opportunity. A virtual value must have no remaining use that expects an
-object. Keep TDZ checks and their original error positions.
+Only eligible straight-line units with `N <= 4,096` instructions and at
+least one `NewObject` enter `ownership::optimize`. All scratch storage uses
+`try_reserve` / `try_reserve_exact` (OOM safely skips optimization) and is
+freed when compilation of the unit finishes; runtime retained memory growth
+is **0 bytes**.
 
-Separating allocation removal from early release matters for embedders.
-A build retaining the allocation keeps its failure point and the normal
-allocation poll. Elision may change the number of collections, the
-resource limit at which a program fails and weak collection timing.
-The runtime switch cannot restore a removed allocation. Use the original
-compiler as the semantic control and a materializing compiler for the
-allocation-failure control.
+- **Time:** strictly **O(N)** per unit (no restarts and no per-`Mov`
+  rescanning). Each region runs 1–2 backward liveness passes, at most 1
+  linear `fold_copies` pass, 1–2 linear `find_release` passes, and 1 final
+  emission/position-remap pass.
+- **Worst-case temporary memory (`N = 4,096`, accounting for `Vec` doubling):**
+  - `work`: `8N` exact (`<= 32 KiB`); `deleted`: `N` exact (`<= 4 KiB`);
+    stack `borrow_pc: [u16; 256]`: `0.5 KiB`.
+  - `starts: Vec<u16>`: `<= 8 KiB`; `live_after: Vec<Registers>` (exact
+    `32 * max_region`): `<= 128 KiB`; `redirects: Vec<(u16, u16, u8)>` (at
+    most `2 * max_region <= 8,190` pushes, next pow2 `8,192 * 6 B`):
+    `<= 48 KiB`.
+  - `releases: Vec<Release>` (40 B/entry; at most `64` inserts plus
+    `<= 2,015` 2-insn replaces = `<= 2,079` entries, next pow2 `4,096 * 40 B`):
+    `<= 160 KiB`. Large `releases` and large `max_region` are mutually
+    exclusive (`max_region + sites <= N`), so Peak 1 inside `plan` is
+    `<= ~213 KiB`.
+  - Peak 2 during emission (after `starts`, `live_after`, and `redirects`
+    are dropped): `work` (`32 KiB`) + `deleted` (`4 KiB`) + `releases`
+    (`<= 160 KiB`) + `out` (`<= 32.5 KiB`) + `orig_to_new` (`<= 16 KiB`)
+    `<= ~245 KiB`. Typical small functions use a few KiB.
 
-## Extending the analysis
+## P1/P2 verification evidence and current limits
 
-Each extension needs a positive example, a counterexample, a publication
-rule, a tracing control and a cost comparison. Do not add a dynamic count
-until an example actually needs one.
+- **Independent `1 -> 2 -> 1 -> 0` proof:** `p1_overlapping_sharing_has_independent_1_2_1_0_structure_and_drops_after_last_read`
+  checks raw emitted opcodes and registers without calling `Fresh`/`effect()`,
+  verifies premature `DropLocal` rejection at publication, and
+  `p1_1_2_1_0_retires_heap_record_before_gc` checks `memory_report().objects.live`
+  under manual GC comparing `Shadow` vs `Release`.
+- **P2 Move, Borrow, and counterexamples:** unit and end-to-end tests cover
+  producer-retarget Move, single-owner and chained Borrow, register reuse
+  (`b = a; t1 = a === b; b = a; a = null; t2 = b === a`), borrow source
+  clobber, dead vs live overwrites, read-write same-slot guards
+  (`a = (a === null)`, `a = a.n`, `a = b.n`), cross-allocation register
+  reuse, budget-overflow rollback, inherited getters, throwing TDZ line
+  preservation, `static-code` read-only images, `gc-stress`, and
+  `register-stress`.
+- **Differential check against unmodified `main` (`d0bd0da8`):** 280
+  fixed-seed (`seed=20261221`) programs covering repeated overwrites,
+  chained borrows, cross-allocations, returning old aliases, same-slot ops,
+  throwing TDZ positions, inherited getters, and random straight-line
+  sequences matched `main` 280/280 across `Off`, `Shadow`, and `Release`
+  (209/280 cases hit, 309 drops, 309 retired, 0 mismatches).
 
-* **More fields.** Track ordered, successfully defined data keys and their
-  sources. Forward an own read only when the stored value is still
-  available. Preserve evaluation of initializers even when the receiver
-  disappears. Check duplicate keys, integer keys, `__proto__`, a throwing
-  initializer, key conversion and a getter publishing its receiver.
-* **Joins.** Use block parameters for differing values. Map successor
-  demand back to incoming arguments on each edge. Intersect guarantees
-  and union possible aliases. Emit a compensating drop on just the edge
-  that loses the final owner. Include throw edges before committing any
-  write. A verifier must reject a predecessor that bypasses allocation.
-* **Loops and reuse.** Keep old and next instances of a site distinct.
-  Bound the fixed-point iteration. If widening loses identity, keep the
-  original allocation. Before reuse, finish all reads and fallible work,
-  exclude weak observation and publication, and prove the same key order,
-  descriptors and capacity. Commit once with no callbacks or polls in the
-  middle. Preserve every original back-edge interrupt.
-* **Containers.** A retained edge has an owner. Acquire the replacement
-  before dropping the prior edge, including self-assignment. If the
-  incoming multiplicity genuinely depends on runtime data, emit explicit
-  retain and release operations only for that group. Verify balance on
-  all exits, bound overflow and cascading work, and hand the whole group
-  back to GC before an untracked publication. Test shared children,
-  deletes, holes, self-reference, weak keys and cycles.
-* **Calls.** Infer per-argument and receiver summaries for retention,
-  result aliases, re-entry and throws. Guard the actual callee. Retain the
-  caller's owner across normal and exceptional returns. Count overlapping
-  register windows only once. An unknown callback, recursive summary,
-  suspension, or substituted callee invalidates the borrow.
+### Remaining boundaries (locked for P1/P2)
 
-## Decision checks
-
-Compare the ordinary compiler, the region counter, materialized actions
-and virtual identities on the same inputs. Separate engine build cost,
-image bytes, compiler work, allocation pressure and hardware instruction
-counts. Use precompiled inputs for execution costs. Check an escaping
-object and a missing property alongside successful cases. Include a deep
-caller and a shared alias that survives a clobber. Verify actual events,
-heap state before collection and a second collection. Run the full
-semantic comparison with the feature enabled and report real program
-coverage independently. A default-build [Sweep](performance/benchmarking.md)
-alone cannot answer any of these questions.
+- Straight-line functions only (no branches, loops, handlers, captures, or
+  spills); one active `NewObject` proof per allocation region.
+- Closed ~15-opcode effect list and at most one own string `DefineField`.
+- A read-write same-slot overwrite of the sole owner (`a = (a === null)`)
+  stays on tracing GC.
+- `retire_local` does not credit GC allocation debt; real-program coverage
+  on the 37-program suite is not yet measured and should be attributed
+  before investing in multi-field or CFG extensions.
 
 ## Running the experiment
 
-The `local-rc` Cargo feature is disabled by default. It adds a consuming
-opcode to the core and enables emission in the compiler. Build the image
-producer and consumer with matching features. The opcode table participates
-in the engine fingerprint, even when the program contains no drops.
+The `local-rc` Cargo feature is disabled by default. It adds `DropLocal` to
+the core and enables compiler emission. Build image producer and consumer
+with matching features; the opcode table participates in the engine
+fingerprint.
 
 ```sh
 cargo run -p quickjs-oxide-qjsc --features local-rc -- -o app.oxc app.js
@@ -197,18 +185,11 @@ Choose `LocalRcMode` with `Runtime::set_local_rc_mode`.
 | Shadow | Same as Off | Check that active registers no longer contain the object |
 | Release | Clear the register and return ordinary object storage | Check representation. Debug and GC stress builds also check active registers |
 
-A representation miss leaves the object with GC. The heap never spends
-memory on reclamation and takes no credit against allocation debt. The
-separate `local-rc-stats` feature counts attempted drops in Shadow and
-Release and successful retirements in Release. Counters are per runtime.
-Off still executes emitted clears. For a control without any ownership
-instructions, build both sides without the feature.
+A representation miss leaves the object with GC. `local-rc-stats` counts
+attempted drops in `Shadow` and `Release` and successful retirements in
+`Release`. `Off` still executes emitted clears; for a control with no
+ownership instructions, build without `local-rc`.
 
-The compiler accepts straight-line units with at most 4,096 instructions
-and an unspilled register window. The insertion budget per unit is the
-smaller of 64 instructions and a quarter of the original length rounded
-up. The compiler only inserts clears at disjoint, proved lifetime ends.
-It may optimize the second of two allocations while leaving the first
-under tracing if an alias survives across that boundary. There is no
-dynamic retain, object tag, frame counter, hidden image section or
+The insertion budget per unit is `min(64, ceil(len / 4))`. There is no
+dynamic retain, object tag, frame counter, hidden image section, or
 secondary dispatch loop.

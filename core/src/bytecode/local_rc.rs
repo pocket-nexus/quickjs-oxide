@@ -25,8 +25,29 @@ pub struct Effect {
 }
 
 impl Effect {
+    pub fn reads(self) -> [Option<u8>; 2] {
+        self.reads
+    }
+
+    pub fn write(self) -> Option<u8> {
+        self.write
+    }
+
     pub fn reads_any(self, set: Registers) -> bool {
         self.reads.into_iter().flatten().any(|r| set.has(r))
+    }
+
+    /// True only for non-throwing constant loads with no other side effects.
+    pub fn is_pure_const(self) -> bool {
+        matches!(
+            self.insn.op,
+            Opcode::LoadEmpty
+                | Opcode::LoadUndefined
+                | Opcode::LoadNull
+                | Opcode::LoadTrue
+                | Opcode::LoadFalse
+                | Opcode::LoadInt
+        )
     }
 
     pub fn demand(self, live: &mut Registers) {
@@ -82,6 +103,16 @@ impl Registers {
 
     pub fn has(self, r: u8) -> bool {
         self.0[usize::from(r / 64)] & (1 << (r % 64)) != 0
+    }
+
+    pub fn count(self) -> usize {
+        self.0.into_iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    pub fn single(self) -> Option<u8> {
+        let mut iter = self.iter();
+        let first = iter.next()?;
+        iter.next().is_none().then_some(first)
     }
 
     pub fn intersects(self, other: Self) -> bool {
@@ -156,10 +187,8 @@ impl Fresh {
         Some(())
     }
 
-    fn unique(self, r: u8) -> bool {
-        let mut rest = self.owners;
-        rest.set(r, false);
-        self.owners.has(r) && rest == Registers::default()
+    pub fn unique(self, r: u8) -> bool {
+        self.owners.single() == Some(r)
     }
 }
 

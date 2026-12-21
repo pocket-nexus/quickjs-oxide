@@ -163,3 +163,25 @@ fn failed_allocation_never_reaches_a_drop() {
     rt.run_gc();
     rt.heap_mut().verify();
 }
+
+#[test]
+fn early_drop_before_admitted_suffix_passes_while_premature_drop_fails() {
+    let copy = Insn::new(Mov, 2, 1, 0, 0);
+    let cmp1 = Insn::new(StrictEq, 3, 1, 2, 0);
+    let kill1 = Insn::new(LoadNull, 1, 0, 0, 0);
+    let cmp2 = Insn::new(StrictEq, 4, 2, 1, 0);
+    let drop2 = Insn::new(DropLocal, 2, 0, 0, 0);
+    let suffix = Insn::new(StrictEq, 3, 3, 4, 0);
+    let ret3 = Insn::new(Return, 3, 0, 0, 0);
+
+    // Dropping r2 while r1 still holds the object (before LoadNull r1) fails.
+    reject(unit(&[NEW, copy, cmp1, drop2, kill1, cmp2, suffix, ret3]));
+    // Dropping r1 after LoadNull r1 (already cleared) fails.
+    reject(unit(&[NEW, copy, cmp1, kill1, DROP, cmp2, suffix, ret3]));
+
+    // Dropping the sole remaining owner r2 right after cmp2, before suffix, passes.
+    let mut store = CodeStore::default();
+    store
+        .publish(unit(&[NEW, copy, cmp1, kill1, cmp2, drop2, suffix, ret3]))
+        .unwrap();
+}

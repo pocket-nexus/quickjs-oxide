@@ -1,5 +1,6 @@
 //! Compute exact local multiplicities in the final register program.
-//! The interpreter needs only the uncancelled last decrement.
+//! Fold only directly provable Move/Borrow copies; hand all remaining
+//! shared lifetimes to P1 and emit `DropLocal` right after the last read.
 
 use oxide_core::bytecode::local_rc::{Fresh, Registers, effect, eligible};
 use oxide_core::{CodeUnit, Insn, Opcode};
@@ -7,51 +8,344 @@ use oxide_core::{CodeUnit, Insn, Opcode};
 const MAX_CODE: usize = 4096;
 const MAX_INSERTIONS: usize = 64;
 
-struct End {
-    before: usize,
-    holders: Registers,
+#[derive(Clone, Copy)]
+enum Release {
+    /// Clear non-final holders and consume the last holder before `before`.
+    Insert { before: usize, holders: Registers },
+    /// Replace a dead, non-throwing constant overwrite of the sole holder.
+    Replace { at: usize, reg: u8 },
 }
 
-/// Reads use the previous value even if the operation writes its input.
-/// At a boundary all remaining physical holders must be dead in the suffix.
-fn last_owner(code: &[Insn], start: usize, end: usize, live: Registers) -> Option<End> {
-    let mut object = Fresh::start(code[start])?;
-    for (pc, &insn) in code.iter().enumerate().take(end).skip(start + 1) {
+impl Release {
+    fn added_insns(self) -> usize {
+        match self {
+            Self::Insert { holders, .. } => holders.count(),
+            Self::Replace { .. } => 0,
+        }
+    }
+}
+
+/// Fill `out[pc]` with the live registers immediately after `code[pc]` and
+/// return the live registers entering `code[0]`.
+fn compute_live_after(
+    code: &[Insn],
+    deleted: &[bool],
+    live_out: Registers,
+    out: &mut Vec<Registers>,
+) -> Registers {
+    out.clear();
+    out.resize(code.len(), Registers::default());
+    let mut live = live_out;
+    for pc in (0..code.len()).rev() {
+        out[pc] = live;
+        if !deleted[pc] {
+            effect(code[pc])
+                .expect("admitted straight-line instruction")
+                .demand(&mut live);
+        }
+    }
+    live
+}
+
+/// Whether reads of `old` in `insn` may be redirected to another register
+/// holding the identical JS value (never `CheckInit`, `Return`, or field values).
+fn can_redirect_read(insn: Insn, old: u8) -> bool {
+    match insn.op {
+        Opcode::StrictEq | Opcode::StrictNeq => true,
+        Opcode::GetField | Opcode::Mov => insn.b == old,
+        Opcode::DefineField => insn.a == old && insn.b != old,
+        _ => false,
+    }
+}
+
+fn redirect_read(insn: &mut Insn, old: u8, new_reg: u8) {
+    match insn.op {
+        Opcode::StrictEq | Opcode::StrictNeq => {
+            if insn.b == old {
+                insn.b = new_reg;
+            }
+            if insn.c == old {
+                insn.c = new_reg;
+            }
+        }
+        Opcode::GetField | Opcode::Mov => {
+            if insn.b == old {
+                insn.b = new_reg;
+            }
+        }
+        Opcode::DefineField => {
+            if insn.a == old {
+                insn.a = new_reg;
+            }
+        }
+        _ => unreachable!("checked by can_redirect_read"),
+    }
+}
+
+/// Earliest safe release point for the fresh allocation at `code[0]`.
+fn find_release(
+    code: &[Insn],
+    deleted: &[bool],
+    live_after: &[Registers],
+    live_out: Registers,
+    base_pc: usize,
+) -> Option<Release> {
+    let mut object = Fresh::start(code[0])?;
+    if !object.owners().intersects(live_after[0]) {
+        return Some(release_after(
+            code,
+            deleted,
+            live_after,
+            base_pc,
+            0,
+            object.owners(),
+        ));
+    }
+
+    for pc in 1..code.len() {
+        if deleted[pc] {
+            continue;
+        }
         let previous = object.owners();
-        let step = effect(insn)?;
+        let step = effect(code[pc])?;
         object.advance(step)?;
+
         if object.owners() == Registers::default() {
-            // An ordinary kill may follow a drop. A final read writing
-            // its own source still needs the object during the operation.
             if step.reads_any(previous) {
                 return None;
             }
-            return Some(End {
-                before: pc,
+            let reg = previous.single()?;
+            if step.is_pure_const() && step.write() == Some(reg) && !live_after[pc].has(reg) {
+                return Some(Release::Replace {
+                    at: base_pc + pc,
+                    reg,
+                });
+            }
+            return Some(Release::Insert {
+                before: base_pc + pc,
                 holders: previous,
             });
         }
+
+        if !object.owners().intersects(live_after[pc]) {
+            return Some(release_after(
+                code,
+                deleted,
+                live_after,
+                base_pc,
+                pc,
+                object.owners(),
+            ));
+        }
     }
+
     let holders = object.owners();
-    (!holders.intersects(live)).then_some(End {
-        before: end,
+    (!holders.intersects(live_out)).then_some(Release::Insert {
+        before: base_pc + code.len(),
         holders,
     })
 }
 
-fn plan(code: &[Insn]) -> Option<(Vec<End>, usize)> {
+/// Release right after `after_pc`, folding into an immediately following dead
+/// constant overwrite of the sole holder when safe.
+fn release_after(
+    code: &[Insn],
+    deleted: &[bool],
+    live_after: &[Registers],
+    base_pc: usize,
+    after_pc: usize,
+    holders: Registers,
+) -> Release {
+    if let Some(reg) = holders.single()
+        && let Some(next) = ((after_pc + 1)..deleted.len()).find(|&i| !deleted[i])
+        && let Some(step) = effect(code[next])
+        && step.is_pure_const()
+        && step.write() == Some(reg)
+        && !step.reads_any(holders)
+        && !live_after[next].has(reg)
+    {
+        return Release::Replace {
+            at: base_pc + next,
+            reg,
+        };
+    }
+    Release::Insert {
+        before: base_pc + after_pc + 1,
+        holders,
+    }
+}
+
+/// Fold directly provable Move and Borrow copies in one linear pass over a
+/// provably-private region. Returns `Some(true)` if any edit was applied.
+///
+/// - **Move**: folds a contiguous `NewObject [+ DefineField] + Mov*` prefix
+///   when each source dies at the copy and the target was not read by
+///   `DefineField`.
+/// - **Borrow**: folds short-lived aliases of the single surviving `owner`
+///   whose reads all finish before `owner` is overwritten (and never overwrite
+///   `owner`). Everything else stays untouched for P1.
+fn fold_copies(
+    code: &mut [Insn],
+    deleted: &mut [bool],
+    live_out: Registers,
+    live_after: &[Registers],
+    redirects: &mut Vec<(u16, u16, u8)>,
+) -> Option<bool> {
+    debug_assert!(code.len() <= MAX_CODE && MAX_CODE <= u16::MAX as usize);
+    let mut owner = code[0].a;
+    let mut define_pc = None;
+    let mut blocked = Registers::default();
+    let mut start = 1;
+
+    // 1. Contiguous Move prefix: NewObject [+ DefineField] + Mov*.
+    if code.len() > 1
+        && code[1].op == Opcode::DefineField
+        && code[1].a == owner
+        && code[1].b != owner
+    {
+        define_pc = Some(1);
+        blocked.set(code[1].b, true);
+        start = 2;
+    }
+
+    let mut moved = false;
+    while start < code.len() && code[start].op == Opcode::Mov && code[start].b == owner {
+        let dst = code[start].a;
+        if dst == owner {
+            deleted[start] = true;
+            moved = true;
+            start += 1;
+            continue;
+        }
+        if dst == 0 || live_after[start].has(owner) || blocked.has(dst) {
+            break;
+        }
+        deleted[start] = true;
+        owner = dst;
+        moved = true;
+        start += 1;
+    }
+
+    if moved && owner != code[0].a {
+        code[0].a = owner;
+        if let Some(d) = define_pc {
+            code[d].a = owner;
+        }
+    }
+
+    // 2. Single-owner Borrow pass over `start..code.len()`.
+    // `real_owners` tracks registers that genuinely hold the object (starting
+    // with `owner`, plus any alias whose borrow was cancelled). Pending
+    // borrowed copies stay out of `real_owners` so register reuse cannot be
+    // mistaken for a redundant alias copy.
+    let mut real_owners = Registers::default();
+    real_owners.set(owner, true);
+    let mut borrowed = Registers::default();
+    let mut borrow_pc = [0u16; 256];
+    redirects.clear();
+    let mut any_borrow_deleted = false;
+
+    for pc in start..code.len() {
+        let insn = code[pc];
+        if insn.op == Opcode::Mov && insn.a == insn.b {
+            deleted[pc] = true;
+            any_borrow_deleted = true;
+            continue;
+        }
+        let Some(step) = effect(insn) else {
+            break;
+        };
+
+        // Overwriting `owner` terminates single-owner borrowing: close borrows
+        // already dead before `pc`, cancel any that are read at or after `pc`.
+        if step.write() == Some(owner) {
+            for b in borrowed.iter() {
+                let live_from_pc = step.reads().contains(&Some(b)) || live_after[pc - 1].has(b);
+                if !live_from_pc {
+                    deleted[usize::from(borrow_pc[b as usize])] = true;
+                    any_borrow_deleted = true;
+                }
+            }
+            borrowed = Registers::default();
+            break;
+        }
+
+        // Redirect reads of active borrowed aliases, or cancel on unsafe read.
+        let src_is_owner = insn.op == Opcode::Mov && (insn.b == owner || borrowed.has(insn.b));
+        for r in step.reads().into_iter().flatten() {
+            if !borrowed.has(r) {
+                continue;
+            }
+            if can_redirect_read(insn, r) {
+                redirects.try_reserve(1).ok()?;
+                redirects.push((borrow_pc[r as usize], pc as u16, r));
+            } else {
+                borrowed.set(r, false);
+                real_owners.set(r, true);
+            }
+        }
+
+        // Overwriting a borrowed alias confirms its prior copy is dead.
+        if let Some(w) = step.write() {
+            if borrowed.has(w) {
+                deleted[usize::from(borrow_pc[w as usize])] = true;
+                any_borrow_deleted = true;
+                borrowed.set(w, false);
+            }
+            let was_real = real_owners.has(w);
+            if src_is_owner {
+                if w == owner || was_real {
+                    deleted[pc] = true;
+                    any_borrow_deleted = true;
+                } else {
+                    borrowed.set(w, true);
+                    borrow_pc[w as usize] = pc as u16;
+                }
+            } else {
+                real_owners.set(w, insn.op == Opcode::Mov && real_owners.has(insn.b));
+            }
+        }
+    }
+
+    for b in borrowed.iter() {
+        if !live_out.has(b) {
+            deleted[usize::from(borrow_pc[b as usize])] = true;
+            any_borrow_deleted = true;
+        }
+    }
+
+    if any_borrow_deleted {
+        for &(copy_pc, use_pc, old_reg) in redirects.iter() {
+            let copy = usize::from(copy_pc);
+            let target = usize::from(use_pc);
+            if deleted[copy] && !deleted[target] {
+                redirect_read(&mut code[target], old_reg, owner);
+            }
+        }
+    }
+
+    Some(moved || any_borrow_deleted)
+}
+
+struct Planned {
+    work: Vec<Insn>,
+    deleted: Vec<bool>,
+    releases: Vec<Release>,
+    added: usize,
+}
+
+fn plan(code: &[Insn]) -> Option<Planned> {
     let (last, prefix) = code.split_last()?;
-    let mut live = Registers::default();
+    let mut live_out = Registers::default();
     match last.op {
-        Opcode::Return => live.set(last.a, true),
+        Opcode::Return => live_out.set(last.a, true),
         Opcode::ReturnUndefined => {}
         _ => return None,
     }
-    let mut boundary = prefix.len();
-    let mut live_out = live;
-    let mut ends = Vec::new();
-    let mut added = 0;
-    let budget = code.len().div_ceil(4).min(MAX_INSERTIONS);
+
+    let mut starts: Vec<u16> = Vec::new();
+    let mut max_region = 0usize;
+    let mut next_boundary = prefix.len();
     for (pc, &i) in prefix.iter().enumerate().rev() {
         if matches!(
             i.op,
@@ -59,21 +353,107 @@ fn plan(code: &[Insn]) -> Option<(Vec<End>, usize)> {
         ) {
             return None;
         }
-        effect(i)?.demand(&mut live);
+        effect(i)?;
         if i.op == Opcode::NewObject {
-            if let Some(end) = last_owner(code, pc, boundary, live_out) {
-                let cost = end.holders.iter().count();
-                if added + cost <= budget {
-                    ends.try_reserve(1).ok()?;
-                    ends.push(end);
-                    added += cost;
-                }
-            }
-            boundary = pc;
-            live_out = live;
+            starts.try_reserve(1).ok()?;
+            starts.push(pc as u16);
+            max_region = max_region.max(next_boundary - pc);
+            next_boundary = pc;
         }
     }
-    (!ends.is_empty()).then_some((ends, added))
+    if starts.is_empty() {
+        return None;
+    }
+
+    let mut work = Vec::new();
+    work.try_reserve_exact(code.len()).ok()?;
+    work.extend_from_slice(code);
+    let mut deleted = Vec::new();
+    deleted.try_reserve_exact(code.len()).ok()?;
+    deleted.resize(code.len(), false);
+
+    let budget = code.len().div_ceil(4).min(MAX_INSERTIONS);
+    let mut releases = Vec::new();
+    let mut added = 0;
+    let mut boundary = prefix.len();
+    let mut live_after = Vec::new();
+    live_after.try_reserve_exact(max_region).ok()?;
+    let mut redirects = Vec::new();
+
+    for &start_u16 in &starts {
+        let start = usize::from(start_u16);
+        let mut region_in = compute_live_after(
+            &work[start..boundary],
+            &deleted[start..boundary],
+            live_out,
+            &mut live_after,
+        );
+
+        if let Some(initial) = find_release(
+            &work[start..boundary],
+            &deleted[start..boundary],
+            &live_after,
+            live_out,
+            start,
+        ) {
+            let changed = fold_copies(
+                &mut work[start..boundary],
+                &mut deleted[start..boundary],
+                live_out,
+                &live_after,
+                &mut redirects,
+            );
+            let chosen = if changed == Some(true) {
+                let next_in = compute_live_after(
+                    &work[start..boundary],
+                    &deleted[start..boundary],
+                    live_out,
+                    &mut live_after,
+                );
+                match find_release(
+                    &work[start..boundary],
+                    &deleted[start..boundary],
+                    &live_after,
+                    live_out,
+                    start,
+                ) {
+                    Some(rel) if added + rel.added_insns() <= budget => {
+                        region_in = next_in;
+                        Some(rel)
+                    }
+                    _ => {
+                        // Roll back the region directly from the original slice.
+                        work[start..boundary].copy_from_slice(&code[start..boundary]);
+                        deleted[start..boundary].fill(false);
+                        (added + initial.added_insns() <= budget).then_some(initial)
+                    }
+                }
+            } else {
+                // Ensure partial changes on OOM are discarded before fallback.
+                if changed.is_none() {
+                    work[start..boundary].copy_from_slice(&code[start..boundary]);
+                    deleted[start..boundary].fill(false);
+                }
+                (added + initial.added_insns() <= budget).then_some(initial)
+            };
+
+            if let Some(rel) = chosen {
+                releases.try_reserve(1).ok()?;
+                releases.push(rel);
+                added += rel.added_insns();
+            }
+        }
+
+        live_out = region_in;
+        boundary = start;
+    }
+
+    (!releases.is_empty()).then_some(Planned {
+        work,
+        deleted,
+        releases,
+        added,
+    })
 }
 
 pub(super) fn optimize(unit: &mut CodeUnit) {
@@ -81,38 +461,368 @@ pub(super) fn optimize(unit: &mut CodeUnit) {
     if !eligible(unit) || code.len() > MAX_CODE || !code.iter().any(|i| i.op == Opcode::NewObject) {
         return;
     }
-    let Some((ends, added)) = plan(code) else {
+    let Some(mut planned) = plan(code) else {
         return;
     };
+
+    planned.releases.reverse();
     let mut out = Vec::new();
-    if out.try_reserve_exact(code.len() + added).is_err() {
+    if out.try_reserve_exact(code.len() + planned.added).is_err() {
         return;
     }
-    let mut cursor = 0;
-    for end in ends.iter().rev() {
-        out.extend_from_slice(&code[cursor..end.before]);
-        let mut holders = end.holders.iter().peekable();
-        while let Some(r) = holders.next() {
-            let op = if holders.peek().is_some() {
-                Opcode::LoadUndefined
-            } else {
-                Opcode::DropLocal
-            };
-            out.push(Insn::new(op, r, 0, 0, 0));
-        }
-        cursor = end.before;
+    let mut orig_to_new = Vec::new();
+    if orig_to_new.try_reserve_exact(code.len() + 1).is_err() {
+        return;
     }
-    out.extend_from_slice(&code[cursor..]);
-    debug_assert_eq!(out.len(), code.len() + added);
-    if !unit.positions().is_empty() {
-        let mut changes = ends.iter().rev().peekable();
-        let mut shift = 0;
-        for pos in &mut unit.metadata_mut().positions {
-            while let Some(edit) = changes.next_if(|e| e.before <= pos.pc as usize) {
-                shift += edit.holders.iter().count() as u32;
+
+    let mut rel_iter = planned.releases.iter().peekable();
+    for orig_pc in 0..code.len() {
+        while let Some(Release::Insert { before, holders }) = rel_iter.peek()
+            && *before == orig_pc
+        {
+            let mut it = holders.iter().peekable();
+            while let Some(r) = it.next() {
+                let op = if it.peek().is_some() {
+                    Opcode::LoadUndefined
+                } else {
+                    Opcode::DropLocal
+                };
+                out.push(Insn::new(op, r, 0, 0, 0));
             }
-            pos.pc += shift;
+            rel_iter.next();
+        }
+
+        orig_to_new.push(out.len() as u32);
+
+        if let Some(Release::Replace { at, reg }) = rel_iter.peek()
+            && *at == orig_pc
+        {
+            out.push(Insn::new(Opcode::DropLocal, *reg, 0, 0, 0));
+            rel_iter.next();
+        } else if !planned.deleted[orig_pc] {
+            out.push(planned.work[orig_pc]);
         }
     }
+    debug_assert!(rel_iter.next().is_none());
+    orig_to_new.push(out.len() as u32);
+
+    if !unit.positions().is_empty() {
+        let mut points = core::mem::take(&mut unit.metadata_mut().positions).into_vec();
+        for pos in &mut points {
+            pos.pc = orig_to_new
+                .get(pos.pc as usize)
+                .copied()
+                .unwrap_or(out.len() as u32);
+        }
+        points.dedup_by(|later, earlier| {
+            if later.pc != earlier.pc {
+                return false;
+            }
+            *earlier = *later;
+            true
+        });
+        unit.metadata_mut().positions = points.into();
+    }
+
     unit.code = out.into();
+}
+
+#[cfg(all(test, not(feature = "register-stress")))]
+mod tests {
+    use super::*;
+    use crate::engine::compiler::{compile_unlinked_script, register::lower_script};
+    use oxide_core::bytecode::disasm::{disassemble, key_placeholder};
+    use oxide_core::bytecode::{CodeBuilder, ValidateErrorKind, builder::UnitLayout};
+    use oxide_core::{CodeStore, HeapLimits, Runtime};
+
+    fn compile_fn(source: &str) -> CodeUnit {
+        let script = compile_unlinked_script(source).unwrap();
+        let mut runtime = Runtime::new(HeapLimits::default()).unwrap();
+        let root = lower_script(&mut runtime, &script).unwrap().root;
+        let child = runtime.code().get(root).children[0];
+        runtime.code().get(child).clone()
+    }
+
+    #[test]
+    fn p1_overlapping_sharing_has_independent_1_2_1_0_structure_and_drops_after_last_read() {
+        let unit = compile_fn(
+            "function f(){let a={};let b=a;let t1=a===b;a=null;let t2=b===a;let t3=t1===t2;return t3} f()",
+        );
+        let text = disassemble(&unit, &mut key_placeholder);
+        let new_pc = unit
+            .code
+            .iter()
+            .position(|i| i.op == Opcode::NewObject)
+            .unwrap();
+        let body = &unit.code[new_pc..];
+        // Independent raw-instruction check (does NOT call Fresh or effect()).
+        assert_eq!(body.len(), 8, "{text}");
+        let ra = body[0].a;
+        assert_eq!(body[0].op, Opcode::NewObject, "{text}");
+        assert_eq!(body[1].op, Opcode::Mov, "{text}");
+        let rb = body[1].a;
+        assert_eq!(body[1].b, ra, "{text}");
+        assert_ne!(ra, rb, "{text}");
+        assert_eq!(body[2].op, Opcode::StrictEq, "{text}");
+        assert_eq!((body[2].b, body[2].c), (ra, rb), "{text}");
+        assert_eq!(body[3], Insn::new(Opcode::LoadNull, ra, 0, 0, 0), "{text}");
+        assert_eq!(body[4].op, Opcode::StrictEq, "{text}");
+        assert_eq!((body[4].b, body[4].c), (rb, ra), "{text}");
+        assert_eq!(body[5], Insn::new(Opcode::DropLocal, rb, 0, 0, 0), "{text}");
+        assert_eq!(body[6].op, Opcode::StrictEq, "{text}");
+        assert_eq!(body[7].op, Opcode::Return, "{text}");
+
+        // External check: moving DropLocal earlier (while ra still holds the
+        // object) must be rejected at publication.
+        let mut premature = unit.clone();
+        let mut code = premature.code.to_vec();
+        code.swap(new_pc + 4, new_pc + 5);
+        code.swap(new_pc + 3, new_pc + 4);
+        premature.code = code.into();
+        let mut store = CodeStore::default();
+        assert_eq!(
+            store.publish(premature).unwrap_err().kind,
+            ValidateErrorKind::Ownership
+        );
+    }
+
+    #[test]
+    fn p2_move_retargets_producer_without_copy_or_extra_clear() {
+        for source in [
+            "function f(){let a={};let b=a;return b===null} f()",
+            "function f(){let a={};let b=a;let c=b;return c===null} f()",
+            "function f(x){let a={n:x};let b=a;return b.n===x} f(7)",
+        ] {
+            let unit = compile_fn(source);
+            let text = disassemble(&unit, &mut key_placeholder);
+            assert!(
+                !unit.code.iter().any(|i| i.op == Opcode::Mov),
+                "Move should eliminate Mov in {source}:\n{text}"
+            );
+            assert!(
+                !unit.code.iter().any(|i| i.op == Opcode::LoadUndefined),
+                "Move should need no extra LoadUndefined in {source}:\n{text}"
+            );
+            assert_eq!(
+                unit.code
+                    .iter()
+                    .filter(|i| i.op == Opcode::DropLocal)
+                    .count(),
+                1,
+                "{source}:\n{text}"
+            );
+        }
+
+        let unit = compile_fn("function f(x){let a={n:x};let b=a;return b.n===x} f(7)");
+        let get_pc = unit
+            .code
+            .iter()
+            .position(|i| i.op == Opcode::GetField)
+            .unwrap();
+        let drop_pc = unit
+            .code
+            .iter()
+            .position(|i| i.op == Opcode::DropLocal)
+            .unwrap();
+        assert_eq!(
+            drop_pc,
+            get_pc + 1,
+            "{}",
+            disassemble(&unit, &mut key_placeholder)
+        );
+    }
+
+    #[test]
+    fn p2_borrow_redirects_reads_without_copy_or_extra_clear() {
+        for source in [
+            "function f(){let a={};let b=a;let t=a===b;let u=t===true;return u} f()",
+            "function f(x){let a={n:x};let b=a;let t=a===b;let u=b.n===x;return t===u} f(7)",
+            "function f(){let b=7;let a={n:b};b=a;return b.n} f()",
+            "function f(){let a={};let b=a;let c=b;return a===c} f()",
+        ] {
+            let unit = compile_fn(source);
+            let text = disassemble(&unit, &mut key_placeholder);
+            assert!(
+                !unit.code.iter().any(|i| i.op == Opcode::Mov),
+                "Borrow should eliminate Mov in {source}:\n{text}"
+            );
+            assert!(
+                !unit.code.iter().any(|i| i.op == Opcode::LoadUndefined),
+                "Borrow should need no extra LoadUndefined in {source}:\n{text}"
+            );
+            assert_eq!(
+                unit.code
+                    .iter()
+                    .filter(|i| i.op == Opcode::DropLocal)
+                    .count(),
+                1,
+                "{source}:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn dead_overwrite_folds_into_drop_while_live_overwrite_is_preserved() {
+        let dead = compile_fn("function f(){let a={};let t=a===a;a=null;return t} f()");
+        assert!(!dead.code.iter().any(|i| i.op == Opcode::LoadNull));
+        assert_eq!(
+            dead.code
+                .iter()
+                .filter(|i| i.op == Opcode::DropLocal)
+                .count(),
+            1
+        );
+
+        let live = compile_fn("function f(){let a={};let t=a===null;a=null;return a===null} f()");
+        let drop_pc = live
+            .code
+            .iter()
+            .position(|i| i.op == Opcode::DropLocal)
+            .unwrap();
+        let drop_reg = live.code[drop_pc].a;
+        assert_eq!(
+            live.code[drop_pc + 1],
+            Insn::new(Opcode::LoadNull, drop_reg, 0, 0, 0),
+            "{}",
+            disassemble(&live, &mut key_placeholder)
+        );
+    }
+
+    #[test]
+    fn register_reuse_source_clobber_and_two_allocations_stay_sound() {
+        // 1. Register reuse: first `b = a` is borrowed & deleted, second `b = a`
+        //    must be kept because `a = null` precedes `b === a`.
+        let reuse = compile_fn(
+            "function f(){let a={};let b=a;let t1=a===b;b=a;a=null;let t2=b===a;return t1===t2} f()",
+        );
+        let text = disassemble(&reuse, &mut key_placeholder);
+        assert_eq!(
+            reuse.code.iter().filter(|i| i.op == Opcode::Mov).count(),
+            1,
+            "second Mov must remain intact:\n{text}"
+        );
+        assert_eq!(
+            reuse
+                .code
+                .iter()
+                .filter(|i| i.op == Opcode::DropLocal)
+                .count(),
+            1,
+            "{text}"
+        );
+
+        // 2. Chained copy + borrow source clobbered (a is read at `a === b` so
+        //    Move cannot fire): `b = a` folds into `c = a`, while `c = a` must
+        //    stay because `a = null` precedes `c === a`.
+        let chained = compile_fn(
+            "function f(){let a={};let b=a;let c=b;let t1=a===b;a=null;return t1===(c===a)} f()",
+        );
+        let text = disassemble(&chained, &mut key_placeholder);
+        assert_eq!(
+            chained.code.iter().filter(|i| i.op == Opcode::Mov).count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            chained
+                .code
+                .iter()
+                .filter(|i| i.op == Opcode::DropLocal)
+                .count(),
+            1,
+            "{text}"
+        );
+
+        // 3. Across two allocations reusing the same local `a`: both objects
+        //    borrow cleanly and retire independently.
+        let two = compile_fn(
+            "function f(){let a={};let b=a;let t=a===b;a={};let c=a;let u=a===c;return t===u} f()",
+        );
+        let text = disassemble(&two, &mut key_placeholder);
+        assert!(!two.code.iter().any(|i| i.op == Opcode::Mov), "{text}");
+        assert_eq!(
+            two.code
+                .iter()
+                .filter(|i| i.op == Opcode::DropLocal)
+                .count(),
+            2,
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn failed_rewrite_and_budget_overflow_leave_original_code_intact() {
+        // 1. Sole owner overwritten by a read-write same-slot op: code stays unchanged.
+        let mut b = CodeBuilder::new();
+        b.raw(Insn::new(Opcode::NewObject, 1, 0, 0, 0));
+        b.raw(Insn::new(Opcode::LoadNull, 2, 0, 0, 0));
+        b.raw(Insn::new(Opcode::StrictEq, 1, 1, 2, 0));
+        b.raw(Insn::new(Opcode::Return, 1, 0, 0, 0));
+        let mut same_slot = b.finish(UnitLayout {
+            register_count: 4,
+            ..Default::default()
+        });
+        let before = same_slot.code.to_vec();
+        optimize(&mut same_slot);
+        assert_eq!(&*same_slot.code, &before);
+
+        // 2. Budget overflow: 7-insn unit has budget = ceil(7/4) = 2. Three
+        //    live holders pinned by CheckInit (blocking Move and Borrow) need
+        //    3 insertions > budget 2, so the unit must roll back untouched.
+        let mut b = CodeBuilder::new();
+        b.raw(Insn::new(Opcode::NewObject, 1, 0, 0, 0));
+        b.raw(Insn::new(Opcode::Mov, 2, 1, 0, 0));
+        b.raw(Insn::new(Opcode::Mov, 3, 1, 0, 0));
+        b.raw(Insn::new(Opcode::CheckInit, 1, 0, 0, 0));
+        b.raw(Insn::new(Opcode::CheckInit, 2, 0, 0, 0));
+        b.raw(Insn::new(Opcode::CheckInit, 3, 0, 0, 0));
+        b.raw(Insn::new(Opcode::ReturnUndefined, 0, 0, 0, 0));
+        let mut over_budget = b.finish(UnitLayout {
+            register_count: 5,
+            ..Default::default()
+        });
+        let before_budget = over_budget.code.to_vec();
+        optimize(&mut over_budget);
+        assert_eq!(&*over_budget.code, &before_budget);
+
+        // 3. When Move would collapse `t0 -> l0` into same-slot `GetField l0, l0`,
+        //    the rewrite falls back cleanly to the unrewritten region and still
+        //    retires `t0` safely.
+        let field_same = compile_fn("function f(x){let a={n:x};a=a.n;return a} f(7)");
+        let get = field_same
+            .code
+            .iter()
+            .find(|i| i.op == Opcode::GetField)
+            .unwrap();
+        let drop = field_same
+            .code
+            .iter()
+            .find(|i| i.op == Opcode::DropLocal)
+            .unwrap();
+        assert_ne!(
+            drop.a,
+            get.a,
+            "{}",
+            disassemble(&field_same, &mut key_placeholder)
+        );
+    }
+
+    #[test]
+    fn borrow_never_creates_read_write_same_slot_clobber() {
+        let unit = compile_fn("function f(x){let a={n:x};let b=a;a=b.n;return a} f(7)");
+        let text = disassemble(&unit, &mut key_placeholder);
+        let get = unit.code.iter().find(|i| i.op == Opcode::GetField).unwrap();
+        assert_ne!(
+            get.a, get.b,
+            "must not fold into same-slot GetField:\n{text}"
+        );
+        assert_eq!(
+            unit.code
+                .iter()
+                .filter(|i| i.op == Opcode::DropLocal)
+                .count(),
+            1,
+            "{text}"
+        );
+    }
 }
