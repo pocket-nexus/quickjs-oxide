@@ -35,9 +35,11 @@ each function's metadata, its arguments, locals and closure variables with
 their sources, and its debug record (file name, pc-to-source table, source
 text). The stack depth becomes the register allocation (register 0 is `this`,
 then parameters, locals and one temporary per depth); captured bindings
-become cells, and the front end's `CloseLocal` (QuickJS's `close_loc`)
-becomes `CloseCell`. A
-function past the 256-register window keeps its further locals and deeper
+become cells. The front end's `CloseLocal` (QuickJS's `close_loc`) becomes
+`CloseCell` when the frame may need a fresh copy. At an ordinary lexical
+binding's last use, if no later edge can return to it, the lowering can
+clear the frame slot instead. Earlier closures keep their original cell.
+A function past the 256-register window keeps its further locals and deeper
 temporaries in a spill scope (the `register-stress` feature lowers every
 function that way, with two temporaries in registers, for the corpora).
 The lowering also checks the surface the core runs: a `with` statement is
