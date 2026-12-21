@@ -450,7 +450,7 @@ struct TargetEntry {
     active: bool,
 }
 
-const _: () = assert!(core::mem::size_of::<TargetEntry>() == 112);
+const _: () = assert!(core::mem::size_of::<TargetEntry>() <= 112);
 
 impl TargetEntry {
     fn new(pc: u16, state: Option<Fresh>) -> Self {

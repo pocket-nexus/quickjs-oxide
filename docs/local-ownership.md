@@ -225,7 +225,7 @@ returning; runtime retained memory growth is **0 bytes**.
       (`64 × 6 B = 384 B`), `target_live_in` (`64 × 32 B = 2,048 B` exact),
       `arrivals` (`256 × 128 B = 32,768 B`).
     - **Conservative Peak 1 upper bound:** **`288,704 B` (`281.9 KiB`)**
-      branching / **`229,120 B` (`223.8 KiB`)** straight-line.
+      branching / **`229,312 B` (`223.9 KiB`)** straight-line.
   - **Peak 2 during emission + remap** (after `starts`, `targets`,
     `live_after`, `target_live_in`, `redirects`, `arrivals`, `initial_edits`,
     and `folded_edits` drop):

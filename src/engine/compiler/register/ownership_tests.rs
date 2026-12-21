@@ -747,12 +747,13 @@ fn p4_counterexamples_and_budget_rollback_stay_on_gc() {
     let mut store = CodeStore::default();
     store.publish(over_alloc_edits).unwrap();
 
-    // Pin exact element sizes used by the documented temporary-memory bounds.
-    assert_eq!(core::mem::size_of::<Insn>(), 8);
-    assert_eq!(core::mem::size_of::<Registers>(), 32);
-    assert_eq!(core::mem::size_of::<TargetInfo>(), 6);
-    assert_eq!(core::mem::size_of::<(u16, u16, u8)>(), 6);
-    assert_eq!(core::mem::size_of::<(u16, u32)>(), 8);
-    assert_eq!(core::mem::size_of::<Edit>(), 48);
-    assert_eq!(core::mem::size_of::<Arrival>(), 128);
+    // Pin element-size upper bounds used by the documented temporary-memory
+    // table (uses `<=` so 32-bit targets with 4-byte `u64` alignment pass).
+    assert!(core::mem::size_of::<Insn>() <= 8);
+    assert!(core::mem::size_of::<Registers>() <= 32);
+    assert!(core::mem::size_of::<TargetInfo>() <= 6);
+    assert!(core::mem::size_of::<(u16, u16, u8)>() <= 6);
+    assert!(core::mem::size_of::<(u16, u32)>() <= 8);
+    assert!(core::mem::size_of::<Edit>() <= 48);
+    assert!(core::mem::size_of::<Arrival>() <= 128);
 }
