@@ -124,8 +124,9 @@ impl StringRepr {
     /// Payload to admit and charge to the arena, excluding read-only data.
     pub(super) fn owned_bytes(&self) -> usize {
         match self {
+            Self::OneByte(Latin1::Owned(bytes)) => bytes.len(),
             Self::OneByte(Latin1::Static(_)) => 0,
-            _ => self.content_bytes(),
+            Self::TwoByte(units) => core::mem::size_of_val(&**units),
         }
     }
 
@@ -192,7 +193,7 @@ pub struct StringRecord {
     flat: OnceCell<StringRepr>,
     len: u32,
     one_byte: bool,
-    born_rope: bool,
+    pub(super) born_rope: bool,
     /// Computed on first use; 0 means not yet computed.
     hash: Cell<u32>,
     pub is_atom: bool,
@@ -294,7 +295,8 @@ impl StringRecord {
 
 impl Record for StringRecord {
     fn vacant() -> Self {
-        StringRecord::new(StringRepr::OneByte(Latin1::Static(&[])))
+        // Vacant slots are never traced. An empty cell owns no payload.
+        Self::rope(0, true)
     }
 
     fn extra_bytes(&self) -> usize {

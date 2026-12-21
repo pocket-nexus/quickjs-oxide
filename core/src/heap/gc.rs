@@ -978,9 +978,12 @@ impl Heap {
         self.regexps.sweep();
         let (rope_bytes, atoms) = (&self.rope_bytes, &mut self.atoms);
         freed += self.strings.sweep(|index, record| {
-            rope_bytes.set(rope_bytes.get() - record.flattened_rope_bytes());
-            self.deferred_ropes
-                .set(self.deferred_ropes.get() - record.deferred_bytes());
+            // Flat strings only contribute their owned bytes to the arena.
+            if record.born_rope {
+                rope_bytes.set(rope_bytes.get() - record.flattened_rope_bytes());
+                self.deferred_ropes
+                    .set(self.deferred_ropes.get() - record.deferred_bytes());
+            }
             if record.is_atom {
                 atoms.remove(record.repr().content_hash(), crate::value::StringId(index));
             }
