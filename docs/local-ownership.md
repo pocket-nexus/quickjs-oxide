@@ -93,27 +93,67 @@ object, and `DropLocal` takes its cardinality from one to zero. If an
 earlier instruction throws, normal unwinding owns the live registers and the
 drop never executes.
 
-### A local field
+### Local fields and multi-field initialization (P3)
 
-A direct `DefineField` with a string key on a fresh ordinary object creates
-an own data property, rejecting self-storage (`a.n = a`). When its
-completion dominates a matching `GetField` on the same receiver, the read
-cannot invoke an inherited getter or publish `this`. Computed keys, spread,
-accessors, `SetField`, missing properties, and a second field grant no
-permission.
+A fresh ordinary allocation starts at either `NewObject` (any slot capacity)
+or `NewObjectLit` (`1 <= imm <= 16`).
+
+- **`NewObjectLit` initialization state:** until `FinishObjectLit` completes,
+  the literal may have a pre-filled cached shape whose slots are still empty.
+  No read, alias, overwrite, or `DropLocal` of the object is admitted while
+  pending; only strictly ordered (`slot == next_slot`), distinct
+  `KeyKind::String` `InitField`s that do not store an owner into the object,
+  plus non-owner value evaluation, may run before the matching
+  `FinishObjectLit`.
+- **Own data fields (`FieldSet`):** `Fresh` tracks a fixed-capacity
+  (`MAX_TRACKED_FIELDS = 16`) under-approximation of proven own writable,
+  enumerable, configurable string data properties (`PropertyFlags::DEFAULT`)
+  created by `InitField` or `DefineField` (rejecting self-storage and index
+  keys; duplicate `DefineField` is idempotent, and keys past 16 stay
+  untracked).
+- **Property reads and writes:**
+  - `GetField` on an owner is admitted only for a key in `FieldSet` (hits the
+    own data slot directly; cannot walk `Object.prototype` or return the
+    object itself).
+  - `SetField` rejects storing any owner into any receiver (no self-storage
+    or heap escape). On an owner receiver it is admitted only for a key in
+    `FieldSet` (writes the own writable data slot directly; never consults
+    `Object.prototype` setters or read-only inherited properties).
+  - `GetField` and `SetField` on non-owner receivers (with non-owner values)
+    are admitted because an unescaped private object in an eligible unit
+    cannot be observed or returned by external getters/setters (no `eval`,
+    mapped `arguments`, captures, spills, or handlers; `Function.prototype`
+    `caller`/`arguments` never expose frame registers).
+  - `LoadConst` is admitted as a pure constant load.
+  - Missing-key `GetField`/`SetField` on an owner, `DeleteField`, index keys,
+    computed keys (`*Elem`), accessors, `SetProto`, and `CopyData` decline
+    the proof and hand the object back to GC.
+- **Rewrites and publication checks:** P2 `Move` retargets `NewObject` /
+  `NewObjectLit` initialization prefixes (`DefineField*` / `InitField*` +
+  `FinishObjectLit`) only when the destination register is neither read nor
+  written inside the prefix; P2 `Borrow` redirects `SetField` receivers;
+  emission remaps every `FinishObjectLit.imm` via `orig_to_new`. At
+  publication, `local_rc::verify` additionally enforces with two stack
+  256-bit bitsets (0 heap allocation) that all non-`FIELD_NO_SITE` field IC
+  sites (`NewObjectLit`, `GetField`, `SetField`) are unique and each cached
+  `NewObjectLit` site is closed by at most one `FinishObjectLit`, preventing
+  forged IC-shape poisoning across cold/warm runs.
 
 ## Complexity and scratch bounds
 
 Only eligible straight-line units with `N <= 4,096` instructions and at
-least one `NewObject` enter `ownership::optimize`. All scratch storage uses
-`try_reserve` / `try_reserve_exact` (OOM safely skips optimization) and is
-freed when compilation of the unit finishes; runtime retained memory growth
-is **0 bytes**.
+least one `NewObject` or `NewObjectLit` enter `ownership::optimize`. All
+scratch storage uses `try_reserve` / `try_reserve_exact` (OOM safely skips
+optimization) and is freed when compilation of the unit finishes; runtime
+retained memory growth is **0 bytes**.
 
 - **Time:** strictly **O(N)** per unit (no restarts and no per-`Mov`
-  rescanning). Each region runs 1–2 backward liveness passes, at most 1
-  linear `fold_copies` pass, 1–2 linear `find_release` passes, and 1 final
-  emission/position-remap pass.
+  rescanning; `FieldSet` lookups scan at most 16 `u32` keys = O(1)).
+  Publication verification runs one linear **O(N)** pass with **0 bytes** of
+  heap allocation (`Fresh` is ~112 B on the stack; IC-site uniqueness uses
+  two 32 B stack bitsets). Each compiler region runs 1–2 backward liveness
+  passes, at most 1 linear `fold_copies` pass, 1–2 linear `find_release`
+  passes, and 1 final emission/position-and-literal-PC remap pass.
 - **Worst-case temporary memory (`N = 4,096`, accounting for `Vec` doubling):**
   - `work`: `8N` exact (`<= 32 KiB`); `deleted`: `N` exact (`<= 4 KiB`);
     stack `borrow_pc: [u16; 256]`: `0.5 KiB`.
@@ -153,16 +193,17 @@ is **0 bytes**.
   sequences matched `main` 280/280 across `Off`, `Shadow`, and `Release`
   (209/280 cases hit, 309 drops, 309 retired, 0 mismatches).
 
-### Remaining boundaries (locked for P1/P2)
+### Remaining boundaries (after P3)
 
 - Straight-line functions only (no branches, loops, handlers, captures, or
-  spills); one active `NewObject` proof per allocation region.
-- Closed ~15-opcode effect list and at most one own string `DefineField`.
+  spills); one active `NewObject`/`NewObjectLit` proof per allocation region.
+- Up to 16 tracked own string data keys per object (`FieldSet`); missing-key
+  `GetField`/`SetField`, `DeleteField`, index/computed keys, accessors,
+  `SetProto`, and `CopyData` stay on GC.
 - A read-write same-slot overwrite of the sole owner (`a = (a === null)`)
   stays on tracing GC.
-- `retire_local` does not credit GC allocation debt; real-program coverage
-  on the 37-program suite is not yet measured and should be attributed
-  before investing in multi-field or CFG extensions.
+- `retire_local` does not credit GC allocation debt. Control flow, branch
+  joins, and per-path drops belong to P4.
 
 ## Running the experiment
 
