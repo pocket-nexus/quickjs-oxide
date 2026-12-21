@@ -46,6 +46,16 @@ The lowering also checks the surface the core runs: a `with` statement is
 an early `SyntaxError`, and a direct `eval` runs as indirect `eval`, so the
 lowering compiles indirect eval code (deviation ledger, `TARGET-*`).
 
+For a captured lexical local, [cell placement](register/defer_cell.rs)
+can fold the entry allocation, TDZ reset and initial store into one
+`NewCell` at the initializer. A branch that skips the initializer then
+allocates no cell. The lowering requires a single initializer outside
+protected regions and loops, with no earlier read, write or capture and
+no jump into the range between initialization and the last use. A
+hoisted closure that captures the local before initialization still gets
+its original, initially empty cell. Existing images keep their original
+instructions until recompiled.
+
 compiler uses the exact source representation from source and the stack
 instruction and unlinked-record contracts from code. The lowering hands each unit to the core's
 `CodeStore::publish`, which validates it, and to `instantiate`, which
