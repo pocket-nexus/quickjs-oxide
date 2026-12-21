@@ -253,6 +253,118 @@ fn new_object_lit_requires_ordered_distinct_init_and_finish() {
 }
 
 #[test]
+fn forged_ic_sharing_or_duplicate_finish_cannot_poison_new_object_lit() {
+    // Helper that builds a CodeUnit with explicit raw `c` IC sites (bypassing
+    // CodeBuilder's automatic site renumbering) to simulate a forged producer.
+    let raw_unit = |code: &[Insn], ic_count: u32| {
+        let mut u = unit(code);
+        u.code = code.to_vec().into();
+        u.ic_count = ic_count;
+        u
+    };
+
+    // 1. Two NewObjectLits sharing IC site 0 with different keys: the first
+    //    would poison the second's warm shape and make GetField walk prototype.
+    reject(raw_unit(
+        &[
+            Insn::new(NewObjectLit, 1, 0, 0, 2),
+            Insn::new(InitField, 1, 2, 0, 7),
+            Insn::new(InitField, 1, 3, 1, 8),
+            Insn::new(FinishObjectLit, 1, 0, 0, 0),
+            Insn::new(NewObjectLit, 1, 0, 0, 2),
+            Insn::new(InitField, 1, 2, 0, 9),
+            Insn::new(InitField, 1, 3, 1, 10),
+            Insn::new(FinishObjectLit, 1, 0, 0, 4),
+            Insn::new(GetField, 4, 1, 1, 9),
+            DROP,
+            END,
+        ],
+        2,
+    ));
+
+    // 2. GetField sharing IC site 0 with NewObjectLit.
+    reject(raw_unit(
+        &[
+            Insn::new(GetField, 4, 2, 0, 7),
+            Insn::new(NewObjectLit, 1, 0, 0, 2),
+            Insn::new(InitField, 1, 2, 0, 7),
+            Insn::new(InitField, 1, 3, 1, 8),
+            Insn::new(FinishObjectLit, 1, 0, 0, 1),
+            DROP,
+            END,
+        ],
+        1,
+    ));
+
+    // 3. SetField sharing IC site 0 with NewObjectLit.
+    reject(raw_unit(
+        &[
+            Insn::new(NewObjectLit, 1, 0, 0, 2),
+            Insn::new(InitField, 1, 2, 0, 7),
+            Insn::new(InitField, 1, 3, 1, 8),
+            Insn::new(FinishObjectLit, 1, 0, 0, 0),
+            Insn::new(SetField, 1, 2, 0, 7),
+            DROP,
+            END,
+        ],
+        1,
+    ));
+
+    // 4. Duplicate FinishObjectLit after DropLocal poisoning IC site 0 with an
+    //    external object's shape for the next warm execution.
+    reject(raw_unit(
+        &[
+            Insn::new(NewObjectLit, 1, 0, 0, 2),
+            Insn::new(InitField, 1, 2, 0, 7),
+            Insn::new(InitField, 1, 3, 1, 8),
+            Insn::new(FinishObjectLit, 1, 0, 0, 0),
+            Insn::new(GetField, 4, 1, 1, 7),
+            DROP,
+            Insn::new(Mov, 1, 2, 0, 0),
+            Insn::new(FinishObjectLit, 1, 0, 0, 0),
+            Insn::new(Return, 4, 0, 0, 0),
+        ],
+        2,
+    ));
+
+    // 5. Early FinishObjectLit before NewObjectLit poisoning IC site 0.
+    reject(raw_unit(
+        &[
+            Insn::new(FinishObjectLit, 1, 0, 0, 1),
+            Insn::new(NewObjectLit, 1, 0, 0, 2),
+            Insn::new(InitField, 1, 2, 0, 7),
+            Insn::new(InitField, 1, 3, 1, 8),
+            Insn::new(FinishObjectLit, 1, 0, 0, 1),
+            DROP,
+            END,
+        ],
+        1,
+    ));
+
+    // 6. Distinct IC sites for two sequential NewObjectLits pass publication.
+    let mut store = CodeStore::default();
+    store
+        .publish(raw_unit(
+            &[
+                Insn::new(NewObjectLit, 1, 0, 0, 2),
+                Insn::new(InitField, 1, 2, 0, 7),
+                Insn::new(InitField, 1, 3, 1, 8),
+                Insn::new(FinishObjectLit, 1, 0, 0, 0),
+                DROP,
+                Insn::new(NewObjectLit, 1, 0, 1, 2),
+                Insn::new(InitField, 1, 2, 0, 9),
+                Insn::new(InitField, 1, 3, 1, 10),
+                Insn::new(FinishObjectLit, 1, 0, 0, 5),
+                Insn::new(GetField, 4, 1, 2, 9),
+                DROP,
+                END,
+            ],
+            3,
+        ))
+        .unwrap();
+}
+
+#[test]
 fn transfer_self_copy_and_high_registers_preserve_the_count() {
     let mut b = CodeBuilder::new();
     b.raw(NEW);

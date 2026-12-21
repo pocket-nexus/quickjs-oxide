@@ -4,6 +4,7 @@
 //! allocation or return.
 
 use super::{CodeUnit, Insn, NO_SPILL, Opcode, flags};
+use crate::vm::ic::FIELD_NO_SITE;
 use crate::{KeyKind, PropertyKey};
 
 /// Maximum distinct own string data properties tracked per fresh object.
@@ -330,8 +331,29 @@ pub(super) fn verify(unit: &CodeUnit) -> Result<(), u32> {
         return Err(0);
     }
     let mut active = None;
+    let mut used_field_sites = Registers::default();
+    let mut finished_lit_sites = Registers::default();
     for (pc, &i) in unit.code.iter().enumerate() {
         let at = pc as u32;
+        if matches!(
+            i.op,
+            Opcode::NewObjectLit | Opcode::GetField | Opcode::SetField
+        ) && i.c != FIELD_NO_SITE
+        {
+            if used_field_sites.has(i.c) {
+                return Err(at);
+            }
+            used_field_sites.set(i.c, true);
+        }
+        if i.op == Opcode::FinishObjectLit {
+            let creator = unit.code[i.imm as usize];
+            if creator.c != FIELD_NO_SITE {
+                if finished_lit_sites.has(creator.c) {
+                    return Err(at);
+                }
+                finished_lit_sites.set(creator.c, true);
+            }
+        }
         match i.op {
             Opcode::NewObject | Opcode::NewObjectLit => active = Fresh::start(at, i),
             Opcode::DropLocal => {

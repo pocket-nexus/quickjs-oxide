@@ -655,3 +655,94 @@ fn p3_non_owner_getters_reentry_param_overwrite_and_throws_stay_sound() {
         rt.heap_mut().verify();
     }
 }
+
+#[test]
+fn p3_reentry_arguments_captures_and_move_retarget_soundness() {
+    // 1. Negative: sloppy mapped `arguments` and inner closures capturing a
+    //    local or parameter must all stay on GC (0 drops).
+    let neg_src = br#"
+        function mapped_arg(p) {
+            let a = { x: 1, y: 2 };
+            p = a;
+            return arguments[0].x;
+        }
+        function mapped_arg_getter(p) {
+            let a = { x: p.x, y: p.y };
+            return arguments.length + a.x;
+        }
+        function cap_local() {
+            let a = { x: 3, y: 4 };
+            let g = () => a;
+            return g().y;
+        }
+        function cap_param(p) {
+            let g = () => p;
+            let a = { x: 5, y: 6 };
+            p = a;
+            return g().x;
+        }
+        let ok1 = mapped_arg(0) === 1;
+        let ok2 = mapped_arg_getter({ x: 7, y: 8 }) === 8;
+        let ok3 = cap_local() === 4 && cap_param(0) === 5;
+        ok1 && ok2 && ok3
+    "#;
+    for mode in [LocalRcMode::Off, LocalRcMode::Shadow, LocalRcMode::Release] {
+        let mut rt = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
+        let script = compile_script_for_runtime(&mut rt, neg_src, "p3-neg-reentry.js").unwrap();
+        rt.set_local_rc_mode(mode);
+        assert_eq!(rt.run_script(script).unwrap(), Value::TRUE, "{mode:?}");
+        assert_eq!(rt.local_rc_stats(), LocalRcStats::default(), "{mode:?}");
+        rt.run_gc();
+        rt.heap_mut().verify();
+    }
+
+    // 2. Positive: Move retargets `p = { x: q.x, y: q.y }` into `p0` before
+    //    external getters on `q` run. Even when `p` and `q` receive the same
+    //    object and the getter inspects `f.arguments` / `f.caller` and re-enters
+    //    `f`, the private object in `p0` is never observable and retires cleanly
+    //    both cold and warm.
+    let pos_src = br#"
+        let saw_args = "unset", saw_caller = "unset", nested = 0;
+        function f(p, q) {
+            p = { x: q.x, y: q.y };
+            return p.x === p.y;
+        }
+        let obj = {
+            get x() {
+                saw_args = f.arguments;
+                saw_caller = f.caller;
+                if (nested === 0) {
+                    nested = 1;
+                    const a1 = { x: 1, y: 2 };
+                    const a2 = { x: 4, y: 4 };
+                    f(a1, a2);
+                }
+                return 9;
+            },
+            get y() { return 9; }
+        };
+        let r1 = f(obj, obj);
+        let r2 = f(obj, obj);
+        r1 && r2 && saw_args === undefined && saw_caller === undefined
+    "#;
+    for mode in [LocalRcMode::Off, LocalRcMode::Shadow, LocalRcMode::Release] {
+        let mut rt = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
+        let script = compile_script_for_runtime(&mut rt, pos_src, "p3-move-reentry.js").unwrap();
+        rt.set_local_rc_mode(mode);
+        assert_eq!(rt.run_script(script).unwrap(), Value::TRUE, "{mode:?}");
+        // 2 outer calls + 1 recursive inner call = 3 drops.
+        let expected = if mode == LocalRcMode::Off || cfg!(feature = "register-stress") {
+            0
+        } else {
+            3
+        };
+        assert_eq!(rt.local_rc_stats().drops, expected, "{mode:?}");
+        assert_eq!(
+            rt.local_rc_stats().retired,
+            expected * u64::from(mode == LocalRcMode::Release),
+            "{mode:?}"
+        );
+        rt.run_gc();
+        rt.heap_mut().verify();
+    }
+}
