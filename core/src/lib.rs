@@ -38,4 +38,8 @@ pub use value::{
     BigIntId, BytecodeId, Kind, ObjectId, ScopeId, ShapeId, StringId, SymbolId, ValidityCellId,
     Value,
 };
+#[cfg(feature = "local-rc")]
+pub use vm::local_rc::LocalRcMode;
+#[cfg(feature = "local-rc-stats")]
+pub use vm::local_rc::LocalRcStats;
 pub use vm::{ErrorKind, Output, Throw};

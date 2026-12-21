@@ -46,6 +46,10 @@ pub use crate::engine::code::module::{ModuleImportAttribute, ModuleImportAttribu
 pub use crate::engine::compiler::CompileOptions;
 pub use crate::engine::value::bigint::{BigIntError, JsBigInt};
 pub use crate::engine::value::{JsString, JsStringError};
+#[cfg(feature = "local-rc")]
+pub use oxide_core::LocalRcMode;
+#[cfg(feature = "local-rc-stats")]
+pub use oxide_core::LocalRcStats;
 /// The core's value, which [`Host::promise_rejection`] receives.
 pub use oxide_core::Value as CoreValue;
 pub use oxide_core::host::{Monotonic, RejectionEvent, Stream};

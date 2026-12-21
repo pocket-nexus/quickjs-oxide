@@ -76,6 +76,7 @@ for name, expected in {
         "checked_string_construction",
         "embedding_api",
         "json_stack_depth",
+        "local_rc",
         "main_thread_stack_probe",
         "parser_stack_depth",
         "rust_only",

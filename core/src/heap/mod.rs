@@ -629,6 +629,26 @@ impl Heap {
         Ok(())
     }
 
+    /// Only after the VM proves that a fresh local was never published and
+    /// all its owners are gone. These checks alone cannot prove either.
+    /// Freeing the record and its ranges needs no allocation. Leave shared
+    /// shapes and the GC's conservative allocation trigger alone.
+    #[cfg(feature = "local-rc")]
+    pub(crate) fn retire_empty_local(&mut self, object: ObjectId) -> bool {
+        let header = self.objects.get(object.index());
+        if header.kind != ObjectKind::Ordinary
+            || header.flags != flags::EXTENSIBLE
+            || header.payload != 0
+            || header.elements().len != 0
+            || self.shape(header.shape).width != 0
+        {
+            return false;
+        }
+        let dead = self.objects.free(object.index());
+        self.values.free(dead.slots());
+        true
+    }
+
     /// The common path: a transition-tree root shape, no payload.
     #[inline]
     fn alloc_plain(

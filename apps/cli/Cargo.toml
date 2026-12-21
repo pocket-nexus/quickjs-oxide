@@ -32,6 +32,8 @@ test262-host = ["quickjs-oxide/test262-host"]
 gc-stress = ["quickjs-oxide/gc-stress"]
 # `qjs --ic-stats`: the inline-cache report at exit.
 ic-stats = ["quickjs-oxide/ic-stats"]
+local-rc = ["quickjs-oxide/local-rc"]
+local-rc-stats = ["local-rc", "quickjs-oxide/local-rc-stats"]
 # Every function lowered with its temporaries in spill slots past the second.
 register-stress = ["quickjs-oxide/register-stress"]
 

@@ -19,6 +19,8 @@ pub mod ic;
 mod interp;
 pub(crate) mod iter;
 pub(crate) mod jobs;
+#[cfg(feature = "local-rc")]
+pub(crate) mod local_rc;
 pub mod module;
 pub mod native;
 pub(crate) mod number;
@@ -117,6 +119,10 @@ pub(crate) struct NativeSite {
 
 /// The register file and the frame table.
 pub struct VmStack {
+    #[cfg(feature = "local-rc")]
+    pub(crate) local_rc: local_rc::LocalRcMode,
+    #[cfg(feature = "local-rc-stats")]
+    pub(crate) local_rc_stats: local_rc::LocalRcStats,
     pub(crate) registers: Vec<Value>,
     pub(crate) frames: Vec<Frame>,
     /// `registers[..top]` are roots: the running frame's window and
@@ -182,6 +188,10 @@ pub const INTERRUPT_INTERVAL: u32 = 1_000;
 impl Default for VmStack {
     fn default() -> Self {
         VmStack {
+            #[cfg(feature = "local-rc")]
+            local_rc: local_rc::LocalRcMode::Off,
+            #[cfg(feature = "local-rc-stats")]
+            local_rc_stats: local_rc::LocalRcStats::default(),
             registers: Vec::new(),
             frames: Vec::new(),
             top: 0,

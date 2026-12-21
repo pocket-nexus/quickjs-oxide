@@ -137,6 +137,25 @@ prototype. Use the existing arena and value free lists without allocating.
 Keep the collector's allocation trigger conservative and reserved-capacity
 accounting intact. The collector owns all untracked objects and cycles.
 
+### Running P1
+
+The `local-rc` feature enables compilation and the runtime switch.
+Choose `LocalRcMode::Off` (default), `Shadow` or `Release` on the runtime
+with `set_local_rc_mode`. The optional `local-rc-stats` feature includes
+that support and exposes cumulative counters via `local_rc_stats`.
+
+```sh
+cargo run --locked -p quickjs-oxide-cli --bin qjs --features local-rc-stats -- \
+  --local-rc=release --local-rc-stats \
+  -e 'function f(){let a={};let b=a;let t=a===b;b=null;a=null;return t} print(f())'
+```
+
+With P1 this prints true and records one start, one retain, two releases,
+one zero and one retirement. The initial owner comes from the allocation.
+Shadow reaches the same zero without retirement. An abandoned attempt
+stops before reaching zero. A zero alone never guarantees retirement.
+Use a build without the diagnostic feature for cost comparisons.
+
 ## P2. Last use, move and borrow
 
 A final read can precede the last overwrite by many instructions. Compute

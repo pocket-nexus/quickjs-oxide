@@ -491,6 +491,19 @@ impl Runtime {
 
     // ---- memory ----
 
+    /// Select local ownership checks for subsequent allocations. Off by default.
+    #[cfg(feature = "local-rc")]
+    pub fn set_local_rc_mode(&self, mode: oxide_core::LocalRcMode) -> Result<(), RuntimeError> {
+        self.enter()?.core.set_local_rc_mode(mode);
+        Ok(())
+    }
+
+    /// Counts accumulated across every entry into this runtime.
+    #[cfg(feature = "local-rc-stats")]
+    pub fn local_rc_stats(&self) -> Result<oxide_core::LocalRcStats, RuntimeError> {
+        Ok(self.enter()?.core.local_rc_stats())
+    }
+
     /// Runs a full collection; the collector's statistics after it.
     pub fn run_gc(&self) -> Result<GcStats, RuntimeError> {
         let mut entry = self.enter()?;

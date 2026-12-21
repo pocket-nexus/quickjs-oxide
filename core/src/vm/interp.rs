@@ -3009,6 +3009,17 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         let object =
                             cx.heap
                                 .alloc_object(ObjectKind::Ordinary, Some(prototype), slots);
+                        #[cfg(feature = "local-rc")]
+                        if let Ok(id) = object
+                            && cx.heap.vm.local_rc != crate::LocalRcMode::Off
+                            && let Some(len) = crate::bytecode::local_rc::length(*insn)
+                            && let Some(body) = code[pc..].get(..len)
+                        {
+                            cx.heap.vm.registers[base + insn.a as usize] = Value::object(id);
+                            pc += super::local_rc::run(cx.heap, base, id, body);
+                            regs = window!();
+                            continue 'dispatch;
+                        }
                         write!('dispatch, insn.a, object.map(Value::object).map_err(|error| error::heap_error(cx, error)))
                     }
                     Opcode::NewArray => write!('dispatch, insn.a, new_array(cx, base, *insn)),

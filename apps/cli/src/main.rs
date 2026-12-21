@@ -2,6 +2,8 @@
 //! plus the core's measurement and test options.
 
 use quickjs_oxide::QUICKJS_COMPAT_VERSION;
+#[cfg(feature = "local-rc")]
+use quickjs_oxide::engine::api::core::LocalRcMode;
 use quickjs_oxide::engine::api::core::{
     Context, DebugInfoMode, JsString, ModuleImportAttributes, ModuleLoader, ModuleScope,
     ModuleSource, NativeErrorKind, PromiseState, QjsHelpers, Runtime, RuntimeConfig, RuntimeError,
@@ -107,6 +109,10 @@ struct Options {
     memory_report: bool,
     ic_stats: bool,
     gc_stress: Option<u32>,
+    #[cfg(feature = "local-rc")]
+    local_rc: LocalRcMode,
+    #[cfg(feature = "local-rc-stats")]
+    local_rc_stats: bool,
     disassemble: bool,
     test262: bool,
     cannot_block: bool,
@@ -183,8 +189,23 @@ fn parse_and_run(args: &[String]) -> Result<ExitCode, String> {
             "--version" => return Ok(version()),
             "--help" => {
                 println!("{USAGE}");
+                #[cfg(feature = "local-rc")]
+                println!("      --local-rc=MODE   local ownership policy (off, shadow, release)");
+                #[cfg(feature = "local-rc-stats")]
+                println!("      --local-rc-stats  print local ownership counters at exit");
                 return Ok(ExitCode::SUCCESS);
             }
+            #[cfg(feature = "local-rc")]
+            arg if arg.starts_with("--local-rc=") => {
+                options.local_rc = match &arg["--local-rc=".len()..] {
+                    "off" => LocalRcMode::Off,
+                    "shadow" => LocalRcMode::Shadow,
+                    "release" => LocalRcMode::Release,
+                    _ => return Err("--local-rc expects off, shadow or release".into()),
+                };
+            }
+            #[cfg(feature = "local-rc-stats")]
+            "--local-rc-stats" => options.local_rc_stats = true,
             "--quit" => quit = true,
             "--std" => options.std = true,
             "--gc-stats" => options.gc_stats = true,
@@ -452,6 +473,8 @@ fn evaluate(request: &EvaluationRequest) -> ExitCode {
     let setup = (|| -> Result<(), RuntimeError> {
         runtime.set_debug_info_mode(options.debug_info)?;
         runtime.set_gc_stress(options.gc_stress)?;
+        #[cfg(feature = "local-rc")]
+        runtime.set_local_rc_mode(options.local_rc)?;
         runtime.set_record_gc_pauses(options.gc_stats)?;
         // QuickJS's `qjs` main thread may not block (`Atomics.wait` throws);
         // `--cannot-block` keeps that explicit for the Test262 shells.
@@ -661,6 +684,15 @@ fn format_exception(runtime: &Runtime, exception: &Value) -> Option<String> {
 
 /// `--gc-stats`, `--ic-stats` and `--memory-report`, to stderr at exit.
 fn report_statistics(runtime: &Runtime, options: &Options) {
+    #[cfg(feature = "local-rc-stats")]
+    if options.local_rc_stats
+        && let Ok(s) = runtime.local_rc_stats()
+    {
+        eprintln!(
+            "local-rc started={} retains={} releases={} zeros={} retired={} abandoned={}",
+            s.started, s.retains, s.releases, s.zeros, s.retired, s.abandoned
+        );
+    }
     if options.ic_stats
         && let Ok(Some(report)) = runtime.ic_report(10)
     {
