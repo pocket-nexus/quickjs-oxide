@@ -120,6 +120,12 @@ jobs:
           cargo test --locked -p quickjs-oxide --features gc-stress,static-code --test script_image
           # The lowering and the corpus under stress.
           cargo test --locked -p quickjs-oxide --features gc-stress --lib compiler::register
+          # Verified local drops in the compiler, both loaders and ordinary dispatch.
+          cargo test --locked -p quickjs-oxide --features local-rc --lib corpus_covers_every_emitted_opcode
+          cargo test --locked -p quickjs-oxide-core --features local-rc-stats,gc-stress,static-code --lib local_retirement
+          cargo test --locked -p quickjs-oxide-core --features local-rc-stats,gc-stress,static-code --test local_rc
+          cargo test --locked -p quickjs-oxide --features local-rc-stats,gc-stress,static-code --test local_rc
+          cargo test --locked -p quickjs-oxide-cli --features local-rc-stats --test cli local_rc
           # The driver under stress: the fixed probes at smoke size and the corpus.
           cargo build --locked -p quickjs-oxide-cli --features gc-stress --bin qjs
           python3 scripts/checks/check-gc-stress.py --qjs target/debug/qjs

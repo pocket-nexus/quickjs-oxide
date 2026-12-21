@@ -11,6 +11,9 @@ description = "Offline compiler for quickjs-oxide classic script images"
 [lints]
 workspace = true
 
+[features]
+local-rc = ["quickjs-oxide/local-rc"]
+
 [dependencies]
 quickjs-oxide = { workspace = true }
 

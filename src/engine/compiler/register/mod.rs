@@ -28,6 +28,8 @@ mod defer_cell;
 mod defer_cell_tests;
 #[cfg(test)]
 mod ic_tests;
+#[cfg(feature = "local-rc")]
+mod ownership;
 #[cfg(test)]
 pub(crate) mod run_tests;
 #[cfg(test)]
@@ -3729,6 +3731,14 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             metadata.positions = positions;
             metadata.definition = definition;
             metadata.direct_eval_sites = self.direct_eval_sites.into();
+        }
+        #[cfg(feature = "local-rc")]
+        if !self.captured_locals.contains(&true)
+            && !self.captured_arguments.contains(&true)
+            && self.function.parameter_environment().is_none()
+            && metadata.eval_kind == EvalKind::None
+        {
+            ownership::optimize(&mut unit);
         }
         let tree = &mut *self.tree;
         tree.analyses.push(self.analysis);

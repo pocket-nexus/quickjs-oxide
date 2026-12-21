@@ -47,17 +47,25 @@ fn run() -> Result<(), String> {
     let mut cap = None;
     let mut print = false;
     let mut report = false;
+    #[cfg(feature = "local-rc")]
+    let mut local_rc = oxide_core::LocalRcMode::Off;
     let input = loop {
         let arg = args.next().ok_or(USAGE)?;
         match arg.as_str() {
             "--" => break args.next().ok_or(USAGE)?,
             "-h" | "--help" => {
                 println!("{USAGE}");
+                #[cfg(feature = "local-rc")]
+                println!("      --local-rc=MODE   local ownership policy (off, shadow, release)");
                 return Ok(());
             }
             "-v" | "--version" => {
                 println!("qjs-rt {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
+            }
+            #[cfg(feature = "local-rc")]
+            arg if arg.starts_with("--local-rc=") => {
+                local_rc = arg["--local-rc=".len()..].parse::<oxide_core::LocalRcMode>()?;
             }
             "--low-memory" => config = RuntimeConfig::low_memory(),
             "--lazy-builtins" => lazy_builtins = Some(true),
@@ -83,6 +91,8 @@ fn run() -> Result<(), String> {
     let bytes = std::fs::read(&input).map_err(|e| format!("{input}: {e}"))?;
     let mut rt =
         Runtime::with_host_config(config, Box::<CoreSystemHost>::default()).map_err(heap_error)?;
+    #[cfg(feature = "local-rc")]
+    rt.set_local_rc_mode(local_rc);
     rt.set_track_rejections(true);
     rt.set_can_block(false);
     let script_args: Vec<_> = std::iter::once(input.clone()).chain(args).collect();

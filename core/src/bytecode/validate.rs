@@ -12,6 +12,9 @@ pub enum ValidateErrorKind {
     /// Publication could not reserve storage for the code or its caches.
     OutOfMemory,
     EmptyCode,
+    /// A consuming instruction without a proof of exclusive ownership.
+    #[cfg(feature = "local-rc")]
+    Ownership,
     /// A read-only operand names an absent string or a runtime-local symbol.
     #[cfg(feature = "static-code")]
     ImageKey(u32),
@@ -122,7 +125,13 @@ pub fn validate<'a>(
         }
     }
 
+    #[cfg(feature = "local-rc")]
+    let mut has_drop = false;
     for (pc, insn) in unit.code.iter().enumerate() {
+        #[cfg(feature = "local-rc")]
+        if insn.op == Opcode::DropLocal {
+            has_drop = true;
+        }
         let at = Some(pc as u32);
         let register = |r: u8| {
             if (r as u32) < registers {
@@ -256,6 +265,10 @@ pub fn validate<'a>(
         }
     }
 
+    #[cfg(feature = "local-rc")]
+    if has_drop && let Err(pc) = super::local_rc::verify(unit) {
+        return fail(Some(pc), E::Ownership);
+    }
     let handlers = unit.handlers();
     for (index, handler) in handlers.iter().enumerate() {
         let at = Some(index as u32);

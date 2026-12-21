@@ -13,6 +13,8 @@ pub mod builder;
 pub(crate) mod call_plan;
 pub mod disasm;
 pub mod image;
+#[cfg(feature = "local-rc")]
+pub mod local_rc;
 pub mod opcode;
 #[cfg(feature = "static-code")]
 mod static_code;

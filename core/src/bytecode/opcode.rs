@@ -50,30 +50,30 @@ pub enum Format {
 }
 
 macro_rules! opcodes {
-    ($($(#[$doc:meta])* $name:ident: $format:ident,)*) => {
+    ($($(#[$doc:meta])* $name:ident: $format:ident $(if $feature:literal)?,)*) => {
         /// A register instruction's operation. The lowering builds instructions
         /// as Rust values, so the main loop never decodes or validates an
         /// opcode byte.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         #[repr(u8)]
         pub enum Opcode {
-            $($(#[$doc])* $name,)*
+            $($(#[$doc])* $(#[cfg(feature = $feature)])? $name,)*
         }
 
         impl Opcode {
             /// Every opcode, in discriminant order.
-            pub const ALL: &'static [Opcode] = &[$(Opcode::$name,)*];
+            pub const ALL: &'static [Opcode] = &[$($(#[cfg(feature = $feature)])? Opcode::$name,)*];
 
             #[inline]
             pub const fn format(self) -> Format {
                 match self {
-                    $(Opcode::$name => Format::$format,)*
+                    $($(#[cfg(feature = $feature)])? Opcode::$name => Format::$format,)*
                 }
             }
 
             pub const fn name(self) -> &'static str {
                 match self {
-                    $(Opcode::$name => stringify!($name),)*
+                    $($(#[cfg(feature = $feature)])? Opcode::$name => stringify!($name),)*
                 }
             }
         }
@@ -514,6 +514,8 @@ opcodes! {
     InitField: ABKey,
     /// Publishes the completed shape at the NewObjectLit instruction `imm`.
     FinishObjectLit: AInt,
+    /// Consume a proven private last owner and leave undefined in a.
+    DropLocal: A if "local-rc",
 }
 
 /// The flags of `CheckGlobalVar`, `DeclareGlobal` and `DefineGlobal`, in

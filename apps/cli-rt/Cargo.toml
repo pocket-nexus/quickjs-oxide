@@ -11,6 +11,9 @@ description = "Runtime-only driver for precompiled quickjs-oxide scripts"
 [lints]
 workspace = true
 
+[features]
+local-rc = ["oxide-core/local-rc"]
+
 [dependencies]
 oxide-core = { workspace = true }
 # Keep source compilation and the std embedding API off the runtime path.

@@ -330,3 +330,31 @@ fn edge_check_reports_a_frame_running_another_functions_bytecode() {
     heap.vm.frames[0] = frame(functions[0], other, 1);
     heap.verify_edges();
 }
+
+#[cfg(feature = "local-rc")]
+#[test]
+fn local_retirement_rejects_unexpected_storage_without_mutation() {
+    use crate::ObjectKind;
+    let mut heap = Heap::default();
+    let id = heap
+        .alloc_object_with_elements(ObjectKind::Ordinary, None, 1, 2)
+        .unwrap();
+    let before = heap.report();
+    assert!(!heap.retire_local(id));
+    let after = heap.report();
+    assert_eq!(before.objects.live, after.objects.live);
+    assert_eq!(before.values.used_slots, after.values.used_slots);
+    assert!(heap.is_live(Value::object(id)));
+    heap.collect();
+    assert!(!heap.is_live(Value::object(id)));
+    heap.verify();
+
+    let id = heap.alloc_object(ObjectKind::Ordinary, None, 1).unwrap();
+    heap.gc.limits.max_bytes = 0;
+    assert!(heap.retire_local(id));
+    assert!(!heap.is_live(Value::object(id)));
+    // Shared shapes are still managed by the collector.
+    heap.gc.limits.max_bytes = usize::MAX;
+    heap.collect();
+    heap.verify();
+}

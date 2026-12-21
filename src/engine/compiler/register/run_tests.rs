@@ -246,6 +246,9 @@ const NOT_EMITTED: &[Opcode] = &[
     // `import()` needs the module host, which the corpus's scripts run
     // without; Test262's dynamic-import tests run it.
     Opcode::ImportCall,
+    // Stress makes every function spill. Drops require a single window.
+    #[cfg(all(feature = "local-rc", feature = "register-stress"))]
+    Opcode::DropLocal,
 ];
 
 /// The corpus and probes lower to every opcode the lowering can emit, so the
@@ -253,7 +256,14 @@ const NOT_EMITTED: &[Opcode] = &[
 #[test]
 fn corpus_covers_every_emitted_opcode() {
     let mut seen = std::collections::HashSet::new();
-    for (_, source) in corpus() {
+    let mut examples = corpus();
+    if cfg!(feature = "local-rc") && !cfg!(feature = "register-stress") {
+        examples.push((
+            "local owner".into(),
+            "function f(x){let a={n:x};return a.n} f(7)".into(),
+        ));
+    }
+    for (_, source) in examples {
         let script = compile_unlinked_script(&source).unwrap();
         let mut runtime = Runtime::new(HeapLimits::default()).unwrap();
         let lowered = lower_script(&mut runtime, &script).unwrap();

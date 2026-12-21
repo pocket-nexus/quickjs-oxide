@@ -242,3 +242,28 @@ fn ic_stats_needs_the_feature() {
         assert!(text(&output.stderr).contains("ic-stats"));
     }
 }
+
+#[cfg(feature = "local-rc-stats")]
+#[test]
+fn local_rc_is_explicit_and_reports_only_on_request() {
+    let source = "function f(){let x={n:17};return x.n}print(f())";
+    for (mode, expected) in [
+        ("off", 0),
+        ("shadow", 0),
+        ("release", usize::from(!cfg!(feature = "register-stress"))),
+    ] {
+        let output = qjs(
+            &[&format!("--local-rc={mode}"), "--local-rc-stats"],
+            "ownership.js",
+            source,
+        );
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(text(&output.stdout).trim(), "17");
+        assert!(
+            text(&output.stderr).contains(&format!("retired={expected}")),
+            "{output:?}"
+        );
+    }
+    let invalid = qjs(&["--local-rc=maybe"], "ownership.js", source);
+    assert!(!invalid.status.success());
+}

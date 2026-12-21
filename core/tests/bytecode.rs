@@ -111,6 +111,9 @@ fn every_opcode_round_trips_through_the_disassembler() {
         Opcode::LoadSlot,
         Opcode::StoreSlot,
         Opcode::FinishObjectLit,
+        // A valid drop requires a dedicated single-entry proof.
+        #[cfg(feature = "local-rc")]
+        Opcode::DropLocal,
     ];
     for &op in Opcode::ALL.iter().filter(|op| !spill.contains(op)) {
         // Registers: this, p0, p1, l0, l1, t0 = 5, t1 = 6, ...

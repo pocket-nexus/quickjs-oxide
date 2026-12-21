@@ -175,3 +175,40 @@ heap state before collection and a second collection. Run the full
 semantic comparison with the feature enabled and report real program
 coverage independently. A default-build [Sweep](performance/benchmarking.md)
 alone cannot answer any of these questions.
+
+## Running the experiment
+
+The `local-rc` Cargo feature is disabled by default. It adds a consuming
+opcode to the core and enables emission in the compiler. Build the image
+producer and consumer with matching features. The opcode table participates
+in the engine fingerprint, even when the program contains no drops.
+
+```sh
+cargo run -p quickjs-oxide-qjsc --features local-rc -- -o app.oxc app.js
+cargo run -p quickjs-oxide-cli-rt --features local-rc -- --local-rc=release app.oxc
+cargo run -p quickjs-oxide-cli --features local-rc-stats -- --local-rc=shadow --local-rc-stats app.js
+```
+
+Choose `LocalRcMode` with `Runtime::set_local_rc_mode`.
+
+| Mode | Verified drop | Extra checks |
+| --- | --- | --- |
+| Off (default) | Clear the register and leave reclamation to GC | None |
+| Shadow | Same as Off | Check that active registers no longer contain the object |
+| Release | Clear the register and return ordinary object storage | Check representation. Debug and GC stress builds also check active registers |
+
+A representation miss leaves the object with GC. The heap never spends
+memory on reclamation and takes no credit against allocation debt. The
+separate `local-rc-stats` feature counts attempted drops in Shadow and
+Release and successful retirements in Release. Counters are per runtime.
+Off still executes emitted clears. For a control without any ownership
+instructions, build both sides without the feature.
+
+The compiler accepts straight-line units with at most 4,096 instructions
+and an unspilled register window. The insertion budget per unit is the
+smaller of 64 instructions and a quarter of the original length rounded
+up. The compiler only inserts clears at disjoint, proved lifetime ends.
+It may optimize the second of two allocations while leaving the first
+under tracing if an alias survives across that boundary. There is no
+dynamic retain, object tag, frame counter, hidden image section or
+secondary dispatch loop.

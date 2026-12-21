@@ -629,6 +629,24 @@ impl Heap {
         Ok(())
     }
 
+    /// Publication proved the last local reference was consumed. A shape
+    /// or representation miss simply leaves the record for the next GC.
+    /// No allocation and no reduction in the collector's allocation debt.
+    #[cfg(feature = "local-rc")]
+    pub(crate) fn retire_local(&mut self, id: ObjectId) -> bool {
+        let header = self.header(id);
+        if header.kind != ObjectKind::Ordinary
+            || header.flags != flags::EXTENSIBLE
+            || header.payload != 0
+            || header.elements().len != 0
+        {
+            return false;
+        }
+        let record = self.objects.free(id.index());
+        self.values.free(record.slots());
+        true
+    }
+
     /// The common path: a transition-tree root shape, no payload.
     #[inline]
     fn alloc_plain(

@@ -2284,6 +2284,12 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     Opcode::Nop => continue 'dispatch,
 
                     // ---- moves and constants ----
+                    #[cfg(feature = "local-rc")]
+                    Opcode::DropLocal => {
+                        super::local_rc::consume(cx.heap, base + insn.a as usize);
+                        regs = window!();
+                        continue 'dispatch;
+                    }
                     Opcode::Mov => {
                         reg!(insn.a) = reg!(insn.b);
                         continue 'dispatch;
