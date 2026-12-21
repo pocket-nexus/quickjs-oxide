@@ -1,9 +1,10 @@
-/* qjs.order places vm::interp::run_at first. Keep its entry at 16 mod 64,
-   as in the pre-TLS-removal binary: metadata size must not shift the
-   unchanged interpreter's branch alignment within its cache line. */
+/* Keep the first dispatch jump at its former cache-line offset. With
+   compact code units the release loop reaches it 16 bytes earlier.
+   Match the section independently of the crate hash in qjs.order. */
 SECTIONS {
   .text : ALIGN(64) {
-    . += 16;
+    . += 48;
+    *(.text.*10oxide_core2vm6interp6run_at)
     *(.text .text.*)
   }
 }
