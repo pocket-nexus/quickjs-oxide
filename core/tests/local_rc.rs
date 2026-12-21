@@ -66,13 +66,25 @@ fn cannot_bypass_allocation_or_drop_an_alias_twice() {
 }
 
 #[test]
-fn only_the_exact_own_definition_allows_a_read() {
+fn only_proven_own_fields_allow_reads_and_writes() {
     let define = Insn::new(DefineField, 1, 2, 0, 7);
+    let define2 = Insn::new(DefineField, 1, 2, 0, 8);
     let read = Insn::new(GetField, 3, 1, 0, 7);
+    let write = Insn::new(SetField, 1, 2, 0, 7);
     let alias = Insn::new(Mov, 2, 1, 0, 0);
+    // Missing field read on tracked object or its alias.
     reject(unit(&[NEW, read, DROP, END]));
     reject(unit(&[NEW, define, Insn { imm: 8, ..read }, DROP, END]));
-    reject(unit(&[NEW, define, Insn { b: 2, ..read }, DROP, END]));
+    reject(unit(&[
+        NEW,
+        define,
+        Insn::new(Mov, 4, 1, 0, 0),
+        Insn::new(GetField, 3, 4, 0, 8),
+        Insn::new(LoadNull, 4, 0, 0, 0),
+        DROP,
+        END,
+    ]));
+    // Self-store via DefineField (direct or alias).
     reject(unit(&[NEW, Insn { b: 1, ..define }, DROP, END]));
     reject(unit(&[
         NEW,
@@ -82,6 +94,7 @@ fn only_the_exact_own_definition_allows_a_read() {
         DROP,
         END,
     ]));
+    // Index key on DefineField.
     reject(unit(&[
         NEW,
         Insn {
@@ -91,18 +104,151 @@ fn only_the_exact_own_definition_allows_a_read() {
         DROP,
         END,
     ]));
+    // SetField on missing own key (can invoke Object.prototype setter).
+    reject(unit(&[NEW, write, DROP, END]));
+    reject(unit(&[NEW, define, Insn { imm: 8, ..write }, DROP, END]));
+    // Self-store and heap escape via SetField (direct or alias).
+    reject(unit(&[NEW, define, Insn { b: 1, ..write }, DROP, END]));
     reject(unit(&[
         NEW,
-        Insn {
-            op: SetField,
-            ..define
-        },
+        define,
+        Insn::new(SetField, 3, 1, 0, 7),
         DROP,
         END,
     ]));
+    reject(unit(&[
+        NEW,
+        define,
+        Insn::new(Mov, 4, 1, 0, 0),
+        Insn::new(SetField, 3, 4, 0, 7),
+        Insn::new(LoadNull, 4, 0, 0, 0),
+        DROP,
+        END,
+    ]));
+    // DeleteField removes own property / transitions to dictionary.
+    reject(unit(&[
+        NEW,
+        define,
+        Insn::new(DeleteField, 3, 1, 0, 7),
+        DROP,
+        END,
+    ]));
+
+    // Valid: multi-field DefineField, read & write own fields, and non-owner
+    // GetField / SetField that never observe or store the tracked object.
     let mut store = CodeStore::default();
     store
-        .publish(unit(&[NEW, define, read, DROP, END]))
+        .publish(unit(&[
+            NEW,
+            define,
+            define2,
+            write,
+            read,
+            Insn::new(GetField, 3, 2, 0, 9),
+            Insn::new(SetField, 2, 3, 0, 9),
+            DROP,
+            END,
+        ]))
+        .unwrap();
+}
+
+#[test]
+fn new_object_lit_requires_ordered_distinct_init_and_finish() {
+    let lit = Insn::new(NewObjectLit, 1, 0, u8::MAX, 2);
+    let init0 = Insn::new(InitField, 1, 2, 0, 7);
+    let init1 = Insn::new(InitField, 1, 3, 1, 8);
+    let finish = Insn::new(FinishObjectLit, 1, 0, 0, 0);
+
+    // Incomplete init or missing FinishObjectLit.
+    reject(unit(&[lit, DROP, END]));
+    reject(unit(&[lit, init0, DROP, END]));
+    reject(unit(&[lit, init0, init1, DROP, END]));
+    reject(unit(&[lit, init0, finish, DROP, END]));
+    // Out-of-order slots or duplicate keys.
+    reject(unit(&[
+        lit,
+        Insn::new(InitField, 1, 2, 1, 8),
+        Insn::new(InitField, 1, 3, 0, 7),
+        finish,
+        DROP,
+        END,
+    ]));
+    reject(unit(&[
+        lit,
+        init0,
+        Insn::new(InitField, 1, 3, 1, 7),
+        finish,
+        DROP,
+        END,
+    ]));
+    // Self-store or index key inside InitField.
+    reject(unit(&[
+        lit,
+        Insn::new(InitField, 1, 1, 0, 7),
+        init1,
+        finish,
+        DROP,
+        END,
+    ]));
+    reject(unit(&[
+        lit,
+        Insn::new(InitField, 1, 2, 0, 1 << 31),
+        init1,
+        finish,
+        DROP,
+        END,
+    ]));
+    // Premature read or alias before FinishObjectLit.
+    reject(unit(&[
+        lit,
+        init0,
+        Insn::new(GetField, 4, 1, 0, 7),
+        init1,
+        finish,
+        DROP,
+        END,
+    ]));
+    reject(unit(&[
+        lit,
+        init0,
+        Insn::new(Mov, 4, 1, 0, 0),
+        init1,
+        finish,
+        Insn::new(LoadNull, 4, 0, 0, 0),
+        DROP,
+        END,
+    ]));
+    // Out-of-range slot count (0 or >16) on NewObjectLit.
+    reject(unit(&[
+        Insn::new(NewObjectLit, 1, 0, u8::MAX, 0),
+        finish,
+        DROP,
+        END,
+    ]));
+    reject(unit(&[
+        Insn::new(NewObjectLit, 1, 0, u8::MAX, 17),
+        DROP,
+        END,
+    ]));
+    // Double FinishObjectLit or post-finish InitField.
+    reject(unit(&[lit, init0, init1, finish, finish, DROP, END]));
+    reject(unit(&[lit, init0, init1, finish, init0, DROP, END]));
+
+    // Valid: full ordered distinct NewObjectLit + non-owner GetField during
+    // init + FinishObjectLit + own SetField / GetField + DropLocal.
+    let mut store = CodeStore::default();
+    store
+        .publish(unit(&[
+            lit,
+            Insn::new(GetField, 4, 2, 0, 10),
+            Insn::new(InitField, 1, 4, 0, 7),
+            init1,
+            finish,
+            Insn::new(SetField, 1, 2, 0, 7),
+            Insn::new(GetField, 4, 1, 0, 8),
+            DROP,
+            END,
+        ]))
         .unwrap();
 }
 

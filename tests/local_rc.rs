@@ -396,3 +396,262 @@ fn dead_result_of_throwing_tdz_check_still_throws_at_original_line() {
         rt.heap_mut().verify();
     }
 }
+
+#[test]
+fn p3_multi_field_literals_and_own_property_reads_writes_retire_cold_and_warm() {
+    for (body, answer, drops) in [
+        // Plain multi-field NewObjectLit with LoadConst string/float values.
+        (
+            "let a={x:1,y:\"hi\",z:3.5};a.x=2;let t=a.x===2;let u=a.y===\"hi\";return t===u",
+            Value::TRUE,
+            1,
+        ),
+        // P1 1 -> 2 -> 1 -> 0 with own SetField and GetField on surviving alias.
+        (
+            "let a={x:1,y:2};let b=a;a.x=9;a=null;b.y=9;return b.x===b.y",
+            Value::TRUE,
+            1,
+        ),
+        // Borrow + SetField redirect.
+        (
+            "let a={x:1,y:2};let b=a;b.x=2;return a.x===b.y",
+            Value::TRUE,
+            1,
+        ),
+        // Field-to-field copy and same-slot `a = a.x` rollback safety.
+        ("let a={x:1,y:7};a.x=a.y;return a.x", Value::int32(7), 1),
+        ("let a={x:7,y:8};a=a.x;return a", Value::int32(7), 1),
+        // Duplicate key literal (NewObject + multi-DefineField).
+        (
+            "let a={x:1,x:7,y:7};a.x=8;return a.x===a.y",
+            Value::FALSE,
+            1,
+        ),
+        // >16 distinct keys reading a tracked field (first 16) retires cleanly.
+        (
+            "let a={f0:10,f1:1,f2:2,f3:3,f4:4,f5:5,f6:6,f7:7,f8:8,f9:9,f10:10,f11:11,f12:12,f13:13,f14:14,f15:15,f16:16};a.f0=10;return a.f0===a.f10",
+            Value::TRUE,
+            1,
+        ),
+        // >16 distinct keys reading the 17th untracked field falls back to GC.
+        (
+            "let a={f0:0,f1:1,f2:2,f3:3,f4:4,f5:5,f6:6,f7:7,f8:8,f9:9,f10:10,f11:11,f12:12,f13:13,f14:14,f15:15,f16:16};return a.f16",
+            Value::int32(16),
+            0,
+        ),
+        // Two sequential multi-field objects where the second escapes: PC remap.
+        (
+            "let a={x:1,y:2};let t=a.x===1;let b={u:t,v:2};return b.v",
+            Value::int32(2),
+            2,
+        ),
+    ] {
+        // Call twice so NewObjectLit runs both cold (IC miss) and warm (IC hit).
+        let js = format!("function f(){{{body}}} f(); f()");
+        for mode in [LocalRcMode::Off, LocalRcMode::Shadow, LocalRcMode::Release] {
+            let mut rt = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
+            let script = compile_script_for_runtime(&mut rt, js.as_bytes(), "p3.js").unwrap();
+            rt.set_local_rc_mode(mode);
+            assert_eq!(rt.run_script(script).unwrap(), answer, "{body} ({mode:?})");
+            let expected = if mode == LocalRcMode::Off || cfg!(feature = "register-stress") {
+                0
+            } else {
+                drops * 2
+            };
+            assert_eq!(rt.local_rc_stats().drops, expected, "{body} ({mode:?})");
+            assert_eq!(
+                rt.local_rc_stats().retired,
+                expected * u64::from(mode == LocalRcMode::Release),
+                "{body} ({mode:?})"
+            );
+            rt.run_gc();
+            rt.heap_mut().verify();
+        }
+    }
+}
+
+#[test]
+fn p3_multi_field_record_and_all_slots_return_before_gc() {
+    const JS: &[u8] = b"function f(x,y,z){let a={x:x,y:y,z:z};a.x=z;return a.x===a.z} f(1,2,3)";
+    let run = |mode| {
+        let mut rt = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
+        let script = compile_script_for_runtime(&mut rt, JS, "p3-mem.js").unwrap();
+        rt.heap_mut().set_gc_manual(true);
+        rt.set_local_rc_mode(mode);
+        assert_eq!(rt.run_script(script).unwrap(), Value::TRUE);
+        let report = rt.memory_report();
+        rt.run_gc();
+        rt.heap_mut().verify();
+        (report.objects.live, report.values.used_slots)
+    };
+    let (shadow_objs, shadow_slots) = run(LocalRcMode::Shadow);
+    let (release_objs, release_slots) = run(LocalRcMode::Release);
+    if !cfg!(feature = "register-stress") {
+        // One 3-field NewObjectLit retires 1 ordinary object and its 4-slot power-of-two range.
+        assert_eq!(shadow_objs, release_objs + 1);
+        assert_eq!(shadow_slots, release_slots + 4);
+    }
+}
+
+#[test]
+fn p3_prototype_poisoning_and_escape_counterexamples_stay_sound() {
+    let source = br#"
+        let leaked_set = null, leaked_get = null, shadow_calls = 0;
+        Object.defineProperty(Object.prototype, "trapSet", {
+            set(v) { leaked_set = this; }
+        });
+        Object.defineProperty(Object.prototype, "trapGet", {
+            get() { leaked_get = this; return 11; }
+        });
+        Object.defineProperty(Object.prototype, "shadowed", {
+            get() { shadow_calls++; return 999; },
+            set(v) { shadow_calls++; }
+        });
+        const roDesc = { value: 55, writable: false };
+        Object.defineProperty(Object.prototype, "ro", roDesc);
+
+        // Positive: own data property shadows both getter and setter on Object.prototype.
+        function own_shadows(v) {
+            let a = { shadowed: 1, y: 2 };
+            a.shadowed = v;
+            return a.shadowed === v;
+        }
+        // Negative: SetField on missing property triggers Object.prototype setter and leaks `this`.
+        function miss_set() {
+            let a = { x: 1, y: 2 };
+            a.trapSet = 9;
+            return a.x;
+        }
+        // Negative: GetField on missing property triggers Object.prototype getter and leaks `this`.
+        function miss_get() {
+            let a = { x: 3, y: 4 };
+            return a.trapGet;
+        }
+        // Negative: sloppy SetField on inherited read-only property does not create own property.
+        function miss_ro() {
+            let a = { x: 1, y: 2 };
+            a.ro = 77;
+            return a.ro;
+        }
+        // Negative: self-store, alias self-store, heap escape, __proto__, index key, delete.
+        function self_store() { let a = { x: 1, y: 2 }; a.x = a; return a.x.y; }
+        function alias_self() { let a = { x: 1, y: 2 }; let b = a; a.x = b; return b.x.y; }
+        let box = {};
+        function escape_out(out) { let a = { x: 6, y: 7 }; out.saved = a; return a.x; }
+        function proto_set(p) { let a = { x: 1, y: 2 }; a.__proto__ = p; return a.k; }
+        function idx_lit() { let a = { 0: 8, x: 9 }; return a.x; }
+        function del_prop() { let a = { x: 1, y: 2 }; delete a.x; return a.x === undefined; }
+
+        let ok1 = own_shadows(42) && own_shadows(43) && shadow_calls === 0;
+        let ok2 = miss_set() === 1 && leaked_set !== null && leaked_set.y === 2;
+        let ok3 = miss_get() === 11 && leaked_get !== null && leaked_get.y === 4;
+        let ok4 = miss_ro() === 55;
+        let ok5 = self_store() === 2 && alias_self() === 2;
+        let ok6 = escape_out(box) === 6 && box.saved.y === 7;
+        let ok7 = proto_set({ k: 88 }) === 88 && idx_lit() === 9 && del_prop();
+        ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7
+    "#;
+    for mode in [LocalRcMode::Off, LocalRcMode::Shadow, LocalRcMode::Release] {
+        let mut rt = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
+        let script = compile_script_for_runtime(&mut rt, source, "p3-proto.js").unwrap();
+        rt.set_local_rc_mode(mode);
+        assert_eq!(rt.run_script(script).unwrap(), Value::TRUE, "{mode:?}");
+        // Only the two calls to `own_shadows` should drop/retire!
+        let expected = if mode == LocalRcMode::Off || cfg!(feature = "register-stress") {
+            0
+        } else {
+            2
+        };
+        assert_eq!(rt.local_rc_stats().drops, expected, "{mode:?}");
+        assert_eq!(
+            rt.local_rc_stats().retired,
+            expected * u64::from(mode == LocalRcMode::Release),
+            "{mode:?}"
+        );
+        rt.run_gc();
+        rt.heap_mut().verify();
+    }
+}
+
+#[test]
+fn p3_non_owner_getters_reentry_param_overwrite_and_throws_stay_sound() {
+    // 1. Non-owner GetField / SetField during NewObjectLit + re-entrancy + param clobber.
+    let source = br#"
+        let depth = 0, out = {};
+        function f(p, sink) {
+            let a = { x: p.x, y: p.y };
+            a.x = a.y;
+            sink.v = a.x;
+            return a.y;
+        }
+        function clobber(p) {
+            p = { x: p.x, y: p.y };
+            return p.x === p.y;
+        }
+        let reentrant = {
+            get x() {
+                if (depth === 0) {
+                    depth = 1;
+                    f({ x: 10, y: 20 }, out);
+                }
+                return 3;
+            },
+            get y() {
+                return 5;
+            }
+        };
+        let r1 = f(reentrant, out);
+        let r2 = f({ x: 7, y: 8 }, out);
+        let r3 = clobber({ x: 9, y: 9 }) && !clobber({ x: 1, y: 2 });
+        r1 === 5 && r2 === 8 && out.v === 8 && r3
+    "#;
+    for mode in [LocalRcMode::Off, LocalRcMode::Shadow, LocalRcMode::Release] {
+        let mut rt = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
+        let script = compile_script_for_runtime(&mut rt, source, "p3-reentry.js").unwrap();
+        rt.set_local_rc_mode(mode);
+        assert_eq!(rt.run_script(script).unwrap(), Value::TRUE, "{mode:?}");
+        // 3 calls to f (outer + inner + warm) + 2 calls to clobber = 5 drops.
+        let expected = if mode == LocalRcMode::Off || cfg!(feature = "register-stress") {
+            0
+        } else {
+            5
+        };
+        assert_eq!(rt.local_rc_stats().drops, expected, "{mode:?}");
+        assert_eq!(
+            rt.local_rc_stats().retired,
+            expected * u64::from(mode == LocalRcMode::Release),
+            "{mode:?}"
+        );
+        rt.run_gc();
+        rt.heap_mut().verify();
+    }
+
+    // 2. Throwing getter mid-NewObjectLit (after warm IC fill) unwinds cleanly
+    //    without dropping and preserves the exact fault line.
+    let throw_src = b"function f(p){\nlet a={x:p.x,\ny:p.y};\nreturn a.x===a.y;\n}\nf({x:1,y:1});\nf({x:1,get y(){throw new TypeError('boom')}})";
+    for mode in [LocalRcMode::Off, LocalRcMode::Shadow, LocalRcMode::Release] {
+        let mut rt = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
+        let script = compile_script_for_runtime(&mut rt, throw_src, "p3-throw.js").unwrap();
+        rt.set_local_rc_mode(mode);
+        let thrown = rt.run_script(script).unwrap_err();
+        let summary = rt.thrown_summary(thrown.0).unwrap();
+        assert_eq!(summary.name.as_deref(), Some("TypeError"));
+        assert!(
+            summary
+                .stack
+                .as_deref()
+                .is_some_and(|s| s.contains("p3-throw.js:3:")),
+            "{summary:?}"
+        );
+        // Only the first (successful) call drops; the throwing second call does not.
+        let expected = u64::from(mode != LocalRcMode::Off && !cfg!(feature = "register-stress"));
+        assert_eq!(rt.local_rc_stats().drops, expected, "{mode:?}");
+        assert_eq!(
+            rt.local_rc_stats().retired,
+            expected * u64::from(mode == LocalRcMode::Release),
+            "{mode:?}"
+        );
+        rt.run_gc();
+        rt.heap_mut().verify();
+    }
+}

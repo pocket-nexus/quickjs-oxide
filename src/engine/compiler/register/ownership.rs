@@ -47,13 +47,17 @@ fn compute_live_after(
     live
 }
 
+fn is_alloc(op: Opcode) -> bool {
+    matches!(op, Opcode::NewObject | Opcode::NewObjectLit)
+}
+
 /// Whether reads of `old` in `insn` may be redirected to another register
 /// holding the identical JS value (never `CheckInit`, `Return`, or field values).
 fn can_redirect_read(insn: Insn, old: u8) -> bool {
     match insn.op {
         Opcode::StrictEq | Opcode::StrictNeq => true,
         Opcode::GetField | Opcode::Mov => insn.b == old,
-        Opcode::DefineField => insn.a == old && insn.b != old,
+        Opcode::DefineField | Opcode::SetField => insn.a == old && insn.b != old,
         _ => false,
     }
 }
@@ -73,7 +77,7 @@ fn redirect_read(insn: &mut Insn, old: u8, new_reg: u8) {
                 insn.b = new_reg;
             }
         }
-        Opcode::DefineField => {
+        Opcode::DefineField | Opcode::SetField => {
             if insn.a == old {
                 insn.a = new_reg;
             }
@@ -90,8 +94,8 @@ fn find_release(
     live_out: Registers,
     base_pc: usize,
 ) -> Option<Release> {
-    let mut object = Fresh::start(code[0])?;
-    if !object.owners().intersects(live_after[0]) {
+    let mut object = Fresh::start(base_pc as u32, code[0])?;
+    if object.is_ready() && !object.owners().intersects(live_after[0]) {
         return Some(release_after(
             code,
             deleted,
@@ -111,7 +115,7 @@ fn find_release(
         object.advance(step)?;
 
         if object.owners() == Registers::default() {
-            if step.reads_any(previous) {
+            if !object.is_ready() || step.reads_any(previous) {
                 return None;
             }
             let reg = previous.single()?;
@@ -127,7 +131,7 @@ fn find_release(
             });
         }
 
-        if !object.owners().intersects(live_after[pc]) {
+        if object.is_ready() && !object.owners().intersects(live_after[pc]) {
             return Some(release_after(
                 code,
                 deleted,
@@ -140,7 +144,7 @@ fn find_release(
     }
 
     let holders = object.owners();
-    (!holders.intersects(live_out)).then_some(Release::Insert {
+    (object.is_ready() && !holders.intersects(live_out)).then_some(Release::Insert {
         before: base_pc + code.len(),
         holders,
     })
@@ -178,9 +182,10 @@ fn release_after(
 /// Fold directly provable Move and Borrow copies in one linear pass over a
 /// provably-private region. Returns `Some(true)` if any edit was applied.
 ///
-/// - **Move**: folds a contiguous `NewObject [+ DefineField] + Mov*` prefix
-///   when each source dies at the copy and the target was not read by
-///   `DefineField`.
+/// - **Move**: folds a contiguous `NewObject [+ DefineField*] + Mov*` or
+///   `NewObjectLit [+ InitField*] + FinishObjectLit + Mov*` prefix when each
+///   source dies at the copy and the target is neither read nor written by the
+///   initialization prefix.
 /// - **Borrow**: folds short-lived aliases of the single surviving `owner`
 ///   whose reads all finish before `owner` is overwritten (and never overwrite
 ///   `owner`). Everything else stays untouched for P1.
@@ -192,44 +197,98 @@ fn fold_copies(
     redirects: &mut Vec<(u16, u16, u8)>,
 ) -> Option<bool> {
     debug_assert!(code.len() <= MAX_CODE && MAX_CODE <= u16::MAX as usize);
-    let mut owner = code[0].a;
-    let mut define_pc = None;
+    let orig_owner = code[0].a;
+    let mut owner = orig_owner;
+    let mut owner_set = Registers::default();
+    owner_set.set(orig_owner, true);
     let mut blocked = Registers::default();
-    let mut start = 1;
 
-    // 1. Contiguous Move prefix: NewObject [+ DefineField] + Mov*.
-    if code.len() > 1
-        && code[1].op == Opcode::DefineField
-        && code[1].a == owner
-        && code[1].b != owner
-    {
-        define_pc = Some(1);
-        blocked.set(code[1].b, true);
-        start = 2;
+    // 1. Locate the object initialization prefix before any `Mov*` chain.
+    let mut init_end = code.len();
+    let mut can_move = false;
+    if code[0].op == Opcode::NewObjectLit {
+        for (pc, &insn) in code.iter().enumerate().skip(1) {
+            if insn.op == Opcode::FinishObjectLit && insn.a == orig_owner {
+                init_end = pc + 1;
+                can_move = true;
+                break;
+            }
+            if insn.op == Opcode::InitField && insn.a == orig_owner && insn.b != orig_owner {
+                blocked.set(insn.b, true);
+                continue;
+            }
+            let Some(step) = effect(insn) else {
+                break;
+            };
+            if step.reads_any(owner_set) || step.write() == Some(orig_owner) {
+                break;
+            }
+            for r in step.reads().into_iter().flatten() {
+                blocked.set(r, true);
+            }
+            if let Some(w) = step.write() {
+                blocked.set(w, true);
+            }
+        }
+    } else {
+        for (pc, &insn) in code.iter().enumerate().skip(1) {
+            if insn.op == Opcode::Mov && insn.b == orig_owner {
+                init_end = pc;
+                can_move = true;
+                break;
+            }
+            if insn.op == Opcode::DefineField && insn.a == orig_owner && insn.b != orig_owner {
+                blocked.set(insn.b, true);
+                continue;
+            }
+            let Some(step) = effect(insn) else {
+                init_end = pc;
+                break;
+            };
+            if step.reads_any(owner_set) || step.write() == Some(orig_owner) {
+                init_end = pc;
+                break;
+            }
+            for r in step.reads().into_iter().flatten() {
+                blocked.set(r, true);
+            }
+            if let Some(w) = step.write() {
+                blocked.set(w, true);
+            }
+        }
     }
 
+    let mut start = init_end;
     let mut moved = false;
-    while start < code.len() && code[start].op == Opcode::Mov && code[start].b == owner {
-        let dst = code[start].a;
-        if dst == owner {
+    if can_move {
+        while start < code.len() && code[start].op == Opcode::Mov && code[start].b == owner {
+            let dst = code[start].a;
+            if dst == owner {
+                deleted[start] = true;
+                moved = true;
+                start += 1;
+                continue;
+            }
+            if dst == 0 || live_after[start].has(owner) || blocked.has(dst) {
+                break;
+            }
             deleted[start] = true;
+            owner = dst;
             moved = true;
             start += 1;
-            continue;
         }
-        if dst == 0 || live_after[start].has(owner) || blocked.has(dst) {
-            break;
-        }
-        deleted[start] = true;
-        owner = dst;
-        moved = true;
-        start += 1;
-    }
 
-    if moved && owner != code[0].a {
-        code[0].a = owner;
-        if let Some(d) = define_pc {
-            code[d].a = owner;
+        if moved && owner != orig_owner {
+            code[0].a = owner;
+            for insn in &mut code[1..init_end] {
+                if matches!(
+                    insn.op,
+                    Opcode::DefineField | Opcode::InitField | Opcode::FinishObjectLit
+                ) && insn.a == orig_owner
+                {
+                    insn.a = owner;
+                }
+            }
         }
     }
 
@@ -354,7 +413,7 @@ fn plan(code: &[Insn]) -> Option<Planned> {
             return None;
         }
         effect(i)?;
-        if i.op == Opcode::NewObject {
+        if is_alloc(i.op) {
             starts.try_reserve(1).ok()?;
             starts.push(pc as u16);
             max_region = max_region.max(next_boundary - pc);
@@ -458,7 +517,7 @@ fn plan(code: &[Insn]) -> Option<Planned> {
 
 pub(super) fn optimize(unit: &mut CodeUnit) {
     let code = &*unit.code;
-    if !eligible(unit) || code.len() > MAX_CODE || !code.iter().any(|i| i.op == Opcode::NewObject) {
+    if !eligible(unit) || code.len() > MAX_CODE || !code.iter().any(|i| is_alloc(i.op)) {
         return;
     }
     let Some(mut planned) = plan(code) else {
@@ -505,6 +564,15 @@ pub(super) fn optimize(unit: &mut CodeUnit) {
     }
     debug_assert!(rel_iter.next().is_none());
     orig_to_new.push(out.len() as u32);
+
+    for insn in &mut out {
+        if insn.op == Opcode::FinishObjectLit {
+            insn.imm = orig_to_new
+                .get(insn.imm as usize)
+                .copied()
+                .unwrap_or(insn.imm);
+        }
+    }
 
     if !unit.positions().is_empty() {
         let mut points = core::mem::take(&mut unit.metadata_mut().positions).into_vec();
@@ -824,5 +892,175 @@ mod tests {
             1,
             "{text}"
         );
+    }
+
+    #[test]
+    fn p3_multi_field_literal_move_borrow_set_field_and_pc_remap() {
+        // 1. Multi-field NewObjectLit folds Move into l0, allows own SetField &
+        //    GetField, and emits DropLocal immediately after the last GetField.
+        let lit = compile_fn(
+            "function f(x,y){let a={x:x,y:y,z:\"ok\"};a.x=y;let t=a.x===a.y;return t===(a.z===\"ok\")} f(1,2)",
+        );
+        let text = disassemble(&lit, &mut key_placeholder);
+        let new_pc = lit
+            .code
+            .iter()
+            .position(|i| i.op == Opcode::NewObjectLit)
+            .unwrap();
+        let finish_pc = lit
+            .code
+            .iter()
+            .position(|i| i.op == Opcode::FinishObjectLit)
+            .unwrap();
+        assert_eq!(lit.code[finish_pc].imm, new_pc as u32, "{text}");
+        assert_eq!(lit.code[finish_pc].a, lit.code[new_pc].a, "{text}");
+        assert!(!lit.code.iter().any(|i| i.op == Opcode::Mov), "{text}");
+        assert_eq!(
+            lit.code
+                .iter()
+                .filter(|i| i.op == Opcode::DropLocal)
+                .count(),
+            1,
+            "{text}"
+        );
+        let last_get = lit
+            .code
+            .iter()
+            .rposition(|i| i.op == Opcode::GetField)
+            .unwrap();
+        let drop_pc = lit
+            .code
+            .iter()
+            .position(|i| i.op == Opcode::DropLocal)
+            .unwrap();
+        assert_eq!(drop_pc, last_get + 1, "{text}");
+
+        // 2. Borrow redirects SetField & GetField on alias without extra Mov.
+        let borrow_set =
+            compile_fn("function f(x,y){let a={x:x,y:y};let b=a;b.x=y;return a.x===b.y} f(1,2)");
+        let text = disassemble(&borrow_set, &mut key_placeholder);
+        assert!(
+            !borrow_set.code.iter().any(|i| i.op == Opcode::Mov),
+            "{text}"
+        );
+        assert_eq!(
+            borrow_set
+                .code
+                .iter()
+                .filter(|i| i.op == Opcode::DropLocal)
+                .count(),
+            1,
+            "{text}"
+        );
+
+        // 3. Overwriting parameter `p = { x: p.x, y: p.y }`: Move must NOT
+        //    retarget NewObjectLit into p0 before p.x / p.y are read.
+        let param_clobber =
+            compile_fn("function f(p){p={x:p.x,y:p.y};return p.x===p.y} f({x:1,y:1})");
+        let text = disassemble(&param_clobber, &mut key_placeholder);
+        let lit_pc = param_clobber
+            .code
+            .iter()
+            .position(|i| i.op == Opcode::NewObjectLit)
+            .unwrap();
+        let lit_reg = param_clobber.code[lit_pc].a;
+        assert_ne!(
+            lit_reg, 1,
+            "must not clobber p0 before reading p.x:\n{text}"
+        );
+        assert_eq!(
+            param_clobber
+                .code
+                .iter()
+                .filter(|i| i.op == Opcode::DropLocal)
+                .count(),
+            1,
+            "{text}"
+        );
+
+        // 4. Earlier DropLocal (without offsetting Move deletion) strictly
+        //    shifts a later escaping NewObjectLit; FinishObjectLit.imm must
+        //    remap to the new creator PC.
+        let mut b = CodeBuilder::new();
+        b.raw(Insn::new(Opcode::NewObject, 1, 0, 0, 0));
+        b.raw(Insn::new(Opcode::NewObjectLit, 2, 0, u8::MAX, 2));
+        b.raw(Insn::new(Opcode::InitField, 2, 3, 0, 7));
+        b.raw(Insn::new(Opcode::InitField, 2, 4, 1, 8));
+        b.raw(Insn::new(Opcode::FinishObjectLit, 2, 0, 0, 1));
+        b.raw(Insn::new(Opcode::Return, 2, 0, 0, 0));
+        let mut shifted = b.finish(UnitLayout {
+            register_count: 5,
+            ..Default::default()
+        });
+        optimize(&mut shifted);
+        let text = disassemble(&shifted, &mut key_placeholder);
+        let drop_pc = shifted
+            .code
+            .iter()
+            .position(|i| i.op == Opcode::DropLocal)
+            .unwrap();
+        let lit_pc = shifted
+            .code
+            .iter()
+            .position(|i| i.op == Opcode::NewObjectLit)
+            .unwrap();
+        let fin_pc = shifted
+            .code
+            .iter()
+            .position(|i| i.op == Opcode::FinishObjectLit)
+            .unwrap();
+        assert_eq!(drop_pc, 1, "{text}");
+        assert_eq!(lit_pc, 2, "NewObjectLit must shift from PC 1 to 2:\n{text}");
+        assert_eq!(
+            shifted.code[fin_pc].imm, 2,
+            "FinishObjectLit.imm must remap 1 -> 2:\n{text}"
+        );
+        let mut store = CodeStore::default();
+        store.publish(shifted).unwrap();
+
+        // 5. Duplicate key literal uses NewObject + multi-DefineField and retires.
+        let dup = compile_fn("function f(x,y){let a={x:x,x:y,z:1};a.x=3;return a.x===a.z} f(1,2)");
+        let text = disassemble(&dup, &mut key_placeholder);
+        assert!(dup.code.iter().any(|i| i.op == Opcode::NewObject), "{text}");
+        assert_eq!(
+            dup.code
+                .iter()
+                .filter(|i| i.op == Opcode::DropLocal)
+                .count(),
+            1,
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn p3_counterexamples_fall_back_to_gc_without_drop() {
+        for source in [
+            // Missing property write (can invoke inherited Object.prototype setter).
+            "function f(){let a={};a.x=1;return a.x} f()",
+            "function f(){let a={x:1,y:2};a.z=3;return a.x} f()",
+            // Missing property read (can invoke inherited Object.prototype getter).
+            "function f(){let a={x:1,y:2};return a.z} f()",
+            // Self-store and alias self-store.
+            "function f(){let a={x:1,y:2};a.x=a;return a.y} f()",
+            "function f(){let a={x:1,y:2};let b=a;a.x=b;return a.y} f()",
+            // Heap escape into external object.
+            "function f(out){let a={x:1,y:2};out.k=a;return a.x} f({})",
+            // Prototype setter, __proto__ literal, accessor, index key, computed key, delete.
+            "function f(p){let a={x:1,y:2};a.__proto__=p;return a.x} f(null)",
+            "function f(p){let a={__proto__:p,x:1};return a.x} f(null)",
+            "function f(){let a={get x(){return 1},y:2};return a.x} f()",
+            "function f(){let a={0:1,x:2};return a.x} f()",
+            "function f(k){let a={[k]:1,x:2};return a.x} f('a')",
+            "function f(){let a={x:1,y:2};delete a.x;return a.y} f()",
+            // >16 distinct fields reading the 17th untracked field.
+            "function f(){let a={f0:0,f1:1,f2:2,f3:3,f4:4,f5:5,f6:6,f7:7,f8:8,f9:9,f10:10,f11:11,f12:12,f13:13,f14:14,f15:15,f16:16};return a.f16} f()",
+        ] {
+            let unit = compile_fn(source);
+            let text = disassemble(&unit, &mut key_placeholder);
+            assert!(
+                !unit.code.iter().any(|i| i.op == Opcode::DropLocal),
+                "counterexample must stay on GC for {source}:\n{text}"
+            );
+        }
     }
 }
