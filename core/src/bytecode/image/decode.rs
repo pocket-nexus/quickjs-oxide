@@ -281,9 +281,7 @@ impl<'a> ScriptImage<'a> {
         drop(templates);
         drop(values);
         drop(children);
-        heap.pinned_atoms
-            .try_reserve_exact(self.key_count.min(heap.held_atoms.len()))
-            .map_err(|_| HeapError::OutOfMemory)?;
+        heap.reserve_image_pins(&atoms[..self.key_count])?;
         if !defer_caches {
             // Appending all sites is the upper bound, even when a collection
             // makes previously used entries available.

@@ -287,7 +287,13 @@ pub(crate) fn add_stack_at(
             }
         }
     }
-    let text = cx.heap.alloc_string(&text)?;
+    // Startup preallocates the OOM error without a running frame. Reuse
+    // the realm's empty atom so image keys can extend the pinned prefix.
+    let text = if text.is_empty() {
+        cx.realm.names.empty
+    } else {
+        cx.heap.alloc_string(&text)?
+    };
     let key = Names::key(cx.realm.names.stack);
     cx.heap.add_property(
         object,

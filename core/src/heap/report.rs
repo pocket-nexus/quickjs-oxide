@@ -215,7 +215,7 @@ impl Heap {
             atom_capacity: self.atoms.capacity(),
             atom_bytes: self.atoms.bytes(),
             shape_table_bytes: self.shape_roots.allocation_size() + self.prototype_bytes(),
-            pinned_atoms: self.pinned_atoms.len(),
+            pinned_atoms: self.pinned_prefix as usize + self.pinned_atoms.len(),
             code: CodeReport {
                 dynamic_units: self.code.len(),
                 dynamic_bytes: self.code.live_bytes(),

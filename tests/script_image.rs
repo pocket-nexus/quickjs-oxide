@@ -454,6 +454,24 @@ fn one_image_relocates_in_two_realms_with_distinct_keys_and_children() {
 }
 
 #[test]
+fn a_fresh_image_extends_the_permanent_atom_prefix_without_a_root_per_key() {
+    let mut rt = Runtime::with_config(oxide_core::RuntimeConfig::low_memory()).unwrap();
+    let before = rt.memory_report();
+    let fields = (0..128)
+        .map(|i| format!("field{i}: {i},"))
+        .collect::<String>();
+    let source = format!("({{{fields}}}).field42");
+    let image = compile_script_image(source.as_bytes(), "keys.js").unwrap();
+    let script = rt.load_image(&image).unwrap();
+    let loaded = rt.memory_report();
+    assert!(loaded.pinned_atoms >= before.pinned_atoms + 128);
+    assert_eq!(loaded.roots_and_jobs_bytes, before.roots_and_jobs_bytes);
+    assert_eq!(rt.run_script(script), Ok(Value::int32(42)));
+    rt.run_gc();
+    rt.heap_mut().verify();
+}
+
+#[test]
 fn compact_loading_releases_staging_roots_but_keeps_the_hosts_roots() {
     let mut rt = Runtime::with_config(oxide_core::RuntimeConfig::low_memory()).unwrap();
     let host = Value::object(rt.new_object().unwrap());

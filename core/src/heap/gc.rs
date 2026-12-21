@@ -570,6 +570,9 @@ impl Heap {
                 .iter()
                 .map(|frame| Value::object(frame.function)),
         );
+        for index in 0..self.pinned_prefix {
+            self.strings.mark(index);
+        }
         for &id in self.pinned_atoms.iter().chain(&self.held_atoms) {
             self.strings.mark(id.0);
         }

@@ -148,12 +148,14 @@ pub struct Heap {
     pub(crate) atoms: AtomTable,
     /// What [`Heap::intern`] does with the atoms it returns.
     pub(crate) atom_mode: AtomMode,
-    /// The atoms interned in [`AtomMode::Pin`]: roots for the heap's
-    /// lifetime.
-    pub(crate) pinned_atoms: Vec<StringId>,
+    /// The first strings of a realm are all permanent atoms. Keep their
+    /// exclusive end instead of allocating a root vector for every name.
+    pinned_prefix: u32,
+    /// Permanent atoms outside the dense prefix, possibly out of order.
+    pinned_atoms: Vec<StringId>,
     /// The atoms interned in [`AtomMode::Hold`]: roots until the
     /// compilation that interned them ends.
-    pub(crate) held_atoms: Vec<StringId>,
+    held_atoms: Vec<StringId>,
     /// The code units compiled at run time.
     pub(crate) code: code::DynamicUnits,
     /// The regular-expression programs, by `RegExp` object payload.
@@ -246,6 +248,7 @@ impl Heap {
             payloads: PayloadArenas::default(),
             atoms: AtomTable::default(),
             atom_mode: AtomMode::Pin,
+            pinned_prefix: 0,
             pinned_atoms: Vec::new(),
             held_atoms: Vec::new(),
             code: code::DynamicUnits::default(),
@@ -1437,8 +1440,34 @@ impl Heap {
         debug_assert!(record.is_atom, "pinning a string that is not an atom");
         if record.keep != AtomKeep::Pinned {
             record.keep = AtomKeep::Pinned;
-            self.pinned_atoms.push(id);
+            if id.0 == self.pinned_prefix {
+                self.pinned_prefix += 1;
+            } else {
+                self.pinned_atoms.push(id);
+            }
         }
+    }
+
+    /// Preflight pinning held image keys in publication order. A fresh
+    /// realm normally needs no allocation. At a gap, reserve for every
+    /// remaining key that might require a separate root. No atom becomes
+    /// permanent until the whole image has been admitted.
+    pub(crate) fn reserve_image_pins(&mut self, keys: &[StringId]) -> Result<(), HeapError> {
+        let mut prefix = self.pinned_prefix;
+        for (index, &key) in keys.iter().enumerate() {
+            if key.0 < prefix || self.strings.get(key.0).keep == AtomKeep::Pinned {
+                continue;
+            }
+            if key.0 != prefix {
+                let remaining = (keys.len() - index).min(self.held_atoms.len());
+                return self
+                    .pinned_atoms
+                    .try_reserve_exact(remaining)
+                    .map_err(|_| HeapError::OutOfMemory);
+            }
+            prefix += 1;
+        }
+        Ok(())
     }
 
     /// Sets how [`Heap::intern`] keeps its atoms; returns the mode before.
