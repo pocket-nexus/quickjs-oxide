@@ -29,9 +29,36 @@ fn pending(runtime: &Runtime, object: ObjectId, key: PropertyKey) -> bool {
 }
 
 #[test]
-fn lazy_is_independent_of_growth_and_only_a_value_read_resolves_a_method() {
+fn low_memory_defers_methods_without_changing_the_default_realm() {
+    let normal = RuntimeConfig::default();
+    let low = RuntimeConfig::low_memory();
+    assert!(!normal.lazy_builtins);
+    assert!(!RuntimeConfig::from(low.options).lazy_builtins);
+    assert!(low.lazy_builtins);
+    let eager = Runtime::with_config(low.with_lazy_builtins(false)).unwrap();
+    let mut runtime = Runtime::with_config(low).unwrap();
+    let initial = runtime.memory_report();
+    assert!(initial.functions.live < eager.memory_report().functions.live);
+    assert!(initial.reserved_bytes() < eager.memory_report().reserved_bytes());
+
+    let object = math(&mut runtime);
+    let abs = key(&mut runtime, "abs");
+    let floor = key(&mut runtime, "floor");
+    assert!(pending(&runtime, object, abs));
+    let first = runtime.get(object, abs, Value::object(object)).unwrap();
+    assert!(runtime.is_callable(first));
+    assert_eq!(runtime.get(object, abs, Value::object(object)), Ok(first));
+    assert!(pending(&runtime, object, floor));
+    assert_eq!(
+        runtime.memory_report().functions.live,
+        initial.functions.live + 1
+    );
+}
+
+#[test]
+fn explicit_options_override_the_preset_and_only_a_value_read_resolves_a_method() {
     for config in [RuntimeConfig::default(), RuntimeConfig::low_memory()] {
-        let mut eager = Runtime::with_config(config).unwrap();
+        let mut eager = Runtime::with_config(config.with_lazy_builtins(false)).unwrap();
         let object = math(&mut eager);
         let abs = key(&mut eager, "abs");
         assert!(!pending(&eager, object, abs));
@@ -77,7 +104,7 @@ fn lazy_is_independent_of_growth_and_only_a_value_read_resolves_a_method() {
 
 #[test]
 fn a_failed_first_read_leaves_the_method_retryable_and_replacement_needs_no_function() {
-    let mut config = RuntimeConfig::low_memory().with_lazy_builtins(true);
+    let mut config = RuntimeConfig::low_memory();
     config.options.heap.max_bytes = 1;
     assert!(matches!(
         Runtime::with_config(config),
@@ -127,8 +154,7 @@ fn a_failed_first_read_leaves_the_method_retryable_and_replacement_needs_no_func
 
 #[test]
 fn a_table_does_not_root_its_holder_or_methods() {
-    let mut runtime =
-        Runtime::with_config(RuntimeConfig::low_memory().with_lazy_builtins(true)).unwrap();
+    let mut runtime = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
     let global = runtime.global_object();
     let name = key(&mut runtime, "Math");
     let object = math(&mut runtime);

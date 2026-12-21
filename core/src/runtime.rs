@@ -389,8 +389,9 @@ impl From<RuntimeOptions> for RuntimeConfig {
 }
 
 impl RuntimeConfig {
-    /// Opt in to smaller growth steps and more frequent collection.
-    /// The heap cap and stack limits keep their defaults.
+    /// Defer large builtin method tables, grow storage in smaller steps and
+    /// collect more frequently. The heap cap and stack limits keep their
+    /// defaults. Use `with_lazy_builtins(false)` for eager method creation.
     pub fn low_memory() -> Self {
         Self {
             options: RuntimeOptions {
@@ -399,15 +400,15 @@ impl RuntimeConfig {
                 ..RuntimeOptions::default()
             },
             compact_growth: true,
-            lazy_builtins: false,
+            lazy_builtins: true,
         }
     }
 
     /// Keep large method lists in read-only storage. The keys and attributes
     /// are installed in order, but reading a deferred method or its complete
     /// descriptor can allocate a function and throw out of memory. The
-    /// function is local to this runtime. Off by default, independently of
-    /// [`Self::low_memory`].
+    /// function is local to this runtime. Enabled by [`Self::low_memory`]
+    /// and off in the default configuration.
     #[must_use]
     pub const fn with_lazy_builtins(mut self, enabled: bool) -> Self {
         self.lazy_builtins = enabled;

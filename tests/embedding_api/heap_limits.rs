@@ -5,7 +5,7 @@ use quickjs_oxide::engine::api::core::{Context, Runtime, RuntimeConfig, Value};
 const CAP: usize = 256 << 10;
 
 fn capped() -> (Runtime, Context) {
-    let mut config = RuntimeConfig::low_memory().with_lazy_builtins(true);
+    let mut config = RuntimeConfig::low_memory();
     config.options.heap.max_bytes = CAP;
     let runtime = Runtime::try_with_config(config).unwrap();
     let context = runtime.context();

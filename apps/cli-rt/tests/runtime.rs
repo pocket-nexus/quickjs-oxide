@@ -46,6 +46,18 @@ fn jobs_and_args_precede_completion() {
 }
 
 #[test]
+fn low_memory_defers_builtin_methods_before_loading_the_image() {
+    let bytes = compile_script_image(b"Math.abs(-42)", "lazy.js").unwrap();
+    let out = run(
+        "lazy",
+        &bytes,
+        &["--heap-cap-kib", "128", "--low-memory", "--print-result"],
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"42\n");
+}
+
+#[test]
 fn no_fallback_on_source_or_damage() {
     let mut image = compile_script_image(b"print('never ran')", "bad.js").unwrap();
     *image.last_mut().unwrap() ^= 1;

@@ -1022,7 +1022,7 @@ fn a_small_heap_runs_js_with_compact_growth_even_at_the_default_gc_budget() {
     use quickjs_oxide::engine::api::core::RuntimeConfig;
 
     let cap = 160 << 10;
-    let mut gc_only = RuntimeConfig::low_memory();
+    let mut gc_only = RuntimeConfig::low_memory().with_lazy_builtins(false);
     gc_only.options.heap.max_bytes = cap;
     gc_only.compact_growth = false;
     assert!(matches!(

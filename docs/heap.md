@@ -169,18 +169,22 @@ The defaults are a 1 MiB minimum heap and growth 2. Under `GcPolicy::Manual` of 
 | minimum heap | `min_heap` (1 MiB) | `--min-heap-mib N` or `--min-heap-kib N` |
 | growth | `growth` (2.0) | `--gc-growth F` (positive and finite) |
 
-`RuntimeConfig::low_memory()` and `qjs --low-memory` select compact growth, a 128 KiB floor and a growth factor of 0.5. Set `compact_growth` alone or pass `--compact-growth` to keep the default collection policy. The cap is independent of both settings and covers only the engine's heap accounting.
+`RuntimeConfig::low_memory()` and `qjs --low-memory` select lazy builtin methods, compact growth, a 128 KiB floor and a growth factor of 0.5. Set `compact_growth` alone or pass `--compact-growth` to keep the default collection policy. The cap is independent of both settings and covers only the engine's heap accounting.
 
 ### Lazy builtin methods
 
-`RuntimeConfig::with_lazy_builtins(true)` and `qjs --lazy-builtins` opt in
-independently of the growth policy. A small embedder can combine the two.
+The low-memory preset defers large method lists. For eager functions with
+the same growth policy, use `RuntimeConfig::low_memory().with_lazy_builtins(false)`
+or `--low-memory --no-lazy-builtins`. To defer methods with the default
+growth policy, use `RuntimeConfig::default().with_lazy_builtins(true)` or
+`--lazy-builtins`. Both `qjs` and `qjs-rt` honor the explicit option in
+either order relative to the preset.
 
 ```rust
 use oxide_core::{HeapError, Runtime, RuntimeConfig};
 
 fn start() -> Result<Runtime, HeapError> {
-    let mut config = RuntimeConfig::low_memory().with_lazy_builtins(true);
+    let mut config = RuntimeConfig::low_memory();
     config.options.heap.max_bytes = 128 << 10;
     Runtime::with_config(config)
 }
