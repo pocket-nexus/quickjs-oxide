@@ -330,3 +330,53 @@ fn edge_check_reports_a_frame_running_another_functions_bytecode() {
     heap.vm.frames[0] = frame(functions[0], other, 1);
     heap.verify_edges();
 }
+
+#[cfg(feature = "precise-rc")]
+#[test]
+fn retirement_only_credits_the_current_nominal_charge() {
+    let mut heap = Heap::default();
+    // Keep the same collection count in the stress build so this tests
+    // quarantine independently of the collection-count guard.
+    #[cfg(feature = "gc-stress")]
+    {
+        heap.gc.stress = false;
+    }
+    // Three named properties are charged as three values but stored in
+    // four slots. Keep a separate live allocation in the same epoch.
+    let symbol = heap.alloc_symbol(None, true).unwrap();
+    heap.roots().push(Value::symbol(symbol));
+    let other = heap.gc.allocated;
+    let epoch = heap.gc.stats.collections;
+    let charge = Need {
+        objects: 1,
+        values: [3, 0],
+        ..Need::default()
+    }
+    .nominal_bytes();
+    let id = heap.alloc_object(ObjectKind::Ordinary, None, 3).unwrap();
+    let slots = heap.header(id).slots();
+    assert_eq!(slots.len, 4);
+    heap.values.free(slots);
+    heap.objects.retire(id.index());
+    assert_eq!(heap.gc.stats.collections, epoch);
+    heap.gc.retire_local(epoch, 3);
+    if cfg!(feature = "gc-stress") {
+        assert_eq!(heap.gc.allocated, other + charge);
+        assert_eq!(heap.report().retired_since_gc, 0);
+    } else {
+        assert_eq!(heap.gc.allocated, other);
+        heap.set_gc_manual(true);
+        heap.set_gc_manual(false);
+        let report = heap.report();
+        assert_eq!(report.allocated_since_gc, other + charge);
+        assert_eq!(report.retired_since_gc, charge);
+    }
+    heap.collect();
+    let symbol = heap.alloc_symbol(None, true).unwrap();
+    heap.roots().push(Value::symbol(symbol));
+    let current = heap.gc.allocated;
+    heap.gc.retire_local(epoch, 3);
+    assert_eq!(heap.gc.allocated, current);
+    assert_eq!(heap.report().retired_since_gc, 0);
+    heap.verify();
+}

@@ -24,6 +24,8 @@ pub mod native;
 pub(crate) mod number;
 pub(crate) mod object;
 pub(crate) mod ops;
+#[cfg(feature = "precise-rc")]
+pub(crate) mod precise_rc;
 pub(crate) mod print;
 pub(crate) mod property;
 pub(crate) mod proxy;

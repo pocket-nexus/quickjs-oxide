@@ -380,6 +380,9 @@ pub struct RuntimeConfig {
     /// Reserve inline caches for each image function on its first call.
     /// Source compilation and explicit unit publication are unaffected.
     pub lazy_image_caches: bool,
+    /// Local strong-slot tracking. Disabled unless explicitly configured.
+    #[cfg(feature = "precise-rc")]
+    pub precise_rc: crate::PreciseRcMode,
 }
 
 impl From<RuntimeOptions> for RuntimeConfig {
@@ -389,11 +392,21 @@ impl From<RuntimeOptions> for RuntimeConfig {
             compact_growth: false,
             lazy_builtins: false,
             lazy_image_caches: false,
+            #[cfg(feature = "precise-rc")]
+            precise_rc: crate::PreciseRcMode::Off,
         }
     }
 }
 
 impl RuntimeConfig {
+    /// Choose a fixed ownership policy for this runtime.
+    #[cfg(feature = "precise-rc")]
+    #[must_use]
+    pub const fn with_precise_rc(mut self, mode: crate::PreciseRcMode) -> Self {
+        self.precise_rc = mode;
+        self
+    }
+
     /// Defer builtin methods and image inline caches, grow storage in
     /// smaller steps and collect more frequently. The heap cap and stack
     /// limits keep their defaults.
@@ -407,6 +420,8 @@ impl RuntimeConfig {
             compact_growth: true,
             lazy_builtins: true,
             lazy_image_caches: true,
+            #[cfg(feature = "precise-rc")]
+            precise_rc: crate::PreciseRcMode::Off,
         }
     }
 
@@ -475,6 +490,10 @@ impl Runtime {
             .map_or(crate::host::Monotonic::NONE, |hooks| hooks.monotonic());
         let options = config.options;
         let mut heap = Heap::new(options.heap);
+        #[cfg(feature = "precise-rc")]
+        {
+            heap.precise_rc.mode = config.precise_rc;
+        }
         heap.gc.room.compact_growth = config.compact_growth;
         heap.gc.clock = clock;
         let reserved = heap.bytes();
@@ -1037,6 +1056,20 @@ impl Runtime {
             message: own_string(object, message).flatten(),
             stack: own_string(object, self.realm.names.stack).flatten(),
         })
+    }
+
+    /// Ownership events since this runtime was created. Does not trigger GC.
+    /// Returns `None` if built without `precise-rc-stats`.
+    #[cfg(feature = "precise-rc")]
+    pub fn precise_rc_stats(&self) -> Option<crate::PreciseRcStats> {
+        #[cfg(feature = "precise-rc-stats")]
+        {
+            Some(self.heap.precise_rc.stats)
+        }
+        #[cfg(not(feature = "precise-rc-stats"))]
+        {
+            None
+        }
     }
 
     /// What every part of the runtime holds, read without a collection. Its

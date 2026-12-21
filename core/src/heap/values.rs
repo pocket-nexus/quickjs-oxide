@@ -646,6 +646,30 @@ mod tests {
 
     use super::*;
 
+    #[cfg(feature = "precise-rc")]
+    #[test]
+    fn retirement_reuses_disjoint_ranges_without_allocation() {
+        let room = &mut Room::unbounded();
+        let mut heap = ValueHeap::new();
+        let a = heap.alloc_slots(1, room);
+        let b = heap.alloc_slots(1, room);
+        let c = heap.alloc_slots(1, room);
+        heap.set(c, 0, Value::int32(42));
+        let bytes = heap.bytes();
+        heap.free(a);
+        heap.free(c);
+        assert_eq!(heap.used_slots(), 1);
+        heap.free(b);
+        assert_eq!(heap.bytes(), bytes);
+        assert_eq!(heap.used_slots(), 0);
+        for expected in [b, c, a] {
+            let slots = heap.alloc_slots(1, room);
+            assert_eq!(slots, expected);
+            assert!(heap.get(slots, 0).is_empty());
+        }
+        assert_eq!(heap.bytes(), bytes);
+    }
+
     #[test]
     fn classes_round_up_and_reuse() {
         let room = &mut Room::unbounded();

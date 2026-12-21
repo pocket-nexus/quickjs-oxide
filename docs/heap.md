@@ -163,6 +163,19 @@ charges the trigger.
 
 The safepoint charges each allocation's nominal bytes (record sizes, value-heap ranges at their class size, out-of-line bytes; shapes and validity cells are reserved for the cap but not charged) to a counter and collects when the counter reaches the threshold, so the bytes in use stay within the budget (publishing a dynamic unit charges its bytes to the same counter), and so does reserved memory while the free space matches the requests. Every growth step of an arena or the value heap is charged to the room the budget leaves above reserved memory; a step past it zeroes the threshold, so the next safepoint collects. A collection that leaves reserved memory above the budget raises the budget to one step (a quarter of the heap, between 64 KiB and 2 MiB) above it, so the heap grows by at most one step between collections. A cap also limits the reported budget, including the initial budget. The nominal allocation threshold stays independent of the cap to avoid collecting on every allocation when the live set is close to the limit.
 
+With [local reference counting](proposals/0001-precise-rc.md) enabled,
+a successful early release removes the original nominal charge for the
+header and named slots from the trigger. The physical slot range can be
+larger than that charge. A collection since allocation, a failed release
+or stress quarantine prevents the credit. Reserved storage, the heap cap,
+growth steps and the stress schedule retain their independent checks.
+
+`MemoryReport::allocated_since_gc` still includes all nominal allocations.
+The feature also exposes `retired_since_gc`, the amount credited against
+the trigger. Both reported totals saturate at the target word size. An
+actual collection resets the counters. Switching the GC policy preserves
+them.
+
 The defaults are a 1 MiB minimum heap and growth 2. Under `GcPolicy::Manual` of the embedding API the threshold and the room are unbounded: collections happen only at the cap and when the embedder calls `run_gc`.
 
 | Setting | `RuntimeOptions` | `qjs` |

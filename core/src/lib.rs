@@ -38,4 +38,6 @@ pub use value::{
     BigIntId, BytecodeId, Kind, ObjectId, ScopeId, ShapeId, StringId, SymbolId, ValidityCellId,
     Value,
 };
+#[cfg(feature = "precise-rc")]
+pub use vm::precise_rc::{PreciseRcMode, PreciseRcStats};
 pub use vm::{ErrorKind, Output, Throw};
