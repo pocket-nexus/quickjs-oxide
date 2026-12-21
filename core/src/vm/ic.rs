@@ -110,10 +110,20 @@ pub const MEGA_TAG: u32 = NONE - 3;
 pub const LENGTH_TAG: u32 = NONE - 4;
 /// Entries a polymorphic site probes, in order, on the out-of-line path.
 pub const POLY: usize = 4;
-/// Entries of the table megamorphic `GetField` sites share: a direct-mapped
-/// cache keyed by receiver shape and property key, as V8's megamorphic stub
-/// cache is.
+/// Maximum entries of the direct-mapped table megamorphic `GetField` sites
+/// share. The default policy reserves this many entries on the first fill.
 pub const MEGA_ENTRIES: usize = 4096;
+const COMPACT_MEGA_ENTRIES: usize = 256;
+/// Allow isolated collisions without permanently doubling the table.
+const MEGA_COLLISIONS: u8 = 64;
+const EMPTY_MEGA: (u32, u32, IcEntry) = (EMPTY_TAG, NONE, IcEntry::EMPTY);
+
+/// The full-size bucket. Smaller tables use a prefix of its bits.
+#[inline]
+fn mega_bucket(shape: u32, key: u32) -> usize {
+    let hash = shape.wrapping_mul(0x9E37_79B9) ^ key.wrapping_mul(0x85EB_CA6B);
+    (hash >> (u32::BITS - MEGA_ENTRIES.ilog2())) as usize
+}
 
 impl IcEntry {
     pub const EMPTY: IcEntry = IcEntry {
@@ -269,6 +279,9 @@ pub struct IcStore {
     /// The megamorphic table: `(shape, key)` and a `GetField` entry for that
     /// shape; empty until a site goes megamorphic.
     mega: Vec<(u32, u32, IcEntry)>,
+    /// Conflicts that a larger table could resolve since the last growth
+    /// attempt or collection.
+    mega_collisions: u8,
     #[cfg(any(feature = "ic-stats", debug_assertions))]
     stats: IcStats,
 }
@@ -403,17 +416,46 @@ impl Heap {
     }
 
     pub(crate) fn record_mega(&mut self, key: u32, fill: IcEntry) -> bool {
-        if self.ics.mega.is_empty() {
-            let table = Growth::for_len(&self.ics.mega, MEGA_ENTRIES);
-            if table.bytes > self.remaining_bytes() || table.reserve(&mut self.ics.mega).is_err() {
+        let bucket = mega_bucket(fill.w0, key);
+        let len = self.ics.mega.len();
+        if len == 0 {
+            let initial = if self.gc.room.compact_growth {
+                COMPACT_MEGA_ENTRIES
+            } else {
+                MEGA_ENTRIES
+            };
+            if !self.grow_mega(initial) {
                 return false;
             }
-            self.ics
-                .mega
-                .resize(MEGA_ENTRIES, (EMPTY_TAG, NONE, IcEntry::EMPTY));
+        } else if len < MEGA_ENTRIES && self.ics.mega_needs_growth(bucket) {
+            // If optional growth fails, replace the old bucket as usual.
+            self.grow_mega(len * 2);
         }
-        let index = IcStore::mega_index(fill.w0, key);
+        let index = self.ics.mega_index(bucket);
         self.ics.mega[index] = (fill.w0, key, fill);
+        true
+    }
+
+    /// A fill holds weak guards, so it cannot collect. Reserve only the
+    /// additional space and split each old bucket in place.
+    fn grow_mega(&mut self, target: usize) -> bool {
+        let old = self.ics.mega.len();
+        debug_assert!(old == 0 || target == old * 2);
+        let growth = Growth::for_len(&self.ics.mega, target);
+        if growth.bytes > self.remaining_bytes() || growth.reserve(&mut self.ics.mega).is_err() {
+            return false;
+        }
+        self.ics.mega.resize(target, EMPTY_MEGA);
+        // One more hash bit maps i to 2i or 2i + 1. Moving backwards
+        // keeps every unread entry intact, including bucket zero.
+        for i in (0..old).rev() {
+            let (shape, key, entry) = core::mem::replace(&mut self.ics.mega[i], EMPTY_MEGA);
+            if entry.is_filled() {
+                let next = self.ics.mega_index(mega_bucket(shape, key));
+                debug_assert_eq!(next / 2, i);
+                self.ics.mega[next] = (shape, key, entry);
+            }
+        }
         true
     }
 }
@@ -674,16 +716,31 @@ impl IcStore {
         }
     }
 
+    /// Scale the full-size bucket to the current power-of-two length.
+    /// An empty table gives index zero, which `get` treats as a miss.
     #[inline]
-    fn mega_index(shape: u32, key: u32) -> usize {
-        let hash = shape.wrapping_mul(0x9E37_79B9) ^ key.wrapping_mul(0x85EB_CA6B);
-        (hash >> 20) as usize & (MEGA_ENTRIES - 1)
+    fn mega_index(&self, bucket: usize) -> usize {
+        bucket * self.mega.len() / MEGA_ENTRIES
+    }
+
+    fn mega_needs_growth(&mut self, bucket: usize) -> bool {
+        let (shape, key, entry) = self.mega[self.mega_index(bucket)];
+        if !entry.is_filled() || mega_bucket(shape, key) == bucket {
+            return false;
+        }
+        self.mega_collisions += 1;
+        if self.mega_collisions < MEGA_COLLISIONS {
+            return false;
+        }
+        self.mega_collisions = 0;
+        true
     }
 
     /// The megamorphic table's entry for a receiver shape and a key.
     #[inline]
     pub(crate) fn mega_entry(&self, shape: u32, key: u32) -> Option<IcEntry> {
-        let &(entry_shape, entry_key, entry) = self.mega.get(Self::mega_index(shape, key))?;
+        let index = self.mega_index(mega_bucket(shape, key));
+        let &(entry_shape, entry_key, entry) = self.mega.get(index)?;
         (entry_shape == shape && entry_key == key).then_some(entry)
     }
 
@@ -839,13 +896,15 @@ impl IcStore {
         }
         // A megamorphic entry is also keyed by its property key, whose atom
         // index a dead atom gives up.
-        for (_, key, entry) in &mut self.mega {
+        self.mega_collisions = 0;
+        for row in &mut self.mega {
+            let (_, key, entry) = *row;
             if entry.is_filled()
-                && !records(IcKind::Get, *entry)
-                    .chain(key_atom(*key))
+                && !records(IcKind::Get, entry)
+                    .chain(key_atom(key))
                     .all(&mut live)
             {
-                *entry = IcEntry::EMPTY;
+                *row = EMPTY_MEGA;
                 cleared += 1;
             }
         }
@@ -921,6 +980,70 @@ mod tests {
         store.prepare_sites(sites, true, usize::MAX).unwrap();
         store.reserve(&unit, true);
         unit
+    }
+
+    /// Synthetic weak guards for an exact full-table bucket.
+    fn mega_fill(key: u32, bucket: usize) -> IcEntry {
+        let shape = (0..65_536)
+            .find(|&shape| mega_bucket(shape, key) == bucket)
+            .unwrap();
+        IcEntry {
+            w0: shape,
+            w1: 7,
+            w2: 3,
+            w3: 42,
+        }
+    }
+
+    #[test]
+    fn compact_mega_splits_preserve_weak_guards_until_pruned() {
+        let mut heap = Heap::default();
+        heap.gc.room.compact_growth = true;
+        let first = mega_fill(1, 0);
+        let last = mega_fill(2, MEGA_ENTRIES - 1);
+        assert!(heap.record_mega(1, first));
+        assert!(heap.record_mega(2, last));
+        // These collide until the final split, when both must survive.
+        let a = mega_fill(3, 32);
+        let b = mega_fill(3, 33);
+        assert!(heap.record_mega(3, a));
+        for size in [512, 1024, 2048, 4096] {
+            for i in 0..MEGA_COLLISIONS {
+                assert!(heap.record_mega(3, if i % 2 == 0 { b } else { a }));
+            }
+            assert_eq!(heap.ics.mega.len(), size);
+            assert_eq!(heap.ics.mega_entry(first.w0, 1), Some(first));
+            assert_eq!(heap.ics.mega_entry(last.w0, 2), Some(last));
+        }
+        assert_eq!(heap.ics.mega_entry(a.w0, 3), Some(a));
+        assert_eq!(heap.ics.mega_entry(b.w0, 3), Some(b));
+        assert_eq!(heap.ics.prune(|r| r != Record::Atom(1)), 1);
+        assert_eq!(heap.ics.mega_entry(first.w0, 1), None);
+        assert_eq!(heap.ics.prune(|r| r != Record::Cell(42)), 3);
+        assert_eq!(heap.ics.named_records().count(), 0);
+    }
+
+    #[test]
+    fn compact_mega_only_counts_resolvable_conflicts_between_collections() {
+        let mut heap = Heap::default();
+        heap.gc.room.compact_growth = true;
+        let a = mega_fill(1, 0);
+        let alias = mega_fill(2, 0);
+        let b = mega_fill(1, 1);
+        for _ in 0..MEGA_COLLISIONS {
+            assert!(heap.record_mega(1, a));
+            assert!(heap.record_mega(1, IcEntry { w3: 43, ..a }));
+            assert!(heap.record_mega(2, alias));
+        }
+        assert_eq!(heap.ics.mega_collisions, 0);
+        for _ in 0..2 {
+            for i in 0..MEGA_COLLISIONS - 1 {
+                assert!(heap.record_mega(1, if i % 2 == 0 { b } else { a }));
+            }
+            assert_eq!(heap.ics.mega.len(), COMPACT_MEGA_ENTRIES);
+            heap.ics.prune(|_| true);
+            assert_eq!(heap.ics.mega_collisions, 0);
+        }
     }
 
     #[test]

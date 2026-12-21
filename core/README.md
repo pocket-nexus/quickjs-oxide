@@ -341,8 +341,12 @@ and caches.
 - A prototype hit on a dictionary-mode holder is cached: any change to a
   prototype clears the cell, dictionary or not. A dictionary-mode receiver
   is not cached.
-- A megamorphic `GetField` site probes a shared table of 4,096 entries,
-  keyed by receiver shape and property key, and fills it from its misses.
+- A megamorphic `GetField` site probes a shared table keyed by receiver
+  shape and property key. The first cacheable fill reserves 4,096 entries
+  by default. With `compact_growth`, including `RuntimeConfig::low_memory()`,
+  it starts at 256 entries (6 KiB) and doubles on repeated collisions up
+  to 4,096 entries (96 KiB). If the heap cap prevents growth, reads keep
+  using the existing table.
 - The `ic-stats` counters exist with the feature and in debug builds, so
   tests see hits. `Runtime::ic_report` prints them, and `qjs --ic-stats`
   (CLI feature `ic-stats`) prints the report to stderr at exit.
