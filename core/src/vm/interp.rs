@@ -116,6 +116,7 @@ fn prepare_frame(
     let end = base + unit.register_count as usize;
     let vm = &mut cx.heap.vm;
     if vm.poll > 1
+        && unit.ic_base().is_some()
         && end + SPAN <= vm.registers.len()
         && !(unit.has(flags::ARGUMENTS) && argc > parameters)
     {
@@ -147,12 +148,20 @@ fn prepare_frame_slow(
     this: Value,
     function: ObjectId,
 ) -> Result<u32, Throw> {
-    cx.heap.vm.registers[base] = this;
     let poll = &mut cx.heap.vm.poll;
     *poll -= 1;
     if *poll == 0 {
         error::poll_interrupts(cx)?;
     }
+    if unit.ic_base().is_none() {
+        // The caller still roots the arguments and new.target in the
+        // register file. The frame does not yet root the callee or a
+        // freshly constructed receiver. Leave the range pending on OOM.
+        cx.heap
+            .activate_image_caches(unit, &[Value::object(function), this])
+            .map_err(|err| error::heap_error(cx, err))?;
+    }
+    cx.heap.vm.registers[base] = this;
     let parameters = unit.parameter_count as usize;
     let registers_end = base + unit.register_count as usize;
     if unit.has(flags::ARGUMENTS) && argc > parameters {
@@ -369,7 +378,7 @@ fn rare_op(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: Insn) -> Resul
             let value = reg(cx, insn.a);
             let object = value.as_object().expect("a literal object");
             let creator = unit.code[insn.imm as usize];
-            let site = unit.ic_base as usize + creator.c as usize;
+            let site = unit.active_ic_base() + creator.c as usize;
             let shape = cx.heap.shape_of(object).index();
             if creator.c == FIELD_NO_SITE || cx.heap.ics.entry(site).w0 != shape {
                 let filled = creator.c != FIELD_NO_SITE
@@ -1547,7 +1556,7 @@ fn learn_receiver_size(cx: &mut Cx<'_>, done: &Frame) {
     if insn.op != Opcode::New {
         return;
     }
-    let site = unit.ic_base as usize + insn.imm as usize;
+    let site = unit.active_ic_base() + insn.imm as usize;
     let mut entry = cx.heap.ics.entries[site];
     if !entry.is_filled() || cx.heap.is_dictionary(receiver) {
         return;
@@ -2037,7 +2046,7 @@ fn special_call<'a>(
             } else {
                 (
                     insn.c as usize,
-                    Some(unit.ic_base as usize + insn.imm as usize),
+                    Some(unit.active_ic_base() + insn.imm as usize),
                 )
             };
             invoke::<true, false>(
@@ -2146,7 +2155,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
     set_unit!(entry.unit);
     let mut code: &[Insn] = &unit.code;
     let mut base = entry.base as usize;
-    let mut ic_base = unit.ic_base as usize;
+    let mut ic_base = unit.active_ic_base();
     let mut pc = start;
 
     macro_rules! window {
@@ -2173,7 +2182,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
             set_unit!(caller.unit);
             code = &unit.code;
             base = caller.base as usize;
-            ic_base = unit.ic_base as usize;
+            ic_base = unit.active_ic_base();
             raise_top(cx, frame_end(&caller, unit));
         }};
     }
@@ -2251,7 +2260,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     code = &unit.code;
                     base = $next_frame.base as usize;
 
-                    ic_base = unit.ic_base as usize;
+                    ic_base = unit.active_ic_base();
                     pc = 0;
                     regs = window!();
                     continue $dispatch;
@@ -3078,7 +3087,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                                                 code = &unit.code;
                                                 base = next_frame.base as usize;
 
-                                                ic_base = unit.ic_base as usize;
+                                                ic_base = unit.active_ic_base();
                                                 pc = 0;
                                                 regs = window!();
                                                 continue 'dispatch;
@@ -3271,7 +3280,7 @@ fn new_object_literal(cx: &mut Cx<'_>, unit: &CodeUnit, insn: Insn) -> Result<Va
         .alloc_object(ObjectKind::Ordinary, Some(prototype), count)
         .map_err(|error| error::heap_error(cx, error))?;
     // Allocation may collect and clear the weak shape. Read it afterwards.
-    let site = unit.ic_base as usize + insn.c as usize;
+    let site = unit.active_ic_base() + insn.c as usize;
     let entry = cx.heap.ics.entry(site);
     if insn.c != FIELD_NO_SITE && entry.is_filled() {
         cx.heap.objects.get_mut(object.0).shape = ShapeId(entry.w0);

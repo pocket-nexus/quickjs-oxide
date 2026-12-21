@@ -69,7 +69,7 @@ Rust re-enters JavaScript through `vm::call` and `vm::construct`: the receiver a
 
 Each cache site has one 16-byte `IcEntry` (`w0`–`w3`) in the `IcStore`. The store lives in the `Heap`, beside the register file, rather than in a `CodeUnit`: the loop holds the unit's code borrowed across every heap call, and the collector prunes every entry that names a dead shape, object or cell after each marking, before an index is recycled. Entries are weak.
 
-`CodeBuilder::finish` numbers a unit's sites: named-property and `NewObjectLit` sites first in instruction order (0 to 254 in `c`; the rest share the reserved site 255, which is never filled), then the global forms (`b | c << 8`), then `New` (`imm`). `Runtime::publish` reserves the unit's entries from its `ic_base`.
+`CodeBuilder::finish` numbers a unit's sites in instruction order within each group. Named-property and `NewObjectLit` sites come first (0 to 254 in `c`, with the rest sharing the reserved site 255, which is never filled), then the global forms (`b | c << 8`), then `New` (`imm`). `Runtime::publish` reserves the unit's entries. The [image loader](../code-images.md) can defer a range to first entry. After reservation, `CodeUnit::ic_base()` gives the offset for the lifetime of the unit.
 
 | Kind | Opcodes | Entry | Hit |
 | --- | --- | --- | --- |

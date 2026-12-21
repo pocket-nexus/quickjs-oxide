@@ -28,6 +28,7 @@ locations. Pass the same filename to reproduce the same unstripped bytes.
 `qjs-rt` provides native time, random state, `print` and `scriptArgs`. It
 drains jobs and reports uncaught exceptions and unhandled rejections with a
 failing exit status. It never retries a rejected file as JavaScript.
+`--low-memory` defers builtin methods and image inline caches.
 `--heap-cap-kib N` sets the managed heap limit. `--memory-report` reports
 the engine's accounting at exit. The driver reads the whole file, drops its
 input after loading and reserves the same worker stack as `qjs`. Firmware
@@ -98,6 +99,14 @@ installation returns `LoadError::Heap` and leaves no published units,
 permanent key pins or cache sites from that script. Temporary allocations
 can be reclaimed by GC. Executing the script is a separate operation that
 can throw after observable side effects.
+
+With `RuntimeConfig::low_memory()`, both loaders validate all cache operands
+but allocate each function's cache range only on its first call. Closures
+over the same function share that range. If the range cannot fit, entry
+fails with an out-of-memory error before the body runs. A later call can
+retry. Set `.with_lazy_image_caches(false)` to check all ranges at load
+time. That is the default outside the low-memory preset. Source compilation
+and explicit publication still reserve caches with the code.
 
 Ship only artifacts from a trusted compiler and publisher. The checksum
 detects accidental damage. The validator checks the VM's publication

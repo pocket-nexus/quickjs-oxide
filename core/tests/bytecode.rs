@@ -701,8 +701,14 @@ fn publication_reserves_cache_entries() {
     };
     let first = runtime.publish(unit(8, two)).unwrap();
     let second = runtime.publish(unit(8, two)).unwrap();
-    assert_eq!(runtime.code().get(first).ic_base as usize, before);
-    assert_eq!(runtime.code().get(second).ic_base as usize, before + 2);
+    assert_eq!(
+        runtime.code().get(first).ic_base().unwrap() as usize,
+        before
+    );
+    assert_eq!(
+        runtime.code().get(second).ic_base().unwrap() as usize,
+        before + 2
+    );
     assert_eq!(runtime.heap().ics().len(), before + 4);
     assert_eq!(runtime.heap().ics().filled(), 0);
 }

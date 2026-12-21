@@ -145,9 +145,10 @@ impl<'a> ScriptImage<'a> {
         // Use Hold, not Pin, while allocation can still fail. Every new atom
         // and constant is reachable during staging. None becomes permanent
         // if the heap refuses even the final bytecode or cache allocation.
+        let defer_caches = runtime.realm.lazy_image_caches;
         let mut compiler = runtime.transient_compiler();
         let mark = compiler.heap_mut().roots().mark();
-        let result = self.stage(&mut compiler, base as u32);
+        let result = self.stage(&mut compiler, base as u32, defer_caches);
         compiler.heap_mut().roots().truncate(mark);
         drop(compiler);
         let (function, atoms) = result?;
@@ -165,8 +166,10 @@ impl<'a> ScriptImage<'a> {
             runtime.heap.pin_atom(key);
         }
         link_keys(&mut self.code, atoms, self.key_count);
-        for stored in &mut self.code.units {
-            runtime.heap.ics.reserve(&mut stored.unit, false);
+        if !defer_caches {
+            for stored in &self.code.units {
+                runtime.heap.ics.reserve(&stored.unit, false);
+            }
         }
         if base == 0 {
             runtime.code = self.code;
@@ -180,6 +183,7 @@ impl<'a> ScriptImage<'a> {
         &mut self,
         compiler: &mut Compiler<'_>,
         base: u32,
+        defer_caches: bool,
     ) -> Result<(ObjectId, Vec<StringId>), HeapError> {
         let mut wide = Vec::new();
         let mut atoms = reserved(self.text.len())?;
@@ -262,7 +266,16 @@ impl<'a> ScriptImage<'a> {
         heap.pinned_atoms
             .try_reserve_exact(self.key_count.min(heap.held_atoms.len()))
             .map_err(|_| HeapError::OutOfMemory)?;
-        prepare_caches(heap, sites, function)?;
+        if !defer_caches {
+            // Appending all sites is the upper bound, even when a collection
+            // makes previously used entries available.
+            let end = heap
+                .ics
+                .len()
+                .checked_add(sites)
+                .ok_or(HeapError::OutOfMemory)?;
+            heap.prepare_image_caches(end, &[Value::object(function)])?;
+        }
         Ok((function, atoms))
     }
 }
@@ -272,47 +285,6 @@ fn reserved<T>(count: usize) -> Result<Vec<T>, HeapError> {
     v.try_reserve_exact(count)
         .map_err(|_| HeapError::OutOfMemory)?;
     Ok(v)
-}
-
-/// Bound cache growth before committing to static units. Appending all sites
-/// is the upper bound, even if a collection also makes holes reusable.
-fn prepare_caches(
-    heap: &mut crate::Heap,
-    sites: usize,
-    function: ObjectId,
-) -> Result<(), HeapError> {
-    use crate::heap::Need;
-    use crate::vm::ic::{IcEntry, IcKind};
-
-    let end = heap
-        .ics
-        .len()
-        .checked_add(sites)
-        .filter(|&len| u32::try_from(len).is_ok())
-        .ok_or(HeapError::OutOfMemory)?;
-    let entries = end.saturating_sub(heap.ics.entries.capacity());
-    let kinds = end.saturating_sub(heap.ics.kinds.capacity());
-    let extra = entries
-        .checked_mul(size_of::<IcEntry>())
-        .and_then(|n| n.checked_add(kinds * size_of::<IcKind>()))
-        .filter(|&n| n <= isize::MAX as usize)
-        .ok_or(HeapError::OutOfMemory)?;
-    heap.safepoint(
-        &Need {
-            extra,
-            ..Need::default()
-        },
-        &[Value::object(function)],
-    )?;
-    heap.ics
-        .entries
-        .try_reserve_exact(sites)
-        .map_err(|_| HeapError::OutOfMemory)?;
-    heap.ics
-        .kinds
-        .try_reserve_exact(sites)
-        .map_err(|_| HeapError::OutOfMemory)?;
-    Ok(())
 }
 
 impl Runtime {
@@ -534,7 +506,8 @@ fn read_unit(
         constant_count: constants.len() as u32,
         spill_register,
         spill_slots,
-        ic_base: 0,
+        // Eager installation replaces the pending offset before publishing.
+        ic_base: if ic_count == 0 { 0 } else { u32::MAX }.into(),
         ic_count,
         children: children.into(),
         captures: captures.into(),

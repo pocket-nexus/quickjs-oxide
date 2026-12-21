@@ -265,8 +265,9 @@ pub struct CodeUnit {
     pub spill_register: u16,
     /// The slots of the spill scope.
     pub spill_slots: u16,
-    /// The unit's first entry in the cache store, set when it is published.
-    pub ic_base: u32,
+    /// A published unit can be borrowed across heap calls. Only the cache
+    /// allocator changes this offset, once, after reserving the full range.
+    pub(crate) ic_base: core::cell::Cell<u32>,
     /// Cache sites, numbered by [`CodeBuilder::finish`](builder::CodeBuilder::finish).
     pub ic_count: u32,
     /// Inner functions, by `MakeClosure` index. Published before the unit.
@@ -294,6 +295,22 @@ pub struct CodeUnit {
 }
 
 impl CodeUnit {
+    /// First entry in this runtime's inline-cache store, or `None` while
+    /// an image function's cache range is deferred.
+    #[inline]
+    pub fn ic_base(&self) -> Option<u32> {
+        let base = self.ic_base.get();
+        (base != u32::MAX).then_some(base)
+    }
+
+    /// Every frame has a cache range before it starts executing. Resuming
+    /// a frame keeps that range, even after a collection.
+    #[inline(always)]
+    pub(crate) fn active_ic_base(&self) -> usize {
+        debug_assert!(self.ic_base().is_some());
+        self.ic_base.get() as usize
+    }
+
     /// The instruction at `pc` with keys resolved in the publishing runtime.
     pub fn instruction(&self, pc: usize) -> Option<Insn> {
         self.code.get(pc).map(|&insn| self.resolve(insn))

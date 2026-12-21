@@ -296,8 +296,10 @@ and caches.
   sites first in instruction order (0 to 254 in `c`, the rest sharing the
   reserved site 255), then the global forms (`b | c << 8`), then `New`
   (`imm`). `Compiler::publish` reserves the entries, with each site's kind
-  for pruning, and assigns `ic_base`: the first free range that fits, since
-  a freed dynamic unit returns its range.
+  for pruning, and assigns the first free range that fits. A freed dynamic
+  unit returns its range. With `RuntimeConfig::low_memory()`, the image
+  loader defers this reservation to first entry. `CodeUnit::ic_base()`
+  returns `None` while a range is pending. Call plans skip pending units.
 - The `GetField` hit reads the object, cell and value arenas as fields of
   the heap, disjoint from the register file, so the loop keeps its register
   window across a hit.

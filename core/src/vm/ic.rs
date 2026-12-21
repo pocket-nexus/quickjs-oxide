@@ -9,7 +9,8 @@
 //! atom indices are recycled, and an entry naming a dead record would hit on
 //! a recycled id. Entries are weak.
 //!
-//! A unit's entries are one range. A freed dynamic unit returns its range,
+//! A unit's entries are one range. An image may defer the entire range to
+//! first entry. A freed dynamic unit returns its range,
 //! emptied, to a free list sorted by position, where it merges with its
 //! neighbours; a unit published later takes the first range that fits.
 //!
@@ -246,7 +247,7 @@ pub struct IcStats {
 }
 
 /// Every cache entry of every published unit: unit `u`'s entries are
-/// `entries[u.ic_base..u.ic_base + u.ic_count]`.
+/// `entries[base..base + u.ic_count]` once `u.ic_base() == Some(base)`.
 #[derive(Default)]
 pub struct IcStore {
     pub(crate) entries: Vec<IcEntry>,
@@ -273,6 +274,68 @@ pub struct IcStore {
 }
 
 impl Heap {
+    /// Preflight an image's cache storage, either in bulk at load time or
+    /// one unit at a time on entry. A collection can only make an earlier
+    /// placement possible. Reserve before publishing any range.
+    pub(crate) fn prepare_image_caches(
+        &mut self,
+        end: usize,
+        keep: &[Value],
+    ) -> Result<(), HeapError> {
+        use crate::heap::Need;
+        u32::try_from(end).map_err(|_| HeapError::OutOfMemory)?;
+        let entries = end.saturating_sub(self.ics.entries.capacity());
+        let kinds = end.saturating_sub(self.ics.kinds.capacity());
+        let extra = entries
+            .checked_mul(size_of::<IcEntry>())
+            .and_then(|n| n.checked_add(kinds * size_of::<IcKind>()))
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or(HeapError::OutOfMemory)?;
+        self.safepoint(
+            &Need {
+                extra,
+                ..Need::default()
+            },
+            keep,
+        )?;
+        let additional = end.saturating_sub(self.ics.len());
+        self.ics
+            .entries
+            .try_reserve_exact(additional)
+            .map_err(|_| HeapError::OutOfMemory)?;
+        self.ics
+            .kinds
+            .try_reserve_exact(additional)
+            .map_err(|_| HeapError::OutOfMemory)?;
+        Ok(())
+    }
+
+    pub(crate) fn activate_image_caches(
+        &mut self,
+        unit: &CodeUnit,
+        keep: &[Value],
+    ) -> Result<(), HeapError> {
+        debug_assert!(unit.ic_base().is_none() && unit.ic_count > 0);
+        let end = |store: &IcStore| {
+            let (start, _) = store.placement(unit.ic_count);
+            start
+                .checked_add(unit.ic_count)
+                .ok_or(HeapError::OutOfMemory)
+        };
+        let needed = end(&self.ics)?;
+        if self.prepare_image_caches(needed as usize, keep).is_err() {
+            // The cap check may just have collected a dynamic unit whose
+            // range now fits. Retry only if the growth requirement fell.
+            let next = end(&self.ics)?;
+            if next >= needed {
+                return Err(HeapError::OutOfMemory);
+            }
+            self.prepare_image_caches(next as usize, keep)?;
+        }
+        self.ics.reserve(unit, false);
+        Ok(())
+    }
+
     /// Fills are optional and cannot collect: their guards are weak.
     /// Keep the existing entry if a new row would exceed the cap.
     pub(crate) fn record_field(&mut self, index: usize, fill: IcEntry) -> bool {
@@ -399,8 +462,12 @@ impl IcStore {
     }
 
     /// Commit the range after preparing the unit or the entire image.
-    pub(crate) fn reserve(&mut self, unit: &mut CodeUnit, dynamic: bool) {
+    pub(crate) fn reserve(&mut self, unit: &CodeUnit, dynamic: bool) {
         let count = unit.ic_count;
+        if count == 0 {
+            unit.ic_base.set(0);
+            return;
+        }
         let (first, pos) = self.placement(count);
         if let Some(pos) = pos {
             let len = self.free[pos].1;
@@ -410,7 +477,7 @@ impl IcStore {
                 self.free[pos] = (first + count, len - count);
             }
         }
-        self.returnable += usize::from(dynamic && count != 0);
+        self.returnable += usize::from(dynamic);
         let len = (first + count) as usize;
         if len > self.entries.len() {
             self.entries.resize(len, IcEntry::EMPTY);
@@ -427,13 +494,13 @@ impl IcStore {
                 self.kinds[first + site as usize] = kind;
             }
         }
-        unit.ic_base = first as u32;
+        unit.ic_base.set(first as u32);
     }
 
     /// Empties the entries of a freed unit and returns its range (and the
     /// polymorphic rows its sites own) to the free lists.
     pub(crate) fn release(&mut self, unit: &CodeUnit) {
-        let (start, count) = (unit.ic_base, unit.ic_count);
+        let (start, count) = (unit.ic_base.get(), unit.ic_count);
         if count == 0 {
             return;
         }
@@ -836,9 +903,9 @@ mod tests {
     }
 
     fn reserve(store: &mut IcStore, sites: u32) -> CodeUnit {
-        let mut unit = unit(sites);
+        let unit = unit(sites);
         store.prepare_sites(sites, true, usize::MAX).unwrap();
-        store.reserve(&mut unit, true);
+        store.reserve(&unit, true);
         unit
     }
 
@@ -846,7 +913,7 @@ mod tests {
     fn freed_ranges_merge_and_split() {
         let mut store = IcStore::default();
         let [a, b, c, d] = [4, 6, 3, 5].map(|sites| reserve(&mut store, sites));
-        assert_eq!([a.ic_base, b.ic_base, c.ic_base, d.ic_base], [0, 4, 10, 13]);
+        assert_eq!([&a, &b, &c, &d].map(|u| u.ic_base.get()), [0, 4, 10, 13]);
         store.release(&b);
         store.release(&a);
         assert_eq!(store.free, [(0, 10)], "adjacent ranges merge");
@@ -855,15 +922,15 @@ mod tests {
         assert_eq!(store.free_len(), 13);
         // First fit, and the rest stays free.
         let e = reserve(&mut store, 8);
-        assert_eq!(e.ic_base, 0);
+        assert_eq!(e.ic_base.get(), 0);
         assert_eq!(store.free, [(8, 5)]);
         // Too large for the hole: appended.
         let f = reserve(&mut store, 9);
-        assert_eq!(f.ic_base, 18);
+        assert_eq!(f.ic_base.get(), 18);
         // A free range at the end grows into the new entries.
         store.release(&f);
         let g = reserve(&mut store, 12);
-        assert_eq!(g.ic_base, 18);
+        assert_eq!(g.ic_base.get(), 18);
         assert_eq!(store.len(), 30);
         store.verify_free();
     }
@@ -888,7 +955,7 @@ mod tests {
         store.verify_free();
         // The next polymorphic site takes the freed row.
         let b = reserve(&mut store, 1);
-        assert_eq!(b.ic_base, 0);
+        assert_eq!(b.ic_base.get(), 0);
         assert!(store.record(0, fill(4)));
         assert!(store.record(0, fill(5)));
         assert_eq!(store.poly_sites[0], 0, "the row is reused");

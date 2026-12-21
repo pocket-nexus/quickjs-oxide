@@ -279,6 +279,7 @@ pub struct Realm {
     global: ObjectId,
     /// Whether the installer may leave methods in read-only tables.
     pub(crate) lazy_builtins: bool,
+    pub(crate) lazy_image_caches: bool,
     /// Cells so the builtins can record the intrinsics they create while the
     /// realm is shared (installation runs with a `Cx`); each is a fixed root.
     intrinsics: [core::cell::Cell<ObjectId>; Intrinsic::COUNT],
@@ -376,6 +377,9 @@ pub struct RuntimeConfig {
     /// Defer function objects for large builtin method tables. See
     /// [`Self::with_lazy_builtins`].
     pub lazy_builtins: bool,
+    /// Reserve inline caches for each image function on its first call.
+    /// Source compilation and explicit unit publication are unaffected.
+    pub lazy_image_caches: bool,
 }
 
 impl From<RuntimeOptions> for RuntimeConfig {
@@ -384,14 +388,15 @@ impl From<RuntimeOptions> for RuntimeConfig {
             options,
             compact_growth: false,
             lazy_builtins: false,
+            lazy_image_caches: false,
         }
     }
 }
 
 impl RuntimeConfig {
-    /// Defer large builtin method tables, grow storage in smaller steps and
-    /// collect more frequently. The heap cap and stack limits keep their
-    /// defaults. Use `with_lazy_builtins(false)` for eager method creation.
+    /// Defer builtin methods and image inline caches, grow storage in
+    /// smaller steps and collect more frequently. The heap cap and stack
+    /// limits keep their defaults.
     pub fn low_memory() -> Self {
         Self {
             options: RuntimeOptions {
@@ -401,6 +406,7 @@ impl RuntimeConfig {
             },
             compact_growth: true,
             lazy_builtins: true,
+            lazy_image_caches: true,
         }
     }
 
@@ -412,6 +418,15 @@ impl RuntimeConfig {
     #[must_use]
     pub const fn with_lazy_builtins(mut self, enabled: bool) -> Self {
         self.lazy_builtins = enabled;
+        self
+    }
+
+    /// Defer image caches to first entry. That call may run out of memory
+    /// before executing the body. Disable to check the entire image's cache
+    /// allocation at load time, as in the default configuration.
+    #[must_use]
+    pub const fn with_lazy_image_caches(mut self, enabled: bool) -> Self {
+        self.lazy_image_caches = enabled;
         self
     }
 }
@@ -543,6 +558,7 @@ impl Runtime {
         let realm = Realm {
             global,
             lazy_builtins: config.lazy_builtins,
+            lazy_image_caches: config.lazy_image_caches,
             intrinsics: intrinsics.map(core::cell::Cell::new),
             names,
             symbols,
@@ -874,9 +890,12 @@ impl Runtime {
         );
         let mut sites = Vec::new();
         for (id, unit) in self.units().all() {
+            let Some(base) = unit.ic_base() else {
+                continue;
+            };
             for (pc, insn) in unit.code.iter().enumerate() {
                 if let Some(site) = insn.site() {
-                    let entry = (unit.ic_base + site) as usize;
+                    let entry = (base + site) as usize;
                     let misses = stats.site_misses[entry];
                     if misses > 0 {
                         sites.push((misses, id, pc, *insn));
