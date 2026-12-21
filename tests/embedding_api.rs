@@ -721,6 +721,121 @@ fn failed_module_loads_do_not_leave_half_built_records_reachable() {
 }
 
 #[test]
+fn failed_transitive_star_reexports_and_normalize_errors_evict_cleanly() {
+    use std::cell::Cell;
+
+    struct ChainLoader {
+        allow_blocked: Rc<Cell<bool>>,
+    }
+
+    impl ModuleLoader for ChainLoader {
+        fn normalize(
+            &mut self,
+            scope: &mut ModuleScope<'_>,
+            _referrer: &str,
+            specifier: &str,
+            _: &ModuleImportAttributes,
+        ) -> Result<String, Value> {
+            if specifier == "blocked:spec" {
+                if self.allow_blocked.get() {
+                    return Ok("allowed.mjs".into());
+                }
+                return Err(scope
+                    .new_native_error(
+                        NativeErrorKind::Reference,
+                        "blocked specifier 'blocked:spec'",
+                    )
+                    .unwrap());
+            }
+            Ok(specifier.strip_prefix("./").unwrap_or(specifier).to_owned())
+        }
+
+        fn load(
+            &mut self,
+            scope: &mut ModuleScope<'_>,
+            name: &str,
+            _: &ModuleImportAttributes,
+        ) -> Result<ModuleSource, Value> {
+            let source = match name {
+                "chain_root.mjs" => "export * from './chain_mid.mjs';",
+                "chain_mid.mjs" => "export * from './chain_leaf.mjs';",
+                "chain_leaf.mjs" => "export * from 'missing:leaf';",
+                "norm_parent.mjs" => "export * from 'blocked:spec';",
+                "allowed.mjs" => "export const ok = 321;",
+                _ => {
+                    return Err(scope
+                        .new_native_error(
+                            NativeErrorKind::Reference,
+                            &format!("could not load '{name}'"),
+                        )
+                        .unwrap());
+                }
+            };
+            Ok(ModuleSource::source(source))
+        }
+    }
+
+    let allow_blocked = Rc::new(Cell::new(false));
+    let (runtime, mut context) = runtime();
+    runtime
+        .set_module_loader(ChainLoader {
+            allow_blocked: Rc::clone(&allow_blocked),
+        })
+        .unwrap();
+
+    // A multi-hop `export *` chain whose leaf dependency fails must evict every
+    // ancestor record so retrying any link rejects cleanly until the leaf exists.
+    run_module(
+        &mut context,
+        "globalThis.chainLog = [];\n\
+         for (const spec of ['./chain_root.mjs', './chain_mid.mjs', './chain_leaf.mjs', './chain_root.mjs']) {\n\
+           try { await import(spec); chainLog.push('ok:' + spec); }\n\
+           catch (e) { chainLog.push(spec + ':' + e.message); }\n\
+         }",
+    )
+    .unwrap();
+    assert_eq!(
+        context.eval("chainLog.join('|')").unwrap(),
+        string(
+            "./chain_root.mjs:could not load 'missing:leaf'|\
+             ./chain_mid.mjs:could not load 'missing:leaf'|\
+             ./chain_leaf.mjs:could not load 'missing:leaf'|\
+             ./chain_root.mjs:could not load 'missing:leaf'"
+        )
+    );
+    context
+        .define_module("missing:leaf", vec![("deep".into(), Value::Int(55))])
+        .unwrap();
+    run_module(
+        &mut context,
+        "const mod = await import('./chain_root.mjs'); globalThis.chainValue = mod.deep;",
+    )
+    .unwrap();
+    assert_eq!(context.eval("chainValue").unwrap(), Value::Int(55));
+
+    // A failure thrown from `ModuleLoader::normalize` must also evict the
+    // half-built parent record and allow a later retry to succeed.
+    run_module(
+        &mut context,
+        "globalThis.normLog = [];\n\
+         try { await import('./norm_parent.mjs'); normLog.push('ok1'); } catch (e) { normLog.push('err1:' + e.message); }\n\
+         try { await import('./norm_parent.mjs'); normLog.push('ok2'); } catch (e) { normLog.push('err2:' + e.message); }",
+    )
+    .unwrap();
+    assert_eq!(
+        context.eval("normLog.join('|')").unwrap(),
+        string("err1:blocked specifier 'blocked:spec'|err2:blocked specifier 'blocked:spec'")
+    );
+    allow_blocked.set(true);
+    run_module(
+        &mut context,
+        "const mod = await import('./norm_parent.mjs'); globalThis.normValue = mod.ok;",
+    )
+    .unwrap();
+    assert_eq!(context.eval("normValue").unwrap(), Value::Int(321));
+}
+
+#[test]
 fn evicted_failed_module_records_are_collected_by_gc() {
     use std::cell::Cell;
 
