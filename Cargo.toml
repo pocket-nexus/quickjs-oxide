@@ -32,6 +32,7 @@ test262-host = []
 test-support = []
 # Experimental ownership plans for straight-line register code.
 local-rc = ["oxide-core/local-rc"]
+local-rc-last-use = ["local-rc"]
 local-rc-stats = ["local-rc", "oxide-core/local-rc-stats"]
 # Exercise and inspect firmware that borrows typed instructions.
 static-code = ["oxide-core/static-code"]

@@ -5,7 +5,7 @@
 use crate::engine::code::bytecode::Instruction;
 use crate::engine::code::instruction::{ControlEffect, StackStateEffect};
 
-const MAX_CODE: usize = 4096;
+pub(super) const MAX_CODE: usize = 4096;
 const MAX_PLACES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +17,10 @@ pub(super) struct StackPc(pub usize);
 pub(super) struct Lifetime {
     pub start: StackPc,
     pub end: Option<StackPc>,
+    /// None when the return transfers the value to the caller. This
+    /// differs from the last binding overwrite, which need not read it.
+    #[cfg(feature = "local-rc-last-use")]
+    pub last_demand: Option<StackPc>,
     places: usize,
 }
 
@@ -58,12 +62,20 @@ impl Flow {
         {
             return None;
         }
+        // Read operands before updating bindings. This includes a saved
+        // expression result whose source binding was overwritten earlier.
+        #[cfg(feature = "local-rc-last-use")]
+        for &id in self.stack[base..].iter().flatten() {
+            self.values[id].last_demand = Some(pc);
+        }
         match *instruction {
             Object => {
                 self.stack.push(Some(self.values.len()));
                 self.values.push(Lifetime {
                     start: pc,
                     end: None,
+                    #[cfg(feature = "local-rc-last-use")]
+                    last_demand: Some(pc),
                     places: 1,
                 });
             }
@@ -73,7 +85,12 @@ impl Flow {
                 self.stack.push(None)
             }
             GetLocal(slot) | GetLocalCheck(slot) => {
-                self.push_copy(*self.locals.get(slot as usize)?)
+                let value = *self.locals.get(slot as usize)?;
+                #[cfg(feature = "local-rc-last-use")]
+                if let Some(id) = value {
+                    self.values[id].last_demand = Some(pc);
+                }
+                self.push_copy(value);
             }
             PutLocal(slot)
             | InitializeLocal(slot)
@@ -154,7 +171,13 @@ pub(super) fn analyze(
             // Return transfers its input out. Do not drop it or count a
             // frame pop as an opportunity to reclaim anything.
             ControlEffect::Return if matches!(instruction, Instruction::Return) => {
-                flow.stack.last()?;
+                if let Some(id) = *flow.stack.last()? {
+                    debug_assert!(flow.values[id].places > 0);
+                    #[cfg(feature = "local-rc-last-use")]
+                    {
+                        flow.values[id].last_demand = None;
+                    }
+                }
                 return Some(flow.values);
             }
             _ => return None,
@@ -174,6 +197,8 @@ mod tests {
         let depth = [0, 1, 1, 2, 2, 1].map(Some);
         let plan = analyze(&ops, &depth, 1).unwrap();
         assert_eq!(plan[0].end, Some(StackPc(4)));
+        #[cfg(feature = "local-rc-last-use")]
+        assert_eq!(plan[0].last_demand, Some(StackPc(4)));
     }
 
     #[test]
@@ -189,6 +214,8 @@ mod tests {
         let depth = [0, 1, 0, 1, 0, 1].map(Some);
         let plan = analyze(&ops, &depth, 1).unwrap();
         assert_eq!(plan[0].end, None);
+        #[cfg(feature = "local-rc-last-use")]
+        assert_eq!(plan[0].last_demand, None);
     }
 
     #[test]

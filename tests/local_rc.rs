@@ -148,3 +148,83 @@ fn surrounding_loop_still_polls_and_can_restart_after_an_interrupt() {
         stats.retired + u64::from(!cfg!(feature = "register-stress"))
     );
 }
+
+#[cfg(feature = "local-rc-last-use")]
+#[test]
+fn last_demand_releases_uncleared_locals_and_elides_duplicate_owners() {
+    // Number of independent intervals, number of physical retains.
+    for (source, expected, intervals, retains) in [
+        ("let a={};let b=a;return a===b", true, 1, 0),
+        ("let a={};let b=a;return b!==b", false, 1, 0),
+        ("let a={};let b=a;let t=a!==b;return a===b", true, 1, 0),
+        (
+            "let a={};let b=a;let t=a===b;a=null;return b===a",
+            false,
+            1,
+            1,
+        ),
+        ("let a={};return a===(a=null)", false, 1, 1),
+        ("let a={};let b={};return a===b", false, 1, 0),
+        (
+            "let a={};let t=a===a;let b={};let q=b!==b;return t",
+            true,
+            2,
+            0,
+        ),
+    ] {
+        let source = format!("function f(){{{source}}} f()");
+        let image =
+            compile_script_image_with_debug(source.as_bytes(), "last.js", DebugInfoMode::Full)
+                .unwrap();
+        for mode in [LocalRcMode::Off, LocalRcMode::Shadow, LocalRcMode::Release] {
+            let mut rt = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
+            rt.set_local_rc_mode(mode);
+            let root = rt.load_image(&image).unwrap();
+            assert_eq!(
+                rt.run_script(root).unwrap(),
+                Value::bool(expected),
+                "{source}"
+            );
+            let stats = rt.local_rc_stats();
+            if mode == LocalRcMode::Off || cfg!(feature = "register-stress") {
+                assert_eq!(stats, LocalRcStats::default());
+            } else {
+                assert_eq!(stats.zeros, intervals, "{source} {stats:?}");
+                assert_eq!(stats.started, stats.zeros);
+                assert_eq!(stats.retains, retains, "{source}");
+                assert_eq!(stats.releases, intervals + retains);
+                assert_eq!(
+                    stats.retired,
+                    intervals * u64::from(mode == LocalRcMode::Release)
+                );
+            }
+            rt.run_gc();
+            rt.heap_mut().verify();
+        }
+    }
+}
+
+#[cfg(feature = "local-rc-last-use")]
+#[test]
+fn an_inserted_clear_does_not_move_the_following_fault_to_a_different_line() {
+    let source = b"function f(){\nlet a={};\nlet t=a===a;\nlet b={};\nlet q=b===later;\nb=null;\nlet later=1;\nreturn q;\n}\nf()";
+    for mode in [LocalRcMode::Off, LocalRcMode::Shadow, LocalRcMode::Release] {
+        let mut rt = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
+        rt.set_local_rc_mode(mode);
+        let script = compile_script_for_runtime(&mut rt, source, "line.js").unwrap();
+        let thrown = rt.run_script(script).unwrap_err();
+        let summary = rt.thrown_summary(thrown.0).unwrap();
+        assert_eq!(summary.name.as_deref(), Some("ReferenceError"));
+        assert!(
+            summary
+                .stack
+                .as_deref()
+                .is_some_and(|stack| stack.contains("line.js:5:")),
+            "{summary:?}"
+        );
+        if mode != LocalRcMode::Off && !cfg!(feature = "register-stress") {
+            let stats = rt.local_rc_stats();
+            assert_eq!((stats.zeros, stats.abandoned), (1, 1));
+        }
+    }
+}

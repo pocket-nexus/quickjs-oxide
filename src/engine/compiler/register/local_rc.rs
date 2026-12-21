@@ -5,6 +5,9 @@ use crate::engine::compiler::ownership::{self, Lifetime, StackPc};
 use oxide_core::bytecode::local_rc::{self, Step};
 use oxide_core::{CodeUnit, Insn, Opcode};
 
+#[cfg(feature = "local-rc-last-use")]
+mod last_use;
+
 pub(super) fn plan(lowerer: &Lowerer<'_, '_>) -> Option<Vec<Lifetime>> {
     let function = lowerer.function;
     let meta = function.metadata();
@@ -95,6 +98,8 @@ pub(super) fn project(unit: &mut CodeUnit, origins: &[usize], plans: &[Lifetime]
             local_rc::mark(&mut code[pc], steps);
         }
     }
+    #[cfg(feature = "local-rc-last-use")]
+    last_use::rewrite(unit, origins, plans);
 }
 
 #[cfg(test)]
@@ -147,6 +152,77 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    #[cfg(all(feature = "local-rc-last-use", not(feature = "register-stress")))]
+    #[test]
+    fn transfer_and_borrow_use_only_ordinary_instructions() {
+        let example = |expr: &str| {
+            let code = code(&format!("function f(){{let a={{}};let b=a;return {expr}}}"));
+            let pc = code.iter().position(|i| i.op == Opcode::NewObject).unwrap();
+            let alloc = code[pc];
+            assert_eq!(local_rc::length(alloc), Some(3), "{code:#?}");
+            assert_eq!(code[pc + 3].op, Opcode::LoadUndefined);
+            (alloc.a, code[pc + 1], code[pc + 2], code[pc + 3].a)
+        };
+        let (a, copy, eq, clear) = example("a===b");
+        assert_eq!(copy.op, Opcode::LoadUndefined);
+        assert_eq!((eq.op, eq.b, eq.c, clear), (Opcode::StrictEq, a, a, a));
+        let (a, transfer, eq, clear) = example("b!==b");
+        assert_eq!((transfer.op, transfer.b), (Opcode::Swap, a));
+        let b = transfer.a;
+        assert_eq!((eq.op, eq.b, eq.c, clear), (Opcode::StrictNeq, b, b, b));
+    }
+
+    #[cfg(all(feature = "local-rc-last-use", not(feature = "register-stress")))]
+    #[test]
+    fn return_and_crossing_a_second_allocation_keep_live_registers() {
+        let escaping = code("function f(){let a={};let b=a;let c=a===b;return b}");
+        assert!(escaping.iter().all(|&i| local_rc::length(i).is_none()));
+        let crossing = code("function f(){let a={};let b={};return a===b}");
+        let hints: Vec<_> = crossing
+            .iter()
+            .filter(|i| i.op == Opcode::NewObject)
+            .map(|&i| local_rc::length(i))
+            .collect();
+        assert_eq!(hints, [None, Some(2)], "{crossing:#?}");
+    }
+
+    #[cfg(all(feature = "local-rc-last-use", not(feature = "register-stress")))]
+    #[test]
+    fn a_clobber_between_alias_reads_prevents_borrow() {
+        let body = code("function f(){let a={};let b=a;let t=a===b;a=null;return b===a}");
+        let pc = body.iter().position(|i| i.op == Opcode::NewObject).unwrap();
+        assert_eq!(body[pc + 1].op, Opcode::Mov, "{body:#?}");
+        assert!(local_rc::length(body[pc]).is_some());
+    }
+
+    #[cfg(all(feature = "local-rc-last-use", not(feature = "register-stress")))]
+    #[test]
+    fn two_boundaries_shift_the_original_return_position() {
+        let script = compile_unlinked_script(
+            "function f(){\nlet a={};\nlet t=a===a;\nlet b={};\nlet q=b!==b;\nreturn t;\n}",
+        )
+        .unwrap();
+        let mut rt = Runtime::new(RuntimeOptions::default()).unwrap();
+        let root = lower_script(&mut rt, &script).unwrap().root;
+        let child = rt.code().get(root).children[0];
+        let unit = rt.code().get(child);
+        let mut hints = 0;
+        for (pc, &insn) in unit.code.iter().enumerate() {
+            if let Some(len) = local_rc::length(insn) {
+                assert_eq!(unit.code[pc + len].op, Opcode::LoadUndefined);
+                hints += 1;
+            }
+        }
+        assert_eq!(hints, 2, "{unit:#?}");
+        let pc = unit.code.len() as u32 - 1;
+        assert_eq!(unit.position(pc).map(|p| p.0), Some(6), "{unit:#?}");
+        assert!(
+            unit.positions()
+                .windows(2)
+                .all(|pair| pair[0].pc < pair[1].pc)
+        );
     }
 
     #[test]

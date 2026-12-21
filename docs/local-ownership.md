@@ -193,6 +193,47 @@ growth, update the code and positions together, and fall back to P1 on a
 miss. Compare the original program, P1, P2 with tracing alone and P2 with
 immediate release. Report the extra instructions and image bytes too.
 
+### Running P2
+
+Add the compiler feature `local-rc-last-use` to enable these rewrites.
+It implies `local-rc` and leaves the execution policy off by default.
+Rebuild without `local-rc-last-use` to remove the rewrites. Selecting
+`Off` at runtime leaves ordinary compiled swaps, reads and clears in
+place. To remove the entire experiment, omit all three features.
+
+```sh
+cargo run --locked -p quickjs-oxide-cli --bin qjs \
+  --features local-rc-last-use,local-rc-stats -- \
+  --local-rc=release --local-rc-stats \
+  -e 'function f(){let a={};let b=a;return a===b} print(f())'
+```
+
+In P1 the return ends this function with two local owners still present.
+In P2 the following two bodies both reach zero with no retain.
+
+| Source after allocation | Before P2 | With P2 |
+| --- | --- | --- |
+| `let b=a;return a===b` | Mov b,a · StrictEq t,a,b · Return t | LoadUndefined b · StrictEq t,a,a · LoadUndefined a · Return t |
+| `let b=a;return b===b` | Mov b,a · StrictEq t,b,b · Return t | Swap b,a · StrictEq t,b,b · LoadUndefined b · Return t |
+
+The initial pass shortens at most one copy immediately after each eligible
+allocation. Later copies keep their exact accounting. A backward scan starts
+at the return and retains only a 256-bit live set at each allocation boundary.
+Even a dead source cannot justify exchanging with an unknown destination.
+A borrow can redirect multiple strict comparisons, ending at the first
+write to either place. If the source changes first, the copy must be dead
+at that boundary. Every read by an initialization check still occurs.
+
+The experiment bounds both stack and register code at 4,096 instructions
+per function and every span at 64 steps. Inserted clears are limited to
+one quarter of the original instruction count rounded up, at most 64 per
+function. Each added instruction costs eight bytes in the decoded unit.
+One private code buffer holds trial edits. Failed intervals keep the P1
+sequence, with no partial redirections or clears. The commit adjusts the
+PC of each later source position by the cumulative number of insertions.
+No branch target, handler or direct-eval site needs relocation in this
+subset.
+
 ## Further stages and their admission tests
 
 These stages are separate proposals. Each adds positive cases and a
@@ -205,6 +246,83 @@ counterexample before extending the executable subset.
 | P5. Loops and reuse | Solve finite facts to convergence with a work budget. Separate the carried instance from the next allocation at the same site. Prove the last demand for the old identity. | Preserve back-edge polls. Before any destructive write verify exclusivity, key order, descriptors, prototype, weak visibility, reads and failure ordering. Reject a spread with a getter or a throwing initializer. |
 | P6. Containers | Track owner edges to ordinary child objects or elements. Model overwrite, aliasing, holes, length and delete. | Acquire before releasing on replacement. Bound cascades. Hand uncertain edges, weak relationships and cycles to tracing GC. Test shared children, self-reference and repeated replacement. |
 | P7. Calls | Summarize each parameter's possible retention, return aliases, throws and re-entry. Unknown or recursive unproved summaries grant nothing. | Guard the actual callable, overlapping window and normal and exceptional exits. Test a returned argument, a substituted callee, a native callback and suspension. |
+
+### How to extend the proof
+
+**P3, completed literals.** Extend the value-flow facts with an ordered
+list of initialized own data keys and an optional primitive value fact
+per key. Keep the object in a building state through each definition.
+The builder consumes its value, including a possible reference to the
+object under construction. Reject self-reference and outgoing heap edges
+in the first version. Only normal completion of the final definition
+establishes the initial shape. Leave computed keys, accessors,
+`__proto__`, spread and assignment on their existing paths. Keep ordinary
+field operations in the unit. At a read, check the actual receiver and
+own descriptor before producing a borrowed field. An IC hit alone grants
+no lifetime. At a miss resume before lookup, even if a previous definition
+already succeeded. Test key ordering, missing keys with a prototype getter,
+a mutated prototype, an initializer throwing on its second field and an
+allocation failure after the first field.
+
+**P4, joins.** Split at entry, targets, fallthroughs and handler boundaries.
+Represent an incoming binding or operand by a block parameter only when
+predecessors disagree. Each edge maps parameters back to actual argument
+values. Solve remaining demand backwards, subtracting committed writes
+and including the reads on each edge. A possible throw has its own edge
+carrying the state at the throw point. No store kill is visible there
+until the store commits. Keep an ownership fact across a join only if
+every incoming instance and physical holder set is compatible. For a last
+use on just one edge, split the edge and insert an ordinary clear there.
+Rebuild targets, handlers, back-edge flags and positions and rerun validation.
+The first implementation should keep execution intervals inside basic
+blocks. Crossing a branch needs a separately reviewed runtime protocol
+for matching the active instance, PC and successor, including exits through
+an interrupt. A hint reached without a matching entry falls back to GC.
+
+**P5, loop-carried state.** First solve the P4 equations for loop headers
+with a bounded work list. A fresh definition inside a loop can yield
+different concrete objects on successive visits. Name the old and new
+values separately at the back-edge. If widening loses their distinction,
+disable reuse for that loop. For an eligible update, compute all reads
+of the old object and replacement field values in evaluation order. Keep
+the old object and pending results rooted through the last fallible step.
+Initially accept only operations with no user calls, stores or observable
+partial effects. Require unique physical ownership after those reads,
+identical key order and attributes, no identity publication and sufficient
+existing storage. Commit in one non-throwing sequence with no poll in the
+middle. A failed guard returns to the first replacement instruction, so
+speculative evaluation must be effect-free. Preserve the original loop
+poll and its exception position.
+
+**P6, outgoing edges.** Extend counts only to a closed set of tracked
+parent slots. The count equation becomes register owners plus incoming
+strong tracked edges. A field read can create a register owner. A successful
+write acquires the new edge before releasing the old one, including a
+self-assignment. Keep the existing write barrier and tracing visibility.
+Holes, indexed setters, length truncation and deletes require distinct
+successful-write rules. If a container can escape, abandon the entire
+dependent group before publication. Never decrement across an untracked
+boundary. Keep a bounded work list for zero-count children. Exhaustion
+hands remaining objects to GC. Compare the shadow result with an independent
+walk over admitted parents as well as register roots.
+
+**P7, call summaries.** Compute a summary per formal and receiver with
+possible publication, result aliases, re-entry and exceptional exits.
+Begin with known non-recursive leaf functions with no suspension, arguments
+object, eval or indirect calls. Reject absent or unstable summaries.
+Validate the actual callee and entry before treating an argument as a
+borrow. A shared physical location in overlapping windows counts once.
+The caller must retain an owner until all exits return control. Invalidate
+the proof before a callback, tail transfer, suspension or unverified unwind.
+Test normal return, returned arguments, bound and replaced callees,
+recursive entry, a caught throw and a native retaining a handle.
+
+Keep the original bytecode as the fallback in each stage. A new interval
+protocol must get its own tag if an older consumer could otherwise mistake
+a new rule for a V1 rule. Introduce runtime state only when a positive case
+cannot be expressed through ordinary code and the existing boundary. Each
+extension must show a new hit and a corresponding rejection with the same
+observable output in the tracing control.
 
 ## Evidence and review
 
