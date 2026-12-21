@@ -195,7 +195,8 @@ returning; runtime retained memory growth is **0 bytes**.
     one forward pass (because `target > pc`, topological order equals PC
     order — no worklist or fixpoint loop). Straight-line units allocate
     **0 bytes** on the heap; branching units lazily allocate a descending-PC
-    `TargetTable` capped at `64 × 104 B = 6.5 KiB` (freed on return).
+    `TargetTable` capped at `64 × 112 B = 7,168 B` (`7.0 KiB`, freed on
+    return).
   - **Compiler (`ownership::optimize`):** single reverse scan (collecting
     allocations, forward targets, and predecessor counts inline), one reverse
     DAG liveness pass, disjoint block-local `fold_copies`, `plan_alloc`
@@ -203,26 +204,38 @@ returning; runtime retained memory growth is **0 bytes**.
     `active` is `None`, so consecutive allocations never rescan the
     intervening suffix and every basic block body is walked at most once
     across all allocations), and one forward emission + remap pass.
-- **Worst-case temporary memory (actual `Vec` capacities at `N = 4,096`):**
-  - `work`: `8N` exact (`<= 32 KiB`); `deleted`: `N` exact (`<= 4 KiB`);
-    `live_after`: `32N` exact (`<= 128 KiB`); stack `borrow_pc: [u16; 256]`:
-    `0.5 KiB`.
-  - Branching-only scratch (0 B for straight-line): `targets: Vec<TargetInfo>`
-    (`<= 64 × 6 B = 384 B`); `target_live_in` (`<= 64 × 32 B = 2 KiB`, exact);
-    `arrivals` (`<= 256 × 120 B = 30 KiB`); `stub_targets` (`<= 64 × 8 B = 512 B`);
-    `final_targets` (`<= 64 × 2 B = 128 B`); `orig_jumps` (pow2 `<= 32 KiB`).
-  - `starts` (pow2 `<= 4,096 × 2 B = 8 KiB`); `redirects` (pow2
-    `<= 8,192 × 6 B = 48 KiB`); `edits` (`48 B/entry`, up to `64` inserts
-    plus `<= 2,015` 0-cost `Replace` = pow2 `4,096 × 48 B = 192 KiB`);
-    per-allocation `initial_edits` + `folded_edits` (`<= 2 × 64 × 48 B = 6 KiB`).
-  - **Peak 1 inside `plan`:** ~`254 KiB` with max branching/redirects (`216 KiB`
-    straight-line), or ~`365 KiB` in the synthetic 2,015-`Replace` worst case
-    (where `redirects` and branching buffers are `0 B`).
-  - **Peak 2 during emission** (after `starts`, `targets`, `live_after`,
-    `target_live_in`, `redirects`, `arrivals`, and per-alloc buffers drop):
-    `work` (`32 KiB`) + `deleted` (`4 KiB`) + `edits` (`<= 192 KiB`) + `out`
-    (`<= 32 KiB` exact) + `orig_to_new` (`<= 16 KiB` exact) `<= ~276 KiB`
-    (or `~120 KiB` with max `orig_jumps`). Typical functions use a few KiB.
+- **Conservative worst-case temporary memory upper bounds (calculated from
+  pinned element sizes and actual `Vec` capacities at `N = 4,096`,
+  `MAX_TARGETS = 64`, `MAX_INSERTIONS = 64`, `MAX_ARRIVALS = 256`,
+  `MAX_ALLOC_EDITS = 256`; not runtime RSS measurements):**
+  - Committed equal-length `Replace`s write `DropLocal` directly into `work`
+    (no second rollback path), so `planned.edits` stores only length-changing
+    `Before`/`JumpStub` records (`<= 64 × 48 B = 3,072 B`).
+  - **Peak 1 inside `plan`** (conservative independent sum of every live
+    scratch buffer at worst-case capacity):
+    - Fixed exact buffers: `work` (`4,096 × 8 B = 32,768 B`), `deleted`
+      (`4,096 × 1 B = 4,096 B`), `live_after` (`4,096 × 32 B = 131,072 B`),
+      stack `borrow_pc` + `existing_stubs` (`576 B`).
+    - Dynamic buffers (`try_reserve(1)` power-of-two caps): `starts`
+      (`4,096 × 2 B = 8,192 B`), `redirects` (`8,192 × 6 B = 49,152 B`),
+      `edits` (`64 × 48 B = 3,072 B`), `initial_edits` + `folded_edits`
+      (`2 × 256 × 48 B = 24,576 B` branching; `2 × 4 × 48 B = 384 B`
+      straight-line).
+    - Branching-only buffers (`0 B` straight-line): `targets`
+      (`64 × 6 B = 384 B`), `target_live_in` (`64 × 32 B = 2,048 B` exact),
+      `arrivals` (`256 × 128 B = 32,768 B`).
+    - **Conservative Peak 1 upper bound:** **`288,704 B` (`281.9 KiB`)**
+      branching / **`229,120 B` (`223.8 KiB`)** straight-line.
+  - **Peak 2 during emission + remap** (after `starts`, `targets`,
+    `live_after`, `target_live_in`, `redirects`, `arrivals`, `initial_edits`,
+    and `folded_edits` drop):
+    - `work` (`32,768 B`) + `deleted` (`4,096 B`) + `edits` (`<= 3,072 B`) +
+      `out` (`<= 4,160 × 8 B = 33,280 B` exact) + `orig_to_new`
+      (`<= 4,097 × 4 B = 16,388 B` exact) + branching-only `stub_targets`
+      (`<= 64 × 8 B = 512 B`), `orig_jumps` (`<= 4,096 × 8 B = 32,768 B`),
+      `final_targets` (`<= 64 × 2 B = 128 B`).
+    - **Conservative Peak 2 upper bound:** **`123,012 B` (`120.1 KiB`)**
+      branching / **`89,604 B` (`87.5 KiB`)** straight-line.
 
 ## P1/P2 verification evidence and current limits
 

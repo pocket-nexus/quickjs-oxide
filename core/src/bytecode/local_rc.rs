@@ -450,7 +450,7 @@ struct TargetEntry {
     active: bool,
 }
 
-const _: () = assert!(core::mem::size_of::<TargetEntry>() <= 112);
+const _: () = assert!(core::mem::size_of::<TargetEntry>() == 112);
 
 impl TargetEntry {
     fn new(pc: u16, state: Option<Fresh>) -> Self {
@@ -537,8 +537,8 @@ impl TargetTable {
 ///
 /// Straight-line units run in one stack-only `O(N)` pass (0 B heap).
 /// Forward-only branching units (`target > pc`) run in the same single `O(N)`
-/// pass, lazily tracking up to `MAX_TARGETS` join states (`<= ~6.6 KiB`
-/// temporary memory, 0 B retained).
+/// pass, lazily tracking up to `MAX_TARGETS` join states (`<= 7,168 B` /
+/// `7.0 KiB` worst-case temporary capacity, 0 B retained).
 pub(super) fn verify(unit: &CodeUnit) -> Result<(), u32> {
     if !eligible(unit) || unit.code.len() > MAX_CODE {
         return Err(0);

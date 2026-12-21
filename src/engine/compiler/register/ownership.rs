@@ -11,6 +11,7 @@ use oxide_core::{CodeUnit, Insn, Opcode};
 
 const MAX_INSERTIONS: usize = 64;
 const MAX_ARRIVALS: usize = 256;
+const MAX_ALLOC_EDITS: usize = 256;
 
 // ---- 1. Edits and forward-CFG target metadata ----
 
@@ -176,6 +177,9 @@ impl AllocEdits {
     }
 
     fn push(&mut self, edit: Edit) -> Option<()> {
+        if self.edits.len() >= MAX_ALLOC_EDITS {
+            return None;
+        }
         self.edits.try_reserve(1).ok()?;
         self.edits.push(edit);
         Some(())
@@ -890,14 +894,10 @@ struct Planned {
     added: usize,
 }
 
-fn plan(code: &[Insn]) -> Option<Planned> {
-    if code.is_empty() {
-        return None;
-    }
-
-    // Single reverse pass: validate effects, collect allocations, forward jump
-    // targets, and exact incoming predecessor counts inline (straight-line
-    // units leave `targets` empty with 0 heap allocation).
+/// Single reverse scan: validate effects, collect allocations, forward jump
+/// targets, and exact incoming predecessor counts inline (straight-line units
+/// leave `targets` empty with 0 heap allocation).
+fn scan_unit(code: &[Insn]) -> Option<(Vec<u16>, Vec<TargetInfo>)> {
     let mut starts: Vec<u16> = Vec::new();
     let mut targets: Vec<TargetInfo> = Vec::new();
     for (pc, &i) in code.iter().enumerate().rev() {
@@ -933,9 +933,14 @@ fn plan(code: &[Insn]) -> Option<Planned> {
             starts.push(pc as u16);
         }
     }
-    if starts.is_empty() {
+    (!starts.is_empty()).then_some((starts, targets))
+}
+
+fn plan(code: &[Insn]) -> Option<Planned> {
+    if code.is_empty() {
         return None;
     }
+    let (starts, targets) = scan_unit(code)?;
 
     let mut work = Vec::new();
     work.try_reserve_exact(code.len()).ok()?;
@@ -960,6 +965,7 @@ fn plan(code: &[Insn]) -> Option<Planned> {
 
     let budget = code.len().div_ceil(4).min(MAX_INSERTIONS);
     let mut edits = Vec::new();
+    let mut any_drop = false;
     let mut added = 0usize;
     let mut post_targets = targets.len();
     let mut existing_stubs = [0u8; MAX_TARGETS];
@@ -1061,19 +1067,35 @@ fn plan(code: &[Insn]) -> Option<Planned> {
             continue;
         }
 
-        edits.try_reserve(chosen.edits.len()).ok()?;
+        // Committed equal-length `Replace`s write `DropLocal` directly into
+        // `work` (each `at > start` is strictly dominated by `start`, so later
+        // iterations for earlier allocations never visit or roll back `at`).
+        // `edits` then holds only length-changing `Before`/`JumpStub` entries
+        // (`payload_insns() >= 1`), keeping `edits.len() <= MAX_INSERTIONS`.
         for &e in &chosen.edits {
-            if let Edit::JumpStub { target_idx, .. } = e {
-                let tidx = usize::from(target_idx);
-                existing_stubs[tidx] = existing_stubs[tidx].saturating_add(1);
+            match e {
+                Edit::Replace { at, reg } => {
+                    work[usize::from(at)] = Insn::new(Opcode::DropLocal, reg, 0, 0, 0);
+                }
+                Edit::JumpStub { target_idx, .. } => {
+                    let tidx = usize::from(target_idx);
+                    existing_stubs[tidx] = existing_stubs[tidx].saturating_add(1);
+                    edits.try_reserve(1).ok()?;
+                    edits.push(e);
+                }
+                Edit::Before { .. } => {
+                    edits.try_reserve(1).ok()?;
+                    edits.push(e);
+                }
             }
-            edits.push(e);
         }
+        any_drop = true;
         added += di;
         post_targets += dt;
     }
 
-    (!edits.is_empty()).then_some(Planned {
+    debug_assert!(edits.len() <= MAX_INSERTIONS);
+    any_drop.then_some(Planned {
         work,
         deleted,
         edits,
@@ -1162,12 +1184,7 @@ fn emit_code(planned: &Planned) -> Option<Emitted> {
         // 3. Record `orig_to_new[orig_pc]` right before emitting `orig_pc`.
         orig_to_new.push(out.len() as u32);
 
-        if let Some(&Edit::Replace { at, reg }) = planned.edits.get(eidx)
-            && at == orig_u16
-        {
-            out.push(Insn::new(Opcode::DropLocal, reg, 0, 0, 0));
-            eidx += 1;
-        } else if !planned.deleted[orig_pc] {
+        if !planned.deleted[orig_pc] {
             let insn = planned.work[orig_pc];
             if planned.has_branches && branch_target(insn).is_some() {
                 orig_jumps.try_reserve(1).ok()?;

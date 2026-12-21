@@ -692,4 +692,67 @@ fn p4_counterexamples_and_budget_rollback_stay_on_gc() {
     );
     let mut store = CodeStore::default();
     store.publish(consec).unwrap();
+
+    // > MAX_INSERTIONS (100) equal-length Replaces fold directly into `work`
+    // without allocating any entries in `planned.edits`.
+    let mut b = CodeBuilder::new();
+    for _ in 0..100u32 {
+        b.raw(Insn::new(Opcode::NewObject, 1, 0, 0, 0));
+        b.raw(Insn::new(Opcode::LoadNull, 1, 0, 0, 0));
+    }
+    b.raw(Insn::new(Opcode::ReturnUndefined, 0, 0, 0, 0));
+    let mut many_replaces = b.finish(UnitLayout {
+        register_count: 3,
+        ..Default::default()
+    });
+    let planned = plan(&many_replaces.code).expect("100 Replaces should plan");
+    assert!(
+        planned.edits.is_empty(),
+        "committed Replaces must fold into work without occupying planned.edits"
+    );
+    optimize(&mut many_replaces);
+    assert_eq!(
+        many_replaces
+            .code
+            .iter()
+            .filter(|i| i.op == Opcode::DropLocal)
+            .count(),
+        100
+    );
+    let mut store = CodeStore::default();
+    store.publish(many_replaces).unwrap();
+
+    // Single allocation exceeding MAX_ALLOC_EDITS (256) with only 1 jump target
+    // rolls back intact instead of growing `AllocEdits` to O(N).
+    let mut b = CodeBuilder::new();
+    let jumps = (MAX_ALLOC_EDITS + 1) as u32;
+    let tail_pc = 1 + jumps + 1;
+    b.raw(Insn::new(Opcode::NewObject, 1, 0, 0, 0));
+    for _ in 0..jumps {
+        b.raw(Insn::new(Opcode::JFalse, 2, 0, 0, tail_pc));
+    }
+    b.raw(Insn::new(Opcode::StrictEq, 3, 1, 1, 0)); // keeps r1 live on fallthrough
+    b.raw(Insn::new(Opcode::ReturnUndefined, 0, 0, 0, 0)); // tail_pc: r1 dead here
+    let mut over_alloc_edits = b.finish(UnitLayout {
+        register_count: 4,
+        ..Default::default()
+    });
+    assert!(
+        plan(&over_alloc_edits.code).is_none(),
+        "exceeding MAX_ALLOC_EDITS must abort planning and fall back to GC"
+    );
+    let before_alloc_edits = over_alloc_edits.code.to_vec();
+    optimize(&mut over_alloc_edits);
+    assert_eq!(&*over_alloc_edits.code, &before_alloc_edits);
+    let mut store = CodeStore::default();
+    store.publish(over_alloc_edits).unwrap();
+
+    // Pin exact element sizes used by the documented temporary-memory bounds.
+    assert_eq!(core::mem::size_of::<Insn>(), 8);
+    assert_eq!(core::mem::size_of::<Registers>(), 32);
+    assert_eq!(core::mem::size_of::<TargetInfo>(), 6);
+    assert_eq!(core::mem::size_of::<(u16, u16, u8)>(), 6);
+    assert_eq!(core::mem::size_of::<(u16, u32)>(), 8);
+    assert_eq!(core::mem::size_of::<Edit>(), 48);
+    assert_eq!(core::mem::size_of::<Arrival>(), 128);
 }
