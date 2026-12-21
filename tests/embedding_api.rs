@@ -1137,7 +1137,7 @@ fn a_small_heap_runs_js_with_compact_growth_even_at_the_default_gc_budget() {
     use quickjs_oxide::engine::api::core::RuntimeConfig;
 
     let cap = 160 << 10;
-    let mut gc_only = RuntimeConfig::low_memory();
+    let mut gc_only = RuntimeConfig::low_memory().with_lazy_builtins(false);
     gc_only.options.heap.max_bytes = cap;
     gc_only.compact_growth = false;
     assert!(matches!(
@@ -1162,7 +1162,8 @@ fn a_small_heap_reports_oom_for_script_constants_and_can_retry() {
     config.options.heap.max_bytes = 160 << 10;
     let runtime = Runtime::try_with_config(config).unwrap();
     let context = runtime.context();
-    let script = format!("'{}'", "x".repeat(64 << 10));
+    // The string alone consumes the cap, independent of the size of the realm.
+    let script = format!("'{}'", "x".repeat(config.options.heap.max_bytes));
     assert_eq!(context.eval(&script), Err(RuntimeError::OutOfMemory));
     assert_eq!(
         runtime.disassemble(script.as_bytes(), "test.js"),

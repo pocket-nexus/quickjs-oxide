@@ -364,6 +364,19 @@ impl GcState {
 }
 
 impl Heap {
+    /// Installation can root a whole realm or script at once. After the
+    /// temporary roots are released, compact runtimes need not retain the
+    /// staging buffers or the worklists of a GC during installation.
+    pub(crate) fn finish_installation(&mut self) {
+        if self.gc.room.compact_growth {
+            self.roots.stack.values.shrink_to_fit();
+            self.held_atoms.shrink_to_fit();
+            self.gc.mark_stack.shrink_to_fit();
+            self.gc.shape_stack.shrink_to_fit();
+            self.gc.bytecode_stack.shrink_to_fit();
+        }
+    }
+
     /// The allocation safepoint. Collects when the trigger fires (or always
     /// under stress), and enforces the heap cap: an allocation that would cross
     /// it collects first and fails with `OutOfMemory` if that does not free
@@ -557,6 +570,9 @@ impl Heap {
                 .iter()
                 .map(|frame| Value::object(frame.function)),
         );
+        for index in 0..self.pinned_prefix {
+            self.strings.mark(index);
+        }
         for &id in self.pinned_atoms.iter().chain(&self.held_atoms) {
             self.strings.mark(id.0);
         }
@@ -565,7 +581,7 @@ impl Heap {
             let index = self.code.pinned()[position];
             let id = crate::bytecode::CodeUnitId(index | crate::bytecode::DYNAMIC);
             if let Some(unit) = self.code.mark(id) {
-                stack.extend(unit.atoms.iter().map(|&atom| Value::string(atom)));
+                stack.extend(unit.atoms().iter().map(|&atom| Value::string(atom)));
             }
         }
         let mut shapes = mem::take(&mut self.gc.shape_stack);
@@ -758,7 +774,7 @@ impl Heap {
             if unit.is_dynamic()
                 && let Some(unit) = self.code.mark(unit)
             {
-                stack.extend(unit.atoms.iter().map(|&atom| Value::string(atom)));
+                stack.extend(unit.atoms().iter().map(|&atom| Value::string(atom)));
             }
             push_heap_values(stack, self.values.slice(record.constants));
             let children = &self.values.slice(record.children)[..record.child_count as usize];
@@ -939,39 +955,43 @@ impl Heap {
     }
 
     fn sweep(&mut self) -> usize {
+        let room = &self.gc.room;
         let values = &mut self.values;
         values.begin_sweep();
-        let mut freed = self.objects.sweep(|_, header| {
+        let mut freed = self.objects.sweep_in(room, |_, header| {
             values.release(header.slots());
             values.release(header.elements());
         });
-        freed += self.payloads.bytecode.sweep(|_, bytecode| {
+        freed += self.payloads.bytecode.sweep_in(room, |_, bytecode| {
             values.release(bytecode.constants);
             values.release(bytecode.children);
         });
-        values.finish_sweep();
-        freed += self.payloads.functions.sweep(|_, _| {});
+        values.finish_sweep_in(room);
+        freed += self.payloads.functions.sweep_in(room, |_, _| {});
         let buffers = &mut self.payloads.buffer_bytes;
         freed += self
             .payloads
             .internals
-            .sweep(|_, record| *buffers -= record.data.buffer_bytes());
-        freed += self.shapes.sweep(|_, _| {});
+            .sweep_in(room, |_, record| *buffers -= record.data.buffer_bytes());
+        freed += self.shapes.sweep_in(room, |_, _| {});
         let ics = &mut self.ics;
-        self.code.sweep(|unit| ics.release(unit));
-        self.regexps.sweep();
+        self.code.sweep(room, |unit| ics.release(unit));
+        self.regexps.sweep(room);
         let (rope_bytes, atoms) = (&self.rope_bytes, &mut self.atoms);
-        freed += self.strings.sweep(|index, record| {
-            rope_bytes.set(rope_bytes.get() - record.flattened_rope_bytes());
-            self.deferred_ropes
-                .set(self.deferred_ropes.get() - record.deferred_bytes());
+        freed += self.strings.sweep_in(room, |index, record| {
+            // Flat strings only contribute their owned bytes to the arena.
+            if record.born_rope {
+                rope_bytes.set(rope_bytes.get() - record.flattened_rope_bytes());
+                self.deferred_ropes
+                    .set(self.deferred_ropes.get() - record.deferred_bytes());
+            }
             if record.is_atom {
                 atoms.remove(record.repr().content_hash(), crate::value::StringId(index));
             }
         });
-        freed += self.symbols.sweep(|_, _| {});
-        freed += self.bigints.sweep(|_, _| {});
-        freed += self.cells.sweep(|_, _| {});
+        freed += self.symbols.sweep_in(room, |_, _| {});
+        freed += self.bigints.sweep_in(room, |_, _| {});
+        freed += self.cells.sweep_in(room, |_, _| {});
         freed
     }
 

@@ -41,6 +41,38 @@ fn instruction_is_eight_bytes() {
 }
 
 #[test]
+fn a_name_does_not_require_the_optional_code_tables() {
+    use oxide_core::bytecode::{SourcePosition, UnitMetadata};
+
+    let mut builder = CodeBuilder::new();
+    builder.op(Opcode::ReturnUndefined);
+    let mut code = builder.finish(UnitLayout {
+        name: "named".into(),
+        ..layout(5)
+    });
+    let bytes = size_of::<CodeUnit>() + size_of::<Insn>() + "named".len();
+    assert_eq!(code.bytes(), bytes);
+    assert!(code.handlers().is_empty());
+    assert!(code.filename().is_none());
+    assert!(code.position(0).is_none());
+    assert!(code.source().is_none());
+    assert!(code.direct_eval_sites().is_empty());
+    assert!(code.atoms().is_empty());
+    assert!(code.metadata().is_none());
+
+    code.metadata_mut().positions = Box::new([SourcePosition {
+        pc: 0,
+        line: 2,
+        column: 3,
+    }]);
+    assert_eq!(code.position(0), Some((2, 3)));
+    assert_eq!(
+        code.bytes(),
+        bytes + size_of::<UnitMetadata>() + size_of::<SourcePosition>()
+    );
+}
+
+#[test]
 fn constant_array_ranges_are_validated_without_wrapping() {
     for (first, count) in [(1, 2), (u32::MAX, 2), (0, u16::MAX)] {
         let mut code = unit(8, |b| {
@@ -241,7 +273,7 @@ fn builder_patches_forward_jumps_and_decodes_operands() {
     unit.captures = vec![Capture::None].into();
     assert_eq!(validate(&unit), Ok(()));
     assert_eq!(unit.temp_base(), 5);
-    assert!(unit.debug.positions.is_empty());
+    assert!(unit.positions().is_empty());
 }
 
 #[test]
@@ -436,11 +468,11 @@ fn validator_rejects_each_malformation() {
         column: 1,
     };
     let mut lines = unit_returning();
-    lines.debug.positions = vec![position(0), position(9)].into();
+    lines.metadata_mut().positions = vec![position(0), position(9)].into();
     assert_eq!(validate(&lines), Err(E::LineTable));
-    lines.debug.positions = vec![position(0), position(0)].into();
+    lines.metadata_mut().positions = vec![position(0), position(0)].into();
     assert_eq!(validate(&lines), Err(E::LineTable));
-    lines.debug.positions = vec![position(0)].into();
+    lines.metadata_mut().positions = vec![position(0)].into();
     assert_eq!(validate(&lines), Ok(()));
 
     let mut arrow = unit_returning();
@@ -458,7 +490,7 @@ fn validator_checks_handler_ranges_and_nesting() {
             }
             b.op(Opcode::ReturnUndefined);
         });
-        unit.handlers = handlers.into();
+        unit.metadata_mut().handlers = handlers.into();
         validate(&unit)
     };
     let h = |start, end, target, register| Handler {
@@ -701,8 +733,14 @@ fn publication_reserves_cache_entries() {
     };
     let first = runtime.publish(unit(8, two)).unwrap();
     let second = runtime.publish(unit(8, two)).unwrap();
-    assert_eq!(runtime.code().get(first).ic_base as usize, before);
-    assert_eq!(runtime.code().get(second).ic_base as usize, before + 2);
+    assert_eq!(
+        runtime.code().get(first).ic_base().unwrap() as usize,
+        before
+    );
+    assert_eq!(
+        runtime.code().get(second).ic_base().unwrap() as usize,
+        before + 2
+    );
     assert_eq!(runtime.heap().ics().len(), before + 4);
     assert_eq!(runtime.heap().ics().filled(), 0);
 }

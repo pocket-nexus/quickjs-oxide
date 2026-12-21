@@ -206,7 +206,7 @@ pub(crate) fn add_stack_at(
         let mut matched = false;
         while let Some(site) = sites.next_if(|site| site.depth as usize == index + 1) {
             let direct_eval =
-                site.callee == eval && unit.direct_eval_sites.binary_search(&site.pc).is_ok();
+                site.callee == eval && unit.direct_eval_sites().binary_search(&site.pc).is_ok();
             // A site with no callee only places the frame (an async
             // function's body entered from its call).
             if let Some(callee) = site.callee.as_object()
@@ -238,7 +238,6 @@ pub(crate) fn add_stack_at(
             unpositioned.push((index as u32 + 1, line_index));
         }
         line_index += 1;
-        let debug = &unit.debug;
         // QuickJS reads the running function's `name` (`get_prop_string`);
         // its bytecode functions all have one, which a script function here
         // lacks: the unit's name stands in.
@@ -256,7 +255,7 @@ pub(crate) fn add_stack_at(
         };
         // A unit compiled without debug information (`-s`) has no file, and
         // QuickJS's line then stops at the name.
-        let _ = match (&debug.filename, pc.and_then(|pc| debug.position(pc))) {
+        let _ = match (unit.filename(), pc.and_then(|pc| unit.position(pc))) {
             (None, _) => writeln!(text, "    at {name}"),
             (Some(file), Some((line, column))) => {
                 writeln!(text, "    at {name} ({file}:{line}:{column})")
@@ -288,7 +287,13 @@ pub(crate) fn add_stack_at(
             }
         }
     }
-    let text = cx.heap.alloc_string(&text)?;
+    // Startup preallocates the OOM error without a running frame. Reuse
+    // the realm's empty atom so image keys can extend the pinned prefix.
+    let text = if text.is_empty() {
+        cx.realm.names.empty
+    } else {
+        cx.heap.alloc_string(&text)?
+    };
     let key = Names::key(cx.realm.names.stack);
     cx.heap.add_property(
         object,
@@ -301,7 +306,7 @@ pub(crate) fn add_stack_at(
 }
 
 fn debug_name(unit: &crate::bytecode::CodeUnit) -> &str {
-    &unit.debug.name
+    &unit.debug_name
 }
 
 /// A function's `name` for its backtrace line, as QuickJS's
@@ -365,7 +370,7 @@ fn locate_line(
     pc: u32,
     index: usize,
 ) {
-    let Some((line, column)) = unit.debug.position(pc) else {
+    let Some((line, column)) = unit.position(pc) else {
         return;
     };
     let key = Names::key(cx.realm.names.stack);

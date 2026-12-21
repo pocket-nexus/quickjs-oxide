@@ -11,7 +11,9 @@ const USAGE: &str = "\
 usage: qjs-rt [options] app.oxc [args...]
   Compile a classic script first with qjsc -o app.oxc app.js
       --print-result    print the script completion after draining jobs
-      --low-memory      use compact growth and the low-memory GC policy
+      --low-memory      use lazy builtins, compact growth and the low-memory GC policy
+      --lazy-builtins   create deferred builtin methods on first read
+      --no-lazy-builtins create builtin methods at startup even with --low-memory
       --heap-cap-kib N  cap the managed heap at N KiB
       --memory-report   report the managed heap and code at exit
   -h, --help            show this help
@@ -41,6 +43,7 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let mut config = RuntimeConfig::default();
+    let mut lazy_builtins = None;
     let mut cap = None;
     let mut print = false;
     let mut report = false;
@@ -57,6 +60,8 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
             "--low-memory" => config = RuntimeConfig::low_memory(),
+            "--lazy-builtins" => lazy_builtins = Some(true),
+            "--no-lazy-builtins" => lazy_builtins = Some(false),
             "--heap-cap-kib" => {
                 let kib = args
                     .next()
@@ -71,6 +76,7 @@ fn run() -> Result<(), String> {
             _ => break arg,
         }
     };
+    config.lazy_builtins = lazy_builtins.unwrap_or(config.lazy_builtins);
     if let Some(bytes) = cap {
         config.options.heap.max_bytes = bytes;
     }

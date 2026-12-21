@@ -73,7 +73,8 @@ fn a_tiny_cap_reports_oom_instead_of_panicking_during_startup() {
 
 #[test]
 fn small_heap_errors_during_host_setup_and_script_loading_use_the_oom_diagnostic() {
-    let argument = "x".repeat(24 << 10);
+    // A 48 KiB two-byte string, still below the Windows command-line limit.
+    let argument = "中".repeat(24 << 10);
     let path = script("constant-oom.js", &format!("'{}'", "x".repeat(64 << 10)));
     let filename = path.to_str().unwrap();
     for args in [
@@ -82,7 +83,7 @@ fn small_heap_errors_during_host_setup_and_script_loading_use_the_oom_diagnostic
         &["--disassemble", filename],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_qjs"))
-            .args(["--low-memory", "--heap-cap-kib", "160"])
+            .args(["--low-memory", "--heap-cap-kib", "96"])
             .args(args)
             .output()
             .unwrap();
@@ -107,14 +108,43 @@ fn compact_growth_and_low_memory_fit_the_same_small_heap() {
 }
 
 #[test]
-fn lazy_builtins_work_with_the_small_heap_and_its_cap() {
+fn low_memory_uses_lazy_builtins_without_an_extra_flag() {
     let output = qjs(
-        &["--lazy-builtins", "--low-memory", "--heap-cap-kib", "128"],
+        &["--low-memory", "--heap-cap-kib", "96"],
         "lazy-builtins.js",
         "print(Math.abs(-42))",
     );
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert_eq!(text(&output.stdout), "42\n");
+}
+
+#[test]
+fn explicit_builtin_policy_overrides_the_preset_in_either_order() {
+    let functions = |args: &[&str]| {
+        let output = qjs(
+            &[args, &["-q", "--memory-report"]].concat(),
+            "builtin-count.js",
+            "",
+        );
+        let report = text(&output.stderr);
+        assert!(output.status.success(), "{report}");
+        report
+            .lines()
+            .find(|line| line.starts_with("functions"))
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+    };
+    let eager = functions(&[]);
+    let lazy = functions(&["--low-memory"]);
+    assert!(lazy < eager);
+    assert_eq!(functions(&["--compact-growth"]), eager);
+    assert_eq!(functions(&["--lazy-builtins"]), lazy);
+    assert_eq!(functions(&["--low-memory", "--no-lazy-builtins"]), eager);
+    assert_eq!(functions(&["--no-lazy-builtins", "--low-memory"]), eager);
 }
 
 #[test]

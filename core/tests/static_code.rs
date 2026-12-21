@@ -125,14 +125,14 @@ fn closures_borrow_one_slice_across_distinct_atoms_child_ids_and_caches() {
     assert_ne!(left, right);
     let (x, y) = (a.code().get(left), b.code().get(right));
     assert_ne!(x.instruction(1), y.instruction(1));
-    assert_ne!(x.ic_base, y.ic_base);
+    assert_ne!(x.ic_base().unwrap(), y.ic_base().unwrap());
     for code in [x, y] {
         assert!(std::ptr::eq(&*code.code, CHILD));
         assert_eq!(code.instruction(CHILD.len()), None);
     }
     assert!(a.disassemble(left).contains("romField"));
     assert!(b.disassemble(right).contains("romGlobal"));
-    let (x_site, y_site) = (x.ic_base as usize, y.ic_base as usize);
+    let (x_site, y_site) = (x.ic_base().unwrap() as usize, y.ic_base().unwrap() as usize);
     assert_eq!(read(&mut a, first), Value::int32(42));
     assert!(a.heap().ics().entry(x_site).is_filled());
     assert!(b.heap().ics().entry(y_site).is_empty());

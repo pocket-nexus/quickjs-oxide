@@ -5,8 +5,8 @@ use super::{
     Reader, Text, VERSION, text_ref, wire, wire_atom,
 };
 use crate::bytecode::{
-    Capture, CodeStore, CodeUnit, CodeUnitId, DebugInfo, Format, Handler, Insn, Instructions,
-    Opcode, SourcePosition, flags,
+    Capture, CodeStore, CodeUnit, CodeUnitId, Format, Handler, Insn, Instructions, Opcode,
+    SourcePosition, UnitMetadata, flags,
 };
 use crate::heap::atom::KEY_INDEX_LIMIT;
 use crate::vm::compile::Compiler;
@@ -27,10 +27,14 @@ pub struct ScriptImage<'a> {
 
 impl<'a> ScriptImage<'a> {
     pub fn decode(bytes: &'a [u8]) -> Result<Self, ImageError> {
-        Self::decode_from(bytes, Stream::Compact)
+        Self::decode_from(bytes, Stream::Compact, Text::Latin1)
     }
 
-    fn decode_from(bytes: &'a [u8], mut stream: Stream) -> Result<Self, ImageError> {
+    fn decode_from(
+        bytes: &'a [u8],
+        mut stream: Stream,
+        latin1: fn(&'a [u8]) -> Text<'a>,
+    ) -> Result<Self, ImageError> {
         let mut reader = Reader(bytes);
         if reader.take(4)? != stream.magic() {
             return Err(ImageError::Format);
@@ -58,7 +62,7 @@ impl<'a> ScriptImage<'a> {
         let filename = (!filename.is_empty()).then(|| Rc::<str>::from(filename));
         let key_count = reader.u32()? as usize;
         let text = reader.list(5, |reader| match reader.u8()? {
-            0 => Ok(Text::Latin1(reader.blob()?)),
+            0 => Ok(latin1(reader.blob()?)),
             1 => {
                 let count = reader.count(2)?;
                 Ok(Text::Utf16(reader.take(count * 2)?))
@@ -145,11 +149,13 @@ impl<'a> ScriptImage<'a> {
         // Use Hold, not Pin, while allocation can still fail. Every new atom
         // and constant is reachable during staging. None becomes permanent
         // if the heap refuses even the final bytecode or cache allocation.
+        let defer_caches = runtime.realm.lazy_image_caches;
         let mut compiler = runtime.transient_compiler();
         let mark = compiler.heap_mut().roots().mark();
-        let result = self.stage(&mut compiler, base as u32);
+        let result = self.stage(&mut compiler, base as u32, defer_caches);
         compiler.heap_mut().roots().truncate(mark);
         drop(compiler);
+        runtime.heap.finish_installation();
         let (function, atoms) = result?;
 
         // Only static IDs are referenced. No safepoint or guest call may
@@ -165,8 +171,10 @@ impl<'a> ScriptImage<'a> {
             runtime.heap.pin_atom(key);
         }
         link_keys(&mut self.code, atoms, self.key_count);
-        for stored in &mut self.code.units {
-            runtime.heap.ics.reserve(&mut stored.unit, false);
+        if !defer_caches {
+            for stored in &self.code.units {
+                runtime.heap.ics.reserve(&stored.unit, false);
+            }
         }
         if base == 0 {
             runtime.code = self.code;
@@ -180,6 +188,7 @@ impl<'a> ScriptImage<'a> {
         &mut self,
         compiler: &mut Compiler<'_>,
         base: u32,
+        defer_caches: bool,
     ) -> Result<(ObjectId, Vec<StringId>), HeapError> {
         let mut wide = Vec::new();
         let mut atoms = reserved(self.text.len())?;
@@ -192,6 +201,16 @@ impl<'a> ScriptImage<'a> {
                     let mut copy = reserved(bytes.len())?;
                     copy.extend_from_slice(bytes);
                     heap.alloc_string_repr(crate::heap::string::StringRepr::OneByte(copy.into()))?
+                }
+                #[cfg(feature = "static-code")]
+                Text::StaticLatin1(bytes) => {
+                    use crate::heap::string::{Latin1, StringRepr};
+                    let repr = StringRepr::OneByte(Latin1::Static(bytes));
+                    if is_key {
+                        heap.intern_repr(repr)?
+                    } else {
+                        heap.alloc_string_repr(repr)?
+                    }
                 }
                 Text::Utf16(bytes) => {
                     wide.clear();
@@ -255,14 +274,24 @@ impl<'a> ScriptImage<'a> {
         }
         let prototype = compiler.intrinsic(Intrinsic::FunctionPrototype);
         let heap = compiler.heap_mut();
-        let function = heap.alloc_bytecode_function(Some(prototype), None, &templates)?;
+        // The compiler holds the keys, the text loop roots other strings
+        // and install_constants roots BigInts and template objects. Avoid
+        // growing the root stack by another copy of the entire pool.
+        let function = heap.alloc_bytecode_function_rooted(Some(prototype), None, &templates)?;
         drop(templates);
         drop(values);
         drop(children);
-        heap.pinned_atoms
-            .try_reserve_exact(self.key_count.min(heap.held_atoms.len()))
-            .map_err(|_| HeapError::OutOfMemory)?;
-        prepare_caches(heap, sites, function)?;
+        heap.reserve_image_pins(&atoms[..self.key_count])?;
+        if !defer_caches {
+            // Appending all sites is the upper bound, even when a collection
+            // makes previously used entries available.
+            let end = heap
+                .ics
+                .len()
+                .checked_add(sites)
+                .ok_or(HeapError::OutOfMemory)?;
+            heap.prepare_image_caches(end, &[Value::object(function)])?;
+        }
         Ok((function, atoms))
     }
 }
@@ -272,47 +301,6 @@ fn reserved<T>(count: usize) -> Result<Vec<T>, HeapError> {
     v.try_reserve_exact(count)
         .map_err(|_| HeapError::OutOfMemory)?;
     Ok(v)
-}
-
-/// Bound cache growth before committing to static units. Appending all sites
-/// is the upper bound, even if a collection also makes holes reusable.
-fn prepare_caches(
-    heap: &mut crate::Heap,
-    sites: usize,
-    function: ObjectId,
-) -> Result<(), HeapError> {
-    use crate::heap::Need;
-    use crate::vm::ic::{IcEntry, IcKind};
-
-    let end = heap
-        .ics
-        .len()
-        .checked_add(sites)
-        .filter(|&len| u32::try_from(len).is_ok())
-        .ok_or(HeapError::OutOfMemory)?;
-    let entries = end.saturating_sub(heap.ics.entries.capacity());
-    let kinds = end.saturating_sub(heap.ics.kinds.capacity());
-    let extra = entries
-        .checked_mul(size_of::<IcEntry>())
-        .and_then(|n| n.checked_add(kinds * size_of::<IcKind>()))
-        .filter(|&n| n <= isize::MAX as usize)
-        .ok_or(HeapError::OutOfMemory)?;
-    heap.safepoint(
-        &Need {
-            extra,
-            ..Need::default()
-        },
-        &[Value::object(function)],
-    )?;
-    heap.ics
-        .entries
-        .try_reserve_exact(sites)
-        .map_err(|_| HeapError::OutOfMemory)?;
-    heap.ics
-        .kinds
-        .try_reserve_exact(sites)
-        .map_err(|_| HeapError::OutOfMemory)?;
-    Ok(())
 }
 
 impl Runtime {
@@ -338,7 +326,11 @@ impl super::StaticImage {
     /// Validate the metadata, all instruction slices and every key index
     /// without allocating a copy of the instructions.
     pub fn decode(self) -> Result<ScriptImage<'static>, ImageError> {
-        ScriptImage::decode_from(self.metadata, Stream::Static(self.instructions))
+        ScriptImage::decode_from(
+            self.metadata,
+            Stream::Static(self.instructions),
+            Text::StaticLatin1,
+        )
     }
 }
 
@@ -525,7 +517,6 @@ fn read_unit(
     let constants = reader.list(1, |reader| read_constant(reader, strings))?;
     let unit = CodeUnit {
         code,
-        handlers: handlers.into(),
         register_count,
         parameter_count,
         local_count,
@@ -534,21 +525,24 @@ fn read_unit(
         constant_count: constants.len() as u32,
         spill_register,
         spill_slots,
-        ic_base: 0,
+        // Eager installation replaces the pending offset before publishing.
+        ic_base: if ic_count == 0 { 0 } else { u32::MAX }.into(),
         ic_count,
         children: children.into(),
         captures: captures.into(),
-        debug: DebugInfo {
-            name,
+        debug_name: name,
+        name_atom,
+        length,
+        metadata: UnitMetadata {
+            handlers: handlers.into(),
             filename,
             positions: positions.into(),
             definition: (line != 0 || column != 0).then_some((line, column)),
-        },
-        name_atom,
-        length,
-        source,
-        direct_eval_sites: direct_eval_sites.into(),
-        atoms: Box::new([]),
+            source,
+            direct_eval_sites: direct_eval_sites.into(),
+            atoms: Box::new([]),
+        }
+        .into_optional(),
     };
     Ok(ImageUnit {
         code: unit,
@@ -570,7 +564,7 @@ fn check_operands(image: &ImageUnit) -> Result<(), ImageError> {
                 || unit.has(flags::GENERATOR | flags::ASYNC | flags::CONSTRUCTOR)))
         || (unit.spill_register == crate::bytecode::NO_SPILL && unit.spill_slots != 0)
         || unit
-            .direct_eval_sites
+            .direct_eval_sites()
             .iter()
             .any(|&pc| unit.code[pc as usize].op != Opcode::Call)
     {

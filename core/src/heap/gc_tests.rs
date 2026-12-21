@@ -5,6 +5,35 @@ use super::super::table::Table;
 use super::*;
 
 #[test]
+fn permanent_atom_prefix_stops_at_unpinned_strings() {
+    use crate::heap::AtomMode;
+    let mut heap = Heap::default();
+    for name in ["first", "second", "third"] {
+        heap.intern(name).unwrap();
+    }
+    assert_eq!(heap.pinned_prefix, 3);
+    assert_eq!(heap.pinned_atoms.capacity(), 0);
+    heap.set_atom_mode(AtomMode::Weak);
+    let gap = heap.intern("temporary").unwrap();
+    heap.roots().push(Value::string(gap));
+    let tail = heap.intern_pinned("permanent").unwrap();
+    heap.pin_atom(tail);
+    assert_eq!(heap.pinned_prefix, 3);
+    assert_eq!(heap.pinned_atoms, [tail]);
+    heap.roots().pop_one();
+    heap.collect();
+    assert!(!heap.is_live(Value::string(gap)));
+    heap.collect(); // Release the slot from the stress-mode quarantine.
+    let reused = heap.intern_pinned("replacement").unwrap();
+    assert_eq!(reused, gap);
+    assert_eq!(heap.pinned_prefix, 4);
+    heap.collect();
+    assert_eq!(heap.intern("permanent"), Ok(tail));
+    assert_eq!(heap.report().pinned_atoms, 5);
+    heap.verify();
+}
+
+#[test]
 fn pending_closure_survives_an_oom_halfway_through_its_properties() {
     use crate::{PropertyFlags, PropertyKey};
     let mut heap = Heap::default();

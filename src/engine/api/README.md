@@ -47,11 +47,11 @@ For a bounded heap use `Runtime::try_with_config(config)` or
 `RuntimeError::OutOfMemory` if initialization would exceed the cap.
 Start from `RuntimeConfig::from(options)` for an existing `RuntimeOptions`,
 or use [the low-memory preset](../../../examples/limits.rs) for smaller
-growth steps and more frequent collection.
-
-`Runtime::try_with_config(RuntimeConfig::low_memory().with_lazy_builtins(true))`
-also [defers selected builtin functions](../../../docs/heap.md#lazy-builtin-methods).
+growth steps, more frequent collection and
+[lazy builtin methods](../../../docs/heap.md#lazy-builtin-methods).
 Keep room under the cap for first access, including descriptor reads.
+Use `RuntimeConfig::low_memory().with_lazy_builtins(false)` to create the
+methods at startup.
 
 A runtime has one realm. `Runtime::context`, `Runtime::new_context` and
 `Context::new` all return its `Context` (deviation `TARGET-REALMS-001`).

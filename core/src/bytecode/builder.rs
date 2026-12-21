@@ -6,7 +6,7 @@
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 
-use super::{Capture, CodeUnit, CodeUnitId, DebugInfo, Format, Handler, Insn, Opcode};
+use super::{Capture, CodeUnit, CodeUnitId, Format, Handler, Insn, Opcode, UnitMetadata};
 use crate::heap::atom::PropertyKey;
 use crate::vm::ic::{FIELD_NO_SITE, GLOBAL_NO_SITE, IcKind};
 
@@ -215,7 +215,6 @@ impl CodeBuilder {
         let ic_count = number_sites(&mut self.code);
         CodeUnit {
             code: self.code.into(),
-            handlers: self.handlers.into(),
             register_count: layout.register_count,
             parameter_count: layout.parameter_count,
             local_count: layout.local_count,
@@ -224,21 +223,20 @@ impl CodeBuilder {
             constant_count: layout.constant_count,
             spill_register: layout.spill_register.unwrap_or(super::NO_SPILL),
             spill_slots: layout.spill_slots,
-            ic_base: 0,
+            ic_base: 0.into(),
             ic_count,
             children: layout.children.into(),
             captures: layout.captures.into(),
-            debug: DebugInfo {
-                name: layout.name.into(),
-                filename: layout.filename,
-                positions: Box::new([]),
-                definition: None,
-            },
+            debug_name: layout.name.into(),
             name_atom: layout.name_atom,
             length: layout.length,
-            source: layout.source,
-            direct_eval_sites: Box::new([]),
-            atoms: Box::new([]),
+            metadata: UnitMetadata {
+                handlers: self.handlers.into(),
+                filename: layout.filename,
+                source: layout.source,
+                ..Default::default()
+            }
+            .into_optional(),
         }
     }
 }

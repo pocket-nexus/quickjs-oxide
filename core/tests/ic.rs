@@ -34,7 +34,7 @@ impl Reader {
         let unit = runtime.publish(unit).unwrap();
         let function = runtime.instantiate(unit, &[&[]]).unwrap();
         let function = runtime.hold(Value::object(function));
-        let site = runtime.code().get(unit).ic_base as usize;
+        let site = runtime.code().get(unit).ic_base().unwrap() as usize;
         Reader {
             runtime,
             function,

@@ -180,9 +180,156 @@ fn the_host_may_still_supply_dynamic_compilation() {
 }
 
 #[test]
+fn low_memory_reserves_only_the_image_functions_that_run() {
+    use oxide_core::RuntimeConfig;
+    let image = compile_script_image(
+        br#"
+        function unused(o) { return o.one + o.two }
+        function read(o) { return o.answer }
+        const obj = {answer: 21};
+        read(obj) + read(obj)
+        "#,
+        "cold.js",
+    )
+    .unwrap();
+    let mut rt = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
+    let script = rt.load_image(&image).unwrap();
+    let held = rt.hold(Value::object(script));
+    let total: usize = rt.code().units().map(|(_, u)| u.ic_count as usize).sum();
+    assert!(total > 2);
+    let loaded = rt.memory_report();
+    assert_eq!(loaded.ic_entries, 0);
+    assert_eq!(loaded.ic_deferred, total);
+    assert_eq!(loaded.ic_bytes, 0);
+    assert_eq!(loaded.code.borrowed_instruction_bytes, 0);
+    assert!(
+        loaded.code.static_metadata_bytes
+            > loaded.code.static_units * size_of::<oxide_core::CodeUnit>()
+    );
+    assert_eq!(rt.heap().ics().bytes(), 0);
+    assert!(rt.code().units().all(|(_, u)| u.ic_base().is_none()));
+    if let Some(report) = rt.ic_report(5) {
+        assert!(report.contains("0 entries"));
+    }
+    rt.run_gc();
+    assert_eq!(rt.run_script(script), Ok(Value::int32(42)));
+    rt.release(held);
+    let after = rt.memory_report();
+    assert_eq!(after.ic_entries, total - 2);
+    assert_eq!(after.ic_deferred, 2);
+    assert_eq!(after.ic_bytes, rt.heap().ics().bytes());
+    assert!(after.ic_bytes > 0 && after.ic_bytes <= after.table_bytes);
+    assert_eq!(
+        loaded.code.static_metadata_bytes,
+        after.code.static_metadata_bytes
+    );
+    assert_eq!(after.reserved_bytes(), rt.heap().bytes());
+    for (_, unit) in rt.code().units() {
+        match &*unit.debug_name {
+            "unused" => assert!(unit.ic_base().is_none()),
+            "read" => assert!(
+                rt.heap()
+                    .ics()
+                    .entry(unit.ic_base().unwrap() as usize)
+                    .is_filled()
+            ),
+            _ => assert!(unit.ic_base().is_some()),
+        }
+    }
+    rt.run_gc();
+    rt.heap_mut().verify();
+    assert_eq!(rt.memory_report().ic_entries, after.ic_entries);
+    let _ = rt.ic_report(5);
+
+    // Eager image loading still admits the full allocation before returning.
+    let mut eager = Runtime::new(RuntimeOptions::default()).unwrap();
+    eager.load_image(&image).unwrap();
+    assert_eq!(eager.memory_report().ic_entries, total);
+    assert_eq!(eager.memory_report().ic_deferred, 0);
+    assert!(eager.code().units().all(|(_, u)| u.ic_base().is_some()));
+}
+
+#[test]
+fn deferred_ranges_survive_reentry_suspension_and_dynamic_collection() {
+    use oxide_core::RuntimeConfig;
+    use quickjs_oxide::engine::api::image::install_dynamic_compiler;
+    let mut rt = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
+    install_dynamic_compiler(&mut rt);
+    let image = compile_script_image(
+        br#"
+        function C(n) { this.value = n; this.ok = new.target === C }
+        function* gen(o) { yield o.value; return o.value + 1 }
+        function read(o) { return o.value }
+        function twice(o) { return read(o) + read(o) }
+        const obj = new C(20);
+        // The eval's sites can be returned before the other units enter.
+        eval("globalThis; globalThis; globalThis");
+        const it = gen(obj);
+        const first = it.next().value;
+        (function finish() {
+            const next = it.next().value;
+            return obj.ok && twice.apply(null, [obj]) === 40 ? first + next + 1 : -1
+        })
+        "#,
+        "suspend.js",
+    )
+    .unwrap();
+    let finish = run_in(&mut rt, &image);
+    let held = rt.hold(finish);
+    rt.run_gc();
+    assert_eq!(rt.memory_report().code.dynamic_units, 0);
+    assert_eq!(rt.call(finish, Value::UNDEFINED, &[]), Ok(Value::int32(42)));
+    rt.run_gc();
+    rt.heap_mut().verify();
+    let report = rt.memory_report();
+    assert_eq!(
+        report.ic_entries - report.ic_free,
+        rt.code()
+            .units()
+            .map(|(_, unit)| unit.ic_count as usize)
+            .sum::<usize>()
+    );
+    rt.release(held);
+}
+
+#[test]
+fn a_failed_first_entry_keeps_the_cache_range_retryable() {
+    use oxide_core::{Intrinsic, RuntimeConfig, Throw};
+    let source = format!("(function read(o) {{ {} return 42 }})", "o.x;".repeat(220));
+    let image = compile_script_image(source.as_bytes(), "capped.js").unwrap();
+    let mut rt = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
+    let function = run_in(&mut rt, &image);
+    let held = rt.hold(function);
+    rt.run_gc();
+    let before = rt.memory_report();
+    let arg = Value::object(rt.global_object());
+    let oom = Throw(Value::object(rt.intrinsic(Intrinsic::OutOfMemoryError)));
+    rt.heap_mut().gc_mut().limits.max_bytes = before.reserved_bytes() + 1024;
+    for _ in 0..3 {
+        assert_eq!(rt.call(function, Value::UNDEFINED, &[arg]), Err(oom));
+        assert_eq!(rt.memory_report().ic_entries, before.ic_entries);
+        assert_eq!(rt.heap().ics().bytes(), 0);
+        assert!(rt.heap().bytes() <= before.reserved_bytes() + 1024);
+        rt.heap_mut().verify();
+    }
+    rt.heap_mut().gc_mut().limits.max_bytes = usize::MAX;
+    for _ in 0..2 {
+        rt.run_gc();
+        assert_eq!(
+            rt.call(rt.held(held), Value::UNDEFINED, &[arg]),
+            Ok(Value::int32(42))
+        );
+        assert_eq!(rt.memory_report().ic_entries, before.ic_entries + 220);
+        assert_eq!(rt.memory_report().reserved_bytes(), rt.heap().bytes());
+    }
+    rt.release(held);
+}
+
+#[test]
 fn failed_loads_publish_nothing_and_the_same_runtime_can_retry() {
     use oxide_core::{HeapError, RuntimeConfig};
-    let mut rt = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
+    let mut rt =
+        Runtime::with_config(RuntimeConfig::low_memory().with_lazy_image_caches(false)).unwrap();
     let small = compile_script_image(b"() => 42", "live.js").unwrap();
     let original = run_in(&mut rt, &small);
     let handle = rt.hold(original);
@@ -261,6 +408,39 @@ fn strips_only_the_requested_debug_data_and_preserves_primitive_bits() {
 }
 
 #[test]
+fn stripped_code_only_keeps_the_tables_it_needs() {
+    use oxide_core::bytecode::image::encode_script;
+    use quickjs_oxide::engine::api::image::{DebugInfoMode, compile_script_image_with_debug};
+
+    let image = compile_script_image_with_debug(
+        br#"
+            function plain(o) { return o.value; }
+            function guarded() { try { throw 40; } catch (e) { return e; } }
+            function direct() { return eval(2); }
+            plain({ value: guarded() }) + direct();
+        "#,
+        "compact.js",
+        DebugInfoMode::StripDebug,
+    )
+    .unwrap();
+    let mut rt = Runtime::with_config(oxide_core::RuntimeConfig::low_memory()).unwrap();
+    let entry = rt.load_image(&image).unwrap();
+    let named = |name: &str| {
+        rt.code()
+            .units()
+            .map(|(_, u)| u)
+            .find(|u| &*u.debug_name == name)
+            .unwrap()
+    };
+    assert!(named("plain").metadata().is_none());
+    assert!(!named("guarded").handlers().is_empty());
+    assert_eq!(named("direct").direct_eval_sites().len(), 1);
+    assert_eq!(encode_script(&rt, entry).unwrap(), image);
+    assert_eq!(rt.run_script(entry).unwrap().as_int32(), Some(42));
+    assert_eq!(encode_script(&rt, entry).unwrap(), image);
+}
+
+#[test]
 fn one_image_relocates_in_two_realms_with_distinct_keys_and_children() {
     let source = br#"
         class Boxed { #n = 1; read() { return this.#n } }
@@ -287,6 +467,54 @@ fn one_image_relocates_in_two_realms_with_distinct_keys_and_children() {
         assert_eq!(rt.run_script(entry).unwrap().as_int32(), Some(42));
         rt.release(held);
     }
+}
+
+#[test]
+fn a_fresh_image_extends_the_permanent_atom_prefix_without_a_root_per_key() {
+    let mut rt = Runtime::with_config(oxide_core::RuntimeConfig::low_memory()).unwrap();
+    let before = rt.memory_report();
+    let fields = (0..128)
+        .map(|i| format!("field{i}: {i},"))
+        .collect::<String>();
+    let source = format!("({{{fields}}}).field42");
+    let image = compile_script_image(source.as_bytes(), "keys.js").unwrap();
+    let script = rt.load_image(&image).unwrap();
+    let loaded = rt.memory_report();
+    assert!(loaded.pinned_atoms >= before.pinned_atoms + 128);
+    assert_eq!(loaded.roots_and_jobs_bytes, before.roots_and_jobs_bytes);
+    assert_eq!(rt.run_script(script), Ok(Value::int32(42)));
+    rt.run_gc();
+    rt.heap_mut().verify();
+}
+
+#[test]
+fn compact_loading_releases_staging_roots_but_keeps_the_hosts_roots() {
+    let mut rt = Runtime::with_config(oxide_core::RuntimeConfig::low_memory()).unwrap();
+    let host = Value::object(rt.new_object().unwrap());
+    let roots = rt.heap_mut().roots();
+    let mark = roots.mark();
+    roots.push(host);
+    let mut previous = None;
+    // Only the literal pool grows. All permanent names are identical.
+    for count in [1, 256] {
+        let literals = (0..count)
+            .map(|i| format!("'literal{i}',"))
+            .collect::<String>();
+        let source = format!("[{literals} 42][{count}]");
+        let image = compile_script_image(source.as_bytes(), "literals.js").unwrap();
+        let entry = rt.load_image(&image).unwrap();
+        let report = rt.memory_report();
+        if let Some(bytes) = previous {
+            assert_eq!(report.roots_and_jobs_bytes, bytes);
+        }
+        previous = Some(report.roots_and_jobs_bytes);
+        rt.heap_mut().roots().push(Value::object(entry));
+        rt.run_gc();
+        assert!(rt.heap().is_live(host));
+        assert_eq!(rt.run_script(entry), Ok(Value::int32(42)));
+        rt.heap_mut().roots().pop_one();
+    }
+    rt.heap_mut().roots().truncate(mark);
 }
 
 #[test]
@@ -367,9 +595,21 @@ mod firmware {
             )
             .unwrap(),
         );
-        let load = |rt: &mut Runtime| {
+        let load = |rt: &mut Runtime, deferred: bool| {
             let first = rt.code().len();
+            let initial = rt.memory_report().ic_entries;
             let script = rt.load_static_image(image).unwrap();
+            let sites: usize = rt
+                .code()
+                .units()
+                .skip(first)
+                .map(|(_, u)| u.ic_count as usize)
+                .sum();
+            assert!(sites > 0);
+            assert_eq!(
+                rt.memory_report().ic_entries,
+                initial + if deferred { 0 } else { sites }
+            );
             let mut remaining = image.instructions;
             for (_, unit) in rt.code().units().skip(first) {
                 let (expected, tail) = remaining.split_at(unit.code.len());
@@ -381,12 +621,16 @@ mod firmware {
                 rt.code().borrowed_instruction_bytes(),
                 size_of_val(image.instructions)
             );
+            assert_eq!(
+                rt.memory_report().code.borrowed_instruction_bytes,
+                size_of_val(image.instructions)
+            );
             assert_eq!(encode_script(rt, script).unwrap(), compact);
             let result = rt.run_script(script).unwrap();
             rt.hold(result)
         };
-        let first = load(&mut left);
-        let second = load(&mut right);
+        let first = load(&mut left, false);
+        let second = load(&mut right, true);
         for (rt, handle, start) in [(&mut left, first, 41), (&mut right, second, 41)] {
             for n in start..start + 10 {
                 rt.heap_mut().collect();
@@ -404,6 +648,41 @@ mod firmware {
             );
         }
         assert_eq!(image.instructions, original);
+    }
+
+    #[test]
+    fn firmware_borrows_latin1_keys_and_literals_but_compact_images_own_them() {
+        use oxide_core::heap::string::{Latin1, StringRepr};
+        let source = "({firmwareKey: 'café'}).firmwareKey".as_bytes();
+        let image = compile(source);
+        let compact = compile_script_image(source, "firmware.js").unwrap();
+        for firmware in [true, false] {
+            let mut rt = Runtime::with_config(oxide_core::RuntimeConfig::low_memory()).unwrap();
+            let script = if firmware {
+                rt.load_static_image(image).unwrap()
+            } else {
+                rt.load_image(&compact).unwrap()
+            };
+            assert_eq!(encode_script(&rt, script).unwrap(), compact);
+            let value = rt.run_script(script).unwrap();
+            let handle = rt.hold(value);
+            rt.run_gc();
+            let name = rt.heap_mut().intern("firmwareKey").unwrap();
+            let literal = value.as_string().unwrap();
+            assert_eq!(rt.heap().string_text(literal), "café");
+            for id in [name, literal] {
+                match rt.heap().string(id).repr() {
+                    StringRepr::OneByte(Latin1::Static(bytes)) => {
+                        assert!(firmware);
+                        assert!(image.metadata.as_ptr_range().contains(&bytes.as_ptr()));
+                    }
+                    StringRepr::OneByte(Latin1::Owned(_)) => assert!(!firmware),
+                    _ => panic!("Latin-1 text"),
+                }
+            }
+            assert_eq!(rt.memory_report().reserved_bytes(), rt.heap().bytes());
+            rt.release(handle);
+        }
     }
 
     #[test]
@@ -437,7 +716,10 @@ mod firmware {
     #[test]
     fn failed_link_does_not_publish_borrowed_code_or_keys() {
         use oxide_core::HeapError;
-        let mut rt = Runtime::with_config(oxide_core::RuntimeConfig::low_memory()).unwrap();
+        let mut rt = Runtime::with_config(
+            oxide_core::RuntimeConfig::low_memory().with_lazy_image_caches(false),
+        )
+        .unwrap();
         let source = format!(
             "function read(x) {{ {} return 42; }} read({{}})",
             "x.unseen;".repeat(220)

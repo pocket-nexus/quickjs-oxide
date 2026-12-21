@@ -45,7 +45,7 @@ Strings are sequences of UTF-16 code units, and unpaired surrogates are preserve
 | Surface | Contents |
 | --- | --- |
 | `qjs` command line | `-e`, `-m`/`--module`, `--script`, `-s`, `--strip-source`, `--no-unhandled-rejection`, `--print-result`, `-q`; `print`, `console.log`, `scriptArgs`; `--std` defines `load` and `read` |
-| `qjs` memory and diagnostics | `--compact-growth`, `--low-memory`, `--heap-cap-mib`, `--heap-cap-kib`, `--min-heap-mib`, `--min-heap-kib`, `--gc-growth`, `--stack-limit`, `--gc-stats`, `--memory-report`, `--disassemble`; `--ic-stats` in a build with the `ic-stats` feature |
+| `qjs` memory and diagnostics | `--compact-growth`, `--low-memory`, `--lazy-builtins`, `--no-lazy-builtins`, `--heap-cap-mib`, `--heap-cap-kib`, `--min-heap-mib`, `--min-heap-kib`, `--gc-growth`, `--stack-limit`, `--gc-stats`, `--memory-report`, `--disassemble`; `--ic-stats` in a build with the `ic-stats` feature |
 | Rust embedding API | `Runtime`, `Context`, `Value`, `Host`, module loaders, `RuntimeOptions`, `MemoryReport` ([Embed quickjs-oxide](./embed.md)) |
 | WebAssembly | The `quickjs-oxide-web` bindings ([WebAssembly](./webassembly.md)) |
 

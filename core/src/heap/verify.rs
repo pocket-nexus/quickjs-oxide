@@ -274,7 +274,7 @@ impl Heap {
 
     fn verify_code(&self) {
         for (id, unit) in self.code.units() {
-            for &atom in unit.atoms.iter() {
+            for &atom in unit.atoms().iter() {
                 value(
                     self,
                     Value::string(atom),
@@ -536,16 +536,17 @@ impl Heap {
                 format_args!("frame {depth}"),
             );
         }
-        for (mode, atoms) in [("pinned", &self.pinned_atoms), ("held", &self.held_atoms)] {
-            for &id in atoms {
-                record(&self.strings, "string", id.0, format_args!("{mode} atom"));
-                let atom = self.strings.get(id.0);
-                assert!(
-                    atom.is_atom && atom.flat().is_some(),
-                    "gc verify: {mode} string {} is not a flat atom",
-                    id.0
-                );
-            }
+        let pinned = (0..self.pinned_prefix).chain(self.pinned_atoms.iter().map(|id| id.0));
+        for index in pinned {
+            record(&self.strings, "string", index, format_args!("pinned atom"));
+            let atom = self.strings.get(index);
+            assert!(atom.is_atom && atom.flat().is_some());
+            assert_eq!(atom.keep, super::string::AtomKeep::Pinned);
+        }
+        for &id in &self.held_atoms {
+            record(&self.strings, "string", id.0, format_args!("held atom"));
+            let atom = self.strings.get(id.0);
+            assert!(atom.is_atom && atom.flat().is_some());
         }
         for shape in self
             .closure_shapes

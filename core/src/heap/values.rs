@@ -15,7 +15,6 @@
 
 use alloc::vec::Vec;
 
-use super::arena::step_bytes;
 use super::gc::Room;
 use crate::value::Value;
 
@@ -450,18 +449,24 @@ impl ValueHeap {
     /// capacity is cut off instead, and the capacity past one growth step
     /// goes back to the allocator. Lower ranges and runs are reused first.
     pub fn finish_sweep(&mut self) {
+        self.finish_sweep_in(&Room::unbounded());
+    }
+
+    pub(super) fn finish_sweep_in(&mut self, room: &Room) {
         let len = self.values.len();
-        let bits = core::mem::take(&mut self.bits);
+        let mut bits = core::mem::take(&mut self.bits);
         // Walk backwards so prepending a range keeps reuse in address order.
         let mut at = len;
         while let Some(last) = previous_bit(&bits, at, true) {
             let stop = last + 1;
             let start = previous_bit(&bits, last, false).map_or(0, |index| index + 1);
             at = start;
-            let capacity = self.values.capacity();
-            if stop == len && (capacity - start) * 4 > capacity {
+            if stop == len
+                && let Some(target) =
+                    room.shrink_target(self.values.capacity(), start, size_of::<Value>())
+            {
                 self.values.truncate(start);
-                self.values.shrink_to(start + step_bytes(start * 8, 8) / 8);
+                self.values.shrink_to(target);
                 continue;
             }
             self.free_slots += stop - start;
@@ -474,6 +479,11 @@ impl ValueHeap {
                 self.values[start + 2] = Value::int32(longest as i32);
                 self.runs = start as u32;
             }
+        }
+        if room.compact_growth && self.values.len() < len {
+            // The next sweep only needs a bit per slot in the smaller vector.
+            bits.clear();
+            bits.shrink_to(self.values.capacity().div_ceil(64));
         }
         self.bits = bits;
     }
@@ -780,6 +790,26 @@ mod tests {
         assert_eq!(heap.total_slots(), 64);
         assert!(heap.bytes() < before / 4);
         assert_eq!(heap.alloc(64, room).start, keep.start + 64);
+    }
+
+    #[test]
+    fn compact_sweep_trims_the_bitmap_and_keeps_room_for_reuse() {
+        let mut room = Room::unbounded();
+        room.compact_growth = true;
+        let mut heap = ValueHeap::new();
+        let keep = heap.alloc(64, &mut room);
+        let tail = heap.alloc(4096, &mut room);
+        heap.begin_sweep();
+        heap.release(tail);
+        heap.finish_sweep_in(&room);
+        assert_eq!(heap.values.capacity(), 72);
+        assert_eq!(heap.bits.capacity(), 2);
+        let before = heap.bytes();
+        assert_eq!(heap.alloc(8, &mut room).start, keep.len);
+        heap.begin_sweep();
+        heap.finish_sweep_in(&room);
+        assert_eq!(heap.bytes(), before);
+        assert_eq!(heap.free_slots(), 0);
     }
 
     #[test]

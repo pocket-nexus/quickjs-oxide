@@ -5,6 +5,13 @@ Compile one classic script on a development machine. The device links
 the resulting `.oxc` from a byte slice. The normal `qjs` command and the
 source embedding API continue to compile JavaScript as before.
 
+For firmware with little RAM and memory-mapped Flash, prefer
+[`qjsc --rust --strip-debug` and `load_static_image`](#execute-instructions-directly-from-read-only-memory)
+with `RuntimeConfig::low_memory()`. Even when `include_bytes!` puts a compact
+`.oxc` in Flash, `load_image` decodes it into eight bytes of RAM per
+instruction. The Rust image lets every runtime use the same typed slices
+in Flash. Both loaders defer caches under the low-memory preset.
+
 ## Try it on a desktop
 
 From the repository root, build the drivers separately so Cargo resolves
@@ -24,10 +31,14 @@ cargo tree --locked -p quickjs-oxide-cli-rt --edges normal,build
 positions by default. `--strip-source` discards the text and changes what
 `Function.prototype.toString` can return. `--strip-debug` also drops
 locations. Pass the same filename to reproduce the same unstripped bytes.
+With `--strip-debug` the runtime can also omit the allocation for each
+function's optional tables unless it needs exception handlers or direct
+eval sites. Function names survive all three modes.
 
 `qjs-rt` provides native time, random state, `print` and `scriptArgs`. It
 drains jobs and reports uncaught exceptions and unhandled rejections with a
 failing exit status. It never retries a rejected file as JavaScript.
+`--low-memory` defers builtin methods and image inline caches.
 `--heap-cap-kib N` sets the managed heap limit. `--memory-report` reports
 the engine's accounting at exit. The driver reads the whole file, drops its
 input after loading and reserves the same worker stack as `qjs`. Firmware
@@ -99,6 +110,14 @@ permanent key pins or cache sites from that script. Temporary allocations
 can be reclaimed by GC. Executing the script is a separate operation that
 can throw after observable side effects.
 
+With `RuntimeConfig::low_memory()`, both loaders validate all cache operands
+but allocate each function's cache range only on its first call. Closures
+over the same function share that range. If the range cannot fit, entry
+fails with an out-of-memory error before the body runs. A later call can
+retry. Set `.with_lazy_image_caches(false)` to check all ranges at load
+time. That is the default outside the low-memory preset. Source compilation
+and explicit publication still reserve caches with the code.
+
 Ship only artifacts from a trusted compiler and publisher. The checksum
 detects accidental damage. The validator checks the VM's publication
 invariants. Neither provides publisher authentication or confinement.
@@ -156,10 +175,13 @@ static APP: StaticImage = include!("app.oxc.rs");
 fn run() {
     let mut rt = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
     let script = rt.load_static_image(APP).unwrap();
+    let loaded = rt.memory_report();
+    assert_eq!(loaded.ic_bytes, 0);
+    assert_eq!(loaded.code.borrowed_instruction_bytes,
+               core::mem::size_of_val(APP.instructions));
+    drop(loaded);
     let answer = rt.run_script(script).unwrap();
     assert_eq!(answer.as_int32(), Some(42));
-    assert_eq!(rt.code().borrowed_instruction_bytes(),
-               core::mem::size_of_val(APP.instructions));
 }
 ```
 
@@ -169,6 +191,10 @@ slices. The checksum covers the metadata body, instruction count and each instru
 order, including its little-endian immediate. Both sections are validated
 before installation. The generated code uses typed opcode constructors
 without casting file bytes. A compact `.oxc` still takes the copying path.
+
+The firmware loader also borrows Latin-1 keys and string literals directly
+from the metadata. It converts UTF-16 text into runtime storage. The
+compact loader owns the text it imports so its input can be dropped.
 
 Each runtime keeps its own atom mapping, child IDs, constant pools,
 function headers, debug data and inline caches. It resolves image-local

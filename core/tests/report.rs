@@ -95,6 +95,49 @@ fn low_memory_is_opt_in_and_preserves_host_limits() {
 }
 
 #[test]
+fn low_memory_returns_free_tails_but_keeps_interior_slots_reusable() {
+    let mut rt = Runtime::with_config(oxide_core::RuntimeConfig::low_memory()).unwrap();
+    let mut roots = Vec::new();
+    for _ in 0..1024 {
+        let array = rt.new_array(16).unwrap();
+        roots.push(rt.hold(Value::object(array)));
+    }
+    rt.run_gc();
+    let full = rt.memory_report();
+
+    // One live array keeps the holes in both vectors away from the end.
+    let last = roots.pop().unwrap();
+    for handle in roots.drain(512..) {
+        rt.release(handle);
+    }
+    rt.run_gc();
+    #[cfg(feature = "gc-stress")]
+    rt.run_gc(); // Make the interior slots reusable.
+    let holes = rt.memory_report();
+    assert_eq!(holes.objects.live, full.objects.live - 511);
+    assert_eq!(holes.values.used_slots, full.values.used_slots - 511 * 16);
+    assert_eq!(holes.objects.reserved_bytes, full.objects.reserved_bytes);
+    assert_eq!(holes.values.reserved_bytes, full.values.reserved_bytes);
+
+    // One more array fits in the holes without extending either vector.
+    rt.new_array(16).unwrap();
+    let reused = rt.memory_report();
+    assert_eq!(reused.objects.capacity, full.objects.capacity);
+    assert_eq!(reused.values.capacity_slots, full.values.capacity_slots);
+
+    rt.release(last);
+    rt.run_gc();
+    #[cfg(feature = "gc-stress")]
+    rt.run_gc(); // Release the last record from quarantine.
+    let trimmed = rt.memory_report();
+    assert_eq!(trimmed.objects.live, full.objects.live - 512);
+    assert_eq!(trimmed.values.used_slots, full.values.used_slots - 512 * 16);
+    assert!(trimmed.objects.reserved_bytes < full.objects.reserved_bytes * 3 / 4);
+    assert!(trimmed.values.reserved_bytes < full.values.reserved_bytes * 3 / 4);
+    assert_eq!(trimmed.reserved_bytes(), rt.heap().bytes());
+}
+
+#[test]
 fn options_reach_the_heap_and_the_stack() {
     let options = RuntimeOptions {
         min_heap: 8 << 20,

@@ -30,7 +30,7 @@ The identifiers (`ObjectId`, `StringId`, `SymbolId`, `BigIntId`, `ShapeId`, `Sco
 
 Arenas and the value heap grow through `reserve_exact`: a vector doubles while it is under 32 MiB, where the allocator keeps it in its heaps and every growth copies it, and grows by 2 MiB above that, where each block is its own mapping that `mremap` extends in place, so slack stays under one step. After a sweep, an arena whose trailing free run is more than a quarter of its capacity truncates its records to the last live one and gives back the capacity past one growth step.
 
-With `RuntimeConfig::compact_growth`, both the arenas and the value vector grow by a quarter of their capacity, rounded up, with a minimum of four entries and a maximum step of 2 MiB rounded to whole entries. The cap check uses the same schedule and includes the arena bitmaps. The value ranges and object layout stay the same.
+With `RuntimeConfig::compact_growth`, both the arenas and the value vector grow by an eighth of their capacity, rounded up, with a minimum of four entries and a maximum step of 2 MiB rounded to whole entries. The cap check uses the same schedule and includes the arena bitmaps. When a sweep trims a free tail, it calculates the spare step from the remaining length using this same policy. It also trims the value heap's scratch bitmap to fit the remaining capacity. Free slots below the last occupied slot stay available for reuse at their existing indices.
 
 The heap (`Heap` in `heap/mod.rs`) has nine arenas and the value heap:
 
@@ -77,8 +77,8 @@ An array's length and its element storage are separate: indices from the end of 
 
 ## Strings, atoms and property keys
 
-- A `StringRecord` is flat or a rope. The flat representation is canonical: `OneByte(Box<[u8]>)` whenever every code unit fits in a byte, otherwise `TwoByte(Box<[u16]>)`, so equal contents have equal representations. A rope is a concatenation whose halves live in `Heap.ropes`, keyed by the record; it flattens on the first use of its units, and its entry is dropped at the next collection after it flattens or dies. The content hash is computed on first use. A chain `'k' + x + 'v'` that the lowering turns into one `ConcatN` joins its strings once: a result under 64 units is one flat string, a longer sum ending in short pieces one rope over its first operand.
-- An atom is a string record with `is_atom` set. The atom table maps a content hash to an atom index (collisions in a side list) and compares by content against the string arena, so a key and its index take 8 bytes without a second copy of the string. The heap charges the bucket allocation, including control bytes, and the collision lists at their reserved capacity. An atom lives as long as something holds it, like any string: a shape or dictionary key, a value, a live dynamic unit's key list ([Code compiled at run time](#code-compiled-at-run-time)); a swept atom leaves the table, and its index is reused. The atoms interned while the runtime is created (the realm's names, the builtins' properties) and the keys of the static units are pinned: `Heap.pinned_atoms` roots them for the heap's lifetime. `Heap::intern_pinned` pins a name a native spells as a literal and holds across allocations.
+- A `StringRecord` is flat or a rope. A flat record uses `OneByte(Latin1)` whenever every code unit fits in a byte and `TwoByte(Box<[u16]>)` otherwise. The Latin-1 bytes can be owned or borrowed from permanent storage, including ASCII builtin names and [firmware strings](code-images.md#execute-instructions-directly-from-read-only-memory). Equality and interning compare the contents. Only owned payload bytes count toward the heap cap. A rope is a concatenation whose halves live in `Heap.ropes`, keyed by the record; it flattens on the first use of its units, and its entry is dropped at the next collection after it flattens or dies. The content hash is computed on first use. A chain `'k' + x + 'v'` that the lowering turns into one `ConcatN` joins its strings once: a result under 64 units is one flat string, a longer sum ending in short pieces one rope over its first operand.
+- An atom is a string record with `is_atom` set. The atom table maps a content hash to an atom index (collisions in a side list) and compares by content against the string arena, so a key and its index take 8 bytes without a second copy of the string. The heap charges the bucket allocation, including control bytes, and the collision lists at their reserved capacity. An atom lives as long as something holds it, like any string: a shape or dictionary key, a value, a live dynamic unit's key list ([Code compiled at run time](#code-compiled-at-run-time)); a swept atom leaves the table, and its index is reused. The atoms interned while the runtime is created (the realm's names, the builtins' properties) and the keys of the static units are pinned for the lifetime of the heap. A single end index covers the contiguous prefix of permanent atoms. The heap records later pins after any gap in a separate vector. `Heap::intern_pinned` pins a name a native spells as a literal and holds across allocations.
 - `PropertyKey(u32)`: bit 31 set marks an immediate array index below 2³¹, which never enters the atom table; otherwise bit 30 set marks a symbol, and a clear bit 30 an atom. Array indices from 2³¹ to 2³² − 2 are atoms whose record caches the index, so key ordering still treats them as indices. String and symbol indices used as keys must stay below 2³⁰; interning past that fails with `OutOfMemory`.
 
 ## Shapes and validity cells
@@ -108,7 +108,7 @@ The units published before the program runs (the script, its modules, whatever t
 - **Reachability.** Every bytecode record names its unit. A function reaches its record; a running frame reaches its function; a suspended generator or async frame reaches its function through its internal slots; a pending job reaches the functions it calls. A unit with no live record is unreachable by any of them.
 - **The loop's hold.** The loop holds the running unit through an `Rc`, so a collection inside a call never frees the instructions it is executing; by the time a unit is swept no frame names it and its count is one, which debug builds assert. A static unit is borrowed with no count.
 - **A compilation's window.** Between `publish` and `instantiate` a unit has no record. A `Compiler` pins the units it publishes and holds the atoms it interns (keys, names, string constants), each once, until it is dropped; a `Compiler::reborrow` (a host callback's view) ends nothing. A compilation that fails leaves its units to the next collection.
-- **Atoms.** Publishing a unit records the distinct atoms its instructions name as keys, and its name (`CodeUnit::atoms`); a live unit marks them.
+- **Atoms.** Publishing a unit records the distinct atoms its instructions name as keys, and its name (`CodeUnit::atoms()`); a live unit marks them.
 - **Cache ranges.** A unit's cache entries are one range of the `IcStore`. A freed unit's range is emptied and returned to a free list sorted by position, where adjacent ranges merge; the next unit takes the first range that fits. Polymorphic rows are reused the same way. Publishing a unit checks the space for both cache entries and their return path. Dynamic units include their owned data, arena and pin storage. The entries are charged only in `IcStore`, once per reserved slot. A publication that cannot fit reports `ValidateErrorKind::OutOfMemory`.
 - **Regular expressions.** A program is compiled once per distinct `(source, flags)` and named by the payload of every `RegExp` object over it; a collection frees the programs no live object names, and their keys leave the index.
 
@@ -171,28 +171,34 @@ The defaults are a 1 MiB minimum heap and growth 2. Under `GcPolicy::Manual` of 
 | minimum heap | `min_heap` (1 MiB) | `--min-heap-mib N` or `--min-heap-kib N` |
 | growth | `growth` (2.0) | `--gc-growth F` (positive and finite) |
 
-`RuntimeConfig::low_memory()` and `qjs --low-memory` select compact growth, a 128 KiB floor and a growth factor of 0.5. Set `compact_growth` alone or pass `--compact-growth` to keep the default collection policy. The cap is independent of both settings and covers only the engine's heap accounting.
+`RuntimeConfig::low_memory()` and `qjs --low-memory` defer builtin methods and select compact growth, a 128 KiB floor and a growth factor of 0.5. Set `compact_growth` alone or pass `--compact-growth` to keep the default collection policy. The cap is independent of both settings and covers only the engine's heap accounting.
 
 ### Lazy builtin methods
 
-`RuntimeConfig::with_lazy_builtins(true)` and `qjs --lazy-builtins` opt in
-independently of the growth policy. A small embedder can combine the two.
+The low-memory preset defers builtin method groups. For eager functions with
+the same growth policy, use `RuntimeConfig::low_memory().with_lazy_builtins(false)`
+or `--low-memory --no-lazy-builtins`. To defer methods with the default
+growth policy, use `RuntimeConfig::default().with_lazy_builtins(true)` or
+`--lazy-builtins`. Both `qjs` and `qjs-rt` honor the explicit option in
+either order relative to the preset.
 
 ```rust
 use oxide_core::{HeapError, Runtime, RuntimeConfig};
 
 fn start() -> Result<Runtime, HeapError> {
-    let mut config = RuntimeConfig::low_memory().with_lazy_builtins(true);
+    let mut config = RuntimeConfig::low_memory();
     config.options.heap.max_bytes = 128 << 10;
     Runtime::with_config(config)
 }
 ```
 
-For selected large builtin method lists, including those on `Math` and
-`Array.prototype`, the runtime keeps a reference to the read-only list of
-native identifiers. The keys, attributes and value slots are installed in
-order in a dictionary local to each runtime. Constructors, accessors and
-methods needed for aliases or intrinsic identity are created during startup.
+Groups of two or more methods, including those on `Math` and
+`Array.prototype`, use a dictionary local to each runtime. Later groups on
+the same holder reuse it. Each pending entry stores its native identifier
+in the space beside the property flags, keeping the entry at 12 bytes.
+The keys, attributes and value slots are installed in order. Constructors,
+accessors, global functions and methods needed for aliases or intrinsic
+identity are created during startup.
 Other methods get their own function object on first value read. Reading a
 full descriptor, updating attributes while retaining the value or freezing
 the object can also create functions. If allocation fails, the pending
@@ -203,8 +209,9 @@ The shape arena charges the installed dictionary storage before returning
 the realm. A later edit checks the table, entry vector and property slots
 together, just as for an ordinary dictionary. A deleted property's slot
 holds the free list link. Collection releases dead dictionaries.
-When sizing a device, measure
-the allocator peak through the application's first calls as well as the
+Compact growth also releases spare temporary root and GC worklist
+capacity when realm or image installation finishes. Later collections
+may grow those buffers again. When sizing a device, measure the allocator peak through the application's first calls as well as the
 initial heap report. A dictionary receiver also gives up the own-property
 inline cache used by transition shapes.
 

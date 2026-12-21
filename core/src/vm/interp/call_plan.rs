@@ -32,7 +32,11 @@ pub(super) fn value(
         return Value::EMPTY;
     };
     let heap = &mut *cx.heap;
-    let ic_base = unit.ic_base as usize;
+    let Some(ic_base) = unit.ic_base() else {
+        // First entry must publish the range before a plan can probe it.
+        return Value::EMPTY;
+    };
+    let ic_base = ic_base as usize;
     let reg = |r: u8| {
         if r == 0 {
             this
@@ -503,6 +507,7 @@ fn delegated_read(
             }
         };
     }
+    let ic_base = need!(unit.ic_base()) as usize;
     let reg = |r| match r {
         0 => this,
         1 if argc == 1 => argument,
@@ -514,7 +519,7 @@ fn delegated_read(
             &heap.cells,
             &heap.values,
             &heap.strings,
-            heap.ics.entries[unit.ic_base as usize + site as usize],
+            heap.ics.entries[ic_base + site as usize],
             receiver,
         )
     };
@@ -555,7 +560,7 @@ fn delegated_read(
         } => {
             let receiver = reg(base);
             let left = need!(get(receiver, left_site));
-            let entry = heap.ics.entries[unit.ic_base as usize + global as usize];
+            let entry = heap.ics.entries[ic_base + global as usize];
             if entry.w0 != heap.global_generation {
                 return Value::EMPTY;
             }

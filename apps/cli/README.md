@@ -16,10 +16,11 @@ to 128 KiB and the growth factor to 0.5. Explicit `--min-heap-kib` and
 `--gc-growth` settings override the preset. Set `--heap-cap-kib` separately
 to limit the [engine heap](../../docs/heap.md#the-memory-cap).
 
-`qjs --low-memory --lazy-builtins --heap-cap-kib 128 -e 'print(Math.abs(-42))'`
-uses both the compact preset and [lazy builtin methods](../../docs/heap.md#lazy-builtin-methods).
-Each option can be used independently. Reading a method for the first time
-can allocate a function.
+`qjs --low-memory --heap-cap-kib 128 -e 'print(Math.abs(-42))'`
+uses [lazy builtin methods](../../docs/heap.md#lazy-builtin-methods).
+Reading a method for the first time can allocate a function. Use
+`--no-lazy-builtins` to create methods at startup, or `--lazy-builtins`
+to defer them without changing the growth policy.
 
 `--gc-stats`, `--memory-report` and `--disassemble` work in every build;
 `--ic-stats` needs the `ic-stats` feature, `--gc-stress=N` the `gc-stress`

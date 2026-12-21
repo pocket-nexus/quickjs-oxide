@@ -252,6 +252,23 @@ pub struct DictEntry {
     pub flags: PropertyFlags,
     /// The value slot, or [`NONE`] for a deleted entry.
     pub slot: u32,
+    /// Deferred builtin identifier. Lives in the padding beside the flags
+    /// so separate runs of methods can share the same dictionary.
+    method: Option<Native>,
+}
+
+const _: () = assert!(size_of::<DictEntry>() == 12);
+
+impl DictEntry {
+    /// An ordinary entry without a deferred builtin method.
+    pub const fn new(key: PropertyKey, flags: PropertyFlags, slot: u32) -> Self {
+        Self {
+            key,
+            flags,
+            slot,
+            method: None,
+        }
+    }
 }
 
 /// The unshared table of a dictionary-mode object.
@@ -263,24 +280,14 @@ pub struct Dictionary {
     /// Deleting a key never needs a separate allocation for a free list.
     free_head: Option<u32>,
     next_slot: u32,
-    methods: Option<Box<MethodTable>>,
-}
-
-/// One contiguous run of initial data properties. The native identifiers
-/// are shared read-only. Slots remain stable across dictionary compaction.
-/// Deletion, replacement and materialization clear the property's AUTOINIT
-/// bit, so reusing a freed slot cannot bring back the old method.
-struct MethodTable {
-    first_slot: u32,
-    list: &'static [Native],
 }
 
 enum DictionaryEdit {
     Insert(PropertyFlags),
-    Elements(usize),
+    /// Additional one-slot data properties.
+    Batch(usize),
     Remove,
     Reslot(PropertyFlags),
-    Methods(&'static [Native]),
 }
 
 impl Dictionary {
@@ -291,8 +298,7 @@ impl Dictionary {
         let mut dictionary = Dictionary::default();
         let additional = match edit {
             DictionaryEdit::Insert(_) => 1,
-            DictionaryEdit::Elements(count) => *count,
-            DictionaryEdit::Methods(list) => list.len(),
+            DictionaryEdit::Batch(count) => *count,
             _ => 0,
         };
         let capacity = entries.len() + additional;
@@ -306,14 +312,8 @@ impl Dictionary {
             .map_err(|_| HeapError::OutOfMemory)?;
         for (key, flags, slot) in entries {
             dictionary.map.insert(key, dictionary.entries.len() as u32);
-            dictionary.entries.push(DictEntry { key, flags, slot });
+            dictionary.entries.push(DictEntry::new(key, flags, slot));
             dictionary.next_slot = dictionary.next_slot.max(slot + flags.width());
-        }
-        if let DictionaryEdit::Methods(list) = edit {
-            dictionary.methods = Some(Box::new(MethodTable {
-                first_slot: dictionary.next_slot,
-                list,
-            }));
         }
         Ok(dictionary)
     }
@@ -322,7 +322,6 @@ impl Dictionary {
         size_of::<Self>()
             + self.map.allocation_size()
             + self.entries.capacity() * size_of::<DictEntry>()
-            + usize::from(self.methods.is_some()) * size_of::<MethodTable>()
     }
 
     #[inline]
@@ -365,7 +364,7 @@ impl Dictionary {
             self.free_head = link.as_int32().map(|index| index as u32);
         }
         self.map.insert(key, self.entries.len() as u32);
-        self.entries.push(DictEntry { key, flags, slot });
+        self.entries.push(DictEntry::new(key, flags, slot));
         slot
     }
 
@@ -395,14 +394,18 @@ impl Dictionary {
             self.next_slot += flags.width();
             self.next_slot - flags.width()
         };
-        self.entries[index] = DictEntry { key, flags, slot };
+        self.entries[index] = DictEntry::new(key, flags, slot);
         Some(slot)
     }
 
     fn set_flags(&mut self, key: PropertyKey, flags: PropertyFlags) -> bool {
         match self.map.get(&key) {
             Some(&index) => {
-                self.entries[index as usize].flags = flags;
+                let entry = &mut self.entries[index as usize];
+                entry.flags = flags;
+                if !flags.has(PropertyFlags::AUTOINIT) {
+                    entry.method = None;
+                }
                 true
             }
             None => false,
@@ -771,20 +774,40 @@ impl Heap {
         self.shape_lookup(self.objects.get(object.0).shape, key)
     }
 
-    /// Give a singleton builtin its own dictionary before installing a
-    /// large batch of methods. Resolving one method then only changes one
-    /// entry, without replaying a chain of shape transitions.
-    pub(crate) fn begin_method_table(
+    /// Reserve a batch of methods on a singleton builtin. Resolving one
+    /// method changes one entry without replaying a chain of transitions.
+    pub(crate) fn reserve_methods(
         &mut self,
         object: ObjectId,
-        list: &'static [Native],
+        count: usize,
     ) -> Result<(), HeapError> {
-        debug_assert!(!self.is_dictionary(object));
         self.prepare_dictionary(
             object,
-            DictionaryEdit::Methods(list),
+            DictionaryEdit::Batch(count),
             &[Value::object(object)],
         )
+    }
+
+    pub(crate) fn add_pending_method(
+        &mut self,
+        object: ObjectId,
+        key: PropertyKey,
+        flags: PropertyFlags,
+        method: Native,
+    ) -> Result<(), HeapError> {
+        debug_assert!(self.is_dictionary(object));
+        self.dictionary_add(
+            object,
+            key,
+            flags.with(PropertyFlags::AUTOINIT),
+            [Value::UNDEFINED; 2],
+        )?;
+        let shape = self.shape_of(object);
+        let dict = self.shapes.get_mut(shape.0).dictionary.as_mut().unwrap();
+        let entry = dict.entries.last_mut().expect("the new method");
+        debug_assert_eq!(entry.key, key);
+        entry.method = Some(method);
+        Ok(())
     }
 
     /// Release spare entry capacity left after the last constant or
@@ -794,7 +817,7 @@ impl Heap {
         for index in 0..self.shapes.slot_count() as u32 {
             if self.shapes.is_live(index)
                 && let Some(dict) = self.shapes.get_mut(index).dictionary.as_mut()
-                && dict.methods.is_some()
+                && dict.entries.iter().any(|e| e.method.is_some())
             {
                 let old = dict.entries.capacity();
                 dict.entries.shrink_to_fit();
@@ -806,15 +829,7 @@ impl Heap {
 
     pub(crate) fn pending_method(&self, object: ObjectId, key: PropertyKey) -> Option<Native> {
         let dict = self.shape(self.shape_of(object)).dictionary.as_ref()?;
-        let methods = dict.methods.as_ref()?;
-        let (slot, flags) = dict.find(key)?;
-        if !flags.has(PropertyFlags::AUTOINIT) {
-            return None;
-        }
-        methods
-            .list
-            .get(slot.checked_sub(methods.first_slot)? as usize)
-            .copied()
+        dict.entries[*dict.map.get(&key)? as usize].method
     }
 
     /// Whether `object` is a pending closure: a function whose shape has more
@@ -1103,7 +1118,7 @@ impl Heap {
         let dictionary = shape.dictionary.is_some() || shape.count + count > DICTIONARY_THRESHOLD;
         let mut width = shape.width;
         if dictionary {
-            self.prepare_dictionary(object, DictionaryEdit::Elements(count as usize), &keep)?;
+            self.prepare_dictionary(object, DictionaryEdit::Batch(count as usize), &keep)?;
         } else {
             let slots = header.slots();
             let end = width + count;
@@ -1218,7 +1233,7 @@ impl Heap {
         let dict = shape.dictionary.as_deref().or(fresh.as_ref()).unwrap();
         let slots = header.slots();
         let end = match edit {
-            DictionaryEdit::Elements(count) => {
+            DictionaryEdit::Batch(count) => {
                 let mut free = dict.free_head;
                 let mut extra = count as u32;
                 while let Some(slot) = free
@@ -1237,7 +1252,7 @@ impl Heap {
         };
         let insert = match edit {
             DictionaryEdit::Insert(_) => 1,
-            DictionaryEdit::Elements(count) => count,
+            DictionaryEdit::Batch(count) => count,
             _ => 0,
         };
         let new_len = if end > slots.len {

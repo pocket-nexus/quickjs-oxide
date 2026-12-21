@@ -139,6 +139,8 @@ struct ImageUnit {
 
 enum Text<'a> {
     Latin1(&'a [u8]),
+    #[cfg(feature = "static-code")]
+    StaticLatin1(&'static [u8]),
     Utf16(&'a [u8]),
 }
 

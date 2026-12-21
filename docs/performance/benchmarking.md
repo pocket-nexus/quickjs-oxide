@@ -88,11 +88,16 @@ names are silently ignored and can move unchanged code. For full regeneration,
 `scripts/release/gen-symbol-order.py --layout-reference <previous-qjs>` can
 preserve the previous binary's function placement.
 
-On the same bundled-lld target, `apps/cli/qjs-layout.ld` keeps the first
-interpreter entry at 16 modulo 64 bytes, matching the pre-TLS-removal binary's
-cache-line alignment. Read-only metadata growth must not move an otherwise
-unchanged dispatch loop across this boundary. This adds at most 79 bytes before
-the ordered text and does not change the loop's instructions.
+On the same bundled-lld target, `apps/cli/qjs-layout.ld` selects the
+`vm::interp::run_at` section before the ordered text, independently of the
+crate hash. The compact unit header shortened the release loop's prologue.
+Placing the entry at 48 modulo 64 bytes keeps its first indirect dispatch
+jump at 61 modulo 64 with the pinned compiler. This adds at most 111 bytes
+of alignment and padding. When the loop or compiler changes, check the
+actual jump offset and repeat the layout diagnostic. For its 16-byte
+steps, remove the fixed-alignment `--script=…/qjs-layout.ld` argument from
+**copies** of both saved link logs. Keep the original logs and binaries
+for the Sweep.
 
 **Suite programs.** Check out the three pinned suites outside the repository
 and generate the 37 programs once per series:

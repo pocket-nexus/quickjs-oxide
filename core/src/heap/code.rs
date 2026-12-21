@@ -149,8 +149,8 @@ impl DynamicUnits {
         self.slots.get(index).as_deref()
     }
 
-    pub(crate) fn sweep(&mut self, mut dead: impl FnMut(&CodeUnit)) {
-        self.slots.sweep(|_, unit| {
+    pub(crate) fn sweep(&mut self, room: &Room, mut dead: impl FnMut(&CodeUnit)) {
+        self.slots.sweep_in(room, |_, unit| {
             let unit = unit.expect("a live dynamic unit");
             debug_assert_eq!(
                 Rc::strong_count(&unit),
