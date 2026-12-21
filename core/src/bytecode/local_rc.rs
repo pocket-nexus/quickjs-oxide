@@ -3,9 +3,19 @@
 //! allocations (`NewObject` / `NewObjectLit`) and end before the next
 //! allocation or return.
 
+use alloc::vec::Vec;
+
 use super::{CodeUnit, Insn, NO_SPILL, Opcode, flags};
 use crate::vm::ic::FIELD_NO_SITE;
 use crate::{KeyKind, PropertyKey};
+
+/// Maximum instructions admitted to ownership analysis and verification.
+pub const MAX_CODE: usize = 4096;
+
+/// Maximum distinct forward jump targets admitted in a branching unit.
+/// Bounds verification scratch to `<= 64 * 104 B = 6.5 KiB` (0 B for
+/// straight-line units).
+pub const MAX_TARGETS: usize = 64;
 
 /// Maximum distinct own string data properties tracked per fresh object.
 /// Matches `plain_literal`'s 16-field `NewObjectLit` limit and stays well
@@ -68,9 +78,27 @@ impl Effect {
     }
 }
 
-/// The common positive list. In particular there is no entry into the
-/// middle of a lifetime. Operations that can expose the receiver require
-/// a separate proof in Fresh::advance.
+/// Target PC of an admitted forward jump instruction, if any.
+pub fn branch_target(i: Insn) -> Option<usize> {
+    use Opcode::*;
+    match i.op {
+        Jmp | JTrue | JFalse | JUndefinedOrNull | JLt | JLte | JGt | JGte | JNlt | JNlte | JNgt
+        | JNgte | JEq | JNeq | JStrictEq | JStrictNeq | JLtI | JLteI | JGtI | JGteI | JNltI
+        | JNlteI | JNgtI | JNgteI | JEqI | JNeqI | JStrictEqI | JStrictNeqI => Some(i.imm as usize),
+        _ => None,
+    }
+}
+
+/// Whether an admitted instruction can fall through to `pc + 1`.
+pub fn falls_through(op: Opcode) -> bool {
+    !matches!(
+        op,
+        Opcode::Jmp | Opcode::Return | Opcode::ReturnUndefined | Opcode::Throw
+    )
+}
+
+/// The common positive list. Operations that can expose the receiver require
+/// a separate proof in `Fresh::advance`.
 pub fn effect(i: Insn) -> Option<Effect> {
     use Opcode::*;
     let dest = Some(i.a);
@@ -80,10 +108,13 @@ pub fn effect(i: Insn) -> Option<Effect> {
         | NewObject | NewObjectLit => (none, dest),
         Mov | GetField => ([Some(i.b), None], dest),
         StrictEq | StrictNeq => ([Some(i.b), Some(i.c)], dest),
-        CheckInit | FinishObjectLit | Return => ([dest, None], None),
-        DefineField | InitField | SetField => ([dest, Some(i.b)], None),
+        CheckInit | FinishObjectLit | Return | Throw | JTrue | JFalse | JUndefinedOrNull | JLtI
+        | JLteI | JGtI | JGteI | JNltI | JNlteI | JNgtI | JNgteI | JEqI | JNeqI | JStrictEqI
+        | JStrictNeqI => ([dest, None], None),
+        DefineField | InitField | SetField | JLt | JLte | JGt | JGte | JNlt | JNlte | JNgt
+        | JNgte | JEq | JNeq | JStrictEq | JStrictNeq => ([dest, Some(i.b)], None),
         DropLocal => ([dest, None], dest),
-        Nop | ReturnUndefined => (none, None),
+        Nop | Jmp | ReturnUndefined => (none, None),
         _ => return None,
     };
     Some(Effect {
@@ -122,8 +153,39 @@ impl Registers {
         iter.next().is_none().then_some(first)
     }
 
+    pub fn is_empty(self) -> bool {
+        self.0 == [0; 4]
+    }
+
     pub fn intersects(self, other: Self) -> bool {
         self.0.into_iter().zip(other.0).any(|(x, y)| x & y != 0)
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        Self([
+            self.0[0] | other.0[0],
+            self.0[1] | other.0[1],
+            self.0[2] | other.0[2],
+            self.0[3] | other.0[3],
+        ])
+    }
+
+    pub fn intersect(self, other: Self) -> Self {
+        Self([
+            self.0[0] & other.0[0],
+            self.0[1] & other.0[1],
+            self.0[2] & other.0[2],
+            self.0[3] & other.0[3],
+        ])
+    }
+
+    pub fn difference(self, other: Self) -> Self {
+        Self([
+            self.0[0] & !other.0[0],
+            self.0[1] & !other.0[1],
+            self.0[2] & !other.0[2],
+            self.0[3] & !other.0[3],
+        ])
     }
 
     pub fn iter(self) -> impl Iterator<Item = u8> {
@@ -183,6 +245,16 @@ impl FieldSet {
         self.len += 1;
         true
     }
+
+    fn intersect(self, other: Self) -> Self {
+        let mut out = Self::empty();
+        for &key in &self.keys[..usize::from(self.len)] {
+            if other.has(key) {
+                let _ = out.insert(key);
+            }
+        }
+        out
+    }
 }
 
 /// One fresh ordinary allocation.
@@ -190,12 +262,13 @@ impl FieldSet {
 /// For `NewObjectLit`, `lit` stays `Some` until every slot `0..total` is
 /// initialized in order by `InitField` with distinct string keys and sealed
 /// by the matching `FinishObjectLit`; until then no other read, alias,
-/// overwrite, or `DropLocal` of the object is admitted.
+/// overwrite, branch, or `DropLocal` of the object is admitted.
 ///
 /// Once ready (`lit.is_none()`), `fields` holds proven own `DEFAULT` string
 /// data properties and no field of the object holds the object itself.
 #[derive(Clone, Copy)]
 pub struct Fresh {
+    alloc_pc: u16,
     owners: Registers,
     fields: FieldSet,
     lit: Option<PendingLit>,
@@ -203,7 +276,7 @@ pub struct Fresh {
 
 impl Fresh {
     pub fn start(pc: u32, i: Insn) -> Option<Self> {
-        if i.a == 0 {
+        if i.a == 0 || pc as usize >= MAX_CODE {
             return None;
         }
         let lit = match i.op {
@@ -221,20 +294,49 @@ impl Fresh {
         let mut owners = Registers::default();
         owners.set(i.a, true);
         Some(Self {
+            alloc_pc: pc as u16,
             owners,
             fields: FieldSet::empty(),
             lit,
         })
     }
 
+    pub fn alloc_pc(&self) -> u16 {
+        self.alloc_pc
+    }
+
     pub fn owners(&self) -> Registers {
         self.owners
+    }
+
+    /// Remove dead aliases cleared on an incoming join edge.
+    pub fn clear_owners(&mut self, cleared: Registers) {
+        self.owners = self.owners.difference(cleared);
     }
 
     /// True once a `NewObjectLit` has finished all `InitField`s and
     /// `FinishObjectLit` (always true for `NewObject`).
     pub fn is_ready(&self) -> bool {
         self.lit.is_none()
+    }
+
+    /// Exact join at a forward CFG merge point. Both predecessors must share
+    /// the same allocation site, have finished literal initialization, and
+    /// agree on the exact physical holder set; own fields intersect.
+    pub fn join(self, other: Self) -> Option<Self> {
+        if self.alloc_pc != other.alloc_pc
+            || self.lit.is_some()
+            || other.lit.is_some()
+            || self.owners != other.owners
+        {
+            return None;
+        }
+        Some(Self {
+            alloc_pc: self.alloc_pc,
+            owners: self.owners,
+            fields: self.fields.intersect(other.fields),
+            lit: None,
+        })
     }
 
     /// Apply only the normal successor. Every read precedes the kill.
@@ -309,6 +411,19 @@ impl Fresh {
                 return Some(());
             }
             SetField => return Some(()),
+            // Pure non-coercing branches never invoke ToPrimitive or observe
+            // the receiver even when an operand is an owner.
+            Jmp | JTrue | JFalse | JUndefinedOrNull | JStrictEq | JStrictNeq | JStrictEqI
+            | JStrictNeqI => return Some(()),
+            // Coercing compare-jumps may invoke valueOf/toString/Symbol.toPrimitive
+            // on an object operand; admit them only when no operand is an owner.
+            JLt | JLte | JGt | JGte | JNlt | JNlte | JNgt | JNgte | JEq | JNeq | JLtI | JLteI
+            | JGtI | JGteI | JNltI | JNlteI | JNgtI | JNgteI | JEqI | JNeqI => {
+                if step.reads_any(self.owners) {
+                    return None;
+                }
+                return Some(());
+            }
             LoadEmpty | LoadUndefined | LoadNull | LoadTrue | LoadFalse | LoadInt | LoadConst
             | StrictEq | StrictNeq | CheckInit | Nop => false,
             _ => return None,
@@ -324,17 +439,132 @@ impl Fresh {
     }
 }
 
+/// Compact join-target state for forward-only CFG verification (omits
+/// `PendingLit`, which cannot cross a branch or join).
+#[derive(Clone, Copy)]
+struct TargetEntry {
+    owners: Registers,
+    fields: FieldSet,
+    pc: u16,
+    alloc_pc: u16,
+    active: bool,
+}
+
+const _: () = assert!(core::mem::size_of::<TargetEntry>() <= 112);
+
+impl TargetEntry {
+    fn new(pc: u16, state: Option<Fresh>) -> Self {
+        match state.filter(Fresh::is_ready) {
+            Some(f) => Self {
+                owners: f.owners,
+                fields: f.fields,
+                pc,
+                alloc_pc: f.alloc_pc,
+                active: true,
+            },
+            None => Self {
+                owners: Registers::default(),
+                fields: FieldSet::empty(),
+                pc,
+                alloc_pc: 0,
+                active: false,
+            },
+        }
+    }
+
+    fn into_fresh(self) -> Option<Fresh> {
+        self.active.then_some(Fresh {
+            alloc_pc: self.alloc_pc,
+            owners: self.owners,
+            fields: self.fields,
+            lit: None,
+        })
+    }
+
+    fn merge(&mut self, incoming: Option<Fresh>) {
+        let joined = match (self.into_fresh(), incoming.filter(Fresh::is_ready)) {
+            (Some(a), Some(b)) => a.join(b),
+            _ => None,
+        };
+        *self = Self::new(self.pc, joined);
+    }
+}
+
+/// Descending-PC table of pending forward jump targets. Allocated lazily on
+/// the first reachable forward jump so straight-line units pay 0 bytes.
+struct TargetTable {
+    entries: Vec<TargetEntry>,
+    seen: usize,
+}
+
+impl TargetTable {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            seen: 0,
+        }
+    }
+
+    fn take(&mut self, pc: u16) -> Option<Option<Fresh>> {
+        if self.entries.last().is_some_and(|e| e.pc == pc) {
+            Some(self.entries.pop().unwrap().into_fresh())
+        } else {
+            None
+        }
+    }
+
+    fn deposit(&mut self, pc: u16, incoming: Option<Fresh>) -> Result<(), ()> {
+        match self.entries.binary_search_by(|e| pc.cmp(&e.pc)) {
+            Ok(idx) => {
+                self.entries[idx].merge(incoming);
+                Ok(())
+            }
+            Err(idx) => {
+                if self.seen >= MAX_TARGETS {
+                    return Err(());
+                }
+                self.entries.try_reserve(1).map_err(|_| ())?;
+                self.entries.insert(idx, TargetEntry::new(pc, incoming));
+                self.seen += 1;
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Run once, after ordinary register checks, only on units containing a
 /// consuming instruction. Never trust a compiler marker or an image hash.
+///
+/// Straight-line units run in one stack-only `O(N)` pass (0 B heap).
+/// Forward-only branching units (`target > pc`) run in the same single `O(N)`
+/// pass, lazily tracking up to `MAX_TARGETS` join states (`<= ~6.6 KiB`
+/// temporary memory, 0 B retained).
 pub(super) fn verify(unit: &CodeUnit) -> Result<(), u32> {
-    if !eligible(unit) {
+    if !eligible(unit) || unit.code.len() > MAX_CODE {
         return Err(0);
     }
-    let mut active = None;
+    let mut active: Option<Fresh> = None;
+    let mut reachable = true;
+    let mut targets: Option<TargetTable> = None;
     let mut used_field_sites = Registers::default();
     let mut finished_lit_sites = Registers::default();
+
     for (pc, &i) in unit.code.iter().enumerate() {
         let at = pc as u32;
+        if let Some(table) = &mut targets
+            && let Some(incoming) = table.take(pc as u16)
+        {
+            if reachable {
+                active = match (active.filter(Fresh::is_ready), incoming) {
+                    (Some(a), Some(b)) => a.join(b),
+                    _ => None,
+                };
+            } else {
+                reachable = true;
+                active = incoming;
+            }
+        }
+
         if matches!(
             i.op,
             Opcode::NewObjectLit | Opcode::GetField | Opcode::SetField
@@ -354,6 +584,36 @@ pub(super) fn verify(unit: &CodeUnit) -> Result<(), u32> {
                 finished_lit_sites.set(creator.c, true);
             }
         }
+
+        if let Some(target) = branch_target(i) {
+            if target <= pc {
+                return Err(at);
+            }
+            let step = effect(i).ok_or(at)?;
+            if reachable {
+                if let Some(p) = &mut active
+                    && p.advance(step).is_none()
+                {
+                    active = None;
+                }
+                let table = targets.get_or_insert_with(TargetTable::new);
+                table.deposit(target as u16, active).map_err(|()| at)?;
+                if !falls_through(i.op) {
+                    active = None;
+                    reachable = false;
+                }
+            }
+            continue;
+        }
+
+        if !reachable {
+            if i.op == Opcode::DropLocal {
+                return Err(at);
+            }
+            effect(i).ok_or(at)?;
+            continue;
+        }
+
         match i.op {
             Opcode::NewObject | Opcode::NewObjectLit => active = Fresh::start(at, i),
             Opcode::DropLocal => {
@@ -361,8 +621,10 @@ pub(super) fn verify(unit: &CodeUnit) -> Result<(), u32> {
                     return Err(at);
                 }
             }
-            Opcode::Return | Opcode::ReturnUndefined if pc + 1 == unit.code.len() => {}
-            Opcode::Return | Opcode::ReturnUndefined => return Err(at),
+            Opcode::Return | Opcode::ReturnUndefined | Opcode::Throw => {
+                active = None;
+                reachable = false;
+            }
             _ => {
                 let step = effect(i).ok_or(at)?;
                 if let Some(p) = &mut active

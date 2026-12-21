@@ -365,6 +365,125 @@ fn forged_ic_sharing_or_duplicate_finish_cannot_poison_new_object_lit() {
 }
 
 #[test]
+fn forward_cfg_joins_bypass_init_back_edges_and_target_cap() {
+    let ret = Insn::new(ReturnUndefined, 0, 0, 0, 0);
+
+    // 1. Bypassing NewObject initialization into DropLocal fails.
+    reject(unit(&[Insn::new(JTrue, 2, 0, 0, 2), NEW, DROP, ret]));
+
+    // 2. Bypassing NewObjectLit into InitField / FinishObjectLit fails.
+    reject(unit(&[
+        Insn::new(JTrue, 2, 0, 0, 2),
+        Insn::new(NewObjectLit, 1, 0, u8::MAX, 2),
+        Insn::new(InitField, 1, 2, 0, 7),
+        Insn::new(InitField, 1, 3, 1, 8),
+        Insn::new(FinishObjectLit, 1, 0, 0, 1),
+        DROP,
+        ret,
+    ]));
+
+    // 3. Branching inside PendingLit (before FinishObjectLit) fails.
+    reject(unit(&[
+        Insn::new(NewObjectLit, 1, 0, u8::MAX, 2),
+        Insn::new(InitField, 1, 2, 0, 7),
+        Insn::new(JFalse, 4, 0, 0, 4),
+        Insn::new(InitField, 1, 3, 1, 8),
+        Insn::new(FinishObjectLit, 1, 0, 0, 0),
+        DROP,
+        ret,
+    ]));
+
+    // 4. Double DropLocal on one path falling into a shared DropLocal fails.
+    reject(unit(&[NEW, Insn::new(JTrue, 2, 0, 0, 3), DROP, DROP, ret]));
+
+    // 5. Two different allocation sites merging into one DropLocal fails.
+    reject(unit(&[
+        Insn::new(JFalse, 2, 0, 0, 3),
+        NEW,
+        Insn::new(Jmp, 0, 0, 0, 4),
+        NEW,
+        DROP,
+        ret,
+    ]));
+
+    // 6. Mismatched owner sets at join ({r1} vs {r1, r2}) fail.
+    reject(unit(&[
+        NEW,
+        Insn::new(JFalse, 3, 0, 0, 3),
+        Insn::new(Mov, 2, 1, 0, 0),
+        DROP,
+        ret,
+    ]));
+
+    // 7. Field defined on only one branch is intersected away at join.
+    reject(unit(&[
+        NEW,
+        Insn::new(JFalse, 3, 0, 0, 3),
+        Insn::new(DefineField, 1, 2, 0, 7),
+        Insn::new(GetField, 4, 1, 0, 7),
+        DROP,
+        ret,
+    ]));
+
+    // 8. Coercing compare-jump reading an owner (JEq / JLt) fails.
+    reject(unit(&[NEW, Insn::new(JEq, 1, 2, 0, 3), DROP, ret]));
+    reject(unit(&[NEW, Insn::new(JLtI, 1, 0, 0, 3), DROP, ret]));
+
+    // 9. Back-edge (self-jump or backward Jmp) fails.
+    reject(unit(&[NEW, Insn::new(JTrue, 2, 0, 0, 1), DROP, ret]));
+    reject(unit(&[NEW, DROP, Insn::new(Jmp, 0, 0, 0, 1)]));
+
+    // 10. Unreachable DropLocal after Return fails.
+    reject(unit(&[NEW, DROP, ret, DROP, ret]));
+
+    // 11. Exceeding MAX_TARGETS (65 distinct forward targets) fails.
+    let mut many = Vec::new();
+    many.push(NEW);
+    for t in 0..65u32 {
+        // Each JTrue at pc = 1 + t jumps forward to 66 + t.
+        many.push(Insn::new(JTrue, 2, 0, 0, 66 + t));
+    }
+    for _ in 0..65 {
+        many.push(Insn::new(Nop, 0, 0, 0, 0));
+    }
+    many.push(DROP);
+    many.push(ret);
+    reject(unit(&many));
+
+    // 12. Valid: shared tail join (same alloc, same owners, intersected own
+    //     fields) + dead-alias cleared before join + per-path drop pass.
+    let mut store = CodeStore::default();
+    store
+        .publish(unit(&[
+            NEW,
+            Insn::new(DefineField, 1, 2, 0, 7),
+            Insn::new(JFalse, 3, 0, 0, 6),
+            Insn::new(Mov, 4, 1, 0, 0),
+            Insn::new(SetField, 4, 2, 0, 7),
+            Insn::new(LoadUndefined, 4, 0, 0, 0),
+            Insn::new(GetField, 4, 1, 0, 7),
+            DROP,
+            Insn::new(Return, 4, 0, 0, 0),
+        ]))
+        .unwrap();
+
+    // 13. Valid: critical-edge forward stub (then drops + skip Jmp, else jumps
+    //     to stub right before shared Return) passes publication.
+    store
+        .publish(unit(&[
+            NEW,
+            Insn::new(DefineField, 1, 2, 0, 7),
+            Insn::new(JFalse, 3, 0, 0, 6),
+            Insn::new(GetField, 4, 1, 0, 7),
+            DROP,
+            Insn::new(Jmp, 0, 0, 0, 7),
+            DROP,
+            Insn::new(Return, 4, 0, 0, 0),
+        ]))
+        .unwrap();
+}
+
+#[test]
 fn transfer_self_copy_and_high_registers_preserve_the_count() {
     let mut b = CodeBuilder::new();
     b.raw(NEW);

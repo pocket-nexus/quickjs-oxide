@@ -1,54 +1,183 @@
-//! Compute exact local multiplicities in the final register program.
-//! Fold only directly provable Move/Borrow copies; hand all remaining
-//! shared lifetimes to P1 and emit `DropLocal` right after the last read.
+//! Compute exact local multiplicities in the final register program across
+//! straight-line code and forward-only branches (DAGs). Fold only directly
+//! provable block-local Move/Borrow copies; hand all remaining shared
+//! lifetimes to P1/P4 and emit `DropLocal` right after the last read on each
+//! path, keeping every jump strictly forward (`target > pc`).
 
-use oxide_core::bytecode::local_rc::{Fresh, Registers, effect, eligible};
+use oxide_core::bytecode::local_rc::{
+    Fresh, MAX_CODE, MAX_TARGETS, Registers, branch_target, effect, eligible, falls_through,
+};
 use oxide_core::{CodeUnit, Insn, Opcode};
 
-const MAX_CODE: usize = 4096;
 const MAX_INSERTIONS: usize = 64;
+const MAX_ARRIVALS: usize = 256;
 
 #[derive(Clone, Copy)]
 enum Release {
-    /// Clear non-final holders and consume the last holder before `before`.
+    /// Emit `LoadUndefined` for non-final holders and `DropLocal` for the last
+    /// holder immediately before `before` (on the fallthrough / sequential path).
     Insert { before: usize, holders: Registers },
     /// Replace a dead, non-throwing constant overwrite of the sole holder.
     Replace { at: usize, reg: u8 },
 }
 
-impl Release {
-    fn added_insns(self) -> usize {
-        match self {
-            Self::Insert { holders, .. } => holders.count(),
-            Self::Replace { .. } => 0,
-        }
-    }
+#[derive(Clone, Copy)]
+enum EdgeAction {
+    /// Emit `clears` (`LoadUndefined`) and optional `drop` (`DropLocal`)
+    /// immediately before `before` (fallthrough edge into `before`, or directly
+    /// before a non-target unconditional `Jmp`).
+    Before {
+        before: usize,
+        clears: Registers,
+        drop: Option<u8>,
+        join_pc: usize,
+    },
+    /// Emit a strictly-forward stub right before `target` for the jump at
+    /// `jump_pc` (`jump_pc < stub < target`).
+    JumpStub {
+        jump_pc: usize,
+        target: usize,
+        target_idx: usize,
+        clears: Registers,
+        drop: Option<u8>,
+        join_pc: usize,
+    },
 }
 
-/// Fill `out[pc]` with the live registers immediately after `code[pc]` and
-/// return the live registers entering `code[0]`.
-fn compute_live_after(
-    code: &[Insn],
-    deleted: &[bool],
-    live_out: Registers,
-    out: &mut Vec<Registers>,
-) -> Registers {
-    out.clear();
-    out.resize(code.len(), Registers::default());
-    let mut live = live_out;
-    for pc in (0..code.len()).rev() {
-        out[pc] = live;
-        if !deleted[pc] {
-            effect(code[pc])
-                .expect("admitted straight-line instruction")
-                .demand(&mut live);
+impl EdgeAction {
+    fn payload_insns(self) -> usize {
+        match self {
+            Self::Before { clears, drop, .. } | Self::JumpStub { clears, drop, .. } => {
+                clears.count() + usize::from(drop.is_some())
+            }
         }
     }
-    live
+
+    fn has_drop(self) -> bool {
+        match self {
+            Self::Before { drop, .. } | Self::JumpStub { drop, .. } => drop.is_some(),
+        }
+    }
+
+    fn join_pc(self) -> usize {
+        match self {
+            Self::Before { join_pc, .. } | Self::JumpStub { join_pc, .. } => join_pc,
+        }
+    }
+
+    fn drop_pc(self) -> Option<usize> {
+        match self {
+            Self::Before {
+                before,
+                drop: Some(_),
+                ..
+            } => Some(before),
+            Self::JumpStub {
+                target,
+                drop: Some(_),
+                ..
+            } => Some(target),
+            _ => None,
+        }
+    }
 }
 
 fn is_alloc(op: Opcode) -> bool {
     matches!(op, Opcode::NewObject | Opcode::NewObjectLit)
+}
+
+fn target_index(targets: &[u16], pc: usize) -> Option<usize> {
+    if targets.is_empty() {
+        return None;
+    }
+    targets.binary_search(&(pc as u16)).ok()
+}
+
+fn is_target(targets: &[u16], pc: usize) -> bool {
+    target_index(targets, pc).is_some()
+}
+
+/// Compute exact `live_after[pc]` for `0..code.len()` and `target_live_in[i]`
+/// for every jump target `targets[i]` in one reverse pass. Works identically
+/// for straight-line code (`targets.is_empty()`) and forward-only DAGs.
+fn compute_live(
+    code: &[Insn],
+    deleted: &[bool],
+    targets: &[u16],
+    live_after: &mut Vec<Registers>,
+    target_live_in: &mut Vec<Registers>,
+) {
+    live_after.clear();
+    live_after.resize(code.len(), Registers::default());
+    target_live_in.clear();
+    target_live_in.resize(targets.len(), Registers::default());
+
+    let mut next_live = Registers::default();
+    let mut cursor = targets.len();
+    for pc in (0..code.len()).rev() {
+        let mut live = if deleted[pc] {
+            next_live
+        } else {
+            let mut l = if falls_through(code[pc].op) {
+                next_live
+            } else {
+                Registers::default()
+            };
+            if let Some(t) = branch_target(code[pc]) {
+                let idx = targets
+                    .binary_search(&(t as u16))
+                    .expect("collected forward target");
+                l = l.union(target_live_in[idx]);
+            }
+            l
+        };
+        live_after[pc] = live;
+        if !deleted[pc] {
+            effect(code[pc])
+                .expect("admitted instruction")
+                .demand(&mut live);
+        }
+        if cursor > 0 && usize::from(targets[cursor - 1]) == pc {
+            cursor -= 1;
+            target_live_in[cursor] = live;
+        }
+        next_live = live;
+    }
+}
+
+/// Live registers immediately before `code[pc]`.
+fn live_before(code: &[Insn], deleted: &[bool], live_after: &[Registers], pc: usize) -> Registers {
+    if pc >= code.len() {
+        return Registers::default();
+    }
+    let mut live = live_after[pc];
+    if !deleted[pc] {
+        effect(code[pc])
+            .expect("admitted instruction")
+            .demand(&mut live);
+    }
+    live
+}
+
+/// Recompute `live_after[start..end]` inside one straight-line block slice.
+fn recompute_block_live(
+    code: &[Insn],
+    deleted: &[bool],
+    start: usize,
+    end: usize,
+    live_out: Registers,
+    live_after: &mut [Registers],
+) -> Registers {
+    let mut live = live_out;
+    for pc in (start..end).rev() {
+        live_after[pc] = live;
+        if !deleted[pc] {
+            effect(code[pc])
+                .expect("admitted instruction")
+                .demand(&mut live);
+        }
+    }
+    live
 }
 
 /// Whether reads of `old` in `insn` may be redirected to another register
@@ -86,109 +215,406 @@ fn redirect_read(insn: &mut Insn, old: u8, new_reg: u8) {
     }
 }
 
-/// Earliest safe release point for the fresh allocation at `code[0]`.
-fn find_release(
-    code: &[Insn],
-    deleted: &[bool],
-    live_after: &[Registers],
-    live_out: Registers,
-    base_pc: usize,
-) -> Option<Release> {
-    let mut object = Fresh::start(base_pc as u32, code[0])?;
-    if object.is_ready() && !object.owners().intersects(live_after[0]) {
-        return Some(release_after(
-            code,
-            deleted,
-            live_after,
-            base_pc,
-            0,
-            object.owners(),
-        ));
+/// Split `holders` into `(non_final_clears, final_drop)`.
+fn split_drop(holders: Registers) -> Option<(Registers, u8)> {
+    let mut last = None;
+    for r in holders.iter() {
+        last = Some(r);
     }
-
-    for pc in 1..code.len() {
-        if deleted[pc] {
-            continue;
-        }
-        let previous = object.owners();
-        let step = effect(code[pc])?;
-        object.advance(step)?;
-
-        if object.owners() == Registers::default() {
-            if !object.is_ready() || step.reads_any(previous) {
-                return None;
-            }
-            let reg = previous.single()?;
-            if step.is_pure_const() && step.write() == Some(reg) && !live_after[pc].has(reg) {
-                return Some(Release::Replace {
-                    at: base_pc + pc,
-                    reg,
-                });
-            }
-            return Some(Release::Insert {
-                before: base_pc + pc,
-                holders: previous,
-            });
-        }
-
-        if object.is_ready() && !object.owners().intersects(live_after[pc]) {
-            return Some(release_after(
-                code,
-                deleted,
-                live_after,
-                base_pc,
-                pc,
-                object.owners(),
-            ));
-        }
-    }
-
-    let holders = object.owners();
-    (object.is_ready() && !holders.intersects(live_out)).then_some(Release::Insert {
-        before: base_pc + code.len(),
-        holders,
-    })
+    let drop = last?;
+    let mut clears = holders;
+    clears.set(drop, false);
+    Some((clears, drop))
 }
 
 /// Release right after `after_pc`, folding into an immediately following dead
-/// constant overwrite of the sole holder when safe.
+/// constant overwrite of the sole holder when safe (never across a jump target
+/// or non-fallthrough instruction).
 fn release_after(
     code: &[Insn],
     deleted: &[bool],
     live_after: &[Registers],
-    base_pc: usize,
+    targets: &[u16],
     after_pc: usize,
     holders: Registers,
 ) -> Release {
-    if let Some(reg) = holders.single()
-        && let Some(next) = ((after_pc + 1)..deleted.len()).find(|&i| !deleted[i])
+    if falls_through(code[after_pc].op)
+        && let Some(reg) = holders.single()
+        && let Some(next) = ((after_pc + 1)..code.len()).find(|&i| !deleted[i])
+        && !is_target(targets, next)
         && let Some(step) = effect(code[next])
         && step.is_pure_const()
         && step.write() == Some(reg)
         && !step.reads_any(holders)
         && !live_after[next].has(reg)
     {
-        return Release::Replace {
-            at: base_pc + next,
-            reg,
-        };
+        return Release::Replace { at: next, reg };
     }
     Release::Insert {
-        before: base_pc + after_pc + 1,
+        before: after_pc + 1,
         holders,
     }
 }
 
-/// Fold directly provable Move and Borrow copies in one linear pass over a
-/// provably-private region. Returns `Some(true)` if any edit was applied.
-///
-/// - **Move**: folds a contiguous `NewObject [+ DefineField*] + Mov*` or
-///   `NewObjectLit [+ InitField*] + FinishObjectLit + Mov*` prefix when each
-///   source dies at the copy and the target is neither read nor written by the
-///   initialization prefix.
-/// - **Borrow**: folds short-lived aliases of the single surviving `owner`
-///   whose reads all finish before `owner` is overwritten (and never overwrite
-///   `owner`). Everything else stays untouched for P1.
+#[derive(Clone, Copy)]
+enum ArrivalKind {
+    Fallthrough(usize),
+    Jump(usize),
+}
+
+#[derive(Clone, Copy)]
+struct Arrival {
+    target_idx: u16,
+    kind: ArrivalKind,
+    fresh: Fresh,
+}
+
+#[derive(Default)]
+struct AllocEdits {
+    releases: Vec<Release>,
+    edges: Vec<EdgeAction>,
+}
+
+impl AllocEdits {
+    fn clear(&mut self) {
+        self.releases.clear();
+        self.edges.clear();
+    }
+
+    fn has_any_drop(&self) -> bool {
+        !self.releases.is_empty() || self.edges.iter().any(|e| e.has_drop())
+    }
+
+    fn max_drop_pc(&self) -> Option<usize> {
+        let r_max = self.releases.iter().map(|r| match *r {
+            Release::Insert { before, .. } => before,
+            Release::Replace { at, .. } => at,
+        });
+        let e_max = self.edges.iter().filter_map(|e| e.drop_pc());
+        r_max.chain(e_max).max()
+    }
+
+    /// Drop join-alignment clears whose merged state never leads to any drop.
+    fn prune_unused_clears(&mut self) {
+        let Some(max_drop) = self.max_drop_pc() else {
+            self.edges.clear();
+            return;
+        };
+        self.edges
+            .retain(|e| e.has_drop() || e.join_pc() <= max_drop);
+    }
+
+    /// Exact instruction count delta (including any new skip/bridge `Jmp`s).
+    fn delta_insns(&self, existing_stubs: &[u8], target_has_fallthrough: &[bool]) -> usize {
+        let mut total = 0usize;
+        for &r in &self.releases {
+            if let Release::Insert { holders, .. } = r {
+                total += holders.count();
+            }
+        }
+        let mut added_stubs = [0u8; MAX_TARGETS];
+        for &e in &self.edges {
+            total += e.payload_insns();
+            if let EdgeAction::JumpStub { target_idx, .. } = e {
+                let before = existing_stubs[target_idx] + added_stubs[target_idx];
+                if before == 0 {
+                    if target_has_fallthrough[target_idx] {
+                        total += 1; // forward skip Jmp over stub(s)
+                    }
+                } else {
+                    total += 1; // forward bridge Jmp after previous stub
+                }
+                added_stubs[target_idx] = added_stubs[target_idx].saturating_add(1);
+            }
+        }
+        total
+    }
+}
+
+/// Unified single-allocation planner for both straight-line code and forward
+/// DAGs. Walks forward once from `start_pc`, depositing active states across
+/// forward jumps, aligning only genuinely dead aliases at joins, and emitting
+/// per-path drops on interior last reads or branch edges.
+#[allow(clippy::too_many_arguments)]
+fn plan_alloc(
+    code: &[Insn],
+    deleted: &[bool],
+    live_after: &[Registers],
+    targets: &[u16],
+    total_preds: &[u16],
+    target_live_in: &[Registers],
+    start_pc: usize,
+    arrivals: &mut Vec<Arrival>,
+    edits: &mut AllocEdits,
+) -> Option<bool> {
+    edits.clear();
+    arrivals.clear();
+
+    let first = Fresh::start(start_pc as u32, code[start_pc])?;
+    if first.is_ready() && !first.owners().intersects(live_after[start_pc]) {
+        edits.releases.try_reserve(1).ok()?;
+        edits.releases.push(release_after(
+            code,
+            deleted,
+            live_after,
+            targets,
+            start_pc,
+            first.owners(),
+        ));
+        return Some(true);
+    }
+
+    let mut active = Some(first);
+    let mut target_cursor = targets.partition_point(|&t| usize::from(t) <= start_pc);
+
+    for pc in (start_pc + 1)..code.len() {
+        // Resolve incoming edges at a forward jump target.
+        if target_cursor < targets.len() && usize::from(targets[target_cursor]) == pc {
+            let tidx = target_cursor;
+            target_cursor += 1;
+
+            // Collect fallthrough arrival if active reached `pc`.
+            if let Some(f) = active.take() {
+                if arrivals.len() >= MAX_ARRIVALS {
+                    return None;
+                }
+                arrivals.try_reserve(1).ok()?;
+                arrivals.push(Arrival {
+                    target_idx: tidx as u16,
+                    kind: ArrivalKind::Fallthrough(pc),
+                    fresh: f,
+                });
+            }
+
+            // Count all arrivals for `tidx`.
+            let count = arrivals
+                .iter()
+                .filter(|a| usize::from(a.target_idx) == tidx)
+                .count();
+            if count > 0 && count == usize::from(total_preds[tidx]) {
+                let join_live = target_live_in[tidx];
+                let mut target_owners: Option<Registers> = None;
+                let mut ok = true;
+                for a in arrivals
+                    .iter()
+                    .filter(|a| usize::from(a.target_idx) == tidx)
+                {
+                    if !a.fresh.is_ready() {
+                        ok = false;
+                        break;
+                    }
+                    let kept = a.fresh.owners().intersect(join_live);
+                    if kept.is_empty() {
+                        ok = false;
+                        break;
+                    }
+                    match target_owners {
+                        None => target_owners = Some(kept),
+                        Some(prev) if prev == kept => {}
+                        Some(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && let Some(kept) = target_owners {
+                    let mut merged: Option<Fresh> = None;
+                    for a in arrivals
+                        .iter()
+                        .filter(|a| usize::from(a.target_idx) == tidx)
+                    {
+                        let dead = a.fresh.owners().difference(kept);
+                        let mut aligned = a.fresh;
+                        if !dead.is_empty() {
+                            aligned.clear_owners(dead);
+                            edits.edges.try_reserve(1).ok()?;
+                            match a.kind {
+                                ArrivalKind::Fallthrough(before) => {
+                                    edits.edges.push(EdgeAction::Before {
+                                        before,
+                                        clears: dead,
+                                        drop: None,
+                                        join_pc: pc,
+                                    });
+                                }
+                                ArrivalKind::Jump(jpc) => {
+                                    if code[jpc].op == Opcode::Jmp && !is_target(targets, jpc) {
+                                        edits.edges.push(EdgeAction::Before {
+                                            before: jpc,
+                                            clears: dead,
+                                            drop: None,
+                                            join_pc: pc,
+                                        });
+                                    } else {
+                                        edits.edges.push(EdgeAction::JumpStub {
+                                            jump_pc: jpc,
+                                            target: pc,
+                                            target_idx: tidx,
+                                            clears: dead,
+                                            drop: None,
+                                            join_pc: pc,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        merged = Some(match merged {
+                            None => aligned,
+                            Some(prev) => prev.join(aligned)?,
+                        });
+                    }
+                    active = merged;
+                }
+            }
+            arrivals.retain(|a| usize::from(a.target_idx) != tidx);
+        }
+
+        if deleted[pc] {
+            continue;
+        }
+        let Some(mut obj) = active else {
+            if arrivals.is_empty() {
+                break;
+            }
+            continue;
+        };
+
+        let insn = code[pc];
+        // Another allocation replaces `active` on this path.
+        if is_alloc(insn.op) {
+            active = None;
+            continue;
+        }
+
+        // Terminators without fallthrough end this path.
+        if matches!(
+            insn.op,
+            Opcode::Return | Opcode::ReturnUndefined | Opcode::Throw
+        ) {
+            active = None;
+            continue;
+        }
+
+        let previous = obj.owners();
+        let step = effect(insn)?;
+        if obj.advance(step).is_none() {
+            active = None;
+            continue;
+        }
+
+        // Forward branch: handle jump edge and (if conditional) fallthrough edge.
+        if let Some(t) = branch_target(insn) {
+            if !obj.is_ready() {
+                active = None;
+                continue;
+            }
+            let tidx = targets
+                .binary_search(&(t as u16))
+                .expect("collected target");
+            let target_live = target_live_in[tidx];
+            if !obj.owners().intersects(target_live) {
+                let (clears, drop) = split_drop(obj.owners())?;
+                edits.edges.try_reserve(1).ok()?;
+                if insn.op == Opcode::Jmp && !is_target(targets, pc) {
+                    edits.edges.push(EdgeAction::Before {
+                        before: pc,
+                        clears,
+                        drop: Some(drop),
+                        join_pc: pc,
+                    });
+                } else {
+                    edits.edges.push(EdgeAction::JumpStub {
+                        jump_pc: pc,
+                        target: t,
+                        target_idx: tidx,
+                        clears,
+                        drop: Some(drop),
+                        join_pc: t,
+                    });
+                }
+            } else {
+                if arrivals.len() >= MAX_ARRIVALS {
+                    return None;
+                }
+                arrivals.try_reserve(1).ok()?;
+                arrivals.push(Arrival {
+                    target_idx: tidx as u16,
+                    kind: ArrivalKind::Jump(pc),
+                    fresh: obj,
+                });
+            }
+
+            if !falls_through(insn.op) {
+                active = None;
+            } else {
+                let fall_pc = pc + 1;
+                let fall_live = live_before(code, deleted, live_after, fall_pc);
+                if !obj.owners().intersects(fall_live) {
+                    let (clears, drop) = split_drop(obj.owners())?;
+                    edits.edges.try_reserve(1).ok()?;
+                    edits.edges.push(EdgeAction::Before {
+                        before: fall_pc,
+                        clears,
+                        drop: Some(drop),
+                        join_pc: fall_pc,
+                    });
+                    active = None;
+                } else {
+                    active = Some(obj);
+                }
+            }
+            continue;
+        }
+
+        // Overwrite killed the last remaining physical owner.
+        if obj.owners().is_empty() {
+            if !obj.is_ready() || step.reads_any(previous) {
+                active = None;
+                continue;
+            }
+            let reg = previous.single()?;
+            edits.releases.try_reserve(1).ok()?;
+            if !is_target(targets, pc)
+                && step.is_pure_const()
+                && step.write() == Some(reg)
+                && !live_after[pc].has(reg)
+            {
+                edits.releases.push(Release::Replace { at: pc, reg });
+            } else {
+                edits.releases.push(Release::Insert {
+                    before: pc,
+                    holders: previous,
+                });
+            }
+            active = None;
+            continue;
+        }
+
+        // Interior last read: object is dead immediately after `pc`.
+        if obj.is_ready() && !obj.owners().intersects(live_after[pc]) {
+            edits.releases.try_reserve(1).ok()?;
+            edits.releases.push(release_after(
+                code,
+                deleted,
+                live_after,
+                targets,
+                pc,
+                obj.owners(),
+            ));
+            active = None;
+            continue;
+        }
+
+        active = Some(obj);
+    }
+
+    edits.prune_unused_clears();
+    Some(edits.has_any_drop())
+}
+
+/// Fold directly provable Move and Borrow copies in one linear pass over the
+/// straight-line basic-block slice starting at `code[0]`. Returns `Some(true)`
+/// if any edit was applied.
 fn fold_copies(
     code: &mut [Insn],
     deleted: &mut [bool],
@@ -293,10 +719,6 @@ fn fold_copies(
     }
 
     // 2. Single-owner Borrow pass over `start..code.len()`.
-    // `real_owners` tracks registers that genuinely hold the object (starting
-    // with `owner`, plus any alias whose borrow was cancelled). Pending
-    // borrowed copies stay out of `real_owners` so register reuse cannot be
-    // mistaken for a redundant alias copy.
     let mut real_owners = Registers::default();
     real_owners.set(owner, true);
     let mut borrowed = Registers::default();
@@ -306,7 +728,10 @@ fn fold_copies(
 
     for pc in start..code.len() {
         let insn = code[pc];
-        if insn.op == Opcode::Mov && insn.a == insn.b {
+        if insn.op == Opcode::Mov
+            && insn.a == insn.b
+            && (real_owners.has(insn.a) || borrowed.has(insn.a))
+        {
             deleted[pc] = true;
             any_borrow_deleted = true;
             continue;
@@ -315,8 +740,6 @@ fn fold_copies(
             break;
         };
 
-        // Overwriting `owner` terminates single-owner borrowing: close borrows
-        // already dead before `pc`, cancel any that are read at or after `pc`.
         if step.write() == Some(owner) {
             for b in borrowed.iter() {
                 let live_from_pc = step.reads().contains(&Some(b)) || live_after[pc - 1].has(b);
@@ -329,7 +752,6 @@ fn fold_copies(
             break;
         }
 
-        // Redirect reads of active borrowed aliases, or cancel on unsafe read.
         let src_is_owner = insn.op == Opcode::Mov && (insn.b == owner || borrowed.has(insn.b));
         for r in step.reads().into_iter().flatten() {
             if !borrowed.has(r) {
@@ -344,7 +766,6 @@ fn fold_copies(
             }
         }
 
-        // Overwriting a borrowed alias confirms its prior copy is dead.
         if let Some(w) = step.write() {
             if borrowed.has(w) {
                 deleted[usize::from(borrow_pc[w as usize])] = true;
@@ -386,42 +807,91 @@ fn fold_copies(
     Some(moved || any_borrow_deleted)
 }
 
+/// Exclusive end of the straight-line basic-block body starting at `start`
+/// (stopping before any jump, terminator, jump target, or next allocation).
+fn block_body_end(code: &[Insn], targets: &[u16], start: usize) -> usize {
+    for (pc, &insn) in code.iter().enumerate().skip(start + 1) {
+        if is_target(targets, pc)
+            || is_alloc(insn.op)
+            || branch_target(insn).is_some()
+            || !falls_through(insn.op)
+        {
+            return pc;
+        }
+    }
+    code.len()
+}
+
 struct Planned {
     work: Vec<Insn>,
     deleted: Vec<bool>,
     releases: Vec<Release>,
+    edges: Vec<EdgeAction>,
+    targets: Vec<u16>,
     added: usize,
 }
 
 fn plan(code: &[Insn]) -> Option<Planned> {
-    let (last, prefix) = code.split_last()?;
-    let mut live_out = Registers::default();
-    match last.op {
-        Opcode::Return => live_out.set(last.a, true),
-        Opcode::ReturnUndefined => {}
-        _ => return None,
+    if code.is_empty() {
+        return None;
     }
 
+    // Single reverse pass: validate effects, collect allocations & forward
+    // jump targets (straight-line units leave `targets` empty with 0 allocs).
     let mut starts: Vec<u16> = Vec::new();
-    let mut max_region = 0usize;
-    let mut next_boundary = prefix.len();
-    for (pc, &i) in prefix.iter().enumerate().rev() {
-        if matches!(
-            i.op,
-            Opcode::Return | Opcode::ReturnUndefined | Opcode::DropLocal
-        ) {
+    let mut targets: Vec<u16> = Vec::new();
+    for (pc, &i) in code.iter().enumerate().rev() {
+        if i.op == Opcode::DropLocal {
             return None;
         }
         effect(i)?;
+        if let Some(t) = branch_target(i) {
+            if t <= pc || t >= code.len() {
+                return None;
+            }
+            if let Err(idx) = targets.binary_search(&(t as u16)) {
+                if targets.len() >= MAX_TARGETS {
+                    return None;
+                }
+                targets.try_reserve(1).ok()?;
+                targets.insert(idx, t as u16);
+            }
+        }
         if is_alloc(i.op) {
             starts.try_reserve(1).ok()?;
             starts.push(pc as u16);
-            max_region = max_region.max(next_boundary - pc);
-            next_boundary = pc;
         }
     }
     if starts.is_empty() {
         return None;
+    }
+
+    // Count total incoming predecessors for each jump target (jumps + optional
+    // fallthrough from `t - 1`). Only allocated when branches exist.
+    let mut total_preds: Vec<u16> = Vec::new();
+    let mut target_has_fallthrough: Vec<bool> = Vec::new();
+    if !targets.is_empty() {
+        total_preds.try_reserve_exact(targets.len()).ok()?;
+        total_preds.resize(targets.len(), 0);
+        target_has_fallthrough
+            .try_reserve_exact(targets.len())
+            .ok()?;
+        for (idx, &t_u16) in targets.iter().enumerate() {
+            let t = usize::from(t_u16);
+            let ft = t > 0 && falls_through(code[t - 1].op);
+            target_has_fallthrough.push(ft);
+            if ft {
+                total_preds[idx] = 1;
+            }
+        }
+        for &i in code {
+            if let Some(t) = branch_target(i) {
+                let idx = targets
+                    .binary_search(&(t as u16))
+                    .expect("collected target");
+                total_preds[idx] = total_preds[idx].saturating_add(1);
+            }
+        }
     }
 
     let mut work = Vec::new();
@@ -431,88 +901,157 @@ fn plan(code: &[Insn]) -> Option<Planned> {
     deleted.try_reserve_exact(code.len()).ok()?;
     deleted.resize(code.len(), false);
 
+    let mut live_after = Vec::new();
+    live_after.try_reserve_exact(code.len()).ok()?;
+    let mut target_live_in = Vec::new();
+    if !targets.is_empty() {
+        target_live_in.try_reserve_exact(targets.len()).ok()?;
+    }
+    compute_live(
+        &work,
+        &deleted,
+        &targets,
+        &mut live_after,
+        &mut target_live_in,
+    );
+
     let budget = code.len().div_ceil(4).min(MAX_INSERTIONS);
     let mut releases = Vec::new();
-    let mut added = 0;
-    let mut boundary = prefix.len();
-    let mut live_after = Vec::new();
-    live_after.try_reserve_exact(max_region).ok()?;
+    let mut edges = Vec::new();
+    let mut added = 0usize;
+    let mut existing_stubs = [0u8; MAX_TARGETS];
     let mut redirects = Vec::new();
+    let mut arrivals = Vec::new();
+    let mut initial_edits = AllocEdits::default();
+    let mut folded_edits = AllocEdits::default();
 
     for &start_u16 in &starts {
         let start = usize::from(start_u16);
-        let mut region_in = compute_live_after(
-            &work[start..boundary],
-            &deleted[start..boundary],
-            live_out,
-            &mut live_after,
-        );
-
-        if let Some(initial) = find_release(
-            &work[start..boundary],
-            &deleted[start..boundary],
+        let has_initial = plan_alloc(
+            &work,
+            &deleted,
             &live_after,
-            live_out,
+            &targets,
+            &total_preds,
+            &target_live_in,
             start,
-        ) {
-            let changed = fold_copies(
-                &mut work[start..boundary],
-                &mut deleted[start..boundary],
-                live_out,
-                &live_after,
-                &mut redirects,
-            );
-            let chosen = if changed == Some(true) {
-                let next_in = compute_live_after(
-                    &work[start..boundary],
-                    &deleted[start..boundary],
-                    live_out,
-                    &mut live_after,
-                );
-                match find_release(
-                    &work[start..boundary],
-                    &deleted[start..boundary],
-                    &live_after,
-                    live_out,
-                    start,
-                ) {
-                    Some(rel) if added + rel.added_insns() <= budget => {
-                        region_in = next_in;
-                        Some(rel)
-                    }
-                    _ => {
-                        // Roll back the region directly from the original slice.
-                        work[start..boundary].copy_from_slice(&code[start..boundary]);
-                        deleted[start..boundary].fill(false);
-                        (added + initial.added_insns() <= budget).then_some(initial)
-                    }
-                }
-            } else {
-                // Ensure partial changes on OOM are discarded before fallback.
-                if changed.is_none() {
-                    work[start..boundary].copy_from_slice(&code[start..boundary]);
-                    deleted[start..boundary].fill(false);
-                }
-                (added + initial.added_insns() <= budget).then_some(initial)
-            };
+            &mut arrivals,
+            &mut initial_edits,
+        ) == Some(true);
 
-            if let Some(rel) = chosen {
-                releases.try_reserve(1).ok()?;
-                releases.push(rel);
-                added += rel.added_insns();
-            }
+        if !has_initial {
+            continue;
         }
 
-        live_out = region_in;
-        boundary = start;
+        let body_end = block_body_end(&work, &targets, start);
+        let body_live_out = live_before(&work, &deleted, &live_after, body_end);
+        let changed = fold_copies(
+            &mut work[start..body_end],
+            &mut deleted[start..body_end],
+            body_live_out,
+            &live_after[start..body_end],
+            &mut redirects,
+        );
+
+        let use_folded = if changed == Some(true) {
+            recompute_block_live(
+                &work,
+                &deleted,
+                start,
+                body_end,
+                body_live_out,
+                &mut live_after,
+            );
+            let ok = plan_alloc(
+                &work,
+                &deleted,
+                &live_after,
+                &targets,
+                &total_preds,
+                &target_live_in,
+                start,
+                &mut arrivals,
+                &mut folded_edits,
+            ) == Some(true);
+            if ok
+                && added + folded_edits.delta_insns(&existing_stubs, &target_has_fallthrough)
+                    <= budget
+            {
+                true
+            } else {
+                // Roll back the whole allocation's copy-fold rewrite.
+                work[start..body_end].copy_from_slice(&code[start..body_end]);
+                deleted[start..body_end].fill(false);
+                recompute_block_live(
+                    &work,
+                    &deleted,
+                    start,
+                    body_end,
+                    body_live_out,
+                    &mut live_after,
+                );
+                false
+            }
+        } else {
+            if changed.is_none() {
+                work[start..body_end].copy_from_slice(&code[start..body_end]);
+                deleted[start..body_end].fill(false);
+            }
+            false
+        };
+
+        let chosen = if use_folded {
+            &folded_edits
+        } else {
+            &initial_edits
+        };
+        let delta = chosen.delta_insns(&existing_stubs, &target_has_fallthrough);
+        if added + delta > budget {
+            // Exceeds insertion budget: abandon this whole allocation cleanly.
+            if use_folded {
+                work[start..body_end].copy_from_slice(&code[start..body_end]);
+                deleted[start..body_end].fill(false);
+                recompute_block_live(
+                    &work,
+                    &deleted,
+                    start,
+                    body_end,
+                    body_live_out,
+                    &mut live_after,
+                );
+            }
+            continue;
+        }
+
+        releases.try_reserve(chosen.releases.len()).ok()?;
+        releases.extend_from_slice(&chosen.releases);
+        edges.try_reserve(chosen.edges.len()).ok()?;
+        for &e in &chosen.edges {
+            if let EdgeAction::JumpStub { target_idx, .. } = e {
+                existing_stubs[target_idx] = existing_stubs[target_idx].saturating_add(1);
+            }
+            edges.push(e);
+        }
+        added += delta;
     }
 
-    (!releases.is_empty()).then_some(Planned {
+    (!releases.is_empty() || !edges.is_empty()).then_some(Planned {
         work,
         deleted,
         releases,
+        edges,
+        targets,
         added,
     })
+}
+
+fn emit_clears_and_drop(out: &mut Vec<Insn>, clears: Registers, drop: Option<u8>) {
+    for r in clears.iter() {
+        out.push(Insn::new(Opcode::LoadUndefined, r, 0, 0, 0));
+    }
+    if let Some(r) = drop {
+        out.push(Insn::new(Opcode::DropLocal, r, 0, 0, 0));
+    }
 }
 
 pub(super) fn optimize(unit: &mut CodeUnit) {
@@ -524,7 +1063,17 @@ pub(super) fn optimize(unit: &mut CodeUnit) {
         return;
     };
 
-    planned.releases.reverse();
+    planned.releases.sort_by_key(|r| match *r {
+        Release::Insert { before, .. } => (before, 0u8),
+        Release::Replace { at, .. } => (at, 1u8),
+    });
+    planned.edges.sort_by_key(|e| match *e {
+        EdgeAction::Before { before, .. } => (before, 0u8, 0usize),
+        EdgeAction::JumpStub {
+            target, jump_pc, ..
+        } => (target, 1u8, jump_pc),
+    });
+
     let mut out = Vec::new();
     if out.try_reserve_exact(code.len() + planned.added).is_err() {
         return;
@@ -533,44 +1082,124 @@ pub(super) fn optimize(unit: &mut CodeUnit) {
     if orig_to_new.try_reserve_exact(code.len() + 1).is_err() {
         return;
     }
+    // Map emitted jump-edge stubs: `(jump_orig_pc, stub_new_pc)`.
+    let mut stub_targets: Vec<(u16, u32)> = Vec::new();
+    let has_branches = !planned.targets.is_empty();
+    let mut orig_jump_at_out: Vec<(u32, u16)> = Vec::new();
 
-    let mut rel_iter = planned.releases.iter().peekable();
+    let mut rel_idx = 0usize;
+    let mut edge_idx = 0usize;
+
     for orig_pc in 0..code.len() {
-        while let Some(Release::Insert { before, holders }) = rel_iter.peek()
-            && *before == orig_pc
+        // 1. Sequential/fallthrough releases immediately before `orig_pc`.
+        while let Some(&Release::Insert { before, holders }) = planned.releases.get(rel_idx)
+            && before == orig_pc
         {
-            let mut it = holders.iter().peekable();
-            while let Some(r) = it.next() {
-                let op = if it.peek().is_some() {
-                    Opcode::LoadUndefined
-                } else {
-                    Opcode::DropLocal
-                };
-                out.push(Insn::new(op, r, 0, 0, 0));
+            if let Some((clears, drop)) = split_drop(holders) {
+                emit_clears_and_drop(&mut out, clears, Some(drop));
             }
-            rel_iter.next();
+            rel_idx += 1;
         }
 
+        // 2. Fallthrough-edge / pre-Jmp actions immediately before `orig_pc`.
+        while let Some(&EdgeAction::Before {
+            before,
+            clears,
+            drop,
+            ..
+        }) = planned.edges.get(edge_idx)
+            && before == orig_pc
+        {
+            emit_clears_and_drop(&mut out, clears, drop);
+            edge_idx += 1;
+        }
+
+        // 3. Strictly-forward jump-edge stubs placed immediately before `orig_pc`.
+        let stub_start = edge_idx;
+        while let Some(&EdgeAction::JumpStub { target, .. }) = planned.edges.get(edge_idx)
+            && target == orig_pc
+        {
+            edge_idx += 1;
+        }
+        if stub_start < edge_idx {
+            let prev_falls = (0..orig_pc)
+                .rev()
+                .find(|&p| !planned.deleted[p])
+                .is_some_and(|p| falls_through(planned.work[p].op));
+            if prev_falls {
+                // Skip over the jump-edge stub(s) straight to `orig_pc`.
+                out.push(Insn::new(Opcode::Jmp, 0, 0, 0, orig_pc as u32));
+            }
+            for idx in stub_start..edge_idx {
+                let EdgeAction::JumpStub {
+                    jump_pc,
+                    clears,
+                    drop,
+                    ..
+                } = planned.edges[idx]
+                else {
+                    unreachable!();
+                };
+                if stub_targets.try_reserve(1).is_err() {
+                    return;
+                }
+                stub_targets.push((jump_pc as u16, out.len() as u32));
+                emit_clears_and_drop(&mut out, clears, drop);
+                if idx + 1 < edge_idx {
+                    out.push(Insn::new(Opcode::Jmp, 0, 0, 0, orig_pc as u32));
+                }
+            }
+        }
+
+        // 4. Record `orig_to_new[orig_pc]` right before emitting `orig_pc`.
         orig_to_new.push(out.len() as u32);
 
-        if let Some(Release::Replace { at, reg }) = rel_iter.peek()
-            && *at == orig_pc
+        if let Some(&Release::Replace { at, reg }) = planned.releases.get(rel_idx)
+            && at == orig_pc
         {
-            out.push(Insn::new(Opcode::DropLocal, *reg, 0, 0, 0));
-            rel_iter.next();
+            out.push(Insn::new(Opcode::DropLocal, reg, 0, 0, 0));
+            rel_idx += 1;
         } else if !planned.deleted[orig_pc] {
-            out.push(planned.work[orig_pc]);
+            let insn = planned.work[orig_pc];
+            if has_branches && branch_target(insn).is_some() {
+                if orig_jump_at_out.try_reserve(1).is_err() {
+                    return;
+                }
+                orig_jump_at_out.push((out.len() as u32, orig_pc as u16));
+            }
+            out.push(insn);
         }
     }
-    debug_assert!(rel_iter.next().is_none());
+    debug_assert_eq!(rel_idx, planned.releases.len());
+    debug_assert_eq!(edge_idx, planned.edges.len());
     orig_to_new.push(out.len() as u32);
 
-    for insn in &mut out {
+    // Remap all forward jump targets (original + synthetic skip/bridge Jmps)
+    // and `FinishObjectLit.imm` creator PCs.
+    stub_targets.sort_by_key(|&(jpc, _)| jpc);
+    let mut oj_idx = 0usize;
+    for (out_pc, insn) in out.iter_mut().enumerate() {
         if insn.op == Opcode::FinishObjectLit {
             insn.imm = orig_to_new
                 .get(insn.imm as usize)
                 .copied()
                 .unwrap_or(insn.imm);
+        } else if branch_target(*insn).is_some() {
+            let mut patched = false;
+            if oj_idx < orig_jump_at_out.len() && orig_jump_at_out[oj_idx].0 == out_pc as u32 {
+                let jpc = orig_jump_at_out[oj_idx].1;
+                oj_idx += 1;
+                if let Ok(sidx) = stub_targets.binary_search_by_key(&jpc, |&(k, _)| k) {
+                    insn.imm = stub_targets[sidx].1;
+                    patched = true;
+                }
+            }
+            if !patched {
+                insn.imm = orig_to_new
+                    .get(insn.imm as usize)
+                    .copied()
+                    .unwrap_or(insn.imm);
+            }
         }
     }
 
@@ -1062,5 +1691,169 @@ mod tests {
                 "counterexample must stay on GC for {source}:\n{text}"
             );
         }
+    }
+
+    #[test]
+    fn p4_forward_cfg_shared_tail_critical_edges_and_one_side_escape() {
+        let assert_all_jumps_forward = |unit: &CodeUnit, label: &str| {
+            let text = disassemble(unit, &mut key_placeholder);
+            for (pc, &insn) in unit.code.iter().enumerate() {
+                if let Some(t) = branch_target(insn) {
+                    assert!(
+                        t > pc,
+                        "{label}: jump at {pc} -> {t} must be strictly forward:\n{text}"
+                    );
+                }
+            }
+        };
+
+        // 1. Shared tail block: both branches update own fields, single DropLocal in tail.
+        let shared = compile_fn(
+            "function f(c){let a={x:1,y:2};if(c){a.x=2}else{a.y=1}return a.x===a.y} f(true)",
+        );
+        let text = disassemble(&shared, &mut key_placeholder);
+        assert_all_jumps_forward(&shared, "shared_tail");
+        assert_eq!(
+            shared
+                .code
+                .iter()
+                .filter(|i| i.op == Opcode::DropLocal)
+                .count(),
+            1,
+            "{text}"
+        );
+
+        // 2. Dead-alias alignment at join: `b = a` is dead at shared tail, cleared
+        //    only on the then-branch so shared tail still retires `a`.
+        let join_clear = compile_fn(
+            "function f(c){let a={x:1,y:2};let t=0;if(c){let b=a;t=b.x}return a.y===t} f(true)",
+        );
+        let text = disassemble(&join_clear, &mut key_placeholder);
+        assert_all_jumps_forward(&join_clear, "join_clear");
+        assert_eq!(
+            join_clear
+                .code
+                .iter()
+                .filter(|i| i.op == Opcode::DropLocal)
+                .count(),
+            1,
+            "{text}"
+        );
+
+        // 3. Critical edge kind 2 (jump edge into shared tail): `if (c) { res = a.x; } return res;`
+        //    emits 2 DropLocals (one in then + skip Jmp, one in forward stub before Return).
+        let crit_jump = compile_fn(
+            "function f(c){let a={x:1,y:2};let res=0;if(c){res=a.x}return res} f(false)",
+        );
+        let text = disassemble(&crit_jump, &mut key_placeholder);
+        assert_all_jumps_forward(&crit_jump, "crit_jump");
+        assert_eq!(
+            crit_jump
+                .code
+                .iter()
+                .filter(|i| i.op == Opcode::DropLocal)
+                .count(),
+            2,
+            "{text}"
+        );
+
+        // 4. Critical edge kind 1 (fallthrough into shared tail also targeted by
+        //    an earlier jump before the allocation).
+        let mut b = CodeBuilder::new();
+        b.raw(Insn::new(Opcode::JTrue, 2, 0, 0, 4)); // pc 0 -> @4 (before alloc!)
+        b.raw(Insn::new(Opcode::NewObject, 1, 0, 0, 0)); // pc 1
+        b.raw(Insn::new(Opcode::JTrue, 3, 0, 0, 5)); // pc 2 -> @5; fallthrough -> @4
+        b.raw(Insn::new(Opcode::LoadInt, 4, 0, 0, 0)); // pc 3 (falls into @4)
+        b.raw(Insn::new(Opcode::Return, 4, 0, 0, 0)); // pc 4: shared tail (indegree 2)
+        b.raw(Insn::new(Opcode::StrictEq, 4, 1, 1, 0)); // pc 5: uses r1
+        b.raw(Insn::new(Opcode::Return, 4, 0, 0, 0)); // pc 6
+        let mut crit_ft = b.finish(UnitLayout {
+            register_count: 5,
+            ..Default::default()
+        });
+        optimize(&mut crit_ft);
+        let text = disassemble(&crit_ft, &mut key_placeholder);
+        assert_all_jumps_forward(&crit_ft, "crit_fallthrough");
+        assert_eq!(
+            crit_ft
+                .code
+                .iter()
+                .filter(|i| i.op == Opcode::DropLocal)
+                .count(),
+            2,
+            "{text}"
+        );
+        let mut store = CodeStore::default();
+        store.publish(crit_ft).unwrap();
+
+        // 5. One-side escape: `if (c) return a; return a.x;` drops only on else path.
+        let one_side =
+            compile_fn("function f(c){let a={x:1,y:2};if(c)return a;return a.x} f(false)");
+        let text = disassemble(&one_side, &mut key_placeholder);
+        assert_all_jumps_forward(&one_side, "one_side_escape");
+        assert_eq!(
+            one_side
+                .code
+                .iter()
+                .filter(|i| i.op == Opcode::DropLocal)
+                .count(),
+            1,
+            "{text}"
+        );
+
+        // 6. Branch-condition liveness: `if (a === null) return 1; return 2;` keeps
+        //    `a` live through JStrictEq and drops on both arms.
+        let cond_live =
+            compile_fn("function f(){let a={x:1,y:2};if(a===null)return 1;return 2} f()");
+        let text = disassemble(&cond_live, &mut key_placeholder);
+        assert_all_jumps_forward(&cond_live, "cond_live");
+        assert_eq!(
+            cond_live
+                .code
+                .iter()
+                .filter(|i| i.op == Opcode::DropLocal)
+                .count(),
+            2,
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn p4_counterexamples_and_budget_rollback_stay_on_gc() {
+        for source in [
+            // Live alias mismatch at join: `b` is live after `if`.
+            "function f(c){let a={x:1,y:2};let b=null;if(c){b=a}return b===a} f(true)",
+            // Conditional allocation merged into shared tail with parameter.
+            "function f(c,p){let a=p;if(c){a={x:1,y:2}}return a.x} f(true,{x:0})",
+            // Coercing compare-jump on owner (`a == 1` invokes valueOf).
+            "function f(){let a={x:1,y:2};if(a==1)return 1;return 2} f()",
+            // Loop back-edge stays on GC in P4.
+            "function f(n){let a={x:1,y:2};while(n>0){n=n-1}return a.x} f(3)",
+        ] {
+            let unit = compile_fn(source);
+            let text = disassemble(&unit, &mut key_placeholder);
+            assert!(
+                !unit.code.iter().any(|i| i.op == Opcode::DropLocal),
+                "P4 counterexample must stay on GC for {source}:\n{text}"
+            );
+        }
+
+        // Branching budget overflow: 7-insn unit has budget = ceil(7/4) = 2, but
+        // critical-edge stub + skip Jmp + then DropLocal would need 3 insertions ->
+        // whole allocation rolls back with zero edits.
+        let mut b = CodeBuilder::new();
+        b.raw(Insn::new(Opcode::NewObject, 1, 0, 0, 0));
+        b.raw(Insn::new(Opcode::JFalse, 2, 0, 0, 5));
+        b.raw(Insn::new(Opcode::CheckInit, 1, 0, 0, 0));
+        b.raw(Insn::new(Opcode::StrictEq, 3, 1, 1, 0));
+        b.raw(Insn::new(Opcode::Nop, 0, 0, 0, 0));
+        b.raw(Insn::new(Opcode::Return, 3, 0, 0, 0));
+        let mut over_budget = b.finish(UnitLayout {
+            register_count: 5,
+            ..Default::default()
+        });
+        let before = over_budget.code.to_vec();
+        optimize(&mut over_budget);
+        assert_eq!(&*over_budget.code, &before);
     }
 }

@@ -746,3 +746,155 @@ fn p3_reentry_arguments_captures_and_move_retarget_soundness() {
         rt.heap_mut().verify();
     }
 }
+
+#[test]
+fn p4_branches_shared_tails_critical_edges_and_one_side_escape() {
+    let source = br#"
+        // 1. Shared tail block (both arms mutate own fields, join & single drop).
+        function shared_tail(c) {
+            let a = { x: 1, y: 2 };
+            if (c) { a.x = 2; } else { a.y = 1; }
+            return a.x === a.y;
+        }
+        // 2. Dead-alias alignment at join (`b` dead at tail, cleared on then-edge).
+        function join_dead_alias(c) {
+            let a = { x: 7, y: 7 };
+            let t = 7;
+            if (c) { let b = a; t = b.x; }
+            return a.y === t;
+        }
+        // 3. Critical edge kind 2 (jump edge into shared Return).
+        function crit_jump(c) {
+            let a = { x: 9, y: 2 };
+            let res = 0;
+            if (c) { res = a.x; }
+            return res;
+        }
+        // 4. Critical edge kind 1 (outer jump before alloc shares tail with inner branch).
+        function crit_fallthrough(c1, c2) {
+            let res = 5;
+            if (c1) {
+                let a = { x: 8, y: 2 };
+                if (c2) { return a.x; }
+            }
+            return res;
+        }
+        // 4b. Fallthrough critical edge directly into shared tail (`then` falls through,
+        //     `else` returns `a.x`, outer `!c1` jumps to shared tail skipping fallthrough drop).
+        function crit_ft_direct(c1, c2) {
+            let res = 5;
+            if (c1) {
+                let a = { x: 8, y: 2 };
+                if (c2) { res = 1; } else { return a.x; }
+            }
+            return res;
+        }
+        // 5. One-side escape: `c=true` returns object (0 drops), `c=false` retires (1 drop).
+        function one_side_ret(c) {
+            let a = { x: 11, y: 12 };
+            if (c) { a.x = 99; return a; }
+            return a.y;
+        }
+        // 6. One-side heap escape: `c=true` stores into `out`, `c=false` retires.
+        let sink = {};
+        function one_side_heap(c, out) {
+            let a = { x: 3, y: 4 };
+            if (c) { out.saved = a; return a.x; }
+            return a.y;
+        }
+        // 7. Branch condition reads owner (`a === null`) + non-owner compare (`x < 5`).
+        function cond_reads(x) {
+            let a = { x: x, y: 2 };
+            if (a === null) return 0;
+            if (x < 5) a.x = 2;
+            return a.x === a.y;
+        }
+
+        let r1 = shared_tail(true) && shared_tail(false);                  // +2 drops
+        let r2 = join_dead_alias(true) && join_dead_alias(false);          // +2 drops
+        let r3 = crit_jump(true) === 9 && crit_jump(false) === 0;          // +2 drops
+        let r4 = crit_fallthrough(false, false) === 5
+              && crit_fallthrough(true, true) === 8
+              && crit_fallthrough(true, false) === 5;                      // +2 drops
+        let r4b = crit_ft_direct(false, false) === 5
+               && crit_ft_direct(true, true) === 1
+               && crit_ft_direct(true, false) === 8;                       // +2 drops
+        let esc = one_side_ret(true);                                      // +0 drops
+        let r5 = esc.x === 99 && esc.y === 12 && one_side_ret(false) === 12; // +1 drop
+        let r6 = one_side_heap(true, sink) === 3
+              && sink.saved.y === 4
+              && one_side_heap(false, sink) === 4;                         // +1 drop
+        let r7 = cond_reads(1) && !cond_reads(9);                          // +2 drops
+        r1 && r2 && r3 && r4 && r4b && r5 && r6 && r7
+    "#;
+    for mode in [LocalRcMode::Off, LocalRcMode::Shadow, LocalRcMode::Release] {
+        let mut rt = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
+        let script = compile_script_for_runtime(&mut rt, source, "p4-cfg.js").unwrap();
+        rt.set_local_rc_mode(mode);
+        assert_eq!(rt.run_script(script).unwrap(), Value::TRUE, "{mode:?}");
+        let expected = if mode == LocalRcMode::Off || cfg!(feature = "register-stress") {
+            0
+        } else {
+            14
+        };
+        assert_eq!(rt.local_rc_stats().drops, expected, "{mode:?}");
+        assert_eq!(
+            rt.local_rc_stats().retired,
+            expected * u64::from(mode == LocalRcMode::Release),
+            "{mode:?}"
+        );
+        rt.run_gc();
+        rt.heap_mut().verify();
+    }
+}
+
+#[test]
+fn p4_counterexamples_live_alias_coercion_and_loops_stay_on_gc() {
+    let source = br#"
+        let leaked = null;
+        Object.prototype.valueOf = function () { leaked = this; return 1; };
+
+        // 1. Live alias mismatch at join (`b` is live at `b === a`).
+        function live_alias_join(c) {
+            let a = { x: 1, y: 2 };
+            let b = null;
+            if (c) { b = a; }
+            return b === a;
+        }
+        // 2. Conditional allocation merged with parameter (must not drop `p`).
+        function cond_alloc(c, p) {
+            let a = p;
+            if (c) { a = { x: 7, y: 8 }; }
+            return a.x;
+        }
+        // 3. Coercing compare-jump on owner (`a == 1` invokes valueOf leaking `this`).
+        function coercing_branch() {
+            let a = { x: 5, y: 6 };
+            if (a == 1) return a.x;
+            return 0;
+        }
+        // 4. Loop (backward jump) stays on GC in P4.
+        function with_loop(n) {
+            let a = { x: 4, y: 5 };
+            let i = n;
+            while (i > 0) { i = i - 1; }
+            return a.x;
+        }
+
+        let p = { x: 3 };
+        let ok1 = live_alias_join(true) && !live_alias_join(false);
+        let ok2 = cond_alloc(true, p) === 7 && cond_alloc(false, p) === 3;
+        let ok3 = coercing_branch() === 5 && leaked !== null && leaked.y === 6;
+        let ok4 = with_loop(3) === 4;
+        ok1 && ok2 && ok3 && ok4
+    "#;
+    for mode in [LocalRcMode::Off, LocalRcMode::Shadow, LocalRcMode::Release] {
+        let mut rt = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
+        let script = compile_script_for_runtime(&mut rt, source, "p4-neg.js").unwrap();
+        rt.set_local_rc_mode(mode);
+        assert_eq!(rt.run_script(script).unwrap(), Value::TRUE, "{mode:?}");
+        assert_eq!(rt.local_rc_stats(), LocalRcStats::default(), "{mode:?}");
+        rt.run_gc();
+        rt.heap_mut().verify();
+    }
+}
