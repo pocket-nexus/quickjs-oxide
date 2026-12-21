@@ -139,37 +139,90 @@ or `NewObjectLit` (`1 <= imm <= 16`).
   `NewObjectLit` site is closed by at most one `FinishObjectLit`, preventing
   forged IC-shape poisoning across cold/warm runs.
 
+### Forward-only control flow, joins, and per-path drops (P4)
+
+P4 extends the same single-pass `local_rc` proof and compiler pass to
+forward-only acyclic CFGs (`target > pc` for every jump; loops and back-edges
+stay on tracing GC). Straight-line units take the zero-allocation fast path
+with no extra scan.
+
+- **Admitted branches:**
+  - Pure non-coercing branches (`Jmp`, `JTrue`, `JFalse`, `JUndefinedOrNull`,
+    `JStrictEq`/`JStrictNeq`, `JStrictEqI`/`JStrictNeqI`) may read owners
+    (`ToBoolean` and strict equality never invoke JS).
+  - Coercing compare-jumps (`JLt`..`JNeq` and `*I` variants) are admitted
+    only when no operand is an owner (protecting `valueOf` / `toString` /
+    `Symbol.toPrimitive`).
+  - `Return`, `ReturnUndefined`, and `Throw` may terminate any arm; backward
+    jumps (`target <= pc`), `Gosub`/`Ret`, and `ForInNext` decline the unit.
+- **Exact join rule (`Fresh::join`):** at a merge target `J`, every CFG
+  predecessor must arrive from the same `alloc_pc` with completed literal
+  initialization (`lit.is_none()`) and identical physical `owners`; proven own
+  fields intersect (`fields1 ∩ fields2`). Otherwise the join drops to `None`
+  (allowing later allocations after `J` to start fresh while preventing any
+  drop across the mismatch, including jumps bypassing initialization).
+- **Dead-alias alignment & per-path drops (strictly forward layout):**
+  - Backward liveness runs in one reverse pass over the DAG, including branch
+    condition reads (`Effect::demand`).
+  - At a join `J`, if every predecessor has the same non-empty live-owner
+    subset `kept = owners ∩ live_in[J]`, the compiler clears only genuinely
+    dead aliases (`owners \ kept`) on the incoming edge(s). Live aliases are
+    never cleared; unused alignment clears with no downstream `DropLocal` are
+    pruned.
+  - Interior last reads emit `DropLocal` right after the last read (never
+    folding a `Replace` across a jump target). When an object dies on only one
+    arm of a branch (including critical edges and one-side escape), drops are
+    placed strictly forward immediately before the target: fallthrough edges
+    emit before `orig_to_new[target]`; jump-edge stubs emit right before
+    `target` with a forward skip `Jmp target` after fallthrough predecessors
+    and forward bridge `Jmp target` between multiple stubs, keeping every jump
+    strictly forward (`jump_pc < stub_pc < target`).
+  - Any allocation whose edits would exceed the insertion budget, `MAX_CODE`
+    (`4,096`), or `MAX_TARGETS` (`64` distinct forward jump targets) rolls
+    back cleanly as a whole; `optimize` also enforces a hard post-emission
+    `MAX_CODE`/`MAX_TARGETS` guard before mutating `unit.code`.
+
 ## Complexity and scratch bounds
 
-Only eligible straight-line units with `N <= 4,096` instructions and at
-least one `NewObject` or `NewObjectLit` enter `ownership::optimize`. All
-scratch storage uses `try_reserve` / `try_reserve_exact` (OOM safely skips
-optimization) and is freed when compilation of the unit finishes; runtime
-retained memory growth is **0 bytes**.
+Only eligible units with `N <= 4,096` instructions, at most `MAX_TARGETS = 64`
+distinct forward jump targets, and at least one `NewObject` or `NewObjectLit`
+enter `ownership::optimize`. All scratch storage uses `try_reserve` /
+`try_reserve_exact` (OOM safely skips optimization) and is freed before
+returning; runtime retained memory growth is **0 bytes**.
 
-- **Time:** strictly **O(N)** per unit (no restarts and no per-`Mov`
-  rescanning; `FieldSet` lookups scan at most 16 `u32` keys = O(1)).
-  Publication verification runs one linear **O(N)** pass with **0 bytes** of
-  heap allocation (`Fresh` is ~112 B on the stack; IC-site uniqueness uses
-  two 32 B stack bitsets). Each compiler region runs 1–2 backward liveness
-  passes, at most 1 linear `fold_copies` pass, 1–2 linear `find_release`
-  passes, and 1 final emission/position-and-literal-PC remap pass.
-- **Worst-case temporary memory (`N = 4,096`, accounting for `Vec` doubling):**
+- **Time:**
+  - **Publication verification (`local_rc::verify`):** strictly **O(N)** in
+    one forward pass (because `target > pc`, topological order equals PC
+    order — no worklist or fixpoint loop). Straight-line units allocate
+    **0 bytes** on the heap; branching units lazily allocate a descending-PC
+    `TargetTable` capped at `64 × 104 B = 6.5 KiB` (freed on return).
+  - **Compiler (`ownership::optimize`):** single reverse scan (collecting
+    allocations, forward targets, and predecessor counts inline), one reverse
+    DAG liveness pass, disjoint block-local `fold_copies`, `plan_alloc`
+    (jumping straight to the earliest pending arrival target whenever
+    `active` is `None`, so consecutive allocations never rescan the
+    intervening suffix and every basic block body is walked at most once
+    across all allocations), and one forward emission + remap pass.
+- **Worst-case temporary memory (actual `Vec` capacities at `N = 4,096`):**
   - `work`: `8N` exact (`<= 32 KiB`); `deleted`: `N` exact (`<= 4 KiB`);
-    stack `borrow_pc: [u16; 256]`: `0.5 KiB`.
-  - `starts: Vec<u16>`: `<= 8 KiB`; `live_after: Vec<Registers>` (exact
-    `32 * max_region`): `<= 128 KiB`; `redirects: Vec<(u16, u16, u8)>` (at
-    most `2 * max_region <= 8,190` pushes, next pow2 `8,192 * 6 B`):
-    `<= 48 KiB`.
-  - `releases: Vec<Release>` (40 B/entry; at most `64` inserts plus
-    `<= 2,015` 2-insn replaces = `<= 2,079` entries, next pow2 `4,096 * 40 B`):
-    `<= 160 KiB`. Large `releases` and large `max_region` are mutually
-    exclusive (`max_region + sites <= N`), so Peak 1 inside `plan` is
-    `<= ~213 KiB`.
-  - Peak 2 during emission (after `starts`, `live_after`, and `redirects`
-    are dropped): `work` (`32 KiB`) + `deleted` (`4 KiB`) + `releases`
-    (`<= 160 KiB`) + `out` (`<= 32.5 KiB`) + `orig_to_new` (`<= 16 KiB`)
-    `<= ~245 KiB`. Typical small functions use a few KiB.
+    `live_after`: `32N` exact (`<= 128 KiB`); stack `borrow_pc: [u16; 256]`:
+    `0.5 KiB`.
+  - Branching-only scratch (0 B for straight-line): `targets: Vec<TargetInfo>`
+    (`<= 64 × 6 B = 384 B`); `target_live_in` (`<= 64 × 32 B = 2 KiB`, exact);
+    `arrivals` (`<= 256 × 120 B = 30 KiB`); `stub_targets` (`<= 64 × 8 B = 512 B`);
+    `final_targets` (`<= 64 × 2 B = 128 B`); `orig_jumps` (pow2 `<= 32 KiB`).
+  - `starts` (pow2 `<= 4,096 × 2 B = 8 KiB`); `redirects` (pow2
+    `<= 8,192 × 6 B = 48 KiB`); `edits` (`48 B/entry`, up to `64` inserts
+    plus `<= 2,015` 0-cost `Replace` = pow2 `4,096 × 48 B = 192 KiB`);
+    per-allocation `initial_edits` + `folded_edits` (`<= 2 × 64 × 48 B = 6 KiB`).
+  - **Peak 1 inside `plan`:** ~`254 KiB` with max branching/redirects (`216 KiB`
+    straight-line), or ~`365 KiB` in the synthetic 2,015-`Replace` worst case
+    (where `redirects` and branching buffers are `0 B`).
+  - **Peak 2 during emission** (after `starts`, `targets`, `live_after`,
+    `target_live_in`, `redirects`, `arrivals`, and per-alloc buffers drop):
+    `work` (`32 KiB`) + `deleted` (`4 KiB`) + `edits` (`<= 192 KiB`) + `out`
+    (`<= 32 KiB` exact) + `orig_to_new` (`<= 16 KiB` exact) `<= ~276 KiB`
+    (or `~120 KiB` with max `orig_jumps`). Typical functions use a few KiB.
 
 ## P1/P2 verification evidence and current limits
 
@@ -193,17 +246,18 @@ retained memory growth is **0 bytes**.
   sequences matched `main` 280/280 across `Off`, `Shadow`, and `Release`
   (209/280 cases hit, 309 drops, 309 retired, 0 mismatches).
 
-### Remaining boundaries (after P3)
+### Remaining boundaries (after P4)
 
-- Straight-line functions only (no branches, loops, handlers, captures, or
-  spills); one active `NewObject`/`NewObjectLit` proof per allocation region.
+- Acyclic forward-only control flow (`target > pc`, `<= 64` distinct forward
+  jump targets); loops/back-edges, handlers, captures, and spills stay on GC.
+- One active `NewObject`/`NewObjectLit` proof along any path; joins require
+  matching `alloc_pc` and exact live-owner equality (different allocations or
+  live-alias mismatches drop to GC).
 - Up to 16 tracked own string data keys per object (`FieldSet`); missing-key
   `GetField`/`SetField`, `DeleteField`, index/computed keys, accessors,
-  `SetProto`, and `CopyData` stay on GC.
+  `SetProto`, `CopyData`, and coercing compare-jumps on owners stay on GC.
 - A read-write same-slot overwrite of the sole owner (`a = (a === null)`)
-  stays on tracing GC.
-- `retire_local` does not credit GC allocation debt. Control flow, branch
-  joins, and per-path drops belong to P4.
+  stays on tracing GC, and `retire_local` does not credit GC allocation debt.
 
 ## Running the experiment
 
