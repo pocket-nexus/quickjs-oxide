@@ -841,11 +841,20 @@ pub(super) fn slice(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let end = relative_index(cx, end, length, length)?;
     let count = end.saturating_sub(start);
     if plain(cx, object) && end <= u64::from(cx.heap.array_length(object)) {
-        let result = array_create(cx, count)?;
+        // Only the source's stored elements are copied: everything past its
+        // element range is a hole, and stays one in the result. The result
+        // gets storage for exactly those, so each write below is in range
+        // (`array_create` reserves only `ARRAY_CREATE_RESERVE` slots).
+        let (start, end) = (start as u32, end as u32);
+        let stored = cx.heap.header(object).elements().len.min(end);
+        let copied = stored.saturating_sub(start);
+        let result = internal::array_create_with_capacity(cx, count, copied)?;
+        root(cx, Value::object(result));
         let source = cx.heap.header(object).elements();
         let target = cx.heap.header(result).elements();
-        for offset in 0..count as u32 {
-            let value = cx.heap.values.get_or_empty(source, start as u32 + offset);
+        debug_assert!(start + copied <= source.len && copied <= target.len);
+        for offset in 0..copied {
+            let value = cx.heap.values.get(source, start + offset);
             if !value.is_empty() {
                 cx.heap.values.set(target, offset, value);
             }

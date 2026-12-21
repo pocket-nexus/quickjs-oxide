@@ -721,6 +721,121 @@ fn failed_module_loads_do_not_leave_half_built_records_reachable() {
 }
 
 #[test]
+fn failed_transitive_star_reexports_and_normalize_errors_evict_cleanly() {
+    use std::cell::Cell;
+
+    struct ChainLoader {
+        allow_blocked: Rc<Cell<bool>>,
+    }
+
+    impl ModuleLoader for ChainLoader {
+        fn normalize(
+            &mut self,
+            scope: &mut ModuleScope<'_>,
+            _referrer: &str,
+            specifier: &str,
+            _: &ModuleImportAttributes,
+        ) -> Result<String, Value> {
+            if specifier == "blocked:spec" {
+                if self.allow_blocked.get() {
+                    return Ok("allowed.mjs".into());
+                }
+                return Err(scope
+                    .new_native_error(
+                        NativeErrorKind::Reference,
+                        "blocked specifier 'blocked:spec'",
+                    )
+                    .unwrap());
+            }
+            Ok(specifier.strip_prefix("./").unwrap_or(specifier).to_owned())
+        }
+
+        fn load(
+            &mut self,
+            scope: &mut ModuleScope<'_>,
+            name: &str,
+            _: &ModuleImportAttributes,
+        ) -> Result<ModuleSource, Value> {
+            let source = match name {
+                "chain_root.mjs" => "export * from './chain_mid.mjs';",
+                "chain_mid.mjs" => "export * from './chain_leaf.mjs';",
+                "chain_leaf.mjs" => "export * from 'missing:leaf';",
+                "norm_parent.mjs" => "export * from 'blocked:spec';",
+                "allowed.mjs" => "export const ok = 321;",
+                _ => {
+                    return Err(scope
+                        .new_native_error(
+                            NativeErrorKind::Reference,
+                            &format!("could not load '{name}'"),
+                        )
+                        .unwrap());
+                }
+            };
+            Ok(ModuleSource::source(source))
+        }
+    }
+
+    let allow_blocked = Rc::new(Cell::new(false));
+    let (runtime, mut context) = runtime();
+    runtime
+        .set_module_loader(ChainLoader {
+            allow_blocked: Rc::clone(&allow_blocked),
+        })
+        .unwrap();
+
+    // A multi-hop `export *` chain whose leaf dependency fails must evict every
+    // ancestor record so retrying any link rejects cleanly until the leaf exists.
+    run_module(
+        &mut context,
+        "globalThis.chainLog = [];\n\
+         for (const spec of ['./chain_root.mjs', './chain_mid.mjs', './chain_leaf.mjs', './chain_root.mjs']) {\n\
+           try { await import(spec); chainLog.push('ok:' + spec); }\n\
+           catch (e) { chainLog.push(spec + ':' + e.message); }\n\
+         }",
+    )
+    .unwrap();
+    assert_eq!(
+        context.eval("chainLog.join('|')").unwrap(),
+        string(
+            "./chain_root.mjs:could not load 'missing:leaf'|\
+             ./chain_mid.mjs:could not load 'missing:leaf'|\
+             ./chain_leaf.mjs:could not load 'missing:leaf'|\
+             ./chain_root.mjs:could not load 'missing:leaf'"
+        )
+    );
+    context
+        .define_module("missing:leaf", vec![("deep".into(), Value::Int(55))])
+        .unwrap();
+    run_module(
+        &mut context,
+        "const mod = await import('./chain_root.mjs'); globalThis.chainValue = mod.deep;",
+    )
+    .unwrap();
+    assert_eq!(context.eval("chainValue").unwrap(), Value::Int(55));
+
+    // A failure thrown from `ModuleLoader::normalize` must also evict the
+    // half-built parent record and allow a later retry to succeed.
+    run_module(
+        &mut context,
+        "globalThis.normLog = [];\n\
+         try { await import('./norm_parent.mjs'); normLog.push('ok1'); } catch (e) { normLog.push('err1:' + e.message); }\n\
+         try { await import('./norm_parent.mjs'); normLog.push('ok2'); } catch (e) { normLog.push('err2:' + e.message); }",
+    )
+    .unwrap();
+    assert_eq!(
+        context.eval("normLog.join('|')").unwrap(),
+        string("err1:blocked specifier 'blocked:spec'|err2:blocked specifier 'blocked:spec'")
+    );
+    allow_blocked.set(true);
+    run_module(
+        &mut context,
+        "const mod = await import('./norm_parent.mjs'); globalThis.normValue = mod.ok;",
+    )
+    .unwrap();
+    assert_eq!(context.eval("normValue").unwrap(), Value::Int(321));
+}
+
+#[test]
 fn evicted_failed_module_records_are_collected_by_gc() {
     use std::cell::Cell;
 
@@ -2693,4 +2808,114 @@ fn into_js_makes_javascript_values() {
     );
     let failed: Result<i32, RuntimeError> = Err(RuntimeError::Invariant("x"));
     assert_eq!(failed.into_js(js), Err(RuntimeError::Invariant("x")));
+}
+
+mod array_slice_large {
+    //! `Array.prototype.slice` on arrays far past `ArrayCreate`'s up-front
+    //! reserve of 65,536 element slots. The sizes straddling the reserve are in
+    //! `core/tests/corpus/array_slice_large.js`; these are too long for a run
+    //! that collects at every allocation.
+
+    use quickjs_oxide::engine::api::core::{Runtime, Value};
+    use quickjs_oxide_host::SystemHost;
+
+    fn eval_string(program: &str) -> String {
+        let runtime = Runtime::new_with_host_services(SystemHost::default());
+        let context = runtime.new_context().expect("create context");
+        match context.eval(program) {
+            Ok(Value::String(value)) => value.to_utf8_lossy(),
+            Ok(other) => panic!("expected a string completion, got {other:?}"),
+            Err(error) => panic!("evaluation failed: {error}"),
+        }
+    }
+
+    fn check_size(n: u32) {
+        let program = format!(
+            r#"
+            function same(b, from, count) {{
+              if (b.length !== count) return 'length ' + b.length;
+              for (var i = 0; i < count; i++) {{
+                if (!(i in b) || b[i] !== from + i) return 'at ' + i + ': ' + b[i];
+              }}
+              return 'ok';
+            }}
+            var n = {n};
+            var a = new Array(n);
+            for (var i = 0; i < n; i++) a[i] = i;
+            var out = [
+              same(a.slice(0), 0, n),
+              same(a.slice(1), 1, n - 1),
+              same(a.slice(0, 10), 0, 10),
+              same(a.slice(n - 70000, n - 1), n - 70000, 69999),
+              same(a.slice(-65537), n - 65537, 65537),
+            ];
+            var f = new Array(n).fill(1).slice(1);
+            out.push(f.length, f[f.length - 1], f.includes(undefined));
+            var h = new Array(n); h[0] = 'first'; h[n - 1] = 'last';
+            var hs = h.slice(0);
+            out.push(hs.length, hs[0], hs[n - 1], 1 in hs, (n - 2) in hs);
+            var t = new Array(n); t[0] = 'only';
+            var ts = t.slice(0);
+            out.push(ts.length, ts[0], (n - 1) in ts);
+            ts[n - 1] = 'grown';
+            out.push(ts[n - 1], ts.length);
+            out.join(' ');
+            "#
+        );
+        let m = n - 1;
+        assert_eq!(
+            eval_string(&program),
+            format!(
+                "ok ok ok ok ok {m} 1 false {n} first last false false {n} only false grown {n}"
+            ),
+            "n = {n}"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        feature = "gc-stress",
+        ignore = "gc-stress collects at every allocation"
+    )]
+    fn slice_of_100_000_elements_keeps_every_element() {
+        check_size(100_000);
+    }
+
+    #[test]
+    #[cfg_attr(
+        feature = "gc-stress",
+        ignore = "gc-stress collects at every allocation"
+    )]
+    fn slice_of_1_000_000_elements_keeps_every_element() {
+        check_size(1_000_000);
+    }
+
+    #[test]
+    #[cfg_attr(
+        feature = "gc-stress",
+        ignore = "gc-stress collects at every allocation"
+    )]
+    fn slice_of_19_670_425_elements_keeps_the_last_element() {
+        let result = eval_string(
+            r#"
+            var n = 19670425;
+            var big = new Array(n).fill(1);
+            big[0] = 'first'; big[65536] = 'reserve'; big[n - 1] = 'last';
+            var cut = big.slice(1);
+            var copy = big.slice(0);
+            [
+              cut.length, cut[0], cut[65535], cut[cut.length - 1],
+              cut.includes(undefined), cut.indexOf('last'),
+              copy.length, copy[0], copy[n - 1], copy.includes(undefined),
+              big.length, big[0], big[n - 1], big.includes(undefined),
+            ].join(' ');
+            "#,
+        );
+        assert_eq!(
+            result,
+            "19670424 1 reserve last false 19670423 \
+             19670425 first last false \
+             19670425 first last false"
+        );
+    }
 }
