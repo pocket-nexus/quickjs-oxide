@@ -8,19 +8,72 @@
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::cell::{Cell, OnceCell};
+use core::ops::Deref;
 
 use super::arena::Record;
 use super::object::NONE;
 use super::{Heap, HeapError, Need};
 use crate::value::{StringId, Value};
 
+/// Flat Latin-1 bytes. Builtin names and firmware strings already have
+/// permanent storage. A run-time byte slice is copied on construction.
+#[derive(Clone, Debug, Eq)]
+pub enum Latin1 {
+    Owned(Box<[u8]>),
+    Static(&'static [u8]),
+}
+
+impl Deref for Latin1 {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Static(bytes) => bytes,
+        }
+    }
+}
+
+impl PartialEq for Latin1 {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl From<&[u8]> for Latin1 {
+    fn from(bytes: &[u8]) -> Self {
+        Self::Owned(bytes.into())
+    }
+}
+
+impl From<Vec<u8>> for Latin1 {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Owned(bytes.into())
+    }
+}
+
+impl From<Box<[u8]>> for Latin1 {
+    fn from(bytes: Box<[u8]>) -> Self {
+        Self::Owned(bytes)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StringRepr {
-    OneByte(Box<[u8]>),
+    OneByte(Latin1),
     TwoByte(Box<[u16]>),
 }
 
 impl StringRepr {
+    pub fn from_static(text: &'static str) -> StringRepr {
+        if text.is_ascii() {
+            StringRepr::OneByte(Latin1::Static(text.as_bytes()))
+        } else {
+            Self::from_text(text)
+        }
+    }
+
     pub fn from_text(text: &str) -> StringRepr {
         if text.is_ascii() {
             return StringRepr::OneByte(text.as_bytes().into());
@@ -31,7 +84,9 @@ impl StringRepr {
 
     pub fn from_units(units: &[u16]) -> StringRepr {
         if units.iter().all(|&unit| unit <= 0xFF) {
-            StringRepr::OneByte(units.iter().map(|&unit| unit as u8).collect())
+            StringRepr::OneByte(Latin1::Owned(
+                units.iter().map(|&unit| unit as u8).collect(),
+            ))
         } else {
             StringRepr::TwoByte(units.into())
         }
@@ -63,6 +118,14 @@ impl StringRepr {
         match self {
             StringRepr::OneByte(bytes) => bytes.len(),
             StringRepr::TwoByte(units) => units.len() * 2,
+        }
+    }
+
+    /// Payload to admit and charge to the arena, excluding read-only data.
+    pub(super) fn owned_bytes(&self) -> usize {
+        match self {
+            Self::OneByte(Latin1::Static(_)) => 0,
+            _ => self.content_bytes(),
         }
     }
 
@@ -231,12 +294,12 @@ impl StringRecord {
 
 impl Record for StringRecord {
     fn vacant() -> Self {
-        StringRecord::new(StringRepr::OneByte(Box::new([])))
+        StringRecord::new(StringRepr::OneByte(Latin1::Static(&[])))
     }
 
     fn extra_bytes(&self) -> usize {
         match self.flat.get() {
-            Some(flat) if !self.born_rope => flat.content_bytes(),
+            Some(flat) if !self.born_rope => flat.owned_bytes(),
             _ => 0,
         }
     }
@@ -266,7 +329,7 @@ impl Heap {
         };
         self.safepoint(&need, &parts.map(|(id, _)| Value::string(id)))?;
         let repr = if one_byte {
-            StringRepr::OneByte(self.join_units(&parts, len, |u| u as u8)?)
+            StringRepr::OneByte(Latin1::Owned(self.join_units(&parts, len, |u| u as u8)?))
         } else {
             StringRepr::TwoByte(self.join_units(&parts, len, |u| u)?)
         };
@@ -303,6 +366,45 @@ impl Heap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_does_not_change_string_or_atom_identity() {
+        const TEXT: &str = "readOnlyName";
+        let borrowed = StringRepr::from_static(TEXT);
+        let owned = StringRepr::from_text(TEXT);
+        assert_eq!(borrowed, owned);
+        assert_eq!(borrowed.content_hash(), owned.content_hash());
+        assert_eq!(borrowed.content_bytes(), TEXT.len());
+        assert_eq!(StringRecord::new(borrowed).extra_bytes(), 0);
+        assert_eq!(StringRecord::new(owned).extra_bytes(), TEXT.len());
+        for text in ["café", "音乐", "🎼"] {
+            assert_eq!(StringRepr::from_static(text), StringRepr::from_text(text));
+        }
+        let mut heap = Heap::default();
+        let atom = heap.intern_static(TEXT).unwrap();
+        heap.roots().push(Value::string(atom));
+        assert_eq!(heap.intern(TEXT), Ok(atom));
+        assert_eq!(heap.intern_latin1(TEXT.as_bytes()), Ok(atom));
+        let rope = heap.alloc_rope(atom, atom).unwrap();
+        heap.roots().push(Value::string(rope));
+        heap.collect();
+        assert_eq!(heap.string_text(rope), TEXT.repeat(2));
+        heap.collect(); // Discard the two halves of the now-flat rope.
+        heap.verify();
+    }
+
+    #[test]
+    fn a_static_payload_needs_only_room_for_its_record() {
+        static BYTES: &[u8; 8192] = &[b'a'; 8192];
+        let mut heap = Heap::default();
+        heap.gc_mut().limits.max_bytes = heap.bytes() + 1024;
+        let owned = StringRepr::OneByte(BYTES.as_slice().into());
+        assert_eq!(heap.alloc_string_repr(owned), Err(HeapError::OutOfMemory));
+        let borrowed = StringRepr::OneByte(Latin1::Static(BYTES));
+        let id = heap.alloc_string_repr(borrowed).unwrap();
+        assert_eq!(heap.string_len(id), BYTES.len());
+        assert!(heap.bytes() <= heap.gc().limits.max_bytes);
+    }
 
     #[test]
     fn representation_is_canonical() {

@@ -27,10 +27,14 @@ pub struct ScriptImage<'a> {
 
 impl<'a> ScriptImage<'a> {
     pub fn decode(bytes: &'a [u8]) -> Result<Self, ImageError> {
-        Self::decode_from(bytes, Stream::Compact)
+        Self::decode_from(bytes, Stream::Compact, Text::Latin1)
     }
 
-    fn decode_from(bytes: &'a [u8], mut stream: Stream) -> Result<Self, ImageError> {
+    fn decode_from(
+        bytes: &'a [u8],
+        mut stream: Stream,
+        latin1: fn(&'a [u8]) -> Text<'a>,
+    ) -> Result<Self, ImageError> {
         let mut reader = Reader(bytes);
         if reader.take(4)? != stream.magic() {
             return Err(ImageError::Format);
@@ -58,7 +62,7 @@ impl<'a> ScriptImage<'a> {
         let filename = (!filename.is_empty()).then(|| Rc::<str>::from(filename));
         let key_count = reader.u32()? as usize;
         let text = reader.list(5, |reader| match reader.u8()? {
-            0 => Ok(Text::Latin1(reader.blob()?)),
+            0 => Ok(latin1(reader.blob()?)),
             1 => {
                 let count = reader.count(2)?;
                 Ok(Text::Utf16(reader.take(count * 2)?))
@@ -198,6 +202,16 @@ impl<'a> ScriptImage<'a> {
                     copy.extend_from_slice(bytes);
                     heap.alloc_string_repr(crate::heap::string::StringRepr::OneByte(copy.into()))?
                 }
+                #[cfg(feature = "static-code")]
+                Text::StaticLatin1(bytes) => {
+                    use crate::heap::string::{Latin1, StringRepr};
+                    let repr = StringRepr::OneByte(Latin1::Static(bytes));
+                    if is_key {
+                        heap.intern_repr(repr)?
+                    } else {
+                        heap.alloc_string_repr(repr)?
+                    }
+                }
                 Text::Utf16(bytes) => {
                     wide.clear();
                     wide.try_reserve(bytes.len() / 2)
@@ -314,7 +328,11 @@ impl super::StaticImage {
     /// Validate the metadata, all instruction slices and every key index
     /// without allocating a copy of the instructions.
     pub fn decode(self) -> Result<ScriptImage<'static>, ImageError> {
-        ScriptImage::decode_from(self.metadata, Stream::Static(self.instructions))
+        ScriptImage::decode_from(
+            self.metadata,
+            Stream::Static(self.instructions),
+            Text::StaticLatin1,
+        )
     }
 }
 

@@ -613,6 +613,41 @@ mod firmware {
     }
 
     #[test]
+    fn firmware_borrows_latin1_keys_and_literals_but_compact_images_own_them() {
+        use oxide_core::heap::string::{Latin1, StringRepr};
+        let source = "({firmwareKey: 'café'}).firmwareKey".as_bytes();
+        let image = compile(source);
+        let compact = compile_script_image(source, "firmware.js").unwrap();
+        for firmware in [true, false] {
+            let mut rt = Runtime::with_config(oxide_core::RuntimeConfig::low_memory()).unwrap();
+            let script = if firmware {
+                rt.load_static_image(image).unwrap()
+            } else {
+                rt.load_image(&compact).unwrap()
+            };
+            assert_eq!(encode_script(&rt, script).unwrap(), compact);
+            let value = rt.run_script(script).unwrap();
+            let handle = rt.hold(value);
+            rt.run_gc();
+            let name = rt.heap_mut().intern("firmwareKey").unwrap();
+            let literal = value.as_string().unwrap();
+            assert_eq!(rt.heap().string_text(literal), "café");
+            for id in [name, literal] {
+                match rt.heap().string(id).repr() {
+                    StringRepr::OneByte(Latin1::Static(bytes)) => {
+                        assert!(firmware);
+                        assert!(image.metadata.as_ptr_range().contains(&bytes.as_ptr()));
+                    }
+                    StringRepr::OneByte(Latin1::Owned(_)) => assert!(!firmware),
+                    _ => panic!("Latin-1 text"),
+                }
+            }
+            assert_eq!(rt.memory_report().reserved_bytes(), rt.heap().bytes());
+            rt.release(handle);
+        }
+    }
+
+    #[test]
     fn mixed_or_corrupt_sections_are_rejected_before_publication() {
         let mut rt = Runtime::new(RuntimeOptions::default()).unwrap();
         let image = compile(b"let obj = {answer: 42}; obj.answer");

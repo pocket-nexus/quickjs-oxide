@@ -145,7 +145,7 @@ macro_rules! names {
         impl Names {
             fn new(heap: &mut Heap) -> Result<Names, HeapError> {
                 Ok(Names {
-                    $($field: heap.intern($text)?,)*
+                    $($field: heap.intern_static($text)?,)*
                 })
             }
         }
@@ -235,7 +235,7 @@ macro_rules! well_known {
             fn new(heap: &mut Heap) -> Result<WellKnown, HeapError> {
                 Ok(WellKnown {
                     $($field: {
-                        let description = heap.intern($text)?;
+                        let description = heap.intern_static($text)?;
                         let symbol = heap.alloc_symbol(Some(description), false)?;
                         heap.add_fixed_root(Value::symbol(symbol));
                         symbol

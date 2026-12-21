@@ -861,11 +861,11 @@ fn hidden() -> PropertyFlags {
 fn define(
     cx: &mut Cx<'_>,
     object: ObjectId,
-    name: &str,
+    name: &'static str,
     value: Value,
     flags: PropertyFlags,
 ) -> Result<(), HeapError> {
-    let key = cx.heap.property_key(name)?;
+    let key = cx.heap.static_property_key(name)?;
     define_key(cx, object, key, value, flags)
 }
 
@@ -907,12 +907,12 @@ pub(crate) fn define_name_length(
     result
 }
 
-/// A native function object named `name`, with its `length`, left on the
-/// root stack.
+/// A native function with its table name or an explicit accessor name,
+/// and its `length`, left on the root stack.
 fn native_named(
     cx: &mut Cx<'_>,
     native: Native,
-    name: &str,
+    name: Option<&str>,
     data: Option<ObjectId>,
 ) -> Result<ObjectId, HeapError> {
     let prototype = cx.realm.intrinsic(Intrinsic::FunctionPrototype);
@@ -924,10 +924,10 @@ fn native_named(
         cx.heap
             .set_object_flag(function, crate::heap::object::flags::CONSTRUCTOR);
     }
-    let name = if name.is_empty() {
-        cx.realm.names.empty
-    } else {
-        cx.heap.intern(name)?
+    let name = match name {
+        Some(name) => cx.heap.intern(name)?,
+        None if native.js_name().is_empty() => cx.realm.names.empty,
+        None => cx.heap.intern_static(native.js_name())?,
     };
     let names = cx.realm.names;
     define_name_length(
@@ -943,7 +943,7 @@ fn native_named(
 /// A native function object with its table name and length, left on the
 /// root stack.
 fn native_function(cx: &mut Cx<'_>, native: Native) -> Result<ObjectId, HeapError> {
-    native_named(cx, native, native.js_name(), None)
+    native_named(cx, native, None, None)
 }
 
 /// A native closure over `data` (an object whose internal slots the native
@@ -956,7 +956,7 @@ pub(crate) fn native_closure(
 ) -> Result<ObjectId, Throw> {
     let mark = cx.heap.roots().mark();
     cx.heap.roots().push(Value::object(data));
-    let result = native_named(cx, native, native.js_name(), Some(data));
+    let result = native_named(cx, native, None, Some(data));
     cx.heap.roots().truncate(mark);
     result.map_err(|error| vm_error::heap_error(cx, error))
 }
@@ -1003,7 +1003,7 @@ fn methods(cx: &mut Cx<'_>, object: ObjectId, list: &[Native]) -> Result<(), Hea
                     | Native::ArrayIteratorNext
             )
         {
-            let key = cx.heap.property_key(native.js_name())?;
+            let key = cx.heap.static_property_key(native.js_name())?;
             cx.heap.add_pending_method(object, key, hidden(), native)?;
             continue;
         }
@@ -1076,11 +1076,21 @@ fn accessor(
     setter: Option<Native>,
 ) -> Result<(), HeapError> {
     let get = match getter {
-        Some(native) => Value::object(native_named(cx, native, &format!("get {name}"), None)?),
+        Some(native) => Value::object(native_named(
+            cx,
+            native,
+            Some(&format!("get {name}")),
+            None,
+        )?),
         None => Value::UNDEFINED,
     };
     let set = match setter {
-        Some(native) => Value::object(native_named(cx, native, &format!("set {name}"), None)?),
+        Some(native) => Value::object(native_named(
+            cx,
+            native,
+            Some(&format!("set {name}")),
+            None,
+        )?),
         None => Value::UNDEFINED,
     };
     cx.heap

@@ -305,7 +305,7 @@ impl Heap {
     ) -> Result<StringId, HeapError> {
         let mut need = Need {
             strings: 1,
-            extra: record.repr().content_bytes(),
+            extra: record.repr().owned_bytes(),
             ..Need::default()
         };
         self.safepoint(&need, &[])?;
@@ -316,7 +316,7 @@ impl Heap {
                 drop(replacement);
                 self.collect();
                 let (extra, next) = self.atoms.growth(hash)?;
-                need.extra = record.repr().content_bytes() + extra;
+                need.extra = record.repr().owned_bytes() + extra;
                 if self.over_cap(&need) {
                     return Err(HeapError::OutOfMemory);
                 }

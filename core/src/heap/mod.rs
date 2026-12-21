@@ -1250,7 +1250,7 @@ impl Heap {
     fn alloc_string_record(&mut self, record: StringRecord) -> Result<StringId, HeapError> {
         let need = Need {
             strings: 1,
-            extra: record.flat().map_or(0, StringRepr::content_bytes),
+            extra: record.flat().map_or(0, StringRepr::owned_bytes),
             ..Need::default()
         };
         self.safepoint(&need, &[])?;
@@ -1391,7 +1391,7 @@ impl Heap {
         self.string(id).repr().to_rust_string()
     }
 
-    fn intern_repr(&mut self, repr: StringRepr) -> Result<StringId, HeapError> {
+    pub(crate) fn intern_repr(&mut self, repr: StringRepr) -> Result<StringId, HeapError> {
         let hash = repr.content_hash();
         if let Some(id) = self.atoms.find(&self.strings, &repr, hash) {
             self.retain_atom(id);
@@ -1489,6 +1489,11 @@ impl Heap {
         self.intern_repr(StringRepr::from_text(text))
     }
 
+    /// Intern a permanent name, borrowing its bytes when it is ASCII.
+    pub fn intern_static(&mut self, text: &'static str) -> Result<StringId, HeapError> {
+        self.intern_repr(StringRepr::from_static(text))
+    }
+
     pub fn intern_units(&mut self, units: &[u16]) -> Result<StringId, HeapError> {
         self.intern_repr(StringRepr::from_units(units))
     }
@@ -1527,6 +1532,13 @@ impl Heap {
     /// an atom.
     pub fn property_key(&mut self, text: &str) -> Result<PropertyKey, HeapError> {
         self.key_for_repr(StringRepr::from_text(text))
+    }
+
+    pub(crate) fn static_property_key(
+        &mut self,
+        text: &'static str,
+    ) -> Result<PropertyKey, HeapError> {
+        self.key_for_repr(StringRepr::from_static(text))
     }
 
     pub fn property_key_units(&mut self, units: &[u16]) -> Result<PropertyKey, HeapError> {

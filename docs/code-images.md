@@ -182,6 +182,10 @@ order, including its little-endian immediate. Both sections are validated
 before installation. The generated code uses typed opcode constructors
 without casting file bytes. A compact `.oxc` still takes the copying path.
 
+The firmware loader also borrows Latin-1 keys and string literals directly
+from the metadata. It converts UTF-16 text into runtime storage. The
+compact loader owns the text it imports so its input can be dropped.
+
 Each runtime keeps its own atom mapping, child IDs, constant pools,
 function headers, debug data and inline caches. It resolves image-local
 keys on the paths that need them. The instructions themselves can be

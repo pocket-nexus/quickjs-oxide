@@ -130,7 +130,12 @@ pub(super) fn install(cx: &mut Cx<'_>) -> Result<(), HeapError> {
 }
 
 /// Defines `alias` on `object` as the function already at `name`.
-fn alias(cx: &mut Cx<'_>, object: ObjectId, alias: &str, name: &str) -> Result<(), HeapError> {
+fn alias(
+    cx: &mut Cx<'_>,
+    object: ObjectId,
+    alias: &'static str,
+    name: &str,
+) -> Result<(), HeapError> {
     let key = cx.heap.property_key(name)?;
     let (slot, _) = cx.heap.lookup_own(object, key).expect("the method");
     let function = cx.heap.get_slot(object, slot);
@@ -995,7 +1000,7 @@ fn map_case(cx: &mut Cx<'_>, site: CallSite, upper: bool) -> Result<Value, Throw
                 }
             })
             .collect();
-        return string_repr(cx, StringRepr::OneByte(mapped));
+        return string_repr(cx, StringRepr::OneByte(mapped.into()));
     }
     let text = units(cx, string);
     let mapped = if upper {
