@@ -499,6 +499,10 @@ impl CodeStore {
         self.units.len()
     }
 
+    pub(crate) fn header_bytes(&self) -> usize {
+        self.units.capacity() * size_of::<StoredUnit>()
+    }
+
     /// Logical instruction bytes executed from static slices. A slice
     /// published twice counts twice, just as in the memory report.
     #[cfg(feature = "static-code")]
@@ -606,9 +610,11 @@ impl CodeUnit {
     /// Bytes the unit holds in instructions, tables, positions and source
     /// text. Cache storage is charged separately by the heap's IcStore.
     pub fn bytes(&self) -> usize {
-        size_of::<CodeUnit>()
-            + core::mem::size_of_val(&*self.code)
-            + core::mem::size_of_val(&*self.children)
+        size_of::<CodeUnit>() + core::mem::size_of_val(&*self.code) + self.table_bytes()
+    }
+
+    pub(crate) fn table_bytes(&self) -> usize {
+        core::mem::size_of_val(&*self.children)
             + core::mem::size_of_val(&*self.captures)
             + self.debug_name.len()
             + self.metadata().map_or(0, UnitMetadata::bytes)

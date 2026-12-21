@@ -197,7 +197,15 @@ fn low_memory_reserves_only_the_image_functions_that_run() {
     let held = rt.hold(Value::object(script));
     let total: usize = rt.code().units().map(|(_, u)| u.ic_count as usize).sum();
     assert!(total > 2);
-    assert_eq!(rt.memory_report().ic_entries, 0);
+    let loaded = rt.memory_report();
+    assert_eq!(loaded.ic_entries, 0);
+    assert_eq!(loaded.ic_deferred, total);
+    assert_eq!(loaded.ic_bytes, 0);
+    assert_eq!(loaded.code.borrowed_instruction_bytes, 0);
+    assert!(
+        loaded.code.static_metadata_bytes
+            > loaded.code.static_units * size_of::<oxide_core::CodeUnit>()
+    );
     assert_eq!(rt.heap().ics().bytes(), 0);
     assert!(rt.code().units().all(|(_, u)| u.ic_base().is_none()));
     if let Some(report) = rt.ic_report(5) {
@@ -208,6 +216,13 @@ fn low_memory_reserves_only_the_image_functions_that_run() {
     rt.release(held);
     let after = rt.memory_report();
     assert_eq!(after.ic_entries, total - 2);
+    assert_eq!(after.ic_deferred, 2);
+    assert_eq!(after.ic_bytes, rt.heap().ics().bytes());
+    assert!(after.ic_bytes > 0 && after.ic_bytes <= after.table_bytes);
+    assert_eq!(
+        loaded.code.static_metadata_bytes,
+        after.code.static_metadata_bytes
+    );
     assert_eq!(after.reserved_bytes(), rt.heap().bytes());
     for (_, unit) in rt.code().units() {
         match &*unit.debug_name {
@@ -230,6 +245,7 @@ fn low_memory_reserves_only_the_image_functions_that_run() {
     let mut eager = Runtime::new(RuntimeOptions::default()).unwrap();
     eager.load_image(&image).unwrap();
     assert_eq!(eager.memory_report().ic_entries, total);
+    assert_eq!(eager.memory_report().ic_deferred, 0);
     assert!(eager.code().units().all(|(_, u)| u.ic_base().is_some()));
 }
 
@@ -603,6 +619,10 @@ mod firmware {
             assert!(remaining.is_empty());
             assert_eq!(
                 rt.code().borrowed_instruction_bytes(),
+                size_of_val(image.instructions)
+            );
+            assert_eq!(
+                rt.memory_report().code.borrowed_instruction_bytes,
                 size_of_val(image.instructions)
             );
             assert_eq!(encode_script(rt, script).unwrap(), compact);

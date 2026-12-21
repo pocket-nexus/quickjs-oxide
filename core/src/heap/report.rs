@@ -68,13 +68,19 @@ pub struct CodeReport {
     /// Live units, static and dynamic.
     pub units: usize,
     pub static_units: usize,
+    /// Static header capacity (including call plans) and per-unit tables.
+    /// Excludes instructions, shared filenames and shared atom mappings.
+    pub static_metadata_bytes: usize,
     pub dynamic_units: usize,
     /// Bytes the dynamic units hold ([`CodeUnit::bytes`](crate::CodeUnit::bytes)).
     pub dynamic_bytes: usize,
     /// Dynamic code including its arena, mark bits and pin stack.
     pub dynamic_reserved_bytes: usize,
     pub instructions: usize,
+    /// Logical size, including instructions executed from read-only slices.
     pub instruction_bytes: usize,
+    /// The subset of `instruction_bytes` borrowed from firmware.
+    pub borrowed_instruction_bytes: usize,
     /// Bytes of the units' source-position tables.
     pub position_bytes: usize,
     /// Bytes of source text kept for `Function.prototype.toString`.
@@ -124,6 +130,10 @@ pub struct MemoryReport {
     pub ic_entries: usize,
     /// Entries no unit holds, reused by the next units published.
     pub ic_free: usize,
+    /// Image sites still waiting for first entry, excluded from `ic_entries`.
+    pub ic_deferred: usize,
+    /// Reserved cache storage, already included in `table_bytes`.
+    pub ic_bytes: usize,
     pub gc: GcStats,
     /// Nominal bytes allocated since the last collection, and the count at
     /// which the next one runs.
@@ -229,6 +239,8 @@ impl Heap {
             register_high_water: self.vm.registers.len(),
             ic_entries: self.ics.len(),
             ic_free: self.ics.free_len(),
+            ic_deferred: 0,
+            ic_bytes: self.ics.bytes(),
             gc: self.gc.stats,
             allocated_since_gc: self.gc.allocated,
             threshold: self.gc.threshold(),
@@ -364,14 +376,25 @@ impl fmt::Display for MemoryReport {
         )?;
         writeln!(
             f,
+            "  static metadata {}, borrowed instructions {}",
+            kib(self.code.static_metadata_bytes),
+            kib(self.code.borrowed_instruction_bytes)
+        )?;
+        writeln!(
+            f,
             "  reserved for dynamic code {}, regexp programs {}",
             kib(self.code.dynamic_reserved_bytes),
             kib(self.code.regexp_reserved_bytes)
         )?;
         writeln!(
             f,
-            "registers: {} high-water, {} capacity; inline caches: {} entries, {} free",
-            self.register_high_water, self.register_capacity, self.ic_entries, self.ic_free
+            "registers: {} high-water, {} capacity; inline caches: {} entries, {} free, {} deferred, {} reserved",
+            self.register_high_water,
+            self.register_capacity,
+            self.ic_entries,
+            self.ic_free,
+            self.ic_deferred,
+            kib(self.ic_bytes)
         )?;
         writeln!(
             f,

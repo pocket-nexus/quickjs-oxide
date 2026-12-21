@@ -1045,10 +1045,23 @@ impl Runtime {
         let mut report = self.heap.report();
         let code = &mut report.code;
         code.static_units = self.code.len();
-        for (_, unit) in self.units().all() {
+        code.static_metadata_bytes = self.code.header_bytes();
+        for (id, unit) in self.units().all() {
             code.units += 1;
-            code.instructions += unit.code.len();
-            code.instruction_bytes += core::mem::size_of_val(&*unit.code);
+            code.instructions = code.instructions.saturating_add(unit.code.len());
+            let bytes = core::mem::size_of_val(&*unit.code);
+            code.instruction_bytes = code.instruction_bytes.saturating_add(bytes);
+            if !id.is_dynamic() {
+                code.static_metadata_bytes += unit.table_bytes();
+                #[cfg(feature = "static-code")]
+                if unit.code.borrowed().is_some() {
+                    code.borrowed_instruction_bytes =
+                        code.borrowed_instruction_bytes.saturating_add(bytes);
+                }
+                if unit.ic_base().is_none() {
+                    report.ic_deferred = report.ic_deferred.saturating_add(unit.ic_count as usize);
+                }
+            }
             code.position_bytes += core::mem::size_of_val(unit.positions());
             code.source_bytes += unit.source().map_or(0, |source| source.len());
         }

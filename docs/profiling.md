@@ -24,6 +24,26 @@ Use `--min-heap-mib N` or `--min-heap-kib N` to set the budget floor (default 1 
 
 Rust embedders read the same reports from `Runtime`: `gc_stats` and `gc_report`, `memory_report` (a `MemoryReport` with one field per arena and the code, register and cache counts), `ic_report(worst)` (`None` without the `ic-stats` feature) and `disassemble(source, filename)`.
 
+### Separating startup from image loading
+
+Take one `memory_report()` just after creating the runtime, a second after
+[`load_image` or `load_static_image`](code-images.md) and a third after
+`run_script`. Reading the report does not trigger a collection. Drop each
+report once you have copied out the counters if you also track allocator
+usage. The report owns a small table of free ranges.
+
+- `reserved_bytes()` is the managed heap total used by the cap. It includes
+  `ic_bytes` in `table_bytes`. Image sites awaiting their function's first
+  call count toward `ic_deferred` and have no entries yet.
+- `code.instruction_bytes` counts all instructions, including
+  `code.borrowed_instruction_bytes` executed from firmware. Each publication
+  counts separately even when the underlying slices are shared.
+- `code.static_metadata_bytes` covers the static unit store's capacity and
+  per-unit tables. Static code and metadata are outside the managed heap.
+  Shared filenames, image atom mappings, host allocations and allocator
+  rounding need separate accounting. Use an allocator trace to compare total
+  live allocations.
+
 ## Instruction counts with Callgrind
 
 Exact per-function instruction counts come from Callgrind on a plain release `qjs`; hardware sampling of `instructions:u` attributes samples unevenly to the functions near stalls, so it is used for totals (`perf stat`) only. `qjs` evaluates on its own declared-stack thread, so it runs under Valgrind unchanged.

@@ -5,6 +5,13 @@ Compile one classic script on a development machine. The device links
 the resulting `.oxc` from a byte slice. The normal `qjs` command and the
 source embedding API continue to compile JavaScript as before.
 
+For firmware with little RAM and memory-mapped Flash, prefer
+[`qjsc --rust --strip-debug` and `load_static_image`](#execute-instructions-directly-from-read-only-memory)
+with `RuntimeConfig::low_memory()`. Even when `include_bytes!` puts a compact
+`.oxc` in Flash, `load_image` decodes it into eight bytes of RAM per
+instruction. The Rust image lets every runtime use the same typed slices
+in Flash. Both loaders defer caches under the low-memory preset.
+
 ## Try it on a desktop
 
 From the repository root, build the drivers separately so Cargo resolves
@@ -168,10 +175,13 @@ static APP: StaticImage = include!("app.oxc.rs");
 fn run() {
     let mut rt = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
     let script = rt.load_static_image(APP).unwrap();
+    let loaded = rt.memory_report();
+    assert_eq!(loaded.ic_bytes, 0);
+    assert_eq!(loaded.code.borrowed_instruction_bytes,
+               core::mem::size_of_val(APP.instructions));
+    drop(loaded);
     let answer = rt.run_script(script).unwrap();
     assert_eq!(answer.as_int32(), Some(42));
-    assert_eq!(rt.code().borrowed_instruction_bytes(),
-               core::mem::size_of_val(APP.instructions));
 }
 ```
 
