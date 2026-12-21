@@ -13,6 +13,7 @@ use oxide_regexp::CompiledRegExp;
 use super::error::{self, ErrorKind};
 use super::{Cx, Throw};
 use crate::heap::arena::{Arena, Record};
+use crate::heap::gc::Room;
 use crate::heap::growth::MapGrowth;
 use crate::heap::hash::FxHashMap;
 use crate::heap::object::ObjectKind;
@@ -152,8 +153,8 @@ impl RegExpStore {
         self.programs.mark(index).then(|| self.get(index))
     }
 
-    pub(crate) fn sweep(&mut self) {
-        self.programs.sweep(|_, slot| {
+    pub(crate) fn sweep(&mut self, room: &Room) {
+        self.programs.sweep_in(room, |_, slot| {
             let (record, _) = slot.expect("a live program");
             self.index.remove(&(record.source, record.flags));
         });

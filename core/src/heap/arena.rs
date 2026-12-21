@@ -5,8 +5,8 @@
 //! lowest index first and deterministic. Only debug and `gc-stress` builds
 //! assert liveness on access; release builds check nothing.
 //!
-//! The record vector grows by [`step_bytes`] and gives back a trailing free
-//! run of more than a quarter of its capacity after a sweep.
+//! After a sweep, a trailing free run of more than a quarter of capacity
+//! is trimmed to one growth step of spare storage.
 
 use alloc::vec::Vec;
 use core::cell::Cell;
@@ -59,16 +59,27 @@ pub fn grown_capacity(capacity: usize, needed: usize, unit: usize) -> usize {
 }
 
 impl Room {
+    /// Spare slots for one growth step, including the step kept after a sweep.
+    fn growth_step(&self, capacity: usize, unit: usize) -> usize {
+        if self.compact_growth {
+            compact_step(capacity, unit)
+        } else {
+            step_bytes(capacity * unit, unit).div_ceil(unit)
+        }
+    }
+
     /// Allocation and cap checks must follow the same growth steps.
     pub(super) fn grown_capacity(&self, mut capacity: usize, needed: usize, unit: usize) -> usize {
         while capacity < needed {
-            capacity += if self.compact_growth {
-                compact_step(capacity, unit)
-            } else {
-                step_bytes(capacity * unit, unit).div_ceil(unit)
-            };
+            capacity += self.growth_step(capacity, unit);
         }
         capacity
+    }
+
+    /// Cut a free tail only above 25% of capacity. Keep one growth step
+    /// beyond the last occupied slot so the next few allocations fit.
+    pub(super) fn shrink_target(&self, capacity: usize, end: usize, unit: usize) -> Option<usize> {
+        (capacity - end > capacity / 4).then(|| end + self.growth_step(end, unit))
     }
 }
 
@@ -326,7 +337,11 @@ impl<T: Record> Arena<T> {
     /// Frees every live, unmarked record, highest index first, passing each to
     /// `dead`, then gives back a long trailing free run. Returns the number
     /// freed.
-    pub fn sweep(&mut self, mut dead: impl FnMut(u32, T)) -> usize {
+    pub fn sweep(&mut self, dead: impl FnMut(u32, T)) -> usize {
+        self.sweep_in(&Room::unbounded(), dead)
+    }
+
+    pub(crate) fn sweep_in(&mut self, room: &Room, mut dead: impl FnMut(u32, T)) -> usize {
         #[cfg(feature = "gc-stress")]
         self.release_quarantine();
         let mut freed = 0;
@@ -357,7 +372,7 @@ impl<T: Record> Arena<T> {
             self.free_count += freed;
             self.cursor = self.cursor.min(lowest);
         }
-        self.shrink();
+        self.shrink(room);
         freed
     }
 
@@ -376,7 +391,7 @@ impl<T: Record> Arena<T> {
     /// Truncates a trailing free run of more than a quarter of the capacity
     /// and returns the memory past one growth step above the rest.
     /// Quarantined slots stay, so a stale index is not reused at once.
-    fn shrink(&mut self) {
+    fn shrink(&mut self, room: &Room) {
         let capacity = self.records.capacity();
         let end = match (0..self.live.len())
             .rev()
@@ -385,9 +400,10 @@ impl<T: Record> Arena<T> {
             Some(word) => word * 64 + 64 - self.taken(word).leading_zeros() as usize,
             None => 0,
         };
-        if (capacity - end) * 4 <= capacity {
+        let unit = mem::size_of::<T>().max(1);
+        let Some(target) = room.shrink_target(capacity, end, unit) else {
             return;
-        }
+        };
         // Every slot past `end` is free and reusable.
         self.free_count -= self.records.len() - end;
         let words = end.div_ceil(64);
@@ -397,9 +413,7 @@ impl<T: Record> Arena<T> {
         #[cfg(feature = "gc-stress")]
         self.quarantine.truncate(words);
         self.cursor = self.cursor.min(words);
-        let unit = mem::size_of::<T>().max(1);
-        self.records
-            .shrink_to(end + step_bytes(end * unit, unit).div_ceil(unit));
+        self.records.shrink_to(target);
         let words = self.records.capacity().div_ceil(64);
         self.live.shrink_to(words);
         self.marks.shrink_to(words);
@@ -540,6 +554,16 @@ mod tests {
         let capacity = arena.records.capacity() * size_of::<Item>();
         let used = arena.records.len() * size_of::<Item>();
         assert!(capacity - used < STEP, "{capacity} for {used}");
+    }
+
+    #[test]
+    fn trimming_keeps_one_step_of_the_selected_growth_policy() {
+        let mut room = Room::unbounded();
+        assert_eq!(room.shrink_target(100, 40, 8), Some(80));
+        room.compact_growth = true;
+        assert_eq!(room.shrink_target(100, 75, 8), None);
+        assert_eq!(room.shrink_target(100, 74, 8), Some(84));
+        assert_eq!(room.shrink_target(100, 0, 8), Some(4));
     }
 
     #[test]

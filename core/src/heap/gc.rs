@@ -955,29 +955,30 @@ impl Heap {
     }
 
     fn sweep(&mut self) -> usize {
+        let room = &self.gc.room;
         let values = &mut self.values;
         values.begin_sweep();
-        let mut freed = self.objects.sweep(|_, header| {
+        let mut freed = self.objects.sweep_in(room, |_, header| {
             values.release(header.slots());
             values.release(header.elements());
         });
-        freed += self.payloads.bytecode.sweep(|_, bytecode| {
+        freed += self.payloads.bytecode.sweep_in(room, |_, bytecode| {
             values.release(bytecode.constants);
             values.release(bytecode.children);
         });
-        values.finish_sweep();
-        freed += self.payloads.functions.sweep(|_, _| {});
+        values.finish_sweep_in(room);
+        freed += self.payloads.functions.sweep_in(room, |_, _| {});
         let buffers = &mut self.payloads.buffer_bytes;
         freed += self
             .payloads
             .internals
-            .sweep(|_, record| *buffers -= record.data.buffer_bytes());
-        freed += self.shapes.sweep(|_, _| {});
+            .sweep_in(room, |_, record| *buffers -= record.data.buffer_bytes());
+        freed += self.shapes.sweep_in(room, |_, _| {});
         let ics = &mut self.ics;
-        self.code.sweep(|unit| ics.release(unit));
-        self.regexps.sweep();
+        self.code.sweep(room, |unit| ics.release(unit));
+        self.regexps.sweep(room);
         let (rope_bytes, atoms) = (&self.rope_bytes, &mut self.atoms);
-        freed += self.strings.sweep(|index, record| {
+        freed += self.strings.sweep_in(room, |index, record| {
             // Flat strings only contribute their owned bytes to the arena.
             if record.born_rope {
                 rope_bytes.set(rope_bytes.get() - record.flattened_rope_bytes());
@@ -988,9 +989,9 @@ impl Heap {
                 atoms.remove(record.repr().content_hash(), crate::value::StringId(index));
             }
         });
-        freed += self.symbols.sweep(|_, _| {});
-        freed += self.bigints.sweep(|_, _| {});
-        freed += self.cells.sweep(|_, _| {});
+        freed += self.symbols.sweep_in(room, |_, _| {});
+        freed += self.bigints.sweep_in(room, |_, _| {});
+        freed += self.cells.sweep_in(room, |_, _| {});
         freed
     }
 

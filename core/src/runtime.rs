@@ -371,8 +371,8 @@ impl From<HeapLimits> for RuntimeOptions {
 #[non_exhaustive]
 pub struct RuntimeConfig {
     pub options: RuntimeOptions,
-    /// Grow arena and value storage by smaller steps, trading more
-    /// reallocations for less spare capacity. Independent of GC frequency.
+    /// Grow arena and value storage by smaller steps and keep one such
+    /// step when trimming free tails. Independent of GC frequency.
     pub compact_growth: bool,
     /// Defer function objects for builtin method groups. See
     /// [`Self::with_lazy_builtins`].
