@@ -260,7 +260,8 @@ pub struct DictEntry {
 const _: () = assert!(size_of::<DictEntry>() == 12);
 
 impl DictEntry {
-    fn new(key: PropertyKey, flags: PropertyFlags, slot: u32) -> Self {
+    /// An ordinary entry without a deferred builtin method.
+    pub const fn new(key: PropertyKey, flags: PropertyFlags, slot: u32) -> Self {
         Self {
             key,
             flags,

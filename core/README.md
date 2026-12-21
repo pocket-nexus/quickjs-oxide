@@ -95,6 +95,12 @@ takes `&mut self` and returns `Result<_, HeapError>`), never elsewhere.
   its content yet: held across JavaScript (a trap, a getter) or a second
   allocation, it is rooted (`object::root_keys`). `own_property_keys`
   returns its keys rooted.
+- To construct a flat Latin-1 string, use `StringRepr::OneByte(bytes.into())`
+  for owned data or `StringRepr::OneByte(Latin1::Static(bytes))` for a
+  permanent byte slice. Both types live in `heap::string`. `Heap::intern_static`
+  borrows the bytes of an ASCII name and follows the current atom rooting mode.
+  Use `shape::DictEntry::new(key, flags, slot)` for an ordinary dictionary
+  entry. The runtime stores deferred method IDs privately in these entries.
 
 Code that breaks the rule fails under the stress mode:
 
