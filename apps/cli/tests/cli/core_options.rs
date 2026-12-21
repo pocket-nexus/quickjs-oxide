@@ -73,7 +73,8 @@ fn a_tiny_cap_reports_oom_instead_of_panicking_during_startup() {
 
 #[test]
 fn small_heap_errors_during_host_setup_and_script_loading_use_the_oom_diagnostic() {
-    let argument = "x".repeat(24 << 10);
+    // A 48 KiB two-byte string, still below the Windows command-line limit.
+    let argument = "中".repeat(24 << 10);
     let path = script("constant-oom.js", &format!("'{}'", "x".repeat(64 << 10)));
     let filename = path.to_str().unwrap();
     for args in [
@@ -81,15 +82,8 @@ fn small_heap_errors_during_host_setup_and_script_loading_use_the_oom_diagnostic
         &[filename],
         &["--disassemble", filename],
     ] {
-        // Keep the eager realm for this boundary. The 24 KiB argument
-        // fits under the same cap when methods are deferred.
         let output = Command::new(env!("CARGO_BIN_EXE_qjs"))
-            .args([
-                "--low-memory",
-                "--no-lazy-builtins",
-                "--heap-cap-kib",
-                "160",
-            ])
+            .args(["--low-memory", "--heap-cap-kib", "96"])
             .args(args)
             .output()
             .unwrap();
@@ -116,7 +110,7 @@ fn compact_growth_and_low_memory_fit_the_same_small_heap() {
 #[test]
 fn low_memory_uses_lazy_builtins_without_an_extra_flag() {
     let output = qjs(
-        &["--low-memory", "--heap-cap-kib", "128"],
+        &["--low-memory", "--heap-cap-kib", "96"],
         "lazy-builtins.js",
         "print(Math.abs(-42))",
     );

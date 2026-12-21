@@ -30,7 +30,7 @@ The identifiers (`ObjectId`, `StringId`, `SymbolId`, `BigIntId`, `ShapeId`, `Sco
 
 Arenas and the value heap grow through `reserve_exact`: a vector doubles while it is under 32 MiB, where the allocator keeps it in its heaps and every growth copies it, and grows by 2 MiB above that, where each block is its own mapping that `mremap` extends in place, so slack stays under one step. After a sweep, an arena whose trailing free run is more than a quarter of its capacity truncates its records to the last live one and gives back the capacity past one growth step.
 
-With `RuntimeConfig::compact_growth`, both the arenas and the value vector grow by a quarter of their capacity, rounded up, with a minimum of four entries and a maximum step of 2 MiB rounded to whole entries. The cap check uses the same schedule and includes the arena bitmaps. The value ranges and object layout stay the same.
+With `RuntimeConfig::compact_growth`, both the arenas and the value vector grow by an eighth of their capacity, rounded up, with a minimum of four entries and a maximum step of 2 MiB rounded to whole entries. The cap check uses the same schedule and includes the arena bitmaps. The value ranges and object layout stay the same.
 
 The heap (`Heap` in `heap/mod.rs`) has nine arenas and the value heap:
 

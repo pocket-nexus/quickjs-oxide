@@ -46,6 +46,12 @@ pub fn step_bytes(capacity: usize, unit: usize) -> usize {
     }
 }
 
+/// Leave at most one eighth spare on a compact growth step, with room
+/// for four elements even for the first small allocations.
+pub(crate) fn compact_step(capacity: usize, unit: usize) -> usize {
+    capacity.div_ceil(8).max(4).min(STEP.div_ceil(unit))
+}
+
 /// The capacity, in elements of `unit` bytes, after growing from `capacity`
 /// until it holds `needed`.
 pub fn grown_capacity(capacity: usize, needed: usize, unit: usize) -> usize {
@@ -57,7 +63,7 @@ impl Room {
     pub(super) fn grown_capacity(&self, mut capacity: usize, needed: usize, unit: usize) -> usize {
         while capacity < needed {
             capacity += if self.compact_growth {
-                capacity.div_ceil(4).max(4).min(STEP.div_ceil(unit))
+                compact_step(capacity, unit)
             } else {
                 step_bytes(capacity * unit, unit).div_ceil(unit)
             };

@@ -322,15 +322,29 @@ impl Heap {
                 .checked_add(unit.ic_count)
                 .ok_or(HeapError::OutOfMemory)
         };
-        let needed = end(&self.ics)?;
-        if self.prepare_image_caches(needed as usize, keep).is_err() {
-            // The cap check may just have collected a dynamic unit whose
-            // range now fits. Retry only if the growth requirement fell.
-            let next = end(&self.ics)?;
-            if next >= needed {
+        let needed = end(&self.ics)? as usize;
+        let capacity = self.ics.entries.capacity().min(self.ics.kinds.capacity());
+        if needed <= capacity {
+            self.ics.reserve(unit, false);
+            return Ok(());
+        }
+        // Avoid copying both arrays on every first call to a small
+        // function. Allow spare capacity only if it already fits the cap.
+        const SITE: usize = size_of::<IcEntry>() + size_of::<IcKind>();
+        let step = crate::heap::arena::compact_step(capacity, SITE);
+        let target = if capacity > 0 && step * SITE <= self.remaining_bytes() {
+            needed.max(capacity + step)
+        } else {
+            needed
+        };
+        if self.prepare_image_caches(target, keep).is_err() {
+            // Drop optional slack and re-plan after a possible collection
+            // of a dynamic unit. Retry only if the requirement fell.
+            let next = end(&self.ics)? as usize;
+            if next >= target {
                 return Err(HeapError::OutOfMemory);
             }
-            self.prepare_image_caches(next as usize, keep)?;
+            self.prepare_image_caches(next, keep)?;
         }
         self.ics.reserve(unit, false);
         Ok(())
@@ -907,6 +921,43 @@ mod tests {
         store.prepare_sites(sites, true, usize::MAX).unwrap();
         store.reserve(&unit, true);
         unit
+    }
+
+    #[test]
+    fn deferred_ranges_share_growth_but_a_tight_cap_admits_one_site() {
+        let pending = |count| {
+            let unit = unit(count);
+            unit.ic_base.set(u32::MAX);
+            unit
+        };
+        for capped in [false, true] {
+            let mut heap = Heap::default();
+            let first = pending(64);
+            heap.activate_image_caches(&first, &[]).unwrap();
+            let before = heap.bytes();
+            let site = size_of::<IcEntry>() + size_of::<IcKind>();
+            if capped {
+                heap.gc_mut().limits.max_bytes = before + site;
+            }
+            let second = pending(1);
+            heap.activate_image_caches(&second, &[]).unwrap();
+            assert_eq!(second.ic_base(), Some(64));
+            let third = pending(1);
+            if capped {
+                assert_eq!(heap.bytes(), before + site);
+                assert_eq!(
+                    heap.activate_image_caches(&third, &[]),
+                    Err(HeapError::OutOfMemory)
+                );
+                assert_eq!(third.ic_base(), None);
+                assert_eq!(heap.ics.len(), 65);
+            } else {
+                let capacity = heap.ics.bytes();
+                heap.activate_image_caches(&third, &[]).unwrap();
+                assert_eq!(third.ic_base(), Some(65));
+                assert_eq!(heap.ics.bytes(), capacity);
+            }
+        }
     }
 
     #[test]
