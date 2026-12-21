@@ -1294,5 +1294,4 @@ pub(super) fn optimize(unit: &mut CodeUnit) {
 }
 
 #[cfg(all(test, not(feature = "register-stress")))]
-#[path = "ownership_tests.rs"]
 mod tests;
