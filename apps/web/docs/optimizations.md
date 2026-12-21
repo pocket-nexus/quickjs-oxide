@@ -85,7 +85,7 @@ Each named property access, global access and `new` site in the bytecode has a 1
 - **Globals** compare one generation counter, bumped only when a global property is added, removed or reconfigured, so a global read is one load and one compare.
 - **Construction** (`New`) learns how many slots instances of a constructor end up with and reserves that many when it allocates the next receiver, so constructors that add properties in `this.x = ...` style do not grow the object.
 
-A site that sees several shapes keeps a row of four entries; past that a read site uses a shared table of 4,096 entries keyed by shape and property. Entries are weak: the collector prunes those that name dead records before their indices are reused. `qjs --ic-stats` reports hit rates per site in a build with the `ic-stats` feature.
+A site that sees several shapes keeps a row of four entries. Beyond four shapes a read site uses a shared table keyed by shape and property. The table has 4,096 entries by default. With compact growth, including `--low-memory`, it starts at 256 entries and doubles on repeated collisions up to 4,096. The collector prunes weak entries that name dead records before their indices are reused. `qjs --ic-stats` reports hit rates per site in a build with the `ic-stats` feature.
 
 ## Arrays and iteration
 

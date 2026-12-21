@@ -372,7 +372,8 @@ impl From<HeapLimits> for RuntimeOptions {
 pub struct RuntimeConfig {
     pub options: RuntimeOptions,
     /// Grow arena and value storage by smaller steps and keep one such
-    /// step when trimming free tails. Independent of GC frequency.
+    /// step when trimming free tails. Start the shared property read cache
+    /// at 256 entries and grow it on collisions. Independent of GC policy.
     pub compact_growth: bool,
     /// Defer function objects for builtin method groups. See
     /// [`Self::with_lazy_builtins`].

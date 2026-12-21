@@ -7,7 +7,8 @@ use oxide_core::bytecode::{CodeBuilder, Opcode, flags};
 use oxide_core::heap::gc::HeapLimits;
 use oxide_core::vm::ic::{IcEntry, LENGTH_TAG, STRING_RECEIVER_TAG};
 use oxide_core::{
-    Handle, Intrinsic, ObjectId, ObjectKind, PropertyFlags, PropertyKey, Runtime, Value,
+    Handle, Intrinsic, ObjectId, ObjectKind, PropertyFlags, PropertyKey, Runtime, RuntimeConfig,
+    Value,
 };
 
 /// A runtime and a held function `(o) => o[key]` read through one
@@ -20,7 +21,11 @@ struct Reader {
 
 impl Reader {
     fn new(name: &str) -> Reader {
-        let mut runtime = Runtime::new(HeapLimits::default()).unwrap();
+        Self::with_config(name, RuntimeConfig::default())
+    }
+
+    fn with_config(name: &str, config: RuntimeConfig) -> Reader {
+        let mut runtime = Runtime::with_config(config).unwrap();
         let key = key(&mut runtime, name);
         let mut builder = CodeBuilder::new();
         builder.ab_key(Opcode::GetField, 2, 1, key);
@@ -145,33 +150,69 @@ fn a_full_heap_can_read_a_different_shape_without_growing_the_cache() {
     assert_eq!(reader.entries().len(), 2);
 }
 
-#[test]
-fn a_megamorphic_read_can_skip_the_shared_table_at_the_cap() {
+/// Advance one site past its polymorphic row, before its first shared fill.
+fn megamorphic_reader(config: RuntimeConfig, count: usize) -> (Reader, Vec<Value>) {
     use oxide_core::vm::ic::{MEGA_TAG, POLY};
-    let mut reader = Reader::new("x");
-    let objects: Vec<_> = (0..POLY + 2)
+    let mut reader = Reader::with_config("x", config);
+    let objects: Vec<_> = (0..count)
         .map(|index| {
             let object = reader.object(None);
             reader.add(object, &format!("p{index}"), 0);
             reader.add(object, "x", index as i32);
-            object
+            Value::object(object)
         })
         .collect();
-    for (index, &object) in objects[..=POLY].iter().enumerate() {
-        assert_eq!(
-            reader.read(Value::object(object)),
-            Value::int32(index as i32)
-        );
+    let initial = reader.runtime.heap().ics().bytes();
+    assert_eq!(reader.read(objects[0]), Value::int32(0));
+    assert_eq!(reader.runtime.heap().ics().bytes(), initial);
+    for (index, &object) in objects[..POLY].iter().enumerate().skip(1) {
+        assert_eq!(reader.read(object), Value::int32(index as i32));
     }
+    let poly = reader.runtime.heap().ics().bytes();
+    assert_eq!(reader.read(objects[POLY]), Value::int32(POLY as i32));
     assert_eq!(reader.entry().w0, MEGA_TAG);
+    assert_eq!(reader.runtime.heap().ics().bytes(), poly);
+    (reader, objects)
+}
+
+#[test]
+fn a_megamorphic_read_can_skip_the_shared_table_at_the_cap() {
+    use oxide_core::vm::ic::POLY;
+    for (config, bytes) in [
+        (RuntimeConfig::default(), 96 * 1024),
+        (RuntimeConfig::low_memory(), 6 * 1024),
+    ] {
+        let (mut reader, objects) = megamorphic_reader(config, POLY + 2);
+        let cap = reader.runtime.heap().bytes();
+        let caches = reader.runtime.heap().ics().bytes();
+        let last = objects[POLY + 1];
+        reader.runtime.heap_mut().gc_mut().limits.max_bytes = cap;
+        assert_eq!(reader.read(last), Value::int32(POLY as i32 + 1));
+        assert!(reader.runtime.heap().bytes() <= cap);
+        assert_eq!(reader.runtime.heap().ics().bytes(), caches);
+        reader.runtime.heap_mut().gc_mut().limits.max_bytes = cap + bytes;
+        assert_eq!(reader.read(last), Value::int32(POLY as i32 + 1));
+        assert_eq!(reader.runtime.heap().ics().bytes(), caches + bytes);
+        assert!(reader.runtime.heap().bytes() <= cap + bytes);
+        assert_eq!(reader.read(last), Value::int32(POLY as i32 + 1));
+    }
+}
+
+#[test]
+fn compact_megamorphic_reads_grow_only_when_the_next_step_fits() {
+    let (mut reader, objects) = megamorphic_reader(RuntimeConfig::low_memory(), 384);
+    reader.runtime.run_gc();
     let cap = reader.runtime.heap().bytes();
-    reader.runtime.heap_mut().gc_mut().limits.max_bytes = cap;
-    let last = Value::object(objects[POLY + 1]);
-    assert_eq!(reader.read(last), Value::int32(POLY as i32 + 1));
-    assert!(reader.runtime.heap().bytes() <= cap);
-    reader.runtime.heap_mut().gc_mut().limits = HeapLimits::default();
-    assert_eq!(reader.read(last), Value::int32(POLY as i32 + 1));
-    assert!(reader.runtime.heap().bytes() > cap);
+    let caches = reader.runtime.heap().ics().bytes();
+    for bytes in [6 * 1024, 12 * 1024] {
+        reader.runtime.heap_mut().gc_mut().limits.max_bytes = cap + bytes;
+        for (index, &object) in objects.iter().enumerate() {
+            assert_eq!(reader.read(object), Value::int32(index as i32));
+        }
+        let heap = reader.runtime.heap();
+        assert_eq!(heap.ics().bytes(), caches + bytes);
+        assert!(heap.bytes() <= cap + bytes);
+    }
 }
 
 #[test]
