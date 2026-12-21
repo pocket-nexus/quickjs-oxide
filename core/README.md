@@ -180,6 +180,14 @@ check nothing.
   `Heap::alloc_closure`, whose record is reachable through the running
   function. A new closure's `length`, `name` and `prototype` are pending until
   first used ([Heap](../docs/heap.md#shapes-and-validity-cells)).
+- A `CodeUnit` keeps its diagnostic name (`debug_name`) even when the
+  compiler strips debug data. Exception handlers, source, positions,
+  definition, filename, direct eval sites and dynamic atom roots share
+  one optional `bytecode::UnitMetadata`. A stripped function without any
+  such data needs only the pointer slot. Build units with `CodeBuilder`,
+  read tables with `handlers()`, `positions()`, `source()`, `atoms()` and
+  the other accessors, and use `metadata_mut()` to edit an unpublished
+  unit. Reading an absent table never allocates.
 
 ### Read-only instructions
 

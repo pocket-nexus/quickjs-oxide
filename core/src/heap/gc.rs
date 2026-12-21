@@ -565,7 +565,7 @@ impl Heap {
             let index = self.code.pinned()[position];
             let id = crate::bytecode::CodeUnitId(index | crate::bytecode::DYNAMIC);
             if let Some(unit) = self.code.mark(id) {
-                stack.extend(unit.atoms.iter().map(|&atom| Value::string(atom)));
+                stack.extend(unit.atoms().iter().map(|&atom| Value::string(atom)));
             }
         }
         let mut shapes = mem::take(&mut self.gc.shape_stack);
@@ -758,7 +758,7 @@ impl Heap {
             if unit.is_dynamic()
                 && let Some(unit) = self.code.mark(unit)
             {
-                stack.extend(unit.atoms.iter().map(|&atom| Value::string(atom)));
+                stack.extend(unit.atoms().iter().map(|&atom| Value::string(atom)));
             }
             push_heap_values(stack, self.values.slice(record.constants));
             let children = &self.values.slice(record.children)[..record.child_count as usize];

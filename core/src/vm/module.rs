@@ -1272,13 +1272,7 @@ fn referrer(cx: &Cx<'_>, function: ObjectId) -> String {
             .function_bytecode(function)
             .map(|bytecode| cx.unit(cx.heap.bytecode_unit(bytecode)))
     };
-    let name = |unit: &crate::bytecode::CodeUnit| {
-        unit.debug
-            .filename
-            .as_deref()
-            .unwrap_or_default()
-            .to_owned()
-    };
+    let name = |unit: &crate::bytecode::CodeUnit| unit.filename().unwrap_or_default().to_owned();
     let Some(unit) = unit_of(function) else {
         return String::new();
     };

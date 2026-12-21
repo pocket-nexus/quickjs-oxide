@@ -906,10 +906,10 @@ impl Runtime {
         sites.sort_by_key(|&(misses, id, pc, _)| (core::cmp::Reverse(misses), id, pc));
         for &(misses, id, pc, insn) in sites.iter().take(worst) {
             let unit = self.units().get(id);
-            let name = if unit.debug.name.is_empty() {
+            let name = if unit.debug_name.is_empty() {
                 "<anonymous>"
             } else {
-                &unit.debug.name
+                &unit.debug_name
             };
             let key = if insn.has_key() {
                 crate::vm::property::key_text(&self.heap, unit.resolve(insn).key())
@@ -1048,8 +1048,8 @@ impl Runtime {
             code.units += 1;
             code.instructions += unit.code.len();
             code.instruction_bytes += core::mem::size_of_val(&*unit.code);
-            code.position_bytes += core::mem::size_of_val(&*unit.debug.positions);
-            code.source_bytes += unit.source.as_ref().map_or(0, |source| source.len());
+            code.position_bytes += core::mem::size_of_val(unit.positions());
+            code.source_bytes += unit.source().map_or(0, |source| source.len());
         }
         report
     }

@@ -1907,7 +1907,7 @@ pub(super) fn run_throwing(cx: &mut Cx<'_>, pc: usize, thrown: Value) -> Result<
     let unit = cx.unit(frame.unit);
     let at = pc.saturating_sub(1);
     if let Some(handler) = unit
-        .handlers
+        .handlers()
         .iter()
         .find(|handler| handler.start as usize <= at && at < handler.end as usize)
         .filter(|_| error::catchable(cx))
@@ -3201,7 +3201,7 @@ fn unwind_catchable(cx: &mut Cx<'_>, thrown: Value, mut at: usize) -> Result<Res
         let frame = top_frame(&cx.heap.vm.frames);
         let unit = cx.unit(frame.unit);
         if let Some(handler) = unit
-            .handlers
+            .handlers()
             .iter()
             .find(|handler| handler.start as usize <= at && at < handler.end as usize)
         {

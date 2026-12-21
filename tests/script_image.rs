@@ -210,7 +210,7 @@ fn low_memory_reserves_only_the_image_functions_that_run() {
     assert_eq!(after.ic_entries, total - 2);
     assert_eq!(after.reserved_bytes(), rt.heap().bytes());
     for (_, unit) in rt.code().units() {
-        match &*unit.debug.name {
+        match &*unit.debug_name {
             "unused" => assert!(unit.ic_base().is_none()),
             "read" => assert!(
                 rt.heap()
@@ -389,6 +389,39 @@ fn strips_only_the_requested_debug_data_and_preserves_primitive_bits() {
             mode != DebugInfoMode::StripDebug
         );
     }
+}
+
+#[test]
+fn stripped_code_only_keeps_the_tables_it_needs() {
+    use oxide_core::bytecode::image::encode_script;
+    use quickjs_oxide::engine::api::image::{DebugInfoMode, compile_script_image_with_debug};
+
+    let image = compile_script_image_with_debug(
+        br#"
+            function plain(o) { return o.value; }
+            function guarded() { try { throw 40; } catch (e) { return e; } }
+            function direct() { return eval(2); }
+            plain({ value: guarded() }) + direct();
+        "#,
+        "compact.js",
+        DebugInfoMode::StripDebug,
+    )
+    .unwrap();
+    let mut rt = Runtime::with_config(oxide_core::RuntimeConfig::low_memory()).unwrap();
+    let entry = rt.load_image(&image).unwrap();
+    let named = |name: &str| {
+        rt.code()
+            .units()
+            .map(|(_, u)| u)
+            .find(|u| &*u.debug_name == name)
+            .unwrap()
+    };
+    assert!(named("plain").metadata().is_none());
+    assert!(!named("guarded").handlers().is_empty());
+    assert_eq!(named("direct").direct_eval_sites().len(), 1);
+    assert_eq!(encode_script(&rt, entry).unwrap(), image);
+    assert_eq!(rt.run_script(entry).unwrap().as_int32(), Some(42));
+    assert_eq!(encode_script(&rt, entry).unwrap(), image);
 }
 
 #[test]

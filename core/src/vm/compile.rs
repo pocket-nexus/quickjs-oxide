@@ -251,7 +251,10 @@ impl<'a> Compiler<'a> {
             // and trace that copy without retaining the image's atom table.
             #[cfg(feature = "static-code")]
             unit.code.make_owned();
-            unit.atoms = unit.key_atoms();
+            let atoms = unit.key_atoms();
+            if !atoms.is_empty() || unit.metadata().is_some() {
+                unit.metadata_mut().atoms = atoms;
+            }
         }
         self.heap
             .admit_code(&mut unit, dynamic)
@@ -596,7 +599,7 @@ pub(crate) fn function_source(cx: &Cx<'_>, function: ObjectId) -> Option<Vec<u16
     let bytecode = cx.heap.function_bytecode(function)?;
     let unit = cx.heap.bytecode_unit(bytecode);
     let unit = cx.unit(unit);
-    Some(wtf8_units(unit.source.as_ref()?))
+    Some(wtf8_units(unit.source()?))
 }
 
 /// The UTF-16 units of source `bytes` as QuickJS's `JS_NewStringLen` reads

@@ -84,7 +84,7 @@ fn encode(
     encoder.units.count(units.len())?;
     for (id, record) in units.into_iter().rev() {
         let unit = runtime.units().get(id);
-        if unit.debug.filename != entry_unit.debug.filename {
+        if unit.filename() != entry_unit.filename() {
             return Err(ImageError::UnsupportedScript);
         }
         let children = unit.children.iter().map(|id| ids[id]);
@@ -92,14 +92,7 @@ fn encode(
     }
 
     let mut body = Writer::default();
-    body.blob(
-        entry_unit
-            .debug
-            .filename
-            .as_deref()
-            .unwrap_or("")
-            .as_bytes(),
-    )?;
+    body.blob(entry_unit.filename().unwrap_or_default().as_bytes())?;
     body.count(key_count)?;
     body.count(encoder.text.len())?;
     for id in encoder.text {
@@ -173,12 +166,11 @@ impl Encoder<'_> {
         self.units.u32(unit.ic_count);
         let name = unit.name_atom.map_or(NONE, |id| self.text(id));
         self.units.u32(name);
-        self.units.blob(unit.debug.name.as_bytes())?;
-        let (line, column) = unit.debug.definition.unwrap_or_default();
+        self.units.blob(unit.debug_name.as_bytes())?;
+        let (line, column) = unit.definition().unwrap_or_default();
         self.units.u32(line);
         self.units.u32(column);
-        self.units
-            .blob(unit.source.as_deref().unwrap_or_default())?;
+        self.units.blob(unit.source().unwrap_or_default())?;
 
         self.units.count(unit.code.len())?;
         for insn in unit.instructions() {
@@ -198,8 +190,8 @@ impl Encoder<'_> {
                 self.units.var_u32(imm);
             }
         }
-        self.units.count(unit.handlers.len())?;
-        for handler in &unit.handlers {
+        self.units.count(unit.handlers().len())?;
+        for handler in unit.handlers() {
             self.units.u32(handler.start);
             self.units.u32(handler.end);
             self.units.u32(handler.target);
@@ -220,17 +212,17 @@ impl Encoder<'_> {
             self.units.u8(tag);
             self.units.u16(index);
         }
-        self.units.count(unit.debug.positions.len())?;
+        self.units.count(unit.positions().len())?;
         let (mut pc, mut line, mut column) = (0, line, column);
-        for position in &unit.debug.positions {
+        for position in unit.positions() {
             self.units.var_u32(position.pc - pc);
             self.units.signed_delta(position.line.wrapping_sub(line));
             self.units
                 .signed_delta(position.column.wrapping_sub(column));
             (pc, line, column) = (position.pc, position.line, position.column);
         }
-        self.units.count(unit.direct_eval_sites.len())?;
-        for &site in &unit.direct_eval_sites {
+        self.units.count(unit.direct_eval_sites().len())?;
+        for &site in unit.direct_eval_sites() {
             self.units.u32(site);
         }
         self.units.count(constants.len())?;

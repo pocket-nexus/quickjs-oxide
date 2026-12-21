@@ -274,7 +274,7 @@ impl Heap {
 
     fn verify_code(&self) {
         for (id, unit) in self.code.units() {
-            for &atom in unit.atoms.iter() {
+            for &atom in unit.atoms().iter() {
                 value(
                     self,
                     Value::string(atom),

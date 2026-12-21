@@ -24,6 +24,9 @@ cargo tree --locked -p quickjs-oxide-cli-rt --edges normal,build
 positions by default. `--strip-source` discards the text and changes what
 `Function.prototype.toString` can return. `--strip-debug` also drops
 locations. Pass the same filename to reproduce the same unstripped bytes.
+With `--strip-debug` the runtime can also omit the allocation for each
+function's optional tables unless it needs exception handlers or direct
+eval sites. Function names survive all three modes.
 
 `qjs-rt` provides native time, random state, `print` and `scriptArgs`. It
 drains jobs and reports uncaught exceptions and unhandled rejections with a

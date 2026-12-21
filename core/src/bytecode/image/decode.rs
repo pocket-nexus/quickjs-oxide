@@ -5,8 +5,8 @@ use super::{
     Reader, Text, VERSION, text_ref, wire, wire_atom,
 };
 use crate::bytecode::{
-    Capture, CodeStore, CodeUnit, CodeUnitId, DebugInfo, Format, Handler, Insn, Instructions,
-    Opcode, SourcePosition, flags,
+    Capture, CodeStore, CodeUnit, CodeUnitId, Format, Handler, Insn, Instructions, Opcode,
+    SourcePosition, UnitMetadata, flags,
 };
 use crate::heap::atom::KEY_INDEX_LIMIT;
 use crate::vm::compile::Compiler;
@@ -497,7 +497,6 @@ fn read_unit(
     let constants = reader.list(1, |reader| read_constant(reader, strings))?;
     let unit = CodeUnit {
         code,
-        handlers: handlers.into(),
         register_count,
         parameter_count,
         local_count,
@@ -511,17 +510,19 @@ fn read_unit(
         ic_count,
         children: children.into(),
         captures: captures.into(),
-        debug: DebugInfo {
-            name,
+        debug_name: name,
+        name_atom,
+        length,
+        metadata: UnitMetadata {
+            handlers: handlers.into(),
             filename,
             positions: positions.into(),
             definition: (line != 0 || column != 0).then_some((line, column)),
-        },
-        name_atom,
-        length,
-        source,
-        direct_eval_sites: direct_eval_sites.into(),
-        atoms: Box::new([]),
+            source,
+            direct_eval_sites: direct_eval_sites.into(),
+            atoms: Box::new([]),
+        }
+        .into_optional(),
     };
     Ok(ImageUnit {
         code: unit,
@@ -543,7 +544,7 @@ fn check_operands(image: &ImageUnit) -> Result<(), ImageError> {
                 || unit.has(flags::GENERATOR | flags::ASYNC | flags::CONSTRUCTOR)))
         || (unit.spill_register == crate::bytecode::NO_SPILL && unit.spill_slots != 0)
         || unit
-            .direct_eval_sites
+            .direct_eval_sites()
             .iter()
             .any(|&pc| unit.code[pc as usize].op != Opcode::Call)
     {

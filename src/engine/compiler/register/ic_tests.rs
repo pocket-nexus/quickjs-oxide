@@ -55,7 +55,7 @@ impl Session {
         let (_, unit) = units
             .into_iter()
             .rev()
-            .find(|(_, candidate)| &*candidate.debug.name == unit)
+            .find(|(_, candidate)| &*candidate.debug_name == unit)
             .unwrap_or_else(|| panic!("no unit {unit}"));
         let insn = unit
             .code

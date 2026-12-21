@@ -207,10 +207,11 @@ pub enum Capture {
 /// [`CodeUnit::spill_register`] of a unit without a spill scope.
 pub const NO_SPILL: u16 = u16::MAX;
 
-/// Source information kept for the disassembler and error messages.
+/// Tables needed by the exception paths, diagnostics and dynamic code.
+/// A stripped function can keep its name without allocating any of these.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DebugInfo {
-    pub name: Box<str>,
+pub struct UnitMetadata {
+    pub handlers: Box<[Handler]>,
     /// The script or module the function belongs to, for `import()`.
     pub filename: Option<alloc::rc::Rc<str>>,
     /// Where the instructions came from, sorted by `pc`: each entry holds
@@ -220,6 +221,18 @@ pub struct DebugInfo {
     /// The one-based line and column of the function's definition, for
     /// `Function.prototype.lineNumber` and `columnNumber`.
     pub definition: Option<(u32, u32)>,
+    /// The function's source text, for `Function.prototype.toString`, in
+    /// WTF-8 (a lone surrogate of `Function` constructor source is kept as
+    /// its three-byte form, as QuickJS's `JS_ToCStringLen2` keeps it).
+    pub source: Option<Box<[u8]>>,
+    /// Sorted indices of the calls written as a direct `eval`, which runs as
+    /// indirect eval: a backtrace lists no native frame for them, as QuickJS's
+    /// direct eval has none.
+    pub direct_eval_sites: Box<[u32]>,
+    /// The atoms a dynamic unit keeps alive ([`CodeUnit::key_atoms`]), set
+    /// when it is published; empty for a static unit, whose atoms are
+    /// pinned.
+    pub atoms: Box<[crate::value::StringId]>,
 }
 
 /// A one-based source line and column, from instruction `pc` on.
@@ -230,13 +243,25 @@ pub struct SourcePosition {
     pub column: u32,
 }
 
-impl DebugInfo {
-    /// The line and column of the instruction at `pc`, as QuickJS's
-    /// `find_line_num` reads its table: the last entry at or before it.
-    pub fn position(&self, pc: u32) -> Option<(u32, u32)> {
-        let after = self.positions.partition_point(|entry| entry.pc <= pc);
-        let entry = self.positions[..after].last()?;
-        Some((entry.line, entry.column))
+impl UnitMetadata {
+    fn into_optional(self) -> Option<Box<Self>> {
+        (!self.handlers.is_empty()
+            || self.filename.is_some()
+            || !self.positions.is_empty()
+            || self.definition.is_some()
+            || self.source.is_some()
+            || !self.direct_eval_sites.is_empty()
+            || !self.atoms.is_empty())
+        .then(|| Box::new(self))
+    }
+
+    fn bytes(&self) -> usize {
+        size_of::<Self>()
+            + core::mem::size_of_val(&*self.handlers)
+            + core::mem::size_of_val(&*self.positions)
+            + self.source.as_ref().map_or(0, |source| source.len())
+            + core::mem::size_of_val(&*self.direct_eval_sites)
+            + core::mem::size_of_val(&*self.atoms)
     }
 }
 
@@ -249,7 +274,6 @@ impl DebugInfo {
 pub struct CodeUnit {
     /// Storage operands. Use [`Self::instruction`] for resolved keys.
     pub code: Instructions,
-    pub handlers: Box<[Handler]>,
     pub register_count: u16,
     pub parameter_count: u16,
     pub local_count: u16,
@@ -275,26 +299,64 @@ pub struct CodeUnit {
     /// The cells a closure over this unit captures, from the frame that
     /// creates it; `LoadCaptured` indexes them.
     pub captures: Box<[Capture]>,
-    pub debug: DebugInfo,
+    /// The name for diagnostics, also present in stripped images. It can
+    /// differ from the inferred name of the function object.
+    pub debug_name: Box<str>,
     /// The function's `name` (an atom), or `None` for `""`.
     pub name_atom: Option<crate::value::StringId>,
     /// The function's `length`.
     pub length: u16,
-    /// The function's source text, for `Function.prototype.toString`, in
-    /// WTF-8 (a lone surrogate of `Function` constructor source is kept as
-    /// its three-byte form, as QuickJS's `JS_ToCStringLen2` keeps it).
-    pub source: Option<Box<[u8]>>,
-    /// Sorted indices of the calls written as a direct `eval`, which runs as
-    /// indirect eval: a backtrace lists no native frame for them, as QuickJS's
-    /// direct eval has none.
-    pub direct_eval_sites: Box<[u32]>,
-    /// The atoms a dynamic unit keeps alive ([`CodeUnit::key_atoms`]), set
-    /// when it is published; empty for a static unit, whose atoms are
-    /// pinned.
-    pub atoms: Box<[crate::value::StringId]>,
+    /// Absent for a stripped static unit with no handlers or direct eval.
+    metadata: Option<Box<UnitMetadata>>,
 }
 
 impl CodeUnit {
+    /// Access the optional tables without creating them.
+    pub fn metadata(&self) -> Option<&UnitMetadata> {
+        self.metadata.as_deref()
+    }
+
+    /// Create the tables when editing an unpublished unit.
+    pub fn metadata_mut(&mut self) -> &mut UnitMetadata {
+        self.metadata.get_or_insert_default()
+    }
+
+    pub fn handlers(&self) -> &[Handler] {
+        self.metadata().map_or(&[], |m| &m.handlers)
+    }
+
+    pub fn positions(&self) -> &[SourcePosition] {
+        self.metadata().map_or(&[], |m| &m.positions)
+    }
+
+    /// The line and column of the last position at or before `pc`.
+    pub fn position(&self, pc: u32) -> Option<(u32, u32)> {
+        let positions = self.positions();
+        let after = positions.partition_point(|entry| entry.pc <= pc);
+        let entry = positions[..after].last()?;
+        Some((entry.line, entry.column))
+    }
+
+    pub fn filename(&self) -> Option<&str> {
+        self.metadata()?.filename.as_deref()
+    }
+
+    pub fn definition(&self) -> Option<(u32, u32)> {
+        self.metadata()?.definition
+    }
+
+    pub fn source(&self) -> Option<&[u8]> {
+        self.metadata()?.source.as_deref()
+    }
+
+    pub fn direct_eval_sites(&self) -> &[u32] {
+        self.metadata().map_or(&[], |m| &m.direct_eval_sites)
+    }
+
+    pub fn atoms(&self) -> &[crate::value::StringId] {
+        self.metadata().map_or(&[], |m| &m.atoms)
+    }
+
     /// First entry in this runtime's inline-cache store, or `None` while
     /// an image function's cache range is deferred.
     #[inline]
@@ -546,13 +608,9 @@ impl CodeUnit {
     pub fn bytes(&self) -> usize {
         size_of::<CodeUnit>()
             + core::mem::size_of_val(&*self.code)
-            + core::mem::size_of_val(&*self.handlers)
             + core::mem::size_of_val(&*self.children)
             + core::mem::size_of_val(&*self.captures)
-            + core::mem::size_of_val(&*self.debug.positions)
-            + self.debug.name.len()
-            + self.source.as_ref().map_or(0, |source| source.len())
-            + core::mem::size_of_val(&*self.direct_eval_sites)
-            + core::mem::size_of_val(&*self.atoms)
+            + self.debug_name.len()
+            + self.metadata().map_or(0, UnitMetadata::bytes)
     }
 }

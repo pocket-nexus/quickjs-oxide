@@ -97,7 +97,7 @@ pub fn validate<'a>(
     if unit.has(flags::ARROW) && unit.has(flags::CONSTRUCTOR) {
         return fail(None, E::Flags);
     }
-    let positions = &unit.debug.positions;
+    let positions = unit.positions();
     if positions.windows(2).any(|pair| pair[0].pc >= pair[1].pc)
         || positions
             .last()
@@ -256,7 +256,8 @@ pub fn validate<'a>(
         }
     }
 
-    for (index, handler) in unit.handlers.iter().enumerate() {
+    let handlers = unit.handlers();
+    for (index, handler) in handlers.iter().enumerate() {
         let at = Some(index as u32);
         if handler.start >= handler.end || handler.end > len {
             return fail(at, E::HandlerRange);
@@ -269,7 +270,7 @@ pub fn validate<'a>(
         }
         // Lookup takes the first covering entry, so an entry may only be
         // followed by entries that are disjoint from it or enclose it.
-        for later in &unit.handlers[index + 1..] {
+        for later in &handlers[index + 1..] {
             let disjoint = later.end <= handler.start || handler.end <= later.start;
             let encloses = later.start <= handler.start && handler.end <= later.end;
             if !disjoint && !encloses {

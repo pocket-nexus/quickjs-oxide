@@ -93,10 +93,10 @@ pub fn operands(
 /// The whole unit: a header line, the instructions, the handler table.
 pub fn disassemble(unit: &CodeUnit, key_name: &mut dyn FnMut(PropertyKey) -> String) -> String {
     let mut out = String::new();
-    let name = if unit.debug.name.is_empty() {
+    let name = if unit.debug_name.is_empty() {
         "<anonymous>"
     } else {
-        &unit.debug.name
+        &unit.debug_name
     };
     let _ = writeln!(
         out,
@@ -123,7 +123,7 @@ pub fn disassemble(unit: &CodeUnit, key_name: &mut dyn FnMut(PropertyKey) -> Str
         };
         let _ = writeln!(out, "  capture c{index} <- {source}");
     }
-    for handler in &unit.handlers {
+    for handler in unit.handlers() {
         let _ = writeln!(
             out,
             "  handler @{}..@{} -> @{}, {}",

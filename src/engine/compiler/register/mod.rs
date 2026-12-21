@@ -3682,13 +3682,17 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             source,
             filename,
         });
-        unit.debug.positions = positions;
-        unit.debug.definition = self
+        let definition = self
             .function
             .debug()
             .and_then(|debug| debug.pc2line.as_ref())
             .and_then(|table| table.definition.one_based());
-        unit.direct_eval_sites = self.direct_eval_sites.into();
+        if !positions.is_empty() || definition.is_some() || !self.direct_eval_sites.is_empty() {
+            let metadata = unit.metadata_mut();
+            metadata.positions = positions;
+            metadata.definition = definition;
+            metadata.direct_eval_sites = self.direct_eval_sites.into();
+        }
         let tree = &mut *self.tree;
         tree.analyses.push(self.analysis);
         let scratch = &mut tree.lowering;
