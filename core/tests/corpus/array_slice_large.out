@@ -1,0 +1,20 @@
+65535 ok ok ok ok ok
+65535 65534 1 false
+65535 65535 first last false false
+65535 65535 only false
+65535 grown 65535 grown
+65536 ok ok ok ok ok
+65536 65535 1 false
+65536 65536 first last false false
+65536 65536 only false
+65536 grown 65536 grown
+65537 ok ok ok ok ok
+65537 65536 1 false
+65537 65537 first last false false
+65537 65537 only false
+65537 grown 65537 grown
+70000 ok ok ok ok ok
+70000 69999 1 false
+70000 70000 first last false false
+70000 70000 only false
+70000 grown 70000 grown
