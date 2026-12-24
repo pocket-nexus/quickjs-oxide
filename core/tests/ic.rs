@@ -549,3 +549,98 @@ fn a_dictionary_prototype_is_a_cacheable_holder() {
     reader.add(top, "x", 3);
     assert_eq!(reader.read(Value::object(object)), Value::int32(3));
 }
+
+/// Global accesses past the first 65,535 sites share `GLOBAL_NO_SITE`
+/// (uncached), and each instruction accounts for its own misses rather than
+/// inheriting the shared slot's total.
+#[test]
+fn shared_global_site_attributes_misses_per_instruction() {
+    use oxide_core::vm::ic::{GLOBAL_NO_SITE, IcKind};
+
+    let mut runtime = Runtime::new(HeapLimits::default()).unwrap();
+    let global = runtime.global_object();
+    let pinned = |rt: &mut Runtime, name: &str| {
+        PropertyKey::atom(rt.heap_mut().intern_pinned(name).unwrap())
+    };
+    let filler = pinned(&mut runtime, "g_fill");
+    let hot = pinned(&mut runtime, "g_hot");
+    let once = pinned(&mut runtime, "g_once");
+    let never = pinned(&mut runtime, "g_never");
+    for (k, v) in [(hot, 10), (once, 20), (never, 30)] {
+        runtime
+            .heap_mut()
+            .add_property(global, k, PropertyFlags::DEFAULT, Value::int32(v))
+            .unwrap();
+    }
+
+    let mut builder = CodeBuilder::new();
+    // Skip the first 65,535 global sites so the test runs only the shared tail.
+    let tail_start = GLOBAL_NO_SITE + 1;
+    builder.jump(Opcode::Jmp, tail_start);
+    for _ in 0..GLOBAL_NO_SITE {
+        builder.a_key(Opcode::GetGlobal, 2, filler);
+    }
+    // Loop `g_hot` 4 times: r1 = 4; loop: r2 = g_hot; r1 -= 1; if r1 != 0 goto loop.
+    assert_eq!(builder.pc(), tail_start);
+    builder.a_int(Opcode::LoadInt, 1, 4);
+    let pc_hot = builder.a_key(Opcode::GetGlobal, 2, hot);
+    builder.ab_int(Opcode::SubI, 1, 1, 1);
+    builder.a_jump(Opcode::JTrue, 1, pc_hot);
+    // Execute `g_once` once as a write, and skip `g_never`.
+    let pc_once = builder.a_key(Opcode::SetGlobal, 2, once);
+    let skip_end = pc_once + 3;
+    builder.jump(Opcode::Jmp, skip_end);
+    let pc_never = builder.a_key(Opcode::GetGlobal, 2, never);
+    assert_eq!(builder.pc(), skip_end);
+    builder.a(Opcode::Return, 2);
+
+    let unit = builder.finish(UnitLayout {
+        register_count: 3,
+        flags: flags::STRICT,
+        name: "many_globals".into(),
+        ..UnitLayout::default()
+    });
+    assert_eq!(unit.code[pc_hot as usize].site(), Some(GLOBAL_NO_SITE));
+    assert_eq!(unit.code[pc_once as usize].site(), Some(GLOBAL_NO_SITE));
+    assert_eq!(unit.code[pc_never as usize].site(), Some(GLOBAL_NO_SITE));
+
+    let unit_id = runtime.publish(unit).unwrap();
+    let function = runtime.instantiate(unit_id, &[&[]]).unwrap();
+    let handle = runtime.hold(Value::object(function));
+    let result = runtime
+        .call(runtime.held(handle), Value::UNDEFINED, &[])
+        .unwrap();
+    assert_eq!(result, Value::int32(10));
+    let base = runtime.code().get(unit_id).ic_base().unwrap() as usize;
+    assert!(
+        runtime
+            .heap()
+            .ics()
+            .entry(base + GLOBAL_NO_SITE as usize)
+            .is_empty(),
+        "GLOBAL_NO_SITE stays uncached"
+    );
+
+    if let Some(stats) = runtime.heap().ics().stats() {
+        assert_eq!(stats.misses_at(unit_id, pc_hot), 4);
+        assert_eq!(stats.misses_at(unit_id, pc_once), 1);
+        assert_eq!(stats.misses_at(unit_id, pc_never), 0);
+        assert_eq!(stats.unfilled[IcKind::Global as usize], 5);
+    }
+    if let Some(report) = runtime.ic_report(10) {
+        let hot_line = format!("         4 misses  many_globals @{pc_hot} GetGlobal g_hot");
+        let once_line = format!("         1 misses  many_globals @{pc_once} SetGlobal g_once");
+        let hot_pos = report
+            .find(&hot_line)
+            .unwrap_or_else(|| panic!("missing hot line in:\n{report}"));
+        let once_pos = report
+            .find(&once_line)
+            .unwrap_or_else(|| panic!("missing once line in:\n{report}"));
+        assert!(hot_pos < once_pos, "hot should rank before once:\n{report}");
+        assert!(
+            !report.contains("g_never"),
+            "unexecuted shared global site should not appear:\n{report}"
+        );
+    }
+    runtime.release(handle);
+}

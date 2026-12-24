@@ -149,15 +149,15 @@ impl DynamicUnits {
         self.slots.get(index).as_deref()
     }
 
-    pub(crate) fn sweep(&mut self, room: &Room, mut dead: impl FnMut(&CodeUnit)) {
-        self.slots.sweep_in(room, |_, unit| {
+    pub(crate) fn sweep(&mut self, room: &Room, mut dead: impl FnMut(CodeUnitId, &CodeUnit)) {
+        self.slots.sweep_in(room, |index, unit| {
             let unit = unit.expect("a live dynamic unit");
             debug_assert_eq!(
                 Rc::strong_count(&unit),
                 1,
                 "a swept dynamic unit is still running"
             );
-            dead(&unit);
+            dead(CodeUnitId(index | DYNAMIC), &unit);
         });
     }
 

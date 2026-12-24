@@ -892,16 +892,13 @@ impl Runtime {
         );
         let mut sites = Vec::new();
         for (id, unit) in self.units().all() {
-            let Some(base) = unit.ic_base() else {
+            let Some(misses_by_pc) = stats.site_misses.get(&id) else {
                 continue;
             };
-            for (pc, insn) in unit.code.iter().enumerate() {
-                if let Some(site) = insn.site() {
-                    let entry = (base + site) as usize;
-                    let misses = stats.site_misses[entry];
-                    if misses > 0 {
-                        sites.push((misses, id, pc, *insn));
-                    }
+            for (&pc, &misses) in misses_by_pc {
+                if misses > 0 {
+                    let pc = pc as usize;
+                    sites.push((misses, id, pc, unit.code[pc]));
                 }
             }
         }
