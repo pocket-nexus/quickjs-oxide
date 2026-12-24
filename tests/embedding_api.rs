@@ -4,6 +4,8 @@
 mod heap_limits;
 #[path = "embedding_api/lazy_builtins.rs"]
 mod lazy_builtins;
+#[path = "embedding_api/typed_array_fast_access.rs"]
+mod typed_array_fast_access;
 
 use std::cell::RefCell;
 use std::rc::Rc;

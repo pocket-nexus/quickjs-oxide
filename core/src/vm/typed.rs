@@ -373,38 +373,15 @@ fn fast_set_cold(
     true
 }
 
-/// `a[i]` for a fixed-length, non-resizable typed array and an int32 index:
-/// the element, or `None` to take the slow path (shared or resizable buffers,
-/// length-tracking views, BigInt kinds, out-of-range or detached reads, which
-/// give `undefined` there).
-#[inline(never)]
-pub(crate) fn fast_get(
-    objects: &Arena<ObjectHeader>,
-    internals: &Arena<Internal>,
-    object: ObjectId,
-    index: u32,
+/// Reads one numeric element from `bytes` at aligned `byte_offset + index * size`.
+/// Returns `None` for BigInt kinds or an out-of-range slice.
+#[inline(always)]
+fn fast_read_element(
+    kind: ElementKind,
+    bytes: &[u8],
+    byte_offset: usize,
+    index: usize,
 ) -> Option<Value> {
-    let internal = fast_internal(objects, internals, object);
-    let InternalData::View(View {
-        kind,
-        byte_offset,
-        length: Some(length),
-    }) = internal.data
-    else {
-        return None;
-    };
-    let index = index as usize;
-    if index >= length {
-        return None;
-    }
-    let buffer_id = internal.slots.first()?.as_object()?;
-    let InternalData::Buffer(store) = &fast_internal(objects, internals, buffer_id).data else {
-        return None;
-    };
-    if store.detached || store.max.is_some() {
-        return None;
-    }
-    let bytes = store.owned_slice()?;
     match kind {
         ElementKind::Int32 => {
             debug_assert_eq!(byte_offset & 3, 0);
@@ -456,58 +433,16 @@ pub(crate) fn fast_get(
     }
 }
 
-/// `a[i] = v` for a fixed-length, non-resizable owned typed array, an int32
-/// index and a number: whether it was done (otherwise the slow path converts
-/// and writes).
-#[inline(never)]
-pub(crate) fn fast_set(
-    objects: &Arena<ObjectHeader>,
-    internals: &mut Arena<Internal>,
-    object: ObjectId,
-    index: u32,
+/// Writes one numeric `value` (already known to satisfy `Value::is_number` and
+/// `!kind.is_bigint()`) into `bytes` at aligned `byte_offset + index * size`.
+#[inline(always)]
+fn fast_write_element(
+    kind: ElementKind,
+    bytes: &mut [u8],
+    byte_offset: usize,
+    index: usize,
     value: Value,
 ) -> bool {
-    if !value.is_number() {
-        return false;
-    }
-    let internal = fast_internal(objects, internals, object);
-    let InternalData::View(View {
-        kind,
-        byte_offset,
-        length: Some(length),
-    }) = internal.data
-    else {
-        return false;
-    };
-    if kind.is_bigint() {
-        return false;
-    }
-    let Some(store) = internal.slots.first().and_then(|slot| slot.as_object()) else {
-        return false;
-    };
-    let header = objects.get(store.index());
-    debug_assert!(header.kind.has_internal(), "{:?}", header.kind);
-    let InternalData::Buffer(buffer) = &mut internals.get_mut(header.payload).data else {
-        return false;
-    };
-    // Shared bytes need atomic writes. A borrowed asset needs the slow path
-    // to check the index before it can allocate a private copy. A resizable
-    // buffer may have shrunk the view out of bounds.
-    if buffer.max.is_some() {
-        return false;
-    }
-    if buffer.detached {
-        // A write to a detached fixed-length numeric view is dropped after
-        // `ToNumber`, which a number needs none of.
-        return true;
-    }
-    let Some(bytes) = buffer.owned_slice_mut() else {
-        return false;
-    };
-    let index = index as usize;
-    if index >= length {
-        return true;
-    }
     match kind {
         ElementKind::Int32 | ElementKind::Uint32 => {
             debug_assert_eq!(byte_offset & 3, 0);
@@ -586,6 +521,127 @@ pub(crate) fn fast_set(
         ElementKind::BigInt64 | ElementKind::BigUint64 => unreachable!("bigint rejected above"),
     }
     true
+}
+
+/// Dynamic-length read path for fixed-length or length-tracking views over an
+/// owned resizable `ArrayBuffer`, kept out of line from the fixed-length hot
+/// path while preserving whole-view out-of-bounds and detach checks.
+#[cold]
+#[inline(never)]
+fn fast_get_resizable(view: View, bytes: &[u8], detached: bool, index: u32) -> Option<Value> {
+    let size = view.kind.size();
+    let length = view.current_length(bytes.len(), detached, size)?;
+    let index = index as usize;
+    if index >= length {
+        return None;
+    }
+    fast_read_element(view.kind, bytes, view.byte_offset, index)
+}
+
+/// Dynamic-length write path for fixed-length or length-tracking views over an
+/// owned resizable `ArrayBuffer`. `value.is_number()` and `!view.kind.is_bigint()`
+/// have already been checked by `fast_set`.
+#[cold]
+#[inline(never)]
+fn fast_set_resizable(
+    view: View,
+    bytes: &mut [u8],
+    detached: bool,
+    index: u32,
+    value: Value,
+) -> bool {
+    let size = view.kind.size();
+    let Some(length) = view.current_length(bytes.len(), detached, size) else {
+        // Detached or shrunk out of bounds: drop write after `ToNumber`,
+        // which a number needs none of.
+        return true;
+    };
+    let index = index as usize;
+    if index >= length {
+        return true;
+    }
+    fast_write_element(view.kind, bytes, view.byte_offset, index, value)
+}
+
+/// `a[i]` for a typed array and an int32 index: the element, or `None` to take
+/// the slow path (shared buffers, BigInt kinds, out-of-range or detached reads,
+/// which give `undefined` there). Fixed-length non-resizable views skip
+/// `View::current_length`; resizable owned buffers validate via
+/// `fast_get_resizable`.
+#[inline(never)]
+pub(crate) fn fast_get(
+    objects: &Arena<ObjectHeader>,
+    internals: &Arena<Internal>,
+    object: ObjectId,
+    index: u32,
+) -> Option<Value> {
+    let internal = fast_internal(objects, internals, object);
+    let InternalData::View(view) = internal.data else {
+        return None;
+    };
+    let buffer_id = internal.slots.first()?.as_object()?;
+    let InternalData::Buffer(store) = &fast_internal(objects, internals, buffer_id).data else {
+        return None;
+    };
+    let bytes = store.owned_slice()?;
+    if store.max.is_none()
+        && let Some(length) = view.length
+    {
+        let index = index as usize;
+        if store.detached || index >= length {
+            return None;
+        }
+        return fast_read_element(view.kind, bytes, view.byte_offset, index);
+    }
+    fast_get_resizable(view, bytes, store.detached, index)
+}
+
+/// `a[i] = v` for an owned numeric typed array, an int32 index and a number:
+/// whether it was done (otherwise the slow path handles shared buffers, static
+/// copy-on-write buffers, BigInt kinds, and non-number conversions).
+#[inline(never)]
+pub(crate) fn fast_set(
+    objects: &Arena<ObjectHeader>,
+    internals: &mut Arena<Internal>,
+    object: ObjectId,
+    index: u32,
+    value: Value,
+) -> bool {
+    if !value.is_number() {
+        return false;
+    }
+    let internal = fast_internal(objects, internals, object);
+    let InternalData::View(view) = internal.data else {
+        return false;
+    };
+    if view.kind.is_bigint() {
+        return false;
+    }
+    let Some(store) = internal.slots.first().and_then(|slot| slot.as_object()) else {
+        return false;
+    };
+    let header = objects.get(store.index());
+    debug_assert!(header.kind.has_internal(), "{:?}", header.kind);
+    let InternalData::Buffer(buffer) = &mut internals.get_mut(header.payload).data else {
+        return false;
+    };
+    // Shared bytes need atomic writes. A borrowed asset needs the slow path
+    // to check the index before it can allocate a private copy.
+    let detached = buffer.detached;
+    let resizable = buffer.max.is_some();
+    let Some(bytes) = buffer.owned_slice_mut() else {
+        return false;
+    };
+    if !resizable && let Some(length) = view.length {
+        let index = index as usize;
+        if detached || index >= length {
+            // A write to a detached or out-of-bounds fixed-length numeric view
+            // is dropped after `ToNumber`, which a number needs none of.
+            return true;
+        }
+        return fast_write_element(view.kind, bytes, view.byte_offset, index, value);
+    }
+    fast_set_resizable(view, bytes, detached, index, value)
 }
 
 #[cfg(test)]
@@ -798,26 +854,117 @@ mod tests {
         assert_eq!(nan64.bits(), CANONICAL_NAN);
     }
 
+    fn resize_test_buffer(heap: &mut Heap, buffer_id: ObjectId, len: usize) {
+        let old = buffer(heap, buffer_id).owned_bytes();
+        let bytes = buffer_mut(heap, buffer_id).owned_slice_mut().unwrap();
+        bytes.resize(len, 0);
+        let new = bytes.capacity();
+        heap.payloads.resize_buffer(old, new);
+    }
+
+    fn detach_test_buffer(heap: &mut Heap, buffer_id: ObjectId) {
+        let old = buffer(heap, buffer_id).owned_bytes();
+        let buf = buffer_mut(heap, buffer_id);
+        buf.store = Store::Owned(Vec::new());
+        buf.detached = true;
+        heap.payloads.resize_buffer(old, 0);
+    }
+
     #[test]
-    fn fallback_paths_reject_shared_resizable_static_bigint_non_numbers_and_detached() {
+    fn resizable_fixed_and_tracking_views_hit_fast_paths_and_respect_bounds() {
+        let mut heap = Heap::new(crate::HeapLimits::default());
+        let resizable = alloc_buffer_obj(&mut heap, Buffer::owned(20, Some(32)), false);
+        let res_fixed = alloc_typed_view(&mut heap, resizable, ElementKind::Int32, 0, Some(4));
+        let res_track = alloc_typed_view(&mut heap, resizable, ElementKind::Int32, 0, None);
+        let res_offset_fixed =
+            alloc_typed_view(&mut heap, resizable, ElementKind::Int32, 4, Some(3));
+        let res_offset_track = alloc_typed_view(&mut heap, resizable, ElementKind::Int32, 8, None);
+
+        // Valid indices hit directly and write back across both fixed and tracking views.
+        assert!(call_set(&mut heap, res_fixed, 0, Value::int32(111)));
+        assert!(call_set(&mut heap, res_fixed, 3, Value::int32(444)));
+        assert!(call_set(&mut heap, res_track, 4, Value::int32(555)));
+        assert_eq!(call_get(&heap, res_fixed, 0), Some(Value::int32(111)));
+        assert_eq!(call_get(&heap, res_track, 0), Some(Value::int32(111)));
+        assert_eq!(
+            call_get(&heap, res_offset_fixed, 2),
+            Some(Value::int32(444))
+        );
+        assert_eq!(
+            call_get(&heap, res_offset_track, 2),
+            Some(Value::int32(555))
+        );
+
+        // OOB on fixed-length view does not overwrite element 4 of the backing buffer.
+        assert_eq!(call_get(&heap, res_fixed, 4), None);
+        assert!(call_set(&mut heap, res_fixed, 4, Value::int32(999)));
+        assert_eq!(call_get(&heap, res_track, 4), Some(Value::int32(555)));
+        assert_eq!(call_get(&heap, res_track, 5), None);
+        assert!(call_set(&mut heap, res_track, 5, Value::int32(888)));
+
+        // Shrink to 8 bytes: fixed-length views spanning bytes 0..16 and 4..16 are
+        // invalidated as a whole (even index 0), while tracking view at offset 0 shrinks to 2
+        // and tracking view at offset 8 shrinks to 0.
+        resize_test_buffer(&mut heap, resizable, 8);
+        assert_eq!(call_get(&heap, res_fixed, 0), None);
+        assert_eq!(call_get(&heap, res_offset_fixed, 0), None);
+        assert!(call_set(&mut heap, res_fixed, 0, Value::int32(777)));
+        assert!(call_set(&mut heap, res_offset_fixed, 0, Value::int32(666)));
+        assert_eq!(call_get(&heap, res_track, 0), Some(Value::int32(111)));
+        assert_eq!(call_get(&heap, res_track, 1), Some(Value::int32(0)));
+        assert_eq!(call_get(&heap, res_track, 2), None);
+        assert_eq!(call_get(&heap, res_offset_track, 0), None);
+        assert!(call_set(&mut heap, res_offset_track, 0, Value::int32(333)));
+
+        // Shrink below byte_offset=8 (to 4 bytes): offset tracking view stays OOB without panic.
+        resize_test_buffer(&mut heap, resizable, 4);
+        assert_eq!(call_get(&heap, res_offset_track, 0), None);
+        assert!(call_set(&mut heap, res_offset_track, 0, Value::int32(222)));
+        assert_eq!(call_get(&heap, res_track, 0), Some(Value::int32(111)));
+        assert_eq!(call_get(&heap, res_track, 1), None);
+
+        // Grow to 24 bytes: fixed views become valid again with element 0 intact, and tracking
+        // views expand to cover the newly grown elements.
+        resize_test_buffer(&mut heap, resizable, 24);
+        assert_eq!(call_get(&heap, res_fixed, 0), Some(Value::int32(111)));
+        assert_eq!(call_get(&heap, res_offset_fixed, 0), Some(Value::int32(0)));
+        assert!(call_set(&mut heap, res_track, 5, Value::int32(606)));
+        assert_eq!(
+            call_get(&heap, res_offset_track, 3),
+            Some(Value::int32(606))
+        );
+
+        // Non-number values and BigInt views on resizable buffers still fall back to slow path.
+        assert!(!call_set(&mut heap, res_fixed, 0, Value::UNDEFINED));
+        assert!(!call_set(&mut heap, res_track, 0, Value::UNDEFINED));
+        let res_big = alloc_typed_view(&mut heap, resizable, ElementKind::BigInt64, 0, None);
+        assert_eq!(call_get(&heap, res_big, 0), None);
+        assert!(!call_set(&mut heap, res_big, 0, Value::int32(1)));
+
+        // Detach resizable buffer: reads return None, numeric writes drop silently,
+        // non-number and BigInt writes still fall back.
+        detach_test_buffer(&mut heap, resizable);
+        assert_eq!(call_get(&heap, res_fixed, 0), None);
+        assert_eq!(call_get(&heap, res_track, 0), None);
+        assert!(call_set(&mut heap, res_fixed, 0, Value::int32(1)));
+        assert!(call_set(&mut heap, res_track, 0, Value::int32(1)));
+        assert!(!call_set(&mut heap, res_fixed, 0, Value::UNDEFINED));
+        assert!(!call_set(&mut heap, res_track, 0, Value::UNDEFINED));
+        assert!(!call_set(&mut heap, res_big, 0, Value::int32(1)));
+    }
+
+    #[test]
+    fn fallback_paths_reject_shared_static_bigint_non_numbers_and_detached() {
         static ASSET: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         let mut heap = Heap::new(crate::HeapLimits::default());
 
-        // SharedArrayBuffer: both fast_get and fast_set fall back (in-bounds & OOB).
-        let shared = alloc_buffer_obj(&mut heap, Buffer::shared(16, None), true);
-        let shared_view = alloc_typed_view(&mut heap, shared, ElementKind::Int32, 0, Some(4));
-        assert_eq!(call_get(&heap, shared_view, 0), None);
-        assert!(!call_set(&mut heap, shared_view, 0, Value::int32(1)));
-        assert!(!call_set(&mut heap, shared_view, 4, Value::int32(1)));
-
-        // Resizable ArrayBuffer: fixed-length and length-tracking views both fall back.
-        let resizable = alloc_buffer_obj(&mut heap, Buffer::owned(16, Some(32)), false);
-        let res_fixed = alloc_typed_view(&mut heap, resizable, ElementKind::Int32, 0, Some(4));
-        let res_track = alloc_typed_view(&mut heap, resizable, ElementKind::Int32, 0, None);
-        for view in [res_fixed, res_track] {
-            assert_eq!(call_get(&heap, view, 0), None);
-            assert!(!call_set(&mut heap, view, 0, Value::int32(1)));
-            assert!(!call_set(&mut heap, view, 4, Value::int32(1)));
+        // SharedArrayBuffer (fixed and growable): both fast_get and fast_set fall back.
+        for shared_buf in [Buffer::shared(16, None), Buffer::shared(16, Some(32))] {
+            let shared = alloc_buffer_obj(&mut heap, shared_buf, true);
+            let shared_view = alloc_typed_view(&mut heap, shared, ElementKind::Int32, 0, Some(4));
+            assert_eq!(call_get(&heap, shared_view, 0), None);
+            assert!(!call_set(&mut heap, shared_view, 0, Value::int32(1)));
+            assert!(!call_set(&mut heap, shared_view, 4, Value::int32(1)));
         }
 
         // Static copy-on-write buffer: fast_get reads without copying; fast_set falls back.

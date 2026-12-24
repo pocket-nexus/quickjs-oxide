@@ -1,6 +1,7 @@
-//! End-to-end tests for fixed-length TypedArray fast element access and its
-//! fallback paths (numeric conversions, bounds, detach, resizable/shared/static
-//! buffers, BigInt views, NaN canonicalization, and side-effect ordering).
+//! End-to-end tests for TypedArray fast element access and its fallback paths
+//! (numeric conversions, bounds, detach, resizable fixed/tracking views,
+//! shared/static buffers, BigInt views, NaN canonicalization, and side-effect
+//! ordering).
 
 use quickjs_oxide::engine::api::core::{JsString, PropertyKey, Runtime, Value};
 
@@ -228,7 +229,9 @@ fn resizable_shared_and_static_buffers_keep_existing_semantics() {
     let rt = Runtime::new();
     let ctx = rt.context();
 
-    // Resizable ArrayBuffer: fixed-length view shrunk out of bounds, then grown back
+    // Resizable ArrayBuffer: fixed-length and length-tracking views with zero
+    // and nonzero offsets, shrink/grow invalidation & recovery, detach, and
+    // conversion side effects.
     let res = ctx
         .eval(
             r#"(function () {
@@ -237,32 +240,63 @@ fn resizable_shared_and_static_buffers_keep_existing_semantics() {
     if (!Object.is(a, b)) throw new Error(`${msg}: got ${String(a)}, expected ${String(b)}`);
   };
 
-  const ab = new ArrayBuffer(16, { maxByteLength: 32 });
+  const ab = new ArrayBuffer(20, { maxByteLength: 32 });
   const fixed = new Int32Array(ab, 0, 4);
   const tracking = new Int32Array(ab);
+  const offsetFixed = new Int32Array(ab, 4, 3);
+  const offsetTracking = new Int32Array(ab, 8);
   fixed[0] = 111;
   fixed[3] = 444;
+  tracking[4] = 555;
   assertEq(tracking[0], 111, "tracking sees fixed write");
-  assertEq(tracking[3], 444, "tracking[3]");
+  assertEq(offsetFixed[2], 444, "offsetFixed[2]");
+  assertEq(offsetTracking[2], 555, "offsetTracking[2]");
 
-  // Shrink below fixed view's end (8 bytes < 16 bytes): ENTIRE fixed view is OOB!
+  // Shrink below fixed view's end (8 bytes < 16 bytes): ENTIRE fixed views are OOB!
   ab.resize(8);
   assertEq(fixed[0], undefined, "shrunk fixed[0] is undefined");
+  assertEq(offsetFixed[0], undefined, "shrunk offsetFixed[0] is undefined");
   fixed[0] = 999; // MUST NOT overwrite byte 0 of ab!
+  offsetFixed[0] = 888;
   assertEq(tracking[0], 111, "shrunk fixed write did not mutate backing");
   assertEq(tracking[1], 0, "tracking[1]");
   assertEq(tracking[2], undefined, "tracking shrunk length");
+  assertEq(offsetTracking[0], undefined, "offsetTracking shrunk to 0");
 
-  // Grow back: fixed view is in bounds again with original value intact
-  ab.resize(20);
+  // Shrink below byteOffset=8 (to 4 bytes)
+  ab.resize(4);
+  assertEq(offsetTracking[0], undefined, "offsetTracking below byteOffset");
+  offsetTracking[0] = 777;
+  assertEq(tracking[0], 111, "tracking[0] intact after offsetTracking OOB write");
+  assertEq(tracking[1], undefined, "tracking shrunk to 1");
+
+  // Grow back: fixed views are in bounds again with original values intact
+  ab.resize(24);
   assertEq(fixed[0], 111, "regrown fixed[0]");
+  assertEq(offsetFixed[0], 0, "regrown offsetFixed[0]");
   assertEq(tracking[4], 0, "grown tracking[4]");
-  tracking[4] = 555;
-  assertEq(tracking[4], 555, "grown tracking[4] write");
+  tracking[5] = 606;
+  assertEq(offsetTracking[3], 606, "grown offsetTracking[3]");
 
-  // valueOf shrinks buffer before write
-  fixed[0] = { valueOf() { ab.resize(4); return 888; } };
-  assertEq(tracking[0], 111, "shrink during valueOf drops write");
+  // Conversion side effects: valueOf shrinks buffer before write commits
+  const log = [];
+  fixed[0] = { valueOf() { log.push("fixed-shrink"); ab.resize(4); return 888; } };
+  assertEq(tracking[0], 111, "shrink during valueOf drops fixed write");
+  ab.resize(16);
+  offsetTracking[0] = { valueOf() { log.push("track-shrink"); ab.resize(4); return 999; } };
+  ab.resize(16);
+  assertEq(offsetTracking[0], 0, "shrink during valueOf drops tracking write");
+  assertEq(log.join(","), "fixed-shrink,track-shrink", "resizable effect log");
+
+  // Detach resizable buffer: reads undefined, numeric writes dropped, valueOf still runs
+  ab.transfer();
+  assertEq(fixed[0], undefined, "detached resizable fixed read");
+  assertEq(tracking[0], undefined, "detached resizable tracking read");
+  fixed[0] = 1;
+  tracking[0] = 1;
+  let sawDetachedEffect = false;
+  tracking[0] = { valueOf() { sawDetachedEffect = true; return 1; } };
+  assertEq(sawDetachedEffect, true, "detached resizable valueOf runs");
 
   // SharedArrayBuffer (fixed and growable)
   const sab = new SharedArrayBuffer(8, { maxByteLength: 16 });
