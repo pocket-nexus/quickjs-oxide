@@ -11,6 +11,7 @@ The engine compiles each function to register bytecode for its core, `quickjs-ox
 - [Measurement method](measurement.md): build identity, fixed workloads, sampling and recorded costs.
 - [Diagnostic probes](probes/README.md): the fixed workload matrix, ordinary-write programs, the allocation ledger and the Callgrind runtime probes.
 - [Planned work](../planned.md): the heap cap as a policy, reclaiming dynamic code, code images and heap snapshots, 32-bit and `no_std` targets, a generational collector.
+- [Runtime optimization research (中文)](optimization-research.zh-CN.md) surveys 120 experiments, their implementation sites, and the evidence needed to judge them.
 
 ## Tools
 
