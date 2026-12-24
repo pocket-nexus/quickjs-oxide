@@ -679,28 +679,15 @@ enum RegisterValue {
 #[derive(Clone, Copy, Debug)]
 enum Undo {
     Capture {
-        slot: usize,
+        slot: u16,
+        prev_stamp: u32,
         previous: Option<usize>,
     },
     Register {
-        register: usize,
+        register: u8,
+        prev_stamp: u32,
         previous: RegisterValue,
     },
-}
-
-impl Undo {
-    fn same_location(self, other: Self) -> bool {
-        match (self, other) {
-            (Self::Capture { slot: left, .. }, Self::Capture { slot: right, .. }) => left == right,
-            (
-                Self::Register { register: left, .. },
-                Self::Register {
-                    register: right, ..
-                },
-            ) => left == right,
-            _ => false,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -726,16 +713,41 @@ struct ControlFrame {
     kind: ControlKind,
     position: usize,
     undo_len: usize,
+    checkpoint: u32,
 }
 
-#[derive(Default)]
 struct AttemptState {
     pc: usize,
     position: usize,
+    current_checkpoint: u32,
+    next_checkpoint: u32,
     captures: Vec<Option<usize>>,
     registers: Vec<RegisterValue>,
+    /// Per-slot checkpoint stamps: capture slots occupy `0..captures.len()`
+    /// and registers occupy `captures.len()..captures.len() + registers.len()`.
+    /// Zero means never recorded in any active checkpoint; active frames get
+    /// strictly increasing non-zero IDs. Allocated lazily when the first
+    /// control frame is pushed, so non-backtracking matches pay neither
+    /// allocation nor reset cost.
+    stamps: Vec<u32>,
     undo: Vec<Undo>,
     controls: Vec<ControlFrame>,
+}
+
+impl Default for AttemptState {
+    fn default() -> Self {
+        Self {
+            pc: 0,
+            position: 0,
+            current_checkpoint: 0,
+            next_checkpoint: 1,
+            captures: Vec::new(),
+            registers: Vec::new(),
+            stamps: Vec::new(),
+            undo: Vec::new(),
+            controls: Vec::new(),
+        }
+    }
 }
 
 // Storage-independent policy: one bounded spare, with no borrow held while the
@@ -776,6 +788,7 @@ impl ScratchCache {
                     .capacity()
                     .saturating_mul(size_of::<RegisterValue>()),
             )
+            .saturating_add(state.stamps.capacity().saturating_mul(size_of::<u32>()))
             .saturating_add(state.undo.capacity().saturating_mul(size_of::<Undo>()))
             .saturating_add(
                 state
@@ -829,6 +842,7 @@ impl AttemptState {
     fn reset(&mut self, position: usize) {
         self.pc = 0;
         self.position = position;
+        self.current_checkpoint = 0;
         self.captures.fill(None);
         self.registers.fill(RegisterValue::Unset);
         self.undo.clear();
@@ -863,16 +877,92 @@ impl AttemptState {
         Ok(())
     }
 
-    fn push_backtrack(&mut self, pc: usize) -> Result<(), ExecError> {
+    #[cold]
+    #[inline(never)]
+    fn grow_stamps(&mut self, needed: usize) -> Result<(), ExecError> {
+        self.stamps
+            .try_reserve_exact(needed - self.stamps.len())
+            .map_err(|_| ExecError::OutOfMemory)?;
+        self.stamps.resize(needed, 0);
+        Ok(())
+    }
+
+    #[inline]
+    fn ensure_stamps(&mut self) -> Result<(), ExecError> {
+        let needed = self.captures.len() + self.registers.len();
+        if self.stamps.len() < needed {
+            self.grow_stamps(needed)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn allocate_checkpoint(&mut self) -> Result<u32, ExecError> {
+        let checkpoint = self.next_checkpoint;
+        if checkpoint == u32::MAX {
+            return self.compact_checkpoints();
+        }
+        self.next_checkpoint = checkpoint + 1;
+        Ok(checkpoint)
+    }
+
+    /// Reassign dense checkpoint IDs `1..=controls.len()` when the 32-bit
+    /// monotonic counter saturates, preserving every undo entry's prior stamp.
+    #[cold]
+    #[inline(never)]
+    fn compact_checkpoints(&mut self) -> Result<u32, ExecError> {
+        let new_id = u32::try_from(self.controls.len() + 1).map_err(|_| ExecError::OutOfMemory)?;
+        let next_checkpoint = new_id.checked_add(1).ok_or(ExecError::OutOfMemory)?;
+        self.stamps.fill(0);
+        let capture_slots = self.captures.len();
+        let frame_count = self.controls.len();
+        for index in 0..frame_count {
+            let checkpoint = (index + 1) as u32;
+            self.controls[index].checkpoint = checkpoint;
+            let start = self.controls[index].undo_len;
+            let end = self
+                .controls
+                .get(index + 1)
+                .map_or(self.undo.len(), |next| next.undo_len);
+            for entry in &mut self.undo[start..end] {
+                let stamp_slot = match *entry {
+                    Undo::Capture { slot, .. } => usize::from(slot),
+                    Undo::Register { register, .. } => capture_slots + usize::from(register),
+                };
+                let previous_stamp = self.stamps[stamp_slot];
+                match entry {
+                    Undo::Capture { prev_stamp, .. } | Undo::Register { prev_stamp, .. } => {
+                        *prev_stamp = previous_stamp;
+                    }
+                }
+                self.stamps[stamp_slot] = checkpoint;
+            }
+        }
+        self.next_checkpoint = next_checkpoint;
+        Ok(new_id)
+    }
+
+    #[inline]
+    fn push_control(&mut self, kind: ControlKind, position: usize) -> Result<(), ExecError> {
+        if self.current_checkpoint == 0 {
+            self.ensure_stamps()?;
+        }
         self.controls
             .try_reserve(1)
             .map_err(|_| ExecError::OutOfMemory)?;
+        let checkpoint = self.allocate_checkpoint()?;
         self.controls.push(ControlFrame {
-            kind: ControlKind::Split { pc },
-            position: self.position,
+            kind,
+            position,
             undo_len: self.undo.len(),
+            checkpoint,
         });
+        self.current_checkpoint = checkpoint;
         Ok(())
+    }
+
+    fn push_backtrack(&mut self, pc: usize) -> Result<(), ExecError> {
+        self.push_control(ControlKind::Split { pc }, self.position)
     }
 
     fn push_repeat(
@@ -882,34 +972,41 @@ impl AttemptState {
         limit: usize,
         greedy: bool,
     ) -> Result<(), ExecError> {
-        self.controls
-            .try_reserve(1)
-            .map_err(|_| ExecError::OutOfMemory)?;
-        self.controls.push(ControlFrame {
-            kind: ControlKind::Repeat { pc, limit, greedy },
-            position,
-            undo_len: self.undo.len(),
-        });
-        Ok(())
+        self.push_control(ControlKind::Repeat { pc, limit, greedy }, position)
     }
 
     fn push_lookahead(&mut self, negative: bool, target: usize) -> Result<(), ExecError> {
-        self.controls
-            .try_reserve(1)
-            .map_err(|_| ExecError::OutOfMemory)?;
-        self.controls.push(ControlFrame {
-            kind: ControlKind::LookAhead { negative, target },
-            position: self.position,
-            undo_len: self.undo.len(),
-        });
-        Ok(())
+        self.push_control(ControlKind::LookAhead { negative, target }, self.position)
     }
 
+    #[inline]
+    fn sync_current_checkpoint(&mut self) {
+        self.current_checkpoint = self.controls.last().map_or(0, |frame| frame.checkpoint);
+    }
+
+    #[inline]
     fn rollback_to(&mut self, undo_len: usize) {
+        let capture_slots = self.captures.len();
         while self.undo.len() > undo_len {
             match self.undo.pop().expect("undo length was checked") {
-                Undo::Capture { slot, previous } => self.captures[slot] = previous,
-                Undo::Register { register, previous } => self.registers[register] = previous,
+                Undo::Capture {
+                    slot,
+                    prev_stamp,
+                    previous,
+                } => {
+                    let slot = usize::from(slot);
+                    self.captures[slot] = previous;
+                    self.stamps[slot] = prev_stamp;
+                }
+                Undo::Register {
+                    register,
+                    prev_stamp,
+                    previous,
+                } => {
+                    let register = usize::from(register);
+                    self.registers[register] = previous;
+                    self.stamps[capture_slots + register] = prev_stamp;
+                }
             }
         }
     }
@@ -928,12 +1025,14 @@ impl AttemptState {
     ) -> Result<bool, ExecutionStop> {
         loop {
             let Some(frame) = self.controls.pop() else {
+                self.current_checkpoint = 0;
                 return Ok(false);
             };
             self.rollback_to(frame.undo_len);
             self.position = frame.position;
             match frame.kind {
                 ControlKind::Split { pc } => {
+                    self.sync_current_checkpoint();
                     self.pc = pc;
                     return Ok(true);
                 }
@@ -946,10 +1045,15 @@ impl AttemptState {
                     if self.position > limit {
                         let (_, previous) = read_previous_character(input, self.position, unicode)
                             .expect("repeat endpoint follows a character");
+                        let checkpoint = self.allocate_checkpoint()?;
                         self.controls.push(ControlFrame {
                             position: previous,
+                            checkpoint,
                             ..frame
                         });
+                        self.current_checkpoint = checkpoint;
+                    } else {
+                        self.sync_current_checkpoint();
                     }
                     return Ok(true);
                 }
@@ -968,6 +1072,7 @@ impl AttemptState {
                     self.position = next;
                     self.pc = pc;
                     if limit > 1 {
+                        let checkpoint = self.allocate_checkpoint()?;
                         self.controls.push(ControlFrame {
                             kind: ControlKind::Repeat {
                                 pc,
@@ -979,8 +1084,12 @@ impl AttemptState {
                                 greedy: false,
                             },
                             position: next,
+                            checkpoint,
                             ..frame
                         });
+                        self.current_checkpoint = checkpoint;
+                    } else {
+                        self.sync_current_checkpoint();
                     }
                     return Ok(true);
                 }
@@ -991,6 +1100,7 @@ impl AttemptState {
                     negative: true,
                     target,
                 } => {
+                    self.sync_current_checkpoint();
                     self.pc = target;
                     return Ok(true);
                 }
@@ -1021,27 +1131,42 @@ impl AttemptState {
         self.position = frame.position;
         if let Some(outer) = self.controls.last() {
             // Internal alternatives can record the same location at several
-            // nested checkpoints. QuickJS retains only the first old value
-            // needed by the surviving outer transaction.
-            let outer_checkpoint = outer.undo_len;
+            // nested checkpoints. Retain only the first old value for each
+            // location not already recorded in the surviving outer checkpoint,
+            // and transfer its stamp to that outer checkpoint.
+            let outer_checkpoint = outer.checkpoint;
+            self.current_checkpoint = outer_checkpoint;
+            let capture_slots = self.captures.len();
             let old_len = self.undo.len();
             let mut write = frame.undo_len;
             for read in frame.undo_len..old_len {
                 let entry = self.undo[read];
-                if self.undo[outer_checkpoint..write]
-                    .iter()
-                    .copied()
-                    .any(|existing| existing.same_location(entry))
-                {
-                    continue;
+                let (stamp_slot, prev_stamp) = match entry {
+                    Undo::Capture {
+                        slot, prev_stamp, ..
+                    } => (usize::from(slot), prev_stamp),
+                    Undo::Register {
+                        register,
+                        prev_stamp,
+                        ..
+                    } => (capture_slots + usize::from(register), prev_stamp),
+                };
+                if self.stamps[stamp_slot] != outer_checkpoint {
+                    debug_assert!(self.stamps[stamp_slot] >= frame.checkpoint);
+                    debug_assert!(prev_stamp <= outer_checkpoint);
+                    self.stamps[stamp_slot] = outer_checkpoint;
+                    if prev_stamp != outer_checkpoint {
+                        self.undo[write] = entry;
+                        write += 1;
+                    }
                 }
-                self.undo[write] = entry;
-                write += 1;
             }
             self.undo.truncate(write);
         } else {
             // Captures retain their successful values. With no outer control
-            // state, however, their undo records can no longer be observed.
+            // state, however, their undo records can no longer be observed;
+            // existing stamps remain strictly below `next_checkpoint`.
+            self.current_checkpoint = 0;
             self.undo.truncate(frame.undo_len);
         }
         Ok(())
@@ -1068,57 +1193,81 @@ impl AttemptState {
 
         self.rollback_to(frame.undo_len);
         self.controls.truncate(index);
+        self.sync_current_checkpoint();
         self.position = frame.position;
         Ok(())
     }
 
-    fn record_capture(&mut self, slot: usize) -> Result<(), ExecError> {
-        let Some(checkpoint) = self.controls.last().map(|state| state.undo_len) else {
-            return Ok(());
-        };
-        if self.undo[checkpoint..]
-            .iter()
-            .any(|entry| matches!(entry, Undo::Capture { slot: found, .. } if *found == slot))
-        {
-            return Ok(());
-        }
+    #[inline(never)]
+    fn record_capture(&mut self, slot: usize, checkpoint: u32) -> Result<(), ExecError> {
+        debug_assert!(slot <= usize::from(u16::MAX));
         self.undo
             .try_reserve(1)
             .map_err(|_| ExecError::OutOfMemory)?;
+        let prev_stamp = self.stamps[slot];
         self.undo.push(Undo::Capture {
-            slot,
+            slot: slot as u16,
+            prev_stamp,
             previous: self.captures[slot],
         });
+        self.stamps[slot] = checkpoint;
         Ok(())
     }
 
+    #[inline]
     fn set_capture(&mut self, slot: usize, value: Option<usize>) -> Result<(), ExecError> {
-        self.record_capture(slot)?;
+        let checkpoint = self.current_checkpoint;
+        debug_assert_eq!(
+            checkpoint,
+            self.controls.last().map_or(0, |frame| frame.checkpoint)
+        );
+        if checkpoint != 0 && self.stamps[slot] != checkpoint {
+            if self.captures[slot] == value {
+                return Ok(());
+            }
+            self.record_capture(slot, checkpoint)?;
+        }
         self.captures[slot] = value;
         Ok(())
     }
 
-    fn record_register(&mut self, register: usize) -> Result<(), ExecError> {
-        let Some(checkpoint) = self.controls.last().map(|state| state.undo_len) else {
-            return Ok(());
-        };
-        if self.undo[checkpoint..].iter().any(
-            |entry| matches!(entry, Undo::Register { register: found, .. } if *found == register),
-        ) {
-            return Ok(());
-        }
+    #[inline(never)]
+    fn record_register(
+        &mut self,
+        register: usize,
+        stamp_slot: usize,
+        checkpoint: u32,
+    ) -> Result<(), ExecError> {
+        debug_assert!(register <= usize::from(u8::MAX));
         self.undo
             .try_reserve(1)
             .map_err(|_| ExecError::OutOfMemory)?;
+        let prev_stamp = self.stamps[stamp_slot];
         self.undo.push(Undo::Register {
-            register,
+            register: register as u8,
+            prev_stamp,
             previous: self.registers[register],
         });
+        self.stamps[stamp_slot] = checkpoint;
         Ok(())
     }
 
+    #[inline]
     fn set_register(&mut self, register: usize, value: RegisterValue) -> Result<(), ExecError> {
-        self.record_register(register)?;
+        let checkpoint = self.current_checkpoint;
+        debug_assert_eq!(
+            checkpoint,
+            self.controls.last().map_or(0, |frame| frame.checkpoint)
+        );
+        if checkpoint != 0 {
+            let stamp_slot = self.captures.len() + register;
+            if self.stamps[stamp_slot] != checkpoint {
+                if self.registers[register] == value {
+                    return Ok(());
+                }
+                self.record_register(register, stamp_slot, checkpoint)?;
+            }
+        }
         self.registers[register] = value;
         Ok(())
     }
@@ -1387,8 +1536,13 @@ where
             }
             Instruction::ResetCaptures { from, to } => {
                 for capture in *from..=*to {
-                    state.set_capture(usize::from(capture) * 2, None)?;
-                    state.set_capture(usize::from(capture) * 2 + 1, None)?;
+                    let start = usize::from(capture) * 2;
+                    if state.captures[start].is_some() {
+                        state.set_capture(start, None)?;
+                    }
+                    if state.captures[start + 1].is_some() {
+                        state.set_capture(start + 1, None)?;
+                    }
                 }
             }
             Instruction::SetRegister { register, value } => {
@@ -2045,13 +2199,11 @@ mod tests {
         let mut inner = cache.take().unwrap_or_default();
         inner.prepare(1, 1, 0).unwrap();
         inner.push_backtrack(0).unwrap();
-        inner.undo.push(Undo::Capture {
-            slot: 0,
-            previous: None,
-        });
+        inner.set_capture(0, Some(1)).unwrap();
         let buffers = (
             inner.captures.as_ptr(),
             inner.registers.as_ptr(),
+            inner.stamps.as_ptr(),
             inner.undo.as_ptr(),
             inner.controls.as_ptr(),
         );
@@ -2065,6 +2217,7 @@ mod tests {
             (
                 reused.captures.as_ptr(),
                 reused.registers.as_ptr(),
+                reused.stamps.as_ptr(),
                 reused.undo.as_ptr(),
                 reused.controls.as_ptr(),
             ),
@@ -3386,5 +3539,374 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn nested_quantifier_backtracking_restores_every_capture_group() {
+        let cache = ScratchCache::new();
+        for (pattern, input, expected) in [
+            (
+                r"^((a)(b)?|(a)(b)(c))+c$",
+                "ababcc",
+                vec![
+                    Some(0..6),
+                    Some(2..5),
+                    None,
+                    None,
+                    Some(2..3),
+                    Some(3..4),
+                    Some(4..5),
+                ],
+            ),
+            (
+                r"^((a)(b)?|(a)(b)(c))+c$",
+                "ababc",
+                vec![
+                    Some(0..5),
+                    Some(2..4),
+                    Some(2..3),
+                    Some(3..4),
+                    None,
+                    None,
+                    None,
+                ],
+            ),
+            (
+                r"^((a+)(b+)?)+ab$",
+                "aabaaab",
+                vec![Some(0..7), Some(3..5), Some(3..5), None],
+            ),
+            (
+                r"^(?:(a)|(b)|(c)|(d)){2,5}?(a)(b)$",
+                "abcdab",
+                vec![
+                    Some(0..6),
+                    None,
+                    None,
+                    None,
+                    Some(3..4),
+                    Some(4..5),
+                    Some(5..6),
+                ],
+            ),
+            (
+                r"^((a){1,3}(b){0,2}){2}ab$",
+                "aaabbab",
+                vec![Some(0..7), Some(2..5), Some(2..3), Some(4..5)],
+            ),
+            (
+                r"^((a)|(b)){3,4}(c)$",
+                "ababc",
+                vec![Some(0..5), Some(3..4), None, Some(3..4), Some(4..5)],
+            ),
+            (
+                r"^((a)|(b)){3,4}(c)$",
+                "abac",
+                vec![Some(0..4), Some(2..3), Some(2..3), None, Some(3..4)],
+            ),
+        ] {
+            let compiled = compile(pattern, "");
+            let result = execute(&cache, &compiled, &units(input), 0)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                result.captures(),
+                expected.as_slice(),
+                "{pattern} on {input}"
+            );
+        }
+
+        // Many capture groups inside a quantified alternation with backtracking
+        // and scratch reuse across changing group counts.
+        let mut many_pattern = alloc::string::String::from("^(?:");
+        for i in 0..48 {
+            if i > 0 {
+                many_pattern.push('|');
+            }
+            many_pattern.push_str("(a)");
+        }
+        many_pattern.push_str("|(ab))+b$");
+        let many = compile(&many_pattern, "");
+        let result = execute(&cache, &many, &units("ababb"), 0).unwrap().unwrap();
+        let mut expected = vec![None; 50];
+        expected[0] = Some(0..5);
+        expected[49] = Some(2..4);
+        assert_eq!(result.captures(), expected.as_slice());
+
+        // Reuse the larger cached scratch for a smaller pattern and back again.
+        let small = compile(r"^(a|ab)+b$", "");
+        let result = execute(&cache, &small, &units("ababb"), 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.captures(), &[Some(0..5), Some(2..4)]);
+        let result = execute(&cache, &many, &units("aab"), 0).unwrap().unwrap();
+        let mut expected_small = vec![None; 50];
+        expected_small[0] = Some(0..3);
+        expected_small[1] = Some(1..2);
+        assert_eq!(result.captures(), expected_small.as_slice());
+    }
+
+    #[test]
+    fn lookaround_merge_and_rollback_preserve_every_capture_group() {
+        let cache = ScratchCache::new();
+        for (pattern, flags, input, expected) in [
+            // Positive lookahead succeeds with inner split, merges into outer
+            // split, then outer branch fails and must roll back merged captures.
+            (
+                r"^(?:(?=(a|ab)(c|cd))x|ab(c)d)$",
+                "u",
+                "abcd",
+                vec![Some(0..4), None, None, Some(2..3)],
+            ),
+            // Nested positive lookaheads inside a failing outer branch roll back
+            // every inner capture cleanly.
+            (
+                r"^(?:(?=(a)(?=(b|bc)(d))bc)x|ab(c)d)$",
+                "u",
+                "abcd",
+                vec![Some(0..4), None, None, None, Some(2..3)],
+            ),
+            // Nested positive lookaheads that succeed retain every capture from
+            // both outer and inner assertions.
+            (
+                r"^(?=(a)(?=(b|bc)(d))bcd)abcd$",
+                "u",
+                "abcd",
+                vec![Some(0..4), Some(0..1), Some(1..3), Some(3..4)],
+            ),
+            // Top-level positive lookahead (no outer control frame) followed by
+            // backtracking that modifies and rolls back subsequent captures.
+            (
+                r"^(?=(a|ab))\1(?:(c)x|(c)d)$",
+                "u",
+                "acd",
+                vec![Some(0..3), Some(0..1), None, Some(1..2)],
+            ),
+            // Quantified positive lookahead rewriting captures across iterations
+            // and rolling back when the final suffix forces an alternate branch.
+            (
+                r"^(?:(?=(ab|a))\1|a)+b$",
+                "u",
+                "aabb",
+                vec![Some(0..4), Some(1..3)],
+            ),
+            (
+                r"^(?:(?=(ab|a))\1|a)+b$",
+                "u",
+                "aab",
+                vec![Some(0..3), None],
+            ),
+            // Negative lookahead inside outer split discards its inner captures
+            // whether it rejects or succeeds.
+            (
+                r"^(?:(?!(a)(b)c)(a)b|(a)(b)c)$",
+                "u",
+                "abc",
+                vec![Some(0..3), None, None, None, Some(0..1), Some(1..2)],
+            ),
+            // Positive lookbehind merged into outer split, then rolled back on
+            // outer failure.
+            (
+                r"^ab(?:(?<=(a)(b))x|(c))$",
+                "u",
+                "abc",
+                vec![Some(0..3), None, None, Some(2..3)],
+            ),
+        ] {
+            let compiled = compile(pattern, flags);
+            let result = execute(&cache, &compiled, &units(input), 0)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                result.captures(),
+                expected.as_slice(),
+                "{pattern} on {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeat_checkpoint_reuse_and_branch_rollback_restore_every_capture() {
+        let cache = ScratchCache::new();
+        for (pattern, input, expected) in [
+            // Greedy ClassRepeat pops and re-pushes at the same control depth
+            // repeatedly; captures after it must roll back on every retry.
+            (
+                r"^([ab]+)(b)(a)?b$",
+                "ababab",
+                vec![Some(0..6), Some(0..3), Some(3..4), Some(4..5)],
+            ),
+            (
+                r"^([ab]+)(b)(a)?b$",
+                "abaabb",
+                vec![Some(0..6), Some(0..4), Some(4..5), None],
+            ),
+            (
+                r"^([ab]+)(?:(b)(c)x|(b)(a))b$",
+                "ababab",
+                vec![Some(0..6), Some(0..3), None, None, Some(3..4), Some(4..5)],
+            ),
+            // Lazy ClassRepeat pops and re-pushes at the same control depth
+            // while expanding forward.
+            (
+                r"^([ab]+?)(?:(b)(c)x|(b)(a))b$",
+                "aaabab",
+                vec![Some(0..6), Some(0..3), None, None, Some(3..4), Some(4..5)],
+            ),
+            (
+                r"^(?:([ab]+)(b)x|([ab]+)(a))$",
+                "ababa",
+                vec![Some(0..5), None, None, Some(0..4), Some(4..5)],
+            ),
+        ] {
+            let compiled = compile(pattern, "");
+            let unoptimized = crate::compiler::compile_unoptimized(&units(pattern), &[]);
+            let result = execute(&cache, &compiled, &units(input), 0)
+                .unwrap()
+                .unwrap();
+            let reference = execute(&ScratchCache::new(), &unoptimized, &units(input), 0)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                result.captures(),
+                expected.as_slice(),
+                "{pattern} on {input}"
+            );
+            assert_eq!(result, reference, "{pattern} on {input}");
+        }
+    }
+
+    #[test]
+    fn undo_stamps_deduplicate_merge_and_compact_on_checkpoint_wraparound() {
+        // 1. Multi-level positive lookahead merge into an outer frame that
+        // already recorded some of the same slots, above a grandparent frame.
+        let mut state = AttemptState::new(3, 2, 0).unwrap();
+        // Grandparent G: records capture slot 0 (None -> Some(10))
+        state.push_backtrack(10).unwrap();
+        let grandparent_id = state.controls.last().unwrap().checkpoint;
+        state.set_capture(0, Some(10)).unwrap();
+        assert_eq!(state.undo.len(), 1);
+
+        // Parent A: records slot 2 (None -> Some(20)) and register 0 (Unset -> Counter(1))
+        state.push_backtrack(20).unwrap();
+        let parent_id = state.controls.last().unwrap().checkpoint;
+        state.set_capture(2, Some(20)).unwrap();
+        state.set_capture(2, Some(21)).unwrap(); // same checkpoint: must not push
+        state.set_register(0, RegisterValue::Counter(1)).unwrap();
+        state.set_register(0, RegisterValue::Counter(2)).unwrap(); // same checkpoint: must not push
+        assert_eq!(state.undo.len(), 3);
+
+        // LookAhead L above A (target = 51 -> end pc = 50):
+        // Modifies slot 0 (in G, not A), slot 2 (already in A), slot 4 (fresh),
+        // register 0 (already in A), register 1 (fresh).
+        state.push_lookahead(false, 51).unwrap();
+        state.set_capture(0, Some(30)).unwrap();
+        state.set_capture(2, Some(32)).unwrap();
+        state.set_capture(4, Some(34)).unwrap();
+        state.set_register(0, RegisterValue::Counter(3)).unwrap();
+        state.set_register(1, RegisterValue::Position(99)).unwrap();
+
+        // Nested Split S inside L modifies the same slots again.
+        state.push_backtrack(40).unwrap();
+        state.set_capture(0, Some(40)).unwrap();
+        state.set_capture(2, Some(42)).unwrap();
+        state.set_capture(4, Some(44)).unwrap();
+        state.set_register(0, RegisterValue::Counter(4)).unwrap();
+        state.set_register(1, RegisterValue::Position(100)).unwrap();
+
+        // Merge L (and inner S) into A.
+        state.finish_positive_lookahead(50).unwrap();
+        assert_eq!(state.controls.len(), 2);
+        // A already had slot 2 & reg 0; merge adds only slot 0, slot 4, reg 1 (total 1 + 2 + 3 = 6).
+        assert_eq!(state.undo.len(), 6);
+        assert_eq!(state.stamps[0], parent_id);
+        assert_eq!(state.stamps[2], parent_id);
+        assert_eq!(state.stamps[4], parent_id);
+        assert_eq!(state.stamps[state.captures.len()], parent_id);
+        assert_eq!(state.stamps[state.captures.len() + 1], parent_id);
+
+        // Subsequent writes under A must deduplicate in O(1) without growing undo.
+        state.set_capture(0, Some(50)).unwrap();
+        state.set_capture(2, Some(52)).unwrap();
+        state.set_capture(4, Some(54)).unwrap();
+        state.set_register(0, RegisterValue::Counter(5)).unwrap();
+        state.set_register(1, RegisterValue::Position(101)).unwrap();
+        assert_eq!(state.undo.len(), 6);
+
+        // Roll back A: slot 0 reverts to G's Some(10) and stamp reverts to grandparent_id;
+        // slot 2, slot 4, reg 0, reg 1 revert to None / Unset.
+        let parent_frame = state.controls.pop().unwrap();
+        state.rollback_to(parent_frame.undo_len);
+        state.sync_current_checkpoint();
+        assert_eq!(state.captures[0], Some(10));
+        assert_eq!(state.captures[2], None);
+        assert_eq!(state.captures[4], None);
+        assert_eq!(state.registers[0], RegisterValue::Unset);
+        assert_eq!(state.registers[1], RegisterValue::Unset);
+        assert_eq!(state.stamps[0], grandparent_id);
+        // Writing slot 0 again under G must still deduplicate.
+        state.set_capture(0, Some(60)).unwrap();
+        assert_eq!(state.undo.len(), 1);
+        // Roll back G: slot 0 reverts to None.
+        let grandparent_frame = state.controls.pop().unwrap();
+        state.rollback_to(grandparent_frame.undo_len);
+        state.sync_current_checkpoint();
+        assert_eq!(state.captures[0], None);
+        assert!(state.undo.is_empty());
+
+        // 2. Checkpoint counter wraparound compacts active frames and stamps.
+        state.next_checkpoint = u32::MAX - 1;
+        state.push_backtrack(1).unwrap();
+        assert_eq!(state.controls[0].checkpoint, u32::MAX - 1);
+        state.set_capture(0, Some(1)).unwrap();
+        state.set_register(0, RegisterValue::Counter(7)).unwrap();
+        // Next push hits u32::MAX and triggers compact_checkpoints().
+        state.push_backtrack(2).unwrap();
+        assert_eq!(state.controls[0].checkpoint, 1);
+        assert_eq!(state.controls[1].checkpoint, 2);
+        assert_eq!(state.next_checkpoint, 3);
+        state.set_capture(0, Some(2)).unwrap();
+        state.set_capture(0, Some(3)).unwrap(); // deduplicates under compacted id 2
+        assert_eq!(state.undo.len(), 3);
+        let f2 = state.controls.pop().unwrap();
+        state.rollback_to(f2.undo_len);
+        state.sync_current_checkpoint();
+        assert_eq!(state.captures[0], Some(1));
+        assert_eq!(state.stamps[0], 1);
+        state.set_capture(0, Some(4)).unwrap(); // deduplicates under compacted id 1
+        assert_eq!(state.undo.len(), 2);
+        let f1 = state.controls.pop().unwrap();
+        state.rollback_to(f1.undo_len);
+        state.sync_current_checkpoint();
+        assert_eq!(state.captures[0], None);
+        assert_eq!(state.registers[0], RegisterValue::Unset);
+
+        // Wraparound with empty control stack resets cleanly.
+        state.next_checkpoint = u32::MAX;
+        state.push_backtrack(3).unwrap();
+        assert_eq!(state.controls[0].checkpoint, 1);
+        assert_eq!(state.next_checkpoint, 2);
+    }
+
+    #[test]
+    fn non_backtracking_matches_do_not_allocate_undo_stamps() {
+        let cache = ScratchCache::new();
+        let mut pattern = alloc::string::String::new();
+        for i in 0..32 {
+            pattern.push_str(&format!("(?<g{i}>a)"));
+        }
+        let compiled = compile(&pattern, "d");
+        let input = units(&"a".repeat(32));
+        let result = execute(&cache, &compiled, &input, 0).unwrap().unwrap();
+        assert_eq!(result.captures().len(), 33);
+        assert_eq!(result.capture(0), Some(&(0..32)));
+        assert_eq!(result.capture(32), Some(&(31..32)));
+
+        let spare = cache.spare.borrow();
+        let state = spare.as_ref().unwrap();
+        assert_eq!(state.stamps.capacity(), 0);
+        assert_eq!(state.undo.capacity(), 0);
+        assert_eq!(state.controls.capacity(), 0);
+        assert!(size_of::<Undo>() <= size_of::<Option<usize>>() + 8);
     }
 }
