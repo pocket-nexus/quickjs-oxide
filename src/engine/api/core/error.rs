@@ -4,7 +4,7 @@ use std::fmt;
 
 use super::value::Value;
 use crate::engine::api::error::Error;
-use crate::engine::compiler::register::LowerError;
+use crate::engine::compiler::backend::LowerError;
 use crate::engine::value::JsStringError;
 
 /// Why an API call failed.

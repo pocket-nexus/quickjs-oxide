@@ -5,12 +5,10 @@ use oxide_core::{Runtime, RuntimeOptions, Value};
 
 use super::{lower_script, run_tests::run_on_core};
 use crate::engine::api::image::compile_script_image;
-use crate::engine::compiler::compile_unlinked_script;
 
 fn ops(source: &str) -> Vec<Opcode> {
-    let script = compile_unlinked_script(source).unwrap();
     let mut runtime = Runtime::new(RuntimeOptions::default()).unwrap();
-    let root = lower_script(&mut runtime, &script).unwrap().root;
+    let root = lower_script(&mut runtime, source).unwrap().root;
     let function = runtime.code().get(root).children[0];
     runtime
         .code()

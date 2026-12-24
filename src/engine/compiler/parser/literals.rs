@@ -1,29 +1,22 @@
-//! Primary expressions and array literals.
+//! Primary expressions and array literals emitting Register HIR directly.
 
-use crate::engine::api::error::Error;
-use crate::engine::api::error::ErrorKind;
-use crate::engine::api::error::NativeErrorMessage;
-use crate::engine::code::bytecode::Instruction;
-use crate::engine::code::function::metadata::EvalKind;
-use crate::engine::code::function::metadata::FunctionKind as BytecodeFunctionKind;
-use crate::engine::compiler::lexer::Keyword;
-use crate::engine::compiler::lexer::LexicalGoal;
-use crate::engine::compiler::lexer::NumberKind;
-use crate::engine::compiler::lexer::Punctuator;
-use crate::engine::compiler::lexer::Span;
-use crate::engine::compiler::lexer::TokenKind;
-use crate::engine::compiler::model::ir::IdentifierAccess;
-use crate::engine::compiler::model::ir::IrConstant;
-use crate::engine::compiler::model::ir::function::FunctionKind;
-use crate::engine::compiler::parser::diagnostics::IdentifierContext;
-use num_traits::ToPrimitive;
-
+use crate::engine::api::error::{Error, ErrorKind, NativeErrorMessage};
+use crate::engine::compiler::hir::{
+    ExecutionKind, FunctionKind, HirConstant, HirOp, IdentAccess, UnaryOp, VReg,
+};
+use crate::engine::compiler::lexer::{
+    Keyword, LexicalGoal, NumberKind, NumericRadix, Punctuator, Span, TokenKind,
+};
 use crate::engine::compiler::parser::context::Parser;
-use crate::engine::compiler::parser::diagnostics::source_offset;
-use crate::engine::compiler::parser::diagnostics::strict_reserved_identifier;
+use crate::engine::compiler::parser::diagnostics::{
+    IdentifierContext, source_offset, strict_reserved_identifier,
+};
 use crate::engine::compiler::pseudo_binding::THIS_LOCAL_NAME;
-use crate::engine::value::JsString;
-use crate::engine::value::PrimitiveValue as Value;
+use crate::engine::compiler::stack_guard::ParserStackFrame;
+use crate::engine::value::bigint::JsBigInt;
+use crate::engine::value::{JsString, PrimitiveValue as Value};
+use num_bigint::BigUint;
+use num_traits::ToPrimitive;
 use std::borrow::Cow;
 use std::rc::Rc;
 
@@ -32,12 +25,6 @@ impl<'source> Parser<'source> {
         &mut self,
         import_call_allowed: bool,
     ) -> Result<(), Error> {
-        // QuickJS initially tokenizes a leading slash as `/` or `/=`, then
-        // rewinds from `js_parse_postfix_expr` once the grammar has proved
-        // that the current position requires a PrimaryExpression.  Keep the
-        // same parser-owned decision here: operator parsing consumes genuine
-        // division before it can reach this function, while a slash which is
-        // asked to begin an operand is rescanned as one complete RegExp token.
         if matches!(
             self.current().kind,
             TokenKind::Punctuator(Punctuator::Divide | Punctuator::DivideAssign)
@@ -49,31 +36,35 @@ impl<'source> Parser<'source> {
         match token.kind {
             TokenKind::Keyword(Keyword::Null) => {
                 self.advance()?;
-                self.emit_instruction(Instruction::Null)?;
+                self.emit_null();
             }
             TokenKind::Keyword(Keyword::False) => {
                 self.advance()?;
-                self.emit_instruction(Instruction::PushFalse)?;
+                self.emit_bool(false);
             }
             TokenKind::Keyword(Keyword::True) => {
                 self.advance()?;
-                self.emit_instruction(Instruction::PushTrue)?;
+                self.emit_bool(true);
             }
             TokenKind::Keyword(Keyword::This) => {
                 self.advance()?;
                 if self.current_ir().derived_class_constructor
-                    || matches!(
-                        self.current_ir().kind,
-                        FunctionKind::Arrow | FunctionKind::Eval(EvalKind::Direct)
-                    )
+                    || matches!(self.current_ir().kind, FunctionKind::Arrow)
                 {
-                    self.emit_identifier(
-                        self.pseudo_name(THIS_LOCAL_NAME),
+                    let name = self.pseudo_name(THIS_LOCAL_NAME);
+                    let scope = self.current_ir().context.current_scope;
+                    let (_, dst) = self.emit_unresolved_ident(
+                        name,
                         token.span,
-                        IdentifierAccess::Get,
+                        scope,
+                        IdentAccess::Get,
+                        VReg::NONE,
+                        VReg::NONE,
+                        None,
                     )?;
+                    self.push_val(dst);
                 } else {
-                    self.emit_instruction(Instruction::PushThis)?;
+                    self.emit_push_at(HirOp::This, None);
                 }
             }
             TokenKind::Number(number) => {
@@ -132,8 +123,7 @@ impl<'source> Parser<'source> {
                     IdentifierContext::Reference,
                 )?;
                 self.advance()?;
-                let operation = self.emit_identifier(name, token.span, IdentifierAccess::Get)?;
-                self.current_ir_mut().context.last_identifier_reference = Some(operation);
+                self.emit_ident_get(name, token.span, None)?;
             }
             TokenKind::Keyword(Keyword::Function) => {
                 self.parse_function_expression()?;
@@ -165,7 +155,7 @@ impl<'source> Parser<'source> {
             TokenKind::Keyword(Keyword::Yield)
                 if matches!(
                     self.current_ir().execution_kind,
-                    BytecodeFunctionKind::Generator | BytecodeFunctionKind::AsyncGenerator
+                    ExecutionKind::Generator | ExecutionKind::AsyncGenerator
                 ) =>
             {
                 return Err(self.syntax_here("unexpected token in expression: 'yield'"));
@@ -178,22 +168,6 @@ impl<'source> Parser<'source> {
                     keyword.as_str()
                 )));
             }
-            TokenKind::Keyword(
-                keyword @ (Keyword::If
-                | Keyword::For
-                | Keyword::Else
-                | Keyword::In
-                | Keyword::Case
-                | Keyword::Default
-                | Keyword::Catch
-                | Keyword::Finally
-                | Keyword::Debugger),
-            ) => {
-                return Err(self.syntax_here(format!(
-                    "unexpected token in expression: '{}'",
-                    keyword.as_str()
-                )));
-            }
             TokenKind::Keyword(keyword) => {
                 return Err(self.syntax_here(format!(
                     "unexpected token in expression: '{}'",
@@ -201,10 +175,6 @@ impl<'source> Parser<'source> {
                 )));
             }
             TokenKind::RegExp(literal) => {
-                // Pinned QuickJS calls `compile_regexp` before advancing to the
-                // next token. Preserve that diagnostic precedence and retain
-                // the resulting program in immutable bytecode so evaluation
-                // only allocates a fresh branded object.
                 let pattern_start = token
                     .span
                     .start
@@ -233,14 +203,11 @@ impl<'source> Parser<'source> {
                     let message = oxide_regexp::javascript_compile_error_message(&error).to_owned();
                     Error::new(kind, message).with_span(token.span)
                 })?;
-                let constant = self.add_constant(IrConstant::RegExp {
+                let constant = self.add_constant(HirConstant::RegExp {
                     pattern,
                     program: Rc::new(program),
                 })?;
-                self.emit_instruction_at(
-                    Instruction::RegExp(constant),
-                    source_offset(token.span)?,
-                )?;
+                self.emit_push_at(HirOp::NewRegExp(constant), Some(source_offset(token.span)?));
                 self.advance()?;
             }
             TokenKind::PrivateIdentifier(identifier) => {
@@ -258,9 +225,6 @@ impl<'source> Parser<'source> {
                     punctuator.as_str()
                 )));
             }
-            // QuickJS gives a raw NUL token an empty printable spelling. Do
-            // not embed the byte itself in the diagnostic: the later native
-            // error C-string boundary would truncate the closing quote.
             TokenKind::RawAscii(0) | TokenKind::Eof => {
                 return Err(self.syntax_here("unexpected token in expression: ''"));
             }
@@ -288,11 +252,6 @@ impl<'source> Parser<'source> {
         Ok(())
     }
 
-    /// Lower an Array literal with the same three phases as QuickJS
-    /// `js_parse_array_literal`: a dense prefix carried by `ArrayFrom`, fixed
-    /// post-prefix elements defined by atom, then a dynamic-index tail for
-    /// holes and spread.  Element grammar always admits `in`, even when the
-    /// literal occurs in an enclosing ExpressionNoIn.
     pub(in crate::engine::compiler) fn parse_array_literal(&mut self) -> Result<(), Error> {
         const DENSE_PREFIX_LIMIT: u32 = 32;
         const MAX_STATIC_INDEX: u32 = i32::MAX as u32;
@@ -301,30 +260,27 @@ impl<'source> Parser<'source> {
             return Err(self.syntax_here("expecting '['"));
         }
         self.advance_expression_start()?;
+        let mut prefix_vals: Vec<VReg> = Vec::new();
         let mut index = 0_u32;
 
-        // QuickJS keeps the common small dense case entirely on the operand
-        // stack and lets one ArrayFrom operation consume the prefix values.
         while !self.is_punctuator(Punctuator::RightBracket) && index < DENSE_PREFIX_LIMIT {
             if self.is_punctuator(Punctuator::Comma) || self.is_punctuator(Punctuator::Ellipsis) {
                 break;
             }
             self.parse_assignment_allow_in()?;
+            let v = self.pop_val()?;
+            prefix_vals.push(v);
             index += 1;
             if self.is_punctuator(Punctuator::Comma) {
                 self.advance_expression_start()?;
-                // A comma immediately before `]` is trailing, not a hole.
             } else if !self.is_punctuator(Punctuator::RightBracket) {
                 self.expect_punctuator(Punctuator::RightBracket)?;
             }
         }
-        self.emit_instruction(Instruction::ArrayFrom(u16::try_from(index).map_err(
-            |_| Error::internal("dense Array literal prefix does not fit u16"),
-        )?))?;
+        self.record_compat_extra(prefix_vals.len().max(1));
+        let range = self.current_ir_mut().hir.push_args(&prefix_vals);
+        let (_, arr) = self.emit_val_op_at(HirOp::NewArray(range), None);
 
-        // Holes and elements after the dense prefix retain the Array on the
-        // stack. A final hole needs an explicit length write because no later
-        // indexed definition extends the exotic length for it.
         let mut need_length = false;
         while !self.is_punctuator(Punctuator::RightBracket) && index < MAX_STATIC_INDEX {
             if self.is_punctuator(Punctuator::Ellipsis) {
@@ -333,16 +289,16 @@ impl<'source> Parser<'source> {
             need_length = true;
             if !self.is_punctuator(Punctuator::Comma) {
                 self.parse_assignment_allow_in()?;
-                let key = self.add_constant(IrConstant::Primitive(Value::String(
+                let val = self.pop_val()?;
+                let key = self.add_constant(HirConstant::Primitive(Value::String(
                     JsString::try_from_utf8(&index.to_string())?,
                 )))?;
-                self.emit_instruction(Instruction::DefineField(key))?;
+                self.emit_void_at(HirOp::DefineField { obj: arr, name: key, val }, None);
                 need_length = false;
             }
             index += 1;
             if self.is_punctuator(Punctuator::Comma) {
                 self.advance_expression_start()?;
-                // Continue with the next element or trailing hole.
             } else if !self.is_punctuator(Punctuator::RightBracket) {
                 self.expect_punctuator(Punctuator::RightBracket)?;
             }
@@ -350,43 +306,76 @@ impl<'source> Parser<'source> {
 
         if self.is_punctuator(Punctuator::RightBracket) {
             if need_length {
-                let length = self.add_constant(IrConstant::Primitive(Value::String(
+                let length = self.add_constant(HirConstant::Primitive(Value::String(
                     JsString::from_static("length"),
                 )))?;
-                self.emit_instruction(Instruction::Dup)?;
-                self.emit_instruction(Instruction::PushI32(
-                    i32::try_from(index)
-                        .map_err(|_| Error::internal("Array literal index does not fit i32"))?,
-                ))?;
-                self.emit_instruction(Instruction::PutField(length))?;
+                let (_, len_val) = self.emit_val_op_at(
+                    HirOp::ConstInt(
+                        i32::try_from(index)
+                            .map_err(|_| Error::internal("Array literal index does not fit i32"))?,
+                    ),
+                    None,
+                );
+                self.emit_void_at(
+                    HirOp::PutField {
+                        obj: arr,
+                        name: length,
+                        val: len_val,
+                    },
+                    None,
+                );
             }
             self.expect_punctuator(Punctuator::RightBracket)?;
+            self.push_val(arr);
             self.anonymous_function_definition = None;
             return Ok(());
         }
 
-        // A spread, or the static-index boundary, switches to a runtime index
-        // kept immediately above the Array. DefineArrayEl and Append preserve
-        // both operands so the parser can continue without synthetic locals.
-        self.emit_instruction(Instruction::PushI32(
-            i32::try_from(index)
-                .map_err(|_| Error::internal("Array literal index does not fit i32"))?,
-        ))?;
+        let (_, mut cur_idx) = self.emit_val_op_at(
+            HirOp::ConstInt(
+                i32::try_from(index)
+                    .map_err(|_| Error::internal("Array literal index does not fit i32"))?,
+            ),
+            None,
+        );
         while !self.is_punctuator(Punctuator::RightBracket) {
             if self.is_punctuator(Punctuator::Ellipsis) {
                 self.advance_expression_start()?;
                 self.parse_assignment_allow_in()?;
-                self.emit_instruction(Instruction::Append)?;
+                let src = self.pop_val()?;
+                let (_, next_idx) = self.emit_val_op_at(
+                    HirOp::AppendSpread {
+                        arr,
+                        idx: cur_idx,
+                        src,
+                    },
+                    None,
+                );
+                cur_idx = next_idx;
             } else {
                 need_length = true;
                 if !self.is_punctuator(Punctuator::Comma) {
                     self.parse_assignment_allow_in()?;
-                    self.emit_instruction(Instruction::DefineArrayEl)?;
+                    let val = self.pop_val()?;
+                    self.emit_void_at(
+                        HirOp::DefineElem {
+                            obj: arr,
+                            key: cur_idx,
+                            val,
+                        },
+                        None,
+                    );
                     need_length = false;
                 }
-                self.emit_instruction(Instruction::Inc)?;
+                let (_, next_idx) = self.emit_val_op_at(
+                    HirOp::Unary {
+                        op: UnaryOp::Inc,
+                        src: cur_idx,
+                    },
+                    None,
+                );
+                cur_idx = next_idx;
             }
-
             if !self.is_punctuator(Punctuator::Comma) {
                 break;
             }
@@ -394,31 +383,28 @@ impl<'source> Parser<'source> {
         }
 
         if need_length {
-            let length = self.add_constant(IrConstant::Primitive(Value::String(
+            let length = self.add_constant(HirConstant::Primitive(Value::String(
                 JsString::from_static("length"),
             )))?;
-            self.emit_instruction(Instruction::Dup1)?;
-            self.emit_instruction(Instruction::PutField(length))?;
-        } else {
-            self.emit_instruction(Instruction::Drop)?;
+            self.emit_void_at(
+                HirOp::PutField {
+                    obj: arr,
+                    name: length,
+                    val: cur_idx,
+                },
+                None,
+            );
         }
         self.expect_punctuator(Punctuator::RightBracket)?;
+        self.push_val(arr);
         self.anonymous_function_definition = None;
         Ok(())
     }
 }
 
-use crate::engine::compiler::lexer::NumericRadix;
-use crate::engine::compiler::stack_guard::ParserStackFrame;
-use crate::engine::value::bigint::JsBigInt;
-use num_bigint::BigUint;
-
 pub(in crate::engine::compiler) fn parse_number(
     number: &crate::engine::compiler::lexer::NumberLiteral<'_>,
 ) -> Result<Value, String> {
-    // Ordinary integer tokens can be converted without either a temporary
-    // separator-free String or BigUint allocation. Overflow keeps the exact
-    // arbitrary-precision fallback used for IEEE-754 rounding.
     let integer = match number.kind {
         NumberKind::Integer(radix) => Some(radix_digits(number.raw, radix)),
         NumberKind::LegacyOctal => Some((number.raw, 8)),
@@ -460,9 +446,6 @@ pub(in crate::engine::compiler) fn parse_number(
     Ok(Value::number(value))
 }
 
-/// Mirrors the token switch in QuickJS 2026-06-04 `js_parse_directives`.
-/// Its observable ASI behavior is intentionally narrower than a generic
-/// "can this token continue an expression" test.
 pub(in crate::engine::compiler) fn parse_radix_literal(
     raw: &str,
     radix: NumericRadix,
@@ -480,8 +463,6 @@ fn radix_digits(raw: &str, radix: NumericRadix) -> (&str, u32) {
     }
 }
 
-/// Called only for lexer-validated tokens; separators already have their
-/// placement checked. Invalid digits or u64 overflow take the old fallback.
 fn small_integer(digits: &str, radix: u32) -> Option<u64> {
     let mut value = 0u64;
     let mut any_digit = false;

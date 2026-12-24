@@ -1,19 +1,15 @@
-//! Abrupt completion and parser control regions.
+//! Abrupt completion and parser control regions emitting Register HIR.
 
 use crate::engine::api::error::Error;
-use crate::engine::api::error::ErrorKind;
-use crate::engine::code::bytecode::Instruction;
-use crate::engine::code::function::metadata::FunctionKind as BytecodeFunctionKind;
-use crate::engine::compiler::lexer::Span;
-use crate::engine::compiler::lexer::TokenKind;
-use crate::engine::compiler::model::ir::IrConstant;
+use crate::engine::compiler::hir::{
+    BlockId, ExecutionKind, HirConstant, HirOp, HirTerminator, IterVar, RegionId, RetVar, VReg,
+    VRegRange,
+};
+use crate::engine::compiler::lexer::{Span, TokenKind};
 use crate::engine::compiler::model::scope::ScopeId;
-use crate::engine::compiler::parser::context::BreakControlContext;
-use crate::engine::compiler::parser::context::BreakControlKind;
-use crate::engine::compiler::parser::context::Parser;
+use crate::engine::compiler::parser::context::{BreakControlContext, BreakControlKind, Parser};
 use crate::engine::compiler::parser::diagnostics::source_offset;
-use crate::engine::value::JsString;
-use crate::engine::value::PrimitiveValue as Value;
+use crate::engine::value::{JsString, PrimitiveValue as Value};
 
 impl<'source> Parser<'source> {
     pub(in crate::engine::compiler) fn parse_loop_jump_statement(
@@ -67,75 +63,76 @@ impl<'source> Parser<'source> {
                 "break must be inside loop or switch"
             }));
         };
-        let source_depth = self.current_ir().context.stack_depth;
+
         let current_scope = self.current_ir().context.current_scope;
-        let (target_scope, entry_depth, crossed_controls) = {
+        let saved_region = self.current_region();
+        let (target_scope, dest_block, crossed_controls) = {
             let controls = &self.current_ir().context.break_controls;
             let target_control = &controls[target];
-            let crossed_controls = controls[target + 1..]
+            let dest_block = if is_continue {
+                target_control.continue_block
+            } else {
+                target_control.break_block
+            };
+            let crossed = controls[target + 1..]
                 .iter()
-                .enumerate()
                 .rev()
-                .map(|(offset, control)| {
+                .map(|c| {
                     (
-                        target + 1 + offset,
-                        control.kind,
-                        control.scope,
-                        control.drop_count,
+                        c.kind,
+                        c.scope,
+                        c.outer_region,
+                        c.iter_var,
+                        c.finally_target,
+                        c.has_finally,
                     )
                 })
                 .collect::<Vec<_>>();
-            (
-                target_control.scope,
-                target_control.entry_depth,
-                crossed_controls,
-            )
+            (target_control.scope, dest_block, crossed)
         };
+        if dest_block == BlockId::NONE {
+            return Err(Error::internal("break/continue target block was not allocated"));
+        }
+
         let mut cleanup_scope = current_scope;
-        for (control_index, control_kind, control_scope, drop_count) in crossed_controls {
+        for (kind, control_scope, outer_region, iter_var, finally_target, has_finally) in
+            crossed_controls
+        {
             self.emit_scope_closures(cleanup_scope, control_scope)?;
             cleanup_scope = control_scope;
-            match control_kind {
+            match kind {
                 BreakControlKind::TryFinally => {
-                    if drop_count != 1 {
-                        return Err(Error::internal(
-                            "try/finally control has the wrong catch-marker depth",
-                        ));
+                    // Transition out of this try's catch region before calling finally.
+                    let cont_bb = self.alloc_block_in(outer_region);
+                    self.seal_with_goto(cont_bb, &[]);
+                    self.switch_to_block(cont_bb);
+                    if has_finally
+                        && let Some((fin_bb, ret_var)) = finally_target
+                    {
+                        let after_fin = self.alloc_block_in(outer_region);
+                        self.terminate(
+                            HirTerminator::Gosub {
+                                target: fin_bb,
+                                ret_var,
+                                ret_block: after_fin,
+                            },
+                            None,
+                        );
+                        self.switch_to_block(after_fin);
                     }
-                    self.emit_instruction(Instruction::DropCatch)?;
-                    self.emit_instruction(Instruction::Undefined)?;
-                    let gosub = self.emit_instruction(Instruction::Gosub(u32::MAX))?;
-                    self.current_ir_mut().context.break_controls[control_index]
-                        .finally_gosubs
-                        .push(gosub);
-                    self.emit_instruction(Instruction::Drop)?;
                 }
                 BreakControlKind::FinallyBody => {
-                    if drop_count != 2 {
-                        return Err(Error::internal(
-                            "finally-body control has the wrong cleanup depth",
-                        ));
-                    }
-                    // The typed return-address value is at TOS and must never
-                    // pass through the ordinary JavaScript-value Drop path.
-                    self.emit_instruction(Instruction::DropGosub)?;
-                    self.emit_instruction(Instruction::Drop)?;
+                    // Leaving a finally body overrides its pending completion;
+                    // no stack drop needed because `ret_var` is a local slot.
                 }
-                BreakControlKind::ForOf => {
-                    if drop_count != 3 {
-                        return Err(Error::internal(
-                            "for-of control has the wrong iterator-record depth",
-                        ));
-                    }
-                    self.emit_instruction(Instruction::IteratorClose)?;
-                }
-                BreakControlKind::DestructuringIterator => {
-                    if drop_count != 3 {
-                        return Err(Error::internal(
-                            "destructuring control has the wrong iterator-record depth",
-                        ));
-                    }
-                    self.emit_instruction(Instruction::IteratorClose)?;
+                BreakControlKind::ForOf | BreakControlKind::DestructuringIterator => {
+                    let iter = iter_var.ok_or_else(|| {
+                        Error::internal("for-of/destructuring control missing iterator var")
+                    })?;
+                    let close_bb = self.alloc_block_in(outer_region);
+                    self.seal_with_goto(close_bb, &[]);
+                    self.switch_to_block(close_bb);
+                    self.emit_void_at(HirOp::IterClose(iter), None);
                 }
                 BreakControlKind::ForOfAssignmentFragment => {
                     return Err(Error::internal(
@@ -145,57 +142,54 @@ impl<'source> Parser<'source> {
                 BreakControlKind::RegularStatement
                 | BreakControlKind::Loop
                 | BreakControlKind::ForIn
-                | BreakControlKind::Switch => {
-                    for _ in 0..drop_count {
-                        self.emit_instruction(Instruction::Drop)?;
-                    }
-                }
+                | BreakControlKind::Switch => {}
             }
         }
         self.emit_scope_closures(cleanup_scope, target_scope)?;
-        self.require_stack_depth(entry_depth, "break/continue cleanup")?;
-        let jump = self.emit_instruction(Instruction::Goto(u32::MAX))?;
-        let control = self
-            .current_ir_mut()
-            .context
-            .break_controls
-            .get_mut(target)
-            .ok_or_else(|| Error::internal("break control disappeared while emitting jump"))?;
-        if is_continue {
-            control.continue_jumps.push(jump);
-        } else {
-            control.break_jumps.push(jump);
-        }
+        self.seal_with_goto(dest_block, &[]);
+
         if label_name.is_some() {
             self.advance()?;
         }
         self.consume_statement_terminator()?;
-        // The emitted jump is terminal, but parsing continues linearly so a
-        // later case body or ordinary unreachable statement must retain the
-        // enclosing control's fallthrough stack shape.
-        self.current_ir_mut().context.stack_depth = source_depth;
+        // Continue parsing unreachable trailing statements inside the original region.
+        let dead = self.alloc_block_in(saved_region);
+        self.switch_to_block(dead);
         Ok(())
     }
 
     pub(in crate::engine::compiler) fn push_loop_control(
         &mut self,
-        entry_depth: usize,
         label_name: Option<String>,
+        break_block: BlockId,
+        continue_block: BlockId,
     ) {
-        self.push_break_control(BreakControlKind::Loop, label_name, entry_depth, 0);
+        let scope = self.current_ir().context.current_scope;
+        let outer_region = self.current_region();
+        self.current_ir_mut()
+            .context
+            .break_controls
+            .push(BreakControlContext {
+                kind: BreakControlKind::Loop,
+                label_name,
+                scope,
+                outer_region,
+                break_block,
+                continue_block,
+                iter_var: None,
+                finally_target: None,
+                has_finally: false,
+            });
     }
 
-    /// QuickJS restores the outer scope level on the for-in break entry while
-    /// retaining its one hidden enumeration object across local continue.
     pub(in crate::engine::compiler) fn push_for_in_control(
         &mut self,
-        entry_depth: usize,
         label_name: Option<String>,
         outer_scope: ScopeId,
-    ) -> Result<(), Error> {
-        let record_depth = entry_depth
-            .checked_add(1)
-            .ok_or_else(|| Error::new(ErrorKind::JsInternal, "stack overflow"))?;
+        break_block: BlockId,
+        continue_block: BlockId,
+    ) {
+        let outer_region = self.current_region();
         self.current_ir_mut()
             .context
             .break_controls
@@ -203,28 +197,24 @@ impl<'source> Parser<'source> {
                 kind: BreakControlKind::ForIn,
                 label_name,
                 scope: outer_scope,
-                entry_depth: record_depth,
-                drop_count: 1,
-                break_jumps: Vec::new(),
-                continue_jumps: Vec::new(),
-                finally_gosubs: Vec::new(),
+                outer_region,
+                break_block,
+                continue_block,
+                iter_var: None,
+                finally_target: None,
+                has_finally: false,
             });
-        Ok(())
     }
 
-    /// QuickJS changes a for-of/for-await `BlockEnv`'s scope level back to the
-    /// level outside the enumeration scope. Thus a same-loop break/continue
-    /// closes the current lexical head cell while retaining the three-slot
-    /// iterator record for the loop's shared next/close tail.
     pub(in crate::engine::compiler) fn push_for_of_control(
         &mut self,
-        entry_depth: usize,
         label_name: Option<String>,
         outer_scope: ScopeId,
-    ) -> Result<(), Error> {
-        let record_depth = entry_depth
-            .checked_add(3)
-            .ok_or_else(|| Error::new(ErrorKind::JsInternal, "stack overflow"))?;
+        outer_region: RegionId,
+        iter_var: IterVar,
+        break_block: BlockId,
+        continue_block: BlockId,
+    ) {
         self.current_ir_mut()
             .context
             .break_controls
@@ -232,98 +222,78 @@ impl<'source> Parser<'source> {
                 kind: BreakControlKind::ForOf,
                 label_name,
                 scope: outer_scope,
-                entry_depth: record_depth,
-                drop_count: 3,
-                break_jumps: Vec::new(),
-                continue_jumps: Vec::new(),
-                finally_gosubs: Vec::new(),
+                outer_region,
+                break_block,
+                continue_block,
+                iter_var: Some(iter_var),
+                finally_target: None,
+                has_finally: false,
             });
-        Ok(())
     }
 
     pub(in crate::engine::compiler) fn push_destructuring_iterator_control(
         &mut self,
-    ) -> Result<(), Error> {
-        let record_depth = self.current_ir().context.stack_depth;
-        if record_depth < 3 {
-            return Err(Error::internal(
-                "destructuring iterator record is below the stack base",
-            ));
-        }
-        self.push_break_control(
-            BreakControlKind::DestructuringIterator,
-            None,
-            record_depth,
-            3,
-        );
-        Ok(())
-    }
-
-    pub(in crate::engine::compiler) fn push_for_of_assignment_fragment_control(
-        &mut self,
-        entry_depth: usize,
-    ) -> Result<(), Error> {
-        let record_depth = entry_depth
-            .checked_add(3)
-            .ok_or_else(|| Error::new(ErrorKind::JsInternal, "stack overflow"))?;
-        self.require_stack_depth(
-            record_depth
-                .checked_add(1)
-                .ok_or_else(|| Error::new(ErrorKind::JsInternal, "stack overflow"))?,
-            "for-of assignment fragment entry",
-        )?;
-        self.push_break_control(
-            BreakControlKind::ForOfAssignmentFragment,
-            None,
-            record_depth,
-            3,
-        );
-        Ok(())
-    }
-
-    pub(in crate::engine::compiler) fn pop_for_of_assignment_fragment_control(
-        &mut self,
-        entry_depth: usize,
-    ) -> Result<(), Error> {
-        let record_depth = entry_depth
-            .checked_add(3)
-            .ok_or_else(|| Error::new(ErrorKind::JsInternal, "stack overflow"))?;
-        let control = self.pop_break_control()?;
-        if control.kind != BreakControlKind::ForOfAssignmentFragment
-            || control.label_name.is_some()
-            || control.entry_depth != record_depth
-            || control.drop_count != 3
-            || !control.break_jumps.is_empty()
-            || !control.continue_jumps.is_empty()
-            || !control.finally_gosubs.is_empty()
-        {
-            return Err(Error::internal(
-                "for-of assignment fragment control stack is unbalanced",
-            ));
-        }
-        Ok(())
+        outer_region: RegionId,
+        iter_var: IterVar,
+    ) {
+        let scope = self.current_ir().context.current_scope;
+        self.current_ir_mut()
+            .context
+            .break_controls
+            .push(BreakControlContext {
+                kind: BreakControlKind::DestructuringIterator,
+                label_name: None,
+                scope,
+                outer_region,
+                break_block: BlockId::NONE,
+                continue_block: BlockId::NONE,
+                iter_var: Some(iter_var),
+                finally_target: None,
+                has_finally: false,
+            });
     }
 
     pub(in crate::engine::compiler) fn pop_destructuring_iterator_control(
         &mut self,
     ) -> Result<(), Error> {
         let control = self.pop_break_control()?;
-        if control.kind != BreakControlKind::DestructuringIterator
-            || control.label_name.is_some()
-            || control.entry_depth
-                != self
-                    .current_ir()
-                    .context
-                    .stack_depth
-                    .checked_add(3)
-                    .ok_or_else(|| Error::new(ErrorKind::JsInternal, "stack overflow"))?
-            || control.drop_count != 3
-            || !control.break_jumps.is_empty()
-            || !control.continue_jumps.is_empty()
-            || !control.finally_gosubs.is_empty()
-        {
+        if control.kind != BreakControlKind::DestructuringIterator {
             return Err(Error::internal(
                 "destructuring iterator control stack is unbalanced",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(in crate::engine::compiler) fn push_for_of_assignment_fragment_control(
+        &mut self,
+        outer_region: RegionId,
+        iter_var: IterVar,
+    ) {
+        let scope = self.current_ir().context.current_scope;
+        self.current_ir_mut()
+            .context
+            .break_controls
+            .push(BreakControlContext {
+                kind: BreakControlKind::ForOfAssignmentFragment,
+                label_name: None,
+                scope,
+                outer_region,
+                break_block: BlockId::NONE,
+                continue_block: BlockId::NONE,
+                iter_var: Some(iter_var),
+                finally_target: None,
+                has_finally: false,
+            });
+    }
+
+    pub(in crate::engine::compiler) fn pop_for_of_assignment_fragment_control(
+        &mut self,
+    ) -> Result<(), Error> {
+        let control = self.pop_break_control()?;
+        if control.kind != BreakControlKind::ForOfAssignmentFragment {
+            return Err(Error::internal(
+                "for-of assignment fragment control stack is unbalanced",
             ));
         }
         Ok(())
@@ -333,10 +303,11 @@ impl<'source> Parser<'source> {
         &mut self,
         kind: BreakControlKind,
         label_name: Option<String>,
-        entry_depth: usize,
-        drop_count: usize,
+        break_block: BlockId,
+        continue_block: BlockId,
     ) {
         let scope = self.current_ir().context.current_scope;
+        let outer_region = self.current_region();
         self.current_ir_mut()
             .context
             .break_controls
@@ -344,11 +315,34 @@ impl<'source> Parser<'source> {
                 kind,
                 label_name,
                 scope,
-                entry_depth,
-                drop_count,
-                break_jumps: Vec::new(),
-                continue_jumps: Vec::new(),
-                finally_gosubs: Vec::new(),
+                outer_region,
+                break_block,
+                continue_block,
+                iter_var: None,
+                finally_target: None,
+                has_finally: false,
+            });
+    }
+
+    pub(in crate::engine::compiler) fn push_try_finally_control(
+        &mut self,
+        outer_region: RegionId,
+        finally_target: Option<(BlockId, RetVar)>,
+    ) {
+        let scope = self.current_ir().context.current_scope;
+        self.current_ir_mut()
+            .context
+            .break_controls
+            .push(BreakControlContext {
+                kind: BreakControlKind::TryFinally,
+                label_name: None,
+                scope,
+                outer_region,
+                break_block: BlockId::NONE,
+                continue_block: BlockId::NONE,
+                iter_var: None,
+                finally_target,
+                has_finally: finally_target.is_some(),
             });
     }
 
@@ -362,46 +356,29 @@ impl<'source> Parser<'source> {
             .ok_or_else(|| Error::internal("break control stack underflow"))
     }
 
-    pub(in crate::engine::compiler) fn require_stack_depth(
-        &self,
-        expected: usize,
-        construct: &str,
-    ) -> Result<(), Error> {
-        if self.current_ir().context.stack_depth == expected {
-            Ok(())
-        } else {
-            Err(Error::internal(format!(
-                "{construct} changed the enclosing stack depth"
-            )))
-        }
-    }
-
     pub(in crate::engine::compiler) fn finish_control_statement(&mut self) {
-        self.current_ir_mut().context.last_member_reference = None;
-        self.current_ir_mut().context.last_identifier_reference = None;
-        self.current_ir_mut().context.last_optional_chain = None;
+        self.clear_tail_refs();
         self.anonymous_function_definition = None;
     }
 
-    /// Emit QuickJS's shared return path for an already-evaluated value at
-    /// TOS. Generator resumption uses this same path when `.return(value)` is
-    /// injected at a `yield`, so iterator/finally unwinding remains identical
-    /// to an authored ReturnStatement.
+    /// Emit QuickJS's shared return path for an already-evaluated `value: VReg`.
+    /// Unwinds enclosing iterator records and `finally` blocks from inner to
+    /// outer while keeping `value` alive across every cleanup step.
     pub(in crate::engine::compiler) fn emit_return_completion(
         &mut self,
+        mut value: VReg,
         return_span: Span,
         await_async_generator_value: bool,
     ) -> Result<(), Error> {
+        let return_site = source_offset(return_span)?;
         if await_async_generator_value
-            && self.current_ir().execution_kind == BytecodeFunctionKind::AsyncGenerator
+            && self.current_ir().execution_kind == ExecutionKind::AsyncGenerator
         {
-            // Pinned QuickJS performs this await before any iterator-close or
-            // finally work so a rejected return value wins with the same
-            // observable ordering as `emit_return`.
-            self.emit_instruction_at(Instruction::Await, source_offset(return_span)?)?;
+            let (_, awaited) = self.emit_val_op_at(HirOp::Await(value), Some(return_site));
+            value = awaited;
         }
         let async_iterator_return =
-            if self.current_ir().execution_kind == BytecodeFunctionKind::AsyncGenerator
+            if self.current_ir().execution_kind == ExecutionKind::AsyncGenerator
                 && self
                     .current_ir()
                     .context
@@ -414,131 +391,128 @@ impl<'source> Parser<'source> {
                         )
                     })
             {
-                Some(self.add_constant(IrConstant::Primitive(Value::String(
+                Some(self.add_constant(HirConstant::Primitive(Value::String(
                     JsString::from_static("return"),
                 )))?)
             } else {
                 None
             };
-        // QuickJS walks BlockEnv entries from inner to outer and interleaves
-        // iterator closing with finally execution. Keeping that order is
-        // observable when either an iterator `return` method or a finally body
-        // throws, and is also required for the VM's nested unwind regions.
+
         let unwind_controls = self
             .current_ir()
             .context
             .break_controls
             .iter()
-            .enumerate()
             .rev()
-            .filter_map(|(index, control)| {
+            .filter_map(|c| {
                 matches!(
-                    control.kind,
+                    c.kind,
                     BreakControlKind::DestructuringIterator
                         | BreakControlKind::ForOfAssignmentFragment
                         | BreakControlKind::ForOf
                         | BreakControlKind::TryFinally
                 )
-                .then_some((index, control.kind, control.entry_depth))
+                .then_some((
+                    c.kind,
+                    c.outer_region,
+                    c.iter_var,
+                    c.finally_target,
+                    c.has_finally,
+                ))
             })
             .collect::<Vec<_>>();
-        for (control_index, kind, handler_depth) in unwind_controls {
+
+        for (kind, outer_region, iter_var, finally_target, has_finally) in unwind_controls {
             match kind {
                 BreakControlKind::DestructuringIterator | BreakControlKind::ForOf => {
-                    if handler_depth < 3 || handler_depth >= self.current_ir().context.stack_depth {
-                        return Err(Error::internal(
-                            "return unwind targeted an invalid iterator record",
-                        ));
-                    }
+                    let iter = iter_var.ok_or_else(|| {
+                        Error::internal("return unwind targeted an invalid iterator record")
+                    })?;
+                    let close_bb = self.alloc_block_in(outer_region);
+                    self.seal_with_goto(close_bb, &[]);
+                    self.switch_to_block(close_bb);
                     if let Some(return_name) = async_iterator_return {
-                        // Pinned QuickJS hand-lowers AsyncGenerator return
-                        // cleanup instead of using OP_iterator_close:
-                        //
-                        //   iter next ... completion
-                        //     -> completion iter
-                        //     -> completion iter return
-                        //
-                        // A nullish return method is ignored. Otherwise it is
-                        // called without arguments, its immediate result is
-                        // checked as an Object *before* Await, and the settled
-                        // value is discarded without a second object check.
-                        self.emit_instruction(Instruction::IteratorDetachPreserve)?;
-                        self.current_ir_mut().context.stack_depth = handler_depth - 1;
-                        self.emit_instruction(Instruction::GetField2(return_name))?;
-                        self.emit_instruction(Instruction::Dup)?;
-                        self.emit_instruction(Instruction::IsUndefinedOrNull)?;
-                        let missing_return =
-                            self.emit_instruction(Instruction::IfTrue(u32::MAX))?;
-                        self.emit_instruction(Instruction::CallMethod(0))?;
-                        self.emit_instruction(Instruction::IteratorCheckObject)?;
-                        self.emit_instruction(Instruction::Await)?;
-                        let close_done = self.emit_instruction(Instruction::Goto(u32::MAX))?;
-
-                        let missing_target = self.current_ir().ops.len();
-                        self.current_ir_mut().context.stack_depth = handler_depth;
-                        self.patch_jump(missing_return, missing_target)?;
-                        // Drop the nullish method; the common tail then drops
-                        // the retained iterator or settled close result.
-                        self.emit_instruction(Instruction::Drop)?;
-                        let close_done_target = self.current_ir().ops.len();
-                        self.patch_jump(close_done, close_done_target)?;
-                        self.require_stack_depth(
-                            handler_depth - 1,
-                            "async-generator iterator-return branch",
-                        )?;
-                        self.emit_instruction(Instruction::Drop)?;
-                        self.current_ir_mut().context.stack_depth = handler_depth - 2;
+                        // Detach iterator object, look up `.return`, call if non-nullish,
+                        // check object before awaiting.
+                        let (_, iter_obj) = self.emit_val_op_at(HirOp::IterObject(iter), None);
+                        let (_, ret_method) = self.emit_val_op_at(
+                            HirOp::GetField {
+                                obj: iter_obj,
+                                name: return_name,
+                            },
+                            None,
+                        );
+                        let missing_bb = self.alloc_block_in(outer_region);
+                        let call_bb = self.alloc_block_in(outer_region);
+                        self.terminate(
+                            HirTerminator::BranchNullish {
+                                val: ret_method,
+                                nullish_block: missing_bb,
+                                nullish_args: VRegRange::EMPTY,
+                                non_nullish_block: call_bb,
+                                non_nullish_args: VRegRange::EMPTY,
+                            },
+                            None,
+                        );
+                        self.switch_to_block(call_bb);
+                        let range = self.current_ir_mut().hir.push_args(&[ret_method]);
+                        let (_, call_res) = self.emit_val_op_at(
+                            HirOp::CallMethod {
+                                recv: iter_obj,
+                                args: range,
+                            },
+                            None,
+                        );
+                        self.emit_void_at(HirOp::IterCheckObject(call_res), None);
+                        let _ = self.emit_val_op_at(HirOp::Await(call_res), None);
+                        self.seal_with_goto(missing_bb, &[]);
+                        self.switch_to_block(missing_bb);
                     } else {
-                        self.emit_instruction(Instruction::IteratorClosePreserve)?;
-                        // The generic instruction effect is value preserving,
-                        // but this typed form also truncates the complete
-                        // iterator record and any intermediate finally
-                        // operands.
-                        self.current_ir_mut().context.stack_depth = handler_depth - 2;
+                        self.emit_void_at(HirOp::IterClose(iter), None);
                     }
                 }
                 BreakControlKind::ForOfAssignmentFragment => {
-                    if handler_depth < 3 || handler_depth >= self.current_ir().context.stack_depth {
-                        return Err(Error::internal(
-                            "return unwind targeted an invalid for-of assignment record",
-                        ));
-                    }
-                    self.emit_instruction(Instruction::IteratorDropPreserve)?;
-                    // As in pinned QuickJS, leaving the precompiled head
-                    // assignment abandons the outer record without invoking
-                    // IteratorClose.
-                    self.current_ir_mut().context.stack_depth = handler_depth - 2;
+                    // Abandon outer iterator record without calling IteratorClose.
+                    let cont_bb = self.alloc_block_in(outer_region);
+                    self.seal_with_goto(cont_bb, &[]);
+                    self.switch_to_block(cont_bb);
                 }
                 BreakControlKind::TryFinally => {
-                    // Preserve the return value while removing everything
-                    // through the nearest catch marker, then call the
-                    // associated finally body.
-                    self.emit_instruction(Instruction::NipCatch)?;
-                    if handler_depth > self.current_ir().context.stack_depth {
-                        return Err(Error::internal(
-                            "return unwind targeted a deeper catch marker",
-                        ));
+                    let cont_bb = self.alloc_block_in(outer_region);
+                    self.seal_with_goto(cont_bb, &[]);
+                    self.switch_to_block(cont_bb);
+                    if has_finally
+                        && let Some((fin_bb, ret_var)) = finally_target
+                    {
+                        let after_fin = self.alloc_block_in(outer_region);
+                        self.terminate(
+                            HirTerminator::Gosub {
+                                target: fin_bb,
+                                ret_var,
+                                ret_block: after_fin,
+                            },
+                            None,
+                        );
+                        self.switch_to_block(after_fin);
                     }
-                    self.current_ir_mut().context.stack_depth = handler_depth;
-                    self.require_stack_depth(handler_depth, "return catch cleanup")?;
-                    let gosub = self.emit_instruction(Instruction::Gosub(u32::MAX))?;
-                    self.current_ir_mut().context.break_controls[control_index]
-                        .finally_gosubs
-                        .push(gosub);
                 }
-                _ => unreachable!("return unwind list contains an ordinary control"),
+                _ => unreachable!(),
             }
         }
-        let instruction = if self.current_ir().derived_class_constructor {
-            Instruction::ReturnDerived(
-                self.current_ir()
-                    .this_local
-                    .ok_or_else(|| Error::internal("derived constructor has no this binding"))?,
-            )
+
+        let term = if self.current_ir().derived_class_constructor {
+            let this_local = self
+                .current_ir()
+                .this_local
+                .ok_or_else(|| Error::internal("derived constructor has no this binding"))?;
+            HirTerminator::ReturnDerived {
+                val: value,
+                this_local,
+            }
         } else {
-            Instruction::Return
+            HirTerminator::Return(value)
         };
-        self.emit_instruction_at(instruction, source_offset(return_span)?)?;
+        self.terminate(term, Some(return_site));
         Ok(())
     }
 }

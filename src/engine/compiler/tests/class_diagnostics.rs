@@ -80,7 +80,7 @@ fn class_field_early_error_diagnostics_match_quickjs() {
         ),
         ("class C { async @() {} }", "invalid property name", 17),
     ] {
-        let error = compile_unlinked_script(source).unwrap_err();
+        let error = compile_script_for_test(source).map(|_| ()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Syntax, "{source}");
         assert_eq!(error.message(), message, "{source}");
         let span = error
@@ -96,7 +96,8 @@ fn class_field_early_error_diagnostics_match_quickjs() {
 
 #[test]
 fn private_field_early_error_diagnostics_match_quickjs() {
-    let undefined = compile_unlinked_script("class C { m(){ return this.#missing; } }")
+    let undefined = compile_script_for_test("class C { m(){ return this.#missing; } }")
+        .map(|_| ())
         .expect_err("an undeclared private name must be rejected");
     assert_eq!(undefined.kind(), ErrorKind::Syntax);
     assert_eq!(undefined.message(), "undefined private field '#missing'");
@@ -139,7 +140,7 @@ fn private_field_early_error_diagnostics_match_quickjs() {
             32,
         ),
     ] {
-        let error = compile_unlinked_script(source).unwrap_err();
+        let error = compile_script_for_test(source).map(|_| ()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Syntax, "{source}");
         assert_eq!(error.message(), message, "{source}");
         let span = error
@@ -166,7 +167,7 @@ fn invalid_assignment_diagnostics_advance_to_rhs_like_quickjs() {
         ("a?.b ??= 0", 10),
         ("class C { #x; m(){ #x in {} &&= 0; } }", 33),
     ] {
-        let error = compile_unlinked_script(source).unwrap_err();
+        let error = compile_script_for_test(source).map(|_| ()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Syntax, "{source}");
         assert_eq!(
             error.message(),
@@ -187,7 +188,7 @@ fn invalid_assignment_diagnostics_advance_to_rhs_like_quickjs() {
 #[test]
 fn invalid_for_in_of_assignment_target_diagnostics_match_quickjs() {
     for source in ["for(f() in {}) {}", "for(f() of []) {}"] {
-        let error = compile_unlinked_script(source).unwrap_err();
+        let error = compile_script_for_test(source).map(|_| ()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Syntax, "{source}");
         assert_eq!(
             error.message(),
@@ -200,7 +201,7 @@ fn invalid_for_in_of_assignment_target_diagnostics_match_quickjs() {
         assert_eq!((span.start.line, span.start.column), (1, 9), "{source}");
     }
 
-    let ordinary_assignment = compile_unlinked_script("f() = 1").unwrap_err();
+    let ordinary_assignment = compile_script_for_test("f() = 1").map(|_| ()).unwrap_err();
     assert_eq!(ordinary_assignment.kind(), ErrorKind::Syntax);
     assert_eq!(
         ordinary_assignment.message(),
@@ -237,6 +238,7 @@ fn class_field_initializers_reset_async_lexing_to_the_normal_hidden_child() {
     let initializers = tree
         .functions
         .iter()
+        .filter_map(|f| f.as_deref())
         .filter(|function| {
             matches!(
                 function.class_initializer_kind,
@@ -247,29 +249,32 @@ fn class_field_initializers_reset_async_lexing_to_the_normal_hidden_child() {
     assert_eq!(initializers.len(), 2);
     assert!(initializers.iter().all(|function| {
         function.kind == FunctionKind::Method
-            && function.execution_kind == BytecodeFunctionKind::Normal
+            && function.execution_kind == ExecutionKind::Normal
             && function.strict
-            && function
-                .ops
-                .iter()
-                .all(|operation| !matches!(operation.op, super::IrOp::Bytecode(Instruction::Await)))
+            && function.blocks.iter().all(|b| {
+                b.ops
+                    .iter()
+                    .all(|insn| !matches!(insn.op, HirOp::Await(_)))
+            })
     }));
 
     let build = tree
         .functions
         .iter()
+        .filter_map(|f| f.as_deref())
         .find(|function| {
             function
                 .function_name
                 .is_some_and(|id| tree.names.name(id) == "build")
-                && function.execution_kind == BytecodeFunctionKind::Async
+                && function.execution_kind == ExecutionKind::Async
         })
         .expect("outer async function");
     assert_eq!(
         build
-            .ops
+            .blocks
             .iter()
-            .filter(|operation| matches!(operation.op, super::IrOp::Bytecode(Instruction::Await)))
+            .flat_map(|b| b.ops.iter())
+            .filter(|insn| matches!(insn.op, HirOp::Await(_)))
             .count(),
         1,
         "the computed key should retain the outer async context"
@@ -278,15 +283,15 @@ fn class_field_initializers_reset_async_lexing_to_the_normal_hidden_child() {
     let field_arrow = tree
         .functions
         .iter()
+        .filter_map(|f| f.as_deref())
         .find(|function| function.kind == FunctionKind::Arrow)
         .expect("field initializer arrow");
-    assert_eq!(field_arrow.execution_kind, BytecodeFunctionKind::Normal);
-    assert!(
-        field_arrow
-            .ops
+    assert_eq!(field_arrow.execution_kind, ExecutionKind::Normal);
+    assert!(field_arrow.blocks.iter().all(|b| {
+        b.ops
             .iter()
-            .all(|operation| !matches!(operation.op, super::IrOp::Bytecode(Instruction::Await)))
-    );
+            .all(|insn| !matches!(insn.op, HirOp::Await(_)))
+    }));
 }
 
 #[test]
@@ -309,7 +314,7 @@ fn class_field_await_context_diagnostics_keep_neighboring_boundaries() {
             "unexpected 'await' keyword",
         ),
     ] {
-        let error = compile_unlinked_script(source).unwrap_err();
+        let error = compile_script_for_test(source).map(|_| ()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Syntax, "{source:?}");
         assert_eq!(error.message(), expected, "{source:?}");
     }
@@ -395,7 +400,7 @@ fn class_static_block_diagnostic_precedence_matches_quickjs() {
             34,
         ),
     ] {
-        let error = compile_unlinked_script(source).unwrap_err();
+        let error = compile_script_for_test(source).map(|_| ()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Syntax, "{source}");
         assert_eq!(error.message(), message, "{source}");
         let span = error

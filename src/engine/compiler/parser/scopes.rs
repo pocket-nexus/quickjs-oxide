@@ -1,11 +1,8 @@
-//! Parser scope entry, exit and closure emission.
+//! Parser scope entry, exit and closure emission into Register HIR.
 
 use crate::engine::api::error::Error;
-use crate::engine::compiler::model::ir::IrOp;
-use crate::engine::compiler::model::ir::SpannedIrOp;
-use crate::engine::compiler::model::scope::IrScope;
-use crate::engine::compiler::model::scope::ScopeId;
-use crate::engine::compiler::model::scope::ScopeKind;
+use crate::engine::compiler::hir::HirOp;
+use crate::engine::compiler::model::scope::{IrScope, ScopeId, ScopeKind};
 use crate::engine::compiler::parser::context::Parser;
 
 impl<'source> Parser<'source> {
@@ -13,7 +10,7 @@ impl<'source> Parser<'source> {
         let function = self.current_ir_mut();
         let parent = function.context.current_scope;
         let is_parameter_initializer = function.scopes[parent.index()].is_parameter_initializer
-            || (function.pattern_parameter_initialization && parent == function.ir.var_scope);
+            || (function.pattern_parameter_initialization && parent == function.hir.var_scope);
         let scope = ScopeId::new(function.scopes.len());
         function.scopes.push(IrScope {
             parent: Some(parent),
@@ -22,11 +19,8 @@ impl<'source> Parser<'source> {
             bindings: Vec::new(),
             bindings_by_name: None,
         });
-        function.ops.push(SpannedIrOp {
-            op: IrOp::EnterScope(scope),
-            pc_site: None,
-        });
         function.context.current_scope = scope;
+        self.emit_void_at(HirOp::EnterScope(scope), None);
         scope
     }
 
@@ -38,19 +32,16 @@ impl<'source> Parser<'source> {
         if function.context.current_scope != expected {
             return Err(Error::internal("parser scope stack is unbalanced"));
         }
-        function.ops.push(SpannedIrOp {
-            op: IrOp::LeaveScope(expected),
-            pc_site: None,
-        });
-        function.context.current_scope = function.scopes[expected.index()]
+        let parent = function.scopes[expected.index()]
             .parent
             .ok_or_else(|| Error::internal("cannot pop a function root scope"))?;
+        self.emit_void_at(HirOp::LeaveScope(expected), None);
+        self.current_ir_mut().context.current_scope = parent;
         Ok(())
     }
 
-    /// Emit the runtime lexical exits which QuickJS's `close_scopes` inserts
-    /// on an abrupt break/continue edge. Parser scope state is intentionally
-    /// unchanged because parsing continues along the unreachable linear path.
+    /// Emit lexical exits on an abrupt `break`/`continue` edge without
+    /// altering the parser's current lexical scope.
     pub(in crate::engine::compiler) fn emit_scope_closures(
         &mut self,
         mut scope: ScopeId,
@@ -63,10 +54,7 @@ impl<'source> Parser<'source> {
                 .get(scope.index())
                 .and_then(|scope| scope.parent)
                 .ok_or_else(|| Error::internal("abrupt scope target is not an ancestor"))?;
-            self.current_ir_mut().ops.push(SpannedIrOp {
-                op: IrOp::LeaveScope(scope),
-                pc_site: None,
-            });
+            self.emit_void_at(HirOp::LeaveScope(scope), None);
             scope = parent;
         }
         Ok(())

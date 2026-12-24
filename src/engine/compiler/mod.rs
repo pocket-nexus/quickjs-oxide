@@ -1,140 +1,58 @@
-//! Source-to-bytecode compilation with late lexical-name resolution.
+//! Source-to-bytecode compilation via Register HIR.
 //!
-//! QuickJS first emits scope-variable operations, then `resolve_scope_var`
-//! rewrites them after every nested function and lexical scope is known.  Its
-//! `get_closure_var` helper also installs relay closure slots on intervening
-//! functions.  This module keeps the same boundary in typed form: parsing emits
-//! `IrOp`s into a recursive `FunctionIr` arena, identifier resolution runs
-//! child-first, and only then are stack-code instructions and recursive
-//! unlinked function constants produced; `register` lowers that stack code
-//! into `quickjs-oxide-core` register code. The parser owns its Lexer and requests tokens
-//! through fallible advances, so an error on later source cannot preempt a
-//! diagnostic on the current token. Directive-prologue probes clone and seek
-//! the lexer, then the committed stream is rescanned under its strict context.
+//! Scripts, modules, `eval`, `Function` constructors, and `qjsc` all take the
+//! same pipeline:
+//! Source -> Parser -> Register HIR (`hir`) -> Child-First Resolution (`resolution`)
+//! -> Direct Core VM Bytecode Backend (`backend`), dropping each function's HIR
+//! as soon as its `CodeUnit` is published.
 
 pub mod lexer;
 mod options;
 pub use options::{CompileOptions, DEFAULT_EVAL_FILENAME, EvalCompileContext};
+
+pub(crate) mod backend;
+pub(crate) mod hir;
 mod model;
+pub(crate) mod module;
 mod names;
-use model::ir::function::FunctionTree;
-#[cfg(test)]
-use model::ir::function::{FunctionIrOptions, FunctionSourceInfo, SuperCapabilities};
-
 mod parser;
-
-use parser::context::Parser;
-#[cfg(test)]
-use pseudo_binding::HOME_OBJECT_LOCAL_NAME;
-#[cfg(test)]
-use pseudo_binding::NEW_TARGET_LOCAL_NAME;
-
-#[cfg(test)]
-use model::bindings::BindingKind;
-#[cfg(test)]
-use model::bindings::BindingStorage;
-use model::ir::{IrConstant, IrOp};
-
-#[cfg(test)]
-use model::scope::{IrScope, ScopeId, ScopeKind};
-
-#[cfg(test)]
-use parser::builder::FunctionBuilder;
-
 mod resolution;
-#[cfg(test)]
-use resolution::ensure_closure_variable;
-#[cfg(test)]
-use resolution::ensure_string_constant;
-use resolution::resolve_identifiers;
-mod flow;
-mod lowering;
-mod optimize;
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) mod register;
-mod relocation;
-use crate::engine::api::error::{Error, ErrorKind};
-
-#[cfg(test)]
-use crate::engine::code::bytecode::DetachedBytecode;
-
-use crate::engine::code::bytecode::{Instruction, MAX_LOCAL_SLOTS};
-
-use crate::engine::code::debug::DebugInfoMode;
-#[cfg(test)]
-use crate::source::SourceOffset;
-
-use crate::engine::code::function::UnlinkedFunction;
-use crate::engine::code::module::UnlinkedModule;
-
-use crate::engine::compiler::lexer::Span;
-use crate::engine::value::JsString;
-#[cfg(test)]
-use crate::engine::value::PrimitiveValue as Value;
-
-use crate::source::text::SourceText;
-#[cfg(test)]
-use lowering::lower_detached_script;
-use lowering::lower_unlinked_tree;
 
 mod arrow;
 mod class;
 mod destructuring;
 mod function;
 mod generator;
-mod module;
 mod object_literal;
 mod optional_chain;
 mod private_reference;
 mod pseudo_binding;
 pub(crate) mod stack_guard;
 mod template;
-
 #[cfg(test)]
-use pseudo_binding::{ACTIVE_FUNCTION_LOCAL_NAME, THIS_LOCAL_NAME};
+mod tests;
 
-/// Compile one ECMAScript script directly to stack bytecode.
-///
-/// # Errors
-/// Returns a syntax error for invalid source and an unsupported diagnostic for
-/// grammar which has not yet reached the feature-parity implementation path.
-#[cfg(test)]
-pub fn compile_script(source: &str) -> Result<DetachedBytecode<Value>, Error> {
-    let mut tree = Parser::parse(source, JsString::from_static(DEFAULT_EVAL_FILENAME))?;
-    resolve_identifiers(&mut tree)?;
-    if let Some(error) = tree.pending_unsupported.take() {
-        return Err(error);
-    }
-    if tree.functions.len() != 1 {
-        return Err(Error::unsupported(
-            "nested function bytecode requires runtime publication; use Context::compile or Context::eval",
-            tree.functions[1].source.span,
-        ));
-    }
-    lower_detached_script(tree)
-}
+use oxide_core::CodeUnitId;
+use oxide_core::vm::compile::Compiler;
+use oxide_core::vm::module::ModuleSource;
 
-/// Compile a script into a runtime-independent draft ready for publication.
-///
-/// Runtime publication uses this production boundary to keep primitive
-/// constants structural and to carry execution metadata into the heap node.
-/// The older detached compiler result is test-only.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn compile_unlinked_script(source: &str) -> Result<UnlinkedFunction, Error> {
-    compile_unlinked_script_with_filename(source, DEFAULT_EVAL_FILENAME, DebugInfoMode::Full)
-}
+use crate::engine::api::error::{Error, ErrorKind};
+use crate::engine::value::JsString;
+use crate::source::text::SourceText;
 
-pub fn compile_unlinked_script_with_filename(
-    source: &str,
-    filename: &str,
-    debug_info: DebugInfoMode,
-) -> Result<UnlinkedFunction, Error> {
-    let mut tree = Parser::parse(source, JsString::try_from_utf8(filename)?)?;
-    resolve_identifiers(&mut tree)?;
-    if let Some(error) = tree.pending_unsupported.take() {
-        return Err(error);
-    }
-    lower_unlinked_tree(tree, debug_info)
+pub use hir::DebugInfoMode;
+pub use module::{ModuleImportAttribute, ModuleImportAttributes};
+
+use backend::{LowerError, LoweredScript, lower_hir_module_into, lower_hir_tree_into};
+use hir::{HirOp, HirTree};
+use parser::context::Parser;
+use resolution::resolve_hir_tree;
+
+/// Why compilation failed (front-end parse/resolution error vs backend lowering error).
+#[derive(Debug)]
+pub(crate) enum CompileTreeError {
+    Front(Error),
+    Lower(LowerError),
 }
 
 /// Reject source buffers which cannot fit QuickJS's signed debug-source
@@ -148,151 +66,115 @@ pub fn validate_source_length(source_len: usize) -> Result<(), Error> {
     })
 }
 
-/// Compile one explicitly sized Script buffer after applying QuickJS's signed
-/// source-length guard, before allocating its byte-exact carrier.
-pub fn compile_unlinked_script_bytes_with_filename(
-    source: &[u8],
+/// Parse and resolve a script [`SourceText`] into a verified [`HirTree`].
+pub(crate) fn compile_script_hir<'a>(
+    source: &'a SourceText,
     filename: &str,
-    debug_info: DebugInfoMode,
-) -> Result<UnlinkedFunction, Error> {
-    validate_source_length(source.len())?;
-    let source = SourceText::try_from_raw_bytes(source)?;
-    compile_unlinked_script_source_with_filename(&source, filename, debug_info)
-}
-
-/// Compile one byte-exact Script carrier for the public byte-oriented
-/// embedding boundary.
-pub fn compile_unlinked_script_source_with_filename(
-    source: &SourceText,
-    filename: &str,
-    debug_info: DebugInfoMode,
-) -> Result<UnlinkedFunction, Error> {
+) -> Result<HirTree<'a>, Error> {
     let mut tree = Parser::parse_script_source(source, JsString::try_from_utf8(filename)?)?;
-    resolve_identifiers(&mut tree)?;
+    resolve_hir_tree(&mut tree)?;
     if let Some(error) = tree.pending_unsupported.take() {
         return Err(error);
     }
-    lower_unlinked_tree(tree, debug_info)
+    Ok(tree)
 }
 
-/// Compile one ECMAScript module into its runtime-independent module record.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn compile_unlinked_module_with_filename(
-    source: &str,
+/// Parse and resolve an eval [`SourceText`] into a verified [`HirTree`].
+pub(crate) fn compile_eval_hir<'a>(
+    source: &'a SourceText,
     filename: &str,
-    debug_info: DebugInfoMode,
-) -> Result<UnlinkedModule, Error> {
-    compile_unlinked_module_with_name(source, JsString::try_from_utf8(filename)?, debug_info)
-}
-
-/// Compile a module whose host-resolved identity may contain any ECMAScript
-/// String code unit, including lone UTF-16 surrogates.
-pub fn compile_unlinked_module_with_name(
-    source: &str,
-    name: JsString,
-    debug_info: DebugInfoMode,
-) -> Result<UnlinkedModule, Error> {
-    let tree = Parser::parse_module(source, name)?;
-    finish_unlinked_module_tree(tree, debug_info)
-}
-
-/// Compile one explicitly sized Module buffer after applying QuickJS's signed
-/// source-length guard, before allocating its byte-exact carrier.
-pub fn compile_unlinked_module_bytes_with_name(
-    source: &[u8],
-    name: JsString,
-    debug_info: DebugInfoMode,
-) -> Result<UnlinkedModule, Error> {
-    validate_source_length(source.len())?;
-    let source = SourceText::try_from_raw_bytes(source)?;
-    let tree = Parser::parse_module_source(&source, name)?;
-    finish_unlinked_module_tree(tree, debug_info)
-}
-
-fn finish_unlinked_module_tree(
-    mut tree: FunctionTree,
-    debug_info: DebugInfoMode,
-) -> Result<UnlinkedModule, Error> {
-    resolve_identifiers(&mut tree)?;
+    context: EvalCompileContext,
+) -> Result<HirTree<'a>, Error> {
+    let mut tree = Parser::parse_eval_source(source, JsString::try_from_utf8(filename)?, context)?;
+    resolve_hir_tree(&mut tree)?;
     if let Some(error) = tree.pending_unsupported.take() {
         return Err(error);
     }
-    let module = tree
+    Ok(tree)
+}
+
+/// Parse and resolve a module [`SourceText`] into a verified [`HirTree`] and [`module::ModuleTables`].
+pub(crate) fn compile_module_hir<'a>(
+    source: &'a SourceText,
+    name: JsString,
+) -> Result<(HirTree<'a>, module::ModuleTables), Error> {
+    let mut tree = Parser::parse_module_source(source, name)?;
+    resolve_hir_tree(&mut tree)?;
+    if let Some(error) = tree.pending_unsupported.take() {
+        return Err(error);
+    }
+    let ir_module = tree
         .module
         .take()
         .ok_or_else(|| Error::internal("module compiler produced no module record"))?;
-    let has_top_level_await = tree.functions.first().is_some_and(|function| {
-        function
-            .ops
+    let has_top_level_await = tree.func(0).blocks.iter().any(|b| {
+        b.ops
             .iter()
-            .any(|operation| matches!(operation.op, IrOp::Bytecode(Instruction::Await)))
+            .any(|insn| matches!(insn.op, HirOp::Await(_)))
     });
-    let function = lower_unlinked_tree(tree, debug_info)?;
-    module::finish_module(function, has_top_level_await, module)
+    let tables = module::finish_module_tables(has_top_level_await, ir_module)?;
+    Ok((tree, tables))
 }
 
-/// Compile one primitive-String eval as an independent synthetic root.
-///
-/// This deliberately does not reuse the ordinary Script root. QuickJS gives
-/// eval its own body environment and, for direct eval, attaches that root to
-/// the active caller's VarRefs only while publishing and executing it.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn compile_unlinked_eval_with_filename(
-    source: &str,
+/// Compile a script byte slice directly through Register HIR into `compiler`.
+pub(crate) fn compile_script_bytes_into(
+    compiler: &mut Compiler<'_>,
+    source: &[u8],
     filename: &str,
     debug_info: DebugInfoMode,
-    context: EvalCompileContext,
-) -> Result<UnlinkedFunction, Error> {
-    let mut tree = Parser::parse_eval(source, JsString::try_from_utf8(filename)?, context)?;
-    resolve_identifiers(&mut tree)?;
-    if let Some(error) = tree.pending_unsupported.take() {
-        return Err(error);
-    }
-    lower_unlinked_tree(tree, debug_info)
+) -> Result<LoweredScript, CompileTreeError> {
+    validate_source_length(source.len()).map_err(CompileTreeError::Front)?;
+    let source = SourceText::try_from_raw_bytes(source)
+        .map_err(|e| CompileTreeError::Front(Error::from(e)))?;
+    compile_script_source_into(compiler, &source, filename, debug_info)
 }
 
-/// Compile dynamic eval source whose carrier may represent lone UTF-16
-/// surrogates. Public Rust `&str` compilation remains on the ordinary wrapper
-/// above; only JavaScript String eval uses this reversible internal boundary.
-pub fn compile_unlinked_eval_source_with_filename(
+/// Compile a script [`SourceText`] directly through Register HIR into `compiler`.
+pub(crate) fn compile_script_source_into(
+    compiler: &mut Compiler<'_>,
+    source: &SourceText,
+    filename: &str,
+    debug_info: DebugInfoMode,
+) -> Result<LoweredScript, CompileTreeError> {
+    let tree = compile_script_hir(source, filename).map_err(CompileTreeError::Front)?;
+    lower_hir_tree_into(compiler, tree, debug_info).map_err(CompileTreeError::Lower)
+}
+
+/// Compile an eval [`SourceText`] directly through Register HIR into `compiler`.
+pub(crate) fn compile_eval_source_into(
+    compiler: &mut Compiler<'_>,
     source: &SourceText,
     filename: &str,
     debug_info: DebugInfoMode,
     context: EvalCompileContext,
-) -> Result<UnlinkedFunction, Error> {
-    let mut tree = Parser::parse_eval_source(source, JsString::try_from_utf8(filename)?, context)?;
-    resolve_identifiers(&mut tree)?;
-    if let Some(error) = tree.pending_unsupported.take() {
-        return Err(error);
-    }
-    lower_unlinked_tree(tree, debug_info)
+) -> Result<LoweredScript, CompileTreeError> {
+    let tree = compile_eval_hir(source, filename, context).map_err(CompileTreeError::Front)?;
+    lower_hir_tree_into(compiler, tree, debug_info).map_err(CompileTreeError::Lower)
+}
+
+/// Compile a module byte slice directly through Register HIR into `compiler`.
+pub(crate) fn compile_module_bytes_into(
+    compiler: &mut Compiler<'_>,
+    source: &[u8],
+    name: JsString,
+    debug_info: DebugInfoMode,
+) -> Result<(ModuleSource, CodeUnitId), CompileTreeError> {
+    validate_source_length(source.len()).map_err(CompileTreeError::Front)?;
+    let source = SourceText::try_from_raw_bytes(source)
+        .map_err(|e| CompileTreeError::Front(Error::from(e)))?;
+    let (tree, tables) = compile_module_hir(&source, name).map_err(CompileTreeError::Front)?;
+    lower_hir_module_into(compiler, tree, tables, debug_info).map_err(CompileTreeError::Lower)
 }
 
 // QuickJS 2026-06-04 `JS_MAX_LOCAL_VARS` and `JS_STACK_SIZE_MAX` are both
 // 65,534. Call opcodes encode one more argument count value; the resulting
-// operand stack is checked against the smaller stack limit during lowering.
-const MAX_LOCAL_VARIABLES: usize = MAX_LOCAL_SLOTS as usize;
+// operand stack is checked against the smaller stack limit during resolution.
+const MAX_LOCAL_VARIABLES: usize = 65_534;
 const MAX_BYTECODE_STACK: usize = 65_534;
 const MAX_CALL_ARGUMENTS: usize = 65_535;
 // QuickJS `js_parse_program` allocates `JS_ATOM__ret_` as the first local of
 // every script. Source text cannot spell this sentinel as an IdentifierName.
 const EVAL_RET_LOCAL_NAME: &str = "<ret>";
-// QuickJS `JS_ATOM__var_`: the null-prototype variable object used by sloppy
-// direct eval. Source text cannot spell this binding identity.
-const EVAL_VARIABLE_OBJECT_LOCAL_NAME: &str = "<var>";
-// QuickJS `JS_ATOM__arg_var_`: the independent null-prototype variable
-// object selected by sloppy direct eval while a non-simple parameter list is
-// being evaluated. It remains live for the whole activation so body eval can
-// consult it after the ordinary `<var>` object.
-const ARG_EVAL_VARIABLE_OBJECT_LOCAL_NAME: &str = "<arg_var>";
-// QuickJS `JS_ATOM__with_`: the object-environment binding owned by one
-// sloppy `with` scope. Source text cannot spell this binding identity.
-const WITH_OBJECT_LOCAL_NAME: &str = "<with>";
-// A finally clause in script code must preserve the incoming completion value
-// when it terminates normally. Keep those implementation-only save slots in
-// the same explicit metadata domain as `<ret>` rather than letting an unbound
-// ordinary local silently escape the scope-graph trust boundary.
+// A finally clause in script code preserves the incoming completion value
+// when it terminates normally.
 const FINALLY_EVAL_RET_LOCAL_NAME: &str = "<finally-ret>";
-
-#[cfg(test)]
-mod tests;

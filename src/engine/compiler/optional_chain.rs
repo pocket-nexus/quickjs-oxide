@@ -1,34 +1,26 @@
-//! QuickJS-shaped optional-chain parsing and control-flow rewrites.
+//! Optional-chain parsing and control-flow lowering into Register HIR.
 //!
-//! The VM needs no optional-chain opcode: the compiler lowers each nullish
-//! edge through Dup/IsUndefinedOrNull/IfFalse and sends every short circuit to
-//! one chain-end label. Parser-only metadata preserves the few Reference
-//! rewrites which can still happen outside a parenthesized chain.
+//! Each nullish test branches with `BranchNullish` to a short-circuit block
+//! producing `undefined` (or `true` when rewritten by `delete o?.p`). Every
+//! short-circuit edge and the non-nullish continuation converge on one join
+//! block via block parameters, supporting grouped method calls `(o?.m)()`
+//! cleanly by adding a receiver parameter to the join block.
 
 use crate::engine::api::error::Error;
-use crate::engine::code::bytecode::Instruction;
-use crate::engine::compiler::lexer::Punctuator;
-use crate::engine::compiler::lexer::Span;
-use crate::engine::compiler::lexer::TokenKind;
-use crate::engine::compiler::model::ir::IrConstant;
-use crate::engine::compiler::model::ir::IrOp;
-use crate::engine::compiler::model::ir::PrivateFieldAccess;
-use crate::engine::compiler::model::ir::SpannedIrOp;
-use crate::engine::compiler::parser::builder::FunctionBuilder;
-use crate::engine::compiler::parser::context::Parser;
+use crate::engine::compiler::hir::{
+    BlockId, HirConstant, HirInsn, HirOp, HirTerminator, VReg, VRegRange,
+};
+use crate::engine::compiler::lexer::{Punctuator, Span, TokenKind};
+use crate::engine::compiler::parser::context::{MemberReference, Parser, PendingMemberRef};
 use crate::engine::compiler::parser::diagnostics::source_offset;
 use crate::engine::compiler::stack_guard::ParserStackFrame;
 use crate::engine::value::PrimitiveValue as Value;
 
-/// One nullish edge in a parser-owned optional chain.
-///
-/// A zero-effect slot beside the fallback `undefined` lets a later grouped
-/// method call add its receiver without inserting IR or shifting jump indices.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 struct OptionalChainShortCircuit {
-    fallback: usize,
-    receiver_padding: usize,
-    jump: usize,
+    block: BlockId,
+    fallback_insn: usize,
+    fallback_vreg: VReg,
 }
 
 #[derive(Debug, Default)]
@@ -37,57 +29,65 @@ pub(super) struct PendingOptionalChain {
 }
 
 /// Marker retained across parentheses until an outer operation composes the
-/// chain value or consumes its terminal member Reference.
+/// chain value or promotes its terminal member reference for a grouped call
+/// or `delete`.
 #[derive(Clone, Debug)]
 pub(super) struct FinalizedOptionalChain {
     short_circuits: Vec<OptionalChainShortCircuit>,
-    pub(super) terminal_member_get: Option<usize>,
+    pub(super) join_block: BlockId,
+    pub(super) join_val: VReg,
+    pub(super) non_nullish_block: BlockId,
+    pub(super) terminal_member: Option<PendingMemberRef>,
 }
 
 impl<'source> Parser<'source> {
-    /// Emit QuickJS's shared optional-chain test while retaining a spare Nop
-    /// beside the fallback value.
+    /// Test `base` for `null`/`undefined`; short-circuit if nullish, else
+    /// continue in a fresh block with `base` still valid.
     pub(super) fn emit_optional_chain_test(
         &mut self,
         chain: &mut PendingOptionalChain,
-        drop_count: usize,
+        base: VReg,
     ) -> Result<(), Error> {
-        let continuation_depth = self.current_ir().context.stack_depth;
-        if drop_count == 0 || continuation_depth < drop_count {
-            return Err(Error::internal(
-                "optional chain test has an invalid Reference depth",
-            ));
-        }
-        self.emit_instruction(Instruction::Dup)?;
-        self.emit_instruction(Instruction::IsUndefinedOrNull)?;
-        let continue_jump = self.emit_instruction(Instruction::IfFalse(u32::MAX))?;
-        for _ in 0..drop_count {
-            self.emit_instruction(Instruction::Drop)?;
-        }
-        let fallback = self.emit_instruction(Instruction::Undefined)?;
-        let receiver_padding = self.emit_instruction(Instruction::Nop)?;
-        let short_circuit = self.emit_instruction(Instruction::Goto(u32::MAX))?;
-        self.patch_jump(continue_jump, self.current_ir().ops.len())?;
-        self.current_ir_mut().context.stack_depth = continuation_depth;
+        let nullish_bb = self.alloc_block();
+        let continue_bb = self.alloc_block();
+        self.terminate(
+            HirTerminator::BranchNullish {
+                val: base,
+                nullish_block: nullish_bb,
+                nullish_args: VRegRange::EMPTY,
+                non_nullish_block: continue_bb,
+                non_nullish_args: VRegRange::EMPTY,
+            },
+            None,
+        );
+        self.switch_to_block(nullish_bb);
+        let (fallback_insn, fallback_vreg) = self.emit_val_op_at(HirOp::Undefined, None);
         chain.short_circuits.push(OptionalChainShortCircuit {
-            fallback,
-            receiver_padding,
-            jump: short_circuit,
+            block: nullish_bb,
+            fallback_insn,
+            fallback_vreg,
         });
+        self.switch_to_block(continue_bb);
         Ok(())
     }
 
-    /// Parse the member suffix after an already-consumed `?.`. Optional calls
-    /// stay in the ordinary call path because their test needs the promoted
-    /// callee Reference depth.
     pub(super) fn parse_optional_member_suffix(&mut self, member_span: Span) -> Result<(), Error> {
+        let obj = self.pop_val()?;
+        let site = source_offset(member_span)?;
         if self.is_punctuator(Punctuator::LeftBracket) {
             self.advance_expression_start()?;
             self.parse_recursion(ParserStackFrame::MemberAccess, Self::parse_expression)?;
+            let key = self.pop_val()?;
             self.expect_punctuator(Punctuator::RightBracket)?;
-            let operation =
-                self.emit_instruction_at(Instruction::GetArrayEl, source_offset(member_span)?)?;
-            self.current_ir_mut().context.last_member_reference = Some(operation);
+            let bb = self.current_block();
+            let (insn_index, result) =
+                self.emit_push_at(HirOp::GetElem { obj, key }, Some(site));
+            self.set_last_member_ref(PendingMemberRef {
+                block: bb,
+                insn_index,
+                result,
+                kind: MemberReference::Computed { obj, key, site },
+            });
             self.anonymous_function_definition = None;
             return Ok(());
         }
@@ -97,9 +97,23 @@ impl<'source> Parser<'source> {
             TokenKind::PrivateIdentifier(identifier) => {
                 let name = self.intern_private_identifier(&identifier);
                 self.advance()?;
-                let operation =
-                    self.emit_private_field_get(name, token.span, source_offset(member_span)?)?;
-                self.current_ir_mut().context.last_member_reference = Some(operation);
+                let scope = self.current_ir().context.current_scope;
+                let bb = self.current_block();
+                let (insn_index, result) =
+                    self.emit_private_field_get(obj, name, token.span, site)?;
+                self.push_val(result);
+                self.set_last_member_ref(PendingMemberRef {
+                    block: bb,
+                    insn_index,
+                    result,
+                    kind: MemberReference::Private {
+                        obj,
+                        name,
+                        span: token.span,
+                        scope,
+                        site,
+                    },
+                });
                 self.anonymous_function_definition = None;
                 return Ok(());
             }
@@ -109,10 +123,16 @@ impl<'source> Parser<'source> {
         };
         self.advance()?;
         let value = self.names.js_string(name)?;
-        let key = self.add_constant(IrConstant::Primitive(Value::String(value)))?;
-        let operation =
-            self.emit_instruction_at(Instruction::GetField(key), source_offset(member_span)?)?;
-        self.current_ir_mut().context.last_member_reference = Some(operation);
+        let key = self.add_constant(HirConstant::Primitive(Value::String(value)))?;
+        let bb = self.current_block();
+        let (insn_index, result) =
+            self.emit_push_at(HirOp::GetField { obj, name: key }, Some(site));
+        self.set_last_member_ref(PendingMemberRef {
+            block: bb,
+            insn_index,
+            result,
+            kind: MemberReference::Field { obj, key, site },
+        });
         self.anonymous_function_definition = None;
         Ok(())
     }
@@ -126,113 +146,130 @@ impl<'source> Parser<'source> {
                 "optional chain finished without a nullish edge",
             ));
         }
-        let (terminal_member_get, terminal_private_get) = {
-            let function = self.current_ir();
-            let terminal_member_get =
-                if function.context.last_member_reference == function.ops.len().checked_sub(1) {
-                    function.context.last_member_reference
-                } else {
-                    None
-                };
-            let terminal_private_get = terminal_member_get.is_some()
-                && matches!(
-                    function.ops.last(),
-                    Some(SpannedIrOp {
-                        op: IrOp::PrivateField {
-                            access: PrivateFieldAccess::Get,
-                            ..
-                        },
-                        ..
-                    })
-                );
-            (terminal_member_get, terminal_private_get)
-        };
-        let end = self.current_ir().ops.len();
-        for short_circuit in &chain.short_circuits {
-            self.patch_jump(short_circuit.jump, end)?;
+        let non_nullish_block = self.current_block();
+        let final_val = self.pop_val()?;
+        let terminal_member = self.current_ir().context.last_member_ref.and_then(|m| {
+            let block_len = self.current_ir().hir.blocks[non_nullish_block.index()]
+                .ops
+                .len();
+            if m.block == non_nullish_block
+                && m.insn_index + 1 == block_len
+                && m.result == final_val
+            {
+                Some(m)
+            } else {
+                None
+            }
+        });
+        let terminal_is_private = terminal_member
+            .is_some_and(|m| matches!(m.kind, MemberReference::Private { .. }));
+
+        let join_block = self.alloc_block();
+        let join_val = self.current_ir_mut().hir.add_block_param(join_block);
+        self.seal_with_goto(join_block, &[final_val]);
+
+        for sc in &chain.short_circuits {
+            let range = self.current_ir_mut().hir.push_args(&[sc.fallback_vreg]);
+            self.current_ir_mut().hir.blocks[sc.block.index()].term = HirTerminator::Goto {
+                target: join_block,
+                args: range,
+            };
         }
-        let function = self.current_ir_mut();
-        // QuickJS recognizes only public field/computed getters in its chain
-        // close marker. Thus `(obj?.#m)()` loses the receiver, while
-        // `obj?.#m()` was already promoted inside the active chain.
-        if terminal_private_get {
-            function.context.last_member_reference = None;
-        }
-        function.context.last_optional_chain = Some(FinalizedOptionalChain {
+
+        self.switch_to_block(join_block);
+        self.push_val(join_val);
+        // QuickJS preserves only public field/computed references across `(o?.m)()`.
+        self.current_ir_mut().context.last_optional_chain = Some(FinalizedOptionalChain {
             short_circuits: chain.short_circuits,
-            terminal_member_get: (!terminal_private_get)
-                .then_some(terminal_member_get)
-                .flatten(),
+            join_block,
+            join_val,
+            non_nullish_block,
+            terminal_member: (!terminal_is_private).then_some(terminal_member).flatten(),
         });
         Ok(())
     }
 
-    /// Make every nullish edge bypass a terminal public Delete and return
-    /// true. The non-nullish getter has already been restored to raw Reference
-    /// operands by `take_tail_member_reference`.
-    pub(super) fn rewrite_optional_chain_delete_fallback(
+    /// Promote a grouped `(o?.m)` into `(receiver, callee)` for a method call
+    /// or tagged template.
+    pub(super) fn promote_optional_chain_for_call(&mut self) -> Result<Option<(VReg, VReg)>, Error> {
+        let Some(chain) = self.current_ir().context.last_optional_chain.clone() else {
+            return Ok(None);
+        };
+        let Some(member) = chain.terminal_member else {
+            return Ok(None);
+        };
+        let top = self.peek_val()?;
+        if top != chain.join_val {
+            return Ok(None);
+        }
+        let obj = match member.kind {
+            MemberReference::Field { obj, .. } | MemberReference::Computed { obj, .. } => obj,
+            _ => return Ok(None),
+        };
+        self.current_ir_mut().context.last_optional_chain = None;
+        let _ = self.pop_val()?;
+        let join_recv = self.current_ir_mut().hir.add_block_param(chain.join_block);
+        let non_nullish_args = self
+            .current_ir_mut()
+            .hir
+            .push_args(&[member.result, obj]);
+        self.current_ir_mut().hir.blocks[chain.non_nullish_block.index()].term =
+            HirTerminator::Goto {
+                target: chain.join_block,
+                args: non_nullish_args,
+            };
+        for sc in &chain.short_circuits {
+            let sc_args = self
+                .current_ir_mut()
+                .hir
+                .push_args(&[sc.fallback_vreg, sc.fallback_vreg]);
+            self.current_ir_mut().hir.blocks[sc.block.index()].term = HirTerminator::Goto {
+                target: chain.join_block,
+                args: sc_args,
+            };
+        }
+        Ok(Some((join_recv, chain.join_val)))
+    }
+
+    /// Rewrite `delete o?.m` / `delete o?.[k]` so the non-nullish branch deletes
+    /// and every nullish short-circuit returns `true`.
+    pub(super) fn rewrite_optional_chain_delete(
         &mut self,
         chain: FinalizedOptionalChain,
-    ) -> Result<(), Error> {
-        let end = self.current_ir().ops.len();
-        for short_circuit in chain.short_circuits {
-            let Some(SpannedIrOp {
-                op: IrOp::Bytecode(fallback),
-                ..
-            }) = self.current_ir_mut().ops.get_mut(short_circuit.fallback)
-            else {
-                return Err(Error::internal(
-                    "optional chain delete fallback disappeared",
-                ));
-            };
-            if !matches!(fallback, Instruction::Undefined) {
+    ) -> Result<bool, Error> {
+        let Some(member) = chain.terminal_member else {
+            return Ok(false);
+        };
+        let top = self.peek_val()?;
+        if top != chain.join_val {
+            return Ok(false);
+        }
+        let delete_op = match member.kind {
+            MemberReference::Field { obj, key, .. } => HirOp::DeleteField { obj, name: key },
+            MemberReference::Computed { obj, key, .. } => HirOp::DeleteElem { obj, key },
+            _ => return Ok(false),
+        };
+        let site = match member.kind {
+            MemberReference::Field { site, .. } | MemberReference::Computed { site, .. } => site,
+            _ => unreachable!(),
+        };
+        // Replace the terminal GetField/GetElem in `non_nullish_block` in-place
+        // with DeleteField/DeleteElem writing the same `member.result` VReg!
+        {
+            let ops = &mut self.current_ir_mut().hir.blocks[chain.non_nullish_block.index()].ops;
+            ops[member.insn_index] = HirInsn::new(member.result, Some(site), delete_op);
+        }
+        // Rewrite each nullish short-circuit fallback `Undefined` -> `True`.
+        for sc in &chain.short_circuits {
+            let insn = &mut self.current_ir_mut().hir.blocks[sc.block.index()].ops[sc.fallback_insn];
+            if insn.op != HirOp::Undefined {
                 return Err(Error::internal(
                     "optional chain delete fallback was already rewritten",
                 ));
             }
-            *fallback = Instruction::PushTrue;
-            self.patch_jump(short_circuit.jump, end)?;
+            insn.op = HirOp::True;
         }
-        Ok(())
+        self.clear_tail_refs();
+        Ok(true)
     }
-}
-
-/// A call or tagged template outside `(optional?.chain)` preserves a public
-/// terminal property Reference. Pad each short branch to the two-value method
-/// ABI when that getter is promoted.
-pub(super) fn pad_grouped_method_receiver(
-    function: &mut FunctionBuilder,
-    terminal_get: Option<usize>,
-) -> Result<(), Error> {
-    if function
-        .context
-        .last_optional_chain
-        .as_ref()
-        .is_none_or(|chain| chain.terminal_member_get != terminal_get)
-    {
-        return Ok(());
-    }
-    let chain = function
-        .context
-        .last_optional_chain
-        .take()
-        .ok_or_else(|| Error::internal("optional chain marker disappeared"))?;
-    for short_circuit in chain.short_circuits {
-        let Some(SpannedIrOp {
-            op: IrOp::Bytecode(padding),
-            ..
-        }) = function.ops.get_mut(short_circuit.receiver_padding)
-        else {
-            return Err(Error::internal(
-                "optional chain receiver padding disappeared",
-            ));
-        };
-        if !matches!(padding, Instruction::Nop) {
-            return Err(Error::internal(
-                "optional chain receiver padding was already consumed",
-            ));
-        }
-        *padding = Instruction::Undefined;
-    }
-    Ok(())
 }

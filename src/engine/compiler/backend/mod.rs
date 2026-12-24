@@ -1,0 +1,3614 @@
+//! Direct Register HIR -> `oxide_core::CodeUnit` and `ModuleSource` backend.
+//!
+//! Functions are lowered child-first and each [`HirFunction`] is dropped
+//! immediately after its [`CodeUnit`] is published. Parents pass only a compact
+//! [`ParentCaptureSummary`] and optional inferred child name down to children,
+//! keeping peak compile memory bounded.
+
+mod alloc;
+mod dead_close;
+#[cfg(test)]
+mod dead_close_tests;
+mod defer_cell;
+#[cfg(test)]
+mod defer_cell_tests;
+#[cfg(test)]
+mod ic_tests;
+mod opt;
+#[cfg(test)]
+pub(crate) mod run_tests;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod window_tests;
+
+use std::fmt;
+use std::rc::Rc;
+
+use oxide_core::bytecode::builder::UnitLayout;
+use oxide_core::bytecode::{
+    Capture, CodeBuilder, CodeUnit, CodeUnitId, Handler, Insn, Opcode, SourcePosition,
+    ValidateError, flags,
+};
+use oxide_core::vm::compile::Compiler;
+use oxide_core::{FxHashMap, FxHashSet, HeapError, ObjectId, PropertyKey, StringId, Value as CoreValue};
+
+use self::alloc::{Allocation, FrameLayout, NO_LOC, SCRATCH, SPILLED};
+use self::defer_cell::DeferredCells;
+use self::opt::{DirectStoreTarget, LoweringPlan, PureDef, inferred_child_names};
+use crate::engine::compiler::hir::{
+    BinaryOp, BlockId, ClosureSource, ClosureVariableKind, ClosureVariableName, CmpOp,
+    ConstructorKind, DebugInfoMode, DefineMethodKind, EvalKind, ExecutionKind, FunctionId,
+    FunctionKind, HirConstant, HirFunction, HirInsn, HirOp, HirRegionKind, HirTerminator, HirTree,
+    IterVar, ParentCaptureSummary, PrivateSource, RegionId, UnaryOp, VReg, VRegRange,
+};
+use crate::engine::compiler::module::{
+    ModuleExportTarget, ModuleImportName, ModuleLinkInitializerValue, ModuleTables,
+};
+use crate::engine::value::{JsString, PrimitiveValue};
+use crate::source::coordinates::QuickJsSourceIndex;
+use crate::source::{QuickJsSourceLocator, SourceOffset};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LowerError {
+    Unsupported(String),
+    #[allow(dead_code)]
+    Syntax(String),
+    Internal(String),
+    Heap(HeapError),
+    Invalid(ValidateError),
+}
+
+impl LowerError {
+    fn unsupported(construct: impl Into<String>) -> LowerError {
+        LowerError::Unsupported(construct.into())
+    }
+}
+
+impl fmt::Display for LowerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LowerError::Unsupported(construct) => write!(f, "unsupported: {construct}"),
+            LowerError::Syntax(message) => write!(f, "SyntaxError: {message}"),
+            LowerError::Internal(message) => write!(f, "internal lowering error: {message}"),
+            LowerError::Heap(error) => write!(f, "{error}"),
+            LowerError::Invalid(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl From<HeapError> for LowerError {
+    fn from(error: HeapError) -> Self {
+        LowerError::Heap(error)
+    }
+}
+
+impl From<ValidateError> for LowerError {
+    fn from(error: ValidateError) -> Self {
+        if error.kind == oxide_core::bytecode::ValidateErrorKind::OutOfMemory {
+            LowerError::Heap(HeapError::OutOfMemory)
+        } else {
+            LowerError::Invalid(error)
+        }
+    }
+}
+
+/// A script lowered and instantiated on the core.
+pub(crate) struct LoweredScript {
+    pub(crate) root: CodeUnitId,
+    /// The script's function object (unrooted; caller must root before next allocation).
+    pub(crate) function: ObjectId,
+}
+
+#[cfg(test)]
+pub(crate) fn lower_script(
+    runtime: &mut oxide_core::Runtime,
+    source: &str,
+) -> Result<LoweredScript, LowerError> {
+    let source_text = crate::source::text::SourceText::from_utf8(source);
+    let tree = crate::engine::compiler::compile_script_hir(
+        &source_text,
+        crate::engine::compiler::DEFAULT_EVAL_FILENAME,
+    )
+    .map_err(|e| {
+        if e.kind() == crate::engine::api::error::ErrorKind::Syntax {
+            LowerError::Syntax(e.message().to_owned())
+        } else {
+            LowerError::Internal(e.to_string())
+        }
+    })?;
+    lower_hir_tree_into(&mut runtime.compiler(), tree, DebugInfoMode::Full)
+}
+
+/// Lowers a resolved [`HirTree`] (script or eval) directly into `runtime`,
+/// dropping each [`HirFunction`] as soon as its [`CodeUnit`] is published.
+pub(crate) fn lower_hir_tree_into(
+    runtime: &mut Compiler<'_>,
+    mut tree: HirTree<'_>,
+    debug_info: DebugInfoMode,
+) -> Result<LoweredScript, LowerError> {
+    let source = std::mem::replace(
+        &mut tree.source,
+        std::borrow::Cow::Owned(crate::source::text::SourceText::from_utf8("")),
+    );
+    let source_index = if debug_info == DebugInfoMode::StripDebug {
+        None
+    } else {
+        Some(
+            QuickJsSourceLocator::from_bytes(source.raw_bytes())
+                .index()
+                .map_err(|e| LowerError::Internal(e.to_string()))?,
+        )
+    };
+    let filename = if debug_info == DebugInfoMode::StripDebug {
+        None
+    } else {
+        Some(Rc::<str>::from(tree.filename.to_utf8_lossy()))
+    };
+    let mut cache = TreeCache {
+        debug_info,
+        filename,
+        ..TreeCache::default()
+    };
+
+    let mark = runtime.heap_mut().roots().mark();
+    let result = (|| {
+        let mut constants = FxHashMap::default();
+        let root = lower_tree_node(
+            runtime,
+            &mut tree,
+            0,
+            None,
+            None,
+            &source,
+            source_index.as_ref(),
+            &mut cache,
+            &mut constants,
+        )?;
+        let order = runtime.units().tree(root);
+        let tables: Vec<&[CoreValue]> = order.iter().map(|id| constants[id].as_slice()).collect();
+        let function = runtime.instantiate(root, &tables)?;
+        Ok(LoweredScript { root, function })
+    })();
+    runtime.heap_mut().roots().truncate(mark);
+    result
+}
+
+/// Lowers a resolved module [`HirTree`] + [`ModuleTables`] directly into
+/// `runtime`, returning the core `ModuleSource` and root [`CodeUnitId`].
+pub(crate) fn lower_hir_module_into(
+    runtime: &mut Compiler<'_>,
+    tree: HirTree<'_>,
+    tables: ModuleTables,
+    debug_info: DebugInfoMode,
+) -> Result<(oxide_core::vm::module::ModuleSource, CodeUnitId), LowerError> {
+    use oxide_core::vm::module as core;
+
+    // Extract root module metadata BEFORE `lower_hir_tree_into` consumes & drops the root HIR.
+    let root_hir = tree.func(0);
+    let bindings: Vec<core::ModuleBinding> = root_hir
+        .closure_variables
+        .iter()
+        .map(|variable| match variable.source {
+            ClosureSource::ModuleImport | ClosureSource::ModuleImportCollision => {
+                core::ModuleBinding::Import
+            }
+            ClosureSource::ModuleImportMeta => core::ModuleBinding::ImportMeta,
+            _ => core::ModuleBinding::Declaration {
+                lexical: variable.is_lexical,
+            },
+        })
+        .collect();
+    let child_of = |constant: u32| {
+        root_hir.constants[..constant as usize]
+            .iter()
+            .filter(|c| matches!(c, HirConstant::Child(_)))
+            .count() as u32
+    };
+    let initializers: Vec<core::ModuleInitializer> = tables
+        .link_initializers
+        .iter()
+        .map(|initializer| core::ModuleInitializer {
+            binding: initializer.closure_index,
+            function: match initializer.value {
+                ModuleLinkInitializerValue::Undefined => None,
+                ModuleLinkInitializerValue::Function {
+                    constant,
+                    inferred_name,
+                } => Some((child_of(constant), inferred_name.is_some())),
+            },
+        })
+        .collect();
+
+    let lowered = lower_hir_tree_into(runtime, tree, debug_info)?;
+
+    let text = |string: &JsString| String::from_utf16_lossy(&string_units(string));
+    let import_name = |name: &ModuleImportName| match name {
+        ModuleImportName::Name(name) => Some(text(name)),
+        ModuleImportName::Namespace => None,
+    };
+    let requests = tables
+        .requested_modules
+        .iter()
+        .map(|request| core::ModuleRequest {
+            specifier: text(&request.specifier),
+            attributes: request
+                .attributes
+                .effective()
+                .unwrap_or(&[])
+                .iter()
+                .map(|attr| (text(&attr.key), text(&attr.value)))
+                .collect(),
+        })
+        .collect();
+    let imports = tables
+        .imports
+        .iter()
+        .map(|import| core::ModuleImport {
+            request: import.request.0,
+            name: import_name(&import.import_name),
+            binding: import.closure_index,
+        })
+        .collect();
+    let exports = tables
+        .exports
+        .iter()
+        .map(|export| core::ModuleExport {
+            name: text(&export.export_name),
+            target: match &export.target {
+                ModuleExportTarget::Local { closure_index } => {
+                    core::ExportTarget::Local(*closure_index)
+                }
+                ModuleExportTarget::Indirect {
+                    request,
+                    import_name: name,
+                } => core::ExportTarget::Indirect {
+                    request: request.0,
+                    name: import_name(name),
+                },
+            },
+        })
+        .collect();
+    let star_exports = tables.star_exports.iter().map(|s| s.request.0).collect();
+
+    let source = core::ModuleSource::Compiled {
+        function: lowered.function,
+        tables: core::ModuleTables {
+            bindings,
+            requests,
+            imports,
+            exports,
+            star_exports,
+            initializers,
+            has_top_level_await: tables.has_top_level_await,
+        },
+        import_meta: Vec::new(),
+    };
+    Ok((source, lowered.root))
+}
+
+#[cfg(feature = "test262-host")]
+pub(crate) fn tree_has_import_call(units: oxide_core::Units<'_>, root: CodeUnitId) -> bool {
+    units.tree(root).into_iter().any(|unit| {
+        units
+            .get(unit)
+            .code
+            .iter()
+            .any(|insn| insn.op == Opcode::ImportCall)
+    })
+}
+
+/// Shared string/key cache across all functions in one compilation tree.
+#[derive(Default)]
+struct TreeCache {
+    keys: FxHashMap<usize, (JsString, PropertyKey)>,
+    atoms: FxHashMap<usize, (JsString, StringId)>,
+    debug_info: DebugInfoMode,
+    filename: Option<Rc<str>>,
+}
+
+/// Lower `func_id` child-first: extract compact parent capture summary & child
+/// inferred names, lower & drop every child, then take ownership of `func_id`,
+/// lower it to `CodeUnit`, publish, and immediately drop `HirFunction`.
+#[allow(clippy::too_many_arguments)]
+fn lower_tree_node(
+    runtime: &mut Compiler<'_>,
+    tree: &mut HirTree<'_>,
+    func_id: FunctionId,
+    parent_summary: Option<&ParentCaptureSummary>,
+    inferred_name: Option<JsString>,
+    source: &crate::source::text::SourceText,
+    source_index: Option<&QuickJsSourceIndex<'_>>,
+    cache: &mut TreeCache,
+    constants: &mut FxHashMap<CodeUnitId, Vec<CoreValue>>,
+) -> Result<CodeUnitId, LowerError> {
+    // 1. Inspect this function and its direct children while both are still in `tree`.
+    let (
+        prefix,
+        captured_arguments,
+        captured_locals,
+        child_parent_locals,
+        child_jobs,
+        named_children,
+    ) = {
+        let func = tree.func(func_id);
+        let has_new_target = func_uses_new_target(func);
+        let prefix = FrameLayout::prefix(
+            func.parameters.len() as u32,
+            func.locals.len() as u32,
+            u32::from(func.iter_vars),
+            u32::from(func.ret_vars),
+            has_new_target,
+        )
+        .map_err(LowerError::unsupported)?;
+
+        let mut captured_arguments = vec![false; func.parameters.len()];
+        let mut captured_locals = vec![false; func.locals.len()];
+        let mut child_parent_locals: Vec<Vec<u16>> = vec![Vec::new(); func.constants.len()];
+        let mut child_is_anonymous = vec![false; func.constants.len()];
+        let mut child_list: Vec<(usize, FunctionId)> = Vec::new();
+
+        for (ci, constant) in func.constants.iter().enumerate() {
+            if let HirConstant::Child(child_id) = *constant {
+                let child = tree.func(child_id);
+                child_is_anonymous[ci] = child
+                    .function_name
+                    .is_none_or(|name_id| tree.names.name(name_id).is_empty());
+                for variable in &child.closure_variables {
+                    match variable.source {
+                        ClosureSource::ParentLocal(local) => {
+                            let slot = captured_locals
+                                .get_mut(usize::from(local))
+                                .ok_or_else(|| LowerError::Internal("capture local out of range".into()))?;
+                            *slot = true;
+                            child_parent_locals[ci].push(local);
+                        }
+                        ClosureSource::ParentArgument(arg) => {
+                            let slot = captured_arguments
+                                .get_mut(usize::from(arg))
+                                .ok_or_else(|| LowerError::Internal("capture arg out of range".into()))?;
+                            *slot = true;
+                        }
+                        _ => {}
+                    }
+                }
+                child_list.push((ci, child_id));
+            }
+        }
+        // Mapped `arguments` aliases all formal parameters via cells.
+        if func.blocks.iter().any(|b| {
+            b.ops
+                .iter()
+                .any(|i| matches!(i.op, HirOp::Arguments { mapped: true }))
+        }) {
+            captured_arguments.fill(true);
+        }
+
+        let inferred = inferred_child_names(func, &child_is_anonymous);
+        let named_children: Vec<bool> = inferred.iter().map(Option::is_some).collect();
+        let child_jobs: Vec<(FunctionId, Option<JsString>)> = child_list
+            .into_iter()
+            .map(|(ci, child_id)| (child_id, inferred.get(ci).copied().flatten().cloned()))
+            .collect();
+
+        (
+            prefix,
+            captured_arguments,
+            captured_locals,
+            child_parent_locals,
+            child_jobs,
+            named_children,
+        )
+    };
+
+    // 2. Lower all direct children, passing ONLY the compact `ParentCaptureSummary`.
+    let my_summary = prefix.to_capture_summary();
+    let mut children = Vec::with_capacity(child_jobs.len());
+    for (child_id, child_inferred) in child_jobs {
+        children.push(lower_tree_node(
+            runtime,
+            tree,
+            child_id,
+            Some(&my_summary),
+            child_inferred,
+            source,
+            source_index,
+            cache,
+            constants,
+        )?);
+    }
+
+    // 3. Take ownership of this `HirFunction`, lower to `CodeUnit`, publish, and DROP it!
+    let function = tree.take_func(func_id);
+    let is_script = parent_summary.is_none() && !matches!(function.kind, FunctionKind::Module);
+    let (unit, pool) = lower_single_function(
+        runtime,
+        &function,
+        &mut tree.names,
+        source,
+        source_index,
+        cache,
+        prefix,
+        parent_summary,
+        captured_arguments,
+        captured_locals,
+        child_parent_locals,
+        children,
+        inferred_name,
+        named_children,
+        is_script,
+    )?;
+    // Explicitly drop `function` BEFORE `publish`? Wait: `lower_single_function` already
+    // consumed everything it needed from `&function`, so dropping `function` right now frees
+    // the HIR before publishing!
+    drop(function);
+
+    let id = runtime.publish(unit)?;
+    constants.insert(id, pool);
+    Ok(id)
+}
+
+fn func_uses_new_target(function: &HirFunction) -> bool {
+    function.blocks.iter().any(|b| {
+        b.ops.iter().any(|i| {
+            matches!(
+                i.op,
+                HirOp::NewTarget | HirOp::CheckCtor | HirOp::InitDerived
+            )
+        })
+    })
+}
+
+fn func_has_arguments_or_rest(function: &HirFunction) -> bool {
+    function.blocks.iter().any(|b| {
+        b.ops.iter().any(|i| {
+            matches!(
+                i.op,
+                HirOp::Arguments { .. } | HirOp::Rest(_) | HirOp::InitDerived
+            )
+        })
+    })
+}
+
+fn func_has_pseudo_ops(function: &HirFunction) -> bool {
+    function.blocks.iter().any(|b| {
+        b.ops.iter().any(|i| {
+            matches!(
+                i.op,
+                HirOp::This | HirOp::NewTarget | HirOp::ActiveFunction | HirOp::HomeObject
+            )
+        })
+    })
+}
+
+fn func_has_check_ctor(function: &HirFunction) -> bool {
+    function
+        .blocks
+        .iter()
+        .any(|b| b.ops.iter().any(|i| matches!(i.op, HirOp::CheckCtor)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_single_function(
+    runtime: &mut Compiler<'_>,
+    function: &HirFunction,
+    names: &mut crate::engine::compiler::names::NameTable,
+    source: &crate::source::text::SourceText,
+    source_index: Option<&QuickJsSourceIndex<'_>>,
+    cache: &mut TreeCache,
+    prefix: FrameLayout,
+    parent_summary: Option<&ParentCaptureSummary>,
+    captured_arguments: Vec<bool>,
+    captured_locals: Vec<bool>,
+    child_parent_locals: Vec<Vec<u16>>,
+    children: Vec<CodeUnitId>,
+    inferred_name: Option<JsString>,
+    named_children: Vec<bool>,
+    is_script: bool,
+) -> Result<(CodeUnit, Vec<CoreValue>), LowerError> {
+    if matches!(function.kind, FunctionKind::Eval(EvalKind::Direct)) {
+        return Err(LowerError::unsupported("direct eval code"));
+    }
+
+    let rpo = function.reachable_rpo();
+    let allow_concat = prefix.spill.is_none();
+    let plan = LoweringPlan::build(
+        function,
+        &rpo,
+        &captured_arguments,
+        &captured_locals,
+        &named_children,
+        prefix.new_target.is_some(),
+        allow_concat,
+    );
+    let alloc = alloc::allocate(function, &rpo, &plan, prefix).map_err(LowerError::unsupported)?;
+    let deferred_cells = DeferredCells::plan(function, &rpo, &captured_locals, &child_parent_locals);
+    let dead_closes = dead_close::find(function, &rpo, &child_parent_locals);
+
+    let mut lowerer = HirLowerer::new(
+        runtime,
+        function,
+        names,
+        source,
+        source_index,
+        cache,
+        rpo,
+        plan,
+        alloc,
+        captured_arguments,
+        captured_locals,
+        deferred_cells,
+        dead_closes,
+        is_script,
+        inferred_name,
+    );
+    lowerer.prologue()?;
+    lowerer.emit_blocks()?;
+    lowerer.finish(parent_summary, children)
+}
+
+const NO_SLOT: u32 = u32::MAX;
+const CAPTURE_BIT: u32 = 1 << 31;
+
+struct HirLowerer<'a, 'c> {
+    runtime: &'a mut Compiler<'c>,
+    function: &'a HirFunction,
+    names: &'a mut crate::engine::compiler::names::NameTable,
+    source: &'a crate::source::text::SourceText,
+    source_index: Option<&'a QuickJsSourceIndex<'a>>,
+    cache: &'a mut TreeCache,
+    rpo: Vec<BlockId>,
+    plan: LoweringPlan,
+    alloc: Allocation,
+    captured_arguments: Vec<bool>,
+    captured_locals: Vec<bool>,
+    deferred_cells: DeferredCells,
+    dead_closes: FxHashSet<(BlockId, usize)>,
+    is_script: bool,
+    inferred_name: Option<JsString>,
+
+    builder: CodeBuilder,
+    /// Start PC of each `BlockId` in `builder`.
+    block_pc: Vec<Option<u32>>,
+    /// Forward/backward jumps to patch: `(insn_pc, target_block)`.
+    fixups: Vec<(u32, BlockId)>,
+    /// Emitted PC -> `(source_byte_offset, active_region)`.
+    origin_sites: Vec<u32>,
+    origin_regions: Vec<RegionId>,
+    current_site: u32,
+    current_region: RegionId,
+
+    /// Per-block intra-block TDZ check cache.
+    checked: FxHashSet<u32>,
+    /// `NewObjectLit` creator PC keyed by `(BlockId, new_obj_op_idx)`.
+    literal_creator_pc: FxHashMap<(BlockId, usize), u32>,
+    /// Constant pool values & map from HIR constant index -> pool slot.
+    pool: Vec<CoreValue>,
+    pool_index: Vec<u32>,
+    name_keys: Vec<Option<PropertyKey>>,
+    local_keys: Vec<Option<PropertyKey>>,
+    child_ordinal: Vec<u32>,
+    this_keys: FxHashSet<u32>,
+    direct_eval_sites: Vec<u32>,
+
+    /// Rotating scratch counter (for spilled layout or unspilled scratch regs).
+    next_scratch: u32,
+    /// Per-op base temp slot for unspilled rotating scratch registers.
+    current_scratch_base: u32,
+    /// Highest temp slot actually used (for `register_count`).
+    max_temp_used: u32,
+    /// Pending `ForInNext` store stubs when key_param is spilled: `(jump_pc, src_reg, dest_loc, target_block)`.
+    store_stubs: Vec<(u32, u8, u32, BlockId)>,
+}
+
+impl<'a, 'c> HirLowerer<'a, 'c> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        runtime: &'a mut Compiler<'c>,
+        function: &'a HirFunction,
+        names: &'a mut crate::engine::compiler::names::NameTable,
+        source: &'a crate::source::text::SourceText,
+        source_index: Option<&'a QuickJsSourceIndex<'a>>,
+        cache: &'a mut TreeCache,
+        rpo: Vec<BlockId>,
+        plan: LoweringPlan,
+        alloc: Allocation,
+        captured_arguments: Vec<bool>,
+        captured_locals: Vec<bool>,
+        deferred_cells: DeferredCells,
+        dead_closes: FxHashSet<(BlockId, usize)>,
+        is_script: bool,
+        inferred_name: Option<JsString>,
+    ) -> Self {
+        let mut child_ordinal = vec![NO_SLOT; function.constants.len()];
+        let mut next_child = 0u32;
+        for (ci, c) in function.constants.iter().enumerate() {
+            if matches!(c, HirConstant::Child(_)) {
+                child_ordinal[ci] = next_child;
+                next_child += 1;
+            }
+        }
+        let est_insns: usize = rpo
+            .iter()
+            .map(|&bb| function.blocks[bb.index()].ops.len() + 1)
+            .sum();
+        let max_temp_used = alloc.num_temps;
+        Self {
+            runtime,
+            function,
+            names,
+            source,
+            source_index,
+            cache,
+            rpo,
+            plan,
+            alloc,
+            captured_arguments,
+            captured_locals,
+            deferred_cells,
+            dead_closes,
+            is_script,
+            inferred_name,
+            builder: CodeBuilder::with_capacity(est_insns.max(8)),
+            block_pc: vec![None; function.blocks.len()],
+            fixups: Vec::new(),
+            origin_sites: Vec::with_capacity(est_insns.max(8)),
+            origin_regions: Vec::with_capacity(est_insns.max(8)),
+            current_site: function.source.definition.get(),
+            current_region: RegionId::NONE,
+            checked: FxHashSet::default(),
+            literal_creator_pc: FxHashMap::default(),
+            pool: Vec::new(),
+            pool_index: vec![NO_SLOT; function.constants.len()],
+            name_keys: vec![None; function.constants.len()],
+            local_keys: vec![None; function.locals.len()],
+            child_ordinal,
+            this_keys: FxHashSet::default(),
+            direct_eval_sites: Vec::new(),
+            next_scratch: 0,
+            current_scratch_base: 0,
+            max_temp_used,
+            store_stubs: Vec::new(),
+        }
+    }
+
+    // ---- emission & register helpers ----
+
+    #[inline]
+    fn emit(&mut self, build: impl FnOnce(&mut CodeBuilder) -> u32) -> u32 {
+        let pc = build(&mut self.builder);
+        self.origin_sites.push(self.current_site);
+        self.origin_regions.push(self.current_region);
+        pc
+    }
+
+    #[inline]
+    fn emit_jump(&mut self, build: impl FnOnce(&mut CodeBuilder) -> u32, target: BlockId) -> u32 {
+        let pc = self.emit(build);
+        self.fixups.push((pc, target));
+        pc
+    }
+
+    #[inline]
+    fn r8(reg: u32) -> Result<u8, LowerError> {
+        u8::try_from(reg)
+            .map_err(|_| LowerError::unsupported("functions with more than 256 registers"))
+    }
+
+    #[inline]
+    fn is_wide(loc: u32) -> bool {
+        loc >= SPILLED
+    }
+
+    fn spill_slot(&self, loc: u32) -> Result<(u8, i32), LowerError> {
+        let (spill, _) = self
+            .alloc
+            .layout
+            .spill
+            .ok_or_else(|| LowerError::Internal("spilled location without spill scope".into()))?;
+        Ok((Self::r8(spill)?, (loc - SPILLED) as i32))
+    }
+
+    /// Transfer scratch register (slot 0 of scratch pool when spilled, or top temp when unspilled).
+    fn transfer_reg(&mut self) -> Result<u8, LowerError> {
+        let layout = self.alloc.layout;
+        if layout.spill.is_some() {
+            Self::r8(layout.temp_base + layout.temp_registers)
+        } else {
+            let slot = self.alloc.num_temps.saturating_sub(1);
+            self.max_temp_used = self.max_temp_used.max(slot + 1);
+            Self::r8(layout.temp_base + slot)
+        }
+    }
+
+    /// Next turn-taking scratch register (valid for operands of one instruction).
+    fn rotating(&mut self) -> Result<u8, LowerError> {
+        let layout = self.alloc.layout;
+        if layout.spill.is_some() {
+            let idx = 1 + (self.next_scratch % (SCRATCH - 1));
+            self.next_scratch = idx;
+            Self::r8(layout.temp_base + layout.temp_registers + idx)
+        } else {
+            // Unspilled layout: start from the current op's non-live scratch base.
+            let base = self.current_scratch_base;
+            let idx = self.next_scratch;
+            self.next_scratch += 1;
+            let slot = base + idx;
+            self.max_temp_used = self.max_temp_used.max(slot + 1);
+            Self::r8(layout.temp_base + slot)
+        }
+    }
+
+    /// `count` consecutive turn-taking scratch registers (used in spilled layout).
+    fn scratch_run(&mut self, count: u32) -> Result<u8, LowerError> {
+        let layout = self.alloc.layout;
+        if count >= SCRATCH {
+            return Err(LowerError::Internal("scratch run exceeds SCRATCH pool".into()));
+        }
+        let mut start = self.next_scratch % (SCRATCH - 1);
+        if start + count > SCRATCH - 1 {
+            start = 0;
+        }
+        self.next_scratch = start + count;
+        Self::r8(layout.temp_base + layout.temp_registers + 1 + start)
+    }
+
+    /// Move `dst <- src` between registers and spill slots.
+    fn mov(&mut self, dst: u32, src: u32) -> Result<(), LowerError> {
+        if dst == src {
+            return Ok(());
+        }
+        match (Self::is_wide(dst), Self::is_wide(src)) {
+            (false, false) => {
+                let (d, s) = (Self::r8(dst)?, Self::r8(src)?);
+                self.emit(|b| b.ab(Opcode::Mov, d, s));
+            }
+            (false, true) => {
+                let d = Self::r8(dst)?;
+                let (spill, slot) = self.spill_slot(src)?;
+                self.emit(|b| b.ab_int(Opcode::LoadSlot, d, spill, slot));
+            }
+            (true, false) => {
+                let s = Self::r8(src)?;
+                let (spill, slot) = self.spill_slot(dst)?;
+                self.emit(|b| b.ab_int(Opcode::StoreSlot, s, spill, slot));
+            }
+            (true, true) => {
+                let t = self.transfer_reg()?;
+                self.mov(u32::from(t), src)?;
+                self.mov(dst, u32::from(t))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn swap(&mut self, a: u32, b: u32) -> Result<(), LowerError> {
+        let mut regs = [0u8; 2];
+        for (reg, loc) in regs.iter_mut().zip([a, b]) {
+            *reg = if Self::is_wide(loc) {
+                let s = self.rotating()?;
+                self.mov(u32::from(s), loc)?;
+                s
+            } else {
+                Self::r8(loc)?
+            };
+        }
+        let [ra, rb] = regs;
+        self.emit(|builder| builder.ab(Opcode::Swap, ra, rb));
+        self.mov(a, u32::from(ra))?;
+        self.mov(b, u32::from(rb))
+    }
+
+    /// Parallel move `dst <- src` for distinct destinations; breaks cycles with `Swap`.
+    fn parallel_move(&mut self, mut moves: Vec<(u32, u32)>) -> Result<(), LowerError> {
+        moves.retain(|&(dst, src)| dst != src);
+        while !moves.is_empty() {
+            let free = moves
+                .iter()
+                .position(|&(dst, _)| moves.iter().all(|&(_, src)| src != dst));
+            if let Some(index) = free {
+                let (dst, src) = moves.remove(index);
+                self.mov(dst, src)?;
+                continue;
+            }
+            let (dst, src) = moves.remove(0);
+            self.swap(dst, src)?;
+            for pending in &mut moves {
+                if pending.1 == dst {
+                    pending.1 = src;
+                } else if pending.1 == src {
+                    pending.1 = dst;
+                }
+            }
+            moves.retain(|&(dst, src)| dst != src);
+        }
+        Ok(())
+    }
+
+    /// Emit `build` on a local location (`in-window` directly, or via scratch load/store).
+    fn on_local(
+        &mut self,
+        loc: u32,
+        load: bool,
+        store: bool,
+        build: impl FnOnce(&mut CodeBuilder, u8) -> u32,
+    ) -> Result<(), LowerError> {
+        if !Self::is_wide(loc) {
+            let a = Self::r8(loc)?;
+            self.emit(|b| build(b, a));
+            return Ok(());
+        }
+        let scratch = self.rotating()?;
+        let (spill, slot) = self.spill_slot(loc)?;
+        if load {
+            self.emit(|b| b.ab_int(Opcode::LoadSlot, scratch, spill, slot));
+        }
+        self.emit(|b| build(b, scratch));
+        if store {
+            self.emit(|b| b.ab_int(Opcode::StoreSlot, scratch, spill, slot));
+        }
+        Ok(())
+    }
+
+    /// Physical location of a `VReg` that was allocated a temp slot, or direct local/arg/this/new_target.
+    fn vreg_direct_loc(&self, v: VReg) -> Option<u32> {
+        if let Some(pure) = self.plan.pure_def[v.index()] {
+            return match pure {
+                PureDef::This => Some(0),
+                PureDef::NewTarget => self.alloc.layout.new_target,
+                PureDef::DirectArg(arg) => Some(1 + u32::from(arg)),
+                PureDef::DirectLocal(local) => Some(self.alloc.layout.local(local)),
+                _ => None,
+            };
+        }
+        let slot = self.alloc.vreg_slot[v.index()];
+        if slot != NO_LOC {
+            Some(self.alloc.layout.temp(slot))
+        } else {
+            None
+        }
+    }
+
+    /// Load a pure constant `PureDef` into `dst` (register or spill slot).
+    fn load_pure_into(&mut self, dst: u32, pure: PureDef) -> Result<(), LowerError> {
+        match pure {
+            PureDef::This => return self.mov(dst, 0),
+            PureDef::NewTarget => {
+                let nt = self
+                    .alloc
+                    .layout
+                    .new_target
+                    .ok_or_else(|| LowerError::Internal("new.target without register".into()))?;
+                return self.mov(dst, nt);
+            }
+            PureDef::DirectArg(arg) => return self.mov(dst, 1 + u32::from(arg)),
+            PureDef::DirectLocal(local) => return self.mov(dst, self.alloc.layout.local(local)),
+            _ => {}
+        }
+        if Self::is_wide(dst) {
+            let t = self.transfer_reg()?;
+            self.load_pure_into(u32::from(t), pure)?;
+            return self.mov(dst, u32::from(t));
+        }
+        let a = Self::r8(dst)?;
+        match pure {
+            PureDef::Int(n) => {
+                self.emit(|b| b.a_int(Opcode::LoadInt, a, n));
+            }
+            PureDef::Undefined => {
+                self.emit(|b| b.a(Opcode::LoadUndefined, a));
+            }
+            PureDef::Null => {
+                self.emit(|b| b.a(Opcode::LoadNull, a));
+            }
+            PureDef::Bool(true) => {
+                self.emit(|b| b.a(Opcode::LoadTrue, a));
+            }
+            PureDef::Bool(false) => {
+                self.emit(|b| b.a(Opcode::LoadFalse, a));
+            }
+            PureDef::Const(idx) => {
+                let pool_slot = self.pool_slot(idx)?;
+                self.emit(|b| b.a_const(Opcode::LoadConst, a, pool_slot));
+            }
+            PureDef::This
+            | PureDef::NewTarget
+            | PureDef::DirectArg(_)
+            | PureDef::DirectLocal(_) => unreachable!(),
+        }
+        Ok(())
+    }
+
+    /// Materialize `v` into an 8-bit register for reading as an operand of the current op.
+    fn read_vreg(&mut self, v: VReg) -> Result<u8, LowerError> {
+        if let Some(loc) = self.vreg_direct_loc(v) {
+            if !Self::is_wide(loc) {
+                return Self::r8(loc);
+            }
+            let s = self.rotating()?;
+            self.mov(u32::from(s), loc)?;
+            return Ok(s);
+        }
+        if let Some(pure) = self.plan.pure_def[v.index()] {
+            let s = self.rotating()?;
+            self.load_pure_into(u32::from(s), pure)?;
+            return Ok(s);
+        }
+        Err(LowerError::Internal(format!(
+            "VReg {:?} has no assigned location or pure definition",
+            v
+        )))
+    }
+
+    /// Copy `v` (whether register, spill slot, or pure constant) into `dst`.
+    fn copy_vreg_into(&mut self, dst: u32, v: VReg) -> Result<(), LowerError> {
+        if let Some(loc) = self.vreg_direct_loc(v) {
+            self.mov(dst, loc)
+        } else if let Some(pure) = self.plan.pure_def[v.index()] {
+            self.load_pure_into(dst, pure)
+        } else {
+            Err(LowerError::Internal(format!(
+                "VReg {:?} has no assigned location or pure definition",
+                v
+            )))
+        }
+    }
+
+    /// Destination register for emitting an op that produces `dst` (with optional direct-store target).
+    /// Returns `(emit_reg, final_wide_loc_if_spilled)`.
+    fn dest_for(&mut self, bb: BlockId, ii: usize, dst: VReg) -> Result<(u8, Option<u32>), LowerError> {
+        if let Some(&target) = self.plan.direct_store_target.get(&(bb, ii)) {
+            let loc = match target {
+                DirectStoreTarget::Local(local) => self.alloc.layout.local(local),
+                DirectStoreTarget::Arg(arg) => 1 + u32::from(arg),
+            };
+            if Self::is_wide(loc) {
+                return Ok((self.rotating()?, Some(loc)));
+            }
+            return Ok((Self::r8(loc)?, None));
+        }
+        if !dst.is_some() || self.alloc.vreg_slot[dst.index()] == NO_LOC {
+            // Unused result of a side-effecting op: write into a scratch register.
+            return Ok((self.rotating()?, None));
+        }
+        let loc = self.alloc.layout.temp(self.alloc.vreg_slot[dst.index()]);
+        if Self::is_wide(loc) {
+            Ok((self.rotating()?, Some(loc)))
+        } else {
+            Ok((Self::r8(loc)?, None))
+        }
+    }
+
+    /// Finish writing `emit_reg` to `wide_loc` if spilled, and mark TDZ checked if direct-stored.
+    fn finish_dest(
+        &mut self,
+        bb: BlockId,
+        ii: usize,
+        emit_reg: u8,
+        wide_loc: Option<u32>,
+    ) -> Result<(), LowerError> {
+        if let Some(loc) = wide_loc {
+            self.mov(loc, u32::from(emit_reg))?;
+        }
+        if let Some(&DirectStoreTarget::Local(local)) = self.plan.direct_store_target.get(&(bb, ii))
+        {
+            self.checked.insert(self.alloc.layout.local(local));
+        }
+        Ok(())
+    }
+
+    /// Compute the call window start register for an op at `(bb, ii)`.
+    /// Returns `Some(base_reg)` if `base .. base + count` fits in the unspilled window,
+    /// or `None` if it must use the scratch pool / `CallSpread`.
+    fn call_window_base(&mut self, bb: BlockId, ii: usize, count: u32) -> Option<u8> {
+        let layout = self.alloc.layout;
+        let live_top = self.alloc.op_live_top[self.alloc.block_op_base[bb.index()] + ii];
+        if layout.spill.is_none() {
+            let base = layout.temp_base + live_top;
+            if base + count <= oxide_core::bytecode::WINDOW {
+                self.max_temp_used = self.max_temp_used.max(live_top + count);
+                return Some(base as u8);
+            }
+        }
+        None
+    }
+
+    /// Copy `operands` into consecutive registers `base .. base + operands.len()` safely.
+    fn populate_consecutive(&mut self, base: u8, operands: &[VReg]) -> Result<(), LowerError> {
+        let base_u32 = u32::from(base);
+        // Step 1: parallel-move all operands that live in registers/slots.
+        let mut moves = Vec::new();
+        let mut constants: Vec<(u32, PureDef)> = Vec::new();
+        for (idx, &v) in operands.iter().enumerate() {
+            let dst = base_u32 + idx as u32;
+            if let Some(src) = self.vreg_direct_loc(v) {
+                moves.push((dst, src));
+            } else if let Some(pure) = self.plan.pure_def[v.index()] {
+                constants.push((dst, pure));
+            } else {
+                return Err(LowerError::Internal(format!(
+                    "operand VReg {:?} has no location",
+                    v
+                )));
+            }
+        }
+        self.parallel_move(moves)?;
+        // Step 2: load pure constants directly into their target slots (no conflict with moves!).
+        for (dst, pure) in constants {
+            self.load_pure_into(dst, pure)?;
+        }
+        Ok(())
+    }
+
+    /// Emit edge moves for `args` into `target`'s block parameters.
+    fn emit_edge_moves(&mut self, target: BlockId, args: VRegRange) -> Result<(), LowerError> {
+        if args.is_empty() {
+            return Ok(());
+        }
+        let params = &self.function.blocks[target.index()].params;
+        let arg_slice = &self.function.arg_pool[args.start as usize..(args.start + args.len) as usize];
+        let mut moves = Vec::new();
+        let mut constants = Vec::new();
+        for (&param, &arg) in params.iter().zip(arg_slice.iter()) {
+            let slot = self.alloc.vreg_slot[param.index()];
+            if slot == NO_LOC {
+                continue;
+            }
+            let dst = self.alloc.layout.temp(slot);
+            if let Some(src) = self.vreg_direct_loc(arg) {
+                moves.push((dst, src));
+            } else if let Some(pure) = self.plan.pure_def[arg.index()] {
+                constants.push((dst, pure));
+            } else {
+                return Err(LowerError::Internal(format!(
+                    "edge arg VReg {:?} has no location",
+                    arg
+                )));
+            }
+        }
+        self.parallel_move(moves)?;
+        for (dst, pure) in constants {
+            self.load_pure_into(dst, pure)?;
+        }
+        Ok(())
+    }
+
+    // ---- keys, atoms, constants ----
+
+    fn key(&mut self, string: &JsString) -> Result<PropertyKey, LowerError> {
+        if let Some(&(_, key)) = self.cache.keys.get(&string.address()) {
+            return Ok(key);
+        }
+        let heap = self.runtime.heap_mut();
+        let key = match string.flat_latin1() {
+            Some(bytes) => heap.property_key_latin1(bytes)?,
+            None => heap.property_key_units(&string_units(string))?,
+        };
+        self.cache.keys.insert(string.address(), (string.clone(), key));
+        Ok(key)
+    }
+
+    fn static_key(&mut self, text: &'static str) -> Result<PropertyKey, LowerError> {
+        Ok(self.runtime.heap_mut().property_key(text)?)
+    }
+
+    fn name_key(&mut self, const_idx: u32) -> Result<PropertyKey, LowerError> {
+        if let Some(&Some(k)) = self.name_keys.get(const_idx as usize) {
+            return Ok(k);
+        }
+        let s = match self.function.constants.get(const_idx as usize) {
+            Some(HirConstant::Primitive(PrimitiveValue::String(s)))
+            | Some(HirConstant::AtomString(s)) => s,
+            _ => {
+                return Err(LowerError::Internal(format!(
+                    "constant {const_idx} is not a string"
+                )));
+            }
+        };
+        let key = self.key(s)?;
+        if let Some(slot) = self.name_keys.get_mut(const_idx as usize) {
+            *slot = Some(key);
+        }
+        Ok(key)
+    }
+
+    fn closure_key(&mut self, closure: u16) -> Result<PropertyKey, LowerError> {
+        let var = self
+            .function
+            .closure_variables
+            .get(usize::from(closure))
+            .ok_or_else(|| LowerError::Internal("closure variable out of range".into()))?;
+        match var.name {
+            ClosureVariableName::Constant(idx) => self.name_key(idx),
+            ClosureVariableName::None => self.static_key(""),
+        }
+    }
+
+    fn local_key(&mut self, local: u16) -> Result<PropertyKey, LowerError> {
+        if let Some(&Some(k)) = self.local_keys.get(usize::from(local)) {
+            return Ok(k);
+        }
+        let info = self
+            .function
+            .local_info
+            .get(usize::from(local))
+            .copied()
+            .ok_or_else(|| LowerError::Internal("local out of range".into()))?;
+        let strip_lexical = self.cache.debug_info == DebugInfoMode::StripDebug
+            && info.is_lexical
+            && info.kind == ClosureVariableKind::Normal
+            && !self.function.parameter_locals.contains(&local)
+            && !matches!(self.function.kind, FunctionKind::Module);
+        let key = if strip_lexical {
+            self.static_key("")?
+        } else if let Some(name_id) = info.name {
+            let s = self
+                .names
+                .js_string(name_id)
+                .map_err(|e| LowerError::Internal(e.to_string()))?;
+            self.key(&s)?
+        } else {
+            self.static_key("")?
+        };
+        if let Some(slot) = self.local_keys.get_mut(usize::from(local)) {
+            *slot = Some(key);
+        }
+        Ok(key)
+    }
+
+    fn atom_value(&mut self, string: &JsString) -> Result<CoreValue, LowerError> {
+        if let Some(&(_, atom)) = self.cache.atoms.get(&string.address()) {
+            return Ok(CoreValue::string(atom));
+        }
+        let heap = self.runtime.heap_mut();
+        let atom = match string.flat_latin1() {
+            Some(bytes) => heap.intern_latin1(bytes)?,
+            None => heap.intern_units(&string_units(string))?,
+        };
+        self.cache.atoms.insert(string.address(), (string.clone(), atom));
+        Ok(CoreValue::string(atom))
+    }
+
+    fn pool_slot(&mut self, idx: u32) -> Result<u32, LowerError> {
+        if let Some(&slot) = self.pool_index.get(idx as usize)
+            && slot != NO_SLOT
+        {
+            return Ok(slot);
+        }
+        let constant = self
+            .function
+            .constants
+            .get(idx as usize)
+            .ok_or_else(|| LowerError::Internal(format!("constant {idx} out of range")))?;
+        let value = match constant {
+            HirConstant::Primitive(PrimitiveValue::Int(n)) => CoreValue::int32(*n),
+            HirConstant::Primitive(PrimitiveValue::Float(f)) => CoreValue::number(*f),
+            HirConstant::AtomString(s) | HirConstant::Primitive(PrimitiveValue::String(s)) => {
+                if is_tagged_int_atom(s) {
+                    let heap = self.runtime.heap_mut();
+                    let val = CoreValue::string(heap.alloc_string_units(&string_units(s))?);
+                    heap.roots().push(val);
+                    val
+                } else {
+                    self.atom_value(s)?
+                }
+            }
+            HirConstant::Primitive(PrimitiveValue::BigInt(bi)) => {
+                let (sign, limbs) = bi.to_bigint().to_u64_digits();
+                let heap = self.runtime.heap_mut();
+                let id = heap.alloc_bigint(sign == num_bigint::Sign::Minus, &limbs)?;
+                let val = CoreValue::bigint(id);
+                heap.roots().push(val);
+                val
+            }
+            HirConstant::TemplateObject(site) => {
+                let mut cooked_vals = Vec::with_capacity(site.cooked.len());
+                for s in &site.cooked {
+                    cooked_vals.push(match s {
+                        Some(s) => self.atom_value(s)?,
+                        None => CoreValue::UNDEFINED,
+                    });
+                }
+                let mut raw_vals = Vec::with_capacity(site.raw.len());
+                for s in &site.raw {
+                    raw_vals.push(self.atom_value(s)?);
+                }
+                let obj = self
+                    .runtime
+                    .template_object(&cooked_vals, &raw_vals)
+                    .map_err(LowerError::Heap)?;
+                let val = CoreValue::object(obj);
+                self.runtime.heap_mut().roots().push(val);
+                val
+            }
+            HirConstant::RegExp { .. } => {
+                return Err(LowerError::Internal(
+                    "RegExp constant loaded via LoadConst".into(),
+                ));
+            }
+            HirConstant::Child(_) => {
+                return Err(LowerError::Internal(
+                    "Child constant loaded via LoadConst".into(),
+                ));
+            }
+        };
+        let slot = self.pool.len() as u32;
+        self.pool.push(value);
+        self.pool_index[idx as usize] = slot;
+        Ok(slot)
+    }
+
+    fn constant_core_value(&mut self, v: VReg) -> Result<Option<CoreValue>, LowerError> {
+        let Some(pure) = self.plan.pure_def[v.index()] else {
+            return Ok(None);
+        };
+        Ok(Some(match pure {
+            PureDef::Int(n) => CoreValue::int32(n),
+            PureDef::Undefined => CoreValue::UNDEFINED,
+            PureDef::Null => CoreValue::NULL,
+            PureDef::Bool(b) => CoreValue::bool(b),
+            PureDef::Const(idx) => match self.function.constants.get(idx as usize) {
+                Some(HirConstant::Primitive(_) | HirConstant::AtomString(_)) => {
+                    let slot = self.pool_slot(idx)?;
+                    let val = self.pool[slot as usize];
+                    if val.as_object().is_some() {
+                        return Ok(None);
+                    }
+                    val
+                }
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        }))
+    }
+
+    fn regexp_constants(&mut self, idx: u32) -> Result<u32, LowerError> {
+        let Some(HirConstant::RegExp { pattern, program }) = self.function.constants.get(idx as usize)
+        else {
+            return Err(LowerError::Internal(format!(
+                "constant {idx} is not a RegExp"
+            )));
+        };
+        let source = self.atom_value(pattern)?;
+        let flags = CoreValue::string(
+            self.runtime
+                .heap_mut()
+                .intern(&program.flags().canonical_string())?,
+        );
+        let slot = self.pool.len() as u32;
+        self.pool.push(source);
+        self.pool.push(flags);
+        Ok(slot)
+    }
+
+    fn global_flags(&self) -> u8 {
+        if matches!(self.function.kind, FunctionKind::Eval(_)) {
+            oxide_core::bytecode::opcode::global::EVAL
+        } else {
+            0
+        }
+    }
+
+    // ---- TDZ check helpers ----
+
+    fn check_init(&mut self, loc: u32, name: PropertyKey) -> Result<(), LowerError> {
+        if self.checked.insert(loc) {
+            self.on_local(loc, true, false, |b, a| b.a_key(Opcode::CheckInit, a, name))?;
+        }
+        Ok(())
+    }
+
+    fn check_cell_init(&mut self, loc: u32, name: PropertyKey) -> Result<(), LowerError> {
+        if self.checked.insert(loc) {
+            self.on_local(loc, true, false, |b, a| {
+                b.a_key(Opcode::CheckCellInit, a, name)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn check_captured_init(&mut self, slot: u16) -> Result<(), LowerError> {
+        if !self.checked.insert(CAPTURE_BIT | u32::from(slot)) {
+            return Ok(());
+        }
+        let name = self.closure_key(slot)?;
+        let a = self.rotating()?;
+        self.emit(|b| b.a_capture(Opcode::LoadCaptured, a, u32::from(slot)));
+        self.emit(|b| b.a_key(Opcode::CheckInit, a, name));
+        Ok(())
+    }
+
+    fn cell_operand(&mut self, loc: u32) -> Result<u8, LowerError> {
+        if !Self::is_wide(loc) {
+            return Self::r8(loc);
+        }
+        let s = self.rotating()?;
+        let (spill, slot) = self.spill_slot(loc)?;
+        self.emit(|b| b.ab_int(Opcode::LoadSlot, s, spill, slot));
+        Ok(s)
+    }
+
+    // ---- iterator record helpers ----
+
+    /// Load 3-slot `IterVar` record into 3 consecutive registers: directly if in-window,
+    /// or copied to a 3-reg scratch run if spilled.
+    fn iter_window(&mut self, iter: IterVar, load: bool) -> Result<(u8, bool), LowerError> {
+        let r0 = self.alloc.layout.iter_slot(iter, 0);
+        let r2 = self.alloc.layout.iter_slot(iter, 2);
+        if !Self::is_wide(r0) && !Self::is_wide(r2) && r2 == r0 + 2 {
+            return Ok((Self::r8(r0)?, false));
+        }
+        let run = self.scratch_run(3)?;
+        if load {
+            for off in 0..3 {
+                let src = self.alloc.layout.iter_slot(iter, off);
+                self.mov(u32::from(run) + off, src)?;
+            }
+        }
+        Ok((run, true))
+    }
+
+    fn store_iter_slots(&mut self, iter: IterVar, run: u8, range: std::ops::Range<u32>) -> Result<(), LowerError> {
+        for off in range {
+            let dst = self.alloc.layout.iter_slot(iter, off);
+            self.mov(dst, u32::from(run) + off)?;
+        }
+        Ok(())
+    }
+
+    fn mark_iter_done_spilled(&mut self, iter: IterVar, spilled: bool) -> Result<(), LowerError> {
+        if spilled {
+            let done_loc = self.alloc.layout.iter_slot(iter, 2);
+            self.load_pure_into(done_loc, PureDef::Bool(true))?;
+        }
+        Ok(())
+    }
+
+    // ---- prologue ----
+
+    fn prologue(&mut self) -> Result<(), LowerError> {
+        self.current_region = RegionId::NONE;
+        self.current_site = self.function.source.definition.get();
+
+        if self.function.execution_kind == ExecutionKind::Async {
+            self.emit(|b| b.op(Opcode::AsyncStart));
+        }
+        if let Some((spill, slots)) = self.alloc.layout.spill {
+            let spill = Self::r8(spill)?;
+            self.emit(|b| b.a_count(Opcode::NewSpill, spill, slots));
+        }
+        if self.is_script {
+            use oxide_core::bytecode::opcode::global;
+            let mut declarations = Vec::new();
+            let eval = self.global_flags();
+            for index in 0..self.function.closure_variables.len() {
+                let variable = self.function.closure_variables[index];
+                match variable.source {
+                    ClosureSource::GlobalDeclaration => {
+                        let key = self.closure_key(index as u16)?;
+                        let declare = match (variable.is_lexical, variable.is_const) {
+                            (false, _) => Opcode::DeclareGlobal,
+                            (true, false) => Opcode::DeclareGlobalLet,
+                            (true, true) => Opcode::DeclareGlobalConst,
+                        };
+                        let flags = if variable.kind == ClosureVariableKind::GlobalFunction {
+                            eval | global::FUNCTION
+                        } else {
+                            eval
+                        };
+                        declarations.push((declare, flags, key));
+                    }
+                    ClosureSource::Global => {}
+                    _ => return Err(LowerError::unsupported("script closure source")),
+                }
+            }
+            let checks = [
+                (|d: Opcode, _: u8| d != Opcode::DeclareGlobal) as fn(Opcode, u8) -> bool,
+                |d, _| d == Opcode::DeclareGlobal,
+                |d, f| d == Opcode::DeclareGlobal && f & global::FUNCTION != 0,
+                |d, f| d == Opcode::DeclareGlobal && f & global::FUNCTION == 0,
+            ];
+            for (pass, selected) in checks.iter().enumerate() {
+                for &(declare, flags, key) in &declarations {
+                    if !selected(declare, flags) {
+                        continue;
+                    }
+                    let (check, flags) = match pass {
+                        0 => (Opcode::CheckGlobalLexical, flags),
+                        1 => (Opcode::CheckGlobalVar, flags | global::LEXICAL_CONFLICT),
+                        _ => (Opcode::CheckGlobalVar, flags | global::DEFINABLE),
+                    };
+                    self.emit(|b| b.raw(Insn::new(check, 0, flags, 0, key.raw())));
+                }
+            }
+            for (declare, flags, key) in declarations {
+                self.emit(|b| b.raw(Insn::new(declare, 0, flags, 0, key.raw())));
+            }
+        }
+        if let Some(local) = self.function.function_name_local {
+            let loc = self.alloc.layout.local(local);
+            self.on_local(loc, false, true, |b, a| b.a(Opcode::LoadFunction, a))?;
+        }
+        for arg in 0..self.captured_arguments.len() {
+            if self.captured_arguments[arg] {
+                let reg = Self::r8(1 + arg as u32)?;
+                self.emit(|b| b.ab(Opcode::NewCell, reg, reg));
+            }
+        }
+        for local in 0..self.captured_locals.len() {
+            let loc = self.alloc.layout.local(local as u16);
+            let lexical = self.function.local_info[local].is_lexical;
+            match (self.captured_locals[local], lexical) {
+                (true, true) if self.deferred_cells.contains(local as u16) => continue,
+                (true, true) => {
+                    self.on_local(loc, false, true, |b, a| b.a(Opcode::NewCellEmpty, a))?
+                }
+                (true, false) => {
+                    self.on_local(loc, true, true, |b, a| b.ab(Opcode::NewCell, a, a))?
+                }
+                (false, true) => {
+                    self.on_local(loc, false, true, |b, a| b.a(Opcode::LoadEmpty, a))?
+                }
+                (false, false) => continue,
+            }
+        }
+        Ok(())
+    }
+
+    // ---- basic-block emission ----
+
+    fn emit_blocks(&mut self) -> Result<(), LowerError> {
+        let rpo_len = self.rpo.len();
+        for pos in 0..rpo_len {
+            let bb = self.rpo[pos];
+            let next_bb = self.rpo.get(pos + 1).copied();
+            self.block_pc[bb.index()] = Some(self.builder.pc());
+            self.current_region = self.function.blocks[bb.index()].region;
+            self.checked.clear();
+
+            let nops = self.function.blocks[bb.index()].ops.len();
+            let op_base = self.alloc.block_op_base[bb.index()];
+            for ii in 0..nops {
+                self.next_scratch = 0;
+                self.current_scratch_base = self.alloc.op_scratch_base[op_base + ii];
+                let insn = self.function.blocks[bb.index()].ops[ii];
+                if insn.site != HirInsn::NO_SITE {
+                    self.current_site = insn.site;
+                }
+                if self.plan.skipped_ops.contains(&(bb, ii)) {
+                    continue;
+                }
+                self.emit_op(bb, ii, insn)?;
+            }
+
+            self.next_scratch = 0;
+            self.current_scratch_base = self.alloc.num_temps.saturating_sub(1);
+            let term_site = self.function.blocks[bb.index()].term_site;
+            if term_site != HirInsn::NO_SITE {
+                self.current_site = term_site;
+            }
+            let term = self.function.blocks[bb.index()].term;
+            self.emit_terminator(bb, term, next_bb)?;
+        }
+        Ok(())
+    }
+
+    fn emit_op(&mut self, bb: BlockId, ii: usize, insn: HirInsn) -> Result<(), LowerError> {
+        // Pure/deferred ops need no emission unless they have side effects
+        // or were direct-retargeted into a local/arg (e.g. multi-use `a[++k]`).
+        if insn.dst.is_some()
+            && self.plan.pure_def[insn.dst.index()].is_some()
+            && !self.plan.direct_store_target.contains_key(&(bb, ii))
+            && !matches!(insn.op, HirOp::GetLocal { check: true, .. })
+        {
+            return Ok(());
+        }
+        // Unused pure ops (`use_count == 0`, no effects).
+        if insn.dst.is_some()
+            && self.plan.use_count[insn.dst.index()] == 0
+            && insn.op.effects().is_pure()
+            && !self.plan.direct_store_target.contains_key(&(bb, ii))
+        {
+            return Ok(());
+        }
+
+        // ConcatN chain root?
+        if let Some(operands) = self.plan.concat_chains.get(&(bb, ii)).cloned() {
+            return self.emit_concat_n(bb, ii, insn.dst, &operands);
+        }
+
+        match insn.op {
+            HirOp::Nop | HirOp::ParameterInitializationEnd => {}
+            HirOp::ConstInt(_)
+            | HirOp::Const(_)
+            | HirOp::Undefined
+            | HirOp::Null
+            | HirOp::True
+            | HirOp::False
+            | HirOp::This
+            | HirOp::NewTarget => {
+                // Only reached if not marked PureDef (e.g., NewTarget when unused).
+            }
+            HirOp::Copy(src) => {
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                self.copy_vreg_into(u32::from(d), src)?;
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::ActiveFunction => {
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                self.emit(|b| b.a(Opcode::LoadFunction, d));
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::HomeObject => {
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                self.emit(|b| b.a(Opcode::LoadHomeObject, d));
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::Arguments { mapped } => {
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                self.emit(|b| b.a_int(Opcode::NewArguments, d, i32::from(mapped)));
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::Rest(start) => {
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                self.emit(|b| b.a_int(Opcode::Rest, d, i32::from(start)));
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::NewRegExp(idx) => {
+                let slot = self.regexp_constants(idx)?;
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                self.emit(|b| b.a_const(Opcode::NewRegExp, d, slot));
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::MakeClosure(idx) => {
+                let ord = self
+                    .child_ordinal
+                    .get(idx as usize)
+                    .copied()
+                    .filter(|&o| o != NO_SLOT)
+                    .ok_or_else(|| LowerError::Internal("MakeClosure of non-child".into()))?;
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                self.emit(|b| b.a_child(Opcode::MakeClosure, d, ord));
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::NewObject(slots) => {
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                if let Some(&lit) = self.plan.plain_literals.get(&(bb, ii)) {
+                    let at = self.emit(|b| b.a_count(Opcode::NewObjectLit, d, u32::from(lit.field_count)));
+                    self.literal_creator_pc.insert((bb, ii), at);
+                } else {
+                    let hint = self
+                        .plan
+                        .object_slot_hints
+                        .get(&(bb, ii))
+                        .copied()
+                        .unwrap_or(slots);
+                    self.emit(|b| b.a_count(Opcode::NewObject, d, hint));
+                }
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::NewArray(range) => {
+                self.emit_new_array(bb, ii, insn.dst, range)?;
+            }
+
+            // ---- operators ----
+            HirOp::Unary { op, src } => {
+                let actual_src = self
+                    .plan
+                    .inc_dec_bypass
+                    .get(&(bb, ii))
+                    .copied()
+                    .unwrap_or(src);
+                let s = self.read_vreg(actual_src)?;
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                let core_op = match op {
+                    UnaryOp::Neg => Opcode::Neg,
+                    UnaryOp::Plus => Opcode::Plus,
+                    UnaryOp::ToNumeric => Opcode::ToNumeric,
+                    UnaryOp::Inc => {
+                        if self.plan.inc_get_elem_sites.contains(&(bb, ii)) {
+                            Opcode::IncGetElem
+                        } else {
+                            Opcode::Inc
+                        }
+                    }
+                    UnaryOp::Dec => Opcode::Dec,
+                    UnaryOp::BitNot => Opcode::BitNot,
+                    UnaryOp::Not => Opcode::Not,
+                    UnaryOp::TypeOf => Opcode::TypeOf,
+                    UnaryOp::ToPropKey => Opcode::ToPropertyKey,
+                    UnaryOp::ToObject => Opcode::ToObject,
+                    UnaryOp::IsUndefinedOrNull => Opcode::IsUndefinedOrNull,
+                };
+                self.emit(|b| b.ab(core_op, d, s));
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::Binary { op, lhs, rhs } => {
+                let (core_op, imm_op) = match op {
+                    BinaryOp::Add => (Opcode::Add, Some(Opcode::AddI)),
+                    BinaryOp::Sub => (Opcode::Sub, Some(Opcode::SubI)),
+                    BinaryOp::Mul => (Opcode::Mul, Some(Opcode::MulI)),
+                    BinaryOp::Div => (Opcode::Div, None),
+                    BinaryOp::Mod => (Opcode::Mod, None),
+                    BinaryOp::Pow => (Opcode::Pow, None),
+                    BinaryOp::Shl => (Opcode::Shl, Some(Opcode::ShlI)),
+                    BinaryOp::Sar => (Opcode::Sar, Some(Opcode::SarI)),
+                    BinaryOp::Shr => (Opcode::Shr, Some(Opcode::ShrI)),
+                    BinaryOp::BitAnd => (Opcode::BitAnd, Some(Opcode::BitAndI)),
+                    BinaryOp::BitOr => (Opcode::BitOr, Some(Opcode::BitOrI)),
+                    BinaryOp::BitXor => (Opcode::BitXor, Some(Opcode::BitXorI)),
+                    BinaryOp::InstanceOf => (Opcode::InstanceOf, None),
+                    BinaryOp::In => (Opcode::In, None),
+                };
+                if let (Some(imm_op), Some(PureDef::Int(n))) = (imm_op, self.plan.pure_def[rhs.index()]) {
+                    let l = self.read_vreg(lhs)?;
+                    let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                    self.emit(|b| b.ab_int(imm_op, d, l, n));
+                    self.finish_dest(bb, ii, d, wide)?;
+                } else {
+                    let l = self.read_vreg(lhs)?;
+                    let r = self.read_vreg(rhs)?;
+                    let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                    self.emit(|b| b.abc(core_op, d, l, r));
+                    self.finish_dest(bb, ii, d, wide)?;
+                }
+            }
+            HirOp::Compare { op, lhs, rhs } => {
+                let l = self.read_vreg(lhs)?;
+                let r = self.read_vreg(rhs)?;
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                self.emit(|b| b.abc(cmp_value_op(op), d, l, r));
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::ToPropertyKeyOf { obj, raw } => {
+                let o = self.read_vreg(obj)?;
+                let r = self.read_vreg(raw)?;
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                self.emit(|b| b.abc(Opcode::ToPropertyKeyOf, d, r, o));
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+
+            // ---- locals, args, captures, globals ----
+            HirOp::GetLocal { local, check } => {
+                let loc = self.alloc.layout.local(local);
+                let captured = self.captured_locals[usize::from(local)];
+                if check {
+                    let key = self.local_key(local)?;
+                    if captured {
+                        self.check_cell_init(loc, key)?;
+                    } else {
+                        self.check_init(loc, key)?;
+                    }
+                }
+                if insn.dst.is_some()
+                    && (self.alloc.vreg_slot[insn.dst.index()] != NO_LOC
+                        || self.plan.direct_store_target.contains_key(&(bb, ii)))
+                {
+                    let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                    if captured {
+                        let cell = self.cell_operand(loc)?;
+                        self.emit(|b| b.ab(Opcode::LoadCell, d, cell));
+                    } else {
+                        self.mov(u32::from(d), loc)?;
+                    }
+                    self.finish_dest(bb, ii, d, wide)?;
+                }
+            }
+            HirOp::InitLocal { local, val } if self.deferred_cells.contains(local) => {
+                let loc = self.alloc.layout.local(local);
+                let v = self.read_vreg(val)?;
+                self.on_local(loc, false, true, |b, a| b.ab(Opcode::NewCell, a, v))?;
+            }
+            HirOp::PutLocal { local, val, check } => {
+                let loc = self.alloc.layout.local(local);
+                let captured = self.captured_locals[usize::from(local)];
+                if check {
+                    let key = self.local_key(local)?;
+                    if captured {
+                        self.check_cell_init(loc, key)?;
+                    } else {
+                        self.check_init(loc, key)?;
+                    }
+                }
+                if captured {
+                    let v = self.read_vreg(val)?;
+                    let cell = self.cell_operand(loc)?;
+                    self.emit(|b| b.ab(Opcode::StoreCell, cell, v));
+                } else {
+                    self.copy_vreg_into(loc, val)?;
+                    self.checked.insert(loc);
+                }
+            }
+            HirOp::InitLocal { local, val } => {
+                let loc = self.alloc.layout.local(local);
+                if self.captured_locals[usize::from(local)] {
+                    let v = self.read_vreg(val)?;
+                    let cell = self.cell_operand(loc)?;
+                    self.emit(|b| b.ab(Opcode::StoreCell, cell, v));
+                } else {
+                    self.copy_vreg_into(loc, val)?;
+                    self.checked.insert(loc);
+                }
+            }
+            HirOp::InitDerivedLocal { local, val } => {
+                let loc = self.alloc.layout.local(local);
+                let v = self.read_vreg(val)?;
+                if self.captured_locals[usize::from(local)] {
+                    let cell = self.cell_operand(loc)?;
+                    self.emit(|b| b.ab(Opcode::InitThisCell, cell, v));
+                } else {
+                    self.on_local(loc, true, true, |b, a| b.ab(Opcode::InitThis, a, v))?;
+                }
+            }
+            HirOp::ClearLocal(local) if self.deferred_cells.contains(local) => {}
+            HirOp::ClearLocal(local) => {
+                let loc = self.alloc.layout.local(local);
+                self.checked.remove(&loc);
+                if self.captured_locals[usize::from(local)] {
+                    self.on_local(loc, true, false, |b, a| b.a(Opcode::ClearCell, a))?;
+                } else {
+                    self.on_local(loc, false, true, |b, a| b.a(Opcode::LoadEmpty, a))?;
+                }
+            }
+            HirOp::CloseLocal(local) => {
+                if self.captured_locals[usize::from(local)] {
+                    let loc = self.alloc.layout.local(local);
+                    if self.dead_closes.contains(&(bb, ii)) {
+                        self.on_local(loc, false, true, |b, a| b.a(Opcode::LoadUndefined, a))?;
+                    } else {
+                        self.on_local(loc, true, true, |b, a| b.a(Opcode::CloseCell, a))?;
+                    }
+                }
+            }
+            HirOp::GetArg(arg) => {
+                let loc = 1 + u32::from(arg);
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                if self.captured_arguments[usize::from(arg)] {
+                    let cell = Self::r8(loc)?;
+                    self.emit(|b| b.ab(Opcode::LoadCell, d, cell));
+                } else {
+                    self.mov(u32::from(d), loc)?;
+                }
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::PutArg { arg, val } => {
+                let loc = 1 + u32::from(arg);
+                if self.captured_arguments[usize::from(arg)] {
+                    let v = self.read_vreg(val)?;
+                    let cell = Self::r8(loc)?;
+                    self.emit(|b| b.ab(Opcode::StoreCell, cell, v));
+                } else {
+                    self.copy_vreg_into(loc, val)?;
+                }
+            }
+            HirOp::GetCapture { slot, check } => {
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                self.emit(|b| b.a_capture(Opcode::LoadCaptured, d, u32::from(slot)));
+                if check && self.checked.insert(CAPTURE_BIT | u32::from(slot)) {
+                    let key = self.closure_key(slot)?;
+                    self.emit(|b| b.a_key(Opcode::CheckInit, d, key));
+                }
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::PutCapture { slot, val, check } => {
+                if check {
+                    self.check_captured_init(slot)?;
+                }
+                let v = self.read_vreg(val)?;
+                self.emit(|b| b.a_capture(Opcode::StoreCaptured, v, u32::from(slot)));
+            }
+            HirOp::InitCapture { slot, val } => {
+                let v = self.read_vreg(val)?;
+                self.emit(|b| b.a_capture(Opcode::StoreCaptured, v, u32::from(slot)));
+            }
+            HirOp::InitDerivedCapture { slot, val } => {
+                let v = self.read_vreg(val)?;
+                self.emit(|b| b.a_capture(Opcode::InitThisCaptured, v, u32::from(slot)));
+            }
+            HirOp::GetGlobal { slot, or_undef } => {
+                let key = self.closure_key(slot)?;
+                let op = if or_undef {
+                    Opcode::GetGlobalOrUndefined
+                } else {
+                    Opcode::GetGlobal
+                };
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                self.emit(|b| b.a_key(op, d, key));
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::PutGlobal { slot, val, define } => {
+                let key = self.closure_key(slot)?;
+                let v = self.read_vreg(val)?;
+                if define {
+                    let flags = self.global_flags();
+                    self.emit(|b| b.raw(Insn::new(Opcode::DefineGlobal, v, flags, 0, key.raw())));
+                } else {
+                    self.emit(|b| b.a_key(Opcode::SetGlobal, v, key));
+                }
+            }
+            HirOp::DeleteGlobal(slot) => {
+                let key = self.closure_key(slot)?;
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                self.emit(|b| b.a_key(Opcode::DeleteGlobal, d, key));
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::GlobalRef(slot) => {
+                let key = self.closure_key(slot)?;
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                self.emit(|b| b.a_key(Opcode::GlobalRef, d, key));
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::GetRef { env, name, or_undef } => {
+                let key = self.name_key(name)?;
+                let e = self.read_vreg(env)?;
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                self.emit(|b| {
+                    b.raw(Insn::new(
+                        Opcode::GetRef,
+                        d,
+                        e,
+                        u8::from(or_undef),
+                        key.raw(),
+                    ))
+                });
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::PutRef { env, name, val } => {
+                let key = self.name_key(name)?;
+                let e = self.read_vreg(env)?;
+                let v = self.read_vreg(val)?;
+                self.emit(|b| b.ab_key(Opcode::PutRef, e, v, key));
+            }
+            HirOp::ThrowConstAssign(name) | HirOp::ThrowRedeclaration(name) => {
+                let key = self.name_key(name)?;
+                self.emit(|b| b.key(Opcode::ThrowConstAssign, key));
+            }
+
+            // ---- properties & literals ----
+            HirOp::GetField { obj, name } => {
+                let key = self.name_key(name)?;
+                let o = self.read_vreg(obj)?;
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                self.emit(|b| b.ab_key(Opcode::GetField, d, o, key));
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::PutField { obj, name, val } => {
+                let key = self.name_key(name)?;
+                let o = self.read_vreg(obj)?;
+                let v = self.read_vreg(val)?;
+                if o == 0 {
+                    self.this_keys.insert(key.raw());
+                }
+                self.emit(|b| b.ab_key(Opcode::SetField, o, v, key));
+            }
+            HirOp::DefineField { obj, name, val } => {
+                let key = self.name_key(name)?;
+                let o = self.read_vreg(obj)?;
+                let v = self.read_vreg(val)?;
+                if let Some(&slot) = self.plan.literal_field_slots.get(&(bb, ii)) {
+                    self.emit(|b| b.raw(Insn::new(Opcode::InitField, o, v, slot, key.raw())));
+                    if let Some(&creator_op) = self.plan.literal_finishes.get(&(bb, ii)) {
+                        let creator_pc = self.literal_creator_pc[&(bb, creator_op)];
+                        self.emit(|b| b.a_int(Opcode::FinishObjectLit, o, creator_pc as i32));
+                    }
+                } else {
+                    self.emit(|b| b.ab_key(Opcode::DefineField, o, v, key));
+                }
+            }
+            HirOp::DeleteField { obj, name } => {
+                let key = self.name_key(name)?;
+                let o = self.read_vreg(obj)?;
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                self.emit(|b| b.ab_key(Opcode::DeleteField, d, o, key));
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::GetElem { obj, key } => {
+                let o = self.read_vreg(obj)?;
+                let k = self.read_vreg(key)?;
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                self.emit(|b| b.abc(Opcode::GetElem, d, o, k));
+                if self.plan.inc_get_elem_sites.contains(&(bb, ii)) {
+                    self.builder.hint_increment_element();
+                }
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::PutElem { obj, key, val } => {
+                let o = self.read_vreg(obj)?;
+                let k = self.read_vreg(key)?;
+                let v = self.read_vreg(val)?;
+                self.emit(|b| b.abc(Opcode::SetElem, o, k, v));
+            }
+            HirOp::DefineElem { obj, key, val } => {
+                let o = self.read_vreg(obj)?;
+                let k = self.read_vreg(key)?;
+                let v = self.read_vreg(val)?;
+                self.emit(|b| b.abc(Opcode::DefineElem, o, k, v));
+            }
+            HirOp::DeleteElem { obj, key } => {
+                let o = self.read_vreg(obj)?;
+                let k = self.read_vreg(key)?;
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                self.emit(|b| b.abc(Opcode::DeleteElem, d, o, k));
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::SetProto { obj, proto } => {
+                let o = self.read_vreg(obj)?;
+                let p = self.read_vreg(proto)?;
+                self.emit(|b| b.ab(Opcode::SetProto, o, p));
+            }
+            HirOp::CopyData { dst, src } => {
+                let d = self.read_vreg(dst)?;
+                let s = self.read_vreg(src)?;
+                self.emit(|b| b.ab(Opcode::CopyData, d, s));
+            }
+            HirOp::CopyDataExcluded { dst, src, excluded } => {
+                let d = self.read_vreg(dst)?;
+                let s = self.read_vreg(src)?;
+                let e = self.read_vreg(excluded)?;
+                self.emit(|b| b.abc(Opcode::CopyDataExcluded, d, s, e));
+            }
+            HirOp::DefineMethod(idx) => {
+                let m = self.function.cold.method_defs[idx as usize];
+                let key = self.name_key(m.key)?;
+                let o = self.read_vreg(m.obj)?;
+                let f = self.read_vreg(m.func)?;
+                let flags = method_flags(m.kind, m.enumerable);
+                self.emit(|b| b.raw(Insn::new(Opcode::DefineMethod, o, f, flags as u8, key.raw())));
+            }
+            HirOp::DefineMethodComputed(idx) => {
+                let m = self.function.cold.method_defs_computed[idx as usize];
+                let o = self.read_vreg(m.obj)?;
+                let k = self.read_vreg(m.key)?;
+                let f = self.read_vreg(m.func)?;
+                let flags = method_flags(m.kind, m.enumerable);
+                self.emit(|b| b.raw(Insn::new(Opcode::DefineMethodComputed, o, k, f, flags)));
+            }
+            HirOp::SetName { func, name } => {
+                let f = self.read_vreg(func)?;
+                let slot = self.pool_slot(name)?;
+                let s = self.rotating()?;
+                self.emit(|b| b.a_const(Opcode::LoadConst, s, slot));
+                self.emit(|b| b.ab(Opcode::SetFunctionName, f, s));
+            }
+            HirOp::SetNameComputed { func, key } => {
+                let f = self.read_vreg(func)?;
+                let k = self.read_vreg(key)?;
+                self.emit(|b| b.ab(Opcode::SetFunctionName, f, k));
+            }
+
+            // ---- calls & spread ----
+            HirOp::Call { callee, args } => {
+                let mut ops = Vec::with_capacity(1 + args.len as usize);
+                ops.push(callee);
+                ops.extend_from_slice(&self.function.arg_pool[args.start as usize..(args.start + args.len) as usize]);
+                self.emit_call(bb, ii, insn.dst, Opcode::Call, &ops, 1, false)?;
+            }
+            HirOp::EvalCall { callee, args } => {
+                let mut ops = Vec::with_capacity(1 + args.len as usize);
+                ops.push(callee);
+                ops.extend_from_slice(&self.function.arg_pool[args.start as usize..(args.start + args.len) as usize]);
+                self.emit_call(bb, ii, insn.dst, Opcode::Call, &ops, 1, true)?;
+            }
+            HirOp::CallMethod { recv, args } => {
+                let mut ops = Vec::with_capacity(1 + args.len as usize);
+                ops.push(recv);
+                ops.extend_from_slice(&self.function.arg_pool[args.start as usize..(args.start + args.len) as usize]);
+                self.emit_call(bb, ii, insn.dst, Opcode::CallMethod, &ops, 2, false)?;
+            }
+            HirOp::Construct { callee, args } => {
+                let mut ops = Vec::with_capacity(1 + args.len as usize);
+                ops.push(callee);
+                ops.extend_from_slice(&self.function.arg_pool[args.start as usize..(args.start + args.len) as usize]);
+                self.emit_call(bb, ii, insn.dst, Opcode::New, &ops, 2, false)?;
+            }
+            HirOp::TemplateCall { args, method } => {
+                let slice = self.function.arg_pool[args.start as usize..(args.start + args.len) as usize].to_vec();
+                let (op, fixed) = if method {
+                    (Opcode::CallMethod, 2)
+                } else {
+                    (Opcode::Call, 1)
+                };
+                self.emit_call(bb, ii, insn.dst, op, &slice, fixed, false)?;
+            }
+            HirOp::CallSpread {
+                callee,
+                recv,
+                args_arr,
+            } => {
+                self.emit_spread_call(bb, ii, insn.dst, Opcode::CallSpread, callee, Some(recv), args_arr, false)?;
+            }
+            HirOp::EvalCallSpread { callee, args_arr } => {
+                self.emit_spread_call(bb, ii, insn.dst, Opcode::CallSpread, callee, None, args_arr, true)?;
+            }
+            HirOp::ConstructSpread {
+                callee,
+                new_target,
+                args_arr,
+            } => {
+                self.emit_spread_call(bb, ii, insn.dst, Opcode::NewSpread, callee, Some(new_target), args_arr, false)?;
+            }
+            HirOp::AppendSpread { arr, idx, src } => {
+                // `AppendSpread(array, index, source)` modifies `index` in place!
+                let a = self.read_vreg(arr)?;
+                let s = self.read_vreg(src)?;
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                let cur_idx_loc = self.vreg_direct_loc(idx);
+                if cur_idx_loc == Some(u32::from(d)) && d != a && d != s {
+                    self.emit(|b| b.abc(Opcode::AppendSpread, a, d, s));
+                    self.finish_dest(bb, ii, d, wide)?;
+                } else if d != a && d != s {
+                    self.copy_vreg_into(u32::from(d), idx)?;
+                    self.emit(|b| b.abc(Opcode::AppendSpread, a, d, s));
+                    self.finish_dest(bb, ii, d, wide)?;
+                } else {
+                    let mut idx_r = self.rotating()?;
+                    while idx_r == a || idx_r == s {
+                        idx_r = self.rotating()?;
+                    }
+                    self.copy_vreg_into(u32::from(idx_r), idx)?;
+                    self.emit(|b| b.abc(Opcode::AppendSpread, a, idx_r, s));
+                    self.mov(u32::from(d), u32::from(idx_r))?;
+                    self.finish_dest(bb, ii, d, wide)?;
+                }
+            }
+            HirOp::ImportCall { spec, opts } => {
+                let s = self.read_vreg(spec)?;
+                let o = self.read_vreg(opts)?;
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                self.emit(|b| b.abc(Opcode::ImportCall, d, s, o));
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+
+            // ---- iteration ----
+            HirOp::ForInStart(src) => {
+                let s = self.read_vreg(src)?;
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                self.emit(|b| b.ab(Opcode::ForInStart, d, s));
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::IterStart {
+                iter,
+                iterable,
+                generic,
+            } => {
+                let src = self.read_vreg(iterable)?;
+                let (rec, spilled) = self.iter_window(iter, false)?;
+                self.emit(|b| b.ab_int(Opcode::IterStart, rec, src, i32::from(generic)));
+                if spilled {
+                    self.store_iter_slots(iter, rec, 0..3)?;
+                }
+            }
+            HirOp::IterStartAsync { iter, iterable } => {
+                let src = self.read_vreg(iterable)?;
+                let (rec, spilled) = self.iter_window(iter, false)?;
+                self.emit(|b| b.ab(Opcode::IterStartAsync, rec, src));
+                if spilled {
+                    self.store_iter_slots(iter, rec, 0..3)?;
+                }
+            }
+            HirOp::IterNext { iter, done_dst } => {
+                let (rec, spilled) = self.iter_window(iter, true)?;
+                let (val_r, val_wide) = self.dest_for(bb, ii, insn.dst)?;
+                let (done_r, done_wide) = self.dest_for(bb, ii, done_dst)?;
+                // Ensure val_r and done_r don't collide if both are dead scratch regs.
+                let done_r = if done_r == val_r {
+                    self.rotating()?
+                } else {
+                    done_r
+                };
+                self.mark_iter_done_spilled(iter, spilled)?;
+                self.emit(|b| b.abc(Opcode::IterNext, val_r, rec, done_r));
+                if spilled {
+                    self.store_iter_slots(iter, rec, 2..3)?;
+                }
+                if let Some(w) = val_wide {
+                    self.mov(w, u32::from(val_r))?;
+                }
+                if let Some(w) = done_wide {
+                    self.mov(w, u32::from(done_r))?;
+                }
+            }
+            HirOp::IterNextRaw { iter } => {
+                let (rec, spilled) = self.iter_window(iter, true)?;
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                self.mark_iter_done_spilled(iter, spilled)?;
+                self.emit(|b| b.ab(Opcode::IterNextRaw, d, rec));
+                if spilled {
+                    self.store_iter_slots(iter, rec, 2..3)?;
+                }
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::IterResult {
+                iter,
+                settled,
+                done_dst,
+            } => {
+                // `IterResult(result, record, done)` overwrites `result` in place with the value!
+                let (rec, spilled) = self.iter_window(iter, true)?;
+                let (val_r, val_wide) = self.dest_for(bb, ii, insn.dst)?;
+                if self.vreg_direct_loc(settled) != Some(u32::from(val_r)) {
+                    self.copy_vreg_into(u32::from(val_r), settled)?;
+                }
+                let (done_r, done_wide) = self.dest_for(bb, ii, done_dst)?;
+                let done_r = if done_r == val_r {
+                    self.rotating()?
+                } else {
+                    done_r
+                };
+                self.mark_iter_done_spilled(iter, spilled)?;
+                self.emit(|b| b.abc(Opcode::IterResult, val_r, rec, done_r));
+                if spilled {
+                    self.store_iter_slots(iter, rec, 2..3)?;
+                }
+                if let Some(w) = val_wide {
+                    self.mov(w, u32::from(val_r))?;
+                }
+                if let Some(w) = done_wide {
+                    self.mov(w, u32::from(done_r))?;
+                }
+            }
+            HirOp::IterClose(iter) => {
+                let (rec, spilled) = self.iter_window(iter, true)?;
+                self.mark_iter_done_spilled(iter, spilled)?;
+                self.emit(|b| b.a(Opcode::IterClose, rec));
+            }
+            HirOp::IterObject(iter) => {
+                let src = self.alloc.layout.iter_slot(iter, 0);
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                self.mov(u32::from(d), src)?;
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::IterCallNext { iter, arg } => {
+                let (rec, spilled) = self.iter_window(iter, true)?;
+                let a = self.read_vreg(arg)?;
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                self.emit(|b| b.abc(Opcode::IterCallNext, d, rec, a));
+                if spilled {
+                    self.store_iter_slots(iter, rec, 2..3)?;
+                }
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::IterCallReturn {
+                iter,
+                arg,
+                missing_dst,
+            } => {
+                self.emit_iter_call(bb, ii, insn.dst, missing_dst, iter, arg, 0)?;
+            }
+            HirOp::IterCallThrow {
+                iter,
+                arg,
+                missing_dst,
+            } => {
+                self.emit_iter_call(bb, ii, insn.dst, missing_dst, iter, arg, 1)?;
+            }
+            HirOp::IterCallReturnNoArg {
+                iter,
+                arg,
+                missing_dst,
+            } => {
+                self.emit_iter_call(bb, ii, insn.dst, missing_dst, iter, arg, 2)?;
+            }
+            HirOp::IterCheckObject(val) => {
+                let v = self.read_vreg(val)?;
+                self.emit(|b| b.a(Opcode::IterCheckObject, v));
+            }
+
+            // ---- suspension ----
+            HirOp::InitialYield => {
+                self.emit(|b| b.op(Opcode::InitialYield));
+            }
+            HirOp::Yield { val, kind_dst } => {
+                self.emit_yield(bb, ii, Opcode::Yield, insn.dst, kind_dst, val)?;
+            }
+            HirOp::YieldStar { val, kind_dst } => {
+                self.emit_yield(bb, ii, Opcode::YieldStar, insn.dst, kind_dst, val)?;
+            }
+            HirOp::Await(val) => {
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                if self.vreg_direct_loc(val) != Some(u32::from(d)) {
+                    self.copy_vreg_into(u32::from(d), val)?;
+                }
+                self.emit(|b| b.a(Opcode::Await, d));
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+
+            // ---- classes, super & private ----
+            HirOp::CheckCtor => {
+                let nt = self
+                    .alloc
+                    .layout
+                    .new_target
+                    .ok_or_else(|| LowerError::Internal("CheckCtor without new.target".into()))?;
+                let r = Self::r8(nt)?;
+                self.emit(|b| b.a(Opcode::CheckCtor, r));
+            }
+            HirOp::InitDerived => {
+                let nt = self
+                    .alloc
+                    .layout
+                    .new_target
+                    .ok_or_else(|| LowerError::Internal("InitDerived without new.target".into()))?;
+                let nt_r = Self::r8(nt)?;
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                self.emit(|b| b.ab(Opcode::InitDerived, d, nt_r));
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::MakeClass(idx) => {
+                let c = self.function.cold.class_defs[idx as usize];
+                let key = self.name_key(c.name)?;
+                // `MakeClass(a, b, has_heritage, key)` overwrites `a` with ctor and `b` with proto!
+                let (ra, rb) = if let Some(base) = self.call_window_base(bb, ii, 2) {
+                    (base, base + 1)
+                } else {
+                    let run = self.scratch_run(2)?;
+                    (run, run + 1)
+                };
+                self.populate_consecutive(ra, &[c.parent, c.closure])?;
+                self.emit(|b| {
+                    b.raw(Insn::new(
+                        Opcode::MakeClass,
+                        ra,
+                        rb,
+                        u8::from(c.has_heritage),
+                        key.raw(),
+                    ))
+                });
+                let mut out_moves = Vec::new();
+                if insn.dst.is_some() && self.alloc.vreg_slot[insn.dst.index()] != NO_LOC {
+                    let dst_loc = self.alloc.layout.temp(self.alloc.vreg_slot[insn.dst.index()]);
+                    out_moves.push((dst_loc, u32::from(ra)));
+                }
+                if c.proto_dst.is_some() && self.alloc.vreg_slot[c.proto_dst.index()] != NO_LOC {
+                    let proto_loc = self.alloc.layout.temp(self.alloc.vreg_slot[c.proto_dst.index()]);
+                    out_moves.push((proto_loc, u32::from(rb)));
+                }
+                self.parallel_move(out_moves)?;
+            }
+            HirOp::InstallFields { ctor, proto, init } => {
+                let c = self.read_vreg(ctor)?;
+                let p = self.read_vreg(proto)?;
+                let i = self.read_vreg(init)?;
+                self.emit(|b| b.abc(Opcode::InstallFields, c, p, i));
+            }
+            HirOp::InitFields { recv, ctor } => {
+                let r = self.read_vreg(recv)?;
+                let c = self.read_vreg(ctor)?;
+                self.emit(|b| b.ab(Opcode::InitFields, r, c));
+            }
+            HirOp::RunStaticInit { ctor, init } => {
+                let c = self.read_vreg(ctor)?;
+                let i = self.read_vreg(init)?;
+                self.emit(|b| b.ab(Opcode::RunStaticInit, c, i));
+            }
+            HirOp::CallStaticBlock(block_fn) => {
+                let f = self.read_vreg(block_fn)?;
+                self.emit(|b| b.a(Opcode::CallStaticBlock, f));
+            }
+            HirOp::GetSuper(home) => {
+                let h = self.read_vreg(home)?;
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                self.emit(|b| b.ab(Opcode::GetSuper, d, h));
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::GetSuperValue { recv, base, key } => {
+                let run = if let Some(b) = self.call_window_base(bb, ii, 3) {
+                    b
+                } else {
+                    self.scratch_run(3)?
+                };
+                self.populate_consecutive(run, &[recv, base, key])?;
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                self.emit(|b| b.ab_int(Opcode::GetSuperValue, d, run, 0));
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::PutSuperValue(idx) => {
+                let sp = self.function.cold.super_puts[idx as usize];
+                let run = if let Some(b) = self.call_window_base(bb, ii, 4) {
+                    b
+                } else {
+                    self.scratch_run(4)?
+                };
+                self.populate_consecutive(run, &[sp.recv, sp.base, sp.key, sp.val])?;
+                self.emit(|b| b.a(Opcode::PutSuperValue, run));
+            }
+            HirOp::InitPrivateName(local) => {
+                let key = self.local_key(local)?;
+                let loc = self.alloc.layout.local(local);
+                if self.captured_locals[usize::from(local)] {
+                    let s = self.rotating()?;
+                    self.emit(|b| b.a_key(Opcode::NewPrivateName, s, key));
+                    let cell = self.cell_operand(loc)?;
+                    self.emit(|b| b.ab(Opcode::StoreCell, cell, s));
+                } else {
+                    self.on_local(loc, false, true, |b, a| b.a_key(Opcode::NewPrivateName, a, key))?;
+                    self.checked.insert(loc);
+                }
+            }
+            HirOp::InitPrivateMethod {
+                local,
+                home,
+                method,
+            } => {
+                let h = self.read_vreg(home)?;
+                let m = self.read_vreg(method)?;
+                self.emit(|b| b.ab(Opcode::SetHomeObject, m, h));
+                let key = self.local_key(local)?;
+                let prefix = match self.function.local_info[usize::from(local)].kind {
+                    ClosureVariableKind::PrivateGetter
+                    | ClosureVariableKind::PrivateGetterSetter => 1,
+                    ClosureVariableKind::PrivateSetter => 2,
+                    _ => 0,
+                };
+                self.emit(|b| b.raw(Insn::new(Opcode::NamePrivateMethod, m, 0, prefix, key.raw())));
+                let loc = self.alloc.layout.local(local);
+                if self.captured_locals[usize::from(local)] {
+                    let cell = self.cell_operand(loc)?;
+                    self.emit(|b| b.ab(Opcode::StoreCell, cell, m));
+                } else {
+                    self.mov(loc, u32::from(m))?;
+                    self.checked.insert(loc);
+                }
+            }
+            HirOp::GetPrivate { obj, source } => {
+                let kind = self.private_kind(source)?;
+                let name_r = self.load_private(source)?;
+                let o = self.read_vreg(obj)?;
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                let op = match kind {
+                    ClosureVariableKind::PrivateMethod => Opcode::GetPrivateMethod,
+                    ClosureVariableKind::PrivateGetter
+                    | ClosureVariableKind::PrivateGetterSetter => Opcode::CallPrivateGetter,
+                    ClosureVariableKind::PrivateSetter => {
+                        let msg = self.static_key("private class field has no getter")?;
+                        self.emit(|b| b.key(Opcode::ThrowType, msg));
+                        return Ok(());
+                    }
+                    _ => Opcode::GetPrivate,
+                };
+                self.emit(|b| b.abc(op, d, o, name_r));
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::PutPrivate { obj, val, source } => {
+                let kind = self.private_kind(source)?;
+                let name_r = self.load_private(source)?;
+                let o = self.read_vreg(obj)?;
+                let v = self.read_vreg(val)?;
+                let op = match kind {
+                    ClosureVariableKind::PrivateSetter => Opcode::CallPrivateSetter,
+                    ClosureVariableKind::PrivateField => Opcode::PutPrivate,
+                    _ => {
+                        let msg = self.static_key("private class field is read-only")?;
+                        self.emit(|b| b.key(Opcode::ThrowType, msg));
+                        return Ok(());
+                    }
+                };
+                self.emit(|b| b.abc(op, o, v, name_r));
+            }
+            HirOp::DefinePrivate { obj, val, source } => {
+                let name_r = self.load_private(source)?;
+                let o = self.read_vreg(obj)?;
+                let v = self.read_vreg(val)?;
+                self.emit(|b| b.abc(Opcode::DefinePrivate, o, v, name_r));
+            }
+            HirOp::PrivateIn { obj, source } => {
+                let kind = self.private_kind(source)?;
+                let name_r = self.load_private(source)?;
+                let o = self.read_vreg(obj)?;
+                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
+                let op = if kind == ClosureVariableKind::PrivateField {
+                    Opcode::PrivateIn
+                } else {
+                    Opcode::PrivateBrandIn
+                };
+                self.emit(|b| b.abc(op, d, o, name_r));
+                self.finish_dest(bb, ii, d, wide)?;
+            }
+            HirOp::ThrowDeleteSuper => {
+                let msg = self.static_key("unsupported reference to 'super'")?;
+                self.emit(|b| b.key(Opcode::ThrowReference, msg));
+            }
+            HirOp::EnterScope(_)
+            | HirOp::PrepareCatchScope(_)
+            | HirOp::LeaveScope(_)
+            | HirOp::ImportMeta { .. }
+            | HirOp::UnresolvedIdent(_)
+            | HirOp::UnresolvedPrivate(_) => {
+                return Err(LowerError::Internal(format!(
+                    "unresolved HIR op {:?} reached backend",
+                    insn.op
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_concat_n(
+        &mut self,
+        bb: BlockId,
+        ii: usize,
+        dst: VReg,
+        operands: &[VReg],
+    ) -> Result<(), LowerError> {
+        let count = operands.len() as u32;
+        if let Some(base) = self.call_window_base(bb, ii, count) {
+            self.populate_consecutive(base, operands)?;
+            let (d, wide) = self.dest_for(bb, ii, dst)?;
+            self.emit(|b| b.ab_range(Opcode::ConcatN, d, base, count));
+            self.finish_dest(bb, ii, d, wide)?;
+            return Ok(());
+        }
+        // Fallback: pairwise Add if window is tight.
+        let mut acc = self.read_vreg(operands[0])?;
+        let (d, wide) = self.dest_for(bb, ii, dst)?;
+        for &v in &operands[1..] {
+            let r = self.read_vreg(v)?;
+            self.emit(|b| b.abc(Opcode::Add, d, acc, r));
+            acc = d;
+        }
+        self.finish_dest(bb, ii, d, wide)
+    }
+
+    fn emit_new_array(
+        &mut self,
+        bb: BlockId,
+        ii: usize,
+        dst: VReg,
+        range: VRegRange,
+    ) -> Result<(), LowerError> {
+        let elems = self.function.arg_pool[range.start as usize..(range.start + range.len) as usize].to_vec();
+        let count = elems.len();
+
+        // Constant array literal fast path (`NewArrayK`).
+        if count >= 2 {
+            let mut const_vals = Vec::with_capacity(count);
+            let mut all_const = true;
+            for &v in &elems {
+                match self.constant_core_value(v)? {
+                    Some(cv) => const_vals.push(cv),
+                    None => {
+                        all_const = false;
+                        break;
+                    }
+                }
+            }
+            if all_const {
+                let first = self.pool.len() as u32;
+                self.pool.extend(const_vals);
+                let (d, wide) = self.dest_for(bb, ii, dst)?;
+                self.emit(|b| b.a_const_range(Opcode::NewArrayK, d, first, count as u16));
+                return self.finish_dest(bb, ii, d, wide);
+            }
+        }
+
+        if count == 0 {
+            let (d, wide) = self.dest_for(bb, ii, dst)?;
+            self.emit(|b| b.ab_range(Opcode::NewArray, d, d, 0));
+            return self.finish_dest(bb, ii, d, wide);
+        }
+
+        if let Some(base) = self.call_window_base(bb, ii, count as u32) {
+            self.populate_consecutive(base, &elems)?;
+            let (d, wide) = self.dest_for(bb, ii, dst)?;
+            self.emit(|b| b.ab_range(Opcode::NewArray, d, base, count as u32));
+            return self.finish_dest(bb, ii, d, wide);
+        }
+
+        // Spilled / wide array literal: use scratch run if small, else build element-by-element.
+        let (d, wide) = self.dest_for(bb, ii, dst)?;
+        if (count as u32) < SCRATCH {
+            let run = self.scratch_run(count as u32)?;
+            self.populate_consecutive(run, &elems)?;
+            self.emit(|b| b.ab_range(Opcode::NewArray, d, run, count as u32));
+        } else {
+            // Use a fresh scratch register so `NewArray` never clobbers an operand
+            // whose live interval ended at this instruction and shared register `d`.
+            let arr = self.rotating()?;
+            self.build_array_in(arr, &elems)?;
+            self.mov(u32::from(d), u32::from(arr))?;
+        }
+        self.finish_dest(bb, ii, d, wide)
+    }
+
+    fn build_array_in(&mut self, array_reg: u8, elems: &[VReg]) -> Result<(), LowerError> {
+        self.emit(|b| b.ab_range(Opcode::NewArray, array_reg, array_reg, 0));
+        let idx_reg = self.rotating()?;
+        let val_reg = self.rotating()?;
+        if idx_reg == array_reg || val_reg == array_reg || idx_reg == val_reg {
+            return Err(LowerError::Internal("array scratch registers overlapped".into()));
+        }
+        for (i, &v) in elems.iter().enumerate() {
+            let pos = i32::try_from(i)
+                .map_err(|_| LowerError::unsupported("arrays of more than 2^31 elements"))?;
+            self.emit(|b| b.a_int(Opcode::LoadInt, idx_reg, pos));
+            self.copy_vreg_into(u32::from(val_reg), v)?;
+            self.emit(|b| b.abc(Opcode::DefineElem, array_reg, idx_reg, val_reg));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_call(
+        &mut self,
+        bb: BlockId,
+        ii: usize,
+        dst: VReg,
+        op: Opcode,
+        operands: &[VReg],
+        fixed: usize,
+        is_direct_eval: bool,
+    ) -> Result<(), LowerError> {
+        let count = operands.len();
+        let argc = count
+            .checked_sub(fixed)
+            .ok_or_else(|| LowerError::Internal("call missing fixed operands".into()))?;
+        let (d, wide) = self.dest_for(bb, ii, dst)?;
+
+        if argc <= 255
+            && let Some(base) = self.call_window_base(bb, ii, count as u32)
+        {
+            self.populate_consecutive(base, operands)?;
+            let at = self.emit(|b| b.call(op, d, base, argc as u8));
+            if is_direct_eval {
+                self.direct_eval_sites.push(at);
+            }
+            return self.finish_dest(bb, ii, d, wide);
+        }
+
+        // Spilled / wide call: if small enough for scratch run, emit directly on scratch;
+        // otherwise pack args into a dense array and emit CallSpread / NewSpread.
+        if argc <= 255 && (count as u32) < SCRATCH {
+            let run = self.scratch_run(count as u32)?;
+            self.populate_consecutive(run, operands)?;
+            let at = self.emit(|b| b.call(op, d, run, argc as u8));
+            if is_direct_eval {
+                self.direct_eval_sites.push(at);
+            }
+            return self.finish_dest(bb, ii, d, wide);
+        }
+
+        let (spread_op, callee_v, recv_v) = match op {
+            Opcode::Call => (Opcode::CallSpread, operands[0], None),
+            Opcode::CallMethod => (Opcode::CallSpread, operands[1], Some(operands[0])),
+            Opcode::New => (Opcode::NewSpread, operands[0], Some(operands[1])),
+            _ => {
+                return Err(LowerError::Internal(format!(
+                    "unexpected spilled call op {}",
+                    op.name()
+                )));
+            }
+        };
+        let run = if let Some(b) = self.call_window_base(bb, ii, 3) {
+            b
+        } else {
+            self.scratch_run(3)?
+        };
+        self.build_array_in(run + 2, &operands[fixed..])?;
+        self.copy_vreg_into(u32::from(run), callee_v)?;
+        match recv_v {
+            Some(rv) => self.copy_vreg_into(u32::from(run + 1), rv)?,
+            None => self.load_pure_into(u32::from(run + 1), PureDef::Undefined)?,
+        }
+        let at = self.emit(|b| b.call(spread_op, d, run, 0));
+        if is_direct_eval {
+            self.direct_eval_sites.push(at);
+        }
+        self.finish_dest(bb, ii, d, wide)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_spread_call(
+        &mut self,
+        bb: BlockId,
+        ii: usize,
+        dst: VReg,
+        op: Opcode,
+        callee: VReg,
+        recv_or_nt: Option<VReg>,
+        args_arr: VReg,
+        is_direct_eval: bool,
+    ) -> Result<(), LowerError> {
+        let run = if let Some(b) = self.call_window_base(bb, ii, 3) {
+            b
+        } else {
+            self.scratch_run(3)?
+        };
+        if let Some(rv) = recv_or_nt {
+            self.populate_consecutive(run, &[callee, rv, args_arr])?;
+        } else {
+            // Copy callee and args_arr, load undefined into run + 1.
+            let mut moves = Vec::new();
+            let mut consts = Vec::new();
+            for (off, v) in [(0u32, callee), (2u32, args_arr)] {
+                let slot = u32::from(run) + off;
+                if let Some(src) = self.vreg_direct_loc(v) {
+                    moves.push((slot, src));
+                } else if let Some(p) = self.plan.pure_def[v.index()] {
+                    consts.push((slot, p));
+                }
+            }
+            self.parallel_move(moves)?;
+            for (slot, p) in consts {
+                self.load_pure_into(slot, p)?;
+            }
+            self.load_pure_into(u32::from(run + 1), PureDef::Undefined)?;
+        }
+        let (d, wide) = self.dest_for(bb, ii, dst)?;
+        let at = self.emit(|b| b.call(op, d, run, 0));
+        if is_direct_eval {
+            self.direct_eval_sites.push(at);
+        }
+        self.finish_dest(bb, ii, d, wide)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_iter_call(
+        &mut self,
+        bb: BlockId,
+        ii: usize,
+        dst: VReg,
+        missing_dst: VReg,
+        iter: IterVar,
+        arg: VReg,
+        kind: u32,
+    ) -> Result<(), LowerError> {
+        let (rec, spilled) = self.iter_window(iter, true)?;
+        let a = self.read_vreg(arg)?;
+        let run = if let Some(b) = self.call_window_base(bb, ii, 2) {
+            b
+        } else {
+            self.scratch_run(2)?
+        };
+        self.emit(|b| b.raw(Insn::new(Opcode::IterCall, run, rec, a, kind)));
+        if spilled {
+            self.store_iter_slots(iter, rec, 2..3)?;
+        }
+        let mut moves = Vec::new();
+        if dst.is_some() && self.alloc.vreg_slot[dst.index()] != NO_LOC {
+            moves.push((self.alloc.layout.temp(self.alloc.vreg_slot[dst.index()]), u32::from(run)));
+        }
+        if missing_dst.is_some() && self.alloc.vreg_slot[missing_dst.index()] != NO_LOC {
+            moves.push((
+                self.alloc.layout.temp(self.alloc.vreg_slot[missing_dst.index()]),
+                u32::from(run + 1),
+            ));
+        }
+        self.parallel_move(moves)
+    }
+
+    fn emit_yield(
+        &mut self,
+        bb: BlockId,
+        ii: usize,
+        op: Opcode,
+        dst: VReg,
+        kind_dst: VReg,
+        val: VReg,
+    ) -> Result<(), LowerError> {
+        let run = if let Some(b) = self.call_window_base(bb, ii, 2) {
+            b
+        } else {
+            self.scratch_run(2)?
+        };
+        self.copy_vreg_into(u32::from(run), val)?;
+        self.emit(|b| b.a(op, run));
+        let mut moves = Vec::new();
+        if dst.is_some() && self.alloc.vreg_slot[dst.index()] != NO_LOC {
+            moves.push((self.alloc.layout.temp(self.alloc.vreg_slot[dst.index()]), u32::from(run)));
+        }
+        if kind_dst.is_some() && self.alloc.vreg_slot[kind_dst.index()] != NO_LOC {
+            moves.push((
+                self.alloc.layout.temp(self.alloc.vreg_slot[kind_dst.index()]),
+                u32::from(run + 1),
+            ));
+        }
+        self.parallel_move(moves)
+    }
+
+    fn private_kind(&self, source: PrivateSource) -> Result<ClosureVariableKind, LowerError> {
+        match source {
+            PrivateSource::Local(local) => self
+                .function
+                .local_info
+                .get(usize::from(local))
+                .map(|i| i.kind)
+                .ok_or_else(|| LowerError::Internal("private local out of range".into())),
+            PrivateSource::Capture(slot) => self
+                .function
+                .closure_variables
+                .get(usize::from(slot))
+                .map(|v| v.kind)
+                .ok_or_else(|| LowerError::Internal("private capture out of range".into())),
+        }
+    }
+
+    fn load_private(&mut self, source: PrivateSource) -> Result<u8, LowerError> {
+        match source {
+            PrivateSource::Local(local) => {
+                let loc = self.alloc.layout.local(local);
+                if self.captured_locals[usize::from(local)] {
+                    let cell = self.cell_operand(loc)?;
+                    let r = self.rotating()?;
+                    self.emit(|b| b.ab(Opcode::LoadCell, r, cell));
+                    Ok(r)
+                } else if Self::is_wide(loc) {
+                    let r = self.rotating()?;
+                    self.mov(u32::from(r), loc)?;
+                    Ok(r)
+                } else {
+                    Self::r8(loc)
+                }
+            }
+            PrivateSource::Capture(slot) => {
+                let r = self.rotating()?;
+                self.emit(|b| b.a_capture(Opcode::LoadCaptured, r, u32::from(slot)));
+                Ok(r)
+            }
+        }
+    }
+
+    // ---- terminators ----
+
+    fn emit_terminator(
+        &mut self,
+        bb: BlockId,
+        term: HirTerminator,
+        next_bb: Option<BlockId>,
+    ) -> Result<(), LowerError> {
+        match term {
+            HirTerminator::Goto { target, args } => {
+                self.emit_edge_moves(target, args)?;
+                if args.is_empty() && self.invert_back_edge(bb, target, next_bb) {
+                    return Ok(());
+                }
+                if next_bb != Some(target) {
+                    self.emit_jump(|b| b.jump(Opcode::Jmp, 0), target);
+                }
+            }
+            HirTerminator::Branch {
+                cond,
+                then_block,
+                then_args,
+                else_block,
+                else_args,
+            } => {
+                // Fused compare / nullish branch?
+                if let Some(&fused_i) = self.plan.fused_branches.get(&bb) {
+                    let insn = self.function.blocks[bb.index()].ops[fused_i];
+                    if insn.site != HirInsn::NO_SITE {
+                        self.current_site = insn.site;
+                    }
+                    return self.emit_fused_branch(insn.op, then_block, else_block, next_bb);
+                }
+
+                let c = self.read_vreg(cond)?;
+                match (then_args.is_empty(), else_args.is_empty()) {
+                    (true, true) => {
+                        if next_bb == Some(then_block) {
+                            self.emit_jump(|b| b.a_jump(Opcode::JFalse, c, 0), else_block);
+                        } else {
+                            self.emit_jump(|b| b.a_jump(Opcode::JTrue, c, 0), then_block);
+                            if next_bb != Some(else_block) {
+                                self.emit_jump(|b| b.jump(Opcode::Jmp, 0), else_block);
+                            }
+                        }
+                    }
+                    (true, false) => {
+                        self.emit_jump(|b| b.a_jump(Opcode::JTrue, c, 0), then_block);
+                        self.emit_edge_moves(else_block, else_args)?;
+                        if next_bb != Some(else_block) {
+                            self.emit_jump(|b| b.jump(Opcode::Jmp, 0), else_block);
+                        }
+                    }
+                    (false, true) => {
+                        self.emit_jump(|b| b.a_jump(Opcode::JFalse, c, 0), else_block);
+                        self.emit_edge_moves(then_block, then_args)?;
+                        if next_bb != Some(then_block) {
+                            self.emit_jump(|b| b.jump(Opcode::Jmp, 0), then_block);
+                        }
+                    }
+                    (false, false) => {
+                        let jump_else = self.emit(|b| b.a_jump(Opcode::JFalse, c, 0));
+                        self.emit_edge_moves(then_block, then_args)?;
+                        self.emit_jump(|b| b.jump(Opcode::Jmp, 0), then_block);
+                        let else_pc = self.builder.pc();
+                        self.builder.patch_target(jump_else, else_pc);
+                        self.emit_edge_moves(else_block, else_args)?;
+                        if next_bb != Some(else_block) {
+                            self.emit_jump(|b| b.jump(Opcode::Jmp, 0), else_block);
+                        }
+                    }
+                }
+            }
+            HirTerminator::BranchNullish {
+                val,
+                nullish_block,
+                nullish_args,
+                non_nullish_block,
+                non_nullish_args,
+            } => {
+                let v = self.read_vreg(val)?;
+                match (nullish_args.is_empty(), non_nullish_args.is_empty()) {
+                    (true, true) => {
+                        self.emit_jump(|b| b.a_jump(Opcode::JUndefinedOrNull, v, 0), nullish_block);
+                        if next_bb != Some(non_nullish_block) {
+                            self.emit_jump(|b| b.jump(Opcode::Jmp, 0), non_nullish_block);
+                        }
+                    }
+                    (true, false) => {
+                        self.emit_jump(|b| b.a_jump(Opcode::JUndefinedOrNull, v, 0), nullish_block);
+                        self.emit_edge_moves(non_nullish_block, non_nullish_args)?;
+                        if next_bb != Some(non_nullish_block) {
+                            self.emit_jump(|b| b.jump(Opcode::Jmp, 0), non_nullish_block);
+                        }
+                    }
+                    (false, true) => {
+                        let jump_nullish =
+                            self.emit(|b| b.a_jump(Opcode::JUndefinedOrNull, v, 0));
+                        self.emit_jump(|b| b.jump(Opcode::Jmp, 0), non_nullish_block);
+                        let nullish_edge = self.builder.pc();
+                        self.builder.patch_target(jump_nullish, nullish_edge);
+                        self.emit_edge_moves(nullish_block, nullish_args)?;
+                        if next_bb != Some(nullish_block) {
+                            self.emit_jump(|b| b.jump(Opcode::Jmp, 0), nullish_block);
+                        }
+                    }
+                    (false, false) => {
+                        let jump_nullish =
+                            self.emit(|b| b.a_jump(Opcode::JUndefinedOrNull, v, 0));
+                        self.emit_edge_moves(non_nullish_block, non_nullish_args)?;
+                        self.emit_jump(|b| b.jump(Opcode::Jmp, 0), non_nullish_block);
+                        let nullish_edge = self.builder.pc();
+                        self.builder.patch_target(jump_nullish, nullish_edge);
+                        self.emit_edge_moves(nullish_block, nullish_args)?;
+                        if next_bb != Some(nullish_block) {
+                            self.emit_jump(|b| b.jump(Opcode::Jmp, 0), nullish_block);
+                        }
+                    }
+                }
+            }
+            HirTerminator::ForInNext {
+                iter,
+                body_block: key_block,
+                done_block,
+            } => {
+                let iter_r = self.read_vreg(iter)?;
+                let key_param = self.function.blocks[key_block.index()].params.first().copied();
+                let key_loc = key_param
+                    .and_then(|p| {
+                        let s = self.alloc.vreg_slot[p.index()];
+                        (s != NO_LOC).then(|| self.alloc.layout.temp(s))
+                    });
+                match key_loc {
+                    Some(loc) if Self::is_wide(loc) => {
+                        let s = self.rotating()?;
+                        let jpc = self.emit(|b| b.ab_jump(Opcode::ForInNext, s, iter_r, 0));
+                        self.store_stubs.push((jpc, s, loc, key_block));
+                    }
+                    Some(loc) => {
+                        let k = Self::r8(loc)?;
+                        self.emit_jump(|b| b.ab_jump(Opcode::ForInNext, k, iter_r, 0), key_block);
+                    }
+                    None => {
+                        let s = self.rotating()?;
+                        self.emit_jump(|b| b.ab_jump(Opcode::ForInNext, s, iter_r, 0), key_block);
+                    }
+                }
+                if next_bb != Some(done_block) {
+                    self.emit_jump(|b| b.jump(Opcode::Jmp, 0), done_block);
+                }
+            }
+            HirTerminator::Gosub {
+                target,
+                ret_var,
+                ret_block,
+            } => {
+                let ret_loc = self.alloc.layout.ret_slot(ret_var);
+                if Self::is_wide(ret_loc) {
+                    let s = self.rotating()?;
+                    let jpc = self.emit(|b| b.a_jump(Opcode::Gosub, s, 0));
+                    self.store_stubs.push((jpc, s, ret_loc, target));
+                } else {
+                    let r = Self::r8(ret_loc)?;
+                    self.emit_jump(|b| b.a_jump(Opcode::Gosub, r, 0), target);
+                }
+                if next_bb != Some(ret_block) {
+                    self.emit_jump(|b| b.jump(Opcode::Jmp, 0), ret_block);
+                }
+            }
+            HirTerminator::Ret { ret_var: rv } => {
+                let ret_loc = self.alloc.layout.ret_slot(rv);
+                self.on_local(ret_loc, true, false, |b, a| b.a(Opcode::Ret, a))?;
+            }
+            HirTerminator::Return(val) => {
+                if matches!(self.plan.pure_def[val.index()], Some(PureDef::Undefined)) {
+                    self.emit(|b| b.op(Opcode::ReturnUndefined));
+                } else {
+                    let v = self.read_vreg(val)?;
+                    self.emit(|b| b.a(Opcode::Return, v));
+                }
+            }
+            HirTerminator::ReturnDerived { val, this_local } => {
+                let v = self.read_vreg(val)?;
+                // `CheckDerivedReturn(value, this)` overwrites `value` when `value` is `undefined`!
+                let out = if self.vreg_direct_loc(val).is_some_and(|l| l < self.alloc.layout.temp_base) {
+                    let s = self.rotating()?;
+                    self.emit(|b| b.ab(Opcode::Mov, s, v));
+                    s
+                } else {
+                    v
+                };
+                let this_loc = self.alloc.layout.local(this_local);
+                let this_r = if self.captured_locals[usize::from(this_local)] {
+                    let cell = self.cell_operand(this_loc)?;
+                    let r = self.rotating()?;
+                    self.emit(|b| b.ab(Opcode::LoadCell, r, cell));
+                    r
+                } else if Self::is_wide(this_loc) {
+                    let r = self.rotating()?;
+                    self.mov(u32::from(r), this_loc)?;
+                    r
+                } else {
+                    Self::r8(this_loc)?
+                };
+                self.emit(|b| b.ab(Opcode::CheckDerivedReturn, out, this_r));
+                self.emit(|b| b.a(Opcode::Return, out));
+            }
+            HirTerminator::Throw(val) => {
+                let v = self.read_vreg(val)?;
+                self.emit(|b| b.a(Opcode::Throw, v));
+            }
+            HirTerminator::ThrowConstAssign(name) | HirTerminator::ThrowRedeclaration(name) => {
+                let key = self.name_key(name)?;
+                self.emit(|b| b.key(Opcode::ThrowConstAssign, key));
+            }
+            HirTerminator::ThrowDeleteSuper => {
+                let msg = self.static_key("unsupported reference to 'super'")?;
+                self.emit(|b| b.key(Opcode::ThrowReference, msg));
+            }
+            HirTerminator::ThrowIteratorMissingThrow => {
+                let msg = self.static_key("iterator does not have a throw method")?;
+                self.emit(|b| b.key(Opcode::ThrowType, msg));
+            }
+            HirTerminator::Unreachable => {
+                self.emit(|b| b.op(Opcode::ReturnUndefined));
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_fused_branch(
+        &mut self,
+        op: HirOp,
+        then_block: BlockId,
+        else_block: BlockId,
+        next_bb: Option<BlockId>,
+    ) -> Result<(), LowerError> {
+        match op {
+            HirOp::Unary {
+                op: UnaryOp::IsUndefinedOrNull,
+                src,
+            } => {
+                let s = self.read_vreg(src)?;
+                self.emit_jump(|b| b.a_jump(Opcode::JUndefinedOrNull, s, 0), then_block);
+                if next_bb != Some(else_block) {
+                    self.emit_jump(|b| b.jump(Opcode::Jmp, 0), else_block);
+                }
+                Ok(())
+            }
+            HirOp::Compare { op, lhs, rhs } => {
+                // Jump to `else_block` if `then_block` is next (so loop bodies fall straight in!).
+                let (taken_when, jump_target, fall_target) = if next_bb == Some(then_block) {
+                    (false, else_block, then_block)
+                } else {
+                    (true, then_block, else_block)
+                };
+                let short = |v: VReg| match self.plan.pure_def[v.index()] {
+                    Some(PureDef::Int(n)) => i16::try_from(n).ok(),
+                    _ => None,
+                };
+                let (cmp, reg_v, imm) = match (short(lhs), short(rhs)) {
+                    (_, Some(n)) => (op, lhs, Some(n)),
+                    (Some(n), None) => (cmp_mirrored(op), rhs, Some(n)),
+                    (None, None) => (op, lhs, None),
+                };
+                if let Some(n) = imm {
+                    let r = self.read_vreg(reg_v)?;
+                    let jop = cmp_jump_op(cmp, taken_when, true);
+                    self.emit_jump(|b| b.a_short_jump(jop, r, n, 0), jump_target);
+                } else {
+                    let l = self.read_vreg(lhs)?;
+                    let r = self.read_vreg(rhs)?;
+                    let jop = cmp_jump_op(cmp, taken_when, false);
+                    self.emit_jump(|b| b.ab_jump(jop, l, r, 0), jump_target);
+                }
+                if next_bb != Some(fall_target) {
+                    self.emit_jump(|b| b.jump(Opcode::Jmp, 0), fall_target);
+                }
+                Ok(())
+            }
+            _ => Err(LowerError::Internal("unexpected op in fused branch".into())),
+        }
+    }
+
+    /// Back-edge loop inversion: if jumping back to a loop header whose first
+    /// instruction is a single compare-jump out of the loop (and same region,
+    /// no block params), repeat the negated test jumping directly to `head + 1`.
+    fn invert_back_edge(&mut self, from_bb: BlockId, target: BlockId, next_bb: Option<BlockId>) -> bool {
+        let Some(head) = self.block_pc[target.index()] else {
+            return false;
+        };
+        if !self.function.blocks[target.index()].params.is_empty() {
+            return false;
+        }
+        if self.function.blocks[from_bb.index()].region != self.function.blocks[target.index()].region {
+            return false;
+        }
+        let Some(&test) = self.builder.code().get(head as usize) else {
+            return false;
+        };
+        let Some(negated) = negated_jump(test.op) else {
+            return false;
+        };
+        let Some(&(_, exit)) = self.fixups.iter().find(|&&(at, _)| at == head) else {
+            return false;
+        };
+        // Only invert if the loop header is a single compare-jump whose fallthrough
+        // (`head + 1`) is the loop body (not a `Jmp` to another block).
+        if self.builder.code().get(head as usize + 1).is_some_and(|i| i.op == Opcode::Jmp) {
+            return false;
+        }
+        let mut repeat = test;
+        repeat.op = negated;
+        repeat.imm = head + 1;
+        self.emit(|b| b.raw(repeat));
+        if next_bb != Some(exit) {
+            self.emit_jump(|b| b.jump(Opcode::Jmp, 0), exit);
+        }
+        true
+    }
+
+    // ---- finish unit ----
+
+    fn finish(
+        mut self,
+        parent: Option<&ParentCaptureSummary>,
+        children: Vec<CodeUnitId>,
+    ) -> Result<(CodeUnit, Vec<CoreValue>), LowerError> {
+        // 1. Patch all block jumps.
+        for &(at, target) in &self.fixups {
+            let label = self.block_pc[target.index()].ok_or_else(|| {
+                LowerError::Internal(format!("jump to {:?} has no label", target))
+            })?;
+            self.builder.patch_target(at, label);
+        }
+
+        // 2. Emit store stubs for spilled `ForInNext` / `Gosub`.
+        for i in 0..self.store_stubs.len() {
+            let (at, reg, dest_loc, target) = self.store_stubs[i];
+            let label = self.block_pc[target.index()].ok_or_else(|| {
+                LowerError::Internal(format!("stub target {:?} has no label", target))
+            })?;
+            let origin_site = self.origin_sites[at as usize];
+            let origin_reg = self.origin_regions[at as usize];
+            self.current_site = origin_site;
+            self.current_region = origin_reg;
+            let start = self.builder.pc();
+            let (spill, slot) = self.spill_slot(dest_loc)?;
+            self.emit(|b| b.ab_int(Opcode::StoreSlot, reg, spill, slot));
+            self.emit(|b| b.jump(Opcode::Jmp, label));
+            self.builder.patch_target(at, start);
+        }
+
+        // 3. Emit iterator-close-on-throw stubs and spilled catch-param stubs.
+        let nregions = self.function.regions.len();
+        let mut region_dest: Vec<Option<(u32, u16)>> = vec![None; nregions];
+        let mut region_used = vec![false; nregions];
+        for &r in &self.origin_regions {
+            let mut cur = r;
+            while !cur.is_none() {
+                if region_used[cur.index()] {
+                    break;
+                }
+                region_used[cur.index()] = true;
+                cur = self.function.regions[cur.index()].parent;
+            }
+        }
+
+        for ri in 0..nregions {
+            if !region_used[ri] {
+                continue;
+            }
+            let reg_info = self.function.regions[ri];
+            match reg_info.kind {
+                HirRegionKind::Iterator { iter } => {
+                    self.current_region = reg_info.parent;
+                    self.current_site = if reg_info.opened_site != HirInsn::NO_SITE {
+                        reg_info.opened_site
+                    } else {
+                        self.function.source.definition.get()
+                    };
+                    self.next_scratch = 0;
+                    let start = self.builder.pc();
+                    let (rec, _) = self.iter_window(iter, true)?;
+                    let thrown = self.rotating()?;
+                    self.emit(|b| b.ab(Opcode::IterCloseThrow, rec, thrown));
+                    self.emit(|b| b.a(Opcode::Throw, thrown));
+                    region_dest[ri] = Some((start, u16::from(thrown)));
+                }
+                HirRegionKind::Catch { handler } => {
+                    // Elide pure pass-through catch handlers (e.g. `try..catch` without
+                    // `finally` whose catch-body cleanup block only forwards via empty
+                    // `Goto`s to `Throw(exc_param)`).
+                    if self.is_passthrough_rethrow(handler) {
+                        continue;
+                    }
+                    let target_pc = self.block_pc[handler.index()].ok_or_else(|| {
+                        LowerError::Internal(format!("catch handler {:?} has no label", handler))
+                    })?;
+                    let exc_loc = self.function.blocks[handler.index()]
+                        .params
+                        .first()
+                        .and_then(|&p| {
+                            let s = self.alloc.vreg_slot[p.index()];
+                            (s != NO_LOC).then(|| self.alloc.layout.temp(s))
+                        });
+                    match exc_loc {
+                        Some(loc) if Self::is_wide(loc) => {
+                            self.current_region = self.function.blocks[handler.index()].region;
+                            self.current_site = self.function.source.definition.get();
+                            self.next_scratch = 0;
+                            let reg = self.rotating()?;
+                            let (spill, slot) = self.spill_slot(loc)?;
+                            let start = self.builder.pc();
+                            self.emit(|b| b.ab_int(Opcode::StoreSlot, reg, spill, slot));
+                            self.emit(|b| b.jump(Opcode::Jmp, target_pc));
+                            region_dest[ri] = Some((start, u16::from(reg)));
+                        }
+                        Some(loc) => {
+                            region_dest[ri] = Some((target_pc, Self::r8(loc)? as u16));
+                        }
+                        None => {
+                            // Catch block does not use the exception value: receive in top/scratch reg.
+                            let r = if self.alloc.layout.spill.is_some() {
+                                Self::r8(self.alloc.layout.temp_base + self.alloc.layout.temp_registers + 1)?
+                            } else {
+                                let slot = self.alloc.num_temps.saturating_sub(1);
+                                self.max_temp_used = self.max_temp_used.max(slot + 1);
+                                Self::r8(self.alloc.layout.temp_base + slot)?
+                            };
+                            region_dest[ri] = Some((target_pc, u16::from(r)));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Build handler table (innermost regions first).
+        for handler in self.build_handlers(&region_dest) {
+            self.builder.handler(handler);
+        }
+
+        // 5. Compute register_count & unit flags.
+        let layout = self.alloc.layout;
+        let register_count = if layout.spill.is_none() {
+            layout.temp_base + self.max_temp_used
+        } else {
+            layout.temp_base + layout.temp_registers + SCRATCH
+        };
+        let register_count = u16::try_from(register_count)
+            .map_err(|_| LowerError::unsupported("functions with more than 65535 registers"))?;
+        let local_count = u16::try_from(layout.total_locals + u32::from(layout.new_target.is_some()))
+            .map_err(|_| LowerError::unsupported("functions with more than 65535 locals"))?;
+        let parameter_count = u16::try_from(self.function.parameters.len())
+            .map_err(|_| LowerError::unsupported("too many parameters"))?;
+
+        let class_constructor = func_has_check_ctor(self.function);
+        let constructor_kind = if self.function.execution_kind != ExecutionKind::Normal {
+            ConstructorKind::None
+        } else if self.function.derived_class_constructor {
+            ConstructorKind::Derived
+        } else if matches!(self.function.kind, FunctionKind::Ordinary) || self.function.class_constructor {
+            ConstructorKind::Base
+        } else {
+            ConstructorKind::None
+        };
+        let has_prototype = matches!(
+            (self.function.kind, self.function.execution_kind),
+            (FunctionKind::Ordinary, ExecutionKind::Normal)
+                | (_, ExecutionKind::Generator | ExecutionKind::AsyncGenerator)
+        );
+        let mut unit_flags = 0u16;
+        if self.function.strict {
+            unit_flags |= flags::STRICT;
+        }
+        match constructor_kind {
+            ConstructorKind::Base => unit_flags |= flags::CONSTRUCTOR,
+            ConstructorKind::Derived => unit_flags |= flags::CONSTRUCTOR | flags::DERIVED,
+            ConstructorKind::None => {}
+        }
+        if class_constructor {
+            unit_flags |= flags::CLASS_CONSTRUCTOR;
+        }
+        if layout.new_target.is_some() {
+            unit_flags |= flags::NEW_TARGET;
+        }
+        match self.function.execution_kind {
+            ExecutionKind::Normal => {}
+            ExecutionKind::Generator => unit_flags |= flags::GENERATOR,
+            ExecutionKind::Async => unit_flags |= flags::ASYNC,
+            ExecutionKind::AsyncGenerator => unit_flags |= flags::GENERATOR | flags::ASYNC,
+        }
+        if has_prototype && !class_constructor {
+            unit_flags |= flags::PROTOTYPE;
+        }
+        if self.is_script {
+            unit_flags |= flags::SCRIPT;
+        }
+        if matches!(self.function.kind, FunctionKind::Module) {
+            unit_flags |= flags::MODULE;
+        }
+        if self.is_script && matches!(self.function.kind, FunctionKind::Eval(_)) {
+            unit_flags |= flags::EVAL;
+        }
+        if func_has_arguments_or_rest(self.function) {
+            unit_flags |= flags::ARGUMENTS;
+        }
+        if self.function.class_private_brand {
+            unit_flags |= flags::BRAND;
+        }
+
+        let this_slots = if constructor_kind == ConstructorKind::Base {
+            self.this_keys.len() as u16
+        } else {
+            0
+        };
+
+        let length = if self.function.rest_pattern_start == Some(0)
+            && self.function.parameters.is_empty()
+            && self.function.locals.is_empty()
+            && !func_has_pseudo_ops(self.function)
+        {
+            0
+        } else {
+            u16::try_from(self.function.defined_argument_count)
+                .map_err(|_| LowerError::unsupported("too many arguments"))?
+        };
+
+        let authored_name = self
+            .function
+            .function_name
+            .map(|id| {
+                self.names
+                    .js_string(id)
+                    .map_err(|e| LowerError::Internal(e.to_string()))
+            })
+            .transpose()?;
+        let name_for_atom = match authored_name.as_ref() {
+            Some(s) if !s.is_empty() => Some(s.clone()),
+            _ => self.inferred_name.clone(),
+        };
+        let name_atom = match name_for_atom {
+            Some(s) => Some(
+                self.atom_value(&s)?
+                    .as_string()
+                    .ok_or_else(|| LowerError::Internal("function name atom is not string".into()))?,
+            ),
+            None => None,
+        };
+        let debug_name = authored_name
+            .as_ref()
+            .map(|s| match s.flat_latin1() {
+                Some(bytes) if bytes.is_ascii() => {
+                    String::from_utf8(bytes.to_vec()).expect("ASCII is UTF-8")
+                }
+                _ => String::from_utf16_lossy(&string_units(s)),
+            })
+            .unwrap_or_default();
+
+        let source_bytes = if self.cache.debug_info == DebugInfoMode::Full && !self.is_script {
+            self.function.source.range.as_ref().map(|r| {
+                Box::<[u8]>::from(&self.source.raw_bytes()[r.start.as_usize()..r.end.as_usize()])
+            })
+        } else {
+            None
+        };
+
+        let captures = self.build_captures(parent)?;
+        let (positions, definition) = self.build_positions()?;
+        self.builder.mark_back_edges();
+
+        let mut unit = self.builder.finish(UnitLayout {
+            register_count,
+            parameter_count,
+            local_count,
+            flags: unit_flags,
+            this_slots,
+            constant_count: self.pool.len() as u32,
+            spill_register: layout.spill.map(|(r, _)| r as u16),
+            spill_slots: match layout.spill {
+                Some((_, slots)) => u16::try_from(slots).map_err(|_| {
+                    LowerError::unsupported("functions with more than 65535 spill slots")
+                })?,
+                None => 0,
+            },
+            children,
+            captures,
+            name: debug_name,
+            name_atom,
+            length,
+            source: source_bytes,
+            filename: self.cache.filename.clone(),
+        });
+        if !positions.is_empty() || definition.is_some() || !self.direct_eval_sites.is_empty() {
+            let meta = unit.metadata_mut();
+            meta.positions = positions;
+            meta.definition = definition;
+            meta.direct_eval_sites = self.direct_eval_sites.into();
+        }
+        Ok((unit, self.pool))
+    }
+
+    fn is_passthrough_rethrow(&self, handler: BlockId) -> bool {
+        let Some(&exc_param) = self.function.blocks[handler.index()].params.first() else {
+            return false;
+        };
+        let mut cur = handler;
+        let mut steps = 0;
+        while steps < 8 {
+            steps += 1;
+            let b = &self.function.blocks[cur.index()];
+            if !b.ops.is_empty() {
+                return false;
+            }
+            match b.term {
+                HirTerminator::Throw(v) => return v == exc_param,
+                HirTerminator::Goto { target, args } if args.is_empty() => {
+                    cur = target;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn build_captures(
+        &self,
+        parent: Option<&ParentCaptureSummary>,
+    ) -> Result<Vec<Capture>, LowerError> {
+        self.function
+            .closure_variables
+            .iter()
+            .map(|var| {
+                let r16 = |idx: u32| {
+                    u16::try_from(idx).map_err(|_| {
+                        LowerError::unsupported("functions with more than 65535 registers")
+                    })
+                };
+                Ok(match var.source {
+                    ClosureSource::ParentLocal(local) => {
+                        let parent = parent
+                            .ok_or_else(|| LowerError::Internal("script local captured".into()))?;
+                        let loc = parent.local_location(local);
+                        if loc >= SPILLED {
+                            Capture::Slot(r16(loc - SPILLED)?)
+                        } else {
+                            Capture::Register(r16(loc)?)
+                        }
+                    }
+                    ClosureSource::ParentArgument(arg) => Capture::Register(r16(1 + u32::from(arg))?),
+                    ClosureSource::ParentClosure(idx) => Capture::Outer(idx),
+                    ClosureSource::Global
+                    | ClosureSource::GlobalDeclaration
+                    | ClosureSource::ParentGlobal(_)
+                    | ClosureSource::ModuleDeclaration
+                    | ClosureSource::ModuleImport
+                    | ClosureSource::ModuleImportCollision
+                    | ClosureSource::ModuleImportMeta => Capture::None,
+                })
+            })
+            .collect()
+    }
+
+    fn build_handlers(&self, region_dest: &[Option<(u32, u16)>]) -> Vec<Handler> {
+        let mut entries: Vec<(usize, Handler)> = Vec::new();
+        let mut open: Vec<(RegionId, u32)> = Vec::new();
+        let mut chain: Vec<RegionId> = Vec::new();
+
+        let close = |open: &mut Vec<(RegionId, u32)>,
+                     keep: usize,
+                     end: u32,
+                     entries: &mut Vec<(usize, Handler)>| {
+            while open.len() > keep {
+                let (reg, start) = open.pop().expect("open region");
+                if let Some((target, register)) = region_dest[reg.index()] {
+                    entries.push((
+                        open.len(),
+                        Handler {
+                            start,
+                            end,
+                            target,
+                            register,
+                        },
+                    ));
+                }
+            }
+        };
+
+        for (pc, &innermost) in self.origin_regions.iter().enumerate() {
+            if open.last().map(|&(r, _)| r) == Some(innermost)
+                || (open.is_empty() && innermost.is_none())
+            {
+                continue;
+            }
+            chain.clear();
+            let mut cur = innermost;
+            while !cur.is_none() {
+                chain.push(cur);
+                cur = self.function.regions[cur.index()].parent;
+            }
+            chain.reverse(); // outermost -> innermost
+            let mut keep = 0;
+            while keep < open.len() && keep < chain.len() && open[keep].0 == chain[keep] {
+                keep += 1;
+            }
+            close(&mut open, keep, pc as u32, &mut entries);
+            for &reg in &chain[keep..] {
+                open.push((reg, pc as u32));
+            }
+        }
+        close(&mut open, 0, self.origin_regions.len() as u32, &mut entries);
+        entries.sort_by_key(|&(nesting, h)| (std::cmp::Reverse(nesting), h.start));
+        entries.into_iter().map(|(_, h)| h).collect()
+    }
+
+    fn build_positions(
+        &self,
+    ) -> Result<(Box<[SourcePosition]>, Option<(u32, u32)>), LowerError> {
+        let Some(index) = self.source_index else {
+            return Ok((Box::new([]), None));
+        };
+        let def_lc = index
+            .locate(self.function.source.definition)
+            .map_err(|e| LowerError::Internal(e.to_string()))?;
+        let definition = def_lc.one_based();
+
+        let mut positions: Vec<SourcePosition> = Vec::new();
+        let mut cursor = index.cursor();
+        let mut last_offset = u32::MAX;
+        for (pc, &off) in self.origin_sites.iter().enumerate() {
+            if off == last_offset || off == HirInsn::NO_SITE {
+                continue;
+            }
+            last_offset = off;
+            let Ok(so) = SourceOffset::try_from_usize(off as usize) else {
+                continue;
+            };
+            let Ok(lc) = cursor.locate(so) else {
+                continue;
+            };
+            let Some((line, column)) = lc.one_based() else {
+                continue;
+            };
+            if positions
+                .last()
+                .is_some_and(|last| (last.line, last.column) == (line, column))
+            {
+                continue;
+            }
+            positions.push(SourcePosition {
+                pc: pc as u32,
+                line,
+                column,
+            });
+        }
+        Ok((positions.into(), definition))
+    }
+}
+
+fn cmp_value_op(op: CmpOp) -> Opcode {
+    match op {
+        CmpOp::Lt => Opcode::Lt,
+        CmpOp::Lte => Opcode::Lte,
+        CmpOp::Gt => Opcode::Gt,
+        CmpOp::Gte => Opcode::Gte,
+        CmpOp::Eq => Opcode::Eq,
+        CmpOp::Neq => Opcode::Neq,
+        CmpOp::StrictEq => Opcode::StrictEq,
+        CmpOp::StrictNeq => Opcode::StrictNeq,
+    }
+}
+
+fn cmp_mirrored(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp::Lt => CmpOp::Gt,
+        CmpOp::Lte => CmpOp::Gte,
+        CmpOp::Gt => CmpOp::Lt,
+        CmpOp::Gte => CmpOp::Lte,
+        sym => sym,
+    }
+}
+
+fn cmp_jump_op(op: CmpOp, taken_when: bool, immediate: bool) -> Opcode {
+    use Opcode as O;
+    let (reg, imm) = match (op, taken_when) {
+        (CmpOp::Lt, true) => (O::JLt, O::JLtI),
+        (CmpOp::Lte, true) => (O::JLte, O::JLteI),
+        (CmpOp::Gt, true) => (O::JGt, O::JGtI),
+        (CmpOp::Gte, true) => (O::JGte, O::JGteI),
+        (CmpOp::Lt, false) => (O::JNlt, O::JNltI),
+        (CmpOp::Lte, false) => (O::JNlte, O::JNlteI),
+        (CmpOp::Gt, false) => (O::JNgt, O::JNgtI),
+        (CmpOp::Gte, false) => (O::JNgte, O::JNgteI),
+        (CmpOp::Eq, true) | (CmpOp::Neq, false) => (O::JEq, O::JEqI),
+        (CmpOp::Neq, true) | (CmpOp::Eq, false) => (O::JNeq, O::JNeqI),
+        (CmpOp::StrictEq, true) | (CmpOp::StrictNeq, false) => (O::JStrictEq, O::JStrictEqI),
+        (CmpOp::StrictNeq, true) | (CmpOp::StrictEq, false) => (O::JStrictNeq, O::JStrictNeqI),
+    };
+    if immediate { imm } else { reg }
+}
+
+fn negated_jump(op: Opcode) -> Option<Opcode> {
+    use Opcode::*;
+    Some(match op {
+        JTrue => JFalse,
+        JFalse => JTrue,
+        JLt => JNlt,
+        JNlt => JLt,
+        JLte => JNlte,
+        JNlte => JLte,
+        JGt => JNgt,
+        JNgt => JGt,
+        JGte => JNgte,
+        JNgte => JGte,
+        JEq => JNeq,
+        JNeq => JEq,
+        JStrictEq => JStrictNeq,
+        JStrictNeq => JStrictEq,
+        JLtI => JNltI,
+        JNltI => JLtI,
+        JLteI => JNlteI,
+        JNlteI => JLteI,
+        JGtI => JNgtI,
+        JNgtI => JGtI,
+        JGteI => JNgteI,
+        JNgteI => JGteI,
+        JEqI => JNeqI,
+        JNeqI => JEqI,
+        JStrictEqI => JStrictNeqI,
+        JStrictNeqI => JStrictEqI,
+        _ => return None,
+    })
+}
+
+fn method_flags(kind: DefineMethodKind, enumerable: bool) -> u32 {
+    use oxide_core::bytecode::opcode::method;
+    let k = match kind {
+        DefineMethodKind::Method => 0,
+        DefineMethodKind::Getter => method::GETTER,
+        DefineMethodKind::Setter => method::SETTER,
+    };
+    k | if enumerable { method::ENUMERABLE } else { 0 }
+}
+
+fn is_tagged_int_atom(string: &JsString) -> bool {
+    let len = string.len();
+    if len == 0 || len > 10 {
+        return false;
+    }
+    let mut value: u64 = 0;
+    for (index, unit) in string.utf16_units().enumerate() {
+        let Some(digit) = unit.checked_sub(u16::from(b'0')).filter(|d| *d <= 9) else {
+            return false;
+        };
+        if index == 0 && digit == 0 && len > 1 {
+            return false;
+        }
+        value = value * 10 + u64::from(digit);
+    }
+    value <= i32::MAX as u64
+}
+
+fn string_units(string: &JsString) -> Vec<u16> {
+    string.utf16_units().collect()
+}

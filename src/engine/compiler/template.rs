@@ -1,34 +1,17 @@
-//! QuickJS-shaped template literal and tagged-template lowering.
-//!
-//! The lexer has already normalized physical CR/CRLF for the raw value and
-//! retained malformed escapes as an absent cooked value. This module keeps
-//! template-site data structural until runtime publication, where the two
-//! frozen realm-local Arrays become one stable bytecode constant identity.
+//! Template literal and tagged-template lowering into Register HIR.
 
-use crate::engine::api::error::Error;
-use crate::engine::api::error::ErrorKind;
-use crate::engine::code::bytecode::Instruction;
-use crate::engine::compiler::lexer::LexicalGoal;
-use crate::engine::compiler::lexer::Punctuator;
-use crate::engine::compiler::lexer::TemplatePartKind;
-use crate::engine::compiler::lexer::TokenKind;
-use crate::engine::compiler::model::ir::IdentifierReferenceAccess;
-use crate::engine::compiler::model::ir::IrConstant;
-use crate::engine::compiler::model::ir::IrOp;
+use crate::engine::api::error::{Error, ErrorKind};
+use crate::engine::compiler::hir::{HirConstant, HirOp, VReg};
+use crate::engine::compiler::lexer::{LexicalGoal, Punctuator, TemplatePartKind, TokenKind};
 use crate::engine::compiler::parser::context::Parser;
 use crate::engine::compiler::parser::diagnostics::source_offset;
 use crate::engine::compiler::stack_guard::ParserStackFrame;
-use crate::engine::value::JsString;
-use crate::engine::value::PrimitiveValue as Value;
+use crate::engine::value::{JsString, PrimitiveValue as Value};
 
 impl<'source> Parser<'source> {
-    /// Lower an untagged template exactly like QuickJS `js_parse_template`:
-    /// the first cooked segment becomes the receiver for one observable
-    /// `String.prototype.concat` lookup, substitutions are full comma
-    /// expressions, and only non-empty later cooked segments become call
-    /// arguments.
     pub(super) fn parse_template_literal(&mut self) -> Result<(), Error> {
-        let mut depth = 0_usize;
+        let mut call_args: Vec<VReg> = Vec::new();
+        let mut started = false;
 
         loop {
             let token = *self.current();
@@ -54,36 +37,45 @@ impl<'source> Parser<'source> {
                 ));
             };
 
-            if !cooked.is_empty() || depth == 0 {
-                self.emit_atom_string(cooked)?;
-                if depth == 0 {
+            if !cooked.is_empty() || !started {
+                let c = self.add_constant(HirConstant::AtomString(cooked))?;
+                let (_, seg) = self.emit_val_op_at(HirOp::Const(c), None);
+                if !started {
+                    started = true;
                     if kind == TemplatePartKind::NoSubstitution {
                         self.advance()?;
+                        self.push_val(seg);
                         self.anonymous_function_definition = None;
                         return Ok(());
                     }
-                    let concat = self.add_constant(IrConstant::Primitive(Value::String(
+                    let concat = self.add_constant(HirConstant::Primitive(Value::String(
                         JsString::from_static("concat"),
                     )))?;
-                    // `js_parse_template` emits no source marker for either
-                    // synthetic concat operation. Inherit the surrounding
-                    // expression marker, just as ordinary QuickJS bytecode.
-                    self.emit_instruction(Instruction::GetField2(concat))?;
+                    let (_, method) = self.emit_val_op_at(
+                        HirOp::GetField {
+                            obj: seg,
+                            name: concat,
+                        },
+                        None,
+                    );
+                    call_args.push(seg);
+                    call_args.push(method);
+                } else {
+                    call_args.push(seg);
                 }
-                depth += 1;
             }
 
             if kind == TemplatePartKind::Tail {
-                let argument_count = depth
-                    .checked_sub(1)
-                    .ok_or_else(|| Error::internal("template receiver disappeared"))?;
-                // Preserve the complete parser count until the reachable
-                // bytecode stack has been checked, then encode QuickJS's low
-                // u16 operand bits during lowering.
-                self.emit(IrOp::TemplateCall {
-                    argument_count: template_argument_count(argument_count)?,
-                    method: true,
-                })?;
+                // QuickJS compat depth: receiver + method + actual arguments.
+                self.record_compat_extra(call_args.len());
+                let range = self.current_ir_mut().hir.push_args(&call_args);
+                self.emit_push_at(
+                    HirOp::TemplateCall {
+                        args: range,
+                        method: true,
+                    },
+                    None,
+                );
                 self.advance()?;
                 self.finish_template_expression();
                 return Ok(());
@@ -94,41 +86,40 @@ impl<'source> Parser<'source> {
 
             self.advance()?;
             self.parse_recursion(ParserStackFrame::Template, Self::parse_expression)?;
-            depth += 1;
+            let sub = self.pop_val()?;
+            call_args.push(sub);
             self.expect_template_substitution_end()?;
         }
     }
 
-    /// Parse one tagged-template suffix after its tag expression has already
-    /// been emitted. Returns false when the next token is not a template.
     pub(super) fn parse_tagged_template_suffix(&mut self) -> Result<bool, Error> {
         if !matches!(self.current().kind, TokenKind::Template(_)) {
             return Ok(false);
         }
 
-        // Parentheses preserve References. As with an ordinary call, convert
-        // the last member getter or authored-with identifier read to the keep
-        // form before any template substitution executes. `eval\`...\`` is
-        // deliberately never a direct-eval call in QuickJS.
-        let member_method = self.promote_last_member_get_for_call()?;
-        let identifier_method = if member_method {
-            false
+        let (recv, callee) = if let Some((r, c)) = self.take_tail_method_call_target()? {
+            (Some(r), c)
         } else {
-            self.promote_tail_identifier_get(IdentifierReferenceAccess::Call)?
-                .is_some_and(|reference| reference.object_environment)
+            (None, self.pop_val()?)
         };
-        self.parse_tagged_template(member_method || identifier_method)?;
+        self.parse_tagged_template(recv, callee)?;
         Ok(true)
     }
 
-    fn parse_tagged_template(&mut self, method: bool) -> Result<(), Error> {
+    fn parse_tagged_template(&mut self, recv: Option<VReg>, callee: VReg) -> Result<(), Error> {
         let call_span = self.current().span;
-        // QuickJS emits the constant load before parsing substitutions. Keep a
-        // parser-private structural placeholder at that exact stack position,
-        // then append each token's cooked/raw pair as it is reached.
-        let constant = self.add_constant(IrConstant::TemplateObject(Box::default()))?;
-        self.emit(IrOp::PushConstant(constant))?;
-        let mut argument_count = 1_usize;
+        let constant = self.add_constant(HirConstant::TemplateObject(Box::default()))?;
+        let (_, tpl_obj) = self.emit_val_op_at(HirOp::Const(constant), None);
+        let mut call_args = Vec::new();
+        let method = if let Some(r) = recv {
+            call_args.push(r);
+            call_args.push(callee);
+            true
+        } else {
+            call_args.push(callee);
+            false
+        };
+        call_args.push(tpl_obj);
 
         loop {
             let token = *self.current();
@@ -146,13 +137,15 @@ impl<'source> Parser<'source> {
                 kind,
                 TemplatePartKind::NoSubstitution | TemplatePartKind::Tail
             ) {
-                self.emit_at(
-                    IrOp::TemplateCall {
-                        argument_count: template_argument_count(argument_count)?,
+                self.record_compat_extra(call_args.len());
+                let range = self.current_ir_mut().hir.push_args(&call_args);
+                self.emit_push_at(
+                    HirOp::TemplateCall {
+                        args: range,
                         method,
                     },
-                    source_offset(call_span)?,
-                )?;
+                    Some(source_offset(call_span)?),
+                );
                 self.advance()?;
                 self.finish_template_expression();
                 return Ok(());
@@ -163,9 +156,11 @@ impl<'source> Parser<'source> {
 
             self.advance()?;
             self.parse_recursion(ParserStackFrame::Template, Self::parse_expression)?;
-            argument_count = argument_count
-                .checked_add(1)
-                .ok_or_else(|| Error::new(ErrorKind::JsInternal, "stack overflow"))?;
+            let sub = self.pop_val()?;
+            if call_args.len() >= u32::MAX as usize {
+                return Err(Error::new(ErrorKind::JsInternal, "stack overflow"));
+            }
+            call_args.push(sub);
             self.expect_template_substitution_end()?;
         }
     }
@@ -178,7 +173,7 @@ impl<'source> Parser<'source> {
     ) -> Result<(), Error> {
         let constant = usize::try_from(constant)
             .map_err(|_| Error::internal("template constant index did not fit usize"))?;
-        let Some(IrConstant::TemplateObject(site)) =
+        let Some(HirConstant::TemplateObject(site)) =
             self.current_ir_mut().constants.get_mut(constant)
         else {
             return Err(Error::internal(
@@ -198,15 +193,7 @@ impl<'source> Parser<'source> {
     }
 
     fn finish_template_expression(&mut self) {
-        self.current_ir_mut().context.last_member_reference = None;
-        self.current_ir_mut().context.last_identifier_reference = None;
-        self.current_ir_mut().context.last_optional_chain = None;
+        self.clear_tail_refs();
         self.anonymous_function_definition = None;
     }
-}
-
-/// A template call's argument count. Every argument is a substitution of the
-/// source, so the count fits the 32-bit source offsets.
-fn template_argument_count(count: usize) -> Result<u32, Error> {
-    u32::try_from(count).map_err(|_| Error::new(ErrorKind::JsInternal, "out of memory"))
 }

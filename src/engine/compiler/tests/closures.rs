@@ -1,5 +1,4 @@
 use super::*;
-use crate::engine::test_support::test_context;
 
 #[test]
 fn named_function_expression_has_intrinsic_name_and_private_recursive_binding() {
@@ -38,15 +37,15 @@ fn named_function_expression_has_intrinsic_name_and_private_recursive_binding() 
     );
     assert_eq!(name, JsString::from_static("intrinsic"));
 
-    let script = compile_unlinked_script("(function unusedName() { return 1; })").unwrap();
-    let function = script.constants()[0].as_child().unwrap();
-    assert_eq!(function.metadata().function_name_local, None);
-    assert_eq!(function.metadata().local_count, 0);
+    let tree = compile_script_for_test("(function unusedName() { return 1; })").unwrap();
+    let function = tree.func(1);
+    assert_eq!(function.function_name_local, None);
+    assert_eq!(function.locals.len(), 0);
 
-    let script = compile_unlinked_script("(function self() { return self; })").unwrap();
-    let function = script.constants()[0].as_child().unwrap();
-    assert_eq!(function.metadata().function_name_local, Some(0));
-    assert_eq!(function.metadata().local_count, 1);
+    let tree = compile_script_for_test("(function self() { return self; })").unwrap();
+    let function = tree.func(1);
+    assert_eq!(function.function_name_local, Some(0));
+    assert_eq!(function.locals.len(), 1);
 }
 
 #[test]
@@ -60,50 +59,32 @@ fn named_function_self_binding_captures_through_relays_and_is_per_instance() {
         Value::Bool(true)
     );
 
-    let script = compile_unlinked_script(
+    let tree = compile_script_for_test(
         "(function named() { return function() { return function() { return named; }; }; })",
     )
     .unwrap();
-    let named = script.constants()[0].as_child().unwrap();
-    let relay = named.constants()[0].as_child().unwrap();
-    let inner = relay.constants()[0].as_child().unwrap();
-    assert_eq!(named.metadata().function_name_local, Some(0));
-    assert_eq!(named.metadata().local_count, 1);
-    assert_eq!(relay.closure_variables().len(), 1);
+    let named = tree.func(1);
+    let relay = tree.func(2);
+    let inner = tree.func(3);
+    assert_eq!(named.function_name_local, Some(0));
+    assert_eq!(named.locals.len(), 1);
+    assert_eq!(relay.closure_variables.len(), 1);
     assert_eq!(
-        relay.closure_variables()[0].source,
+        relay.closure_variables[0].source,
         ClosureSource::ParentLocal(0)
     );
     assert_eq!(
-        relay.closure_variables()[0].kind,
+        relay.closure_variables[0].kind,
         ClosureVariableKind::FunctionName
     );
-    let ClosureVariableName::Constant(relay_name) = relay.closure_variables()[0].name else {
-        panic!("function-name relay did not retain its source name");
-    };
+    assert!(!relay.closure_variables[0].is_const);
     assert_eq!(
-        relay.constants()[usize::try_from(relay_name).unwrap()].as_primitive(),
-        Some(&crate::engine::value::PrimitiveValue::String(
-            JsString::from_static("named")
-        ))
-    );
-    assert!(!relay.closure_variables()[0].is_const);
-    assert_eq!(
-        inner.closure_variables()[0].source,
+        inner.closure_variables[0].source,
         ClosureSource::ParentClosure(0)
     );
     assert_eq!(
-        inner.closure_variables()[0].kind,
+        inner.closure_variables[0].kind,
         ClosureVariableKind::FunctionName
-    );
-    let ClosureVariableName::Constant(inner_name) = inner.closure_variables()[0].name else {
-        panic!("transitive function-name relay did not retain its source name");
-    };
-    assert_eq!(
-        inner.constants()[usize::try_from(inner_name).unwrap()].as_primitive(),
-        Some(&crate::engine::value::PrimitiveValue::String(
-            JsString::from_static("named")
-        ))
     );
 }
 
@@ -119,9 +100,6 @@ fn named_function_self_assignment_matches_quickjs_strict_and_sloppy_rules() {
         ),
         Value::Bool(true)
     );
-    // QuickJS carries JS_VAR_FUNCTION_NAME semantics from the defining
-    // function through closure relays. A nested strict directive does not
-    // turn a sloppy outer function-name binding into a throwing write.
     assert_eq!(
         evaluate_in_context(
             "(function(f) { return f()() === f; })(function named() { return function() { 'use strict'; named = 1; return named; }; })"
@@ -160,18 +138,17 @@ fn named_function_self_assignment_matches_quickjs_strict_and_sloppy_rules() {
         Value::String(JsString::from_static("'named' is read-only"))
     );
 
-    let strict = compile_unlinked_script(
+    let tree = compile_script_for_test(
         "(function named() { 'use strict'; return function() { return named; }; })",
     )
     .unwrap();
-    let named = strict.constants()[0].as_child().unwrap();
-    let child = named.constants()[1].as_child().unwrap();
+    let child = tree.func(2);
     assert_eq!(
-        child.closure_variables()[0].kind,
+        child.closure_variables[0].kind,
         ClosureVariableKind::FunctionName
     );
-    assert!(child.closure_variables()[0].is_const);
-    assert!(!child.closure_variables()[0].is_lexical);
+    assert!(child.closure_variables[0].is_const);
+    assert!(!child.closure_variables[0].is_lexical);
 }
 
 #[test]
@@ -180,20 +157,20 @@ fn nested_capture_installs_parent_closure_relay_and_executes() {
         "(function(a) { return function() { return function(b) { return a + b; }; }; })(20)()(22)";
     assert_eq!(evaluate_in_context(source), Value::Int(42));
 
-    let script = compile_unlinked_script(source).unwrap();
-    let outer = script.constants()[0].as_child().unwrap();
-    let relay = outer.constants()[0].as_child().unwrap();
-    let inner = relay.constants()[0].as_child().unwrap();
+    let tree = compile_script_for_test(source).unwrap();
+    let outer = tree.func(1);
+    let relay = tree.func(2);
+    let inner = tree.func(3);
 
-    assert!(outer.closure_variables().is_empty());
-    assert_eq!(relay.closure_variables().len(), 1);
+    assert!(outer.closure_variables.is_empty());
+    assert_eq!(relay.closure_variables.len(), 1);
     assert_eq!(
-        relay.closure_variables()[0].source,
+        relay.closure_variables[0].source,
         ClosureSource::ParentArgument(0)
     );
-    assert_eq!(inner.closure_variables().len(), 1);
+    assert_eq!(inner.closure_variables.len(), 1);
     assert_eq!(
-        inner.closure_variables()[0].source,
+        inner.closure_variables[0].source,
         ClosureSource::ParentClosure(0)
     );
 }
@@ -203,17 +180,17 @@ fn function_local_var_capture_uses_parent_local_then_parent_closure() {
     let source = "(function() { var a = 20; return function() { return function(b) { return a + b; }; }; })()()(22)";
     assert_eq!(evaluate_in_context(source), Value::Int(42));
 
-    let script = compile_unlinked_script(source).unwrap();
-    let outer = script.constants()[0].as_child().unwrap();
-    let relay = outer.constants()[0].as_child().unwrap();
-    let inner = relay.constants()[0].as_child().unwrap();
-    assert_eq!(outer.metadata().local_count, 1);
+    let tree = compile_script_for_test(source).unwrap();
+    let outer = tree.func(1);
+    let relay = tree.func(2);
+    let inner = tree.func(3);
+    assert_eq!(outer.locals.len(), 1);
     assert_eq!(
-        relay.closure_variables()[0].source,
+        relay.closure_variables[0].source,
         ClosureSource::ParentLocal(0)
     );
     assert_eq!(
-        inner.closure_variables()[0].source,
+        inner.closure_variables[0].source,
         ClosureSource::ParentClosure(0)
     );
 }

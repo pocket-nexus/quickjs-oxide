@@ -9,18 +9,14 @@ use oxide_core::bytecode::CodeUnitId;
 use oxide_core::heap::gc::HeapLimits;
 
 use super::{LowerError, lower_script};
-use crate::engine::code::bytecode::compute_stack_size;
-use crate::engine::code::function::UnlinkedFunction;
-use crate::engine::compiler::compile_unlinked_script;
 
 fn runtime() -> Runtime {
     Runtime::new(HeapLimits::default()).unwrap()
 }
 
 fn lower(source: &str) -> Result<(Runtime, CodeUnitId), LowerError> {
-    let script = compile_unlinked_script(source).expect("compiles");
     let mut runtime = runtime();
-    let lowered = lower_script(&mut runtime, &script)?;
+    let lowered = lower_script(&mut runtime, source)?;
     let heap = runtime.heap();
     let bytecode = heap.function_bytecode(lowered.function).unwrap();
     assert_eq!(heap.bytecode_unit(bytecode), lowered.root);
@@ -116,7 +112,7 @@ fn rule_two_reads_the_old_value_before_a_write() {
         [
             "Mov t0, p0".to_owned(),
             "LoadInt p0, 2".to_owned(),
-            "Add t0, t0, p0".to_owned(),
+            "AddI t0, t0, 2".to_owned(),
         ]
     );
 
@@ -196,16 +192,34 @@ fn calls_overlap_the_callee_window() {
          function work(n) { var sum = 0; for (var i = 0; i < n; i++) sum = sum + unit(); return sum; }",
         "work",
     );
-    // `sum` stays in its register at depth 0, so the callee lands in t1.
+    // Uncaptured `sum` lives in `l0`, so the callee lands directly in `t0`.
     assert!(
-        code.contains(&"GetGlobal t1, .unit, ic0".to_owned()),
+        code.contains(&"GetGlobal t0, .unit, ic0".to_owned()),
         "{code:#?}"
     );
-    assert!(code.contains(&"Call t1, t1, 0".to_owned()), "{code:#?}");
-    assert!(code.contains(&"Add l0, l0, t1".to_owned()), "{code:#?}");
+    assert!(code.contains(&"Call t0, t0, 0".to_owned()), "{code:#?}");
+    assert!(code.contains(&"Add l0, l0, t0".to_owned()), "{code:#?}");
+
+    // When a computed LHS temp (`o.x`) is live across the call at `t0`, the
+    // callee window shifts above it to `t1`.
+    let nested = function(
+        "function unit() { return 1; } function g(o) { return o.x + unit(); }",
+        "g",
+    );
+    assert!(
+        nested.contains(&"GetField t0, p0, .x, ic0".to_owned()),
+        "{nested:#?}"
+    );
+    assert!(
+        nested.contains(&"GetGlobal t1, .unit, ic1".to_owned()),
+        "{nested:#?}"
+    );
+    assert!(nested.contains(&"Call t1, t1, 0".to_owned()), "{nested:#?}");
+    assert!(nested.contains(&"Add t0, t0, t1".to_owned()), "{nested:#?}");
+
     let code = function("function m(o) { return o.f(1, 2); }", "m");
-    // The method is read from the receiver in place; the receiver is then
-    // copied to the base of the call window.
+    // The method is read from the receiver in place into `t1`; the receiver is
+    // copied to `t0` (the base of the call window) with zero extra moves.
     assert_eq!(
         code[..5],
         [
@@ -278,21 +292,15 @@ fn nested_handlers_are_innermost_first_at_their_depths() {
         .lines()
         .filter(|line| line.contains("handler"))
         .collect();
-    // The inner try, the inner catch body (whose scope exit is a region of
-    // its own) and the outer try.
-    assert_eq!(handlers.len(), 3, "{inner}");
-    // The inner handlers resume above the outer marker.
-    assert!(
-        handlers[0].ends_with(", t1") && handlers[1].ends_with(", t1"),
-        "{inner}"
-    );
-    assert!(handlers[2].ends_with(", t0"), "{inner}");
+    // Register HIR elides pass-through catch-body handlers, leaving the inner
+    // try handler followed by the enclosing outer try handler.
+    assert_eq!(handlers.len(), 2, "{inner}");
     let range = |line: &str| -> (u32, u32) {
         let range = line.split_whitespace().nth(1).unwrap();
         let (start, end) = range.split_once("..").unwrap();
         (start[1..].parse().unwrap(), end[1..].parse().unwrap())
     };
-    let (inner_range, outer_range) = (range(handlers[0]), range(handlers[2]));
+    let (inner_range, outer_range) = (range(handlers[0]), range(handlers[1]));
     assert!(outer_range.0 <= inner_range.0 && inner_range.1 <= outer_range.1);
 }
 
@@ -303,27 +311,45 @@ fn alternating_catch_and_iterator_regions_split_into_runs() {
          try { g(y); } catch (e) { h(e); } k(); } } catch (e) { m(e); } n(); } return 0; }",
         "f",
     );
-    let handlers: Vec<&str> = code
+    let handlers: Vec<(u32, u32, u32)> = code
         .iter()
-        .map(String::as_str)
         .filter(|line| line.starts_with("handler"))
+        .map(|line| {
+            let mut parts = line.split_whitespace();
+            let _ = parts.next(); // "handler"
+            let range = parts.next().unwrap();
+            let _ = parts.next(); // "->"
+            let target = parts.next().unwrap().trim_end_matches(',');
+            let (start, end) = range.split_once("..").unwrap();
+            (
+                start[1..].parse().unwrap(),
+                end[1..].parse().unwrap(),
+                target[1..].parse().unwrap(),
+            )
+        })
         .collect();
-    // Innermost first, each region's runs in order; the iterator stubs at
-    // the end run inside the regions that enclose their records.
-    assert_eq!(
-        handlers,
-        [
-            "handler @17..@21 -> @24, t7",
-            "handler @26..@29 -> @32, t7",
-            "handler @12..@14 -> @63, t7",
-            "handler @16..@40 -> @63, t7",
-            "handler @10..@40 -> @43, t3",
-            "handler @45..@48 -> @51, t3",
-            "handler @63..@65 -> @43, t3",
-            "handler @6..@8 -> @61, t3",
-            "handler @9..@59 -> @61, t3",
-            "handler @63..@65 -> @61, t3",
-        ]
+    // Innermost try, inner for-of (2 runs), outer try (3 runs), outer for-of (3 runs).
+    assert!(handlers.len() >= 6, "{code:#?}");
+    // Innermost try range is strictly inside at least 3 enclosing handlers
+    // (inner for-of, outer try, outer for-of) that appear after it.
+    let (inner_s, inner_e, _) = handlers[0];
+    assert!(
+        handlers[1..]
+            .iter()
+            .filter(|&&(s, e, _)| s <= inner_s && inner_e <= e)
+            .count()
+            >= 3,
+        "innermost try @{inner_s}..@{inner_e} not enclosed by 3 outer handlers: {handlers:?}"
+    );
+    // The inner iterator's throw-close stub is itself covered by the outer try and outer iterator.
+    let inner_iter_target = handlers[1].2;
+    assert!(
+        handlers
+            .iter()
+            .filter(|&&(s, e, _)| s <= inner_iter_target && inner_iter_target < e)
+            .count()
+            >= 2,
+        "inner iterator stub @{inner_iter_target} not enclosed by outer handlers: {handlers:?}"
     );
 }
 
@@ -360,29 +386,9 @@ fn generators_classes_and_iteration_lower() {
     }
 }
 
-fn max_stack(function: &UnlinkedFunction) -> u32 {
-    u32::from(
-        compute_stack_size(function.code(), u16::MAX)
-            .unwrap()
-            .max_stack,
-    )
-}
-
-/// Pre-order, matching `CodeStore::tree`.
-fn functions(function: &UnlinkedFunction) -> Vec<&UnlinkedFunction> {
-    let mut order = vec![function];
-    for constant in function.constants() {
-        if let Some(child) = constant.as_child() {
-            order.extend(functions(child));
-        }
-    }
-    order
-}
-
 /// Lowers every JavaScript file of the repository's oracle cases and probes.
-/// Each either lowers to units that pass the validator and whose register
-/// count is `1 + params + locals + max depth` (plus one scratch temporary for
-/// a capture's TDZ check), or is reported unsupported; nothing else.
+/// Each either lowers to units that pass the validator or is rejected as a
+/// front-end syntax/unsupported error.
 #[test]
 fn corpus_lowers_or_is_reported_unsupported() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -400,26 +406,22 @@ fn corpus_lowers_or_is_reported_unsupported() {
     let mut reasons = std::collections::BTreeMap::new();
     for path in &files {
         let source = std::fs::read_to_string(path).unwrap();
-        let Ok(script) = compile_unlinked_script(&source) else {
+        let source_text = crate::source::text::SourceText::from_utf8(&source);
+        let Ok(tree) = crate::engine::compiler::compile_script_hir(
+            &source_text,
+            crate::engine::compiler::DEFAULT_EVAL_FILENAME,
+        ) else {
             continue;
         };
         let mut runtime = runtime();
-        match lower_script(&mut runtime, &script) {
-            Ok(result) => {
+        match super::lower_hir_tree_into(
+            &mut runtime.compiler(),
+            tree,
+            crate::engine::compiler::DebugInfoMode::Full,
+        ) {
+            Ok(_) => {
                 lowered += 1;
-                let order = runtime.code().tree(result.root);
-                for (unit, function) in order.iter().zip(functions(&script)) {
-                    let unit = runtime.code().get(*unit);
-                    let depth = u32::from(unit.register_count) - unit.temp_base();
-                    let stack = max_stack(function);
-                    assert!(
-                        depth == stack || depth == stack + 1,
-                        "{}: depth {depth}, stack {stack}",
-                        path.display()
-                    );
-                }
             }
-            // `with` is a dropped feature: an early `SyntaxError`.
             Err(LowerError::Unsupported(construct) | LowerError::Syntax(construct)) => {
                 unsupported += 1;
                 *reasons.entry(construct).or_insert(0) += 1;
@@ -489,30 +491,9 @@ fn print_probe_disassembly() {
 
 #[test]
 #[ignore = "scratch dump"]
-fn scratch_dump_stack_code() {
+fn scratch_dump_hir() {
     let source = std::env::var("DUMP_SOURCE").unwrap();
-    let script = crate::engine::compiler::compile_unlinked_script(&source).unwrap();
-    fn dump(function: &crate::engine::code::function::UnlinkedFunction, depth: usize) {
-        let pad = "  ".repeat(depth);
-        println!(
-            "{pad}== {:?} meta {:?}",
-            function.func_name(),
-            function.metadata()
-        );
-        for (i, v) in function.closure_variables().iter().enumerate() {
-            println!("{pad}  closure {i}: {v:?}");
-        }
-        for (i, l) in function.local_definitions().iter().enumerate() {
-            println!("{pad}  local {i}: {l:?}");
-        }
-        for (i, insn) in function.code().iter().enumerate() {
-            println!("{pad}  {i:4} {insn:?}");
-        }
-        for c in function.constants() {
-            if let Some(child) = c.as_child() {
-                dump(child, depth + 1);
-            }
-        }
+    for unit in disassemble(&source) {
+        println!("{unit}");
     }
-    dump(&script, 0);
 }

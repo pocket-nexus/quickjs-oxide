@@ -3,7 +3,8 @@
 use std::borrow::Cow;
 
 use crate::engine::api::error::Error;
-use crate::engine::code::function::metadata::EvalKind;
+use crate::engine::compiler::hir::EvalKind;
+use crate::engine::compiler::hir::FunctionKind;
 
 use crate::engine::compiler::lexer::Identifier;
 use crate::engine::compiler::lexer::Keyword;
@@ -16,7 +17,6 @@ use crate::engine::compiler::lexer::TemplatePartKind;
 use crate::engine::compiler::lexer::Token;
 use crate::engine::compiler::lexer::TokenKind;
 use crate::engine::compiler::lexer::quickjs_simple_lookahead_is_of;
-use crate::engine::compiler::model::ir::function::FunctionKind;
 use crate::engine::compiler::names::NameId;
 use crate::engine::compiler::parser::context::ForHeadDelimiter;
 use crate::engine::compiler::parser::context::ForIterationKind;
@@ -581,7 +581,7 @@ impl<'source> Parser<'source> {
                         .lookup(NEW_TARGET_LOCAL_NAME)
                         .is_some_and(|name| {
                             function
-                                .binding_from_scope(function.ir.var_scope, name)
+                                .binding_from_scope(function.hir.var_scope, name)
                                 .is_some()
                         });
                 }

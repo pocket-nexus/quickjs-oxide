@@ -1,35 +1,30 @@
-use crate::engine::compiler::parser::diagnostics::IdentifierContext;
-use crate::engine::compiler::parser::diagnostics::source_offset;
-use crate::engine::compiler::parser::literals::parse_number;
+//! Object literal parsing emitting Register HIR directly.
 
 use crate::engine::api::error::Error;
-use crate::engine::code::bytecode::{DefineMethodKind, Instruction};
+use crate::engine::compiler::hir::{
+    DefineMethodKind, HirConstant, HirOp, IdentAccess, MethodDefComputedOp, MethodDefOp, UnaryOp,
+    VReg,
+};
 use crate::engine::compiler::lexer::{
     NumberKind, Punctuator, TokenKind, quickjs_simple_lookahead_has_line_terminator,
 };
-use crate::engine::compiler::model::ir::{IdentifierAccess, IrConstant};
 use crate::engine::compiler::parser::context::Parser;
+use crate::engine::compiler::parser::diagnostics::{IdentifierContext, source_offset};
+use crate::engine::compiler::parser::literals::parse_number;
 use crate::engine::value::{JsString, PrimitiveValue as Value};
 
 enum ObjectMethodPropertyKey {
     Fixed(JsString),
-    Computed,
+    Computed(VReg),
 }
 
 impl<'source> Parser<'source> {
-    /// Lower the data-property portion of QuickJS
-    /// `js_parse_object_literal`. The fresh Object stays below every property
-    /// operation. Fixed names reuse `DefineField`; computed names are
-    /// canonicalized before their RHS and use `DefineArrayEl` followed by the
-    /// same key drop as upstream. Concise methods use dedicated define-method
-    /// operations so runtime naming, HomeObject, and non-constructor metadata
-    /// remain distinct from ordinary data-property NamedEvaluation.
     pub(super) fn parse_object_literal(&mut self) -> Result<(), Error> {
         if !self.is_punctuator(Punctuator::LeftBrace) {
             return Err(self.syntax_here("expecting '{'"));
         }
         self.advance()?;
-        self.emit_instruction(Instruction::Object)?;
+        let (_, obj) = self.emit_val_op_at(HirOp::NewObject(0), None);
         let mut has_proto = false;
 
         while !self.is_punctuator(Punctuator::RightBrace) {
@@ -37,46 +32,49 @@ impl<'source> Parser<'source> {
                 let spread_span = self.current().span;
                 self.advance_expression_start()?;
                 self.parse_assignment_allow_in()?;
-                self.emit_instruction_at(
-                    Instruction::CopyDataProperties,
-                    source_offset(spread_span)?,
-                )?;
+                let src = self.pop_val()?;
+                self.emit_void_at(
+                    HirOp::CopyData { dst: obj, src },
+                    Some(source_offset(spread_span)?),
+                );
                 self.anonymous_function_definition = None;
             } else if self.is_punctuator(Punctuator::Multiply) {
                 let function_span = self.current().span;
                 self.advance()?;
                 let property_key = self.parse_object_method_property_name()?;
                 self.parse_generator_method_definition(function_span)?;
-                match property_key {
-                    ObjectMethodPropertyKey::Fixed(key) => {
-                        let key = self.add_constant(IrConstant::Primitive(Value::String(key)))?;
-                        self.emit_instruction(Instruction::DefineMethod {
-                            key,
-                            kind: DefineMethodKind::Method,
-                            enumerable: true,
-                        })?;
-                    }
-                    ObjectMethodPropertyKey::Computed => {
-                        self.emit_instruction(Instruction::DefineMethodComputed {
-                            kind: DefineMethodKind::Method,
-                            enumerable: true,
-                        })?;
-                    }
-                }
+                let func = self.pop_val()?;
+                self.emit_object_define_method(
+                    obj,
+                    property_key,
+                    func,
+                    DefineMethodKind::Method,
+                    true,
+                )?;
                 self.anonymous_function_definition = None;
             } else if self.is_punctuator(Punctuator::LeftBracket) {
                 let property_span = self.current().span;
                 self.advance_expression_start()?;
                 self.parse_assignment_allow_in()?;
-                // QuickJS performs ToPropertyKey before evaluating the value.
-                self.emit_instruction(Instruction::ToPropKey)?;
+                let raw_key = self.pop_val()?;
+                let (_, key) = self.emit_val_op_at(
+                    HirOp::Unary {
+                        op: UnaryOp::ToPropKey,
+                        src: raw_key,
+                    },
+                    None,
+                );
                 self.expect_punctuator(Punctuator::RightBracket)?;
                 if self.is_punctuator(Punctuator::LeftParen) {
                     self.parse_object_method_definition(property_span, DefineMethodKind::Method)?;
-                    self.emit_instruction(Instruction::DefineMethodComputed {
-                        kind: DefineMethodKind::Method,
-                        enumerable: true,
-                    })?;
+                    let func = self.pop_val()?;
+                    self.emit_object_define_method(
+                        obj,
+                        ObjectMethodPropertyKey::Computed(key),
+                        func,
+                        DefineMethodKind::Method,
+                        true,
+                    )?;
                     self.anonymous_function_definition = None;
                 } else {
                     if !self.is_punctuator(Punctuator::Colon) {
@@ -84,11 +82,11 @@ impl<'source> Parser<'source> {
                     }
                     self.advance_expression_start()?;
                     self.parse_assignment_allow_in()?;
+                    let val = self.pop_val()?;
                     if let Some(definition) = self.take_anonymous_function_definition() {
-                        self.emit_anonymous_set_name(definition, Instruction::SetNameComputed)?;
+                        self.emit_anonymous_set_name_computed(definition, val, key)?;
                     }
-                    self.emit_instruction(Instruction::DefineArrayEl)?;
-                    self.emit_instruction(Instruction::Drop)?;
+                    self.emit_void_at(HirOp::DefineElem { obj, key, val }, None);
                 }
             } else {
                 let token = *self.current();
@@ -97,9 +95,6 @@ impl<'source> Parser<'source> {
                 let key = match token.kind {
                     TokenKind::Identifier(identifier) => {
                         let name = self.intern_identifier(&identifier);
-                        // IdentifierName accepts escaped reserved words as a
-                        // property key, but QuickJS does not reinterpret that
-                        // key as an IdentifierReference shorthand.
                         if !identifier.escaped_reserved_word {
                             shorthand = Some(identifier);
                         }
@@ -168,13 +163,14 @@ impl<'source> Parser<'source> {
                 });
                 if self.is_punctuator(Punctuator::LeftParen) {
                     self.parse_object_method_definition(token.span, DefineMethodKind::Method)?;
-                    let key_constant =
-                        self.add_constant(IrConstant::Primitive(Value::String(key)))?;
-                    self.emit_instruction(Instruction::DefineMethod {
-                        key: key_constant,
-                        kind: DefineMethodKind::Method,
-                        enumerable: true,
-                    })?;
+                    let func = self.pop_val()?;
+                    self.emit_object_define_method(
+                        obj,
+                        ObjectMethodPropertyKey::Fixed(key),
+                        func,
+                        DefineMethodKind::Method,
+                        true,
+                    )?;
                     self.anonymous_function_definition = None;
                 } else if is_method_prefix {
                     let method_prefix = method_prefix
@@ -209,27 +205,13 @@ impl<'source> Parser<'source> {
                             return Err(Error::internal("invalid object method prefix"));
                         }
                     };
-                    match property_key {
-                        ObjectMethodPropertyKey::Fixed(key) => {
-                            let key_constant =
-                                self.add_constant(IrConstant::Primitive(Value::String(key)))?;
-                            self.emit_instruction(Instruction::DefineMethod {
-                                key: key_constant,
-                                kind: method_kind,
-                                enumerable: true,
-                            })?;
-                        }
-                        ObjectMethodPropertyKey::Computed => {
-                            self.emit_instruction(Instruction::DefineMethodComputed {
-                                kind: method_kind,
-                                enumerable: true,
-                            })?;
-                        }
-                    }
+                    let func = self.pop_val()?;
+                    self.emit_object_define_method(obj, property_key, func, method_kind, true)?;
                     self.anonymous_function_definition = None;
                 } else if self.is_punctuator(Punctuator::Colon) {
                     self.advance_expression_start()?;
                     self.parse_assignment_allow_in()?;
+                    let val = self.pop_val()?;
                     if key == JsString::from_static("__proto__") {
                         if has_proto {
                             return Err(Error::syntax(
@@ -239,23 +221,23 @@ impl<'source> Parser<'source> {
                         }
                         has_proto = true;
                         self.anonymous_function_definition = None;
-                        self.emit_instruction(Instruction::SetProto)?;
+                        self.emit_void_at(HirOp::SetProto { obj, proto: val }, None);
                     } else {
                         let key_constant =
-                            self.add_constant(IrConstant::Primitive(Value::String(key)))?;
+                            self.add_constant(HirConstant::Primitive(Value::String(key)))?;
                         if let Some(definition) = self.take_anonymous_function_definition() {
-                            self.emit_anonymous_set_name(
-                                definition,
-                                Instruction::SetName(key_constant),
-                            )?;
+                            self.emit_anonymous_set_name_fixed(definition, val, key_constant)?;
                         }
-                        self.emit_instruction(Instruction::DefineField(key_constant))?;
+                        self.emit_void_at(
+                            HirOp::DefineField {
+                                obj,
+                                name: key_constant,
+                                val,
+                            },
+                            None,
+                        );
                     }
                 } else if let Some(identifier) = shorthand {
-                    // Pinned QuickJS's class-initializer `arguments` check
-                    // misses object shorthand and can capture an enclosing
-                    // binding. Static-block `await` arrives as a keyword and
-                    // therefore takes the grammar's `expecting ':'` branch.
                     self.validate_identifier(
                         &identifier,
                         token.span,
@@ -263,10 +245,26 @@ impl<'source> Parser<'source> {
                         IdentifierContext::Reference,
                     )?;
                     let name = self.intern_identifier(&identifier);
-                    self.emit_identifier(name, token.span, IdentifierAccess::Get)?;
+                    let scope = self.current_ir().context.current_scope;
+                    let (_, val) = self.emit_unresolved_ident(
+                        name,
+                        token.span,
+                        scope,
+                        IdentAccess::Get,
+                        VReg::NONE,
+                        VReg::NONE,
+                        None,
+                    )?;
                     let key_constant =
-                        self.add_constant(IrConstant::Primitive(Value::String(key)))?;
-                    self.emit_instruction(Instruction::DefineField(key_constant))?;
+                        self.add_constant(HirConstant::Primitive(Value::String(key)))?;
+                    self.emit_void_at(
+                        HirOp::DefineField {
+                            obj,
+                            name: key_constant,
+                            val,
+                        },
+                        None,
+                    );
                     self.anonymous_function_definition = None;
                 } else {
                     return Err(self.syntax_here("expecting ':'"));
@@ -279,13 +277,91 @@ impl<'source> Parser<'source> {
             self.advance()?;
         }
         self.expect_punctuator(Punctuator::RightBrace)?;
+        self.push_val(obj);
         self.anonymous_function_definition = None;
         Ok(())
     }
 
-    /// Parse the property name following contextual `get` or `set`. QuickJS
-    /// evaluates and canonicalizes a computed key before creating the accessor
-    /// closure, so the typed stack retains that key until DefineMethodComputed.
+    pub(in crate::engine::compiler) fn emit_define_method_fixed(
+        &mut self,
+        obj: VReg,
+        key: u32,
+        func: VReg,
+        kind: DefineMethodKind,
+        enumerable: bool,
+    ) -> Result<(), Error> {
+        let idx = u32::try_from(self.current_ir().hir.cold.method_defs.len()).map_err(|_| {
+            Error::new(
+                crate::engine::api::error::ErrorKind::JsInternal,
+                "too many compiler operands",
+            )
+        })?;
+        self.current_ir_mut()
+            .hir
+            .cold
+            .method_defs
+            .push(MethodDefOp {
+                obj,
+                key,
+                func,
+                kind,
+                enumerable,
+            });
+        self.emit_void_at(HirOp::DefineMethod(idx), None);
+        Ok(())
+    }
+
+    pub(in crate::engine::compiler) fn emit_define_method_computed(
+        &mut self,
+        obj: VReg,
+        key: VReg,
+        func: VReg,
+        kind: DefineMethodKind,
+        enumerable: bool,
+    ) -> Result<(), Error> {
+        let idx = u32::try_from(self.current_ir().hir.cold.method_defs_computed.len()).map_err(
+            |_| {
+                Error::new(
+                    crate::engine::api::error::ErrorKind::JsInternal,
+                    "too many compiler operands",
+                )
+            },
+        )?;
+        self.current_ir_mut()
+            .hir
+            .cold
+            .method_defs_computed
+            .push(MethodDefComputedOp {
+                obj,
+                key,
+                func,
+                kind,
+                enumerable,
+            });
+        self.emit_void_at(HirOp::DefineMethodComputed(idx), None);
+        Ok(())
+    }
+
+    fn emit_object_define_method(
+        &mut self,
+        obj: VReg,
+        property_key: ObjectMethodPropertyKey,
+        func: VReg,
+        kind: DefineMethodKind,
+        enumerable: bool,
+    ) -> Result<(), Error> {
+        match property_key {
+            ObjectMethodPropertyKey::Fixed(key) => {
+                let key_constant =
+                    self.add_constant(HirConstant::Primitive(Value::String(key)))?;
+                self.emit_define_method_fixed(obj, key_constant, func, kind, enumerable)
+            }
+            ObjectMethodPropertyKey::Computed(key) => {
+                self.emit_define_method_computed(obj, key, func, kind, enumerable)
+            }
+        }
+    }
+
     fn parse_object_method_property_name(&mut self) -> Result<ObjectMethodPropertyKey, Error> {
         let token = *self.current();
         let key = match token.kind {
@@ -327,9 +403,16 @@ impl<'source> Parser<'source> {
             TokenKind::Punctuator(Punctuator::LeftBracket) => {
                 self.advance_expression_start()?;
                 self.parse_assignment_allow_in()?;
-                self.emit_instruction(Instruction::ToPropKey)?;
+                let raw = self.pop_val()?;
+                let (_, key) = self.emit_val_op_at(
+                    HirOp::Unary {
+                        op: UnaryOp::ToPropKey,
+                        src: raw,
+                    },
+                    None,
+                );
                 self.expect_punctuator(Punctuator::RightBracket)?;
-                return Ok(ObjectMethodPropertyKey::Computed);
+                return Ok(ObjectMethodPropertyKey::Computed(key));
             }
             TokenKind::PrivateIdentifier(_) => {
                 return Err(self.syntax_here("invalid property name"));

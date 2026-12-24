@@ -26,7 +26,7 @@ fn script_roots_enable_annex_b_html_comments_without_stealing_decrement() {
 
     for source in ["; --> ignored", "/*\n*/ arbitrary -->"] {
         assert_eq!(
-            compile_unlinked_script(source).unwrap_err().kind(),
+            compile_script_for_test(source).map(|_| ()).unwrap_err().kind(),
             ErrorKind::Syntax,
             "{source:?}"
         );
@@ -88,7 +88,7 @@ fn debugger_remains_reserved_outside_statement_grammar() {
             "'debugger' is a reserved identifier",
         ),
     ] {
-        let error = compile_unlinked_script(source).unwrap_err();
+        let error = compile_script_for_test(source).map(|_| ()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Syntax, "{source:?}");
         assert_eq!(error.message(), expected_message, "{source:?}");
     }

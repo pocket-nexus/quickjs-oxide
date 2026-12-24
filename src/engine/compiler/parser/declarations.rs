@@ -2,35 +2,32 @@
 
 use crate::engine::api::error::Error;
 use crate::engine::api::error::ErrorKind;
-use crate::engine::code::bytecode::EvalVariableSource;
-use crate::engine::code::bytecode::Instruction;
-use crate::engine::code::function::metadata::ClosureVariableKind;
-use crate::engine::code::function::metadata::EvalCallerVariableTarget;
-use crate::engine::code::function::metadata::EvalKind;
-use crate::engine::code::function::metadata::FunctionKind as BytecodeFunctionKind;
 use crate::engine::compiler::MAX_LOCAL_VARIABLES;
+use crate::engine::compiler::hir::EvalKind;
+use crate::engine::compiler::hir::ExecutionKind;
+use crate::engine::compiler::hir::FunctionKind;
+use crate::engine::compiler::hir::HirOp;
+use crate::engine::compiler::hir::IdentAccess;
 use crate::engine::compiler::lexer::Span;
 use crate::engine::compiler::model::bindings::BindingId;
 use crate::engine::compiler::model::bindings::BindingKind;
 use crate::engine::compiler::model::bindings::BindingStorage;
-use crate::engine::compiler::model::bindings::EvalDeclarationMode;
-use crate::engine::compiler::model::bindings::EvalDeclarationTarget;
-use crate::engine::compiler::model::bindings::EvalDeclarationValue;
 use crate::engine::compiler::model::bindings::IrAnnexBinding;
 use crate::engine::compiler::model::bindings::IrBinding;
-use crate::engine::compiler::model::bindings::IrEvalDeclaration;
 use crate::engine::compiler::model::bindings::IrGlobalDeclaration;
 use crate::engine::compiler::model::bindings::IrHoistedFunction;
 use crate::engine::compiler::model::bindings::IrScopedFunction;
-use crate::engine::compiler::model::bindings::binding_kind_from_closure_flags;
-use crate::engine::compiler::model::ir::IdentifierAccess;
-use crate::engine::compiler::model::ir::IrOp;
-use crate::engine::compiler::model::ir::function::FunctionKind;
 use crate::engine::compiler::model::scope::ScopeKind;
 use crate::engine::compiler::module;
 use crate::engine::compiler::names::NameId;
 use crate::engine::compiler::parser::context::Parser;
 use crate::engine::compiler::parser::context::PreparedScopedFunction;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::engine::compiler) enum EvalDeclarationMode {
+    Global,
+    Local,
+}
 
 impl<'source> Parser<'source> {
     pub(in crate::engine::compiler) fn register_var_binding(
@@ -100,9 +97,11 @@ impl<'source> Parser<'source> {
             let module_binding =
                 self.add_module_binding(name, module::ModuleDeclarationOrigin::Var)?;
             let function = self.current_ir_mut();
-            function.ir.add_binding(
-                function.ir.var_scope,
-                function.context.current_scope,
+            let var_scope = function.var_scope;
+            let current_scope = function.context.current_scope;
+            function.hir.add_binding(
+                var_scope,
+                current_scope,
                 name,
                 BindingStorage::Module(module_binding),
                 BindingKind::Normal,
@@ -148,7 +147,7 @@ impl<'source> Parser<'source> {
                 closure_index: None,
             });
         }
-        if let Some(binding) = function.binding_in_scope(function.ir.var_scope, name) {
+        if let Some(binding) = function.binding_in_scope(function.hir.var_scope, name) {
             if selects_arguments_object {
                 let BindingStorage::Local(index) = binding.storage else {
                     return Err(Error::internal(
@@ -168,9 +167,11 @@ impl<'source> Parser<'source> {
             return Ok(());
         }
         if matches!(function.kind, FunctionKind::Script) {
-            function.ir.add_binding(
-                function.ir.var_scope,
-                function.context.current_scope,
+            let var_scope = function.hir.var_scope;
+            let current_scope = function.context.current_scope;
+            function.hir.add_binding(
+                var_scope,
+                current_scope,
                 name,
                 BindingStorage::Global,
                 BindingKind::Normal,
@@ -187,9 +188,11 @@ impl<'source> Parser<'source> {
         let index = u16::try_from(function.locals.len())
             .map_err(|_| Error::new(ErrorKind::JsInternal, "too many local variables"))?;
         function.locals.push(name);
-        function.ir.add_binding(
-            function.ir.var_scope,
-            function.context.current_scope,
+        let var_scope = function.hir.var_scope;
+        let current_scope = function.context.current_scope;
+        function.hir.add_binding(
+            var_scope,
+            current_scope,
             name,
             BindingStorage::Local(index),
             BindingKind::Normal,
@@ -221,77 +224,9 @@ impl<'source> Parser<'source> {
             return Ok(EvalDeclarationMode::Local);
         }
         match kind {
-            EvalKind::Indirect => Ok(EvalDeclarationMode::Global),
-            EvalKind::Direct => match function.eval_caller_profile.variable_target {
-                EvalCallerVariableTarget::Global => Ok(EvalDeclarationMode::Global),
-                EvalCallerVariableTarget::ExternalBinding(index) => function
-                    .external_bindings
-                    .get(usize::from(index))
-                    .filter(|binding| {
-                        matches!(
-                            binding.kind,
-                            ClosureVariableKind::EvalVariableObject
-                                | ClosureVariableKind::ArgEvalVariableObject
-                        ) && !binding.is_lexical
-                            && !binding.is_const
-                            && !binding.is_catch_parameter
-                    })
-                    .map(|_| EvalDeclarationMode::Dynamic(EvalVariableSource::Closure(index)))
-                    .ok_or_else(|| {
-                        Error::internal("eval caller variable target is not authenticated")
-                    }),
-                EvalCallerVariableTarget::StrictLocal => Err(Error::internal(
-                    "sloppy eval root retained a strict-local variable target",
-                )),
-            },
+            EvalKind::Indirect | EvalKind::Direct => Ok(EvalDeclarationMode::Global),
             EvalKind::None => Err(Error::internal("eval root has no eval kind")),
         }
-    }
-
-    pub(in crate::engine::compiler) fn eval_dynamic_declaration_target(
-        &mut self,
-        name: NameId,
-        object: EvalVariableSource,
-        _conflict_span: Span,
-    ) -> Result<EvalDeclarationTarget, Error> {
-        let EvalVariableSource::Closure(object_index) = object else {
-            return Err(Error::internal(
-                "eval root declaration targeted a non-external variable object",
-            ));
-        };
-        let external_bindings = self.current_ir().external_bindings.clone();
-        for (index, binding) in external_bindings.iter().enumerate() {
-            let index = u16::try_from(index)
-                .map_err(|_| Error::new(ErrorKind::JsInternal, "too many closure variables"))?;
-            if index == object_index {
-                if !matches!(
-                    binding.kind,
-                    ClosureVariableKind::EvalVariableObject
-                        | ClosureVariableKind::ArgEvalVariableObject
-                ) {
-                    return Err(Error::internal(
-                        "eval variable object external index changed",
-                    ));
-                }
-                return Ok(EvalDeclarationTarget::Dynamic(object));
-            }
-            if binding.name.to_utf8_lossy() != self.names.name(name) {
-                continue;
-            }
-            if binding.is_lexical
-                && !binding.is_catch_parameter
-                && self.current_ir().eval_redeclaration.is_none()
-            {
-                self.current_ir_mut().eval_redeclaration = Some(name);
-            }
-            let kind =
-                binding_kind_from_closure_flags(binding.kind, binding.is_lexical, binding.is_const)
-                    .ok_or_else(|| Error::internal("eval caller binding flags are inconsistent"))?;
-            return Ok(EvalDeclarationTarget::External { index, kind });
-        }
-        Err(Error::internal(
-            "sloppy direct eval has no variable object external",
-        ))
     }
 
     pub(in crate::engine::compiler) fn register_eval_var_binding(
@@ -306,10 +241,7 @@ impl<'source> Parser<'source> {
             function.binding_id_from_scope(function.context.current_scope, name)
         {
             let binding = &function.bindings[binding.0];
-            if matches!(binding.kind, BindingKind::Lexical { .. })
-                && !matches!(binding.storage, BindingStorage::External(_))
-                && !binding.is_catch_parameter
-            {
+            if matches!(binding.kind, BindingKind::Lexical { .. }) && !binding.is_catch_parameter {
                 return Err(Error::syntax(
                     "invalid redefinition of lexical identifier",
                     conflict_span,
@@ -318,29 +250,15 @@ impl<'source> Parser<'source> {
         }
 
         match mode {
-            EvalDeclarationMode::Dynamic(object) => {
-                let target = self.eval_dynamic_declaration_target(name, object, conflict_span)?;
-                self.current_ir_mut()
-                    .eval_declarations
-                    .push(IrEvalDeclaration {
-                        name,
-                        target,
-                        value: EvalDeclarationValue::Undefined,
-                    });
-                Ok(())
-            }
             EvalDeclarationMode::Local => {
                 let function = self.current_ir_mut();
-                let existing = function.scopes[function.ir.var_scope.index()]
+                let var_scope = function.hir.var_scope;
+                let existing = function.scopes[var_scope.index()]
                     .bindings
                     .iter()
                     .rev()
                     .copied()
-                    .find(|binding| {
-                        let binding = &function.bindings[binding.0];
-                        binding.name == name
-                            && !matches!(binding.storage, BindingStorage::External(_))
-                    });
+                    .find(|binding| function.bindings[binding.0].name == name);
                 if existing.is_some() {
                     return Ok(());
                 }
@@ -353,9 +271,10 @@ impl<'source> Parser<'source> {
                 let index = u16::try_from(function.locals.len())
                     .map_err(|_| Error::new(ErrorKind::JsInternal, "too many local variables"))?;
                 function.locals.push(name);
-                function.ir.add_binding(
-                    function.ir.var_scope,
-                    function.context.current_scope,
+                let current_scope = function.context.current_scope;
+                function.hir.add_binding(
+                    var_scope,
+                    current_scope,
                     name,
                     BindingStorage::Local(index),
                     BindingKind::Normal,
@@ -372,15 +291,8 @@ impl<'source> Parser<'source> {
                     function_constant: None,
                     closure_index: None,
                 });
-                let caller_lexical_conflict = function
-                    .external_bindings
-                    .iter()
-                    .find(|binding| binding.name.to_utf8_lossy() == self.names.name(name))
-                    .is_some_and(|binding| binding.is_lexical && !binding.is_catch_parameter);
-                if caller_lexical_conflict && function.eval_redeclaration.is_none() {
-                    function.eval_redeclaration = Some(name);
-                }
-                let existing = function.scopes[function.ir.var_scope.index()]
+                let var_scope = function.hir.var_scope;
+                let existing = function.scopes[var_scope.index()]
                     .bindings
                     .iter()
                     .rev()
@@ -390,9 +302,10 @@ impl<'source> Parser<'source> {
                         binding.name == name && binding.storage == BindingStorage::Global
                     });
                 if existing.is_none() {
-                    function.ir.add_binding(
-                        function.ir.var_scope,
-                        function.context.current_scope,
+                    let current_scope = function.context.current_scope;
+                    function.hir.add_binding(
+                        var_scope,
+                        current_scope,
                         name,
                         BindingStorage::Global,
                         BindingKind::Normal,
@@ -507,7 +420,7 @@ impl<'source> Parser<'source> {
             let module_binding = self
                 .add_module_binding(name, module::ModuleDeclarationOrigin::Lexical { is_const })?;
             let function = self.current_ir_mut();
-            function.ir.add_binding(
+            function.hir.add_binding(
                 scope,
                 scope,
                 name,
@@ -520,13 +433,7 @@ impl<'source> Parser<'source> {
         }
 
         let function = &mut self.functions[self.current_function];
-        if is_eval_body
-            && (function
-                .eval_declarations
-                .iter()
-                .any(|declaration| declaration.name == name)
-                || function.first_global_declaration_of(name, false).is_some())
-        {
+        if is_eval_body && function.first_global_declaration_of(name, false).is_some() {
             return Err(Error::syntax(
                 "invalid redefinition of lexical identifier",
                 conflict_span,
@@ -588,7 +495,7 @@ impl<'source> Parser<'source> {
                 conflict_span,
             ));
         }
-        if let Some(binding) = function.binding_in_scope(function.ir.var_scope, name) {
+        if let Some(binding) = function.binding_in_scope(function.hir.var_scope, name) {
             let message = match (binding.storage, binding.kind) {
                 (BindingStorage::Argument(_), _)
                     if scope == function.body_scope && allow_body_parameter_shadow =>
@@ -610,15 +517,6 @@ impl<'source> Parser<'source> {
                     // authored environments and may be shadowed there.
                     ""
                 }
-                (
-                    BindingStorage::Local(_),
-                    BindingKind::EvalVariableObject | BindingKind::ArgEvalVariableObject,
-                ) => "",
-                (BindingStorage::Local(_), BindingKind::WithObject) => {
-                    return Err(Error::internal(
-                        "with object binding leaked into the function var scope",
-                    ));
-                }
                 (BindingStorage::Local(_), BindingKind::Lexical { .. }) => {
                     return Err(Error::internal(
                         "lexical binding leaked into the function var scope",
@@ -636,7 +534,6 @@ impl<'source> Parser<'source> {
                         "private binding leaked into the function var scope",
                     ));
                 }
-                (BindingStorage::External(_), _) => "",
                 (BindingStorage::Module(_), BindingKind::Normal)
                     if function.scope_is_within(binding.declaration_scope, scope) =>
                 {
@@ -672,7 +569,7 @@ impl<'source> Parser<'source> {
                 function_constant: None,
                 closure_index: None,
             });
-            function.ir.add_binding(
+            function.hir.add_binding(
                 scope,
                 scope,
                 name,
@@ -691,7 +588,7 @@ impl<'source> Parser<'source> {
         let index = u16::try_from(function.locals.len())
             .map_err(|_| Error::new(ErrorKind::JsInternal, "too many local variables"))?;
         function.locals.push(name);
-        function.ir.add_binding(
+        function.hir.add_binding(
             scope,
             scope,
             name,
@@ -727,13 +624,12 @@ impl<'source> Parser<'source> {
             function_constant: Some(parsed.constant),
             closure_index: None,
         });
-        if function
-            .binding_in_scope(function.ir.var_scope, name)
-            .is_none()
-        {
-            function.ir.add_binding(
-                function.ir.var_scope,
-                function.context.current_scope,
+        let var_scope = function.hir.var_scope;
+        if function.binding_in_scope(var_scope, name).is_none() {
+            let current_scope = function.context.current_scope;
+            function.hir.add_binding(
+                var_scope,
+                current_scope,
                 name,
                 BindingStorage::Global,
                 BindingKind::Normal,
@@ -782,15 +678,8 @@ impl<'source> Parser<'source> {
                     function_constant: Some(parsed.constant),
                     closure_index: None,
                 });
-                let caller_lexical_conflict = function
-                    .external_bindings
-                    .iter()
-                    .find(|binding| binding.name.to_utf8_lossy() == self.names.name(name))
-                    .is_some_and(|binding| binding.is_lexical && !binding.is_catch_parameter);
-                if caller_lexical_conflict && function.eval_redeclaration.is_none() {
-                    function.eval_redeclaration = Some(name);
-                }
-                let has_global = function.scopes[function.ir.var_scope.index()]
+                let var_scope = function.hir.var_scope;
+                let has_global = function.scopes[var_scope.index()]
                     .bindings
                     .iter()
                     .copied()
@@ -799,9 +688,10 @@ impl<'source> Parser<'source> {
                         binding.name == name && binding.storage == BindingStorage::Global
                     });
                 if !has_global {
-                    function.ir.add_binding(
-                        function.ir.var_scope,
-                        function.context.current_scope,
+                    let current_scope = function.context.current_scope;
+                    function.hir.add_binding(
+                        var_scope,
+                        current_scope,
                         name,
                         BindingStorage::Global,
                         BindingKind::Normal,
@@ -812,16 +702,13 @@ impl<'source> Parser<'source> {
             EvalDeclarationMode::Local => {
                 self.register_eval_var_binding(name, declaration_span, conflict_span)?;
                 let function = self.current_ir_mut();
-                let binding = function.scopes[function.ir.var_scope.index()]
+                let var_scope = function.hir.var_scope;
+                let binding = function.scopes[var_scope.index()]
                     .bindings
                     .iter()
                     .rev()
                     .copied()
-                    .find(|binding| {
-                        let binding = &function.bindings[binding.0];
-                        binding.name == name
-                            && !matches!(binding.storage, BindingStorage::External(_))
-                    })
+                    .find(|binding| function.bindings[binding.0].name == name)
                     .ok_or_else(|| {
                         Error::internal("eval-local function binding was not registered")
                     })?;
@@ -837,16 +724,6 @@ impl<'source> Parser<'source> {
                         constant: parsed.constant,
                     });
                 }
-            }
-            EvalDeclarationMode::Dynamic(object) => {
-                let target = self.eval_dynamic_declaration_target(name, object, conflict_span)?;
-                self.current_ir_mut()
-                    .eval_declarations
-                    .push(IrEvalDeclaration {
-                        name,
-                        target,
-                        value: EvalDeclarationValue::Function(parsed.constant),
-                    });
             }
         }
         Ok(())
@@ -872,7 +749,7 @@ impl<'source> Parser<'source> {
 
         let function = &mut self.functions[self.current_function];
         let binding = function
-            .binding_id_in_scope(function.ir.var_scope, name)
+            .binding_id_in_scope(function.hir.var_scope, name)
             .ok_or_else(|| Error::internal("function declaration binding was not registered"))?;
         let metadata = &function.bindings[binding.0];
         if metadata.kind != BindingKind::Normal
@@ -937,7 +814,7 @@ impl<'source> Parser<'source> {
                     "Program Annex B function escaped the Program body",
                 ));
             }
-            (function.body_scope, function.ir.var_scope)
+            (function.body_scope, function.hir.var_scope)
         };
         let conflicts_with_authored_global = {
             let function = self.current_ir();
@@ -969,18 +846,26 @@ impl<'source> Parser<'source> {
         // parsed successfully. Deferred tree-wide identifier resolution still
         // lets the child capture the resulting recursive binding.
         self.ensure_annex_b_binding(name, declaration_span)?;
-        self.emit(IrOp::MakeClosure(parsed.constant))?;
-        self.emit_instruction(Instruction::Dup)?;
-        self.emit_identifier_inherited(
+        let (_, closure) = self.emit_val_op_at(HirOp::MakeClosure(parsed.constant), None);
+        self.emit_ident_write(
             name,
             declaration_span,
             var_scope,
-            IdentifierAccess::AnnexBPut,
+            IdentAccess::AnnexBPut,
+            closure,
+            None,
         )?;
         // `JS_PARSE_FUNC_VAR` performs a second source-position write when the
         // Program-body lexical exception is active. It is observable through
         // pre-existing global accessors, whose setter runs twice.
-        self.emit_identifier_inherited(name, declaration_span, body_scope, IdentifierAccess::Put)?;
+        self.emit_ident_write(
+            name,
+            declaration_span,
+            body_scope,
+            IdentAccess::Put,
+            closure,
+            None,
+        )?;
         Ok(())
     }
 
@@ -993,7 +878,7 @@ impl<'source> Parser<'source> {
             .as_ref()
             .map(|(identifier, span)| (self.intern_identifier(identifier), *span))
             .ok_or_else(|| Error::internal("required scoped function lost its name"))?;
-        let non_ordinary = header.execution_kind != BytecodeFunctionKind::Normal;
+        let non_ordinary = header.execution_kind != ExecutionKind::Normal;
         let prepared = self.prepare_scoped_function(name, declaration_span, non_ordinary)?;
         let parsed = self.parse_function_definition_tail(header, false)?;
         if parsed.name.as_ref().map(|(parsed, _)| *parsed) != Some(name) {
@@ -1007,24 +892,26 @@ impl<'source> Parser<'source> {
         } else {
             None
         };
-        let authored_closure = self.emit(IrOp::MakeClosure(parsed.constant))?;
+        let bb = self.current_block();
+        let (authored_idx, closure) =
+            self.emit_val_op_at(HirOp::MakeClosure(parsed.constant), None);
         if annex_binding.is_some() {
-            self.emit_instruction(Instruction::Dup)?;
             let root_scope = self.current_ir().var_scope;
-            let access = if annex_binding == Some(IrAnnexBinding::Dynamic) {
-                IdentifierAccess::Put
-            } else {
-                IdentifierAccess::AnnexBPut
-            };
-            self.emit_identifier_inherited(name, declaration_span, root_scope, access)?;
+            self.emit_ident_write(
+                name,
+                declaration_span,
+                root_scope,
+                IdentAccess::AnnexBPut,
+                closure,
+                None,
+            )?;
         }
-        self.emit_instruction(Instruction::Drop)?;
         self.current_ir_mut()
             .scoped_functions
             .push(IrScopedFunction {
                 binding: prepared.binding,
                 constant: parsed.constant,
-                authored_closure,
+                authored_closure: (bb, authored_idx),
             });
         Ok(())
     }
@@ -1101,15 +988,6 @@ impl<'source> Parser<'source> {
                     scope = parent;
                     continue;
                 }
-                if matches!(function.kind, FunctionKind::Eval(_))
-                    && matches!(binding.storage, BindingStorage::External(_))
-                {
-                    let Some(parent) = function.scopes[scope.index()].parent else {
-                        break;
-                    };
-                    scope = parent;
-                    continue;
-                }
                 let masked_program_lexical = matches!(function.kind, FunctionKind::Script)
                     && scope == function.body_scope
                     && matches!(function.scopes[scope.index()].kind, ScopeKind::ProgramBody)
@@ -1155,7 +1033,7 @@ impl<'source> Parser<'source> {
             let index = u16::try_from(function.locals.len())
                 .map_err(|_| Error::new(ErrorKind::JsInternal, "too many local variables"))?;
             function.locals.push(name);
-            let binding = function.ir.add_binding(
+            let binding = function.hir.add_binding(
                 scope,
                 scope,
                 name,
@@ -1189,48 +1067,10 @@ impl<'source> Parser<'source> {
             None
         };
 
-        if let Some(EvalDeclarationMode::Dynamic(object)) = eval_mode {
-            let target = self.eval_dynamic_declaration_target(name, object, declaration_span)?;
-            self.current_ir_mut()
-                .eval_declarations
-                .push(IrEvalDeclaration {
-                    name,
-                    target,
-                    value: EvalDeclarationValue::Undefined,
-                });
-            return match target {
-                EvalDeclarationTarget::Dynamic(_) => Ok(IrAnnexBinding::Dynamic),
-                EvalDeclarationTarget::External { index, .. } => {
-                    let function = self.current_ir();
-                    let binding = function.scopes[function.ir.var_scope.index()]
-                        .bindings
-                        .iter()
-                        .copied()
-                        .find(|binding| {
-                            function.bindings[binding.0].storage == BindingStorage::External(index)
-                        })
-                        .ok_or_else(|| {
-                            Error::internal("Annex B external target has no binding identity")
-                        })?;
-                    Ok(IrAnnexBinding::Static(binding))
-                }
-            };
-        }
-
         let function = &mut self.functions[self.current_function];
-        let root = function.ir.var_scope;
+        let root = function.hir.var_scope;
         let global = matches!(function.kind, FunctionKind::Script)
             || eval_mode == Some(EvalDeclarationMode::Global);
-        if eval_mode == Some(EvalDeclarationMode::Global)
-            && function
-                .external_bindings
-                .iter()
-                .find(|binding| binding.name.to_utf8_lossy() == self.names.name(name))
-                .is_some_and(|binding| binding.is_lexical && !binding.is_catch_parameter)
-            && function.eval_redeclaration.is_none()
-        {
-            function.eval_redeclaration = Some(name);
-        }
         if global {
             function.push_global_declaration(IrGlobalDeclaration {
                 name,
@@ -1254,8 +1094,7 @@ impl<'source> Parser<'source> {
             (FunctionKind::Eval(_), Some(EvalDeclarationMode::Local)) => {
                 matches!(binding.storage, BindingStorage::Local(_))
             }
-            (FunctionKind::Eval(_), Some(EvalDeclarationMode::Dynamic(_)))
-            | (FunctionKind::Eval(_), None) => false,
+            (FunctionKind::Eval(_), None) => false,
         };
         let scope = &function.scopes[root.index()];
         let existing = scope
@@ -1292,7 +1131,7 @@ impl<'source> Parser<'source> {
             function.locals.push(name);
             BindingStorage::Local(index)
         };
-        let binding = function.ir.add_binding(
+        let binding = function.hir.add_binding(
             root,
             root,
             name,

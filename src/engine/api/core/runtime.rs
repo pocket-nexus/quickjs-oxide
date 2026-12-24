@@ -23,7 +23,7 @@ use super::property::{
     CompleteOrdinaryPropertyDescriptor, OrdinaryPropertyDescriptor, PropertyKey, WellKnownSymbol,
 };
 use super::value::{CallableRef, ObjectRef, Slot, SymbolRef, Value};
-use crate::engine::code::debug::DebugInfoMode;
+use crate::engine::compiler::DebugInfoMode;
 use crate::engine::value::JsString;
 
 /// Interrupts a runtime's running script from any thread: the script stops

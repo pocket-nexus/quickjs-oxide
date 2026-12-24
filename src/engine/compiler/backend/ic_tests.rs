@@ -10,7 +10,6 @@ use oxide_core::vm::ic::{IcEntry, IcKind, IcStats, MEGA_TAG};
 use oxide_core::{Intrinsic, PropertyFlags, Runtime, Value};
 
 use super::lower_script;
-use crate::engine::compiler::compile_unlinked_script;
 
 /// A runtime that runs scripts one after another, sharing globals.
 struct Session {
@@ -28,9 +27,8 @@ impl Session {
     /// Runs `source`; returns what it printed, with an uncaught exception's
     /// text appended.
     fn run(&mut self, source: &str) -> String {
-        let script = compile_unlinked_script(source).expect("compiles");
         let lowered =
-            lower_script(&mut self.runtime, &script).unwrap_or_else(|error| panic!("{error}"));
+            lower_script(&mut self.runtime, source).unwrap_or_else(|error| panic!("{error}"));
         let handle = self.runtime.hold(Value::object(lowered.function));
         let result = self.runtime.run_script(lowered.function);
         self.runtime.release(handle);

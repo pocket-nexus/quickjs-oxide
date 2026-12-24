@@ -8,7 +8,6 @@ use oxide_core::bytecode::Opcode;
 use oxide_core::heap::gc::HeapLimits;
 
 use super::lower_script;
-use crate::engine::compiler::compile_unlinked_script;
 
 /// Runs `source` on the core with `print` captured; an uncaught
 /// exception appends `uncaught: <ToString>`.
@@ -19,14 +18,13 @@ pub(crate) fn run_on_core(source: &str) -> String {
 /// [`run_on_core`] on a runtime `setup` adjusted first; also returns the
 /// number of collections the run took.
 fn run_with(source: &str, setup: impl FnOnce(&mut Runtime)) -> (String, u64) {
-    let script = compile_unlinked_script(source).expect("compiles");
     let mut runtime = Runtime::new(HeapLimits::default()).unwrap();
     setup(&mut runtime);
     // `eval` and the `Function` constructors compile through the API's host.
     runtime.set_compiler(crate::engine::api::core::compile::compile_for_core);
     runtime.install_print().unwrap();
     runtime.capture_output();
-    let lowered = lower_script(&mut runtime, &script).unwrap_or_else(|error| panic!("{error}"));
+    let lowered = lower_script(&mut runtime, source).unwrap_or_else(|error| panic!("{error}"));
     let handle = runtime.hold(oxide_core::Value::object(lowered.function));
     let mut result = runtime.run_script(lowered.function);
     runtime.release(handle);
@@ -137,8 +135,7 @@ fn collection_under_200_frames_preserves_registers() {
 
 fn runtime_depth_after_run_is_zero() -> bool {
     let mut runtime = Runtime::new(HeapLimits::default()).unwrap();
-    let script = compile_unlinked_script("function f() { return 1; } f();").unwrap();
-    let lowered = lower_script(&mut runtime, &script).unwrap();
+    let lowered = lower_script(&mut runtime, "function f() { return 1; } f();").unwrap();
     runtime.run_script(lowered.function).unwrap();
     runtime.vm_stack().depth() == 0
 }
@@ -221,13 +218,12 @@ const NOT_EMITTED: &[Opcode] = &[
     Opcode::StoreWide,
     Opcode::TailCall,
     Opcode::TailCallMethod,
-    Opcode::ReturnUndefined,
     Opcode::IsUndefined,
     Opcode::IsNull,
+    Opcode::IsUndefinedOrNull,
     Opcode::TypeOfIsUndefined,
     Opcode::TypeOfIsFunction,
     Opcode::DeleteField,
-    Opcode::JUndefinedOrNull,
     // Not emitted: a direct `eval` call lowers as a call of `eval`, which runs
     // as indirect eval.
     Opcode::ThrowInternal,
@@ -254,9 +250,8 @@ const NOT_EMITTED: &[Opcode] = &[
 fn corpus_covers_every_emitted_opcode() {
     let mut seen = std::collections::HashSet::new();
     for (_, source) in corpus() {
-        let script = compile_unlinked_script(&source).unwrap();
         let mut runtime = Runtime::new(HeapLimits::default()).unwrap();
-        let lowered = lower_script(&mut runtime, &script).unwrap();
+        let lowered = lower_script(&mut runtime, &source).unwrap();
         for unit in runtime.code().tree(lowered.root) {
             seen.extend(runtime.code().get(unit).code.iter().map(|insn| insn.op));
         }
@@ -279,269 +274,15 @@ fn run_probe_file() {
     print!("{}", run_on_core(&source));
 }
 
-/// Measurement hook: lowers every function of every
-/// `.js` file in `CENSUS_DIR` on its own and prints, per file, the
-/// functions lowered, every reason a function was declined, and the
-/// functions whose register count (`1 + params + locals + max depth`)
-/// exceeds the 256-register window. With `CENSUS_TEST262` (a Test262
-/// checkout's `test` directory) it walks the tree
-/// instead and prints the totals: files, functions, and each decline with
-/// its count. Ignored in ordinary runs.
-#[test]
-#[ignore = "measurement hook"]
-fn lowering_census() {
-    if let Ok(directory) = std::env::var("CENSUS_TEST262") {
-        return test262_census(Path::new(&directory));
-    }
-    let directory = std::env::var("CENSUS_DIR").expect("CENSUS_DIR or CENSUS_TEST262");
-    let mut files: Vec<_> = std::fs::read_dir(directory)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|extension| extension == "js"))
-        .collect();
-    files.sort();
-    for path in files {
-        let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        let source = std::fs::read_to_string(&path).unwrap();
-        let script = match compile_unlinked_script(&source) {
-            Ok(script) => script,
-            Err(error) => {
-                println!("{name}\tcompile error: {error}");
-                continue;
-            }
-        };
-        let census = census(&script);
-        let reasons: Vec<String> = census
-            .reasons
-            .into_iter()
-            .map(|(reason, count)| format!("{reason} ×{count}"))
-            .collect();
-        println!(
-            "{name}\t{}/{}\t{}\t{}",
-            census.lowered,
-            census.functions,
-            reasons.join(", "),
-            census.wide.join(", ")
-        );
-    }
-}
-
-/// What the lowering declines in one compiled script or module.
-struct Census {
-    functions: usize,
-    lowered: usize,
-    reasons: std::collections::BTreeMap<String, usize>,
-    wide: Vec<String>,
-}
-
-/// Lowers every function of `script` on its own (children stand in as a
-/// placeholder unit).
-fn census(script: &crate::engine::code::function::UnlinkedFunction) -> Census {
-    use oxide_core::bytecode::CodeBuilder;
-    use oxide_core::bytecode::builder::UnitLayout;
-
-    use super::{LowerError, lower_function};
-    use crate::engine::code::function::UnlinkedFunction;
-
-    fn walk<'a>(
-        function: &'a UnlinkedFunction,
-        parent: Option<super::Layout>,
-        out: &mut Vec<(&'a UnlinkedFunction, Option<super::Layout>)>,
-    ) {
-        out.push((function, parent));
-        let layout = super::analysis::analyze(function.code())
-            .ok()
-            .and_then(|analysis| super::Layout::of(function, &analysis).ok());
-        for constant in function.constants() {
-            if let Some(child) = constant.as_child() {
-                walk(child, layout, out);
-            }
-        }
-    }
-
-    let mut runtime = Runtime::new(HeapLimits::default()).unwrap();
-    let mut builder = CodeBuilder::new();
-    builder.op(Opcode::ReturnUndefined);
-    let placeholder = runtime
-        .publish(builder.finish(UnitLayout {
-            register_count: 1,
-            ..UnitLayout::default()
-        }))
-        .unwrap();
-    let mut functions = Vec::new();
-    walk(script, None, &mut functions);
-    let mut census = Census {
-        functions: functions.len(),
-        lowered: 0,
-        reasons: std::collections::BTreeMap::new(),
-        wide: Vec::new(),
-    };
-    for (function, parent) in &functions {
-        let metadata = function.metadata();
-        let depth = crate::engine::code::bytecode::compute_stack_size(function.code(), u16::MAX)
-            .map_or(0, |size| u32::from(size.max_stack));
-        let registers =
-            1 + u32::from(metadata.argument_count) + u32::from(metadata.local_count) + depth;
-        if registers > 256 {
-            let label = function
-                .func_name()
-                .map(|name| name.to_utf8_lossy())
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| "<anonymous>".into());
-            census.wide.push(format!("{label} ({registers})"));
-        }
-        let children = function
-            .constants()
-            .iter()
-            .filter(|constant| constant.as_child().is_some())
-            .map(|_| placeholder)
-            .collect();
-        let lowered = super::check_surface(function)
-            .and_then(|()| super::analysis::analyze(function.code()))
-            .and_then(|analysis| {
-                let layout = super::Layout::of(function, &analysis)?;
-                lower_function(
-                    &mut runtime.compiler(),
-                    &mut super::TreeCache::default(),
-                    function,
-                    analysis,
-                    layout,
-                    *parent,
-                    children,
-                    None,
-                    Default::default(),
-                )
-            });
-        match lowered {
-            Ok(_) => census.lowered += 1,
-            Err(LowerError::Unsupported(construct) | LowerError::Syntax(construct)) => {
-                *census.reasons.entry(construct).or_insert(0) += 1;
-            }
-            Err(error) => {
-                *census.reasons.entry(format!("error: {error}")).or_insert(0) += 1;
-            }
-        }
-    }
-    census
-}
-
-/// [`lowering_census`] over a Test262 tree: every test file (not the
-/// fixtures), compiled as its metadata says (a module, strict-only), with
-/// the totals.
-fn test262_census(directory: &Path) {
-    fn collect(directory: &Path, out: &mut Vec<std::path::PathBuf>) {
-        let mut entries: Vec<_> = std::fs::read_dir(directory)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect();
-        entries.sort();
-        for path in entries {
-            if path.is_dir() {
-                collect(&path, out);
-            } else if path.extension().is_some_and(|extension| extension == "js")
-                && !path.to_string_lossy().contains("_FIXTURE")
-            {
-                out.push(path);
-            }
-        }
-    }
-    let mut files = Vec::new();
-    collect(directory, &mut files);
-    let (mut compiled, mut rejected) = (0, 0);
-    let mut total = Census {
-        functions: 0,
-        lowered: 0,
-        reasons: std::collections::BTreeMap::new(),
-        wide: Vec::new(),
-    };
-    let mut declining_files = 0;
-    for path in &files {
-        let source = std::fs::read_to_string(path).unwrap_or_default();
-        let flags = source
-            .split("---*/")
-            .next()
-            .and_then(|metadata| metadata.split("flags:").nth(1))
-            .and_then(|flags| flags.lines().next())
-            .unwrap_or("");
-        let strict = flags.contains("onlyStrict");
-        let census = if flags.contains("module") {
-            let name =
-                crate::engine::value::JsString::try_from_utf8(&path.to_string_lossy()).unwrap();
-            crate::engine::compiler::compile_unlinked_module_bytes_with_name(
-                source.as_bytes(),
-                name,
-                crate::engine::code::debug::DebugInfoMode::Full,
-            )
-            .ok()
-            .map(|module| census(module.function()))
-        } else if strict {
-            compile_unlinked_script(&format!("\"use strict\";\n{source}"))
-                .ok()
-                .map(|script| census(&script))
-        } else {
-            compile_unlinked_script(&source)
-                .ok()
-                .map(|script| census(&script))
-        };
-        let Some(census) = census else {
-            rejected += 1;
-            continue;
-        };
-        compiled += 1;
-        total.functions += census.functions;
-        total.lowered += census.lowered;
-        if !census.reasons.is_empty() {
-            declining_files += 1;
-        }
-        for (reason, count) in census.reasons {
-            *total.reasons.entry(reason).or_insert(0) += count;
-        }
-        total.wide.extend(census.wide);
-    }
-    println!(
-        "test262: {} files, {compiled} compiled ({rejected} rejected by the front end), \
-         {} of {} functions lowered, {declining_files} files with a decline, {} past 256 registers",
-        files.len(),
-        total.lowered,
-        total.functions,
-        total.wide.len()
-    );
-    for (reason, count) in total.reasons {
-        println!("  {reason} ×{count}");
-    }
-}
-
-/// Development hook: prints the stack code of every function of the script
-/// in `DUMP_SOURCE`, the lowering's input. Ignored in ordinary runs.
+/// Development hook: prints the lowered register code of every function of the
+/// script in `DUMP_SOURCE`. Ignored in ordinary runs.
 #[test]
 #[ignore = "development hook"]
-fn dump_stack_code() {
-    use crate::engine::code::function::UnlinkedFunction;
-
-    fn dump(function: &UnlinkedFunction, depth: usize) {
-        let metadata = function.metadata();
-        println!(
-            "{:indent$}function {:?}: args {}, locals {}",
-            "",
-            function.func_name().map(|name| name.to_utf8_lossy()),
-            metadata.argument_count,
-            metadata.local_count,
-            indent = depth * 2
-        );
-        for (pc, instruction) in function.code().iter().enumerate() {
-            println!(
-                "{:indent$}  {pc:4}  {instruction:?}",
-                "",
-                indent = depth * 2
-            );
-        }
-        for constant in function.constants() {
-            if let Some(child) = constant.as_child() {
-                dump(child, depth + 1);
-            }
-        }
-    }
-
+fn dump_hir_disassembly() {
     let source = std::env::var("DUMP_SOURCE").expect("DUMP_SOURCE");
-    dump(&compile_unlinked_script(&source).unwrap(), 0);
+    let mut runtime = Runtime::new(HeapLimits::default()).unwrap();
+    let lowered = lower_script(&mut runtime, &source).unwrap();
+    for unit in runtime.code().tree(lowered.root) {
+        println!("{}", runtime.disassemble(unit));
+    }
 }

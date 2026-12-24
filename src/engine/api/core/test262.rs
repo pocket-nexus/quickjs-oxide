@@ -16,10 +16,8 @@ use super::compile::{
     ModuleCompileError, compile_for_core, compile_module, core_error_kind, run_agent_script,
 };
 use crate::engine::api::error::{Error, ErrorKind};
-use crate::engine::code::debug::DebugInfoMode;
-use crate::engine::compiler::compile_unlinked_script_bytes_with_filename;
-use crate::engine::compiler::register::LowerError;
-use crate::engine::compiler::register::{lower_script, tree_has_import_call};
+use crate::engine::compiler::backend::{LowerError, tree_has_import_call};
+use crate::engine::compiler::{CompileTreeError, DebugInfoMode, compile_script_bytes_into};
 use crate::source::coordinates::QuickJsSourceLocator;
 
 /// A thrown value as the runner records it.
@@ -145,14 +143,16 @@ impl Worker {
 
     /// Compiles and lowers a script; a syntax error carries its position.
     pub fn compile_script(&mut self, source: &str, filename: &str) -> Result<Script, Failure> {
-        let script = compile_unlinked_script_bytes_with_filename(
+        let lowered = compile_script_bytes_into(
+            &mut self.runtime.compiler(),
             source.as_bytes(),
             filename,
             DebugInfoMode::Full,
         )
-        .map_err(|error| compile_failure(&error, source.as_bytes()))?;
-        let lowered = lower_script(&mut self.runtime, &script)
-            .map_err(|error| lower_failure(error, source.as_bytes()))?;
+        .map_err(|error| match error {
+            CompileTreeError::Front(e) => compile_failure(&e, source.as_bytes()),
+            CompileTreeError::Lower(e) => lower_failure(e, source.as_bytes()),
+        })?;
         let function = self
             .runtime
             .hold(oxide_core::Value::object(lowered.function));

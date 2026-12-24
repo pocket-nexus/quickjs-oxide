@@ -1,7 +1,8 @@
 use crate::engine::api::error::Error;
-use crate::engine::code::bytecode::Instruction;
-use crate::engine::code::function::metadata::ClassInitializerKind;
-use crate::engine::code::function::metadata::FunctionKind as BytecodeFunctionKind;
+use crate::engine::compiler::hir::{
+    ClassInitializerKind, ExecutionKind, FunctionHirOptions, FunctionKind, FunctionSourceInfo,
+    HirConstant, HirOp, HirTerminator, ParentLink, SuperCapabilities,
+};
 use crate::engine::compiler::lexer::Keyword;
 use crate::engine::compiler::lexer::LexContext;
 use crate::engine::compiler::lexer::Lexer;
@@ -10,13 +11,6 @@ use crate::engine::compiler::lexer::Punctuator;
 use crate::engine::compiler::lexer::Span;
 use crate::engine::compiler::lexer::TemplatePartKind;
 use crate::engine::compiler::lexer::TokenKind;
-use crate::engine::compiler::model::ir::IrConstant;
-use crate::engine::compiler::model::ir::IrOp;
-use crate::engine::compiler::model::ir::function::FunctionIrOptions;
-use crate::engine::compiler::model::ir::function::FunctionKind;
-use crate::engine::compiler::model::ir::function::FunctionSourceInfo;
-use crate::engine::compiler::model::ir::function::ParentLink;
-use crate::engine::compiler::model::ir::function::SuperCapabilities;
 use crate::engine::compiler::parser::builder::FunctionBuilder;
 use crate::engine::compiler::parser::context::AnonymousFunctionDefinition;
 use crate::engine::compiler::parser::context::ForHeadDelimiter;
@@ -49,7 +43,7 @@ impl<'source> Parser<'source> {
             head,
             self.current().span,
             self.lexer.context(),
-            BytecodeFunctionKind::Normal,
+            ExecutionKind::Normal,
         )
     }
 
@@ -64,7 +58,7 @@ impl<'source> Parser<'source> {
             head,
             function_span,
             parent_context,
-            BytecodeFunctionKind::Async,
+            ExecutionKind::Async,
         )
     }
 
@@ -73,12 +67,9 @@ impl<'source> Parser<'source> {
         head: ArrowHead,
         function_span: Span,
         parent_context: LexContext,
-        execution_kind: BytecodeFunctionKind,
+        execution_kind: ExecutionKind,
     ) -> Result<(), Error> {
-        if !matches!(
-            execution_kind,
-            BytecodeFunctionKind::Normal | BytecodeFunctionKind::Async
-        ) {
+        if !matches!(execution_kind, ExecutionKind::Normal | ExecutionKind::Async) {
             return Err(Error::internal(
                 "arrow parser received an invalid execution kind",
             ));
@@ -106,7 +97,7 @@ impl<'source> Parser<'source> {
                 definition: source_offset(function_span)?,
                 range: None,
             },
-            FunctionIrOptions {
+            FunctionHirOptions {
                 function_name: None,
                 private_name_binding: false,
                 class_constructor: false,
@@ -133,12 +124,12 @@ impl<'source> Parser<'source> {
         // boundary before parsing parenthesized parameters and defaults.
         parameter_context.generator = matches!(
             parent_execution_kind,
-            BytecodeFunctionKind::Generator | BytecodeFunctionKind::AsyncGenerator
+            ExecutionKind::Generator | ExecutionKind::AsyncGenerator
         );
-        parameter_context.async_function = execution_kind == BytecodeFunctionKind::Async
+        parameter_context.async_function = execution_kind == ExecutionKind::Async
             || matches!(
                 parent_execution_kind,
-                BytecodeFunctionKind::Async | BytecodeFunctionKind::AsyncGenerator
+                ExecutionKind::Async | ExecutionKind::AsyncGenerator
             )
             || parent_is_class_static_block;
         self.set_future_lex_context(parameter_context);
@@ -256,7 +247,7 @@ impl<'source> Parser<'source> {
         let mut child_context = parent_context;
         child_context.strict = parent_strict;
         child_context.generator = false;
-        child_context.async_function = execution_kind == BytecodeFunctionKind::Async;
+        child_context.async_function = execution_kind == ExecutionKind::Async;
         self.relex_current_with_context(child_context)?;
         let block_body = self.is_punctuator(Punctuator::LeftBrace);
         if block_body {
@@ -319,7 +310,8 @@ impl<'source> Parser<'source> {
                 Ok(closing_brace.end.byte_offset)
             } else {
                 parser.parse_assignment()?;
-                parser.emit_instruction(Instruction::Return)?;
+                let val = parser.pop_val()?;
+                parser.terminate(HirTerminator::Return(val), None);
                 let range_end = parser
                     .previous_end
                     .unwrap_or(parser.current().span.start.byte_offset);
@@ -334,8 +326,8 @@ impl<'source> Parser<'source> {
         );
         self.functions[child].finish_parsing()?;
         self.current_function = parent;
-        let constant = self.add_constant(IrConstant::Child(child))?;
-        self.emit(IrOp::MakeClosure(constant))?;
+        let constant = self.add_constant(HirConstant::Child(child))?;
+        self.emit_push_at(HirOp::MakeClosure(constant), None);
         self.anonymous_function_definition = Some(AnonymousFunctionDefinition::Function);
         Ok(())
     }

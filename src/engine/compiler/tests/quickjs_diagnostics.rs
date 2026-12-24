@@ -122,11 +122,11 @@ fn early_error_messages_and_positions_follow_quickjs() {
         ),
     ] {
         let error = if module {
-            compile_unlinked_module_with_filename(source, "t.mjs", DebugInfoMode::StripDebug)
+            compile_module_for_test(source, "t.mjs")
                 .map(|_| ())
                 .unwrap_err()
         } else {
-            compile_unlinked_script(source).map(|_| ()).unwrap_err()
+            compile_script_for_test(source).map(|_| ()).unwrap_err()
         };
         assert_eq!(error.kind(), ErrorKind::Syntax, "{source}");
         assert_eq!(error.message(), message, "{source}");

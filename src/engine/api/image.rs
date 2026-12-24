@@ -1,6 +1,6 @@
 //! Host-side compilation of classic script bundles for the core image loader.
 
-pub use crate::engine::code::debug::DebugInfoMode;
+pub use crate::engine::compiler::DebugInfoMode;
 
 /// Compile a classic script to an Oxide code image. The input is the exact
 /// script bytes, without a package's trailing NUL terminator. Compilation

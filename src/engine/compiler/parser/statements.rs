@@ -1,36 +1,20 @@
-//! Statement and declaration-list grammar.
+//! Statement and declaration-list grammar emitting Register HIR directly.
 
 use crate::engine::api::error::Error;
-use crate::engine::api::error::ErrorKind;
-use crate::engine::code::bytecode::Instruction;
-use crate::engine::code::function::metadata::ClassInitializerKind;
-use crate::engine::compiler::MAX_LOCAL_VARIABLES;
-use crate::engine::compiler::WITH_OBJECT_LOCAL_NAME;
-use crate::engine::compiler::lexer::Keyword;
-use crate::engine::compiler::lexer::Punctuator;
-use crate::engine::compiler::lexer::TokenKind;
-use crate::engine::compiler::model::bindings::BindingKind;
-use crate::engine::compiler::model::bindings::BindingStorage;
+use crate::engine::compiler::hir::{
+    BlockId, ClassInitializerKind, CmpOp, FunctionKind, HirConstant, HirInsn, HirOp, HirRegionKind,
+    HirTerminator, IdentAccess, VRegRange,
+};
+use crate::engine::compiler::lexer::{Keyword, Punctuator, TokenKind};
 use crate::engine::compiler::model::bindings::SyntheticLocalKind;
-use crate::engine::compiler::model::ir::IdentifierAccess;
-use crate::engine::compiler::model::ir::IdentifierReferenceAccess;
-use crate::engine::compiler::model::ir::IrConstant;
-use crate::engine::compiler::model::ir::IrOp;
-use crate::engine::compiler::model::ir::SpannedIrOp;
-use crate::engine::compiler::model::ir::function::FunctionKind;
 use crate::engine::compiler::model::scope::ScopeKind;
-use crate::engine::compiler::parser::context::BreakControlKind;
-use crate::engine::compiler::parser::context::ForAssignmentDeclaration;
-use crate::engine::compiler::parser::context::InMode;
-use crate::engine::compiler::parser::context::ModuleDeclarationExport;
-use crate::engine::compiler::parser::context::Parser;
-use crate::engine::compiler::parser::context::StatementCompletion;
-use crate::engine::compiler::parser::context::StatementPosition;
-use crate::engine::compiler::parser::diagnostics::IdentifierContext;
-use crate::engine::compiler::parser::diagnostics::source_offset;
+use crate::engine::compiler::parser::context::{
+    BreakControlKind, ForAssignmentDeclaration, InMode, ModuleDeclarationExport, Parser,
+    StatementCompletion, StatementPosition,
+};
+use crate::engine::compiler::parser::diagnostics::{IdentifierContext, source_offset};
 use crate::engine::compiler::stack_guard::ParserStackFrame;
-use crate::engine::value::JsString;
-use crate::engine::value::PrimitiveValue as Value;
+use crate::engine::value::{JsString, PrimitiveValue as Value};
 
 impl<'source> Parser<'source> {
     pub(in crate::engine::compiler) fn parse_script_body(&mut self) -> Result<(), Error> {
@@ -41,8 +25,15 @@ impl<'source> Parser<'source> {
             )?;
         }
 
-        self.emit_instruction(Instruction::GetLocal(self.eval_ret_local()?))?;
-        self.emit_instruction(Instruction::Return)?;
+        let ret_local = self.eval_ret_local()?;
+        let (_, ret_val) = self.emit_val_op_at(
+            HirOp::GetLocal {
+                local: ret_local,
+                check: false,
+            },
+            None,
+        );
+        self.terminate(HirTerminator::Return(ret_val), None);
         Ok(())
     }
 
@@ -57,26 +48,25 @@ impl<'source> Parser<'source> {
             )?;
         }
 
-        // QuickJS ends function bytecode with `return_undef`. It may
-        // be unreachable after an explicit return, but keeps fallthrough
-        // behavior structural and gives every function a terminal opcode.
-        self.emit_instruction(Instruction::Undefined)?;
+        let (_, undef) = self.emit_val_op_at(HirOp::Undefined, None);
         if self.current_ir().derived_class_constructor {
-            let this = self
+            let this_local = self
                 .current_ir()
                 .this_local
                 .ok_or_else(|| Error::internal("derived constructor has no this binding"))?;
-            self.emit_instruction(Instruction::ReturnDerived(this))?;
+            self.terminate(
+                HirTerminator::ReturnDerived {
+                    val: undef,
+                    this_local,
+                },
+                None,
+            );
         } else {
-            self.emit_instruction(Instruction::Return)?;
+            self.terminate(HirTerminator::Return(undef), None);
         }
         Ok(())
     }
 
-    /// QuickJS funnels program elements, function bodies, block bodies and
-    /// single-statement branches through `js_parse_statement_or_decl`. Keep
-    /// the same spine so completion handling, ASI and later declaration masks
-    /// have one parser boundary instead of diverging script/function loops.
     pub(in crate::engine::compiler) fn parse_statement_or_decl(
         &mut self,
         completion: StatementCompletion,
@@ -88,9 +78,9 @@ impl<'source> Parser<'source> {
 
         if self.lexical_declaration_ahead(position.allows_other_declaration())? {
             return match position {
-                StatementPosition::FunctionBody => self.parse_lexical_statement(),
-                StatementPosition::ProgramBody => self.parse_lexical_statement(),
-                StatementPosition::NestedList => self.parse_lexical_statement(),
+                StatementPosition::FunctionBody
+                | StatementPosition::ProgramBody
+                | StatementPosition::NestedList => self.parse_lexical_statement(),
                 StatementPosition::AnnexBIfArm
                 | StatementPosition::AnnexBLabelBody
                 | StatementPosition::Single => Err(self
@@ -122,7 +112,7 @@ impl<'source> Parser<'source> {
             TokenKind::Keyword(Keyword::For) => self.parse_for_statement(completion, None),
             TokenKind::Keyword(Keyword::Switch) => self.parse_switch_statement(completion),
             TokenKind::Keyword(Keyword::Try) => self.parse_try_statement(completion),
-            TokenKind::Keyword(Keyword::With) => self.parse_with_statement(completion),
+            TokenKind::Keyword(Keyword::With) => self.parse_with_statement(),
             TokenKind::Keyword(Keyword::Break) => self.parse_loop_jump_statement(false),
             TokenKind::Keyword(Keyword::Continue) => self.parse_loop_jump_statement(true),
             TokenKind::Keyword(Keyword::Function) => {
@@ -159,10 +149,6 @@ impl<'source> Parser<'source> {
         }
     }
 
-    /// QuickJS 2026-06-04 `js_parse_statement_or_decl(TOK_DEBUGGER)` has no
-    /// debugger hook: it advances past the keyword, applies ordinary ASI, and
-    /// emits no bytecode. In particular, an eval root keeps the last non-empty
-    /// statement completion instead of replacing it with `undefined`.
     pub(in crate::engine::compiler) fn parse_debugger_statement(&mut self) -> Result<(), Error> {
         self.advance()?;
         self.consume_statement_terminator()
@@ -220,10 +206,6 @@ impl<'source> Parser<'source> {
 
         self.advance()?;
         self.expect_punctuator(Punctuator::Colon)?;
-        // Pinned trips while fetching the first token of the labelled body
-        // (right after the colon), so charge there for the pinned column. The
-        // weight stays live across the body, including an attached loop's own
-        // statement-head charge, and is released once parsing returns.
         let label_weight = self.enter_recursion(ParserStackFrame::Label)?;
         let result = self.parse_labeled_statement_body(completion, position, label_name);
         if result.is_ok() {
@@ -239,10 +221,6 @@ impl<'source> Parser<'source> {
         label_name: String,
     ) -> Result<(), Error> {
         match self.current().kind {
-            // QuickJS passes a directly attached label into an iteration
-            // statement's BlockEnv. A second label first becomes a regular
-            // labelled statement, preserving the pinned release's current
-            // multiple-label continue behavior.
             TokenKind::Keyword(Keyword::While) => {
                 self.parse_while_statement(completion, Some(label_name))
             }
@@ -262,12 +240,12 @@ impl<'source> Parser<'source> {
         position: StatementPosition,
         label_name: String,
     ) -> Result<(), Error> {
-        let entry_depth = self.current_ir().context.stack_depth;
+        let break_bb = self.alloc_block();
         self.push_break_control(
             BreakControlKind::RegularStatement,
             Some(label_name),
-            entry_depth,
-            0,
+            break_bb,
+            BlockId::NONE,
         );
         let body_position = if !self.current_ir().strict && position.allows_labelled_annex_b() {
             StatementPosition::AnnexBLabelBody
@@ -275,18 +253,9 @@ impl<'source> Parser<'source> {
             StatementPosition::Single
         };
         self.parse_statement_or_decl(completion, body_position)?;
-        self.require_stack_depth(entry_depth, "labeled statement")?;
-
-        let break_target = self.current_ir().ops.len();
-        let control = self.pop_break_control()?;
-        if !control.continue_jumps.is_empty() {
-            return Err(Error::internal(
-                "regular labeled statement received a continue jump",
-            ));
-        }
-        for jump in control.break_jumps {
-            self.patch_jump(jump, break_target)?;
-        }
+        self.seal_with_goto(break_bb, &[]);
+        self.switch_to_block(break_bb);
+        let _ = self.pop_break_control()?;
         self.finish_control_statement();
         Ok(())
     }
@@ -295,9 +264,6 @@ impl<'source> Parser<'source> {
         &mut self,
         completion: StatementCompletion,
     ) -> Result<(), Error> {
-        // QuickJS checks its stack inside next_token while consuming the first
-        // body token after `{`. Charge the frame after the opening brace, so
-        // an exhausted budget is reported at the body token.
         self.advance()?;
         if self.is_punctuator(Punctuator::RightBrace) {
             return self.advance();
@@ -316,59 +282,15 @@ impl<'source> Parser<'source> {
         self.pop_scope(scope)
     }
 
-    /// QuickJS `js_parse_statement_or_decl(TOK_WITH)`: the object expression
-    /// is evaluated outside the new scope, then its `ToObject` result is stored
-    /// in one unspellable local owned by that scope.  Keeping the binding typed
-    /// is what lets publication reject forged dynamic-environment operands.
-    pub(in crate::engine::compiler) fn parse_with_statement(
-        &mut self,
-        completion: StatementCompletion,
-    ) -> Result<(), Error> {
+    /// `with` is an early `SyntaxError` in both strict and sloppy code
+    /// (`TARGET-WITH-001` in `docs/deviations.md`).
+    pub(in crate::engine::compiler) fn parse_with_statement(&mut self) -> Result<(), Error> {
         let with_span = self.current().span;
         if self.current_ir().strict {
-            return Err(Error::syntax("invalid keyword: with", with_span));
+            Err(Error::syntax("invalid keyword: with", with_span))
+        } else {
+            Err(Error::syntax("with statements are not supported", with_span))
         }
-        self.advance()?;
-        self.expect_punctuator(Punctuator::LeftParen)?;
-        self.parse_expression()?;
-        self.expect_punctuator(Punctuator::RightParen)?;
-
-        let scope = self.push_scope(ScopeKind::With);
-        let with_name = self.names.intern(WITH_OBJECT_LOCAL_NAME);
-        let local = {
-            let function = self.current_ir_mut();
-            if function.locals.len() >= MAX_LOCAL_VARIABLES {
-                return Err(
-                    Error::new(ErrorKind::JsInternal, "too many local variables")
-                        .with_span(with_span),
-                );
-            }
-            let local = u16::try_from(function.locals.len())
-                .map_err(|_| Error::new(ErrorKind::JsInternal, "too many local variables"))?;
-            function.locals.push(with_name);
-            function.ir.add_binding(
-                scope,
-                scope,
-                with_name,
-                BindingStorage::Local(local),
-                BindingKind::WithObject,
-                None,
-            );
-            local
-        };
-        self.emit_instruction(Instruction::ToObject)?;
-        self.emit_instruction(Instruction::InitializeLocal(local))?;
-        if matches!(completion, StatementCompletion::Eval) {
-            self.set_eval_ret_undefined()?;
-        }
-        // The `with (head)` prefix is consumed; charge at the body token.
-        let weight = self.enter_recursion(ParserStackFrame::StatementHead)?;
-        let result = self.parse_statement_or_decl(completion, StatementPosition::Single);
-        if result.is_ok() {
-            self.leave_recursion(weight);
-        }
-        result?;
-        self.pop_scope(scope)
     }
 
     pub(in crate::engine::compiler) fn parse_if_statement(
@@ -382,140 +304,165 @@ impl<'source> Parser<'source> {
         }
         self.expect_punctuator(Punctuator::LeftParen)?;
         self.parse_expression()?;
+        let cond = self.pop_val()?;
         self.expect_punctuator(Punctuator::RightParen)?;
 
-        let false_jump = self.emit_instruction(Instruction::IfFalse(u32::MAX))?;
-        let branch_stack = self.current_ir().context.stack_depth;
+        let then_bb = self.alloc_block();
+        let else_bb = self.alloc_block();
+        let merge_bb = self.alloc_block();
+        self.terminate(
+            HirTerminator::Branch {
+                cond,
+                then_block: then_bb,
+                then_args: VRegRange::EMPTY,
+                else_block: else_bb,
+                else_args: VRegRange::EMPTY,
+            },
+            None,
+        );
+
         let branch_position = if self.current_ir().strict {
             StatementPosition::Single
         } else {
             StatementPosition::AnnexBIfArm
         };
-        // The head is consumed; charge at the first controlled-body token.
         let weight = self.enter_recursion(ParserStackFrame::StatementHead)?;
+        self.switch_to_block(then_bb);
         self.parse_statement_or_decl(completion, branch_position)?;
-        let joined_stack = self.current_ir().context.stack_depth;
+        self.seal_with_goto(merge_bb, &[]);
 
         if matches!(self.current().kind, TokenKind::Keyword(Keyword::Else)) {
-            let end_jump = self.emit_instruction(Instruction::Goto(u32::MAX))?;
             self.advance()?;
-            self.patch_jump(false_jump, self.current_ir().ops.len())?;
-            self.current_ir_mut().context.stack_depth = branch_stack;
+            self.switch_to_block(else_bb);
             self.parse_statement_or_decl(completion, branch_position)?;
-            if self.current_ir().context.stack_depth != joined_stack {
-                return Err(Error::internal("if branches have unequal stack depth"));
-            }
-            self.patch_jump(end_jump, self.current_ir().ops.len())?;
+            self.seal_with_goto(merge_bb, &[]);
         } else {
-            if joined_stack != branch_stack {
-                return Err(Error::internal(
-                    "if statement changed the fallthrough stack depth",
-                ));
-            }
-            self.patch_jump(false_jump, self.current_ir().ops.len())?;
+            self.switch_to_block(else_bb);
+            self.seal_with_goto(merge_bb, &[]);
         }
         self.leave_recursion(weight);
-        self.current_ir_mut().context.last_member_reference = None;
-        self.current_ir_mut().context.last_identifier_reference = None;
-        self.current_ir_mut().context.last_optional_chain = None;
-        self.anonymous_function_definition = None;
+
+        self.switch_to_block(merge_bb);
+        self.finish_control_statement();
         self.pop_scope(scope)?;
         Ok(())
     }
 
-    /// Lower the pinned QuickJS switch layout while keeping the discriminant
-    /// on the operand stack through every case body. A new case test is placed
-    /// behind the previous body's fallthrough jump; all consecutive matching
-    /// clauses join the same body. The final failed test is patched either to
-    /// the recorded default body or to the shared break/drop tail.
     pub(in crate::engine::compiler) fn parse_switch_statement(
         &mut self,
         completion: StatementCompletion,
     ) -> Result<(), Error> {
-        let outer_depth = self.current_ir().context.stack_depth;
         self.advance()?;
         if matches!(completion, StatementCompletion::Eval) {
             self.set_eval_ret_undefined()?;
         }
         self.expect_punctuator(Punctuator::LeftParen)?;
         self.parse_expression()?;
+        let disc = self.pop_val()?;
         self.expect_punctuator(Punctuator::RightParen)?;
 
-        let switch_depth = outer_depth
-            .checked_add(1)
-            .ok_or_else(|| Error::new(ErrorKind::JsInternal, "stack overflow"))?;
-        self.require_stack_depth(switch_depth, "switch discriminant")?;
         let scope = self.push_scope(ScopeKind::Switch);
-        self.push_break_control(BreakControlKind::Switch, None, switch_depth, 1);
+        let break_bb = self.alloc_block();
+        self.push_break_control(BreakControlKind::Switch, None, break_bb, BlockId::NONE);
         self.expect_punctuator(Punctuator::LeftBrace)?;
 
-        let mut pending_no_match = None;
-        let mut default_target = None;
-        // Pinned's switch frame trips while fetching the first case-body
-        // statement token (the leaf in a `switch…default:` chain), not at the
-        // `switch` keyword. Charge once, when the first body statement starts.
+        // In Register HIR, `disc` dominates all case-test blocks, so we never
+        // duplicate or drop it on a stack.
+        let mut pending_no_match: Option<BlockId> = None;
+        let mut default_bb: Option<BlockId> = None;
+        let mut has_clause = false;
         let mut head_weight: Option<u64> = None;
+
         while !self.is_punctuator(Punctuator::RightBrace) {
             match self.current().kind {
                 TokenKind::Keyword(Keyword::Case) => {
-                    let previous_no_match = pending_no_match.take();
-                    let fallthrough_jump = if previous_no_match.is_some() {
-                        Some(self.emit_instruction(Instruction::Goto(u32::MAX))?)
+                    has_clause = true;
+                    let fallthrough_from = if pending_no_match.is_some() {
+                        Some(self.current_block())
                     } else {
                         None
                     };
-                    let test_target = self.current_ir().ops.len();
-                    if let Some(previous_no_match) = previous_no_match {
-                        self.patch_jump(previous_no_match, test_target)?;
+                    let test_bb = if let Some(prev_no_match) = pending_no_match.take() {
+                        prev_no_match
+                    } else {
+                        let bb = self.alloc_block();
+                        self.seal_with_goto(bb, &[]);
+                        bb
+                    };
+                    self.switch_to_block(test_bb);
+                    let body_bb = self.alloc_block();
+                    if let Some(prev_body) = fallthrough_from
+                        && !self.current_ir().hir.blocks[prev_body.index()].is_terminated()
+                    {
+                        self.current_ir_mut().hir.blocks[prev_body.index()].term =
+                            HirTerminator::Goto {
+                                target: body_bb,
+                                args: VRegRange::EMPTY,
+                            };
                     }
 
-                    let mut matched_jumps = Vec::new();
                     loop {
                         self.advance()?;
-                        self.emit_instruction(Instruction::Dup)?;
                         self.parse_expression()?;
+                        let case_val = self.pop_val()?;
                         self.expect_punctuator(Punctuator::Colon)?;
-                        self.emit_instruction(Instruction::StrictEq)?;
-
+                        let (_, eq) = self.emit_val_op_at(
+                            HirOp::Compare {
+                                op: CmpOp::StrictEq,
+                                lhs: disc,
+                                rhs: case_val,
+                            },
+                            None,
+                        );
+                        let next_test = self.alloc_block();
+                        self.terminate(
+                            HirTerminator::Branch {
+                                cond: eq,
+                                then_block: body_bb,
+                                then_args: VRegRange::EMPTY,
+                                else_block: next_test,
+                                else_args: VRegRange::EMPTY,
+                            },
+                            None,
+                        );
                         if matches!(self.current().kind, TokenKind::Keyword(Keyword::Case)) {
-                            matched_jumps
-                                .push(self.emit_instruction(Instruction::IfTrue(u32::MAX))?);
+                            self.switch_to_block(next_test);
                         } else {
-                            pending_no_match =
-                                Some(self.emit_instruction(Instruction::IfFalse(u32::MAX))?);
-                            let body_target = self.current_ir().ops.len();
-                            if let Some(fallthrough_jump) = fallthrough_jump {
-                                self.patch_jump(fallthrough_jump, body_target)?;
-                            }
-                            for matched_jump in matched_jumps {
-                                self.patch_jump(matched_jump, body_target)?;
-                            }
-                            self.require_stack_depth(switch_depth, "switch case tests")?;
+                            pending_no_match = Some(next_test);
+                            self.switch_to_block(body_bb);
                             break;
                         }
                     }
                 }
                 TokenKind::Keyword(Keyword::Default) => {
+                    has_clause = true;
                     self.advance()?;
                     self.expect_punctuator(Punctuator::Colon)?;
-                    if default_target.is_some() {
+                    if default_bb.is_some() {
                         return Err(self.syntax_here("duplicate default"));
                     }
+                    let def_bb = self.alloc_block();
                     if pending_no_match.is_none() {
-                        pending_no_match =
-                            Some(self.emit_instruction(Instruction::Goto(u32::MAX))?);
+                        // First clause is `default:`: jump around it until all
+                        // case tests finish, unless no cases follow.
+                        let next_test = self.alloc_block();
+                        self.seal_with_goto(next_test, &[]);
+                        pending_no_match = Some(next_test);
+                    } else {
+                        // Fall through from previous clause body into default body.
+                        self.seal_with_goto(def_bb, &[]);
                     }
-                    default_target = Some(self.current_ir().ops.len());
+                    default_bb = Some(def_bb);
+                    self.switch_to_block(def_bb);
                 }
                 _ => {
-                    if pending_no_match.is_none() {
+                    if !has_clause {
                         return Err(self.syntax_here("invalid switch statement"));
                     }
                     if head_weight.is_none() {
                         head_weight = Some(self.enter_recursion(ParserStackFrame::StatementHead)?);
                     }
                     self.parse_statement_or_decl(completion, StatementPosition::NestedList)?;
-                    self.require_stack_depth(switch_depth, "switch case body")?;
                 }
             }
         }
@@ -524,89 +471,103 @@ impl<'source> Parser<'source> {
             self.leave_recursion(weight);
         }
 
-        let no_match_target = default_target.unwrap_or(self.current_ir().ops.len());
-        if let Some(pending_no_match) = pending_no_match {
-            self.patch_jump(pending_no_match, no_match_target)?;
+        // Fall through from the final clause body to `break_bb`.
+        self.seal_with_goto(break_bb, &[]);
+        // Connect the last failed case test to `default_bb` or `break_bb`.
+        if let Some(no_match_bb) = pending_no_match {
+            let target = default_bb.unwrap_or(break_bb);
+            self.current_ir_mut().hir.blocks[no_match_bb.index()].term = HirTerminator::Goto {
+                target,
+                args: VRegRange::EMPTY,
+            };
         }
-        let break_target = self.current_ir().ops.len();
-        let control = self.pop_break_control()?;
-        if !control.continue_jumps.is_empty() {
-            return Err(Error::internal("switch received a continue jump"));
-        }
-        for jump in control.break_jumps {
-            self.patch_jump(jump, break_target)?;
-        }
-        self.emit_instruction(Instruction::Drop)?;
-        self.require_stack_depth(outer_depth, "switch tail")?;
+        self.switch_to_block(break_bb);
+        let _ = self.pop_break_control()?;
         self.finish_control_statement();
         self.pop_scope(scope)?;
         Ok(())
     }
 
-    /// Lower TryStatement with the same catch-marker/finally-subroutine shape
-    /// as the pinned QuickJS release. Even a catch-only statement owns an
-    /// empty `Ret` subroutine: abrupt break/continue/return code can therefore
-    /// be emitted while the parser is still unaware whether a source finally
-    /// clause follows.
     pub(in crate::engine::compiler) fn parse_try_statement(
         &mut self,
         completion: StatementCompletion,
     ) -> Result<(), Error> {
-        let entry_depth = self.current_ir().context.stack_depth;
         if matches!(completion, StatementCompletion::Eval) {
             self.set_eval_ret_undefined()?;
         }
         self.advance()?;
-
         if !self.is_punctuator(Punctuator::LeftBrace) {
             return Err(self.syntax_here("expecting '{'"));
         }
 
-        let catch_jump = self.emit_instruction(Instruction::Catch(u32::MAX))?;
-        self.push_break_control(BreakControlKind::TryFinally, None, entry_depth + 1, 1);
+        let outer_region = self.current_region();
+        let catch_bb = self.alloc_block_in(outer_region);
+        let exc_val = self.current_ir_mut().hir.add_block_param(catch_bb);
+        let try_region = self.current_ir_mut().hir.push_region(
+            outer_region,
+            HirRegionKind::Catch { handler: catch_bb },
+            None,
+        );
+        let fin_bb = self.alloc_block_in(outer_region);
+        let fin_ret_var = self.current_ir_mut().hir.alloc_ret_var()?;
+        let after_bb = self.alloc_block_in(outer_region);
+
+        let try_bb = self.alloc_block_in(try_region);
+        self.seal_with_goto(try_bb, &[]);
+        self.switch_to_block(try_bb);
+        self.push_try_finally_control(outer_region, Some((fin_bb, fin_ret_var)));
         self.parse_block_statement(completion)?;
-        self.require_stack_depth(entry_depth + 1, "try block")?;
         let try_control = self.pop_break_control()?;
         if try_control.kind != BreakControlKind::TryFinally {
             return Err(Error::internal("try block lost its finally control"));
         }
-        let mut finally_gosubs = try_control.finally_gosubs;
 
-        self.emit_instruction(Instruction::DropCatch)?;
-        self.emit_instruction(Instruction::Undefined)?;
-        finally_gosubs.push(self.emit_instruction(Instruction::Gosub(u32::MAX))?);
-        self.emit_instruction(Instruction::Drop)?;
-        let mut end_jumps = vec![self.emit_instruction(Instruction::Goto(u32::MAX))?];
+        // Normal exit from `try`: leave `try_region`, call `finally`, jump to `after_bb`.
+        let try_normal_exit = self.alloc_block_in(outer_region);
+        self.seal_with_goto(try_normal_exit, &[]);
+        self.switch_to_block(try_normal_exit);
+        self.terminate(
+            HirTerminator::Gosub {
+                target: fin_bb,
+                ret_var: fin_ret_var,
+                ret_block: after_bb,
+            },
+            None,
+        );
 
-        // A catch target receives the thrown value where the catch marker had
-        // lived. Restore that exceptional stack shape explicitly before
-        // parsing the handler's otherwise-linear IR.
-        self.current_ir_mut().context.stack_depth = entry_depth + 1;
-
+        // Parse `catch` and/or `finally`.
         if matches!(self.current().kind, TokenKind::Keyword(Keyword::Catch)) {
             self.advance()?;
+            self.switch_to_block(catch_bb);
             let catch_scope = self.push_scope(ScopeKind::Catch);
-            self.current_ir_mut().ops.push(SpannedIrOp {
-                op: IrOp::PrepareCatchScope(catch_scope),
-                pc_site: None,
-            });
-            // QuickJS emits the Catch-scope EnterScope before the exceptional
-            // handler label. The jump therefore skips TDZ initialization while
-            // still using that scope's statically allocated bindings. Oxide's
-            // typed preparation below restores QuickJS's default-undefined
-            // frame state before any pattern initializer can read a later name.
-            let catch_target = self.current_ir().ops.len() - 1;
-            self.patch_jump(catch_jump, catch_target)?;
+            // Replace EnterScope(catch_scope) with PrepareCatchScope(catch_scope) so
+            // CatchParameter slots start at `undefined` before pattern defaults run.
+            {
+                let ops = &mut self.current_ir_mut().hir.blocks[catch_bb.index()].ops;
+                if let Some(last) = ops.last_mut()
+                    && last.op == HirOp::EnterScope(catch_scope)
+                {
+                    last.op = HirOp::PrepareCatchScope(catch_scope);
+                }
+            }
 
-            if self.is_punctuator(Punctuator::LeftBrace) {
-                // Optional catch binding: discard the exception before the
-                // catch body installs its own protection marker.
-                self.emit_instruction(Instruction::Drop)?;
-            } else {
+            // Exceptions thrown while evaluating catch parameter destructuring or
+            // catch body still run `finally` and rethrow.
+            let catch2_bb = self.alloc_block_in(outer_region);
+            let exc2_val = self.current_ir_mut().hir.add_block_param(catch2_bb);
+            let catch_region = self.current_ir_mut().hir.push_region(
+                outer_region,
+                HirRegionKind::Catch { handler: catch2_bb },
+                None,
+            );
+
+            if !self.is_punctuator(Punctuator::LeftBrace) {
                 self.expect_punctuator(Punctuator::LeftParen)?;
                 if self.is_punctuator(Punctuator::LeftBrace) {
+                    self.push_val(exc_val);
                     self.parse_catch_object_binding_pattern()?;
                 } else if self.is_punctuator(Punctuator::LeftBracket) {
+                    self.push_val(exc_val);
                     self.parse_catch_array_binding_pattern()?;
                 } else {
                     let token = *self.current();
@@ -644,19 +605,29 @@ impl<'source> Parser<'source> {
                         .binding_id_in_scope(catch_scope, name)
                         .ok_or_else(|| Error::internal("catch binding was not registered"))?;
                     self.current_ir_mut().bindings[catch_binding.0].is_catch_parameter = true;
-                    self.emit_identifier(name, token.span, IdentifierAccess::Initialize)?;
+                    let scope = self.current_ir().context.current_scope;
+                    self.emit_ident_write(
+                        name,
+                        token.span,
+                        scope,
+                        IdentAccess::Initialize,
+                        exc_val,
+                        None,
+                    )?;
                 }
                 self.expect_punctuator(Punctuator::RightParen)?;
             }
 
-            let catch2_jump = self.emit_instruction(Instruction::Catch(u32::MAX))?;
+            let catch_body_bb = self.alloc_block_in(catch_region);
+            self.seal_with_goto(catch_body_bb, &[]);
+            self.switch_to_block(catch_body_bb);
             self.expect_punctuator(Punctuator::LeftBrace)?;
             let catch_body_scope = if self.is_punctuator(Punctuator::RightBrace) {
                 None
             } else {
                 Some(self.push_scope(ScopeKind::Block))
             };
-            self.push_break_control(BreakControlKind::TryFinally, None, entry_depth + 1, 1);
+            self.push_try_finally_control(outer_region, Some((fin_bb, fin_ret_var)));
             while !self.is_punctuator(Punctuator::RightBrace) {
                 if self.at_eof() {
                     return Err(self.syntax_here("unterminated catch block"));
@@ -664,52 +635,68 @@ impl<'source> Parser<'source> {
                 self.parse_statement_or_decl(completion, StatementPosition::NestedList)?;
             }
             self.advance()?;
-            self.require_stack_depth(entry_depth + 1, "catch block")?;
             let catch_control = self.pop_break_control()?;
             if catch_control.kind != BreakControlKind::TryFinally {
                 return Err(Error::internal("catch block lost its finally control"));
             }
-            finally_gosubs.extend(catch_control.finally_gosubs);
             if let Some(catch_body_scope) = catch_body_scope {
                 self.pop_scope(catch_body_scope)?;
             }
             self.pop_scope(catch_scope)?;
 
-            self.emit_instruction(Instruction::DropCatch)?;
-            self.emit_instruction(Instruction::Undefined)?;
-            finally_gosubs.push(self.emit_instruction(Instruction::Gosub(u32::MAX))?);
-            self.emit_instruction(Instruction::Drop)?;
-            end_jumps.push(self.emit_instruction(Instruction::Goto(u32::MAX))?);
+            let catch_normal_exit = self.alloc_block_in(outer_region);
+            self.seal_with_goto(catch_normal_exit, &[]);
+            self.switch_to_block(catch_normal_exit);
+            self.terminate(
+                HirTerminator::Gosub {
+                    target: fin_bb,
+                    ret_var: fin_ret_var,
+                    ret_block: after_bb,
+                },
+                None,
+            );
 
-            // A throw from the catch body bypasses its normal LeaveScope. This
-            // deliberately preserves QuickJS's captured catch-cell lifetime
-            // quirk rather than synthesizing exception-path CloseLocal ops.
-            let catch2_target = self.current_ir().ops.len();
-            self.patch_jump(catch2_jump, catch2_target)?;
-            self.current_ir_mut().context.stack_depth = entry_depth + 1;
-            finally_gosubs.push(self.emit_instruction(Instruction::Gosub(u32::MAX))?);
-            self.emit_instruction(Instruction::Throw)?;
+            // Exception escaping catch body: run finally, then rethrow `exc2_val`.
+            self.switch_to_block(catch2_bb);
+            let rethrow2_bb = self.alloc_block_in(outer_region);
+            self.terminate(
+                HirTerminator::Gosub {
+                    target: fin_bb,
+                    ret_var: fin_ret_var,
+                    ret_block: rethrow2_bb,
+                },
+                None,
+            );
+            self.switch_to_block(rethrow2_bb);
+            self.terminate(HirTerminator::Throw(exc2_val), None);
         } else if matches!(self.current().kind, TokenKind::Keyword(Keyword::Finally)) {
-            // A try-finally handler retains the exception as the pending value;
-            // the subroutine returns to the following rethrow.
-            let catch_target = self.current_ir().ops.len();
-            self.patch_jump(catch_jump, catch_target)?;
-            finally_gosubs.push(self.emit_instruction(Instruction::Gosub(u32::MAX))?);
-            self.emit_instruction(Instruction::Throw)?;
+            // Try-finally without catch: run finally, then rethrow `exc_val`.
+            self.switch_to_block(catch_bb);
+            let rethrow_bb = self.alloc_block_in(outer_region);
+            self.terminate(
+                HirTerminator::Gosub {
+                    target: fin_bb,
+                    ret_var: fin_ret_var,
+                    ret_block: rethrow_bb,
+                },
+                None,
+            );
+            self.switch_to_block(rethrow_bb);
+            self.terminate(HirTerminator::Throw(exc_val), None);
         } else {
             return Err(self.syntax_here("expecting catch or finally"));
         }
 
-        let finally_target = self.current_ir().ops.len();
-        for gosub in finally_gosubs {
-            self.patch_jump(gosub, finally_target)?;
-        }
-
-        // Every call enters with a pending value plus the Gosub return address.
-        self.current_ir_mut().context.stack_depth = entry_depth + 2;
+        // Finally body (or empty stub simplified away when no `finally` was authored).
+        self.switch_to_block(fin_bb);
         if matches!(self.current().kind, TokenKind::Keyword(Keyword::Finally)) {
             self.advance()?;
-            self.push_break_control(BreakControlKind::FinallyBody, None, entry_depth + 2, 2);
+            self.push_break_control(
+                BreakControlKind::FinallyBody,
+                None,
+                BlockId::NONE,
+                BlockId::NONE,
+            );
 
             let saved_eval_ret = if matches!(completion, StatementCompletion::Eval) {
                 let eval_ret = self.eval_ret_local()?;
@@ -718,8 +705,21 @@ impl<'source> Parser<'source> {
                     SyntheticLocalKind::FinallySavedEvalCompletion,
                     &mut self.names,
                 )?;
-                self.emit_instruction(Instruction::GetLocal(eval_ret))?;
-                self.emit_instruction(Instruction::PutLocal(saved))?;
+                let (_, cur_ret) = self.emit_val_op_at(
+                    HirOp::GetLocal {
+                        local: eval_ret,
+                        check: false,
+                    },
+                    None,
+                );
+                self.emit_void_at(
+                    HirOp::PutLocal {
+                        local: saved,
+                        val: cur_ret,
+                        check: false,
+                    },
+                    None,
+                );
                 self.set_eval_ret_undefined()?;
                 Some(saved)
             } else {
@@ -731,24 +731,47 @@ impl<'source> Parser<'source> {
             }
             self.parse_block_statement(completion)?;
             if let Some(saved) = saved_eval_ret {
-                self.emit_instruction(Instruction::GetLocal(saved))?;
-                self.emit_instruction(Instruction::PutLocal(self.eval_ret_local()?))?;
+                let (_, restored) = self.emit_val_op_at(
+                    HirOp::GetLocal {
+                        local: saved,
+                        check: false,
+                    },
+                    None,
+                );
+                let eval_ret = self.eval_ret_local()?;
+                self.emit_void_at(
+                    HirOp::PutLocal {
+                        local: eval_ret,
+                        val: restored,
+                        check: false,
+                    },
+                    None,
+                );
             }
-            self.require_stack_depth(entry_depth + 2, "finally block")?;
             let finally_control = self.pop_break_control()?;
-            if finally_control.kind != BreakControlKind::FinallyBody
-                || !finally_control.finally_gosubs.is_empty()
-            {
+            if finally_control.kind != BreakControlKind::FinallyBody {
                 return Err(Error::internal("finally body control is malformed"));
             }
+            self.terminate(HirTerminator::Ret { ret_var: fin_ret_var }, None);
+        } else {
+            // No `finally` clause: rewrite every `Gosub(fin_bb)` to `Goto(ret_block)`
+            // directly so `try..catch` pays zero `Gosub`/`Ret` overhead.
+            for block in &mut self.current_ir_mut().hir.blocks {
+                if let HirTerminator::Gosub {
+                    target, ret_block, ..
+                } = block.term
+                    && target == fin_bb
+                {
+                    block.term = HirTerminator::Goto {
+                        target: ret_block,
+                        args: VRegRange::EMPTY,
+                    };
+                }
+            }
+            self.terminate(HirTerminator::Unreachable, None);
         }
-        self.emit_instruction(Instruction::Ret)?;
 
-        let end_target = self.current_ir().ops.len();
-        for jump in end_jumps {
-            self.patch_jump(jump, end_target)?;
-        }
-        self.current_ir_mut().context.stack_depth = entry_depth;
+        self.switch_to_block(after_bb);
         self.finish_control_statement();
         Ok(())
     }
@@ -757,74 +780,85 @@ impl<'source> Parser<'source> {
         &mut self,
         completion: StatementCompletion,
     ) -> Result<(), Error> {
-        // QuickJS seeds `emit_source_pos` from the first token before
-        // `js_parse_expr`. A more specific marker emitted by the expression at
-        // the same first opcode wins; otherwise synthetic operations (notably
-        // template concat lookup) inherit this statement-entry position.
-        let expression_start = self.current_ir().ops.len();
+        let start_bb = self.current_block();
+        let expression_start = self.current_ir().hir.blocks[start_bb.index()].ops.len();
         let expression_site = source_offset(self.current().span)?;
         self.parse_expression()?;
-        self.inherit_source_marker_at(expression_start, expression_site)?;
-        match completion {
-            StatementCompletion::Eval => {
-                self.emit_instruction(Instruction::PutLocal(self.eval_ret_local()?))?;
-            }
-            StatementCompletion::Discard => {
-                self.emit_instruction(Instruction::Drop)?;
-            }
+        let val = self.pop_val()?;
+        // Seed first emitted instruction with statement-entry source marker if unset.
+        if let Some(first) = self.current_ir_mut().hir.blocks[start_bb.index()]
+            .ops
+            .get_mut(expression_start)
+            && first.site == HirInsn::NO_SITE
+        {
+            first.site = expression_site.get();
+        }
+        if matches!(completion, StatementCompletion::Eval) {
+            let ret_local = self.eval_ret_local()?;
+            self.emit_void_at(
+                HirOp::PutLocal {
+                    local: ret_local,
+                    val,
+                    check: false,
+                },
+                None,
+            );
         }
         self.consume_statement_terminator()
     }
 
     pub(in crate::engine::compiler) fn set_eval_ret_undefined(&mut self) -> Result<(), Error> {
-        self.emit_instruction(Instruction::Undefined)?;
-        self.emit_instruction(Instruction::PutLocal(self.eval_ret_local()?))?;
+        let ret_local = self.eval_ret_local()?;
+        let (_, undef) = self.emit_val_op_at(HirOp::Undefined, None);
+        self.emit_void_at(
+            HirOp::PutLocal {
+                local: ret_local,
+                val: undef,
+                check: false,
+            },
+            None,
+        );
         Ok(())
-    }
-
-    pub(in crate::engine::compiler) fn eval_ret_local(&self) -> Result<u16, Error> {
-        self.current_ir()
-            .eval_ret_local
-            .ok_or_else(|| Error::internal("eval completion local requested outside a script"))
     }
 
     pub(in crate::engine::compiler) fn parse_return_statement(&mut self) -> Result<(), Error> {
         if self.current_ir().class_initializer_kind == Some(ClassInitializerKind::StaticBlock) {
             return Err(self.syntax_here("return in a static initializer block"));
         }
-        let statement_depth = self.current_ir().context.stack_depth;
+        let saved_region = self.current_region();
         let return_span = self.current().span;
         self.advance()?;
         let has_value = !(self.current().line_terminator_before
             || self.at_eof()
             || self.is_punctuator(Punctuator::Semicolon)
             || self.is_punctuator(Punctuator::RightBrace));
-        if !has_value {
-            self.emit_instruction(Instruction::Undefined)?;
+        let val = if !has_value {
+            self.emit_val_op_at(HirOp::Undefined, None).1
         } else {
             self.parse_expression()?;
-            // QuickJS folds `call; return` to a tail-call opcode and moves the
-            // source marker to the `return` keyword. Preserve that observable
-            // debug site even though this typed VM keeps two instructions.
-            if let Some(SpannedIrOp {
-                op:
-                    IrOp::Bytecode(Instruction::Call(_) | Instruction::CallMethod(_))
-                    | IrOp::TemplateCall { .. },
-                pc_site,
-            }) = self.current_ir_mut().ops.last_mut()
+            let v = self.pop_val()?;
+            // Preserve QuickJS's tail-call source marker on `return f(...)`.
+            let bb = self.current_block();
+            if let Some(last) = self.current_ir_mut().hir.blocks[bb.index()].ops.last_mut()
+                && last.dst == v
+                && matches!(
+                    last.op,
+                    HirOp::Call { .. } | HirOp::CallMethod { .. } | HirOp::TemplateCall { .. }
+                )
             {
-                *pc_site = Some(source_offset(return_span)?);
+                last.site = source_offset(return_span)?.get();
             }
-        }
-        self.emit_return_completion(return_span, has_value)?;
+            v
+        };
+        self.emit_return_completion(val, return_span, has_value)?;
         self.consume_statement_terminator()?;
-        // Parsing continues through unreachable source. Retain the enclosing
-        // statement's marker/discriminant shape just as break/continue do.
-        self.current_ir_mut().context.stack_depth = statement_depth;
+        let dead = self.alloc_block_in(saved_region);
+        self.switch_to_block(dead);
         Ok(())
     }
 
     pub(in crate::engine::compiler) fn parse_throw_statement(&mut self) -> Result<(), Error> {
+        let saved_region = self.current_region();
         let throw_span = self.current().span;
         self.advance()?;
         if self.current().line_terminator_before {
@@ -834,8 +868,12 @@ impl<'source> Parser<'source> {
             ));
         }
         self.parse_expression()?;
-        self.emit_instruction_at(Instruction::Throw, source_offset(throw_span)?)?;
-        self.consume_statement_terminator()
+        let val = self.pop_val()?;
+        self.terminate(HirTerminator::Throw(val), Some(source_offset(throw_span)?));
+        self.consume_statement_terminator()?;
+        let dead = self.alloc_block_in(saved_region);
+        self.switch_to_block(dead);
+        Ok(())
     }
 
     pub(in crate::engine::compiler) fn parse_lexical_statement(&mut self) -> Result<(), Error> {
@@ -894,19 +932,17 @@ impl<'source> Parser<'source> {
                 )?;
 
                 let initializer_span = self.current().span;
-                let initializer_site = if self.consume_punctuator(Punctuator::Equal)? {
+                let (val, initializer_site) = if self.consume_punctuator(Punctuator::Equal)? {
                     let site = source_offset(initializer_span)?;
                     self.parse_assignment()?;
+                    let v = self.pop_val()?;
                     if let Some(definition) = self.take_anonymous_function_definition() {
-                        let name_constant = self.add_constant(IrConstant::Primitive(
+                        let name_constant = self.add_constant(HirConstant::Primitive(
                             Value::String(JsString::try_from_utf8(self.names.name(name))?),
                         ))?;
-                        self.emit_anonymous_set_name(
-                            definition,
-                            Instruction::SetName(name_constant),
-                        )?;
+                        self.emit_anonymous_set_name_fixed(definition, v, name_constant)?;
                     }
-                    site
+                    (v, site)
                 } else {
                     if is_const {
                         return Err(Error::syntax(
@@ -914,14 +950,17 @@ impl<'source> Parser<'source> {
                             self.current().span,
                         ));
                     }
-                    self.emit_instruction(Instruction::Undefined)?;
-                    source_offset(token.span)?
+                    let (_, undef) = self.emit_val_op_at(HirOp::Undefined, None);
+                    (undef, source_offset(token.span)?)
                 };
-                self.emit_identifier_at(
+                let scope = self.current_ir().context.current_scope;
+                self.emit_ident_write(
                     name,
                     token.span,
-                    IdentifierAccess::Initialize,
-                    initializer_site,
+                    scope,
+                    IdentAccess::Initialize,
+                    val,
+                    Some(initializer_site),
                 )?;
             }
 
@@ -975,58 +1014,23 @@ impl<'source> Parser<'source> {
 
                 let initializer_span = self.current().span;
                 if self.consume_punctuator(Punctuator::Equal)? {
-                    let initializer_scope = self.current_ir().context.current_scope;
-                    let object_environment = self
-                        .parser_scope_has_authored_with(self.current_function, initializer_scope)?;
-                    let reference_span = if object_environment {
-                        Some(self.current_ir_mut().operands.add_span(token.span)?)
-                    } else {
-                        None
-                    };
-                    if object_environment {
-                        self.emit_at(
-                            IrOp::IdentifierReference {
-                                name,
-                                span: reference_span.expect("object environment span"),
-                                scope: initializer_scope,
-                                access: IdentifierReferenceAccess::Prepare,
-                            },
-                            source_offset(token.span)?,
-                        )?;
-                    }
+                    let scope = self.current_ir().context.current_scope;
                     self.parse_assignment()?;
+                    let val = self.pop_val()?;
                     if let Some(definition) = self.take_anonymous_function_definition() {
-                        // QuickJS emits a dummy OP_set_name after an anonymous
-                        // closure and rewrites its atom when NamedEvaluation
-                        // applies to this initializer. Keep that contextual name
-                        // separate from the child bytecode's intrinsic func_name.
-                        let name_constant = self.add_constant(IrConstant::Primitive(
+                        let name_constant = self.add_constant(HirConstant::Primitive(
                             Value::String(JsString::try_from_utf8(self.names.name(name))?),
                         ))?;
-                        self.emit_anonymous_set_name(
-                            definition,
-                            Instruction::SetName(name_constant),
-                        )?;
+                        self.emit_anonymous_set_name_fixed(definition, val, name_constant)?;
                     }
-                    if object_environment {
-                        self.emit_at(
-                            IrOp::IdentifierReference {
-                                name,
-                                span: reference_span.expect("object environment span"),
-                                scope: initializer_scope,
-                                access: IdentifierReferenceAccess::Set,
-                            },
-                            source_offset(initializer_span)?,
-                        )?;
-                        self.emit_instruction(Instruction::Drop)?;
-                    } else {
-                        self.emit_identifier_at(
-                            name,
-                            token.span,
-                            IdentifierAccess::Put,
-                            source_offset(initializer_span)?,
-                        )?;
-                    }
+                    self.emit_ident_write(
+                        name,
+                        token.span,
+                        scope,
+                        IdentAccess::Put,
+                        val,
+                        Some(source_offset(initializer_span)?),
+                    )?;
                 }
             }
 

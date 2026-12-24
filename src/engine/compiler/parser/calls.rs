@@ -1,94 +1,104 @@
-//! Call, constructor, super and import expression grammar.
+//! Call, constructor, super and import expression grammar emitting Register HIR.
 
 use crate::engine::api::error::Error;
-use crate::engine::code::bytecode::ApplyKind;
-use crate::engine::code::bytecode::Instruction;
-use crate::engine::code::function::metadata::EvalKind;
 use crate::engine::compiler::MAX_CALL_ARGUMENTS;
-use crate::engine::compiler::lexer::Punctuator;
-use crate::engine::compiler::lexer::Span;
-use crate::engine::compiler::lexer::TokenKind;
-use crate::engine::compiler::model::ir::CallArguments;
-use crate::engine::compiler::model::ir::IdentifierAccess;
-use crate::engine::compiler::model::ir::IrConstant;
-use crate::engine::compiler::model::ir::IrOp;
-use crate::engine::compiler::model::ir::function::FunctionKind;
-use crate::engine::compiler::parser::context::Parser;
+use crate::engine::compiler::hir::{
+    EvalKind, FunctionKind, HirConstant, HirOp, IdentAccess, UnaryOp, VReg,
+};
+use crate::engine::compiler::lexer::{Punctuator, Span, TokenKind};
+use crate::engine::compiler::parser::context::{MemberReference, Parser, PendingMemberRef};
 use crate::engine::compiler::parser::diagnostics::source_offset;
-use crate::engine::compiler::pseudo_binding::ACTIVE_FUNCTION_LOCAL_NAME;
-use crate::engine::compiler::pseudo_binding::HOME_OBJECT_LOCAL_NAME;
-use crate::engine::compiler::pseudo_binding::NEW_TARGET_LOCAL_NAME;
-use crate::engine::compiler::pseudo_binding::THIS_LOCAL_NAME;
+use crate::engine::compiler::pseudo_binding::{
+    ACTIVE_FUNCTION_LOCAL_NAME, HOME_OBJECT_LOCAL_NAME, NEW_TARGET_LOCAL_NAME, THIS_LOCAL_NAME,
+};
 use crate::engine::compiler::stack_guard::ParserStackFrame;
 use crate::engine::value::PrimitiveValue as Value;
 
+pub(in crate::engine::compiler) enum ParsedCallArgs {
+    Fixed(Vec<VReg>),
+    Spread(VReg),
+}
+
 impl<'source> Parser<'source> {
-    /// Parse the contents of an already-consumed call/construct `(`.
-    ///
-    /// This mirrors QuickJS's two-phase lowering. Fixed arguments remain
-    /// directly on the operand stack. The first spread converts the fixed
-    /// prefix into a fresh dense Array plus a dynamic index; subsequent
-    /// values use `DefineArrayEl` and subsequent spreads use `Append`.
+    /// Parse the contents of an already-consumed `(`.
     pub(in crate::engine::compiler) fn parse_call_arguments(
         &mut self,
-    ) -> Result<CallArguments, Error> {
+    ) -> Result<ParsedCallArgs, Error> {
         self.parse_recursion(
             ParserStackFrame::CallArguments,
             Self::parse_call_arguments_inner,
         )
     }
 
-    fn parse_call_arguments_inner(&mut self) -> Result<CallArguments, Error> {
-        let mut argument_count = 0_usize;
+    fn parse_call_arguments_inner(&mut self) -> Result<ParsedCallArgs, Error> {
+        let mut args: Vec<VReg> = Vec::new();
         while !self.is_punctuator(Punctuator::RightParen) {
-            // QuickJS accepts 65,535 encoded fixed arguments and only rejects
-            // the next parser iteration. If that next token is `...`, the
-            // guard still wins before spread lowering begins.
-            if argument_count >= MAX_CALL_ARGUMENTS {
+            if args.len() >= MAX_CALL_ARGUMENTS {
                 return Err(self.syntax_here("Too many call arguments"));
             }
             if self.is_punctuator(Punctuator::Ellipsis) {
                 break;
             }
-            // Call arguments use AssignmentExpression with `in` enabled,
-            // even when the surrounding expression is a classic-for NoIn
-            // initializer.
             self.parse_assignment_allow_in()?;
-            argument_count += 1;
+            let v = self.pop_val()?;
+            args.push(v);
             if self.is_punctuator(Punctuator::RightParen) {
                 break;
             }
-            // A trailing comma advances directly to `)` and ends the loop.
             self.expect_punctuator(Punctuator::Comma)?;
         }
 
         if !self.is_punctuator(Punctuator::Ellipsis) {
             self.expect_punctuator(Punctuator::RightParen)?;
-            return u16::try_from(argument_count)
-                .map(CallArguments::Fixed)
-                .map_err(|_| Error::internal("call argument count escaped the parser limit"));
+            return Ok(ParsedCallArgs::Fixed(args));
         }
 
-        let prefix = u16::try_from(argument_count)
-            .map_err(|_| Error::internal("spread argument prefix escaped the parser limit"))?;
-        self.emit_instruction(Instruction::ArrayFrom(prefix))?;
-        self.emit_instruction(Instruction::PushI32(
-            i32::try_from(argument_count)
-                .map_err(|_| Error::internal("spread argument index does not fit i32"))?,
-        ))?;
+        // Convert fixed prefix into a dense array and append remaining elements/spreads.
+        let prefix_len = args.len();
+        self.record_compat_extra(prefix_len + 2);
+        let range = self.current_ir_mut().hir.push_args(&args);
+        let (_, arr) = self.emit_val_op_at(HirOp::NewArray(range), None);
+        let (_, mut cur_idx) = self.emit_val_op_at(
+            HirOp::ConstInt(
+                i32::try_from(prefix_len)
+                    .map_err(|_| Error::internal("spread argument index does not fit i32"))?,
+            ),
+            None,
+        );
 
-        // Once spread lowering begins, QuickJS no longer applies the encoded
-        // fixed-call u16 count guard: the runtime Array length guard is the
-        // authoritative 65,534-argument boundary.
         while !self.is_punctuator(Punctuator::RightParen) {
             if self.is_punctuator(Punctuator::Ellipsis) {
                 self.advance_expression_start()?;
                 self.parse_assignment_allow_in()?;
-                self.emit_instruction(Instruction::Append)?;
+                let src = self.pop_val()?;
+                let (_, next_idx) = self.emit_val_op_at(
+                    HirOp::AppendSpread {
+                        arr,
+                        idx: cur_idx,
+                        src,
+                    },
+                    None,
+                );
+                cur_idx = next_idx;
             } else {
                 self.parse_assignment_allow_in()?;
-                self.emit_instruction(Instruction::DefineArrayEl)?;
-                self.emit_instruction(Instruction::Inc)?;
+                let val = self.pop_val()?;
+                self.emit_void_at(
+                    HirOp::DefineElem {
+                        obj: arr,
+                        key: cur_idx,
+                        val,
+                    },
+                    None,
+                );
+                let (_, next_idx) = self.emit_val_op_at(
+                    HirOp::Unary {
+                        op: UnaryOp::Inc,
+                        src: cur_idx,
+                    },
+                    None,
+                );
+                cur_idx = next_idx;
             }
             if self.is_punctuator(Punctuator::RightParen) {
                 break;
@@ -96,8 +106,7 @@ impl<'source> Parser<'source> {
             self.expect_punctuator(Punctuator::Comma)?;
         }
         self.expect_punctuator(Punctuator::RightParen)?;
-        self.emit_instruction(Instruction::Drop)?;
-        Ok(CallArguments::Spread)
+        Ok(ParsedCallArgs::Spread(arr))
     }
 
     pub(in crate::engine::compiler) fn parse_new_expression(&mut self) -> Result<(), Error> {
@@ -121,27 +130,26 @@ impl<'source> Parser<'source> {
                 ));
             }
             self.advance()?;
-            if matches!(
-                self.current_ir().kind,
-                FunctionKind::Arrow | FunctionKind::Eval(EvalKind::Direct)
-            ) {
-                self.emit_identifier(
-                    self.pseudo_name(NEW_TARGET_LOCAL_NAME),
+            if matches!(self.current_ir().kind, FunctionKind::Arrow) {
+                let name = self.pseudo_name(NEW_TARGET_LOCAL_NAME);
+                let scope = self.current_ir().context.current_scope;
+                let (_, dst) = self.emit_unresolved_ident(
+                    name,
                     new_span,
-                    IdentifierAccess::Get,
+                    scope,
+                    IdentAccess::Get,
+                    VReg::NONE,
+                    VReg::NONE,
+                    None,
                 )?;
+                self.push_val(dst);
             } else {
-                self.emit_instruction(Instruction::PushNewTarget)?;
+                self.emit_push_at(HirOp::NewTarget, None);
             }
             self.anonymous_function_definition = None;
             return Ok(());
         }
 
-        // QuickJS parses the constructor head with calls disabled but member
-        // suffixes enabled. The following `(` therefore belongs to this `new`,
-        // while calls after the completed construction remain postfix calls.
-        // Charge after the `new` keyword (and the `new.target` branch above)
-        // so the overflow is reported at the constructor token like pinned.
         let weight = self.enter_recursion(ParserStackFrame::NewWithoutArguments)?;
         let result = self.parse_new_constructor_tail();
         if result.is_ok() {
@@ -164,7 +172,7 @@ impl<'source> Parser<'source> {
             }
             break;
         }
-        self.emit_instruction(Instruction::Dup)?;
+        let callee = self.pop_val()?;
         let no_arguments_span = self.current().span;
         let (arguments, construct_span) = if self.is_punctuator(Punctuator::LeftParen) {
             let call_span = self.current().span;
@@ -177,34 +185,36 @@ impl<'source> Parser<'source> {
                 call_span,
             )
         } else {
-            (CallArguments::Fixed(0), no_arguments_span)
+            (ParsedCallArgs::Fixed(Vec::new()), no_arguments_span)
         };
+        let site = Some(source_offset(construct_span)?);
         match arguments {
-            CallArguments::Fixed(argument_count) => {
-                self.emit_instruction_at(
-                    Instruction::Construct(argument_count),
-                    source_offset(construct_span)?,
-                )?;
+            ParsedCallArgs::Fixed(args) => {
+                // QuickJS compat depth: callee + new_target + args
+                self.record_compat_extra(2 + args.len());
+                let mut packed = Vec::with_capacity(1 + args.len());
+                packed.push(callee); // new.target == callee
+                packed.extend_from_slice(&args);
+                let range = self.current_ir_mut().hir.push_args(&packed);
+                self.emit_push_at(HirOp::Construct { callee, args: range }, site);
             }
-            CallArguments::Spread => {
-                // QuickJS emits this permutation for the shared
-                // `object, function, array` apply ABI. For ordinary `new`,
-                // object and function are the same value produced by `Dup`.
-                self.emit_instruction(Instruction::Perm3)?;
-                self.emit_instruction_at(
-                    Instruction::Apply(ApplyKind::Construct),
-                    source_offset(construct_span)?,
-                )?;
+            ParsedCallArgs::Spread(args_arr) => {
+                self.record_compat_extra(3);
+                self.emit_push_at(
+                    HirOp::ConstructSpread {
+                        callee,
+                        new_target: callee,
+                        args_arr,
+                    },
+                    site,
+                );
             }
         }
         self.anonymous_function_definition = None;
+        self.clear_tail_refs();
         Ok(())
     }
 
-    /// Parse the ObjectLiteral-method SuperProperty subset with the same
-    /// operand order as QuickJS: lexical `this` and HomeObject are fixed
-    /// before a computed key expression begins. Arrows relay both authenticated
-    /// pseudo bindings through ordinary closure slots.
     pub(in crate::engine::compiler) fn parse_super_property(
         &mut self,
         super_span: Span,
@@ -217,59 +227,95 @@ impl<'source> Parser<'source> {
                 );
             }
             let call_span = self.current().span;
-            // Match QuickJS's `this_active_func; get_super; new.target`
-            // sequence before argument evaluation. A parameter expression may
-            // mutate the derived constructor's [[Prototype]], but that mutation
-            // affects only a later super() call.
-            self.emit_identifier(
-                self.pseudo_name(ACTIVE_FUNCTION_LOCAL_NAME),
+            let scope = self.current_ir().context.current_scope;
+            let active_name = self.pseudo_name(ACTIVE_FUNCTION_LOCAL_NAME);
+            let (_, active_fn) = self.emit_unresolved_ident(
+                active_name,
                 super_span,
-                IdentifierAccess::Get,
+                scope,
+                IdentAccess::Get,
+                VReg::NONE,
+                VReg::NONE,
+                None,
             )?;
-            self.emit_instruction(Instruction::GetSuper)?;
-            self.emit_identifier(
-                self.pseudo_name(NEW_TARGET_LOCAL_NAME),
+            let (_, super_ctor) = self.emit_val_op_at(HirOp::GetSuper(active_fn), None);
+            let nt_name = self.pseudo_name(NEW_TARGET_LOCAL_NAME);
+            let (_, new_target) = self.emit_unresolved_ident(
+                nt_name,
                 super_span,
-                IdentifierAccess::Get,
+                scope,
+                IdentAccess::Get,
+                VReg::NONE,
+                VReg::NONE,
+                None,
             )?;
-            self.emit_instruction(Instruction::MarkSuperCall)?;
             self.advance()?;
             let arguments = self.parse_call_arguments()?;
-            match arguments {
-                CallArguments::Fixed(argument_count) => {
-                    self.emit_instruction_at(
-                        Instruction::ConstructSuper(argument_count),
-                        source_offset(call_span)?,
-                    )?;
+            let call_site = Some(source_offset(call_span)?);
+            let (_, constructed) = match arguments {
+                ParsedCallArgs::Fixed(args) => {
+                    self.record_compat_extra(2 + args.len());
+                    let mut packed = Vec::with_capacity(1 + args.len());
+                    packed.push(new_target);
+                    packed.extend_from_slice(&args);
+                    let range = self.current_ir_mut().hir.push_args(&packed);
+                    self.emit_val_op_at(
+                        HirOp::Construct {
+                            callee: super_ctor,
+                            args: range,
+                        },
+                        call_site,
+                    )
                 }
-                CallArguments::Spread => {
-                    self.emit_instruction_at(Instruction::ApplySuper, source_offset(call_span)?)?;
+                ParsedCallArgs::Spread(args_arr) => {
+                    self.record_compat_extra(3);
+                    self.emit_val_op_at(
+                        HirOp::ConstructSpread {
+                            callee: super_ctor,
+                            new_target,
+                            args_arr,
+                        },
+                        call_site,
+                    )
                 }
-            }
-            self.emit_instruction(Instruction::Dup)?;
-            self.emit_identifier(
-                self.pseudo_name(THIS_LOCAL_NAME),
+            };
+            let this_name = self.pseudo_name(THIS_LOCAL_NAME);
+            self.emit_ident_write(
+                this_name,
                 super_span,
-                IdentifierAccess::InitializeDerivedThis,
+                scope,
+                IdentAccess::InitializeDerivedThis,
+                constructed,
+                None,
             )?;
-            self.emit_identifier(
-                self.pseudo_name(ACTIVE_FUNCTION_LOCAL_NAME),
+            let (_, active_fn2) = self.emit_unresolved_ident(
+                active_name,
                 super_span,
-                IdentifierAccess::Get,
+                scope,
+                IdentAccess::Get,
+                VReg::NONE,
+                VReg::NONE,
+                None,
             )?;
-            self.emit_instruction(Instruction::CallClassInstanceInitializer)?;
+            self.emit_void_at(
+                HirOp::InitFields {
+                    recv: constructed,
+                    ctor: active_fn2,
+                },
+                None,
+            );
+            self.push_val(constructed);
             self.anonymous_function_definition = None;
+            self.clear_tail_refs();
             return Ok(());
         }
-        // QuickJS reports both `super` errors after advancing past the
-        // keyword, at the token that follows it.
+
         if !matches!(
             self.current().kind,
             TokenKind::Punctuator(Punctuator::Dot | Punctuator::LeftBracket)
         ) {
             return Err(Error::syntax("invalid use of 'super'", self.current().span));
         }
-
         if !self.current_ir().super_allowed {
             return Err(Error::syntax(
                 "'super' is only valid in a method",
@@ -277,20 +323,31 @@ impl<'source> Parser<'source> {
             ));
         }
 
-        self.emit_identifier(
-            self.pseudo_name(THIS_LOCAL_NAME),
+        let scope = self.current_ir().context.current_scope;
+        let this_name = self.pseudo_name(THIS_LOCAL_NAME);
+        let (_, recv) = self.emit_unresolved_ident(
+            this_name,
             super_span,
-            IdentifierAccess::Get,
+            scope,
+            IdentAccess::Get,
+            VReg::NONE,
+            VReg::NONE,
+            None,
         )?;
-        self.emit_identifier(
-            self.pseudo_name(HOME_OBJECT_LOCAL_NAME),
+        let home_name = self.pseudo_name(HOME_OBJECT_LOCAL_NAME);
+        let (_, home) = self.emit_unresolved_ident(
+            home_name,
             super_span,
-            IdentifierAccess::Get,
+            scope,
+            IdentAccess::Get,
+            VReg::NONE,
+            VReg::NONE,
+            None,
         )?;
-        self.emit_instruction(Instruction::GetSuper)?;
+        let (_, base) = self.emit_val_op_at(HirOp::GetSuper(home), None);
 
         let member_span = self.current().span;
-        if self.is_punctuator(Punctuator::Dot) {
+        let key = if self.is_punctuator(Punctuator::Dot) {
             self.advance()?;
             let token = *self.current();
             let name = match token.kind {
@@ -306,21 +363,33 @@ impl<'source> Parser<'source> {
             };
             self.advance()?;
             let value = self.names.js_string(name)?;
-            let key = self.add_constant(IrConstant::Primitive(Value::String(value)))?;
-            self.emit(IrOp::PushConstant(key))?;
+            let key_const = self.add_constant(HirConstant::Primitive(Value::String(value)))?;
+            self.emit_val_op_at(HirOp::Const(key_const), None).1
         } else {
             self.advance_expression_start()?;
             self.parse_expression()?;
             self.expect_punctuator(Punctuator::RightBracket)?;
-        }
-        let operation =
-            self.emit_instruction_at(Instruction::GetSuperValue, source_offset(member_span)?)?;
-        self.current_ir_mut().context.last_member_reference = Some(operation);
+            self.pop_val()?
+        };
+        let site = source_offset(member_span)?;
+        let bb = self.current_block();
+        let (insn_index, result) =
+            self.emit_push_at(HirOp::GetSuperValue { recv, base, key }, Some(site));
+        self.set_last_member_ref(PendingMemberRef {
+            block: bb,
+            insn_index,
+            result,
+            kind: MemberReference::Super {
+                recv,
+                base,
+                key,
+                site,
+            },
+        });
         self.anonymous_function_definition = None;
         Ok(())
     }
 
-    /// Parse and lower the Script/Eval import-expression grammar.
     pub(in crate::engine::compiler) fn parse_import_expression(
         &mut self,
         import_span: Span,
@@ -342,14 +411,12 @@ impl<'source> Parser<'source> {
             }
             self.advance()?;
             self.ensure_module_import_meta_binding()?;
-            let span = self.current_ir_mut().operands.add_span(import_span)?;
-            self.emit_at(
-                IrOp::ImportMeta {
-                    span,
-                    scope: self.current_ir().context.current_scope,
-                },
-                source_offset(import_span)?,
-            )?;
+            let span = self.current_ir_mut().hir.cold.add_span(import_span)?;
+            let scope = self.current_ir().context.current_scope;
+            self.emit_push_at(
+                HirOp::ImportMeta { span, scope },
+                Some(source_offset(import_span)?),
+            );
             self.anonymous_function_definition = None;
             return Ok(());
         }
@@ -359,9 +426,6 @@ impl<'source> Parser<'source> {
             return Err(self.syntax_here("invalid use of 'import()'"));
         }
 
-        // Charge after `import(` so the overflow is reported at the operand
-        // token like pinned's next_token, then release across the argument
-        // list and closing paren.
         let weight = self.enter_recursion(ParserStackFrame::DynamicImport)?;
         let result = self.parse_import_arguments(import_span);
         if result.is_ok() {
@@ -371,27 +435,28 @@ impl<'source> Parser<'source> {
     }
 
     fn parse_import_arguments(&mut self, import_span: Span) -> Result<(), Error> {
-        // ImportCall accepts one required AssignmentExpression and at most one
-        // options AssignmentExpression. Spread is not part of this grammar;
-        // ordinary expression parsing therefore supplies QuickJS's exact
-        // unexpected-token diagnostics for `import()` and `import(...x)`.
         self.parse_assignment_allow_in()?;
-        if self.is_punctuator(Punctuator::Comma) {
+        let spec = self.pop_val()?;
+        let opts = if self.is_punctuator(Punctuator::Comma) {
             self.advance()?;
             if !self.is_punctuator(Punctuator::RightParen) {
                 self.parse_assignment_allow_in()?;
+                let v = self.pop_val()?;
                 if self.is_punctuator(Punctuator::Comma) {
                     self.advance()?;
                 }
+                v
             } else {
-                self.emit_instruction(Instruction::Undefined)?;
+                self.emit_val_op_at(HirOp::Undefined, None).1
             }
         } else {
-            self.emit_instruction(Instruction::Undefined)?;
-        }
+            self.emit_val_op_at(HirOp::Undefined, None).1
+        };
         self.expect_punctuator(Punctuator::RightParen)?;
-
-        self.emit_instruction_at(Instruction::Import, source_offset(import_span)?)?;
+        self.emit_push_at(
+            HirOp::ImportCall { spec, opts },
+            Some(source_offset(import_span)?),
+        );
         self.anonymous_function_definition = None;
         Ok(())
     }
