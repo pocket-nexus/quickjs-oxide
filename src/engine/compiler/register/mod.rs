@@ -480,6 +480,7 @@ struct LowerScratch {
     stack: Vec<Entry>,
     name_keys: Vec<Option<PropertyKey>>,
     local_keys: Vec<Option<PropertyKey>>,
+    positions: oxide_core::bytecode::SourcePositionsBuilder,
 }
 
 /// Where a function's locals and temporaries live. The window of 256
@@ -3695,7 +3696,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                     converted
                 }
             });
-        let positions = self.positions(self.builder.pc() as usize);
+        let positions = self.positions(self.builder.pc() as usize)?;
         self.builder.mark_back_edges();
         let mut unit = self.builder.finish(UnitLayout {
             register_count,
@@ -3750,19 +3751,22 @@ impl<'a, 'c> Lowerer<'a, 'c> {
 
     /// The source position of each emitted instruction, from the front
     /// end's table for the instruction it lowers, one entry per change.
-    fn positions(&self, len: usize) -> Box<[oxide_core::bytecode::SourcePosition]> {
+    fn positions(
+        &mut self,
+        len: usize,
+    ) -> Result<oxide_core::bytecode::SourcePositions, LowerError> {
         let Some(table) = self
             .function
             .debug()
             .and_then(|debug| debug.pc2line.as_ref())
         else {
-            return Box::new([]);
+            return Ok(oxide_core::bytecode::SourcePositions::empty());
         };
         // The entries are sorted by pc and the origins rise but for the
         // stubs at the end: walk forward, and search again on a step back.
         let entries = &table.entries;
-        let mut positions: Vec<oxide_core::bytecode::SourcePosition> =
-            Vec::with_capacity(entries.len() + 1);
+        let builder = &mut self.tree.lowering.positions;
+        builder.clear();
         let mut after = 0;
         let mut previous = 0;
         for (pc, &origin) in self.origins.iter().take(len).enumerate() {
@@ -3781,19 +3785,23 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             let Some((line, column)) = position.one_based() else {
                 continue;
             };
-            if positions
+            if builder
                 .last()
                 .is_some_and(|last| (last.line, last.column) == (line, column))
             {
                 continue;
             }
-            positions.push(oxide_core::bytecode::SourcePosition {
-                pc: pc as u32,
-                line,
-                column,
-            });
+            builder
+                .try_push(oxide_core::bytecode::SourcePosition {
+                    pc: pc as u32,
+                    line,
+                    column,
+                })
+                .map_err(|error| LowerError::Internal(error.to_string()))?;
         }
-        positions.into()
+        builder
+            .try_finish()
+            .map_err(|error| LowerError::Internal(error.to_string()))
     }
 
     fn captures(&self, parent: Option<Layout>) -> Result<Vec<Capture>, LowerError> {

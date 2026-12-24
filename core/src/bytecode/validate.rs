@@ -97,11 +97,10 @@ pub fn validate<'a>(
     if unit.has(flags::ARROW) && unit.has(flags::CONSTRUCTOR) {
         return fail(None, E::Flags);
     }
-    let positions = unit.positions();
-    if positions.windows(2).any(|pair| pair[0].pc >= pair[1].pc)
-        || positions
-            .last()
-            .is_some_and(|last| last.pc as usize >= unit.code.len())
+    if unit
+        .positions()
+        .last_pc()
+        .is_some_and(|last_pc| last_pc as usize >= unit.code.len())
     {
         return fail(None, E::LineTable);
     }

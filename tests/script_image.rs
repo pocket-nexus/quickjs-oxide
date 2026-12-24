@@ -131,6 +131,110 @@ fn compact_positions_preserve_the_source_backtrace() {
     assert_eq!(image_trace, source_trace);
 }
 
+#[test]
+fn checkpointed_positions_preserve_backtraces_across_source_image_and_dynamic_eval() {
+    use oxide_core::bytecode::image::encode_script;
+    use quickjs_oxide::engine::api::image::{compile_script_for_runtime, install_dynamic_compiler};
+    use std::fmt::Write;
+
+    let mut source = String::from("function big(target) {\n  let s = 0;\n");
+    // Emit > 180 lines so the function spans multiple 64-entry checkpoints,
+    // including same-line expressions, backward loop edges, and try/catch.
+    for i in 0..180 {
+        writeln!(
+            source,
+            "  if (target === {i}) throw new Error('at-{i}'); s += ({i} + 1) * 2 - 1;"
+        )
+        .unwrap();
+    }
+    source.push_str(
+        "  try { for (let k = 0; k < 2; k++) { if (target === 999) throw new Error('loop'); } }\n\
+         catch (e) { throw e; }\n\
+         return s;\n\
+         }\n\
+         function probe(t) { try { big(t); } catch (e) { return e.stack; } }\n\
+         [probe(0), probe(31), probe(63), probe(64), probe(65), probe(127), probe(128), probe(179), probe(999)].join('\\n---\\n');\n",
+    );
+
+    let image = compile_script_image(source.as_bytes(), "big.js").unwrap();
+
+    // 1. Direct source compilation.
+    let mut src_rt = Runtime::new(RuntimeOptions::default()).unwrap();
+    let src_script = compile_script_for_runtime(&mut src_rt, source.as_bytes(), "big.js").unwrap();
+    let big_unit = src_rt
+        .code()
+        .units()
+        .find(|(_, u)| &*u.debug_name == "big")
+        .map(|(_, u)| u)
+        .expect("big unit");
+    assert!(big_unit.positions().checkpoint_count() >= 4);
+    assert!(big_unit.positions().encoded_bytes() < big_unit.positions().len() * 4);
+    let src_val = src_rt.run_script(src_script).unwrap();
+    let src_out = src_rt
+        .heap()
+        .string_text(src_val.as_string().expect("trace string"));
+
+    // 2. Portable image load + lossless re-encode.
+    let mut img_rt = Runtime::new(RuntimeOptions::default()).unwrap();
+    let img_script = img_rt.load_image(&image).unwrap();
+    let reencoded = encode_script(&img_rt, img_script).unwrap();
+    assert_eq!(reencoded, image);
+    let img_val = img_rt.run_script(img_script).unwrap();
+    let img_out = img_rt
+        .heap()
+        .string_text(img_val.as_string().expect("trace string"));
+    assert_eq!(img_out, src_out);
+
+    // Check exact line numbers for early, checkpoint-boundary, late, and loop throws.
+    // Line 1: `function big(target) {`, line 2: `  let s = 0;`, line 3 + i: `if (target === i) ...`
+    for i in [0, 31, 63, 64, 65, 127, 128, 179] {
+        let expected_line = 3 + i;
+        assert!(
+            src_out.contains(&format!("at big (big.js:{expected_line}:")),
+            "missing line {expected_line} for target={i} in:\n{src_out}"
+        );
+    }
+    assert!(
+        src_out.contains("at big (big.js:183:"),
+        "missing loop throw line 183 in:\n{src_out}"
+    );
+
+    // 3. Dynamic eval with checkpointed positions + GC cleanup accounting.
+    let mut dyn_rt = Runtime::new(RuntimeOptions::default()).unwrap();
+    install_dynamic_compiler(&mut dyn_rt);
+    let eval_src = format!("eval({})", serde_escape_js(&source));
+    let dyn_script =
+        compile_script_for_runtime(&mut dyn_rt, eval_src.as_bytes(), "driver.js").unwrap();
+    let dyn_val = dyn_rt.run_script(dyn_script).unwrap();
+    let dyn_out = dyn_rt
+        .heap()
+        .string_text(dyn_val.as_string().expect("trace string"));
+    assert!(dyn_out.contains("at big (<input>:67:"));
+    assert!(dyn_out.contains("at big (<input>:183:"));
+    dyn_rt.run_gc();
+    dyn_rt.heap_mut().verify();
+    assert_eq!(
+        dyn_rt.memory_report().reserved_bytes(),
+        dyn_rt.heap().bytes()
+    );
+}
+
+fn serde_escape_js(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn run_in(runtime: &mut Runtime, bytes: &[u8]) -> Value {
     let script = runtime.load_image(bytes).unwrap();
     runtime.run_script(script).unwrap()

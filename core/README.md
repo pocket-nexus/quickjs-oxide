@@ -422,6 +422,7 @@ and caches.
   prototype's `name`, then its `constructor`'s) without running
   JavaScript.
 - Errors get `stack` at construction, from the frame table and the unit's
-  sparse `positions` table (a line and column from an instruction on), which
-  the lowering derives from the front end's pc-to-source table. A JSON
-  module's syntax error carries its position in the module.
+  compact `positions` table (`bytecode::SourcePositions`: inline delta bytes
+  for small tables, and 64-entry absolute checkpoints plus deltas for larger
+  ones), which the lowering derives from the front end's pc-to-source table.
+  A JSON module's syntax error carries its position in the module.

@@ -14,6 +14,7 @@ pub(crate) mod call_plan;
 pub mod disasm;
 pub mod image;
 pub mod opcode;
+pub mod positions;
 #[cfg(feature = "static-code")]
 mod static_code;
 pub mod validate;
@@ -24,6 +25,10 @@ use core::fmt;
 pub use self::builder::CodeBuilder;
 pub use self::disasm::disassemble;
 pub use self::opcode::{Format, Opcode};
+pub use self::positions::{
+    PositionTableError, SourcePosition, SourcePositions, SourcePositionsBuilder,
+    SourcePositionsIter,
+};
 #[cfg(feature = "static-code")]
 pub use self::static_code::Instructions;
 pub use self::validate::{ValidateError, ValidateErrorKind};
@@ -214,10 +219,10 @@ pub struct UnitMetadata {
     pub handlers: Box<[Handler]>,
     /// The script or module the function belongs to, for `import()`.
     pub filename: Option<alloc::rc::Rc<str>>,
-    /// Where the instructions came from, sorted by `pc`: each entry holds
-    /// for its instruction and the ones after it up to the next. Empty when
-    /// the producer recorded none.
-    pub positions: Box<[SourcePosition]>,
+    /// Where the instructions came from, sorted strictly by `pc`: each entry
+    /// holds for its instruction and the ones after it up to the next. Empty
+    /// when the producer recorded none.
+    pub positions: SourcePositions,
     /// The one-based line and column of the function's definition, for
     /// `Function.prototype.lineNumber` and `columnNumber`.
     pub definition: Option<(u32, u32)>,
@@ -235,14 +240,6 @@ pub struct UnitMetadata {
     pub atoms: Box<[crate::value::StringId]>,
 }
 
-/// A one-based source line and column, from instruction `pc` on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SourcePosition {
-    pub pc: u32,
-    pub line: u32,
-    pub column: u32,
-}
-
 impl UnitMetadata {
     fn into_optional(self) -> Option<Box<Self>> {
         (!self.handlers.is_empty()
@@ -258,7 +255,7 @@ impl UnitMetadata {
     fn bytes(&self) -> usize {
         size_of::<Self>()
             + core::mem::size_of_val(&*self.handlers)
-            + core::mem::size_of_val(&*self.positions)
+            + self.positions.heap_bytes()
             + self.source.as_ref().map_or(0, |source| source.len())
             + core::mem::size_of_val(&*self.direct_eval_sites)
             + core::mem::size_of_val(&*self.atoms)
@@ -325,16 +322,14 @@ impl CodeUnit {
         self.metadata().map_or(&[], |m| &m.handlers)
     }
 
-    pub fn positions(&self) -> &[SourcePosition] {
-        self.metadata().map_or(&[], |m| &m.positions)
+    pub fn positions(&self) -> &SourcePositions {
+        static EMPTY: SourcePositions = SourcePositions::empty();
+        self.metadata().map_or(&EMPTY, |m| &m.positions)
     }
 
     /// The line and column of the last position at or before `pc`.
     pub fn position(&self, pc: u32) -> Option<(u32, u32)> {
-        let positions = self.positions();
-        let after = positions.partition_point(|entry| entry.pc <= pc);
-        let entry = positions[..after].last()?;
-        Some((entry.line, entry.column))
+        self.positions().position(pc)
     }
 
     pub fn filename(&self) -> Option<&str> {

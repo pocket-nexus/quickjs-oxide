@@ -42,7 +42,7 @@ fn instruction_is_eight_bytes() {
 
 #[test]
 fn a_name_does_not_require_the_optional_code_tables() {
-    use oxide_core::bytecode::{SourcePosition, UnitMetadata};
+    use oxide_core::bytecode::{SourcePosition, SourcePositions, UnitMetadata};
 
     let mut builder = CodeBuilder::new();
     builder.op(Opcode::ReturnUndefined);
@@ -60,16 +60,29 @@ fn a_name_does_not_require_the_optional_code_tables() {
     assert!(code.atoms().is_empty());
     assert!(code.metadata().is_none());
 
-    code.metadata_mut().positions = Box::new([SourcePosition {
+    code.metadata_mut().positions = SourcePositions::try_from_entries(&[SourcePosition {
         pc: 0,
         line: 2,
         column: 3,
-    }]);
+    }])
+    .unwrap();
     assert_eq!(code.position(0), Some((2, 3)));
-    assert_eq!(
-        code.bytes(),
-        bytes + size_of::<UnitMetadata>() + size_of::<SourcePosition>()
-    );
+    assert_eq!(code.positions().heap_bytes(), 0);
+    assert!(code.positions().encoded_bytes() > 0);
+    assert_eq!(code.bytes(), bytes + size_of::<UnitMetadata>());
+
+    let many: Vec<_> = (0..100u32)
+        .map(|i| SourcePosition {
+            pc: i,
+            line: i + 1,
+            column: 1,
+        })
+        .collect();
+    code.metadata_mut().positions = SourcePositions::try_from_entries(&many).unwrap();
+    let heap_bytes = code.positions().heap_bytes();
+    assert!(heap_bytes > 0);
+    assert_eq!(code.positions().encoded_bytes(), heap_bytes);
+    assert_eq!(code.bytes(), bytes + size_of::<UnitMetadata>() + heap_bytes);
 }
 
 #[test]
@@ -467,12 +480,17 @@ fn validator_rejects_each_malformation() {
         line: 1,
         column: 1,
     };
+    assert_eq!(
+        oxide_core::bytecode::SourcePositions::try_from_entries(&[position(0), position(0)]),
+        Err(oxide_core::bytecode::PositionTableError::NotStrictlyIncreasing)
+    );
     let mut lines = unit_returning();
-    lines.metadata_mut().positions = vec![position(0), position(9)].into();
+    lines.metadata_mut().positions =
+        oxide_core::bytecode::SourcePositions::try_from_entries(&[position(0), position(9)])
+            .unwrap();
     assert_eq!(validate(&lines), Err(E::LineTable));
-    lines.metadata_mut().positions = vec![position(0), position(0)].into();
-    assert_eq!(validate(&lines), Err(E::LineTable));
-    lines.metadata_mut().positions = vec![position(0)].into();
+    lines.metadata_mut().positions =
+        oxide_core::bytecode::SourcePositions::try_from_entries(&[position(0)]).unwrap();
     assert_eq!(validate(&lines), Ok(()));
 
     let mut arrow = unit_returning();

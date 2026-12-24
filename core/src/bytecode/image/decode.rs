@@ -6,7 +6,8 @@ use super::{
 };
 use crate::bytecode::{
     Capture, CodeStore, CodeUnit, CodeUnitId, Format, Handler, Insn, Instructions, Opcode,
-    SourcePosition, UnitMetadata, flags,
+    PositionTableError, SourcePosition, SourcePositionsBuilder, UnitMetadata, ValidateError,
+    ValidateErrorKind, flags,
 };
 use crate::heap::atom::KEY_INDEX_LIMIT;
 use crate::vm::compile::Compiler;
@@ -86,10 +87,12 @@ impl<'a> ScriptImage<'a> {
         };
         let mut pools = reserved(count).map_err(|_| ImageError::Allocation)?;
         let mut has_parent = reserved(count).map_err(|_| ImageError::Allocation)?;
+        let mut positions_builder = SourcePositionsBuilder::new();
         for index in 0..count {
             let unit = read_unit(
                 &mut reader,
                 &mut stream,
+                &mut positions_builder,
                 key_count,
                 text.len(),
                 filename.clone(),
@@ -446,6 +449,7 @@ fn has_key(op: Opcode) -> bool {
 fn read_unit(
     reader: &mut Reader<'_>,
     stream: &mut Stream,
+    positions_builder: &mut SourcePositionsBuilder,
     keys: usize,
     strings: usize,
     filename: Option<Rc<str>>,
@@ -493,19 +497,32 @@ fn read_unit(
             _ => Err(ImageError::Malformed),
         }
     })?;
+    let map_position_error = |error| match error {
+        PositionTableError::NotStrictlyIncreasing => ImageError::InvalidCode(ValidateError {
+            at: None,
+            kind: ValidateErrorKind::LineTable,
+        }),
+        PositionTableError::TooLarge => ImageError::TooLarge,
+        PositionTableError::OutOfMemory => ImageError::Allocation,
+    };
+    let pos_count = reader.count(3)?;
+    positions_builder.clear();
     let (mut pc, mut next_line, mut next_column) = (0u32, line, column);
-    let positions = reader.list(3, |reader| {
+    for _ in 0..pos_count {
         pc = pc
             .checked_add(reader.var_u32()?)
             .ok_or(ImageError::Malformed)?;
         next_line = next_line.wrapping_add(reader.signed_delta()?);
         next_column = next_column.wrapping_add(reader.signed_delta()?);
-        Ok(SourcePosition {
-            pc,
-            line: next_line,
-            column: next_column,
-        })
-    })?;
+        positions_builder
+            .try_push(SourcePosition {
+                pc,
+                line: next_line,
+                column: next_column,
+            })
+            .map_err(map_position_error)?;
+    }
+    let positions = positions_builder.try_finish().map_err(map_position_error)?;
     let direct_eval_sites = reader.list(4, Reader::u32)?;
     if !direct_eval_sites.is_sorted()
         || direct_eval_sites
@@ -536,7 +553,7 @@ fn read_unit(
         metadata: UnitMetadata {
             handlers: handlers.into(),
             filename,
-            positions: positions.into(),
+            positions,
             definition: (line != 0 || column != 0).then_some((line, column)),
             source,
             direct_eval_sites: direct_eval_sites.into(),

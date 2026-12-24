@@ -1060,7 +1060,7 @@ impl Runtime {
                     report.ic_deferred = report.ic_deferred.saturating_add(unit.ic_count as usize);
                 }
             }
-            code.position_bytes += core::mem::size_of_val(unit.positions());
+            code.position_bytes += unit.positions().encoded_bytes();
             code.source_bytes += unit.source().map_or(0, |source| source.len());
         }
         report
