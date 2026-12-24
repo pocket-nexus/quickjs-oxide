@@ -298,13 +298,33 @@ pub(crate) fn tree_has_import_call(units: oxide_core::Units<'_>, root: CodeUnitI
     })
 }
 
-/// Shared string/key cache across all functions in one compilation tree.
+/// Reusable scratch vectors across functions in one compilation tree to avoid
+/// per-function heap churn on multi-thousand-function scripts.
+#[derive(Default)]
+struct LowerScratch {
+    block_pc: Vec<Option<u32>>,
+    fixups: Vec<(u32, BlockId)>,
+    block_head_exit: Vec<BlockId>,
+    origin_sites: Vec<u32>,
+    origin_regions: Vec<RegionId>,
+    checked: FxHashSet<u32>,
+    literal_creator_pc: FxHashMap<(BlockId, usize), u32>,
+    pool_index: Vec<u32>,
+    name_keys: Vec<Option<PropertyKey>>,
+    local_keys: Vec<Option<PropertyKey>>,
+    child_ordinal: Vec<u32>,
+    this_keys: FxHashSet<u32>,
+    store_stubs: Vec<(u32, u8, u32, BlockId)>,
+}
+
+/// Shared string/key cache and reusable scratch buffers across one tree.
 #[derive(Default)]
 struct TreeCache {
     keys: FxHashMap<usize, (JsString, PropertyKey)>,
     atoms: FxHashMap<usize, (JsString, StringId)>,
     debug_info: DebugInfoMode,
     filename: Option<Rc<str>>,
+    scratch: LowerScratch,
 }
 
 /// Lower `func_id` child-first: extract compact parent capture summary & child
@@ -345,48 +365,62 @@ fn lower_tree_node(
 
         let mut captured_arguments = vec![false; func.parameters.len()];
         let mut captured_locals = vec![false; func.locals.len()];
-        let mut child_parent_locals: Vec<Vec<u16>> = vec![Vec::new(); func.constants.len()];
-        let mut child_is_anonymous = vec![false; func.constants.len()];
-        let mut child_list: Vec<(usize, FunctionId)> = Vec::new();
+        let has_children = func
+            .constants
+            .iter()
+            .any(|c| matches!(c, HirConstant::Child(_)));
 
-        for (ci, constant) in func.constants.iter().enumerate() {
-            if let HirConstant::Child(child_id) = *constant {
-                let child = tree.func(child_id);
-                child_is_anonymous[ci] = child
-                    .function_name
-                    .is_none_or(|name_id| tree.names.name(name_id).is_empty());
-                for variable in &child.closure_variables {
-                    match variable.source {
-                        ClosureSource::ParentLocal(local) => {
-                            let slot = captured_locals
-                                .get_mut(usize::from(local))
-                                .ok_or_else(|| LowerError::Internal("capture local out of range".into()))?;
-                            *slot = true;
-                            child_parent_locals[ci].push(local);
+        let (child_parent_locals, child_jobs, named_children) = if has_children {
+            let mut child_parent_locals: Vec<Vec<u16>> = vec![Vec::new(); func.constants.len()];
+            let mut child_is_anonymous = vec![false; func.constants.len()];
+            let mut child_list: Vec<(usize, FunctionId)> = Vec::new();
+
+            for (ci, constant) in func.constants.iter().enumerate() {
+                if let HirConstant::Child(child_id) = *constant {
+                    let child = tree.func(child_id);
+                    child_is_anonymous[ci] = child
+                        .function_name
+                        .is_none_or(|name_id| tree.names.name(name_id).is_empty());
+                    for variable in &child.closure_variables {
+                        match variable.source {
+                            ClosureSource::ParentLocal(local) => {
+                                let slot = captured_locals
+                                    .get_mut(usize::from(local))
+                                    .ok_or_else(|| {
+                                        LowerError::Internal("capture local out of range".into())
+                                    })?;
+                                *slot = true;
+                                child_parent_locals[ci].push(local);
+                            }
+                            ClosureSource::ParentArgument(arg) => {
+                                let slot = captured_arguments
+                                    .get_mut(usize::from(arg))
+                                    .ok_or_else(|| {
+                                        LowerError::Internal("capture arg out of range".into())
+                                    })?;
+                                *slot = true;
+                            }
+                            _ => {}
                         }
-                        ClosureSource::ParentArgument(arg) => {
-                            let slot = captured_arguments
-                                .get_mut(usize::from(arg))
-                                .ok_or_else(|| LowerError::Internal("capture arg out of range".into()))?;
-                            *slot = true;
-                        }
-                        _ => {}
                     }
+                    child_list.push((ci, child_id));
                 }
-                child_list.push((ci, child_id));
             }
-        }
+
+            let inferred = inferred_child_names(func, &child_is_anonymous);
+            let named_children: Vec<bool> = inferred.iter().map(Option::is_some).collect();
+            let child_jobs: Vec<(FunctionId, Option<JsString>)> = child_list
+                .into_iter()
+                .map(|(ci, child_id)| (child_id, inferred.get(ci).copied().flatten().cloned()))
+                .collect();
+            (child_parent_locals, child_jobs, named_children)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
         // Mapped `arguments` aliases all formal parameters via cells.
         if flags_scan.has_mapped_arguments {
             captured_arguments.fill(true);
         }
-
-        let inferred = inferred_child_names(func, &child_is_anonymous);
-        let named_children: Vec<bool> = inferred.iter().map(Option::is_some).collect();
-        let child_jobs: Vec<(FunctionId, Option<JsString>)> = child_list
-            .into_iter()
-            .map(|(ci, child_id)| (child_id, inferred.get(ci).copied().flatten().cloned()))
-            .collect();
 
         (
             prefix,
@@ -454,6 +488,7 @@ struct FuncOpFlags {
     has_arguments_or_rest: bool,
     has_pseudo_ops: bool,
     has_check_ctor: bool,
+    has_close_local: bool,
 }
 
 fn scan_func_op_flags(function: &HirFunction) -> FuncOpFlags {
@@ -484,6 +519,9 @@ fn scan_func_op_flags(function: &HirFunction) -> FuncOpFlags {
                 }
                 HirOp::This | HirOp::ActiveFunction | HirOp::HomeObject => {
                     f.has_pseudo_ops = true;
+                }
+                HirOp::CloseLocal(_) => {
+                    f.has_close_local = true;
                 }
                 _ => {}
             }
@@ -528,7 +566,11 @@ fn lower_single_function(
     );
     let alloc = alloc::allocate(function, &rpo, &plan, prefix).map_err(LowerError::unsupported)?;
     let deferred_cells = DeferredCells::plan(function, &rpo, &captured_locals, &child_parent_locals);
-    let dead_closes = dead_close::find(function, &rpo, &child_parent_locals);
+    let dead_closes = if flags_scan.has_close_local {
+        dead_close::find(function, &rpo, &child_parent_locals)
+    } else {
+        FxHashSet::default()
+    };
 
     let mut lowerer = HirLowerer::new(
         runtime,
@@ -627,11 +669,13 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         is_script: bool,
         inferred_name: Option<JsString>,
     ) -> Self {
-        let mut child_ordinal = vec![NO_SLOT; function.constants.len()];
+        let mut scratch = std::mem::take(&mut cache.scratch);
+        scratch.child_ordinal.clear();
+        scratch.child_ordinal.resize(function.constants.len(), NO_SLOT);
         let mut next_child = 0u32;
         for (ci, c) in function.constants.iter().enumerate() {
             if matches!(c, HirConstant::Child(_)) {
-                child_ordinal[ci] = next_child;
+                scratch.child_ordinal[ci] = next_child;
                 next_child += 1;
             }
         }
@@ -640,6 +684,23 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             .map(|&bb| function.blocks[bb.index()].ops.len() + 1)
             .sum();
         let max_temp_used = alloc.num_temps;
+        scratch.block_pc.clear();
+        scratch.block_pc.resize(function.blocks.len(), None);
+        scratch.fixups.clear();
+        scratch.block_head_exit.clear();
+        scratch.block_head_exit.resize(function.blocks.len(), BlockId::NONE);
+        scratch.origin_sites.clear();
+        scratch.origin_regions.clear();
+        scratch.checked.clear();
+        scratch.literal_creator_pc.clear();
+        scratch.pool_index.clear();
+        scratch.pool_index.resize(function.constants.len(), NO_SLOT);
+        scratch.name_keys.clear();
+        scratch.name_keys.resize(function.constants.len(), None);
+        scratch.local_keys.clear();
+        scratch.local_keys.resize(function.locals.len(), None);
+        scratch.this_keys.clear();
+        scratch.store_stubs.clear();
         Self {
             runtime,
             function,
@@ -657,26 +718,26 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             is_script,
             inferred_name,
             builder: CodeBuilder::with_capacity(est_insns.max(8)),
-            block_pc: vec![None; function.blocks.len()],
-            fixups: Vec::new(),
-            block_head_exit: vec![BlockId::NONE; function.blocks.len()],
-            origin_sites: Vec::with_capacity(est_insns.max(8)),
-            origin_regions: Vec::with_capacity(est_insns.max(8)),
+            block_pc: scratch.block_pc,
+            fixups: scratch.fixups,
+            block_head_exit: scratch.block_head_exit,
+            origin_sites: scratch.origin_sites,
+            origin_regions: scratch.origin_regions,
             current_site: function.source.definition.get(),
             current_region: RegionId::NONE,
-            checked: FxHashSet::default(),
-            literal_creator_pc: FxHashMap::default(),
+            checked: scratch.checked,
+            literal_creator_pc: scratch.literal_creator_pc,
             pool: Vec::new(),
-            pool_index: vec![NO_SLOT; function.constants.len()],
-            name_keys: vec![None; function.constants.len()],
-            local_keys: vec![None; function.locals.len()],
-            child_ordinal,
-            this_keys: FxHashSet::default(),
+            pool_index: scratch.pool_index,
+            name_keys: scratch.name_keys,
+            local_keys: scratch.local_keys,
+            child_ordinal: scratch.child_ordinal,
+            this_keys: scratch.this_keys,
             direct_eval_sites: Vec::new(),
             next_scratch: 0,
             current_scratch_base: 0,
             max_temp_used,
-            store_stubs: Vec::new(),
+            store_stubs: scratch.store_stubs,
         }
     }
 
@@ -3399,6 +3460,47 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             meta.definition = definition;
             meta.direct_eval_sites = self.direct_eval_sites.into();
         }
+        // Return reusable scratch buffers to `TreeCache` (drop oversized buffers
+        // so one huge function does not pin memory across the rest of the tree).
+        const MAX_SCRATCH_CAP: usize = 4096;
+        fn reuse<T>(mut v: Vec<T>) -> Vec<T> {
+            if v.capacity() > MAX_SCRATCH_CAP {
+                Vec::new()
+            } else {
+                v.clear();
+                v
+            }
+        }
+        self.cache.scratch = LowerScratch {
+            block_pc: reuse(self.block_pc),
+            fixups: reuse(self.fixups),
+            block_head_exit: reuse(self.block_head_exit),
+            origin_sites: reuse(self.origin_sites),
+            origin_regions: reuse(self.origin_regions),
+            checked: if self.checked.capacity() > MAX_SCRATCH_CAP {
+                FxHashSet::default()
+            } else {
+                self.checked.clear();
+                self.checked
+            },
+            literal_creator_pc: if self.literal_creator_pc.capacity() > MAX_SCRATCH_CAP {
+                FxHashMap::default()
+            } else {
+                self.literal_creator_pc.clear();
+                self.literal_creator_pc
+            },
+            pool_index: reuse(self.pool_index),
+            name_keys: reuse(self.name_keys),
+            local_keys: reuse(self.local_keys),
+            child_ordinal: reuse(self.child_ordinal),
+            this_keys: if self.this_keys.capacity() > MAX_SCRATCH_CAP {
+                FxHashSet::default()
+            } else {
+                self.this_keys.clear();
+                self.this_keys
+            },
+            store_stubs: reuse(self.store_stubs),
+        };
         Ok((unit, self.pool))
     }
 

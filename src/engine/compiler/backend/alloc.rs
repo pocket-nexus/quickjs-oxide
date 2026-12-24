@@ -198,64 +198,11 @@ pub(super) struct Allocation {
     pub(super) block_op_base: Vec<usize>,
 }
 
-/// Simple flat bitset for fast liveness dataflow.
-struct BitSet {
-    words: Vec<u64>,
-    stride: usize,
-}
-
-impl BitSet {
-    fn new(rows: usize, bits: usize) -> Self {
-        let stride = bits.div_ceil(64).max(1);
-        Self {
-            words: vec![0; rows * stride],
-            stride,
-        }
-    }
-
-    #[inline]
-    fn set(&mut self, row: usize, bit: usize) -> bool {
-        let idx = row * self.stride + (bit >> 6);
-        let mask = 1u64 << (bit & 63);
-        let prev = self.words[idx];
-        self.words[idx] = prev | mask;
-        (prev & mask) == 0
-    }
-
-    #[inline]
-    fn union_from_other(&mut self, dst: usize, other: &Self, src: usize) -> bool {
-        let d = dst * self.stride;
-        let s = src * other.stride;
-        let mut changed = false;
-        for w in 0..self.stride {
-            let old = self.words[d + w];
-            let new = old | other.words[s + w];
-            if new != old {
-                self.words[d + w] = new;
-                changed = true;
-            }
-        }
-        changed
-    }
-
-    fn for_each_bit(&self, row: usize, mut f: impl FnMut(usize)) {
-        let base = row * self.stride;
-        for w in 0..self.stride {
-            let mut word = self.words[base + w];
-            while word != 0 {
-                let tz = word.trailing_zeros() as usize;
-                f((w << 6) + tz);
-                word &= word - 1;
-            }
-        }
-    }
-}
-
 /// Run exact CFG liveness + linear-scan register allocation over reachable blocks.
 ///
-/// Only cross-block VRegs (`used_outside_def_block`) participate in CFG dataflow
-/// bitsets, keeping memory and compile time strictly linear even on multi-megabyte
-/// scripts with hundreds of thousands of temporaries.
+/// Cross-block liveness uses per-variable backward worklist traversal over CSR
+/// predecessor lists (O(sum of live blocks per cross-block VReg), zero N*M bitsets),
+/// keeping compile time and peak memory strictly linear even on multi-megabyte scripts.
 pub(super) fn allocate(
     function: &HirFunction,
     rpo: &[BlockId],
@@ -264,15 +211,22 @@ pub(super) fn allocate(
 ) -> Result<Allocation, &'static str> {
     let nv = function.next_vreg as usize;
     let nblocks = function.blocks.len();
+    let multi_block = rpo.len() > 1;
 
     // Assign linear positions to every block entry, op, and block exit in RPO order.
     let mut block_start_pos = vec![0u32; nblocks];
     let mut block_end_pos = vec![0u32; nblocks];
-    let mut in_rpo = vec![false; nblocks];
+    let mut in_rpo = if multi_block {
+        vec![false; nblocks]
+    } else {
+        Vec::new()
+    };
     let mut pos = 0u32;
     for &bb in rpo {
         let bi = bb.index();
-        in_rpo[bi] = true;
+        if multi_block {
+            in_rpo[bi] = true;
+        }
         block_start_pos[bi] = pos;
         let nops = function.blocks[bi].ops.len();
         // +1 for block entry params, +nops for instructions, +1 for terminator.
@@ -400,8 +354,11 @@ pub(super) fn allocate(
         }
     }
 
-    // Step 2: cross-block backward CFG liveness ONLY over cross-block VRegs!
-    if rpo.len() > 1 {
+    // Step 2: per-variable backward worklist CFG liveness over cross-block VRegs ONLY.
+    // Every VReg is single-assignment with a unique `def_block[v]`, so walking
+    // backwards from each external use block and stopping at `def_block[v]` visits
+    // strictly the live blocks of `v` with O(nblocks) working memory (no BitSet!).
+    if multi_block {
         let mut cross_id = vec![NO_LOC; nv];
         let mut cross_vregs: Vec<usize> = Vec::new();
         for v in 0..nv {
@@ -414,161 +371,187 @@ pub(super) fn allocate(
         if ncross > 0 {
             let mut ret_var_targets: Vec<Vec<BlockId>> =
                 vec![Vec::new(); usize::from(function.ret_vars)];
-            for &bb in rpo {
-                if let HirTerminator::Gosub {
-                    ret_var, ret_block, ..
-                } = function.blocks[bb.index()].term
-                {
-                    ret_var_targets[usize::from(ret_var.0)].push(ret_block);
+            if function.ret_vars > 0 {
+                for &bb in rpo {
+                    if let HirTerminator::Gosub {
+                        ret_var, ret_block, ..
+                    } = function.blocks[bb.index()].term
+                    {
+                        ret_var_targets[usize::from(ret_var.0)].push(ret_block);
+                    }
                 }
             }
 
-            let mut block_catch_handlers: Vec<Vec<BlockId>> = vec![Vec::new(); nblocks];
+            let has_regions = !function.regions.is_empty();
+
+            // Build flat CSR predecessor lists over reachable blocks in O(B + E).
+            let mut pred_count = vec![0u32; nblocks];
             for &bb in rpo {
-                let mut reg = function.blocks[bb.index()].region;
-                while !reg.is_none() {
-                    let r = &function.regions[reg.index()];
-                    if let HirRegionKind::Catch { handler } = r.kind {
-                        block_catch_handlers[bb.index()].push(handler);
+                let block = &function.blocks[bb.index()];
+                block.term.for_each_succ(|t| {
+                    pred_count[t.index()] += 1;
+                });
+                if let HirTerminator::Ret { ret_var: rv } = block.term {
+                    for &ret_bb in &ret_var_targets[usize::from(rv.0)] {
+                        pred_count[ret_bb.index()] += 1;
                     }
-                    reg = r.parent;
+                }
+                if has_regions {
+                    let mut reg = block.region;
+                    while !reg.is_none() {
+                        let r = &function.regions[reg.index()];
+                        if let HirRegionKind::Catch { handler } = r.kind
+                            && in_rpo[handler.index()]
+                        {
+                            pred_count[handler.index()] += 1;
+                        }
+                        reg = r.parent;
+                    }
+                }
+            }
+            let mut pred_offsets = vec![0u32; nblocks + 1];
+            for i in 0..nblocks {
+                pred_offsets[i + 1] = pred_offsets[i] + pred_count[i];
+            }
+            let total_edges = pred_offsets[nblocks] as usize;
+            let mut pred_data = vec![BlockId::NONE; total_edges];
+            pred_count.copy_from_slice(&pred_offsets[..nblocks]);
+            for &bb in rpo {
+                let block = &function.blocks[bb.index()];
+                block.term.for_each_succ(|t| {
+                    let ti = t.index();
+                    let slot = pred_count[ti] as usize;
+                    pred_data[slot] = bb;
+                    pred_count[ti] = (slot + 1) as u32;
+                });
+                if let HirTerminator::Ret { ret_var: rv } = block.term {
+                    for &ret_bb in &ret_var_targets[usize::from(rv.0)] {
+                        let ti = ret_bb.index();
+                        let slot = pred_count[ti] as usize;
+                        pred_data[slot] = bb;
+                        pred_count[ti] = (slot + 1) as u32;
+                    }
+                }
+                if has_regions {
+                    let mut reg = block.region;
+                    while !reg.is_none() {
+                        let r = &function.regions[reg.index()];
+                        if let HirRegionKind::Catch { handler } = r.kind
+                            && in_rpo[handler.index()]
+                        {
+                            let ti = handler.index();
+                            let slot = pred_count[ti] as usize;
+                            pred_data[slot] = bb;
+                            pred_count[ti] = (slot + 1) as u32;
+                        }
+                        reg = r.parent;
+                    }
                 }
             }
 
-            let mut live_in = BitSet::new(nblocks, ncross);
-            let mut live_out = BitSet::new(nblocks, ncross);
-            let mut block_use = BitSet::new(nblocks, ncross);
-            let mut block_def = BitSet::new(nblocks, ncross);
-
-            for &bb in rpo {
-                let bi = bb.index();
-                let block = &function.blocks[bi];
-                for &p in &block.params {
-                    let cid = cross_id[p.index()];
-                    if cid != NO_LOC {
-                        block_def.set(bi, cid as usize);
+            // Collect deduplicated external use blocks per cross-block VReg in CSR form.
+            let mut last_use_bb = vec![BlockId::NONE; ncross];
+            let mut use_counts = vec![0u32; ncross];
+            let mut use_pairs: Vec<(u32, BlockId)> = Vec::with_capacity(ncross * 2);
+            let mut record_use = |v: VReg, bb: BlockId| {
+                let cid = cross_id[v.index()];
+                if cid != NO_LOC && plan.def_block[v.index()] != bb {
+                    let c = cid as usize;
+                    if last_use_bb[c] != bb {
+                        last_use_bb[c] = bb;
+                        use_counts[c] += 1;
+                        use_pairs.push((cid, bb));
                     }
                 }
-                for (ii, insn) in block.ops.iter().enumerate() {
+            };
+            for &bb in rpo {
+                let block = &function.blocks[bb.index()];
+                for (ii, _insn) in block.ops.iter().enumerate() {
                     if plan.is_skipped(bb, ii) {
                         continue;
                     }
-                    visit_op_uses(bb, ii, &mut |v| {
-                        let cid = cross_id[v.index()];
-                        if cid != NO_LOC {
-                            let c = cid as usize;
-                            let idx = bi * block_def.stride + (c >> 6);
-                            if (block_def.words[idx] & (1u64 << (c & 63))) == 0 {
-                                block_use.set(bi, c);
-                            }
-                        }
-                    });
-                    if insn.dst.is_some() {
-                        let cid = cross_id[insn.dst.index()];
-                        if cid != NO_LOC {
-                            block_def.set(bi, cid as usize);
-                        }
-                    }
-                    if let Some(extra) = insn.op.extra_dst(&function.cold) {
-                        let cid = cross_id[extra.index()];
-                        if cid != NO_LOC {
-                            block_def.set(bi, cid as usize);
-                        }
-                    }
+                    visit_op_uses(bb, ii, &mut |v| record_use(v, bb));
                 }
                 if has_fused
                     && let Some(&fused_i) = plan.fused_branches.get(&bb)
                 {
-                    visit_op_uses(bb, fused_i, &mut |v| {
-                        let cid = cross_id[v.index()];
-                        if cid != NO_LOC {
-                            let c = cid as usize;
-                            let idx = bi * block_def.stride + (c >> 6);
-                            if (block_def.words[idx] & (1u64 << (c & 63))) == 0 {
-                                block_use.set(bi, c);
-                            }
-                        }
-                    });
+                    visit_op_uses(bb, fused_i, &mut |v| record_use(v, bb));
                 } else {
-                    block.term.for_each_use(&function.arg_pool, |v| {
-                        let cid = cross_id[v.index()];
-                        if cid != NO_LOC {
-                            let c = cid as usize;
-                            let idx = bi * block_def.stride + (c >> 6);
-                            if (block_def.words[idx] & (1u64 << (c & 63))) == 0 {
-                                block_use.set(bi, c);
+                    block.term.for_each_use(&function.arg_pool, |v| record_use(v, bb));
+                }
+            }
+            let mut use_offsets = vec![0u32; ncross + 1];
+            for c in 0..ncross {
+                use_offsets[c + 1] = use_offsets[c] + use_counts[c];
+            }
+            let mut use_blocks = vec![BlockId::NONE; use_pairs.len()];
+            use_counts.copy_from_slice(&use_offsets[..ncross]);
+            for &(cid, bb) in &use_pairs {
+                let c = cid as usize;
+                let slot = use_counts[c] as usize;
+                use_blocks[slot] = bb;
+                use_counts[c] = (slot + 1) as u32;
+            }
+            drop(use_pairs);
+            drop(last_use_bb);
+            drop(use_counts);
+
+            // Backward worklist traversal per cross-block VReg using an epoch array.
+            let mut visited = vec![0u32; nblocks];
+            let mut worklist: Vec<BlockId> = Vec::with_capacity(16);
+            for (cid, &v) in cross_vregs.iter().enumerate() {
+                let def_bb = plan.def_block[v];
+                let epoch = (cid as u32) + 1;
+                let us = use_offsets[cid] as usize;
+                let ue = use_offsets[cid + 1] as usize;
+                for &u in &use_blocks[us..ue] {
+                    let ui = u.index();
+                    if visited[ui] != epoch {
+                        visited[ui] = epoch;
+                        worklist.push(u);
+                    }
+                }
+                while let Some(b) = worklist.pop() {
+                    let bi = b.index();
+                    let b_start = block_start_pos[bi];
+                    extend(v, b_start, b_start, &mut iv_start, &mut iv_end);
+                    let ps = pred_offsets[bi] as usize;
+                    let pe = pred_offsets[bi + 1] as usize;
+                    for &p in &pred_data[ps..pe] {
+                        let pi = p.index();
+                        if p == def_bb {
+                            extend(v, iv_start[v], block_end_pos[pi], &mut iv_start, &mut iv_end);
+                        } else {
+                            extend(
+                                v,
+                                block_start_pos[pi],
+                                block_end_pos[pi],
+                                &mut iv_start,
+                                &mut iv_end,
+                            );
+                            if visited[pi] != epoch {
+                                visited[pi] = epoch;
+                                worklist.push(p);
                             }
                         }
-                    });
-                }
-                let base = bi * live_in.stride;
-                for w in 0..live_in.stride {
-                    live_in.words[base + w] = block_use.words[base + w];
-                }
-            }
-
-            let mut changed = true;
-            while changed {
-                changed = false;
-                for &bb in rpo.iter().rev() {
-                    let bi = bb.index();
-                    let block = &function.blocks[bi];
-                    let mut add_succ = |target: BlockId| {
-                        let ti = target.index();
-                        if live_out.union_from_other(bi, &live_in, ti) {
-                            changed = true;
-                        }
-                    };
-                    block.term.for_each_succ(&mut add_succ);
-                    if let HirTerminator::Ret { ret_var: rv } = block.term {
-                        for &ret_bb in &ret_var_targets[usize::from(rv.0)] {
-                            add_succ(ret_bb);
-                        }
-                    }
-                    for &handler in &block_catch_handlers[bi] {
-                        add_succ(handler);
-                    }
-                    let base = bi * live_in.stride;
-                    for w in 0..live_in.stride {
-                        let old = live_in.words[base + w];
-                        let new = block_use.words[base + w]
-                            | (live_out.words[base + w] & !block_def.words[base + w]);
-                        if new != old {
-                            live_in.words[base + w] = new;
-                            changed = true;
-                        }
                     }
                 }
-            }
-
-            for &bb in rpo {
-                let bi = bb.index();
-                let b_start = block_start_pos[bi];
-                let b_end = block_end_pos[bi];
-                live_in.for_each_bit(bi, |cid| {
-                    extend(cross_vregs[cid], b_start, b_start, &mut iv_start, &mut iv_end);
-                });
-                live_out.for_each_bit(bi, |cid| {
-                    let v = cross_vregs[cid];
-                    let s = if iv_start[v] >= b_start && iv_start[v] <= b_end {
-                        iv_start[v]
-                    } else {
-                        b_start
-                    };
-                    extend(v, s, b_end, &mut iv_start, &mut iv_end);
-                });
             }
         }
     }
 
     // Catch handler exception param is always written by the VM even if unused.
-    for reg in &function.regions {
-        if let HirRegionKind::Catch { handler } = reg.kind {
-            if let Some(&exc) = function.blocks[handler.index()].params.first() {
-                if !needs_slot[exc.index()] && in_rpo[handler.index()] {
-                    let p = block_start_pos[handler.index()];
-                    needs_slot[exc.index()] = true;
-                    extend(exc.index(), p, p, &mut iv_start, &mut iv_end);
+    if !function.regions.is_empty() {
+        for reg in &function.regions {
+            if let HirRegionKind::Catch { handler } = reg.kind {
+                if let Some(&exc) = function.blocks[handler.index()].params.first() {
+                    if !needs_slot[exc.index()]
+                        && (!multi_block || in_rpo[handler.index()])
+                    {
+                        let p = block_start_pos[handler.index()];
+                        needs_slot[exc.index()] = true;
+                        extend(exc.index(), p, p, &mut iv_start, &mut iv_end);
+                    }
                 }
             }
         }
@@ -597,19 +580,33 @@ pub(super) fn allocate(
         }
     }
 
-    // Collect intervals and sort by start ascending.
-    let mut intervals: Vec<(u32, u32, usize)> = Vec::new();
+    // Collect intervals; skip O(N log N) sort when already monotonic (typical for single-block).
+    let mut intervals: Vec<(u32, u32, usize)> = Vec::with_capacity(nv);
+    let mut sorted = true;
+    let mut prev_start = 0u32;
+    let mut prev_end = 0u32;
     for v in 0..nv {
         if needs_slot[v] && iv_start[v] != u32::MAX {
-            intervals.push((iv_start[v], iv_end[v], v));
+            let s = iv_start[v];
+            let e = iv_end[v];
+            if !intervals.is_empty() && (s < prev_start || (s == prev_start && e < prev_end)) {
+                sorted = false;
+            }
+            prev_start = s;
+            prev_end = e;
+            intervals.push((s, e, v));
         }
     }
-    intervals.sort_unstable_by_key(|&(s, e, v)| (s, e, v));
+    if !sorted {
+        intervals.sort_unstable_by_key(|&(s, e, v)| (s, e, v));
+    }
 
     // Classic linear scan assigning lowest free temp slot `0, 1, 2, ...`.
+    // Slots 0..64 use a single `u64` bitmask (`trailing_zeros`) for O(1) lookup.
     let mut vreg_slot = vec![NO_LOC; nv];
-    let mut active: Vec<(u32, u32, usize)> = Vec::new();
-    let mut free_slots: Vec<u32> = Vec::new();
+    let mut active: Vec<(u32, u32, usize)> = Vec::with_capacity(16);
+    let mut free_mask: u64 = 0;
+    let mut free_overflow: Vec<u32> = Vec::new();
     let mut num_temps = 0u32;
 
     for &(start, end, v) in &intervals {
@@ -617,7 +614,11 @@ pub(super) fn allocate(
         while i < active.len() {
             if active[i].0 <= start {
                 let (_, slot, _) = active.swap_remove(i);
-                free_slots.push(slot);
+                if slot < 64 {
+                    free_mask |= 1u64 << slot;
+                } else {
+                    free_overflow.push(slot);
+                }
             } else {
                 i += 1;
             }
@@ -628,16 +629,25 @@ pub(super) fn allocate(
         } else {
             0
         };
-        let slot = if let Some((pos_i, _)) = free_slots
+        let slot = if min_slot < 64 && (free_mask & (!0u64 << min_slot)) != 0 {
+            let avail = free_mask & (!0u64 << min_slot);
+            let s = avail.trailing_zeros();
+            free_mask &= !(1u64 << s);
+            s
+        } else if let Some((pos_i, _)) = free_overflow
             .iter()
             .enumerate()
             .filter(|&(_, &s)| s >= min_slot)
             .min_by_key(|&(_, &s)| s)
         {
-            free_slots.swap_remove(pos_i)
+            free_overflow.swap_remove(pos_i)
         } else {
             while num_temps < min_slot {
-                free_slots.push(num_temps);
+                if num_temps < 64 {
+                    free_mask |= 1u64 << num_temps;
+                } else {
+                    free_overflow.push(num_temps);
+                }
                 num_temps += 1;
             }
             let s = num_temps;

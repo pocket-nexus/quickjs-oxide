@@ -40,6 +40,8 @@ pub(super) struct ObjectLitPlan {
 pub(super) struct LoweringPlan {
     /// Total uses of each `VReg` across reachable blocks.
     pub(super) use_count: Vec<u32>,
+    /// Unique defining block for each `VReg` (or `BlockId::NONE` if unreachable).
+    pub(super) def_block: Vec<BlockId>,
     /// Whether each `VReg` is used in a block other than its defining block.
     pub(super) used_outside_def_block: Vec<bool>,
     /// Starting flat op index for each `BlockId` in `skipped`.
@@ -107,6 +109,7 @@ impl LoweringPlan {
         }
         let mut plan = Self {
             use_count: vec![0; nv],
+            def_block: vec![BlockId::NONE; nv],
             used_outside_def_block: vec![false; nv],
             block_op_base,
             total_ops,
@@ -133,22 +136,21 @@ impl LoweringPlan {
         }
 
         // Track block-local uses & last use index to validate direct local/arg aliases.
-        let mut def_block = vec![BlockId::NONE; nv];
         let mut def_op = vec![usize::MAX; nv];
         let mut last_use_in_block = vec![usize::MAX; nv];
 
         for &bb in rpo {
             let block = &function.blocks[bb.index()];
             for &p in &block.params {
-                def_block[p.index()] = bb;
+                plan.def_block[p.index()] = bb;
             }
             for (ii, insn) in block.ops.iter().enumerate() {
                 if insn.dst.is_some() {
-                    def_block[insn.dst.index()] = bb;
+                    plan.def_block[insn.dst.index()] = bb;
                     def_op[insn.dst.index()] = ii;
                 }
                 if let Some(extra) = insn.op.extra_dst(&function.cold) {
-                    def_block[extra.index()] = bb;
+                    plan.def_block[extra.index()] = bb;
                     def_op[extra.index()] = ii;
                 }
             }
@@ -157,7 +159,7 @@ impl LoweringPlan {
             let block = &function.blocks[bb.index()];
             for (ii, insn) in block.ops.iter().enumerate() {
                 insn.op.for_each_use(&function.arg_pool, &function.cold, |v| {
-                    if def_block[v.index()] != bb {
+                    if plan.def_block[v.index()] != bb {
                         plan.used_outside_def_block[v.index()] = true;
                     } else {
                         last_use_in_block[v.index()] = ii;
@@ -166,7 +168,7 @@ impl LoweringPlan {
             }
             let term_pos = block.ops.len();
             block.term.for_each_use(&function.arg_pool, |v| {
-                if def_block[v.index()] != bb {
+                if plan.def_block[v.index()] != bb {
                     plan.used_outside_def_block[v.index()] = true;
                 } else {
                     last_use_in_block[v.index()] = term_pos;
@@ -209,14 +211,15 @@ impl LoweringPlan {
         //    - `IncGetElem` hint.
         let mut last_local_write = vec![usize::MAX; function.locals.len()];
         let mut last_arg_write = vec![usize::MAX; function.parameters.len()];
+        let mut touched_locals: Vec<u16> = Vec::new();
+        let mut touched_args: Vec<u16> = Vec::new();
 
         for &bb in rpo {
             let block = &function.blocks[bb.index()];
             let ops = &block.ops;
 
-            // 3a. Direct local/arg read validation (single backward scan over block).
-            last_local_write.fill(usize::MAX);
-            last_arg_write.fill(usize::MAX);
+            // 3a. Direct local/arg read validation (single backward scan over block;
+            //     only reset locals/args actually written in `bb` to stay O(ops)).
             for (ii, insn) in ops.iter().enumerate().rev() {
                 match insn.op {
                     HirOp::PutLocal { local, .. }
@@ -226,10 +229,18 @@ impl LoweringPlan {
                     | HirOp::CloseLocal(local)
                     | HirOp::InitPrivateName(local)
                     | HirOp::InitPrivateMethod { local, .. } => {
-                        last_local_write[usize::from(local)] = ii;
+                        let slot = &mut last_local_write[usize::from(local)];
+                        if *slot == usize::MAX {
+                            touched_locals.push(local);
+                        }
+                        *slot = ii;
                     }
                     HirOp::PutArg { arg, .. } => {
-                        last_arg_write[usize::from(arg)] = ii;
+                        let slot = &mut last_arg_write[usize::from(arg)];
+                        if *slot == usize::MAX {
+                            touched_args.push(arg);
+                        }
+                        *slot = ii;
                     }
                     HirOp::GetLocal {
                         local,
@@ -258,11 +269,17 @@ impl LoweringPlan {
                     _ => {}
                 }
             }
+            for local in touched_locals.drain(..) {
+                last_local_write[usize::from(local)] = usize::MAX;
+            }
+            for arg in touched_args.drain(..) {
+                last_arg_write[usize::from(arg)] = usize::MAX;
+            }
 
             // 3b. Elided `SetName` on named children.
             for (ii, insn) in ops.iter().enumerate() {
                 if let HirOp::SetName { func, .. } = insn.op
-                    && def_block[func.index()] == bb
+                    && plan.def_block[func.index()] == bb
                 {
                     let def_i = def_op[func.index()];
                     if def_i < ii
@@ -281,7 +298,7 @@ impl LoweringPlan {
                     src,
                 } = insn.op
                     && plan.use_count[src.index()] == 1
-                    && def_block[src.index()] == bb
+                    && plan.def_block[src.index()] == bb
                 {
                     let def_i = def_op[src.index()];
                     if def_i != usize::MAX
@@ -493,7 +510,7 @@ impl LoweringPlan {
                 && then_args.is_empty()
                 && else_args.is_empty()
                 && plan.use_count[cond.index()] == 1
-                && def_block[cond.index()] == bb
+                && plan.def_block[cond.index()] == bb
             {
                 let def_i = def_op[cond.index()];
                 if def_i == usize::MAX {
@@ -545,7 +562,7 @@ impl LoweringPlan {
                 let Some((target, val)) = target_and_val else {
                     continue;
                 };
-                if def_block[val.index()] != bb || plan.pure_def[val.index()].is_some() {
+                if plan.def_block[val.index()] != bb || plan.pure_def[val.index()].is_some() {
                     continue;
                 }
                 let prod_i = def_op[val.index()];

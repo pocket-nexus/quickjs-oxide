@@ -199,11 +199,11 @@ pub(super) fn resolve_hir_tree(tree: &mut HirTree) -> Result<(), Error> {
         };
         fold_constant_branches(function);
         validate_compat_stack_limit(function)?;
-        function.cold.release_resolution_tables();
         #[cfg(test)]
         if let Err(err) = crate::engine::compiler::hir::verify::verify_function(function) {
             return Err(Error::internal(format!("HIR verification failed: {err}")));
         }
+        function.release_post_resolution_tables();
     }
 
     Ok(())
@@ -1437,7 +1437,11 @@ pub(super) fn ensure_string_constant(
     function: &mut HirFunction,
     name: JsString,
 ) -> Result<u32, Error> {
-    if let Some(&index) = function.string_constants.get(&name) {
+    if let Some(&index) = function
+        .string_constants
+        .as_deref()
+        .and_then(|map| map.get(&name))
+    {
         return Ok(index);
     }
     function.append_constant(HirConstant::Primitive(Value::String(name)))

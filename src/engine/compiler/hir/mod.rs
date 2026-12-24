@@ -356,7 +356,7 @@ pub(in crate::engine::compiler) struct HirFunction {
     pub(in crate::engine::compiler) scopes: Vec<IrScope>,
     pub(in crate::engine::compiler) bindings: Vec<IrBinding>,
     pub(in crate::engine::compiler) global_declarations: Vec<IrGlobalDeclaration>,
-    global_declaration_index: FxHashMap<NameId, FirstGlobalDeclarations>,
+    global_declaration_index: Option<Box<FxHashMap<NameId, FirstGlobalDeclarations>>>,
     pub(in crate::engine::compiler) hoisted_functions: Vec<IrHoistedFunction>,
     pub(in crate::engine::compiler) function_hoists_installed: bool,
     pub(in crate::engine::compiler) pseudo_binding_prologues_installed: bool,
@@ -381,7 +381,7 @@ pub(in crate::engine::compiler) struct HirFunction {
     pub(in crate::engine::compiler) cold: HirColdOps,
 
     pub(in crate::engine::compiler) constants: Vec<HirConstant>,
-    pub(in crate::engine::compiler) string_constants: FxHashMap<JsString, u32>,
+    pub(in crate::engine::compiler) string_constants: Option<Box<FxHashMap<JsString, u32>>>,
     pub(in crate::engine::compiler) closure_variables: Vec<ClosureVariable>,
     pub(in crate::engine::compiler) closure_index: Option<Box<FxHashMap<ClosureKey, u16>>>,
     pub(in crate::engine::compiler) strict: bool,
@@ -508,7 +508,7 @@ impl HirFunction {
             scopes,
             bindings: Vec::new(),
             global_declarations: Vec::new(),
-            global_declaration_index: FxHashMap::default(),
+            global_declaration_index: None,
             hoisted_functions: Vec::new(),
             function_hoists_installed: false,
             pseudo_binding_prologues_installed: false,
@@ -526,7 +526,7 @@ impl HirFunction {
             max_compat_stack: 0,
             cold: HirColdOps::default(),
             constants: Vec::new(),
-            string_constants: FxHashMap::default(),
+            string_constants: None,
             closure_variables: Vec::new(),
             closure_index: None,
             strict: options.strict,
@@ -693,7 +693,10 @@ impl HirFunction {
         let index = u32::try_from(self.constants.len())
             .map_err(|_| Error::new(ErrorKind::JsInternal, "out of memory"))?;
         if let HirConstant::Primitive(Value::String(value)) = &constant {
-            self.string_constants.entry(value.clone()).or_insert(index);
+            self.string_constants
+                .get_or_insert_with(|| Box::new(FxHashMap::default()))
+                .entry(value.clone())
+                .or_insert(index);
         }
         self.constants.push(constant);
         Ok(index)
@@ -778,6 +781,7 @@ impl HirFunction {
         let index = self.global_declarations.len() as u32;
         let first = self
             .global_declaration_index
+            .get_or_insert_with(|| Box::new(FxHashMap::default()))
             .entry(declaration.name)
             .or_insert(FirstGlobalDeclarations {
                 any: index,
@@ -796,7 +800,7 @@ impl HirFunction {
     }
 
     pub(in crate::engine::compiler) fn first_global_declaration(&self, name: NameId) -> Option<&IrGlobalDeclaration> {
-        let first = self.global_declaration_index.get(&name)?;
+        let first = self.global_declaration_index.as_deref()?.get(&name)?;
         self.global_declarations.get(first.any as usize)
     }
 
@@ -805,7 +809,7 @@ impl HirFunction {
         name: NameId,
         is_lexical: bool,
     ) -> Option<&IrGlobalDeclaration> {
-        let first = self.global_declaration_index.get(&name)?;
+        let first = self.global_declaration_index.as_deref()?.get(&name)?;
         let index = if is_lexical {
             first.lexical
         } else {
@@ -844,93 +848,110 @@ impl HirFunction {
 
     /// Release spare growth capacity once parsing completes (only when waste is significant).
     pub(in crate::engine::compiler) fn release_growth(&mut self) {
-        let trim = |len: usize, cap: usize| cap > len.saturating_mul(2) + 32;
+        let trim_ops = |len: usize, cap: usize| cap > len + 4 && cap > len.saturating_mul(3) / 2;
         for block in &mut self.blocks {
-            if trim(block.params.len(), block.params.capacity()) {
+            if block.params.capacity() > block.params.len() {
                 block.params.shrink_to_fit();
             }
-            if trim(block.ops.len(), block.ops.capacity()) {
+            if trim_ops(block.ops.len(), block.ops.capacity()) {
                 block.ops.shrink_to_fit();
             }
         }
-        if trim(self.blocks.len(), self.blocks.capacity()) {
+        if trim_ops(self.blocks.len(), self.blocks.capacity()) {
             self.blocks.shrink_to_fit();
         }
-        if trim(self.arg_pool.len(), self.arg_pool.capacity()) {
+        if trim_ops(self.arg_pool.len(), self.arg_pool.capacity()) {
             self.arg_pool.shrink_to_fit();
         }
-        if trim(self.constants.len(), self.constants.capacity()) {
+        if trim_ops(self.constants.len(), self.constants.capacity()) {
             self.constants.shrink_to_fit();
         }
+    }
+
+    /// Release all parse/resolution-only tables once identifier resolution and
+    /// scope expansion have finished, minimizing peak RSS during backend lowering.
+    pub(in crate::engine::compiler) fn release_post_resolution_tables(&mut self) {
+        self.cold.release_resolution_tables();
+        self.string_constants = None;
+        self.global_declaration_index = None;
+        self.scopes = Vec::new();
+        self.bindings = Vec::new();
+        self.global_declarations = Vec::new();
+        self.hoisted_functions = Vec::new();
+        self.scoped_functions = Vec::new();
+        self.closure_index = None;
+        self.parameter_pattern_bindings = Vec::new();
+        self.synthetic_locals = Vec::new();
     }
 
     /// Compute reverse-postorder of blocks reachable from `BlockId::ENTRY`,
     /// following normal edges and active exception-handler edges.
     pub(in crate::engine::compiler) fn reachable_rpo(&self) -> Vec<BlockId> {
-        let mut seen = vec![false; self.blocks.len()];
-        let mut order = Vec::with_capacity(self.blocks.len());
-        if self.blocks.is_empty() {
-            return order;
+        let n = self.blocks.len();
+        if n == 0 {
+            return Vec::new();
         }
-        // Iterative DFS to avoid overflowing the Rust stack on deep CFGs.
-        let mut stack: Vec<(BlockId, Vec<BlockId>, usize)> = Vec::new();
-        let collect_succs = |bb: BlockId| -> Vec<BlockId> {
+        if n == 1 {
+            return vec![BlockId::ENTRY];
+        }
+        let mut seen = vec![false; n];
+        let mut order = Vec::with_capacity(n);
+        // Iterative DFS using a single flat successor buffer (zero per-block Vecs).
+        let mut succ_buf: Vec<BlockId> = Vec::with_capacity(n * 2);
+        let mut stack: Vec<(BlockId, usize, usize)> = Vec::with_capacity(16);
+        let push_succs = |bb: BlockId, succ_buf: &mut Vec<BlockId>| -> (usize, usize) {
+            let start = succ_buf.len();
             let block = &self.blocks[bb.index()];
-            let mut succs = Vec::new();
-            // Collect preferred fallthrough targets first; we visit them in reverse
-            // during postorder DFS so that after `order.reverse()` the preferred
-            // fallthrough block lands immediately after `bb` (e.g. `then_block`
-            // right after `Branch`, `ret_block` right after `Gosub`, and catch
-            // handlers after normal control flow).
             match block.term {
                 HirTerminator::BranchNullish {
                     nullish_block,
                     non_nullish_block,
                     ..
                 } => {
-                    succs.push(non_nullish_block);
-                    succs.push(nullish_block);
+                    succ_buf.push(non_nullish_block);
+                    succ_buf.push(nullish_block);
                 }
                 HirTerminator::ForInNext {
                     body_block,
                     done_block,
                     ..
                 } => {
-                    succs.push(done_block);
-                    succs.push(body_block);
+                    succ_buf.push(done_block);
+                    succ_buf.push(body_block);
                 }
                 HirTerminator::Gosub {
                     target, ret_block, ..
                 } => {
-                    succs.push(ret_block);
-                    succs.push(target);
+                    succ_buf.push(ret_block);
+                    succ_buf.push(target);
                 }
                 _ => {
-                    block.term.for_each_succ(|s| succs.push(s));
+                    block.term.for_each_succ(|s| succ_buf.push(s));
                 }
             }
-            // Active catch handlers along the region chain are reachable if
-            // any instruction or terminator in the block may throw.
             let mut r = block.region;
             while !r.is_none() {
                 let reg = self.regions[r.index()];
                 if let HirRegionKind::Catch { handler } = reg.kind {
-                    succs.push(handler);
+                    succ_buf.push(handler);
                 }
                 r = reg.parent;
             }
-            succs.reverse();
-            succs
+            let end = succ_buf.len();
+            succ_buf[start..end].reverse();
+            (start, end)
         };
         seen[BlockId::ENTRY.index()] = true;
-        stack.push((BlockId::ENTRY, collect_succs(BlockId::ENTRY), 0));
-        while let Some((bb, succs, idx)) = stack.last_mut() {
-            if *idx < succs.len() {
-                let next = succs[*idx];
+        let (s, e) = push_succs(BlockId::ENTRY, &mut succ_buf);
+        stack.push((BlockId::ENTRY, s, e));
+        while let Some((bb, idx, end)) = stack.last_mut() {
+            if *idx < *end {
+                let next = succ_buf[*idx];
                 *idx += 1;
                 if !seen[next.index()] {
                     seen[next.index()] = true;
-                    stack.push((next, collect_succs(next), 0));
+                    let (ns, ne) = push_succs(next, &mut succ_buf);
+                    stack.push((next, ns, ne));
                 }
             } else {
                 let bb = *bb;

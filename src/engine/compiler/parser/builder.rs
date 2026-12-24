@@ -143,6 +143,8 @@ impl<'source> Parser<'source> {
 
     /// Return a finished `finally` return-PC variable to the reuse pool (or pop
     /// `hir.ret_vars` back when unused by a `try..catch` without `finally`).
+    /// Keep `try..finally` return-PC vars distinct until a high watermark so
+    /// CFG `Ret` edges never alias across unrelated `finally` blocks in normal code.
     #[inline]
     pub(in crate::engine::compiler) fn release_ret_var(
         &mut self,
@@ -151,9 +153,13 @@ impl<'source> Parser<'source> {
         fresh: bool,
     ) {
         let f = self.current_ir_mut();
-        if !used && fresh && rv.0 + 1 == f.hir.ret_vars {
-            f.hir.ret_vars -= 1;
-        } else {
+        if !used {
+            if fresh && rv.0 + 1 == f.hir.ret_vars {
+                f.hir.ret_vars -= 1;
+            } else {
+                f.context.free_ret_vars.push(rv);
+            }
+        } else if f.hir.ret_vars >= 128 {
             f.context.free_ret_vars.push(rv);
         }
     }
